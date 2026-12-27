@@ -4334,13 +4334,36 @@ hk_image_range_has_compressed_level(const struct hk_image *image,
  *
  * Of an ownership transfer, only the acquire initializes (*acquire). */
 static bool
+hk_deferred_clears_overlap_image_range(const struct hk_cmd_buffer *cmd,
+                                       const struct hk_image *image,
+                                       const VkImageSubresourceRange *range);
+
+static bool
 brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
                                 const VkImageMemoryBarrier2 *bar,
                                 bool *acquire)
 {
+   if (acquire)
+      *acquire = false;
+
    VK_FROM_HANDLE(hk_image, image, bar->image);
    if (!image)
       return false;
+
+   if (image->g17p_storage_decomp) {
+      bool acq = false;
+      const bool has_deferred_clear =
+         hk_deferred_clears_overlap_image_range(cmd, image,
+                                                &bar->subresourceRange);
+      const uint32_t qfi = cmd->vk.pool ? cmd->vk.pool->queue_family_index : 0;
+      if (hk_g17p_storage_classify_barrier_ex(
+             &cmd->g17p_storage, image, bar, qfi, has_deferred_clear, &acq,
+             NULL, NULL) == HK_G17P_STORAGE_BAR_NONE)
+         return false;
+      if (acquire)
+         *acquire = acq;
+      return true;
+   }
 
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    bool needs_init = false;
@@ -5429,6 +5452,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          cmd->current_cs.post_gfx;
    const bool fs2cs_stream = hk_cs_has_unflushed_fs2cs(dev, cs);
    const bool exec_only =
+      !init &&
       !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));

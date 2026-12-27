@@ -224,6 +224,7 @@ struct hk_image {
    uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
+   uint32_t g17p_storage_demote_count;
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
     * layers is guaranteed tile_uncompressed and not re-compressed since. */
    uint32_t g17p_storage_uncomp_mips;

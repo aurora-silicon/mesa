@@ -503,11 +503,18 @@ hk_device_memory_is_host_visible(const struct hk_device_memory *mem)
 }
 
 static bool
+image_has_host_alias(const struct hk_image *image)
+{
+   return image && image_meta(image) != NULL &&
+          hk_device_memory_is_host_visible(image->planes[0].mem);
+}
+
+static bool
 entry_has_host_alias(const struct hk_g17p_storage_dirty_entry *entry)
 {
-   if (entry->reset_only || !image_meta(entry->image))
+   if (entry->reset_only)
       return false;
-   return hk_device_memory_is_host_visible(entry->image->planes[0].mem);
+   return image_has_host_alias(entry->image);
 }
 
 static inline uint32_t *
@@ -536,6 +543,15 @@ image_demoted(struct hk_image *image)
    struct hk_storage_meta *meta =
       __atomic_load_n(&image->storage_meta, __ATOMIC_ACQUIRE);
    return meta ? &meta->demoted : &image->g17p_storage_demoted;
+}
+
+static inline uint32_t *
+image_demote_count(struct hk_image *image)
+{
+   assert(image);
+   struct hk_storage_meta *meta =
+      __atomic_load_n(&image->storage_meta, __ATOMIC_ACQUIRE);
+   return meta ? &meta->demote_count : &image->g17p_storage_demote_count;
 }
 
 static inline uint64_t *
@@ -1962,22 +1978,28 @@ hk_storage_dev_note_image_write(struct hk_device *dev,
  * demote at demote_threshold. */
 #define HK_G17P_STORAGE_DEMOTE_MAX_SWEEPS_PER_DECOMP 4u
 
-/* A demoted image is compressed again once its passes make this many sweeps
- * for each decompress that would take, over at least so many decompresses.
- * The gap to the ratio above keeps a workload between them from alternating. */
-#define HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP 6u
-#define HK_G17P_STORAGE_PROMOTE_MIN_DECOMPS       8u
+/* A demoted image is compressed again once its passes make this many full-mip
+ * equivalent sweeps for each decompress that would take, over at least so many
+ * decompresses. After a second demotion require a steeper ratio, and stop
+ * re-promoting after HK_G17P_STORAGE_MAX_DEMOTE_PROMOTIONS so borderline
+ * dynamic-resolution or ping-pong workloads never oscillate indefinitely. */
+#define HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP       6u
+#define HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP_RETRY 8u
+#define HK_G17P_STORAGE_PROMOTE_MIN_DECOMPS             8u
+#define HK_G17P_STORAGE_MAX_DEMOTE_PROMOTIONS           2u
 
 /* Both counts are halved when this many decompresses are reached, and the
  * sweeps are bounded, so that how an application used an image while it loaded
  * or showed a menu does not decide for the rest of the image's life. */
 #define HK_G17P_STORAGE_DECOMP_WINDOW 16u
 #define HK_G17P_STORAGE_MAX_SWEEPS                                             \
-   (HK_G17P_STORAGE_DECOMP_WINDOW * 2 * HK_G17P_STORAGE_DEMOTE_MAX_SWEEPS_PER_DECOMP)
+   ((uint64_t)HK_G17P_STORAGE_DECOMP_WINDOW * 2 *                              \
+    HK_G17P_STORAGE_DEMOTE_MAX_SWEEPS_PER_DECOMP *                             \
+    HK_G17P_STORAGE_SWEEP_SCALE)
 
 static void
 update_demotion(struct hk_g17p_storage_dev_state *st, struct hk_image *image,
-                uint32_t new_decomps, uint32_t new_sweeps)
+                uint32_t new_decomps, uint64_t new_sweeps)
 {
    if (!st || !st->demote_threshold || !image || !image->g17p_storage_decomp)
       return;
@@ -1986,6 +2008,7 @@ update_demotion(struct hk_g17p_storage_dev_state *st, struct hk_image *image,
    uint32_t *decomps_ptr = image_decompress_count(image);
    uint64_t *sweeps_ptr = image_render_sweeps(image);
    uint32_t *demoted_ptr = image_demoted(image);
+   uint32_t *demote_count_ptr = image_demote_count(image);
 
    const uint32_t decomps =
       __atomic_add_fetch(decomps_ptr, new_decomps, __ATOMIC_RELAXED);
@@ -1995,17 +2018,28 @@ update_demotion(struct hk_g17p_storage_dev_state *st, struct hk_image *image,
    if (!__atomic_load_n(demoted_ptr, __ATOMIC_RELAXED)) {
       if (new_decomps && decomps >= st->demote_threshold &&
           sweeps < (uint64_t)decomps *
-                      HK_G17P_STORAGE_DEMOTE_MAX_SWEEPS_PER_DECOMP &&
-          __atomic_exchange_n(demoted_ptr, 1u, __ATOMIC_RELEASE) == 0u)
+                      HK_G17P_STORAGE_DEMOTE_MAX_SWEEPS_PER_DECOMP *
+                      HK_G17P_STORAGE_SWEEP_SCALE &&
+          __atomic_exchange_n(demoted_ptr, 1u, __ATOMIC_RELEASE) == 0u) {
+         __atomic_add_fetch(demote_count_ptr, 1u, __ATOMIC_RELAXED);
          p_atomic_inc(&st->stats.demoted);
-   } else if ((!meta ||
-               __atomic_load_n(&meta->has_non_consistent_alias,
-                               __ATOMIC_ACQUIRE) == 0u) &&
-              sweeps >=
-                 (uint64_t)MAX2(decomps, HK_G17P_STORAGE_PROMOTE_MIN_DECOMPS) *
-                    HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP) {
-      if (__atomic_exchange_n(demoted_ptr, 0u, __ATOMIC_RELEASE) == 1u)
-         p_atomic_inc(&st->stats.promoted);
+      }
+   } else if (!meta || __atomic_load_n(&meta->has_non_consistent_alias,
+                                       __ATOMIC_ACQUIRE) == 0u) {
+      const uint32_t demote_count =
+         __atomic_load_n(demote_count_ptr, __ATOMIC_RELAXED);
+      if (demote_count <= HK_G17P_STORAGE_MAX_DEMOTE_PROMOTIONS) {
+         const uint32_t promote_ratio =
+            demote_count >= 2u
+               ? HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP_RETRY
+               : HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP;
+         if (sweeps >=
+             (uint64_t)MAX2(decomps, HK_G17P_STORAGE_PROMOTE_MIN_DECOMPS) *
+                promote_ratio * HK_G17P_STORAGE_SWEEP_SCALE) {
+            if (__atomic_exchange_n(demoted_ptr, 0u, __ATOMIC_RELEASE) == 1u)
+               p_atomic_inc(&st->stats.promoted);
+         }
+      }
    }
 
    /* Subtract, so that a sweep another thread records meanwhile still counts. */
@@ -2054,7 +2088,7 @@ cmd_get_use(struct hk_g17p_storage_cmd_state *st, struct hk_image *image)
 static void
 cmd_note_uncompressed_render(struct hk_g17p_storage_cmd_state *st,
                              struct hk_image *image, uint32_t layer_count,
-                             uint32_t sweeps, bool hidden)
+                             uint64_t sweeps, bool hidden)
 {
    struct hk_g17p_storage_use *u = cmd_get_use(st, image);
    const bool whole =
@@ -2809,6 +2843,46 @@ hk_g17p_storage_cmd_mark_dirty_ex(struct hk_cmd_buffer *cmd,
                   entry.base_layer, entry.layer_count, hidden);
 }
 
+static uint32_t
+render_area_sweep_scale(const struct hk_image *img, uint32_t base_mip,
+                        const VkRect2D *area)
+{
+   if (!img || !area || area->extent.width == 0 || area->extent.height == 0)
+      return HK_G17P_STORAGE_SWEEP_SCALE;
+
+   const VkExtent3D mip = vk_image_mip_level_extent(&img->vk, base_mip);
+   const uint64_t mip_px = (uint64_t)mip.width * mip.height;
+   if (!mip_px)
+      return HK_G17P_STORAGE_SWEEP_SCALE;
+
+   const int64_t x0 = MAX2((int64_t)area->offset.x, 0);
+   const int64_t y0 = MAX2((int64_t)area->offset.y, 0);
+   const int64_t x1 = MIN2((int64_t)area->offset.x + (int64_t)area->extent.width,
+                           (int64_t)mip.width);
+   const int64_t y1 =
+      MIN2((int64_t)area->offset.y + (int64_t)area->extent.height,
+           (int64_t)mip.height);
+   if (x1 <= x0 || y1 <= y0)
+      return 1u;
+
+   const uint64_t area_px = (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
+   if (area_px >= mip_px)
+      return HK_G17P_STORAGE_SWEEP_SCALE;
+
+   const uint64_t scaled =
+      (area_px * HK_G17P_STORAGE_SWEEP_SCALE + mip_px / 2) / mip_px;
+   return (uint32_t)MAX2(scaled, 1ull);
+}
+
+static bool
+image_tracks_compressed_sweeps(const struct hk_image *img)
+{
+   return __atomic_load_n(&img->g17p_storage_view_created, __ATOMIC_RELAXED) !=
+             0 ||
+          hk_g17p_storage_image_may_alias_buffer(img) ||
+          image_has_host_alias(img);
+}
+
 void
 hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                                   const struct hk_rendering_state *render,
@@ -2836,10 +2910,13 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
          struct hk_image *img =
             container_of(att->iview->vk.image, struct hk_image, vk);
          if (img->g17p_storage_decomp) {
-            const uint32_t sweep_weight =
-               mid_pass_split                               ? 0u
-               : att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ? 2u
-                                                            : 1u;
+            const uint32_t area_scale = render_area_sweep_scale(
+               img, att->iview->vk.base_mip_level, &render->area);
+            const uint64_t sweep_weight =
+               mid_pass_split ? 0ull
+               : (uint64_t)(att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ? 2u
+                                                                       : 1u) *
+                    area_scale;
             const uint32_t layers =
                MIN2(pass_layers, att->iview->vk.layer_count);
             const bool active =
@@ -2856,13 +2933,19 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                                       att->iview->vk.base_mip_level, 1,
                                       att->iview->vk.base_array_layer, layers));
             if (att->g17p_uncompressed_eot) {
+               /* Mirror entry_is_hidden(): VA- or buffer-aliased images are
+                * never hidden from storage shaders while compressed. */
+               const bool uncomp_hidden =
+                  hidden &&
+                  !__atomic_load_n(&img->g17p_storage_has_va_alias,
+                                   __ATOMIC_ACQUIRE) &&
+                  !hk_g17p_storage_image_may_alias_buffer(img);
                cmd_note_uncompressed_render(&cmd->g17p_storage, img, layers,
-                                            sweep_weight, hidden);
+                                            sweep_weight, uncomp_hidden);
             } else {
-               if (__atomic_load_n(&img->g17p_storage_view_created,
-                                   __ATOMIC_RELAXED) != 0) {
-                  __atomic_add_fetch(image_render_sweeps(img),
-                                     (uint64_t)sweep_weight, __ATOMIC_RELAXED);
+               if (image_tracks_compressed_sweeps(img)) {
+                  __atomic_add_fetch(image_render_sweeps(img), sweep_weight,
+                                     __ATOMIC_RELAXED);
                }
                cmd_mark_dirty(cmd, img, att->iview->vk.base_mip_level, 1,
                               att->iview->vk.base_array_layer, layers, hidden);
@@ -2876,15 +2959,16 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
          struct hk_image *res_img =
             container_of(att->resolve_iview->vk.image, struct hk_image, vk);
          if (res_img->g17p_storage_decomp) {
+            const uint64_t res_sweep = render_area_sweep_scale(
+               res_img, att->resolve_iview->vk.base_mip_level, &render->area);
             const uint32_t layers =
                MIN2(pass_layers, att->resolve_iview->vk.layer_count);
             if (att->g17p_uncompressed_resolve_eot) {
                cmd_note_uncompressed_render(&cmd->g17p_storage, res_img, layers,
-                                            1, false);
+                                            res_sweep, false);
             } else {
-               if (__atomic_load_n(&res_img->g17p_storage_view_created,
-                                   __ATOMIC_RELAXED) != 0) {
-                  __atomic_add_fetch(image_render_sweeps(res_img), 1u,
+               if (image_tracks_compressed_sweeps(res_img)) {
+                  __atomic_add_fetch(image_render_sweeps(res_img), res_sweep,
                                      __ATOMIC_RELAXED);
                }
                hk_g17p_storage_cmd_mark_dirty(
@@ -5113,11 +5197,16 @@ hk_g17p_storage_dev_apply_cmd_state_full(
 
    /* 4b. Count the decompresses that demoted images avoided. An image that is
     * still exposed at the end may be used by a later CB, and an external
-    * signal drains even hidden images. */
+    * signal or buffer/host alias drain drains even hidden images. */
    if (cmd_st->uses.size != 0) {
       const bool external = hk_g17p_storage_submit_has_external_signal(submit);
       util_dynarray_foreach(&cmd_st->uses, struct hk_g17p_storage_use, u) {
-         const bool pending = u->exposed || (external && u->rendered);
+         const bool alias_drain =
+            u->rendered &&
+            (hk_g17p_storage_image_may_alias_buffer(u->image) ||
+             image_has_host_alias(u->image));
+         const bool pending =
+            u->exposed || (external && u->rendered) || alias_drain;
          update_demotion(dev_st, u->image, u->exposures + (pending ? 1 : 0),
                          u->sweeps);
       }

@@ -47,12 +47,19 @@ struct hk_g17p_storage_dirty_entry {
    bool layout_hidden;
 };
 
+/* Fixed-point scale for area-weighted render sweep accounting (1.0 full-mip
+ * pass load or store == HK_G17P_STORAGE_SWEEP_SCALE units). Weighting sweeps
+ * by render->area / mip_extent keeps dynamic-resolution subrect passes from
+ * overstating compression savings against full-mip decompresses. */
+#define HK_G17P_STORAGE_SWEEP_SCALE 256u
+
 /* What a command buffer does with a demoted image, for the policy that demotes
  * and promotes (update_demotion()). */
 struct hk_g17p_storage_use {
    struct hk_image *image;
-   /* Tile loads and stores of render passes that wrote it uncompressed. */
-   uint32_t sweeps;
+   /* Area-weighted tile loads and stores of render passes that wrote it
+    * uncompressed (scaled by HK_G17P_STORAGE_SWEEP_SCALE). */
+   uint64_t sweeps;
    /* Decompresses the command buffer would have needed with it compressed. */
    uint32_t exposures;
    /* Rendered since the last of those, and a storage shader could see that. */
@@ -98,6 +105,7 @@ struct hk_storage_meta {
    uint64_t render_sweeps;
    uint32_t decompress_count;
    uint32_t demoted;
+   uint32_t demote_count;
    /* Atomic sticky 0->1 when any non-consistent alias (image, buffer, sparse,
     * or external memory) overlaps this storage. Once 1, demoted stays 1. */
    uint32_t has_non_consistent_alias;

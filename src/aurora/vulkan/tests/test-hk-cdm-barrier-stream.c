@@ -16841,6 +16841,147 @@ test_agx3_non_cdm_src_only_and_batched_att_xfer_mem_write(void)
    }
 }
 
+/* Elided g17p_storage_decomp barriers (dormant, demoted/uncomp_mips clean, or
+ * non-storage GENERAL) must not make brl_barrier_needs_metadata_init() force
+ * strong CDM flushes on Gen9 chips (G15S/G16G), while real BAR_RESET /
+ * BAR_DECOMPRESS / ZERO_INITIALIZED_EXT barriers must still flush. */
+static void
+test_agx3_g17p_storage_elided_barrier_no_cdm_flush(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } chips[] = {
+      {AGX_CHIP_G15S, 15},
+      {AGX_CHIP_G16G, 16},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct fixture f;
+      fixture_init(&f, chips[ci].chip, chips[ci].gen, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.dev.params.num_clusters_total = 1;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      hk_g17p_storage_cmd_init(&f.cmd.g17p_storage);
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      struct hk_image img;
+      memset(&img, 0, sizeof(img));
+      img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img.vk.image_type = VK_IMAGE_TYPE_2D;
+      img.vk.mip_levels = 1;
+      img.vk.array_layers = 1;
+      img.vk.extent = (VkExtent3D){1920, 1200, 1};
+      img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_STORAGE_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT;
+      img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      img.plane_count = 1;
+      img.g17p_storage_decomp = true;
+      img.planes[0].layout = (struct ail_layout){
+         .width_px = 1920,
+         .height_px = 1200,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .levels = 1,
+         .tiling = AIL_TILING_GPU,
+         .format = PIPE_FORMAT_R11G11B10_FLOAT,
+         .writeable_image = false,
+         .compressed = true,
+      };
+      ail_make_miptree(&img.planes[0].layout);
+      assert(ail_is_level_logically_compressed(&img.planes[0].layout, 0));
+
+      const VkImageSubresourceRange full_range = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .baseMipLevel = 0,
+         .levelCount = 1,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      VkImageMemoryBarrier2 undef_to_rt = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img),
+         .subresourceRange = full_range,
+      };
+      const VkDependencyInfo dep_undef = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &undef_to_rt,
+      };
+
+      /* 1. Dormant (view_created == 0): UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
+       *    classifies as BAR_NONE -> zero CDM cache flush! */
+      agx3_reset_cs_with_weak_barrier(&f);
+      assert(!hk_dependency_needs_cdm_cache_flush(&f.cmd, &dep_undef));
+      hk_CmdPipelineBarrier2(cb, &dep_undef);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+
+      /* 2. Active + clean/demoted (view_created == 2, uncomp_mips == 1):
+       *    UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL elides to BAR_NONE -> zero
+       *    CDM cache flush! */
+      __atomic_store_n(&img.g17p_storage_view_created, 2u, __ATOMIC_RELEASE);
+      __atomic_store_n(&img.g17p_storage_uncomp_mips, 1u, __ATOMIC_RELEASE);
+      __atomic_store_n(&img.g17p_storage_demoted, 1u, __ATOMIC_RELEASE);
+      agx3_reset_cs_with_weak_barrier(&f);
+      assert(!hk_dependency_needs_cdm_cache_flush(&f.cmd, &dep_undef));
+      hk_CmdPipelineBarrier2(cb, &dep_undef);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+
+      /* 3. Soundness negative: active + dirty/uninitialized (uncomp_mips == 0)
+       *    needs BAR_RESET -> MUST report cache flush needed! */
+      __atomic_store_n(&img.g17p_storage_uncomp_mips, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&img.g17p_storage_demoted, 0u, __ATOMIC_RELEASE);
+      assert(hk_dependency_needs_cdm_cache_flush(&f.cmd, &dep_undef));
+
+      /* 4. Soundness negative: ZERO_INITIALIZED_EXT needs BAR_RESET even when
+       *    dormant (view_created == 0) -> MUST report cache flush needed! */
+      __atomic_store_n(&img.g17p_storage_view_created, 0u, __ATOMIC_RELEASE);
+      VkImageMemoryBarrier2 zero_to_rt = undef_to_rt;
+      zero_to_rt.oldLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
+      const VkDependencyInfo dep_zero = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &zero_to_rt,
+      };
+      assert(hk_dependency_needs_cdm_cache_flush(&f.cmd, &dep_zero));
+
+      /* 5. Soundness negative: active + dirty COLOR_ATTACHMENT -> GENERAL with
+       *    STORAGE_READ needs BAR_DECOMPRESS -> MUST report cache flush! */
+      __atomic_store_n(&img.g17p_storage_view_created, 2u, __ATOMIC_RELEASE);
+      VkImageMemoryBarrier2 rt_to_uav = undef_to_rt;
+      rt_to_uav.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+      rt_to_uav.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      rt_to_uav.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      rt_to_uav.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+      rt_to_uav.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      rt_to_uav.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      const VkDependencyInfo dep_uav = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &rt_to_uav,
+      };
+      assert(hk_dependency_needs_cdm_cache_flush(&f.cmd, &dep_uav));
+
+      hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -16934,6 +17075,7 @@ main(void)
    test_agx3_pure_buffer_xfer_optimal_image_coexistence();
    test_agx3_per_image_cdm_bloom_deferral();
    test_agx3_non_cdm_src_only_and_batched_att_xfer_mem_write();
+   test_agx3_g17p_storage_elided_barrier_no_cdm_flush();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
