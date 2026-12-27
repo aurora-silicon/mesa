@@ -31704,17 +31704,27 @@ agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
       current->ra_spill_ops == 0
          ? current->stats.carriers + trial->ra_spill_ops / 4u
          : current->stats.carriers;
+   const bool drain_win =
+      trial->innermost_loop_ra_spill_ops == 0 &&
+      trial->stats.loop_cf_drains < current->stats.loop_cf_drains &&
+      trial->stats.cf_drains <= current->stats.cf_drains &&
+      trial->stats.carriers <= max_carriers;
    const unsigned max_scratch_B =
-      (trial->innermost_loop_ra_spill_ops == 0 &&
-       trial->stats.loop_cf_drains < current->stats.loop_cf_drains &&
-       trial->stats.cf_drains <= current->stats.cf_drains &&
-       trial->stats.carriers <= max_carriers)
-         ? AGX_M5_RT_640_SPILL_OPS * 2u
-         : AGX_M5_RT_640_SCRATCH_B;
+      drain_win ? AGX_M5_RT_640_SPILL_OPS * 2u : AGX_M5_RT_640_SCRATCH_B;
+   /* A 48 B (12-slot) drain-eliminating step-up may reuse up to two slots
+    * across non-overlapping outer-loop ranges (<= +2 ops per eliminated loop
+    * CF drain, capped at +4 ops) when loop wait carriers also do not grow. */
+   const unsigned max_spill_ops =
+      (drain_win && trial->loop_carriers <= current->loop_carriers)
+         ? AGX_M5_RT_640_SPILL_OPS +
+              MIN2(4u, (current->stats.loop_cf_drains -
+                        trial->stats.loop_cf_drains) *
+                          2u)
+         : AGX_M5_RT_640_SPILL_OPS;
 
    return agx_occupancy_for_register_count(trial_gprs).max_threads >
              agx_occupancy_for_register_count(current_gprs).max_threads &&
-          trial->ra_spill_ops <= AGX_M5_RT_640_SPILL_OPS &&
+          trial->ra_spill_ops <= max_spill_ops &&
           trial->ra_spill_bytes <= max_scratch_B &&
           (trial->innermost_loop_ra_spill_ops <
               AGX_M5_RT_640_INNER_LOOP_SPILL_OPS ||
@@ -31757,8 +31767,15 @@ agx_rt_straight_spill_needed_for_budget(const struct agx_shader_info *current,
       return false;
 
    const unsigned gprs = agx_info_gprs(current);
-   if (!gprs || current->loop_ra_spill_ops >= AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS)
+   if (!gprs)
       return false;
+
+   if (budget < AGX_M5_RT_STRAIGHT_SPILL_BUDGET) {
+      if (current->loop_ra_spill_ops != 0)
+         return false;
+   } else if (current->loop_ra_spill_ops >= AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS) {
+      return false;
+   }
 
    const unsigned threads = agx_occupancy_for_register_count(gprs).max_threads;
    const unsigned target_threads =
@@ -31771,6 +31788,15 @@ agx_rt_straight_spill_needed(const struct agx_shader_info *current)
 {
    return agx_rt_straight_spill_needed_for_budget(
       current, AGX_M5_RT_STRAIGHT_SPILL_BUDGET);
+}
+
+bool
+agx_rt_straight_spill_ladder_needed(const struct agx_shader_info *current)
+{
+   return agx_rt_straight_spill_needed_for_budget(
+             current, AGX_M5_RT_STRAIGHT_SPILL_MAX_OCC_BUDGET) ||
+          agx_rt_straight_spill_needed_for_budget(
+             current, AGX_M5_RT_STRAIGHT_SPILL_BUDGET);
 }
 
 /* Compare pre-dead-copy instruction and native counts symmetrically across
@@ -31807,17 +31833,23 @@ agx_rt_straight_spill_worthwhile_for_budget(
    const unsigned trial_threads =
       agx_occupancy_for_register_count(trial_gprs).max_threads;
    const unsigned base_native = agx_pre_dead_copy_native(current);
+   const bool max_occ_tier = budget < AGX_M5_RT_STRAIGHT_SPILL_BUDGET;
+   const unsigned max_loop_spills =
+      max_occ_tier ? 1u : AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
+   const unsigned max_loop_cf_drains =
+      max_occ_tier
+         ? current->stats.loop_cf_drains
+         : current->stats.loop_cf_drains +
+              base_native / AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT;
    return trial_threads >= current_threads + current_threads / 5u &&
-          trial->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS &&
+          trial->loop_ra_spill_ops < max_loop_spills &&
+          (!max_occ_tier || trial->loop_carriers <= current->loop_carriers) &&
           trial->ra_spill_ops <= agx_pre_dead_copy_instrs(trial) / 64u &&
           trial->ra_spill_bytes <= AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B &&
           trial->spill_base_B <= current->spill_base_B &&
           trial->stats.texture_operations <=
              current->stats.texture_operations &&
-          trial->stats.loop_cf_drains <=
-             current->stats.loop_cf_drains +
-                base_native /
-                   AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT &&
+          trial->stats.loop_cf_drains <= max_loop_cf_drains &&
           trial->shared_loads <= current->shared_loads &&
           trial->device_loads <=
              current->device_loads + current->device_loads / 16u &&
@@ -31833,9 +31865,11 @@ agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
       current, trial, AGX_M5_RT_STRAIGHT_SPILL_BUDGET);
 }
 
-/* Try the AGX_M5_RT_STRAIGHT_SPILL_BUDGETS ladder (128 -> 136 -> 144 -> 160),
- * taking the highest-occupancy tier whose allocator spills stay mostly outside
- * loops. Uses `snap` when provided so subsequent budgets skip pre-ILP work. */
+/* Try the AGX_M5_RT_STRAIGHT_SPILL_BUDGETS ladder (104 -> 128 -> 136 -> 144 ->
+ * 160), taking the highest-occupancy tier whose allocator spills stay outside
+ * loops (strictly zero loop spills, loop CF drain growth, and loop wait
+ * carrier growth for the 104-half max-occupancy tier). Uses `snap` when
+ * provided so subsequent budgets skip pre-ILP work. */
 static bool
 agx_try_rt_straight_spill_ladder(
    nir_shader *nir, nir_function_impl *impl,
@@ -31853,8 +31887,11 @@ agx_try_rt_straight_spill_ladder(
 
    for (unsigned bi = 0; bi < ARRAY_SIZE(budgets); ++bi) {
       const unsigned budget = budgets[bi];
-      if (!agx_rt_straight_spill_needed_for_budget(out, budget))
+      if (!agx_rt_straight_spill_needed_for_budget(out, budget)) {
+         if (budget < AGX_M5_RT_STRAIGHT_SPILL_BUDGET)
+            continue;
          break;
+      }
       if (ra_file_align > 0 && (budget % ra_file_align) != 0)
          continue;
 
@@ -32150,6 +32187,109 @@ agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
           trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
           agx_pre_dead_copy_instrs(trial) <= base_instrs + air_slack &&
           agx_pre_dead_copy_native(trial) <= base_native + nat_slack;
+}
+
+bool
+agx_nir_sink_rt_step_up_worthwhile(const struct agx_shader_info *current,
+                                   const struct agx_shader_info *trial)
+{
+   if (!agx_m5_rt_step_up_worthwhile(current, trial))
+      return false;
+
+   /* Stepping up a spilling RT shader after NIR sinking (SINK_LCA / SINK_LOOPS)
+    * may split/clone a bounded fraction of read-only loads (<= +1/16) while
+    * preserving zero innermost-loop spills, non-regressed loop CF drains and
+    * loop wait carriers, and zero new outer-loop spills unless loop CF drains
+    * strictly decrease. */
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(current);
+   const unsigned base_native = agx_pre_dead_copy_native(current);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32u);
+   const unsigned nat_slack = MAX2(8u, base_native / 32u);
+   return trial->innermost_loop_ra_spill_ops == 0 &&
+          (current->loop_ra_spill_ops > 0 || trial->loop_ra_spill_ops == 0 ||
+           trial->stats.loop_cf_drains < current->stats.loop_cf_drains) &&
+          trial->spill_base_B <= current->spill_base_B &&
+          trial->shared_loads <= current->shared_loads &&
+          trial->stats.texture_operations <= current->stats.texture_operations &&
+          trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
+          trial->loop_carriers <= current->loop_carriers &&
+          trial->device_loads <=
+             current->device_loads + current->device_loads / 16u &&
+          agx_pre_dead_copy_instrs(trial) <= base_instrs + air_slack &&
+          agx_pre_dead_copy_native(trial) <= base_native + nat_slack;
+}
+
+/* After NIR sinking on a spilling RT kernel, step down through tighter RT
+ * occupancy budgets (144 -> 136 -> 128 -> 112 -> 104 halves) using the cached
+ * pre-ILP snapshot, committing each step that passes
+ * agx_nir_sink_rt_step_up_worthwhile() and stopping at the first miss. */
+static bool
+agx_try_nir_sink_rt_step_up(
+   nir_shader *nir, nir_function_impl *impl,
+   const struct agx_shader_key *initial_key,
+   const struct agx_shader_info *initial_out, unsigned prefix,
+   struct util_dynarray *binary, struct agx_shader_key *key,
+   struct agx_shader_info *out, unsigned *offset_out,
+   bool opt_select_shifted_half, bool *did_select_shifted_half,
+   unsigned sampled_cap, enum agx_m5_sample_sched_mode sched_mode,
+   unsigned hoist_window, unsigned hoist_ra_cap, unsigned *hoist_max_dist,
+   unsigned *selected_budget, unsigned ra_file_align,
+   struct agx_pre_ilp_snapshot *snap)
+{
+   static const unsigned steps[] = {144u, 136u, 128u, 112u, 104u};
+   bool any = false;
+
+   for (unsigned si = 0; si < ARRAY_SIZE(steps); ++si) {
+      const unsigned tier = steps[si];
+      if (tier >= *selected_budget)
+         continue;
+      if (ra_file_align > 0 && (tier % ra_file_align) != 0)
+         continue;
+      const unsigned cur_thr =
+         out->nr_gprs
+            ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
+            : 0;
+      if (cur_thr >= agx_occupancy_for_register_count(tier).max_threads) {
+         *selected_budget = tier;
+         continue;
+      }
+
+      struct util_dynarray trial = {0};
+      char refusal[AGX_REFUSAL_SIZE];
+      if (!agx_begin_trial(&trial, binary, prefix, refusal))
+         break;
+      struct agx_shader_info info = *initial_out;
+      struct agx_shader_key trial_key = *initial_key;
+      unsigned offset = 0;
+      bool shifted = false;
+      unsigned trial_hoist_dist = 0;
+      struct agx_compile_attempt attempt = {0};
+      bool ok = agx_compile_function_nir_ex(
+         nir, impl, &trial_key, &trial, &info, &offset, 0, sampled_cap, tier,
+         opt_select_shifted_half, &shifted, 0, false, sched_mode, hoist_window,
+         hoist_ra_cap, 0, 0, 0, &trial_hoist_dist, &attempt, snap, NULL);
+      if (attempt.ra_file_alignment > 0 && ra_file_align == 0)
+         ra_file_align = attempt.ra_file_alignment;
+
+      if (ok && agx_nir_sink_rt_step_up_worthwhile(out, &info)) {
+         util_dynarray_fini(binary);
+         *binary = trial;
+         *key = trial_key;
+         *out = info;
+         *offset_out = offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = shifted;
+         if (hoist_max_dist)
+            *hoist_max_dist = trial_hoist_dist;
+         *selected_budget = tier;
+         any = true;
+      } else {
+         agx_drop_trial(&trial, refusal);
+         break;
+      }
+   }
+
+   return any;
 }
 
 static bool
@@ -34303,7 +34443,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * the way back to 184/208 halves. */
    if (compiled && retry_rt_budgets && agx3_main &&
        out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
-       agx_rt_straight_spill_needed(out)) {
+       agx_rt_straight_spill_ladder_needed(out)) {
       agx_try_rt_straight_spill_ladder(
          nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
          offset_out, opt_select_shifted_half, did_select_shifted_half,
@@ -35487,26 +35627,37 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             snap.ctx = NULL;
             nir_pressure_improved = true;
          } else {
-            bool rt_lca_win = false;
-            /* Spilling RT kernels that were stuck at 184/208 halves before
-             * agx_nir_opt_sink_to_lca_ex(..., is_spilling=true) may not beat
-             * the baseline at the wide budget yet fit a tighter straight-spill
-             * tier (128/136/144/160 halves) once reorderable loads are sunk. */
-            if (pi == NIR_PRESSURE_SINK_LCA && is_spilling && retry_rt_budgets && agx3_main &&
-                out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
-                agx_rt_straight_spill_needed(out)) {
+            bool rt_sink_win = false;
+            /* Spilling RT kernels may not beat the baseline at the current
+             * budget after SINK_LCA / SINK_LOOPS yet fit a tighter
+             * straight-spill tier (104/128/136/144/160 halves) or bounded
+             * RT step-up tier (144/136/128/112/104 halves) once loads and
+             * live cones are sunk. */
+            if ((pi == NIR_PRESSURE_SINK_LCA || pi == NIR_PRESSURE_SINK_LOOPS) &&
+                is_spilling && retry_rt_budgets && agx3_main &&
+                out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
                struct agx_pre_ilp_snapshot cand_snap = {.keep_schedules = true};
                unsigned cand_budget = selected_budget;
                unsigned cand_hoist_dist = hoist_max_dist;
                bool cand_shifted =
                   did_select_shifted_half ? *did_select_shifted_half : false;
-               rt_lca_win = agx_try_rt_straight_spill_ladder(
-                  cand_nir, cand_impl, &initial_key, &initial_out, prefix,
-                  binary, key, out, offset_out, opt_select_shifted_half,
-                  &cand_shifted, selected_sampled_cap, selected_sched_mode,
-                  hoist_window, selected_hoist_ra_cap, &cand_hoist_dist,
-                  &cand_budget, winner.ra_file_alignment, &cand_snap);
-               if (rt_lca_win) {
+               if (agx_rt_straight_spill_ladder_needed(out)) {
+                  rt_sink_win = agx_try_rt_straight_spill_ladder(
+                     cand_nir, cand_impl, &initial_key, &initial_out, prefix,
+                     binary, key, out, offset_out, opt_select_shifted_half,
+                     &cand_shifted, selected_sampled_cap, selected_sched_mode,
+                     hoist_window, selected_hoist_ra_cap, &cand_hoist_dist,
+                     &cand_budget, winner.ra_file_alignment, &cand_snap);
+               }
+               if (!rt_sink_win && selected_budget > 104u) {
+                  rt_sink_win = agx_try_nir_sink_rt_step_up(
+                     cand_nir, cand_impl, &initial_key, &initial_out, prefix,
+                     binary, key, out, offset_out, opt_select_shifted_half,
+                     &cand_shifted, selected_sampled_cap, selected_sched_mode,
+                     hoist_window, selected_hoist_ra_cap, &cand_hoist_dist,
+                     &cand_budget, winner.ra_file_alignment, &cand_snap);
+               }
+               if (rt_sink_win) {
                   if (did_select_shifted_half)
                      *did_select_shifted_half = cand_shifted;
                   hoist_max_dist = cand_hoist_dist;
@@ -35521,7 +35672,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   ralloc_free(cand_snap.ctx);
                }
             }
-            if (rt_lca_win) {
+            if (rt_sink_win) {
                util_dynarray_fini(&trial);
             } else {
                agx_drop_trial(&trial, refusal);
@@ -35640,17 +35791,28 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    /* If NIR pressure passes (phi loads, LCA load sinking, fan-in hoist, loop
     * sinking) lowered pressure without reaching a clean post-NIR step-up, retry
-    * the straight-spill ladder on the reduced NIR so spilling RT kernels stuck
-    * at <= 640 threads can reclaim 704-832 thread occupancy. */
+    * the straight-spill ladder and bounded RT step-up on the reduced NIR so
+    * spilling RT kernels can reclaim higher occupancy (up to 1024 threads). */
    if (nir_pressure_improved && retry_rt_budgets && agx3_main &&
-       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
-       agx_rt_straight_spill_needed(out)) {
-      agx_try_rt_straight_spill_ladder(
-         nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
-         offset_out, opt_select_shifted_half, did_select_shifted_half,
-         selected_sampled_cap, selected_sched_mode, hoist_window,
-         selected_hoist_ra_cap, &hoist_max_dist, &selected_budget,
-         winner.ra_file_alignment, &snap);
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
+      if (agx_rt_straight_spill_ladder_needed(out)) {
+         agx_try_rt_straight_spill_ladder(
+            nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
+            offset_out, opt_select_shifted_half, did_select_shifted_half,
+            selected_sampled_cap, selected_sched_mode, hoist_window,
+            selected_hoist_ra_cap, &hoist_max_dist, &selected_budget,
+            winner.ra_file_alignment, &snap);
+      }
+      if (selected_budget > 104u &&
+          (agx_spill_ops(&out->stats) != 0 ||
+           agx_effective_scratch_B(out) != 0)) {
+         agx_try_nir_sink_rt_step_up(
+            nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
+            offset_out, opt_select_shifted_half, did_select_shifted_half,
+            selected_sampled_cap, selected_sched_mode, hoist_window,
+            selected_hoist_ra_cap, &hoist_max_dist, &selected_budget,
+            winner.ra_file_alignment, &snap);
+      }
    }
 
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. On

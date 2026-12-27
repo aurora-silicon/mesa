@@ -1597,6 +1597,159 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillMultiTierLadder)
    EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base144, 136));
 }
 
+TEST(M5ComputeRegisterRetry, StraightLineSpillMaxOcc104Tier)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 128; /* 832 threads */
+   base.ra_spill_ops = 36;
+   base.ra_spill_bytes = 72;
+   base.loop_ra_spill_ops = 0;
+   base.loop_carriers = 12;
+   base.stats.loop_cf_drains = 4;
+   base.device_loads = 568;
+   base.stats.instrs = 10830;
+   base.stats.native = 11315;
+   base.stats.texture_operations = 95;
+
+   /* From 832 threads (128h) with zero loop spills, 104h (1024t, +23.1%)
+    * clears the +20% bar while 128h does not. */
+   EXPECT_FALSE(agx_rt_straight_spill_needed(&base));
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base, 104));
+   EXPECT_TRUE(agx_rt_straight_spill_ladder_needed(&base));
+
+   /* Any baseline loop spill disqualifies the 104h max-occupancy tier. */
+   agx_shader_info base_loop_spill = base;
+   base_loop_spill.loop_ra_spill_ops = 1;
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base_loop_spill, 104));
+   EXPECT_FALSE(agx_rt_straight_spill_ladder_needed(&base_loop_spill));
+
+   /* From 896 threads (112h), 1024t (+14.3%) is below +20%. */
+   agx_shader_info base112 = base;
+   base112.nr_gprs = 112;
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base112, 104));
+
+   agx_shader_info cand = base;
+   cand.nr_gprs = 104;
+   cand.ra_spill_ops = 94;
+   cand.ra_spill_bytes = 120;
+   cand.loop_ra_spill_ops = 0;
+   cand.loop_carriers = 9;
+   cand.stats.loop_cf_drains = 4;
+   cand.device_loads = 576;
+   cand.stats.instrs = 11051;
+   cand.stats.native = 11537;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile_for_budget(&base, &cand, 104));
+
+   /* 104h strictly forbids any loop spill, loop CF drain growth, or loop wait
+    * carrier growth even on large shaders. */
+   agx_shader_info bad = cand;
+   bad.loop_ra_spill_ops = 1;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile_for_budget(&base, &bad, 104));
+
+   bad = cand;
+   bad.stats.loop_cf_drains = base.stats.loop_cf_drains + 1;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile_for_budget(&base, &bad, 104));
+
+   bad = cand;
+   bad.loop_carriers = base.loop_carriers + 1;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile_for_budget(&base, &bad, 104));
+}
+
+TEST(M5ComputeRegisterRetry, NirSinkRtStepUpAndDrainWinSlotReuse)
+{
+   /* Drain-eliminating RT step-up allows up to +2 ops per eliminated loop CF
+    * drain (capped at +4 ops = 28) within the 48 B frame when loop carriers
+    * also do not increase. */
+   agx_shader_info base = {};
+   base.nr_gprs = 136;
+   base.stats.gprs = 135;
+   base.ra_spill_ops = 20;
+   base.ra_spill_bytes = 40;
+   base.loop_ra_spill_ops = 13;
+   base.innermost_loop_ra_spill_ops = 0;
+   base.stats.loop_cf_drains = 7;
+   base.stats.cf_drains = 8;
+   base.stats.carriers = 40;
+   base.loop_carriers = 36;
+   base.device_loads = 238;
+   base.stats.instrs = 5347;
+   base.stats.native = 5643;
+   base.stats.texture_operations = 56;
+
+   agx_shader_info step128 = base;
+   step128.nr_gprs = 128;
+   step128.stats.gprs = 127;
+   step128.ra_spill_ops = 26;
+   step128.ra_spill_bytes = 48;
+   step128.loop_ra_spill_ops = 18;
+   step128.innermost_loop_ra_spill_ops = 0;
+   step128.stats.loop_cf_drains = 4;
+   step128.stats.cf_drains = 5;
+   step128.stats.carriers = 38;
+   step128.loop_carriers = 34;
+   step128.stats.instrs = 5399;
+   step128.stats.native = 5697;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&base, &step128));
+   EXPECT_TRUE(agx_nir_sink_rt_step_up_worthwhile(&base, &step128));
+
+   agx_shader_info bad = step128;
+   bad.ra_spill_ops = 29;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &bad));
+
+   /* Only 1 eliminated loop CF drain permits at most 26 ops, not 28. */
+   bad = step128;
+   bad.stats.loop_cf_drains = base.stats.loop_cf_drains - 1;
+   bad.ra_spill_ops = 28;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &bad));
+
+   /* Regressing loop carriers cancels the drain-win extra spill-op slack. */
+   bad = step128;
+   bad.loop_carriers = base.loop_carriers + 1;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &bad));
+
+   /* Post-SINK_LCA 112 -> 104 step-up with bounded read-only load split
+    * (<= +1/16) and zero loop spills passes; new outer-loop spills without a
+    * loop CF drain drop or excessive loads are rejected. */
+   agx_shader_info base112 = {};
+   base112.nr_gprs = 112;
+   base112.stats.gprs = 111;
+   base112.ra_spill_ops = 10;
+   base112.ra_spill_bytes = 20;
+   base112.loop_ra_spill_ops = 0;
+   base112.loop_carriers = 4;
+   base112.stats.loop_cf_drains = 1;
+   base112.device_loads = 226;
+   base112.stats.instrs = 5314;
+   base112.stats.native = 5578;
+   base112.stats.texture_operations = 54;
+
+   agx_shader_info step104 = base112;
+   step104.nr_gprs = 104;
+   step104.stats.gprs = 103;
+   step104.ra_spill_ops = 14;
+   step104.ra_spill_bytes = 24;
+   step104.device_loads = 240; /* 226 + 226/16 */
+   step104.stats.instrs = 5274;
+   step104.stats.native = 5542;
+   EXPECT_TRUE(agx_nir_sink_rt_step_up_worthwhile(&base112, &step104));
+
+   bad = step104;
+   bad.device_loads = 241;
+   EXPECT_FALSE(agx_nir_sink_rt_step_up_worthwhile(&base112, &bad));
+
+   bad = step104;
+   bad.loop_ra_spill_ops = 2;
+   EXPECT_FALSE(agx_nir_sink_rt_step_up_worthwhile(&base112, &bad));
+
+   bad = step104;
+   bad.innermost_loop_ra_spill_ops = 1;
+   EXPECT_FALSE(agx_nir_sink_rt_step_up_worthwhile(&base112, &bad));
+
+   bad = step104;
+   bad.loop_carriers = base112.loop_carriers + 1;
+   EXPECT_FALSE(agx_nir_sink_rt_step_up_worthwhile(&base112, &bad));
+}
+
 /* End-to-end compile check: a high-pressure RT compute kernel with straight-line
  * live values across a traversal loop compiles cleanly on G17C and G18G
  * (reclaiming high occupancy through the straight-spill ladder) and G16G. */

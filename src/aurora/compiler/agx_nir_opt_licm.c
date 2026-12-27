@@ -4279,6 +4279,10 @@ frag_start_coeff_must_stay(const nir_block *start, const nir_instr *instr,
    return frag_start_coeff_anchor(start) == instr;
 }
 
+static bool compute_block_loops(struct exec_list *cf_list, nir_loop *cur_loop,
+                                nir_loop **block_loop);
+static bool is_split_remat_readonly_load(const nir_instr *instr);
+
 struct sink_remat_ctx {
    struct hash_table *visited;
    unsigned count;
@@ -4288,6 +4292,8 @@ struct sink_remat_ctx {
    unsigned pre_limit_block_idx;
    nir_block *before_end;
    nir_block *after;
+   nir_loop *cur_loop;
+   nir_loop *const *block_loop;
 };
 
 static bool check_sink_remat_def(nir_def *def, struct sink_remat_ctx *ctx);
@@ -4338,6 +4344,11 @@ check_sink_remat_def(nir_def *def, struct sink_remat_ctx *ctx)
    }
    if (instr->type != nir_instr_type_alu ||
        !sink_instr_is_pure(instr, ctx->aggressive)) {
+      ctx->ok = false;
+      return false;
+   }
+   if (ctx->cur_loop && ctx->block_loop &&
+       ctx->block_loop[instr->block->index] != ctx->cur_loop) {
       ctx->ok = false;
       return false;
    }
@@ -4481,6 +4492,8 @@ struct pass_c_remat_ctx {
    nir_def *root_def;
    nir_block *before_end;
    nir_block *after;
+   nir_loop *cur_loop;
+   nir_loop *const *block_loop;
    unsigned ssa_alloc;
    unsigned count;
    unsigned max_ops;
@@ -4536,6 +4549,11 @@ check_pass_c_def(nir_def *def, struct pass_c_remat_ctx *ctx)
    }
    if (instr->type != nir_instr_type_alu ||
        !is_cheap_live_remat_alu(nir_instr_as_alu(instr))) {
+      ctx->ok = false;
+      return false;
+   }
+   if (ctx->cur_loop && ctx->block_loop &&
+       ctx->block_loop[instr->block->index] != ctx->cur_loop) {
       ctx->ok = false;
       return false;
    }
@@ -4601,8 +4619,9 @@ static bool
 sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
                          nir_cf_node *node, unsigned node_peak,
                          bool allow_pass_c, const struct licm_estimate *est,
-                         const unsigned *side_effect_prefix, bool aggressive,
-                         void *mem_ctx)
+                         const unsigned *side_effect_prefix,
+                         nir_loop *cur_loop, nir_loop *const *block_loop,
+                         bool aggressive, void *mem_ctx)
 {
    nir_cf_node *next = nir_cf_node_next(node);
    if (!next || next->type != nir_cf_node_block)
@@ -4633,6 +4652,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
    while (b) {
       if (nir_block_is_unreachable(b))
          break;
+      if (block_loop && block_loop[b->index] != cur_loop)
+         break;
       const bool tex_ok_in_block =
          aggressive &&
          side_effect_prefix[after->index] == side_effect_prefix[b->index + 1];
@@ -4649,9 +4670,11 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
              instr->type == nir_instr_type_undef)
             continue;
          const bool ok_pure = sink_instr_is_pure(instr, aggressive);
-         const bool ok_tex = !ok_pure && tex_ok_in_block && !seen_se_after &&
-                             sink_tex_is_safe_readonly(instr);
-         if (!ok_pure && !ok_tex)
+         const bool ok_ro_load =
+            !ok_pure && aggressive && is_split_remat_readonly_load(instr);
+         const bool ok_tex = !ok_pure && !ok_ro_load && tex_ok_in_block &&
+                             !seen_se_after && sink_tex_is_safe_readonly(instr);
+         if (!ok_pure && !ok_ro_load && !ok_tex)
             continue;
          if (frag_start_coeff_must_stay(b, instr, after))
             continue;
@@ -4759,6 +4782,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
       for (nir_block *blk = before_end; blk; blk = blk->imm_dom) {
          if (nir_block_is_unreachable(blk))
             break;
+         if (cur_loop && block_loop && block_loop[blk->index] != cur_loop)
+            break;
          nir_foreach_instr_safe(instr, blk) {
             nir_def *def = nir_instr_def(instr);
             if (!def || def->index >= est->ssa_alloc ||
@@ -4786,6 +4811,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
                .pre_limit_block_idx = pre_limit,
                .before_end = before_end,
                .after = after,
+               .cur_loop = cur_loop,
+               .block_loop = block_loop,
             };
             bool ok = check_sink_remat_def(def, &rctx);
             _mesa_hash_table_destroy(vis, NULL);
@@ -4856,6 +4883,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
          if (nir_block_is_unreachable(blk) ||
              !nir_block_dominates(blk, before_end))
             continue;
+         if (cur_loop && block_loop && block_loop[blk->index] != cur_loop)
+            continue;
          nir_foreach_instr(instr, blk) {
             nir_def *def = nir_instr_def(instr);
             if (!def || def->index >= est->ssa_alloc ||
@@ -4883,6 +4912,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
                .pre_limit_block_idx = pre_limit,
                .before_end = before_end,
                .after = after,
+               .cur_loop = cur_loop,
+               .block_loop = block_loop,
             };
             bool ok = check_sink_remat_def(def, &rctx);
             _mesa_hash_table_destroy(vis, NULL);
@@ -4917,6 +4948,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
 
       for (nir_block *blk = before_end; blk; blk = blk->imm_dom) {
          if (nir_block_is_unreachable(blk))
+            break;
+         if (cur_loop && block_loop && block_loop[blk->index] != cur_loop)
             break;
          nir_foreach_instr_reverse(instr, blk) {
             if (instr->type != nir_instr_type_alu ||
@@ -4961,6 +4994,8 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
                .root_def = def,
                .before_end = before_end,
                .after = after,
+               .cur_loop = cur_loop,
+               .block_loop = block_loop,
                .ssa_alloc = est->ssa_alloc,
                .count = 0,
                .max_ops = 3,
@@ -5003,6 +5038,7 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
                            const struct licm_estimate *est,
                            const unsigned *block_peaks,
                            const unsigned *side_effect_prefix,
+                           nir_loop *cur_loop, nir_loop *const *block_loop,
                            bool aggressive, void *mem_ctx)
 {
    bool progress = false;
@@ -5012,18 +5048,20 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
          nir_if *nif = nir_cf_node_as_if(node);
          progress |= sink_past_loops_in_cf_list(
             shader, impl, &nif->then_list, est, block_peaks,
-            side_effect_prefix, aggressive, mem_ctx);
+            side_effect_prefix, cur_loop, block_loop, aggressive, mem_ctx);
          progress |= sink_past_loops_in_cf_list(
             shader, impl, &nif->else_list, est, block_peaks,
-            side_effect_prefix, aggressive, mem_ctx);
+            side_effect_prefix, cur_loop, block_loop, aggressive, mem_ctx);
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         /* Keep bottom-up recursion into nested loops, but drop aggressive
-          * imm_dom sinking inside loop->body so we never sink instructions
-          * from outside the enclosing loop into its body. */
+         /* Keep bottom-up recursion into nested loops. When block_loop is
+          * available, preserve aggressive sinking scoped strictly to `loop`
+          * so inner high-pressure regions inside outer loops still benefit
+          * without ever pulling instructions from outside the enclosing loop. */
          progress |= sink_past_loops_in_cf_list(
             shader, impl, &loop->body, est, block_peaks,
-            side_effect_prefix, false, mem_ctx);
+            side_effect_prefix, loop, block_loop,
+            block_loop ? aggressive : false, mem_ctx);
       }
 
       unsigned node_peak = 0;
@@ -5042,9 +5080,7 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
             cf_list_has_high_peak_loop(&nif->then_list, block_peaks, 96) ||
             cf_list_has_high_peak_loop(&nif->else_list, block_peaks, 96);
          node_peak = cf_node_peak_from_blocks(&nif->cf_node, block_peaks);
-         const unsigned high_if_min =
-            shader->info.stage == MESA_SHADER_FRAGMENT ? 144u : 192u;
-         high_node = has_high_loop || (aggressive && node_peak >= high_if_min);
+         high_node = has_high_loop || (aggressive && node_peak >= 144u);
       }
 
       if (high_node) {
@@ -5054,7 +5090,7 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
          void *node_ctx = ralloc_context(mem_ctx);
          progress |= sink_past_single_cf_node(
             shader, impl, node, node_peak, has_high_loop, est,
-            side_effect_prefix, aggressive, node_ctx);
+            side_effect_prefix, cur_loop, block_loop, aggressive, node_ctx);
          ralloc_free(node_ctx);
       }
    }
@@ -5463,7 +5499,12 @@ sink_an_if_past_loop(struct exec_list *cf_list,
          continue;
 
       bool node_is_high_if = false;
-      if (node->type == nir_cf_node_if) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (sink_an_if_past_loop(&loop->body, side_effect_prefix,
+                                  block_loop, block_peaks, sunk_past_if))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          const bool has_loop = cf_list_has_loop(&nif->then_list) ||
                                cf_list_has_loop(&nif->else_list);
@@ -5690,9 +5731,14 @@ agx_nir_opt_sink_past_loops_ex(nir_shader *shader,
       }
       util_dynarray_fini(&tmp_instrs);
 
+      nir_loop **block_loop =
+         rzalloc_array(mem_ctx, nir_loop *, impl->num_blocks);
+      const bool have_block_loops =
+         compute_block_loops(&impl->body, NULL, block_loop);
+
       bool impl_progress = sink_past_loops_in_cf_list(
          shader, impl, &impl->body, &est, block_peaks, side_effect_prefix,
-         aggressive, mem_ctx);
+         NULL, have_block_loops ? block_loop : NULL, aggressive, mem_ctx);
 
       ralloc_free(mem_ctx);
 
@@ -5724,7 +5770,7 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
 /*
  * Pure ALU and uniform read-only constant loads eligible for sinking to the
  * dominance LCA of their uses across high-pressure regions without increasing
- * loop depth (skipping expensive SFU/division). `sink_loads` adds divergent
+ * loop depth (skipping integer division/modulo). `sink_loads` adds divergent
  * constant loads and buffer loads that nothing can write in the meantime.
  */
 static bool
@@ -5739,14 +5785,6 @@ sink_lca_eligible(const nir_instr *instr, bool sink_loads)
       case nir_op_imod:
       case nir_op_umod:
       case nir_op_irem:
-      case nir_op_flog2:
-      case nir_op_fexp2:
-      case nir_op_frcp:
-      case nir_op_frsq:
-      case nir_op_fsqrt:
-      case nir_op_fsin:
-      case nir_op_fcos:
-      case nir_op_fpow:
          return false;
       default:
          return true;

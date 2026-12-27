@@ -2121,3 +2121,98 @@ TEST(NirIntegerLICM, AggressivePassBSinksOriginalLeafToSurviveCSE)
    EXPECT_EQ(count_coeffs(late_blk), 1u);
    ralloc_free(b.shader);
 }
+
+TEST(NirIntegerLICM, AggressiveSinkPastLoopsScopedInsideOuterLoop)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-past-loops-inside-outer");
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *gid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *outer_base = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+
+   /* Def outside the outer loop: must NEVER be sunk into the outer loop. */
+   nir_def *pre_outer_alu = nir_iadd_imm(&b, outer_base, 7);
+   nir_block *pre_outer_blk = nir_def_block(pre_outer_alu);
+
+   nir_loop *outer = nir_push_loop(&b);
+   nir_def *inner_seed =
+      nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 16), .align_mul = 4);
+   nir_def *in_loop_alu = nir_imul_imm(&b, inner_seed, 5);
+   nir_def *ro_load = nir_load_agx(
+      &b, 4, 32, ptr, gid,
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *rw_load = nir_load_agx(
+      &b, 4, 32, ptr, nir_iadd_imm(&b, gid, 4),
+      .access = ACCESS_CAN_REORDER, .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_block *before_inner_blk = nir_def_block(in_loop_alu);
+
+   /* Inner high-pressure loop (>= 96 halves). */
+   nir_loop *inner = nir_push_loop(&b);
+   nir_def *hot = emit_readonly_pressure_chain(&b, ptr, gid, 50);
+   nir_store_global(&b, hot, nir_iadd_imm(&b, ptr, 64), .align_mul = 4);
+   nir_break_if(&b, nir_flt_imm(&b, hot, 0.0f));
+   nir_pop_loop(&b, inner);
+
+   /* Uses strictly after the inner loop, still inside the outer loop. */
+   nir_def *sum = nir_iadd(&b, pre_outer_alu, in_loop_alu);
+   sum = nir_iadd(&b, sum, nir_channel(&b, ro_load, 0));
+   sum = nir_iadd(&b, sum, nir_channel(&b, ro_load, 1));
+   sum = nir_iadd(&b, sum, nir_channel(&b, ro_load, 2));
+   sum = nir_iadd(&b, sum, nir_channel(&b, ro_load, 3));
+   sum = nir_iadd(&b, sum, nir_channel(&b, rw_load, 0));
+   nir_block *after_inner_blk = nir_def_block(sum);
+   nir_store_global(&b, sum, nir_iadd_imm(&b, ptr, 128), .align_mul = 4);
+   nir_break_if(&b, nir_ieq_imm(&b, sum, 0));
+   nir_pop_loop(&b, outer);
+
+   nir_validate_shader(b.shader, "before");
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                              true));
+   nir_validate_shader(b.shader, "after");
+
+   /* Inner-loop-scoped pure ALU and read-only load_agx sank past the inner
+    * loop; pre-outer-loop ALU and writable load_agx stayed put. */
+   EXPECT_EQ(nir_def_block(pre_outer_alu), pre_outer_blk);
+   EXPECT_EQ(nir_def_block(rw_load), before_inner_blk);
+   EXPECT_EQ(nir_def_block(in_loop_alu), after_inner_blk);
+   EXPECT_EQ(nir_def_block(ro_load), after_inner_blk);
+   ralloc_free(b.shader);
+}
+
+TEST(NirIntegerLICM, SinkToLcaAllowsPureFloatSfu)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-lca-float-sfu");
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *gid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *x = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+   nir_def *rcp = nir_frcp(&b, x);
+   nir_def *exp = nir_fexp2(&b, rcp);
+   nir_block *entry_blk = nir_def_block(exp);
+
+   /* High-pressure intervening loop (>= 96 halves). */
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *hot = emit_readonly_pressure_chain(&b, ptr, gid, 50);
+   nir_store_global(&b, hot, nir_iadd_imm(&b, ptr, 64), .align_mul = 4);
+   nir_break_if(&b, nir_flt_imm(&b, hot, 0.0f));
+   nir_pop_loop(&b, loop);
+
+   /* Keep x live across the loop so sinking rcp+exp strictly saves halves. */
+   nir_def *out = nir_fadd(&b, x, exp);
+   nir_block *after_blk = nir_def_block(out);
+   nir_store_global(&b, out, nir_iadd_imm(&b, ptr, 128), .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before");
+   EXPECT_TRUE(agx_nir_opt_sink_to_lca_ex(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                          false));
+   nir_validate_shader(b.shader, "after");
+
+   EXPECT_NE(nir_def_block(exp), entry_blk);
+   EXPECT_EQ(nir_def_block(exp), after_blk);
+   EXPECT_EQ(nir_def_block(rcp), after_blk);
+   ralloc_free(b.shader);
+}
