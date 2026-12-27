@@ -831,8 +831,10 @@ fs2cs_pass_writes_read_image(const struct hk_sync_state *st,
  * the caller then sets pending_att_flush again after the launch, unless the
  * launch flushed the stream. */
 bool
-hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
-                         struct hk_cs *open_cs, bool overlaps_open_cs)
+hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
+                               const struct hk_cs *vdm_cs,
+                               struct hk_cs *open_cs, bool overlaps_open_cs,
+                               uint64_t fs2cs_access_bloom)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -859,8 +861,17 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       fs2cs_pass_writes_read_image(&cmd->sync, &open_cs->fs2cs_reads,
                                    unordered_transition);
 
+   const uint64_t eff_pending_img_bloom =
+      open_cs->pending_img_flush_bloom ? open_cs->pending_img_flush_bloom
+                                       : UINT64_MAX;
+   const bool image_write_overlaps =
+      open_cs->pending_image_write_flush &&
+      (cmd->in_meta || fs2cs_access_bloom == UINT64_MAX ||
+       (eff_pending_img_bloom & fs2cs_access_bloom) != 0);
+
    const bool war_weak_order =
       writes_read_image && !overlaps_open_cs && !unbarriered_dep &&
+      !open_cs->pending_gfx_visibility_flush && !image_write_overlaps &&
       att_deferred && cmd->sync.pass_fp_exact && !agx2 &&
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
       !agx_cdm_ordering_memory_scope(&dev->dev) &&
@@ -881,13 +892,14 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       open_cs->fs2cs_reads.count = 0;
       open_cs->pending_att_read_order = false;
       hk_cdm_note_alias_site(cmd, open_cs);
+      if (cmd->sync.used_alias_att_bloom && dev->host_alias.dynamic)
+         hk_cmd_note_va_alias_cdm(cmd, cmd->sync.alias_att_bloom_gen);
       open_cs->pending_att_flush = false;
       return att_deferred;
    }
 
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
-       open_cs->pending_gfx_visibility_flush ||
-       open_cs->pending_image_write_flush ||
+       open_cs->pending_gfx_visibility_flush || image_write_overlaps ||
        (open_cs->pending_att_flush && !att_deferred)) {
       const bool flush_mem =
          alias_scope || open_cs->pending_gfx_visibility_alias;
@@ -912,8 +924,19 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       return false;
    }
 
+   if ((open_cs->pending_image_write_flush || att_deferred) &&
+       cmd->sync.used_alias_att_bloom && dev->host_alias.dynamic)
+      hk_cmd_note_va_alias_cdm(cmd, cmd->sync.alias_att_bloom_gen);
    open_cs->pending_att_flush = false;
    return att_deferred;
+}
+
+bool
+hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
+                         struct hk_cs *open_cs, bool overlaps_open_cs)
+{
+   return hk_fs2cs_order_in_stream_bloom(cmd, vdm_cs, open_cs, overlaps_open_cs,
+                                         UINT64_MAX);
 }
 
 static bool
@@ -3791,14 +3814,21 @@ fs2cs_dispatch_prepared(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                     p->tiles_x, p->tiles_y, p->wg_sz,
                                     dispatch_record_out);
    }
+   cmd->state.fs2cs.dispatch_read_bloom = p->read_bloom;
+   cmd->state.fs2cs.dispatch_read_bloom_valid = true;
+   bool ok;
    if (agx_chip_hal300_path(dev->dev.chip)) {
-      return hk_fs2cs_dispatch_m5(cmd, cs, p->fs2cs_cs, &p->root_copy,
+      ok = hk_fs2cs_dispatch_m5(cmd, cs, p->fs2cs_cs, &p->root_copy,
+                                p->root_alloc.gpu, p->tiles_x, p->tiles_y,
+                                p->wg_sz, dispatch_record_out);
+   } else {
+      ok = hk_fs2cs_dispatch_g17p(cmd, cs, p->fs2cs_cs, &p->root_copy,
                                   p->root_alloc.gpu, p->tiles_x, p->tiles_y,
                                   p->wg_sz, dispatch_record_out);
    }
-   return hk_fs2cs_dispatch_g17p(cmd, cs, p->fs2cs_cs, &p->root_copy,
-                                 p->root_alloc.gpu, p->tiles_x, p->tiles_y,
-                                 p->wg_sz, dispatch_record_out);
+   cmd->state.fs2cs.dispatch_read_bloom = 0;
+   cmd->state.fs2cs.dispatch_read_bloom_valid = false;
+   return ok;
 }
 
 bool
@@ -3914,8 +3944,15 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
        * this pass overlaps an attachment already written by open_cs, or when
        * an internal hk_sync_barrier() cut on open_cs bypassed
        * hk_CmdPipelineBarrier2() (leaving app_dispatch_end armed). */
-      const bool att_deferred =
-         hk_fs2cs_order_in_stream(cmd, vdm_cs, open_cs, overlaps_open_cs);
+      uint64_t fs2cs_write_bloom = UINT64_MAX;
+      const bool write_bloom_ok =
+         hk_fs2cs_color_att_cdm_bloom(cmd, &fs2cs_write_bloom);
+      const uint64_t fs2cs_access_bloom =
+         (read_bloom == UINT64_MAX || !write_bloom_ok)
+            ? UINT64_MAX
+            : (read_bloom | fs2cs_write_bloom);
+      const bool att_deferred = hk_fs2cs_order_in_stream_bloom(
+         cmd, vdm_cs, open_cs, overlaps_open_cs, fs2cs_access_bloom);
       const void *const last_flush = open_cs->strong_flush_end;
 
       bool dispatched = true;

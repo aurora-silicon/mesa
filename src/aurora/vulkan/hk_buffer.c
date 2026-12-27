@@ -1086,6 +1086,26 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
 
       if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
+         const VkBufferUsageFlags2KHR desc_or_sbt_usage =
+            VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
+         if (buffer->vk.usage & desc_or_sbt_usage) {
+            if (!p_atomic_xchg(&mem->has_desc_or_sbt_binding, true)) {
+               __atomic_thread_fence(__ATOMIC_SEQ_CST);
+               if (p_atomic_read(&mem->has_non_desc_buffer_binding)) {
+                  __atomic_fetch_add(&dev->image_va_alias_gen, 1,
+                                     __ATOMIC_SEQ_CST);
+                  if (dev->host_alias.dynamic)
+                     hk_device_patch_va_alias_sites(dev);
+               }
+            }
+         } else if (!p_atomic_read(&mem->has_non_desc_buffer_binding)) {
+            p_atomic_set(&mem->has_non_desc_buffer_binding, true);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         }
+
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);

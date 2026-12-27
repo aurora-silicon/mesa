@@ -3714,6 +3714,14 @@ struct hk_cs {
     * or shader binding table (trace_rays_addr != 0), or at stream close.
     * Cleared on any strong CDM flush. */
    bool pending_memory_read_flush;
+   /* AGX3 CDM: true while every launch since stream start or the last strong
+    * flush has been proven not to write any VkBuffer memory (optimal-only
+    * storage-image compute shaders, read-only compute shaders, or optimal-only
+    * FS2CS passes). Zero-initialized false (fail-closed) so synthetic streams
+    * and any untracked launch default to assuming a buffer write may exist.
+    * Set on fresh CDM stream creation and on every strong flush; cleared on
+    * any buffer-writing, transfer, meta, AS-build, or unknown CDM launch. */
+   bool no_unflushed_buffer_write;
    /* G15 CDM (agx_chip_indirect_geometry_flush()): a dependency covering
     * indirect command reads (hk_dependency_covers_indirect_read()) ran while
     * prior stream writes were not yet behind a wide-visibility flush
@@ -5397,6 +5405,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
+      a->no_unflushed_buffer_write =
+         a->strong_flush_end != NULL && a->current == a->strong_flush_end;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
@@ -5448,6 +5458,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
+      a->no_unflushed_buffer_write =
+         a->strong_flush_end != NULL && a->current == a->strong_flush_end;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
@@ -7155,6 +7167,12 @@ struct hk_cmd_buffer {
     * an optimal image dispatch or buffer-only barrier assuming
     * dev->live_linear_image_buffer_aliases == 0. */
    bool linear_img_deferred_ro_tex;
+   /* True if this command buffer admitted tracked non-aliasing ALIAS_BIT
+    * optimal images or skipped compute MEMORY_READ_BIT on non-descriptor
+    * buffers on shared memory assuming dev->image_va_alias_gen stayed at
+    * va_alias_deferred_cdm_gen. */
+   bool va_alias_deferred_cdm;
+   uint64_t va_alias_deferred_cdm_gen;
    struct list_head alias_link;
 
    /* Device-monotonic generation set on hk_EndCommandBuffer, bumped if alias
@@ -7434,6 +7452,25 @@ void hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
  * its event queries, lets nothing in. */
 bool hk_cmd_alias_scope(struct hk_cmd_buffer *cmd);
 
+static inline void
+hk_cmd_note_va_alias_cdm(struct hk_cmd_buffer *cmd, uint64_t alias_gen)
+{
+   if (!cmd)
+      return;
+   if (!cmd->va_alias_deferred_cdm) {
+      cmd->va_alias_deferred_cdm = true;
+      cmd->va_alias_deferred_cdm_gen = alias_gen;
+   } else if (alias_gen < cmd->va_alias_deferred_cdm_gen) {
+      cmd->va_alias_deferred_cdm_gen = alias_gen;
+   }
+}
+
+bool hk_image_cdm_bloom_cmd(struct hk_cmd_buffer *cmd,
+                            const struct hk_image *image, uint64_t *bloom_out);
+bool hk_fs2cs_color_att_non_aliasing_optimal(struct hk_cmd_buffer *cmd);
+bool hk_fs2cs_color_att_cdm_bloom(struct hk_cmd_buffer *cmd,
+                                  uint64_t *write_bloom_out);
+
 /* After an application dependency was recorded into cs without memory scope
  * because hk_cmd_alias_scope() was false: with host_alias.dynamic, records
  * the stream's last record as a patch site, or, without such a record,
@@ -7619,6 +7656,14 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
 /* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
  * hk_cmd_xfer_one_address() describes. Such a launch ends with
  * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch_bloom_ex(struct hk_cmd_buffer *cmd,
+                                         struct hk_cs *cs, bool needs_flush,
+                                         bool writes_images,
+                                         bool writes_texel_buffers,
+                                         bool one_address,
+                                         uint64_t access_bloom,
+                                         uint64_t write_bloom,
+                                         bool writes_buffers);
 void hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd,
                                       struct hk_cs *cs, bool needs_flush,
                                       bool writes_images,
@@ -9312,8 +9357,10 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    cs->att_only_expose_mark = cmd->cclear.att_only_expose_count;
    cs->att_only_expose_gen = cmd->cclear.att_only_expose_all_gen;
    cs->zclear_unknown_gen = cmd->zclear.wrote_unknown_gen;
-   if (compute)
+   if (compute) {
+      cs->no_unflushed_buffer_write = true;
       hk_cs_put_host_write_flush(dev, cs);
+   }
    list_inithead(&cs->node);
    /* Only known meta destinations are collected so far. */
    cs->compute_attachments.count = 0;
@@ -12212,6 +12259,29 @@ hk_cmd_no_linear_image_alias(const struct hk_device *dev)
              dev->vk.enabled_extensions.EXT_descriptor_buffer));
 }
 
+/* Whether pending_memory_read_flush actually requires materializing a strong
+ * visibility flush before a compute/FS2CS dispatch with a bound descriptor
+ * buffer or SBT. Optimal-image/FS2CS-only streams (no_unflushed_buffer_write)
+ * cannot legally write descriptor-buffer or SBT bytes while no linear image
+ * aliases a VkBuffer and no VA alias is active; mark linear_img_deferred_ro_tex
+ * so any late linear-image/buffer alias upgrades the barrier site. */
+static inline bool
+hk_cdm_memory_read_flush_needed(struct hk_cmd_buffer *cmd,
+                                const struct hk_cs *cs)
+{
+   if (!cs->pending_memory_read_flush)
+      return false;
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (cs->no_unflushed_buffer_write && !cs->has_unflushed_xfer_write &&
+       !cs->unflushed_avail && !hk_cmd_alias_scope(cmd) &&
+       hk_cmd_no_linear_image_alias(dev)) {
+      if (dev->host_alias.dynamic)
+         cmd->linear_img_deferred_ro_tex = true;
+      return false;
+   }
+   return true;
+}
+
 /* Ensure space before hk_cdm_visibility_flush() / hk_cdm_cache_flush() /
  * hk_cdm_publish_flush() without rolling over to a new chunk when the flush
  * upgrades or elides the trailing barrier record in place. */
@@ -12470,6 +12540,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->pending_ssbo_image_flush = false;
    cs->pending_indirect_arg_flush = false;
    cs->pending_memory_read_flush = false;
+   cs->no_unflushed_buffer_write = true;
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {

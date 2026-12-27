@@ -44,6 +44,13 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
 }
 
+unsigned
+hk_device_patch_va_alias_sites(struct hk_device *dev)
+{
+   (void)dev;
+   return 0;
+}
+
 /* The rest records payloads, which no fixture has. */
 void
 hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs)

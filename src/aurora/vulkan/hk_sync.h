@@ -1175,8 +1175,10 @@ struct hk_sync_cdm_ro_img_barrier {
    /* Exact non-aliased single-plane GPU VA when this slot tracks one image,
     * or 0 when multiple images collided/coalesced into this slot. */
    uint64_t img_va;
+   uint32_t cdm_cut_flushes;
    uint16_t cdm_prior;
    uint8_t pending_stages;
+   bool cdm_cut_flushed_at_add;
 };
 
 #define HK_SYNC_MAX_DEF_BUF_BARRIERS 16

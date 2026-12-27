@@ -384,6 +384,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       hk_cdm_note_image_write(cmd, cs, true);
    }
    cs->calls_stream = true;
+   cs->no_unflushed_buffer_write = false;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
       hk_frame_anatomy_note_m5_rt(cs, true, false, 0);

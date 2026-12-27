@@ -2740,6 +2740,8 @@ cdm_ro_img_barriers_replace_stream(struct hk_sync_state *st,
       struct hk_sync_cdm_ro_img_barrier e = st->cdm_ro_img_barriers[i];
       if (e.cdm_cut == old_cs) {
          e.cdm_cut = new_cs;
+         e.cdm_cut_flushes = new_cs ? new_cs->stats.flushes : 0;
+         e.cdm_cut_flushed_at_add = false;
          changed = true;
       }
       if (e.cdm_cut || e.cdm_prior)
@@ -2828,10 +2830,19 @@ sync_defer_cdm_ro_img_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cdm_cut,
       (vtx_cov ? 0 : HK_SYNC_CDM_RO_STAGE_VTX);
    if (!need_stages)
       return true;
+   const bool cut_flushed =
+      cdm_cut != NULL && cdm_cut->strong_flush_end != NULL &&
+      cdm_cut->current == cdm_cut->strong_flush_end;
+   const uint32_t cut_flushes = cdm_cut ? cdm_cut->stats.flushes : 0;
    for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
       if (st->cdm_ro_img_barriers[i].img_bloom == img_bloom) {
          struct hk_sync_cdm_ro_img_barrier *e = &st->cdm_ro_img_barriers[i];
-         e->cdm_cut = hk_sync_later(e->cdm_cut, cdm_cut);
+         if (cdm_cut &&
+             (!e->cdm_cut || cdm_cut->sync.seq >= e->cdm_cut->sync.seq)) {
+            e->cdm_cut = cdm_cut;
+            e->cdm_cut_flushes = cut_flushes;
+            e->cdm_cut_flushed_at_add = cut_flushed;
+         }
          e->cdm_prior |= cdm_prior;
          e->pending_stages |= need_stages;
          if (e->img_va != img_va)
@@ -2847,8 +2858,10 @@ sync_defer_cdm_ro_img_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cdm_cut,
          .cdm_cut = cdm_cut,
          .img_bloom = img_bloom,
          .img_va = img_va,
+         .cdm_cut_flushes = cut_flushes,
          .cdm_prior = cdm_prior,
          .pending_stages = need_stages,
+         .cdm_cut_flushed_at_add = cut_flushed,
       };
    cdm_ro_img_barriers_recompute(st);
    return true;
@@ -3627,6 +3640,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    if (poison_all)
       __atomic_store_n(&mem->image_va_binds_all_aliased, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->image_va_binds_lock);
+   if (bumped && dev->host_alias.dynamic)
+      hk_device_patch_va_alias_sites(dev);
 }
 
 void
@@ -3713,6 +3728,8 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    if (poison_buf_all)
       __atomic_store_n(&mem->buf_va_binds_all_aliased, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->image_va_binds_lock);
+   if (bumped && dev->host_alias.dynamic)
+      hk_device_patch_va_alias_sites(dev);
 }
 
 void
@@ -3771,6 +3788,8 @@ hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
    if (poison_buf_all)
       __atomic_store_n(&mem->buf_va_binds_all_aliased, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->image_va_binds_lock);
+   if (bumped && dev->host_alias.dynamic)
+      hk_device_patch_va_alias_sites(dev);
 }
 
 void
@@ -3799,6 +3818,8 @@ hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image)
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
    image->va_bind_tracked = false;
+   if (was_bound && dev->host_alias.dynamic)
+      hk_device_patch_va_alias_sites(dev);
 }
 
 void
@@ -3826,6 +3847,8 @@ hk_sync_note_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
+   if (bumped && dev->host_alias.dynamic)
+      hk_device_patch_va_alias_sites(dev);
 }
 
 void
@@ -7779,6 +7802,27 @@ chain_fills(struct hk_cmd_buffer *cmd, const struct list_head *after,
    return first;
 }
 
+static inline bool
+cdm_ro_entry_overlaps_cs(const struct hk_cmd_buffer *cmd,
+                         const struct hk_sync_cdm_ro_img_barrier *e,
+                         const struct hk_cs *cs)
+{
+   if (e->cdm_cut != cs)
+      return false;
+   if (cs->strong_flush_end != NULL && cs->current == cs->strong_flush_end)
+      return false;
+   const struct hk_device *dev =
+      (cmd && cmd->vk.base.device) ? hk_cmd_buffer_device(cmd) : NULL;
+   if (dev && agx_chip_command_stream_generation(dev->dev.chip) ==
+                 AGX_CS_GENERATION_AGX2)
+      return true;
+   if (e->cdm_cut_flushed_at_add)
+      return false;
+   if (cs->stats.flushes > e->cdm_cut_flushes)
+      return false;
+   return true;
+}
+
 static void
 cdm_ro_img_reuse_check(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                        uint64_t read_bloom, uint8_t stage_mask,
@@ -7824,8 +7868,17 @@ cdm_ro_img_reuse_check(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
          *blocked_out = true;
          return;
       }
-      if (mask_max_cdm == cs)
-         *overlaps_cs_out = true;
+      if (mask_max_cdm == cs) {
+         for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
+            const struct hk_sync_cdm_ro_img_barrier *e =
+               &st->cdm_ro_img_barriers[i];
+            if ((e->pending_stages & stage_mask) &&
+                cdm_ro_entry_overlaps_cs(cmd, e, cs)) {
+               *overlaps_cs_out = true;
+               break;
+            }
+         }
+      }
       return;
    }
 
@@ -7838,7 +7891,7 @@ cdm_ro_img_reuse_check(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
          *blocked_out = true;
          return;
       }
-      if (e->cdm_cut == cs)
+      if (cdm_ro_entry_overlaps_cs(cmd, e, cs))
          *overlaps_cs_out = true;
    }
 }

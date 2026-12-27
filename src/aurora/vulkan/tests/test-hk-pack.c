@@ -1840,6 +1840,13 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    (void)cmd; (void)cs;
 }
 
+unsigned
+hk_device_patch_va_alias_sites(struct hk_device *dev)
+{
+   (void)dev;
+   return 0;
+}
+
 void
 hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {

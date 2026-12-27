@@ -1154,6 +1154,11 @@ unsigned hk_device_patch_alias_sites(struct hk_device *dev);
  * (linear_img_deferred_ro_tex), leaving pure-SSBO recordings untouched. */
 unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
 
+/* Writes the patch sites only of executable command buffers that admitted
+ * VA-alias-tracked optimal images or non-descriptor buffers on shared memory
+ * assuming dev->image_va_alias_gen stayed at va_alias_deferred_cdm_gen. */
+unsigned hk_device_patch_va_alias_sites(struct hk_device *dev);
+
 /* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (e.g. SetEvent2 and
  * G18G stream ends) of live executable command buffers when the first scoped
  * sparse-residency RO shadow is materialized, leaving mid-stream compute
@@ -1278,6 +1283,9 @@ VkResult hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
 void hk_submit_patch_linear_image_sites(struct hk_device *dev,
                                         struct vk_command_buffer *const *cmds,
                                         unsigned count);
+void hk_submit_patch_va_alias_sites(struct hk_device *dev,
+                                    struct vk_command_buffer *const *cmds,
+                                    unsigned count);
 void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
                                      struct vk_command_buffer *const *cmds,
                                      unsigned count);

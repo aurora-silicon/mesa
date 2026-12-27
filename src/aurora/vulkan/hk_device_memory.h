@@ -214,6 +214,13 @@ struct hk_device_memory {
    bool has_direct_image_binding;
    bool has_buffer_binding;
    bool has_non_clear_buffer_binding;
+   /* Symmetric Dekker pair tracking whether any buffer with descriptor-buffer
+    * or shader-binding-table usage, or any other buffer, has been bound to
+    * this memory object. Never cleared; a false->true transition of
+    * has_desc_or_sbt_binding on memory that already has a non-desc buffer
+    * binding bumps dev->image_va_alias_gen and patches recorded CBs. */
+   bool has_non_desc_buffer_binding;
+   bool has_desc_or_sbt_binding;
 
    /* Set atomically before any sparse buffer, image tile or opaque bind
     * maps this allocation at another GPU address. Never cleared on unbind.
