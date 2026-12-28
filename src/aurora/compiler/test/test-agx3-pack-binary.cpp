@@ -26751,6 +26751,40 @@ TEST_F(AGX3PackBinary, G18GFragmentKeepQuadOpenClearsSampleGroupEnd)
              code.end());
 }
 
+/* G18G stages the coordinates of a 2D sample with a constant LOD bias at their
+ * GPR number. A later sample with its coordinates in the same registers must
+ * wait until the first one has read them; one with other registers must not.
+ * Chromium's shader for JPEGs samples three planes like this, the last one from
+ * the registers of the first. */
+TEST_F(AGX3PackBinary, G18GPlainSamplesWaitForSharedCoordinateBank)
+{
+   for (bool shared : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "shared=" << shared);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      const unsigned coords[] = {56, 60, shared ? 56u : 52u};
+      for (unsigned s = 0; s < 3; ++s) {
+         agx_index coord = agx_register(coords[s], AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *I = agx_texture_sample_to(
+            b, agx_register(12 + 2 * s, AGX_SIZE_32), coord,
+            agx_immediate(agx_minifloat_encode(-0.5f)), agx_immediate(0),
+            agx_immediate(s), agx_immediate(s + 1), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_AUTO_LOD_BIAS, 0x1, false, false, false,
+            AGX_GATHER_NONE, false);
+         I->mask = 0x1;
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      ASSERT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, shared ? 1u : 0u);
+   }
+}
+
 /* On G18G compute/fragment shaders with both texture reads and image writes,
  * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). When texture-read
  * staging reaches past half 80 (e.g. a texelFetch on slot 1 with coord_base

@@ -3694,6 +3694,26 @@ agx3_g17g_staged_block(const agx_instr *I, bool g18g)
              I->src[1].type != AGX_INDEX_IMMEDIATE)));
 }
 
+/* The staging halves that hold a G18G sample's operands until its SMP has read
+ * them. agx3_emit_texture_sample_g17g() places a staged block by the slot, and
+ * the coordinates of any other plain 2D sample by their GPR number: two such
+ * samples share a bank if their coordinates use the same registers. */
+static void
+agx3_g18g_sample_bank(const agx_instr *I, uint8_t slot, uint16_t sample_span,
+                      uint16_t *base, uint16_t *span)
+{
+   *base = 0;
+   *span = sample_span;
+
+   if (agx3_g17g_staged_block(I, true)) {
+      *base = 8 * (slot - 1);
+      *span = 8;
+   } else if (agx3_g17g_plain_2d_sample(I)) {
+      *base = I->src[0].value;
+      *span = 4;
+   }
+}
+
 /* Whether the staged block carries a per-lane level or bias word. lod_mode
  * shares a union with imm, and src[1] is the level operand only of a sample,
  * so check for one before reading it. */
@@ -18093,7 +18113,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 * still consumed by a fetch (and vice versa). */
                agx3_staging_release(&staging_banks, outstanding_here);
                uint16_t staging_wait = 0;
-               if (reuse_xy) {
+               if (ctx->key->dev.emit_agx3d) {
+                  /* G18G does not relocate the bank, so wait for its readers. */
+                  if (slot) {
+                     uint16_t base, span;
+                     agx3_g18g_sample_bank(I, slot, sample_span, &base, &span);
+                     staging_wait =
+                        agx3_staging_conflicts(&staging_banks, base, span);
+                  }
+               } else if (reuse_xy) {
                   assert((relocatable_coordinates ||
                           I->lod_mode == AGX_LOD_MODE_LOD_GRAD) &&
                          staged_sample);
@@ -18353,12 +18381,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             g18g_read_staging_end =
                MAX2(g18g_read_staging_end, sample_staging_end);
             if ((enc == AGX_ISA_ENCODING_AGX3B ||
-                 (enc == AGX_ISA_ENCODING_AGX3C &&
-                  !ctx->key->dev.emit_agx3d)) && slot) {
+                 enc == AGX_ISA_ENCODING_AGX3C) && slot) {
+               uint16_t base = bank_base, span = sample_span;
+               if (ctx->key->dev.emit_agx3d && !published)
+                  agx3_g18g_sample_bank(I, slot, sample_span, &base, &span);
                agx3_staging_release(&staging_banks, outstanding);
-               if (!agx3_staging_hold(&staging_banks, bank_base,
-                                      sample_span,
-                                      slot))
+               if (!agx3_staging_hold(&staging_banks, base, span, slot))
                   AGX3_REFUSE(I);
             }
             continue;
