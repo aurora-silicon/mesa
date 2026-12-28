@@ -3708,7 +3708,8 @@ agx3_g18g_sample_bank(const agx_instr *I, uint8_t slot, uint16_t sample_span,
    if (agx3_g17g_staged_block(I, true)) {
       *base = 8 * (slot - 1);
       *span = 8;
-   } else if (agx3_g17g_plain_2d_sample(I)) {
+   } else if (agx3_g17g_plain_2d_sample(I) &&
+              agx3_tex_plain_reg(I->src[0]) && I->src[0].value <= 60) {
       *base = I->src[0].value;
       *span = 4;
    }
@@ -17868,6 +17869,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                (ctx->key->dev.emit_agx3d &&
                 (ctx->stage == MESA_SHADER_GEOMETRY ||
                  ctx->stage == MESA_SHADER_TESS_CTRL));
+            /* The slots in flight ahead of this sample. */
+            uint16_t sample_outstanding = outstanding_here;
             /* Native gradients and runtime/array gathers use fixed blocks that
              * overlap other sampler publications. Retire their prior users
              * before replacing any operand. */
@@ -17898,6 +17901,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   AGX3_REFUSE(I);
                wait &= (uint16_t)~live;
                outstanding &= (uint16_t)~live;
+               sample_outstanding = 0;
             }
             const bool staged_sample =
                !I->query_lod && !I->agx3_tex_coords_staged &&
@@ -18111,7 +18115,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                /* Texel fetches and filtered samples publish into the same
                 * sampler-private file. A sample must not overwrite a bank
                 * still consumed by a fetch (and vice versa). */
-               agx3_staging_release(&staging_banks, outstanding_here);
+               agx3_staging_release(&staging_banks, sample_outstanding);
                uint16_t staging_wait = 0;
                if (ctx->key->dev.emit_agx3d) {
                   /* G18G does not relocate the bank, so wait for its readers. */
@@ -18120,6 +18124,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      agx3_g18g_sample_bank(I, slot, sample_span, &base, &span);
                      staging_wait =
                         agx3_staging_conflicts(&staging_banks, base, span);
+                     /* A staged block is keyed by the sample's slot. Round-robin
+                      * assignment wraps onto a slot that is still outstanding
+                      * once eight async results are in flight; retire that
+                      * producer, too, so restaging the block cannot overtake its
+                      * consumer. */
+                     if (agx3_g17g_staged_block(I, true))
+                        staging_wait |= sample_outstanding & (1u << (slot - 1));
                   }
                } else if (reuse_xy) {
                   assert((relocatable_coordinates ||
@@ -18284,17 +18295,6 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   AGX3_REFUSE(I);
                sample_wait = staging_wait;
             }
-            /* A G17G staged block is keyed by the sample's slot. Round-robin
-             * assignment wraps onto a slot that is still outstanding once
-             * eight async results are in flight; retire that producer here
-             * so restaging the block cannot overtake its consumer. */
-            if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
-                agx3_g17g_staged_block(I, ctx->key->dev.emit_agx3d) &&
-                (outstanding_here & (1u << (slot - 1))) &&
-                !(sample_wait & (1u << (slot - 1))) &&
-                !agx3_retire_slots_noop(emission, enc,
-                                        (uint16_t)(1u << (slot - 1))))
-               AGX3_REFUSE(I);
             if ((ctx->stage != MESA_SHADER_FRAGMENT && !explicit_level &&
                  !compute_gradient && !vertex_explicit_lod &&
                  !((enc == AGX_ISA_ENCODING_AGX3B ||
@@ -18380,8 +18380,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                MAX2(g18g_other_staging_end, sample_staging_end);
             g18g_read_staging_end =
                MAX2(g18g_read_staging_end, sample_staging_end);
+            /* A fixed block's slot has retired above and holds nothing. */
             if ((enc == AGX_ISA_ENCODING_AGX3B ||
-                 enc == AGX_ISA_ENCODING_AGX3C) && slot) {
+                 enc == AGX_ISA_ENCODING_AGX3C) && slot &&
+                (outstanding & (1u << (slot - 1)))) {
                uint16_t base = bank_base, span = sample_span;
                if (ctx->key->dev.emit_agx3d && !published)
                   agx3_g18g_sample_bank(I, slot, sample_span, &base, &span);
