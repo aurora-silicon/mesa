@@ -4580,10 +4580,6 @@ hk_deferred_clear_barrier_flush_mask(const struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info,
                                      bool flush_out[HK_MAX_DEFERRED_CLEARS]);
 static void
-hk_flush_deferred_clears_masked(struct hk_cmd_buffer *cmd, const char *why,
-                                const bool flush_in[HK_MAX_DEFERRED_CLEARS],
-                                bool render_follows);
-static void
 hk_flush_deferred_clears_for_barrier_init(struct hk_cmd_buffer *cmd,
                                           const VkDependencyInfo *info);
 
@@ -20248,7 +20244,7 @@ hk_flush_deferred_clears_impl(struct hk_cmd_buffer *cmd, const char *why,
    hk_flush_deferred_clear_entries(cmd, why, entries, count);
 }
 
-static void
+void
 hk_flush_deferred_clears_masked(struct hk_cmd_buffer *cmd, const char *why,
                                 const bool flush_in[HK_MAX_DEFERRED_CLEARS],
                                 bool render_follows)

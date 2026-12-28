@@ -785,6 +785,8 @@ struct scene {
    unsigned stores_plus_1;
    /* A chip may continue a pass, which loads nothing either way. */
    bool may_merge;
+   /* A chip may clear depth and stencil before a pass that loads colour. */
+   bool may_split;
    /* A chip may clear an image with work of its own instead of in the pass. */
    bool may_work;
    /* The last render overwrites what an earlier one wrote. */
@@ -851,7 +853,8 @@ static const struct scene scenes[] = {
    {"a colour clear between", .between = clear_color_image, .may_work = true,
     .dropped = GBUFFER_PLANES - 1, STORES(GBUFFER_PLANES)},
    {"a depth-stencil clear between", .between = clear_depth_image,
-    .may_work = true, .dropped = NUM_COLORS, STORES(GBUFFER_PLANES)},
+    .may_work = true, .may_split = true, .dropped = NUM_COLORS,
+    STORES(GBUFFER_PLANES)},
    {"another render between", .between = render_other, .left = GBUFFER_PLANES,
     STORES(GBUFFER_PLANES + 1)},
    {"an event wait between", .between = wait_event, .left = GBUFFER_PLANES,
@@ -1165,15 +1168,20 @@ check(const struct scene *s)
    record(&with, s, true);
    set_presentable(s->presentable, false);
 
-   const unsigned dropped = compare(&without, &with);
+   /* The clear only leaves a pass that loads colour, so the streams differ. */
+   const bool split = s->may_split && without.loads == GBUFFER_PLANES &&
+                      !with.loads;
+   const unsigned dropped = split ? 0 : compare(&without, &with);
    print(s->name, &without, &with);
-   CHECK(without.loads - with.loads == dropped);
-   if ((s->may_merge && !without.loads) ||
-       (s->may_work && without.loads == GBUFFER_PLANES)) {
-      CHECK(!dropped);
-   } else {
-      CHECK(dropped == s->dropped);
-      CHECK(with.loads == s->left);
+   if (!split) {
+      CHECK(without.loads - with.loads == dropped);
+      if ((s->may_merge && !without.loads) ||
+          (s->may_work && without.loads == GBUFFER_PLANES)) {
+         CHECK(!dropped);
+      } else {
+         CHECK(dropped == s->dropped);
+         CHECK(with.loads == s->left);
+      }
    }
    if (s->stores_plus_1)
       CHECK(with.stores == s->stores_plus_1 - 1u);

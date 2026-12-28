@@ -9336,6 +9336,10 @@ bool hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
                                            const VkDependencyInfo *dep);
 #define hk_flush_deferred_clears(cmd) hk_flush_deferred_clears_why(cmd, __func__)
 
+void hk_flush_deferred_clears_masked(
+   struct hk_cmd_buffer *cmd, const char *why,
+   const bool flush_in[HK_MAX_DEFERRED_CLEARS], bool render_follows);
+
 /* As hk_flush_deferred_clears(), for the deferred clears a render pass that
  * is being recorded did not absorb. */
 void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);

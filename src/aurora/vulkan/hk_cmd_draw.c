@@ -13918,6 +13918,199 @@ hk_finish_carried_fs2cs_clear(struct hk_cmd_buffer *cmd,
    hk_cmd_clear_attachments_emit(cmd, 1, &carried->att, 1, &carried->rect);
 }
 
+#define HK_SPLIT_ZS_CLEAR_MIN_PIXELS (1u << 20)
+
+static bool
+hk_attachment_whole(const VkRenderingInfo *info,
+                    const VkRenderingAttachmentInfo *att)
+{
+   VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+   const struct vk_image *image = view->vk.image;
+   return att->resolveMode == VK_RESOLVE_MODE_NONE && image->samples == 1 &&
+          image->image_type == VK_IMAGE_TYPE_2D &&
+          view->vk.layer_count == 1 && info->renderArea.offset.x == 0 &&
+          info->renderArea.offset.y == 0 &&
+          info->renderArea.extent.width ==
+             u_minify(image->extent.width, view->vk.base_mip_level) &&
+          info->renderArea.extent.height ==
+             u_minify(image->extent.height, view->vk.base_mip_level);
+}
+
+static bool
+hk_deferred_clear_matches_attachment(const struct hk_deferred_clear *e,
+                                     const VkRenderingAttachmentInfo *att,
+                                     VkImageAspectFlagBits aspect)
+{
+   VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+   return &e->image->vk == view->vk.image &&
+          e->base_mip_level == view->vk.base_mip_level &&
+          e->base_array_layer == view->vk.base_array_layer &&
+          (e->aspects & aspect);
+}
+
+static bool
+hk_attachment_deferred(const struct hk_cmd_buffer *cmd,
+                       const VkRenderingAttachmentInfo *att,
+                       VkImageAspectFlagBits aspect)
+{
+   if (!att || att->imageView == VK_NULL_HANDLE)
+      return false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      if (hk_deferred_clear_matches_attachment(&cmd->state.deferred_clear[i],
+                                               att, aspect))
+         return true;
+   }
+   return false;
+}
+
+/* Clear depth and stencil separately so tiles untouched by draws can
+ * skip loading and storing color. */
+static bool
+hk_split_zs_clear(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
+{
+   if (cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       info->pNext || info->viewMask || info->layerCount != 1 ||
+       !info->colorAttachmentCount ||
+       (info->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+       (uint64_t)info->renderArea.extent.width *
+             info->renderArea.extent.height <
+          HK_SPLIT_ZS_CLEAR_MIN_PIXELS)
+      return false;
+
+   struct hk_undef_rendering undef;
+   hk_undef_contents_begin_rendering(cmd, info, &undef);
+   bool any_color = false;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      if (att->imageView == VK_NULL_HANDLE)
+         continue;
+      if (att->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ||
+          att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+          !hk_attachment_whole(info, att) ||
+          !hk_att_pnext_is_noop(att->pNext, true) ||
+          hk_attachment_deferred(cmd, att, VK_IMAGE_ASPECT_COLOR_BIT))
+         return false;
+      any_color |= !(undef.color_mask & BITFIELD_BIT(i));
+   }
+   if (!any_color)
+      return false;
+
+   const VkRenderingAttachmentInfo *src[2] = {info->pDepthAttachment,
+                                              info->pStencilAttachment};
+   VkRenderingAttachmentInfo clear[2], load[2];
+   bool split[2] = {false, false};
+   bool pending[2] = {false, false};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!src[i] || src[i]->imageView == VK_NULL_HANDLE)
+         continue;
+      if (!hk_attachment_whole(info, src[i]) ||
+          !hk_att_pnext_is_noop(src[i]->pNext, true))
+         return false;
+
+      switch (src[i]->imageLayout) {
+      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+         break;
+      default:
+         return false;
+      }
+      if (src[i]->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          src[i]->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+         const VkImageAspectFlagBits aspect =
+            i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+         pending[i] = hk_attachment_deferred(cmd, src[i], aspect);
+         continue;
+      }
+      if (src[i]->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+          src[i]->storeOp != VK_ATTACHMENT_STORE_OP_STORE)
+         continue;
+      /* The first write of the attachment takes its layout transition. */
+      clear[i] = *src[i];
+      load[i] = *src[i];
+      load[i].pNext = NULL;
+      load[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      split[i] = true;
+   }
+   if (!pending[0] && !pending[1] && !split[0] && !split[1])
+      return false;
+
+   const struct hk_undef_contents saved_undef = cmd->undef_contents;
+   VkCommandBuffer handle = hk_cmd_buffer_to_handle(cmd);
+   if (split[0] || split[1]) {
+      const VkRenderingInfo clear_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = info->renderArea,
+         .layerCount = 1,
+         .pDepthAttachment = split[0] ? &clear[0] : NULL,
+         .pStencilAttachment = split[1] ? &clear[1] : NULL,
+      };
+      hk_CmdBeginRendering(handle, &clear_info);
+      hk_CmdEndRendering2KHR(handle, NULL);
+   }
+
+   /* Commit the clear to memory: the pass below must not take it back as a
+    * load-op clear. */
+   bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      for (unsigned j = 0; j < 2; ++j) {
+         const VkImageAspectFlagBits aspect =
+            j == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT
+                   : VK_IMAGE_ASPECT_STENCIL_BIT;
+         if ((split[j] || pending[j]) &&
+             hk_deferred_clear_matches_attachment(e, src[j], aspect))
+            flush[i] = true;
+      }
+   }
+   hk_flush_deferred_clears_masked(cmd, "depth/stencil split", flush, true);
+
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   const bool was_driver_barrier = cmd->driver_barrier;
+   cmd->driver_barrier = true;
+   hk_CmdPipelineBarrier2(handle, &dep);
+   cmd->driver_barrier = was_driver_barrier;
+
+   /* No attachment has a deferred clear or a load-op clear with a store any
+    * more, so this does not come back here. */
+   VkRenderingInfo load_info = *info;
+   if (split[0])
+      load_info.pDepthAttachment = &load[0];
+   if (split[1])
+      load_info.pStencilAttachment = &load[1];
+   /* Keep discards for the aspects that were not cleared. */
+   cmd->undef_contents = saved_undef;
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!split[i] && !pending[i])
+         continue;
+      VK_FROM_HANDLE(hk_image_view, view, src[i]->imageView);
+      for (uint32_t r = 0; r < cmd->undef_contents.count; ++r) {
+         struct hk_undef_range *range = &cmd->undef_contents.ranges[r];
+         if (&range->image->vk == view->vk.image)
+            range->aspects &= i == 0 ? ~VK_IMAGE_ASPECT_DEPTH_BIT
+                                     : ~VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+   }
+   hk_CmdBeginRendering(handle, &load_info);
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -13942,6 +14135,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          cmd->state.fs2cs.carried_clear_iview = NULL;
       }
       hk_copy_pending_drain_keep_markers(cmd);
+      /* This path does not finish a carried clear. */
+      if (!carried_clear.valid && hk_split_zs_clear(cmd, pRenderingInfo))
+         return;
+
       if (unlikely(cmd->marker_pending.count))
          hk_marker_pending_before_pass(cmd, pRenderingInfo);
    }

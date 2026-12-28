@@ -6,6 +6,7 @@
 
 #include "aurora/lib/agx_chip.h"
 #include "vulkan/vulkan_core.h"
+#include "vulkan/util/vk_internal_exts.h"
 #include "hk_sync.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -771,7 +772,7 @@ hk_pass_merge_slot_continues(const struct hk_pass_merge_att_desc *next,
  * the attachment with pNext = NULL instead of holding stack pointers or
  * rejecting every vkCmdBeginRenderPass() caller. */
 static inline bool
-hk_pass_merge_att_pnext_is_noop(const void *pNext)
+hk_att_pnext_is_noop(const void *pNext, bool allow_initial_layout)
 {
    const void *cur = pNext;
    while (cur != NULL) {
@@ -792,12 +793,22 @@ hk_pass_merge_att_pnext_is_noop(const void *pNext)
             return false;
          break;
       }
+      case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA:
+         if (!allow_initial_layout)
+            return false;
+         break;
       default:
          return false;
       }
       cur = hdr.pNext;
    }
    return true;
+}
+
+static inline bool
+hk_pass_merge_att_pnext_is_noop(const void *pNext)
+{
+   return hk_att_pnext_is_noop(pNext, false);
 }
 
 /* Whether an attachment absent from `prev` may be added as a single-sample

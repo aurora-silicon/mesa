@@ -24,6 +24,7 @@
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_image.h"
 #include "vk_format.h"
 
 #undef NDEBUG
@@ -196,7 +197,8 @@ struct target {
 };
 
 static struct target
-create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned layers)
+create_sized_target(VkFormat format, VkSampleCountFlagBits samples,
+                    unsigned layers, unsigned size, unsigned levels)
 {
    struct target t;
    const VkImageAspectFlags aspects = vk_format_aspects(format);
@@ -204,8 +206,8 @@ create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned layers)
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
       .format = format,
-      .extent = {SIZE, SIZE, 1},
-      .mipLevels = 1,
+      .extent = {size, size, 1},
+      .mipLevels = levels,
       .arrayLayers = layers,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -232,6 +234,12 @@ create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned layers)
    };
    CHECK(PROC(CreateImageView)(device, &view, NULL, &t.view) == VK_SUCCESS);
    return t;
+}
+
+static struct target
+create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned layers)
+{
+   return create_sized_target(format, samples, layers, SIZE, 1);
 }
 
 static void
@@ -649,6 +657,195 @@ check_dropped_store(VkCommandPool pool, VkSampleCountFlagBits samples,
    destroy_target(&zs);
 }
 
+static void
+check_split_zs_clear(VkCommandPool pool)
+{
+   const unsigned size = 1024;
+   const struct test pass = {.attached = C | Z, .cleared = Z, .stored = C | Z};
+   struct target color = create_sized_target(VK_FORMAT_R8G8B8A8_UNORM,
+                                             VK_SAMPLE_COUNT_1_BIT, 1, size, 1);
+   struct target depth = create_sized_target(VK_FORMAT_D32_SFLOAT,
+                                             VK_SAMPLE_COUNT_1_BIT, 1, size, 2);
+   const VkRenderingAttachmentInfo color_att = attachment(&pass, color.view, C);
+   VkRenderingAttachmentInfo depth_att = attachment(&pass, depth.view, Z);
+   const VkAttachmentFeedbackLoopInfoEXT loop = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+      .feedbackLoopEnable = VK_TRUE,
+   };
+   const VkMultisampledRenderToSingleSampledInfoEXT mrtss = {
+      .sType =
+         VK_STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT,
+      .multisampledRenderToSingleSampledEnable = VK_FALSE,
+   };
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {size, size}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color_att,
+      .pDepthAttachment = &depth_att,
+   };
+
+   const VkImageLayout layouts[] = {
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+   };
+   const char *names[] = {"split depth clear", "depth feedback loop",
+                          "depth in GENERAL", "depth in RENDERING_LOCAL_READ",
+                          "undefined color", "rendering extension"};
+   for (unsigned i = 0; i < ARRAY_SIZE(layouts); ++i) {
+      context = names[i];
+      depth_att.imageLayout = layouts[i];
+      depth_att.pNext = i == 1 ? &loop : NULL;
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+
+      const bool undefined_color = i == 4;
+      if (undefined_color) {
+         const VkImageMemoryBarrier2 discard = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = color_att.imageLayout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = color.image,
+            .subresourceRange = {C, 0, 1, 0, 1},
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &discard,
+         };
+         PROC(CmdPipelineBarrier2)(cb, &dep);
+      }
+
+      VkRenderingInfo render = info;
+      render.pNext = i == 5 ? &mrtss : NULL;
+      PROC(CmdBeginRendering)(cb, &render);
+      CHECK(!cmd->driver_barrier);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      if (undefined_color)
+         CHECK(cmd->state.gfx.render.color_att[0].load_op ==
+               VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+      /* Only the second pass of a split loads depth. */
+      CHECK(cmd->state.gfx.render.depth_att.load_op ==
+            (i == 0 ? VK_ATTACHMENT_LOAD_OP_LOAD
+                    : VK_ATTACHMENT_LOAD_OP_CLEAR));
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   context = "split keeps an unrelated deferred clear";
+   struct target other = create_sized_target(VK_FORMAT_R8G8B8A8_UNORM,
+                                             VK_SAMPLE_COUNT_1_BIT, 1, size, 1);
+   const struct test clear_color = {.attached = C, .cleared = C, .stored = C};
+   const VkRenderingAttachmentInfo other_att =
+      attachment(&clear_color, other.view, C);
+   VkRenderingInfo other_info = info;
+   other_info.pColorAttachments = &other_att;
+   other_info.pDepthAttachment = NULL;
+   /* Clears are only deferred on the AGX3 path. */
+   const bool defers = agx_chip_agx3_path(dev->dev.chip);
+   if (defers) {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      PROC(CmdBeginRendering)(cb, &other_info);
+      PROC(CmdEndRendering)(cb);
+      CHECK(cmd->state.deferred_clear_count == 1);
+
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(cmd->state.gfx.render.depth_att.load_op ==
+            VK_ATTACHMENT_LOAD_OP_LOAD);
+      CHECK(!cmd->driver_barrier);
+      CHECK(cmd->state.deferred_clear_count == 1);
+      CHECK(cmd->state.deferred_clear[0].image ==
+            hk_image_from_handle(other.image));
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   destroy_target(&other);
+
+   context = "deferred clear of another depth mip";
+   depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   uint64_t general_epoch = 0;
+   for (unsigned i = 0; defers && i < 2; ++i) {
+      depth_att.imageLayout =
+         i == 0 ? VK_IMAGE_LAYOUT_GENERAL
+                : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      const VkImageSubresourceRange range = {Z, 1, 1, 0, 1};
+      const VkClearValue value = {.depthStencil = {1.0f, 0}};
+      CHECK(hk_defer_clear_ex(cmd, hk_image_from_handle(depth.image), Z, &value,
+                              1, &range, true));
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(cmd->state.gfx.render.depth_att.load_op ==
+            VK_ATTACHMENT_LOAD_OP_LOAD);
+      /* GENERAL cannot split. The attachment-only layout also needs only
+       * the ordinary deferred clear flush, without a split barrier. */
+      if (i == 0)
+         general_epoch = cmd->sync.epoch;
+      else
+         CHECK(cmd->sync.epoch == general_epoch);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   context = "split with undefined depth and stencil";
+   struct target zs = create_sized_target(VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                          VK_SAMPLE_COUNT_1_BIT, 1, size, 1);
+   VkRenderingAttachmentInfo stencil_att = attachment(&pass, zs.view, S);
+   stencil_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   stencil_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+   depth_att.imageView = zs.view;
+   depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   VkRenderingInfo zs_info = info;
+   zs_info.pStencilAttachment = &stencil_att;
+   const VkImageMemoryBarrier2 discard_zs = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+      .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = zs.image,
+      .subresourceRange = {ZS, 0, 1, 0, 1},
+   };
+   const VkDependencyInfo zs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &discard_zs,
+   };
+   VkCommandBuffer cb = begin_command_buffer(pool);
+   struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+   PROC(CmdPipelineBarrier2)(cb, &zs_dep);
+   PROC(CmdBeginRendering)(cb, &zs_info);
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   /* The clear defines depth only. */
+   CHECK(cmd->state.gfx.render.depth_att.load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   CHECK(cmd->state.gfx.render.stencil_att.load_op ==
+         VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+   PROC(CmdEndRendering)(cb);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+   destroy_target(&zs);
+   destroy_target(&depth);
+   destroy_target(&color);
+}
+
 int
 main(void)
 {
@@ -681,6 +878,7 @@ main(void)
    };
    const VkPhysicalDeviceVulkan13Features f13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .synchronization2 = VK_TRUE,
       .dynamicRendering = VK_TRUE,
    };
    const char *const extension = VK_AMD_BUFFER_MARKER_EXTENSION_NAME;
@@ -732,6 +930,8 @@ main(void)
       check_dropped_store(pool, samples, Z);
       check_dropped_store(pool, samples, S);
    }
+
+   check_split_zs_clear(pool);
 
    context = "teardown";
    PROC(DestroyQueryPool)(device, query_pool, NULL);
