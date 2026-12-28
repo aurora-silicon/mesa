@@ -4162,7 +4162,7 @@ struct hk_cs {
    bool subrect_z_elided;
    /* Recording-time barrier/unknown-write watermarks snapshotted when this VDM
     * began (so post-pass barriers in the same CB do not taint it). */
-   uint8_t att_only_expose_mark;
+   uint16_t att_only_expose_mark;
    uint32_t att_only_expose_gen;
    uint32_t zclear_unknown_gen;
    /* Non-NULL when this standalone/coalesced zero-draw clear VDM is eligible

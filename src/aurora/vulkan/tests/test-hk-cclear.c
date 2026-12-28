@@ -1640,6 +1640,236 @@ test_multilayer_and_mip0_cclear(void)
    }
 }
 
+static void
+test_barrier_filtering_and_partial_subsets(void)
+{
+   /* 1. Pure-buffer-heap barriers (>64) and pure non-attachment non-aliased
+    * SRV image barriers (>64) do not pollute expose_ranges or set expose_all,
+    * while >64 (100) unrelated attachment barriers stay within the 256 limit. */
+   {
+      reset();
+      dev.image_va_alias_gen = 11;
+      hk_device_memory_note_binding(&mem, 0, SIZE_B, false);
+      img[0].vk.usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      img[0].va_bind_tracked = true;
+      img[0].has_va_alias = 0;
+
+      hk_cclear_fills_begin(&cb[0].cmd);
+      write_image(0, 0);
+      hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN,
+                              false, true, false, 0, false);
+      hk_cclear_fills_end(&cb[0].cmd);
+      hk_cclear_end_cmd(&cb[0].cmd);
+
+      struct agx_va bva = {.addr = UINT64_C(0x900000000)};
+      struct agx_bo bbo = {.va = &bva, .size = UINT64_C(0x10000000)};
+      struct hk_device_memory bmem = {0};
+      bmem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+      bmem.bo = &bbo;
+
+      /* 80 pure-buffer barriers on image-free memory -> 0 expose ranges. */
+      for (unsigned k = 0; k < 80; ++k) {
+         struct hk_buffer buf = {0};
+         buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         buf.vk.size = 0x1000;
+         buf.vk.device_address = bva.addr + (uint64_t)k * 0x1000;
+         buf.va_bind_tracked = true;
+         buf.va_bind_mem = &bmem;
+         const VkBufferMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .buffer = hk_buffer_to_handle(&buf),
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &bar,
+         };
+         hk_cclear_note_barrier(&cb[1].cmd, &dep);
+      }
+      assert(cb[1].cmd.cclear.expose_range_count == 0 &&
+             !cb[1].cmd.cclear.expose_all);
+
+      /* 80 pure non-attachment non-aliased SRV image barriers -> 0 ranges. */
+      for (unsigned k = 0; k < 80; ++k) {
+         struct hk_image srv = img[1];
+         srv.vk.usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         srv.va_bind_tracked = true;
+         srv.has_va_alias = 0;
+         srv.planes[0].addr = UINT64_C(0xa00000000) + (uint64_t)k * SIZE_B;
+         const VkImageMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = hk_image_to_handle(&srv),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &bar,
+         };
+         hk_cclear_note_barrier(&cb[1].cmd, &dep);
+      }
+      assert(cb[1].cmd.cclear.expose_range_count == 0 &&
+             !cb[1].cmd.cclear.expose_all);
+
+      /* 100 unrelated attachment transitions (>64, <=256) do NOT overflow. */
+      for (unsigned k = 0; k < 100; ++k) {
+         struct hk_image other = img[1];
+         other.vk.usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+         other.va_bind_tracked = true;
+         other.has_va_alias = 0;
+         other.planes[0].addr = UINT64_C(0xb00000000) + (uint64_t)k * SIZE_B;
+         const VkImageMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = hk_image_to_handle(&other),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &bar,
+         };
+         hk_cclear_note_barrier(&cb[1].cmd, &dep);
+      }
+      assert(!cb[1].cmd.cclear.expose_all &&
+             cb[1].cmd.cclear.expose_range_count == 100);
+
+      hk_zclear_write_shader(&cb[1].cmd);
+      assert(pass(2, 0) == 1);
+      submit(3);
+      assert(starts(2) == 1 && !cb[2].pass.miss && cb[2].pass.chosen_hidden);
+
+      /* Negative: buffer on memory with has_image_binding=true DOES record
+       * its expose range and strips layout_hidden when overlapping img[0]. */
+      begin_cb(1);
+      bmem.has_image_binding = true;
+      struct hk_buffer alias_buf = {0};
+      alias_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      alias_buf.vk.size = SIZE_B;
+      alias_buf.vk.device_address = img[0].planes[0].addr;
+      alias_buf.va_bind_tracked = true;
+      alias_buf.va_bind_mem = &bmem;
+      const VkBufferMemoryBarrier2 alias_bar = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .buffer = hk_buffer_to_handle(&alias_buf),
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      const VkDependencyInfo alias_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &alias_bar,
+      };
+      hk_cclear_note_barrier(&cb[1].cmd, &alias_dep);
+      assert(cb[1].cmd.cclear.expose_range_count == 1);
+      hk_zclear_write_shader(&cb[1].cmd);
+      submit(3);
+      assert(!starts(2) && cb[2].pass.miss &&
+             !strcmp(cb[2].pass.miss, "reachable"));
+   }
+
+   /* 2. Multi-RT partial-subset selection and hidden-subset fallback on
+    * m5_shader_writes_memory passes. */
+   {
+      reset();
+      dev.image_va_alias_gen = 13;
+      for (unsigned i = 0; i < 6; ++i) {
+         hk_device_memory_note_binding(&mem, i * SIZE_B, (i + 1) * SIZE_B,
+                                       false);
+         img[i].vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+         img[i].va_bind_tracked = true;
+         img[i].has_va_alias = 0;
+      }
+
+      /* CB0 clears all 6 RTs (rt2..rt7) so pass recording populates pending. */
+      hk_cclear_fills_begin(&cb[0].cmd);
+      for (unsigned i = 0; i < 6; ++i) {
+         write_image(0, i);
+         hk_cclear_note_clear_ex(&cb[0].cmd, &img[i], PIPE_FORMAT_NONE, &SEVEN,
+                                 false, true, false, 0, false);
+      }
+      hk_cclear_fills_end(&cb[0].cmd);
+      hk_cclear_end_cmd(&cb[0].cmd);
+
+      VkRenderingAttachmentInfo atts[8] = {0};
+      atts[0] = attachment(6);
+      atts[1] = attachment(7);
+      for (unsigned i = 0; i < 6; ++i)
+         atts[2 + i] = attachment(i);
+      const VkRenderingInfo ri = rendering(atts, 8);
+
+      hk_cclear_begin_rendering(&cb[1].cmd, &ri);
+      assert(cb[1].cmd.cclear.pending_count == 6);
+
+      /* Build explicit subset programs (singletons, full, and suffix 0x3c =
+       * bits 2..5 -> rt4..rt7, plus hidden pair 0x0c = bits 2..3 -> rt4..rt5). */
+      struct hk_bg_eot sub_progs[9] = {0};
+      uint8_t sub_masks[9] = {0x01, 0x02, 0x04, 0x08, 0x10,
+                              0x20, 0x3f, 0x3c, 0x0c};
+      for (unsigned p = 0; p < 9; ++p)
+         sub_progs[p].usc = 0x3000 + p * 0x100;
+
+      cb[1].pass = (struct hk_cclear_pass){
+         .base_usc = 0x1000,
+         .count = 6,
+         .program_count = 9,
+         .programs = sub_progs,
+         .program_masks = sub_masks,
+      };
+      for (unsigned i = 0; i < 6; ++i) {
+         cb[1].pass.rt[i] = cb[1].cmd.cclear.pending_rt[i];
+         cb[1].pass.layers[i] = cb[1].cmd.cclear.pending[i];
+      }
+      cb[1].cmd.cclear.passes = &cb[1].pass;
+      cb[1].cmd.cclear.pending_count = 0;
+      cb[1].render.type = HK_CS_VDM;
+      cb[1].render.cmd = &cb[1].cmd;
+      cb[1].render.cr.bg.main.usc = 0x1000;
+      cb[1].render.cclear = &cb[1].pass;
+      list_addtail(&cb[1].render.node, &cb[1].cmd.control_streams);
+
+      /* CB2 clears only img[2..5] (4 of 6 RTs): img[2..3] layout_hidden=true,
+       * img[4..5] layout_hidden=false (no compute shader -> still filled). */
+      hk_cclear_fills_begin(&cb[2].cmd);
+      for (unsigned i = 2; i < 6; ++i) {
+         write_image(2, i);
+         hk_cclear_note_clear_ex(&cb[2].cmd, &img[i], PIPE_FORMAT_NONE, &SEVEN,
+                                 false, i < 4, false, 0, false);
+      }
+      hk_cclear_fills_end(&cb[2].cmd);
+      hk_cclear_end_cmd(&cb[2].cmd);
+
+      submit_list((unsigned[]){2, 1}, 2);
+      /* Normal pass chooses 4-RT suffix 0x3c -> rt4..rt7 (0xf0), not 1 RT! */
+      assert(cb[1].pass.chosen == &sub_progs[7]);
+      assert(cb[1].pass.chosen_rts == 0xf0);
+      assert(!cb[1].pass.chosen_hidden);
+      assert(hk_cclear_background(&cb[1].render) == &sub_progs[7]);
+      assert(hk_cclear_active_rts(&cb[1].render) == 0xf0);
+
+      /* Memory-writing pass falls back to hidden subset 0x0c -> rt4..rt5
+       * (0x30) instead of bg.main, and respects cclear_hidden_blocked. */
+      cb[1].render.m5_shader_writes_memory = true;
+      assert(cb[1].pass.chosen_hidden_prog == &sub_progs[8]);
+      assert(hk_cclear_background(&cb[1].render) == &sub_progs[8]);
+      assert(hk_cclear_active_rts(&cb[1].render) == 0x30);
+
+      cb[1].render.cclear_hidden_blocked = true;
+      assert(hk_cclear_background(&cb[1].render) == &cb[1].render.cr.bg.main);
+      assert(hk_cclear_active_rts(&cb[1].render) == 0);
+      cb[1].render.cclear_hidden_blocked = false;
+      cb[1].render.m5_shader_writes_memory = false;
+   }
+}
+
 int
 main(void)
 {
@@ -1658,6 +1888,7 @@ main(void)
    test_pre_gfx_internal_scope();
    test_layout_hidden_storage_image();
    test_multilayer_and_mip0_cclear();
+   test_barrier_filtering_and_partial_subsets();
    puts("ok");
    return 0;
 }

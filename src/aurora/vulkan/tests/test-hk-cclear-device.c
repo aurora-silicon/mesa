@@ -616,8 +616,8 @@ check_other_value(void)
    RELEASE(a, b, c);
 }
 
-/* The submission has any combination of the fills. Attachments that all are
- * filled start from their value, otherwise one of them does. */
+/* The submission has any combination of the fills. Filled attachments start
+ * from their clear value via the matching prebuilt subset program. */
 static void
 check_attachments(void)
 {
@@ -637,7 +637,7 @@ check_attachments(void)
    expect(two, 7, 3);
    context = "two of three attachments with compressed omitted";
    SUBMIT(fills[0], fills[1], b);
-   expect(two, 2, 3);
+   expect(two, 6, 3);
    context = "first attachment";
    SUBMIT(fills[0], b);
    expect(two, 2, 3);
@@ -652,7 +652,7 @@ check_attachments(void)
    expect(three, 7, 3);
    context = "two of three attachments";
    SUBMIT(fills[1], fills[2], c);
-   expect(three, 2, 3);
+   expect(three, 6, 3);
    RELEASE(comp_fill, fills[0], fills[1], fills[2], b, c);
 }
 

@@ -50,7 +50,7 @@ struct vk_command_buffer;
 #define HK_CCLEAR_PASSES 16
 /* Per-CB barrier exposure ranges tracked for cross-CB layout_hidden and
  * submit-time dead clear VDM stripping. */
-#define HK_CCLEAR_EXPOSE_RANGES 64
+#define HK_CCLEAR_EXPOSE_RANGES 256
 /* Maximum planes stored by one standalone/coalesced empty clear VDM
  * (HK_MAX_RTS + depth + stencil). */
 #define HK_DEAD_CLEAR_MAX_PLANES 10
@@ -165,7 +165,7 @@ struct hk_dead_clear_info {
    struct hk_dead_clear_info *next;
    uint8_t plane_count;
    /* Recording-time snapshots at the point this clear VDM was finalized. */
-   uint8_t att_only_expose_mark;
+   uint16_t att_only_expose_mark;
    uint32_t att_only_expose_gen;
    uint32_t zclear_unknown_gen;
    struct hk_dead_clear_plane planes[HK_DEAD_CLEAR_MAX_PLANES];
@@ -178,11 +178,16 @@ struct hk_cclear_pass {
    /* The background program that the ones below replace. */
    uint64_t base_usc;
    uint8_t count;
+   uint8_t program_count;
    uint8_t rt[HK_CCLEAR_ATTACHMENTS];
    struct hk_cclear_layer layers[HK_CCLEAR_ATTACHMENTS];
-   /* Program i starts attachment rt[i] from its value and loads the others.
-    * With more than one attachment, program `count` starts them all. */
+   /* Prebuilt subset programs. When program_masks != NULL, program_masks[p]
+    * is a bitmask over [0..count-1] naming which pass->rt[i] entries program p
+    * starts from their clear value (the rest load). When program_masks == NULL
+    * (legacy layout), program i starts rt[i] alone and program `count` starts
+    * all of them when count > 1. */
    struct hk_bg_eot *programs;
+   uint8_t *program_masks;
    /* The decision for the submission being built: NULL to load. */
    const struct hk_bg_eot *chosen;
    uint8_t chosen_rts;
@@ -190,6 +195,11 @@ struct hk_cclear_pass {
     * descriptors with matching image_va_alias_gen, allowing bypass of
     * cs->m5_shader_writes_memory when !cs->cclear_hidden_blocked. */
    bool chosen_hidden;
+   /* Largest layout-hidden subset when chosen includes non-hidden attachments
+    * and a memory-writing pass can still bypass m5_shader_writes_memory on the
+    * hidden subset alone. */
+   const struct hk_bg_eot *chosen_hidden_prog;
+   uint8_t chosen_hidden_rts;
    /* Why some attachment loads (frame anatomy). */
    const char *miss;
 };
@@ -208,13 +218,13 @@ struct hk_cclear_state {
     * transitions in this command buffer (even when layer_count == 0, for
     * cross-CB layout_hidden validation). */
    bool expose_all;
-   uint8_t expose_range_count;
+   uint16_t expose_range_count;
    struct hk_cclear_range expose_ranges[HK_CCLEAR_EXPOSE_RANGES];
 
    /* VA ranges exposed outside attachment-only layouts (or used by transfers)
     * in this command buffer, for submit-time dead clear VDM stripping. */
    uint32_t att_only_expose_all_gen;
-   uint8_t att_only_expose_count;
+   uint16_t att_only_expose_count;
    struct hk_cclear_range att_only_expose_ranges[HK_CCLEAR_EXPOSE_RANGES];
 
    struct hk_cclear_pass *passes;
@@ -310,5 +320,7 @@ void hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
                        bool bindings_ready);
 
 /* The main background program of a render stream in the submission that
- * hk_cclear_resolve() last ran for. */
+ * hk_cclear_resolve() last ran for, and the bitmask of colour attachments
+ * started from their clear value by that program. */
 const struct hk_bg_eot *hk_cclear_background(const struct hk_cs *cs);
+uint8_t hk_cclear_active_rts(const struct hk_cs *cs);

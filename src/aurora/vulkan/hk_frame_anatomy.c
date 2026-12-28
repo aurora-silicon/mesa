@@ -1018,7 +1018,9 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
     * was filled with instead, and why one does not (hk_cclear.h). */
    if (cs->cclear) {
       HK_FA_APPEND(" cstart=%x",
-                   main_bg == cs->cclear->chosen ? cs->cclear->chosen_rts : 0);
+                   main_bg == hk_cclear_background(cs)
+                      ? hk_cclear_active_rts(cs)
+                      : 0);
       if (cs->cclear->miss)
          HK_FA_APPEND(" cstart_miss=\"%s\"", cs->cclear->miss);
    }
