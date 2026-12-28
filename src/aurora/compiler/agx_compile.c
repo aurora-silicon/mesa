@@ -39145,6 +39145,127 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
+   /* On non-spilling AGX3B compute shaders still within 24 half-registers of
+    * the next occupancy tier (104 < nr_gprs <= 184) after rematerialization,
+    * try bounded narrower hoist windows ({32, 16, 8, 4}) and combined
+    * next-tier hoist-cap + remat-cap (mirroring fs_occ_trials above). Running
+    * after the main remat loop preserves all existing unhoist/remat wins
+    * monotonically, and agx_tier_lift_gate() aborts non-lifting or spilling
+    * trials before packing. */
+   if (hoist_window == AGX_HOIST_WINDOW && hoist_max_dist > 0 &&
+       agx3b_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+       out->nr_gprs > 104u && out->nr_gprs <= 184u &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
+      static const struct {
+         unsigned w;
+         bool use_next_remat;
+         bool split_remat;
+         bool cap_next_tier;
+      } agx3b_cs_occ_trials[] = {
+         {AGX_HOIST_WINDOW / 2, false, false, false},
+         {AGX_HOIST_WINDOW / 4, false, false, false},
+         {AGX_HOIST_WINDOW / 8, false, false, false},
+         {AGX_HOIST_WINDOW / 16, false, false, false},
+         {AGX_HOIST_WINDOW, true, false, true},
+         {AGX_HOIST_WINDOW, true, true, true},
+         {AGX_HOIST_WINDOW / 16, true, true, false},
+      };
+      unsigned cs_max_threads = max_threads;
+      if (nir->info.shared_size > 0 && !nir->info.workgroup_size_variable) {
+         const unsigned wg_threads =
+            nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+            nir->info.workgroup_size[2];
+         const unsigned shared_B = ALIGN_POT(nir->info.shared_size, 16);
+         if (wg_threads && shared_B) {
+            const unsigned max_wg = MAX2(1u, 32768u / shared_B);
+            cs_max_threads = MIN2(cs_max_threads, max_wg * wg_threads);
+         }
+      }
+      for (unsigned ci = 0; ci < ARRAY_SIZE(agx3b_cs_occ_trials); ++ci) {
+         const unsigned cur_threads =
+            agx_occupancy_for_register_count(out->nr_gprs).max_threads;
+         if (cur_threads >= cs_max_threads || out->nr_gprs <= 104u ||
+             out->nr_gprs > 184u)
+            break;
+         const unsigned next =
+            agx_max_registers_for_occupancy(cur_threads + 1);
+         if (!next || out->nr_gprs <= next || out->nr_gprs - next > 24u)
+            break;
+         const bool use_remat = agx3b_cs_occ_trials[ci].use_next_remat;
+         const bool cap_next = agx3b_cs_occ_trials[ci].cap_next_tier;
+         const unsigned w =
+            cap_next ? hoist_window : agx3b_cs_occ_trials[ci].w;
+         if (!cap_next && hoist_max_dist <= w)
+            continue;
+         const unsigned cap = cap_next ? next : 0;
+         const unsigned trial_remat_cap = use_remat ? next : 0;
+         const bool trial_split_remat = agx3b_cs_occ_trials[ci].split_remat;
+         const unsigned trial_sampled_cap =
+            use_remat ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
+
+         struct util_dynarray trial = {0};
+         char refusal[AGX_REFUSAL_SIZE];
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         unsigned trial_max_dist = 0;
+         struct agx_pack_gate gate = agx_tier_lift_gate(out);
+         ok = ok && agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            trial_sampled_cap, selected_budget, opt_select_shifted_half,
+            &shifted, trial_remat_cap, trial_split_remat,
+            AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0, &trial_max_dist,
+            NULL, &snap, &gate);
+         bool take_trial = false;
+         if (ok && trial_max_dist > 0) {
+            const unsigned trial_threads =
+               agx_occupancy_for_register_count(info.nr_gprs).max_threads;
+            const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+            const unsigned base_native = agx_pre_dead_copy_native(out);
+            const unsigned air_slack = MAX2(8u, base_instrs / 32);
+            const unsigned native_slack = MAX2(8u, base_native / 32);
+            const unsigned staging_slack =
+               MAX2(8u, out->stats.staging_copies / 8);
+            take_trial =
+               trial_threads > cur_threads &&
+               (!trial_remat_cap || info.nr_gprs <= trial_remat_cap) &&
+               agx_spill_ops(&info.stats) == 0 &&
+               agx_effective_scratch_B(&info) == 0 &&
+               info.device_loads <= out->device_loads &&
+               info.shared_loads <= out->shared_loads &&
+               info.stats.texture_operations == out->stats.texture_operations &&
+               info.stats.carriers <= out->stats.carriers &&
+               info.stats.cf_drains <= out->stats.cf_drains &&
+               info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+               agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+               agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
+               info.stats.staging_copies <=
+                  out->stats.staging_copies + staging_slack;
+         }
+         if (take_trial) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            hoist_window = w;
+            selected_hoist_ra_cap = cap;
+            hoist_max_dist = trial_max_dist;
+            selected_remat_cap = trial_remat_cap;
+            selected_split_remat = trial_split_remat;
+            selected_sched_mode = AGX_M5_SAMPLE_SCHED_DEFAULT;
+            selected_sampled_cap = trial_sampled_cap;
+         } else {
+            agx_drop_trial(&trial, refusal);
+         }
+      }
+   }
+
    /* Trial-selected live-width load scheduling for AGX3B compute shaders with
     * pure, non-coherent load blocks: compare the final post-hoist, post-RA,
     * post-pack schedule at 32, 24, and 16 halves in flight, keeping a candidate
