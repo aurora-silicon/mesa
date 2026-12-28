@@ -3855,6 +3855,66 @@ test_e2e_agx3b_g15s_switch_norm_preserves_guard_chains(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_const_var_array_index_preserved(bool same_index)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, NULL,
+      same_index ? "tail_merge_same_const_arr_idx"
+                 : "tail_merge_diff_const_arr_idx");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = 64;
+   b.shader->info.mesh.max_primitives_out = 32;
+
+   nir_variable *out_var = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_array_type(glsl_vec4_type(), 64, 0),
+      "out_pos");
+   out_var->data.location = VARYING_SLOT_POS;
+
+   nir_def *ucond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *x = nir_u2f32(&b, nir_load_local_invocation_index(&b));
+
+   nir_push_if(&b, ucond);
+   {
+      nir_def *v = emit_alu_chain(&b, nir_fadd_imm(&b, x, 1.0f), 26,
+                                  nir_fp_fast_math);
+      nir_deref_instr *d = nir_build_deref_array_imm(
+         &b, nir_build_deref_var(&b, out_var), 0);
+      nir_store_deref(&b, d, nir_replicate(&b, v, 4), 0xf);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *v = emit_alu_chain(&b, nir_fadd_imm(&b, x, 2.0f), 26,
+                                  nir_fp_fast_math);
+      nir_deref_instr *d = nir_build_deref_array_imm(
+         &b, nir_build_deref_var(&b, out_var), same_index ? 0 : 1);
+      nir_store_deref(&b, d, nir_replicate(&b, v, 4), 0xf);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before const var array index test");
+   bool merged = agx_nir_opt_tail_merge_if(b.shader);
+   nir_validate_shader(b.shader, "after const var array index test");
+   CHECK(merged == same_index);
+
+   /* When indices differ, every array deref on out_var must stay direct. */
+   if (!same_index) {
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type == nir_deref_type_array)
+               CHECK(nir_src_is_const(d->arr.index));
+         }
+      }
+   }
+
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3914,6 +3974,8 @@ main(int argc, char **argv)
    test_tail_merge_alu_dag_failed_cone_rollback_and_idempotency();
    test_e2e_agx3b_g15s_small_switch_flattens_before_nesting();
    test_e2e_agx3b_g15s_switch_norm_preserves_guard_chains();
+   test_const_var_array_index_preserved(false);
+   test_const_var_array_index_preserved(true);
 
    glsl_type_singleton_decref();
 

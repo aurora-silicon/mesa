@@ -116,6 +116,7 @@ __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {
    g_fs2cs_flush_calls++;
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.pending_clear = false;
 }
 
 struct clear_fold_fixture {
@@ -562,6 +563,53 @@ check_positive_multi_rt_and_dont_care(void)
 }
 
 static void
+check_positive_secondary_contents(void)
+{
+   const VkRenderingFlags flag_cases[2] = {
+      VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
+      VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+         VK_RENDERING_CONTENTS_INLINE_BIT_KHR,
+   };
+   const VkClearAttachment clear_att = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .colorAttachment = 0,
+      .clearValue.color.float32 = {0.0f, 0.0f, 0.0f, 1.0f},
+   };
+   const VkClearRect full_rect = {
+      .rect = {{0, 0}, {64, 64}},
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(flag_cases); ++i) {
+      struct clear_fold_fixture f;
+      fixture_init(&f, AGX_CHIP_G15S, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH,
+                   1, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_UNDEFINED, true);
+      struct hk_rendering_state *render = &f.cmd->state.gfx.render;
+      render->flags |= flag_cases[i];
+
+      g_meta_clear_calls = 0;
+      g_fs2cs_flush_calls = 0;
+      hk_CmdClearAttachments(hk_cmd_buffer_to_handle(f.cmd), 1, &clear_att, 1,
+                             &full_rect);
+      CHECK(g_meta_clear_calls == 0);
+      CHECK(g_fs2cs_flush_calls == 0);
+      CHECK(!vk_command_buffer_has_error(&f.cmd->vk));
+      CHECK(f.cs->stats.cmds == 0);
+      CHECK(render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      CHECK(render->color_att[0].clear);
+      CHECK(f.cs->intra_pack.first_pass.att[0].load_op ==
+            VK_ATTACHMENT_LOAD_OP_CLEAR);
+      CHECK(f.cmd->render_pack.head_pass.att[0].load_op ==
+            VK_ATTACHMENT_LOAD_OP_CLEAR);
+      CHECK(hk_fs2cs_try_defer_draw(f.cmd, false, 4, 1, 0, 0, 0));
+      CHECK(f.cmd->state.fs2cs.pending);
+
+      fixture_destroy(&f);
+   }
+}
+
+static void
 check_negative_fail_closed(void)
 {
    const VkClearAttachment color_clear = {
@@ -636,8 +684,9 @@ check_negative_fail_closed(void)
       case 14: /* Suspending pass */
          render->flags |= VK_RENDERING_SUSPENDING_BIT;
          break;
-      case 15: /* Secondary contents flag */
-         render->flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      case 15: /* Secondary contents combined with suspending pass */
+         render->flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                          VK_RENDERING_SUSPENDING_BIT;
          break;
       case 16: /* Layered pass */
          render->layer_count = 2;
@@ -668,13 +717,23 @@ check_negative_fail_closed(void)
          abort();
       }
 
+      const bool expect_fs2cs_defer =
+         tc == 0 || tc == 1 || tc == 2 || tc == 12;
+
       g_meta_clear_calls = 0;
       g_fs2cs_flush_calls = 0;
       hk_CmdClearAttachments(hk_cmd_buffer_to_handle(f.cmd), 1, &att, 1, &rect);
-      if (g_meta_clear_calls != 1) {
-         fprintf(stderr, "negative tc=%u folded unexpectedly (meta=%u)\n", tc,
-                 g_meta_clear_calls);
-         abort();
+      if (expect_fs2cs_defer) {
+         CHECK(g_meta_clear_calls == 0);
+         CHECK(f.cmd->state.fs2cs.pending_clear);
+         CHECK(!f.cmd->state.fs2cs.pending);
+      } else {
+         if (g_meta_clear_calls != 1) {
+            fprintf(stderr, "negative tc=%u folded unexpectedly (meta=%u)\n", tc,
+                    g_meta_clear_calls);
+            abort();
+         }
+         CHECK(!f.cmd->state.fs2cs.pending_clear);
       }
       CHECK(g_fs2cs_flush_calls == (expect_fs2cs_flush ? 1u : 0u));
       CHECK(render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
@@ -688,6 +747,73 @@ check_negative_fail_closed(void)
    }
 }
 
+static void
+check_subrect_clear_deferral(void)
+{
+   struct clear_fold_fixture f;
+   fixture_init(&f, AGX_CHIP_G15S, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH,
+                1, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_UNDEFINED, true);
+   struct hk_rendering_state *render = &f.cmd->state.gfx.render;
+   struct vk_dynamic_graphics_state *dyn = &f.cmd->vk.dynamic_graphics_state;
+
+   const VkClearAttachment att = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .colorAttachment = 0,
+      .clearValue = {.color = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}}},
+   };
+   const VkClearRect sub_rect = {
+      .rect = {{4, 8}, {28, 40}},
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+
+   /* Subrect clear on compressed R8G8B8A8_SRGB LOAD_OP_LOAD does not fold
+    * into loadOp=CLEAR, but defers cleanly into FS2CS pending_clear. */
+   g_meta_clear_calls = 0;
+   g_fs2cs_flush_calls = 0;
+   hk_CmdClearAttachments(hk_cmd_buffer_to_handle(f.cmd), 1, &att, 1, &sub_rect);
+   CHECK(g_meta_clear_calls == 0);
+   CHECK(g_fs2cs_flush_calls == 0);
+   CHECK(f.cmd->state.fs2cs.pending_clear);
+   CHECK(!f.cmd->state.fs2cs.pending);
+   CHECK(f.cmd->state.fs2cs.pending_clear_x0 == 4 &&
+         f.cmd->state.fs2cs.pending_clear_y0 == 8 &&
+         f.cmd->state.fs2cs.pending_clear_x1 == 32 &&
+         f.cmd->state.fs2cs.pending_clear_y1 == 48);
+   CHECK(render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+
+   /* Blended 6-vertex TRIANGLE_LIST draw fuses directly with pending_clear. */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->cb.attachments[0].blend_enable = true;
+   dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA;
+   dyn->cb.attachments[0].dst_color_blend_factor =
+      VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+   dyn->cb.attachments[0].src_alpha_blend_factor = VK_BLEND_FACTOR_ONE;
+   dyn->cb.attachments[0].dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO;
+   CHECK(hk_fs2cs_try_defer_draw(f.cmd, false, 6, 1, 0, 0, 0));
+   CHECK(f.cmd->state.fs2cs.pending && f.cmd->state.fs2cs.pending_clear);
+
+   /* A second CmdClearAttachments flushes the pending clear+draw and emits
+    * meta clear cleanly. */
+   g_meta_clear_calls = 0;
+   g_fs2cs_flush_calls = 0;
+   hk_CmdClearAttachments(hk_cmd_buffer_to_handle(f.cmd), 1, &att, 1, &sub_rect);
+   CHECK(g_fs2cs_flush_calls == 1);
+   CHECK(g_meta_clear_calls == 1);
+   CHECK(!f.cmd->state.fs2cs.pending && !f.cmd->state.fs2cs.pending_clear);
+
+   /* LOAD_OP_CLEAR refuses subrect clear deferral (keeps pass clear intact). */
+   render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   g_meta_clear_calls = 0;
+   g_fs2cs_flush_calls = 0;
+   hk_CmdClearAttachments(hk_cmd_buffer_to_handle(f.cmd), 1, &att, 1, &sub_rect);
+   CHECK(g_fs2cs_flush_calls == 0);
+   CHECK(g_meta_clear_calls == 1);
+   CHECK(!f.cmd->state.fs2cs.pending_clear);
+
+   fixture_destroy(&f);
+}
+
 int
 main(void)
 {
@@ -699,7 +825,9 @@ main(void)
    check_positive_fold_and_fs2cs(AGX_CHIP_G17G, 0, false);
    check_positive_fold_and_fs2cs(AGX_CHIP_G13G, 0, false);
    check_positive_multi_rt_and_dont_care();
+   check_positive_secondary_contents();
    check_negative_fail_closed();
+   check_subrect_clear_deferral();
    glsl_type_singleton_decref();
    puts("hk_clear_attachments_fold: all positive and fail-closed checks passed");
    return 0;

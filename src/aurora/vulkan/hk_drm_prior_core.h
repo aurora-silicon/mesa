@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "../lib/agx_drm_g18_staged.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/macros.h"
 
@@ -125,10 +126,18 @@ hk_drm_rebase_prior(struct drm_asahi_cmd_header *h, void *payload,
        (r->legacy.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES)) {
       /* Both tiling prefixes are rebased like the header's. The prefix block
        * ends the payload: M5's form puts it after the priors, G17P's staged
-       * render (drm_asahi_cmd_render_staged) after the ray-query stages. */
-      if (h->size != sizeof(struct drm_asahi_cmd_render_with_stage_prefixes) &&
-          h->size != sizeof(struct drm_asahi_cmd_render_staged))
+       * render (drm_asahi_cmd_render_staged) after the ray-query stages, and
+       * G18's staged scratch render (agx_drm_cmd_render_g18_staged) after the
+       * G18 render resources suffix. */
+      const bool g18_staged =
+         (r->legacy.flags & DRM_ASAHI_RENDER_G18_RESOURCES) != 0;
+      if (g18_staged) {
+         if (h->size != sizeof(struct agx_drm_cmd_render_g18_staged))
+            return false;
+      } else if (h->size != sizeof(struct drm_asahi_cmd_render_with_stage_prefixes) &&
+                 h->size != sizeof(struct drm_asahi_cmd_render_staged)) {
          return false;
+      }
       stage_prefixes_dst =
          (uint8_t *)payload + h->size - sizeof(stage_prefixes);
       memcpy(&stage_prefixes, stage_prefixes_dst, sizeof(stage_prefixes));

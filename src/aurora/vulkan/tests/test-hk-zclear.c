@@ -817,6 +817,202 @@ test_split_depth_stencil_and_uncompressed(void)
    cb0.zclear.pass_depth = 0;
 }
 
+static void
+test_cross_cb_layout_hidden_and_guards(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+   f.dev.image_va_alias_gen = 11;
+   f.img.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   f.img.planes[0].layout.tiling = AIL_TILING_TWIDDLED;
+   f.img.planes[0].layout.level_offsets_B[0] = 0;
+   f.img.planes[0].layout.level_offsets_B[1] =
+      f.img.planes[0].layout.layer_stride_B;
+   f.img.va_bind_tracked = true;
+   f.img.has_va_alias = 0;
+
+   /* Overlapping shader-reachable binding on f.mem so a non-hidden clear
+    * fails after any compute shader, isolating layout_hidden behavior. */
+   hk_device_memory_note_binding(&f.mem, 0, f.img.planes[0].layout.size_B,
+                                 false);
+
+   const VkClearDepthStencilValue clear_ds = {.depth = 0.25f, .stencil = 0};
+   struct hk_cmd_buffer cb0, cb1, cb2;
+   struct hk_cs p1;
+   VkRenderingAttachmentInfo z_att;
+
+   /* (a) Cross-CB layout_hidden: CB0 clears hidden, CB1 runs compute shader
+    * with NO exposing barrier, CB1 renders layer 0 -> starts AND sets
+    * hidden_intact so m5_shader_writes_memory is bypassed. */
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   hk_zclear_note_clear_aspect_ex(&cb0, &f.img, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &clear_ds, false, true, false,
+                                  f.dev.image_va_alias_gen, true);
+   hk_zclear_write_shader(&cb1);
+   VkRenderingInfo info =
+      make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   hk_zclear_begin_rendering(&cb1, &info);
+   attach_vdm_pass(&cb1, &p1, &f, 0);
+   cb1.zclear.pass_depth--;
+
+   struct vk_command_buffer *sub2[2] = {&cb0.vk, &cb1.vk};
+   hk_zclear_resolve(&f.dev, sub2, 2, true);
+   assert(p1.zclear.depth.start_from_value && p1.zclear.depth.hidden_intact);
+   assert(hk_zclear_stream_starts_depth(&p1));
+   p1.m5_shader_writes_memory = true;
+   assert(hk_zclear_stream_starts_depth(&p1));
+
+   /* zclear_continued_ok permits continued pass while raw m5_continued_pass
+    * rejects it. */
+   p1.m5_continued_pass = true;
+   p1.zclear_continued_ok = false;
+   assert(!hk_zclear_stream_starts_depth(&p1));
+   p1.zclear_continued_ok = true;
+   assert(hk_zclear_stream_starts_depth(&p1));
+   p1.m5_continued_pass = false;
+   p1.zclear_continued_ok = false;
+
+   /* Re-resolving after dev.image_va_alias_gen++ must reject cross-CB hidden. */
+   p_atomic_inc(&f.dev.image_va_alias_gen);
+   hk_zclear_resolve(&f.dev, sub2, 2, true);
+   assert(!p1.zclear.depth.start_from_value && !p1.zclear.depth.hidden_intact);
+   assert(!hk_zclear_stream_starts_depth(&p1));
+
+   /* (b) Exposing barrier in CB1 (-> GENERAL) before shader -> rejected. */
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   hk_zclear_note_clear_aspect_ex(&cb0, &f.img, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &clear_ds, false, true, false,
+                                  f.dev.image_va_alias_gen, true);
+   {
+      VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&f.img),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .levelCount = 1,
+            .layerCount = 4,
+         },
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      hk_cclear_note_barrier(&cb1, &dep);
+   }
+   hk_zclear_write_shader(&cb1);
+   hk_zclear_begin_rendering(&cb1, &info);
+   attach_vdm_pass(&cb1, &p1, &f, 0);
+   cb1.zclear.pass_depth--;
+   hk_zclear_resolve(&f.dev, sub2, 2, true);
+   assert(!p1.zclear.depth.start_from_value);
+   assert(!hk_zclear_stream_starts_depth(&p1));
+
+   /* (c) GENERAL attachment layout on CB1 -> rejected after shader. */
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   hk_zclear_note_clear_aspect_ex(&cb0, &f.img, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &clear_ds, false, true, false,
+                                  f.dev.image_va_alias_gen, true);
+   hk_zclear_write_shader(&cb1);
+   VkRenderingInfo gen_info =
+      make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   z_att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+   hk_zclear_begin_rendering(&cb1, &gen_info);
+   attach_vdm_pass(&cb1, &p1, &f, 0);
+   cb1.zclear.pass_depth--;
+   hk_zclear_resolve(&f.dev, sub2, 2, true);
+   assert(!p1.zclear.depth.start_from_value);
+
+   /* (d) 3-CB chain: intermediate CB1 exposing barrier invalidates CB2. */
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   init_cmd(&cb2, &f.dev, true);
+   hk_zclear_note_clear_aspect_ex(&cb0, &f.img, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &clear_ds, false, true, false,
+                                  f.dev.image_va_alias_gen, true);
+   {
+      VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&f.img),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .levelCount = 1,
+            .layerCount = 4,
+         },
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      hk_cclear_note_barrier(&cb1, &dep);
+   }
+   hk_zclear_write_shader(&cb2);
+   info = make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   hk_zclear_begin_rendering(&cb2, &info);
+   attach_vdm_pass(&cb2, &p1, &f, 0);
+   cb2.zclear.pass_depth--;
+   struct vk_command_buffer *sub3[3] = {&cb0.vk, &cb1.vk, &cb2.vk};
+   hk_zclear_resolve(&f.dev, sub3, 3, true);
+   assert(!p1.zclear.depth.start_from_value);
+
+   /* (e) Non-hidden clear (layout_hidden=false, no shader) starts with
+    * hidden_intact=false so m5_shader_writes_memory blocks starting. */
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   hk_zclear_note_clear_aspect_ex(&cb0, &f.img, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &clear_ds, false, false, false, 0, false);
+   info = make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   hk_zclear_begin_rendering(&cb1, &info);
+   attach_vdm_pass(&cb1, &p1, &f, 0);
+   cb1.zclear.pass_depth--;
+   hk_zclear_resolve(&f.dev, sub2, 2, true);
+   assert(p1.zclear.depth.start_from_value && !p1.zclear.depth.hidden_intact);
+   assert(hk_zclear_stream_starts_depth(&p1));
+   p1.m5_shader_writes_memory = true;
+   assert(!hk_zclear_stream_starts_depth(&p1));
+
+   /* (f) mip_levels > 1 tracks mip-0 only and rejects mip-1 views. */
+   f.img.vk.mip_levels = 2;
+   f.img.planes[0].layout.levels = 2;
+   f.img.planes[0].layout.level_offsets_B[0] = 0;
+   f.img.planes[0].layout.level_offsets_B[1] = UINT64_C(0x1800000);
+   f.img.planes[0].layout.level_offsets_B[2] =
+      f.img.planes[0].layout.layer_stride_B;
+   f.img.planes[0].layout.level_offsets_compressed_B[0] = 0;
+   f.img.planes[0].layout.level_offsets_compressed_B[1] = UINT64_C(0x60000);
+   f.img.planes[0].layout.level_offsets_compressed_B[2] =
+      f.img.planes[0].layout.compression_layer_stride_B;
+
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   hk_zclear_note_clear_aspect_ex(&cb0, &f.img, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                  &clear_ds, false, true, false,
+                                  f.dev.image_va_alias_gen, true);
+   info = make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   hk_zclear_begin_rendering(&cb1, &info);
+   attach_vdm_pass(&cb1, &p1, &f, 0);
+   cb1.zclear.pass_depth--;
+   hk_zclear_resolve(&f.dev, sub2, 2, true);
+   assert(hk_zclear_stream_starts_depth(&p1));
+
+   struct hk_image_view mip1_view = f.views[0];
+   mip1_view.vk.base_mip_level = 1;
+   init_cmd(&cb1, &f.dev, true);
+   VkRenderingInfo mip1_info =
+      make_depth_rendering_info(&z_att, &mip1_view, 2048, 2048);
+   hk_zclear_begin_rendering(&cb1, &mip1_info);
+   assert(cb1.zclear.pending.depth.use == HK_ZCLEAR_USE_NONE);
+   cb1.zclear.pass_depth--;
+}
+
 int
 main(void)
 {
@@ -827,6 +1023,7 @@ main(void)
    test_set_guards_events_duplicates_and_sparse();
    test_non_qualifying_render_passes_rejected();
    test_split_depth_stencil_and_uncompressed();
+   test_cross_cb_layout_hidden_and_guards();
    printf("test-hk-zclear: PASS\n");
    return 0;
 }

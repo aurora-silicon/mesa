@@ -35,11 +35,20 @@
 static const uint32_t plan_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan.spv.h"
 };
+static const uint32_t plan_batched_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_batched.spv.h"
+};
 static const uint32_t plan_pairs_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_pairs.spv.h"
 };
+static const uint32_t plan_pairs_batched_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_pairs_batched.spv.h"
+};
 static const uint32_t plan_collapse_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_collapse.spv.h"
+};
+static const uint32_t plan_collapse_batched_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_collapse_batched.spv.h"
 };
 static const uint32_t plan_fused_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_fused.spv.h"
@@ -109,6 +118,9 @@ enum planner {
    PLAN,
    PLAN_PAIRS,
    PLAN_COLLAPSE,
+   PLAN_BATCHED,
+   PLAN_PAIRS_BATCHED,
+   PLAN_COLLAPSE_BATCHED,
    PLAN_FUSED, /* binary collapse, whatever the build's flags */
    PLAN_FUSED_AREA,
    PLAN_FUSED_PAIRS,
@@ -429,10 +441,17 @@ init(struct context *ctx)
    };
    VK_OK(vkCreatePipelineLayout(ctx->device, &linfo, NULL, &ctx->layout));
    ctx->plan[PLAN] = make_pipeline(ctx, plan_spv, sizeof(plan_spv));
+   ctx->plan[PLAN_BATCHED] =
+      make_pipeline(ctx, plan_batched_spv, sizeof(plan_batched_spv));
    ctx->plan[PLAN_PAIRS] =
       make_pipeline(ctx, plan_pairs_spv, sizeof(plan_pairs_spv));
+   ctx->plan[PLAN_PAIRS_BATCHED] =
+      make_pipeline(ctx, plan_pairs_batched_spv, sizeof(plan_pairs_batched_spv));
    ctx->plan[PLAN_COLLAPSE] =
       make_pipeline(ctx, plan_collapse_spv, sizeof(plan_collapse_spv));
+   ctx->plan[PLAN_COLLAPSE_BATCHED] =
+      make_pipeline(ctx, plan_collapse_batched_spv,
+                    sizeof(plan_collapse_batched_spv));
    ctx->plan[PLAN_FUSED] =
       make_pipeline(ctx, plan_fused_spv, sizeof(plan_fused_spv));
    ctx->plan[PLAN_FUSED_AREA] =
@@ -675,9 +694,9 @@ write_box(struct tree *t, uint32_t id)
 }
 
 static void
-make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
-             enum shape shape, enum bounds_mode bounds, enum opacity opacity,
-             uint32_t leaves, uint32_t active)
+make_tree_in_arena(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
+                   enum shape shape, enum bounds_mode bounds,
+                   enum opacity opacity, uint32_t leaves, uint32_t active)
 {
    struct hk_agx3_as_layout layout;
    assert(active && active <= leaves && hk_agx3_as_layout_init(leaves, &layout));
@@ -686,7 +705,6 @@ make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
       .leaves = leaves, .active = active,
       .node_bound = layout.node_bound, .slot_bound = layout.slot_bound,
    };
-   ctx->used = 0;
    t->nodes = calloc(layout.node_bound, sizeof(*t->nodes));
    t->numbers = calloc(leaves, sizeof(*t->numbers));
    assert(t->nodes && t->numbers);
@@ -726,6 +744,15 @@ make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
       write_box(t, leaves + i);
    t->header_map->active_leaf_count = active;
    t->header_map->ir_internal_node_count = internals;
+}
+
+static void
+make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
+             enum shape shape, enum bounds_mode bounds, enum opacity opacity,
+             uint32_t leaves, uint32_t active)
+{
+   ctx->used = 0;
+   make_tree_in_arena(ctx, t, type, shape, bounds, opacity, leaves, active);
 }
 
 static void
@@ -893,7 +920,8 @@ plan_by_area(enum planner planner, uint32_t flags)
 static bool
 has_pairs(enum planner planner)
 {
-   return planner == PLAN_PAIRS || planner == PLAN_FUSED_PAIRS;
+   return planner == PLAN_PAIRS || planner == PLAN_PAIRS_BATCHED ||
+          planner == PLAN_FUSED_PAIRS;
 }
 
 /* The planner of a small build without pairs. */
@@ -996,10 +1024,10 @@ run(struct context *ctx, struct plan *p)
    submit(ctx);
 }
 
-/* Plan the tree into scratch full of garbage, as a build's is. */
+/* Allocate scratch full of garbage for planning `t`, as a build's is. */
 static struct plan
-plan_tree(struct context *ctx, const struct tree *t, enum planner planner,
-          uint32_t flags)
+prepare_plan(struct context *ctx, const struct tree *t, enum planner planner,
+             uint32_t flags)
 {
    struct plan p = {
       .planner = planner,
@@ -1028,6 +1056,14 @@ plan_tree(struct context *ctx, const struct tree *t, enum planner planner,
    memset(p.jobs, 0xdd, jobs);
    memset(p.envelope, 0xbb, sizeof(*p.envelope));
    memset(p.state, 0xaa, HK_AGX3_M5_PLAN_TAIL_B);
+   return p;
+}
+
+static struct plan
+plan_tree(struct context *ctx, const struct tree *t, enum planner planner,
+          uint32_t flags)
+{
+   struct plan p = prepare_plan(ctx, t, planner, flags);
    run(ctx, &p);
    return p;
 }
@@ -1089,56 +1125,53 @@ check_job(const struct tree *t, struct plan *p, uint32_t id, uint32_t j)
 }
 
 static void
-check_plan(struct context *ctx, const struct tree *t, enum planner planner,
-           uint32_t flags)
+verify_plan(const struct tree *t, struct plan *p)
 {
-   const size_t mark = ctx->used;
-   struct plan p = plan_tree(ctx, t, planner, flags);
-   const uint32_t jobs = p.state->job_count;
-   assert(p.state->error == 0);
+   const uint32_t jobs = p->state->job_count;
+   assert(p->state->error == 0);
    assert(jobs && jobs <= t->node_bound);
-   p.slot_used = calloc(t->slot_bound, sizeof(*p.slot_used));
-   p.slot_job = malloc(t->slot_bound * sizeof(*p.slot_job));
-   assert(p.slot_used && p.slot_job);
-   memset(p.slot_job, 0xff, t->slot_bound * sizeof(*p.slot_job));
+   p->slot_used = calloc(t->slot_bound, sizeof(*p->slot_used));
+   p->slot_job = malloc(t->slot_bound * sizeof(*p->slot_job));
+   assert(p->slot_used && p->slot_job);
+   memset(p->slot_job, 0xff, t->slot_bound * sizeof(*p->slot_job));
    for (uint32_t j = 0; j < jobs; ++j) {
-      assert(p.jobs[j].root_slot < t->slot_bound);
-      assert(p.slot_job[p.jobs[j].root_slot] == NONE);
-      p.slot_job[p.jobs[j].root_slot] = j;
+      assert(p->jobs[j].root_slot < t->slot_bound);
+      assert(p->slot_job[p->jobs[j].root_slot] == NONE);
+      p->slot_job[p->jobs[j].root_slot] = j;
    }
 
    const uint32_t root = root_id(t);
-   const uint32_t depth = check_job(t, &p, root, p.slot_job[0]);
-   assert(p.visited == jobs);
-   assert(p.state->next_slot == 3 + p.slots);
-   assert(p.state->depth == depth);
-   assert(p.state->groups_y == 1 && p.state->groups_z == 1);
-   assert(p.state->saved_offsets == 0 && p.state->saved_positions == 0);
+   const uint32_t depth = check_job(t, p, root, p->slot_job[0]);
+   assert(p->visited == jobs);
+   assert(p->state->next_slot == 3 + p->slots);
+   assert(p->state->depth == depth);
+   assert(p->state->groups_y == 1 && p->state->groups_z == 1);
+   assert(p->state->saved_offsets == 0 && p->state->saved_positions == 0);
    const uint32_t *dispatch =
-      (const uint32_t *)((const uint8_t *)p.state + HK_AGX3_PLAN_ENCODE_DISPATCH);
+      (const uint32_t *)((const uint8_t *)p->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
    assert(dispatch[0] ==
           (jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1) / HK_AGX3_NODE_JOBS_PER_GROUP);
    assert(dispatch[1] == 1 && dispatch[2] == 1);
 
-   const struct hk_agx3_envelope_job *e = p.envelope;
+   const struct hk_agx3_envelope_job *e = p->envelope;
    assert(e->bounds == t->ir + node_offset(t, root));
-   assert(e->output_bvh == IMAGE_ADDRESS && e->end_slot == p.state->next_slot);
+   assert(e->output_bvh == IMAGE_ADDRESS && e->end_slot == p->state->next_slot);
    assert(e->primitive_count == t->active && e->node_count == jobs);
    assert(e->depth == depth && e->opaque_build_word == 0);
    assert(e->resource_id == 7 && e->geometry_type == t->type);
    assert(e->leaf_bound == t->leaves);
 
-   if (plan_by_area(planner, flags) && t->bounds != BOUNDS_UNDEFINED) {
+   if (plan_by_area(p->planner, p->flags) && t->bounds != BOUNDS_UNDEFINED) {
       const double best = reference_cost(t);
-      assert(fabs(p.cost - best) <= best * 1e-5 + 1e-6);
+      assert(fabs(p->cost - best) <= best * 1e-5 + 1e-6);
       if (t->bounds == BOUNDS_POINT) {
-         assert(best == 0.0 && p.cost == 0.0);
+         assert(best == 0.0 && p->cost == 0.0);
          if (t->shape == BALANCED)
             assert(depth <= util_logbase2_ceil(t->active) / 2 + 1);
       }
    }
 
-   if (flags & UPDATE) {
+   if (p->flags & UPDATE) {
       uint32_t *parent = malloc(t->node_bound * sizeof(*parent)), planned = 0;
       assert(parent);
       memset(parent, 0xff, t->node_bound * sizeof(*parent));
@@ -1147,15 +1180,182 @@ check_plan(struct context *ctx, const struct tree *t, enum planner planner,
             if (t->nodes[t->leaves + i].child[c] != NONE)
                parent[t->nodes[t->leaves + i].child[c]] = t->leaves + i;
       for (uint32_t i = 0; i < t->node_bound; ++i) {
-         assert(p.nodes[i].parent == parent[i]);
-         planned += p.nodes[i].job != NONE;
+         assert(p->nodes[i].parent == parent[i]);
+         planned += p->nodes[i].job != NONE;
       }
       assert(planned == jobs);
       free(parent);
    }
-   free(p.slot_used);
-   free(p.slot_job);
+   free(p->slot_used);
+   free(p->slot_job);
+}
+
+static void
+check_plan(struct context *ctx, const struct tree *t, enum planner planner,
+           uint32_t flags)
+{
+   const size_t mark = ctx->used;
+   struct plan p = plan_tree(ctx, t, planner, flags);
+   verify_plan(t, &p);
    ctx->used = mark;
+}
+
+static uint32_t
+m5_plan_phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
+{
+   if (phase == 4)
+      return 1;
+   if (phase == HK_AGX3_PLAN_COLLAPSE) {
+      if (!HK_AGX3_PLAN_BY_AREA(args->build_flags))
+         return 0;
+      return args->node_bound > args->leaf_bound
+                ? args->node_bound - args->leaf_bound
+                : 1;
+   }
+   if (phase == 1 || phase == 2)
+      return args->node_bound > args->leaf_bound
+                ? args->node_bound - args->leaf_bound
+                : 1;
+   return args->node_bound;
+}
+
+static void
+run_batched_plans(struct context *ctx, enum planner planner,
+                  const struct tree *trees, struct plan *plans, uint32_t count)
+{
+   static const uint32_t phases[] = {0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4};
+   struct hk_agx3_plan_batch_args push = {.count = count};
+   struct hk_agx3_plan_args *tasks =
+      alloc_arena(ctx, count * sizeof(*tasks), 8, &push.tasks);
+   for (uint32_t i = 0; i < count; ++i)
+      tasks[i] = plans[i].args;
+
+   uint64_t ends_gpu[ARRAY_SIZE(phases)] = {0};
+   uint32_t groups[ARRAY_SIZE(phases)] = {0};
+   for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+      uint32_t *ends = alloc_arena(ctx, count * sizeof(*ends), 4, &ends_gpu[p]);
+      for (uint32_t i = 0; i < count; ++i) {
+         const uint32_t th = m5_plan_phase_threads(&plans[i].args, phases[p]);
+         groups[p] += th ? (th + 63u) / 64u : 0u;
+         ends[i] = groups[p];
+      }
+   }
+
+   begin(ctx, ctx->plan[planner]);
+   const VkMemoryBarrier barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_HOST_READ_BIT,
+   };
+   for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+      if (!groups[p])
+         continue;
+      VkPipeline pipe = phases[p] == HK_AGX3_PLAN_COLLAPSE
+                           ? ctx->plan[PLAN_COLLAPSE_BATCHED]
+                           : ctx->plan[planner];
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      push.phase = phases[p];
+      push.group_ends = ends_gpu[p];
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, groups[p], 1, 1);
+      vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                              VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 1, &barrier, 0, NULL, 0, NULL);
+   }
+   submit(ctx);
+
+   for (uint32_t i = 0; i < count; ++i)
+      verify_plan(&trees[i], &plans[i]);
+}
+
+/* Verify batched multi-phase M5 planning (PLAN_BATCHED, PLAN_PAIRS_BATCHED,
+ * and PLAN_COLLAPSE_BATCHED), including mixed SAH-by-area and FAST_BUILD
+ * tasks in the same batch where COLLAPSE assigns zero workgroups to the
+ * non-area tasks. */
+static void
+check_batched_plans(struct context *ctx)
+{
+   /* 1. Heterogeneous unpaired batch: mixed geometry types, flags, and sizes,
+    * mixing SAH-by-area and FAST_BUILD (0-group tasks in COLLAPSE). */
+   {
+      static const struct {
+         VkGeometryTypeKHR type;
+         enum shape shape;
+         enum opacity opacity;
+         uint32_t leaves, active, flags;
+      } specs[] = {
+         {TRIANGLES, RANDOM, OPAQUE, 512, 512, 0},
+         {TRIANGLES, BALANCED, MIXED, 400, 350, FAST_BUILD},
+         {TRIANGLES, SKEWED, OPAQUE, 385, 385, UPDATE},
+         {AABBS, RANDOM, OPAQUE, 450, 400, UPDATE | FAST_BUILD},
+         {INSTANCES, RANDOM, OPAQUE, 700, 650, 0},
+         {INSTANCES, BALANCED, OPAQUE, 400, 400, FAST_BUILD},
+      };
+      const uint32_t n = ARRAY_SIZE(specs);
+      struct tree trees[ARRAY_SIZE(specs)];
+      struct plan plans[ARRAY_SIZE(specs)];
+      ctx->used = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+         make_tree_in_arena(ctx, &trees[i], specs[i].type, specs[i].shape,
+                            BOUNDS_NORMAL, specs[i].opacity, specs[i].leaves,
+                            specs[i].active);
+         plans[i] = prepare_plan(ctx, &trees[i], PLAN_BATCHED, specs[i].flags);
+      }
+      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, n);
+      for (uint32_t i = 0; i < n; ++i)
+         free_tree(&trees[i]);
+   }
+
+   /* 2. Pure FAST_BUILD batch: skips COLLAPSE completely (5 dispatches). */
+   {
+      const uint32_t n = 3;
+      struct tree trees[3];
+      struct plan plans[3];
+      ctx->used = 0;
+      make_tree_in_arena(ctx, &trees[0], TRIANGLES, RANDOM, BOUNDS_NORMAL,
+                         OPAQUE, 420, 420);
+      make_tree_in_arena(ctx, &trees[1], INSTANCES, BALANCED, BOUNDS_NORMAL,
+                         OPAQUE, 500, 480);
+      make_tree_in_arena(ctx, &trees[2], AABBS, SKEWED, BOUNDS_NORMAL,
+                         OPAQUE, 390, 390);
+      for (uint32_t i = 0; i < n; ++i)
+         plans[i] = prepare_plan(ctx, &trees[i], PLAN_BATCHED,
+                                 FAST_BUILD | (i == 1 ? UPDATE : 0));
+      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, n);
+      for (uint32_t i = 0; i < n; ++i)
+         free_tree(&trees[i]);
+   }
+
+   /* 3. Paired triangle batch (PLAN_PAIRS_BATCHED + PLAN_COLLAPSE_BATCHED). */
+   {
+      static const struct {
+         enum shape shape;
+         enum opacity opacity;
+         uint32_t leaves, active;
+      } specs[] = {
+         {BALANCED, OPAQUE, 400, 400},
+         {RANDOM, MIXED, 512, 460},
+         {SKEWED, UNHINTED, 385, 385},
+         {RANDOM, OPAQUE, 700, 700},
+      };
+      const uint32_t n = ARRAY_SIZE(specs);
+      struct tree trees[ARRAY_SIZE(specs)];
+      struct plan plans[ARRAY_SIZE(specs)];
+      ctx->used = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+         make_tree_in_arena(ctx, &trees[i], TRIANGLES, specs[i].shape,
+                            BOUNDS_NORMAL, specs[i].opacity, specs[i].leaves,
+                            specs[i].active);
+         pair_records(&trees[i], root_id(&trees[i]));
+         plans[i] = prepare_plan(ctx, &trees[i], PLAN_PAIRS_BATCHED, 0);
+      }
+      run_batched_plans(ctx, PLAN_PAIRS_BATCHED, trees, plans, n);
+      for (uint32_t i = 0; i < n; ++i)
+         free_tree(&trees[i]);
+   }
 }
 
 static void
@@ -3883,6 +4083,9 @@ main(void)
    check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 10000, 9500);
    check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 20000, 19000);
    check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 36000, 36000);
+
+   /* Batched multi-phase M5 planning (unpaired, pure FAST_BUILD, and paired). */
+   check_batched_plans(&ctx);
 
    /* Degenerate bounds (zero-area points and INF/NaN) across fused and
     * multi-phase builds, triangles (paired/unpaired) and instances. */

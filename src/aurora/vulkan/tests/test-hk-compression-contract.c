@@ -2376,6 +2376,129 @@ main(void)
    }
    pdev->dev.params.features = 0;
 
+   /* Multi-die GPUs keep storage images uncompressed so coherent storage
+    * accesses can address texels directly in device memory, while keeping
+    * non-storage color attachments compressed. */
+   {
+      pdev->dev.chip = AGX_CHIP_G17D;
+      pdev->dev.debug = 0;
+      pdev->dev.params.features = 0;
+      pdev->dev.params.num_dies = 2;
+
+      struct hk_instance instance = {0};
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      pdev->vk.instance = &instance.vk;
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      assert(dev);
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      VkDevice device = hk_device_to_handle(dev);
+
+      VkImageCreateInfo storage_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R16_SFLOAT,
+         .extent = { 64, 64, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      VkImage storage_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &storage_info, NULL, &storage_img) ==
+             VK_SUCCESS);
+      assert(!hk_image_from_handle(storage_img)->planes[0].layout.compressed);
+      hk_DestroyImage(device, storage_img, NULL);
+
+      /* Mutable 4-byte storage images can be viewed as R32_UINT, so they stay
+       * uncompressed on multi-die GPUs. */
+      VkImageCreateInfo mutable_storage_info = storage_info;
+      mutable_storage_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+      mutable_storage_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      VkImage mutable_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &mutable_storage_info, NULL,
+                            &mutable_img) == VK_SUCCESS);
+      assert(!hk_image_from_handle(mutable_img)->planes[0].layout.compressed);
+      hk_DestroyImage(device, mutable_img, NULL);
+
+      /* Non-mutable storage images whose format never takes the coherent memory
+       * path (e.g. R8G8B8A8_UNORM, B10G11R11_UFLOAT_PACK32) keep compression. */
+      VkImageCreateInfo rgba8_storage_info = storage_info;
+      rgba8_storage_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+      VkImage rgba8_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &rgba8_storage_info, NULL, &rgba8_img) ==
+             VK_SUCCESS);
+      assert(hk_image_from_handle(rgba8_img)->planes[0].layout.compressed);
+      hk_DestroyImage(device, rgba8_img, NULL);
+
+      VkImageCreateInfo r11g11b10_storage_info = storage_info;
+      r11g11b10_storage_info.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      VkImage r11g11b10_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &r11g11b10_storage_info, NULL,
+                            &r11g11b10_img) == VK_SUCCESS);
+      assert(hk_image_from_handle(r11g11b10_img)->planes[0].layout.compressed);
+      hk_DestroyImage(device, r11g11b10_img, NULL);
+
+      /* Mutable storage images with a format list excluding memory-path formats
+       * (such as typeless RGBA8 UNORM/SRGB) keep compression; listing R32_UINT
+       * disables it. */
+      const VkFormat rgba8_views[] = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R8G8B8A8_SRGB,
+      };
+      VkImageFormatListCreateInfo rgba8_list = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = ARRAY_SIZE(rgba8_views),
+         .pViewFormats = rgba8_views,
+      };
+      VkImageCreateInfo list_ok_info = mutable_storage_info;
+      list_ok_info.pNext = &rgba8_list;
+      VkImage list_ok_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &list_ok_info, NULL, &list_ok_img) ==
+             VK_SUCCESS);
+      assert(hk_image_from_handle(list_ok_img)->planes[0].layout.compressed);
+      hk_DestroyImage(device, list_ok_img, NULL);
+
+      const VkFormat r32_views[] = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R32_UINT,
+      };
+      VkImageFormatListCreateInfo r32_list = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = ARRAY_SIZE(r32_views),
+         .pViewFormats = r32_views,
+      };
+      VkImageCreateInfo list_coh_info = mutable_storage_info;
+      list_coh_info.pNext = &r32_list;
+      VkImage list_coh_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &list_coh_info, NULL, &list_coh_img) ==
+             VK_SUCCESS);
+      assert(!hk_image_from_handle(list_coh_img)->planes[0].layout.compressed);
+      hk_DestroyImage(device, list_coh_img, NULL);
+
+      VkImageCreateInfo color_info = storage_info;
+      color_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+      color_info.usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      VkImage color_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &color_info, NULL, &color_img) ==
+             VK_SUCCESS);
+      assert(hk_image_from_handle(color_img)->planes[0].layout.compressed);
+      hk_DestroyImage(device, color_img, NULL);
+
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      pdev->vk.instance = NULL;
+      free(dev);
+      pdev->dev.params.num_dies = 0;
+   }
+
    check_image_view_usage_gated_descs(pdev);
 
    free(pdev);

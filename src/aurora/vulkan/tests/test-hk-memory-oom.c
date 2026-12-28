@@ -1732,13 +1732,72 @@ main(void)
       assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
    }
 
-   /* (e) Coexistence with a host-pointer import promotes in both orders and
-    *     drops cleanly when either side is freed. */
+   /* (e) Coexistence with a PRIVATE_ANON host-pointer import stays unpromoted
+    *     (anonymous private pages cannot back a dma-buf), while coexistence
+    *     with a memfd host import promotes in both orders and drops cleanly
+    *     when either side is freed (even while PRIVATE_ANON remains live). */
    {
       VkDeviceMemory fd_mem_h = VK_NULL_HANDLE;
+      VkDeviceMemory hm_memfd = VK_NULL_HANDLE;
+      const int mfd = memfd_create("hk-scoped-fd-test", MFD_CLOEXEC);
+      assert(mfd >= 0);
+      assert(ftruncate(mfd, host_sz) == 0);
+      void *memfd_a =
+         mmap(NULL, host_sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+      assert(memfd_a != MAP_FAILED);
+
       passing = 32;
       assert(alloc_host(dev, priv_a, host_sz, &hm0) == VK_SUCCESS);
-      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
+      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev) &&
+             dev->host_alias.fd_aliasable_host_imports == 0);
+
+      import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      assert(import_info.fd >= 0);
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc,
+                               &allocator, &fd_mem_h) == VK_SUCCESS);
+      assert(dev->host_alias.scoped_fd_live == 1 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+
+      /* Adding a read-only regular file host import while scoped_fd_live > 0
+       * also stays unpromoted (ro_file_ok). */
+      char ro_path[] = "/tmp/hk-scoped-fd-ro-XXXXXX";
+      const int ro_fd = mkstemp(ro_path);
+      assert(ro_fd >= 0);
+      unlink(ro_path);
+      assert(ftruncate(ro_fd, host_sz) == 0);
+      void *ro_file_a =
+         mmap(NULL, host_sz, PROT_READ, MAP_PRIVATE, ro_fd, 0);
+      assert(ro_file_a != MAP_FAILED);
+      VkDeviceMemory hm_ro = VK_NULL_HANDLE;
+      instance->drirc.misc.host_memory_import_read_only = true;
+      assert(alloc_host(dev, ro_file_a, host_sz, &hm_ro) == VK_SUCCESS);
+      instance->drirc.misc.host_memory_import_read_only = false;
+      assert(dev->host_alias.fd_aliasable_host_imports == 0 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+      hk_FreeMemory(hk_device_to_handle(dev), hm_ro, &allocator);
+      munmap(ro_file_a, host_sz);
+      close(ro_fd);
+
+      /* Adding a memfd host import while scoped_fd_live > 0 promotes. */
+      assert(alloc_host(dev, memfd_a, host_sz, &hm_memfd) == VK_SUCCESS);
+      assert(dev->host_alias.fd_aliasable_host_imports == 1 &&
+             dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
+             hk_cdm_alias_scope(dev));
+
+      /* Freeing the memfd drops fd_host_promoted even while priv_a lives. */
+      hk_FreeMemory(hk_device_to_handle(dev), hm_memfd, &allocator);
+      assert(dev->host_alias.scoped_fd_live == 1 &&
+             dev->host_alias.fd_aliasable_host_imports == 0 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+
+      /* Reverse order: memfd live before scoped fd allocation also promotes. */
+      hk_FreeMemory(hk_device_to_handle(dev), fd_mem_h, &allocator);
+      assert(alloc_host(dev, memfd_a, host_sz, &hm_memfd) == VK_SUCCESS);
+      assert(dev->host_alias.fd_aliasable_host_imports == 1 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0);
 
       import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
       assert(import_info.fd >= 0);
@@ -1748,22 +1807,18 @@ main(void)
              dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
              hk_cdm_alias_scope(dev));
 
-      hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
-      assert(dev->host_alias.scoped_fd_live == 1 &&
-             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
-             !hk_cdm_alias_scope(dev));
-
-      assert(alloc_host(dev, priv_a, host_sz, &hm0) == VK_SUCCESS);
-      assert(dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
-             hk_cdm_alias_scope(dev));
-
       hk_FreeMemory(hk_device_to_handle(dev), fd_mem_h, &allocator);
       assert(dev->host_alias.scoped_fd_live == 0 &&
              !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
              !hk_cdm_alias_scope(dev));
 
+      hk_FreeMemory(hk_device_to_handle(dev), hm_memfd, &allocator);
       hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
-      assert(dev->alias_live == 0 && dev->va_alias_resources == 0);
+      assert(dev->host_alias.fd_aliasable_host_imports == 0 &&
+             dev->alias_live == 0 && dev->va_alias_resources == 0);
+
+      munmap(memfd_a, host_sz);
+      close(mfd);
    }
    dev->host_alias.scoped_fd = false;
    dev->host_alias.dynamic = false;

@@ -1151,7 +1151,7 @@ void
 agx_bg_eot_init(struct agx_bg_eot_cache *cache, struct agx_device *dev)
 {
    agx_pool_init(&cache->pool, dev, "Internal programs",
-                 AGX_BO_EXEC | AGX_BO_LOW_VA, true);
+                 AGX_BO_EXEC | AGX_BO_LOW_VA, false);
    simple_mtx_init(&cache->lock, mtx_plain);
    cache->ht = NULL;
    cache->dev = dev;

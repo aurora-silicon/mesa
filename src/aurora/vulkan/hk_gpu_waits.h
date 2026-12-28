@@ -101,6 +101,7 @@ struct hk_gpu_wait_tag {
    const struct vk_sync *sync;
    const struct hk_queue *queue;
    uint64_t generation;
+   uint64_t point;
    uint64_t submitted[HK_SYNC_NUM_SQ];
 };
 
@@ -110,6 +111,7 @@ struct hk_gpu_wait_tag {
 struct hk_gpu_wait_record {
    uint64_t value;
    uint64_t generation;
+   uint64_t point;
    uint64_t submitted[HK_SYNC_NUM_SQ];
 };
 
@@ -261,6 +263,23 @@ void hk_gpu_waits_take_batch(struct hk_device *dev,
                              const bool *skip,
                              uint64_t floor[HK_SYNC_NUM_SQ],
                              bool *taken_out);
+
+/* Per-wait result for hk_gpu_waits_take_batch_detailed(): when taken is true
+ * and floor[] is non-zero, the wait was lowered on queue to the producer's
+ * ordinals (and optional queue timeline point, 0 if unknown); when taken is
+ * true and floor[] is all zero, the wait was already observed complete. */
+struct hk_gpu_wait_lowered {
+   uint64_t floor[HK_SYNC_NUM_SQ];
+   uint64_t point;
+   bool taken;
+};
+
+void hk_gpu_waits_take_batch_detailed(struct hk_device *dev,
+                                      const struct hk_queue *queue,
+                                      uint32_t wait_count,
+                                      const struct vk_sync_wait *waits,
+                                      const bool *skip,
+                                      struct hk_gpu_wait_lowered *out);
 
 /* Around a submission that installs signal payloads: begin drops the
  * records of its binary signals before the payloads can change and reserves

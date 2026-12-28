@@ -91,28 +91,92 @@ hk_buffer_sparse_texel_word(const struct hk_buffer *buffer,
           (uint32_t)util_logbase2(blocksize_B);
 }
 
-/* The sparse buffer that holds address. Call with hk_device::sparse_buffers.lock
- * held. */
-static const struct hk_buffer *
-hk_sparse_buffer_at_locked(struct hk_device *dev, uint64_t address)
+static int
+hk_sparse_buffer_order(const struct rb_node *a, const struct rb_node *b)
 {
-   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
-                       sparse_link) {
-      if (address - buffer->va->addr < buffer->vk.size)
+   const struct hk_buffer *x = rb_node_data(struct hk_buffer, a, sparse_node);
+   const struct hk_buffer *y = rb_node_data(struct hk_buffer, b, sparse_node);
+   assert(x->vk.device_address != y->vk.device_address);
+   return y->vk.device_address < x->vk.device_address ? -1 : 1;
+}
+
+static struct rb_tree *
+hk_sparse_buffer_tree(struct hk_device *dev, const struct hk_buffer *buffer)
+{
+   return buffer->sparse_map ? &dev->sparse_buffers.with_map
+                             : &dev->sparse_buffers.without_map;
+}
+
+void
+hk_sparse_buffer_register(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   const uint64_t lo = buffer->vk.device_address;
+   const uint64_t hi = lo + buffer->vk.size;
+   assert(buffer->va && lo == buffer->va->addr && hi > lo);
+
+   u_rwlock_wrlock(&dev->sparse_buffers.lock);
+   rb_tree_insert(hk_sparse_buffer_tree(dev, buffer), &buffer->sparse_node,
+                  hk_sparse_buffer_order);
+   if (buffer->sparse_map) {
+      if (!dev->sparse_buffers.map_count || lo < dev->sparse_buffers.map_min_va)
+         __atomic_store_n(&dev->sparse_buffers.map_min_va, lo, __ATOMIC_RELEASE);
+      if (!dev->sparse_buffers.map_count || hi > dev->sparse_buffers.map_max_end)
+         __atomic_store_n(&dev->sparse_buffers.map_max_end, hi, __ATOMIC_RELEASE);
+      __atomic_fetch_add(&dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
+   }
+   __atomic_fetch_add(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
+   u_rwlock_wrunlock(&dev->sparse_buffers.lock);
+}
+
+void
+hk_sparse_buffer_unregister(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   u_rwlock_wrlock(&dev->sparse_buffers.lock);
+   rb_tree_remove(hk_sparse_buffer_tree(dev, buffer), &buffer->sparse_node);
+   if (buffer->sparse_map)
+      __atomic_fetch_sub(&dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
+   __atomic_fetch_sub(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
+   u_rwlock_wrunlock(&dev->sparse_buffers.lock);
+}
+
+/* Sparse buffers have their own VA reservations even when they bind the
+ * same pages. The intervals are disjoint, so the first overlap suffices.
+ * Use the buffer size, not the page-rounded reservation. Hold the read lock.
+ */
+static const struct hk_buffer *
+hk_sparse_buffer_intersect(const struct rb_tree *tree, uint64_t address,
+                           uint64_t size)
+{
+   struct rb_node *node = tree->root;
+   while (node) {
+      const struct hk_buffer *buffer =
+         rb_node_data(struct hk_buffer, node, sparse_node);
+      const uint64_t start = buffer->vk.device_address;
+      if (address < start && start - address >= size)
+         node = node->left;
+      else if (address >= start + buffer->vk.size)
+         node = node->right;
+      else
          return buffer;
    }
    return NULL;
 }
 
-static inline bool
-hk_sparse_map_may_contain(const struct hk_device *dev, uint64_t address)
+static const struct hk_buffer *
+hk_sparse_buffer_at_locked(struct hk_device *dev, uint64_t address)
 {
-   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
-      return false;
+   const struct hk_buffer *buffer =
+      hk_sparse_buffer_intersect(&dev->sparse_buffers.with_map, address, 1);
+   if (buffer)
+      return buffer;
 
-   if (!__atomic_load_n(&dev->sparse_buffers.map_bounds_valid, __ATOMIC_ACQUIRE))
-      return true;
+   return hk_sparse_buffer_intersect(&dev->sparse_buffers.without_map, address, 1);
+}
 
+static inline bool
+hk_sparse_map_may_overlap(const struct hk_device *dev, uint64_t address,
+                          uint64_t size)
+{
    if (!__atomic_load_n(&dev->sparse_buffers.map_count, __ATOMIC_ACQUIRE))
       return false;
 
@@ -120,22 +184,22 @@ hk_sparse_map_may_contain(const struct hk_device *dev, uint64_t address)
       __atomic_load_n(&dev->sparse_buffers.map_min_va, __ATOMIC_ACQUIRE);
    const uint64_t hi =
       __atomic_load_n(&dev->sparse_buffers.map_max_end, __ATOMIC_ACQUIRE);
-   return address >= lo && address < hi;
+   return address < hi && (address >= lo || lo - address < size);
 }
 
 uint32_t
 hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
                         unsigned blocksize_B)
 {
-   /* A buffer joins the list before vkCreateBuffer() returns it and leaves
-    * it in vkDestroyBuffer(), so a buffer an application can name an address
-    * of is already counted. */
-   if (!hk_sparse_map_may_contain(dev, address))
+   /* The index covers the buffer from before vkCreateBuffer() returns
+    * until vkDestroyBuffer(), so a live address is already counted. */
+   if (!hk_sparse_map_may_overlap(dev, address, 1))
       return 0;
 
    u_rwlock_rdlock(&dev->sparse_buffers.lock);
    const uint32_t word = hk_buffer_sparse_texel_word(
-      hk_sparse_buffer_at_locked(dev, address), blocksize_B);
+      hk_sparse_buffer_intersect(&dev->sparse_buffers.with_map, address, 1),
+      blocksize_B);
    u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return word;
 }
@@ -146,13 +210,14 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
    /* G17P and M5 lower storage buffers through this word (hk_ssbo_addr_has_map).
     * Elsewhere it is the address format's byte offset and must stay zero. */
    if (!agx_sparse_map_scheme(&dev->dev) ||
-       !hk_sparse_map_may_contain(dev, address))
+       !hk_sparse_map_may_overlap(dev, address, 1))
       return 0;
 
    uint32_t page = 0;
    u_rwlock_rdlock(&dev->sparse_buffers.lock);
-   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
-   if (buffer && buffer->sparse_map) {
+   const struct hk_buffer *buffer =
+      hk_sparse_buffer_intersect(&dev->sparse_buffers.with_map, address, 1);
+   if (buffer) {
       const uint64_t map_addr = hk_buffer_sparse_map_addr(buffer);
       assert((map_addr % AIL_PAGESIZE) == 0);
       assert((map_addr / AIL_PAGESIZE) <= UINT32_MAX);
@@ -166,19 +231,12 @@ bool
 hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
                              uint64_t size)
 {
-   if (!__atomic_load_n(&dev->sparse_buffers.map_count, __ATOMIC_ACQUIRE))
+   if (!hk_sparse_map_may_overlap(dev, address, size) || !size)
       return false;
 
-   bool overlaps = false;
    u_rwlock_rdlock(&dev->sparse_buffers.lock);
-   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
-                       sparse_link) {
-      if (buffer->sparse_map && address < buffer->va->addr + buffer->vk.size &&
-          buffer->va->addr < address + size) {
-         overlaps = true;
-         break;
-      }
-   }
+   const bool overlaps = hk_sparse_buffer_intersect(
+      &dev->sparse_buffers.with_map, address, size) != NULL;
    u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return overlaps;
 }
@@ -237,8 +295,27 @@ hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
    return sparse;
 }
 
+bool
+hk_sparse_address_covers(struct hk_device *dev, uint64_t address,
+                         uint64_t size, bool tail)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+
+   bool covered = false;
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
+   if (buffer) {
+      const uint64_t off = address - buffer->va->addr;
+      covered = tail || size == VK_WHOLE_SIZE ||
+                size <= buffer->vk.size - off;
+   }
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return covered;
+}
+
 static bool
-hk_buffer_in_sparse_list(const struct hk_buffer *buffer)
+hk_buffer_is_sparse(const struct hk_buffer *buffer)
 {
    return buffer->sparse_map != NULL ||
           (buffer->va != NULL &&
@@ -267,6 +344,9 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                       VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT))
       alignment = MAX2(alignment, HK_MIN_UBO_ALIGNMENT);
+
+   if (usage_flags & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR)
+      alignment = MAX2(alignment, 64);
 
    if (create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
                        VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
@@ -763,25 +843,8 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       hk_descriptor_buffer_add(dev, buffer);
    }
 
-   if (hk_buffer_in_sparse_list(buffer)) {
-      u_rwlock_wrlock(&dev->sparse_buffers.lock);
-      list_addtail(&buffer->sparse_link, &dev->sparse_buffers.list);
-      if (buffer->sparse_map) {
-         const uint64_t lo = buffer->va->addr;
-         const uint64_t hi = lo + buffer->vk.size;
-         if (!dev->sparse_buffers.map_count || lo < dev->sparse_buffers.map_min_va)
-            __atomic_store_n(&dev->sparse_buffers.map_min_va, lo,
-                             __ATOMIC_RELEASE);
-         if (!dev->sparse_buffers.map_count || hi > dev->sparse_buffers.map_max_end)
-            __atomic_store_n(&dev->sparse_buffers.map_max_end, hi,
-                             __ATOMIC_RELEASE);
-         __atomic_fetch_add(&dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
-      }
-      __atomic_store_n(&dev->sparse_buffers.map_bounds_valid, true,
-                       __ATOMIC_RELEASE);
-      __atomic_fetch_add(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
-      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
-   }
+   if (hk_buffer_is_sparse(buffer))
+      hk_sparse_buffer_register(dev, buffer);
 
    if (hk_device_lazy_sparse_bda(&dev->dev) &&
        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
@@ -815,22 +878,8 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       u_rwlock_wrunlock(&dev->descriptor_buffers.lock);
    }
 
-   if (hk_buffer_in_sparse_list(buffer)) {
-      u_rwlock_wrlock(&dev->sparse_buffers.lock);
-      list_del(&buffer->sparse_link);
-      if (buffer->sparse_map) {
-         const uint32_t left = __atomic_sub_fetch(
-            &dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
-         if (left == 0) {
-            __atomic_store_n(&dev->sparse_buffers.map_min_va, UINT64_MAX,
-                             __ATOMIC_RELEASE);
-            __atomic_store_n(&dev->sparse_buffers.map_max_end, 0,
-                             __ATOMIC_RELEASE);
-         }
-      }
-      __atomic_fetch_sub(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
-      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
-   }
+   if (hk_buffer_is_sparse(buffer))
+      hk_sparse_buffer_unregister(dev, buffer);
 
    if (hk_buffer_in_physical_sparse_map(dev, buffer))
       hk_update_physical_sparse_map(dev, buffer->va->addr,
@@ -838,10 +887,16 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
+      if (buffer->ro_shadow_scoped) {
+         if (buffer->ro_shadow_writable)
+            hk_device_ro_shadow_writable_put(dev);
+         hk_device_ro_shadow_put(dev);
+      }
       if (buffer->sparse_alias_tracked) {
          hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
          p_atomic_dec(&dev->sparse_alias.active_objects);
       } else {
+         assert(!buffer->ro_shadow_scoped);
          hk_device_va_alias_put(dev);
       }
    }
@@ -859,6 +914,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (unlikely(buffer->cover_reject))
       hk_frame_anatomy_forget_buffer(dev, buffer);
+   hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
    hk_sync_note_buffer_destroy(dev, buffer);
    hk_device_memory_note_buffer_destroy(dev, buffer);
 
@@ -882,10 +938,20 @@ hk_GetDeviceBufferMemoryRequirements(
    const uint32_t alignment =
       hk_get_buffer_alignment(pdev, usage, pInfo->pCreateInfo->flags);
 
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR) {
+      memory_types = 0;
+      for (unsigned i = 0; i < pdev->mem_type_count; i++) {
+         if (pdev->mem_types[i].propertyFlags &
+             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            memory_types |= BITFIELD_BIT(i);
+      }
+   }
+
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = memory_types,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -967,10 +1033,6 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "no_independent_map";
    }
-   if (!buffer->va_bind_tracked || buffer->vk.create_flags) {
-      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
-      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
-   }
    if (!mem->bo || !mem->bo->va || !mem->vk.size ||
        mem->vk.size > mem->bo->size || offset > mem->vk.size ||
        buffer->vk.size > mem->vk.size - offset ||
@@ -978,12 +1040,20 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "allocation_bounds";
    }
+   if (buffer->va) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   }
 
    const struct hk_physical_device *pdev = hk_device_physical(dev);
-   const char *reject = !pdev || mem->vk.memory_type_index >= pdev->mem_type_count
-      ? "memory_type"
-      : hk_cover_memory_reject(mem,
-           pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
+   const char *reject = NULL;
+   if (!buffer->va_bind_tracked || buffer->vk.create_flags)
+      reject = buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   else if (!pdev || mem->vk.memory_type_index >= pdev->mem_type_count)
+      reject = "memory_type";
+   else
+      reject = hk_cover_memory_reject(
+         mem, pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
    const VkBufferUsageFlags2 usage = buffer->vk.usage;
    const VkBufferUsageFlags2 allowed =
       VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
@@ -1033,10 +1103,20 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
 
       if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
+         /* Record exact direct page range before publishing has_buffer_binding
+          * so concurrent sparse binds see sparse_direct_ever_tracked first and
+          * never fall back to whole-BO direct aliasing. */
+         if (!buffer->va) {
+            hk_sparse_alias_bind_direct(dev, &buffer->sparse_direct_bind, mem,
+                                        pBindInfos[i].memoryOffset,
+                                        buffer->vk.size);
+         }
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
-         hk_device_memory_note_buffer_bind(dev, mem, buffer);
+         hk_device_memory_note_buffer_bind_range(
+            dev, mem, buffer, pBindInfos[i].memoryOffset,
+            buffer->va ? 0 : buffer->vk.size);
 
          const uint64_t offset = pBindInfos[i].memoryOffset;
          const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
@@ -1161,6 +1241,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       } else {
          VK_FROM_HANDLE(hk_device, dev, device);
          assert(buffer->vk.device_address == 0);
+         buffer->bound_mem = mem;
+         buffer->bound_offset = pBindInfos[i].memoryOffset;
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
          buffer->gpu_cached =
@@ -1224,8 +1306,6 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                }
             }
          }
-         if (p_atomic_read(&dev->sparse_alias.active_objects))
-            hk_sparse_alias_note_direct_bind(dev, mem);
       }
 
       VK_FROM_HANDLE(hk_device, dev, device);
@@ -1234,6 +1314,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       if (dev->g17p_native_as &&
           (buffer->vk.usage & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) &&
           !hk_gen1_publish_buffer_as_addresses(dev, &buffer->vk)) {
+         hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
          /* No address space below an acceleration structure in this buffer
           * for its traversal base. */
          const VkResult result = vk_errorf(
@@ -1307,8 +1388,12 @@ hk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
 
 VkResult
 hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
-                                  struct hk_buffer *buffer)
+                                  struct hk_buffer *buffer,
+                                  bool *ro_shadow_began)
 {
+   if (ro_shadow_began)
+      *ro_shadow_began = false;
+
    if (!buffer || !buffer->va ||
        !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) ||
        __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_RELAXED))
@@ -1379,15 +1464,41 @@ hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
    }
 
    buffer->sparse_scratch_B = scratch_B;
-   /* Raise HK_ALIAS_CAUSE_SPARSE before tearing down per-page tracking so
-    * alias_live never transiently drops to 0 while the new RO shadow is live. */
-   hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
-   __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
+   const bool scoped = dev->host_alias.dynamic &&
+                       buffer->sparse_alias_tracked &&
+                       hk_sparse_buffer_unmapped(&dev->dev) &&
+                       !p_atomic_read(&dev->sparse_alias.overflowed);
+   if (scoped) {
+      /* Scope the lazy RO shadow strictly to fixed-function VDM readers
+       * (index / indirect args) and keep per-page sparse VA-alias tracking
+       * active so dev->alias_live stays 0 until a real multi-VA binding
+       * occurs. Publish ro_shadow_scoped before ro_shadow_active so
+       * concurrent shader/descriptor readers stay on the primary VA.
+       * Buffers limited to read-only / TRANSFER_DST usages already self-flush
+       * every transfer write via has_unflushed_sparse_xfer_dst and do not
+       * raise ro_shadow_writable_live or patch unrelated command buffers. */
+      const bool writable =
+         hk_buffer_ro_shadow_requires_write_tracking(dev, buffer);
+      __atomic_store_n(&buffer->ro_shadow_scoped, true, __ATOMIC_RELEASE);
+      hk_device_ro_shadow_add(dev);
+      if (writable) {
+         buffer->ro_shadow_writable = true;
+         if (hk_device_ro_shadow_writable_add(dev) && ro_shadow_began)
+            *ro_shadow_began = true;
+      }
+      __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
+   } else {
+      /* Raise HK_ALIAS_CAUSE_SPARSE before tearing down per-page tracking so
+       * alias_live never transiently drops to 0 while the new RO shadow is
+       * live. */
+      hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
+      __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
 
-   if (buffer->sparse_alias_tracked) {
-      hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
-      p_atomic_dec(&dev->sparse_alias.active_objects);
-      buffer->sparse_alias_tracked = false;
+      if (buffer->sparse_alias_tracked) {
+         hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
+         p_atomic_dec(&dev->sparse_alias.active_objects);
+         buffer->sparse_alias_tracked = false;
+      }
    }
 
    return VK_SUCCESS;
@@ -1400,9 +1511,13 @@ hk_buffer_ensure_ro_shadow(struct hk_device *dev, struct hk_buffer *buffer)
        __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE))
       return VK_SUCCESS;
 
+   bool ro_shadow_began = false;
    simple_mtx_lock(&buffer->ro_shadow_lock);
-   VkResult result = hk_buffer_ensure_ro_shadow_locked(dev, buffer);
+   VkResult result =
+      hk_buffer_ensure_ro_shadow_locked(dev, buffer, &ro_shadow_began);
    simple_mtx_unlock(&buffer->ro_shadow_lock);
+   if (ro_shadow_began)
+      hk_device_ro_shadow_began(dev);
    return result;
 }
 
@@ -1411,8 +1526,23 @@ hk_buffer_address_sparse_ro(const struct hk_buffer *buffer, uint64_t offset)
 {
    struct hk_device *dev = (struct hk_device *)buffer->vk.base.device;
 
-   /* Single-VA sparse buffers read through the primary VA; dual-VA buffers
-    * read through the read-only zero-page shadow mapping. */
+   /* Single-VA sparse buffers and scoped-RO-shadow buffers keep shader,
+    * descriptor, VBO, and meta reads on the primary VA (soft-fault zero-reads
+    * on unbound pages). */
+   assert(buffer->va != NULL);
+   if (hk_buffer_primary_ro_sparse(dev, buffer))
+      return vk_buffer_address(&buffer->vk, offset);
+   return agx_rw_addr_to_ro(&dev->dev, vk_buffer_address(&buffer->vk, offset));
+}
+
+uint64_t
+hk_buffer_address_sparse_vdm_ro(const struct hk_buffer *buffer, uint64_t offset)
+{
+   struct hk_device *dev = (struct hk_device *)buffer->vk.base.device;
+
+   /* Fixed-function VDM hardware (index / indirect buffers) reads through the
+    * zero-page RO shadow once materialized; binding-only single-VA buffers
+    * stay on the primary VA. */
    assert(buffer->va != NULL);
    if (hk_buffer_single_va_sparse(dev, buffer))
       return vk_buffer_address(&buffer->vk, offset);

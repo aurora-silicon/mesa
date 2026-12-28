@@ -425,7 +425,7 @@ enum agx_chip_quirk {
    X(G18G, AGX3, AGX3D, HAL300, 10, GEN5, NONE, SKSM, HAL300,                  \
      AGX_RECORDS_G18G,                                                         \
      AGX_QUIRK_M5_PATHS | AGX_QUIRK_VA_TAGGED_CACHES |                         \
-        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS,                                       \
+        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RA_PREFER_HIGH_BANK,       \
      __VA_ARGS__)
 
 enum agx_chip {

@@ -7,7 +7,6 @@
  * refit programs its pipelines are created from. GEN1 (G17P and the other
  * non-M5 chips) and M5 (G17G/G17S) must not share any of them.
  */
-#undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
 #include "hk_agx3c_acceleration_structure.h"
@@ -19,15 +18,21 @@
 #include "aurora/compiler/agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_constant_expressions.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "util/hash_table.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
-#include <assert.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. Only
+ * after nir.h: a release libnir has no validation functions to link with.
+ */
+#undef NDEBUG
+#include <assert.h>
 
 static const uint32_t hploc_spv[] = {
 #include "vulkan/runtime/bvh/hploc_internal.spv.h"
@@ -1147,6 +1152,7 @@ compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
       .GroupNonUniformShuffleRelative = true,
       .GroupNonUniformClustered = true,
       .WorkgroupMemoryExplicitLayoutKHR = true,
+      .SignedZeroInfNanPreserve = true,
    };
 
    struct hk_instance instance = {0};
@@ -1225,6 +1231,7 @@ compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
           chip == AGX_CHIP_G17S   ? "G17S (AGX3C)"
           : chip == AGX_CHIP_G18G ? "G18G (AGX3D)"
           : chip == AGX_CHIP_G17P ? "G17P (AGX3B)"
+          : chip == AGX_CHIP_G15S ? "G15S (AGX3B)"
           : chip == AGX_CHIP_G16G ? "G16G (AGX3B)"
                                   : "G13G (AGX2)",
           name,
@@ -1444,56 +1451,35 @@ check_m5_static_envelopes(void)
 static void
 check_mixed_direct_refits(void)
 {
-   enum { BATCHES = HK_AGX3_DIRECT_REFIT_BATCH_COUNT };
    static const struct {
       uint32_t large_count, large, small_count, small;
    } calls[] = {
       {1, 9000, 32, 6000}, {1, 9000, 32, 2000}, {1, 60000, 32, 2000},
       {3, 8193, 2, 8192},  {1, 9000, 1, 6000},  {0, 0, 32, 6000},
-      {1, 9000, 0, 0},     {4, 1u << 18, 0, 0},
+      {1, 9000, 0, 0},     {4, 1u << 18, 0, 0}, {0, 0, 1, 4},
+      {0, 0, 1, 5},        {0, 0, 2, 4},
    };
    for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
-      const enum hk_agx3_direct_refit_mode mode = (enum hk_agx3_direct_refit_mode)m;
-      const unsigned small = hk_agx3_direct_refit_batch(mode, true);
-      const unsigned large = hk_agx3_direct_refit_batch(mode, false);
-      assert(small != large && small < BATCHES && large < BATCHES);
-      assert(hk_agx3_direct_refit_batch_mode(small) == mode &&
-             hk_agx3_direct_refit_batch_mode(large) == mode);
-      assert(hk_agx3_direct_refit_batch_fused_all(small) &&
-             !hk_agx3_direct_refit_batch_fused_all(large));
-
       for (unsigned c = 0; c < ARRAY_SIZE(calls); ++c) {
          const uint32_t updates = calls[c].large_count + calls[c].small_count;
-         uint32_t count[BATCHES] = {0}, groups[BATCHES] = {0}, prepares[BATCHES] = {0};
+         uint32_t count = 0;
+         uint64_t groups = 0;
+         uint32_t prepares = 0;
          for (uint32_t i = 0; i < updates; ++i) {
             const uint32_t leaves =
                i < calls[c].small_count ? calls[c].small : calls[c].large;
-            assert(hk_agx3_refit_uses_direct_triangles(true, true, 1, leaves, leaves));
-            const unsigned b =
-               hk_agx3_direct_refit_batch(mode, hk_agx3_refit_fused_all(leaves));
-            count[b]++;
-            groups[b] += hk_agx3_refit_direct_leaf_invocations(leaves) /
-                         HK_AGX3_GEN1_NODE_GROUP_LANES;
-            prepares[b] += hk_agx3_refit_needs_prepare(true, leaves);
+            assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, leaves, leaves));
+            count++;
+            groups += hk_agx3_refit_direct_leaf_invocations(leaves) /
+                      HK_AGX3_GEN1_NODE_GROUP_LANES;
+            prepares += hk_agx3_refit_needs_prepare(true, leaves);
          }
-         for (unsigned b = 0; b < BATCHES; ++b) {
-            const bool grid = hk_agx3_refit_uses_direct_grid(
-               count[b], hk_agx3_direct_refit_batch_fused_all(b));
-            const bool batched = hk_agx3_refit_uses_batch_direct(count[b], false);
-            /* The grid pass sizes the launch of the batched encoder. */
-            assert(!grid || batched);
-            if (b == small) {
-               assert(count[b] == calls[c].small_count && !prepares[b]);
-               assert(grid == (calls[c].small_count > 1));
-            } else if (b == large) {
-               assert(count[b] == calls[c].large_count && prepares[b] == count[b]);
-               assert(!grid && batched == (calls[c].large_count > 1));
-               assert(groups[b] ==
-                      calls[c].large_count * DIV_ROUND_UP(calls[c].large, 4));
-            } else {
-               assert(!count[b] && !grid && !batched);
-            }
-         }
+         /* Single-dispatch bottom-up direct refit handles every BLAS size
+          * without prepare, and sizes every multi-BLAS or multi-workgroup
+          * launch exactly via the GPU grid pass. */
+         assert(count == updates && prepares == 0);
+         const bool grid = hk_agx3_refit_uses_direct_grid(count, groups);
+         assert(grid == (count > 1 || groups > 1));
       }
    }
 }
@@ -1805,6 +1791,516 @@ check_triangle_presplit_config(void)
    glsl_type_singleton_decref();
 }
 
+/* Minimal CPU NIR interpreter for executing presplit_triangles_spv directly on
+ * real triangle inputs to verify AABB coverage invariants. */
+struct presplit_interp {
+   nir_const_value (*vals)[NIR_MAX_VEC_COMPONENTS];
+   const void *push_consts;
+   size_t push_consts_size;
+   uint8_t *scratch;
+   uint32_t scratch_size;
+   uint32_t global_id[3];
+   const nir_block *prev;
+   nir_jump_type jump;
+   bool jumping;
+};
+
+static nir_const_value *
+ps_val(struct presplit_interp *s, nir_src src)
+{
+   return s->vals[src.ssa->index];
+}
+
+static uint64_t
+ps_uint(struct presplit_interp *s, nir_src src)
+{
+   return nir_const_value_as_uint(ps_val(s, src)[0], src.ssa->bit_size);
+}
+
+static void
+ps_move(void *mem, nir_const_value *v, unsigned bit_size, unsigned mask,
+        bool store)
+{
+   u_foreach_bit(c, mask) {
+      void *at = (uint8_t *)mem + c * (bit_size / 8);
+      if (store)
+         memcpy(at, &v[c], bit_size / 8);
+      else
+         memcpy(&v[c], at, bit_size / 8);
+   }
+}
+
+static void
+ps_run_intrinsic(struct presplit_interp *s, nir_intrinsic_instr *intr)
+{
+   nir_const_value *dest =
+      nir_intrinsic_infos[intr->intrinsic].has_dest ? s->vals[intr->def.index] : NULL;
+   const unsigned comps = dest ? BITFIELD_MASK(intr->def.num_components) : 0;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_push_constant: {
+      const uint64_t off = nir_intrinsic_base(intr) + ps_uint(s, intr->src[0]);
+      assert(off + intr->def.num_components * (intr->def.bit_size / 8) <=
+             s->push_consts_size);
+      ps_move((uint8_t *)s->push_consts + off, dest, intr->def.bit_size,
+              comps, false);
+      break;
+   }
+   case nir_intrinsic_load_global_invocation_id:
+      for (unsigned c = 0; c < intr->def.num_components; ++c)
+         dest[c].u32 = s->global_id[c];
+      break;
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+      ps_move((void *)(uintptr_t)ps_uint(s, intr->src[0]), dest,
+              intr->def.bit_size, comps, false);
+      break;
+   case nir_intrinsic_store_global:
+      ps_move((void *)(uintptr_t)ps_uint(s, intr->src[1]),
+              ps_val(s, intr->src[0]), intr->src[0].ssa->bit_size,
+              nir_intrinsic_write_mask(intr), true);
+      break;
+   case nir_intrinsic_global_atomic: {
+      uint32_t *ptr = (uint32_t *)(uintptr_t)ps_uint(s, intr->src[0]);
+      const uint32_t rhs = (uint32_t)ps_uint(s, intr->src[1]);
+      const uint32_t prev = *ptr;
+      switch (nir_intrinsic_atomic_op(intr)) {
+      case nir_atomic_op_iadd:
+         *ptr = prev + rhs;
+         break;
+      default:
+         assert(!"unexpected presplit atomic op");
+      }
+      dest[0].u32 = prev;
+      break;
+   }
+   case nir_intrinsic_load_scratch: {
+      const uint64_t off = ps_uint(s, intr->src[0]);
+      assert(off + intr->def.num_components * (intr->def.bit_size / 8) <=
+             s->scratch_size);
+      ps_move(s->scratch + off, dest, intr->def.bit_size, comps, false);
+      break;
+   }
+   case nir_intrinsic_store_scratch: {
+      const uint64_t off = ps_uint(s, intr->src[1]);
+      assert(off + intr->src[0].ssa->num_components *
+                       (intr->src[0].ssa->bit_size / 8) <= s->scratch_size);
+      ps_move(s->scratch + off, ps_val(s, intr->src[0]),
+              intr->src[0].ssa->bit_size, nir_intrinsic_write_mask(intr), true);
+      break;
+   }
+   default:
+      fprintf(stderr, "unexpected presplit intrinsic %s\n",
+              nir_intrinsic_infos[intr->intrinsic].name);
+      abort();
+   }
+}
+
+static void
+ps_run_list(struct presplit_interp *s, struct exec_list *list);
+
+static void
+ps_run_block(struct presplit_interp *s, nir_block *block)
+{
+   nir_const_value phis[128][NIR_MAX_VEC_COMPONENTS];
+   unsigned count = 0;
+   nir_foreach_phi(phi, block) {
+      assert(count < ARRAY_SIZE(phis));
+      memcpy(phis[count++],
+             ps_val(s, nir_phi_get_src_from_block(phi, (nir_block *)s->prev)->src),
+             sizeof(phis[0]));
+   }
+   count = 0;
+   nir_foreach_phi(phi, block)
+      memcpy(s->vals[phi->def.index], phis[count++], sizeof(phis[0]));
+
+   s->prev = block;
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_phi:
+      case nir_instr_type_undef:
+      case nir_instr_type_deref:
+         break;
+      case nir_instr_type_load_const: {
+         nir_load_const_instr *load = nir_instr_as_load_const(instr);
+         memcpy(s->vals[load->def.index], load->value,
+                sizeof(load->value[0]) * load->def.num_components);
+         break;
+      }
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+         nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+         unsigned bits = nir_alu_type_get_type_size(nir_op_infos[alu->op].output_type)
+                            ? 0 : alu->def.bit_size;
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+            if (!bits &&
+                !nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]))
+               bits = alu->src[i].src.ssa->bit_size;
+            for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, i); ++c)
+               src[i][c] = ps_val(s, alu->src[i].src)[alu->src[i].swizzle[c]];
+            srcs[i] = src[i];
+         }
+         nir_const_value out[NIR_MAX_VEC_COMPONENTS] = {0};
+         nir_eval_const_opcode(alu->op, out, NULL, alu->def.num_components,
+                               bits ? bits : 32, srcs,
+                               FLOAT_CONTROLS_DEFAULT_FLOAT_CONTROL_MODE);
+         memcpy(s->vals[alu->def.index], out, sizeof(out));
+         break;
+      }
+      case nir_instr_type_intrinsic:
+         ps_run_intrinsic(s, nir_instr_as_intrinsic(instr));
+         break;
+      case nir_instr_type_jump:
+         s->jumping = true;
+         s->jump = nir_instr_as_jump(instr)->type;
+         return;
+      default:
+         assert(!"unexpected presplit NIR instruction");
+      }
+   }
+}
+
+static void
+ps_run_list(struct presplit_interp *s, struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         ps_run_block(s, nir_cf_node_as_block(node));
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         ps_run_list(s, ps_val(s, nif->condition)[0].b ? &nif->then_list
+                                                       : &nif->else_list);
+      } else {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         assert(!nir_loop_has_continue_construct(loop));
+         for (unsigned iter = 0;; ++iter) {
+            assert(iter < 1000);
+            ps_run_list(s, &loop->body);
+            if (s->jumping && s->jump == nir_jump_break)
+               break;
+            assert(!s->jumping || s->jump == nir_jump_continue);
+            s->jumping = false;
+         }
+         s->jumping = false;
+      }
+      if (s->jumping)
+         return;
+   }
+}
+
+static int32_t
+presplit_to_emulated_float(float f)
+{
+   int32_t bits;
+   memcpy(&bits, &f, sizeof(bits));
+   return bits < 0 ? (int32_t)(0x80000000u - (uint32_t)bits) : bits;
+}
+
+static void
+check_triangle_presplit_thin_axis_coverage(void)
+{
+   const struct spirv_capabilities caps = {
+      .Shader = true,
+      .Int8 = true,
+      .Int16 = true,
+      .Int64 = true,
+      .Float16 = true,
+      .StorageBuffer8BitAccess = true,
+      .StorageBuffer16BitAccess = true,
+      .PhysicalStorageBufferAddresses = true,
+      .VulkanMemoryModel = true,
+      .VulkanMemoryModelDeviceScope = true,
+      .GroupNonUniform = true,
+      .GroupNonUniformVote = true,
+      .GroupNonUniformArithmetic = true,
+      .GroupNonUniformBallot = true,
+      .SignedZeroInfNanPreserve = true,
+   };
+   const uint32_t constants[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, 0},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+   };
+   struct nir_spirv_specialization *spec =
+      vtn_alloc_specialization(ARRAY_SIZE(constants));
+   assert(spec);
+   for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+      const bool added = vtn_add_specialization_entry(
+         spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false);
+      assert(added);
+   }
+
+   glsl_type_singleton_init_or_ref();
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev = {0};
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev.vk.instance = &instance.vk;
+   pdev.dev.chip = AGX_CHIP_G17S;
+   const struct vk_pipeline_robustness_state rs = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+   };
+   struct spirv_to_nir_options spv_opts =
+      hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+   spv_opts.environment = NIR_SPIRV_VULKAN;
+   spv_opts.capabilities = &caps;
+   spv_opts.push_const_addr_format = nir_address_format_32bit_offset;
+   spv_opts.skip_os_break_in_debug_build = true;
+   const nir_shader_compiler_options *nir_opts =
+      hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+
+   nir_shader *nir = spirv_to_nir(presplit_triangles_spv,
+                                  sizeof(presplit_triangles_spv) / 4, spec,
+                                  MESA_SHADER_COMPUTE, "main",
+                                  &spv_opts, nir_opts);
+   assert(nir != NULL);
+   nir_lower_variable_initializers(nir, nir_var_function_temp);
+   nir_lower_returns(nir);
+   nir_inline_functions(nir);
+   nir_opt_copy_prop(nir);
+   nir_opt_constant_folding(nir);
+   nir_opt_deref(nir);
+   nir_remove_non_entrypoints(nir);
+   nir_lower_variable_initializers(nir, ~nir_var_function_temp);
+   nir_lower_system_values(nir);
+   const struct nir_lower_compute_system_values_options csv_opts = {0};
+   nir_lower_compute_system_values(nir, &csv_opts);
+   nir_lower_continue_constructs(nir);
+   nir_lower_explicit_io(nir, nir_var_mem_push_const,
+                         nir_address_format_32bit_offset);
+   nir_lower_explicit_io(nir, nir_var_mem_global,
+                         nir_address_format_64bit_global);
+   nir_lower_global_vars_to_local(nir);
+   nir_lower_var_copies(nir);
+   nir_lower_vars_to_ssa(nir);
+   nir_lower_vars_to_explicit_types(nir, nir_var_function_temp,
+                                    glsl_get_natural_size_align_bytes);
+   nir_lower_explicit_io(nir, nir_var_function_temp,
+                         nir_address_format_32bit_offset);
+   nir_opt_constant_folding(nir);
+   nir_opt_dce(nir);
+   nir_validate_shader(nir, "presplit_triangles interpreter");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_index_ssa_defs(impl);
+
+   struct {
+      const char *name;
+      float v[3][3];
+      bool expect_split;
+   } cases[] = {
+      /* Thin Z below 1e-12 normalized across all edge orientations. */
+      {"thin_z_sub_eps_a",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 5e-10f}, {100.0f, 101.0f, 2.6e-10f}},
+       true},
+      {"thin_z_sub_eps_b",
+       {{1000.0f, 1000.0f, 5e-10f}, {0.0f, 0.0f, 0.0f}, {100.0f, 101.0f, 2.6e-10f}},
+       true},
+      {"thin_z_sub_eps_c",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 5e-10f}, {999.0f, 1000.0f, 0.0f}},
+       true},
+      {"thin_z_sub_eps_d",
+       {{999.0f, 1000.0f, 0.0f}, {1000.0f, 1000.0f, 5e-10f}, {0.0f, 0.0f, 0.0f}},
+       true},
+      /* Straddling 1e-12: one edge >= 1e-12, two edges < 1e-12. */
+      {"thin_z_straddle_1e12",
+       {{1000.0f, 1000.0f, 1.5e-9f}, {0.0f, 0.0f, 0.0f}, {100.0f, 101.0f, 0.7e-9f}},
+       true},
+      /* Thin Z between 1e-12 and 1e-5 (skipped as split axis; split along X/Y). */
+      {"thin_z_1e9",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1e-6f}, {1000.0f, 998.0f, 4e-7f}},
+       true},
+      {"thin_z_1e6",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1e-3f}, {1000.0f, 998.0f, 3e-4f}},
+       true},
+      {"thin_z_at_1e5",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1e-2f}, {1000.0f, 998.0f, 4e-3f}},
+       true},
+      /* Just above 1e-5 threshold. */
+      {"thin_z_above_1e5",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 2e-2f}, {1000.0f, 998.0f, 8e-3f}},
+       true},
+      /* Thin X and thin Y axes. */
+      {"thin_x_sub_eps",
+       {{0.0f, 0.0f, 0.0f}, {5e-10f, 1000.0f, 1000.0f}, {2.6e-10f, 100.0f, 101.0f}},
+       true},
+      {"thin_y_sub_eps",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 5e-10f, 1000.0f}, {101.0f, 2.6e-10f, 100.0f}},
+       true},
+      /* Negative / shifted coordinates with sub-epsilon thin axis. */
+      {"thin_z_shifted_neg",
+       {{-5000.0f, 3000.0f, -2.0f},
+        {-4000.0f, 4000.0f, -2.0f + 5e-10f},
+        {-4900.0f, 3101.0f, -2.0f + 2.6e-10f}},
+       true},
+      /* Normal 3D diagonal control triangle. */
+      {"diag_3d_control",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1000.0f}, {500.0f, 510.0f, 490.0f}},
+       true},
+   };
+
+   const uint32_t orig_leaves = 64u;
+   const uint32_t total_leaves = 80u;
+   struct vk_ir_triangle_node nodes[80];
+   uint32_t ids[80];
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
+      memset(nodes, 0, sizeof(nodes));
+      for (unsigned i = 0; i < total_leaves; ++i)
+         ids[i] = VK_BVH_INVALID_NODE;
+
+      struct vk_ir_triangle_node *src = &nodes[0];
+      float fmin[3] = {INFINITY, INFINITY, INFINITY};
+      float fmax[3] = {-INFINITY, -INFINITY, -INFINITY};
+      for (unsigned vi = 0; vi < 3; ++vi) {
+         for (unsigned a = 0; a < 3; ++a) {
+            src->coords[vi][a] = cases[ci].v[vi][a];
+            if (cases[ci].v[vi][a] < fmin[a])
+               fmin[a] = cases[ci].v[vi][a];
+            if (cases[ci].v[vi][a] > fmax[a])
+               fmax[a] = cases[ci].v[vi][a];
+         }
+      }
+      src->base.aabb.min = (vec3){fmin[0], fmin[1], fmin[2]};
+      src->base.aabb.max = (vec3){fmax[0], fmax[1], fmax[2]};
+      src->triangle_id = 42u;
+      src->geometry_id_and_flags = VK_GEOMETRY_OPAQUE | 3u;
+      ids[0] = 0u | vk_ir_node_triangle;
+
+      /* Scene bounds match the test triangle; mean_norm_ha is 1/64 so the
+       * single large triangle qualifies for up to PRESPLIT_MAX_PIECES (8). */
+      struct vk_ir_header hdr = {0};
+      for (unsigned a = 0; a < 3; ++a) {
+         hdr.min_bounds[a] = presplit_to_emulated_float(fmin[a]);
+         hdr.max_bounds[a] = presplit_to_emulated_float(fmax[a]);
+      }
+      hdr.active_leaf_count = orig_leaves;
+
+      struct vk_presplit_state st = {
+         .sum_lo = 16777216u, /* normalized half-area 1.0 across 64 leaves */
+         .sum_hi = 0u,
+         .orig_active_count = orig_leaves,
+         .extra_allocated = 0u,
+      };
+
+      const struct presplit_args args = {
+         .bvh = (uintptr_t)nodes,
+         .header = (uintptr_t)&hdr,
+         .ids = (uintptr_t)ids,
+         .state = (uintptr_t)&st,
+         .orig_leaf_count = orig_leaves,
+         .leaf_count = total_leaves,
+      };
+
+      struct presplit_interp s = {
+         .vals = calloc(impl->ssa_alloc, sizeof(*s.vals)),
+         .push_consts = &args,
+         .push_consts_size = sizeof(args),
+         .scratch_size = nir->scratch_size,
+         .scratch = calloc(1, MAX2(nir->scratch_size, 1u)),
+         .global_id = {0u, 0u, 0u},
+      };
+      assert(s.vals && s.scratch);
+      ps_run_list(&s, &impl->body);
+      free(s.scratch);
+      free(s.vals);
+
+      const uint32_t pieces = 1u + st.extra_allocated;
+      assert(hdr.active_leaf_count == orig_leaves + st.extra_allocated);
+      if (cases[ci].expect_split)
+         assert(pieces > 1u && pieces <= 8u);
+
+      /* Collect emitted piece AABBs and check validity + containment in full_box. */
+      vk_aabb piece_boxes[8];
+      piece_boxes[0] = nodes[0].base.aabb;
+      for (uint32_t k = 1; k < pieces; ++k) {
+         const uint32_t slot = orig_leaves + (k - 1u);
+         assert(ids[slot] == ((slot * (uint32_t)sizeof(struct vk_ir_triangle_node)) |
+                              vk_ir_node_triangle));
+         assert(nodes[slot].triangle_id == 42u);
+         assert(nodes[slot].geometry_id_and_flags == (VK_GEOMETRY_OPAQUE | 3u));
+         piece_boxes[k] = nodes[slot].base.aabb;
+      }
+      for (uint32_t k = 0; k < pieces; ++k) {
+         const float bmin[3] = {
+            piece_boxes[k].min.x, piece_boxes[k].min.y, piece_boxes[k].min.z,
+         };
+         const float bmax[3] = {
+            piece_boxes[k].max.x, piece_boxes[k].max.y, piece_boxes[k].max.z,
+         };
+         for (unsigned a = 0; a < 3; ++a) {
+            assert(isfinite(bmin[a]) && isfinite(bmax[a]));
+            assert(bmin[a] <= bmax[a]);
+            assert(bmin[a] >= fmin[a] && bmax[a] <= fmax[a]);
+         }
+      }
+
+      /* Dense barycentric coverage check: every point on the triangle (all
+       * vertices, edges, and interior) must fall inside at least one emitted
+       * piece AABB. */
+      const unsigned steps = 32;
+      for (unsigned iu = 0; iu <= steps; ++iu) {
+         for (unsigned iv = 0; iv <= steps - iu; ++iv) {
+            const double u = (double)iu / (double)steps;
+            const double v = (double)iv / (double)steps;
+            const double w = 1.0 - u - v;
+            float p[3];
+            for (unsigned a = 0; a < 3; ++a) {
+               p[a] = (float)(w * (double)cases[ci].v[0][a] +
+                              u * (double)cases[ci].v[1][a] +
+                              v * (double)cases[ci].v[2][a]);
+            }
+            bool covered = false;
+            for (uint32_t k = 0; k < pieces; ++k) {
+               if (p[0] >= piece_boxes[k].min.x && p[0] <= piece_boxes[k].max.x &&
+                   p[1] >= piece_boxes[k].min.y && p[1] <= piece_boxes[k].max.y &&
+                   p[2] >= piece_boxes[k].min.z && p[2] <= piece_boxes[k].max.z) {
+                  covered = true;
+                  break;
+               }
+            }
+            if (!covered) {
+               fprintf(stderr,
+                       "FAIL: presplit %s dropped point (%.9g, %.9g, %.9g) "
+                       "(pieces=%u)\n",
+                       cases[ci].name, p[0], p[1], p[2], pieces);
+               abort();
+            }
+         }
+      }
+   }
+
+   ralloc_free(nir);
+   vtn_free_specialization(spec);
+   glsl_type_singleton_decref();
+}
+
+static void
+check_gen1_direct_refit_compile(void)
+{
+   const struct hk_gen1_leaf_programs *sets[2] = {
+      hk_gen1_leaf_programs(false),
+      hk_gen1_leaf_programs(true),
+   };
+   const enum agx_chip chips[2] = { AGX_CHIP_G17P, AGX_CHIP_G15S };
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct hk_gen1_leaf_programs *leaf = sets[c];
+      for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+         const struct hk_gen1_program *prog =
+            hk_gen1_direct_refit_program(leaf, (enum hk_agx3_direct_refit_mode)m);
+         const struct compiled compiled =
+            compile_spirv(chips[c], prog->name, prog->code, prog->size_B, NULL);
+         assert(compiled.scratch_size == 0 && compiled.spill_ops == 0);
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
 int
 main(void)
 {
@@ -2002,43 +2498,22 @@ main(void)
    assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 3, 1u << 20, 1u << 20));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 3, 1u << 20, 1u << 20));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 3, 1u << 19, 1u << 20));
-   /* Only a fused update whose encoder is direct does without prepare: a
-    * larger one still launches its levels from prepare's geometries. */
+   /* Direct in-place triangle updates never need prepare at any tree size;
+    * non-direct updates still run prepare. */
    assert(!hk_agx3_refit_needs_prepare(true, 1));
    assert(!hk_agx3_refit_needs_prepare(true, 8192));
-   assert(hk_agx3_refit_needs_prepare(true, 8193));
-   assert(hk_agx3_refit_needs_prepare(true, 1u << 20));
+   assert(!hk_agx3_refit_needs_prepare(true, 8193));
+   assert(!hk_agx3_refit_needs_prepare(true, 1u << 20));
    assert(hk_agx3_refit_needs_prepare(false, 1));
    assert(hk_agx3_refit_needs_prepare(false, 1u << 20));
-   /* The exact grid pass is for batches of fused updates only. */
-   assert(!hk_agx3_refit_uses_direct_grid(0, true));
-   assert(!hk_agx3_refit_uses_direct_grid(1, true));
-   assert(hk_agx3_refit_uses_direct_grid(2, true));
-   assert(!hk_agx3_refit_uses_direct_grid(1, false));
-   assert(!hk_agx3_refit_uses_direct_grid(2, false));
+   /* Every multi-BLAS or multi-workgroup direct batch sizes its launch via
+    * direct_grid; only a single tiny (<= 4-triangle, 1-WG) update skips it. */
+   assert(!hk_agx3_refit_uses_direct_grid(0, 0));
+   assert(!hk_agx3_refit_uses_direct_grid(1, 1));
+   assert(hk_agx3_refit_uses_direct_grid(1, 2));
+   assert(hk_agx3_refit_uses_direct_grid(1, 4096));
+   assert(hk_agx3_refit_uses_direct_grid(2, 2));
    check_mixed_direct_refits();
-   /* Single update with two raw geometries [0, 128] (one non-empty):
-    * direct_single is false (raw geometryCount == 2) while direct_leaf is
-    * true, so batch_direct must run: the single-geometry encoder would load
-    * the first, empty geometry, and the ordinary leaf encoder would read
-    * scratch state that no pass wrote, as a direct update places no triangles
-    * and one this small skips prepare too. */
-   {
-      const bool single_0_128 =
-         hk_agx3_refit_uses_direct_triangles(true, true, 2, 0, 128);
-      const bool multi_0_128 =
-         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
-      assert(!single_0_128 && multi_0_128);
-      assert(hk_agx3_refit_uses_batch_direct(1, !single_0_128));
-      const bool single_128 =
-         hk_agx3_refit_uses_direct_triangles(true, true, 1, 128, 128);
-      const bool multi_128 =
-         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
-      assert(single_128 && multi_128);
-      assert(!hk_agx3_refit_uses_batch_direct(1, !single_128));
-      assert(hk_agx3_refit_uses_batch_direct(2, false));
-      assert(!hk_agx3_refit_uses_batch_direct(0, false));
-   }
 
    /* The layouts differ exactly where the formats do. */
    struct hk_agx3_as_layout g, m;
@@ -2068,9 +2543,9 @@ main(void)
           blocks_first->node.size_B == own_B);
    assert(blocks_first->node_pairs.code == hk_gen1_agx3_node_encoder_spirv(true, &own_B) &&
           blocks_first->node_pairs.size_B == own_B);
-   assert(blocks_first->refit_encode_direct.code ==
+   assert(blocks_first->refit_direct.code ==
              hk_gen1_agx3_refit_encode_direct_spirv(&own_B) &&
-          blocks_first->refit_encode_direct.size_B == own_B);
+          blocks_first->refit_direct.size_B == own_B);
    check_program(&blocks_first->node, &records_first->node);
    check_program(&blocks_first->node_pairs, &records_first->node_pairs);
    check_program(&blocks_first->refit_encode, &records_first->refit_encode);
@@ -2078,26 +2553,25 @@ main(void)
                  &records_first->refit_encode_triangles);
    check_program(&blocks_first->refit_encode_triangles_batched,
                  &records_first->refit_encode_triangles_batched);
-   check_program(&blocks_first->refit_encode_direct,
-                 &records_first->refit_encode_direct);
-   check_program(&blocks_first->refit_encode_direct_f32,
-                 &records_first->refit_encode_direct_f32);
-   check_program(&blocks_first->refit_encode_direct_f16,
-                 &records_first->refit_encode_direct_f16);
-   check_program(&blocks_first->refit_encode_direct_batched,
-                 &records_first->refit_encode_direct_batched);
-   check_program(&blocks_first->refit_encode_direct_batched_f32,
-                 &records_first->refit_encode_direct_batched_f32);
-   check_program(&blocks_first->refit_encode_direct_batched_f16,
-                 &records_first->refit_encode_direct_batched_f16);
+   check_program(&blocks_first->refit_direct, &records_first->refit_direct);
+   check_program(&blocks_first->refit_direct_f32,
+                 &records_first->refit_direct_f32);
+   check_program(&blocks_first->refit_direct_f16,
+                 &records_first->refit_direct_f16);
    for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
-      assert(hk_gen1_direct_refit_program(blocks_first, m, false)->code !=
-             hk_gen1_direct_refit_program(blocks_first, m, true)->code);
+      for (unsigned n = m + 1; n < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++n) {
+         assert(hk_gen1_direct_refit_program(blocks_first, m)->code !=
+                hk_gen1_direct_refit_program(blocks_first, n)->code);
+         assert(hk_gen1_direct_refit_program(records_first, m)->code !=
+                hk_gen1_direct_refit_program(records_first, n)->code);
+      }
    }
+   check_gen1_direct_refit_compile();
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
    check_triangle_presplit_config();
+   check_triangle_presplit_thin_axis_coverage();
 
    return 0;
 }

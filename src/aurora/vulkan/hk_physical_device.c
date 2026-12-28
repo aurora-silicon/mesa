@@ -172,7 +172,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    memcpy(disk_cache_id, blake3, sizeof(*disk_cache_id));
 }
 
-static void
+void
 hk_get_device_extensions(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          struct vk_device_extension_table *ext)
@@ -441,7 +441,7 @@ hk_get_device_extensions(const struct agx_device *dev,
    };
 }
 
-static void
+void
 hk_get_device_features(
    const struct agx_device *dev, const struct hk_instance *instance,
    const struct vk_device_extension_table *supported_extensions,
@@ -799,7 +799,11 @@ hk_get_device_features(
        * Video is not supported, so the video half stays false.
        */
       .unifiedImageLayouts = supported_extensions->KHR_unified_image_layouts,
-      .unifiedImageLayoutsVideo = false,
+      .unifiedImageLayoutsVideo = supported_extensions->KHR_unified_image_layouts &&
+                                  supported_extensions->KHR_video_queue,
+
+      /* VK_KHR_video_maintenance1 */
+      .videoMaintenance1 = supported_extensions->KHR_video_maintenance1,
 
       /* VK_KHR_vertex_attribute_divisor */
       .vertexAttributeInstanceRateDivisor = true,
@@ -914,7 +918,8 @@ hk_get_device_features(
       .extendedDynamicState3ConservativeRasterizationMode = true,
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
       .extendedDynamicState3DepthClipEnable = true,
-      .extendedDynamicState3SampleLocationsEnable = true,
+      .extendedDynamicState3SampleLocationsEnable =
+         supported_extensions->EXT_sample_locations,
       .extendedDynamicState3ColorBlendAdvanced =
          supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
@@ -1841,7 +1846,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxResourceDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxSamplerDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxEmbeddedImmutableSamplerBindings = HK_MAX_DESCRIPTOR_BUFFERS,
-      .maxEmbeddedImmutableSamplers = 2032,
+      /* VK_EXT_descriptor_buffer requires maxEmbeddedImmutableSamplers >= 2032.
+       * AGX2 has 1024 hardware sampler slots and relies on packed-key sampler
+       * deduplication (matching maxSamplerAllocationCount), while AGX3/HAL300
+       * expose their full usable sampler heap capacity (2047 / 4095). */
+      .maxEmbeddedImmutableSamplers =
+         MAX2(2032u, hk_sampler_heap_usable_capacity(dev->chip)),
       /* Capture/replay: memory, buffers and images keep their addresses, an
        * image view its heap textures and a sampler its heap samplers. An
        * acceleration structure descriptor is its buffer's address. */
@@ -2297,6 +2307,7 @@ static const char hk_sparse_bda_hint[] = "sparse_bda";
 static const char hk_lod_bias_hint[] = "lod_bias";
 /* Was "long_texel", whose bit 0 stood for a long view of any type. */
 static const char hk_long_texel_hint[] = "long_texel_types";
+static const char hk_store_window_hint[] = "store_window";
 
 void
 hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
@@ -2361,6 +2372,35 @@ hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
                        HK_LONG_TEXEL_MASK);
 }
 
+void
+hk_store_window_recall(struct hk_physical_device *pdev)
+{
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_store_window_hint, HK_STORE_WINDOW_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->store_window, mask, __ATOMIC_RELEASE);
+}
+
+void
+hk_store_window_remember(struct hk_physical_device *pdev)
+{
+   hk_hint_remember(pdev, hk_store_window_hint,
+                    p_atomic_read(&pdev->store_window) &
+                       HK_STORE_WINDOW_MASK);
+}
+
+void
+hk_note_store_window(struct hk_physical_device *pdev, uint32_t bits)
+{
+   bits &= HK_STORE_WINDOW_MASK;
+   if (!bits || (p_atomic_read(&pdev->store_window) & bits) == bits)
+      return;
+   const uint32_t prev =
+      __atomic_fetch_or(&pdev->store_window, bits, __ATOMIC_ACQ_REL);
+   if ((prev & bits) != bits)
+      hk_store_window_remember(pdev);
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2417,6 +2457,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    hk_sparse_bda_residency_recall(pdev);
    hk_lod_bias_emulation_recall(pdev);
    hk_long_texel_buffer_recall(pdev);
+   hk_store_window_recall(pdev);
 #endif
 }
 
@@ -2670,8 +2711,16 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table, &wsi_physical_device_entrypoints, false);
 
+   hk_video_v4l2_probe(NULL, &pdev->video_encode);
+
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
+   if (pdev->video_encode.supported) {
+      supported_extensions.KHR_video_queue = true;
+      supported_extensions.KHR_video_encode_queue = true;
+      supported_extensions.KHR_video_encode_h265 = true;
+      supported_extensions.KHR_video_maintenance1 = true;
+   }
    if (hk_gen1_as_only_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
@@ -2931,13 +2980,24 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * queues. */
    if ((pdev->dev.params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) &&
        !(pdev->dev.debug & AGX_DBG_1QUEUE)) {
+      /* Sparse binds use the same VM and queue maintenance path on every
+       * family. Let copy queues bind directly instead of serializing through
+       * a shared graphics queue while waiting for their input semaphores.
+       */
+      const VkQueueFlags sparse = queue_flags & VK_QUEUE_SPARSE_BINDING_BIT;
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
       };
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
+      };
+   }
+   if (pdev->video_encode.supported) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+         .queue_flags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+         .queue_count = 1,
       };
    }
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
@@ -3217,16 +3277,37 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
 
+   uint32_t non_video_mask = 0;
+   for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
+      if (!(pdev->queue_families[i].queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR))
+         non_video_mask |= BITFIELD_BIT(i);
+   }
+
    for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
       const struct hk_queue_family *queue_family = &pdev->queue_families[i];
+      const bool is_video =
+         (queue_family->queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p)
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         p->queueFamilyProperties.timestampValidBits = 64;
+         p->queueFamilyProperties.timestampValidBits = is_video ? 0 : 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
+
+         VkQueueFamilyVideoPropertiesKHR *video = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_VIDEO_PROPERTIES_KHR);
+         if (video) {
+            video->videoCodecOperations =
+               is_video ? VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR : 0;
+         }
+
+         VkQueueFamilyQueryResultStatusPropertiesKHR *qrs = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR);
+         if (qrs) {
+            qrs->queryResultStatusSupport = is_video ? VK_TRUE : VK_FALSE;
+         }
 
          VkQueueFamilyGlobalPriorityPropertiesKHR *prio = vk_find_struct(
             p->pNext, QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR);
@@ -3245,12 +3326,12 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
          VkQueueFamilyOwnershipTransferPropertiesKHR *transfer = vk_find_struct(
             p->pNext, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
          if (transfer) {
-            /* All exposed queue families share identical kernel queues and
+            /* All exposed GPU queue families share identical kernel queues and
              * optimal image layouts (both compressed and uncompressed), so
-             * any optimal image can be accessed across every exposed family
+             * any optimal image can be accessed across every GPU family
              * without a queue family ownership transfer. */
             transfer->optimalImageTransferToQueueFamilies =
-               BITFIELD_MASK(pdev->queue_family_count);
+               is_video ? 0 : non_video_mask;
          }
       }
    }

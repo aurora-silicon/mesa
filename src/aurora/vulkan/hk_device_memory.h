@@ -21,6 +21,7 @@ struct hk_buffer;
 struct hk_device;
 struct hk_image;
 struct hk_image_plane;
+struct hk_queue;
 
 /* What a shader can write in a memory object through a binding it is given:
  * the BO byte ranges of the buffers and storage images bound there. A range
@@ -41,6 +42,15 @@ struct hk_memory_shader_reach {
    } ranges[HK_MEMORY_SHADER_RANGES];
 };
 
+enum hk_cover_phys_cause {
+   HK_COVER_PHYS_SHADER     = 1u << 0,
+   HK_COVER_PHYS_TRACE_RAYS = 1u << 1,
+   HK_COVER_PHYS_AS         = 1u << 2,
+   HK_COVER_PHYS_DESC       = 1u << 3,
+   HK_COVER_PHYS_XFB        = 1u << 4,
+   HK_COVER_PHYS_COPY_MEM   = 1u << 5,
+};
+
 enum hk_cover_write_cause {
    HK_COVER_WRITE_USAGE = 1,
    HK_COVER_WRITE_BIND,
@@ -58,20 +68,28 @@ enum hk_cover_write_cause {
 };
 
 /* Immutable upload snapshots and write-only markers owned by the allocation.
- * A submit holds a temporary reference because the application can free
- * the memory as soon as the kernel signals completion. */
-#define HK_COVER_COPY_MAX (256 * 1024)
-#define HK_COVER_DEVICE_BUDGET (2 * 1024 * 1024)
-#define HK_COVER_SHADOW_BUDGET (256 * 1024)
+ * A submit, command buffer copy list, or active reader holds a temporary
+ * reference because the allocation may reclaim or free shadows at any time. */
+#define HK_COVER_COPY_MAX            (256 * 1024)
+#define HK_COVER_SMALL_COPY_MAX      256
+#define HK_COVER_DEVICE_BUDGET       (8 * 1024 * 1024)
+#define HK_COVER_SHADOW_BUDGET       (256 * 1024)
+#define HK_COVER_SMALL_SHADOW_BUDGET (128 * 1024)
+#define HK_COVER_LARGE_SHADOW_MAX    64
+#define HK_COVER_SMALL_SHADOW_MAX    1024
 struct hk_cover_shadow {
-   struct hk_cover_shadow *next, *submit_next;
+   struct hk_cover_shadow *next, *submit_next, *claim_next;
    struct hk_device *dev;
-   const struct hk_queue *writer; /* Under shader_reach.lock. */
+   struct hk_queue *writer; /* Under shader_reach.lock. */
    uint64_t offset;
+   uint64_t writer_point; /* Released before finished; 0 if unknown/untracked. */
    uint32_t size, refs;
    bool claimed, ready, transient;
+   bool finished; /* Atomic. True once the claiming submit returned VK_SUCCESS. */
+   bool abandoned; /* Atomic. True once the recording CB released its ref. */
+   bool used_by_cover; /* Atomic. Hint to prefer evicting unused uploads first. */
    bool marker; /* Ordered transfer with no known bytes. */
-   bool rewritten; /* Only the writing queue may consume a replacement. */
+   bool rewritten; /* Only the writing queue may consume until retired. */
    bool invalid; /* Sticky under shader_reach.lock, even before publication. */
    uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
    uint8_t data[];
@@ -120,9 +138,14 @@ struct hk_device_memory {
    void *map;
 
    /* map is this object's own mapping of map_size bytes rather than the
-    * BO's shared one: the BO may be aliased by other memory objects. */
+    * BO's shared one: the BO may be aliased by other memory objects or placed
+    * at an application-reserved virtual address. */
    size_t map_size;
    bool map_owned;
+   /* Fallback for backends without bo_mmap_independent: map lives in bo->_map
+    * at an application-reserved placed address and must be unmapped before the
+    * BO returns to the BO cache on vkFreeMemory. */
+   bool map_placed;
 
    /* The mapping host image copies go through (hk_device_memory_copy_map()),
     * NULL until the first copy. It covers the whole BO and lives until
@@ -141,6 +164,9 @@ struct hk_device_memory {
     * hk_device::va_alias_resources (and hk_device::alias_live with
     * host_alias.dynamic) only while it may alias. */
    bool host_alias_tracked;
+   /* True if this tracked host import's backing could alias an fd/dma-buf
+    * import (counted in hk_device::host_alias.fd_aliasable_host_imports). */
+   bool host_fd_aliasable;
    /* An fd or dma-buf import. Under host_alias.scoped_fd, non-BDA imports
     * stay scoped (alias_fd_scoped, counted in host_alias.scoped_fd_live) and
     * promote atomically to alias_fd_global (holding one ref in alias_live) if
@@ -150,8 +176,22 @@ struct hk_device_memory {
    uint32_t alias_fd_global;
 
    /* Protected by dev->sparse_alias.lock: true once this memory's non-sparse
-    * binding has been counted in its BO's direct_bind_count. */
+    * binding has been counted in its BO's whole_bo_direct_binds (conservative
+    * whole-BO fallback when per-page direct range tracking is unavailable). */
    bool sparse_direct_bind_counted;
+   /* Protected by dev->sparse_alias.lock: epoch of the hk_sparse_bo_entry
+    * where this memory object is currently counted in mem_owner_count
+    * (0 when not registered on any live entry). */
+   uint64_t sparse_bo_owner_epoch;
+   /* Protected by dev->sparse_alias.lock: live exact page-range direct binds
+    * (hk_sparse_direct_bind::link) on this allocation. sparse_direct_bind_live
+    * is an atomic count gating fast bypass in hk_FreeMemory();
+    * sparse_direct_ever_tracked is set atomically before has_buffer_binding /
+    * has_direct_image_binding so sparse binds fall back fail-closed only when
+    * an allocation received an untracked direct bind. */
+   struct list_head sparse_direct_binds;
+   uint32_t sparse_direct_bind_live;
+   bool sparse_direct_ever_tracked;
 
    /* Dedicated buffer handle from VkMemoryDedicatedAllocateInfo, if any.
     * Per VUID-vkBindBufferMemory-memory-01508, no other buffer or image may
@@ -165,7 +205,12 @@ struct hk_device_memory {
    bool cover_notes;
    /* Sorted, disjoint byte intervals under shader_reach.lock. */
    struct util_dynarray cover_writes;
-   struct hk_cover_shadow *cover_shadows; /* Same lock, append only. */
+   /* Coalesced sorted byte intervals of hardware-retired shadows reclaimed
+    * from cover_shadows (same lock). Prevents host-visible allocations from
+    * falling through to a stale CPU mapping and preserves rewritten tracking
+    * for reclaimed ranges. */
+   struct util_dynarray cover_retired_ranges;
+   struct hk_cover_shadow *cover_shadows; /* Same lock. */
    bool cover_transient; /* Atomic. Host-visible copy destinations in this BO. */
    bool cover_private; /* Only a shadow can supply bytes, never a CPU map. */
    const char *cover_reject; /* Immutable after insertion in cover_inputs. */
@@ -227,18 +272,32 @@ struct hk_device_memory {
    bool has_image_va_binds;
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
+   bool buf_va_binds_all_aliased;
+   /* Bitmask of enum hk_img_dim_bits ever bound to this memory object
+    * (HK_IMG_DIM_2D is also set when image_va_binds_all_aliased becomes true),
+    * guarded by hk_device::image_va_binds_lock. */
+   uint8_t bound_image_dims;
+   /* True when allocated from a VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT type
+    * (immutable after hk_AllocateMemory). */
+   bool host_visible;
 
-   /* Atomic counters and live binding lists for linear-shader-image / buffer
-    * memory-alias tracking, guarded by hk_device::linear_alias_lock.
+   /* Atomic counters, live binding lists, and 128B-quantized byte-range interval
+    * trees for linear-shader-image / buffer memory-alias tracking, guarded by
+    * hk_device::linear_alias_lock.
     * linear_image_buffer_aliased is true while this memory contributes +1 to
-    * hk_device::live_linear_image_buffer_aliases (bound_buffers > 0 &&
-    * bound_linear_shader_images > 0). */
+    * hk_device::live_linear_image_buffer_aliases (at least one bound buffer
+    * overlaps at least one bound linear shader image, or either side is
+    * unbounded/sparse). */
    uint32_t bound_buffers;
    uint32_t bound_linear_shader_images;
+   uint32_t linear_alias_unbounded_buffers;
+   uint32_t linear_alias_unbounded_images;
    bool linear_image_buffer_aliased;
    bool sparse_buffer_bound;
    struct list_head linear_alias_buffers;
    struct list_head linear_alias_images;
+   struct rb_tree linear_alias_buf_tree;
+   struct rb_tree linear_alias_img_tree;
 
    struct hk_memory_shader_reach shader_reach;
 
@@ -325,7 +384,35 @@ void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                          uint64_t size, enum hk_cover_write_cause cause);
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
+bool hk_cover_range_fully_written_locked(const struct hk_device_memory *mem,
+                                         uint64_t offset, uint64_t size);
+bool hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
+                                        uint64_t offset, uint64_t size);
+bool hk_cover_retired_range_overlaps_locked(const struct hk_device_memory *mem,
+                                            uint64_t offset, uint64_t size);
+void hk_cover_address_write_ex(struct hk_device *dev, uint64_t addr,
+                               uint64_t size, bool tail,
+                               bool require_mmap_independent,
+                               enum hk_cover_phys_cause cause);
 void hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size);
+
+static inline void
+hk_cover_note_physical_write(struct hk_device *dev,
+                             enum hk_cover_phys_cause cause)
+{
+   if (!dev)
+      return;
+   __atomic_fetch_or(&dev->cover_physical_writes_causes, (uint32_t)cause,
+                     __ATOMIC_RELAXED);
+   p_atomic_set(&dev->cover_physical_writes, true);
+}
+
+static inline void
+hk_cover_address_write_tail(struct hk_device *dev, uint64_t addr,
+                            enum hk_cover_phys_cause cause)
+{
+   hk_cover_address_write_ex(dev, addr, 0, true, false, cause);
+}
 
 static inline void
 hk_cover_note_write(struct hk_device_memory *mem, enum hk_cover_write_cause cause)
@@ -365,6 +452,10 @@ void hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
                                              struct hk_device_memory *mem);
 
 void hk_device_memory_init_linear_alias(struct hk_device_memory *mem);
+void hk_device_memory_note_buffer_bind_range(struct hk_device *dev,
+                                             struct hk_device_memory *mem,
+                                             struct hk_buffer *buffer,
+                                             uint64_t offset, uint64_t size);
 void hk_device_memory_note_buffer_bind(struct hk_device *dev,
                                        struct hk_device_memory *mem,
                                        struct hk_buffer *buffer);

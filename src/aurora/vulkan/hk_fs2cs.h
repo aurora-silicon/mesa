@@ -146,6 +146,7 @@ struct hk_fs2cs_params {
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
    int32_t ra_x0, ra_y0, ra_x1, ra_y1;
    int32_t sc_x0, sc_y0, sc_x1, sc_y1;
+   int32_t clear_x0, clear_y0, clear_x1, clear_y1;
 
    uint32_t clear_color[HK_FS2CS_MAX_RTS][4];
    float blend_constants[4];
@@ -157,7 +158,7 @@ struct hk_fs2cs_params {
    uint32_t load_clear_mask;
    uint32_t num_tris;
    uint32_t prims_per_inst;
-   uint32_t _pad_p;
+   uint32_t index_count;
 
    uint64_t index_buffer_addr;
    uint32_t index_buffer_range_B;
@@ -170,6 +171,8 @@ struct hk_fs2cs_params {
     * bits [23:16] = (reference & compare_mask) & 0xff */
    uint32_t stencil_front;
    uint32_t stencil_back;
+   uint32_t restart_index;
+   uint32_t instance_count;
 };
 
 static inline uint32_t
@@ -266,7 +269,9 @@ struct hk_fs2cs_key {
    uint8_t no_compute_cprog : 1;     /* 1 when device lacks compute CProg preambles */
    uint8_t roll_block_fast_loop : 1; /* 1 to keep AGX3B block-store quadrant loops rolled */
    uint8_t stencil_test : 1;         /* 1 when read-only S8_UINT stencil test active */
-   uint8_t _pad_blk : 5;
+   uint8_t subrect_clear : 1;        /* 1 when clear_x0..y1 bounds a deferred CmdClearAttachments */
+   uint8_t primitive_restart : 1;    /* 1 when indexed draw enables primitive restart */
+   uint8_t _pad_blk : 3;
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -302,7 +307,9 @@ hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
                             key->block_fmt, key->block_fmt1,
                             key->no_compute_cprog != 0,
                             key->roll_block_fast_loop != 0,
-                            key->stencil_test != 0);
+                            key->stencil_test != 0,
+                            key->subrect_clear != 0,
+                            key->primitive_restart != 0);
    p += HK_FS2CS_PREFUSION_HEADER_BYTES;
 
    if (key->attribs_read != 0) {
@@ -404,14 +411,34 @@ struct hk_fs2cs_pending {
    struct vk_dynamic_graphics_state saved_dyn;
    struct vk_vertex_input_state saved_vi;
    bool has_saved_vi;
-   /* Small 1-RT passes (<= HK_FS2CS_MULTIDRAW_MAX_PIXELS, no push descriptors
-    * or descriptor buffers) may defer up to HK_FS2CS_MAX_DRAWS draws across
-    * graphics pipeline/shader/descriptor/VB/IB binds by snapshotting each
-    * draw's state lazily into @multidraw on the first state mutation. */
+   /* Small 1-RT passes (<= HK_FS2CS_MULTIDRAW_MAX_PIXELS, no push descriptors)
+    * may defer up to HK_FS2CS_MAX_DRAWS draws across graphics pipeline/shader/
+    * descriptor/descriptor-buffer/VB/IB binds by snapshotting each draw's
+    * state lazily into @multidraw on the first state mutation. */
    uint8_t draw_count;
    bool multidraw_eligible;
    bool last_draw_captured;
    struct hk_fs2cs_multidraw *multidraw;
+   /* Deferred subrect single-RT colour vkCmdClearAttachments() issued at the
+    * start of a fresh pass before any draw (or an incomplete-renderArea
+    * LOAD_OP_CLEAR deferred from hk_begin_rendering()). Fused into Draw 0 via
+    * params.clear_x0..y1 + load_clear_mask if the pass executes through FS2CS,
+    * or emitted via hk_cmd_clear_attachments_emit() on fallback/flush. */
+   bool pending_clear;
+   bool pending_clear_from_begin_rendering;
+   VkClearAttachment pending_clear_att;
+   VkClearRect pending_clear_rect;
+   int32_t pending_clear_x0, pending_clear_y0;
+   int32_t pending_clear_x1, pending_clear_y1;
+   /* Deferred clear carried across an empty clear-only pass boundary into the
+    * immediately following LOAD_OP_LOAD pass on the exact same single color
+    * attachment (consumed in hk_CmdBeginRendering()). */
+   bool carried_clear;
+   const struct hk_image_view *carried_clear_iview;
+   VkClearAttachment carried_clear_att;
+   VkClearRect carried_clear_rect;
+   int32_t carried_clear_x0, carried_clear_y0;
+   int32_t carried_clear_x1, carried_clear_y1;
 };
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
@@ -507,16 +534,18 @@ hk_fs2cs_block_layout(const struct hk_fs2cs_key *key,
 /* AGX3B 32x32 block-store FS2CS evaluates four 16x16 quadrants per thread
  * with all four outputs live across a barrier before IMGWBLK.
  *
- * - On G15 (no compute CProg preambles), uniform setup stays in GPRs across a
- *   rolled loop, so keep the 48-GPR pre-compile cap and unrolled fast loop.
- * - On compute-CProg AGX3B chips (G16/G17P), uniform VS setup and affine
- *   varying planes hoist into uniform registers. Single-RT, non-multi-tri
- *   fragment shaders that fit the 1024-thread full-occupancy tier (<= 104 GPRs,
- *   e.g., multi-tap blurs/TAA/prefilters that expand register use to hide
- *   texture latency) are admitted with a rolled 4-quadrant loop (keeping
- *   <= 48-GPR shaders unrolled) and still gated strictly by the 104-GPR,
- *   zero-spill CS check. Multi-triangle draws keep the 48-GPR cap because they
- *   re-run the VS per pixel per triangle and already roll their loops.
+ * - On devices without native compute CProg preambles (legacy G15 firmware),
+ *   uniform setup stays in GPRs across a rolled loop, so keep the 48-GPR
+ *   pre-compile cap and unrolled fast loop.
+ * - On compute-CProg AGX3B devices (agx_dev_native_compute_preamble()),
+ *   uniform VS setup and affine varying planes hoist into uniform registers.
+ *   Single-RT, non-multi-tri fragment shaders that fit the 1024-thread
+ *   full-occupancy tier (<= 104 GPRs, e.g., multi-tap blurs/TAA/prefilters
+ *   that expand register use to hide texture latency) are admitted with a
+ *   rolled 4-quadrant loop (keeping <= 48-GPR shaders unrolled) and still
+ *   gated strictly by the 104-GPR, zero-spill CS check. Multi-triangle draws
+ *   keep the 48-GPR cap because they re-run the VS per pixel per triangle and
+ *   already roll their loops.
  * - Standalone (non-coalesced, non-compute-followed) passes using the rolled
  *   >48-GPR path are capped at 256x256 (kick-latency-bound targets) so large
  *   standalone heavy shaders stay on hardware 3D without extra cold compiles or
@@ -530,9 +559,10 @@ hk_fs2cs_block_layout(const struct hk_fs2cs_key *key,
 #define HK_FS2CS_BLOCK_STORE_HEAVY_STANDALONE_MAX_PIXELS (256u * 256u)
 
 static inline unsigned
-hk_fs2cs_block_store_max_fs_gprs(enum agx_chip chip)
+hk_fs2cs_block_store_max_fs_gprs(const struct agx_device *dev)
 {
-   return agx_chip_native_agx3(chip) && !agx_chip_native_g15(chip)
+   return agx_chip_native_agx3(dev->chip) &&
+                agx_dev_native_compute_preamble(dev)
              ? HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS
              : HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS;
 }
@@ -544,19 +574,20 @@ hk_fs2cs_block_store_fs_ok(unsigned nr_gprs)
 }
 
 static inline bool
-hk_fs2cs_block_store_fs_ok_for_chip(enum agx_chip chip, unsigned nr_gprs,
-                                    bool multi_tri)
+hk_fs2cs_block_store_fs_ok_for_dev(const struct agx_device *dev,
+                                   unsigned nr_gprs, bool multi_tri)
 {
    return nr_gprs <= (multi_tri ? HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS
-                                : hk_fs2cs_block_store_max_fs_gprs(chip));
+                                : hk_fs2cs_block_store_max_fs_gprs(dev));
 }
 
 static inline bool
-hk_fs2cs_block_store_roll_fast_loop(enum agx_chip chip, unsigned rt_count,
-                                    bool multi_tri, unsigned fs_nr_gprs)
+hk_fs2cs_block_store_roll_fast_loop(const struct agx_device *dev,
+                                    unsigned rt_count, bool multi_tri,
+                                    unsigned fs_nr_gprs)
 {
-   return rt_count == 1 && !multi_tri && agx_chip_native_agx3(chip) &&
-          !agx_chip_native_g15(chip) &&
+   return rt_count == 1 && !multi_tri && agx_chip_native_agx3(dev->chip) &&
+          agx_dev_native_compute_preamble(dev) &&
           fs_nr_gprs > HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS;
 }
 
@@ -784,6 +815,13 @@ hk_fs2cs_rt_written(const struct agx_fs_epilog_link_info *link, uint8_t fs_loc)
 bool hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd,
                                 struct hk_shader **vs_out,
                                 struct hk_shader **fs_out);
+bool hk_fs2cs_try_defer_clear(struct hk_cmd_buffer *cmd,
+                              uint32_t filtered_count,
+                              const VkClearAttachment *filtered,
+                              uint32_t rect_count, const VkClearRect *rects);
+bool hk_fs2cs_try_defer_begin_clear(struct hk_cmd_buffer *cmd,
+                                    const VkClearAttachment *att,
+                                    const VkClearRect *rect);
 bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t count, uint32_t instance_count,
                              uint32_t first, int32_t vertex_offset,
@@ -791,6 +829,11 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 void hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
+void hk_cmd_clear_attachments_emit(struct hk_cmd_buffer *cmd,
+                                   uint32_t filtered_count,
+                                   const VkClearAttachment *filtered,
+                                   uint32_t rect_count,
+                                   const VkClearRect *rects);
 
 /* The end of a pass with a deferred draw waits for the next command that does
  * more than set state. See hk_fs2cs_hold_end(). */
@@ -827,6 +870,7 @@ void hk_fs2cs_refresh_vbo_root(struct hk_cmd_buffer *cmd,
                                const struct vk_dynamic_graphics_state *dyn);
 
 /* Implemented in hk_cmd_dispatch.c: native CDM launches with graphics root. */
+uint64_t hk_fs2cs_color_att_write_bloom(const struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           struct hk_shader *s,
                           const struct hk_root_descriptor_table *root_copy,

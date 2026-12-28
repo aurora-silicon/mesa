@@ -496,10 +496,46 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
             page = ail_bytes_to_pages(layout->level_offsets_B[level]);
          }
 
-         cfg.mode = AGX_IMAGE_MODE_SPARSE;
-         cfg.address = plane->sparse_map_addr +
-                       ail_page_to_sparse_index_el(layout, layer, page) *
-                          (uint64_t)AIL_SPARSE_ELSIZE_B;
+         if ((page % AIL_PAGES_PER_FOLIO) == 0) {
+            cfg.mode = AGX_IMAGE_MODE_SPARSE;
+            cfg.address = plane->sparse_map_addr +
+                          ail_page_to_sparse_index_el(layout, layer, page) *
+                             (uint64_t)AIL_SPARSE_ELSIZE_B;
+         } else {
+            /* A hardware sparse table address must start on a folio boundary
+             * (2048 B); sub-folio offsets are misaligned for Gen10 (64 B) and
+             * even AGX2/Gen9 (16 B), and would walk into the folio counter
+             * half. When the uncompressed block-grid layout matches the
+             * compressed image at `level`, address from level 0 with a
+             * folio-aligned sparse table base and first_level = level;
+             * otherwise keep the page-aligned direct VA in normal mode. */
+            const unsigned w_el = DIV_ROUND_UP(layout->width_px, denom.x);
+            const unsigned h_el = DIV_ROUND_UP(layout->height_px, denom.y);
+            const struct ail_tile tile =
+               ail_get_max_tile_size(ail_get_blocksize_B(layout));
+            const unsigned stx_tiles = DIV_ROUND_UP(w_el, tile.width_el);
+            const unsigned sty_tiles = DIV_ROUND_UP(h_el, tile.height_el);
+            if (layout->tiling == AIL_TILING_GPU && !layout->compressed &&
+                !packed_ycbcr && !layout->mipmapped_z &&
+                (cfg.dimension == AGX_TEXTURE_DIMENSION_2D ||
+                 cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY) &&
+                level > 0 && level < 32 &&
+                (stx_tiles & BITFIELD_MASK(level)) == 0 &&
+                (sty_tiles & BITFIELD_MASK(level)) == 0 &&
+                u_minify(w_el, level) >= tile.width_el &&
+                u_minify(h_el, level) >= tile.height_el &&
+                u_minify(w_el, level) == cfg.width &&
+                u_minify(h_el, level) == cfg.height) {
+               cfg.width = w_el;
+               cfg.height = h_el;
+               cfg.first_level = level;
+               cfg.last_level = level;
+               cfg.mode = AGX_IMAGE_MODE_SPARSE;
+               cfg.address = plane->sparse_map_addr +
+                             ail_page_to_sparse_index_el(layout, layer, 0) *
+                                (uint64_t)AIL_SPARSE_ELSIZE_B;
+            }
+         }
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
@@ -671,6 +707,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       layers = 1;
 
    struct AGX_PBE cfg = {AGX_PBE_header};
+   uint32_t store_window_bit = 0;
    if (atomic_sw_out)
       *atomic_sw_out = 0;
    {
@@ -736,6 +773,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             layout->tilesize_el[level].width_el,
             layout->tilesize_el[level].height_el, layers, store_window_out);
       }
+      if (window_rows)
+         store_window_bit = HK_STORE_WINDOW_TILED;
+      else if (store_2d)
+         store_window_bit = HK_STORE_WINDOW_2D;
 
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
@@ -973,8 +1014,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
 
    /* A window record must never describe a PBE that did not pack. */
    const bool packed = hk_pack_native_pbe(generation, out, &cfg);
-   if (!packed && store_window_out)
+   if (!packed && store_window_out) {
       memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
+   } else if (packed && unlikely(store_window_bit)) {
+      hk_note_store_window(hk_device_physical(dev), store_window_bit);
+   }
    return packed;
 }
 
@@ -1666,6 +1710,16 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
          VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
        (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       hk_g17p_storage_note_storage_view(dev, image);
+   }
+   if (unlikely(!(view->vk.create_flags &
+                  VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+                (view->vk.create_flags &
+                 VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                image->sparse_lazy_storage_ro &&
+                __atomic_load_n(&image->sparse_ro_only,
+                                __ATOMIC_ACQUIRE) != 0)) {
+      hk_sparse_alias_promote_image_rw(dev, image);
    }
    if (view->plane_count == 1 && view->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
        !ail_is_view_compatible(

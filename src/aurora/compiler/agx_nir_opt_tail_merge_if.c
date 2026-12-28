@@ -1243,6 +1243,19 @@ verify_instr_pair(struct tail_match_ctx *ctx, nir_instr *it, nir_instr *ie)
          return false;
       if (dt->deref_type == nir_deref_type_array ||
           dt->deref_type == nir_deref_type_ptr_as_array) {
+         /* Keep direct variable array indices direct: turning differing
+          * constant indices into arr[phi(c0, c1)] forces later indirect-deref
+          * lowering to expand the entire array into an if-else tree. */
+         if (nir_deref_mode_may_be(dt, nir_var_shader_in | nir_var_shader_out |
+                                          nir_var_function_temp |
+                                          nir_var_shader_temp)) {
+            nir_def *ut = dt->arr.index.ssa;
+            nir_def *ue = de->arr.index.ssa;
+            if ((nir_def_instr(ut)->type == nir_instr_type_load_const ||
+                 nir_def_instr(ue)->type == nir_instr_type_load_const) &&
+                !const_values_equal(ut, ue))
+               return false;
+         }
          if (!check_src_pair(ctx, &dt->arr.index, &de->arr.index, false))
             return false;
       }

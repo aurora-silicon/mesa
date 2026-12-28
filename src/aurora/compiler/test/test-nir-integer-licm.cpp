@@ -2059,3 +2059,546 @@ TEST(NirIntegerLICM, SplitRematRespectsSpillAccessAndLoopGuards)
       ralloc_free(b.shader);
    }
 }
+
+TEST(NirIntegerLICM, AggressivePassBSinksOriginalLeafToSurviveCSE)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "pass-b-leaf-survives-cse");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *c0 = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *v0 = nir_load_interpolated_input(
+      &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
+      .dest_type = nir_type_float32,
+      .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+
+   /* Flat coefficient load in b0 with one branch-local early use and one
+    * post-loop late use. Because v0 is a live load_interpolated_input in b0,
+    * coeff does not need to stay anchored in b0. */
+   nir_def *coeff = nir_load_coefficients_agx(
+      &b, nir_imm_int(&b, 0), .component = 1,
+      .io_semantics = { .location = VARYING_SLOT_VAR5, .num_slots = 1 },
+      .interp_mode = INTERP_MODE_FLAT);
+
+   nir_if *early_if = nir_push_if(&b, c0);
+   nir_def *early_val = nir_fadd(&b, v0, nir_channel(&b, coeff, 2));
+   nir_push_else(&b, early_if);
+   nir_def *else_val = v0;
+   nir_pop_if(&b, early_if);
+   nir_def *early_phi = nir_if_phi(&b, early_val, else_val);
+
+   /* High-pressure loop (>= 96 halves) separating early_if and late use. */
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, early_phi), 50);
+   nir_store_global(&b, hot, ptr, .align_mul = 4);
+   nir_break_if(&b, c0);
+   nir_pop_loop(&b, loop);
+
+   nir_def *late_out = nir_fadd(&b, early_phi, nir_channel(&b, coeff, 2));
+   nir_block *late_blk = nir_def_block(late_out);
+   nir_store_output(&b, late_out, nir_imm_int(&b, 0));
+
+   nir_validate_shader(b.shader, "before");
+   ASSERT_TRUE(agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3C,
+                                              true));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after");
+
+   auto count_coeffs = [](nir_block *blk) {
+      unsigned n = 0;
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_coefficients_agx)
+            n++;
+      }
+      return n;
+   };
+
+   EXPECT_EQ(count_coeffs(nir_start_block(b.impl)), 0u);
+   EXPECT_EQ(count_coeffs(nir_if_first_then_block(early_if)), 1u);
+   EXPECT_EQ(count_coeffs(late_blk), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(NirIntegerLICM, HoistBeforeLoopsIndependentIfAndPassthrough)
+{
+   /* Case 1: strictly independent post-loop if (Form 0) kills pre-loop live-throughs. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-indep-if");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c_loop = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *c_post = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 6));
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_def *v[4];
+      for (int i = 0; i < 4; ++i) {
+         v[i] = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0), .base = i, .component = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = { .location = (unsigned)(VARYING_SLOT_VAR0 + i), .num_slots = 1 });
+      }
+
+      /* Loop-containing if (side-effect-free) */
+      nir_if *loop_if = nir_push_if(&b, c_loop);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, v[0]), 4);
+      nir_break_if(&b, c_loop);
+      nir_pop_loop(&b, loop);
+      nir_push_else(&b, loop_if);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, loop_if);
+      nir_def *loop_out = nir_if_phi(&b, hot, zero);
+
+      /* Post-loop strictly independent if consuming v[1], v[2], v[3] (6h -> 2h). */
+      nir_if *post_if = nir_push_if(&b, c_post);
+      nir_def *s = nir_ffma(&b, v[1], v[2], v[3]);
+      nir_push_else(&b, post_if);
+      nir_def *z2 = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, post_if);
+      nir_def *post_phi = nir_if_phi(&b, s, z2);
+
+      nir_store_output(&b, nir_fadd(&b, loop_out, post_phi), nir_imm_int(&b, 0));
+
+      nir_validate_shader(b.shader, "before");
+      ASSERT_TRUE(agx_nir_has_hoist_before_loops_candidate(b.shader));
+      unsigned saved_halves = 0;
+      ASSERT_TRUE(agx_nir_opt_hoist_before_loops_ex(
+         b.shader, AGX_ISA_ENCODING_AGX3C, &saved_halves));
+      EXPECT_GE(saved_halves, 4u);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after");
+
+      /* post_if must now precede loop_if in impl->body. */
+      nir_metadata_require(b.impl, nir_metadata_block_index);
+      EXPECT_LT(nir_if_first_then_block(post_if)->index,
+                nir_if_first_then_block(loop_if)->index);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: additive passthrough block + if commutes before loop-if (Form 1). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-passthrough");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c_loop = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *c_spec = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 6));
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_def *init = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *a = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 1, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR1, .num_slots = 1 });
+      nir_def *c = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 2, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR2, .num_slots = 1 });
+      nir_def *d = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 3, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR3, .num_slots = 1 });
+      nir_def *idx_in = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 4, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR4, .num_slots = 1 });
+
+      nir_if *loop_if = nir_push_if(&b, c_loop);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, idx_in), 4);
+      nir_break_if(&b, c_loop);
+      nir_pop_loop(&b, loop);
+      nir_def *loop_sum = nir_fadd(&b, hot, init);
+      nir_push_else(&b, loop_if);
+      nir_pop_if(&b, loop_if);
+      nir_def *after_loop = nir_if_phi(&b, loop_sum, init);
+
+      /* Post-loop additive block (a*c) + additive if (d*d) onto after_loop. */
+      nir_def *with_diff = nir_ffma(&b, a, c, after_loop);
+      nir_if *spec_if = nir_push_if(&b, c_spec);
+      nir_def *with_spec = nir_ffma(&b, d, d, with_diff);
+      nir_push_else(&b, spec_if);
+      nir_pop_if(&b, spec_if);
+      nir_def *final_v = nir_if_phi(&b, with_spec, with_diff);
+      nir_store_output(&b, final_v, nir_imm_int(&b, 0));
+
+      nir_validate_shader(b.shader, "before");
+      ASSERT_TRUE(agx_nir_opt_hoist_before_loops(b.shader, AGX_ISA_ENCODING_AGX3C));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after");
+
+      nir_metadata_require(b.impl, nir_metadata_block_index);
+      EXPECT_LT(nir_if_first_then_block(spec_if)->index,
+                nir_if_first_then_block(loop_if)->index);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: Step 5C non-exact fadd/ffma chain splits pre-loop terms (Form 2). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-reassoc-fadd");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c_loop = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_def *v[5];
+      for (int i = 0; i < 5; ++i) {
+         v[i] = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0), .base = i, .component = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = { .location = (unsigned)(VARYING_SLOT_VAR0 + i), .num_slots = 1 });
+      }
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, v[0]), 4);
+      nir_break_if(&b, c_loop);
+      nir_pop_loop(&b, loop);
+
+      /* Post-loop chain: hot + v[1]*v[2] + v[3]*v[4] kills 8h -> 2h pre_sum. */
+      nir_def *s1 = nir_ffma(&b, v[1], v[2], hot);
+      nir_def *s2 = nir_ffma(&b, v[3], v[4], s1);
+      nir_store_output(&b, s2, nir_imm_int(&b, 0));
+
+      nir_validate_shader(b.shader, "before");
+      ASSERT_TRUE(agx_nir_opt_hoist_before_loops(b.shader, AGX_ISA_ENCODING_AGX3C));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after");
+
+      /* v[1]..v[4] must now all be dead before the loop (only used in entry block). */
+      nir_block *entry = nir_start_block(b.impl);
+      for (unsigned i = 1; i < 5; ++i) {
+         nir_foreach_use(u, v[i]) {
+            EXPECT_EQ(nir_src_use_instr(u)->block, entry);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NirIntegerLICM, HoistBeforeLoopsGuardsSideEffectsAndExact)
+{
+   enum guard_mode {
+      GUARD_DEMOTE_IN_LOOP = 0,
+      GUARD_STORE_IN_LOOP,
+      GUARD_EXACT_PASSTHROUGH,
+      GUARD_FLOAT_CONTROLS_RTZ,
+      GUARD_STORE_IN_AFTER_NODE,
+      GUARD_HALT_IN_LOOP_IF,
+      GUARD_COUNT,
+   };
+
+   for (unsigned mode = 0; mode < GUARD_COUNT; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-guards");
+      if (mode == GUARD_FLOAT_CONTROLS_RTZ)
+         b.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c_loop = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *c_post = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 6));
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_def *v0 = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *v1 = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 1, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR1, .num_slots = 1 });
+      nir_def *v2 = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 2, .component = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = { .location = VARYING_SLOT_VAR2, .num_slots = 1 });
+
+      nir_if *loop_if = nir_push_if(&b, c_loop);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, v0), 4);
+      if (mode == GUARD_DEMOTE_IN_LOOP)
+         nir_demote_if(&b, c_post);
+      else if (mode == GUARD_STORE_IN_LOOP)
+         nir_store_global(&b, hot, ptr, .align_mul = 4);
+      nir_break_if(&b, c_loop);
+      nir_pop_loop(&b, loop);
+      nir_def *loop_sum = nir_fadd(&b, hot, v0);
+      if (mode == GUARD_EXACT_PASSTHROUGH)
+         nir_instr_as_alu(nir_def_instr(loop_sum))->fp_math_ctrl = nir_fp_exact;
+      if (mode == GUARD_HALT_IN_LOOP_IF) {
+         nir_if *halt_if = nir_push_if(&b, c_post);
+         nir_jump(&b, nir_jump_halt);
+         nir_pop_if(&b, halt_if);
+      }
+      nir_push_else(&b, loop_if);
+      nir_pop_if(&b, loop_if);
+      nir_def *after_loop = nir_if_phi(&b, loop_sum, v0);
+
+      if (mode == GUARD_STORE_IN_AFTER_NODE)
+         nir_store_global(&b, after_loop, ptr, .align_mul = 4);
+
+      nir_if *post_if = nir_push_if(&b, c_post);
+      nir_def *res =
+         (mode == GUARD_EXACT_PASSTHROUGH || mode == GUARD_FLOAT_CONTROLS_RTZ)
+            ? nir_ffma(&b, v1, v2, after_loop)
+            : nir_fmul(&b, v1, v2);
+      nir_push_else(&b, post_if);
+      nir_def *alt =
+         (mode == GUARD_EXACT_PASSTHROUGH || mode == GUARD_FLOAT_CONTROLS_RTZ)
+            ? after_loop
+            : nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, post_if);
+      nir_def *post_phi = nir_if_phi(&b, res, alt);
+
+      nir_store_output(&b, nir_fadd(&b, after_loop, post_phi), nir_imm_int(&b, 0));
+
+      nir_validate_shader(b.shader, "before");
+      EXPECT_FALSE(agx_nir_opt_hoist_before_loops(b.shader, AGX_ISA_ENCODING_AGX3C))
+         << "mode=" << mode;
+      nir_validate_shader(b.shader, "after");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NirIntegerLICM, HoistBeforeLoopsGuardsEscapingJumpsMultiUseAndChannelCollision)
+{
+   /* Case 1: escaping break inside loop-containing if (nested in outer loop)
+    * must block hoisting post-loop memory loads/ifs across it. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-escaping-break");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c_loop = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *c_brk = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 6));
+      nir_def *c_post = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 8));
+      nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      nir_loop *outer = nir_push_loop(&b);
+      nir_def *v1 = nir_u2f32(&b, nir_iadd_imm(&b, lid, 1));
+      nir_def *v2 = nir_u2f32(&b, nir_iadd_imm(&b, lid, 2));
+      nir_def *v3 = nir_u2f32(&b, nir_iadd_imm(&b, lid, 3));
+
+      nir_if *loop_if = nir_push_if(&b, c_loop);
+      nir_loop *inner = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, lid, 4);
+      nir_break_if(&b, c_loop);
+      nir_pop_loop(&b, inner);
+      if (mode == 0) {
+         /* Break targeting outer loop inside loop_if. */
+         nir_break_if(&b, c_brk);
+      }
+      nir_push_else(&b, loop_if);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, loop_if);
+      nir_def *loop_out = nir_if_phi(&b, hot, zero);
+
+      if (mode == 1) {
+         /* Intervening escaping break between loop_if and post_if. */
+         nir_break_if(&b, c_brk);
+      }
+
+      nir_if *post_if = nir_push_if(&b, c_post);
+      nir_def *s = nir_ffma(&b, v1, v2, v3);
+      nir_push_else(&b, post_if);
+      nir_def *z2 = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, post_if);
+      nir_def *post_phi = nir_if_phi(&b, s, z2);
+
+      nir_store_global(&b, nir_fadd(&b, loop_out, post_phi), ptr, .align_mul = 4);
+      nir_break_if(&b, c_post);
+      nir_pop_loop(&b, outer);
+
+      nir_validate_shader(b.shader, "before");
+      /* Mode 0 has escaping break inside loop_if; mode 1 has escaping break
+       * between loop_if and post_if. Neither may hoist post_if before loop_if. */
+      if (mode == 0)
+         EXPECT_FALSE(agx_nir_opt_hoist_before_loops(b.shader, AGX_ISA_ENCODING_AGX3C));
+      else {
+         (void)agx_nir_opt_hoist_before_loops(b.shader, AGX_ISA_ENCODING_AGX3C);
+         nir_metadata_require(b.impl, nir_metadata_block_index);
+         EXPECT_GT(nir_if_first_then_block(post_if)->index,
+                   nir_if_first_then_block(loop_if)->index);
+      }
+      nir_validate_shader(b.shader, "after");
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: multi-use chain head in loop_if or post_if must block passthrough
+    * commutation so secondary readers do not observe altered sums. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-multiuse-chain");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c_loop = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *c_spec = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 6));
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_def *v[5];
+      for (int i = 0; i < 5; ++i) {
+         v[i] = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0), .base = i, .component = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = { .location = (unsigned)(VARYING_SLOT_VAR0 + i), .num_slots = 1 });
+      }
+
+      nir_if *loop_if = nir_push_if(&b, c_loop);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, v[4]), 4);
+      nir_break_if(&b, c_loop);
+      nir_pop_loop(&b, loop);
+      nir_def *loop_sum = nir_fadd(&b, hot, v[0]);
+      nir_def *extra_loop = (mode == 0) ? nir_fmul_imm(&b, loop_sum, 2.0f)
+                                        : nir_imm_float(&b, 0.0f);
+      nir_push_else(&b, loop_if);
+      nir_def *zero_l = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, loop_if);
+      nir_def *after_loop = nir_if_phi(&b, loop_sum, v[0]);
+      nir_def *extra_l_phi = nir_if_phi(&b, extra_loop, zero_l);
+
+      nir_if *spec_if = nir_push_if(&b, c_spec);
+      nir_def *with_spec = nir_ffma(&b, v[1], v[2], after_loop);
+      nir_def *extra_spec = (mode == 1) ? nir_fmul_imm(&b, with_spec, 3.0f)
+                                        : nir_imm_float(&b, 0.0f);
+      nir_push_else(&b, spec_if);
+      nir_def *zero_s = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, spec_if);
+      nir_def *final_v = nir_if_phi(&b, with_spec, after_loop);
+      nir_def *extra_s_phi = nir_if_phi(&b, extra_spec, zero_s);
+
+      nir_store_output(&b, nir_fadd(&b, final_v, nir_fadd(&b, extra_l_phi, extra_s_phi)),
+                       nir_imm_int(&b, 0));
+
+      nir_validate_shader(b.shader, "before");
+      EXPECT_FALSE(agx_nir_opt_hoist_before_loops(b.shader, AGX_ISA_ENCODING_AGX3C))
+         << "mode=" << mode;
+      nir_validate_shader(b.shader, "after");
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: two passthrough channels merging into a single fadd in after_node
+    * must not duplicate instructions or corrupt IR in Step 5A. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-channel-collision");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c_loop = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_def *v[6];
+      for (int i = 0; i < 6; ++i) {
+         v[i] = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0), .base = i, .component = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = { .location = (unsigned)(VARYING_SLOT_VAR0 + i), .num_slots = 1 });
+      }
+
+      nir_if *loop_if = nir_push_if(&b, c_loop);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, v[5]), 4);
+      nir_break_if(&b, c_loop);
+      nir_pop_loop(&b, loop);
+      nir_def *sum0 = nir_fadd(&b, hot, v[0]);
+      nir_def *sum1 = nir_fadd(&b, hot, v[1]);
+      nir_push_else(&b, loop_if);
+      nir_pop_if(&b, loop_if);
+      nir_def *out0 = nir_if_phi(&b, sum0, v[0]);
+      nir_def *out1 = nir_if_phi(&b, sum1, v[1]);
+
+      /* Both channels feed the same fadd(out0, out1), then add v[2]*v[3]+v[4]. */
+      nir_def *merged = nir_fadd(&b, out0, out1);
+      nir_def *res = nir_ffma(&b, v[2], v[3], nir_fadd(&b, merged, v[4]));
+      nir_store_output(&b, res, nir_imm_int(&b, 0));
+
+      nir_validate_shader(b.shader, "before");
+      /* Step 5A must reject the colliding passthrough channels; Step 5C may
+       * still hoist v[2]*v[3]+v[4], and the result must validate cleanly. */
+      (void)agx_nir_opt_hoist_before_loops(b.shader, AGX_ISA_ENCODING_AGX3C);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after");
+      ralloc_free(b.shader);
+   }
+}
+
+/* On loopless multi-if vertex shaders, aggressive sink_past_loops lowers
+ * single-block pass-through / tiny pure-ALU if phis into bcsels after
+ * sink_ifs_past_loops and sinks read-only load_constant_agx / non-writeable
+ * reorderable load_agx past high-pressure (>= 104 halves) ifs, while leaving
+ * coherent/writable loads and shared branch ops untouched. */
+TEST(NirIntegerLICM, VertexLowerPassthroughIfPhisAndSinkReadonlyLoads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vtx-passthrough-phi-readonly-sink");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cbase = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *cond0 = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 8));
+   nir_def *cond1 = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 10));
+
+   /* Coherent load emitted first (must NOT sink past high_if), followed by
+    * read-only constant and non-writeable reorderable loads before high_if. */
+   nir_def *coh_agx = nir_load_agx(
+      &b, 4, 32, ptr, nir_iadd_imm(&b, vid, 32),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_COHERENT),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ro_const = nir_load_constant_agx(
+      &b, 4, 32, cbase, vid,
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ro_agx = nir_load_agx(
+      &b, 4, 32, ptr, nir_iadd_imm(&b, vid, 16),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_block *entry_blk = nir_def_block(coh_agx);
+
+   /* Early single-block if with one branch output consumed inside high_if (so
+    * sink_ifs_past_loops cannot move the whole if) and a second tiny pure-ALU
+    * phi only consumed after high_if (which lower_passthrough_if_phis converts
+    * to bcsel so it and its read-only load producers sink past high_if). */
+   nir_if *early_if = nir_push_if(&b, cond0);
+   nir_def *t_val = nir_fadd(&b, ro_const, ro_agx);
+   nir_def *t_idx = nir_iadd_imm(&b, vid, 4);
+   nir_push_else(&b, early_if);
+   nir_def *e_val = ro_const;
+   nir_def *e_idx = vid;
+   nir_pop_if(&b, early_if);
+   nir_def *early_phi = nir_if_phi(&b, t_val, e_val);
+   nir_def *idx_phi = nir_if_phi(&b, t_idx, e_idx);
+
+   /* High-pressure vertex if (>= 104 halves, < 144 halves): 16 live vec4s. */
+   nir_if *high_if = nir_push_if(&b, cond1);
+   nir_def *hot = emit_high_vec4_pressure_chain(&b, ptr, idx_phi, 16);
+   nir_push_else(&b, high_if);
+   nir_def *cold = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, high_if);
+   nir_def *h_res = nir_if_phi(&b, hot, cold);
+
+   nir_def *out = nir_fadd(&b, nir_fadd(&b, early_phi, coh_agx),
+                           nir_replicate(&b, h_res, 4));
+   nir_block *after_high = nir_def_block(out);
+   nir_store_global(&b, out, ptr, .align_mul = 16);
+   nir_validate_shader(b.shader, "before");
+
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                              true));
+   nir_validate_shader(b.shader, "after");
+
+   /* Both phis in early_if's merge block were lowered to bcsels, and both
+    * read-only loads sunk past high_if while the coherent load stayed put. */
+   nir_block *after_early = nir_cf_node_as_block(nir_cf_node_next(&early_if->cf_node));
+   unsigned remaining_phis = 0;
+   nir_foreach_phi(phi, after_early)
+      remaining_phis++;
+   EXPECT_EQ(remaining_phis, 0u);
+   EXPECT_EQ(nir_def_block(ro_const), after_high);
+   EXPECT_EQ(nir_def_block(ro_agx), after_high);
+   EXPECT_EQ(nir_def_block(coh_agx), entry_blk);
+
+   ralloc_free(b.shader);
+}

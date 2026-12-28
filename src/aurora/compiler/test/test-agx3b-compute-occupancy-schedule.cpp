@@ -1015,6 +1015,116 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryKeepsLoopOverlap)
    EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
 }
 
+TEST_F(Agx3bComputeOccupancySchedule, RematSplitSiblingBetterPrefersCleanerTierLift)
+{
+   EXPECT_FALSE(agx_remat_split_sibling_better(NULL, NULL));
+
+   struct agx_shader_info base = {}, cand = {};
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   /* Mirrors coalesced postfx_up at the 104-half (1024-thread) occupancy tier:
+    * split_remat=false over-remats around uncoalesced killed vector splits
+    * (102 halves, 404 instrs, 484 native, 32 ic), while split_remat=true stays
+    * in the same 1024-thread tier (104 halves) with fewer instructions and
+    * lower integer-cycle overhead. */
+   base.nr_gprs = 102;
+   base.stats.instrs = 404;
+   base.stats.native = 484;
+   base.stats.ic = 32;
+   base.nonloop_sample_overlaps = 92;
+   base.loop_sample_overlaps = 6;
+
+   cand = base;
+   /* Exact tie keeps the baseline. */
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand.nr_gprs = 104;
+   cand.stats.instrs = 398;
+   cand.stats.native = 478;
+   cand.stats.ic = 24;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&base, &cand));
+
+   /* Pure ic or wait reduction at the same occupancy tier and size wins. */
+   cand = base;
+   cand.nr_gprs = 104;
+   cand.stats.ic = 24;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&base, &cand));
+
+   base.stats.carriers = 2;
+   cand = base;
+   cand.stats.carriers = 1;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&base, &cand));
+   base.stats.carriers = 0;
+
+   /* Reject any regression in occupancy tier, spills, scratch, loads, waits,
+    * overlaps, instruction counts, or ic. */
+   cand = base;
+   cand.nr_gprs = 112;
+   cand.stats.instrs = 380;
+   cand.stats.native = 450;
+   cand.stats.ic = 16;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   /* Never drop across a sub-96 Dynamic Caching granule boundary. */
+   struct agx_shader_info sub96_base = base;
+   sub96_base.nr_gprs = 96;
+   cand = sub96_base;
+   cand.nr_gprs = 104;
+   cand.stats.instrs = 390;
+   cand.stats.native = 470;
+   cand.stats.ic = 24;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&sub96_base, &cand));
+
+   /* Strict occupancy lift beats even at equal instruction count. */
+   struct agx_shader_info lower_occ = base;
+   lower_occ.nr_gprs = 112;
+   cand = lower_occ;
+   cand.nr_gprs = 104;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&lower_occ, &cand));
+
+   /* Reject regressions in spills, scratch, waits, loads, overlaps, or ic. */
+   auto make_good_cand = [&]() {
+      struct agx_shader_info c = base;
+      c.nr_gprs = 104;
+      c.stats.instrs = 398;
+      c.stats.native = 478;
+      c.stats.ic = 24;
+      return c;
+   };
+
+   cand = make_good_cand();
+   cand.stats.spills = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.scratch_size = 16;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.carriers = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.cf_drains = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.device_loads = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.nonloop_sample_overlaps = 91;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.native = 485;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.ic = 36;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+}
+
 /* Multi-output texture reduction mirroring LSFG-style 3x3 conv compute blocks:
  * `nr_tex` 2D texture samples (4 channels each) reduced into `nr_outputs`
  * independent reduction chains (4 outputs per IMAGE_WRITE). In FP16 mode, each
