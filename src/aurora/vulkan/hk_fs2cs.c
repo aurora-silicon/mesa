@@ -1843,7 +1843,14 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    if (uses_stencil)
       defer_max_px =
          MIN2(defer_max_px, (uint64_t)HK_FS2CS_STENCIL_MAX_PIXELS);
-   if (pixels > defer_max_px) {
+   /* Only unrolled stores get the larger limit. Avoid deferring a draw
+    * that we already know will have to replay on the graphics stream.
+    */
+   if (pixels > defer_max_px ||
+       (any_block_store && pixels > hk_fs2cs_max_pixels(dev->dev.chip) &&
+        (hk_fs2cs_block_store_roll_fast_loop(&dev->dev, render->color_att_count,
+                                             multi_tri, fs->b.info.nr_gprs) ||
+         fs2cs_block_roll_hit(fs, block_reject_sig)))) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
