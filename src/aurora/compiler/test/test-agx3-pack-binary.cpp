@@ -26831,6 +26831,58 @@ TEST_F(AGX3PackBinary, G18GWrappedSampleSlotRetiresOnce)
    }
 }
 
+/* An image write picks its slot on its own, and the sample after it gets the
+ * same one. The sample must wait for the write, once, even if their banks are
+ * apart, and drop the write's bank: the next write can use it again. */
+TEST_F(AGX3PackBinary, G18GSampleRetiresImageWriteOnItsSlot)
+{
+   for (bool block : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "block=" << block);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      auto image_write = [&](unsigned image) {
+         agx_index data = agx_register(64, AGX_SIZE_32);
+         data.channels_m1 = 3;
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *W = agx_image_write(b, data, coord, agx_immediate(0),
+                                        agx_uniform(0, AGX_SIZE_64),
+                                        agx_immediate(image), AGX_DIM_2D, false);
+         W->format = AGX_FORMAT_I32;
+      };
+
+      image_write(0);
+      agx_index coord = agx_register(56, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_instr *I = agx_texture_sample_to(
+         b, agx_register(80, AGX_SIZE_32), coord,
+         agx_immediate(agx_minifloat_encode(block ? 1.0f : -0.5f)),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), agx_null(),
+         AGX_DIM_2D, block ? AGX_LOD_MODE_LOD_MIN : AGX_LOD_MODE_AUTO_LOD_BIAS,
+         0x1, false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 0x1;
+      image_write(1);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+
+      uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 80,
+                                              1u << 0, wait, &len));
+      EXPECT_NE(std::search(code.begin(), code.end(), wait, wait + len),
+                code.end());
+
+      /* Both writes use the first bank after the reads, [80, 96). */
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 96u);
+   }
+}
+
 /* A gradient sample uses a fixed block: it retires every sample in flight
  * before it stages and its own slot right after. The block overlaps the
  * coordinates of the sample before and of the one after it, and neither may

@@ -18124,13 +18124,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      agx3_g18g_sample_bank(I, slot, sample_span, &base, &span);
                      staging_wait =
                         agx3_staging_conflicts(&staging_banks, base, span);
-                     /* A staged block is keyed by the sample's slot. Round-robin
-                      * assignment wraps onto a slot that is still outstanding
-                      * once eight async results are in flight; retire that
-                      * producer, too, so restaging the block cannot overtake its
-                      * consumer. */
-                     if (agx3_g17g_staged_block(I, true))
-                        staging_wait |= sample_outstanding & (1u << (slot - 1));
+                     /* An image write picks its slot on its own, so the slot of
+                      * this sample can still be in flight. The COPYs signal it:
+                      * retire the write first, which also drops its bank. */
+                     staging_wait |= sample_outstanding & (1u << (slot - 1));
                   }
                } else if (reuse_xy) {
                   assert((relocatable_coordinates ||
