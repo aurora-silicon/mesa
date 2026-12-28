@@ -1195,6 +1195,9 @@ typedef struct {
    bool sampled_cap_applied;
    bool sampled_cap_fast_reject;
    unsigned sampled_cap_applied_level;
+   /* Set by agx_ra() when the AGX3B software spinlock 64-bit atomic register
+    * cap tightened max_possible_regs on this attempt. */
+   bool sw_atomic64_cap_applied;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
    unsigned ra_budget_cut;

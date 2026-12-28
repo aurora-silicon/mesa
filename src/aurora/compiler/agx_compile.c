@@ -25933,6 +25933,34 @@ after_schedule:
             hoist_max_dist_out, attempt, snap, pack_gate);
       }
 
+      /* If the AGX3B software atomic64 register cap exhausted RA_MEM (for
+       * example a graphics shader whose own local arrays already fill nearly
+       * the entire 4 KiB frame), retry once without the cap so a shader that
+       * fits in registers is not refused. Keep out->uses_sw_atomic64 set so
+       * compute shaders still get the 32 KiB threadgroup fallback. */
+      if (ctx->sw_atomic64_cap_applied && ctx->ra_mem_exhausted) {
+         ralloc_free(ctx);
+         binary->size = initial_binary_size;
+         *out = initial_out;
+         *key = initial_key;
+         struct agx_shader_key fallback_key = initial_key;
+         fallback_key.uses_sw_atomic64 = false;
+         bool ok = agx_compile_function_nir_impl(
+            nir, impl, &fallback_key, binary, out, offset_out, 0, false,
+            AGX_SAMPLED_CAP_OFF, m5_rt_budget, frag_register_budget,
+            opt_select_shifted_half,
+            did_select_shifted_half, occupancy_remat_cap,
+            compute_split_remat, sample_sched_mode, m5_hoist_window,
+            m5_hoist_ra_cap, m5_load_width_budget, m5_load_width_target,
+            m5_dense_sample_cap, hoist_max_dist_out, attempt, NULL,
+            pack_gate);
+         if (ok) {
+            fallback_key.uses_sw_atomic64 = initial_key.uses_sw_atomic64;
+            *key = fallback_key;
+         }
+         return ok;
+      }
+
       /* Attempt 0 omits the 8-half spill parallel-copy prefix and borrows
        * per-edge scratch instead. If RA failed after spilling (e.g. 16-bit
        * values occupying half of every pair across a phi edge), retry once at

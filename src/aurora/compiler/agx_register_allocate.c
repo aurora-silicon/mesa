@@ -5667,6 +5667,14 @@ agx_ra(agx_context *ctx)
          MIN2(max_possible_regs, ctx->frag_register_budget), file_align);
    }
 
+   const unsigned full_file_regs = max_possible_regs;
+   const bool sw_atomic64_cap =
+      !force_spilling && !ctx->key->is_helper &&
+      ctx->key->uses_sw_atomic64 &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      !ctx->is_preamble && ctx->key->has_scratch &&
+      agx_ra_mem_bound(ctx) > 0;
+
    /* Keep more threads resident in ordinary compute programs with several
     * texture reads. The first attempt takes the tight budget
     * (agx_sampled_compute_register_cap_tight()), a retry the loose one
@@ -5678,15 +5686,13 @@ agx_ra(agx_context *ctx)
     */
    unsigned sampled_cap_level = ctx->sampled_cap_level;
    unsigned sampled_cap =
-      agx_sampled_compute_cap_for_ctx(ctx, &sampled_cap_level);
+      sw_atomic64_cap ? 0
+                      : agx_sampled_compute_cap_for_ctx(ctx, &sampled_cap_level);
    if (sampled_cap && sampled_cap < max_possible_regs) {
       max_possible_regs = sampled_cap;
       ctx->sampled_cap_applied = true;
       ctx->sampled_cap_applied_level = sampled_cap_level;
    }
-
-   const unsigned full_file_regs = max_possible_regs;
-   bool sw_atomic64_cap = false;
 
    if (force_spilling) {
       /* Even when testing spilling, we need enough room for preloaded/exported
@@ -5698,9 +5704,7 @@ agx_ra(agx_context *ctx)
    } else if (ctx->key->is_helper) {
       /* The helper program is unspillable and has a limited register file */
       max_possible_regs = 32;
-   } else if (ctx->key->uses_sw_atomic64 &&
-              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-              !ctx->is_preamble && ctx->key->has_scratch) {
+   } else if (sw_atomic64_cap) {
       /* On AGX3B (M4 family), Dynamic Caching overcommits on-core register
        * SRAM at >= 30 half-GPRs (15 32-bit GPRs) under high concurrency and
        * enters oldest-wavefront-first drain mode, suspending younger
@@ -5710,7 +5714,7 @@ agx_ra(agx_context *ctx)
        * GPRs) so Dynamic Caching never enters drain deadlock. */
       max_possible_regs =
          agx_min_spill_budget(ctx, 24u, max_possible_regs, false);
-      sw_atomic64_cap = true;
+      ctx->sw_atomic64_cap_applied = max_possible_regs < full_file_regs;
    }
 
    /* A retry after a failed allocation spills down to a smaller file, leaving
@@ -5742,7 +5746,8 @@ agx_ra(agx_context *ctx)
    /* Optional 576-thread occupancy cap for moderate-pressure AGX3B cube/cube-array
     * shaders (preserving CS2's 177-half tier while avoiding wasted double-compiles
     * and spill storms on heavy-spilling shaders whose demand far exceeds the cap). */
-   if (!force_spilling && !budget_cut && !ctx->sampled_cap_applied &&
+   if (!force_spilling && !sw_atomic64_cap && !budget_cut &&
+       !ctx->sampled_cap_applied &&
        ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        sampled_cap_level < AGX_SAMPLED_CAP_OFF &&

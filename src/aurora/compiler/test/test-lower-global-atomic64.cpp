@@ -882,6 +882,40 @@ TEST(GlobalAtomic64, Agx3bSwAtomic64CapsRegisters)
       free(part.binary);
       ralloc_free(b.shader);
    }
+
+   /* 6. AGX3B tight scratch budget: when agx_ra_mem_bound() is 0 (all scratch
+    *    consumed by the 16-byte atomic-return reservation) or when spilling to
+    *    24 halves exhausts RA_MEM, the shader must still compile uncapped
+    *    rather than being refused, while preserving part.info.uses_sw_atomic64
+    *    for compute's 32 KiB threadgroup fallback. */
+   const uint32_t tight_limits[] = {16u, 32u};
+   for (uint32_t max_scratch_B : tight_limits) {
+      nir_shader *nir = build_high_gpr_cs("agx3b_sw_tight_scratch", false, false);
+      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(nir, kLockRootOffset, true));
+      agx_preprocess_nir_native(nir, AGX_CHIP_G16G);
+      nir_shader_intrinsics_pass(nir, lower_root_for_compile,
+                                 nir_metadata_control_flow, nullptr);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      key.has_scratch = true;
+      key.max_scratch_B = max_scratch_B;
+      key.uses_sw_atomic64 = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << "max_scratch_B=" << max_scratch_B << ": "
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_sw_atomic64)
+         << "max_scratch_B=" << max_scratch_B;
+      EXPECT_GT(part.info.nr_gprs, 24u)
+         << "max_scratch_B=" << max_scratch_B;
+      free(part.binary);
+      ralloc_free(nir);
+   }
 }
 
 } // namespace

@@ -2726,6 +2726,22 @@ hk_shared_bytes(const struct hk_shader *s)
                                : 0;
 }
 
+static uint32_t
+hk_agx3b_compute_shared_bytes(const struct hk_device *dev,
+                              const struct hk_shader *s)
+{
+   uint32_t tg_mem_B = hk_shared_bytes(s);
+   if (s->b.info.uses_sw_atomic64 && s->b.info.nr_gprs > 24 &&
+       agx_chip_native_agx3(dev->dev.chip) && !s->b.info.imageblock_stride) {
+      /* Fallback occupancy limiter if a compute shader with software 64-bit
+       * spinlock atomics could not spill to <= 24 half-GPRs (e.g. wide
+       * texture/image operands or no scratch). Reserving 32 KiB of threadgroup
+       * memory caps active workgroups per core under Dynamic Caching. */
+      tg_mem_B = MAX2(tg_mem_B, 32768u);
+   }
+   return tg_mem_B;
+}
+
 static void
 hk_gen1_compute_resources(const struct hk_device *dev, struct hk_cs *cs,
                           const struct hk_shader *s,
@@ -2737,7 +2753,8 @@ hk_gen1_compute_resources(const struct hk_device *dev, struct hk_cs *cs,
 
    /* The indirect helper receives the target shape but runs a single thread. */
    hk_m5_compute_resources(cs, hk_linked_spill_bytes(linked), 0,
-                           hk_shared_bytes(s), grid_helper ? 1 : wg.x * wg.y * wg.z);
+                           hk_agx3b_compute_shared_bytes(dev, s),
+                           grid_helper ? 1 : wg.x * wg.y * wg.z);
 }
 
 /* The launch description of a linked compute-stage program. */
@@ -2778,15 +2795,7 @@ hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
               (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2u);
    }
 
-   uint32_t tg_mem_B = hk_shared_bytes(s);
-   if (s->b.info.uses_sw_atomic64 && s->b.info.nr_gprs > 24 &&
-       agx_chip_native_agx3(dev->dev.chip) && !s->b.info.imageblock_stride) {
-      /* Fallback occupancy limiter if a compute shader with software 64-bit
-       * spinlock atomics could not spill to <= 24 half-GPRs (e.g. wide
-       * texture/image operands or no scratch). Reserving 32 KiB of threadgroup
-       * memory caps active workgroups per core under Dynamic Caching. */
-      tg_mem_B = MAX2(tg_mem_B, 32768u);
-   }
+   uint32_t tg_mem_B = hk_agx3b_compute_shared_bytes(dev, s);
 
    *desc = (struct agx3_g17p_compute_program_desc){
       .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
@@ -13351,7 +13360,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
       if (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev)) {
          out->has_m5_compute_res = true;
          out->m5_scratch_B = hk_linked_spill_bytes(linked);
-         out->m5_shared_B = hk_shared_bytes(s);
+         out->m5_shared_B = desc.threadgroup_memory_size_B;
          out->m5_threads = local_size[0] * local_size[1] * local_size[2];
       }
    }
