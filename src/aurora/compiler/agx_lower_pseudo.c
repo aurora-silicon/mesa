@@ -127,30 +127,7 @@ agx3_immediate_compare(agx_context *ctx, const agx_instr *I)
    if (agx_eval_immediate_icond(ctx, I->icond, a, c, &cond))
       return cond;
 
-   /* agx_eval_immediate_icond() only covers AGX3B/AGX3C; AGX3D lacks
-    * two-immediate integer compares as well. */
-   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3D)
-      return -1;
-
-   const bool is_signed = I->icond == AGX_ICOND_SEQ ||
-                          I->icond == AGX_ICOND_SLT ||
-                          I->icond == AGX_ICOND_SGT;
-   if (is_signed && (a.value >= 0x8000 || c.value >= 0x8000))
-      return -1;
-
-   switch (I->icond) {
-   case AGX_ICOND_UEQ:
-   case AGX_ICOND_SEQ:
-      return a.value == c.value;
-   case AGX_ICOND_ULT:
-   case AGX_ICOND_SLT:
-      return a.value < c.value;
-   case AGX_ICOND_UGT:
-   case AGX_ICOND_SGT:
-      return a.value > c.value;
-   default:
-      return -1;
-   }
+   return -1;
 }
 
 static agx_instr *
@@ -249,6 +226,8 @@ lower(agx_builder *b, agx_instr *I)
 
    /* Various instructions are implemented as bitwise truth tables */
    case AGX_OPCODE_MOV:
+      if (I->agx3_inline_stage)
+         return NULL;
       if (agx3 && agx_channels(I->dest[0]) > 1) {
          const unsigned channels = agx_channels(I->dest[0]);
          const unsigned stride = agx_size_align_16(I->dest[0].size);

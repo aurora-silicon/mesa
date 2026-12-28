@@ -10,21 +10,41 @@
 #include "hk_bvh.h"
 
 #include "vk_acceleration_structure.h"
+#include "vk_queue.h"
+#include "vk_sync.h"
 
 struct hk_device;
 struct hk_cmd_buffer;
+struct hk_queue;
 struct agx_scs_layout_gen2;
 struct vk_buffer;
+
+#define HK_GEN1_AS_TABLE_STACK_WAITS 16u
+
+struct hk_gen1_as_table_submit_ctx {
+   bool active;
+   bool wait_added;
+   uint64_t target_gen;
+   struct vk_queue_submit wrapped_submit;
+   struct vk_sync_wait stack_waits[HK_GEN1_AS_TABLE_STACK_WAITS];
+   struct vk_sync_wait *heap_waits;
+};
+
+VkResult hk_gen1_as_table_submit_prepare(
+   struct hk_device *dev, struct hk_queue *queue,
+   struct vk_queue_submit *submit,
+   struct hk_gen1_as_table_submit_ctx *ctx,
+   struct vk_queue_submit **effective_out);
+void hk_gen1_as_table_submit_retire(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    struct hk_gen1_as_table_submit_ctx *ctx,
+                                    VkResult submit_result);
+
 bool hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
                                          const struct vk_buffer *buffer);
 uint64_t hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd);
 uint64_t hk_gen1_as_metadata_addr(struct hk_cmd_buffer *cmd,
                                   struct vk_acceleration_structure *as);
-/* Only disabled vertex tables yield a successful zero address. On failure
- * the command buffer has an error and the caller must stop recording.
- */
-bool hk_vertex_table_entry(struct hk_cmd_buffer *cmd,
-                           struct vk_acceleration_structure *as, uint64_t *address);
 struct hk_agx3_plan_args;
 
 void hk_gen1_rq_finish(struct hk_device *dev);
@@ -73,25 +93,19 @@ enum hk_agx3_direct_refit_mode {
 struct hk_gen1_leaf_programs {
    struct hk_gen1_program node, node_pairs, refit_encode,
       refit_encode_triangles, refit_encode_triangles_batched,
-      refit_encode_direct, refit_encode_direct_f32, refit_encode_direct_f16,
-      refit_encode_direct_batched, refit_encode_direct_batched_f32,
-      refit_encode_direct_batched_f16;
+      refit_direct, refit_direct_f32, refit_direct_f16;
 };
 static inline const struct hk_gen1_program *
 hk_gen1_direct_refit_program(const struct hk_gen1_leaf_programs *leaf,
-                             enum hk_agx3_direct_refit_mode mode,
-                             bool batched)
+                             enum hk_agx3_direct_refit_mode mode)
 {
    switch (mode) {
    case HK_AGX3_DIRECT_REFIT_F32:
-      return batched ? &leaf->refit_encode_direct_batched_f32
-                     : &leaf->refit_encode_direct_f32;
+      return &leaf->refit_direct_f32;
    case HK_AGX3_DIRECT_REFIT_F16:
-      return batched ? &leaf->refit_encode_direct_batched_f16
-                     : &leaf->refit_encode_direct_f16;
+      return &leaf->refit_direct_f16;
    default:
-      return batched ? &leaf->refit_encode_direct_batched
-                     : &leaf->refit_encode_direct;
+      return &leaf->refit_direct;
    }
 }
 const struct hk_gen1_leaf_programs *hk_gen1_leaf_programs(bool records_first);
@@ -103,8 +117,8 @@ const uint32_t *hk_m5_agx3_refit_spirv(size_t *size_B);
 
 void hk_agx3b_native_build_config(VkDevice device,
                                   struct vk_acceleration_structure_build_state *state);
-uint64_t hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates);
-uint64_t hk_gen1_ray_query_scs_layout(const struct hk_device *dev);
+uint64_t hk_gen1_ray_query_scs_layout_for(bool candidates);
+uint64_t hk_gen1_ray_query_scs_layout(void);
 uint64_t hk_gen1_query_state(struct hk_cmd_buffer *cmd,
                             const struct agx_scs_layout_gen2 *scs);
 

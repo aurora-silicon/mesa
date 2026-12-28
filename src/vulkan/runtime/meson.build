@@ -348,6 +348,18 @@ if with_tests
     suite : ['vulkan'],
     timeout : 10,
   )
+  test(
+    'vk_queue_merge_wait',
+    executable(
+      'vk_queue_merge_wait_test',
+      'tests/vk_queue_merge_wait_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    ),
+    suite : ['vulkan', 'asahi'],
+    timeout : 10,
+  )
 endif
 
 if with_tests
@@ -356,6 +368,18 @@ if with_tests
     executable(
       'vk_pipeline_cache_dedup_test',
       'tests/vk_pipeline_cache_dedup_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan', 'asahi'],
+    timeout : 30,
+  )
+  test(
+    'vk_pipeline_identifier_cache',
+    executable(
+      'vk_pipeline_identifier_cache_test',
+      'tests/vk_pipeline_identifier_cache_test.c',
       include_directories : [inc_include, inc_src],
       dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
       link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
@@ -374,6 +398,30 @@ if with_tests
     ),
     suite : ['vulkan'],
     timeout : 30,
+  )
+  test(
+    'vk_graphics_state_depth_clip',
+    executable(
+      'vk_graphics_state_depth_clip_test',
+      'tests/vk_graphics_state_depth_clip_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan', 'asahi'],
+    timeout : 10,
+  )
+  test(
+    'vk_graphics_state_discard_rects',
+    executable(
+      'vk_graphics_state_discard_rects_test',
+      'tests/vk_graphics_state_discard_rects_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan', 'asahi'],
+    timeout : 10,
   )
 endif
 
@@ -457,6 +505,11 @@ if with_tests
       'multibatch_unready_submit2', 'multibatch_unready_bind_sparse',
       'submit_loss_fast_path', 'submit_loss_signal', 'submit_loss_batches',
       'submit_loss_sparse', 'submit_loss_already_lost',
+      'sync_bind_sparse_fast_path', 'sync_bind_sparse_offload',
+      'sync_bind_sparse_shared_queue', 'sync_bind_sparse_binary_wait',
+      'sync_bind_sparse_driver_hook', 'sync_bind_sparse_multibatch',
+      'sync_bind_sparse_quiesce', 'sync_bind_sparse_driver_loss',
+      'sync_bind_sparse_stop',
     ]
       test('vk_queue_escalation_' + case, vk_queue_pending_wait_test,
            args : [case], suite : ['vulkan'], timeout : 10)

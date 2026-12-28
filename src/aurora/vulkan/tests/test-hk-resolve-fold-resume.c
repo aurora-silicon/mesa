@@ -80,19 +80,26 @@ fixture_fini(struct test_fixture *f)
 
 static void
 init_2d_image(struct hk_image *img, VkFormat format,
-              VkSampleCountFlagBits samples, uint32_t w, uint32_t h)
+              VkSampleCountFlagBits samples, uint32_t w, uint32_t h,
+              uint64_t addr)
 {
    memset(img, 0, sizeof(*img));
    img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
    img->vk.image_type = VK_IMAGE_TYPE_2D;
    img->vk.format = format;
    img->vk.samples = samples;
+   img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img->vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    img->vk.extent = (VkExtent3D){w, h, 1};
    img->vk.mip_levels = 1;
    img->vk.array_layers = 1;
    img->plane_count = 1;
-   img->planes[0].addr = 0x100000;
+   img->planes[0].addr = addr;
    img->planes[0].layout.size_B = 0x10000;
+   img->planes[0].layout.tiling = AIL_TILING_TWIDDLED;
 }
 
 static void
@@ -100,6 +107,8 @@ arm_pending_resolve(struct test_fixture *f, struct hk_image *src,
                     bool fs_reads_images)
 {
    f->cs.fs_reads_images = fs_reads_images;
+   f->cs.gfx_reads_images = fs_reads_images;
+   f->cs.stats.cmds = 4;
    f->cmd.sync.in_pass = false;
    f->cmd.sync.next_seq = 7;
    f->cmd.state.pending_msaa_resolve = (struct hk_pending_msaa_resolve){
@@ -149,21 +158,25 @@ static int
 test_resolve_fold_fs_barriers(void)
 {
    struct hk_image src, dst;
-   init_2d_image(&src, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128);
-   init_2d_image(&dst, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128);
+   init_2d_image(&src, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128,
+                 0x100000);
+   init_2d_image(&dst, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128,
+                 0x200000);
+   const uint64_t dst_bloom = hk_sync_image_bloom(dst.planes[0].addr);
 
    /* Ryan's WAR scenario: 4x pass with FS sampling dst, followed by a
     * COLOR_ATTACHMENT_OUTPUT -> TRANSFER image barrier transitioning src to
     * TRANSFER_SRC and dst SHADER_READ_ONLY -> TRANSFER_DST, then full-image
-    * vkCmdResolveImage2. The barrier orders FS reads, so folding must refuse
-    * on both native AGX3/M5 and G18G (whose barrier path returns before the
-    * native dependency tracker). */
+    * vkCmdResolveImage2. The pass read dst (recorded in bloom), so folding
+    * must refuse on both native AGX3/M5 and G18G. */
    static const enum agx_chip war_chips[] = { AGX_CHIP_G17P, AGX_CHIP_G18G };
    for (unsigned ci = 0; ci < ARRAY_SIZE(war_chips); ++ci) {
       struct test_fixture f;
       fixture_init(&f);
       f.dev.dev.chip = war_chips[ci];
       arm_pending_resolve(&f, &src, true);
+      f.cs.m5_read_img_view_bloom = dst_bloom;
+      f.cs.sync.read_img_bloom = dst_bloom;
 
       VkImageMemoryBarrier2 img_bars[2] = {
          {
@@ -224,6 +237,8 @@ test_resolve_fold_fs_barriers(void)
          struct test_fixture f;
          fixture_init(&f);
          arm_pending_resolve(&f, &src, true);
+         f.cs.m5_read_img_view_bloom = dst_bloom;
+         f.cs.sync.read_img_bloom = dst_bloom;
          VkMemoryBarrier2 mb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
             .srcStageMask = st,
@@ -444,9 +459,9 @@ static int
 test_in_cb_resume_forbids_direct_resolve(void)
 {
    struct hk_image rt0_img, rt0_res_img, rt1_img;
-   init_2d_image(&rt0_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128);
-   init_2d_image(&rt0_res_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128);
-   init_2d_image(&rt1_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128);
+   init_2d_image(&rt0_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128, 0x100000);
+   init_2d_image(&rt0_res_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128, 0x200000);
+   init_2d_image(&rt1_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128, 0x300000);
 
    struct hk_image_view rt0_view = {0}, rt0_resolve = {0}, rt1_view = {0};
    rt0_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
@@ -601,8 +616,8 @@ test_begin_rendering_footprints(void)
 {
    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
    struct hk_image src, dst;
-   init_2d_image(&src, format, VK_SAMPLE_COUNT_4_BIT, 128, 128);
-   init_2d_image(&dst, format, VK_SAMPLE_COUNT_1_BIT, 256, 256);
+   init_2d_image(&src, format, VK_SAMPLE_COUNT_4_BIT, 128, 128, 0x100000);
+   init_2d_image(&dst, format, VK_SAMPLE_COUNT_1_BIT, 256, 256, 0x200000);
    dst.vk.mip_levels = 2;
    src.vk.array_layers = dst.vk.array_layers = 6;
    struct hk_image_view src_view = {
@@ -650,6 +665,7 @@ test_begin_rendering_footprints(void)
          formats, ARRAY_SIZE(formats), src.vk.samples, layers > 1,
          AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
       render->cr.layers = layers;
+      render->cr.whole_attachments = !info.viewMask;
       render->flags = info.flags;
       struct hk_g17p_bg_eot_cache_entry *cached =
          hk_g17p_bg_eot_cache_get(&f.cmd, &info, i != 0);
@@ -779,6 +795,7 @@ seed_empty_bg_eot_cache(struct test_fixture *f, const VkRenderingInfo *info)
    struct hk_rendering_state *render = &f->cmd.state.gfx.render;
    render->tilebuffer = empty_tilebuffer_for_chip(f->dev.dev.chip);
    render->cr.layers = 1;
+   render->cr.whole_attachments = true;
    render->flags = info->flags;
    struct hk_g17p_bg_eot_cache_entry *cached =
       hk_g17p_bg_eot_cache_get(&f->cmd, info, false);
@@ -791,7 +808,7 @@ static int
 test_stencil_only_zls_precise(void)
 {
    struct hk_image s_img;
-   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 128, 128);
+   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 128, 128, 0x400000);
    s_img.vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
    s_img.planes[0].layout = (struct ail_layout){
       .width_px = 128,
@@ -1425,11 +1442,102 @@ test_split_continuation_direct_resolve_empty_tiles(void)
    return 0;
 }
 
+static bool fake_stream;
+
+bool __real_hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool __wrap_hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool
+__wrap_hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!fake_stream)
+      return __real_hk_cs_init_graphics(cmd, cs);
+
+   /* What a stream in the middle of a pass has, without its GPU state. */
+   cs->agx3_active_context_selector_valid = true;
+   cs->cr = cmd->state.gfx.render.cr;
+   cs->cr.eot.main = cs->cr.eot.partial;
+   cs->uploaded_scissor = 1;
+   cs->uploaded_zbias = 1;
+   return true;
+}
+
+/* A barrier ended the pass's stream and nothing is drawn after it. The
+ * end-of-tile program of the pass's last stream resolves, so there has to be
+ * one, and it has to visit the tiles that only the earlier stream drew into. */
+static int
+test_barrier_last_opens_stream_to_resolve(void)
+{
+   const VkRenderingEndInfoKHR end = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+   };
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                  AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G};
+   enum { RESOLVE, NO_RESOLVE, SUSPEND, KINDS };
+   for (unsigned i = 0; i < ARRAY_SIZE(chips) * KINDS; ++i) {
+      const enum agx_chip chip = chips[i / KINDS];
+      const unsigned kind = i % KINDS;
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = chip;
+      list_inithead(&f.pool.free_cs);
+      _Alignas(1024) uint8_t streams[0x20000];
+      f.cmd.uploader.streams.map = streams;
+      f.cmd.uploader.streams.capacity = sizeof(streams);
+      /* A stream uploads its scissors and depth biases when it ends. */
+      _Alignas(1024) uint8_t main_buf[0x1000], usc_buf[0x1000];
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.base = UINT64_C(0x100000);
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.usc.map = usc_buf;
+      f.cmd.uploader.usc.base = f.dev.dev.shader_base + 0x1000;
+      f.cmd.uploader.usc.capacity = sizeof(usc_buf);
+
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      if (kind != NO_RESOLVE) {
+         if (agx_chip_agx3_path(chip))
+            render->g17p_direct_color_resolve = true;
+         else
+            render->agx2_resolve_mask = BITFIELD_BIT(0);
+      }
+      if (kind == SUSPEND)
+         render->flags = VK_RENDERING_SUSPENDING_BIT;
+      render->cr.eot.main.usc = 0x1111;
+      render->cr.eot.partial.usc = 0x2222;
+      f.cs.cr.eot.main = render->cr.eot.partial;
+      f.cs.g17p_pass_begins = true;
+      hk_sync_begin_rendering(&f.cmd, false);
+      render->zls_first_cs = &f.cs;
+
+      fake_stream = true;
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+      fake_stream = false;
+
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f.cs.cr.eot.main.usc == 0x2222);
+      struct hk_cs *last =
+         list_last_entry(&f.cmd.control_streams, struct hk_cs, node);
+      if (kind == RESOLVE) {
+         CHECK(last != &f.cs && last->type == HK_CS_VDM);
+         CHECK(last->node.prev == &f.cs.node);
+         CHECK(last->cr.eot.main.usc == 0x1111);
+         CHECK(last->cr.process_empty_tiles);
+         CHECK(last->g17p_pass_ends);
+         list_del(&last->node);
+         hk_cs_destroy(last);
+      } else {
+         CHECK(last == &f.cs);
+      }
+      fixture_fini(&f);
+   }
+
+   return 0;
+}
+
 static int
 test_depth_stencil_clear_bgobj_sanitized(void)
 {
    struct hk_image z_img, s_img;
-   init_2d_image(&z_img, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 64, 64);
+   init_2d_image(&z_img, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 64, 64, 0x500000);
    z_img.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
    z_img.planes[0].layout = (struct ail_layout){
       .width_px = 64,
@@ -1451,7 +1559,7 @@ test_depth_stencil_clear_bgobj_sanitized(void)
       },
    };
 
-   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 64, 64);
+   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 64, 64, 0x600000);
    s_img.vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
    s_img.planes[0].layout = (struct ail_layout){
       .width_px = 64,
@@ -1544,6 +1652,7 @@ main(void)
    if (test_begin_rendering_footprints() || test_end_rendering_meta_resolve() ||
        test_stencil_only_zls_precise() ||
        test_split_continuation_direct_resolve_empty_tiles() ||
+       test_barrier_last_opens_stream_to_resolve() ||
        test_depth_stencil_clear_bgobj_sanitized())
       return 1;
 

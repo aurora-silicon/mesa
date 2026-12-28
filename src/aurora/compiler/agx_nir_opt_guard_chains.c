@@ -31,10 +31,11 @@
  *    and aligned). Constant-offset, in-bounds, read-only loads through a valid
  *    4x32 ACCESS_BUFFER_DESCRIPTOR_AGX descriptor that fit within
  *    AGX_ZERO_PAGE_SIZE are instead guarded by the descriptor bound
- *    (`desc.z >= offset + bytes`) onto AGX_ZERO_PAGE_ADDRESS and marked
- *    ACCESS_CAN_SPECULATE, preserving uniformity so preamble hoisting still
- *    fires when `c1` is divergent. Otherwise their address is redirected to
- *    AGX_ZERO_PAGE_ADDRESS when `!c1`, as in agx_nir_opt_flatten_loads().
+ *    (`desc.z > offset`, see match_buffer_desc_const_addr()) onto
+ *    AGX_ZERO_PAGE_ADDRESS and marked ACCESS_CAN_SPECULATE, preserving
+ *    uniformity so preamble hoisting still fires when `c1` is divergent.
+ *    Otherwise their address is redirected to AGX_ZERO_PAGE_ADDRESS when
+ *    `!c1`, as in agx_nir_opt_flatten_loads().
  *
  * 2. Independent prefix hoisting across pure `if`s:
  *
@@ -74,12 +75,138 @@
 #include "util/set.h"
 #include "util/u_dynarray.h"
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 
 #define MAX_PREFIX_INSTRS        24u
 #define MAX_PREFIX_LOADS         4u
 #define MAX_GROUP_IFS            8u
 #define MAX_LIVE_HOISTED_DWORDS  48u
 #define MIN_COALESCE_BODY_INSTRS 12u
+
+/* Separable reconstruction filters can repeat the same guarded weights for
+ * every row. CSE cannot see across the branches and lowering a single sine
+ * expands it into a full range reduction. Compare the short scalar expressions
+ * before lowering. Bound the total visits, including shared subexpressions.
+ */
+static bool
+same_guarded_math(nir_def *a, nir_def *b, unsigned *budget, bool *trig)
+{
+   if (a == b)
+      return true;
+   if (!*budget || a->bit_size != b->bit_size || a->num_components != 1 ||
+       b->num_components != 1)
+      return false;
+   --*budget;
+
+   if (nir_def_is_const(a) && nir_def_is_const(b))
+      return nir_instrs_equal(nir_def_instr(a), nir_def_instr(b));
+
+   nir_alu_instr *x = nir_def_as_alu_or_null(a);
+   nir_alu_instr *y = nir_def_as_alu_or_null(b);
+   if (!x || !y || x->op != y->op || x->fp_math_ctrl != y->fp_math_ctrl)
+      return false;
+
+   switch (x->op) {
+   case nir_op_fsin:
+   case nir_op_fcos:
+      *trig = true;
+      break;
+   case nir_op_fmul:
+   case nir_op_fdiv:
+   case nir_op_frcp:
+   case nir_op_f2f16:
+   case nir_op_f2f32:
+      break;
+   default:
+      return false;
+   }
+
+   for (unsigned i = 0; i < nir_op_infos[x->op].num_inputs; ++i) {
+      if (x->src[i].swizzle[0] != y->src[i].swizzle[0] ||
+          !same_guarded_math(x->src[i].src.ssa, y->src[i].src.ssa, budget, trig))
+         return false;
+   }
+   return true;
+}
+
+static nir_phi_instr *
+guarded_scalar(nir_if *nif)
+{
+   if (nir_if_first_then_block(nif) != nir_if_last_then_block(nif) ||
+       nir_if_first_else_block(nif) != nir_if_last_else_block(nif) ||
+       nir_block_ends_in_jump(nir_if_last_then_block(nif)) ||
+       nir_block_ends_in_jump(nir_if_last_else_block(nif)))
+      return NULL;
+
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_phi_instr *phi = nir_first_phi_in_block(merge);
+   if (!phi || nir_next_phi(phi) || phi->def.num_components != 1 ||
+       nir_def_is_unused(&phi->def))
+      return NULL;
+   return phi;
+}
+
+static nir_def *
+guard_edge(nir_phi_instr *phi, nir_block *block)
+{
+   return nir_phi_get_src_from_block(phi, block)->src.ssa;
+}
+
+static bool
+reuse_guarded_trig(nir_if *nif)
+{
+   nir_phi_instr *phi = guarded_scalar(nif);
+   if (!phi)
+      return false;
+
+   /* Earlier siblings in the same structured list dominate this merge.
+    * Match each edge separately. Reuse the merged value so no invocation
+    * evaluates arithmetic outside its original guard. */
+   nir_cf_node *node = &nif->cf_node;
+   for (unsigned i = 0; i < 16; ++i) {
+      node = nir_cf_node_prev(nir_cf_node_prev(node));
+      if (!node || node->type != nir_cf_node_if)
+         break;
+      nir_if *prev = nir_cf_node_as_if(node);
+      if (!nir_srcs_equal(prev->condition, nif->condition))
+         continue;
+
+      nir_phi_instr *old = guarded_scalar(prev);
+      if (!old || old->def.bit_size != phi->def.bit_size)
+         continue;
+
+      unsigned budget = 32;
+      bool trig = false;
+      if (same_guarded_math(guard_edge(old, nir_if_last_then_block(prev)),
+                            guard_edge(phi, nir_if_last_then_block(nif)),
+                            &budget, &trig) &&
+          same_guarded_math(guard_edge(old, nir_if_last_else_block(prev)),
+                            guard_edge(phi, nir_if_last_else_block(nif)),
+                            &budget, &trig) && trig) {
+         nir_def_rewrite_uses(&phi->def, &old->def);
+         return true;
+      }
+   }
+   return false;
+}
+
+bool
+agx_nir_opt_reuse_guarded_trig(nir_shader *shader)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      bool changed = false;
+      if (impl->structured) {
+         nir_foreach_block(block, impl) {
+            nir_if *nif = nir_block_get_following_if(block);
+            if (nif && !list_is_singular(&nif->condition.ssa->uses))
+               changed |= reuse_guarded_trig(nif);
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
 
 static unsigned
 load_bytes(const nir_intrinsic_instr *intr)
@@ -256,29 +383,18 @@ block_is_phis_only(const nir_block *block)
    return true;
 }
 
+/* Unlike agx_nir_lane_dependent(), this lets ray traversal through. */
 static bool
 instr_is_lane_dependent(const nir_intrinsic_instr *intr)
 {
-   if (nir_intrinsic_infos[intr->intrinsic].flags &
-       (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
+   if (agx_nir_reads_active_lanes(intr))
       return true;
    switch (intr->intrinsic) {
-   case nir_intrinsic_load_active_subgroup_invocation_agx:
-   case nir_intrinsic_load_active_subgroup_count_agx:
-   case nir_intrinsic_quad_ballot_agx:
-   case nir_intrinsic_is_helper_invocation:
-   case nir_intrinsic_load_helper_invocation:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
    case nir_intrinsic_demote_samples:
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
-   case nir_intrinsic_ddx:
-   case nir_intrinsic_ddy:
-   case nir_intrinsic_ddx_fine:
-   case nir_intrinsic_ddy_fine:
-   case nir_intrinsic_ddx_coarse:
-   case nir_intrinsic_ddy_coarse:
    case nir_intrinsic_barrier:
       return true;
    default:
@@ -585,11 +701,26 @@ def_all_uses_are_alu(const nir_def *def)
    return true;
 }
 
+/* No GPU page is smaller, so an aligned block of this size never spans two. */
+#define MIN_GPU_PAGE_SIZE 4096u
+
+/* Whether all bytes of a load lie in one naturally aligned block of a page:
+ * when one of them may be read, reading the others cannot fault. */
+static bool
+load_in_one_page_block(const nir_intrinsic_instr *intr)
+{
+   const unsigned block =
+      MIN2(MAX2(nir_intrinsic_align_mul(intr), 1), MIN_GPU_PAGE_SIZE);
+   const unsigned start = nir_intrinsic_align_offset(intr) & (block - 1);
+   return start + load_bytes(intr) <= block;
+}
+
+/* The components to load when only one of them is read, or 0. */
 static unsigned
 buffer_desc_used_components(const nir_intrinsic_instr *intr)
 {
    const nir_component_mask_t read_mask = nir_def_components_read(&intr->def);
-   if (read_mask == 0)
+   if (util_bitcount(read_mask) != 1)
       return 0;
 
    const unsigned used = util_last_bit(read_mask);
@@ -600,10 +731,21 @@ buffer_desc_used_components(const nir_intrinsic_instr *intr)
    return used;
 }
 
+/* Match a load at a constant offset into a buffer descriptor's range, and find
+ * how much of the range must exist (*bound_out, from the start of the buffer)
+ * for the load to read the buffer and not the zero page.
+ *
+ * The load may have merged reads that the shader makes on different paths, so
+ * a range that holds the component read here may end before one read only on
+ * another path. The redirect must not replace a component that is in range. If
+ * the load cannot cross a page, testing its first byte is enough: either that
+ * byte is in range and the whole load is mapped, or no component is in range.
+ * A load that may cross a page has to be tested to the end of what the shader
+ * reads of it, which is only right when that is a single component. */
 static nir_intrinsic_instr *
 match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
                              nir_def **base_out, uint64_t *off_out,
-                             unsigned *used_comps_out)
+                             unsigned *used_comps_out, uint32_t *bound_out)
 {
    const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
    const bool read_only =
@@ -615,7 +757,9 @@ match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
        (acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return NULL;
 
-   const unsigned used_comps = buffer_desc_used_components(intr);
+   const bool one_block = load_in_one_page_block(intr);
+   const unsigned used_comps = one_block ? intr->def.num_components
+                                         : buffer_desc_used_components(intr);
    const unsigned bytes = used_comps * DIV_ROUND_UP(intr->def.bit_size, 8);
    if (bytes == 0 || bytes > AGX_ZERO_PAGE_SIZE)
       return NULL;
@@ -662,6 +806,7 @@ match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
    *base_out = cur;
    *off_out = off;
    *used_comps_out = used_comps;
+   *bound_out = (uint32_t)off + (one_block ? 1 : bytes);
    return desc;
 }
 
@@ -842,16 +987,16 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
             nir_def *desc_base = NULL;
             uint64_t desc_off = 0;
             unsigned used_comps = 0;
+            uint32_t bound_B = 0;
             nir_intrinsic_instr *desc = match_buffer_desc_const_addr(
-               addr, intr, &desc_base, &desc_off, &used_comps);
+               addr, intr, &desc_base, &desc_off, &used_comps, &bound_B);
             if (desc) {
                if (used_comps < intr->def.num_components) {
                   intr->num_components = used_comps;
                   intr->def.num_components = used_comps;
                }
-               const uint32_t end_B = (uint32_t)(desc_off + load_bytes(intr));
                nir_def *in_bounds =
-                  nir_uge_imm(b, nir_channel(b, &desc->def, 2), end_B);
+                  nir_uge_imm(b, nir_channel(b, &desc->def, 2), bound_B);
                nir_def *safe_base = nir_bcsel(
                   b, in_bounds, desc_base,
                   nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));

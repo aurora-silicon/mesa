@@ -194,6 +194,22 @@ hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
 hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
@@ -1135,13 +1151,19 @@ test_host_published_zone_placement(void)
          stamp_all(cc, 2);
          hk_sync_flush_stamp_copies(cc);
          struct hk_cs *ck = list_entry(cr->node.next, struct hk_cs, node);
-         T("zone C (candidate render, Q0, Q1 TOP_OF_PIPE, dispatch, Q2): Q1 before dispatch",
-           list_length(&cc->control_streams) == 3 && !record_count &&
+         struct hk_cs *ck2 = last_cs(cc);
+         T("zone C (candidate render, Q0, Q1 TOP_OF_PIPE, dispatch, Q2): Q1 before dispatch and cd un-stalled",
+           list_length(&cc->control_streams) == 4 && !record_count &&
            is_end(cr, 0) && ck != cd && ck->type == HK_CS_CDM &&
-           is_end(ck, 1) && is_end(cd, 2) &&
+           is_end(ck, 1) && !cd->timestamp.end.handle && ck2 != cd &&
+           ck2->type == HK_CS_CDM && is_end(ck2, 2) &&
            cr->sync.seq < ck->sync.seq && ck->sync.seq < cd->sync.seq &&
-           no_query_access(ck) && submit(new_queue(exact), &cc, 1) &&
+           cd->sync.seq < ck2->sync.seq && no_query_access(ck) &&
+           no_query_access(ck2) && submit(new_queue(exact), &cc, 1) &&
            ck->sync.resolved.barrier[HK_SYNC_VDM] == cr->sync.resolved.index &&
+           cd->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           ck2->sync.resolved.barrier[HK_SYNC_VDM] == cr->sync.resolved.index &&
+           ck2->sync.resolved.barrier[HK_SYNC_CDM] == cd->sync.resolved.index &&
            ck->sync.resolved.index < cd->sync.resolved.index);
 
          /* Case D: Case C with ALL_COMMANDS and a render->compute barrier. */
@@ -1203,13 +1225,19 @@ test_host_published_zone_placement(void)
          stamp_all(ff, 2);
          hk_sync_flush_stamp_copies(ff);
          struct hk_cs *fk = list_entry(fr->node.next, struct hk_cs, node);
-         T("zone F (two stamps inside render, dispatch, end): Q1 before dispatch",
-           list_length(&ff->control_streams) == 3 && !record_count &&
+         struct hk_cs *fk2 = last_cs(ff);
+         T("zone F (two stamps inside render, dispatch, end): Q1 before dispatch and fd un-stalled",
+           list_length(&ff->control_streams) == 4 && !record_count &&
            is_end(fr, 0) && fk != fd && fk->type == HK_CS_CDM &&
-           is_end(fk, 1) && is_end(fd, 2) &&
+           is_end(fk, 1) && !fd->timestamp.end.handle && fk2 != fd &&
+           fk2->type == HK_CS_CDM && is_end(fk2, 2) &&
            fr->sync.seq < fk->sync.seq && fk->sync.seq < fd->sync.seq &&
-           no_query_access(fk) && submit(new_queue(exact), &ff, 1) &&
+           fd->sync.seq < fk2->sync.seq && no_query_access(fk) &&
+           no_query_access(fk2) && submit(new_queue(exact), &ff, 1) &&
            fk->sync.resolved.barrier[HK_SYNC_VDM] == fr->sync.resolved.index &&
+           fd->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           fk2->sync.resolved.barrier[HK_SYNC_VDM] == fr->sync.resolved.index &&
+           fk2->sync.resolved.barrier[HK_SYNC_CDM] == fd->sync.resolved.index &&
            fk->sync.resolved.index < fd->sync.resolved.index);
 
          /* Mid-pass render split after an in-pass copy: stamp_copies_current()
@@ -1231,12 +1259,17 @@ test_host_published_zone_placement(void)
          struct hk_cs *sd = dispatch(sp);
          stamp_all(sp, 2);
          hk_sync_flush_stamp_copies(sp);
-         T("mid-pass split: Q1 stays value copy of first render stream",
-           is_end(sr1, 0) && !sr2->timestamp.end.handle && is_end(sd, 2) &&
-           record_count == 1 && records[0].count == 1 &&
+         struct hk_cs *sk = last_cs(sp);
+         T("mid-pass split: Q1 stays value copy of first render stream and sd stays un-stalled",
+           is_end(sr1, 0) && !sr2->timestamp.end.handle &&
+           !sd->timestamp.end.handle && !sd->sync.dep[HK_SYNC_VDM].cut &&
+           sk != sd && is_end(sk, 2) && record_count == 1 &&
+           records[0].count == 1 &&
            copy_is(&records[0].copies[0], 1, query(0)) &&
-           records[0].cs->sync.dep[HK_SYNC_VDM].cut == sr1 &&
-           submit(new_queue(exact), &sp, 1));
+           records[0].cs == sk &&
+           records[0].cs->sync.dep[HK_SYNC_VDM].cut == sr2 &&
+           sr1->sync.seq < sr2->sync.seq && submit(new_queue(exact), &sp, 1) &&
+           sd->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
 
          /* Open independent compute stream staying open across a render with
           * in-pass copies, accepting a second dispatch, and then closing on a
@@ -1302,11 +1335,17 @@ test_host_published_zone_placement(void)
       stamp_all(g16f, 2);
       hk_sync_flush_stamp_copies(g16f);
       struct hk_cs *fk = list_entry(fr->node.next, struct hk_cs, node);
-      T("zone F on G16G: Q1 before dispatch, no copy launch",
-        list_length(&g16f->control_streams) == 3 && !record_count &&
-        is_end(fr, 0) && is_end(fk, 1) && is_end(fd, 2) &&
+      struct hk_cs *fk2 = last_cs(g16f);
+      T("zone F on G16G: Q1 before dispatch, no copy launch, fd un-stalled",
+        list_length(&g16f->control_streams) == 4 && !record_count &&
+        is_end(fr, 0) && is_end(fk, 1) && !fd->timestamp.end.handle &&
+        fk2 != fd && is_end(fk2, 2) &&
         fr->sync.seq < fk->sync.seq && fk->sync.seq < fd->sync.seq &&
-        no_query_access(fk) && submit(new_queue(exact), &g16f, 1));
+        fd->sync.seq < fk2->sync.seq && no_query_access(fk) &&
+        no_query_access(fk2) && submit(new_queue(exact), &g16f, 1) &&
+        fd->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        fk2->sync.resolved.barrier[HK_SYNC_VDM] == fr->sync.resolved.index &&
+        fk2->sync.resolved.barrier[HK_SYNC_CDM] == fd->sync.resolved.index);
    }
 
    /* Allocation failure partway through stamp_copies_carry() records an
@@ -2072,6 +2111,24 @@ test_leading_stamp_rides_first_stream(void)
            copy_is(&records[0].copies[0], 11, query(10)));
       }
    }
+}
+
+/* The next dispatch can reuse an open compute stream. The top stamp must
+ * be consumed before the dispatch, even if a standalone stamp needs a launch. */
+static void
+test_g18g_reused_compute_stamps(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd(AGX_CHIP_G18G, false);
+   hk_cmd_buffer_device(cmd)->dev.params.features |=
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   struct hk_cs *cs = dispatch(cmd);
+   stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+   struct hk_cs *timed = dispatch(cmd);
+   stamp(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+
+   T("G18G: reused compute stream retains the timestamp bracket",
+     timed == cs && same_req(timed->timestamp.start, query(0)) &&
+     is_end(timed, 1));
 }
 
 /* Regression test: a compute workload bracketed by leading and trailing
@@ -3204,6 +3261,65 @@ test_deferred_lead_ts_detach_and_vdm_absorb(void)
         scs_buf[2].sync.dep[HK_SYNC_CDM].cut == &scs_buf[0] &&
         scs_buf[2].sync.dep_ta[HK_SYNC_CDM].cut == &scs_buf[0]);
       util_dynarray_fini(&swrap.sync_pass_records);
+
+      /* Detached wrapper must remap per-stream fallback/anchor pointers into
+       * cs_storage and preserve deferred carried requirements so submit-time
+       * stale-alias fallback resolves against the wrapper's copies instead of
+       * dangling into source->control_streams. */
+      struct hk_cmd_buffer *fcb = new_cmd(AGX_CHIP_G17P, true);
+      stamp_all(fcb, 45);
+      struct hk_cs *fr1 = begin_render_draws(fcb, 64);
+      fcb->render_pack.head = true;
+      fcb->render_pack.head_ended = true;
+      fcb->render_pack.head_stream = fr1;
+      fcb->render_pack.head_pass.color_count = 1;
+      fcb->render_pack.head_pass.att[0].iview = dummy_iv;
+      fcb->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      end_render(fcb);
+      struct hk_cs *fr2 = render(fcb);
+      fr2->sync.dep[HK_SYNC_VDM].cut = NULL;
+      fr2->sync.dep_ta[HK_SYNC_VDM].cut = NULL;
+      fr2->sync.att_barrier_fallback = fr1;
+      fr2->sync.skip_fallback[HK_SYNC_VDM] = fr1;
+      fr2->sync.usc_inval_anchor = fr1;
+      fr2->sync.usc_inval_elided = true;
+      fcb->sync.att_barrier_vdm = fr1;
+      fcb->sync.buf_barrier_skipped_gfx_img = true;
+      fcb->sync.req_vtx_indirect[HK_SYNC_VDM].cut = fr1;
+      fcb->sync.used_alias_att_bloom = true;
+      fcb->sync.alias_att_bloom_gen = 1;
+      hk_cmd_buffer_device(fcb)->image_va_alias_gen = 2;
+
+      struct hk_cmd_buffer fwrap = {0};
+      util_dynarray_init(&fwrap.sync_pass_records, NULL);
+      struct hk_cs fcs_buf[3];
+      unsigned fbuilt = 0;
+      const bool fbuilt_ok = hk_sync_build_lead_ts_detached_cb(
+         &fwrap, fcs_buf, fcb, fr1, carrier_addr, carrier_bytes,
+         sizeof(carrier_bytes), &fbuilt);
+      T("detached wrapper remaps fallback/anchor pointers and carried reqs",
+        fbuilt_ok && fbuilt == 3 &&
+        fcs_buf[2].sync.att_barrier_fallback == &fcs_buf[1] &&
+        fcs_buf[2].sync.skip_fallback[HK_SYNC_VDM] == &fcs_buf[1] &&
+        fcs_buf[2].sync.usc_inval_anchor == &fcs_buf[1] &&
+        fwrap.sync.buf_barrier_skipped_gfx_img &&
+        fwrap.sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+           &fcs_buf[1] &&
+        fwrap.sync.req_vtx_indirect[HK_SYNC_VDM].cut == &fcs_buf[1] &&
+        fwrap.sync.req_vtx_indirect[HK_SYNC_CDM].cut == &fcs_buf[0]);
+
+      /* Simulate higher source seq so any stale pointer back to fr1 would
+       * trigger a forward-wait mismatch at resolve time. */
+      fr1->sync.seq = 11;
+      fr1->sync.submit_slot = 99;
+      struct hk_queue *fq = new_queue(true);
+      struct hk_cmd_buffer *fcmds[] = {&fwrap};
+      struct hk_sync_resolved fres[3] = {0};
+      T("detached wrapper resolves stale-alias fallback cleanly",
+        hk_sync_resolve_submit_ex(fq, fcmds, 1, false, false, 0, fres, NULL) &&
+        fres[1].index == 1 && fres[2].index == 2 &&
+        fres[2].barrier[HK_SYNC_VDM] == 1);
+      util_dynarray_fini(&fwrap.sync_pass_records);
    }
 
    /* 8. Compute-only bare timestamp carrier (cs_vdm_abs == 0) after an
@@ -3327,8 +3443,8 @@ test_deferred_lead_ts_detach_and_vdm_absorb(void)
 /* Submit-time empty-CDM timestamp carrier coalescing (Rule A) and cross-CB
  * leading carrier absorption onto real compute/render work (Rule B) using
  * primary slots + kernel ts_end_copies[8]/ts_frag_end_copies[8], plus
- * monotonicity, SIMULTANEOUS_USE, skip_mask, and HK_EMPTY_CDM_COALESCE=0
- * revert guards. */
+ * monotonicity, SIMULTANEOUS_USE, skip_mask, and kernels without copy
+ * slots. */
 static void
 test_empty_cdm_ts_coalesce(void)
 {
@@ -3754,8 +3870,8 @@ test_empty_cdm_ts_coalesce(void)
    }
 
    /* 8. SIMULTANEOUS_USE CB re-submission stays 100% uncorrupted, skip_mask
-    *    works with host-stripped reset, and HK_EMPTY_CDM_COALESCE=0 revert
-    *    preserves #2677 single-slot VDM absorption without copies/Rule A. */
+    *    works with host-stripped reset, and a kernel without copy slots
+    *    keeps #2677 single-slot VDM absorption without copies/Rule A. */
    {
       struct hk_queue *q = new_queue(true);
       struct hk_cmd_buffer *cb_r = new_cmd(AGX_CHIP_G17P, true);
@@ -3859,7 +3975,7 @@ test_empty_cdm_ts_coalesce(void)
    }
 
    {
-      /* HK_EMPTY_CDM_COALESCE=0 revert:
+      /* Reduced options:
        * - opts == NULL disables VDM absorption and copies completely.
        * - minimal opts (.allow_vdm_absorb = true, no copies) preserves #2677
        *   single-slot VDM absorption without copies or Rule A coalescing. */
@@ -3879,12 +3995,12 @@ test_empty_cdm_ts_coalesce(void)
       uint32_t sq_cdm = 2;
       bool absorbed_mask[3] = {0};
       struct hk_sync_absorbed_ts absorbed_ts[3] = {0};
-      T("HK_EMPTY_CDM_COALESCE=0: resolve render + 2 bare carriers",
+      T("no options: resolve render + 2 bare carriers",
         hk_sync_resolve_submit_ex(q, cmds, 3, false, false, 0, resolved, NULL));
       unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
          &q->sync, cmds, 3, false, NULL, false, prior_base, &sq_cdm, resolved,
          3, absorbed_mask, absorbed_ts, NULL);
-      T("HK_EMPTY_CDM_COALESCE=0: opts=NULL leaves both bare carriers intact",
+      T("no options: opts=NULL leaves both bare carriers intact",
         absorbed == 0 && !absorbed_mask[1] && !absorbed_mask[2] && sq_cdm == 2 &&
         q->sync.submitted[HK_SYNC_CDM] == 2);
 
@@ -3892,7 +4008,7 @@ test_empty_cdm_ts_coalesce(void)
       struct hk_sync_cdm_pre_state pre_cdm;
       hk_sync_capture_cdm_pre_state(&q2->sync, &pre_cdm);
       uint32_t sq_cdm2 = 2;
-      T("HK_EMPTY_CDM_COALESCE=0 compat: resolve render + 2 bare carriers",
+      T("no copy slots: resolve render + 2 bare carriers",
         hk_sync_resolve_submit_ex(q2, cmds, 3, false, false, 0, resolved, NULL));
       const struct hk_sync_absorb_opts compat_opts = {
          .allow_vdm_absorb = true,
@@ -3901,7 +4017,7 @@ test_empty_cdm_ts_coalesce(void)
       unsigned abs_compat = hk_sync_absorb_bare_stamp_carriers_ex(
          &q2->sync, cmds, 3, false, NULL, false, prior_base, &sq_cdm2, resolved,
          3, absorbed_mask, absorbed_ts, &compat_opts);
-      T("HK_EMPTY_CDM_COALESCE=0 compat: preserves single-slot VDM absorb, leaves 2nd carrier",
+      T("no copy slots: preserves single-slot VDM absorb, leaves 2nd carrier",
         abs_compat == 1 && !absorbed_mask[0] && absorbed_mask[1] &&
         !absorbed_mask[2] && absorbed_ts[0].count == 1 &&
         same_slot(absorbed_ts[0].ts[0], query(83)) && sq_cdm2 == 1 &&
@@ -4147,6 +4263,921 @@ test_empty_cdm_ts_coalesce(void)
    }
 }
 
+/* ---- Carriers folded into the query copy that reads them ---- */
+
+#define FOLD_MAX_STREAMS 64
+#define FOLD_QUERIES 16
+
+/* A vkCmdCopyQueryPoolResults of `count` timestamps with a redirect table, as
+ * hk_cmd_copy_query_pool_results() records it. */
+static struct hk_cs *
+resolve_queries(struct hk_cmd_buffer *cmd, uint32_t first, uint32_t count,
+                uint64_t *table)
+{
+   struct hk_cs *cs = copy_query_results(cmd);
+   cs->query_access = true;
+   cs->stats.query_copy_dispatches++;
+   hk_cs_note_query_range(cs, 1, 8 * first, 8 * count);
+   if (table) {
+      const struct hk_stamp_redirect r = {
+         .table = table, .handle = 1, .count = count,
+         .offset_B = 8 * first, .stride_B = 8};
+      util_dynarray_append(&cs->stamp_redirects, r);
+      cmd->has_stamp_redirects = true;
+   }
+   return cs;
+}
+
+/* vkCmdResetQueryPool of `count` timestamps. */
+static struct hk_cs *
+reset_queries(struct hk_cmd_buffer *cmd, uint32_t first, uint32_t count)
+{
+   struct hk_cs *cs = reset_stamps(cmd);
+   cs->query_access = true;
+   cs->stats.query_reset_dispatches++;
+   hk_cs_note_query_range(cs, 1, 8 * first, 8 * count);
+   return cs;
+}
+
+static struct hk_cmd_buffer *
+carrier_cmd(enum agx_chip chip, uint32_t q)
+{
+   struct hk_cmd_buffer *cmd = new_cmd(chip, true);
+   stamp_all(cmd, q);
+   hk_sync_flush_lead_timestamp(cmd);
+   return cmd;
+}
+
+struct fold {
+   struct hk_cs *cs[FOLD_MAX_STREAMS];
+   unsigned streams;
+   unsigned absorbed;
+   uint32_t sq_cdm;
+   bool ok;
+   bool mask[FOLD_MAX_STREAMS];
+   struct hk_sync_absorbed_ts ts[FOLD_MAX_STREAMS];
+   struct hk_sync_resolved before[FOLD_MAX_STREAMS];
+   struct hk_sync_resolved after[FOLD_MAX_STREAMS];
+};
+
+static uint32_t
+fold_dep(uint16_t barrier, uint64_t prior)
+{
+   /* Nothing precedes these submissions: prior ordinals start at 1 too. */
+   return barrier != DRM_ASAHI_BARRIER_NONE && barrier != 0 ? barrier
+                                                            : (uint32_t)prior;
+}
+
+/* Resolve and fold cmds on a new queue, and check what must hold for every
+ * submission: each remaining compute command completes on the chip, ordinals
+ * stay dense, and no render waits for less rendering than before, in either
+ * half (its vertex half must keep waiting for the fragment output it needs). */
+static struct fold
+fold_submit(enum agx_chip chip, struct hk_cmd_buffer *const *cmds, unsigned n,
+            bool redirect, const bool *skip)
+{
+   struct fold f = {0};
+   struct hk_queue *q = new_queue(true);
+   for (unsigned i = 0; i < n; ++i) {
+      list_for_each_entry(struct hk_cs, cs, &cmds[i]->control_streams, node) {
+         if (f.streams == FOLD_MAX_STREAMS)
+            abort();
+         f.sq_cdm += cs->type == HK_CS_CDM;
+         f.cs[f.streams++] = cs;
+      }
+   }
+   const uint64_t prior_base[HK_SYNC_NUM_SQ] = {0};
+   const struct hk_sync_absorb_opts opts = {
+      .allow_vdm_absorb = true,
+      .redirect_stamps = redirect,
+      .skip_mask = skip,
+   };
+   f.ok = hk_sync_resolve_submit_ex(q, cmds, n, false, false, 0, f.after, NULL);
+   memcpy(f.before, f.after, sizeof(f.before));
+   f.absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+      &q->sync, cmds, n, false, NULL, false, prior_base, &f.sq_cdm, f.after,
+      f.streams, f.mask, f.ts, &opts);
+
+   uint32_t cdm = 0;
+   for (unsigned i = 0; i < f.streams; ++i) {
+      const struct hk_cs *cs = f.cs[i];
+      const struct hk_sync_resolved *a = &f.after[i], *b = &f.before[i];
+      if (cs->type == HK_CS_CDM) {
+         if (f.mask[i])
+            continue;
+         f.ok &= a->index == ++cdm;
+         f.ok &= hk_cdm_stream_completes(
+            chip, cs->stats.cmds, cs->stats.flushes,
+            cs->timestamp.end.handle || cs->timestamp.start.handle, false);
+      } else {
+         f.ok &= !f.mask[i] && a->index == b->index;
+         f.ok &= fold_dep(a->barrier[HK_SYNC_VDM], a->prior[HK_SYNC_VDM]) >=
+                 fold_dep(b->barrier[HK_SYNC_VDM], b->prior[HK_SYNC_VDM]);
+         const struct hk_sync_resolved *av = a, *bv = b;
+         f.ok &= fold_dep(av->ta_split ? av->barrier_ta[HK_SYNC_VDM]
+                                       : av->barrier[HK_SYNC_VDM],
+                          av->ta_split ? av->prior_ta[HK_SYNC_VDM]
+                                       : av->prior[HK_SYNC_VDM]) >=
+                 fold_dep(bv->ta_split ? bv->barrier_ta[HK_SYNC_VDM]
+                                       : bv->barrier[HK_SYNC_VDM],
+                          bv->ta_split ? bv->prior_ta[HK_SYNC_VDM]
+                                       : bv->prior[HK_SYNC_VDM]);
+      }
+   }
+   f.ok &= cdm == f.sq_cdm;
+   return f;
+}
+
+/* AGX3 parts with and without a barrier-only compute command. */
+static const enum agx_chip fold_chips[] = {
+   AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S};
+
+static void
+test_carriers_fold_into_query_copy(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(fold_chips); ++c) {
+      const enum agx_chip chip = fold_chips[c];
+
+      /* A profiled compute zone as UE5 submits it: three timestamp-only
+       * commands, one dispatch with its own end timestamp, and the copy of all
+       * four. Five commands become three. */
+      for (unsigned redirect = 0; redirect < 2; ++redirect) {
+         uint64_t table[4] = {0};
+         struct hk_cmd_buffer *work = carrier_cmd(chip, 2);
+         struct hk_cs *d = dispatch(work);
+         d->timestamp.end = query(3);
+         struct hk_cmd_buffer *res = new_cmd(chip, true);
+         resolve_queries(res, 0, 4, table);
+         struct hk_cmd_buffer *cmds[] = {
+            carrier_cmd(chip, 0), carrier_cmd(chip, 1), work, res};
+         T("profiled zone records five compute commands",
+           list_length(&work->control_streams) == 2 &&
+           hk_cs_is_launch_stamp_carrier(last_cs(cmds[0])) ==
+              !hk_cs_is_bare_cdm_stamp_carrier(last_cs(cmds[0])));
+         struct fold f = fold_submit(chip, cmds, 4, redirect, NULL);
+         T("submission stays valid", f.ok && f.streams == 5);
+         if (!redirect) {
+            T("without redirects a timestamped command takes no carrier",
+              f.absorbed == 0 && f.sq_cdm == 5 && !table[1] && !table[2]);
+            continue;
+         }
+         T("profiled zone folds to three compute commands",
+           f.absorbed == 2 && f.sq_cdm == 3 && !f.mask[0] && f.mask[1] &&
+           f.mask[2] && !f.mask[3] && !f.mask[4]);
+         T("copy takes both dropped timestamps from the first",
+           table[0] == 0 && table[1] == query(0).addr &&
+           table[2] == query(0).addr && table[3] == 0);
+         T("copy still waits for the dispatch before it",
+           fold_dep(f.after[4].barrier[HK_SYNC_CDM],
+                    f.after[4].prior[HK_SYNC_CDM]) == 2);
+      }
+
+      /* An untimestamped dispatch first gives its own slot away. Later
+       * carriers read that one. */
+      {
+         uint64_t table[3] = {0};
+         struct hk_cmd_buffer *work = new_cmd(chip, true);
+         dispatch(work);
+         struct hk_cmd_buffer *res = new_cmd(chip, true);
+         resolve_queries(res, 0, 3, table);
+         struct hk_cmd_buffer *cmds[] = {work, carrier_cmd(chip, 0),
+                                         carrier_cmd(chip, 1),
+                                         carrier_cmd(chip, 2), res};
+         struct fold f = fold_submit(chip, cmds, 5, true, NULL);
+         T("free slot is used before redirects",
+           f.ok && f.absorbed == 3 && f.sq_cdm == 2 && f.ts[0].count == 1 &&
+           same_slot(f.ts[0].ts[0], query(0)) && table[0] == 0 &&
+           table[1] == query(0).addr && table[2] == query(0).addr);
+      }
+
+      /* Render with an end timestamp, then a carrier, then a render whose
+       * vertex shader reads the first one's output. */
+      {
+         uint64_t table[2] = {0};
+         struct hk_cmd_buffer *a = new_cmd(chip, true);
+         struct hk_cs *ra = render(a);
+         ra->timestamp.end = query(0);
+         struct hk_cmd_buffer *car = carrier_cmd(chip, 1);
+         struct hk_cmd_buffer *b = new_cmd(chip, true);
+         hk_sync_barrier(b, HK_SYNC_GFX, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG);
+         hk_sync_vertex_images(b, begin_render(b));
+         end_render(b);
+         struct hk_cmd_buffer *res = new_cmd(chip, true);
+         resolve_queries(res, 0, 2, table);
+         struct hk_cmd_buffer *cmds[] = {a, car, b, res};
+         struct fold f = fold_submit(chip, cmds, 4, true, NULL);
+         T("carrier behind a timestamped render folds",
+           f.ok && f.streams == 4 && f.absorbed == 1 && f.mask[1] &&
+           table[1] == query(0).addr);
+         const struct hk_sync_resolved *halves[] = {&f.before[2], &f.after[2]};
+         for (unsigned h = 0; h < 2; ++h) {
+            T("dependent render's vertex half waits for the fragment half",
+              (halves[h]->ta_split ? halves[h]->barrier_ta[HK_SYNC_VDM]
+                                   : halves[h]->barrier[HK_SYNC_VDM]) == 1);
+         }
+         T("copy waits for the render",
+           fold_dep(f.after[3].barrier[HK_SYNC_VDM],
+                    f.after[3].prior[HK_SYNC_VDM]) >= 1);
+      }
+   }
+}
+
+/* The stream of the copy may hold launches that use other queries, as when the
+ * command buffer joins it with a copy of occlusion queries. */
+static void
+test_carriers_fold_into_joined_copy(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(fold_chips); ++c) {
+      const enum agx_chip chip = fold_chips[c];
+      uint64_t table[2] = {0}, first[1] = {0};
+      struct hk_cmd_buffer *mid = new_cmd(chip, true);
+      struct hk_cmd_buffer *res = new_cmd(chip, true);
+      struct hk_cmd_buffer *cmds[] = {carrier_cmd(chip, 0),
+                                      carrier_cmd(chip, 1), mid, res};
+      struct hk_cs *streams[] = {resolve_queries(mid, 0, 1, first),
+                                 resolve_queries(res, 0, 2, table)};
+      for (unsigned i = 0; i < ARRAY_SIZE(streams); ++i) {
+         streams[i]->stats.query_copy_dispatches++;
+         hk_cs_note_query_range(streams[i], 2, 0, 8);
+         hk_cs_note_query_range(streams[i], 2, 0, 3 * 8);
+         hk_cs_note_query_range(streams[i], 1, 8 * 5, 8);
+         hk_cs_note_imm_write_query_range(streams[i], 2, 8 * 4, 8);
+      }
+      struct fold f = fold_submit(chip, cmds, 4, true, NULL);
+      T("carrier folds into a copy next to other queries",
+        f.ok && f.mask[1] && f.absorbed == 1 && !first[0] && !table[0] &&
+           table[1] == query(0).addr);
+   }
+}
+
+/* Everything that must keep the carrier. Each case is the two-carrier
+ * submission below with one thing changed. */
+static void
+test_carriers_keep_when_copy_cannot_take_them(void)
+{
+   enum { BASE, NO_COPY, SOURCE_NOT_COPIED, PLAIN_COPY, COPY_WITH_RESET,
+          UNTRACKED_BETWEEN, RESET_BETWEEN, RESTAMP_BETWEEN, OTHER_READ_FIRST,
+          EVENT, ALIASED, WORK_IN_CARRIER, BARRIER_IN_CARRIER, COPY_STRIPPED,
+          COPY_UNORDERED, CASES };
+   static const char *const names[CASES] = {
+      "base case folds", "no copy in the submission",
+      "copy does not hold back for the source", "copy without a table",
+      "copy stream also resets", "unknown query access in between",
+      "query reset in between", "source stamped again in between",
+      "another reader comes first", "event stamp", "carrier has aliases",
+      "carrier holds other work", "carrier holds a later barrier",
+      "copy runs on the host", "copy does not wait for the carrier"};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(fold_chips); ++c) {
+      const enum agx_chip chip = fold_chips[c];
+      for (unsigned k = 0; k < CASES; ++k) {
+         uint64_t table[2] = {0};
+         bool skip[8] = {0};
+         struct hk_cmd_buffer *mid = new_cmd(chip, true);
+         struct hk_cmd_buffer *res = new_cmd(chip, true);
+         struct hk_cmd_buffer *cmds[] = {carrier_cmd(chip, 0),
+                                         carrier_cmd(chip, 1), mid, res};
+         struct hk_cs *car = last_cs(cmds[1]);
+
+         switch (k) {
+         case UNTRACKED_BETWEEN:
+            dispatch(mid)->query_access_untracked = true;
+            break;
+         case RESET_BETWEEN:
+            reset_queries(mid, 1, 1);
+            break;
+         case RESTAMP_BETWEEN:
+            dispatch(mid)->timestamp.end = query(0);
+            break;
+         case OTHER_READ_FIRST:
+            resolve_queries(mid, 1, 1, NULL);
+            break;
+         case EVENT:
+            car->timestamp.end.event = true;
+            break;
+         case ALIASED:
+            hk_cs_end_alias_add(car, (struct agx_timestamp_req){
+               .addr = query(9).addr, .handle = 1, .offset_B = 72});
+            break;
+         case WORK_IN_CARRIER:
+            car->stats.cmds++;
+            break;
+         case BARRIER_IN_CARRIER:
+            car->stamp_carrier_launch = false;
+            car->stats.flushes++;
+            break;
+         default:
+            break;
+         }
+
+         struct hk_cs *copy = NULL;
+         if (k == SOURCE_NOT_COPIED)
+            copy = resolve_queries(res, 1, 1, &table[1]);
+         else if (k != NO_COPY)
+            copy = resolve_queries(res, 0, 2, k == PLAIN_COPY ? NULL : table);
+         if (k == COPY_WITH_RESET) {
+            copy->stats.query_reset_dispatches++;
+            hk_cs_note_query_range(copy, 1, 8 * 1, 8);
+         }
+         if (k == COPY_UNORDERED)
+            memset(copy->sync.dep, 0, sizeof(copy->sync.dep));
+
+         struct fold f;
+         if (k == COPY_STRIPPED) {
+            /* Host-stripped streams have no ordinal: leave the copy as the
+             * last stream so the compute prefix stays dense. */
+            struct hk_cmd_buffer *cb3[] = {cmds[0], cmds[1], res};
+            struct hk_queue *q = new_queue(true);
+            const uint64_t prior_base[HK_SYNC_NUM_SQ] = {0};
+            f = (struct fold){.streams = 3, .sq_cdm = 2};
+            skip[2] = true;
+            f.ok = hk_sync_resolve_submit_ex(q, cb3, 3, false, false, 0,
+                                             f.after, NULL);
+            const struct hk_sync_absorb_opts opts = {
+               .allow_vdm_absorb = true, .redirect_stamps = true,
+               .skip_mask = skip};
+            f.absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+               &q->sync, cb3, 3, false, NULL, false, prior_base, &f.sq_cdm,
+               f.after, 3, f.mask, f.ts, &opts);
+         } else {
+            f = fold_submit(chip, cmds, 4, true, NULL);
+         }
+         const bool folds = k == BASE;
+         T(names[k], f.mask[1] == folds && f.absorbed == folds &&
+                        table[0] == 0 && (table[1] != 0) == folds &&
+                        (k == COPY_STRIPPED || k == WORK_IN_CARRIER ||
+                         k == BARRIER_IN_CARRIER || f.ok));
+      }
+   }
+}
+
+/* A barrier recorded into an open carrier, and merging a carrier into other
+ * work, both end its standing as a carrier. */
+static void
+test_launch_carrier_tracking(void)
+{
+   struct hk_cmd_buffer *cmd = carrier_cmd(AGX_CHIP_G16G, 0);
+   struct hk_cs *cs = last_cs(cmd);
+   T("G16G carrier keeps its launch and is recognized",
+     cs->stats.cmds == 1 && cs->stamp_carrier_launch &&
+     hk_cs_is_launch_stamp_carrier(cs) && !hk_cs_is_bare_cdm_stamp_carrier(cs));
+
+   struct hk_cs *slot = cs;
+   cs->stats.flushes = cs->stamp_carrier_flushes;
+   hk_cmd_buffer_end_compute_internal(cmd, &slot);
+   T("ending the stream keeps the carrier", hk_cs_is_launch_stamp_carrier(cs));
+
+   slot = cs;
+   cs->stats.flushes++;
+   hk_cmd_buffer_end_compute_internal(cmd, &slot);
+   T("a barrier in the carrier's stream keeps it from being dropped",
+     !hk_cs_is_launch_stamp_carrier(cs));
+
+   struct hk_stamp_redirect r = {.handle = 7, .count = 3, .offset_B = 64,
+                                 .stride_B = 16};
+   uint64_t table[3];
+   r.table = table;
+   T("table entries match whole queries of the pool only",
+     hk_stamp_redirect_entry(&r, 7, 64) == &table[0] &&
+     hk_stamp_redirect_entry(&r, 7, 96) == &table[2] &&
+     !hk_stamp_redirect_entry(&r, 7, 112) &&
+     !hk_stamp_redirect_entry(&r, 7, 72) &&
+     !hk_stamp_redirect_entry(&r, 7, 48) &&
+     !hk_stamp_redirect_entry(&r, 8, 64) &&
+     !hk_stamp_redirect_entry(&r, 0, 64));
+}
+
+/* The command buffer that copies the queries, submitted again next to other
+ * work, must read its own queries unless this submission redirects them. */
+static void
+test_resubmitted_copy_forgets_redirects(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(fold_chips); ++c) {
+      const enum agx_chip chip = fold_chips[c];
+      uint64_t table[2] = {~UINT64_C(0), ~UINT64_C(0)};
+      struct hk_cmd_buffer *res = new_cmd(chip, true);
+      resolve_queries(res, 0, 2, table);
+
+      struct hk_cmd_buffer *first[] = {carrier_cmd(chip, 0),
+                                       carrier_cmd(chip, 1), res};
+      hk_sync_write_stamp_redirects(first, 3, true);
+      struct fold f = fold_submit(chip, first, 3, true, NULL);
+      hk_sync_write_stamp_redirects(first, 3, false);
+      T("first submission redirects and keeps its table",
+        f.ok && f.absorbed == 1 && !table[0] && table[1] == query(0).addr);
+
+      hk_sync_write_stamp_redirects(&res, 1, true);
+      f = fold_submit(chip, &res, 1, true, NULL);
+      T("copy submitted again alone reads its own queries",
+        f.ok && f.absorbed == 0 && !table[0] && !table[1]);
+   }
+}
+
+/* Random submissions, executed in recording order before and after folding.
+ * Every copy must see the same queries available, each with a timestamp taken
+ * at the same place in the stream of commands, and later readers must find
+ * the same queries available. Dropped commands do not count as a place. */
+static void
+test_fold_random_submissions(void)
+{
+   uint32_t seed = 0x2545f491;
+#define RND(n) ((seed = seed * 1664525u + 1013904223u) >> 16) % (n)
+   unsigned folded = 0, redirected = 0, bad = 0;
+   void *const outer_context = test_context;
+   for (unsigned iter = 0; iter < 4000; ++iter) {
+      const enum agx_chip chip = fold_chips[iter % ARRAY_SIZE(fold_chips)];
+      test_context = ralloc_context(NULL);
+      if (!test_context)
+         abort();
+      static uint64_t tables[FOLD_MAX_STREAMS][FOLD_QUERIES];
+      memset(tables, 0, sizeof(tables));
+      struct hk_cmd_buffer *cmds[12];
+      const unsigned n = 2 + RND(11);
+      for (unsigned i = 0; i < n; ++i) {
+         struct hk_cmd_buffer *cmd = cmds[i] = new_cmd(chip, true);
+         const uint32_t q = RND(FOLD_QUERIES);
+         switch (RND(8)) {
+         case 0:
+            if (RND(2))
+               hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
+            dispatch(cmd)->timestamp.end =
+               RND(2) ? query(q) : (struct agx_timestamp_req){0};
+            break;
+         case 1: {
+            if (RND(2))
+               hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_ALL);
+            struct hk_cs *r = render(cmd);
+            if (RND(2))
+               r->timestamp.end = query(q);
+            break;
+         }
+         case 2:
+            reset_queries(cmd, q, 1 + RND(FOLD_QUERIES - q));
+            break;
+         case 3:
+            resolve_queries(cmd, q, 1 + RND(FOLD_QUERIES - q), tables[i]);
+            if (RND(2))
+               hk_cs_note_query_range(last_cs(cmd), 2, 0, 8 * FOLD_QUERIES);
+            break;
+         default:
+            cmds[i] = carrier_cmd(chip, q);
+            break;
+         }
+      }
+
+      struct fold f = fold_submit(chip, cmds, n, true, NULL);
+      bool ok = f.ok;
+
+      /* place[q]: 1 + the last kept stream at or before the stamp. */
+      unsigned was[FOLD_QUERIES] = {0}, now[FOLD_QUERIES] = {0};
+      unsigned kept = 0;
+      for (unsigned i = 0; i < f.streams; ++i) {
+         const struct hk_cs *cs = f.cs[i];
+         if (!f.mask[i])
+            kept = i + 1;
+         if (cs->stats.query_reset_dispatches) {
+            util_dynarray_foreach(&cs->query_access_ranges,
+                                  struct hk_query_access_range, r) {
+               for (uint64_t o = r->start_B; o < r->end_B; o += 8)
+                  was[o / 8] = now[o / 8] = 0;
+            }
+         }
+         util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect,
+                               r) {
+            for (unsigned k = 0; k < r->count; ++k) {
+               const unsigned dst = r->offset_B / 8 + k;
+               if (r->table[k]) {
+                  now[dst] = now[(r->table[k] - query(0).addr) / 8];
+                  redirected++;
+                  ok &= now[dst] != 0;
+               }
+               ok &= was[dst] == now[dst];
+            }
+         }
+         if (cs->timestamp.end.handle) {
+            was[cs->timestamp.end.offset_B / 8] = kept;
+            if (!f.mask[i])
+               now[cs->timestamp.end.offset_B / 8] = kept;
+         }
+         for (unsigned a = 0; a < f.ts[i].count; ++a)
+            now[f.ts[i].ts[a].offset_B / 8] = kept;
+      }
+      ok &= memcmp(was, now, sizeof(was)) == 0;
+      folded += f.absorbed;
+      if (!ok) {
+         if (!bad)
+            printf("first bad submission: iteration %u\n", iter);
+         bad++;
+      }
+      ralloc_free(test_context);
+   }
+   test_context = outer_context;
+#undef RND
+   printf("random submissions: %u folded, %u redirected\n", folded, redirected);
+   T("random submissions keep every timestamp", bad == 0);
+   T("random submissions fold and redirect", folded > 1000 && redirected > 100);
+}
+
+/* An empty in-pass post_gfx timestamp carrier (after an in-pass buffer marker)
+ * must route through stamp_carrier_launch_cs() so indexed-sampler chips with
+ * AGX_RECORD_CDM_BARRIER_ONLY_COMMAND + hk_queue_ts_carrier_allowed() (G17P
+ * and G18G on aurora_v2) emit the 4-byte strong CDM barrier alone instead of a
+ * 64-thread meta-fill scratch compute launch, while G16G and legacy G18G
+ * (!aurora_v2 with G18_COMPUTE_RESOURCES) retain the launch-backed carrier and
+ * M5 (G17C, !agx_chip_uses_indexed_sampler_path) stays an untouched empty
+ * stream. A second in-pass HK_SYNC_XFER timestamp on the same open post_gfx
+ * must not emit a duplicate barrier or launch. */
+static void
+test_in_pass_marker_post_gfx_ts_carrier(void)
+{
+   enum expected_carrier {
+      CARRIER_BARRIER_ONLY,
+      CARRIER_LAUNCH,
+      CARRIER_EMPTY,
+   };
+   struct {
+      const char *name;
+      enum agx_chip chip;
+      bool g18_res;
+      bool aurora_v2;
+      enum expected_carrier expect;
+   } cases[] = {
+      {"G18G aurora_v2", AGX_CHIP_G18G, true, true, CARRIER_BARRIER_ONLY},
+      {"G18G legacy !aurora_v2", AGX_CHIP_G18G, true, false, CARRIER_LAUNCH},
+      {"G17C M5", AGX_CHIP_G17C, false, false, CARRIER_EMPTY},
+      {"G17P", AGX_CHIP_G17P, false, false, CARRIER_BARRIER_ONLY},
+      {"G16G", AGX_CHIP_G16G, false, false, CARRIER_LAUNCH},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_cmd_buffer *cmd = new_cmd(cases[i].chip, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (cases[i].g18_res)
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+      if (cases[i].aurora_v2)
+         dev->dev.aurora_v2 = (struct agx_aurora_v2_state *)1;
+
+      const struct agx3_cdm_barrier_info info = {
+         .chip = cases[i].chip,
+         .flags = 0x5,
+      };
+      uint8_t barrier[AGX3_CDM_BARRIER_SIZE];
+      T("in-pass marker carrier: strong barrier packs",
+        agx3_cdm_barrier_pack(&info, barrier));
+
+      begin_render(cmd);
+      /* Simulate an already-ended in-pass marker stream so the timestamp opens
+       * a fresh empty post_gfx carrier ordered after marker_cs. */
+      struct hk_cs *marker =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+      marker->stats.cmds++;
+      cmd->sync.in_pass_marker_cs = marker;
+      hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+
+      stamp(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0);
+      struct hk_cs *car = cmd->current_cs.post_gfx;
+      T(cases[i].name, car && car != marker && is_end(car, 0));
+
+      const size_t bytes1 = (size_t)((uint8_t *)car->current - (uint8_t *)car->start);
+      if (cases[i].expect == CARRIER_BARRIER_ONLY) {
+         T("in-pass marker carrier: 4B barrier-only without meta-fill launch",
+           car->stats.cmds == 0 && bytes1 == sizeof(barrier) &&
+           !memcmp(car->start, barrier, sizeof(barrier)));
+      } else if (cases[i].expect == CARRIER_LAUNCH) {
+         T("in-pass marker carrier: legacy chip keeps launch-backed carrier",
+           car->stats.cmds == 1 && bytes1 == 0 && car->stamp_carrier_launch);
+      } else {
+         T("in-pass marker carrier: M5 stays untouched empty carrier",
+           car->stats.cmds == 0 && bytes1 == 0 && !car->stamp_carrier_launch);
+      }
+
+      /* A second transfer-scoped timestamp on the same open post_gfx must be
+       * idempotent (never append a second barrier or second launch). */
+      stamp(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 1);
+      const size_t bytes2 = (size_t)((uint8_t *)car->current - (uint8_t *)car->start);
+      T("in-pass marker carrier: second stamp is idempotent",
+        cmd->current_cs.post_gfx == car && bytes2 == bytes1 &&
+        car->stats.cmds == (cases[i].expect == CARRIER_LAUNCH ? 1u : 0u));
+
+      end_render(cmd);
+   }
+}
+
+/* hk_sync_write_timestamp() must never retroactively stall an independent
+ * compute stream behind an earlier render (all Apple GPUs) or behind an
+ * earlier independent compute stream under COMPUTE_MULTI_CHANNEL. */
+static void
+test_timestamp_no_retroactive_cdm_stall(void)
+{
+   const enum agx_chip all_chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G15S,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D, AGX_CHIP_G18G,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(all_chips); ++i) {
+      const enum agx_chip chip = all_chips[i];
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         /* 1. Independent open compute stream C after render V_prev +
+          *    ALL_COMMANDS_BIT: C stays un-stalled (barrier[VDM] == NONE),
+          *    and a dedicated carrier K waits on both V_prev and C. */
+         struct hk_cmd_buffer *cmd = new_host_published_cmd(chip, exact);
+         struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         if (chip == AGX_CHIP_G18G) {
+            dev->dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+            dev->dev.aurora_v2 = (struct agx_aurora_v2_state *)1;
+         }
+         struct hk_cs *v = render(cmd);
+         struct hk_cs *c = dispatch(cmd);
+         T("indep CDM + prior VDM: C initially has no VDM wait",
+           cmd->current_cs.cs == c && !c->sync.dep[HK_SYNC_VDM].cut &&
+           !c->sync.dep[HK_SYNC_VDM].prior);
+
+         stamp_all(cmd, 0);
+         struct hk_cs *k = last_cs(cmd);
+         T("indep CDM + prior VDM + ALL_COMMANDS: C un-stalled, carrier waits on V_prev and C",
+           !cmd->current_cs.cs && list_length(&cmd->control_streams) == 3 &&
+           !c->timestamp.end.handle && !c->sync.dep[HK_SYNC_VDM].cut &&
+           !c->sync.dep[HK_SYNC_VDM].prior && k != c &&
+           k->type == HK_CS_CDM && k->sync.kind == HK_SYNC_STAMP &&
+           is_end(k, 0) && no_query_access(k) &&
+           k->sync.dep[HK_SYNC_VDM].cut == v &&
+           k->sync.dep[HK_SYNC_CDM].cut == c);
+
+         /* Subsequent independent compute work does not wait on the carrier
+          * or V_prev, while a query copy waits on the carrier. */
+         struct hk_cs *c_next = dispatch(cmd);
+         hk_cmd_buffer_end_compute(cmd);
+         struct hk_cs *qcopy = resolve_queries(cmd, 0, 1, NULL);
+
+         struct hk_queue *q = new_queue(exact);
+         struct hk_sync_resolved resolved[5] = {0};
+         T("indep CDM + prior VDM: submit resolves cleanly",
+           hk_sync_resolve_submit_ex(q, &cmd, 1, false, false, 0, resolved,
+                                     NULL));
+         T("indep CDM + prior VDM: resolved barriers preserve 3D||CDM overlap",
+           c->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           k->sync.resolved.barrier[HK_SYNC_VDM] == v->sync.resolved.index &&
+           k->sync.resolved.barrier[HK_SYNC_CDM] == c->sync.resolved.index &&
+           c_next->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c_next->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           k->sync.resolved.index < c_next->sync.resolved.index &&
+           qcopy->sync.resolved.barrier[HK_SYNC_CDM] == c_next->sync.resolved.index);
+
+         /* Verify bare-carrier absorption refuses to re-absorb K onto C
+          * (which would drop K's VDM wait on V_prev). */
+         if (exact && (hk_cs_is_bare_cdm_stamp_carrier(k) ||
+                       hk_cs_is_launch_stamp_carrier(k))) {
+            uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+            uint32_t sq_cdm = 4;
+            bool absorbed_mask[5] = {0};
+            struct hk_sync_absorbed_ts absorbed_ts[5] = {0};
+            const struct hk_sync_absorb_opts opts = {
+               .allow_vdm_absorb = true,
+               .render_ts_copies = true,
+               .compute_ts_copies = true,
+            };
+            unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+               &q->sync, &cmd, 1, false, NULL, false, prior_base, &sq_cdm,
+               resolved, 5, absorbed_mask, absorbed_ts, &opts);
+            T("indep CDM + prior VDM: carrier K is NOT re-absorbed onto C",
+              absorbed == 0 && !absorbed_mask[2] && sq_cdm == 4);
+         }
+
+         /* Check carrier payload encoding for G17P / G18G bar_only vs launch vs M5 bare. */
+         if (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G18G) {
+            const struct agx3_cdm_barrier_info binfo = {
+               .chip = chip,
+               .flags = 0x5,
+            };
+            uint8_t expect_bar[AGX3_CDM_BARRIER_SIZE];
+            T("indep CDM carrier: bar_only encodes strong barrier without meta-fill launch",
+              agx3_cdm_barrier_pack(&binfo, expect_bar) &&
+              k->stats.cmds == 0 && !k->stamp_carrier_launch &&
+              (size_t)((uint8_t *)k->current - (uint8_t *)k->start) ==
+                 sizeof(expect_bar) &&
+              !memcmp(k->start, expect_bar, sizeof(expect_bar)));
+         } else if (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G16G) {
+            T("indep CDM carrier: G15S/G16G fallback emits launch-backed carrier",
+              k->stats.cmds == 1 && k->stamp_carrier_launch);
+         } else if (chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C ||
+                    chip == AGX_CHIP_G17D) {
+            T("indep CDM carrier: M5 emits bare empty carrier",
+              k->stats.cmds == 0 && !k->stamp_carrier_launch &&
+              k->current == k->start);
+         }
+
+         /* 1b. Already-closed unstamped independent C after V_prev also stays
+          *     un-stalled behind V_prev. */
+         struct hk_cmd_buffer *closed = new_host_published_cmd(chip, exact);
+         struct hk_cs *cv = render(closed);
+         struct hk_cs *cc = dispatch(closed);
+         hk_cmd_buffer_end_compute(closed);
+         stamp_all(closed, 1);
+         struct hk_cs *ck = last_cs(closed);
+         T("closed indep CDM + prior VDM + ALL_COMMANDS: C stays un-stalled",
+           list_length(&closed->control_streams) == 3 &&
+           !cc->timestamp.end.handle && !cc->sync.dep[HK_SYNC_VDM].cut &&
+           ck != cc && is_end(ck, 1) &&
+           ck->sync.dep[HK_SYNC_VDM].cut == cv &&
+           ck->sync.dep[HK_SYNC_CDM].cut == cc &&
+           submit(new_queue(exact), &closed, 1) &&
+           cc->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           ck->sync.resolved.barrier[HK_SYNC_VDM] == cv->sync.resolved.index &&
+           ck->sync.resolved.barrier[HK_SYNC_CDM] == cc->sync.resolved.index);
+
+         /* 1c. ALL_GRAPHICS_BIT after indep C + V_prev: C stays un-stalled
+          *     and carrier waits on V_prev without stalling C. */
+         struct hk_cmd_buffer *gfx_ts = new_host_published_cmd(chip, exact);
+         struct hk_cs *gv = render(gfx_ts);
+         struct hk_cs *gc = dispatch(gfx_ts);
+         stamp(gfx_ts, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 2);
+         struct hk_cs *gk = last_cs(gfx_ts);
+         T("indep CDM + prior VDM + ALL_GRAPHICS: C un-stalled, carrier waits on V_prev",
+           !gfx_ts->current_cs.cs && list_length(&gfx_ts->control_streams) == 3 &&
+           !gc->timestamp.end.handle && !gc->sync.dep[HK_SYNC_VDM].cut &&
+           gk != gc && is_end(gk, 2) &&
+           gk->sync.dep[HK_SYNC_VDM].cut == gv &&
+           submit(new_queue(exact), &gfx_ts, 1) &&
+           gc->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           gk->sync.resolved.barrier[HK_SYNC_VDM] == gv->sync.resolved.index);
+
+         /* 3. Dependent C (already waiting on V_prev): fast-path attaches
+          *    directly to C with ZERO extra carrier. */
+         struct hk_cmd_buffer *dep = new_host_published_cmd(chip, exact);
+         struct hk_cs *dv = render(dep);
+         hk_sync_barrier(dep, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+         struct hk_cs *dc = dispatch(dep);
+         stamp_all(dep, 3);
+         T("dependent CDM (waits on V_prev) + ALL_COMMANDS: fast path, zero carrier",
+           !dep->current_cs.cs && list_length(&dep->control_streams) == 2 &&
+           is_end(dc, 3) && dc->sync.dep[HK_SYNC_VDM].cut == dv &&
+           submit(new_queue(exact), &dep, 1) &&
+           dc->sync.resolved.barrier[HK_SYNC_VDM] == dv->sync.resolved.index);
+
+         /* 3b. Transitively dependent C2 (V_prev -> C1 -> C2): fast-path
+          *     attaches directly to C2 with ZERO extra carrier. */
+         struct hk_cmd_buffer *tdep = new_host_published_cmd(chip, exact);
+         struct hk_cs *tv = render(tdep);
+         hk_sync_barrier(tdep, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+         struct hk_cs *tc1 = dispatch(tdep);
+         hk_cmd_buffer_end_compute(tdep);
+         hk_sync_barrier(tdep, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+         struct hk_cs *tc2 = dispatch(tdep);
+         stamp_all(tdep, 4);
+         T("transitively dependent C2 (V_prev -> C1 -> C2) + ALL_COMMANDS: fast path",
+           !tdep->current_cs.cs && list_length(&tdep->control_streams) == 3 &&
+           is_end(tc2, 4) && tc1->sync.dep[HK_SYNC_VDM].cut == tv &&
+           tc2->sync.dep[HK_SYNC_CDM].cut == tc1 &&
+           submit(new_queue(exact), &tdep, 1));
+
+         /* 4. Non-ALL_COMMANDS / COMPUTE_SHADER timestamp after unstamped
+          *    V_prev + indep C: unchanged fast path directly on C, zero
+          *    extra carrier, and C keeps barrier[VDM] == NONE. */
+         struct hk_cmd_buffer *cs_ts = new_host_published_cmd(chip, exact);
+         (void)render(cs_ts);
+         struct hk_cs *cc_cs = dispatch(cs_ts);
+         stamp(cs_ts, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 5);
+         T("indep CDM + prior VDM + COMPUTE_SHADER: unchanged fast path, zero carrier",
+           !cs_ts->current_cs.cs && list_length(&cs_ts->control_streams) == 2 &&
+           is_end(cc_cs, 5) && !cc_cs->sync.dep[HK_SYNC_VDM].cut &&
+           submit(new_queue(exact), &cs_ts, 1) &&
+           cc_cs->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+         /* 4b. Pure compute CB (no prior VDM) + ALL_COMMANDS: unchanged fast
+          *     path directly on C, zero extra carrier. */
+         struct hk_cmd_buffer *pure = new_host_published_cmd(chip, exact);
+         struct hk_cs *pc = dispatch(pure);
+         stamp_all(pure, 6);
+         T("pure compute + ALL_COMMANDS: unchanged fast path, zero carrier",
+           !pure->current_cs.cs && list_length(&pure->control_streams) == 1 &&
+           is_end(pc, 6) && submit(new_queue(exact), &pure, 1));
+      }
+   }
+
+   /* 2. COMPUTE_MULTI_CHANNEL: independent C1, C2 (+ C3) + ALL_COMMANDS_BIT.
+    *    Independent compute streams stay un-stalled behind earlier compute
+    *    streams while each carrier waits on the compute prefix covering all
+    *    earlier streams, and bare-carrier absorption refuses re-absorption. */
+   const enum agx_chip mc_chips[] = {
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(mc_chips); ++i) {
+      const enum agx_chip chip = mc_chips[i];
+
+      /* 2a. Independent C1, C2 + ALL_COMMANDS_BIT under MULTI_CHANNEL. */
+      struct hk_cmd_buffer *mc = new_host_published_cmd(chip, true);
+      struct hk_device *dev = hk_cmd_buffer_device(mc);
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+      if (chip == AGX_CHIP_G18G) {
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+         dev->dev.aurora_v2 = (struct agx_aurora_v2_state *)1;
+      }
+
+      struct hk_cs *c1 = dispatch(mc);
+      hk_cmd_buffer_end_compute(mc);
+      struct hk_cs *c2 = dispatch(mc);
+      stamp_all(mc, 10);
+      struct hk_cs *k2 = last_cs(mc);
+      T("MULTI_CHANNEL indep C1, C2 + ALL_COMMANDS: C2 un-stalled, carrier waits on C2 (covers C1 & C2)",
+        !mc->current_cs.cs && list_length(&mc->control_streams) == 3 &&
+        !c2->timestamp.end.handle && !c2->sync.dep[HK_SYNC_CDM].cut &&
+        k2 != c2 && k2->type == HK_CS_CDM && k2->sync.kind == HK_SYNC_STAMP &&
+        is_end(k2, 10) && no_query_access(k2) &&
+        k2->sync.dep[HK_SYNC_CDM].cut == c2);
+
+      struct hk_queue *q = new_queue(true);
+      struct hk_sync_resolved resolved[3] = {0};
+      T("MULTI_CHANNEL indep C1, C2: submit resolves",
+        hk_sync_resolve_submit_ex(q, &mc, 1, false, false, 0, resolved, NULL));
+      T("MULTI_CHANNEL indep C1, C2: resolved barriers preserve CDM||CDM overlap",
+        c1->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        c2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        c2->sync.resolved.prior[HK_SYNC_CDM] == 0 &&
+        c1->sync.resolved.index < c2->sync.resolved.index &&
+        k2->sync.resolved.barrier[HK_SYNC_CDM] == c2->sync.resolved.index);
+
+      if (hk_cs_is_bare_cdm_stamp_carrier(k2) ||
+          hk_cs_is_launch_stamp_carrier(k2)) {
+         uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+         uint32_t sq_cdm = 3;
+         bool absorbed_mask[3] = {0};
+         struct hk_sync_absorbed_ts absorbed_ts[3] = {0};
+         const struct hk_sync_absorb_opts opts = {
+            .allow_vdm_absorb = true,
+            .render_ts_copies = true,
+            .compute_ts_copies = true,
+            .multi_channel_cdm = true,
+         };
+         unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+            &q->sync, &mc, 1, false, NULL, false, prior_base, &sq_cdm,
+            resolved, 3, absorbed_mask, absorbed_ts, &opts);
+         T("MULTI_CHANNEL indep C1, C2: carrier K2 is NOT re-absorbed onto C2",
+           absorbed == 0 && !absorbed_mask[2] && sq_cdm == 3);
+      }
+
+      /* 2b. 3 independent timed passes C1, T0, C2, T1, C3, T2: all 3 compute
+       *     streams keep barrier[CDM] == NONE while T1/T2 carriers latch
+       *     monotonically after all preceding compute channels. */
+      struct hk_cmd_buffer *mc3 = new_host_published_cmd(chip, true);
+      hk_cmd_buffer_device(mc3)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+      struct hk_cs *p1 = dispatch(mc3);
+      stamp_all(mc3, 20);
+      struct hk_cs *p2 = dispatch(mc3);
+      stamp_all(mc3, 21);
+      struct hk_cs *k_p2 = last_cs(mc3);
+      struct hk_cs *p3 = dispatch(mc3);
+      stamp_all(mc3, 22);
+      struct hk_cs *k_p3 = last_cs(mc3);
+      T("MULTI_CHANNEL 3 timed passes: p1/p2/p3 overlap while carriers cover prefix",
+        list_length(&mc3->control_streams) == 5 &&
+        is_end(p1, 20) && !p2->timestamp.end.handle && is_end(k_p2, 21) &&
+        !p3->timestamp.end.handle && is_end(k_p3, 22) &&
+        submit(new_queue(true), &mc3, 1) &&
+        p1->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        p2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        p3->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        k_p2->sync.resolved.barrier[HK_SYNC_CDM] == p2->sync.resolved.index &&
+        k_p3->sync.resolved.barrier[HK_SYNC_CDM] == p3->sync.resolved.index &&
+        p1->sync.resolved.index < p2->sync.resolved.index &&
+        p2->sync.resolved.index < k_p2->sync.resolved.index &&
+        k_p2->sync.resolved.index < p3->sync.resolved.index &&
+        p3->sync.resolved.index < k_p3->sync.resolved.index);
+
+      /* 2c. Dependent C1 -> barrier -> C2 under MULTI_CHANNEL: fast-path
+       *     attaches directly to C2 with ZERO extra carrier. */
+      struct hk_cmd_buffer *mc_dep = new_host_published_cmd(chip, true);
+      hk_cmd_buffer_device(mc_dep)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+      struct hk_cs *dc1 = dispatch(mc_dep);
+      hk_cmd_buffer_end_compute(mc_dep);
+      hk_sync_barrier(mc_dep, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      struct hk_cs *dc2 = dispatch(mc_dep);
+      stamp_all(mc_dep, 30);
+      T("MULTI_CHANNEL dependent C1 -> C2 + ALL_COMMANDS: fast path, zero carrier",
+        !mc_dep->current_cs.cs && list_length(&mc_dep->control_streams) == 2 &&
+        is_end(dc2, 30) && dc2->sync.dep[HK_SYNC_CDM].cut == dc1 &&
+        submit(new_queue(true), &mc_dep, 1) &&
+        dc2->sync.resolved.barrier[HK_SYNC_CDM] == dc1->sync.resolved.index);
+
+      /* 2d. Single-channel (no MULTI_CHANNEL, exact=true) indep C1, C2:
+       *     fast-path attaches directly to C2 with ZERO extra carrier. */
+      struct hk_cmd_buffer *sc = new_host_published_cmd(chip, true);
+      (void)dispatch(sc);
+      hk_cmd_buffer_end_compute(sc);
+      struct hk_cs *sc2 = dispatch(sc);
+      stamp_all(sc, 31);
+      T("single-channel indep C1, C2 + ALL_COMMANDS: fast path, zero carrier",
+        !sc->current_cs.cs && list_length(&sc->control_streams) == 2 &&
+        is_end(sc2, 31) && !sc2->sync.dep[HK_SYNC_CDM].cut &&
+        submit(new_queue(true), &sc, 1) &&
+        sc2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   }
+}
+
 int
 main(void)
 {
@@ -4171,11 +5202,20 @@ main(void)
    test_pass_merge_end_stamp();
    test_timestamp_resets_order_query_work_only();
    test_leading_stamp_rides_first_stream();
+   test_g18g_reused_compute_stamps();
    test_leading_stamp_compute_bracket_and_barriers();
    test_leading_stamp_heavy_render_ta_split();
    test_absorb_bare_cdm_stamp_carriers();
+   test_launch_carrier_tracking();
+   test_carriers_fold_into_query_copy();
+   test_carriers_fold_into_joined_copy();
+   test_carriers_keep_when_copy_cannot_take_them();
+   test_resubmitted_copy_forgets_redirects();
+   test_fold_random_submissions();
    test_deferred_lead_ts_detach_and_vdm_absorb();
    test_empty_cdm_ts_coalesce();
+   test_in_pass_marker_post_gfx_ts_carrier();
+   test_timestamp_no_retroactive_cdm_stall();
 
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);

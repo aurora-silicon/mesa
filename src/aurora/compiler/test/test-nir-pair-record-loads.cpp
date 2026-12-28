@@ -174,54 +174,109 @@ TEST(PairRecordLoads, CombineVec2Vec2AndScalarVec3)
 
 TEST(PairRecordLoads, ChainFourScalarsAllPermutationsAndPreserveDominance)
 {
-   std::array<unsigned, 4> order = {0, 1, 2, 3};
-   do {
+   /* Test all 24 permutations with ACCESS_RESTRICT + interleaved store_global
+    * (distinct non-aliased bindings) and with non-restrict loads + disjoint
+    * interleaved store_shared, ensuring chained merges preserve dominance. */
+   for (bool use_shared_store : {false, true}) {
+      std::array<unsigned, 4> order = {0, 1, 2, 3};
+      do {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "four scalar fields");
+         b.shader->info.shared_size = 64;
+         nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *index = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+         nir_loop *loop = nir_push_loop(&b);
+         nir_intrinsic_instr *stores[4] = {nullptr};
+         const unsigned flags =
+            use_shared_store ? access_flags : (access_flags | ACCESS_RESTRICT);
+         /* Interleave a use immediately after each load to catch any SSA
+          * dominance regression when earlier and later pairs merge. */
+         for (unsigned k = 0; k < 4; ++k) {
+            unsigned lane = order[k];
+            nir_def *val = field(&b, base, index, 1, 16 + 4 * (int)lane, flags);
+            if (use_shared_store) {
+               stores[lane] = nir_store_shared(
+                  &b, val, nir_imm_int(&b, 4 * lane), .align_mul = 4);
+            } else {
+               stores[lane] = nir_store_global(
+                  &b, val, nir_imm_int64(&b, 0x1000 + 4 * lane), .align_mul = 4);
+            }
+         }
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+
+         nir_validate_shader(b.shader, "before 4-scalar chain");
+         ASSERT_TRUE(agx_nir_pair_record_loads(b.shader));
+         nir_validate_shader(b.shader, "after 4-scalar chain");
+
+         unsigned load_count = 0;
+         nir_intrinsic_instr *only_load = nullptr;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_agx) {
+                  load_count++;
+                  only_load = nir_instr_as_intrinsic(instr);
+               }
+            }
+         }
+         ASSERT_EQ(load_count, 1u);
+         ASSERT_NE(only_load, nullptr);
+         EXPECT_EQ(only_load->def.num_components, 4u);
+         EXPECT_EQ((int16_t)(nir_intrinsic_base(only_load) >>
+                             AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                   16);
+         for (unsigned lane = 0; lane < 4; ++lane) {
+            nir_scalar s = nir_scalar_resolved(stores[lane]->src[0].ssa, 0);
+            EXPECT_EQ(s.def, &only_load->def);
+            EXPECT_EQ(s.comp, lane);
+         }
+         ralloc_free(b.shader);
+      } while (std::next_permutation(order.begin(), order.end()));
+   }
+}
+
+TEST(PairRecordLoads, RejectsAliasingStoreAndBarrierBetweenFields)
+{
+   /* 0: non-restrict record loads across store_global -> blocked
+    * 1: non-restrict record loads across store_agx -> blocked
+    * 2: restrict record loads across barrier -> blocked
+    * 3: restrict record loads across global_atomic -> blocked */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "four scalar fields");
+         MESA_SHADER_COMPUTE, &agx_nir_options, "pair_record_hazards");
       nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
       nir_def *index = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      const unsigned flags =
+         mode >= 2 ? (access_flags | ACCESS_RESTRICT) : access_flags;
       nir_loop *loop = nir_push_loop(&b);
-      nir_intrinsic_instr *stores[4] = {nullptr};
-      /* Interleave a use immediately after each load to catch any SSA
-       * dominance regression when earlier and later pairs merge. */
-      for (unsigned k = 0; k < 4; ++k) {
-         unsigned lane = order[k];
-         nir_def *val = field(&b, base, index, 1, 16 + 4 * (int)lane);
-         stores[lane] = nir_store_global(
-            &b, val, nir_imm_int64(&b, 0x1000 + 4 * lane), .align_mul = 4);
+      nir_def *lo = field(&b, base, index, 1, 0, flags);
+      if (mode == 0) {
+         nir_store_global(&b, lo, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+      } else if (mode == 1) {
+         nir_store_agx(&b, lo, base, index, .format = PIPE_FORMAT_R32_UINT);
+      } else if (mode == 2) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_global);
+      } else {
+         nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x1000), lo,
+                           .atomic_op = nir_atomic_op_iadd);
       }
+      nir_def *hi = field(&b, base, index, 1, 4, flags);
+      nir_store_global(&b, nir_iadd(&b, lo, hi), nir_imm_int64(&b, 0x2000),
+                       .align_mul = 4);
       nir_jump(&b, nir_jump_break);
       nir_pop_loop(&b, loop);
 
-      nir_validate_shader(b.shader, "before 4-scalar chain");
-      ASSERT_TRUE(agx_nir_pair_record_loads(b.shader));
-      nir_validate_shader(b.shader, "after 4-scalar chain");
-
-      unsigned load_count = 0;
-      nir_intrinsic_instr *only_load = nullptr;
-      nir_foreach_block(blk, b.impl) {
-         nir_foreach_instr(instr, blk) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_load_agx) {
-               load_count++;
-               only_load = nir_instr_as_intrinsic(instr);
-            }
-         }
-      }
-      ASSERT_EQ(load_count, 1u);
-      ASSERT_NE(only_load, nullptr);
-      EXPECT_EQ(only_load->def.num_components, 4u);
-      EXPECT_EQ((int16_t)(nir_intrinsic_base(only_load) >>
-                          AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
-                16);
-      for (unsigned lane = 0; lane < 4; ++lane) {
-         nir_scalar s = nir_scalar_resolved(stores[lane]->src[0].ssa, 0);
-         EXPECT_EQ(s.def, &only_load->def);
-         EXPECT_EQ(s.comp, lane);
-      }
+      nir_validate_shader(b.shader, "before pair_record_hazards");
+      EXPECT_FALSE(agx_nir_pair_record_loads(b.shader));
+      nir_validate_shader(b.shader, "after pair_record_hazards");
       ralloc_free(b.shader);
-   } while (std::next_permutation(order.begin(), order.end()));
+   }
 }
 
 TEST(PairRecordLoads, RejectUnalignedVec3OrVec4)
@@ -239,6 +294,114 @@ TEST(PairRecordLoads, RejectUnalignedVec3OrVec4)
    field(&b, base, index, 1, 48);
    field(&b, base, index, 1, 68);
    field(&b, base, index, 3, 72);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   EXPECT_FALSE(agx_nir_pair_record_loads(b.shader));
+   ralloc_free(b.shader);
+}
+
+static nir_def *
+half_field(nir_builder *b, nir_def *base, nir_def *index, unsigned width,
+           int offset)
+{
+   return nir_load_agx(b, width, 16, base, index,
+                       .access = (enum gl_access_qualifier)access_flags,
+                       .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                                     ((uint32_t)(uint16_t)offset
+                                      << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+                       .format = PIPE_FORMAT_R16_UINT);
+}
+
+TEST(PairRecordLoads, JoinHalfwordFieldsWithWords)
+{
+   const struct {
+      unsigned half_n, word_n;
+      bool half_first; /* in memory */
+   } cases[] = {
+      {4, 2, true}, {4, 2, false}, {4, 1, true}, {4, 1, false},
+      {2, 1, true}, {2, 1, false}, {2, 2, true}, {2, 3, true},
+      {2, 3, false},
+   };
+
+   for (const auto &c : cases) {
+      for (bool reverse : {false, true}) {
+         for (int start : {-16, 0, 16}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "halfword fields");
+            nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+            nir_def *index =
+               nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+            const int half_off = start + (c.half_first ? 0 : 4 * (int)c.word_n);
+            const int word_off = start + (c.half_first ? 2 * (int)c.half_n : 0);
+            nir_loop *loop = nir_push_loop(&b);
+            nir_def *half = NULL, *word = NULL;
+            if (reverse)
+               word = field(&b, base, index, c.word_n, word_off);
+            half = half_field(&b, base, index, c.half_n, half_off);
+            if (!reverse)
+               word = field(&b, base, index, c.word_n, word_off);
+            nir_intrinsic_instr *half_st = nir_store_global(
+               &b, half, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+            nir_intrinsic_instr *word_st = nir_store_global(
+               &b, word, nir_imm_int64(&b, 0x2000), .align_mul = 4);
+            nir_jump(&b, nir_jump_break);
+            nir_pop_loop(&b, loop);
+
+            nir_validate_shader(b.shader, "before halfword pairing");
+            ASSERT_TRUE(agx_nir_pair_record_loads(b.shader));
+            nir_validate_shader(b.shader, "after halfword pairing");
+
+            nir_scalar w0 = nir_scalar_resolved(word_st->src[0].ssa, 0);
+            nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(w0.def);
+            ASSERT_NE(load, nullptr);
+            ASSERT_EQ(load->intrinsic, nir_intrinsic_load_agx);
+            EXPECT_EQ(load->def.bit_size, 32u);
+            EXPECT_EQ(load->def.num_components, c.half_n / 2 + c.word_n);
+            EXPECT_EQ(nir_intrinsic_format(load), PIPE_FORMAT_R32_UINT);
+            EXPECT_EQ((int16_t)(nir_intrinsic_base(load) >>
+                                AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                      start);
+            for (unsigned i = 0; i < c.word_n; ++i) {
+               nir_scalar lane = nir_scalar_resolved(word_st->src[0].ssa, i);
+               EXPECT_EQ(lane.def, &load->def);
+               EXPECT_EQ(lane.comp, (word_off - start) / 4 + i);
+            }
+            for (unsigned i = 0; i < c.half_n; ++i) {
+               nir_scalar lane = nir_scalar_resolved(half_st->src[0].ssa, i);
+               ASSERT_TRUE(nir_scalar_is_alu(lane));
+               EXPECT_EQ(nir_scalar_alu_op(lane),
+                         i & 1 ? nir_op_unpack_32_2x16_split_y
+                               : nir_op_unpack_32_2x16_split_x);
+               nir_scalar src = nir_scalar_chase_alu_src(lane, 0);
+               EXPECT_EQ(src.def, &load->def);
+               EXPECT_EQ(src.comp, (half_off - start) / 4 + i / 2);
+            }
+            EXPECT_FALSE(agx_nir_pair_record_loads(b.shader));
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
+TEST(PairRecordLoads, RejectHalfwordsWithoutWholeAlignedWords)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "unpaired halfwords");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *index = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_loop *loop = nir_push_loop(&b);
+   /* Without a 32-bit field the record may only be aligned to halfwords. */
+   half_field(&b, base, index, 4, 0);
+   half_field(&b, base, index, 4, 8);
+   /* Halfwords that end inside a word, which the next field also reads */
+   half_field(&b, base, index, 1, 32);
+   field(&b, base, index, 1, 32);
+   half_field(&b, base, index, 3, 48);
+   field(&b, base, index, 1, 52);
+   /* Vec4 at an offset that is not a multiple of 16 */
+   half_field(&b, base, index, 4, 72);
+   field(&b, base, index, 2, 80);
    nir_jump(&b, nir_jump_break);
    nir_pop_loop(&b, loop);
 

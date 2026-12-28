@@ -14,7 +14,13 @@ d = 'd'
 e = 'e'
 f = 'f'
 
-lower_sm5_shift = []
+lower_sm5_shift = [
+    # Codegen depends on this trivial case being optimized out: a bfeil mask of 0
+    # means no mask. The first rule that matches wins, so this has to come before
+    # the rules below that take any constant number of bits.
+    (('ubitfield_extract', 'value', 'offset', 0), 0),
+    (('ibitfield_extract', 'value', 'offset', 0), 0),
+]
 
 # Our shifts differ from SM5 for the upper bits. Mask to match the NIR
 # behaviour. Because this happens as a late lowering, NIR won't optimize the
@@ -150,10 +156,6 @@ lower_pack = [
     # bounds checking optimization which needs to run relatively late.
     (('unpack_64_2x32_split_x', ('pack_64_2x32_split', a, b)), a),
     (('unpack_64_2x32_split_y', ('pack_64_2x32_split', a, b)), b),
-
-    # Codegen depends on this trivial case being optimized out.
-    (('ubitfield_extract', 'value', 'offset', 0), 0),
-    (('ibitfield_extract', 'value', 'offset', 0), 0),
 ]
 
 # Vulkan leaves the rounding of a float to bfloat16 conversion to the
@@ -302,7 +304,16 @@ opt_selects.extend([
          ('ixor', b, ('bcsel', a, 0, 1 << 31))),
 ])
 
-fuse_extr = []
+# nir_opt_algebraic canonicalizes the top byte and halfword to extracts
+# before we see the pair of complementary shifts.
+fuse_extr = [
+    (('ior', ('extract_u16(is_used_once)', 'a@32', 1),
+             ('ishl(is_used_once)', 'b@32', 16)),
+     ('extr_agx', a, b, 16, 0)),
+    (('ior', ('extract_u8(is_used_once)', 'a@32', 3),
+             ('ishl(is_used_once)', 'b@32', 8)),
+     ('extr_agx', a, b, 24, 0)),
+]
 for start in range(32):
     fuse_extr.extend([
         (('ior', ('ushr', 'a@32', start), ('ishl', 'b@32', 32 - start)),
@@ -361,6 +372,15 @@ fuse_imad = [
     (('iadd', ('iadd(is_used_once)', ('imul(is_used_once)', a, b),
               ('imul(is_used_once)', c, d)), e),
      imad(a, b, imad(c, d, e))),
+
+    # Cancel (a * c) + ((b + a * d) << s) == (b << s) when c + (d << s) == 0
+    # mod 2^32, e.g. 2D cooperative tile loads ((i / W) * (W << s) + (i % W) << s).
+    (('imadshl_agx@32(agx_is_cancelling_imadshl32)', 'a@32', '#c',
+      ('imadshl_agx@32', 'a@32', '#d', 'b@32', 0), 0),
+     'b'),
+    (('imadshl_agx@32(agx_is_cancelling_imadshl32)', 'a@32', '#c',
+      ('imadshl_agx@32', 'a@32', '#d', 'b@32', 0), '#s'),
+     ('ishl', 'b', 's')),
 
     # Fuse regular imad
     (('iadd', ('imul(is_used_once)', a, b), c), imad(a, b, c)),
@@ -544,6 +564,16 @@ fold_pixel_coord = [
     (('f2i32_sat', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
 ]
 
+# Normalized device coordinates of a pixel centre, (x + 0.5) * scale + bias:
+# scale the half with the constants. x is an integer, so the addition this
+# saves was exact below 2^23. An infinite scale times x = 0 would be NaN.
+fold_pixel_center = [
+    (('~fadd(nnan,ninf)', ('~fmul(is_used_once,nnan,ninf)',
+                           ('~fadd(is_used_once,nnan,ninf)',
+                            'a@32(is_integral)', 0.5), b), '#c'),
+     ('fadd', ('fmul', a, b), ('fadd', ('fmul', b, 0.5), c))),
+]
+
 # AGX_G17P_EXTRACT16_BFE: nir_opt_algebraic turns `x >> 16` into
 # extract_u16(x, 1), so the generic iand(ushr(a, b), mask) -> ubfe fusion never
 # sees `(x >> 16) & mask`; the late lowering then produces
@@ -608,6 +638,19 @@ fold_d3d_float_to_int = [
 fold_u16_layer = [
     ((pack, ('f2u32', ('fmin_agx', ('u2f32', 'a@16'), 0x477fff00))), a)
     for pack in ('unpack_32_2x16_split_x', 'u2u16')
+]
+
+fold_u16_layer += [
+    # Wider layers need the clamp but not the round trip: the conversion is
+    # exact up to the bound and monotonic above it.
+    (('f2u32', ('fmin_agx', ('u2f32', 'a@32'), 0x477fff00)),
+     ('umin', a, 0xffff)),
+
+    # Shaders that pick a cube face themselves select it among floats and then
+    # convert it. Select among the integers instead.
+    (('f2u32', ('bcsel(is_used_once)', a, 'b(agx_is_unsigned_select)',
+                'c(agx_is_unsigned_select)')),
+     ('bcsel', a, ('f2u32', b), ('f2u32', c))),
 ]
 
 fold_selected_f2i32 = [
@@ -705,6 +748,7 @@ for _vars in (('p@32', 'q@32'),
 
 # Simplify texel-snap fract cancellation:
 #   (a*b + f) - ((a*b + e) - d)  -->  d + (f - e)
+#   (a + c) - (b + c)            -->  a - b  (finite #c, at least one add single-use)
 opt_ffma_offset_cancel = [
     (('~fadd(nnan,ninf,nsz)',
       ('fneg', ('~fadd(nnan,ninf,nsz)', ('~ffma(nnan,ninf,nsz)', 'a@32', 'b@32', '#e'), ('fneg', 'd@32'))),
@@ -714,6 +758,14 @@ opt_ffma_offset_cancel = [
       ('fneg', ('~fadd(nnan,ninf,nsz)', ('fneg', 'd@32'), ('~ffma(nnan,ninf,nsz)', 'a@32', 'b@32', '#e'))),
       ('~ffma(nnan,ninf,nsz)', 'a', 'b', '#f')),
      ('fadd', 'd', ('fsub', 'f', 'e'))),
+    (('~fadd(nnan,ninf,nsz)',
+      ('~fadd(is_used_once,nnan,ninf,nsz)', 'a', '#c(agx_is_finite_float_const)'),
+      ('fneg', ('~fadd(nnan,ninf,nsz)', 'b', '#c'))),
+     ('fadd', 'a', ('fneg', 'b'))),
+    (('~fadd(nnan,ninf,nsz)',
+      ('~fadd(nnan,ninf,nsz)', 'a', '#c(agx_is_finite_float_const)'),
+      ('fneg', ('~fadd(is_used_once,nnan,ninf,nsz)', 'b', '#c'))),
+     ('fadd', 'a', ('fneg', 'b'))),
 ]
 
 opt_flrp_contract = [
@@ -771,6 +823,26 @@ fold_ubyte_to_float = [
      ('u2f32', ('u2u8', ('unpack_32_2x16_split_x', a)))),
     (('u2f32', ('ubitfield_extract', 'a@32', 16, 8)),
      ('u2f32', ('u2u8', ('unpack_32_2x16_split_y', a)))),
+]
+
+# lower_pack builds words out of halves, often where the shader takes the halves
+# apart again, or merges them itself: D3D's f32tof16(x) | (f32tof16(y) << 16)
+# is two packs with a zero half and an or. Nothing folded these, because
+# nir_opt_algebraic does not run after the late lowering.
+cleanup_pack = [
+    (('unpack_32_2x16_split_x', ('pack_32_2x16_split', 'a@16', 'b@16')), a),
+    (('unpack_32_2x16_split_y', ('pack_32_2x16_split', 'a@16', 'b@16')), b),
+    (('unpack_32_2x16_split_x', ('u2u32', 'a@16')), a),
+    (('unpack_32_2x16_split_y', ('u2u32', 'a@16')), 0),
+
+    (('ior', ('pack_32_2x16_split', 'a@16', 0), ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split', a, b)),
+    (('ior', ('u2u32', 'a@16'), ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split', a, b)),
+    (('ior', ('iand(is_used_once)', 'a@32', '#c(agx_is_u16)'),
+      ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split',
+      ('iand', ('unpack_32_2x16_split_x', a), ('u2u16', c)), b)),
 ]
 
 # |a - b| of two unsigned bytes: their 16-bit differences a - b and b - a are
@@ -852,6 +924,36 @@ fold_aligned_masks = [
     (('iadd(agx_iadd_disjoint_masks_nested)', ('iand', 'x@32', '#c'),
       ('iadd', 'a@32', ('iand', 'x@32', '#d'))),
      ('iadd', 'a', ('iand', 'x', ('ior', c, d)))),
+    # Distribute an outer constant shift across a single-use constant-offset
+    # ior/iadd of a shifted index: ((a << m) op c) << k == (a << (m+k)) op (c << k)
+    # when 1 <= m, k and m + k < 32. Lets CSE share one combined shift and lets
+    # address lowering and bounds sharing fold (c << k) into load/check immediates.
+    (('ishl@32(agx_is_nested_const_shift32)',
+      ('ior(is_used_once)', ('ishl@32', 'a@32', '#m'), '#c'), '#k'),
+     ('ior', ('ishl', 'a', ('iadd', ('iand', 'm', 31), ('iand', 'k', 31))),
+      ('ishl', 'c', ('iand', 'k', 31)))),
+    (('ishl@32(agx_is_nested_const_shift32)',
+      ('iadd(is_used_once)', ('ishl@32', 'a@32', '#m'), '#c'), '#k'),
+     ('iadd', ('ishl', 'a', ('iadd', ('iand', 'm', 31), ('iand', 'k', 31))),
+      ('ishl', 'c', ('iand', 'k', 31)))),
+    # Cancel (a * c) + ((b +/- a * d) << s) == b << s when c +/- (d << s) == 0
+    # mod 2^32, common in 2D cooperative tile stores tile[i / W][i % W].
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('ishl@32', ('iadd@32', 'b@32', ('imul@32', 'a@32', '#d')), '#s')),
+     ('ishl', 'b', 's')),
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('ishl@32', ('isub@32', 'b@32', ('imul@32', 'a@32', '#d')), '#s')),
+     ('ishl', 'b', 's')),
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('iadd@32', 'b@32', ('imul@32', 'a@32', '#d'))),
+     'b'),
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('isub@32', 'b@32', ('imul@32', 'a@32', '#d'))),
+     'b'),
 ]
 
 m5_narrow_to_float = [
@@ -933,6 +1035,37 @@ agx_is_not_fusable_cmp(UNUSED const nir_search_state *state,
                        unsigned num_components, const uint8_t *swizzle)
 {
    return !agx_is_fusable_cmp(state, instr, src, num_components, swizzle);
+}
+
+static bool
+agx_is_unsigned_select_impl(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s)) {
+      /* NIR folds what does not fit differently than the hardware converts */
+      const double value = nir_scalar_as_float(s);
+      return value >= 0 && value <= 4294967040.0;
+   }
+
+   return depth && nir_scalar_is_alu(s) &&
+          nir_scalar_alu_op(s) == nir_op_bcsel &&
+          list_is_singular(&s.def->uses) &&
+          agx_is_unsigned_select_impl(nir_scalar_chase_alu_src(s, 1),
+                                      depth - 1) &&
+          agx_is_unsigned_select_impl(nir_scalar_chase_alu_src(s, 2),
+                                      depth - 1);
+}
+
+/* A constant that converts to a 32-bit unsigned integer, or a tree of selects
+ * among them that nothing else reads.
+ */
+static bool
+agx_is_unsigned_select(UNUSED const nir_search_state *state,
+                       const nir_alu_instr *instr, unsigned src,
+                       unsigned num_components, const uint8_t *swizzle)
+{
+   return num_components == 1 &&
+          agx_is_unsigned_select_impl(
+             nir_get_scalar(instr->src[src].src.ssa, swizzle[0]), 4);
 }
 
 static bool
@@ -1074,6 +1207,22 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
 {
    return agx_only_read_by_flushing_alu_impl(instr, 0);
 }
+
+static bool
+agx_is_finite_float_const(UNUSED const nir_search_state *state,
+                          const nir_alu_instr *instr, unsigned src,
+                          unsigned num_components, const uint8_t *swizzle)
+{
+   if (!nir_src_is_const(instr->src[src].src))
+      return false;
+
+   for (unsigned i = 0; i < num_components; ++i) {
+      double v = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
+      if (!isfinite(v))
+         return false;
+   }
+   return true;
+}
 """)
 
     print(nir_algebraic.AlgebraicPass("agx_nir_cleanup_amul", cleanup_amul).render())
@@ -1085,6 +1234,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_algebraic_late",
                                       lower_sm5_shift + lower_pack +
                                       lower_selects).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_cleanup_pack",
+                                      cleanup_pack).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2f16_rtz",
                                       lower_f2f16_rtz).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2bf_rtne",
@@ -1099,6 +1250,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
                                       opt_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_pixel_coord",
                                       fold_pixel_coord).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_pixel_center",
+                                      fold_pixel_center).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_ineg_add",
                                       fold_ineg_add).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_extract16_bfe",
@@ -1133,9 +1286,20 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
                 (('imul@32', sign, ('ushr', ('iabs', 'a@32'), k)), repl),
             ]
 
+    # Constant reassociation can distribute only the left shift of a
+    # rotate over an add. Reuse the unshifted sum when the two constants
+    # agree modulo 2^32. Both counts must be in range for EXTR.
+    rotate_add = [
+        (('ior', ('ushr(is_used_once)', ('iadd', 'a@32', '#bias(uint)'), '#r(uint)'),
+                 ('iadd(is_used_once)', ('ishl', a, '#l(uint)'), '#offset(uint)')),
+         ('extr_agx', ('iadd', a, 'bias'), ('iadd', a, 'bias'), 'r', 0),
+         nir_algebraic.TransformCondExpr(
+             'r > 0 && r < 32 && l == 32 - r && (uint32_t)(bias << l) == offset')),
+    ]
+
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_u16_layer", fold_u16_layer).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
-                                      fuse_extr + fuse_ubfe +
+                                      fuse_extr + rotate_add + fuse_ubfe +
                                       fuse_imad + ixor_bcsel +
                                       fold_aligned_bounds + fold_byte_swap +
                                       fold_selected_f2i32 +

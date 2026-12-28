@@ -7,7 +7,9 @@
  * suffix, or trailing suffix slice fails to grow slice->sync_pass_records,
  * and where the members' timestamps land: a stamp that overflows the
  * packet's stamp slots is carried only on chips that complete a barrier-only
- * compute command, and a lone stamp always takes the packet's slot.
+ * compute command, and a lone stamp always takes the packet's slot. A barrier
+ * that chains to one of an earlier member ends a run only if the packed render
+ * could lose a wait.
  */
 
 #undef NDEBUG
@@ -18,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "aurora/lib/agx_vdm_stream_terminate_core.h"
 #include "hk_cmd_buffer.h"
@@ -30,12 +33,16 @@ void *__real_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
 void *__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
-void __wrap_util_flush_range_no_fence(const void *start, size_t size);
+void __wrap_util_flush_inval_range_no_fence(const void *start, size_t size);
 void __wrap_util_post_flush_fence(void);
 
 static struct hk_queue *active_queue;
 static bool fail_slice_record_grow;
 static unsigned slice_grow_failures;
+static const void *last_flush_ptr;
+static size_t last_flush_size;
+static unsigned flush_bar_hits;
+static const void *watch_flush_ptr;
 
 void *
 __wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
@@ -53,10 +60,12 @@ __wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
 }
 
 void
-__wrap_util_flush_range_no_fence(const void *start, size_t size)
+__wrap_util_flush_inval_range_no_fence(const void *start, size_t size)
 {
-   (void)start;
-   (void)size;
+   last_flush_ptr = start;
+   last_flush_size = size;
+   if (watch_flush_ptr && start == watch_flush_ptr && size == sizeof(uint32_t))
+      flush_bar_hits++;
 }
 
 void
@@ -561,7 +570,8 @@ check_cond(bool cond, const char *expr, int line)
 
 /* End-to-end submit-time lead_ts detachment across hk_render_pack_runs() and
  * hk_lead_ts_detach_submit(), including preserve_pack_load, pre_gfx ordering,
- * SIMULTANEOUS_USE immutability, and HK_LEAD_TS_DETACH=0 escape hatch. */
+ * SIMULTANEOUS_USE immutability, and kernels without
+ * DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS. */
 static void
 test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
 {
@@ -579,9 +589,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    };
 
    const uint64_t saved_features = dev->dev.params.features;
-   const bool saved_detach = dev->lead_ts_detach_enabled;
    dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   dev->lead_ts_detach_enabled = true;
 
    const uint16_t lead_mask = HK_SYNC_ALL | HK_SYNC_STAMP | HK_SYNC_QRESET;
    const struct agx_timestamp_req lead_req = {
@@ -686,8 +694,8 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       CHECK(v0->timestamp.vtx_end.handle == lead_req.handle &&
             v0->sync.lead_ts_defer);
 
-      /* Escape hatch (HK_LEAD_TS_DETACH=0): packs without detaching lead_ts. */
-      dev->lead_ts_detach_enabled = false;
+      /* Without COMPUTE_NO_QUERY_ACCESS: packs without detaching lead_ts. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       struct vk_queue_submit eff_off = {0};
       CHECK(hk_render_pack_runs(dev, &q, &submit, &eff_off));
       CHECK(eff_off.command_buffer_count == 2);
@@ -698,7 +706,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
          list_first_entry(&pkt_off->control_streams, struct hk_cs, node);
       CHECK(pcs_off->timestamp.vtx_end.handle == lead_req.handle &&
             (pcs_off->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
       cleanup_queue_rpack(&q);
       hk_queue_lead_ts_detach_free(&q);
@@ -812,8 +820,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    /* 2. Unpacked standalone / SIMULTANEOUS_USE heavy CBs via
-    *    hk_lead_ts_detach_submit(), submitted twice in one submit +
-    *    HK_LEAD_TS_DETACH=0 escape hatch. */
+    *    hk_lead_ts_detach_submit(), submitted twice in one submit. */
    {
       struct hk_cmd_buffer *cb_sim = new_cb(dev);
       cb_sim->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
@@ -847,12 +854,12 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       q.sync.exact_prior = true;
       q.ts_carrier_bo = &carrier;
 
-      /* Escape hatch: HK_LEAD_TS_DETACH=0 refuses detach. */
-      dev->lead_ts_detach_enabled = false;
+      /* A kernel without COMPUTE_NO_QUERY_ACCESS refuses detach. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       CHECK(!hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
-      /* Enabled: both occurrences of SIMULTANEOUS_USE CB detach independently
+      /* Supported: both occurrences of SIMULTANEOUS_USE CB detach independently
        * without mutating cb_sim. */
       CHECK(hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
       CHECK(eff.command_buffer_count == 2);
@@ -965,7 +972,6 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    dev->dev.params.features = saved_features;
-   dev->lead_ts_detach_enabled = saved_detach;
 }
 
 static struct hk_cmd_buffer *
@@ -1487,6 +1493,390 @@ test_scissor_dbias_table_merge(enum agx_chip chip)
    fini_mock_bo_dev(&dev);
 }
 
+/* A render in each of two command buffers. The first command buffer makes later
+ * transfer work wait for `carried` on subqueue `sq`, and the second render
+ * waits for `prior` there. */
+struct chain {
+   unsigned sq;
+   uint16_t carried, prior;
+   /* The first command buffer has another render, which transfer work waits
+    * for, before the one that is packed, or post-graphics work after it. */
+   bool prefix, post;
+};
+
+/* Whether the renders form one, and what that one waits for on `sq`. */
+static bool
+packs_after_barriers(struct hk_device *dev, const struct chain *c,
+                     uint16_t *waits)
+{
+   struct hk_cmd_buffer *cb0, *cb1 = make_single_split(dev, 5, NULL);
+   struct hk_sync_dep carried = {.prior = c->carried};
+   if (c->prefix) {
+      cb0 = new_cb(dev);
+      struct hk_cs *prefix = add_vdm(cb0, dev->dev.chip, 2, NULL, false);
+      add_vdm(cb0, dev->dev.chip, 3, NULL, true);
+      cb0->render_pack.tail = true;
+      cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.tail_pass);
+      if (c->carried && c->sq == HK_SYNC_VDM)
+         carried.cut = prefix;
+   } else {
+      cb0 = make_single_split(dev, 3, NULL);
+   }
+   if (c->post) {
+      struct hk_cs *render =
+         list_last_entry(&cb0->control_streams, struct hk_cs, node);
+      struct hk_cs *post = talloc(sizeof(*post));
+      post->cmd = cb0;
+      post->type = HK_CS_CDM;
+      post->stats.cmds = 1;
+      post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      post->sync.seq = render->sync.seq + 1;
+      post->sync.heap_slot = render->sync.heap_slot = 1;
+      list_addtail(&post->node, &cb0->control_streams);
+   }
+   cb0->sync.req[util_logbase2(HK_SYNC_XFER)][c->sq] = carried;
+   struct hk_cs *render =
+      list_first_entry(&cb1->control_streams, struct hk_cs, node);
+   render->sync.dep[c->sq].prior = c->prior;
+
+   struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+   struct vk_queue_submit submit = {
+      .command_buffers = cbs,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff = {0};
+   struct hk_queue q = {0};
+   const bool packs = hk_render_pack_runs(dev, &q, &submit, &eff);
+   *waits = 0;
+   if (packs) {
+      const struct hk_cmd_buffer *packet =
+         container_of(eff.command_buffers[eff.command_buffer_count - 1],
+                      struct hk_cmd_buffer, vk);
+      const struct hk_cs *packed = hk_render_pack_find_vdm(packet, NULL, NULL);
+      assert(packed && packed->render_pack_members == 2);
+      *waits = packed->sync.dep[c->sq].prior;
+   }
+   cleanup_queue_rpack(&q);
+   return packs;
+}
+
+/* FRAGMENT -> COPY in one command buffer, COPY -> COLOR_ATTACHMENT in the next.
+ * The packed render waits for what the second barrier chains to, so the chain
+ * does not split it. It does if it can lead to work that the packed render
+ * cannot wait for. */
+static void
+test_barrier_chain(struct hk_device *dev)
+{
+   const uint16_t from_gfx = HK_SYNC_GFX, from_copy = HK_SYNC_XFER;
+   uint16_t waits;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      struct chain c = {.sq = sq};
+      assert(packs_after_barriers(dev, &c, &waits) && !waits);
+      c = (struct chain){.sq = sq, .carried = from_gfx};
+      assert(packs_after_barriers(dev, &c, &waits) && !waits);
+      c = (struct chain){.sq = sq, .prior = from_copy};
+      assert(packs_after_barriers(dev, &c, &waits) && waits == from_copy);
+      c.carried = from_gfx;
+      assert(packs_after_barriers(dev, &c, &waits) &&
+             waits == (from_gfx | from_copy));
+
+      /* An earlier render of the first command buffer is not in the packet. */
+      c = (struct chain){.sq = sq, .prior = from_copy, .prefix = true};
+      assert(packs_after_barriers(dev, &c, &waits));
+      c.carried = from_gfx;
+      assert(!packs_after_barriers(dev, &c, &waits));
+
+      /* Post-graphics work is compute work behind the packed render. */
+      c = (struct chain){.sq = sq, .prior = from_copy, .post = true};
+      assert(packs_after_barriers(dev, &c, &waits));
+      c.carried = from_gfx;
+      assert(packs_after_barriers(dev, &c, &waits) == (sq == HK_SYNC_VDM));
+   }
+}
+
+static void
+test_restore_usc_inval_on_commit(struct hk_device *dev)
+{
+   const uint32_t word_plain = AGX_VDM_BARRIER_CORE_PLAIN;
+   const uint32_t word_inval =
+      AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+
+   /* Multi-stream CB whose tail VDM elided USC inval against its earlier VDM
+    * anchor: stays unmutated when submitted alone, when a neighbor refuses,
+    * when slice OOM aborts packing, or when barrier_ptr is NULL; restores
+    * AGX_VDM_BARRIER_CORE_USC_INVAL and clears usc_inval_elided once a packed
+    * run commits. */
+   struct hk_cmd_buffer *cb0 = new_cb(dev);
+   struct hk_cs *v_pref = add_vdm(cb0, dev->dev.chip, 3, NULL, false);
+   struct hk_cs *v_tail = add_vdm(cb0, dev->dev.chip, 4, NULL, true);
+   add_pass_record(cb0, v_pref);
+   cb0->render_pack.tail = true;
+   cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   init_pass(&cb0->render_pack.tail_pass);
+
+   uint32_t bar_word = word_plain;
+   v_tail->agx3_vdm_barrier_ptr = &bar_word;
+   v_tail->sync.usc_inval_elided = true;
+   v_tail->sync.usc_inval_anchor = v_pref;
+   cb0->sync.has_usc_inval_elided = true;
+
+   /* 1. Submitted alone -> does not pack, leaves USC inval elided. */
+   {
+      struct vk_command_buffer *cbs[] = {&cb0->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 1,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      assert(bar_word == word_plain);
+      assert(v_tail->sync.usc_inval_elided);
+      assert(v_tail->sync.usc_inval_anchor == v_pref);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 2. Incompatible neighbor -> refuses, leaves USC inval elided. */
+   {
+      struct hk_cmd_buffer *cb_bad = make_single_split(dev, 5, NULL);
+      cb_bad->render_pack.head = false;
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb_bad->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      assert(bar_word == word_plain);
+      assert(v_tail->sync.usc_inval_elided);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 3. Compatible neighbor + prefix-slice OOM -> aborts, leaves unmutated. */
+   struct hk_cmd_buffer *cb1 = make_single_split(dev, 5, NULL);
+   {
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      active_queue = &q;
+      slice_grow_failures = 0;
+      fail_slice_record_grow = true;
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      fail_slice_record_grow = false;
+      active_queue = NULL;
+      assert(slice_grow_failures == 1);
+      assert(bar_word == word_plain);
+      assert(v_tail->sync.usc_inval_elided);
+      assert(v_tail->sync.usc_inval_anchor == v_pref);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 4. Unpatchable barrier pointer (NULL) refuses packing cleanly. */
+   {
+      v_tail->agx3_vdm_barrier_ptr = NULL;
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      assert(v_tail->sync.usc_inval_elided);
+      v_tail->agx3_vdm_barrier_ptr = &bar_word;
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 5. Compatible neighbor commits -> packs, restores USC inval, flushes. */
+   {
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      watch_flush_ptr = &bar_word;
+      flush_bar_hits = 0;
+      assert(hk_render_pack_runs(dev, &q, &submit, &eff));
+      watch_flush_ptr = NULL;
+      assert(eff.command_buffer_count == 2);
+      assert(bar_word == word_inval);
+      assert(!v_tail->sync.usc_inval_elided);
+      assert(v_tail->sync.usc_inval_anchor == NULL);
+      if (hk_g17p_cached_cmd_memory(&dev->dev))
+         assert(flush_bar_hits == 1);
+      cleanup_queue_rpack(&q);
+   }
+}
+
+static struct hk_cs *
+add_vdm_recorded(struct hk_cmd_buffer *cb, enum agx_chip chip, unsigned draws,
+                 uint32_t *bar_word, bool set_term)
+{
+   struct hk_cs *cs = talloc(sizeof(*cs));
+   cs->cmd = cb;
+   cs->type = HK_CS_VDM;
+   cs->stats.cmds = draws;
+   cs->stats.calls = draws;
+   cs->g17p_pass_begins = true;
+   cs->g17p_pass_ends = true;
+   cs->tib.nr_samples = 1;
+   cs->tib.sample_size_B = 24;
+   cs->tib.tile_size = 32 * 32;
+   cs->cr.width = 3024;
+   cs->cr.height = 1964;
+   cs->cr.layers = 1;
+   cs->cr.depth.buffer = UINT64_C(0x3000000);
+   cs->cr.bg.main.usc = cs->cr.bg.partial.usc = bg_usc;
+   cs->cr.eot.main.usc = cs->cr.eot.partial.usc = eot_usc;
+   cs->area_x1 = 3024;
+   cs->area_y1 = 1964;
+   cs->tile_resources.stage = 1;
+
+   uint8_t *bytes = talloc(64 + HK_CS_SPACE_PADDING);
+   size_t t_len = 0;
+   if (agx_chip_is_agx2(chip)) {
+      uint32_t term[AGX_VDM_STREAM_TERMINATE_LENGTH / 4];
+      agx_vdm_terminate(term);
+      memcpy(bytes + 60, term, sizeof(term));
+      t_len = sizeof(term);
+   } else {
+      struct agx_vdm_stream_terminate_core t;
+      assert(agx_vdm_stream_terminate_core_pack(chip, &t));
+      memcpy(bytes + 60, t.bytes, t.length);
+      t_len = t.length;
+   }
+   cs->start = bytes;
+   cs->current = bytes + 60 + t_len;
+   cs->end = bytes + 64 + HK_CS_SPACE_PADDING;
+   cs->addr = next_addr;
+   next_addr += 0x10000;
+
+   *bar_word = AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+   cs->agx3_vdm_barrier_ptr = bar_word;
+   list_addtail(&cs->node, &cb->control_streams);
+   hk_sync_stream_created(cb, cs, &cb->current_cs.gfx, false);
+
+   if (set_term) {
+      cb->render_pack.terminate = bytes + 60;
+      cb->render_pack.linked = 0;
+   }
+   return cs;
+}
+
+static void
+test_prefix_slice_stale_alias_restores_usc_inval(struct hk_device *dev)
+{
+   const uint32_t word_plain = AGX_VDM_BARRIER_CORE_PLAIN;
+   const uint32_t word_inval =
+      AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+   const VkMemoryBarrier2 frag_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo frag_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &frag_mb,
+   };
+
+   const uint64_t saved_features = dev->dev.params.features;
+   const bool saved_load_hazard_frag = dev->load_hazard_frag;
+   const uint32_t saved_alias_gen = dev->buffer_alias_mem_gen;
+
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   dev->load_hazard_frag = true;
+   dev->buffer_alias_mem_gen = 1;
+
+   /* CB A: R1 (aliasable attachment), R2 (elided USC inval), R3 (elided tail).
+    * After recording, buffer_alias_mem_gen advances and A is submitted with B
+    * whose head packs with R3. hk_render_pack_runs() restores R3 and slices
+    * [R1, R2]; hk_sync_resolve_submit() must still restore R2 in the slice. */
+   struct hk_cmd_buffer *cb0 = new_cb(dev);
+   cb0->sync.has_alias_image_render = true;
+   cb0->sync.buffer_alias_mem_gen = 1;
+   uint32_t b1 = 0, b2 = 0, b3 = 0;
+
+   hk_sync_pipeline_barrier_info(cb0, &frag_dep, true);
+   cb0->state.gfx.render.m5_attachments_alias_image = true;
+   struct hk_cs *r1 = add_vdm_recorded(cb0, dev->dev.chip, 3, &b1, false);
+   cb0->state.gfx.render.m5_attachments_alias_image = false;
+   assert(r1->sync.alias_image_render && b1 == word_inval &&
+          !r1->sync.usc_inval_elided && cb0->sync.usc_inval_vdm == r1);
+
+   hk_sync_pipeline_barrier_info(cb0, &frag_dep, true);
+   struct hk_cs *r2 = add_vdm_recorded(cb0, dev->dev.chip, 3, &b2, false);
+   assert(b2 == word_plain && r2->sync.usc_inval_elided &&
+          r2->sync.usc_inval_anchor == r1 && cb0->sync.has_usc_inval_elided);
+
+   hk_sync_pipeline_barrier_info(cb0, &frag_dep, true);
+   struct hk_cs *r3 = add_vdm_recorded(cb0, dev->dev.chip, 4, &b3, true);
+   assert(b3 == word_plain && r3->sync.usc_inval_elided &&
+          r3->sync.usc_inval_anchor == r1);
+
+   cb0->render_pack.tail = true;
+   cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   init_pass(&cb0->render_pack.tail_pass);
+
+   struct hk_cmd_buffer *cb1 = make_single_split(dev, 5, NULL);
+
+   /* Buffer bound over R1's attachment memory after recording. */
+   dev->buffer_alias_mem_gen = 2;
+
+   struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+   struct vk_queue_submit submit = {
+      .command_buffers = cbs,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff = {0};
+   struct hk_queue q = {0};
+   assert(hk_render_pack_runs(dev, &q, &submit, &eff));
+   assert(eff.command_buffer_count == 2);
+
+   /* Pack commit restores R3; R2 remains in the prefix slice for the resolver. */
+   assert(b3 == word_inval && !r3->sync.usc_inval_elided &&
+          r3->sync.usc_inval_anchor == NULL);
+   assert(b2 == word_plain);
+
+   struct hk_cmd_buffer *prefix =
+      container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *pkt =
+      container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+   assert(list_length(&prefix->control_streams) == 2);
+   assert(prefix->sync.has_alias_image_render &&
+          prefix->sync.buffer_alias_mem_gen == 1);
+   assert(prefix->sync.has_usc_inval_elided);
+
+   struct hk_queue q_sync = {0};
+   q_sync.sync.exact_prior = true;
+   struct hk_cmd_buffer *sub[] = {prefix, pkt};
+   assert(hk_sync_resolve_submit(&q_sync, sub, 2, false, false, 0, NULL));
+
+   struct hk_cs *r1_slice =
+      list_first_entry(&prefix->control_streams, struct hk_cs, node);
+   struct hk_cs *r2_slice =
+      list_last_entry(&prefix->control_streams, struct hk_cs, node);
+   assert(b2 == word_inval);
+   assert(!r2_slice->sync.usc_inval_elided &&
+          !prefix->sync.has_usc_inval_elided);
+   assert((r1_slice->sync.kind & HK_SYNC_GFX_MEM) != 0);
+
+   cleanup_queue_rpack(&q);
+   dev->dev.params.features = saved_features;
+   dev->load_hazard_frag = saved_load_hazard_frag;
+   dev->buffer_alias_mem_gen = saved_alias_gen;
+}
+
 int
 main(void)
 {
@@ -1510,6 +1900,9 @@ main(void)
       test_last_member_stamp_has_slot(&dev);
       test_lead_ts_detach_submit_and_render_pack(&dev);
       test_timestamp_only_cb_intervening_pack(&dev);
+      test_barrier_chain(&dev);
+      test_restore_usc_inval_on_commit(&dev);
+      test_prefix_slice_stale_alias_restores_usc_inval(&dev);
       test_scissor_dbias_table_merge(chips[i]);
    }
    test_scissor_dbias_table_merge(AGX_CHIP_G13G);

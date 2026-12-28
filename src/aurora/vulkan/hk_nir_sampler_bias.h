@@ -16,8 +16,8 @@ struct hk_known_sampler_bias {
    float bias;
    /* The bias is strictly hk_d3d_nearest_mip's +1/64 over an API bias of 0,
     * and the sampler's filtering state makes +1/64 a no-op at explicit level
-    * 0 (nearest mip, equal mag/min filter, isotropic, non-comparison,
-    * normalized coordinates, weighted-average reduction, non-YCbCr). */
+    * 0 (nearest mip, equal mag/min filter, isotropic, normalized coordinates,
+    * non-YCbCr). */
    bool nearest_mip_adjustment_only;
 };
 
@@ -30,6 +30,9 @@ struct hk_sampler_bias_lookup {
    /* When true, only fold samplers resolved by `known` (immutable samplers)
     * and leave dynamic samplers unlowered for lazy post-desc promotion. */
    bool immutable_only;
+   /* For hk_nir_fold_known_lod_bias(): the sample instruction encodes a
+    * constant level or bias (AGX3B). */
+   bool immediate_level;
 };
 
 static inline bool

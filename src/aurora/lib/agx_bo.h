@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "util/list.h"
+#include "util/u_atomic.h"
 
 struct agx_device;
 
@@ -61,10 +62,16 @@ enum agx_bo_flags {
    AGX_BO_SHADER_HEAP = 1 << 10,
 
    /* GPU-private (non-HOST_VISIBLE) allocation eligible for GPU L2 + SLC
-    * write-back caching (DRM_AURORA_VM_PROT_CACHED) on drm/aurora. Must never
+    * write-back caching (DRM_AURORA_VM_PROT_CACHED) on drm/aurora,
+    * and on drm/asahi where the kernel takes DRM_ASAHI_BIND_CACHED. Must never
     * be CPU-mapped while bound. */
    AGX_BO_GPU_CACHED = 1 << 11,
 };
+
+/* ARM64 16 KiB PTE_CONT contiguous block size (128 x 16 KiB pages = 2 MiB).
+ * Aligning >= 2 MiB GPU VAs to 2 MiB lets drm/aurora coalesce contiguous UAT
+ * mappings into 2 MiB TLB entries. */
+#define AGX_VA_HUGE_ALIGN (UINT64_C(2) << 20)
 
 enum agx_va_flags {
    /* VA must be inside the USC region, otherwise unrestricted. */
@@ -103,6 +110,20 @@ struct agx_va {
    bool ro_guard_bound;
 };
 
+/* Effective GPU VA alignment achieved for a BO: when agx_va_alloc() promoted a
+ * >= 2 MiB user-heap VA to AGX_VA_HUGE_ALIGN, record that alignment on the BO
+ * so BO-cache lookups for 2 MiB-aligned requests can reuse it without a miss.
+ */
+static inline size_t
+agx_bo_va_align(size_t size, size_t req_align, const struct agx_va *va)
+{
+   if (va && size >= AGX_VA_HUGE_ALIGN && req_align < AGX_VA_HUGE_ALIGN &&
+       !(va->flags & (AGX_VA_USC | AGX_VA_CAPTURE_REPLAY)) &&
+       (va->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0)
+      return AGX_VA_HUGE_ALIGN;
+   return req_align;
+}
+
 struct agx_ptr {
    /* If CPU mapped, CPU address. NULL if not mapped */
    void *cpu;
@@ -129,12 +150,6 @@ struct agx_bo {
     * it is not needed (GEM_MADVISE). */
    int64_t cached_ns;
    bool purgeable;
-
-   /* True once the read-only sparse-resident shadow mapping at
-    * agx_rw_addr_to_ro(dev, va->addr) has been bound in the GPU VM. The
-    * mapping lives with the GEM handle and its VA across BO-cache reuse;
-    * cleared when agx_bo_free() zeroes the slot. */
-   bool ro_shadow_bound;
 
    /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
    bool has_mmap_offset;
@@ -182,6 +197,10 @@ struct agx_bo {
    /* Current writer, if any (queue in upper 32 bits, syncobj in lower 32 bits) */
    uint64_t writer;
 
+   /* The Gallium context whose batches used this BO since it was allocated: 0
+    * for none, AGX_BO_SEVERAL_USERS if more than one did. */
+   uint64_t user;
+
    /* Update atomically */
    int32_t refcnt;
 
@@ -207,6 +226,38 @@ agx_bo_writer(uint32_t queue, uint32_t syncobj)
    return (((uint64_t)queue) << 32) | syncobj;
 }
 
+#define AGX_BO_SEVERAL_USERS UINT64_MAX
+
+/* Release/acquire pair with agx_bo_make_shared()'s p_atomic_set(&bo->flags, ...).
+ * Lockless readers checking AGX_BO_SHARED before accessing bo->prime_fd must
+ * acquire bo->flags so ARM64 cannot reorder the bo->prime_fd load ahead of the
+ * shared flag. */
+static inline bool
+agx_bo_is_shared(const struct agx_bo *bo)
+{
+   return (p_atomic_read(&bo->flags) & AGX_BO_SHARED) != 0;
+}
+
+/* Several contexts may do this at the same time. */
+static inline void
+agx_bo_add_user(struct agx_bo *bo, uint64_t user)
+{
+   const uint64_t known = p_atomic_read_relaxed(&bo->user);
+   if (known == user || known == AGX_BO_SEVERAL_USERS)
+      return;
+
+   const uint64_t prev = p_atomic_cmpxchg(&bo->user, 0, user);
+   if (prev && prev != user)
+      p_atomic_set(&bo->user, AGX_BO_SEVERAL_USERS);
+}
+
+static inline bool
+agx_bo_has_other_user(struct agx_bo *bo, uint64_t user)
+{
+   const uint64_t known = p_atomic_read(&bo->user);
+   return known && known != user;
+}
+
 typedef bool (*agx_bo_alloc_check_fn)(size_t size, void *data);
 
 struct agx_bo *agx_bo_create_checked(struct agx_device *dev, size_t size,
@@ -221,8 +272,6 @@ struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
 struct agx_bo *agx_bo_create_at(struct agx_device *dev, size_t size,
                                 enum agx_bo_flags flags, struct agx_va *va,
                                 const char *label);
-
-int agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_reference(struct agx_bo *bo);
 void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
@@ -246,8 +295,9 @@ int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
 bool agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_free(struct agx_device *dev, struct agx_bo *bo);
-/* Free a list of unreferenced BOs linked via bucket_link (drains list). */
-void agx_bo_free_list(struct agx_device *dev, struct list_head *list);
+/* Drain detached cache entries linked via bucket_link, with neither the
+ * cache lock nor bo_map_lock held by the caller. */
+void agx_bo_cache_free_list(struct agx_device *dev, struct list_head *list);
 uint64_t agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo);
 struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
                                   size_t align, uint32_t flags,

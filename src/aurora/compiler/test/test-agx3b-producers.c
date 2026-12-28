@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "agx3_fltnorm_core.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_sr_core.h"
 #include "agx3_stage_core.h"
 #include "agx3_subgroup_core.h"
@@ -203,6 +204,70 @@ test_fltnorm(void)
       };
       bool ok = agx3_fltnorm_encode(B, &d, o, &l);
       check(v->n, v->hex, o, l, ok);
+   }
+}
+
+/* Half-float register sources. The words are the f32 vectors above with each
+ * half lane's width selector (f24, f41) at 1 instead of 2: nothing else moves,
+ * except that f16/f33 may then name an odd half. */
+static const struct fn_half_v {
+   const char *n, *hex;
+   uint16_t dest, v0, v1;
+   bool two, half0, half1, snorm;
+   uint8_t srgb;
+   bool abs, neg;
+} fn_half_vs[] = {
+   {"half h0 h8",      "97045400020020a845c2", 0, 0, 8, true, true, true},
+   {"half h1 h2",      "97045400020208a845c2", 0, 1, 2, true, true, true},
+   {"half h191 h190",  "97045400027ef9aa45c2", 0, 191, 190, true, true, true},
+   {"half, word",      "97045400020610c845c2", 0, 3, 4, true, true, false},
+   {"word, half",      "97045400020014b045c2", 0, 0, 5, true, false, true},
+   {"half one lane",   "970454000200008844c0", 0, 0, 0, false, true, false},
+   {"half snorm",      "97045400020020a84562", 0, 0, 8, true, true, true, true},
+   {"half srgb",       "97045400020020a84522", 0, 0, 8, true, true, true, false,
+    AGX3_FLTNORM_SRGB_BOTH},
+   {"half srgb+alpha", "97045401020410a845a2", 1, 2, 4, true, true, true, false,
+    AGX3_FLTNORM_SRGB_LANE0},
+   {"half nabs",       "97045400020008a8c5d7", 0, 0, 2, true, true, true, false,
+    0, true, true},
+};
+
+static void
+test_fltnorm_half(void)
+{
+   uint8_t o[AGX3_FLTNORM_MAX_LENGTH];
+   uint8_t l;
+   for (unsigned i = 0; i < sizeof(fn_half_vs) / sizeof(*fn_half_vs); ++i) {
+      const struct fn_half_v *v = &fn_half_vs[i];
+      struct agx3_fltnorm_desc d = {
+         .dest = v->dest,
+         .src = {{AGX3_FLTNORM_SRC_REGISTER, v->v0, true, v->abs, v->neg,
+                  v->half0}},
+         .two_lanes = v->two,
+         .snorm = v->snorm,
+         .srgb = v->srgb,
+      };
+      if (v->two)
+         d.src[1] = (struct agx3_fltnorm_src){
+            AGX3_FLTNORM_SRC_REGISTER, v->v1, true, v->abs, v->neg, v->half1};
+      bool ok = agx3_fltnorm_encode(B, &d, o, &l);
+      check(v->n, v->hex, o, l, ok);
+
+      /* Only registers have a half form, and only halves 0..191 encode. */
+      static const struct agx3_fltnorm_src bad[] = {
+         {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = 192, .is_f16 = true},
+         {.kind = AGX3_FLTNORM_SRC_IMMEDIATE, .value = 48, .is_f16 = true},
+         {.kind = AGX3_FLTNORM_SRC_UNIFORM, .value = 16, .is_f16 = true},
+      };
+      for (unsigned j = 0; j < sizeof(bad) / sizeof(*bad); ++j) {
+         struct agx3_fltnorm_desc r = d;
+         r.src[0] = bad[j];
+         checks++;
+         if (agx3_fltnorm_encode(B, &r, o, &l)) {
+            fprintf(stderr, "%s: bad half source %u accepted\n", v->n, j);
+            failures++;
+         }
+      }
    }
 }
 
@@ -494,6 +559,7 @@ test_agx3c_and_normflt(void)
          .dest = v->dest,
          .dest_hint = !v->no_hint,
          .src = v->src,
+         .src_discard = true,
          .two_lanes = v->two,
          .wait_mask = v->wait,
          .srgb = v->srgb,
@@ -532,6 +598,7 @@ test_agx3c_and_normflt(void)
          .dest_16 = true,
          .dest_hint = true,
          .src = 5,
+         .src_discard = true,
          .two_lanes = true,
       };
       const bool ok = agx3_normflt_encode(nf16_vs[i].enc, &d16, o, &l);
@@ -560,6 +627,61 @@ test_agx3c_and_normflt(void)
    if (agx3_normflt_encode(B, &d32_odd, o, &l)) {
       fprintf(stderr, "normflt f32 accepted odd dest\n");
       failures++;
+   }
+
+   /* normflt propagates src_cache (f27) and src_discard (f29) faithfully
+    * across AGX3B, AGX3C, and AGX3D, and refuses contradictory cache+discard. */
+   static const struct {
+      enum agx_isa_encoding enc;
+      const agx3_table *tbl;
+      bool allow_dest16;
+   } normflt_encs[] = {
+      {AGX_ISA_ENCODING_AGX3B, &agx3b_table, true},
+      {AGX_ISA_ENCODING_AGX3C, &agx3c_table, true},
+      {AGX_ISA_ENCODING_AGX3D, &agx3d_table, false},
+   };
+   for (unsigned e = 0; e < sizeof(normflt_encs) / sizeof(*normflt_encs); ++e) {
+      for (unsigned d16 = 0; d16 < (normflt_encs[e].allow_dest16 ? 2u : 1u);
+           ++d16) {
+         for (unsigned mode = 0; mode < 4; ++mode) {
+            const bool sc = (mode & 1) != 0;
+            const bool sd = (mode & 2) != 0;
+            const struct agx3_normflt_desc dn = {
+               .dest = d16 ? 3 : 4,
+               .dest_16 = d16 != 0,
+               .dest_hint = true,
+               .src = 5,
+               .src_cache = sc,
+               .src_discard = sd,
+               .two_lanes = true,
+            };
+            checks++;
+            const bool ok = agx3_normflt_encode(normflt_encs[e].enc, &dn, o, &l);
+            if (sc && sd) {
+               if (ok) {
+                  fprintf(stderr, "normflt accepted cache+discard (enc %u)\n",
+                          normflt_encs[e].enc);
+                  failures++;
+               }
+               continue;
+            }
+            if (!ok) {
+               fprintf(stderr, "normflt encode failed (enc %u mode %u)\n",
+                       normflt_encs[e].enc, mode);
+               failures++;
+               continue;
+            }
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            if (agx3_decode(normflt_encs[e].tbl, o, l, AGX3_MN_normflt, f) < 0 ||
+                f[27] != (sc ? 1u : 0u) || f[29] != (sd ? 1u : 0u)) {
+               fprintf(stderr,
+                       "normflt decode mismatch (enc %u d16 %u mode %u: f27=%llu f29=%llu)\n",
+                       normflt_encs[e].enc, d16, mode,
+                       (unsigned long long)f[27], (unsigned long long)f[29]);
+               failures++;
+            }
+         }
+      }
    }
 }
 
@@ -648,6 +770,7 @@ main(void)
    test_stage();
    test_fltnorm();
    test_fltnorm_modifiers();
+   test_fltnorm_half();
    test_persp();
    test_writeout();
    test_subgroup();

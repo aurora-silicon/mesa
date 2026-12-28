@@ -8,8 +8,8 @@
  * gate.  LDIMM, allocator, cache, ordering, two-phase finish and G15-style
  * NOP padding are encoded here.  The still-anonymous LDDEV/COPY operands are
  * supplied as exact native records by callbacks and validated before append.
- * The grounded sources are loadAbsolute, SCS, and direct ABI-buffer bases;
- * indirect/user/gather and texture/sampler/image ownership remain excluded.
+ * The only grounded source is loadAbsolute; indirect/user/gather and
+ * texture/sampler/image ownership remain excluded.
  */
 
 #pragma once
@@ -32,23 +32,6 @@ extern "C" {
 #define AGX_IOTO_LOAD_GPU1_COPY_MAX_SIZE  8u
 #define AGX_IOTO_LOAD_NOP_SIZE            2u
 #define AGX_IOTO_LOAD_GPU0_ROUND_NOP_SIZE 8u
-
-#define AGX_IOTO_CPROG_UNIFORM_HALFS 512u
-#define AGX_IOTO_CPROG_UNIFORM_WORDS (AGX_IOTO_CPROG_UNIFORM_HALFS / 64u)
-
-/* Live source uniform halves of a compiled preamble. Known-empty differs
- * from missing metadata. This describes inputs, not a qualified entry ABI. */
-struct agx_ioto_cprog_inputs {
-   uint64_t uniform_halfs[AGX_IOTO_CPROG_UNIFORM_WORDS];
-   bool known;
-};
-
-/* G17P default TPS input layout: source indices are packed in increasing
- * order at TPS byte 16. Offset is relative to that payload, for
- * agx3_ioto_pack_cprog_copy(). Output arguments are unchanged on failure. */
-bool agx_ioto_cprog_input_offset(enum agx_chip chip,
-                                const struct agx_ioto_cprog_inputs *inputs,
-                                uint16_t source_half, uint16_t *offset_bytes);
 
 enum agx_ioto_load_encoding {
    AGX_IOTO_LOAD_ENCODING_UNSUPPORTED = 0,
@@ -91,6 +74,7 @@ struct agx_ioto_inflight_load {
 struct agx_ioto_load_cache_entry {
    uint64_t address;
    uint16_t base_half;
+   uint8_t base_group;
 };
 
 /* One absolute address materialized by an LDIMM low/high pair.  Consumers
@@ -145,18 +129,6 @@ struct agx_ioto_load_emit_ops {
                      const struct agx_ioto_inflight_load *load, uint8_t dword,
                      uint8_t lane_code,
                      struct agx_ioto_load_raw_record *record);
-   /* Optional copies from the same loaded registers after the ordinary
-    * uniform copy. Both callbacks must be supplied together. The bound
-    * callback is pure; extra copies are validated and appended within the
-    * same transaction. Currently qualified only for default G17P TPS inputs. */
-   bool (*extra_copy_bound)(void *context, enum agx_chip chip,
-                            const struct agx_ioto_inflight_load *load,
-                            size_t *bytes);
-   bool (*pack_extra_copies)(void *context, enum agx_chip chip,
-                             const struct agx_ioto_inflight_load *load,
-                             uint8_t dword,
-                             struct agx_ioto_load_raw_record records[2],
-                             uint8_t *count);
    void *context;
 
    /* Only the in-tree native packer may set this. Its callbacks construct
@@ -207,6 +179,7 @@ struct agx_ioto_load_core {
    size_t relocation_capacity;
 
    uint32_t next_sequence;
+   uint32_t completed_rounds;
    uint8_t initial_gpr_dwords;
    uint8_t current_gpr_dwords;
    bool fast_path_enabled;
@@ -214,13 +187,6 @@ struct agx_ioto_load_core {
     * relocation can be rewritten with any address. */
    bool long_ldimm;
    bool gpu0_round_nops;
-   /* Apple's fixed SCS base register (half-register 8) is initialized lazily
-    * and survives finishRound().  ABI buffer slot 4 aliases that register.
-    * The native builder relies on caller ordering for the alias, so the
-    * bounded public model tracks both directions and rejects unsafe mixing. */
-   bool scs_base_loaded;
-   bool scs_base_ever_loaded;
-   bool abi4_load_pending;
 };
 
 struct agx_ioto_load_absolute {
@@ -231,31 +197,9 @@ struct agx_ioto_load_absolute {
    uint16_t cprog_dest_half;
    uint8_t cprog_input_mask;
    uint16_t cprog_input_tps_half;
-};
-
-#define AGX_IOTO_LOAD_SCS_BASE_HALF 8u
-
-#define AGX_IOTO_LOAD_SCS_BASE      UINT32_C(0x6000)
-
-/* The only ABI-buffer base selectors an AGX3 state load from the ABI buffer
- * accepts.  Values are native dword registers; device loads consume the
- * corresponding value * 2 half-register. */
-enum agx_ioto_abi_buffer_slot {
-   AGX_IOTO_ABI_BUFFER_SLOT_2 = 2,
-   AGX_IOTO_ABI_BUFFER_SLOT_4 = 4,
-   AGX_IOTO_ABI_BUFFER_SLOT_6 = 6,
-   AGX_IOTO_ABI_BUFFER_SLOT_8 = 8,
-   AGX_IOTO_ABI_BUFFER_SLOT_50 = 50,
-   AGX_IOTO_ABI_BUFFER_SLOT_52 = 52,
-   AGX_IOTO_ABI_BUFFER_SLOT_54 = 54,
-};
-
-struct agx_ioto_load_from_fixed {
-   uint32_t native_slot;
-   uint8_t count_dwords;
-   int16_t byte_offset;
-   uint8_t lane_mask;
-   uint16_t cprog_dest_half;
+   /* Lockstep address-sharing group (0 = default ungrouped cache domain;
+    * non-zero values only share cached base registers within the same group). */
+   uint8_t base_group;
 };
 
 struct agx_ioto_load_allocation {
@@ -295,31 +239,29 @@ void agx_ioto_load_core_forget_bases(struct agx_ioto_load_core *core);
 /* The 8-byte LDIMM form, valid for any immediate, as a little-endian
  * 64-bit word: the destination fields, and the immediate fields that can be
  * ORed into an encoding of the same destination with a zero immediate. */
-static inline uint64_t
+static inline uint32_t
 agx_ioto_load_ldimm_long_dest(uint16_t dest_half)
 {
-   return (uint64_t)(UINT16_C(0x800c) | (((dest_half >> 1) & 0xf) << 4)) |
-          (uint64_t)(UINT16_C(0x0002) | ((dest_half & 1) << 2) |
-                     (((dest_half >> 5) & 3) << 6) |
-                     (((dest_half >> 7) & 1) << 3)) << 16;
+   return (uint32_t)(UINT16_C(0x800c) | (((dest_half >> 1) & 0xf) << 4)) |
+          ((uint32_t)(UINT16_C(0x0002) | ((dest_half & 1) << 2) |
+                      (((dest_half >> 5) & 3) << 6) |
+                      (((dest_half >> 7) & 1) << 3)) << 16);
 }
 
 static inline uint64_t
 agx_ioto_load_ldimm_long_immediate(uint32_t immediate)
 {
-   return (uint64_t)((immediate & 0x7f) << 8) |
-          (uint64_t)(((immediate >> 25) & 0x7f) << 9) << 16 |
-          (uint64_t)((((immediate >> 7) & 0xf) << 1) |
-                     (((immediate >> 11) & 3) << 10)) << 32 |
-          (uint64_t)(((immediate >> 13) & 0xf) |
-                     (((immediate >> 17) & 0xff) << 4)) << 48;
+   return (uint64_t)((immediate & 0xfe000000u) | ((immediate & 0x7fu) << 8)) |
+          ((uint64_t)(immediate & 0x00000780u) << 26) |
+          ((uint64_t)(immediate & 0x00001800u) << 31) |
+          ((uint64_t)(immediate & 0x01ffe000u) << 35);
 }
 
 static inline void
 agx_ioto_load_pack_ldimm_long(uint16_t dest_half, uint32_t immediate,
                               uint8_t out[AGX_IOTO_LOAD_LDIMM_MAX_SIZE])
 {
-   const uint64_t word = agx_ioto_load_ldimm_long_dest(dest_half) |
+   const uint64_t word = (uint64_t)agx_ioto_load_ldimm_long_dest(dest_half) |
                          agx_ioto_load_ldimm_long_immediate(immediate);
    for (unsigned i = 0; i < 8; ++i)
       out[i] = (uint8_t)(word >> (8 * i));
@@ -344,16 +286,10 @@ agx_ioto_load_allocator_reserve(struct agx_ioto_load_core *core,
 int agx_ioto_load_compare(const struct agx_ioto_inflight_load *a,
                           const struct agx_ioto_inflight_load *b);
 
-/* Maximum ordinary load/uniform-copy bytes for the current pending set.
- * Use the with_ops variant when optional input copies are enabled. */
+/* Maximum bytes a finish call may append for the current pending set. */
 bool agx_ioto_load_finish_worst_case_size(const struct agx_ioto_load_core *core,
                                           bool complete_round,
                                           size_t *required);
-
-/* Includes optional input copies. NULL ops retains the original bound. */
-bool agx_ioto_load_finish_worst_case_size_with_ops(
-   const struct agx_ioto_load_core *core, bool complete_round,
-   const struct agx_ioto_load_emit_ops *ops, size_t *required);
 
 /* false emits/marks only loads; true also resets allocation, emits the GPU0
  * four-NOP pad when configured, emits copies, and consumes pending loads. */
@@ -370,19 +306,6 @@ bool agx_ioto_load_absolute(struct agx_ioto_load_core *core,
                             const struct agx_ioto_load_emit_ops *ops,
                             struct agx_ioto_load_workspace workspace,
                             struct agx_ioto_load_allocation *allocation);
-
-bool agx_ioto_load_from_scs(struct agx_ioto_load_core *core,
-                            const struct agx_ioto_load_from_fixed *load,
-                            const struct agx_ioto_load_emit_ops *ops,
-                            struct agx_ioto_load_workspace workspace,
-                            struct agx_ioto_load_allocation *allocation);
-
-bool agx_ioto_load_from_abi_buffer(struct agx_ioto_load_core *core,
-                                   enum agx_ioto_abi_buffer_slot source,
-                                   const struct agx_ioto_load_from_fixed *load,
-                                   const struct agx_ioto_load_emit_ops *ops,
-                                   struct agx_ioto_load_workspace workspace,
-                                   struct agx_ioto_load_allocation *allocation);
 
 #ifdef __cplusplus
 }

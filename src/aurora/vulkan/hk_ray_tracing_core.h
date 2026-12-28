@@ -146,6 +146,26 @@ void hk_rt_write_group_handle(void *dst,
                               struct hk_ray_tracing_group_handle handle);
 
 /*
+ * Consecutive group handles that select the same shader.  A device numbers the
+ * groups of a pipeline in order, so the hit groups that share a shader are
+ * often one range, and a dispatch need not compare each of their handles.
+ */
+struct hk_rt_handle_range {
+   uint32_t first, last;
+   /* What the handles select. The caller defines the meaning. */
+   uint32_t target;
+};
+
+/*
+ * Turn `count` entries of one handle each (`first` and `target` are set) into
+ * sorted, disjoint ranges that select the same target for the same handle, and
+ * return how many there are.  Handles between two ranges select nothing.  Of
+ * entries with the same handle, the first one counts.
+ */
+uint32_t hk_rt_merge_handle_ranges(struct hk_rt_handle_range *ranges,
+                                   uint32_t count);
+
+/*
  * Per-stage scratch requirements of a compiled pipeline, in bytes.  Each is the
  * maximum over every stage of that kind that the megakernel inlined.
  */
@@ -166,13 +186,17 @@ struct hk_rt_stack_sizes {
  * a closest-hit or miss shader is another inlined copy at a higher stack
  * pointer.  So the worst case is one raygen frame, then for the first level of
  * recursion either a closest-hit frame, a miss frame, or an intersection frame
- * with an any-hit frame stacked on it, then for every further level either a
- * closest-hit or a miss frame (an intersection shader cannot itself trace).
+ * (rounded up to 16 bytes) with an any-hit frame stacked on it, then for every
+ * further level either a closest-hit or a miss frame (an intersection shader
+ * cannot itself trace).
  * The callable frames sit on top.  Only raygen, closest-hit, miss and callable
  * shaders can call a callable, so when `callables_nest` is false (no callable
  * stage calls another) a call chain stacks at most one callable frame.  When
- * it is true, callables are bounded at the 31 the specification's minimum
- * maxRayRecursionDepth implies, which is what lavapipe reserves.
+ * it is true, entering the callable dispatcher from raygen or the deepest
+ * closest-hit/miss stage pushes that outer caller's 16-byte-aligned frame plus
+ * a 16-byte return record, and up to 31 16-byte-aligned callable frames sit
+ * above it (bounded by the specification's minimum maxRayRecursionDepth, as
+ * lavapipe reserves).
  *
  * It is an upper bound, not a measured dynamic size:
  * VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR cannot shrink it,
@@ -183,11 +207,10 @@ uint32_t hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
                                    bool callables_nest);
 
 /*
- * A continuation call record: resume pc, caller stack pointer, caller payload
- * offset, padding, caller shader record pointer, caller vertex position
- * address. It sits between the caller's frame and the callee's.
+ * A continuation call record: resume pc, caller stack pointer, caller vertex
+ * position address. It sits between the caller's frame and the callee's.
  */
-#define HK_RT_RETURN_RECORD_SIZE 32
+#define HK_RT_RETURN_RECORD_SIZE 16
 
 /*
  * Scratch a continuation-mode pipeline reserves above its own frame, for

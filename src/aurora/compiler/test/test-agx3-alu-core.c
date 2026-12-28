@@ -249,9 +249,14 @@ test_gpu1_popcount(void)
    assert(agx3_alu_popcount(AGX_ISA_ENCODING_AGX3C, 4, 4, false,
       AGX3_ALU_HINT_DISCARD, true, 1, bytes, &len));
    assert(len == 10 && !memcmp(bytes, slot1, len));
-   /* No other slot is witnessed. */
+   /* All 8 scoreboard wait slots (f31..f38) are carried directly on G18G. */
+   for (unsigned slot = 0; slot < 8; ++slot) {
+      assert(agx3_alu_popcount_g18g(AGX_ISA_ENCODING_AGX3C, 0, 0, false,
+         AGX3_ALU_HINT_DISCARD, false, (uint16_t)(1u << slot), bytes, &len));
+      assert(len == 10);
+   }
    assert(!agx3_alu_popcount_g18g(AGX_ISA_ENCODING_AGX3C, 0, 0, false,
-      AGX3_ALU_HINT_DISCARD, false, 2, bytes, &len));
+      AGX3_ALU_HINT_DISCARD, false, 0x100, bytes, &len));
 }
 
 static void
@@ -263,14 +268,25 @@ test_native_ft1(void)
       bool dest_cache;
       uint8_t bytes[8];
    } witnesses[] = {
-      {2, 0, 1, AGX3_ALU_HINT_NONE, false,
+      {2, 0, 1u << 5, AGX3_ALU_HINT_NONE, false,
        {0xa7, 0x05, 0x56, 0x02, 0x02, 0x00, 0x4c, 0x04}},
-      {0, 0, 0, AGX3_ALU_HINT_CACHE, true,
+      {0, 0, 0, AGX3_ALU_HINT_DISCARD, true,
        {0xa7, 0x05, 0x54, 0x00, 0x03, 0x00, 0x5c, 0x04}},
-      {6, 0, 1, AGX3_ALU_HINT_DISCARD, true,
+      {6, 0, 1u << 5, AGX3_ALU_HINT_CACHE, true,
        {0xa7, 0x05, 0x56, 0x06, 0x03, 0x00, 0x4e, 0x04}},
-      {6, 4, 1, AGX3_ALU_HINT_DISCARD, true,
+      {6, 2, 1u << 5, AGX3_ALU_HINT_CACHE, true,
        {0xa7, 0x05, 0x56, 0x06, 0x03, 0x04, 0x4e, 0x04}},
+      /* High registers (bit 7 in byte 6 bit 0) and shifted low 7 bits in byte 5. */
+      {26, 26, 0, AGX3_ALU_HINT_CACHE, true,
+       {0xa7, 0x05, 0x54, 0x1a, 0x03, 0x34, 0x4e, 0x04}},
+      {26, 24, 0, AGX3_ALU_HINT_CACHE, true,
+       {0xa7, 0x05, 0x54, 0x1a, 0x03, 0x30, 0x4e, 0x04}},
+      {128, 128, 0, AGX3_ALU_HINT_DISCARD, true,
+       {0xa7, 0x05, 0x54, 0x80, 0x03, 0x00, 0x5d, 0x04}},
+      {136, 152, 1u << 0, AGX3_ALU_HINT_DISCARD, true,
+       {0xa7, 0x15, 0x54, 0x88, 0x03, 0x30, 0x5d, 0x04}},
+      {190, 190, 1u << 1, AGX3_ALU_HINT_CACHE, false,
+       {0xa7, 0x25, 0x54, 0xbe, 0x02, 0x7c, 0x4f, 0x04}},
    };
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    for (unsigned i = 0; i < sizeof(witnesses) / sizeof(witnesses[0]); ++i) {
@@ -279,22 +295,63 @@ test_native_ft1(void)
                               witnesses[i].hint, witnesses[i].dest_cache,
                               witnesses[i].wait, bytes, &len));
       assert(len == 8 && !memcmp(bytes, witnesses[i].bytes, len));
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      assert(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_ft1, fields) >= 0);
+      assert(fields[2] == witnesses[i].dest);
+      assert(fields[11] == (uint64_t)witnesses[i].dest_cache);
+      assert(fields[16] == witnesses[i].src);
+      assert(fields[25] == (witnesses[i].hint == AGX3_ALU_HINT_CACHE));
+      assert(fields[27] == (witnesses[i].hint == AGX3_ALU_HINT_DISCARD));
+      for (unsigned s = 0; s < 6; ++s)
+         assert(fields[31 + s] == !!(witnesses[i].wait & (1u << s)));
    }
 
-   /* This exact post-RA shape is the vkQuake update_lightmap use. */
-   assert(agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 26,
-                           AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
-   assert(len == 8 &&
-          !memcmp(bytes,
-                  (uint8_t[]){0xa7, 0x05, 0x54, 0x1a,
-                              0x03, 0x1a, 0x5c, 0x04},
-                  8));
+   /* Verify parity with AGX3B cbs (identical encoding except byte 0 opcode),
+    * all six scoreboard wait slots 0..5, all hints, and high sources >= 128. */
+   static const uint16_t regs[] = {0, 2, 24, 126, 128, 152, 190};
+   static const uint16_t waits[] = {0, 1, 2, 4, 8, 16, 32, 0x3f};
+   for (unsigned ri = 0; ri < sizeof(regs) / sizeof(regs[0]); ++ri) {
+      const uint16_t src = regs[ri];
+      const uint16_t dest = regs[(ri + 2) % (sizeof(regs) / sizeof(regs[0]))];
+      for (unsigned h = 0; h <= AGX3_ALU_HINT_CACHE; ++h) {
+         for (unsigned wi = 0; wi < sizeof(waits) / sizeof(waits[0]); ++wi) {
+            uint8_t cbs[AGX3_ALU_MAX_LENGTH], cbs_len;
+            assert(agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, dest, src,
+                                    (enum agx3_alu_hint)h, (ri & 1) != 0,
+                                    waits[wi], bytes, &len));
+            assert(agx3_alu_popcount(AGX_ISA_ENCODING_AGX3B, dest, src, false,
+                                     (enum agx3_alu_hint)h, (ri & 1) != 0,
+                                     waits[wi], cbs, &cbs_len));
+            assert(len == 8 && cbs_len == 8);
+            assert(bytes[0] == 0xa7 && cbs[0] == 0x27);
+            assert(!memcmp(bytes + 1, cbs + 1, 7));
+
+            uint64_t fields[AGX3_MAX_FIELDS] = {0};
+            assert(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_ft1,
+                               fields) >= 0);
+            assert(fields[2] == dest);
+            assert(fields[11] == (uint64_t)((ri & 1) != 0));
+            assert(fields[16] == src);
+            assert(fields[25] == (h == AGX3_ALU_HINT_CACHE));
+            assert(fields[27] == (h == AGX3_ALU_HINT_DISCARD));
+            for (unsigned s = 0; s < 6; ++s)
+               assert(fields[31 + s] == !!(waits[wi] & (1u << s)));
+            assert(fields[39] == 0 && fields[40] == 0 && fields[41] == 0);
+         }
+      }
+   }
 
    assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 27, 26,
                             AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
    assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 26,
                             AGX3_ALU_HINT_CACHE, true, 64, bytes, &len));
    assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 27,
+                            AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+   assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 192, 26,
+                            AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+   assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 192,
+                            AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+   assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 254,
                             AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
 }
 
@@ -867,16 +924,24 @@ test_band_identity_wait(void)
 {
    /* The r0 identity that retires scoreboard slots, waiting on slot 1. The
     * composer table's bit_and specimen spells the same instruction with f27,
-    * its first source's last use, set; the carrier keeps r0 live instead and
-    * keeps the specimen's slot-6 wait. */
+    * its first source's last use, and a slot-6 wait set; the carrier keeps r0
+    * live and waits only for the slots asked for. */
    static const uint8_t live[] = {0x0b, 0x01, 0x07, 0x01, 0x00,
-                                  0x20, 0x00, 0x80, 0x00, 0x00};
+                                  0x20, 0x00, 0x00, 0x00, 0x00};
    static const uint8_t dead[] = {0x0b, 0x01, 0x0f, 0x01, 0x00,
                                   0x20, 0x00, 0x80, 0x00, 0x00};
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    assert(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0, 1, bytes,
                                       &len));
    assert(len == sizeof(live) && !memcmp(bytes, live, sizeof(live)));
+   for (unsigned mask = 0; mask < 64; ++mask) {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      assert(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0, mask,
+                                         bytes, &len));
+      assert(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_bit_and, fields) >= 0);
+      for (unsigned i = 0; i < 6; ++i)
+         assert(fields[44 + i] == ((mask >> i) & 1));
+   }
 
    const uint16_t src[] = {0, 0};
    const enum agx3_alu_hint last_use[] = {
@@ -999,8 +1064,9 @@ check_minifloat_bits(bool multiply, unsigned dest, unsigned src, unsigned imm,
    static const unsigned wait_decode[8] = {0, 1, 2, 4, 8, 16, 32, 3};
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
    const bool encoded = multiply
-      ? agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, dest, src, imm,
-                               kill, wait, bytes, &len)
+      ? agx3_alu_fmul_minifloat_narrow(AGX_ISA_ENCODING_AGX3B, dest, src, imm,
+                                       false, false, false, false, kill, wait,
+                                       bytes, &len)
       : agx3_alu_fadd_minifloat(AGX_ISA_ENCODING_AGX3B, dest, src, imm,
                                false, kill, wait, bytes, &len);
    assert(encoded);
@@ -1024,6 +1090,31 @@ check_minifloat_bits(bool multiply, unsigned dest, unsigned src, unsigned imm,
    assert(((bits >> 15) & 1) && ((bits >> 39) & 1)); /* minifloat */
    assert(!(bits & ((UINT64_C(1) << 37) | (UINT64_C(1) << 38) |
                     (UINT64_C(1) << 41) | (UINT64_C(1) << 43))));
+}
+
+/* The long form of an unsaturated minifloat ADD or MUL. `saturated` is the
+ * encoding AGX3B already uses for the clamped operation on the same operands,
+ * so the two may differ only in f14, bit 57. */
+static void
+check_long_minifloat(enum agx3_mnemonic mn, const uint8_t *bytes, uint8_t len,
+                     const uint8_t *saturated, uint8_t saturated_len,
+                     unsigned dest, unsigned src, unsigned imm, bool src_abs,
+                     bool src_neg, enum agx3_alu_hint hint, unsigned wait)
+{
+   assert(len == (src_abs ? 12 : 8) && len == saturated_len);
+   for (unsigned i = 0; i < len; ++i)
+      assert((bytes[i] ^ saturated[i]) == (i == 7 ? 0x02 : 0));
+
+   uint64_t fields[AGX3_MAX_FIELDS] = {0};
+   assert(agx3_decode(&agx3b_table, bytes, len, mn, fields) >= 0);
+   assert(fields[2] == dest && fields[35] == src && fields[17] == imm);
+   assert(fields[10] == 2 && fields[14] == 0);
+   assert(fields[47] == src_abs && fields[48] == src_neg);
+   assert(fields[46] == (hint == AGX3_ALU_HINT_DISCARD));
+   assert(fields[44] == (hint == AGX3_ALU_HINT_CACHE));
+   const unsigned wait_field = mn == AGX3_MN_f32mul ? 80 : 52;
+   for (unsigned slot = 0; slot < 6; ++slot)
+      assert(fields[wait_field + slot] == ((wait >> slot) & 1));
 }
 
 static void
@@ -1116,9 +1207,27 @@ test_fadd_minifloat(void)
       len = 99;
       assert(agx3_alu_fadd_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 2, 0x20,
                                     false, AGX3_ALU_HINT_DISCARD, wait,
-                                    bytes, &len) == supported);
-      if (!supported)
-         assert(len == 99 && bytes[0] == 0xa5);
+                                    bytes, &len));
+      if (supported) {
+         assert(len == 6);
+         continue;
+      }
+      uint8_t sat[AGX3_ALU_MAX_LENGTH], sat_len = 0;
+      assert(agx3_alu_fadd_minifloat_mod(
+         AGX_ISA_ENCODING_AGX3B, 0, 2, 0x20, false, true,
+         AGX3_ALU_HINT_DISCARD, wait, sat, &sat_len));
+      check_long_minifloat(AGX3_MN_f32add, bytes, len, sat, sat_len, 0, 2,
+                           0x20, false, false, AGX3_ALU_HINT_DISCARD, wait);
+
+      /* The result cache hint survives the longer form. */
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      assert(agx3_alu_fadd_minifloat(AGX_ISA_ENCODING_AGX3B, 254, 128, 0xff,
+                                     true, AGX3_ALU_HINT_CACHE, wait, bytes,
+                                     &len) && len == 8);
+      assert(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_f32add, fields) >=
+             0);
+      assert(fields[2] == 254 && fields[35] == 128 && fields[17] == 0xff &&
+             fields[11] == 1 && fields[44] == 1 && fields[46] == 0);
    }
    /* Independently inspected AGX3c compact ADD retains these exact operand
     * and wait bits, while requiring its own dispatch/opcode fields. */
@@ -1176,10 +1285,10 @@ test_fmul_minifloat(void)
    };
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
    for (unsigned i = 0; i < sizeof(witness) / sizeof(witness[0]); ++i) {
-      assert(agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B,
-                                    witness[i].dest, witness[i].src,
-                                    witness[i].imm, witness[i].kill,
-                                    witness[i].wait, bytes, &len));
+      assert(agx3_alu_fmul_minifloat_narrow(
+         AGX_ISA_ENCODING_AGX3B, witness[i].dest, witness[i].src,
+         witness[i].imm, false, false, false, false, witness[i].kill,
+         witness[i].wait, bytes, &len));
       assert(len == 6 && !memcmp(bytes, witness[i].bytes, 6));
    }
    const unsigned waits[] = {0, 1, 2, 4, 8, 16, 32, 3};
@@ -1224,29 +1333,55 @@ test_fmul_minifloat(void)
       bool supported = wait == 0 || wait == 3 || !(wait & (wait - 1));
       memset(bytes, 0xa5, sizeof(bytes));
       len = 99;
-      assert(agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 2, 2, true,
-                                    wait, bytes, &len) == supported);
-      if (!supported)
-         assert(len == 99 && bytes[0] == 0xa5);
+      assert(agx3_alu_fmul_minifloat_narrow(
+         AGX_ISA_ENCODING_AGX3B, 0, 2, 2, false, false, false, false, true,
+         wait, bytes, &len));
+      if (supported) {
+         assert(len == 6);
+         continue;
+      }
+      uint8_t sat[AGX3_ALU_MAX_LENGTH], sat_len = 0;
+      assert(agx3_alu_fmul_minifloat_narrow(
+         AGX_ISA_ENCODING_AGX3B, 0, 2, 2, false, false, false, true,
+         AGX3_ALU_HINT_DISCARD, wait, sat, &sat_len));
+      check_long_minifloat(AGX3_MN_f32mul, bytes, len, sat, sat_len, 0, 2, 2,
+                           false, false, AGX3_ALU_HINT_DISCARD, wait);
+
+      /* So does the form that narrows into a half destination. */
+      uint8_t half[AGX3_ALU_MAX_LENGTH], half_len = 0;
+      assert(agx3_alu_fmul_minifloat_narrow(
+         AGX_ISA_ENCODING_AGX3B, 0, 2, 2, false, false, true, false,
+         AGX3_ALU_HINT_DISCARD, wait, half, &half_len));
+      assert(half_len == 8 && half[0] == (bytes[0] & ~0x08) &&
+             !memcmp(half + 1, bytes + 1, 7));
    }
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX2, 0, 0, 2, 0,
-                                  0, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 1, 0, 2, 0,
-                                  0, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 1, 2, 0,
-                                  0, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 256, 0, 2, 0,
-                                  0, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 256, 2, 0,
-                                  0, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 0, 256, 0,
-                                  0, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 0, 2, 0,
-                                  64, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 0, 2, 0,
-                                  0, NULL, &len));
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3B, 0, 0, 2, 0,
-                                  0, bytes, NULL));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX2, 0, 0, 2, false, false, false, false, 0,
+      0, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 1, 0, 2, false, false, false, false, 0,
+      0, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 0, 1, 2, false, false, false, false, 0,
+      0, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 256, 0, 2, false, false, false, false, 0,
+      0, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 0, 256, 2, false, false, false, false, 0,
+      0, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 0, 0, 256, false, false, false, false, 0,
+      0, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 0, 0, 2, false, false, false, false, 0,
+      64, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 0, 0, 2, false, false, false, false, 0,
+      0, NULL, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 0, 0, 2, false, false, false, false, 0,
+      0, bytes, NULL));
    puts("G17P fmul minifloat: 7 Apple witnesses, register/wait/liveness bits,"
         " all256 immediates, all65536 scaled pixel centres PASS");
 }
@@ -1254,26 +1389,32 @@ test_fmul_minifloat(void)
 static void
 test_fmul_minifloat_modifiers(void)
 {
-   unsigned rejected = 0;
+   /* |x| * k is one 12-byte multiply with f47. It is never the six-byte form
+    * with bit 33 set, which executes incorrectly on G17P. */
+   unsigned encoded = 0;
    for (unsigned imm = 0; imm <= UINT8_MAX; ++imm) {
       for (unsigned dest_cache = 0; dest_cache < 2; ++dest_cache) {
          for (unsigned hint = AGX3_ALU_HINT_NONE;
               hint <= AGX3_ALU_HINT_CACHE; ++hint) {
             for (unsigned wait = 0; wait < 64; ++wait) {
-               uint8_t absolute[AGX3_ALU_MAX_LENGTH];
-               uint8_t absolute_len = 0xa5;
-               memset(absolute, 0xa5, sizeof(absolute));
-               assert(!agx3_alu_fmul_minifloat_mod(
-                  AGX_ISA_ENCODING_AGX3B, 254, 128, imm, dest_cache,
-                  true, hint, wait, absolute, &absolute_len));
-               assert(absolute_len == 0xa5 && absolute[0] == 0xa5);
-               rejected++;
+               uint8_t absolute[AGX3_ALU_MAX_LENGTH], absolute_len = 0;
+               uint8_t sat[AGX3_ALU_MAX_LENGTH], sat_len = 0;
+               assert(agx3_alu_fmul_minifloat_narrow(
+                  AGX_ISA_ENCODING_AGX3B, 254, 128, imm, dest_cache, true,
+                  false, false, hint, wait, absolute, &absolute_len));
+               assert(agx3_alu_fmul_minifloat_narrow(
+                  AGX_ISA_ENCODING_AGX3B, 254, 128, imm, dest_cache, true,
+                  false, true, hint, wait, sat, &sat_len));
+               check_long_minifloat(AGX3_MN_f32mul, absolute, absolute_len,
+                                    sat, sat_len, 254, 128, imm, true, false,
+                                    hint, wait);
+               encoded++;
             }
          }
       }
    }
-   printf("G17P absolute minifloat FMUL: %u ungrounded fused encodings "
-          "rejected PASS\n", rejected);
+   printf("AGX3B absolute minifloat FMUL: %u encodings match the saturated "
+          "form apart from f14 PASS\n", encoded);
 }
 
 static void test_fmul_half_minifloat_to_f32(void)
@@ -1571,8 +1712,19 @@ test_modified_minifloat_add(void)
                                      false, true, 3, 0, out, &len));
    assert(!agx3_alu_fadd_minifloat_mod(AGX_ISA_ENCODING_AGX3B, 0, 0, 0x80,
                                      false, true, 0, 64, out, &len));
-   assert(!agx3_alu_fadd_minifloat_mod(AGX_ISA_ENCODING_AGX3B, 0, 0, 0x30,
-                                     true, false, 0, 63, out, &len));
+   for (unsigned wait = 0; wait < 64; ++wait) {
+      const bool compact = wait == 3 || !(wait & (wait - 1));
+      uint8_t sat[AGX3_ALU_MAX_LENGTH], sat_len = 0;
+      assert(agx3_alu_fadd_minifloat_mod(AGX_ISA_ENCODING_AGX3B, 4, 6, 0x30,
+                                         true, false, 0, wait, out, &len));
+      assert(agx3_alu_fadd_minifloat_mod(AGX_ISA_ENCODING_AGX3B, 4, 6, 0x30,
+                                         true, true, 0, wait, sat, &sat_len));
+      if (compact)
+         assert(len == 6);
+      else
+         check_long_minifloat(AGX3_MN_f32add, out, len, sat, sat_len, 4, 6,
+                              0x30, false, true, AGX3_ALU_HINT_NONE, wait);
+   }
    printf("Modified minifloat add:14 native witnesses +%u regular and %u "
           "absolute physical forms passed\n", shapes, abs_shapes);
 }
@@ -2554,9 +2706,21 @@ test_native_fma_minifloat(void)
             AGX_ISA_ENCODING_AGX3B, negative_addend[i].dest,
             negative_addend[i].src, negative_addend[i].immediate,
             negative_addend[i].addend, true, false, negative_addend[i].src_hint,
-            negative_addend[i].addend_hint, false, 0, out, &len));
+            negative_addend[i].addend_hint, false, 0x20, out, &len));
          exact(out, len, negative_addend[i].bytes);
       }
+      /* Those specimens wait on slot 6 for their loads. Without a producer
+       * the same form waits on nothing: only the final byte's top bits
+       * change, as in G17G's own fma(x, 0.5, -y) without a wait above. */
+      uint8_t out[16], len;
+      assert(agx3_alu_fma_minifloat_mod(
+         AGX_ISA_ENCODING_AGX3B, 0, 0, 64, 2, true, false,
+         AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_DISCARD, false, 0, out, &len));
+      exact(out, len, "09010ec191020202");
+      assert(agx3_alu_fma_minifloat_mod(
+         AGX_ISA_ENCODING_AGX3B, 0, 0, 224, 2, false, true,
+         AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_DISCARD, false, 0, out, &len));
+      exact(out, len, "09011ee1820202020002");
    }
    {const uint8_t native[]={0x49,0x11,0x2e,0xc1,0x81,0x08,0x02,0x42};uint8_t out[16],len;
     assert(agx3_alu_fma_minifloat(AGX_ISA_ENCODING_AGX3B,8,16,64,8,1,1,1,2,out,&len));
@@ -2751,7 +2915,7 @@ static void test_native_u16_arithmetic(void)
  * is stored once or read again, whose input is dead, cached or retained, and
  * which wait on slots 1, 2 and 6. */
 static void
-test_native_bit_not16(void)
+test_native_bit_not(void)
 {
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    const enum agx3_alu_hint D = AGX3_ALU_HINT_DISCARD;
@@ -2780,16 +2944,31 @@ test_native_bit_not16(void)
       {2, 2, D, false, 1u << 1, "13020e00014800000000"},
    };
    for (unsigned i = 0; i < sizeof(witnesses) / sizeof(witnesses[0]); ++i) {
-      assert(agx3_alu_bit_not_reg16(AGX_ISA_ENCODING_AGX3B, witnesses[i].dest,
-                                    witnesses[i].src, witnesses[i].hint,
-                                    witnesses[i].dest_cache,
-                                    witnesses[i].wait, bytes, &len));
+      assert(agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3B, witnesses[i].dest,
+                              witnesses[i].src, false, witnesses[i].hint,
+                              witnesses[i].dest_cache, witnesses[i].wait, bytes,
+                              &len));
       exact(bytes, len, witnesses[i].expected);
    }
-   assert(!agx3_alu_bit_not_reg16(AGX_ISA_ENCODING_AGX3B, 2, 2, D, false,
-                                  1u << 6, bytes, &len));
-   assert(!agx3_alu_bit_not_reg16(AGX_ISA_ENCODING_AGX3C, 0, 0, N, false, 0,
-                                  bytes, &len));
+   assert(!agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3B, 2, 2, false, D, false,
+                            1u << 6, bytes, &len));
+   assert(!agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3C, 0, 0, false, N, false, 0,
+                            bytes, &len));
+
+   /* `~uint`: of a loaded value (slot 6) and of a system value (slot 1). The
+    * last word is the selector's form without its slot-6 wait. */
+   assert(agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3B, 0, 0, true, D, false,
+                           1u << 5, bytes, &len));
+   exact(bytes, len, "0b010e00010800800000");
+   assert(agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3B, 0, 2, true, N, false,
+                           1u << 0, bytes, &len));
+   exact(bytes, len, "0b030600012800000000");
+   assert(agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3B, 0, 0, true, N, true, 0,
+                           bytes, &len));
+   exact(bytes, len, "0b012600010800000000");
+   for (unsigned odd = 0; odd < 2; ++odd)
+      assert(!agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3B, odd, !odd, true, N,
+                               false, 0, bytes, &len));
 }
 
 /* applegpu_g17p `short(a - b)` and `short(-a)` with dead, cached and retained
@@ -5268,15 +5447,22 @@ static void test_native_half_compare_select(void)
       AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_CACHE,
       AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_DISCARD,
    };
-   /* The native vector starts with 0x0a because it writes odd half 1 while
-    * caching the result. Field12 carries cache; byte0 bit3 remains the low
-    * destination bit. */
+   /* The native Apple vectors wait on slot 6 (wait_mask = 32, g451 = 0xc000
+    * in word3[13:15]); wait_mask = 0 clears g451 to 0x0000 instead of stalling
+    * on slot 6. Byte0 bit3 remains field3's low destination bit and field12
+    * carries destination cache. */
    assert(agx3_alu_fcmp_select_half(AGX_ISA_ENCODING_AGX3B, 1, src,
-                                    cached, 1, true, 0, bytes, &len));
+                                    cached, 1, true, 32, bytes, &len));
    exact(bytes, len, "0a822582028413c08005");
    assert(agx3_alu_fcmp_select_half(AGX_ISA_ENCODING_AGX3B, 0, src,
-                                    cached, 1, true, 0, bytes, &len));
+                                    cached, 1, true, 32, bytes, &len));
    exact(bytes, len, "02822582028413c08005");
+   assert(agx3_alu_fcmp_select_half(AGX_ISA_ENCODING_AGX3B, 1, src,
+                                    cached, 1, true, 0, bytes, &len));
+   exact(bytes, len, "0a822582028413008005");
+   assert(agx3_alu_fcmp_select_half(AGX_ISA_ENCODING_AGX3B, 0, src,
+                                    cached, 1, true, 0, bytes, &len));
+   exact(bytes, len, "02822582028413008005");
 
    const uint16_t dead_src[] = {0, 1, 2, 3};
    const enum agx3_alu_hint dead[] = {
@@ -5284,8 +5470,23 @@ static void test_native_half_compare_select(void)
       AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_DISCARD,
    };
    assert(agx3_alu_fcmp_select_half(AGX_ISA_ENCODING_AGX3B, 0, dead_src,
-                                    dead, 1, false, 0, bytes, &len));
+                                    dead, 1, false, 32, bytes, &len));
    exact(bytes, len, "02001d00820213c08003");
+   assert(agx3_alu_fcmp_select_half(AGX_ISA_ENCODING_AGX3B, 0, dead_src,
+                                    dead, 1, false, 0, bytes, &len));
+   exact(bytes, len, "02001d00820213008003");
+
+   /* Full 6-bit scoreboard waits (single-slot and multi-slot) encode natively
+    * with distinct, non-aliasing encodings across all 64 wait masks. */
+   for (unsigned w = 1; w < 64; ++w) {
+      uint8_t wb[AGX3_ALU_MAX_LENGTH], wlen = 0;
+      assert(agx3_alu_fcmp_select_half(AGX_ISA_ENCODING_AGX3B, 0, dead_src,
+                                       dead, 1, false, w, wb, &wlen));
+      const bool compact = (w == 1 || w == 2 || w == 3 || w == 4 || w == 8 ||
+                            w == 16 || w == 32);
+      assert(wlen == (compact ? 10 : 14));
+      assert(wlen != len || memcmp(wb, bytes, len) != 0);
+   }
 
    /* Reject unwitnessed shapes without touching the caller's storage. */
    for (unsigned bad = 0; bad < 7; ++bad) {
@@ -5302,7 +5503,7 @@ static void test_native_half_compare_select(void)
       if (bad == 3) bad_src[3] = 256;
       if (bad == 4) bad_hints[2] = 3;
       if (bad == 5) cond = 4;
-      if (bad == 6) wait = 1;
+      if (bad == 6) wait = 0x40;
       memset(bytes, 0xa5, sizeof(bytes));
       len = 0xa5;
       assert(!agx3_alu_fcmp_select_half(enc, dest, bad_src, bad_hints,
@@ -5311,7 +5512,7 @@ static void test_native_half_compare_select(void)
       for (unsigned i = 0; i < sizeof(bytes); ++i)
          assert(bytes[i] == 0xa5);
    }
-   puts("Native scalar half comparison/select: two exact Apple vectors and fail-closed cases PASS");
+   puts("Native scalar half comparison/select: two exact Apple vectors, 6-bit waits, and fail-closed cases PASS");
 }
 
 static void test_native_half_max(void)
@@ -5450,10 +5651,20 @@ static void test_native_f32_minmax(void)
                              bytes, &len));
    assert(!agx3_alu_fmax_f32(AGX_ISA_ENCODING_AGX3B, 256, rr, none, false, 0,
                              bytes, &len));
-   assert(!agx3_alu_fmax_f32(AGX_ISA_ENCODING_AGX3B, 2, rr, none, false, 33,
+   /* Multi-slot waits encode on 14-byte ep28..35 (or compact g451 for slots
+    * 1+2); out-of-range wait bits (> 6 slots) remain rejected. */
+   assert(agx3_alu_fmax_f32(AGX_ISA_ENCODING_AGX3B, 2, rr, none, false, 33,
+                            bytes, &len) && len == 14);
+   assert(!agx3_alu_fmax_f32(AGX_ISA_ENCODING_AGX3B, 2, rr, none, false, 0x40,
                              bytes, &len));
+   assert(agx3_alu_fmax_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x00,
+                                AGX3_ALU_HINT_NONE, false, 3, bytes, &len) &&
+          len == 6);
+   assert(agx3_alu_fmax_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x00,
+                                AGX3_ALU_HINT_NONE, false, 5, bytes, &len) &&
+          len == 14);
    assert(!agx3_alu_fmax_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x00,
-                                 AGX3_ALU_HINT_NONE, false, 3, bytes, &len));
+                                 AGX3_ALU_HINT_NONE, false, 0x40, bytes, &len));
    puts("Native f32 minimum/maximum: exact Apple register, minifloat and "
         "lifetime vectors plus fail-closed bounds PASS");
 }
@@ -5562,8 +5773,14 @@ static void test_native_f32_minifloat_select(void)
                                         10, hints, 3, false, 0, bytes, &len));
    assert(!agx3_alu_fcmp_select_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, 6,
                                         10, hints, 7, false, 0, bytes, &len));
+   assert(agx3_alu_fcmp_select_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, 6,
+                                       10, hints, 1, false, 3, bytes, &len) &&
+          len == 10);
+   assert(agx3_alu_fcmp_select_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, 6,
+                                       10, hints, 1, false, 5, bytes, &len) &&
+          len == 14);
    assert(!agx3_alu_fcmp_select_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, 6,
-                                        10, hints, 1, false, 3, bytes, &len));
+                                        10, hints, 1, false, 0x40, bytes, &len));
    assert(!agx3_alu_fcmp_select_f32_imm(AGX_ISA_ENCODING_AGX3B, 3, 2, 0x20, false, 6,
                                         10, hints, 1, false, 0, bytes, &len));
    const enum agx3_alu_hint bad[4] = {
@@ -5572,9 +5789,15 @@ static void test_native_f32_minifloat_select(void)
    };
    assert(!agx3_alu_fcmp_select_f32_imm(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, 6,
                                         10, bad, 1, false, 0, bytes, &len));
+   assert(agx3_alu_fcmp_select_f32_imm(
+      AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, true, 6, 10,
+      absolute_hints, 1, false, 1, bytes, &len) && len == 14);
+   assert(agx3_alu_fcmp_select_f32_imm(
+      AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, true, 6, 10,
+      absolute_hints, 1, false, 0x3f, bytes, &len) && len == 14);
    assert(!agx3_alu_fcmp_select_f32_imm(
       AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, true, 6, 10,
-      absolute_hints, 1, false, 1, bytes, &len));
+      absolute_hints, 1, false, 0x40, bytes, &len));
    assert(agx3_alu_fcmp_select_f32_imm(
       AGX_ISA_ENCODING_AGX3B, 254, 252, 0xff, true, 250, 248,
       absolute_hints, 1, true, 0, bytes, &len));
@@ -6340,14 +6563,15 @@ test_gpu1_minifloat_scale(void)
    };
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    for (unsigned i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
-      assert(agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3C,
+      assert(agx3_alu_fmul_minifloat_narrow(AGX_ISA_ENCODING_AGX3C,
          vectors[i].dest, vectors[i].src, vectors[i].immediate,
+         false, false, false, false,
          vectors[i].discard ? AGX3_ALU_HINT_DISCARD : AGX3_ALU_HINT_NONE,
          vectors[i].wait, bytes, &len));
       assert(len == vectors[i].length && !memcmp(bytes, vectors[i].bytes, len));
    }
-   assert(!agx3_alu_fmul_minifloat(AGX_ISA_ENCODING_AGX3C, 0, 0, 32,
-      AGX3_ALU_HINT_DISCARD, 256, bytes, &len));
+   assert(!agx3_alu_fmul_minifloat_narrow(AGX_ISA_ENCODING_AGX3C, 0, 0, 32,
+      false, false, false, false, AGX3_ALU_HINT_DISCARD, 256, bytes, &len));
 }
 
 
@@ -6473,6 +6697,28 @@ test_native_sqrt_step_negation(void)
    assert(!agx3_alu_sqrt_step_source_modifiers(
       AGX_ISA_ENCODING_AGX3B, 4, 0, AGX3_ALU_HINT_CACHE, true, 0x40,
       false, true, bytes, &len));
+
+   /* AGX3C encodes all eight scoreboard wait slots (f35..f42) and the full
+    * 256-half register file directly on f32sqrtstep. */
+   const uint16_t m5_waits[] = {0u, 1u, 0x20u, 0x40u, 0x80u, 0xa5u, 0xffu};
+   for (unsigned wi = 0; wi < sizeof(m5_waits) / sizeof(m5_waits[0]); ++wi) {
+      for (unsigned mod = 0; mod < 4; ++mod) {
+         assert(agx3_alu_sqrt_step_source_modifiers(
+            AGX_ISA_ENCODING_AGX3C, 254, 252, AGX3_ALU_HINT_CACHE, true,
+            m5_waits[wi], (mod & 1u) != 0, (mod & 2u) != 0, bytes, &len));
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         assert(agx3_decode(&agx3c_table, bytes, len, AGX3_MN_f32sqrtstep,
+                            f) >= 0);
+         assert(f[2] == 254 && f[18] == 252 && f[11] == 1 && f[27] == 1);
+         assert(f[30] == (mod & 1u) && f[31] == ((mod >> 1) & 1u));
+         assert(f[33] == 3 && f[34] == 68);
+         for (unsigned s = 0; s < 8; ++s)
+            assert(f[35 + s] == ((m5_waits[wi] >> s) & 1u));
+      }
+   }
+   assert(!agx3_alu_sqrt_step_source_modifiers(
+      AGX_ISA_ENCODING_AGX3C, 4, 0, AGX3_ALU_HINT_CACHE, true, 0x100,
+      false, false, bytes, &len));
 }
 
 static void
@@ -6480,16 +6726,11 @@ test_native_fmul_minifloat_narrow(void)
 {
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
 
-   /* 32-bit destination: the control, and byte-identical to what the
-    * unmodified entry point already emitted. */
+   /* 32-bit destination: the control. */
    static const uint8_t wide[] = {0x19, 0xa1, 0x15, 0x03, 0x80, 0xc0};
    assert(agx3_alu_fmul_minifloat_narrow(
       AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, false, false, false,
       AGX3_ALU_HINT_DISCARD, 1u << 5, bytes, &len));
-   assert(len == sizeof(wide) && !memcmp(bytes, wide, len));
-   assert(agx3_alu_fmul_minifloat_mod(AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20,
-                                      false, false, AGX3_ALU_HINT_DISCARD,
-                                      1u << 5, bytes, &len));
    assert(len == sizeof(wide) && !memcmp(bytes, wide, len));
 
    /* Half destination: one field different. */
@@ -6514,13 +6755,14 @@ test_native_fmul_minifloat_narrow(void)
       AGX_ISA_ENCODING_AGX3B, 3, 2, 0x20, false, false, false, false,
       AGX3_ALU_HINT_DISCARD, 1u << 5, bytes, &len));
 
-   /* Neither destination width has a grounded fused ABS form. */
+   /* ABS takes the 12-byte form for a 32-bit destination and is refused for a
+    * half one. */
    assert(!agx3_alu_fmul_minifloat_narrow(
       AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, true, true, false,
       AGX3_ALU_HINT_DISCARD, 1u << 5, bytes, &len));
-   assert(!agx3_alu_fmul_minifloat_narrow(
+   assert(agx3_alu_fmul_minifloat_narrow(
       AGX_ISA_ENCODING_AGX3B, 2, 2, 0x20, false, true, false, false,
-      AGX3_ALU_HINT_DISCARD, 1u << 5, bytes, &len));
+      AGX3_ALU_HINT_DISCARD, 1u << 5, bytes, &len) && len == 12);
 
    /* Apple applegpu_g17g: half4(float4_input * 0.5f). The first operation
     * waits for its load; later channels narrow directly to even/odd halves. */
@@ -7037,7 +7279,6 @@ static void test_native_fmax_abs(void)
 static void
 test_agx3b_unary_float_uniform(void)
 {
-   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
    struct op_spec {
       enum agx3b_unary_float_op op;
       enum agx3_mnemonic mn;
@@ -7062,127 +7303,343 @@ test_agx3b_unary_float_uniform(void)
       {AGX3B_UNARY_SINC, AGX3_MN_f32sinc, -1, false, false, false, false, false, false},
    };
 
-   const uint16_t f32_dests[] = {0, 2, 190};
-   const uint16_t f16_dests[] = {0, 1, 191};
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C,
+   };
    const uint16_t f32_uniforms[] = {0, 2, 254, 256, 300, 510};
    const uint16_t f16_uniforms[] = {0, 1, 255, 256, 307, 511};
 
-   for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
-      const struct op_spec *s = &ops[i];
-      const uint16_t wait_base = s->is_rcp ? 49 : 35;
+   for (unsigned ei = 0; ei < 2; ++ei) {
+      const enum agx_isa_encoding enc = encs[ei];
+      const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+      const agx3_table *tbl = m5 ? &agx3c_table : &agx3b_table;
+      const unsigned slots = m5 ? 8u : 6u;
+      const uint16_t max_dest = m5 ? 256u : 192u;
+      const uint16_t f32_dests[] = {0, 2, (uint16_t)(max_dest - 2)};
+      const uint16_t f16_dests[] = {0, 1, (uint16_t)(max_dest - 1)};
 
-      /* Full 6-bit wait mask sweep (0x00..0x3f) on low & high-bank f32 uniforms. */
-      for (uint16_t wait = 0; wait < 64; ++wait) {
-         uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-         uint8_t len = 0;
-         uint64_t fields[AGX3_MAX_FIELDS];
-         const uint16_t u = (wait & 1) ? 510 : 0;
-         const bool abs_m = (wait & 2) != 0;
-         const bool neg_m = (wait & 4) != 0;
-         const bool cache = (wait & 8) != 0;
-         assert(agx3b_alu_unary_uniform(enc, s->op, 2, u, false, false, abs_m,
-                                        neg_m, cache, wait, bytes, &len));
-         assert(len == 10);
-         assert(agx3_decode(&agx3b_table, bytes, len, s->mn, fields) >= 0);
-         assert(fields[9] == 2 && fields[10] == 2 && fields[2] == 2);
-         assert(fields[11] == (uint64_t)cache);
-         assert(fields[25] == 3 && fields[26] == 2 && fields[19] == u);
-         assert(fields[27] == 0 && fields[29] == 0);
-         assert(fields[30] == (uint64_t)abs_m && fields[31] == (uint64_t)neg_m);
-         assert(fields[14] == 0);
-         if (s->rint_mode >= 0)
-            assert(fields[43] == (uint64_t)s->rint_mode);
-         else if (s->is_rcp)
-            assert(fields[43] == 2);
-         for (unsigned bit = 0; bit < 6; ++bit)
-            assert(fields[wait_base + bit] == ((wait >> bit) & 1u));
-      }
+      for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+         const struct op_spec *s = &ops[i];
+         const uint16_t wait_base = s->is_rcp ? 49 : 35;
 
-      /* 32-bit dest/src matrix with modifiers and boundaries. */
-      for (unsigned di = 0; di < sizeof(f32_dests) / sizeof(f32_dests[0]); ++di) {
-         for (unsigned ui = 0; ui < sizeof(f32_uniforms) / sizeof(f32_uniforms[0]); ++ui) {
-            for (unsigned m = 0; m < 4; ++m) {
-               uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-               uint8_t len = 0;
-               uint64_t fields[AGX3_MAX_FIELDS];
-               const bool abs_m = (m & 1) != 0;
-               const bool neg_m = (m & 2) != 0;
-               assert(agx3b_alu_unary_uniform(enc, s->op, f32_dests[di],
-                                              f32_uniforms[ui], false, false,
-                                              abs_m, neg_m, true, 0x25, bytes,
-                                              &len));
-               assert(len == 10);
-               assert(agx3_decode(&agx3b_table, bytes, len, s->mn, fields) >= 0);
-               assert(fields[2] == f32_dests[di] && fields[10] == 2);
-               assert(fields[25] == 3 && fields[26] == 2 &&
-                      fields[19] == f32_uniforms[ui]);
-               assert(fields[30] == (uint64_t)abs_m &&
-                      fields[31] == (uint64_t)neg_m);
-            }
+         /* Full wait mask sweep on low & high-bank f32 uniforms. */
+         for (uint16_t wait = 0; wait < (1u << slots); ++wait) {
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+            uint8_t len = 0;
+            uint64_t fields[AGX3_MAX_FIELDS];
+            const uint16_t u = (wait & 1) ? 510 : 0;
+            const bool abs_m = (wait & 2) != 0;
+            const bool neg_m = (wait & 4) != 0;
+            const bool cache = (wait & 8) != 0;
+            assert(agx3b_alu_unary_uniform(enc, s->op, 2, u, false, false,
+                                           abs_m, neg_m, cache, wait, bytes,
+                                           &len));
+            assert(len == 10);
+            assert(agx3_decode(tbl, bytes, len, s->mn, fields) >= 0);
+            assert(fields[9] == 2 && fields[10] == 2 && fields[2] == 2);
+            assert(fields[11] == (uint64_t)cache);
+            assert(fields[25] == 3 && fields[26] == 2 && fields[19] == u);
+            assert(fields[27] == 0 && fields[29] == 0);
+            assert(fields[30] == (uint64_t)abs_m &&
+                   fields[31] == (uint64_t)neg_m);
+            assert(fields[14] == 0);
+            if (s->rint_mode >= 0)
+               assert(fields[43] == (uint64_t)s->rint_mode);
+            else if (s->is_rcp)
+               assert(fields[43] == 2);
+            for (unsigned bit = 0; bit < slots; ++bit)
+               assert(fields[wait_base + bit] == ((wait >> bit) & 1u));
          }
-      }
 
-      /* 16-bit and mixed-width verification matching per-op contract. */
-      for (unsigned dh = 0; dh < 2; ++dh) {
-         for (unsigned sh = 0; sh < 2; ++sh) {
-            if (!dh && !sh)
-               continue;
-            const bool width_ok =
-               (dh && sh && s->allow_h16_same) ||
-               (!dh && sh && s->allow_f32_from_h16) ||
-               (dh && !sh && s->allow_mixed);
-            const uint16_t d = dh ? f16_dests[2] : f32_dests[2];
-            const uint16_t u = sh ? f16_uniforms[5] : f32_uniforms[5];
-            for (unsigned m = 0; m < 4; ++m) {
-               const bool abs_m = (m & 1) != 0;
-               const bool neg_m = (m & 2) != 0;
-               const bool mod_ok = !sh || ((!abs_m || s->allow_h16_abs) &&
-                                           (!neg_m || s->allow_h16_neg));
-               uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-               uint8_t len = 0;
-               uint64_t fields[AGX3_MAX_FIELDS];
-               const bool ok = agx3b_alu_unary_uniform(
-                  enc, s->op, d, u, dh != 0, sh != 0, abs_m, neg_m, false,
-                  0x3f, bytes, &len);
-               assert(ok == (width_ok && mod_ok));
-               if (ok) {
+         /* 32-bit dest/src matrix with modifiers and boundaries. */
+         for (unsigned di = 0; di < sizeof(f32_dests) / sizeof(f32_dests[0]); ++di) {
+            for (unsigned ui = 0; ui < sizeof(f32_uniforms) / sizeof(f32_uniforms[0]); ++ui) {
+               for (unsigned m = 0; m < 4; ++m) {
+                  uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+                  uint8_t len = 0;
+                  uint64_t fields[AGX3_MAX_FIELDS];
+                  const bool abs_m = (m & 1) != 0;
+                  const bool neg_m = (m & 2) != 0;
+                  const uint16_t wait = m5 ? 0xa5 : 0x25;
+                  assert(agx3b_alu_unary_uniform(enc, s->op, f32_dests[di],
+                                                 f32_uniforms[ui], false, false,
+                                                 abs_m, neg_m, true, wait,
+                                                 bytes, &len));
                   assert(len == 10);
-                  assert(agx3_decode(&agx3b_table, bytes, len, s->mn, fields) >= 0);
-                  assert(fields[2] == d && fields[10] == (dh ? 1u : 2u));
-                  assert(fields[25] == 3 && fields[26] == (sh ? 1u : 2u) &&
-                         fields[19] == u);
+                  assert(agx3_decode(tbl, bytes, len, s->mn, fields) >= 0);
+                  assert(fields[2] == f32_dests[di] && fields[10] == 2);
+                  assert(fields[25] == 3 && fields[26] == 2 &&
+                         fields[19] == f32_uniforms[ui]);
                   assert(fields[30] == (uint64_t)abs_m &&
                          fields[31] == (uint64_t)neg_m);
                }
             }
          }
-      }
 
-      /* Fail-closed checks: encodings, bounds, alignment, wait mask. */
-      uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-      uint8_t len = 0;
-      assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX3C, s->op, 0, 0,
-                                      false, false, false, false, false, 0,
-                                      bytes, &len));
-      assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX3D, s->op, 0, 0,
-                                      false, false, false, false, false, 0,
-                                      bytes, &len));
-      assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX2, s->op, 0, 0,
-                                      false, false, false, false, false, 0,
-                                      bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 192, 0, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 1, 0, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 1, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 511, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 512, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 0, false, false, false,
-                                      false, false, 0x40, bytes, &len));
+         /* 16-bit and mixed-width verification matching per-op contract. */
+         for (unsigned dh = 0; dh < 2; ++dh) {
+            for (unsigned sh = 0; sh < 2; ++sh) {
+               if (!dh && !sh)
+                  continue;
+               const bool width_ok =
+                  (dh && sh && s->allow_h16_same) ||
+                  (!dh && sh && s->allow_f32_from_h16) ||
+                  (dh && !sh && s->allow_mixed);
+               const uint16_t d = dh ? f16_dests[2] : f32_dests[2];
+               const uint16_t u = sh ? f16_uniforms[5] : f32_uniforms[5];
+               for (unsigned m = 0; m < 4; ++m) {
+                  const bool abs_m = (m & 1) != 0;
+                  const bool neg_m = (m & 2) != 0;
+                  const bool mod_ok = !sh || ((!abs_m || s->allow_h16_abs) &&
+                                              (!neg_m || s->allow_h16_neg));
+                  uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+                  uint8_t len = 0;
+                  uint64_t fields[AGX3_MAX_FIELDS];
+                  const uint16_t wait = m5 ? 0xff : 0x3f;
+                  const bool ok = agx3b_alu_unary_uniform(
+                     enc, s->op, d, u, dh != 0, sh != 0, abs_m, neg_m, false,
+                     wait, bytes, &len);
+                  assert(ok == (width_ok && mod_ok));
+                  if (ok) {
+                     assert(len == 10);
+                     assert(agx3_decode(tbl, bytes, len, s->mn, fields) >= 0);
+                     assert(fields[2] == d && fields[10] == (dh ? 1u : 2u));
+                     assert(fields[25] == 3 && fields[26] == (sh ? 1u : 2u) &&
+                            fields[19] == u);
+                     assert(fields[30] == (uint64_t)abs_m &&
+                            fields[31] == (uint64_t)neg_m);
+                  }
+               }
+            }
+         }
+
+         /* Fail-closed checks: encodings, bounds, alignment, wait mask. */
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+         uint8_t len = 0;
+         assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX3D, s->op, 0, 0,
+                                         false, false, false, false, false, 0,
+                                         bytes, &len));
+         assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX2, s->op, 0, 0,
+                                         false, false, false, false, false, 0,
+                                         bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, max_dest, 0, false, false,
+                                         false, false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 1, 0, false, false, false,
+                                         false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 1, false, false, false,
+                                         false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 511, false, false,
+                                         false, false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 512, false, false,
+                                         false, false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 0, false, false, false,
+                                         false, false, (uint16_t)(1u << slots),
+                                         bytes, &len));
+      }
    }
+}
+
+static void
+test_bit_complement_imm(void)
+{
+   const struct {
+      unsigned tt;
+      enum agx3_mnemonic mn;
+   } ops[] = {
+      {0x2u, AGX3_MN_bit_andc},
+      {0xbu, AGX3_MN_bit_orc},
+      {0x9u, AGX3_MN_bit_xnor},
+   };
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   const uint8_t imms[] = {0u, 1u, 3u, 31u, 127u, 128u, 254u, 255u};
+
+   for (size_t ei = 0; ei < sizeof(encs) / sizeof(encs[0]); ++ei) {
+      const enum agx_isa_encoding enc = encs[ei];
+      const agx3_table *tab =
+         enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table : &agx3c_table;
+      const unsigned max_slots = enc == AGX_ISA_ENCODING_AGX3B ? 6u : 8u;
+      const uint16_t wait = enc == AGX_ISA_ENCODING_AGX3B ? 0x25u : 0x85u;
+
+      for (size_t oi = 0; oi < sizeof(ops) / sizeof(ops[0]); ++oi) {
+         for (int narrow = 0; narrow <= 1; ++narrow) {
+            const uint16_t dest = narrow ? 131u : 132u;
+            const uint16_t src = narrow ? 145u : 146u;
+            for (size_t ii = 0; ii < sizeof(imms) / sizeof(imms[0]); ++ii) {
+               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+               assert(agx3_alu_bit_complement_imm(
+                  enc, ops[oi].tt, narrow != 0, dest, src, imms[ii],
+                  AGX3_ALU_HINT_DISCARD, true, wait, bytes, &len));
+               assert(len == 10u);
+
+               uint64_t f[AGX3_MAX_FIELDS] = {0};
+               int32_t form = agx3_decode(tab, bytes, len, ops[oi].mn, f);
+               assert(form >= 0);
+               assert(f[2] == dest);
+               assert(f[10] == (narrow ? 1u : 2u));
+               assert(f[11] == 1u);
+               assert(f[16] == src);
+               assert(f[24] == (narrow ? 1u : 2u));
+               assert(f[27] == 1u);
+               assert(f[29] == imms[ii]);
+               assert(f[37] == 1u);
+               assert(f[38] == 2u);
+               for (unsigned s = 0; s < max_slots; ++s)
+                  assert(f[44 + s] == (uint64_t)!!(wait & (1u << s)));
+            }
+         }
+         /* Invalid truth tables, unaligned 32-bit regs, and OOB wait slots fail closed. */
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+         assert(!agx3_alu_bit_complement_imm(enc, 0x8u, false, 0, 2, 1,
+                                             AGX3_ALU_HINT_NONE, false, 0,
+                                             bytes, &len));
+         assert(!agx3_alu_bit_complement_imm(enc, ops[oi].tt, false, 1, 2, 1,
+                                             AGX3_ALU_HINT_NONE, false, 0,
+                                             bytes, &len));
+         assert(!agx3_alu_bit_complement_imm(enc, ops[oi].tt, false, 0, 3, 1,
+                                             AGX3_ALU_HINT_NONE, false, 0,
+                                             bytes, &len));
+         assert(!agx3_alu_bit_complement_imm(
+            enc, ops[oi].tt, false, 0, 2, 1, AGX3_ALU_HINT_NONE, false,
+            (uint16_t)(1u << max_slots), bytes, &len));
+      }
+   }
+}
+
+static void test_agx3b_fsel_minifloat_and_6bit_waits(void)
+{
+   /* 1. AGX3B minifloat_select selects the shifted f0=1 block (ep22/ep30) so
+    *    sel0=0x30 (minifloat 1.0f) encodes distinctly from integer 48 (f0=0,
+    *    ep27/ep35), including with reg, uniform, minifloat-comparand, 16-bit
+    *    comparand, abs/neg, and 6-bit waits. */
+   struct agx3_fsel_desc d_mf = {
+      .dest = 2,
+      .cmp0 = 4,
+      .cmp1 = 6,
+      .sel0_kind = AGX3_FSEL_SEL_IMMEDIATE,
+      .sel1_kind = AGX3_FSEL_SEL_REGISTER,
+      .sel0 = 0x30,
+      .sel1 = 8,
+      .minifloat_select = true,
+      .condition = 1,
+      .wait_mask = 0,
+   };
+   struct agx3_fsel_desc d_int = d_mf;
+   d_int.minifloat_select = false;
+   uint8_t b_mf[AGX3_ALU_MAX_LENGTH], b_int[AGX3_ALU_MAX_LENGTH];
+   uint8_t l_mf = 0, l_int = 0;
+   assert(agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &d_mf, b_mf, &l_mf));
+   assert(agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &d_int, b_int, &l_int));
+   assert(l_mf == 10 && l_int == 10);
+   assert(memcmp(b_mf, b_int, 10) != 0);
+
+   /* Minifloat select paired with a 32-bit uniform select partner, a minifloat
+    * comparand, a 16-bit comparand, and abs/neg + multi-slot waits. */
+   struct agx3_fsel_desc d_uni = d_mf;
+   d_uni.sel1_kind = AGX3_FSEL_SEL_UNIFORM;
+   d_uni.sel1 = 12;
+   d_uni.wait_mask = 0x25;
+   assert(agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &d_uni, b_mf, &l_mf));
+   assert(l_mf == 14);
+
+   struct agx3_fsel_desc d_cmp_imm = d_mf;
+   d_cmp_imm.cmp1_is_immediate = true;
+   d_cmp_imm.cmp1 = 0x38;
+   d_cmp_imm.wait_mask = 0x03;
+   assert(agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &d_cmp_imm, b_mf, &l_mf));
+   assert(l_mf == 10);
+
+   struct agx3_fsel_desc d_cmp16 = d_mf;
+   d_cmp16.cmp0_16 = true;
+   d_cmp16.cmp0 = 5;
+   d_cmp16.cmp1_abs = true;
+   d_cmp16.cmp1_neg = true;
+   d_cmp16.wait_mask = 0x3f;
+   assert(agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &d_cmp16, b_mf, &l_mf));
+   assert(l_mf == 14);
+
+   /* Fail-closed guards for AGX3B minifloat_select and uniform comparand +
+    * non-zero immediate select. */
+   struct agx3_fsel_desc bad = d_mf;
+   bad.dest_16 = bad.sel_16 = true;
+   assert(!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &bad, b_mf, &l_mf));
+
+   bad = d_mf;
+   bad.sel1_kind = AGX3_FSEL_SEL_IMMEDIATE;
+   bad.sel1 = 0x38;
+   assert(!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &bad, b_mf, &l_mf));
+
+   bad = d_mf;
+   bad.cmp1_uniform = true;
+   bad.cmp1 = 12;
+   assert(!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &bad, b_mf, &l_mf));
+   bad.minifloat_select = false;
+   assert(!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &bad, b_mf, &l_mf));
+
+   bad = d_mf;
+   bad.cmp0_uniform = true;
+   bad.cmp0 = 12;
+   bad.cmp1_is_immediate = true;
+   bad.cmp1 = 0;
+   assert(!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &bad, b_mf, &l_mf));
+   bad.minifloat_select = false;
+   assert(!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &bad, b_mf, &l_mf));
+
+   /* 2. Full 6-bit waits (0..63, all 64 distinct) + out-of-range 0x40 refusal
+    *    on agx3_alu_fcmp_select, agx3_alu_fcmp_select_reg_imm, and
+    *    agx3_alu_fcmp_select_imm_width_abs. */
+   uint8_t seen[64][AGX3_ALU_MAX_LENGTH];
+   uint8_t seen_len[64];
+   for (unsigned w = 0; w < 64; ++w) {
+      struct agx3_fsel_desc dw = d_mf;
+      dw.wait_mask = w;
+      assert(agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &dw, seen[w],
+                                  &seen_len[w]));
+      for (unsigned prev = 0; prev < w; ++prev)
+         assert(seen_len[w] != seen_len[prev] ||
+                memcmp(seen[w], seen[prev], seen_len[w]) != 0);
+   }
+   bad = d_mf;
+   bad.wait_mask = 0x40;
+   assert(!agx3_alu_fcmp_select(AGX_ISA_ENCODING_AGX3B, &bad, b_mf, &l_mf));
+
+   const uint16_t ri_src[4] = {4, 6, 8, 5};
+   const bool ri_abs[2] = {true, false}, ri_neg[2] = {false, true},
+              ri_imm[2] = {false, true};
+   const enum agx3_alu_hint ri_h[4] = {
+      AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE,
+      AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE,
+   };
+   for (unsigned w = 0; w < 64; ++w) {
+      assert(agx3_alu_fcmp_select_reg_imm(AGX_ISA_ENCODING_AGX3B, 2, ri_src,
+                                          false, ri_abs, ri_neg, ri_imm, ri_h,
+                                          1, false, false, w, seen[w],
+                                          &seen_len[w]));
+      for (unsigned prev = 0; prev < w; ++prev)
+         assert(seen_len[w] != seen_len[prev] ||
+                memcmp(seen[w], seen[prev], seen_len[w]) != 0);
+   }
+   assert(!agx3_alu_fcmp_select_reg_imm(AGX_ISA_ENCODING_AGX3B, 2, ri_src,
+                                        false, ri_abs, ri_neg, ri_imm, ri_h,
+                                        1, false, false, 0x40, b_mf, &l_mf));
+
+   const uint16_t iw_src[2] = {4, 6};
+   const bool iw_16[2] = {false, false};
+   for (unsigned w = 0; w < 64; ++w) {
+      assert(agx3_alu_fcmp_select_imm_width_abs(
+         AGX_ISA_ENCODING_AGX3B, 8, iw_src, iw_16, ri_h, 1, 1, 0, true, false,
+         w, ri_abs, seen[w], &seen_len[w]));
+      for (unsigned prev = 0; prev < w; ++prev)
+         assert(seen_len[w] != seen_len[prev] ||
+                memcmp(seen[w], seen[prev], seen_len[w]) != 0);
+   }
+   assert(!agx3_alu_fcmp_select_imm_width_abs(
+      AGX_ISA_ENCODING_AGX3B, 8, iw_src, iw_16, ri_h, 1, 1, 0, true, false,
+      0x40, ri_abs, b_mf, &l_mf));
+
+   puts("AGX3B fsel minifloat_select and 6-bit waits: PASS");
 }
 
 int main(void){
@@ -7194,7 +7651,7 @@ int main(void){
    test_native_immediate_shifts32();
    test_native_popcount();
    test_native_minifloat_half_select();
-   test_native_bit_not16();
+   test_native_bit_not();
    test_native_bit_andc();
    test_band_identity_wait();
    test_form_lifetime_baselines();
@@ -7283,6 +7740,8 @@ int main(void){
    test_agx3b_multislot_wait_fmul_hmul();
    test_native_bf16_narrow();
    test_agx3b_unary_float_uniform();
+   test_bit_complement_imm();
+   test_agx3b_fsel_minifloat_and_6bit_waits();
    unsigned pass=0,fail=0,unsupported=0;
    for(size_t i=0;i<avn;i++){
       const struct av*v=&avs[i];

@@ -92,22 +92,6 @@ plain_use(const agx_instr *I)
    }
 }
 
-/* M5 unpacked 2D/3D scalar LOD/bias samples require their half-float source to
- * be discarded at the sample (agx3_pack_binary.c). Hoisting a loop-local copy
- * into the preheader makes it live across the back-edge and strips discard. */
-static bool
-m5_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
-{
-   return ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !agx_is_g18g(&ctx->key->dev) &&
-          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->memory_is_packed &&
-          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
-          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
-          I->src[1].type == AGX_INDEX_NORMAL &&
-          I->src[1].size == AGX_SIZE_16;
-}
-
 static bool
 hoistable(const agx_context *ctx, const agx_instr *I, const BITSET_WORD *pinned,
           const struct licm_loop *loop, const unsigned *def_block_idx)
@@ -239,8 +223,8 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    const bool is_agx3b = enc == AGX_ISA_ENCODING_AGX3B;
    const bool is_agx3c = enc == AGX_ISA_ENCODING_AGX3C;
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
-   const unsigned tex_limit = is_g18g ? 64u : 128u;
+   const bool is_agx3d = agx_is_agx3d(&ctx->key->dev);
+   const unsigned tex_limit = 128u;
    const unsigned tile_limit =
       is_agx3b ? agx3_tile_store_bank((agx_context *)ctx) : UINT16_MAX;
 
@@ -282,33 +266,34 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
                             tile_limit, SSA_BANK_LOW_GPR, &any);
 
       if ((is_agx3b || is_agx3c) && agx_is_texture_publication(I)) {
-         bool wide_scalar = is_agx3c && ctx->stage == MESA_SHADER_FRAGMENT &&
+         bool wide_scalar = is_agx3c && !ctx->key->dev.emit_agx3d &&
                             I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
-                            I->nr_srcs == 3 && !agx_is_null(I->src[2]);
-         for (unsigned s = 0; s < I->nr_srcs && wide_scalar; ++s)
-            wide_scalar &= !agx_is_null(I->src[s]) &&
-                           I->src[s].size == AGX_SIZE_32;
+                            (I->nr_srcs == 3 ||
+                             (I->nr_srcs == 4 && I->dim == AGX_DIM_2D_ARRAY));
+         for (unsigned s = 0; s < MIN2(I->nr_srcs, 3u) && wide_scalar; ++s) {
+            if (!agx_is_null(I->src[s]) &&
+                (I->src[s].type == AGX_INDEX_NORMAL ||
+                 I->src[s].type == AGX_INDEX_REGISTER))
+               wide_scalar &= I->src[s].size == AGX_SIZE_32;
+         }
          if (!wide_scalar) {
             agx_foreach_ssa_src(I, s)
                cap_ssa_limit(limits, flags, alloc, I->src[s], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
+         } else if (I->nr_srcs == 4 && I->src[3].type == AGX_INDEX_NORMAL) {
+            cap_ssa_limit(limits, flags, alloc, I->src[3], tex_limit,
+                          SSA_BANK_TEX_GPR, &any);
          }
       }
 
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD ||
           I->op == AGX_OPCODE_IMAGE_LOAD) {
-         if ((is_agx3b || is_g18g) && I->nr_dests >= 1)
+         if (is_agx3b && I->nr_dests >= 1)
             cap_ssa_limit(limits, flags, alloc, I->dest[0], 128u, 0, &any);
-         if (is_g18g) {
+         if (is_agx3d) {
             if (I->agx3_split_coords) {
-               if (I->nr_srcs >= 1)
-                  cap_ssa_limit(limits, flags, alloc, I->src[0], 128u,
-                                SSA_BANK_TEX_GPR, &any);
-               if (I->nr_srcs > 6)
-                  cap_ssa_limit(limits, flags, alloc, I->src[6], 128u,
-                                SSA_BANK_TEX_GPR, &any);
-               if (I->nr_srcs > 7)
+               if (I->dim == AGX_DIM_2D_ARRAY && I->nr_srcs > 7)
                   cap_ssa_limit(limits, flags, alloc, I->src[7], 128u,
                                 SSA_BANK_TEX_GPR, &any);
             } else if (I->nr_srcs >= 1) {
@@ -333,7 +318,7 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
                cap_ssa_limit(limits, flags, alloc, I->src[7], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
             if (I->nr_srcs > 1 &&
-                (is_agx3c ||
+                (is_agx3c || agx3b_has_level_word(I) ||
                  (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
                   (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
                    I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN ||
@@ -360,22 +345,11 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
 
       if ((is_agx3b || is_agx3c) && I->op == AGX_OPCODE_IMAGE_WRITE) {
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
-            if (s == 0 || s == 1 || s == 4)
+            if (agx3_image_write_low_source(s))
                cap_ssa_limit(limits, flags, alloc, I->src[s], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
          }
       }
-
-      if (is_g18g && I->op == AGX_OPCODE_MOV &&
-          I->nr_dests >= 1 && I->nr_srcs >= 1 &&
-          I->src[0].type == AGX_INDEX_UNIFORM)
-         cap_ssa_limit(limits, flags, alloc, I->dest[0],
-                       AGX3_COPY_REG16_DEST_HALVES, 0, &any);
-
-      if (I->op == AGX_OPCODE_PHI && I->nr_dests >= 1 && phi_reads_uniform(I) &&
-          is_g18g)
-         cap_ssa_limit(limits, flags, alloc, I->dest[0],
-                       AGX3_COPY_REG16_DEST_HALVES, 0, &any);
 
       if (is_agx3b && I->op == AGX_OPCODE_LOG2) {
          if (I->nr_dests >= 1)
@@ -620,20 +594,18 @@ struct licm_analysis {
    unsigned reserved;
    unsigned file_regs;
 
-   /* Per-SSA widths (0 for RA_MEM, power-of-two halves for RA_GPR) and AGX3
-    * bank limits/flags, computed once per pass and updated incrementally when
-    * values are merged into a representative. */
-   uint8_t *widths;
+   /* Per-SSA widths for register demand and the bank checks, computed once per
+    * pass. */
+   struct agx_demand_info demand;
+
+   /* Per-SSA AGX3 bank limits/flags, computed once per pass and updated
+    * incrementally when values are merged into a representative. */
    uint16_t *ssa_limit;
    uint8_t *ssa_flags;
    bool has_bank_limits;
    bool mrt_high_gpr_active;
    unsigned all_caps[8];
    unsigned nr_all_caps;
-
-   /* Built lazily only if ENTER_QUERY_M5 is encountered. */
-   BITSET_WORD *enter_query_read;
-   bool enter_query_read_built;
 
    /* Cached per-block register demand matching
     * agx_calc_register_demand_per_block(ctx, false, ...). */
@@ -692,7 +664,6 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    const unsigned alloc_sz = MAX2(an->alloc, 1u);
    const unsigned blk_sz = MAX2(nr_blocks, 1u);
 
-   an->widths = calloc(alloc_sz, sizeof(*an->widths));
    an->block_demand = calloc(blk_sz, sizeof(*an->block_demand));
    an->use_head = malloc(alloc_sz * sizeof(*an->use_head));
    an->use_tail = malloc(alloc_sz * sizeof(*an->use_tail));
@@ -700,9 +671,11 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    an->block_slot = malloc(blk_sz * sizeof(*an->block_slot));
    an->bfs_stamp = calloc(blk_sz, sizeof(*an->bfs_stamp));
    an->bfs_queue = malloc(blk_sz * sizeof(*an->bfs_queue));
-   if (!an->widths || !an->block_demand || !an->use_head || !an->use_tail ||
+   if (!an->block_demand || !an->use_head || !an->use_tail ||
        !an->affected_id || !an->block_slot || !an->bfs_stamp || !an->bfs_queue)
       return false;
+
+   agx_demand_info_init(&an->demand, ctx, false);
 
    for (unsigned i = 0; i < alloc_sz; ++i) {
       an->use_head[i] = UINT32_MAX;
@@ -712,15 +685,9 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    for (unsigned i = 0; i < blk_sz; ++i)
       an->block_slot[i] = -1;
 
-   /* Single pass over the shader: collect GPR widths and candidate use lists. */
+   /* Collect candidate use lists. */
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
-         agx_foreach_ssa_dest(I, d) {
-            if (!I->dest[d].memory && I->dest[d].value < an->alloc) {
-               an->widths[I->dest[d].value] =
-                  util_next_power_of_two(agx_index_size_16(I->dest[d]));
-            }
-         }
          if (cand_ssa) {
             agx_foreach_ssa_src(I, s) {
                unsigned v = I->src[s].value;
@@ -751,7 +718,7 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    bool need_banks =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && an->alloc > 0 &&
       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-        !agx_is_g18g(&ctx->key->dev) && !ctx->agx3_mrt_tile_ops_ordered &&
+        !agx_is_agx3d(&ctx->key->dev) && !ctx->agx3_mrt_tile_ops_ordered &&
         file_regs <= 128u);
 
    if (need_banks) {
@@ -760,7 +727,7 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
       if (!an->ssa_limit || !an->ssa_flags)
          return false;
       an->has_bank_limits = compute_ssa_bank_limits(
-         ctx, an->ssa_limit, an->ssa_flags, an->widths, an->alloc,
+         ctx, an->ssa_limit, an->ssa_flags, an->demand.widths, an->alloc,
          &an->mrt_high_gpr_active);
       if (an->has_bank_limits) {
          for (unsigned v = 0; v < an->alloc; ++v) {
@@ -786,7 +753,6 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
 static void
 licm_analysis_fini(struct licm_analysis *an)
 {
-   free(an->enter_query_read);
    free(an->bfs_queue);
    free(an->bfs_stamp);
    free(an->block_slot);
@@ -796,103 +762,12 @@ licm_analysis_fini(struct licm_analysis *an)
    free(an->block_demand);
    free(an->ssa_flags);
    free(an->ssa_limit);
-   free(an->widths);
+   agx_demand_info_fini(&an->demand);
    util_dynarray_fini(&an->kill_saves);
    util_dynarray_fini(&an->bank_saves);
    util_dynarray_fini(&an->dirty_blocks);
    util_dynarray_fini(&an->affected_vals);
    util_dynarray_fini(&an->uses);
-}
-
-/* Single-block register demand matching agx_calc_register_demand_per_block(ctx,
- * false, ...). */
-static unsigned
-block_demand_one(struct licm_analysis *an, const agx_block *block)
-{
-   const agx_context *ctx = an->ctx;
-   const uint8_t *widths = an->widths;
-   const unsigned alloc = an->alloc;
-
-   unsigned demand = an->reserved;
-   unsigned block_max = 0;
-
-   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
-      if (i < alloc)
-         demand += widths[i];
-   }
-   block_max = MAX2(demand, block_max);
-
-   unsigned late_kill_count = 0;
-   agx_foreach_instr_in_block(block, I) {
-      if (I->op == AGX_OPCODE_PHI)
-         continue;
-
-      if (I->op == AGX_OPCODE_PRELOAD) {
-         unsigned size = agx_size_align_16(I->src[0].size);
-         block_max = MAX2(block_max, I->src[0].value + size);
-      } else if (I->op == AGX_OPCODE_EXPORT) {
-         unsigned size = agx_size_align_16(I->src[0].size);
-         block_max = MAX2(block_max, I->imm + size);
-      }
-
-      demand -= late_kill_count;
-      late_kill_count = 0;
-      const bool split = agx_trial_coalesces_split(ctx, I);
-
-      agx_foreach_src(I, s) {
-         if (!I->src[s].kill)
-            continue;
-         assert(I->src[s].type == AGX_INDEX_NORMAL);
-         if (I->src[s].memory || I->src[s].value >= alloc)
-            continue;
-
-         bool skip = false;
-         for (unsigned backwards = 0; backwards < s; ++backwards) {
-            if (agx_is_equiv(I->src[backwards], I->src[s])) {
-               skip = true;
-               break;
-            }
-         }
-         if (!skip) {
-            if (split)
-               demand -= widths[I->src[s].value];
-            else
-               late_kill_count += widths[I->src[s].value];
-         }
-      }
-
-      agx_foreach_ssa_dest(I, d) {
-         if (I->dest[d].memory || I->dest[d].value >= alloc)
-            continue;
-
-         unsigned real_width = widths[I->dest[d].value];
-         unsigned pot_width = util_next_power_of_two(real_width);
-         demand += pot_width;
-         late_kill_count += (pot_width - real_width);
-
-         if (I->op == AGX_OPCODE_ENTER_QUERY_M5) {
-            if (!an->enter_query_read_built) {
-               an->enter_query_read = BITSET_CALLOC(MAX2(alloc, 1u));
-               if (an->enter_query_read) {
-                  agx_foreach_instr_global(ctx, J) {
-                     agx_foreach_ssa_src(J, js) {
-                        if (J->src[js].value < alloc)
-                           BITSET_SET(an->enter_query_read, J->src[js].value);
-                     }
-                  }
-               }
-               an->enter_query_read_built = true;
-            }
-            if (an->enter_query_read &&
-                !BITSET_TEST(an->enter_query_read, I->dest[d].value))
-               late_kill_count += real_width;
-         }
-      }
-
-      block_max = MAX2(demand, block_max);
-   }
-
-   return block_max;
 }
 
 static void
@@ -901,7 +776,8 @@ licm_analysis_refresh_full(struct licm_analysis *an)
    agx_compute_liveness(an->ctx);
    for (unsigned b = 0; b < an->nr_blocks; ++b) {
       if (an->blocks[b])
-         an->block_demand[b] = block_demand_one(an, an->blocks[b]);
+         an->block_demand[b] =
+            agx_calc_block_register_demand(an->ctx, an->blocks[b], &an->demand);
       else
          an->block_demand[b] = 0;
    }
@@ -959,6 +835,30 @@ licm_analysis_commit_uses(struct licm_analysis *an, const agx_index *replace,
 {
    struct licm_use *uses = (struct licm_use *)an->uses.data;
 
+   /* Splice each merged value's use list onto its representative in O(1) first
+    * so tombstones/block updates for moves whose SSA sources were also
+    * rewritten find their entries on the representative's list. */
+   util_dynarray_foreach(merged, const unsigned, vp) {
+      const unsigned m = *vp;
+      if (m >= an->alloc || an->use_head[m] == UINT32_MAX)
+         continue;
+      const agx_index rep = replace[m];
+      if (rep.type != AGX_INDEX_NORMAL || rep.value >= an->alloc)
+         continue;
+      const unsigned r = rep.value;
+      if (r == m)
+         continue;
+      if (an->use_head[r] == UINT32_MAX) {
+         an->use_head[r] = an->use_head[m];
+         an->use_tail[r] = an->use_tail[m];
+      } else {
+         uses[an->use_tail[r]].next = an->use_head[m];
+         an->use_tail[r] = an->use_tail[m];
+      }
+      an->use_head[m] = UINT32_MAX;
+      an->use_tail[m] = UINT32_MAX;
+   }
+
    /* Update use blocks for permanently hoisted instructions and tombstones for
     * permanently removed instructions that read candidate SSA values. */
    if (moves) {
@@ -980,28 +880,6 @@ licm_analysis_commit_uses(struct licm_analysis *an, const agx_index *replace,
             }
          }
       }
-   }
-
-   /* Splice each merged value's use list onto its representative in O(1). */
-   util_dynarray_foreach(merged, const unsigned, vp) {
-      const unsigned m = *vp;
-      if (m >= an->alloc || an->use_head[m] == UINT32_MAX)
-         continue;
-      const agx_index rep = replace[m];
-      if (rep.type != AGX_INDEX_NORMAL || rep.value >= an->alloc)
-         continue;
-      const unsigned r = rep.value;
-      if (r == m)
-         continue;
-      if (an->use_head[r] == UINT32_MAX) {
-         an->use_head[r] = an->use_head[m];
-         an->use_tail[r] = an->use_tail[m];
-      } else {
-         uses[an->use_tail[r]].next = an->use_head[m];
-         an->use_tail[r] = an->use_tail[m];
-      }
-      an->use_head[m] = UINT32_MAX;
-      an->use_tail[m] = UINT32_MAX;
    }
 }
 
@@ -1516,7 +1394,7 @@ ssa_bank_fits_cached(const struct licm_analysis *an, const unsigned *vals,
    const unsigned file_regs = an->file_regs;
    const uint16_t *ssa_limit = an->ssa_limit;
    const uint8_t *ssa_flags = an->ssa_flags;
-   const uint8_t *widths = an->widths;
+   const uint8_t *widths = an->demand.widths;
 
    unsigned min_val_lim = UINT_MAX;
    bool any_high_gpr = false;
@@ -1638,7 +1516,8 @@ licm_hoist_fits(struct licm_analysis *an, const struct licm_loop *loop,
       unsigned loop_demand = 0;
       for (unsigned slot = 0; slot < nr_dirty; ++slot) {
          unsigned b = dirty[slot];
-         unsigned d = block_demand_one(an, an->blocks[b]);
+         unsigned d =
+            agx_calc_block_register_demand(an->ctx, an->blocks[b], &an->demand);
          trial_demands[slot] = d;
          if (b == pre->index)
             pre_demand = d;
@@ -1959,7 +1838,7 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
          if (!plain_use(I)) {
             agx_foreach_ssa_src(I, s)
                BITSET_SET(pinned, I->src[s].value);
-         } else if (m5_unpacked_scalar_lod(ctx, I)) {
+         } else if (agx3c_unpacked_scalar_lod(ctx, I)) {
             BITSET_SET(pinned, I->src[1].value);
          }
       }
@@ -2277,21 +2156,99 @@ out_loops:
 }
 
 static bool
-is_dom_uniform_mov(const agx_instr *I, const BITSET_WORD *pinned)
+is_thread_constant_compute_sr(enum agx_sr sr)
 {
-   return I->op == AGX_OPCODE_MOV && I->nr_dests == 1 &&
-          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
-          I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_UNIFORM &&
-          !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
+   switch (sr) {
+   case AGX_SR_THREAD_POSITION_IN_GRID_X:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Y:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Z:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_X:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Y:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Z:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_X:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
+   case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
+   case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_THREADS_PER_THREADGROUP_Z:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Z:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_dom_cse_cand_shape(const agx_context *ctx, const agx_instr *I,
+                      bool allow_uniform)
+{
+   if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1 || I->saturate ||
+       I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+       I->agx3_tex_coord_start || I->agx3_tex_coords_staged ||
+       I->agx3_inline_stage)
+      return false;
+
+   if (I->op == AGX_OPCODE_MOV) {
+      return allow_uniform && I->nr_srcs == 1 &&
+             I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
+             !I->src[0].abs && !I->src[0].neg;
+   }
+
+   if (I->op == AGX_OPCODE_MOV_IMM) {
+      return (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
+             I->imm <= UINT32_MAX;
+   }
+
+   if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3) {
+      return I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_NORMAL &&
+             !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
+             agx_channels(I->src[0]) == 1;
+   }
+
+   if (I->op == AGX_OPCODE_GET_SR) {
+      return ctx->stage == MESA_SHADER_COMPUTE &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
+             is_thread_constant_compute_sr(I->sr);
+   }
+
+   return false;
+}
+
+static bool
+is_dom_cse_cand(const agx_context *ctx, const agx_instr *I, bool allow_uniform,
+                const BITSET_WORD *pinned)
+{
+   return is_dom_cse_cand_shape(ctx, I, allow_uniform) &&
           !BITSET_TEST(pinned, I->dest[0].value);
 }
 
-static uint32_t
-dom_uniform_key(const agx_instr *I)
+static uint64_t
+dom_cse_key(const agx_instr *I)
 {
-   return ((uint32_t)I->dest[0].size << 24) |
-          ((uint32_t)I->src[0].size << 16) |
-          (uint32_t)I->src[0].value;
+   switch (I->op) {
+   case AGX_OPCODE_MOV:
+      return (0ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             ((uint64_t)I->src[0].size << 32) | (uint64_t)I->src[0].value;
+   case AGX_OPCODE_MOV_IMM:
+      return (1ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             (uint64_t)(uint32_t)I->imm;
+   case AGX_OPCODE_PACK_SAMPLER_LOD_AGX3:
+      return (2ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             ((uint64_t)I->src[0].size << 32) | (uint64_t)I->src[0].value;
+   case AGX_OPCODE_GET_SR:
+      return (3ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             (uint64_t)I->sr;
+   default:
+      UNREACHABLE("unexpected dom CSE opcode");
+   }
 }
 
 static unsigned
@@ -2334,7 +2291,7 @@ cmp_dom_cse_group(const void *a, const void *b)
 }
 
 struct dom_active_entry {
-   uint32_t key;
+   uint64_t key;
    agx_instr *dom;
    agx_block *block;
    int group_idx;
@@ -2358,11 +2315,12 @@ dom_crosses_loop(unsigned def_idx, unsigned use_idx,
 }
 
 static void
-dom_cse_collect(unsigned entry_idx, unsigned nr_blocks,
-                agx_block *const *blocks, const unsigned *dom_first,
-                const unsigned *dom_next, const struct licm_loop *loops,
-                unsigned nr_loops, const BITSET_WORD *pinned,
-                struct util_dynarray *active, struct util_dynarray *groups)
+dom_cse_collect(const agx_context *ctx, bool allow_uniform, unsigned entry_idx,
+                unsigned nr_blocks, agx_block *const *blocks,
+                const unsigned *dom_first, const unsigned *dom_next,
+                const struct licm_loop *loops, unsigned nr_loops,
+                const BITSET_WORD *pinned, struct util_dynarray *active,
+                struct util_dynarray *groups)
 {
    struct dom_walk_frame stack_frames[128];
    struct dom_walk_frame *stack = nr_blocks <= ARRAY_SIZE(stack_frames)
@@ -2387,10 +2345,10 @@ dom_cse_collect(unsigned entry_idx, unsigned nr_blocks,
          f->next_child = dom_first[f->bidx];
 
          agx_foreach_instr_in_block(B, I) {
-            if (!is_dom_uniform_mov(I, pinned))
+            if (!is_dom_cse_cand(ctx, I, allow_uniform, pinned))
                continue;
 
-            const uint32_t key = dom_uniform_key(I);
+            const uint64_t key = dom_cse_key(I);
             int found = -1;
             for (int idx = (int)util_dynarray_num_elements(
                                active, struct dom_active_entry) -
@@ -2490,7 +2448,7 @@ apply_dom_cse_group(const struct dom_cse_group *g, agx_index *replace,
          .prev = I->link.prev == &blk->instructions
                     ? NULL
                     : list_entry(I->link.prev, agx_instr, link),
-         .hoisted = (i == 0),
+         .hoisted = false,
       };
       util_dynarray_append(moves, m);
       agx_remove_instruction(I);
@@ -2548,6 +2506,8 @@ dom_cse_collect_dirty(struct licm_analysis *an,
          licm_add_dirty_block(an, iblk->index);
          const unsigned m = g->items[i].I->dest[0].value;
          licm_add_affected(an, m);
+         agx_foreach_ssa_src(g->items[i].I, s)
+            licm_add_affected(an, g->items[i].I->src[s].value);
 
          if (m >= an->alloc)
             continue;
@@ -2624,7 +2584,8 @@ dom_cse_fits(struct licm_analysis *an, const unsigned *block_width,
       bool fits = true;
       for (unsigned slot = 0; slot < nr_dirty; ++slot) {
          unsigned b = dirty[slot];
-         unsigned d = block_demand_one(an, an->blocks[b]);
+         unsigned d =
+            agx_calc_block_register_demand(an->ctx, an->blocks[b], &an->demand);
          trial_demands[slot] = d;
          dirty_max = MAX2(dirty_max, d);
          if (an->ctx->has_spill_pcopy_reserved && d > orig_demand[b] &&
@@ -2701,16 +2662,18 @@ dom_cse_fits(struct licm_analysis *an, const unsigned *block_width,
 
 /*
  * Post-scheduling, RA-budgeted cross-block CSE for read-only uniform copies
- * (mov u*). Runs in agx_ra() right after agx_opt_licm() using the exact same
- * plain_use() pinning and agx_calc_register_demand() cap so register demand
- * stays within max_demand and every block whose demand grows leaves
- * register-file room for its widest value.
+ * (mov u*), 16/32-bit immediates (mov_imm), AGX3 sampler LOD packs, and
+ * thread-constant compute special registers (get_sr). Runs in agx_ra() right
+ * after agx_opt_licm() using the exact same plain_use() pinning and
+ * agx_calc_register_demand() cap so register demand stays within max_demand
+ * and every block whose demand grows leaves register-file room for its widest
+ * value.
  */
 bool
 agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                         unsigned file_regs)
 {
-   if (ctx->uniforms_written || !ctx->alloc)
+   if (!ctx->alloc)
       return false;
 
    unsigned nr_blocks = 0;
@@ -2719,14 +2682,18 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
    if (nr_blocks <= 1)
       return false;
 
-   /* Bail if any instruction writes a uniform destination, and skip quickly if
-    * no uniform copy key appears in at least two distinct blocks. */
+   /* Track whether any instruction writes a uniform destination (which
+    * disables uniform-copy CSE while still allowing MOV_IMM, sampler LOD pack,
+    * and thread-constant compute GET_SR CSE), and skip quickly if no candidate
+    * key appears in at least two distinct blocks. */
    struct {
-      uint32_t key;
+      uint64_t key;
       const agx_block *block;
    } seen_keys[64];
    unsigned nr_seen_keys = 0;
-   bool has_cross_block_dup = false;
+   bool uniforms_readonly = !ctx->uniforms_written;
+   bool has_uniform_dup = false;
+   bool has_other_dup = false;
    bool has_loop = false;
    unsigned max_width = 0;
    agx_foreach_block(ctx, block) {
@@ -2741,23 +2708,26 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
       agx_foreach_instr_in_block(block, I) {
          agx_foreach_dest(I, d) {
             if (I->dest[d].type == AGX_INDEX_UNIFORM)
-               return false;
+               uniforms_readonly = false;
             if (I->dest[d].type == AGX_INDEX_NORMAL) {
                max_width = MAX2(max_width, util_next_power_of_two(
                                               agx_index_size_16(I->dest[d])));
             }
          }
-         if (!has_cross_block_dup && I->op == AGX_OPCODE_MOV &&
-             I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
-             !I->dest[0].memory && I->nr_srcs == 1 &&
-             I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
-             !I->src[0].abs && !I->src[0].neg) {
-            const uint32_t key = dom_uniform_key(I);
+         if (is_dom_cse_cand_shape(ctx, I, uniforms_readonly)) {
+            const bool is_uni = I->op == AGX_OPCODE_MOV;
+            if ((is_uni && has_uniform_dup) || (!is_uni && has_other_dup))
+               continue;
+            const uint64_t key = dom_cse_key(I);
             bool found = false;
             for (unsigned k = 0; k < nr_seen_keys; ++k) {
                if (seen_keys[k].key == key) {
-                  if (seen_keys[k].block != block)
-                     has_cross_block_dup = true;
+                  if (seen_keys[k].block != block) {
+                     if (is_uni)
+                        has_uniform_dup = true;
+                     else
+                        has_other_dup = true;
+                  }
                   found = true;
                   break;
                }
@@ -2767,13 +2737,17 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                   seen_keys[nr_seen_keys].key = key;
                   seen_keys[nr_seen_keys].block = block;
                   nr_seen_keys++;
+               } else if (is_uni) {
+                  has_uniform_dup = true;
                } else {
-                  has_cross_block_dup = true;
+                  has_other_dup = true;
                }
             }
          }
       }
    }
+   const bool has_cross_block_dup =
+      has_other_dup || (uniforms_readonly && has_uniform_dup);
    if (!has_cross_block_dup ||
        (!ctx->has_spill_pcopy_reserved && file_regs < max_width))
       return false;
@@ -2858,7 +2832,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
       if (!plain_use(I)) {
          agx_foreach_ssa_src(I, s)
             BITSET_SET(pinned, I->src[s].value);
-      } else if (m5_unpacked_scalar_lod(ctx, I)) {
+      } else if (agx3c_unpacked_scalar_lod(ctx, I)) {
          BITSET_SET(pinned, I->src[1].value);
       }
    }
@@ -2947,8 +2921,9 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
    util_dynarray_init(&rewrites, NULL);
    util_dynarray_init(&merged, NULL);
 
-   dom_cse_collect(entry_idx, nr_blocks, blocks, dom_first, dom_next, loops,
-                   nr_loops, pinned, &active, &groups);
+   dom_cse_collect(ctx, uniforms_readonly, entry_idx, nr_blocks, blocks,
+                   dom_first, dom_next, loops, nr_loops, pinned, &active,
+                   &groups);
 
    unsigned nr_groups =
       util_dynarray_num_elements(&groups, struct dom_cse_group);
@@ -2996,10 +2971,18 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                util_dynarray_element(&groups, struct dom_cse_group, gi);
             if (g->dom->dest[0].value < ctx->alloc)
                BITSET_SET(cand_ssa, g->dom->dest[0].value);
+            agx_foreach_ssa_src(g->dom, s) {
+               if (g->dom->src[s].value < ctx->alloc)
+                  BITSET_SET(cand_ssa, g->dom->src[s].value);
+            }
             for (unsigned i = 0; i < g->nr_items; ++i) {
-               unsigned mv = g->items[i].I->dest[0].value;
-               if (mv < ctx->alloc)
-                  BITSET_SET(cand_ssa, mv);
+               agx_instr *item = g->items[i].I;
+               if (item->dest[0].value < ctx->alloc)
+                  BITSET_SET(cand_ssa, item->dest[0].value);
+               agx_foreach_ssa_src(item, s) {
+                  if (item->src[s].value < ctx->alloc)
+                     BITSET_SET(cand_ssa, item->src[s].value);
+               }
             }
          }
       }
@@ -3030,7 +3013,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
             util_dynarray_clear(&an.bank_saves);
             util_dynarray_clear(&an.kill_saves);
             licm_local_live_fini(&ll);
-            licm_analysis_commit_uses(&an, replace, &merged, NULL, NULL);
+            licm_analysis_commit_uses(&an, replace, &merged, &moves, NULL);
             progress = true;
             util_dynarray_foreach(&merged, unsigned, v)
                replace[*v] = agx_null();
@@ -3072,7 +3055,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                   util_dynarray_clear(&an.bank_saves);
                   util_dynarray_clear(&an.kill_saves);
                   licm_local_live_fini(&gll);
-                  licm_analysis_commit_uses(&an, replace, &merged, NULL, NULL);
+                  licm_analysis_commit_uses(&an, replace, &merged, &moves, NULL);
                   progress = true;
                } else {
                   licm_bank_rollback(&an);
@@ -3150,34 +3133,6 @@ out_alloc:
  *      (depth > use_depth), such as outer-loop or cold-branch immediates
  *      defined in block0 and kept live across a hot inner loop.
  */
-static bool
-is_thread_constant_compute_sr(enum agx_sr sr)
-{
-   switch (sr) {
-   case AGX_SR_THREAD_POSITION_IN_GRID_X:
-   case AGX_SR_THREAD_POSITION_IN_GRID_Y:
-   case AGX_SR_THREAD_POSITION_IN_GRID_Z:
-   case AGX_SR_THREADGROUP_POSITION_IN_GRID_X:
-   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Y:
-   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Z:
-   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_X:
-   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
-   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
-   case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
-   case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
-   case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
-   case AGX_SR_THREADS_PER_THREADGROUP_X:
-   case AGX_SR_THREADS_PER_THREADGROUP_Y:
-   case AGX_SR_THREADS_PER_THREADGROUP_Z:
-   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X:
-   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y:
-   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Z:
-      return true;
-   default:
-      return false;
-   }
-}
-
 static bool
 is_remat_const_operand(agx_index src, bool uniforms_written)
 {
@@ -3381,7 +3336,7 @@ dag_collect_slice(unsigned v, unsigned orig_alloc, unsigned loop_header,
 /*
  * Sink pure thread-constant coordinate / index DAGs (rooted in GET_SR,
  * MOV_IMM, and read-only uniforms) that are live across a high-pressure
- * M5 compute loop, unused inside the loop body, and only consumed in
+ * compute loop, unused inside the loop body, and only consumed in
  * post-loop blocks dominated by a single post-loop exit/merge block.
  */
 static bool
@@ -3391,10 +3346,7 @@ agx_opt_sink_loop_dead_dags(agx_context *ctx, agx_block **blocks,
                             bool uniforms_written)
 {
    if (ctx->is_preamble || ctx->stage != MESA_SHADER_COMPUTE || !ctx->key ||
-       (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
-        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
-       ctx->key->dev.emit_agx3d || !nr_loops ||
-       uniforms_written || !ctx->alloc)
+       !nr_loops || uniforms_written || !ctx->alloc)
       return false;
 
    const unsigned orig_alloc = ctx->alloc;

@@ -125,6 +125,9 @@ main(void)
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
    unsetenv("BRL_PRELINK");
    unsetenv("BRL_PRELINK_EXTRA");
+   unsetenv("HK_FS2CS_STATS");
+   unsetenv("HK_FS2CS_STATS_FILE");
+   unsetenv("BRL_RENDER_PACK_STATS");
    const uint64_t env_base = hk_codegen_env_hash();
 
    setenv("AURORA_MESA_DEBUG", "nocompress", 1);
@@ -161,6 +164,19 @@ main(void)
    CHECK(hk_codegen_env_hash() != env_base);
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
    CHECK(hk_codegen_env_hash() == env_base);
+
+   /* Runtime-only *_STATS counters must not split the shader cache. */
+   setenv("HK_FS2CS_STATS", "1", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("HK_FS2CS_STATS");
+
+   setenv("HK_FS2CS_STATS_FILE", "/tmp/fs2cs-stats.txt", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("HK_FS2CS_STATS_FILE");
+
+   setenv("BRL_RENDER_PACK_STATS", "1", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("BRL_RENDER_PACK_STATS");
 
    /* M5 (G17C) cache identity tracks compute resources and drm/aurora
     * COMPUTE_RAY_QUERY (hk_m5_rt_supported) without perturbing the opaque
@@ -251,11 +267,23 @@ main(void)
    CHECK(both_differ(vulkan_id, nan_tc_id));
    CHECK(both_differ(clamp_rt_id, nan_tc_id));
 
+   instance.drirc.misc.d3d_nan_texcoord = false;
+   instance.drirc.misc.force_nan_preserve_min_max = true;
+   const uint64_t nan_mm = hk_physical_device_compiler_flags(&pdev);
+   CHECK((nan_mm & vulkan_mip) == vulkan_mip);
+   CHECK(!(nan_mm & ~vulkan_mip & (d3d_mip | clamp_z | clamp_rt | nan_tc)));
+   CHECK((uint32_t)nan_mm == (uint32_t)vulkan_mip);
+   flags = nan_mm;
+   const struct id nan_mm_id = identity(&dev);
+   CHECK(both_differ(vulkan_id, nan_mm_id));
+   CHECK(both_differ(nan_tc_id, nan_mm_id));
+
    instance.drirc.misc.d3d_nearest_mip = true;
    instance.drirc.misc.clamp_unorm16_unit_z_sqrt = true;
    instance.drirc.misc.d3d_clamp_float_rt = true;
+   instance.drirc.misc.d3d_nan_texcoord = true;
    const uint64_t all_opts = hk_physical_device_compiler_flags(&pdev);
-   CHECK(all_opts == (d3d_mip | clamp_z | clamp_rt | nan_tc));
+   CHECK(all_opts == (d3d_mip | clamp_z | clamp_rt | nan_tc | nan_mm));
    flags = all_opts;
    CHECK(both_differ(clamp_rt_id, identity(&dev)));
    CHECK(both_differ(nan_tc_id, identity(&dev)));
@@ -264,6 +292,7 @@ main(void)
    instance.drirc.misc.clamp_unorm16_unit_z_sqrt = false;
    instance.drirc.misc.d3d_clamp_float_rt = false;
    instance.drirc.misc.d3d_nan_texcoord = false;
+   instance.drirc.misc.force_nan_preserve_min_max = false;
    CHECK(hk_physical_device_compiler_flags(&pdev) == vulkan_mip);
 
    printf("hk_cache_identity: OK\n");

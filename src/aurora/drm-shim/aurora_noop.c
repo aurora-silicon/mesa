@@ -634,10 +634,12 @@ aurora_ioctl_queue_destroy(int fd, unsigned long request, void *arg)
 static int
 aurora_decode_packet(const uint8_t *pkt, uint32_t len, unsigned index)
 {
-   const uint32_t render_flags =
+   uint32_t render_flags =
       DRM_AURORA_RENDER_PROCESS_EMPTY_TILES | DRM_AURORA_RENDER_DBIAS_IS_INT |
       DRM_AURORA_RENDER_FEW_PRIMITIVES | DRM_AURORA_RENDER_MESH_OUTPUT |
       DRM_AURORA_RENDER_SHADER_WRITES | DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+   if (aurora.feat & DRM_AURORA_FEAT_SPLIT_EMPTY_TILES)
+      render_flags |= DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
    uint32_t compute_flags = DRM_AURORA_COMPUTE_USES_MATRIX |
                             DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
    if (aurora.feat & DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS)
@@ -690,7 +692,10 @@ aurora_decode_packet(const uint8_t *pkt, uint32_t len, unsigned index)
       if (len < off + sizeof(c))
          return aurora_refuse(EINVAL, "KICK packet %u: short compute", index);
       memcpy(&c, pkt + off, sizeof(c));
-      if ((c.compute_flags & ~compute_flags) || c.pad || c.pad1 ||
+      if ((c.compute_flags & ~compute_flags) ||
+          (c.prior_render_ta &&
+           !(aurora.feat & DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS)) ||
+          c.pad1 ||
           c.sampler_count > AURORA_MAX_SAMPLERS || !c.cdm_ctrl_stream_base ||
           (c.cdm_ctrl_stream_base & 3) || (c.cdm_ctrl_stream_end & 3) ||
           c.cdm_ctrl_stream_end <= c.cdm_ctrl_stream_base)

@@ -7,19 +7,48 @@
  * refit programs its pipelines are created from. GEN1 (G17P and the other
  * non-M5 chips) and M5 (G17G/G17S) must not share any of them.
  */
-#undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_device.h"
-#include "hk_agx3c_acceleration_structure.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
+#include "hk_shader.h"
+#include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir.h"
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_constant_expressions.h"
+#include "compiler/spirv/nir_spirv.h"
+#include "util/hash_table.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
-#include <assert.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. Only
+ * after nir.h: a release libnir has no validation functions to link with.
+ */
+#undef NDEBUG
+#include <assert.h>
+
+static const uint32_t hploc_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal.spv.h"
+};
+static const uint32_t hploc_shuffle_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_shuffle.spv.h"
+};
+static const uint32_t hploc_short_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_short.spv.h"
+};
+static const uint32_t presplit_analyze_spv[] = {
+#include "vulkan/runtime/bvh/presplit_analyze.spv.h"
+};
+static const uint32_t presplit_triangles_spv[] = {
+#include "vulkan/runtime/bvh/presplit_triangles.spv.h"
+};
 
 /* x of the LocalSize execution mode of a SPIR-V compute module. */
 static unsigned
@@ -305,10 +334,15 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
    /* The plan writes the indirect encode dispatch after its state. */
    assert(l->node_status == l->state + 48);
    assert(l->envelope_status == l->node_status + nodes * 4);
-   const uint64_t refit_levels = (l->envelope_status + 4 + 7) & ~7u;
-   assert(l->refit_levels == refit_levels);
-   assert(l->encode_bytes == refit_levels +
-          (format == HK_AGX3_AS_FORMAT_GEN1 ? 16 * 12 : 0));
+   const uint64_t refit_grids = (l->envelope_status + 4 + 7) & ~7u;
+   assert(l->refit_grids == refit_grids);
+   /* Encode, propagate and HK_AGX3_REFIT_LEVELS level launches, each a
+    * six-word geometry. */
+   static_assert(HK_AGX3_REFIT_GRID_BYTES == 24 && HK_AGX3_REFIT_GRID_ENCODE == 0 &&
+                 HK_AGX3_REFIT_GRID_PROPAGATE == 1 && HK_AGX3_REFIT_GRID_LEVEL == 2 &&
+                 HK_AGX3_REFIT_GRID_COUNT == 18, "refit launch geometries");
+   assert(l->encode_bytes == refit_grids +
+          (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 24 : 0));
    assert(l->as_bytes == slots * HK_AGX3_AS_SLOT_B + 184 +
           (format == HK_AGX3_AS_FORMAT_M5 ? 16 : 0) +
                             (align == 16384 ? 0 : align - 1));
@@ -469,7 +503,7 @@ check_m5_updateable_hploc_config(void)
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
 
-      /* TLAS behavior is preserved across <=4 leaves, updateable, and static. */
+      /* TLAS behavior is preserved across <=4 leaves, fused, and large builds. */
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
@@ -479,6 +513,18 @@ check_m5_updateable_hploc_config(void)
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 257, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 65535, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -488,29 +534,45 @@ check_m5_updateable_hploc_config(void)
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
-      /* Top-level builds use packed 64-bit Morton keys up to
-       * VK_PACKED64_MAX_LEAVES (65534) and fall back to 12-byte u64 keys
-       * above that; updates and bottom-level builds keep 32-bit keys. */
-      const bool expect_tlas_build =
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(m5_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
+      /* Top-level builds too large for the fused leaf and Morton pass use
+       * packed 64-bit Morton keys up to VK_PACKED64_MAX_LEAVES (65534) and
+       * fall back to 12-byte u64 keys above that; fused TLAS builds, updates,
+       * and bottom-level builds keep 32-bit keys. */
+      const bool expect_tlas_64 =
          cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-         cases[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+         cases[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
+         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
       assert(m5_build_config_probe.packed_u64_keys ==
-             (expect_tlas_build && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+             (expect_tlas_64 && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
       assert(m5_build_config_probe.u64_keys ==
-             (expect_tlas_build && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+             (expect_tlas_64 && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+      /* Only non-fused top-level H-PLOC builds use one Morton cell size for all axes. */
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) ==
+             (expect_tlas_64 &&
+              cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0) ==
+             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
    }
 
-   /* Top-level builds select packed 64-bit keys for <= 65534 leaves (both
-    * LBVH and H-PLOC) and fall back cleanly to 12-byte u64 keys for > 65534.
-    * A size query ignores mode, so a top-level query that names UPDATE must
-    * still cover the build, and one that names BUILD must cover a later
+   /* Top-level builds keep 32-bit keys up to LEAF_MORTON_WORKGROUP_SIZE (256)
+    * so they can take the fused leaf and Morton pass, select packed 64-bit keys
+    * for 257..65534 leaves, and fall back cleanly to 12-byte u64 keys above
+    * 65534. A size query ignores mode, so a top-level query that names UPDATE
+    * must still cover the build, and one that names BUILD must cover a later
     * update. */
    static const uint32_t tlas_leaves[] = {
-      0, 1, 2, 4, 5, 16, 64, 300, 512, 513, 1024, 1600, 6000, 8191, 8192, 8193,
-      65534, 65535, 65536, 100000
+      0, 1, 2, 4, 5, 16, 64, 256, 257, 300, 512, 513, 1024, 1600, 6000, 8191,
+      8192, 8193, 65534, 65535, 65536, 100000
    };
    for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
-      const bool expect_packed = tlas_leaves[i] <= VK_PACKED64_MAX_LEAVES;
+      const bool expect_packed = tlas_leaves[i] > LEAF_MORTON_WORKGROUP_SIZE &&
+                                 tlas_leaves[i] <= VK_PACKED64_MAX_LEAVES;
+      const bool expect_u64 = tlas_leaves[i] > VK_PACKED64_MAX_LEAVES;
       for (unsigned u = 0; u < 2; ++u) {
          const VkBuildAccelerationStructureFlagsKHR f = u ? upd : 0;
          const VkAccelerationStructureBuildSizesInfoKHR build =
@@ -519,14 +581,14 @@ check_m5_updateable_hploc_config(void)
                                       VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
                                       f, tlas_leaves[i]);
          assert(m5_build_config_probe.packed_u64_keys == expect_packed);
-         assert(m5_build_config_probe.u64_keys == !expect_packed);
+         assert(m5_build_config_probe.u64_keys == expect_u64);
          assert(((m5_build_config_probe.build_flags &
                   VK_BUILD_FLAG_PACKED_64BIT_KEYS) != 0) == expect_packed);
          assert(((m5_build_config_probe.build_flags &
-                  VK_BUILD_FLAG_64BIT_KEYS) != 0) == !expect_packed);
+                  VK_BUILD_FLAG_64BIT_KEYS) != 0) == expect_u64);
          assert(((m5_build_config_probe.build_flags &
                   VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0) ==
-                (tlas_leaves[i] <= 8192));
+                (expect_packed && tlas_leaves[i] <= 8192));
          assert(m5_build_config_probe.internal_type ==
                 (tlas_leaves[i] <= 4 ? VK_INTERNAL_BUILD_TYPE_LBVH
                                      : VK_INTERNAL_BUILD_TYPE_HPLOC));
@@ -590,6 +652,7 @@ check_m5_updateable_hploc_config(void)
 }
 
 static struct vk_build_config agx3b_build_config_probe;
+static uint32_t agx3b_sort_workgroups_probe, agx3b_sort_passes_probe;
 
 static VkDeviceSize
 probe_agx3b_as_size(VkDevice _device,
@@ -605,6 +668,8 @@ static VkDeviceSize
 probe_agx3b_encode_scratch_size(VkDevice _device,
                                 const struct vk_acceleration_structure_build_state *state)
 {
+   agx3b_sort_workgroups_probe = state->morton_sort_dispatch_size;
+   agx3b_sort_passes_probe = state->morton_sort_passes;
    struct hk_agx3_as_layout layout;
    assert(hk_gen1_as_layout_init(state->leaf_node_count, &layout));
    return layout.encode_bytes;
@@ -638,9 +703,10 @@ check_agx3b_updateable_hploc_config(void)
          .subgroup_size = 32,
          .bvh_bounds_offset = 0x50,
          .morton_sort_workgroup_size = 512,
-         .morton_sort_kvs_per_thread = 2,
+         .morton_sort_kvs_per_thread = 4,
          .morton_phase_dispatch = true,
          .hploc_shuffle_max_leaves = 4096,
+         .hploc_short_search_tlas = true,
          .has_update = true,
       },
    };
@@ -692,6 +758,26 @@ check_agx3b_updateable_hploc_config(void)
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+
+      /* The largest fused build, then every key format above it. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 257, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 65535, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -719,7 +805,31 @@ check_agx3b_updateable_hploc_config(void)
                             &dev.accel_struct_args);
       assert(agx3b_build_config_probe.internal_type == cases[i].expect_type);
       assert(agx3b_build_config_probe.updateable == cases[i].expect_updateable);
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(agx3b_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
+      /* Top-level builds too large for the fused leaf and Morton pass sort by
+       * 64-bit keys, with one Morton cell size for all axes. */
+      const bool sorts_tlas =
+         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
+         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
+      assert(agx3b_build_config_probe.packed_u64_keys ==
+             (sorts_tlas && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.u64_keys ==
+             (sorts_tlas && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
+      assert(((agx3b_build_config_probe.build_flags &
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
+      assert(agx3b_build_config_probe.hploc_merge_credit ==
+             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(sizes.accelerationStructureSize > 0);
+      /* 2048 keys per workgroup, then one pass for each doubling. */
+      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
+      assert(agx3b_sort_workgroups_probe == sort_workgroups);
+      assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
+      assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1
+                                  : 1u << (agx3b_sort_passes_probe - 2) < sort_workgroups);
    }
 }
 
@@ -855,186 +965,399 @@ check_m5_direct_refit_batches(void)
 }
 
 static void
+check_m5_plan_opacity_hint(void)
+{
+   const VkGeometryFlagsKHR opaque = VK_GEOMETRY_OPAQUE_BIT_KHR;
+   const VkGeometryFlagsKHR once =
+      VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+   const struct {
+      VkGeometryFlagsKHR flags[3];
+      uint32_t count;
+      bool homogeneous;
+   } cases[] = {
+      {{0}, 0, true},
+      {{opaque}, 1, true},
+      {{opaque, opaque, opaque}, 3, true},
+      {{0, once, 0}, 3, true},
+      {{opaque, opaque | once, opaque}, 3, true},
+      {{opaque, opaque, 0}, 3, false},
+      {{0, opaque, 0}, 3, false},
+      {{opaque, once}, 2, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      VkAccelerationStructureGeometryKHR geometries[3] = {0};
+      const VkAccelerationStructureGeometryKHR *pointers[3];
+      for (unsigned g = 0; g < 3; g++) {
+         geometries[g].flags = cases[i].flags[g];
+         pointers[g] = &geometries[g];
+      }
+      VkAccelerationStructureBuildGeometryInfoKHR info = {
+         .geometryCount = cases[i].count,
+         .pGeometries = geometries,
+      };
+      assert(hk_m5_plan_homogeneous_opacity(&info) == cases[i].homogeneous);
+      info.pGeometries = NULL;
+      info.ppGeometries = pointers;
+      assert(hk_m5_plan_homogeneous_opacity(&info) == cases[i].homogeneous);
+   }
+}
+
+static void
 check_m5_plan_schedule(void)
 {
    const VkBuildAccelerationStructureFlagsKHR upd =
       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR compact =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
    const VkBuildAccelerationStructureFlagsKHR fast_trace =
       VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
    const VkBuildAccelerationStructureFlagsKHR fast_build =
       VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
 
-   /* A short build in a mixed batch must not inherit the larger one's
-    * indirect dispatches. Binary-collapse plans always use 5 fixed phases
-    * without intermediate indirect barriers or DRAIN. */
-   assert(hk_m5_schedule_plan(32, true, false).count == 1);
-   const struct hk_m5_plan_schedule small = hk_m5_schedule_plan(512, false, false);
-   assert(small.count == 3 && small.phase[2] == HK_M5_PLAN_DRAIN);
-   const struct hk_m5_plan_schedule saved = hk_m5_schedule_plan(4097, false, true);
-   assert(saved.count == 5 && saved.phase[2] == HK_M5_PLAN_CLASSIFY &&
-          saved.phase[3] == HK_M5_PLAN_EMIT && saved.phase[4] == HK_M5_PLAN_FINISH);
+   /* Fused plans always use 1 phase. Multi-phase plans use 5 fixed direct
+    * phases for fixed 3-level binary collapse, or 6 fixed direct phases
+    * (with COLLAPSE between LINK and CLASSIFY) for bottom-up SAH collapse. */
+   const struct hk_m5_plan_schedule f_bin = hk_m5_schedule_plan(true, false);
+   const struct hk_m5_plan_schedule f_area = hk_m5_schedule_plan(true, true);
+   assert(f_bin.count == 1 && f_bin.phase[0] == HK_M5_PLAN_INIT);
+   assert(f_area.count == 1 && f_area.phase[0] == HK_M5_PLAN_INIT);
 
-   /* Small static BLASes (16..384 leaves, node_bound <= 768) keep pairs = false
-    * and stay on the 1-dispatch fused planner. */
-   const uint32_t small_leaves[] = {1, 16, 64, 256, 384};
-   const VkBuildAccelerationStructureFlagsKHR static_flags[] = {0, fast_trace};
-   for (unsigned f = 0; f < ARRAY_SIZE(static_flags); f++) {
-      assert(!hk_m5_plan_use_binary_collapse(static_flags[f]));
-      for (unsigned i = 0; i < ARRAY_SIZE(small_leaves); i++) {
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(small_leaves[i], &layout));
-         assert(layout.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES);
-         const bool pairs = hk_m5_plan_use_pairs(
-            VK_GEOMETRY_TYPE_TRIANGLES_KHR, layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, static_flags[f]);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && fused);
-         const struct hk_m5_plan_schedule s =
-            hk_m5_schedule_plan(small_leaves[i], fused,
-                                hk_m5_plan_use_binary_collapse(static_flags[f]));
-         assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-      }
-   }
+   const struct hk_m5_plan_schedule m_bin = hk_m5_schedule_plan(false, false);
+   assert(m_bin.count == 5 &&
+          m_bin.phase[0] == HK_M5_PLAN_INIT &&
+          m_bin.phase[1] == HK_M5_PLAN_LINK &&
+          m_bin.phase[2] == HK_M5_PLAN_CLASSIFY &&
+          m_bin.phase[3] == HK_M5_PLAN_EMIT &&
+          m_bin.phase[4] == HK_M5_PLAN_FINISH);
 
-   /* Large PREFER_FAST_BUILD BLASes keep pairs = false and schedule the 5-phase
-    * parallel binary-collapse plan (0 EXPAND / 0 intermediate indirect barriers,
-    * 0 DRAIN), without enabling ALLOW_UPDATE retained state. */
-   assert(hk_m5_plan_use_binary_collapse(fast_build));
-   assert(!(fast_build & upd));
-   const uint32_t fast_build_large[] = {385, 65536, 1048576};
-   for (unsigned i = 0; i < ARRAY_SIZE(fast_build_large); i++) {
-      struct hk_agx3_as_layout layout;
-      assert(hk_agx3_as_layout_init(fast_build_large[i], &layout));
-      assert(layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
-      const bool pairs = hk_m5_plan_use_pairs(
-         VK_GEOMETRY_TYPE_TRIANGLES_KHR, layout.node_bound,
-         HK_AGX3_PLAN_FUSED_MAX_NODES, fast_build);
-      const bool fused = hk_m5_plan_is_fused(
-         layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-      assert(!pairs && !fused);
-      const struct hk_m5_plan_schedule s =
-         hk_m5_schedule_plan(fast_build_large[i], fused,
-                             hk_m5_plan_use_binary_collapse(fast_build));
-      assert(s.count == 5);
-      assert(s.phase[0] == HK_M5_PLAN_INIT && s.phase[1] == HK_M5_PLAN_LINK &&
-             s.phase[2] == HK_M5_PLAN_CLASSIFY && s.phase[3] == HK_M5_PLAN_EMIT &&
-             s.phase[4] == HK_M5_PLAN_FINISH);
-      for (unsigned p = 0; p < s.count; p++) {
-         assert(s.phase[p] != HK_M5_PLAN_EXPAND);
-         assert(s.phase[p] != HK_M5_PLAN_DRAIN);
-      }
-   }
-   /* Small PREFER_FAST_BUILD BLASes also stay fused without pairs. */
-   for (unsigned i = 0; i < ARRAY_SIZE(small_leaves); i++) {
-      struct hk_agx3_as_layout layout;
-      assert(hk_agx3_as_layout_init(small_leaves[i], &layout));
-      const bool pairs = hk_m5_plan_use_pairs(
-         VK_GEOMETRY_TYPE_TRIANGLES_KHR, layout.node_bound,
-         HK_AGX3_PLAN_FUSED_MAX_NODES, fast_build);
-      const bool fused = hk_m5_plan_is_fused(
-         layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-      assert(!pairs && fused);
-      const struct hk_m5_plan_schedule s =
-         hk_m5_schedule_plan(small_leaves[i], fused,
-                             hk_m5_plan_use_binary_collapse(fast_build));
-      assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-   }
+   const struct hk_m5_plan_schedule m_area = hk_m5_schedule_plan(false, true);
+   assert(m_area.count == 6 &&
+          m_area.phase[0] == HK_M5_PLAN_INIT &&
+          m_area.phase[1] == HK_M5_PLAN_LINK &&
+          m_area.phase[2] == HK_M5_PLAN_COLLAPSE &&
+          m_area.phase[3] == HK_M5_PLAN_CLASSIFY &&
+          m_area.phase[4] == HK_M5_PLAN_EMIT &&
+          m_area.phase[5] == HK_M5_PLAN_FINISH);
 
-   /* ALLOW_UPDATE BLASes keep binary collapse without pairs (both with and
-    * without PREFER_FAST_TRACE / PREFER_FAST_BUILD). */
-   const VkBuildAccelerationStructureFlagsKHR upd_flags[] = {
-      upd, upd | fast_trace, upd | fast_build
+   /* Every build of up to 384 leaves is planned in one dispatch, every other one
+    * in fixed phases. */
+   const uint32_t leaves[] = {
+      1, 16, 64, 256, 384, 385, 2000, 4096, 4097, 10000, 36000, 65536, 1048576
    };
-   for (unsigned f = 0; f < ARRAY_SIZE(upd_flags); f++) {
-      assert(hk_m5_plan_use_binary_collapse(upd_flags[f]));
-      assert(upd_flags[f] & upd);
-      struct hk_agx3_as_layout small_layout, large_layout;
-      assert(hk_agx3_as_layout_init(384, &small_layout));
-      assert(hk_agx3_as_layout_init(65536, &large_layout));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                   small_layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, upd_flags[f]));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                   large_layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, upd_flags[f]));
-      const struct hk_m5_plan_schedule s_large =
-         hk_m5_schedule_plan(65536, false,
-                             hk_m5_plan_use_binary_collapse(upd_flags[f]));
-      assert(s_large.count == 5 && s_large.phase[2] == HK_M5_PLAN_CLASSIFY &&
-             s_large.phase[3] == HK_M5_PLAN_EMIT &&
-             s_large.phase[4] == HK_M5_PLAN_FINISH);
-   }
-
-   /* Large static PREFER_FAST_TRACE BLASes (node_bound > 768) keep pairs = true
-    * for triangles (false for AABBs/instances) and greedy SAH BVH8 waves. */
-   {
+   for (unsigned i = 0; i < ARRAY_SIZE(leaves); ++i) {
       struct hk_agx3_as_layout layout;
-      assert(hk_agx3_as_layout_init(385, &layout));
-      assert(layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
-      assert(hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                  layout.node_bound,
-                                  HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_AABBS_KHR,
-                                   layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                                   layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_is_fused(layout.node_bound,
-                                  HK_AGX3_PLAN_FUSED_MAX_NODES, true));
+      assert(hk_agx3_as_layout_init(leaves[i], &layout));
+      assert(hk_m5_plan_is_fused(layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES) ==
+             (leaves[i] <= 384));
    }
 
-   /* A TLAS with 4096 leaves still needs only one greedy wave. From
-    * 4097 leaves on, the encoder uses five direct phases instead. */
-   const uint32_t tlas_leaves[] = {384, 385, 4096, 4097, 32769, 65536};
-   const VkBuildAccelerationStructureFlagsKHR compact =
-      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-   for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
-      const uint32_t n = tlas_leaves[i];
-      const bool large = n > 4096;
-      for (unsigned f = 0; f < ARRAY_SIZE(static_flags); ++f) {
-         const VkBuildAccelerationStructureFlagsKHR flags = static_flags[f] | compact;
-         const VkBuildAccelerationStructureFlagsKHR plan = hk_m5_plan_encode_flags(
-            VK_GEOMETRY_TYPE_INSTANCES_KHR, n, flags);
-         assert(plan == (large ? (fast_build | compact) : flags));
-         const struct hk_m5_plan_schedule s =
-            hk_m5_schedule_plan(n, n <= 384, hk_m5_plan_use_binary_collapse(plan));
-         if (large) {
-            assert(s.count == 5 && s.phase[2] == HK_M5_PLAN_CLASSIFY &&
-                   s.phase[3] == HK_M5_PLAN_EMIT && s.phase[4] == HK_M5_PLAN_FINISH);
-         } else if (n == 4096) {
-            assert(s.count == 5 && s.phase[2] == HK_M5_PLAN_PREFIX &&
-                   s.phase[3] == HK_M5_PLAN_EXPAND && s.phase[4] == HK_M5_PLAN_DRAIN);
+   /* Plans are by area unless PREFER_FAST_BUILD is set, at both levels:
+    * updatable structures without PREFER_FAST_BUILD still benefit from area
+    * planning, while fast builds collapse whole binary levels so per-frame
+    * rebuilds do not pay the extra planner cost.
+    *
+    * Static bottom levels pair triangles. A fast build does not spend the time
+    * on it, and with updates two triangles need not keep a common edge. */
+   const uint32_t all_types[] = {
+      VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      VK_GEOMETRY_TYPE_AABBS_KHR,
+      VK_GEOMETRY_TYPE_INSTANCES_KHR,
+   };
+   const struct {
+      VkBuildAccelerationStructureFlagsKHR flags;
+      bool by_area, pairs;
+   } policies[] = {
+      {0, true, true},
+      {fast_trace, true, true},
+      {compact, true, true},
+      {fast_trace | compact, true, true},
+      {upd, true, false},
+      {upd | fast_trace, true, false},
+      {upd | compact, true, false},
+      {fast_build, false, false},
+      {fast_build | compact, false, false},
+      {upd | fast_build, false, false},
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
+      const bool triangles = all_types[t] == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+      for (unsigned f = 0; f < ARRAY_SIZE(policies); ++f) {
+         assert(HK_AGX3_PLAN_BY_AREA(policies[f].flags) == policies[f].by_area);
+         assert(hk_m5_plan_use_pairs(all_types[t], policies[f].flags) ==
+                (triangles && policies[f].pairs));
+      }
+   }
+
+   /* AGX3B keeps its separate TLAS area-plan policy. */
+   for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
+      const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+      const VkBuildAccelerationStructureFlagsKHR all_flags[] = {
+         0, fast_trace, fast_build, compact, upd, upd | fast_build, upd | fast_trace
+      };
+      for (unsigned f = 0; f < ARRAY_SIZE(all_flags); ++f) {
+         assert(HK_AGX3B_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
+                (tlas || !(all_flags[f] & fast_build)));
+      }
+   }
+}
+
+static void
+m5_shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+{
+   assert(glsl_type_is_vector_or_scalar(type));
+   const uint32_t comp_size =
+      glsl_type_is_boolean(type) ? 4 : glsl_get_bit_size(type) / 8;
+   *size = comp_size * glsl_get_vector_elements(type);
+   *align = comp_size;
+}
+
+static bool
+m5_lower_root_agx(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_root_agx)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 64, .base = 0));
+   return true;
+}
+
+struct compiled {
+   unsigned threads;
+   unsigned scratch_size;
+   unsigned spill_ops;
+   uint32_t hash;
+};
+
+/* Compile a build shader offline. */
+static struct compiled
+compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
+                 size_t size_B, struct nir_spirv_specialization *spec)
+{
+   const struct spirv_capabilities caps = {
+      .Shader = true,
+      .Int8 = true,
+      .Int16 = true,
+      .Int64 = true,
+      .Float16 = true,
+      .StorageBuffer8BitAccess = true,
+      .StorageBuffer16BitAccess = true,
+      .PhysicalStorageBufferAddresses = true,
+      .VulkanMemoryModel = true,
+      .VulkanMemoryModelDeviceScope = true,
+      .GroupNonUniform = true,
+      .GroupNonUniformVote = true,
+      .GroupNonUniformArithmetic = true,
+      .GroupNonUniformBallot = true,
+      .GroupNonUniformShuffle = true,
+      .GroupNonUniformShuffleRelative = true,
+      .GroupNonUniformClustered = true,
+      .WorkgroupMemoryExplicitLayoutKHR = true,
+      .SignedZeroInfNanPreserve = true,
+   };
+
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev = {0};
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev.vk.instance = &instance.vk;
+   pdev.dev.chip = chip;
+   const struct vk_pipeline_robustness_state rs = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+   };
+   struct spirv_to_nir_options spv_opts =
+      hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+   spv_opts.environment = NIR_SPIRV_VULKAN;
+   spv_opts.capabilities = &caps;
+   spv_opts.push_const_addr_format = nir_address_format_32bit_offset;
+   spv_opts.skip_os_break_in_debug_build = true;
+   const nir_shader_compiler_options *nir_opts =
+      hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+
+   nir_shader *nir = spirv_to_nir(code, size_B / 4, spec,
+                                  MESA_SHADER_COMPUTE, "main",
+                                  &spv_opts, nir_opts);
+   assert(nir != NULL);
+   nir->info.internal = true;
+   nir_lower_variable_initializers(nir, nir_var_function_temp);
+   nir_lower_returns(nir);
+   nir_inline_functions(nir);
+   nir_opt_copy_prop(nir);
+   nir_opt_constant_folding(nir);
+   nir_opt_deref(nir);
+   nir_remove_non_entrypoints(nir);
+   nir_lower_variable_initializers(nir, ~nir_var_function_temp);
+   hk_preprocess_nir_internal(&pdev.vk, nir);
+   nir_lower_explicit_io(nir, nir_var_mem_push_const,
+                         nir_address_format_32bit_offset);
+   nir_lower_explicit_io(nir, nir_var_mem_global,
+                         nir_address_format_64bit_global);
+   nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
+                                    m5_shared_var_info);
+   nir_lower_explicit_io(nir, nir_var_mem_shared,
+                         nir_address_format_32bit_offset);
+   hk_nir_lower_descriptors(nir, &rs, 0, NULL, false, false, 0, false,
+                            false, false, false, false, false, false);
+   nir_shader_intrinsics_pass(nir, m5_lower_root_agx,
+                              nir_metadata_control_flow, NULL);
+   nir->info.io_lowered = true;
+   if (agx_chip_native_agx3(chip))
+      agx_preprocess_nir_native(nir, chip);
+   else if (agx_chip_g17_m5(chip) || agx_chip_is_agx3d(chip))
+      agx_preprocess_nir_m5_chip(nir, chip);
+   else
+      agx_preprocess_nir_for_encoding(nir, agx_chip_isa_encoding(chip));
+
+   struct agx_shader_key key = {
+      .reserved_preamble = 4,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+      .promote_constants = true,
+      .promote_textures = true,
+      .agx3_native_cprog = agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip),
+      .no_preamble = chip == AGX_CHIP_G18G,
+   };
+   agx_device_key_set_target(&key.dev, chip);
+   key.dev.soft_fault = chip != AGX_CHIP_G16G;
+   key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+
+   struct agx_shader_part part = {0};
+   const bool ok = agx_compile_shader_nir(nir, &key, &part);
+   assert(ok && part.binary != NULL && part.info.binary_size > 0);
+   const struct agx_occupancy occ =
+      agx_occupancy_for_register_count(part.info.nr_gprs);
+   printf("  %s %-20s: gprs=%3u threads=%4u scratch=%uB spills=%u shared=%uB bin=%uB\n",
+          chip == AGX_CHIP_G17S   ? "G17S (AGX3C)"
+          : chip == AGX_CHIP_G18G ? "G18G (AGX3D)"
+          : chip == AGX_CHIP_G17P ? "G17P (AGX3B)"
+          : chip == AGX_CHIP_G15S ? "G15S (AGX3B)"
+          : chip == AGX_CHIP_G16G ? "G16G (AGX3B)"
+                                  : "G13G (AGX2)",
+          name,
+          part.info.nr_gprs, occ.max_threads, part.info.scratch_size,
+          part.info.ra_spill_ops, nir->info.shared_size,
+          part.info.binary_size);
+   const struct compiled compiled = {
+      .threads = occ.max_threads,
+      .scratch_size = part.info.scratch_size,
+      .spill_ops = part.info.ra_spill_ops,
+      .hash = _mesa_hash_data(part.binary, part.info.binary_size),
+   };
+   free(part.binary);
+   ralloc_free(nir);
+   return compiled;
+}
+
+static void
+check_m5_plan_spirv_and_compile(void)
+{
+   const struct {
+      const char *name;
+      bool fused;
+      bool pairs;
+      bool area_or_collapse;
+      unsigned expected_local_x;
+      unsigned min_threads;
+   } variants[] = {
+      {"plan",             false, false, false, 64u,                         1024u},
+      {"plan_pairs",       false, true,  false, 64u,                         1024u},
+      {"plan_collapse",    false, false, true,  64u,                          512u},
+      {"plan_fused",       true,  false, false, HK_AGX3_PLAN_FUSED_GROUP_SIZE, 1024u},
+      {"plan_fused_area",  true,  false, true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
+      {"plan_fused_pairs", true,  true,  true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
+   };
+
+   const uint32_t *codes[ARRAY_SIZE(variants)];
+   size_t sizes[ARRAY_SIZE(variants)];
+   for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
+      codes[i] = hk_m5_agx3_plan_spirv(variants[i].fused, variants[i].pairs,
+                                       variants[i].area_or_collapse, &sizes[i]);
+      assert(codes[i] && sizes[i] > 0);
+      assert(spirv_local_size_x(codes[i], sizes[i]) ==
+             variants[i].expected_local_x);
+      for (unsigned j = 0; j < i; ++j)
+         assert(codes[i] != codes[j]);
+   }
+
+   const enum agx_chip chips[] = { AGX_CHIP_G17S, AGX_CHIP_G18G };
+   glsl_type_singleton_init_or_ref();
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
+         const struct compiled compiled = compile_spirv(
+            chips[c], variants[i].name, codes[i], sizes[i], NULL);
+         assert(compiled.scratch_size == 0 && compiled.spill_ops == 0);
+         assert(compiled.threads >= variants[i].min_threads);
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* The merge credit keeps the occupancy of the H-PLOC shaders, and adds no
+ * spills, on the chips of every builder. */
+static void
+check_merge_credit_compile(void)
+{
+   const struct {
+      const char *name;
+      const uint32_t *code;
+      size_t size_B;
+      uint32_t flags;
+   } shaders[] = {
+      {"hploc", hploc_spv, sizeof(hploc_spv), 0},
+      {"hploc_shuffle", hploc_shuffle_spv, sizeof(hploc_shuffle_spv), 0},
+      {"hploc_shuffle_tlas", hploc_shuffle_spv, sizeof(hploc_shuffle_spv),
+       VK_PACKED_64BIT_BUILD_FLAGS},
+      {"hploc_short_tlas", hploc_short_spv, sizeof(hploc_short_spv),
+       VK_PACKED_64BIT_BUILD_FLAGS},
+   };
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17S, AGX_CHIP_G18G, AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G13G,
+   };
+
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const bool m5 = chips[c] == AGX_CHIP_G17S || chips[c] == AGX_CHIP_G18G;
+      for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
+         struct compiled compiled[2];
+         for (unsigned on = 0; on < 2; ++on) {
+            /* As in dev->accel_struct_args. */
+            const uint32_t constants[][2] = {
+               {SUBGROUP_SIZE_ID, 32},
+               {BVH_BOUNDS_OFFSET_ID, 0x50},
+               {BUILD_FLAGS_ID,
+                shaders[i].flags | (on ? VK_BUILD_FLAG_HPLOC_MERGE_CREDIT : 0)},
+               {ROOT_FLAGS_OFFSET_ID, 0},
+               {MORTON_SORT_WORKGROUP_SIZE_ID, 512},
+               {MORTON_SORT_KVS_PER_THREAD_ID, m5 ? 4 : 2},
+               {MORTON_PHASE_DISPATCH_ID, true},
+            };
+            struct nir_spirv_specialization *spec =
+               vtn_alloc_specialization(ARRAY_SIZE(constants));
+            assert(spec);
+            for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+               const bool added = vtn_add_specialization_entry(
+                  spec, k, constants[k][0], sizeof(uint32_t),
+                  &constants[k][1], false);
+               assert(added);
+            }
+            char name[32];
+            snprintf(name, sizeof(name), "%s%s", shaders[i].name,
+                     on ? "+credit" : "");
+            compiled[on] = compile_spirv(chips[c], name, shaders[i].code,
+                                         shaders[i].size_B, spec);
+            vtn_free_specialization(spec);
          }
-         assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_TRIANGLES_KHR, n,
-                                        flags) == flags);
-         assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_AABBS_KHR, n, flags) ==
-                flags);
-      }
-      assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_INSTANCES_KHR, n,
-                                     fast_build) == fast_build);
-      for (unsigned f = 0; f < ARRAY_SIZE(upd_flags); ++f)
-         assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_INSTANCES_KHR, n,
-                                        upd_flags[f]) == upd_flags[f]);
-   }
-
-   const uint32_t leaves[] = {513, 4096, 4097, 32769, 262145, 2097153, UINT32_MAX};
-   const unsigned waves[] = {1, 1, 2, 3, 4, 5, 5};
-   for (unsigned i = 0; i < ARRAY_SIZE(leaves); i++) {
-      const struct hk_m5_plan_schedule s =
-         hk_m5_schedule_plan(leaves[i], false,
-                             hk_m5_plan_use_binary_collapse(fast_trace));
-      assert(s.count == 3 + 2 * waves[i]);
-      assert(s.phase[0] == HK_M5_PLAN_INIT && s.phase[1] == HK_M5_PLAN_LINK);
-      assert(s.phase[2] == HK_M5_PLAN_PREFIX);
-      for (unsigned w = 0; w < waves[i]; w++) {
-         assert(s.phase[3 + 2 * w] == HK_M5_PLAN_EXPAND);
-         assert(s.phase[4 + 2 * w] == (w + 1 == waves[i]
-                                         ? HK_M5_PLAN_DRAIN
-                                         : HK_M5_PLAN_ADVANCE));
+         /* The flag has to reach the shader. */
+         assert(compiled[1].hash != compiled[0].hash);
+         assert(compiled[1].threads >= compiled[0].threads);
+         assert(compiled[1].scratch_size <= compiled[0].scratch_size);
+         assert(compiled[1].spill_ops <= compiled[0].spill_ops);
+         assert(!m5 || (compiled[1].scratch_size == 0 && compiled[1].spill_ops == 0));
       }
    }
+   glsl_type_singleton_decref();
 }
 
 static void
@@ -1106,8 +1429,876 @@ check_m5_static_envelopes(void)
    last->scratchData.deviceAddress = dst[0].addr;
    assert(!hk_m5_can_batch_static_envelopes(states, N));
    *last = saved;
+   /* Pre-split static BLAS: orig_leaf_node_count matches sum(primitiveCount),
+    * while leaf_node_count and scratch offsets cover the expanded capacity. */
+   struct vk_acceleration_structure_build_state saved_state0 = states[0];
+   states[0].config.triangle_presplit = true;
+   states[0].orig_leaf_node_count = 3;
+   states[0].leaf_node_count = 4;
+   states[0].internal_node_count = 3;
+   states[0].scratch.internal_node_offset =
+      1024 + 4 * sizeof(struct vk_ir_triangle_node);
+   assert(hk_m5_can_batch_static_envelopes(states, N));
+   states[0] = saved_state0;
    dst[N - 1].addr = dst[0].addr;
    assert(!hk_m5_can_batch_static_envelopes(states, N));
+}
+
+/* Calls that update structures on both sides of the fused size, batched as
+ * hk_cmd_refit_agx3() batches them. Whatever large updates a call has, its
+ * small ones launch as they would without: several of them from an exact grid.
+ * The large ones always encode beside prepare, with a job per triangle. */
+static void
+check_mixed_direct_refits(void)
+{
+   static const struct {
+      uint32_t large_count, large, small_count, small;
+   } calls[] = {
+      {1, 9000, 32, 6000}, {1, 9000, 32, 2000}, {1, 60000, 32, 2000},
+      {3, 8193, 2, 8192},  {1, 9000, 1, 6000},  {0, 0, 32, 6000},
+      {1, 9000, 0, 0},     {4, 1u << 18, 0, 0}, {0, 0, 1, 4},
+      {0, 0, 1, 5},        {0, 0, 2, 4},
+   };
+   for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+      for (unsigned c = 0; c < ARRAY_SIZE(calls); ++c) {
+         const uint32_t updates = calls[c].large_count + calls[c].small_count;
+         uint32_t count = 0;
+         uint64_t groups = 0;
+         uint32_t prepares = 0;
+         for (uint32_t i = 0; i < updates; ++i) {
+            const uint32_t leaves =
+               i < calls[c].small_count ? calls[c].small : calls[c].large;
+            assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, leaves, leaves));
+            count++;
+            groups += hk_agx3_refit_direct_leaf_invocations(leaves) /
+                      HK_AGX3_GEN1_NODE_GROUP_LANES;
+            prepares += hk_agx3_refit_needs_prepare(true, leaves);
+         }
+         /* Single-dispatch bottom-up direct refit handles every BLAS size
+          * without prepare, and sizes every multi-BLAS or multi-workgroup
+          * launch exactly via the GPU grid pass. */
+         assert(count == updates && prepares == 0);
+         const bool grid = hk_agx3_refit_uses_direct_grid(count, groups);
+         assert(grid == (count > 1 || groups > 1));
+      }
+   }
+}
+
+static void
+check_triangle_presplit_config(void)
+{
+   /* Extra leaf budget boundaries and monotonicity across the 8M cap. */
+   assert(vk_presplit_extra_leaf_count(0) == 0);
+   assert(vk_presplit_extra_leaf_count(1) == 0);
+   assert(vk_presplit_extra_leaf_count(VK_PRESPLIT_MIN_LEAVES - 1) == 0);
+   assert(vk_presplit_extra_leaf_count(VK_PRESPLIT_MIN_LEAVES) == 16);
+   assert(vk_presplit_extra_leaf_count(65) == 16);
+   assert(vk_presplit_extra_leaf_count(1000) == 250);
+   assert(vk_presplit_extra_leaf_count(6400000) == 1600000);
+   assert(vk_presplit_extra_leaf_count(6400001) == 1599999);
+   assert(vk_presplit_extra_leaf_count(7000000) == 1000000);
+   assert(vk_presplit_extra_leaf_count(7999999) == 1);
+   assert(vk_presplit_extra_leaf_count(VK_PRESPLIT_MAX_TOTAL_LEAVES) == 0);
+   assert(vk_presplit_extra_leaf_count(10000000) == 0);
+   assert(vk_presplit_extra_leaf_count(UINT32_MAX) == 0);
+
+   static const uint32_t mono_pts[] = {
+      0, 1, 63, 64, 65, 68, 100, 1000, 65536,
+      6399998, 6399999, 6400000, 6400001, 6400002,
+      7000000, 7999998, 7999999, 8000000, 8000001, 10000000,
+   };
+   uint64_t prev_total = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(mono_pts); ++i) {
+      const uint64_t total =
+         (uint64_t)mono_pts[i] + vk_presplit_extra_leaf_count(mono_pts[i]);
+      assert(total >= prev_total);
+      prev_total = total;
+   }
+
+   /* Geometry & build-flag gating. */
+   const VkAccelerationStructureGeometryKHR opaque_tri = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR nonopaque_tri = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .flags = 0,
+   };
+   const VkAccelerationStructureGeometryKHR nonopaque_nodup = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR opaque_nodup = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR |
+               VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR aabb_opaque = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR inst_opaque = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR mixed_ok[2] = {
+      nonopaque_nodup, opaque_tri,
+   };
+   const VkAccelerationStructureGeometryKHR *mixed_ok_ptrs[2] = {
+      &nonopaque_nodup, &opaque_tri,
+   };
+   const VkAccelerationStructureGeometryKHR mixed_bad[2] = {
+      nonopaque_tri, opaque_nodup,
+   };
+
+   VkAccelerationStructureBuildGeometryInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+      .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      .flags = 0,
+      .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+      .geometryCount = 1,
+      .pGeometries = &opaque_tri,
+   };
+   assert(vk_as_can_presplit_triangles(&info, 64));
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   assert(!vk_as_can_presplit_triangles(&info, 63));
+   assert(!vk_as_can_presplit_triangles(&info, VK_PRESPLIT_MAX_TOTAL_LEAVES));
+
+   /* Mode-independent (vkGetAccelerationStructureBuildSizesKHR ignores mode). */
+   info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+
+   /* Allowed flags vs disallowed flags. */
+   info.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR |
+                VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   info.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   assert(!vk_as_can_presplit_triangles(&info, 1000));
+   info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+   assert(!vk_as_can_presplit_triangles(&info, 1000));
+   info.flags = 0;
+
+   /* Size reservation is invariant to per-geometry flags (GetBuildSizes vs
+    * CmdBuild may differ on geom->flags), while vk_as_should_run_presplit()
+    * gates runtime execution on OPAQUE and !NO_DUPLICATE_ANY_HIT. */
+   info.pGeometries = &opaque_tri;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   assert(vk_as_should_run_presplit(&info));
+   info.pGeometries = &nonopaque_tri;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   assert(!vk_as_should_run_presplit(&info));
+   info.pGeometries = &opaque_nodup;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   assert(!vk_as_should_run_presplit(&info));
+   info.geometryCount = 2;
+   info.pGeometries = mixed_ok;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   assert(vk_as_should_run_presplit(&info));
+   info.pGeometries = NULL;
+   info.ppGeometries = mixed_ok_ptrs;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   assert(vk_as_should_run_presplit(&info));
+   info.ppGeometries = NULL;
+   info.pGeometries = mixed_bad;
+   assert(vk_as_can_presplit_triangles(&info, 1000));
+   assert(!vk_as_should_run_presplit(&info));
+   info.geometryCount = 1;
+   info.pGeometries = &aabb_opaque;
+   assert(!vk_as_can_presplit_triangles(&info, 1000));
+   assert(!vk_as_should_run_presplit(&info));
+   info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+   info.pGeometries = &inst_opaque;
+   assert(!vk_as_can_presplit_triangles(&info, 1000));
+   info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+   info.geometryCount = 0;
+   info.pGeometries = NULL;
+   assert(!vk_as_can_presplit_triangles(&info, 1000));
+   assert(!vk_as_should_run_presplit(&info));
+
+   /* Probe both M5 and AGX3B build-size paths for static opaque triangle BLASes. */
+   struct hk_device m5_dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_m5_build_ops,
+      .dev.chip = AGX_CHIP_G17S,
+      .m5_native_as = true,
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 4,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .has_update = true,
+      },
+   };
+   struct hk_device gen1_dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_agx3b_build_ops,
+      .dev.chip = AGX_CHIP_G17P,
+      .g17p_native_as = true,
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 4,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .has_update = true,
+      },
+   };
+
+   struct hk_device *devs[2] = { &m5_dev, &gen1_dev };
+   struct vk_build_config *probes[2] = {
+      &m5_build_config_probe, &agx3b_build_config_probe,
+   };
+   for (unsigned d = 0; d < 2; ++d) {
+      const uint32_t prims = 1000;
+      const VkAccelerationStructureBuildGeometryInfoKHR op_build = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+         .geometryCount = 1,
+         .pGeometries = &opaque_tri,
+      };
+      VkAccelerationStructureBuildGeometryInfoKHR op_upd = op_build;
+      op_upd.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+      VkAccelerationStructureBuildGeometryInfoKHR nonop = op_build;
+      nonop.pGeometries = &nonopaque_tri;
+      VkAccelerationStructureBuildGeometryInfoKHR fast_build = op_build;
+      fast_build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+      VkAccelerationStructureBuildGeometryInfoKHR allow_upd = op_build;
+      allow_upd.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+
+      VkAccelerationStructureBuildSizesInfoKHR s_op = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+      };
+      VkAccelerationStructureBuildSizesInfoKHR s_op_upd = s_op, s_nonop = s_op,
+         s_fast = s_op, s_allow_upd = s_op;
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &op_build, &prims, &s_op,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->triangle_presplit);
+      assert(probes[d]->internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &op_upd, &prims, &s_op_upd,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->triangle_presplit);
+      assert(s_op.accelerationStructureSize == s_op_upd.accelerationStructureSize);
+      assert(s_op.buildScratchSize == s_op_upd.buildScratchSize);
+
+      /* Build sizes stay identical if geom->flags changes between GetBuildSizes
+       * and CmdBuild. */
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &nonop, &prims, &s_nonop,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->triangle_presplit);
+      assert(s_op.accelerationStructureSize == s_nonop.accelerationStructureSize);
+      assert(s_op.buildScratchSize == s_nonop.buildScratchSize);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &fast_build, &prims, &s_fast,
+                            &devs[d]->accel_struct_args);
+      assert(!probes[d]->triangle_presplit);
+      assert(s_op.accelerationStructureSize > s_fast.accelerationStructureSize);
+      assert(s_op.buildScratchSize > s_fast.buildScratchSize);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &allow_upd, &prims, &s_allow_upd,
+                            &devs[d]->accel_struct_args);
+      assert(!probes[d]->triangle_presplit);
+
+      /* Monotonicity of reported sizes across the 8M pre-split cap. */
+      const uint32_t p_lo = 6400000, p_mid = 7000000, p_hi = 8000000;
+      VkAccelerationStructureBuildSizesInfoKHR s_lo = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+      };
+      VkAccelerationStructureBuildSizesInfoKHR s_mid = s_lo, s_hi = s_lo;
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &op_build, &p_lo, &s_lo,
+                            &devs[d]->accel_struct_args);
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &op_build, &p_mid, &s_mid,
+                            &devs[d]->accel_struct_args);
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &op_build, &p_hi, &s_hi,
+                            &devs[d]->accel_struct_args);
+      assert(s_lo.accelerationStructureSize <= s_mid.accelerationStructureSize);
+      assert(s_mid.accelerationStructureSize <= s_hi.accelerationStructureSize);
+      assert(s_lo.buildScratchSize <= s_mid.buildScratchSize);
+      assert(s_mid.buildScratchSize <= s_hi.buildScratchSize);
+   }
+
+   /* Compile both pre-split SPIR-V shaders and the updated triangle leaf
+    * encoders to real AGX machine code across AGX3B/AGX3C/AGX3D. */
+   const enum agx_chip chips[] = { AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G };
+   const uint32_t constants[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, 0},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+   };
+   struct nir_spirv_specialization *spec =
+      vtn_alloc_specialization(ARRAY_SIZE(constants));
+   assert(spec);
+   for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+      const bool added = vtn_add_specialization_entry(
+         spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false);
+      assert(added);
+   }
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct compiled analyze = compile_spirv(
+         chips[c], "presplit_analyze", presplit_analyze_spv,
+         sizeof(presplit_analyze_spv), spec);
+      assert(analyze.scratch_size == 0 && analyze.spill_ops == 0);
+      assert(analyze.threads >= 1024u);
+
+      const struct compiled split = compile_spirv(
+         chips[c], "presplit_triangles", presplit_triangles_spv,
+         sizeof(presplit_triangles_spv), spec);
+      assert(split.hash != 0);
+
+      size_t enc_B = 0;
+      const uint32_t *enc = hk_agx3_node_encoder_spirv(chips[c], &enc_B);
+      const struct compiled leaf_enc = compile_spirv(
+         chips[c], "leaf_encoder", enc, enc_B, NULL);
+      assert(leaf_enc.scratch_size == 0 && leaf_enc.spill_ops == 0);
+   }
+   vtn_free_specialization(spec);
+   glsl_type_singleton_decref();
+}
+
+/* Minimal CPU NIR interpreter for executing presplit_triangles_spv directly on
+ * real triangle inputs to verify AABB coverage invariants. */
+struct presplit_interp {
+   nir_const_value (*vals)[NIR_MAX_VEC_COMPONENTS];
+   const void *push_consts;
+   size_t push_consts_size;
+   uint8_t *scratch;
+   uint32_t scratch_size;
+   uint32_t global_id[3];
+   const nir_block *prev;
+   nir_jump_type jump;
+   bool jumping;
+};
+
+static nir_const_value *
+ps_val(struct presplit_interp *s, nir_src src)
+{
+   return s->vals[src.ssa->index];
+}
+
+static uint64_t
+ps_uint(struct presplit_interp *s, nir_src src)
+{
+   return nir_const_value_as_uint(ps_val(s, src)[0], src.ssa->bit_size);
+}
+
+static void
+ps_move(void *mem, nir_const_value *v, unsigned bit_size, unsigned mask,
+        bool store)
+{
+   u_foreach_bit(c, mask) {
+      void *at = (uint8_t *)mem + c * (bit_size / 8);
+      if (store)
+         memcpy(at, &v[c], bit_size / 8);
+      else
+         memcpy(&v[c], at, bit_size / 8);
+   }
+}
+
+static void
+ps_run_intrinsic(struct presplit_interp *s, nir_intrinsic_instr *intr)
+{
+   nir_const_value *dest =
+      nir_intrinsic_infos[intr->intrinsic].has_dest ? s->vals[intr->def.index] : NULL;
+   const unsigned comps = dest ? BITFIELD_MASK(intr->def.num_components) : 0;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_push_constant: {
+      const uint64_t off = nir_intrinsic_base(intr) + ps_uint(s, intr->src[0]);
+      assert(off + intr->def.num_components * (intr->def.bit_size / 8) <=
+             s->push_consts_size);
+      ps_move((uint8_t *)s->push_consts + off, dest, intr->def.bit_size,
+              comps, false);
+      break;
+   }
+   case nir_intrinsic_load_global_invocation_id:
+      for (unsigned c = 0; c < intr->def.num_components; ++c)
+         dest[c].u32 = s->global_id[c];
+      break;
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+      ps_move((void *)(uintptr_t)ps_uint(s, intr->src[0]), dest,
+              intr->def.bit_size, comps, false);
+      break;
+   case nir_intrinsic_store_global:
+      ps_move((void *)(uintptr_t)ps_uint(s, intr->src[1]),
+              ps_val(s, intr->src[0]), intr->src[0].ssa->bit_size,
+              nir_intrinsic_write_mask(intr), true);
+      break;
+   case nir_intrinsic_global_atomic: {
+      uint32_t *ptr = (uint32_t *)(uintptr_t)ps_uint(s, intr->src[0]);
+      const uint32_t rhs = (uint32_t)ps_uint(s, intr->src[1]);
+      const uint32_t prev = *ptr;
+      switch (nir_intrinsic_atomic_op(intr)) {
+      case nir_atomic_op_iadd:
+         *ptr = prev + rhs;
+         break;
+      default:
+         assert(!"unexpected presplit atomic op");
+      }
+      dest[0].u32 = prev;
+      break;
+   }
+   case nir_intrinsic_load_scratch: {
+      const uint64_t off = ps_uint(s, intr->src[0]);
+      assert(off + intr->def.num_components * (intr->def.bit_size / 8) <=
+             s->scratch_size);
+      ps_move(s->scratch + off, dest, intr->def.bit_size, comps, false);
+      break;
+   }
+   case nir_intrinsic_store_scratch: {
+      const uint64_t off = ps_uint(s, intr->src[1]);
+      assert(off + intr->src[0].ssa->num_components *
+                       (intr->src[0].ssa->bit_size / 8) <= s->scratch_size);
+      ps_move(s->scratch + off, ps_val(s, intr->src[0]),
+              intr->src[0].ssa->bit_size, nir_intrinsic_write_mask(intr), true);
+      break;
+   }
+   default:
+      fprintf(stderr, "unexpected presplit intrinsic %s\n",
+              nir_intrinsic_infos[intr->intrinsic].name);
+      abort();
+   }
+}
+
+static void
+ps_run_list(struct presplit_interp *s, struct exec_list *list);
+
+static void
+ps_run_block(struct presplit_interp *s, nir_block *block)
+{
+   nir_const_value phis[128][NIR_MAX_VEC_COMPONENTS];
+   unsigned count = 0;
+   nir_foreach_phi(phi, block) {
+      assert(count < ARRAY_SIZE(phis));
+      memcpy(phis[count++],
+             ps_val(s, nir_phi_get_src_from_block(phi, (nir_block *)s->prev)->src),
+             sizeof(phis[0]));
+   }
+   count = 0;
+   nir_foreach_phi(phi, block)
+      memcpy(s->vals[phi->def.index], phis[count++], sizeof(phis[0]));
+
+   s->prev = block;
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_phi:
+      case nir_instr_type_undef:
+      case nir_instr_type_deref:
+         break;
+      case nir_instr_type_load_const: {
+         nir_load_const_instr *load = nir_instr_as_load_const(instr);
+         memcpy(s->vals[load->def.index], load->value,
+                sizeof(load->value[0]) * load->def.num_components);
+         break;
+      }
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+         nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+         unsigned bits = nir_alu_type_get_type_size(nir_op_infos[alu->op].output_type)
+                            ? 0 : alu->def.bit_size;
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+            if (!bits &&
+                !nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]))
+               bits = alu->src[i].src.ssa->bit_size;
+            for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, i); ++c)
+               src[i][c] = ps_val(s, alu->src[i].src)[alu->src[i].swizzle[c]];
+            srcs[i] = src[i];
+         }
+         nir_const_value out[NIR_MAX_VEC_COMPONENTS] = {0};
+         nir_eval_const_opcode(alu->op, out, NULL, alu->def.num_components,
+                               bits ? bits : 32, srcs,
+                               FLOAT_CONTROLS_DEFAULT_FLOAT_CONTROL_MODE);
+         memcpy(s->vals[alu->def.index], out, sizeof(out));
+         break;
+      }
+      case nir_instr_type_intrinsic:
+         ps_run_intrinsic(s, nir_instr_as_intrinsic(instr));
+         break;
+      case nir_instr_type_jump:
+         s->jumping = true;
+         s->jump = nir_instr_as_jump(instr)->type;
+         return;
+      default:
+         assert(!"unexpected presplit NIR instruction");
+      }
+   }
+}
+
+static void
+ps_run_list(struct presplit_interp *s, struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         ps_run_block(s, nir_cf_node_as_block(node));
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         ps_run_list(s, ps_val(s, nif->condition)[0].b ? &nif->then_list
+                                                       : &nif->else_list);
+      } else {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         assert(!nir_loop_has_continue_construct(loop));
+         for (unsigned iter = 0;; ++iter) {
+            assert(iter < 1000);
+            ps_run_list(s, &loop->body);
+            if (s->jumping && s->jump == nir_jump_break)
+               break;
+            assert(!s->jumping || s->jump == nir_jump_continue);
+            s->jumping = false;
+         }
+         s->jumping = false;
+      }
+      if (s->jumping)
+         return;
+   }
+}
+
+static int32_t
+presplit_to_emulated_float(float f)
+{
+   int32_t bits;
+   memcpy(&bits, &f, sizeof(bits));
+   return bits < 0 ? (int32_t)(0x80000000u - (uint32_t)bits) : bits;
+}
+
+static void
+check_triangle_presplit_thin_axis_coverage(void)
+{
+   const struct spirv_capabilities caps = {
+      .Shader = true,
+      .Int8 = true,
+      .Int16 = true,
+      .Int64 = true,
+      .Float16 = true,
+      .StorageBuffer8BitAccess = true,
+      .StorageBuffer16BitAccess = true,
+      .PhysicalStorageBufferAddresses = true,
+      .VulkanMemoryModel = true,
+      .VulkanMemoryModelDeviceScope = true,
+      .GroupNonUniform = true,
+      .GroupNonUniformVote = true,
+      .GroupNonUniformArithmetic = true,
+      .GroupNonUniformBallot = true,
+      .SignedZeroInfNanPreserve = true,
+   };
+   const uint32_t constants[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, 0},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+   };
+   struct nir_spirv_specialization *spec =
+      vtn_alloc_specialization(ARRAY_SIZE(constants));
+   assert(spec);
+   for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+      const bool added = vtn_add_specialization_entry(
+         spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false);
+      assert(added);
+   }
+
+   glsl_type_singleton_init_or_ref();
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev = {0};
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev.vk.instance = &instance.vk;
+   pdev.dev.chip = AGX_CHIP_G17S;
+   const struct vk_pipeline_robustness_state rs = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+   };
+   struct spirv_to_nir_options spv_opts =
+      hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+   spv_opts.environment = NIR_SPIRV_VULKAN;
+   spv_opts.capabilities = &caps;
+   spv_opts.push_const_addr_format = nir_address_format_32bit_offset;
+   spv_opts.skip_os_break_in_debug_build = true;
+   const nir_shader_compiler_options *nir_opts =
+      hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+
+   nir_shader *nir = spirv_to_nir(presplit_triangles_spv,
+                                  sizeof(presplit_triangles_spv) / 4, spec,
+                                  MESA_SHADER_COMPUTE, "main",
+                                  &spv_opts, nir_opts);
+   assert(nir != NULL);
+   nir_lower_variable_initializers(nir, nir_var_function_temp);
+   nir_lower_returns(nir);
+   nir_inline_functions(nir);
+   nir_opt_copy_prop(nir);
+   nir_opt_constant_folding(nir);
+   nir_opt_deref(nir);
+   nir_remove_non_entrypoints(nir);
+   nir_lower_variable_initializers(nir, ~nir_var_function_temp);
+   nir_lower_system_values(nir);
+   const struct nir_lower_compute_system_values_options csv_opts = {0};
+   nir_lower_compute_system_values(nir, &csv_opts);
+   nir_lower_continue_constructs(nir);
+   nir_lower_explicit_io(nir, nir_var_mem_push_const,
+                         nir_address_format_32bit_offset);
+   nir_lower_explicit_io(nir, nir_var_mem_global,
+                         nir_address_format_64bit_global);
+   nir_lower_global_vars_to_local(nir);
+   nir_lower_var_copies(nir);
+   nir_lower_vars_to_ssa(nir);
+   nir_lower_vars_to_explicit_types(nir, nir_var_function_temp,
+                                    glsl_get_natural_size_align_bytes);
+   nir_lower_explicit_io(nir, nir_var_function_temp,
+                         nir_address_format_32bit_offset);
+   nir_opt_constant_folding(nir);
+   nir_opt_dce(nir);
+   nir_validate_shader(nir, "presplit_triangles interpreter");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_index_ssa_defs(impl);
+
+   struct {
+      const char *name;
+      float v[3][3];
+      bool expect_split;
+   } cases[] = {
+      /* Thin Z below 1e-12 normalized across all edge orientations. */
+      {"thin_z_sub_eps_a",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 5e-10f}, {100.0f, 101.0f, 2.6e-10f}},
+       true},
+      {"thin_z_sub_eps_b",
+       {{1000.0f, 1000.0f, 5e-10f}, {0.0f, 0.0f, 0.0f}, {100.0f, 101.0f, 2.6e-10f}},
+       true},
+      {"thin_z_sub_eps_c",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 5e-10f}, {999.0f, 1000.0f, 0.0f}},
+       true},
+      {"thin_z_sub_eps_d",
+       {{999.0f, 1000.0f, 0.0f}, {1000.0f, 1000.0f, 5e-10f}, {0.0f, 0.0f, 0.0f}},
+       true},
+      /* Straddling 1e-12: one edge >= 1e-12, two edges < 1e-12. */
+      {"thin_z_straddle_1e12",
+       {{1000.0f, 1000.0f, 1.5e-9f}, {0.0f, 0.0f, 0.0f}, {100.0f, 101.0f, 0.7e-9f}},
+       true},
+      /* Thin Z between 1e-12 and 1e-5 (skipped as split axis; split along X/Y). */
+      {"thin_z_1e9",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1e-6f}, {1000.0f, 998.0f, 4e-7f}},
+       true},
+      {"thin_z_1e6",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1e-3f}, {1000.0f, 998.0f, 3e-4f}},
+       true},
+      {"thin_z_at_1e5",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1e-2f}, {1000.0f, 998.0f, 4e-3f}},
+       true},
+      /* Just above 1e-5 threshold. */
+      {"thin_z_above_1e5",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 2e-2f}, {1000.0f, 998.0f, 8e-3f}},
+       true},
+      /* Thin X and thin Y axes. */
+      {"thin_x_sub_eps",
+       {{0.0f, 0.0f, 0.0f}, {5e-10f, 1000.0f, 1000.0f}, {2.6e-10f, 100.0f, 101.0f}},
+       true},
+      {"thin_y_sub_eps",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 5e-10f, 1000.0f}, {101.0f, 2.6e-10f, 100.0f}},
+       true},
+      /* Negative / shifted coordinates with sub-epsilon thin axis. */
+      {"thin_z_shifted_neg",
+       {{-5000.0f, 3000.0f, -2.0f},
+        {-4000.0f, 4000.0f, -2.0f + 5e-10f},
+        {-4900.0f, 3101.0f, -2.0f + 2.6e-10f}},
+       true},
+      /* Normal 3D diagonal control triangle. */
+      {"diag_3d_control",
+       {{0.0f, 0.0f, 0.0f}, {1000.0f, 1000.0f, 1000.0f}, {500.0f, 510.0f, 490.0f}},
+       true},
+   };
+
+   const uint32_t orig_leaves = 64u;
+   const uint32_t total_leaves = 80u;
+   struct vk_ir_triangle_node nodes[80];
+   uint32_t ids[80];
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
+      memset(nodes, 0, sizeof(nodes));
+      for (unsigned i = 0; i < total_leaves; ++i)
+         ids[i] = VK_BVH_INVALID_NODE;
+
+      struct vk_ir_triangle_node *src = &nodes[0];
+      float fmin[3] = {INFINITY, INFINITY, INFINITY};
+      float fmax[3] = {-INFINITY, -INFINITY, -INFINITY};
+      for (unsigned vi = 0; vi < 3; ++vi) {
+         for (unsigned a = 0; a < 3; ++a) {
+            src->coords[vi][a] = cases[ci].v[vi][a];
+            if (cases[ci].v[vi][a] < fmin[a])
+               fmin[a] = cases[ci].v[vi][a];
+            if (cases[ci].v[vi][a] > fmax[a])
+               fmax[a] = cases[ci].v[vi][a];
+         }
+      }
+      src->base.aabb.min = (vec3){fmin[0], fmin[1], fmin[2]};
+      src->base.aabb.max = (vec3){fmax[0], fmax[1], fmax[2]};
+      src->triangle_id = 42u;
+      src->geometry_id_and_flags = VK_GEOMETRY_OPAQUE | 3u;
+      ids[0] = 0u | vk_ir_node_triangle;
+
+      /* Scene bounds match the test triangle; mean_norm_ha is 1/64 so the
+       * single large triangle qualifies for up to PRESPLIT_MAX_PIECES (8). */
+      struct vk_ir_header hdr = {0};
+      for (unsigned a = 0; a < 3; ++a) {
+         hdr.min_bounds[a] = presplit_to_emulated_float(fmin[a]);
+         hdr.max_bounds[a] = presplit_to_emulated_float(fmax[a]);
+      }
+      hdr.active_leaf_count = orig_leaves;
+
+      struct vk_presplit_state st = {
+         .sum_lo = 16777216u, /* normalized half-area 1.0 across 64 leaves */
+         .sum_hi = 0u,
+         .orig_active_count = orig_leaves,
+         .extra_allocated = 0u,
+      };
+
+      const struct presplit_args args = {
+         .bvh = (uintptr_t)nodes,
+         .header = (uintptr_t)&hdr,
+         .ids = (uintptr_t)ids,
+         .state = (uintptr_t)&st,
+         .orig_leaf_count = orig_leaves,
+         .leaf_count = total_leaves,
+      };
+
+      struct presplit_interp s = {
+         .vals = calloc(impl->ssa_alloc, sizeof(*s.vals)),
+         .push_consts = &args,
+         .push_consts_size = sizeof(args),
+         .scratch_size = nir->scratch_size,
+         .scratch = calloc(1, MAX2(nir->scratch_size, 1u)),
+         .global_id = {0u, 0u, 0u},
+      };
+      assert(s.vals && s.scratch);
+      ps_run_list(&s, &impl->body);
+      free(s.scratch);
+      free(s.vals);
+
+      const uint32_t pieces = 1u + st.extra_allocated;
+      assert(hdr.active_leaf_count == orig_leaves + st.extra_allocated);
+      if (cases[ci].expect_split)
+         assert(pieces > 1u && pieces <= 8u);
+
+      /* Collect emitted piece AABBs and check validity + containment in full_box. */
+      vk_aabb piece_boxes[8];
+      piece_boxes[0] = nodes[0].base.aabb;
+      for (uint32_t k = 1; k < pieces; ++k) {
+         const uint32_t slot = orig_leaves + (k - 1u);
+         assert(ids[slot] == ((slot * (uint32_t)sizeof(struct vk_ir_triangle_node)) |
+                              vk_ir_node_triangle));
+         assert(nodes[slot].triangle_id == 42u);
+         assert(nodes[slot].geometry_id_and_flags == (VK_GEOMETRY_OPAQUE | 3u));
+         piece_boxes[k] = nodes[slot].base.aabb;
+      }
+      for (uint32_t k = 0; k < pieces; ++k) {
+         const float bmin[3] = {
+            piece_boxes[k].min.x, piece_boxes[k].min.y, piece_boxes[k].min.z,
+         };
+         const float bmax[3] = {
+            piece_boxes[k].max.x, piece_boxes[k].max.y, piece_boxes[k].max.z,
+         };
+         for (unsigned a = 0; a < 3; ++a) {
+            assert(isfinite(bmin[a]) && isfinite(bmax[a]));
+            assert(bmin[a] <= bmax[a]);
+            assert(bmin[a] >= fmin[a] && bmax[a] <= fmax[a]);
+         }
+      }
+
+      /* Dense barycentric coverage check: every point on the triangle (all
+       * vertices, edges, and interior) must fall inside at least one emitted
+       * piece AABB. */
+      const unsigned steps = 32;
+      for (unsigned iu = 0; iu <= steps; ++iu) {
+         for (unsigned iv = 0; iv <= steps - iu; ++iv) {
+            const double u = (double)iu / (double)steps;
+            const double v = (double)iv / (double)steps;
+            const double w = 1.0 - u - v;
+            float p[3];
+            for (unsigned a = 0; a < 3; ++a) {
+               p[a] = (float)(w * (double)cases[ci].v[0][a] +
+                              u * (double)cases[ci].v[1][a] +
+                              v * (double)cases[ci].v[2][a]);
+            }
+            bool covered = false;
+            for (uint32_t k = 0; k < pieces; ++k) {
+               if (p[0] >= piece_boxes[k].min.x && p[0] <= piece_boxes[k].max.x &&
+                   p[1] >= piece_boxes[k].min.y && p[1] <= piece_boxes[k].max.y &&
+                   p[2] >= piece_boxes[k].min.z && p[2] <= piece_boxes[k].max.z) {
+                  covered = true;
+                  break;
+               }
+            }
+            if (!covered) {
+               fprintf(stderr,
+                       "FAIL: presplit %s dropped point (%.9g, %.9g, %.9g) "
+                       "(pieces=%u)\n",
+                       cases[ci].name, p[0], p[1], p[2], pieces);
+               abort();
+            }
+         }
+      }
+   }
+
+   ralloc_free(nir);
+   vtn_free_specialization(spec);
+   glsl_type_singleton_decref();
+}
+
+static void
+check_gen1_direct_refit_compile(void)
+{
+   const struct hk_gen1_leaf_programs *sets[2] = {
+      hk_gen1_leaf_programs(false),
+      hk_gen1_leaf_programs(true),
+   };
+   const enum agx_chip chips[2] = { AGX_CHIP_G17P, AGX_CHIP_G15S };
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct hk_gen1_leaf_programs *leaf = sets[c];
+      for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+         const struct hk_gen1_program *prog =
+            hk_gen1_direct_refit_program(leaf, (enum hk_agx3_direct_refit_mode)m);
+         const struct compiled compiled =
+            compile_spirv(chips[c], prog->name, prog->code, prog->size_B, NULL);
+         assert(compiled.scratch_size == 0 && compiled.spill_ops == 0);
+      }
+   }
+   glsl_type_singleton_decref();
 }
 
 int
@@ -1115,7 +2306,10 @@ main(void)
 {
    check_m5_retained_arrivals();
    check_m5_direct_refit_batches();
+   check_m5_plan_opacity_hint();
    check_m5_plan_schedule();
+   check_m5_plan_spirv_and_compile();
+   check_merge_credit_compile();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
       const enum hk_agx3_as_format format = hk_agx3_as_format_for_chip(chip);
@@ -1242,6 +2436,17 @@ main(void)
       }
    }
 
+   /* A fused update's prepare has nothing of the leaf pass to wait for: no
+    * arrival counters where the leaf ids are, and its state past them. */
+   for (uint32_t leaves = 1; leaves <= 2 * HK_AGX3_REFIT_FUSED_MAX_LEAVES; ++leaves) {
+      assert(hk_agx3_refit_orders_leaves_before_prepare(leaves) ==
+             (leaves > HK_AGX3_REFIT_FUSED_MAX_LEAVES));
+      struct hk_agx3_as_layout l;
+      assert(hk_gen1_as_layout_init(leaves, &l));
+      /* The runtime aligns the ids to 16 bytes, the driver its scratch to 8. */
+      assert(l.nodes == 0 && l.state >= 8 + (uint64_t)leaves * sizeof(uint32_t));
+   }
+
    /* Direct leaf-job refit dispatch sizing and single-geometry triangle fast
     * path predicates. */
    assert(hk_agx3_refit_direct_leaf_invocations(0) == 32u);
@@ -1259,7 +2464,21 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 2, 2048, 2048));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 1024, 2048));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 0, 0));
-   assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_triangles(true, true, 1, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_triangles(true, true, 1, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_triangles(true, false, 1, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_triangles(false, true, 1, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, (1u << 20) - 1, 1u << 20));
+   /* A job per triangle at most, also for the largest structure. */
+   assert(hk_agx3_refit_direct_leaf_invocations(1u << 20) == 8u << 20);
+   {
+      uint32_t leaves = 1u << 31;
+      struct hk_agx3_as_layout l;
+      while (!hk_gen1_as_layout_init(leaves, &l))
+         leaves >>= 1;
+      leaves *= 2; /* no more than this fits */
+      assert(hk_agx3_refit_direct_leaf_invocations(leaves) == (uint64_t)leaves * 8);
+   }
    static_assert(sizeof(struct hk_agx3_envelope_args) == 64,
                  "batched envelope task ABI");
    static_assert(sizeof(struct hk_agx3_envelope_batch_args) == 16,
@@ -1275,27 +2494,26 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_multi_triangles(false, true, 2, 2048, 2048));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 2, 2048, 2048));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 1024, 2048));
-   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
-   /* Single update with two raw geometries [0, 128] (one non-empty):
-    * direct_single is false (raw geometryCount == 2) while direct_multi is
-    * true, so batch_direct must run to avoid falling through to the ordinary
-    * leaf encoder with skipped prepare/place scratch state. */
-   {
-      const bool single_0_128 =
-         hk_agx3_refit_uses_direct_triangles(true, true, 2, 0, 128);
-      const bool multi_0_128 =
-         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
-      assert(!single_0_128 && multi_0_128);
-      assert(hk_agx3_refit_uses_batch_direct(1, !single_0_128));
-      const bool single_128 =
-         hk_agx3_refit_uses_direct_triangles(true, true, 1, 128, 128);
-      const bool multi_128 =
-         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
-      assert(single_128 && multi_128);
-      assert(!hk_agx3_refit_uses_batch_direct(1, !single_128));
-      assert(hk_agx3_refit_uses_batch_direct(2, false));
-      assert(!hk_agx3_refit_uses_batch_direct(0, false));
-   }
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 3, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 3, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 3, 1u << 19, 1u << 20));
+   /* Direct in-place triangle updates never need prepare at any tree size;
+    * non-direct updates still run prepare. */
+   assert(!hk_agx3_refit_needs_prepare(true, 1));
+   assert(!hk_agx3_refit_needs_prepare(true, 8192));
+   assert(!hk_agx3_refit_needs_prepare(true, 8193));
+   assert(!hk_agx3_refit_needs_prepare(true, 1u << 20));
+   assert(hk_agx3_refit_needs_prepare(false, 1));
+   assert(hk_agx3_refit_needs_prepare(false, 1u << 20));
+   /* Every multi-BLAS or multi-workgroup direct batch sizes its launch via
+    * direct_grid; only a single tiny (<= 4-triangle, 1-WG) update skips it. */
+   assert(!hk_agx3_refit_uses_direct_grid(0, 0));
+   assert(!hk_agx3_refit_uses_direct_grid(1, 1));
+   assert(hk_agx3_refit_uses_direct_grid(1, 2));
+   assert(hk_agx3_refit_uses_direct_grid(1, 4096));
+   assert(hk_agx3_refit_uses_direct_grid(2, 2));
+   check_mixed_direct_refits();
 
    /* The layouts differ exactly where the formats do. */
    struct hk_agx3_as_layout g, m;
@@ -1325,9 +2543,9 @@ main(void)
           blocks_first->node.size_B == own_B);
    assert(blocks_first->node_pairs.code == hk_gen1_agx3_node_encoder_spirv(true, &own_B) &&
           blocks_first->node_pairs.size_B == own_B);
-   assert(blocks_first->refit_encode_direct.code ==
+   assert(blocks_first->refit_direct.code ==
              hk_gen1_agx3_refit_encode_direct_spirv(&own_B) &&
-          blocks_first->refit_encode_direct.size_B == own_B);
+          blocks_first->refit_direct.size_B == own_B);
    check_program(&blocks_first->node, &records_first->node);
    check_program(&blocks_first->node_pairs, &records_first->node_pairs);
    check_program(&blocks_first->refit_encode, &records_first->refit_encode);
@@ -1335,25 +2553,25 @@ main(void)
                  &records_first->refit_encode_triangles);
    check_program(&blocks_first->refit_encode_triangles_batched,
                  &records_first->refit_encode_triangles_batched);
-   check_program(&blocks_first->refit_encode_direct,
-                 &records_first->refit_encode_direct);
-   check_program(&blocks_first->refit_encode_direct_f32,
-                 &records_first->refit_encode_direct_f32);
-   check_program(&blocks_first->refit_encode_direct_f16,
-                 &records_first->refit_encode_direct_f16);
-   check_program(&blocks_first->refit_encode_direct_batched,
-                 &records_first->refit_encode_direct_batched);
-   check_program(&blocks_first->refit_encode_direct_batched_f32,
-                 &records_first->refit_encode_direct_batched_f32);
-   check_program(&blocks_first->refit_encode_direct_batched_f16,
-                 &records_first->refit_encode_direct_batched_f16);
+   check_program(&blocks_first->refit_direct, &records_first->refit_direct);
+   check_program(&blocks_first->refit_direct_f32,
+                 &records_first->refit_direct_f32);
+   check_program(&blocks_first->refit_direct_f16,
+                 &records_first->refit_direct_f16);
    for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
-      assert(hk_gen1_direct_refit_program(blocks_first, m, false)->code !=
-             hk_gen1_direct_refit_program(blocks_first, m, true)->code);
+      for (unsigned n = m + 1; n < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++n) {
+         assert(hk_gen1_direct_refit_program(blocks_first, m)->code !=
+                hk_gen1_direct_refit_program(blocks_first, n)->code);
+         assert(hk_gen1_direct_refit_program(records_first, m)->code !=
+                hk_gen1_direct_refit_program(records_first, n)->code);
+      }
    }
+   check_gen1_direct_refit_compile();
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
+   check_triangle_presplit_config();
+   check_triangle_presplit_thin_axis_coverage();
 
    return 0;
 }

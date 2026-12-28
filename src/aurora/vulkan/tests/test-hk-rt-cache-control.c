@@ -16,6 +16,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_instance.h"
 #include "hk_nir_forward_image_stores.h"
 #include "hk_physical_device.h"
 #include "hk_ray_tracing_core.h"
@@ -240,7 +241,7 @@ static const uint32_t raygen[] = {
    (1 << 16) | SpvOpFunctionEnd,
 };
 
-static struct vk_instance instance;
+static struct hk_instance instance;
 static struct hk_device dev;
 static struct hk_physical_device pdev;
 static VkDevice device;
@@ -789,6 +790,41 @@ find_xor_magic(nir_shader *nir, uint32_t magic, nir_alu_instr **first_out)
    return count;
 }
 
+static bool
+def_uses_def(const nir_def *def, const nir_def *used, unsigned depth)
+{
+   if (def == used)
+      return true;
+   const nir_instr *instr = nir_def_instr(def);
+   if (depth > 24 || instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (def_uses_def(alu->src[i].src.ssa, used, depth + 1))
+         return true;
+   }
+   return false;
+}
+
+/* Whether all the tests of `handle` around the block let it run. */
+static bool
+handle_runs_block(const nir_block *block, const nir_def *handle,
+                  const struct nir_eval_env *env)
+{
+   for (const nir_cf_node *cur = &block->cf_node; cur->parent;
+        cur = cur->parent) {
+      if (cur->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(cur->parent);
+      if (!def_uses_def(nif->condition.ssa, handle, 0))
+         continue;
+      const bool cond = (nir_eval_def(nif->condition.ssa, 0, env) & 1) != 0;
+      if (cond != cf_list_contains_node(&nif->then_list, cur))
+         return false;
+   }
+   return true;
+}
+
 static uint32_t
 read_handle_index(const uint8_t *handles, unsigned group)
 {
@@ -871,7 +907,6 @@ test_rt_pipeline_optimizations(void)
 
    const enum agx_chip saved_chip = dev.dev.chip;
    const bool saved_gen1 = dev.gen1_native_rq;
-   const bool saved_inst = dev.gen1_rq_instances;
    const bool saved_m5_as = dev.m5_native_as;
    const bool saved_pos_fetch = dev.vk.enabled_features.rayTracingPositionFetch;
 
@@ -889,7 +924,6 @@ test_rt_pipeline_optimizations(void)
    for (unsigned a = 0; a < ARRAY_SIZE(archs); ++a) {
       dev.dev.chip = archs[a].chip;
       dev.gen1_native_rq = archs[a].gen1;
-      dev.gen1_rq_instances = archs[a].gen1;
       dev.m5_native_as = archs[a].m5_as;
       dev.vk.enabled_features.rayTracingPositionFetch = true;
 
@@ -1073,7 +1107,6 @@ test_rt_pipeline_optimizations(void)
    for (unsigned ci_idx = 0; ci_idx < ARRAY_SIZE(gen1_chips); ++ci_idx) {
       dev.dev.chip = gen1_chips[ci_idx];
       dev.gen1_native_rq = true;
-      dev.gen1_rq_instances = true;
       dev.m5_native_as = false;
       dev.vk.enabled_features.rayTracingPositionFetch = false;
 
@@ -1105,9 +1138,7 @@ test_rt_pipeline_optimizations(void)
          .status_uniform = 128,
          .context_uniform = 160,
          .as_table_uniform = 164,
-         .as_table_first = 1,
          .launch_header = 0x210000,
-         .instance_traversal = true,
          .candidates = true,
       };
       CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
@@ -1136,7 +1167,6 @@ test_rt_pipeline_optimizations(void)
    {
       dev.dev.chip = AGX_CHIP_G15S;
       dev.gen1_native_rq = true;
-      dev.gen1_rq_instances = true;
       dev.m5_native_as = false;
       dev.vk.enabled_features.rayTracingPositionFetch = false;
 
@@ -1159,46 +1189,76 @@ test_rt_pipeline_optimizations(void)
       const uint32_t h2 = rtp->groups[2].handle.index;
       CHECK(h1 != h2);
 
-      /* Walk the NIR CF tree and verify the second CHIT handle test is nested
-       * inside the else-list of the first CHIT handle test (mutually-exclusive
-       * if / else if dispatch, never sibling sequential ifs). Use the last
-       * match for h1 since group 1 also carries an any-hit shader in the
-       * candidate loop before closest-hit dispatch. */
-      nir_function_impl *impl = nir_shader_get_entrypoint(captured_nir);
-      nir_if *chit1_if = NULL, *chit2_if = NULL;
-      nir_foreach_block(block, impl) {
-         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
-         if (!next || next->type != nir_cf_node_if)
-            continue;
-         nir_if *nif = nir_cf_node_as_if(next);
-         nir_scalar s = nir_get_scalar(nif->condition.ssa, 0);
-         if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ieq)
-            continue;
-         for (unsigned src = 0; src < 2; ++src) {
-            nir_scalar c = nir_scalar_chase_alu_src(s, src);
-            if (!nir_scalar_is_const(c))
-               continue;
-            uint32_t imm = (uint32_t)nir_scalar_as_uint(c);
-            if (imm == h1)
-               chit1_if = nif;
-            else if (imm == h2)
-               chit2_if = nif;
-         }
-      }
-      CHECK(chit1_if != NULL && chit2_if != NULL);
-      /* chit2_if must live inside chit1_if->else_list (not as a sibling). */
-      bool nested_in_else = false;
-      for (nir_cf_node *cur = &chit2_if->cf_node; cur && cur->parent;
-           cur = cur->parent) {
-         if (cur->parent == &chit1_if->cf_node) {
-            foreach_list_typed(nir_cf_node, en, node, &chit1_if->else_list) {
-               if (en == cur)
-                  nested_in_else = true;
+      /* The first CHIT has no control flow of its own, so the if around it is
+       * the one that tells it from the second CHIT. */
+      nir_alu_instr *chit1_xor = NULL;
+      CHECK(find_xor_magic(captured_nir, 0x51a7c0deu, &chit1_xor) == 1);
+      nir_block *chit1 = chit1_xor->instr.block;
+      CHECK(chit1->cf_node.parent &&
+            chit1->cf_node.parent->type == nir_cf_node_if);
+      nir_if *chit1_if = nir_cf_node_as_if(chit1->cf_node.parent);
+      nir_scalar cond = nir_get_scalar(chit1_if->condition.ssa, 0);
+      CHECK(nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_ieq);
+      nir_scalar handle = nir_scalar_chase_alu_src(cond, 0);
+      nir_scalar index = nir_scalar_chase_alu_src(cond, 1);
+      if (nir_scalar_is_const(handle))
+         SWAP(handle, index);
+      CHECK(nir_scalar_is_const(index) && nir_scalar_as_uint(index) == h1);
+      CHECK(cf_list_contains_node(&chit1_if->then_list, &chit1->cf_node));
+
+      /* The second CHIT must be in the else-list of that if (mutually-exclusive
+       * if / else if dispatch, never sibling sequential ifs). Only it reads the
+       * custom index, which is loaded right in front of it. The traces that it
+       * makes itself come later. */
+      nir_block *chit2 = NULL;
+      foreach_list_typed(nir_cf_node, cf, node, &chit1_if->else_list) {
+         nir_foreach_block_in_cf_node(block, cf) {
+            nir_foreach_instr(instr, block) {
+               if (chit2 || instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_rq_load &&
+                   nir_intrinsic_committed(intr) &&
+                   nir_intrinsic_ray_query_value(intr) ==
+                      nir_ray_query_value_intersection_instance_custom_index)
+                  chit2 = block;
             }
-            break;
          }
       }
-      CHECK(nested_in_else);
+      CHECK(chit2 != NULL);
+
+      /* The handle of the second CHIT need not have a test of its own: one in
+       * front of both may already leave only the two. So look at which records
+       * run which CHIT. Those of other groups must run neither. */
+      enum { SBT_STRIDE = 64, SBT_RECORDS = 6 };
+      const uint32_t rec_handles[SBT_RECORDS] = {
+         h1, h2, rtp->groups[0].handle.index, rtp->groups[3].handle.index,
+         0u, MAX2(h1, h2) + 17u,
+      };
+      uint8_t sbt[SBT_RECORDS * SBT_STRIDE];
+      memset(sbt, 0, sizeof(sbt));
+      for (unsigned r = 0; r < SBT_RECORDS; ++r)
+         memcpy(sbt + r * SBT_STRIDE, &rec_handles[r], sizeof(uint32_t));
+
+      struct nir_eval_env env = {
+         .root_addr = UINT64_C(0x100000),
+         .cmd_addr = UINT64_C(0x200000),
+         .cmd = {
+            .hitShaderBindingTableAddress = UINT64_C(0x10000000),
+            .hitShaderBindingTableSize = sizeof(sbt),
+            .hitShaderBindingTableStride = SBT_STRIDE,
+            .width = 16, .height = 16, .depth = 1,
+         },
+         .hit_sbt = sbt,
+         .hit_sbt_size = sizeof(sbt),
+      };
+      for (unsigned r = 0; r < SBT_RECORDS; ++r) {
+         env.sbt_index = r;
+         CHECK((uint32_t)nir_eval_def(handle.def, handle.comp, &env) ==
+               rec_handles[r]);
+         CHECK(handle_runs_block(chit1, handle.def, &env) == (r == 0));
+         CHECK(handle_runs_block(chit2, handle.def, &env) == (r == 1));
+      }
 
       const struct agx_gen1_ray_query_layout gen1_layout = {
          .payload_uniform = 118,
@@ -1206,9 +1266,7 @@ test_rt_pipeline_optimizations(void)
          .status_uniform = 128,
          .context_uniform = 160,
          .as_table_uniform = 164,
-         .as_table_first = 1,
          .launch_header = 0x210000,
-         .instance_traversal = true,
          .candidates = true,
       };
       CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
@@ -1221,7 +1279,6 @@ test_rt_pipeline_optimizations(void)
 
    dev.dev.chip = saved_chip;
    dev.gen1_native_rq = saved_gen1;
-   dev.gen1_rq_instances = saved_inst;
    dev.m5_native_as = saved_m5_as;
    dev.vk.enabled_features.rayTracingPositionFetch = saved_pos_fetch;
 
@@ -1319,12 +1376,10 @@ test_shared_stage_call_sites(void)
    };
    const enum agx_chip saved_chip = dev.dev.chip;
    const bool saved_native = dev.gen1_native_rq;
-   const bool saved_instances = dev.gen1_rq_instances;
 
    for (unsigned c = 0; c < ARRAY_SIZE(configs); ++c) {
       dev.dev.chip = configs[c].chip;
       dev.gen1_native_rq = configs[c].native_rq;
-      dev.gen1_rq_instances = configs[c].native_rq;
 
       VkRayTracingPipelineCreateInfoKHR ci = info(0);
       ci.stageCount = 4;
@@ -1432,7 +1487,6 @@ test_shared_stage_call_sites(void)
 
    dev.dev.chip = saved_chip;
    dev.gen1_native_rq = saved_native;
-   dev.gen1_rq_instances = saved_instances;
    for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
       vk_common_DestroyShaderModule(device, mods[i], NULL);
    puts("PASS: shared hit groups merge stage call sites with distinct SBT "
@@ -1651,6 +1705,52 @@ test_g17p_per_raygen_specialization(void)
       destroy(p);
    }
 
+   /* G18G (M6) also compiles one kernel per raygen group (both inlined depth 1
+    * and continuation depth 4) with warm cache restoration of all kernels. */
+   const bool saved_m5_as = dev.m5_native_as;
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.m5_native_as = true;
+   for (unsigned d = 0; d < 2; ++d) {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(groups);
+      ci.pGroups = groups;
+      ci.maxPipelineRayRecursionDepth = depths[d];
+
+      VkPipeline p;
+      unsigned b = backends;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 2 && last_calls == 0);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      CHECK(rt(p)->kernels[0].raygen_handle_index !=
+            rt(p)->kernels[1].raygen_handle_index);
+      CHECK(rt(p)->global_stack_stride == 0 &&
+            rt(p)->kernels[0].global_stack_stride == 0 &&
+            rt(p)->kernels[1].global_stack_stride == 0);
+      destroy(p);
+
+      ci.flags = FAIL;
+      unsigned t = translations, r = restored;
+      b = backends;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(translations == t && backends == b && restored == r + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      CHECK(rt(p)->global_stack_stride == 0 &&
+            rt(p)->kernels[0].global_stack_stride == 0 &&
+            rt(p)->kernels[1].global_stack_stride == 0);
+      destroy(p);
+   }
+   dev.m5_native_as = saved_m5_as;
+
    dev.dev.chip = saved_chip;
    vk_pipeline_cache_destroy(pc, NULL);
    vk_common_DestroyShaderModule(device, rgen_mod, NULL);
@@ -1723,9 +1823,70 @@ test_g18g_rt_global_stack(const VkPipelineShaderStageCreateInfo *stages,
    inspect_nir = inspect_g18g_global_stack;
    CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
    inspect_nir = NULL;
+   CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 1);
    CHECK(rt(p)->global_stack_stride > HK_G18G_RT_TPS_STACK_LIMIT);
    CHECK((rt(p)->global_stack_stride & 15u) == 0);
+   CHECK(rt(p)->kernels[0].global_stack_stride == rt(p)->global_stack_stride);
    destroy(p);
+
+   /* Multi-raygen deep continuation/callable G18G pipeline: every per-raygen
+    * kernel lowers its stack to global memory, records its own stride, and
+    * restores both kernels and strides on a warm pipeline cache hit. */
+   if (stage_count <= 8 && group_count <= 8) {
+      struct vk_pipeline_cache *pc = vk_pipeline_cache_create(
+         &dev.vk,
+         &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                                 .skip_disk_cache = true},
+         NULL);
+      CHECK(pc);
+      VkPipelineCache pch = vk_pipeline_cache_to_handle(pc);
+
+      VkPipelineShaderStageCreateInfo multi_stages[9];
+      VkRayTracingShaderGroupCreateInfoKHR multi_groups[9];
+      memcpy(multi_stages, stages, stage_count * sizeof(stages[0]));
+      multi_stages[stage_count] = stages[0];
+      memcpy(multi_groups, groups, group_count * sizeof(groups[0]));
+      multi_groups[group_count] = groups[0];
+      multi_groups[group_count].generalShader = stage_count;
+
+      VkRayTracingPipelineCreateInfoKHR mci = info(0);
+      mci.stageCount = stage_count + 1;
+      mci.pStages = multi_stages;
+      mci.groupCount = group_count + 1;
+      mci.pGroups = multi_groups;
+      mci.maxPipelineRayRecursionDepth = 31;
+
+      unsigned b = backends;
+      inspect_nir = inspect_g18g_global_stack;
+      CHECK(create(pch, &mci, &p) == VK_SUCCESS);
+      inspect_nir = NULL;
+      CHECK(backends == b + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      const uint32_t mstride = rt(p)->global_stack_stride;
+      CHECK(mstride > HK_G18G_RT_TPS_STACK_LIMIT);
+      CHECK((mstride & 15u) == 0);
+      CHECK(rt(p)->kernels[0].global_stack_stride == mstride &&
+            rt(p)->kernels[1].global_stack_stride == mstride);
+      CHECK(rt(p)->kernels[0].raygen_handle_index !=
+            rt(p)->kernels[1].raygen_handle_index);
+      const uint32_t h0 = rt(p)->kernels[0].raygen_handle_index;
+      const uint32_t h1 = rt(p)->kernels[1].raygen_handle_index;
+      destroy(p);
+
+      mci.flags = FAIL;
+      unsigned t = translations, r = restored;
+      b = backends;
+      CHECK(create(pch, &mci, &p) == VK_SUCCESS);
+      CHECK(translations == t && backends == b && restored == r + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->global_stack_stride == mstride &&
+            rt(p)->kernels[0].global_stack_stride == mstride &&
+            rt(p)->kernels[1].global_stack_stride == mstride &&
+            rt(p)->kernels[0].raygen_handle_index == h0 &&
+            rt(p)->kernels[1].raygen_handle_index == h1);
+      destroy(p);
+      vk_pipeline_cache_destroy(pc, NULL);
+   }
 
    dev.dev.chip = saved_chip;
    dev.m5_native_as = saved_m5_as;
@@ -2742,6 +2903,126 @@ test_rt_binding_access_merge(void)
         "and keep bindless variables separate");
 }
 
+/* Simulate a fresh logical device by dropping all RT handle state after
+ * destroying the pipelines. Only the serialized objects survive in pc.
+ */
+static void
+test_rt_library_load_order(void)
+{
+   struct vk_pipeline_cache *pc = vk_pipeline_cache_create(
+      &dev.vk,
+      &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                              .skip_disk_cache = true},
+      NULL);
+   CHECK(pc);
+   VkPipelineCache cache = vk_pipeline_cache_to_handle(pc);
+   VkRayTracingShaderGroupCreateInfoKHR groups[] = {group, group};
+   VkRayTracingPipelineCreateInfoKHR a = info(LIB), b = info(LIB);
+   a.pGroups = groups;
+   a.groupCount = ARRAY_SIZE(groups);
+   VkPipeline libs[2], executable;
+   VkPipelineLibraryCreateInfoKHR link = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .libraryCount = ARRAY_SIZE(libs),
+      .pLibraries = libs,
+   };
+   VkRayTracingPipelineCreateInfoKHR e = info(0);
+   e.stageCount = e.groupCount = 0;
+   e.pLibraryInfo = &link;
+
+   hk_rt_device_finish(&dev);
+   CHECK(create(cache, &a, &libs[0]) == VK_SUCCESS);
+   CHECK(create(cache, &b, &libs[1]) == VK_SUCCESS);
+   CHECK(create(cache, &e, &executable) == VK_SUCCESS);
+   CHECK(rt(executable)->groups[0].handle.index == 1);
+   CHECK(rt(executable)->groups[1].handle.index == 2);
+   CHECK(rt(executable)->groups[2].handle.index == 3);
+   destroy(executable);
+   destroy(libs[0]);
+   destroy(libs[1]);
+
+   /* Restore B before A. Re-linking in the original order must still find
+    * the executable with no new translations or backend compilations.
+    */
+   hk_rt_device_finish(&dev);
+   a.flags |= FAIL;
+   b.flags |= FAIL;
+   e.flags |= FAIL;
+   const unsigned before = translations;
+   CHECK(create(cache, &b, &libs[1]) == VK_SUCCESS);
+   CHECK(create(cache, &a, &libs[0]) == VK_SUCCESS);
+   CHECK(translations == before);
+   CHECK(rt(libs[1])->groups[0].handle.index == 3);
+   CHECK(rt(libs[0])->groups[0].handle.index == 1);
+   CHECK(rt(libs[0])->groups[1].handle.index == 2);
+   check_hit(cache, e);
+   destroy(libs[0]);
+   destroy(libs[1]);
+
+   /* ID 1 belongs to an unrelated pipeline on this device. A must keep
+    * its unclaimed ID 2, allocate a fresh ID for its first group, and
+    * reject the old executable. Reserve an explicit replay ID as well.
+    */
+   hk_rt_device_finish(&dev);
+   uint32_t replay_id = 1;
+   VkRayTracingShaderGroupCreateInfoKHR replay_group = group;
+   replay_group.pShaderGroupCaptureReplayHandle = &replay_id;
+   VkRayTracingPipelineCreateInfoKHR fixed =
+      info(VK_PIPELINE_CREATE_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR);
+   fixed.pGroups = &replay_group;
+   VkPipeline other;
+   CHECK(create(VK_NULL_HANDLE, &fixed, &other) == VK_SUCCESS);
+   CHECK(rt(other)->groups[0].handle.index == replay_id);
+   CHECK(create(cache, &a, &libs[0]) == VK_SUCCESS);
+   CHECK(create(cache, &b, &libs[1]) == VK_SUCCESS);
+   CHECK(rt(libs[0])->groups[0].handle.index == 3);
+   CHECK(rt(libs[0])->groups[1].handle.index == 2);
+   CHECK(rt(libs[1])->groups[0].handle.index == 4);
+   check_refusal(cache, e);
+   destroy(other);
+   destroy(libs[0]);
+   destroy(libs[1]);
+
+   /* Replay handles may arrive in any order and mix with new libraries,
+    * which stay above every ID in use.
+    */
+   hk_rt_device_finish(&dev);
+   replay_id = 5;
+   CHECK(create(cache, &fixed, &other) == VK_SUCCESS);
+   VkRayTracingPipelineCreateInfoKHR fresh = info(LIB);
+   CHECK(create(VK_NULL_HANDLE, &fresh, &libs[1]) == VK_SUCCESS);
+   CHECK(rt(libs[1])->groups[0].handle.index == 6);
+   destroy(libs[1]);
+
+   /* A library that can be linked with replay handles is saved with ID 7.
+    * It must not take that back on another device, neither before the
+    * first replay handle nor after one that came from the cache, since
+    * the application may still replay 7 next to it.
+    */
+   VkRayTracingPipelineCreateInfoKHR replayable = info(
+      LIB | VK_PIPELINE_CREATE_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR);
+   CHECK(create(cache, &replayable, &libs[0]) == VK_SUCCESS);
+   CHECK(rt(libs[0])->groups[0].handle.index == 7);
+   destroy(libs[0]);
+   destroy(other);
+
+   replayable.flags |= FAIL;
+   fixed.flags |= FAIL;
+   hk_rt_device_finish(&dev);
+   CHECK(create(cache, &replayable, &libs[0]) == VK_SUCCESS);
+   CHECK(rt(libs[0])->groups[0].handle.index == 1);
+   destroy(libs[0]);
+
+   hk_rt_device_finish(&dev);
+   CHECK(create(cache, &fixed, &other) == VK_SUCCESS);
+   CHECK(rt(other)->groups[0].handle.index == 5);
+   CHECK(create(cache, &replayable, &libs[0]) == VK_SUCCESS);
+   CHECK(rt(libs[0])->groups[0].handle.index == 6);
+   destroy(libs[0]);
+   destroy(other);
+   vk_pipeline_cache_destroy(pc, NULL);
+}
+
 static void
 test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
                           unsigned rec_stage_count,
@@ -2980,8 +3261,10 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
       destroy(l3);
    }
 
-   /* 5. G18G (M5 AS format, single megakernel + global_stack_stride) caches
-    * and restores global_stack_stride across a warm cache hit. */
+   test_rt_library_load_order();
+
+   /* 5. G18G (M5 AS format, per-raygen kernel + global_stack_stride) caches
+    * and restores per-kernel global_stack_stride across a warm cache hit. */
    {
       dev.dev.chip = AGX_CHIP_G18G;
       dev.m5_native_as = true;
@@ -2996,10 +3279,11 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
       VkPipeline p = VK_NULL_HANDLE;
       unsigned b = backends;
       CHECK(create(pch, &gci, &p) == VK_SUCCESS);
-      CHECK(backends == b + 1 && rt(p)->shader != NULL &&
-            rt(p)->kernel_count == 0);
+      CHECK(backends == b + 1 && rt(p)->shader == NULL &&
+            rt(p)->kernel_count == 1 && rt(p)->kernels[0].shader != NULL);
       const uint32_t stride = rt(p)->global_stack_stride;
       CHECK(stride > HK_G18G_RT_TPS_STACK_LIMIT);
+      CHECK(rt(p)->kernels[0].global_stack_stride == stride);
       destroy(p);
 
       gci.flags = FAIL;
@@ -3007,7 +3291,10 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
       b = backends;
       CHECK(create(pch, &gci, &p) == VK_SUCCESS);
       CHECK(translations == t && backends == b && restored == r + 1);
-      CHECK(rt(p)->shader != NULL && rt(p)->global_stack_stride == stride);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 1 &&
+            rt(p)->kernels[0].shader != NULL &&
+            rt(p)->global_stack_stride == stride &&
+            rt(p)->kernels[0].global_stack_stride == stride);
       destroy(p);
    }
 
@@ -3039,14 +3326,14 @@ int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
-   vk_object_base_init(NULL, &instance.base, VK_OBJECT_TYPE_INSTANCE);
-   instance.base.client_visible = true;
-   list_inithead(&instance.debug_utils.callbacks);
-   list_inithead(&instance.debug_report.callbacks);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
    vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
    vk_object_base_init(NULL, &pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
-   instance.app_info.api_version = VK_API_VERSION_1_4;
-   pdev.vk.instance = &instance;
+   instance.vk.app_info.api_version = VK_API_VERSION_1_4;
+   pdev.vk.instance = &instance.vk;
    dev.vk.physical = &pdev.vk;
    dev.vk.alloc = *vk_default_allocator();
    dev.dev.chip = AGX_CHIP_G17P;
@@ -3550,12 +3837,13 @@ main(void)
          .intersection = 48, .callable = 100,
       };
       uint32_t leaf;
+      const uint32_t rec = HK_RT_RETURN_RECORD_SIZE;
       CHECK(hk_rt_continuation_stack_size(&sizes, 5, false, 0, &leaf) ==
-            32 + (48 + 32) + 5 * (80 + 32) + 112 && leaf == 112);
+            rec + (48 + rec) + 5 * (80 + rec) + 112 && leaf == 112);
       CHECK(hk_rt_continuation_stack_size(&sizes, 5, true, 0, &leaf) ==
-            32 + (48 + 32) + 5 * (80 + 32) + 31 * (112 + 32) + 112);
+            rec + (48 + rec) + 5 * (80 + rec) + 31 * (112 + rec) + 112);
       CHECK(hk_rt_continuation_stack_size(&sizes, 5, false, 72, &leaf) ==
-            32 + (48 + 32) + 5 * (80 + 32) + 160 && leaf == 80 + 80);
+            rec + (48 + rec) + 5 * (80 + rec) + 160 && leaf == 80 + 80);
       /* Verify real compiled NIR launch-ID reconstruction and OOB guard across
        * partial edge tiles at heights 1, 2, 4, and 5. */
       ci = info(0);
@@ -3601,7 +3889,7 @@ main(void)
    vk_pipeline_cache_destroy(populated, NULL);
    vk_object_base_finish(&dev.vk.base);
    vk_object_base_finish(&pdev.vk.base);
-   vk_object_base_finish(&instance.base);
+   vk_object_base_finish(&instance.vk.base);
    glsl_type_singleton_decref();
    puts(
       "PASS: all pipeline allocations, stage NIR, layout and shader references released");

@@ -12,6 +12,8 @@
 #include <xf86drm.h>
 #endif
 #include "drm-uapi/asahi_drm.h"
+#include "util/cache_ops.h"
+#include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/cnd_monotonic.h"
 #include "util/log.h"
@@ -54,7 +56,6 @@ enum agx_dbg {
    AGX_DBG_RESOURCE = BITFIELD_BIT(10),
    AGX_DBG_BATCH = BITFIELD_BIT(11),
    AGX_DBG_NOWC = BITFIELD_BIT(12),
-   AGX_DBG_SYNCTVB = BITFIELD_BIT(13),
    AGX_DBG_SMALLTILE = BITFIELD_BIT(14),
    AGX_DBG_NOMSAA = BITFIELD_BIT(15),
    AGX_DBG_NOSHADOW = BITFIELD_BIT(16),
@@ -149,9 +150,10 @@ typedef struct {
 
 int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                 size_t size_B, uint64_t offset_B, uint32_t flags);
+bool agx_drm_probe_cached_binds(struct agx_device *dev);
 int agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
                            struct agx_va *va, uint64_t addr, size_t size_B,
-                           uint64_t offset_B, uint32_t flags, bool is_ro);
+                           uint64_t offset_B, uint32_t flags);
 int agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va,
                            bool with_ro);
 
@@ -192,6 +194,12 @@ struct agx_device {
     * the allocation at *offset. Without it, each program gets its own BO. */
    struct agx_bo *(*code_alloc)(struct agx_device *dev, size_t size,
                                 uint32_t *offset);
+   /* Optional content-addressed uploader for immutable linked executables:
+    * returns a referenced BO holding `size` bytes equal to `data` at *offset.
+    * When set, agx_fast_link() assembles into a scratch buffer and uploads
+    * through this hook so identical executables share one USC allocation. */
+   struct agx_bo *(*code_upload)(struct agx_device *dev, const void *data,
+                                 size_t size, uint32_t *offset);
 
    uint32_t debug;
 
@@ -217,7 +225,17 @@ struct agx_device {
    struct vdrm_device *vdrm;
    /* Pure v2.0 UAPI state (drivers/gpu/drm/aurora, aurora_drm.h) */
    struct agx_aurora_v2_state *aurora_v2;
+   /* drm/asahi: the kernel takes DRM_ASAHI_BIND_CACHED in this VM. Ask
+    * agx_has_gpu_cached_binds(). */
+   bool asahi_cached_binds;
    bool compute_placement;
+   /* drm/aurora: DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS is explicitly
+    * advertised, so partial renders stay ordered behind frag_prior_compute as
+    * well as frag_prior_render. Clear on drm/asahi (whose
+    * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS covers render priors alone) and
+    * on legacy drm/aurora kernels where the render bit is inferred from
+    * m5_commands. */
+   bool ordered_partial_renders_compute;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;
@@ -296,6 +314,8 @@ struct agx_device {
    simple_mtx_t bo_mmap_lock;
    /* Exclusive upper bound for every loop over bo_map. */
    uint32_t max_handle;
+   /* Timestamp of last periodic BO dump, protected by bo_map_lock. */
+   time_t bo_dump_last_time;
 
    struct {
       simple_mtx_t lock;
@@ -374,13 +394,40 @@ agx_bo_assert_range(ASSERTED struct agx_bo *bo, ASSERTED size_t offset,
    assert(offset <= bo->size && size <= bo->size - offset);
 }
 
-/* Make CPU writes to a BO range visible to the GPU. Linux DRM mappings are
- * coherent, so this only checks the range; the M5 sparse/physical paths call
- * it where a non-coherent winsys would need a flush. Returns 0 on success. */
+/*
+ * Bytes mapped at `bo->_map`. Backends that map the whole BO may leave
+ * `_map_size` zero; everything that tears a mapping down must go through this
+ * rather than assuming `bo->size`. See the field comment in agx_bo.h.
+ */
+static inline size_t
+agx_bo_map_size(const struct agx_bo *bo)
+{
+   return bo->_map_size ?: bo->size;
+}
+
+/* Make CPU writes to a BO range visible to the GPU without leaving lines
+ * resident in CPU L2. On Apple Silicon, GPU reads of CPU-cached lines still
+ * sitting in CPU L2 stall ~3.2x-4.9x even across the coherent Inner Shareable
+ * domain, so clean-and-invalidate (dc civac) mapped writable CPU-cached ranges.
+ * Never issue dc civac on read-only host pointers (requires write permission).
+ * Returns 0 on success. */
 static inline int
 agx_bo_sync_for_device(struct agx_bo *bo, size_t offset, size_t size)
 {
    agx_bo_assert_range(bo, offset, size);
+   const bool cpu_cached =
+      !(bo->flags & AGX_BO_HOST_PTR)
+         ? (bo->flags & AGX_BO_WRITEBACK) != 0
+         : !(bo->flags & AGX_BO_READONLY);
+   if (size && cpu_cached && util_has_cache_ops()) {
+      void *map = p_atomic_read(&bo->_map);
+      if (map) {
+         const size_t map_size = agx_bo_map_size(bo);
+         if (offset < map_size)
+            util_flush_inval_range((uint8_t *)map + offset,
+                                   MIN2(size, map_size - offset));
+      }
+   }
    return 0;
 }
 
@@ -413,6 +460,13 @@ agx_fill_bind_flags(const struct agx_device *dev)
               : 0);
 }
 
+/* Whether private memory can be mapped GPU-cached (AGX_BO_GPU_CACHED). */
+static inline bool
+agx_has_gpu_cached_binds(const struct agx_device *dev)
+{
+   return dev->aurora_v2 != NULL || dev->asahi_cached_binds;
+}
+
 static inline uint64_t
 agx_rw_addr_to_ro(const struct agx_device *dev, uint64_t addr)
 {
@@ -432,17 +486,6 @@ agx_rw_addr_to_ro(const struct agx_device *dev, uint64_t addr)
  * object's range; dEQP-VK.memory.map_placed.* reserves guard pages
  * immediately after it, fills them, and checks the pattern survives.
  */
-/*
- * Bytes mapped at `bo->_map`. Backends that map the whole BO may leave
- * `_map_size` zero; everything that tears a mapping down must go through this
- * rather than assuming `bo->size`. See the field comment in agx_bo.h.
- */
-static inline size_t
-agx_bo_map_size(const struct agx_bo *bo)
-{
-   return bo->_map_size ?: bo->size;
-}
-
 static inline void *
 agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
 {
@@ -450,8 +493,10 @@ agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
    if (bo->flags & AGX_BO_HOST_PTR)
       return fixed_addr && fixed_addr != bo->_map ? NULL : bo->_map;
 
+   const size_t wanted_size = (fixed_addr && length) ? length : bo->size;
    void *map = p_atomic_read(&bo->_map);
-   if (map && (!fixed_addr || map == fixed_addr))
+   if (map && (!fixed_addr || map == fixed_addr) &&
+       agx_bo_map_size(bo) == wanted_size)
       return map;
 
    /* Threads that share a BO can map it for the first time at once (two
@@ -464,7 +509,8 @@ agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
     * to map the BO itself, so it maps the BO in place under the lock. */
    simple_mtx_lock(&bo->dev->bo_mmap_lock);
    map = bo->_map;
-   if (!map || (fixed_addr && map != fixed_addr)) {
+   if (!map || (fixed_addr && map != fixed_addr) ||
+       agx_bo_map_size(bo) != wanted_size) {
       /* The BO cache deliberately preserves CPU mappings.  A Vulkan
        * allocation may therefore inherit a mapping from an earlier allocation
        * even though the new VkDeviceMemory object has never been mapped.  A
@@ -551,7 +597,7 @@ agx_bo_map_owned(struct agx_bo *bo, void *fixed_addr, size_t length,
       }
       simple_mtx_unlock(&bo->dev->bo_mmap_lock);
    }
-   *size = agx_bo_map_size(&copy);
+   *size = copy._map ? agx_bo_map_size(&copy) : 0;
    return copy._map;
 }
 
@@ -649,7 +695,8 @@ agx_compute_only(const struct agx_device *dev)
 
 /*
  * Whether every M5 compute barrier takes memory scope: every launch's ordering
- * record (0x6000017c) and every flush recorded for a dependency, whatever
+ * record (0x60000170 on G17D, bit 4 only) and every flush recorded for a
+ * dependency, whatever
  * memory the device can alias (hk_cdm_alias_scope()). Selected by what the
  * kernel reports, a GPU of more than one die, as agx_gather_device_key()
  * already selects multi-die coherency, and only where the scoped ordering
@@ -816,6 +863,26 @@ agx_dev_g15_legacy_zls_compression_restricted(const struct agx_device *dev)
    return agx_chip_native_g15(dev->chip) && !agx_dev_g15_spill_launch(dev);
 }
 
+/* Whether the kernel runs a compute stream that calls another one: a Stream
+ * Link with return (0x3000xxxx).
+ *
+ * drm/asahi reads every compute stream of a classic AGX3 GPU at submit
+ * (g15/gate.rs for M3 on the older firmware, g16/gate.rs for M4 and for M3 on
+ * 27.2). It follows a plain link (0x2000xxxx) to the end of the stream, and
+ * fails the submit with EINVAL at a returning one. No feature bit reports
+ * this. drm/aurora, and the drm/asahi backend of the later GPUs (A18 Pro, M4
+ * Pro/Max, M5), only check that the stream is mapped.
+ *
+ * A virtio-gpu guest does not know which driver its host runs, so it has to
+ * expect drm/asahi. */
+static inline bool
+agx_dev_cdm_returning_link(const struct agx_device *dev)
+{
+   return agx_chip_has_record(dev->chip, AGX_RECORD_CDM_STREAM_LINK) &&
+          (dev->aurora_v2 != NULL || agx_chip_submission_model(dev->chip) !=
+                                        AGX_SUBMISSION_MODEL_CLASSIC);
+}
+
 /* Whether this device may form native preambles/constant programs for
  * COMPUTE work: the chips qualified in the chip table, plus G15 whose
  * firmware takes the spill-carrying compute launch. */
@@ -847,6 +914,20 @@ static inline bool
 agx_dev_query_ti_spill(const struct agx_device *dev)
 {
    return agx_chip_query_ti_spill(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
+/* Whether this native AGX3B device admits the 9-word (36-byte) Mode-1
+ * GROUPS_MODE (0x08000000) hardware indirect compute launch, which reads three
+ * threadgroup counts directly from memory and carries the local workgroup size
+ * inline. Grounded on HAL200 (G16G, G17P) and G15 with the HAL200-layout
+ * spill-carrying compute launch (agx_dev_g15_spill_launch()); legacy G15
+ * firmware keeps the grid-helper + Mode-2 path. */
+static inline bool
+agx_dev_native_indirect_groups(const struct agx_device *dev)
+{
+   return (agx_chip_native_hal200(dev->chip) ||
+           agx_dev_g15_spill_launch(dev)) &&
+          agx_chip_has_record(dev->chip, AGX_RECORD_CDM_INDIRECT_LAUNCH_36);
 }
 
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
@@ -966,6 +1047,46 @@ static inline bool
 agx_g18_graphics_scratch(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
+/*
+ * Whether the kernel accepts DRM_ASAHI_RENDER_G18_RESOURCES across all valid
+ * HAL400 render envelopes (multi-MRT, 2x/4x MSAA, layered, 16x16/32x16/32x32
+ * utiles up to 128 KiB 1x / 96 KiB MSAA), rather than only the narrow
+ * single-sample, single-layer, 32x32, <= 8 B/sample envelope.
+ */
+static inline bool
+agx_g18_graphics_scratch_wide(const struct agx_device *dev)
+{
+   return agx_g18_graphics_scratch(dev) &&
+          (dev->params.features &
+           DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE) != 0;
+}
+
+/* Classic and AGX3D submission can reject ZLS bit 0 even on eligible
+ * passes. The backend folds implicit support into the device features.
+ *
+ * Two drm/asahi runtimes drive the M5. The G17 one takes the bit without a
+ * feature of its own, and always reports its render resource lists. The older
+ * one for firmware 25G76 compares the depth control word with the values it
+ * knows and refuses the submission (ENOTSUPP). It reports neither.
+ *
+ * Keep the existing G17P path, which predates the feature bit. */
+static inline bool
+agx_has_zls_depth_only(const struct agx_device *dev)
+{
+   if (!agx_chip_zls_depth_only(dev->chip))
+      return false;
+
+   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC ||
+       agx_chip_is_agx3d(dev->chip))
+      return dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+
+   if (agx_chip_g17_m5(dev->chip))
+      return (dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY) ||
+             agx_m5_render_resources(dev);
+
+   return true;
 }
 
 static inline bool

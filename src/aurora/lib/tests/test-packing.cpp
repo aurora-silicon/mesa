@@ -355,89 +355,6 @@ TEST(Packing, LinkVaryingsBarycentric)
    }
 }
 
-/* Without agx_chip_clipped_barycentrics(): the rasterizer's barycentric
- * planes and explicit-vertex flat bindings. */
-TEST(Packing, LinkVaryingsBarycentricAndExplicitVertex)
-{
-   struct agx_varyings_vs vs = {};
-   vs.slots[VARYING_SLOT_VAR0] = 4;
-
-   struct agx_varyings_fs fs = {};
-   fs.nr_cf = 17;
-   fs.nr_bindings = 6;
-   fs.bindings[0] = {
-      .cf_base = 0, .slot = VARYING_SLOT_POS, .offset = 3, .count = 1,
-      .smooth = true, .perspective = false,
-   };
-   fs.bindings[1] = {
-      .cf_base = 1, .slot = AGX_BARYCENTRIC_PERSP_SLOT, .offset = 0, .count = 2,
-      .smooth = true, .perspective = true, .barycentric = 1,
-   };
-   fs.bindings[2] = {
-      .cf_base = 3, .slot = AGX_BARYCENTRIC_LINEAR_SLOT, .offset = 0, .count = 2,
-      .smooth = true, .perspective = false, .barycentric = 1,
-   };
-   for (unsigned v = 0; v < 3; ++v) {
-      fs.bindings[3 + v] = {
-         .cf_base = (uint8_t)(5 + v * 4), .slot = VARYING_SLOT_VAR0,
-         .offset = 0, .count = 4, .smooth = false, .perspective = false,
-         .explicit_vertex = 1, .vertex = (uint8_t)v,
-      };
-   }
-
-   const enum agx_shade_model expected_flat[3][3] = {
-      /* provoking = 0: logical 0,1,2 -> hw 0,1,2 */
-      {AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2},
-      /* provoking = 1 (first-provoking triangle fan): logical 0,1,2 -> hw 1,2,0 */
-      {AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2, AGX_SHADE_MODEL_FLAT_VERTEX_0},
-      /* provoking = 2 (last-provoking): logical 0,1,2 -> hw 0,1,2 */
-      {AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2},
-   };
-
-   for (unsigned prov = 0; prov < 3; ++prov) {
-      uint8_t buf[AGX_CF_BINDING_HEADER_LENGTH + 6 * AGX_CF_BINDING_LENGTH] = {};
-      bool gen_prim_id = true;
-      agx_link_varyings_vs_fs(buf, &vs, 4, &fs, prov, 0, &gen_prim_id);
-      EXPECT_FALSE(gen_prim_id);
-
-      const uint8_t *p = buf + AGX_CF_BINDING_HEADER_LENGTH;
-
-      agx_unpack(stderr, p + 1 * AGX_CF_BINDING_LENGTH, CF_BINDING, bp);
-      EXPECT_EQ(bp.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
-      EXPECT_EQ(bp.components, 2u);
-      EXPECT_EQ(bp.base_slot, 0u);
-      EXPECT_EQ(bp.base_coefficient_register, 1u);
-      EXPECT_EQ(bp.shade_model, AGX_SHADE_MODEL_PERSPECTIVE);
-
-      agx_unpack(stderr, p + 2 * AGX_CF_BINDING_LENGTH, CF_BINDING, bl);
-      EXPECT_EQ(bl.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
-      EXPECT_EQ(bl.components, 2u);
-      EXPECT_EQ(bl.base_slot, 0u);
-      EXPECT_EQ(bl.base_coefficient_register, 3u);
-      EXPECT_EQ(bl.shade_model, AGX_SHADE_MODEL_LINEAR);
-
-      for (unsigned v = 0; v < 3; ++v) {
-         agx_unpack(stderr, p + (3 + v) * AGX_CF_BINDING_LENGTH, CF_BINDING, fv);
-         EXPECT_EQ(fv.source, AGX_COEFFICIENT_SOURCE_VARYING);
-         EXPECT_EQ(fv.components, 4u);
-         EXPECT_EQ(fv.base_slot, 1u);
-         EXPECT_EQ(fv.base_coefficient_register, 5u + v * 4u);
-         EXPECT_EQ(fv.shade_model, expected_flat[prov][v]);
-      }
-
-      /* Verify HAL300 perspective rewrite only affects perspective barycentric */
-      agx_cf_bindings_select_perspective(buf, &fs);
-      const struct agx_cf_binding_packed *packed =
-         (const struct agx_cf_binding_packed *)p;
-      EXPECT_EQ((packed[1].opaque[0] >> 2) & 0x7u, 5u);
-      EXPECT_EQ((packed[2].opaque[0] >> 2) & 0x7u, (unsigned)AGX_SHADE_MODEL_LINEAR);
-      for (unsigned v = 0; v < 3; ++v) {
-         EXPECT_EQ((packed[3 + v].opaque[0] >> 2) & 0x7u,
-                   (unsigned)expected_flat[prov][v]);
-      }
-   }
-}
-
 TEST(Border, InverseSwizzleNonSelfInverseAndReplicated)
 {
    const float r = 0.25f, g = 0.50f, b = 0.75f, a = 1.0f;
@@ -510,4 +427,62 @@ TEST(Border, SrgbChannelPrecisionFollowsLogicalRgb)
       EXPECT_EQ(unpacked.channel_2, c.expected[2]) << util_format_name(c.format);
       EXPECT_EQ(unpacked.channel_3, c.expected[3]) << util_format_name(c.format);
    }
+}
+
+TEST(Border, AstcFormats)
+{
+   const float r = 0.25f, g = 0.50f, b = 0.75f, a = 1.0f;
+   const uint32_t in[4] = {fui(r), fui(g), fui(b), fui(a)};
+   const uint32_t r8 = _mesa_float_to_unorm(r, 8);
+   const uint32_t g8 = _mesa_float_to_unorm(g, 8);
+   const uint32_t b8 = _mesa_float_to_unorm(b, 8);
+   const uint32_t a8 = _mesa_float_to_unorm(a, 8);
+   const uint32_t r12 = _mesa_float_to_unorm(r, 12);
+   const uint32_t g12 = _mesa_float_to_unorm(g, 12);
+   const uint32_t b12 = _mesa_float_to_unorm(b, 12);
+   const uint32_t r16f = _mesa_float_to_half(r);
+   const uint32_t g16f = _mesa_float_to_half(g);
+   const uint32_t b16f = _mesa_float_to_half(b);
+   const uint32_t a16f = _mesa_float_to_half(a);
+
+   unsigned astc_count = 0;
+   unsigned astc_ldr = 0, astc_srgb = 0, astc_hdr = 0;
+
+   for (unsigned i = 1; i < PIPE_FORMAT_COUNT; ++i) {
+      const enum pipe_format fmt = (enum pipe_format)i;
+      const struct util_format_description *desc = util_format_description(fmt);
+      if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_ASTC)
+         continue;
+
+      astc_count++;
+      struct agx_border_packed packed = {};
+      agx_pack_border(&packed, in, fmt);
+      agx_unpack(NULL, packed.opaque, BORDER, unpacked);
+
+      if (util_format_is_astc_hdr(fmt)) {
+         astc_hdr++;
+         EXPECT_EQ(unpacked.channel_0, r16f) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_1, g16f) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_2, b16f) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_3, a16f) << util_format_name(fmt);
+      } else if (util_format_is_srgb(fmt)) {
+         astc_srgb++;
+         EXPECT_EQ(unpacked.channel_0, r12) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_1, g12) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_2, b12) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_3, a8) << util_format_name(fmt);
+      } else {
+         astc_ldr++;
+         EXPECT_EQ(unpacked.channel_0, r8) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_1, g8) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_2, b8) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_3, a8) << util_format_name(fmt);
+      }
+   }
+
+   /* Must cover at least all 42 2D ASTC formats (14 LDR + 14 sRGB + 14 HDR). */
+   EXPECT_GE(astc_count, 42u);
+   EXPECT_GE(astc_ldr, 14u);
+   EXPECT_GE(astc_srgb, 14u);
+   EXPECT_GE(astc_hdr, 14u);
 }

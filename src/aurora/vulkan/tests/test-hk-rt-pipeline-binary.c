@@ -13,10 +13,12 @@
 #include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_shader.h"
 #include "nir.h"
+#include "nir_builder.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_instance.h"
@@ -48,6 +50,7 @@ static nir_shader *tracked_nir[64];
 static VkResult backend_result = VK_SUCCESS;
 static unsigned fail_translation;
 static unsigned reject_expansions, expansion_checks;
+static bool stages_read_clock;
 
 bool __real_hk_rt_inlining_fits(nir_shader *, uint32_t);
 bool __wrap_hk_rt_inlining_fits(nir_shader *, uint32_t);
@@ -96,6 +99,12 @@ __wrap_vk_pipeline_shader_stage_to_nir(
          }
       }
       CHECK(i < ARRAY_SIZE(tracked_nir));
+      if (stages_read_clock) {
+         nir_builder b = nir_builder_at(
+            nir_before_impl(nir_shader_get_entrypoint(*out)));
+         nir_store_global(&b, nir_shader_clock(&b, SCOPE_SUBGROUP),
+                          nir_imm_int64(&b, 0x10000), .align_mul = 8);
+      }
    }
    return result;
 }
@@ -140,6 +149,9 @@ __wrap_hk_compile_shader(struct hk_device *dev,
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
       __atomic_add_fetch(&off_thread, 1, __ATOMIC_RELAXED);
    }
+   /* The backend refuses a clock read, whichever stage it came from. */
+   if (stages_read_clock)
+      CHECK(!hk_nir_lower_shader_clock(info->nir));
    ralloc_free(info->nir);
    if (call == fail_backend)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -149,6 +161,18 @@ __wrap_hk_compile_shader(struct hk_device *dev,
    CHECK(*out);
    (*out)->vk.ops = &fixture_shader_ops;
    return VK_SUCCESS;
+}
+
+static unsigned twin_builds, fail_twin;
+
+bool __wrap_hk_build_lod_bias_twin(struct hk_device *dev,
+                                   struct hk_api_shader *obj);
+
+bool
+__wrap_hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   CHECK(obj);
+   return ++twin_builds != fail_twin;
 }
 
 void __wrap_hk_api_shader_destroy(struct vk_device *dev,
@@ -204,7 +228,7 @@ static const uint32_t raygen[] = {
    (1 << 16) | SpvOpFunctionEnd,
 };
 
-static struct vk_instance instance;
+static struct hk_instance instance;
 static struct hk_device dev;
 static struct hk_physical_device pdev;
 static VkDevice device;
@@ -907,14 +931,14 @@ int
 main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
-   vk_object_base_init(NULL, &instance.base, VK_OBJECT_TYPE_INSTANCE);
-   instance.base.client_visible = true;
-   list_inithead(&instance.debug_utils.callbacks);
-   list_inithead(&instance.debug_report.callbacks);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
    vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
    vk_object_base_init(NULL, &pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
-   instance.app_info.api_version = VK_API_VERSION_1_4;
-   pdev.vk.instance = &instance;
+   instance.vk.app_info.api_version = VK_API_VERSION_1_4;
+   pdev.vk.instance = &instance.vk;
    dev.vk.physical = &pdev.vk;
    dev.dev.chip = AGX_CHIP_G17P;
    dev.vk.alloc = *vk_default_allocator();
@@ -1020,6 +1044,7 @@ main(int argc, char **argv)
       SpvExecutionModelClosestHitKHR,    SpvExecutionModelAnyHitKHR,
       SpvExecutionModelIntersectionKHR,  SpvExecutionModelCallableKHR,
    };
+   stages_read_clock = true;
    for (unsigned st = 0; st < ARRAY_SIZE(stages); ++st) {
       uint32_t code[ARRAY_SIZE(raygen)];
       memcpy(code, raygen, sizeof(code));
@@ -1106,6 +1131,7 @@ main(int argc, char **argv)
             hk_ray_tracing_pipeline_from_handle(roundtrip);
          CHECK(r->stage_count == p->stage_count &&
                r->group_count == p->group_count);
+         CHECK(!p->cover_no_physical_writes && !r->cover_no_physical_writes);
          CHECK(r->shader == NULL && r->kernel_count == (!library && st == 0 ? 1 : 0) &&
                r->base.stages == p->base.stages);
          if (r->kernel_count)
@@ -1134,6 +1160,8 @@ main(int argc, char **argv)
             link.stageCount = link.groupCount = 0;
             VkPipeline linked;
             CHECK(create(VK_NULL_HANDLE, &link, &linked) == VK_SUCCESS);
+            CHECK(!hk_ray_tracing_pipeline_from_handle(linked)
+                      ->cover_no_physical_writes);
             destroy(linked);
             VkPipelineCreateInfoKHR w = {
                .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR,
@@ -1227,9 +1255,12 @@ main(int argc, char **argv)
       mci.pStages = NULL;
       unsigned prev_b = backends, prev_t = translations;
       VkPipeline mr;
+      twin_builds = 0;
       CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_SUCCESS);
       CHECK(backends == prev_b && translations == prev_t);
       CHECK(restored == prev_res + 2);
+      /* Both kernels are restored first, then their LOD-bias twins built. */
+      CHECK(twin_builds == 2);
       struct hk_ray_tracing_pipeline *r =
          hk_ray_tracing_pipeline_from_handle(mr);
       CHECK(r->shader == NULL && r->kernel_count == 2);
@@ -1239,9 +1270,82 @@ main(int argc, char **argv)
             p->kernels[1].raygen_handle_index);
 
       destroy(mr);
+
+      /* An application that wants no compile does not wait for one. */
+      mci.flags |= FAIL;
+      twin_builds = 0;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_SUCCESS);
+      CHECK(twin_builds == 0);
+      destroy(mr);
+      mci.flags &= ~FAIL;
+
+      fail_twin = 2;
+      const unsigned prev_destroys = shader_destroys;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_ERROR_OUT_OF_HOST_MEMORY);
+      CHECK(mr == VK_NULL_HANDLE && shader_destroys == prev_destroys + 2);
+      fail_twin = 0;
+
       destroy(mp);
       vk_common_DestroyPipelineBinaryKHR(device, bin, &alloc);
       vk_common_DestroyShaderModule(device, rgen_mod, NULL);
+   }
+
+   /* A ray-tracing pipeline without physical pointer stores sets
+    * cover_no_physical_writes and preserves it across binary round-trips. */
+   {
+      const bool prev_clock = stages_read_clock;
+      stages_read_clock = false;
+      VkShaderModule clean_mod;
+      VkShaderModuleCreateInfo clean_mi = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(raygen),
+         .pCode = raygen,
+      };
+      CHECK(vk_common_CreateShaderModule(device, &clean_mi, NULL, &clean_mod) ==
+            VK_SUCCESS);
+      VkPipelineShaderStageCreateInfo clean_stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+         .module = clean_mod,
+         .pName = "main",
+      };
+      VkRayTracingShaderGroupCreateInfoKHR clean_group = {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = 0,
+         .closestHitShader = VK_SHADER_UNUSED_KHR,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      };
+      VkRayTracingPipelineCreateInfoKHR cci = info(0);
+      cci.stageCount = 1;
+      cci.pStages = &clean_stage;
+      cci.groupCount = 1;
+      cci.pGroups = &clean_group;
+
+      VkPipeline cp;
+      CHECK(create(VK_NULL_HANDLE, &cci, &cp) == VK_SUCCESS);
+      struct hk_ray_tracing_pipeline *p =
+         hk_ray_tracing_pipeline_from_handle(cp);
+      CHECK(p->cover_no_physical_writes);
+
+      VkPipelineBinaryKHR cbin = capture(cp);
+      VkPipelineBinaryInfoKHR cbinfo = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+         .binaryCount = 1,
+         .pPipelineBinaries = &cbin,
+      };
+      cci.pNext = &cbinfo;
+      cci.pStages = NULL;
+      VkPipeline cr;
+      CHECK(create(VK_NULL_HANDLE, &cci, &cr) == VK_SUCCESS);
+      CHECK(hk_ray_tracing_pipeline_from_handle(cr)->cover_no_physical_writes);
+
+      destroy(cr);
+      destroy(cp);
+      vk_common_DestroyPipelineBinaryKHR(device, cbin, &alloc);
+      vk_common_DestroyShaderModule(device, clean_mod, NULL);
+      stages_read_clock = prev_clock;
    }
 
    /* The internal cache is the device's memory cache, weak as hk creates it:

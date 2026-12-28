@@ -261,8 +261,16 @@ TEST(M5RuntimeLoops, BarrierRefused)
 /* for (i = 0; i < n; i++) acc += op, with op what the M5 subgroup lowering
  * leaves of subgroupElect() (active-lane index == 0), of
  * subgroupBallotBitCount(subgroupBallot(true)) (the active-lane count), or of
- * subgroupQuadAny() (a quad ballot), or, as a control, a plain compare. */
-enum lane_op { LANE_NONE, LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE };
+ * subgroupQuadAny() (a quad ballot), or, as a control, a plain compare. Or
+ * start or resume an AGX3B ray traversal in each iteration. */
+enum lane_op {
+   LANE_NONE,
+   LANE_ELECT,
+   LANE_BALLOT_COUNT,
+   LANE_QUAD_VOTE,
+   LANE_INTERSECT_RAY_GEN1,
+   LANE_CONTINUE_RAY_GEN1,
+};
 
 static nir_shader *
 lane_state_loop(lane_op op)
@@ -293,6 +301,16 @@ lane_state_loop(lane_op op)
       case LANE_QUAD_VOTE:
          v = nir_b2i32(&b, nir_ine_imm(&b, nir_quad_ballot_agx(&b, 16, cond), 0));
          break;
+      case LANE_INTERSECT_RAY_GEN1:
+         nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 0x100),
+                                    nir_imm_int64(&b, 0x200), lane_id,
+                                    nir_imm_int(&b, 0));
+         v = nir_b2i32(&b, cond);
+         break;
+      case LANE_CONTINUE_RAY_GEN1:
+         nir_continue_ray_gen1_agx(&b, lane_id);
+         v = nir_b2i32(&b, cond);
+         break;
       }
       nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
       nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
@@ -309,7 +327,8 @@ lane_state_loop(lane_op op)
 /* These intrinsics carry no subgroup flag, but their result depends on which
  * invocations run them together: a main loop and a remainder run by
  * different lanes at once would elect once in each, or count and vote over
- * only part of the lanes. The loop is left alone; the control unrolls. */
+ * only part of the lanes. A ray traversal acts for the whole SIMD-group. The
+ * loop is left alone; the control unrolls. */
 TEST(M5RuntimeLoops, LaneStateRefused)
 {
    nir_shader *s = lane_state_loop(LANE_NONE);
@@ -318,7 +337,8 @@ TEST(M5RuntimeLoops, LaneStateRefused)
    EXPECT_EQ(count_loops(s), 2u);
    ralloc_free(s);
 
-   for (lane_op op : {LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE}) {
+   for (lane_op op : {LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE,
+                      LANE_INTERSECT_RAY_GEN1, LANE_CONTINUE_RAY_GEN1}) {
       s = lane_state_loop(op);
       EXPECT_FALSE(agx_nir_unroll_runtime_loops(s, 4, 256, NULL)) << "op " << op;
       EXPECT_EQ(count_loops(s), 1u) << "op " << op;
@@ -1959,18 +1979,30 @@ TEST(M5NarrowBarriers, Subgroup0ReductionTail)
 /* A buffer flag read before a shared-memory barrier and written after it, by
  * a 64-wide workgroup with no shared traffic around the barrier: the
  * rendezvous orders the read before the write across subgroups, so it keeps
- * workgroup scope. A read-only (reorderable) read cannot observe the write:
- * then the barrier is narrowed. */
+ * workgroup scope for mutable or potentially aliased NonWritable loads. A
+ * restrict NonWritable load or constant load cannot observe the write: then
+ * the barrier is narrowed. */
 TEST(M5NarrowBarriers, Subgroup0OtherMemoryOrdered)
 {
-   for (bool readonly : {false, true}) {
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
       nir_builder b = compute_shader("flag");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.shared_size = 4;
       nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
-      nir_def *flag =
-         nir_load_global(&b, 1, 32, buffer_address(&b, nir_imm_int(&b, 0)), .access = readonly ? RO_ACCESS : (gl_access_qualifier)0,
-                         .align_mul = 4);
+      nir_def *flag = NULL;
+      if (mode == 3) {
+         flag = nir_load_global_constant(
+            &b, 1, 32, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      } else {
+         gl_access_qualifier acc =
+            mode == 0 ? (gl_access_qualifier)0
+            : mode == 1 ? RO_ACCESS
+                        : (gl_access_qualifier)(RO_ACCESS | ACCESS_RESTRICT);
+         flag = nir_load_global(
+            &b, 1, 32, buffer_address(&b, nir_imm_int(&b, 0)), .access = acc,
+            .align_mul = 4);
+      }
       nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
       nir_push_if(&b, nir_ieq_imm(&b, t, 63));
@@ -1983,7 +2015,7 @@ TEST(M5NarrowBarriers, Subgroup0OtherMemoryOrdered)
       nir_validate_shader(b.shader, "flag barrier");
       mesa_scope scope;
       barrier_scopes(b.shader, &scope, 1);
-      EXPECT_EQ(scope, readonly ? SCOPE_SUBGROUP : SCOPE_WORKGROUP) << "readonly " << readonly;
+      EXPECT_EQ(scope, mode >= 2 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP) << "mode " << mode;
       ralloc_free(b.shader);
    }
 }
@@ -2198,6 +2230,151 @@ TEST(UniformStride, BaseRow2DStencilAndEscapingMul)
 
       EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
       nir_validate_shader(b.shader, "escaping mul");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(UniformStride, CrossBlockDominatingBase)
+{
+   auto count_div_imuls = [](nir_shader *s) {
+      nir_divergence_analysis(s);
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_imul &&
+                   nir_instr_as_alu(instr)->def.divergent)
+                  ++n;
+            }
+         }
+      }
+      return n;
+   };
+
+   /* 1. Dominating base (x * s + y) reused across dominated if-branches
+    *    reduces shifted taps in child blocks to 1 divergent imul. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-reuse");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *cond = nir_ine_imm(&b, x, 0);
+
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_push_if(&b, cond);
+      nir_def *t1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, 3), stride), y);
+      nir_def *t2 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, -3), stride),
+                             nir_iadd_imm(&b, y, 1));
+      nir_store_global(&b, nir_iadd(&b, t1, t2),
+                       buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "dom reuse");
+      EXPECT_EQ(count_div_imuls(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Dominated c == 0, d != 0 taps sharing the base imul collapse onto base
+    *    so the base imul becomes single-use (fusible into imad). */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-base-mul");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *m0 = nir_imul(&b, x, stride);
+      nir_def *base = nir_iadd(&b, m0, y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, y, 0));
+      nir_def *t1 = nir_iadd(&b, m0, nir_iadd_imm(&b, y, 1));
+      nir_def *t2 = nir_iadd(&b, m0, nir_iadd_imm(&b, y, -1));
+      nir_store_global(&b, nir_iadd(&b, t1, t2),
+                       buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "dom base mul");
+      unsigned m0_uses = 0;
+      nir_foreach_use(u, m0) {
+         (void)u;
+         ++m0_uses;
+      }
+      EXPECT_EQ(m0_uses, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative: non-dominating sibling if/else branches must not share base. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-sibling-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_push_if(&b, nir_ine_imm(&b, x, 0));
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      nir_push_else(&b, NULL);
+      nir_def *t1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, 1), stride), y);
+      nir_store_global(&b, t1, buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "dom sibling neg");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative: cross-loop-level reuse must not extend base live range into a loop. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-loop-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *t1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, 1), stride), y);
+      nir_store_global(&b, t1, buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "dom loop neg");
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Negative: escaping shifted imul in a dominated block must not be rewritten. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-escaping-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, x, 0));
+      nir_def *m1 = nir_imul(&b, nir_iadd_imm(&b, x, 1), stride);
+      nir_def *t1 = nir_iadd(&b, m1, y);
+      nir_store_global(&b, nir_iadd(&b, t1, m1),
+                       buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "dom escaping neg");
       ralloc_free(b.shader);
    }
 }
@@ -3315,9 +3492,7 @@ TEST(M5RuntimeLoops, G18GUnrollsRuntimeLoopByEight)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 16;
    key.no_preamble = true;
 
@@ -3387,9 +3562,7 @@ TEST(M5RuntimeLoops, G18GComputeOptsUnrollAndJamNestedLoop)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 24;
    key.no_preamble = true;
 

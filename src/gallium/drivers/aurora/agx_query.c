@@ -16,6 +16,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_fence.h"
 #include "agx_state.h"
 #include "libagx.h"
 #include "libagx_dgc.h"
@@ -216,6 +217,11 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
        (query_type == PIPE_QUERY_TIME_ELAPSED && !ctx->screen->caps.query_time_elapsed))
       return NULL;
 
+   if ((query_type == PIPE_QUERY_TIMESTAMP ||
+        query_type == PIPE_QUERY_TIME_ELAPSED) &&
+       !agx_ensure_timestamps(agx))
+      return NULL;
+
    switch (query_type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
@@ -296,7 +302,7 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
       ptr[1] = query_type == PIPE_QUERY_TIME_ELAPSED ? UINT64_MAX : 0;
 
    if (query_type == PIPE_QUERY_TIMESTAMP)
-      agx->uses_timestamp_queries = true;
+      p_atomic_set(&agx->uses_timestamp_queries, true);
 
    return (struct pipe_query *)query;
 }
@@ -456,6 +462,8 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_query *query = (struct agx_query *)pquery;
 
+   agx_finish_late_resolve(ctx);
+
    switch (query->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
@@ -486,6 +494,7 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
       break;
 
    case PIPE_QUERY_TIME_ELAPSED:
+      agx_flush_kept_compute_batches(ctx, "Time elapsed query after barrier");
       ctx->time_elapsed = query;
       break;
 
@@ -530,6 +539,8 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
    struct agx_query *query = (struct agx_query *)pquery;
+
+   agx_finish_late_resolve(ctx);
 
    switch (query->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
@@ -586,12 +597,17 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       return true;
    case PIPE_QUERY_TIMESTAMP: {
       ctx->dirty |= AGX_DIRTY_QUERY;
-      ctx->uses_timestamp_queries = true;
+      p_atomic_set(&ctx->uses_timestamp_queries, true);
       /* Sync any prior unretired writers/readers of this query before
        * overwriting the CPU timestamp and attaching current batches (matching
        * agx_begin_query()). */
       sync_query_writers(ctx, query, "Timestamp query overwritten");
       sync_query_readers(ctx, query, "Timestamp query overwritten");
+
+      /* Flush any compute batch kept open across a memory barrier so this
+       * timestamp captures only pre-barrier work and subsequent dispatches
+       * start in a fresh batch. */
+      agx_flush_kept_compute_batches(ctx, "Timestamp query after barrier");
 
       /* Retire any already-completed batches before sampling the current GPU
        * clock so we only attach to still-in-flight submitted batches. */
@@ -700,11 +716,12 @@ static bool
 agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
                              bool wait, union pipe_query_result *vresult)
 {
-   struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
 
    for (;;) {
-      uint32_t wait_syncobj = 0;
-      bool need_wait = false;
+      uint32_t pending_syncobjs[AGX_MAX_BATCHES];
+      unsigned pending_count = 0;
       uint64_t extra_end_ts = 0;
       uint64_t extra_begin_ts = UINT64_MAX;
 
@@ -751,20 +768,19 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
                simple_mtx_unlock(&ctx->query_lock);
                return false;
             }
-            if (unlikely(dev->debug & AGX_DBG_PERF))
-               p_atomic_inc(&ctx->perf.query_waits);
-            wait_syncobj = syncobj;
-            need_wait = true;
-            break;
+            pending_syncobjs[pending_count++] = syncobj;
+            continue;
          }
 
          /* Batch i finished on the GPU before the driver thread retired it.
           * Fold its timestamps locally while holding query_lock so the slot
-          * cannot be retired and reused underneath us.
+          * cannot be retired and reused underneath us. Skip folding when we
+          * already know another writer is busy and will force a re-scan.
           */
-         if (is_timer(query)) {
-            struct agx_timestamps *ts_map =
-               ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
+         if (is_timer(query) && !pending_count) {
+            struct agx_bo *ts_bo =
+               __atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE);
+            struct agx_timestamps *ts_map = ts_bo ? agx_bo_map(ts_bo) : NULL;
             struct agx_timestamps *ts = ts_map ? ts_map + i : NULL;
             bool missing_end_ts = false;
 
@@ -797,7 +813,7 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
          }
       }
 
-      if (!need_wait) {
+      if (!pending_count) {
          uint64_t *ptr = query->ptr.cpu;
          uint64_t value = ptr[0];
          uint64_t begin_val = is_timer(query) ? ptr[1] : 0;
@@ -812,25 +828,39 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
          return true;
       }
 
-      /* Snapshot the pending syncobj before dropping query_lock so a concurrent
-       * driver-thread retirement and reuse of slot i cannot replace the fence.
+      if (unlikely(dev->debug & AGX_DBG_PERF))
+         p_atomic_inc(&ctx->perf.query_waits);
+
+      /* Snapshot every pending writer's syncobj from the screen's private pool
+       * before dropping query_lock so a concurrent driver-thread retirement
+       * and reuse of a batch slot cannot replace its fence, then wait for all
+       * pending writers in a single WAIT_ALL ioctl.
        */
-      uint32_t tmp_syncobj = 0;
-      if (drmSyncobjCreate(dev->fd, 0, &tmp_syncobj) == 0) {
-         if (drmSyncobjTransfer(dev->fd, tmp_syncobj, 0, wait_syncobj, 0, 0) !=
-             0) {
-            drmSyncobjDestroy(dev->fd, tmp_syncobj);
-            tmp_syncobj = 0;
+      uint32_t wait_targets[AGX_MAX_BATCHES];
+      uint32_t pooled_syncobjs[AGX_MAX_BATCHES];
+      unsigned pooled_count = 0;
+
+      for (unsigned k = 0; k < pending_count; ++k) {
+         uint32_t tmp = 0;
+         if (agx_acquire_submit_syncobj(screen, &tmp) == 0) {
+            if (drmSyncobjTransfer(dev->fd, tmp, 0, pending_syncobjs[k], 0,
+                                   0) == 0) {
+               pooled_syncobjs[pooled_count++] = tmp;
+               wait_targets[k] = tmp;
+               continue;
+            }
+            agx_recycle_submit_syncobj(screen, tmp);
          }
+         wait_targets[k] = pending_syncobjs[k];
       }
       simple_mtx_unlock(&ctx->query_lock);
 
-      uint32_t target = tmp_syncobj ? tmp_syncobj : wait_syncobj;
-      int ret =
-         agx_query_syncobj_wait_eintr(dev->fd, &target, 1, INT64_MAX, 0, NULL);
+      int ret = agx_query_syncobj_wait_eintr(
+         dev->fd, wait_targets, pending_count, INT64_MAX,
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
-      if (tmp_syncobj)
-         drmSyncobjDestroy(dev->fd, tmp_syncobj);
+      for (unsigned k = 0; k < pooled_count; ++k)
+         agx_recycle_submit_syncobj(screen, pooled_syncobjs[k]);
       if (ret)
          return false;
    }
@@ -944,6 +974,10 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
    if (is_occlusion(query) && (!ctx->oq || !ctx->oq->bo))
       return false;
 
+   /* M5 does not launch this kernel: refusing it would drop the batch */
+   if (!agx_precomp_launchable(ctx, LIBAGX_COPY_QUERY_GL))
+      return false;
+
    flush_query_writers(ctx, query, util_str_query_type(query->type, true));
 
    enum query_copy_type copy_type = classify_query_type(query->type);
@@ -995,13 +1029,48 @@ agx_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *q,
    }
 }
 
+static bool
+agx_has_active_query_or_streamout(const struct agx_context *ctx)
+{
+   if (ctx->occlusion_query || ctx->time_elapsed || ctx->tf_any_overflow ||
+       ctx->streamout.num_targets > 0)
+      return true;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->prims_generated); ++i) {
+      if (ctx->prims_generated[i])
+         return true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->tf_prims_generated); ++i) {
+      if (ctx->tf_prims_generated[i])
+         return true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->tf_overflow); ++i) {
+      if (ctx->tf_overflow[i])
+         return true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i) {
+      if (ctx->pipeline_statistics[i])
+         return true;
+   }
+
+   return false;
+}
+
 static void
 agx_set_active_query_state(struct pipe_context *pipe, bool enable)
 {
+   /* The recorded blit ends by turning the queries back on, so it must not run
+    * while they are paused. */
+   agx_finish_late_resolve(agx_context(pipe));
+
    struct agx_context *ctx = agx_context(pipe);
 
+   if (ctx->active_queries == enable)
+      return;
+
    ctx->active_queries = enable;
-   ctx->dirty |= AGX_DIRTY_QUERY;
+   if (agx_has_active_query_or_streamout(ctx))
+      ctx->dirty |= AGX_DIRTY_QUERY;
 }
 
 static void
@@ -1161,6 +1230,8 @@ agx_render_condition(struct pipe_context *pipe, struct pipe_query *query,
 {
    struct agx_context *ctx = agx_context(pipe);
 
+   agx_finish_late_resolve(ctx);
+
    ctx->cond_query = query;
    ctx->cond_cond = condition;
    ctx->cond_mode = mode;
@@ -1182,9 +1253,14 @@ agx_render_condition_check_inner(struct agx_context *ctx)
     * Unlike an explicit availability request, it need not force progress. */
    struct pipe_query *pq = (struct pipe_query *)ctx->cond_query;
 
-   if (agx_get_query_result_inner(&ctx->base, pq, wait, false, &res))
-      return (res.u64 != 0) != ctx->cond_cond;
+   if (agx_get_query_result_inner(&ctx->base, pq, wait, false, &res) &&
+       (res.u64 != 0) == ctx->cond_cond)
+      return false;
 
+   /* Render, and keep to that until the next render_condition(). One clear,
+    * draw or blit looks here for each of its parts, and a query that the app
+    * doesn't wait for can finish in between. */
+   ctx->cond_query = NULL;
    return true;
 }
 

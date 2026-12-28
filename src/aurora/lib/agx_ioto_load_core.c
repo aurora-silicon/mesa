@@ -10,39 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static unsigned
-cprog_popcount(uint64_t bits)
-{
-   unsigned count = 0;
-   while (bits) {
-      bits &= bits - 1;
-      ++count;
-   }
-   return count;
-}
-
-bool
-agx_ioto_cprog_input_offset(enum agx_chip chip,
-                            const struct agx_ioto_cprog_inputs *inputs,
-                            uint16_t source_half, uint16_t *offset_bytes)
-{
-   if (!agx_chip_supports_cprog(chip) || inputs == NULL || !inputs->known ||
-       offset_bytes == NULL || source_half >= AGX_IOTO_CPROG_UNIFORM_HALFS)
-      return false;
-
-   const unsigned word = source_half / 64, bit = source_half % 64;
-   if (!(inputs->uniform_halfs[word] & (UINT64_C(1) << bit)))
-      return false;
-
-   unsigned preceding = 0;
-   for (unsigned i = 0; i < word; ++i)
-      preceding += cprog_popcount(inputs->uniform_halfs[i]);
-   preceding += cprog_popcount(inputs->uniform_halfs[word] &
-                               ((UINT64_C(1) << bit) - 1));
-   *offset_bytes = 2 * preceding;
-   return true;
-}
-
 static uint16_t
 load_u16(const uint8_t *bytes)
 {
@@ -228,6 +195,26 @@ agx_ioto_load_allocator_reserve(struct agx_ioto_load_core *core,
    return AGX_IOTO_LOAD_ALLOC_OK;
 }
 
+static enum agx_ioto_load_alloc_result
+allocator_reserve_exact(struct agx_ioto_load_core *core, uint8_t dwords,
+                        struct agx_ioto_load_allocation *allocation)
+{
+   memset(allocation, 0, sizeof(*allocation));
+   if (dwords == 0 || core->encoding == AGX_IOTO_LOAD_ENCODING_UNSUPPORTED)
+      return AGX_IOTO_LOAD_ALLOC_INVALID;
+
+   const uint8_t limit = allocator_limit(core);
+   if ((unsigned)core->initial_gpr_dwords + dwords >= limit)
+      return AGX_IOTO_LOAD_ALLOC_INVALID;
+   if ((unsigned)core->current_gpr_dwords + dwords >= limit)
+      return AGX_IOTO_LOAD_ALLOC_NEEDS_ROUND;
+
+   allocation->temp_half = (uint16_t)(2u * core->current_gpr_dwords);
+   allocation->reserved_dwords = dwords;
+   core->current_gpr_dwords = (uint8_t)(core->current_gpr_dwords + dwords);
+   return AGX_IOTO_LOAD_ALLOC_OK;
+}
+
 static unsigned
 register_class(uint32_t type)
 {
@@ -343,41 +330,6 @@ agx_ioto_load_finish_worst_case_size(const struct agx_ioto_load_core *core,
    if (complete_round && core->gpu0_round_nops &&
        !add_size(&total, AGX_IOTO_LOAD_GPU0_ROUND_NOP_SIZE))
       return false;
-   *required = total;
-   return true;
-}
-
-bool
-agx_ioto_load_finish_worst_case_size_with_ops(
-   const struct agx_ioto_load_core *core, bool complete_round,
-   const struct agx_ioto_load_emit_ops *ops, size_t *required)
-{
-   size_t total;
-   if (required != NULL)
-      *required = 0;
-   if (required == NULL ||
-       !agx_ioto_load_finish_worst_case_size(core, complete_round, &total))
-      return false;
-
-   if (ops != NULL &&
-       ((ops->extra_copy_bound == NULL) != (ops->pack_extra_copies == NULL)))
-      return false;
-   if (ops != NULL && ops->pack_extra_copies != NULL) {
-      if (!agx_chip_supports_cprog(core->chip) || core->fast_path_enabled ||
-          !core->gpu0_round_nops)
-         return false;
-      if (complete_round) {
-         for (size_t i = 0; i < core->load_count; ++i) {
-            size_t extra;
-            if (!ops->extra_copy_bound(ops->context, core->chip, &core->loads[i],
-                                       &extra) ||
-                extra > 2u * core->loads[i].count_dwords *
-                           AGX_IOTO_LOAD_GPU0_COPY_MAX_SIZE ||
-                !add_size(&total, extra))
-               return false;
-         }
-      }
-   }
    *required = total;
    return true;
 }
@@ -500,8 +452,7 @@ agx_ioto_load_finish_round(struct agx_ioto_load_core *core, bool complete_round,
       return false;
 
    size_t required;
-   if (!agx_ioto_load_finish_worst_case_size_with_ops(core, complete_round, ops,
-                                                    &required) ||
+   if (!agx_ioto_load_finish_worst_case_size(core, complete_round, &required) ||
        required > core->sink.capacity - core->sink.length)
       return false;
 
@@ -592,24 +543,12 @@ agx_ioto_load_finish_round(struct agx_ioto_load_core *core, bool complete_round,
                      goto fail;
                }
             }
-            if (ops->pack_extra_copies != NULL) {
-               struct agx_ioto_load_raw_record extra[2] = {0};
-               uint8_t count = 0;
-               if (!ops->pack_extra_copies(ops->context, core->chip, load,
-                                           dword, extra, &count) || count > 2)
-                  goto fail;
-               for (unsigned e = 0; e < count; ++e) {
-                  if (!raw_record_valid(core, &extra[e], false, ops->trusted_records) ||
-                      !append_bytes(core, extra[e].bytes, extra[e].length))
-                     goto fail;
-               }
-            }
          }
       }
 
       core->current_gpr_dwords = core->initial_gpr_dwords;
       core->load_count = 0;
-      core->abi4_load_pending = false;
+      ++core->completed_rounds;
       /*
        * Apple destroys both EslBuilder address maps at a complete round
        * boundary.  In particular, absolute-address base registers may be
@@ -646,12 +585,15 @@ fail:
 }
 
 static size_t
-cache_lower_bound(const struct agx_ioto_load_core *core, uint64_t address)
+cache_lower_bound(const struct agx_ioto_load_core *core, uint8_t base_group,
+                  uint64_t address)
 {
    size_t lo = 0, hi = core->cache_count;
    while (lo < hi) {
       const size_t mid = lo + (hi - lo) / 2;
-      if (core->cache[mid].address < address)
+      const struct agx_ioto_load_cache_entry *entry = &core->cache[mid];
+      if (entry->base_group < base_group ||
+          (entry->base_group == base_group && entry->address < address))
          lo = mid + 1;
       else
          hi = mid;
@@ -660,11 +602,14 @@ cache_lower_bound(const struct agx_ioto_load_core *core, uint64_t address)
 }
 
 static bool
-cache_lookup(const struct agx_ioto_load_core *core, uint64_t address,
-             size_t *insert, uint16_t *base_half, int16_t *delta)
+cache_lookup(const struct agx_ioto_load_core *core, uint8_t base_group,
+             uint64_t address, size_t *insert, uint16_t *base_half,
+             int16_t *delta)
 {
-   *insert = cache_lower_bound(core, address);
-   if (*insert < core->cache_count && core->cache[*insert].address == address) {
+   *insert = cache_lower_bound(core, base_group, address);
+   if (*insert < core->cache_count &&
+       core->cache[*insert].base_group == base_group &&
+       core->cache[*insert].address == address) {
       *base_half = core->cache[*insert].base_half;
       *delta = 0;
       return true;
@@ -673,6 +618,8 @@ cache_lookup(const struct agx_ioto_load_core *core, uint64_t address,
       return false;
 
    const struct agx_ioto_load_cache_entry *previous = &core->cache[*insert - 1];
+   if (previous->base_group != base_group)
+      return false;
    const uint64_t difference = address - previous->address;
    if (difference > INT16_MAX)
       return false;
@@ -718,77 +665,71 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
       return false;
 
    /*
-    * Reserve the 64-bit base register AND the loaded data separately.
+    * Reserve the 64-bit base register (only on an address-cache miss) AND the
+    * loaded data separately.
     *
-    * An absolute load needs two disjoint register regions: two halves' worth
-    * of 32-bit LDIMM slots holding the address (`temp_half`, `temp_half + 2`),
-    * and `count_dwords` dwords receiving the LDDEV result.  This function used
-    * to hand `allocation->temp_half` to BOTH -- `queued->base.half` and
-    * `queued->data.half` were literally the same register -- so the LDDEV
-    * wrote its result over the address it had just been given.  For the
-    * Honeykrisp root-descriptor load that is r0:r1 holding 0x2ffff6c540 and a
-    * four-dword LDDEV landing on halves 0..7, i.e. the base is destroyed by
-    * the very load that reads it, and the loaded value is itself a pointer the
-    * shader then dereferences.
+    * On a cache miss an absolute load needs two disjoint register regions: two
+    * dwords of 32-bit LDIMM slots holding the 64-bit address (`temp_half`,
+    * `temp_half + 2`), and `count_dwords` dwords receiving the LDDEV result two
+    * dwords above it (`temp_half + 4`). Keeping them disjoint guarantees the
+    * LDDEV never overwrites its own address base.
     *
-    * Reserving `count_dwords + 2` and putting the base at the bottom of the
-    * reservation with the data two dwords above it makes the two disjoint.
-    * This is correct whether or not the hardware happened to tolerate the
-    * overlay (a read-then-write LDDEV would), so it is safe either way, and it
-    * matches every witness: neither the G17P add3 preamble (data at halves
-    * 0x24/0x2c/0x30) nor the G17S minimal witness (0x14/0x16/0x18) ever lands
-    * loaded data on its address registers.
+    * On a cache hit the base register is already live in an earlier GPR slot
+    * (or the caller-owned fixed-base prefix), so only `count_dwords` dwords are
+    * needed for the loaded data. Avoiding a dead 2-dword base reservation on
+    * hits matches Apple's tight 1-dword G17S packing (0x14/0x16/0x18) and
+    * substantially reduces wait rounds on multi-span uniform programs.
     */
    if (load->count_dwords > UINT8_MAX - 2)
       return false;
-   const uint8_t requested_dwords = (uint8_t)(load->count_dwords + 2u);
+
+   size_t cache_insert = 0;
+   uint16_t base_half = 0;
+   int16_t delta = 0;
+   bool cache_hit = cache_lookup(core, load->base_group, load->address,
+                                 &cache_insert, &base_half, &delta);
+   uint8_t requested_dwords =
+      cache_hit ? load->count_dwords : (uint8_t)(load->count_dwords + 2u);
 
    /* Predict the allocation without mutating caller-owned state. */
    struct agx_ioto_load_core predicted_core = *core;
-   enum agx_ioto_load_alloc_result result = agx_ioto_load_allocator_reserve(
-      &predicted_core, requested_dwords, load->cprog_dest_half,
-      load->lane_mask, allocation);
+   struct agx_ioto_load_allocation staged_alloc;
+   enum agx_ioto_load_alloc_result result =
+      allocator_reserve_exact(&predicted_core, requested_dwords, &staged_alloc);
    if (result == AGX_IOTO_LOAD_ALLOC_INVALID)
       return false;
 
    const bool needs_round = result == AGX_IOTO_LOAD_ALLOC_NEEDS_ROUND;
    if (needs_round) {
+      /*
+       * Ordinary round-owned bases are destroyed in finishRound(true), so a
+       * post-rollover load misses unless it hits the launcher-owned fixed base.
+       */
+      if (core->fixed_base_valid && load->base_group == 0 &&
+          load->address >= core->fixed_base_address &&
+          load->address - core->fixed_base_address <= INT16_MAX) {
+         base_half = core->fixed_base_half;
+         delta = (int16_t)(load->address - core->fixed_base_address);
+         cache_hit = true;
+      } else {
+         cache_hit = false;
+      }
+
+      requested_dwords =
+         cache_hit ? load->count_dwords : (uint8_t)(load->count_dwords + 2u);
       predicted_core.current_gpr_dwords = core->initial_gpr_dwords;
-      result = agx_ioto_load_allocator_reserve(
-         &predicted_core, requested_dwords, load->cprog_dest_half,
-         load->lane_mask, allocation);
+      result = allocator_reserve_exact(&predicted_core, requested_dwords,
+                                       &staged_alloc);
       if (result != AGX_IOTO_LOAD_ALLOC_OK)
          return false;
    }
 
-   /* Base at the bottom of the reservation, data two dwords (four halves)
-    * above it. */
-   const uint16_t base_temp_half = allocation->temp_half;
-   if (base_temp_half > UINT16_MAX - 4)
+   const uint16_t base_temp_half = staged_alloc.temp_half;
+   if (!cache_hit && base_temp_half > UINT16_MAX - 4)
       return false;
-   const uint16_t data_temp_half = (uint16_t)(base_temp_half + 4u);
+   const uint16_t data_temp_half =
+      cache_hit ? staged_alloc.temp_half : (uint16_t)(base_temp_half + 4u);
 
-   /*
-    * Apple performs rollover before consulting the address map and destroys
-    * that map in finishRound(true).  A post-rollover request is therefore an
-    * unconditional cache miss.
-    */
-   size_t cache_insert = 0;
-   uint16_t base_half = 0;
-   int16_t delta = 0;
-   bool cache_hit = false;
-   if (!needs_round) {
-      cache_hit = cache_lookup(core, load->address, &cache_insert,
-                               &base_half, &delta);
-   } else if (core->fixed_base_valid &&
-              load->address >= core->fixed_base_address &&
-              load->address - core->fixed_base_address <= INT16_MAX) {
-      /* Ordinary round-owned bases are invalid after finishRound(true), but
-       * the launcher-owned prefix is deliberately reserved and re-seeded. */
-      base_half = core->fixed_base_half;
-      delta = (int16_t)(load->address - core->fixed_base_address);
-      cache_hit = true;
-   }
    if (!cache_hit &&
        (core->cache_capacity == 0 ||
         (!needs_round && core->cache_count == core->cache_capacity)))
@@ -817,7 +758,7 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
 
    size_t finish_size = 0;
    if (needs_round &&
-       (!agx_ioto_load_finish_worst_case_size_with_ops(core, true, ops, &finish_size) ||
+       (!agx_ioto_load_finish_worst_case_size(core, true, &finish_size) ||
         workspace.capacity < core->load_count || ops == NULL))
       return false;
    size_t append_size = finish_size;
@@ -861,12 +802,14 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
       /* A complete round clears ordinary entries.  A launcher-owned fixed
        * base is immediately re-seeded and remains the first sorted entry. */
       if (needs_round)
-         cache_insert = cache_lower_bound(core, load->address);
+         cache_insert =
+            cache_lower_bound(core, load->base_group, load->address);
 
       memmove(&core->cache[cache_insert + 1], &core->cache[cache_insert],
               (core->cache_count - cache_insert) * sizeof(core->cache[0]));
       core->cache[cache_insert].address = load->address;
       core->cache[cache_insert].base_half = base_temp_half;
+      core->cache[cache_insert].base_group = load->base_group;
       ++core->cache_count;
       base_half = base_temp_half;
       delta = 0;
@@ -888,6 +831,7 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
    queued->cprog_input_mask = load->cprog_input_mask;
    queued->cprog_input_tps_half = load->cprog_input_tps_half;
    queued->sequence = core->next_sequence++;
+   *allocation = staged_alloc;
    return true;
 
 rollback:
@@ -898,157 +842,4 @@ rollback:
    core->current_gpr_dwords = old_current;
    core->next_sequence = old_next_sequence;
    return false;
-}
-
-static bool
-abi_buffer_base_half(enum agx_ioto_abi_buffer_slot source, uint16_t *half)
-{
-   switch (source) {
-   case AGX_IOTO_ABI_BUFFER_SLOT_2:
-   case AGX_IOTO_ABI_BUFFER_SLOT_4:
-   case AGX_IOTO_ABI_BUFFER_SLOT_6:
-   case AGX_IOTO_ABI_BUFFER_SLOT_8:
-   case AGX_IOTO_ABI_BUFFER_SLOT_50:
-   case AGX_IOTO_ABI_BUFFER_SLOT_52:
-   case AGX_IOTO_ABI_BUFFER_SLOT_54:
-      *half = (uint16_t)(2u * (unsigned)source);
-      return true;
-   default:
-      return false;
-   }
-}
-
-static bool
-load_from_fixed(struct agx_ioto_load_core *core,
-                const struct agx_ioto_load_from_fixed *load, uint16_t base_half,
-                bool is_scs, enum agx_ioto_abi_buffer_slot abi_source,
-                const struct agx_ioto_load_emit_ops *ops,
-                struct agx_ioto_load_workspace workspace,
-                struct agx_ioto_load_allocation *allocation)
-{
-   if (allocation != NULL)
-      memset(allocation, 0, sizeof(*allocation));
-   if (core == NULL || load == NULL || allocation == NULL ||
-       load->count_dwords == 0 || load->count_dwords > 4 ||
-       load->native_slot > UINT16_MAX / 2 || load->lane_mask == 0 ||
-       core->next_sequence == UINT32_MAX)
-      return false;
-
-   /* half-register 8 is both Apple's lazily materialized SCS base and ABI
-    * buffer selector 4.  The native builder only flips its cache byte; it
-    * neither flushes a queued ABI4 load before LDIMM nor restores ABI4 after
-    * LDIMM.  Keep both caller-ordering hazards closed until that contract is
-    * grounded at a live producer. */
-   if ((is_scs && core->abi4_load_pending) ||
-       (!is_scs && abi_source == AGX_IOTO_ABI_BUFFER_SLOT_4 &&
-        core->scs_base_ever_loaded))
-      return false;
-
-   const uint8_t n = load->count_dwords > 2 ? load->count_dwords : 2;
-   const uint8_t valid_lane_bits = (uint8_t)((1u << (2u * n)) - 1u);
-   if ((load->lane_mask & ~valid_lane_bits) != 0)
-      return false;
-
-   struct agx_ioto_load_core predicted_core = *core;
-   enum agx_ioto_load_alloc_result result = agx_ioto_load_allocator_reserve(
-      &predicted_core, load->count_dwords, load->cprog_dest_half,
-      load->lane_mask, allocation);
-   if (result == AGX_IOTO_LOAD_ALLOC_INVALID)
-      return false;
-
-   const bool needs_round = result == AGX_IOTO_LOAD_ALLOC_NEEDS_ROUND;
-   if (needs_round) {
-      predicted_core.current_gpr_dwords = core->initial_gpr_dwords;
-      result = agx_ioto_load_allocator_reserve(
-         &predicted_core, load->count_dwords, load->cprog_dest_half,
-         load->lane_mask, allocation);
-      if (result != AGX_IOTO_LOAD_ALLOC_OK)
-         return false;
-   }
-
-   uint8_t scs_base[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
-   uint8_t scs_base_length = 0;
-   if (is_scs && !core->scs_base_loaded &&
-       !agx_ioto_load_pack_ldimm(core->chip, AGX_IOTO_LOAD_SCS_BASE_HALF,
-                                 AGX_IOTO_LOAD_SCS_BASE, scs_base,
-                                 &scs_base_length))
-      return false;
-
-   size_t finish_size = 0;
-   if (needs_round &&
-       (!agx_ioto_load_finish_worst_case_size_with_ops(core, true, ops, &finish_size) ||
-        workspace.capacity < core->load_count || ops == NULL))
-      return false;
-   size_t append_size = finish_size;
-   if (!add_size(&append_size, scs_base_length) ||
-       append_size > core->sink.capacity - core->sink.length ||
-       (needs_round ? 1 : core->load_count + 1) > core->load_capacity)
-      return false;
-
-   const struct agx_ioto_load_core before = *core;
-   if (needs_round && !agx_ioto_load_finish_round(core, true, ops, workspace))
-      return false;
-
-   core->current_gpr_dwords = predicted_core.current_gpr_dwords;
-   if (scs_base_length != 0 && !append_bytes(core, scs_base, scs_base_length))
-      goto rollback;
-
-   struct agx_ioto_inflight_load *queued = &core->loads[core->load_count++];
-   memset(queued, 0, sizeof(*queued));
-   queued->data.half = allocation->temp_half;
-   queued->data.type = 3;
-   queued->data.value = 1;
-   queued->base.half = base_half;
-   queued->base.type = 4;
-   queued->base.value = 8;
-   queued->byte_offset = load->byte_offset;
-   queued->count_dwords = load->count_dwords;
-   queued->native_slot_half = (uint16_t)(2u * load->native_slot);
-   queued->lane_mask = load->lane_mask;
-   queued->cprog_dest_half = load->cprog_dest_half;
-   queued->sequence = core->next_sequence++;
-
-   if (is_scs) {
-      core->scs_base_loaded = true;
-      core->scs_base_ever_loaded = true;
-   } else if (abi_source == AGX_IOTO_ABI_BUFFER_SLOT_4) {
-      core->scs_base_loaded = false;
-      core->abi4_load_pending = true;
-   }
-   return true;
-
-rollback:
-   *core = before;
-   memset(allocation, 0, sizeof(*allocation));
-   return false;
-}
-
-bool
-agx_ioto_load_from_scs(struct agx_ioto_load_core *core,
-                       const struct agx_ioto_load_from_fixed *load,
-                       const struct agx_ioto_load_emit_ops *ops,
-                       struct agx_ioto_load_workspace workspace,
-                       struct agx_ioto_load_allocation *allocation)
-{
-   return load_from_fixed(core, load, AGX_IOTO_LOAD_SCS_BASE_HALF, true,
-                          (enum agx_ioto_abi_buffer_slot)0, ops, workspace,
-                          allocation);
-}
-
-bool
-agx_ioto_load_from_abi_buffer(struct agx_ioto_load_core *core,
-                              enum agx_ioto_abi_buffer_slot source,
-                              const struct agx_ioto_load_from_fixed *load,
-                              const struct agx_ioto_load_emit_ops *ops,
-                              struct agx_ioto_load_workspace workspace,
-                              struct agx_ioto_load_allocation *allocation)
-{
-   uint16_t base_half;
-   if (!abi_buffer_base_half(source, &base_half)) {
-      if (allocation != NULL)
-         memset(allocation, 0, sizeof(*allocation));
-      return false;
-   }
-   return load_from_fixed(core, load, base_half, false, source, ops, workspace,
-                          allocation);
 }

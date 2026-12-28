@@ -363,8 +363,10 @@ struct nir_cmat_tensor_load {
    uint32_t split_row_index:15;
    uint32_t view_has_dims:1;
    uint32_t split_col_index:15;
+   uint32_t access; /* enum gl_access_qualifier */
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    uint8_t layout_clamp_mode; /* nir_tensor_clamp_mode */
+   uint16_t pad;
 };
 
 #define nir_const_value_to_array(arr, c, components, m) \
@@ -2082,9 +2084,9 @@ typedef struct nir_call_instr {
    nir_src params[];
 } nir_call_instr;
 
-#define NIR_CMAT_CALL_MAX_CONST_INDEX 5
+#define NIR_CMAT_CALL_MAX_CONST_INDEX 6
 #define NIR_CMAT_CALL_LAYOUT_OFFSET 0
-#define NIR_CMAT_CALL_DESC_OFFSET 3
+#define NIR_CMAT_CALL_DESC_OFFSET 4
 
 typedef enum {
    /*
@@ -2137,14 +2139,15 @@ static inline nir_cmat_reduce nir_cmat_call_reduce_flags(nir_cmat_call_instr *ca
 static inline struct nir_cmat_tensor_load nir_cmat_call_tensor_load_info(nir_cmat_call_instr *call)
 {
    struct nir_cmat_tensor_load tl;
-   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 3 >= sizeof(tl));
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 4 == sizeof(tl));
    memcpy(&tl, &call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET], sizeof(tl));
    return tl;
 }
 
 static inline void nir_cmat_call_set_tensor_load_info(nir_cmat_call_instr *call, struct nir_cmat_tensor_load tl)
 {
-   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 3 >= sizeof(tl));
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 4 == sizeof(tl));
+   tl.pad = 0;
    memcpy(&call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET], &tl, sizeof(tl));
 }
 
@@ -4212,6 +4215,9 @@ typedef struct nir_function_impl {
    nir_metadata valid_metadata;
    nir_variable_mode loop_analysis_indirect_mask;
    bool loop_analysis_force_unroll_sampler_indirect;
+
+   /** True if the blocks own live sets, even if they are no longer valid */
+   bool live_defs_allocated;
 } nir_function_impl;
 
 #define nir_foreach_function_temp_variable(var, impl) \
@@ -4418,6 +4424,9 @@ typedef struct nir_function {
     * NIR will preserve this value but does not interpret it in any way.
     */
    uint32_t driver_attributes;
+
+   /* Pointee byte stride for cooperative matrix tensor DecodeFunc parameter 0. */
+   uint32_t cmat_decode_stride;
 
    bool is_entrypoint;
    /* called by a cmat call */
@@ -6766,6 +6775,13 @@ typedef struct nir_lower_tex_options {
     */
    bool keep_sampler_lod_bias_for_shadow;
 
+   /**
+    * nir_tex_instr::backend_flags of samples whose operands already hold their
+    * sampler's bias. lower_sampler_lod_bias leaves samples with any of them
+    * alone.
+    */
+   uint32_t sampler_lod_bias_applied_flags;
+
    /* Turns nir_op_tex and other ops with an implicit derivative, in stages
     * without implicit derivatives (like the vertex shader) to have an explicit
     * LOD with a value of 0.
@@ -7119,6 +7135,7 @@ bool nir_normalize_cubemap_coords(nir_shader *shader);
 bool nir_shader_supports_implicit_lod(nir_shader *shader);
 
 void nir_live_defs_impl(nir_function_impl *impl);
+void nir_free_live_defs_impl(nir_function_impl *impl);
 
 struct u_sparse_bitset *nir_get_live_defs(nir_cursor cursor, void *mem_ctx);
 
@@ -7640,6 +7657,13 @@ typedef struct nir_opt_preamble_options {
     */
    bool share_equal_values;
 
+   /* Store only the components of a vector that the main shader still reads,
+    * and use the room for more candidates. This applies to general storage of
+    * 32-bit and wider vectors, whose def_size must be proportional to their
+    * number of components.
+    */
+   bool trim_unused_components;
+
    const void *cb_data;
 } nir_opt_preamble_options;
 
@@ -7863,6 +7887,7 @@ struct nir_lower_coopmat_args {
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
+   bool robust_ssbo;
 };
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,

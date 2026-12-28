@@ -11,6 +11,8 @@
  * 3. hk_vs_link_key_build() fused single-pass attribute key builder bit-for-bit
  *    equivalence across alignment, robustness, sparse masks, and legacy VB
  *    unaligned-slot cases.
+ * 4. hk_uvs_fs_masks() one link key per placement of the varyings, and
+ *    hk_fast_link_vs_uvs_stale() never answering from outdated masks.
  */
 
 /* Match the NIR library's build mode when including hk_cmd_draw.c.
@@ -363,7 +365,7 @@ reference_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs,
       key->prolog.uniform_base =
          (sw_vs->info.agx3_indexed_sampler_valid
              ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) +
-         (sw_vs->info.agx3_gen1_fragment_rq ? 168 : 0);
+         (sw_vs->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0);
       BITSET_COPY(key->prolog.component_mask,
                   sw_vs->info.vs.attrib_components_read);
    }
@@ -387,9 +389,12 @@ reference_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs,
             key->prolog.attribs[slot].unaligned = true;
       }
 
+      const bool legacy_va = dev->vk.enabled_features.legacyVertexAttributes;
+      const bool runtime_bounds =
+         key->prolog.robustness.level != AGX_ROBUSTNESS_DISABLED ||
+         !key->prolog.robustness.soft_fault;
       uint32_t binding_align4_mask = 0;
-      if (key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
-          !dev->vk.enabled_features.legacyVertexAttributes) {
+      if (!legacy_va) {
          u_foreach_bit(a, vi->attributes_valid) {
             const struct vk_vertex_attribute_state attr = vi->attributes[a];
             if (attr.binding >= 32 || (attr.offset & 3u) != 0)
@@ -407,8 +412,13 @@ reference_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs,
          unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
                                          BITFIELD64_MASK(a));
          const unsigned b = vi->attributes[a].binding;
-         if (b >= 32 || !(binding_align4_mask & BITFIELD_BIT(b)))
+         if (b >= 32)
             key->prolog.attribs[slot].has_offset = false;
+         if (key->prolog.attribs[slot].has_offset) {
+            key->prolog.attribs[slot].coalesce_runtime_bounds = runtime_bounds;
+            key->prolog.attribs[slot].coalesce_runtime_align =
+               legacy_va || !(binding_align4_mask & BITFIELD_BIT(b));
+         }
       }
    }
 }
@@ -447,8 +457,8 @@ test_vs_link_key_build_equivalence(void)
 
    /* Case 1: Mixed bindings:
     *  - binding 0: 2-byte attr BEFORE 4-byte attr (align4 set later in pass)
-    *  - binding 1: ONLY 1-byte / 2-byte attrs (must clear has_offset!)
-    *  - binding 2: read 2-byte attr + UNREAD 4-byte attr (must keep has_offset!)
+    *  - binding 1: ONLY 1-byte / 2-byte attrs (keeps has_offset + runtime align)
+    *  - binding 2: read 2-byte attr + UNREAD 4-byte attr (static 4B align)
     *  - binding 3: offset > UINT16_MAX (must have has_offset=false)
     *  - binding 31: instanced with divisor=3, 4-byte aligned. */
    struct vk_vertex_input_state vi;
@@ -513,31 +523,73 @@ test_vs_link_key_build_equivalence(void)
    check_vs_key_equiv(&f.dev, &vs, false, &vi, strides, NULL,
                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
 
-   /* Verify specific expected has_offset decisions explicitly. */
+   /* Verify specific expected has_offset and runtime-guard decisions explicitly.
+    * Default fixture has no soft-fault feature bit, so runtime_bounds is set. */
    struct hk_fast_link_key_vs key;
    hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
                         AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
                         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
                         &key);
    CHECK(key.prolog.attribs[0].has_offset);  /* binding 0: 2B before 4B */
+   CHECK(key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_align);
    CHECK(key.prolog.attribs[0].stride == 28);
    CHECK(key.prolog.attribs[1].has_offset);  /* binding 0: 4B */
-   CHECK(!key.prolog.attribs[2].has_offset); /* binding 1: 1B/2B only */
-   CHECK(!key.prolog.attribs[3].has_offset); /* binding 1: 1B/2B only */
+   CHECK(key.prolog.attribs[1].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[1].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[2].has_offset);  /* binding 1: 1B/2B only */
+   CHECK(key.prolog.attribs[2].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[3].has_offset);  /* binding 1: 1B/2B only */
+   CHECK(key.prolog.attribs[3].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[3].coalesce_runtime_align);
    CHECK(key.prolog.attribs[4].has_offset);  /* binding 2: unread 4B attr 5 */
+   CHECK(key.prolog.attribs[4].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[4].coalesce_runtime_align);
    CHECK(!key.prolog.attribs[5].has_offset); /* binding 3: offset > UINT16_MAX */
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_align);
    /* Slot 6 is attr 7 (not in attributes_valid), slot 7 is attr 10 (binding 31). */
    CHECK(key.prolog.attribs[6].format == PIPE_FORMAT_NONE);
    CHECK(key.prolog.attribs[7].binding == 31);
    CHECK(key.prolog.attribs[7].has_offset);
+   CHECK(key.prolog.attribs[7].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[7].coalesce_runtime_align);
    CHECK(key.prolog.attribs[7].instanced);
    CHECK(key.prolog.attribs[7].divisor == 3);
    CHECK(key.prolog.attribs[7].stride == 48);
 
-   /* Robust buffer access mode. */
+   /* With soft faults available and robustness disabled, runtime_bounds stays 0. */
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   check_vs_key_equiv(&f.dev, &vs, true, &vi, strides, NULL,
+                      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
+   hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
+                        AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
+                        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
+                        &key);
+   CHECK(key.prolog.attribs[0].has_offset);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[2].has_offset);
+   CHECK(!key.prolog.attribs[2].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_align);
+
+   /* Robust buffer access mode keeps has_offset and sets runtime_bounds. */
    f.dev.vk.enabled_features.robustBufferAccess = true;
    check_vs_key_equiv(&f.dev, &vs, true, &vi, strides, NULL,
                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
+   hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
+                        AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
+                        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
+                        &key);
+   CHECK(key.prolog.attribs[0].has_offset);
+   CHECK(key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[2].has_offset);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_align);
+   CHECK(!key.prolog.attribs[5].has_offset);
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_bounds);
    f.dev.vk.enabled_features.robustBufferAccess = false;
 
    /* Legacy vertex attributes with aligned and unaligned VBs/strides. */
@@ -553,9 +605,155 @@ test_vs_link_key_build_equivalence(void)
    f.dev.vk.enabled_features.legacyVertexAttributes = true;
    check_vs_key_equiv(&f.dev, &vs, true, &vi, strides, vb,
                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
+   hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
+                        AGX_INDEX_SIZE_U32, false, &vi, strides, vb,
+                        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
+                        &key);
+   CHECK(key.prolog.attribs[0].has_offset);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[0].coalesce_runtime_align);
+   CHECK(!key.prolog.attribs[5].has_offset);
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_align);
    f.dev.vk.enabled_features.legacyVertexAttributes = false;
+   f.dev.dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
 
    printf("PASS test_vs_link_key_build_equivalence\n");
+}
+
+/* A vertex shader compiled alone also writes gl_Layer, which is always flat. */
+static void
+test_uvs_fs_masks(void)
+{
+   struct hk_shader vs, fs;
+   memset(&vs, 0, sizeof(vs));
+   memset(&fs, 0, sizeof(fs));
+   vs.info.stage = MESA_SHADER_VERTEX;
+   vs.info.uvs.written =
+      VARYING_BIT_LAYER | VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1);
+   vs.info.uvs.components[VARYING_SLOT_LAYER] = 1;
+   vs.info.uvs.components[VARYING_SLOT_VAR0] = 4;
+   vs.info.uvs.components[VARYING_SLOT_VAR1] = 4;
+   vs.info.uvs.relocatable = true;
+   fs.info.stage = MESA_SHADER_FRAGMENT;
+
+   /* Reads both smooth: the program linked without a fragment shader. */
+   uint64_t flat = 1, linear = 1;
+   hk_uvs_fs_masks(&vs, NULL, &flat, &linear);
+   CHECK(!flat && !linear);
+   fs.info.fs.interp.flat = ~(VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1));
+   hk_uvs_fs_masks(&vs, &fs, &flat, &linear);
+   CHECK(!flat && !linear);
+
+   /* VAR1 flat or not read: it moves behind gl_Layer, so another program. */
+   fs.info.fs.interp.flat = ~VARYING_BIT_VAR(0);
+   hk_uvs_fs_masks(&vs, &fs, &flat, &linear);
+   CHECK(flat || linear);
+
+   /* VAR1 noperspective: it is behind gl_Layer too, so the same program. */
+   uint64_t flat2 = 0, linear2 = 0;
+   fs.info.fs.interp.flat = ~(VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1));
+   fs.info.fs.interp.linear = VARYING_BIT_VAR(1);
+   hk_uvs_fs_masks(&vs, &fs, &flat2, &linear2);
+   CHECK(flat2 == flat && linear2 == linear);
+
+   vs.info.uvs.relocatable = false;
+   hk_uvs_fs_masks(&vs, &fs, &flat, &linear);
+   CHECK(!flat && !linear);
+
+   printf("PASS test_uvs_fs_masks\n");
+}
+
+/* Compare the check with masks worked out for the bound shaders right now. */
+static void
+check_uvs_stale(struct hk_cmd_buffer *cmd, struct hk_shader *vs)
+{
+   struct hk_fast_link_key_vs *key = &cmd->state.gfx.fast_link_vs.key;
+   uint64_t flat, linear;
+   hk_uvs_fs_masks(vs, hk_bound_fs(cmd), &flat, &linear);
+
+   key->uvs_flat = flat;
+   key->uvs_linear = linear;
+   CHECK(!hk_fast_link_vs_uvs_stale(cmd, vs));
+   key->uvs_flat = ~flat;
+   CHECK(hk_fast_link_vs_uvs_stale(cmd, vs));
+   key->uvs_flat = flat;
+   key->uvs_linear = ~linear;
+   CHECK(hk_fast_link_vs_uvs_stale(cmd, vs));
+   key->uvs_linear = linear;
+}
+
+/* The steps change the inputs of the masks and mark nothing dirty. For each
+ * input there is one that changes no other input, but changes the masks. */
+static void
+test_uvs_stale(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f.cmd.vk.dynamic_graphics_state;
+
+   struct hk_shader vs;
+   memset(&vs, 0, sizeof(vs));
+   vs.info.stage = MESA_SHADER_VERTEX;
+   vs.info.uvs.relocatable = true;
+
+   /* Three forms of one fragment shader, picked by the sample count. */
+   struct hk_api_shader *fs =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 3));
+   CHECK(fs);
+   fs->vk.stage = MESA_SHADER_FRAGMENT;
+   fs->g17p_sample_variants = 3;
+   const uint64_t both = VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1);
+   fs->variants[0].info.fs.interp.flat = ~both;
+   fs->variants[1].info.fs.interp.flat = ~VARYING_BIT_VAR(1);
+   fs->variants[2].info.fs.interp.flat = ~both;
+   fs->variants[2].info.fs.interp.linear = VARYING_BIT_VAR(0);
+
+   /* New command buffer, no outputs and no fragment shader. */
+   check_uvs_stale(&f.cmd, &vs);
+
+   vs.info.uvs.written = VARYING_BIT_LAYER | both;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs;
+   static const VkSampleCountFlagBits order[] = {
+      VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_1_BIT,
+      VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_2_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+      dyn->ms.rasterization_samples = order[i];
+      check_uvs_stale(&f.cmd, &vs);
+   }
+
+   /* No fragment shader, and back. */
+   gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+   check_uvs_stale(&f.cmd, &vs);
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs;
+   check_uvs_stale(&f.cmd, &vs);
+
+   /* Another vertex shader at the same address. */
+   vs.info.uvs.written = VARYING_BIT_VAR(0);
+   check_uvs_stale(&f.cmd, &vs);
+   vs.info.uvs.written |= BITFIELD64_BIT(AGX_MESH_PRIMITIVE_PAGE_SLOT);
+   check_uvs_stale(&f.cmd, &vs);
+   vs.info.uvs.mesh_primitive_page = true;
+   check_uvs_stale(&f.cmd, &vs);
+
+   /* One that is not relocatable is never stale and leaves nothing behind. */
+   vs.info.uvs.mesh_primitive_page = false;
+   vs.info.uvs.written = VARYING_BIT_LAYER | both;
+   vs.info.uvs.relocatable = false;
+   gfx->fast_link_vs.key.uvs_flat = UINT64_MAX;
+   CHECK(!hk_fast_link_vs_uvs_stale(&f.cmd, &vs));
+   vs.info.uvs.relocatable = true;
+   check_uvs_stale(&f.cmd, &vs);
+
+   /* With the same inputs, the masks are not worked out again. */
+   gfx->uvs_masks_memo.flat = ~gfx->uvs_masks_memo.flat;
+   CHECK(hk_fast_link_vs_uvs_stale(&f.cmd, &vs));
+   dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+   check_uvs_stale(&f.cmd, &vs);
+
+   free(fs);
+   printf("PASS test_uvs_stale\n");
 }
 
 int
@@ -564,5 +762,7 @@ main(void)
    test_vdm_lookup_caches();
    test_fast_link_mru();
    test_vs_link_key_build_equivalence();
+   test_uvs_fs_masks();
+   test_uvs_stale();
    return 0;
 }

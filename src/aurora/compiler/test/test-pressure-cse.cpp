@@ -1309,12 +1309,14 @@ TEST(PressureCSE, BoundedCapPreservesKillBitsWhenUnchanged)
 
 TEST(PressureSchedule, ProjectiveExportTie)
 {
-   for (bool agx3c : {false, true}) {
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
       key.dev.encoding =
-         agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+         mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.emit_agx3d = mode == 2;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -1346,19 +1348,21 @@ TEST(PressureSchedule, ProjectiveExportTie)
          }
       }
       EXPECT_EQ(exports, 24u);
-      EXPECT_EQ(first, agx3c ? 1u : 24u);
+      EXPECT_EQ(first, 1u);
       ralloc_free(mem);
    }
 }
 
 TEST(PressureSchedule, CompactExportTie)
 {
-   for (bool agx3c : {false, true}) {
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
       key.dev.encoding =
-         agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+         mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.emit_agx3d = mode == 2;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -1390,7 +1394,341 @@ TEST(PressureSchedule, CompactExportTie)
          }
       }
       EXPECT_EQ(exports, 12u);
-      EXPECT_EQ(first, agx3c ? 1u : 12u);
+      EXPECT_EQ(first, 1u);
+      ralloc_free(mem);
+   }
+}
+
+static unsigned
+count_opcode(agx_context *ctx, enum agx_opcode op)
+{
+   unsigned n = 0;
+   agx_foreach_instr_global(ctx, I)
+      n += I->op == op;
+   return n;
+}
+
+TEST(PressureCSE, NegatedFloatDiffEliminatesAndFlipsConsumerNeg)
+{
+   for (bool bounded : {false, true}) {
+      SCOPED_TRACE(bounded);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_index a = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index c = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+      agx_index k = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
+
+      agx_instr *d1 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), a,
+                                  agx_neg(c));
+      d1->no_signed_zero = false;
+      agx_instr *d2 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), c,
+                                  agx_neg(a));
+      d2->no_signed_zero = true;
+
+      agx_instr *mul_plain =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), d2->dest[0], k);
+      agx_instr *fma_neg =
+         agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                     agx_neg(d2->dest[0]), k, a);
+      agx_instr *mul_abs =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                     agx_abs(d2->dest[0]), k);
+      agx_unit_test(b, d1->dest[0]);
+      agx_unit_test(b, mul_plain->dest[0]);
+      agx_unit_test(b, fma_neg->dest[0]);
+      agx_unit_test(b, mul_abs->dest[0]);
+
+      if (bounded)
+         agx_opt_cse_bounded(b->shader);
+      else
+         agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_FADD), 1u);
+      EXPECT_EQ(mul_plain->src[0].value, d1->dest[0].value);
+      EXPECT_TRUE(mul_plain->src[0].neg);
+      EXPECT_EQ(fma_neg->src[0].value, d1->dest[0].value);
+      EXPECT_FALSE(fma_neg->src[0].neg);
+      EXPECT_EQ(mul_abs->src[0].value, d1->dest[0].value);
+      EXPECT_TRUE(mul_abs->src[0].abs);
+      EXPECT_FALSE(mul_abs->src[0].neg);
+      ralloc_free(mem);
+   }
+}
+
+TEST(PressureCSE, NegatedFloatDiffRespectsSignedZeroAndUnsupportedUses)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_block *b0 = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_index a = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index c = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+      agx_index k = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
+
+      agx_instr *d1 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), a,
+                                  agx_neg(c));
+      d1->no_signed_zero = true;
+      agx_instr *d2 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), c,
+                                  agx_neg(a));
+      /* mode 0: signed-zero preserving diff must not be negated. */
+      d2->no_signed_zero = mode != 0;
+
+      agx_unit_test(b, d1->dest[0]);
+      if (mode == 0) {
+         agx_unit_test(b, agx_fmul(b, d2->dest[0], k));
+      } else if (mode == 1) {
+         /* Non-float consumer cannot fold .neg. */
+         agx_unit_test(b, d2->dest[0]);
+      } else if (mode == 2) {
+         /* Uniform operand on consumer blocks .neg folding. */
+         agx_unit_test(b, agx_fmul(b, d2->dest[0], agx_uniform(6, AGX_SIZE_32)));
+      } else {
+         /* Cross-block use prevents intra-block negated CSE. */
+         agx_unit_test(b, agx_fmul(b, d2->dest[0], k));
+         agx_block *b1 = agx_test_block(b->shader);
+         b0->successors[0] = b1;
+         util_dynarray_append(&b1->predecessors, b0);
+         b->cursor = agx_after_block(b1);
+         agx_unit_test(b, agx_fmul(b, d2->dest[0], k));
+      }
+
+      agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_FADD), 2u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(PressureCSE, NegatedFloatDiffRespectsBoundedPressurePeak)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_index a = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index c = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+   agx_instr *d1 =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), a, agx_neg(c));
+   d1->no_signed_zero = true;
+   agx_unit_test(b, d1->dest[0]);
+
+   /* Establish a peak between d1's death and d2's definition. */
+   agx_index x = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
+   agx_index y = agx_mov(b, agx_uniform(6, AGX_SIZE_32));
+   agx_index z = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_unit_test(b, x);
+   agx_unit_test(b, y);
+   agx_unit_test(b, z);
+
+   agx_instr *d2 =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), c, agx_neg(a));
+   d2->no_signed_zero = true;
+   agx_unit_test(b, agx_fmul(b, d2->dest[0], a));
+
+   unsigned before = peak_pressure(b->shader);
+   agx_opt_cse_bounded(b->shader);
+   agx_dce(b->shader, true);
+   EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_FADD), 2u);
+   EXPECT_LE(peak_pressure(b->shader), before);
+   ralloc_free(mem);
+}
+
+TEST(PressureCSE, NegatedFloatDiffDoesNotSelfMatchAndRespectsAgx3HalfEncodings)
+{
+   /* 1. Self-difference fadd.nsz a, -a must never self-match and flip consumer sign. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_index a = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index k = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+      agx_instr *d =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), a, agx_neg(a));
+      d->no_signed_zero = true;
+      agx_instr *use = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                   d->dest[0], k);
+      agx_unit_test(b, use->dest[0]);
+
+      agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_FADD), 1u);
+      EXPECT_FALSE(use->src[0].neg);
+      ralloc_free(mem);
+   }
+
+   /* 2. On AGX3B, post-legalization CSE must not inject .neg into HMUL,
+    *    HADD, or saturated HFMA; on AGX3C (M5 and G18G), all three encode
+    *    .neg natively. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      const bool agx3b = mode < 3;
+      agx_device_key_set_target(&key.dev,
+                                agx3b ? AGX_CHIP_G16G : AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index a = agx_mov(b, agx_uniform(0, AGX_SIZE_16));
+      agx_index c = agx_mov(b, agx_uniform(2, AGX_SIZE_16));
+      agx_index k = agx_mov(b, agx_uniform(4, AGX_SIZE_16));
+      agx_instr *d1 =
+         agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16), a, agx_neg(c));
+      d1->no_signed_zero = true;
+      agx_instr *d2 =
+         agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16), c, agx_neg(a));
+      d2->no_signed_zero = true;
+      agx_unit_test(b, d1->dest[0]);
+
+      agx_instr *use = NULL;
+      if ((mode % 3) == 0) {
+         use = agx_hmul_to(b, agx_temp(b->shader, AGX_SIZE_16), d2->dest[0], k);
+      } else if ((mode % 3) == 1) {
+         use = agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16), d2->dest[0], k);
+         use->saturate = !agx3b;
+      } else {
+         use = agx_hfma_to(b, agx_temp(b->shader, AGX_SIZE_16), d2->dest[0], k,
+                           a);
+         use->saturate = true;
+      }
+      agx_unit_test(b, use->dest[0]);
+
+      agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+      EXPECT_EQ(use->src[0].neg, !agx3b) << "mode=" << mode;
+      ralloc_free(mem);
+   }
+}
+
+/* AGX3B returning device atomics overwrite src[0] in place, so neither pre-RA
+ * CSE (for cmpxchg COLLECT pairs and sacrificial MOVs) nor post-spill bounded
+ * CSE may merge their private operands. AGX3C encodes separate result and value
+ * registers and remains free to CSE shared cmpxchg COLLECT pairs. */
+TEST(PressureCSE, Agx3bAtomicReturnsKeepPrivateOperands)
+{
+   /* 1. Pre-RA agx_opt_cse() and agx_opt_cse_bounded() on AGX3B keep
+    *    cmpxchg COLLECT pairs private. */
+   for (bool bounded : {false, true}) {
+      SCOPED_TRACE(bounded);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+      b->shader->key = &key;
+
+      agx_index rep = agx_mov_imm(b, 32, 1);
+      agx_index cmp = agx_mov_imm(b, 32, 0);
+      agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col0 = agx_collect_to(b, c0, 2);
+      col0->src[0] = rep;
+      col0->src[1] = cmp;
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a0 = agx_atomic_to(b, r0, c0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(0), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col1 = agx_collect_to(b, c1, 2);
+      col1->src[0] = rep;
+      col1->src[1] = cmp;
+      agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a1 = agx_atomic_to(b, r1, c1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(1), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_unit_test(b, r0);
+      agx_unit_test(b, r1);
+
+      if (bounded)
+         agx_opt_cse_bounded(b->shader);
+      else
+         agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+
+      EXPECT_FALSE(agx_is_equiv(a0->src[0], a1->src[0]));
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_COLLECT), 2u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Post-spill agx_opt_cse_bounded_cap() on AGX3B keeps sacrificial scalar
+    *    atomic MOVs and cmpxchg COLLECTs private. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+      b->shader->key = &key;
+
+      agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index m0 = agx_mov(b, val);
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a0 = agx_atomic_to(b, r0, m0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(0), AGX_ATOMIC_OPC_ADD);
+
+      agx_index m1 = agx_mov(b, val);
+      agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a1 = agx_atomic_to(b, r1, m1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(1), AGX_ATOMIC_OPC_ADD);
+
+      agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col0 = agx_collect_to(b, c0, 2);
+      col0->src[0] = val;
+      col0->src[1] = val;
+      agx_index r2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a2 = agx_atomic_to(b, r2, c0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(2), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col1 = agx_collect_to(b, c1, 2);
+      col1->src[0] = val;
+      col1->src[1] = val;
+      agx_index r3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a3 = agx_atomic_to(b, r3, c1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(3), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_unit_test(b, r0);
+      agx_unit_test(b, r1);
+      agx_unit_test(b, r2);
+      agx_unit_test(b, r3);
+
+      agx_opt_cse_bounded_cap(b->shader, 192);
+
+      EXPECT_FALSE(agx_is_equiv(a0->src[0], a1->src[0]));
+      EXPECT_FALSE(agx_is_equiv(a2->src[0], a3->src[0]));
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_COLLECT), 2u);
+      ralloc_free(mem);
+   }
+
+   /* 3. AGX3C is three-address and may still deduplicate cmpxchg COLLECTs. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+
+      agx_index rep = agx_mov_imm(b, 32, 1);
+      agx_index cmp = agx_mov_imm(b, 32, 0);
+      agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col0 = agx_collect_to(b, c0, 2);
+      col0->src[0] = rep;
+      col0->src[1] = cmp;
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a0 = agx_atomic_to(b, r0, c0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(0), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col1 = agx_collect_to(b, c1, 2);
+      col1->src[0] = rep;
+      col1->src[1] = cmp;
+      agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a1 = agx_atomic_to(b, r1, c1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(1), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_unit_test(b, r0);
+      agx_unit_test(b, r1);
+
+      agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+
+      EXPECT_TRUE(agx_is_equiv(a0->src[0], a1->src[0]));
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_COLLECT), 1u);
       ralloc_free(mem);
    }
 }

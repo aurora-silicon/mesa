@@ -3,28 +3,23 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "libagx_dgc.h"
 #include "poly/geometry.h"
 #include "poly/tessellator.h"
 
-KERNEL(1)
-libagx_tess_setup_indirect(
+static inline void
+tess_setup_indirect_one(
    global struct poly_tess_params *p,
    global uint32_t *grids /* output: VS then TCS then tess */,
    global struct poly_vertex_params *vp /* output */, global uint32_t *indirect,
-   uint64_t in_index_buffer,
-   uint32_t in_index_buffer_range_el, uint32_t in_index_size_B,
-   uint64_t vertex_outputs /* bitfield */,
+   uint64_t in_index_buffer, uint32_t in_index_buffer_range_el,
+   uint32_t in_index_size_B, uint64_t vertex_outputs /* bitfield */,
 
    /* Tess control invocation counter if active, else zero */
    global uint32_t *tcs_statistic)
 {
    uint count = indirect[0], instance_count = indirect[1];
    unsigned in_patches = count / p->input_patch_size;
-
-   /* TCS invocation counter increments once per-patch */
-   if (tcs_statistic) {
-      *tcs_statistic += in_patches;
-   }
 
    uint64_t patches = (uint64_t)in_patches * instance_count;
    uint64_t vertices = (uint64_t)count * instance_count;
@@ -43,6 +38,12 @@ libagx_tess_setup_indirect(
    }
 
    unsigned unrolled_patches = patches;
+
+   /* TCS invocation counter increments once per-patch, in every instance */
+   if (tcs_statistic) {
+      *tcs_statistic += unrolled_patches;
+   }
+
    uint tcs_out_offs = 0;
    uint patch_coord_offs = patches * p->tcs_stride_el * 4;
    uint count_offs = patch_coord_offs + patches * 4;
@@ -113,6 +114,40 @@ libagx_tess_setup_indirect(
     * initializing the indirect records that follow this dispatch. */
    if (!allocated) {
       p->out_draws[0] = 0;
-      abort();
+      if (!p->no_abort_on_overflow)
+         abort();
    }
+}
+
+KERNEL(1)
+libagx_tess_setup_indirect(
+   global struct poly_tess_params *p,
+   global uint32_t *grids /* output: VS then TCS then tess */,
+   global struct poly_vertex_params *vp /* output */, global uint32_t *indirect,
+   uint64_t in_index_buffer, uint32_t in_index_buffer_range_el,
+   uint32_t in_index_size_B, uint64_t vertex_outputs /* bitfield */,
+
+   /* Tess control invocation counter if active, else zero */
+   global uint32_t *tcs_statistic)
+{
+   tess_setup_indirect_one(p, grids, vp, indirect, in_index_buffer,
+                           in_index_buffer_range_el, in_index_size_B,
+                           vertex_outputs, tcs_statistic);
+}
+
+KERNEL(64)
+libagx_tess_setup_indirect_batch(
+   constant struct libagx_tess_setup_indirect_job *jobs, uint32_t count)
+{
+   uint idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   struct libagx_tess_setup_indirect_job j = jobs[idx];
+   tess_setup_indirect_one(
+      (global struct poly_tess_params *)(uintptr_t)j.p,
+      (global uint32_t *)(uintptr_t)j.grids,
+      (global struct poly_vertex_params *)(uintptr_t)j.vp,
+      (global uint32_t *)(uintptr_t)j.indirect, j.in_index_buffer,
+      j.in_index_buffer_range_el, j.in_index_size_B, j.vertex_outputs, NULL);
 }

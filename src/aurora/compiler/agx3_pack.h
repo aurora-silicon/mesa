@@ -43,10 +43,6 @@ extern "C" {
 #define AGX3_THREADGROUP_BARRIER_LENGTH 6
 #define AGX3_SCOPED_BARRIER_MAX_LENGTH 12
 #define AGX3_SIMD_BROADCAST_F32_IMM_LENGTH 10
-#define AGX3_INTERSECT_RAY_MAX_LENGTH 14
-#define AGX3_CONTINUE_RAY_MAX_LENGTH 8
-#define AGX3_CONTINUE_RAY_FIXED_FIRST_SITE_WITNESS_MAX_LENGTH 8
-#define AGX3_INC_STK_FIXED_WITNESS_LENGTH 8
 #define AGX3_END_LENGTH 4
 
 struct agx3_encoded_ldimm {
@@ -212,26 +208,6 @@ struct agx3_encoded_scoped_barrier {
 
 struct agx3_encoded_simd_broadcast_f32_imm {
    uint8_t bytes[AGX3_SIMD_BROADCAST_F32_IMM_LENGTH];
-   uint8_t length;
-};
-
-struct agx3_encoded_intersect_ray {
-   uint8_t bytes[AGX3_INTERSECT_RAY_MAX_LENGTH];
-   uint8_t length;
-};
-
-struct agx3_encoded_continue_ray {
-   uint8_t bytes[AGX3_CONTINUE_RAY_MAX_LENGTH];
-   uint8_t length;
-};
-
-struct agx3_encoded_continue_ray_fixed_first_site_witness {
-   uint8_t bytes[AGX3_CONTINUE_RAY_FIXED_FIRST_SITE_WITNESS_MAX_LENGTH];
-   uint8_t length;
-};
-
-struct agx3_encoded_inc_stk_fixed_witness {
-   uint8_t bytes[AGX3_INC_STK_FIXED_WITNESS_LENGTH];
    uint8_t length;
 };
 
@@ -409,58 +385,26 @@ bool agx3_pack_scoped_barrier(enum agx_isa_encoding encoding,
                               enum agx3_barrier_scope scope,
                               struct agx3_encoded_scoped_barrier *out);
 
-/* Encode an AGX3C texture barrier carrying a scoreboard wait mask (slots 1..8
- * in fields 16..23). A zero wait mask matches agx3_pack_scoped_barrier().
+/* Encode an AGX3B (6-bit slots 1..6 in fields 16..21) or AGX3C/AGX3D (8-bit
+ * slots 1..8 in fields 16..23) scoped barrier carrying a scoreboard wait mask.
+ * A zero wait mask matches agx3_pack_scoped_barrier().
  */
 bool agx3_pack_scoped_barrier_wait(enum agx_isa_encoding encoding,
                                    enum agx3_barrier_scope scope,
                                    uint16_t wait_mask,
                                    struct agx3_encoded_scoped_barrier *out);
 
+/* Match `bytes[0..bar->length)` against a packed scoped barrier while ignoring
+ * the scoreboard wait bits in the first 6-byte barrier word (f16..f21 on
+ * AGX3B, f16..f23 on AGX3C/AGX3D).
+ */
+bool agx3_scoped_barrier_matches_any_wait(
+   enum agx_isa_encoding encoding,
+   const struct agx3_encoded_scoped_barrier *bar, const uint8_t *bytes);
+
 /* Encode the canonical 4-byte unconditional shader terminator (`0e 00 00 00`). */
 bool agx3_pack_end(enum agx_isa_encoding encoding,
                    struct agx3_encoded_end *out);
-
-/* Encode hardware `intersect_ray` with state register `f5` (0 or 4 on AGX3B;
- * 0 or 8 on AGX3C). Unsupported values fail closed.
- */
-bool agx3_pack_intersect_ray(enum agx_isa_encoding encoding,
-                             uint16_t state_register,
-                             struct agx3_encoded_intersect_ray *out);
-
-/* Admitted: G15G/S/D, G16G/S, G17P (AGX3B), G17G/S (AGX3C); encoding-equivalent
- * chips without test rows (G16P, G17A, G18G) stay closed. */
-enum agx_isa_encoding
-agx3_intersect_ray_witnessed_chip_encoding(enum agx_chip chip);
-
-/* Encode hardware `continue_ray` with state register `f5` (even half-registers
- * 0..10 on AGX3B; 0, 2, 8, 10, 12, 16, 18 on AGX3C).
- */
-bool agx3_pack_continue_ray(enum agx_isa_encoding encoding,
-                            uint16_t state_register,
-                            struct agx3_encoded_continue_ray *out);
-
-/* Admitted: G15G/S/D, G16P/G/S, G17P (AGX3B), G17G/S (AGX3C); encoding-equivalent
- * chips without test rows (G17A, G18G) stay closed. */
-enum agx_isa_encoding
-agx3_continue_ray_witnessed_chip_encoding(enum agx_chip chip);
-
-/* Encode the canonical zero-register `continue_ray` instruction (6 bytes on
- * AGX3B, 8 bytes on AGX3C).
- */
-bool agx3_pack_continue_ray_fixed_first_site_witness(
-   enum agx_isa_encoding encoding,
-   struct agx3_encoded_continue_ray_fixed_first_site_witness *out);
-
-/* Encode the fixed 8-byte `incStk` instruction (f24=4). */
-bool agx3_pack_inc_stk_fixed_witness(
-   enum agx_isa_encoding encoding,
-   struct agx3_encoded_inc_stk_fixed_witness *out);
-
-/* Admitted: G15G/S/D, G16G/S, G17P (AGX3B), G17G/S (AGX3C); encoding-equivalent
- * chips without test rows (G16P, G17A, G18G) stay closed. */
-enum agx_isa_encoding
-agx3_inc_stk_witnessed_chip_encoding(enum agx_chip chip);
 
 #ifdef __cplusplus
 }

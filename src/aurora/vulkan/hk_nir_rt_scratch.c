@@ -2703,11 +2703,11 @@ expand_small_readonly_scratch_loads(nir_shader *shader, nir_function_impl *impl,
 
          if (nir_src_is_const(*off_src)) {
             const uint64_t const_off = nir_src_as_uint(*off_src);
-            const bool clean32 =
-               (const_off % 4 == 0) &&
-               (bit_size == 32 || bit_size == 64) &&
+            const bool clean_promotable =
+               (((bit_size == 32 || bit_size == 64) && (const_off % 4 == 0)) ||
+                (bit_size == 16 && (const_off % 2 == 0))) &&
                (const_off + access_bytes <= shader->scratch_size);
-            if (!clean32)
+            if (!clean_promotable)
                taint_byte_range(const_non32_tainted, num_words, const_off,
                                 const_off + access_bytes);
          } else if (is_store) {
@@ -2825,11 +2825,13 @@ expand_small_readonly_scratch_loads(nir_shader *shader, nir_function_impl *impl,
             util_dynarray_foreach(&candidates, struct small_scratch_load_exp, e) {
                if (e->dropped)
                   continue;
-               bool promotable = (e->bit_size == 32 || e->bit_size == 64);
+               bool promotable =
+                  (e->bit_size == 16 || e->bit_size == 32 || e->bit_size == 64);
+               const uint64_t req_align = e->bit_size == 16 ? 2 : 4;
                for (unsigned i = 0; promotable && i < e->count; ++i) {
                   const uint64_t off_k = e->offsets[i];
                   const uint64_t end_k = off_k + e->access_bytes;
-                  if ((off_k % 4) != 0 ||
+                  if ((off_k % req_align) != 0 ||
                       byte_range_overlaps_bitset(unexpanded_tainted, num_words,
                                                  off_k, end_k) ||
                       byte_range_overlaps_bitset(const_non32_tainted, num_words,
@@ -2884,9 +2886,45 @@ expand_small_readonly_scratch_loads(nir_shader *shader, nir_function_impl *impl,
    return false;
 }
 
+/* The end of the last scratch word used, or the whole frame if some access has
+ * no constant offset. */
+static uint32_t
+used_scratch_end(nir_shader *shader)
+{
+   uint32_t end = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const bool is_store =
+               intr->intrinsic == nir_intrinsic_store_scratch;
+            if (!is_store && intr->intrinsic != nir_intrinsic_load_scratch)
+               continue;
+            const nir_src offset = intr->src[is_store ? 1 : 0];
+            const nir_def *value = is_store ? intr->src[0].ssa : &intr->def;
+            if (!nir_src_is_const(offset))
+               return shader->scratch_size;
+            end = MAX2(end, nir_src_as_uint(offset) +
+                               value->num_components * value->bit_size / 8);
+         }
+      }
+   }
+   return MIN2(ALIGN_POT(end, 4), shader->scratch_size);
+}
+
 bool
 hk_nir_promote_disjoint_scratch(nir_shader *shader)
 {
+   return hk_nir_promote_scratch_except(shader, 0, 0);
+}
+
+bool
+hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
+                              uint32_t keep_end)
+{
+   const bool keeps = keep_start < keep_end;
    const bool log_stats = debug_get_option_hk_m5_rt_scratch_stats();
    const uint32_t scratch_in_B = shader->scratch_size;
    const char *sname = shader->info.name ? shader->info.name : "rt";
@@ -2928,7 +2966,7 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
       }
       return folded;
    }
-   if (!indirect) {
+   if (!indirect && !keeps) {
       NIR_PASS(_, shader, nir_lower_scratch_to_var);
       if (log_stats) {
          unsigned cld, cst, dld, dst, cvst;
@@ -2950,6 +2988,9 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    BITSET_WORD *tainted = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
    BITSET_WORD *static_used = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
    struct hash_table *range_ht = _mesa_pointer_hash_table_create(mem_ctx);
+
+   if (keeps)
+      taint_byte_range(tainted, num_words, keep_start, keep_end);
 
    unsigned pre_c_ld = 0, pre_c_st = 0, pre_d_ld = 0, pre_d_st = 0;
    unsigned strided_tainted = 0, interval_tainted = 0;
@@ -3015,8 +3056,8 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
                pre_c_ld++;
             const uint64_t const_off = nir_src_as_uint(*off_src);
             const bool clean_aligned =
-               (const_off % 4 == 0) &&
-               (bit_size == 32 || bit_size == 64) &&
+               (((bit_size == 32 || bit_size == 64) && (const_off % 4 == 0)) ||
+                (bit_size == 16 && (const_off % 2 == 0))) &&
                (const_off + access_bytes <= shader->scratch_size);
             if (!clean_aligned) {
                taint_byte_range(tainted, num_words, const_off,
@@ -3029,7 +3070,9 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
                for (unsigned c = 0; c < num_comps; ++c) {
                   if (!(wmask & (1u << c)))
                      continue;
-                  if (bit_size == 32) {
+                  if (bit_size == 16) {
+                     BITSET_SET(static_used, (uint32_t)((const_off + 2 * c) / 4));
+                  } else if (bit_size == 32) {
                      BITSET_SET(static_used, base_w + c);
                   } else {
                      BITSET_SET(static_used, base_w + 2 * c);
@@ -3121,9 +3164,11 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
             is_store ? intr->src[0].ssa->num_components : intr->def.num_components;
          const uint64_t const_off = nir_src_as_uint(*off_src);
          const uint64_t access_bytes = (uint64_t)(bit_size / 8) * num_comps;
-         if ((const_off % 4 != 0) ||
-             (bit_size != 32 && bit_size != 64) ||
-             (const_off + access_bytes > shader->scratch_size))
+         const bool clean_aligned =
+            (((bit_size == 32 || bit_size == 64) && (const_off % 4 == 0)) ||
+             (bit_size == 16 && (const_off % 2 == 0))) &&
+            (const_off + access_bytes <= shader->scratch_size);
+         if (!clean_aligned)
             continue;
 
          const unsigned wmask =
@@ -3134,7 +3179,12 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
          for (unsigned c = 0; c < num_comps; ++c) {
             if (!(wmask & (1u << c)))
                continue;
-            if (bit_size == 32) {
+            if (bit_size == 16) {
+               if (slot_vars[(uint32_t)((const_off + 2 * c) / 4)]) {
+                  touches_promoted = true;
+                  break;
+               }
+            } else if (bit_size == 32) {
                if (slot_vars[base_w + c]) {
                   touches_promoted = true;
                   break;
@@ -3152,8 +3202,25 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
          b.cursor = nir_before_instr(instr);
          if (!is_store) {
             nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            uint32_t cached_w = UINT32_MAX;
+            nir_def *cached_val = NULL;
             for (unsigned c = 0; c < num_comps; ++c) {
-               if (bit_size == 32) {
+               if (bit_size == 16) {
+                  const uint32_t byte_off = (uint32_t)const_off + 2 * c;
+                  const uint32_t w = byte_off / 4;
+                  const bool hi = (byte_off & 2) != 0;
+                  if (slot_vars[w]) {
+                     if (w != cached_w) {
+                        cached_val = nir_load_var(&b, slot_vars[w]);
+                        cached_w = w;
+                     }
+                     comps[c] = hi ? nir_unpack_32_2x16_split_y(&b, cached_val)
+                                   : nir_unpack_32_2x16_split_x(&b, cached_val);
+                  } else {
+                     comps[c] = nir_load_scratch(
+                        &b, 1, 16, nir_imm_int(&b, byte_off), .align_mul = 2);
+                  }
+               } else if (bit_size == 32) {
                   uint32_t w = base_w + c;
                   comps[c] = slot_vars[w]
                      ? nir_load_var(&b, slot_vars[w])
@@ -3178,6 +3245,33 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
             for (unsigned c = 0; c < num_comps; ++c) {
                if (!(wmask & (1u << c)))
                   continue;
+               if (bit_size == 16) {
+                  const uint32_t byte_off = (uint32_t)const_off + 2 * c;
+                  const uint32_t w = byte_off / 4;
+                  const bool hi = (byte_off & 2) != 0;
+                  if (!slot_vars[w]) {
+                     nir_store_scratch(&b, nir_channel(&b, val, c),
+                                       nir_imm_int(&b, byte_off),
+                                       .align_mul = 2, .write_mask = 0x1);
+                     continue;
+                  }
+                  if (!hi && c + 1 < num_comps && (wmask & (1u << (c + 1)))) {
+                     nir_def *packed = nir_pack_32_2x16_split(
+                        &b, nir_channel(&b, val, c),
+                        nir_channel(&b, val, c + 1));
+                     nir_store_var(&b, slot_vars[w], packed, 0x1);
+                     c++;
+                     continue;
+                  }
+                  nir_def *old = nir_load_var(&b, slot_vars[w]);
+                  nir_def *lo = hi ? nir_unpack_32_2x16_split_x(&b, old)
+                                   : nir_channel(&b, val, c);
+                  nir_def *hi_v = hi ? nir_channel(&b, val, c)
+                                     : nir_unpack_32_2x16_split_y(&b, old);
+                  nir_store_var(&b, slot_vars[w],
+                                nir_pack_32_2x16_split(&b, lo, hi_v), 0x1);
+                  continue;
+               }
                nir_def *cv = nir_channel(&b, val, c);
                if (bit_size == 32) {
                   uint32_t w = base_w + c;
@@ -3228,6 +3322,8 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
 
    if (!shader_has_scratch(shader, NULL))
       shader->scratch_size = 0;
+   else if (keeps)
+      shader->scratch_size = used_scratch_end(shader);
 
    if (log_stats) {
       unsigned post_c_ld, post_c_st, post_d_ld, post_d_st, post_cvst;

@@ -395,22 +395,6 @@ agx_pack_float_mod(agx_index src)
    return (src.abs ? (1 << 0) : 0) | (src.neg ? (1 << 1) : 0);
 }
 
-static bool
-agx_all_16(agx_instr *I)
-{
-   agx_foreach_dest(I, d) {
-      if (!agx_is_null(I->dest[d]) && I->dest[d].size != AGX_SIZE_16)
-         return false;
-   }
-
-   agx_foreach_src(I, s) {
-      if (!agx_is_null(I->src[s]) && I->src[s].size != AGX_SIZE_16)
-         return false;
-   }
-
-   return true;
-}
-
 /* Generic pack for ALU instructions, which are quite regular */
 
 static void
@@ -484,7 +468,12 @@ agx_pack_alu(struct util_dynarray *emission, agx_instr *I)
          src_short &= ~(1u << 9);
       }
 
-      if (info.is_float || (I->op == AGX_OPCODE_FCMPSEL && !is_cmpsel)) {
+      /* The fused ballot compares take the source modifiers of fcmpsel. They
+       * are not is_float, because the AGX3 forms take none.
+       */
+      if (info.is_float || (I->op == AGX_OPCODE_FCMPSEL && !is_cmpsel) ||
+          I->op == AGX_OPCODE_FCMP_BALLOT ||
+          I->op == AGX_OPCODE_FCMP_QUAD_BALLOT) {
          unsigned fmod = agx_pack_float_mod(I->src[s]);
          unsigned fmod_offset = is_f16 ? 9 : 10;
          src_short |= (fmod << fmod_offset);
