@@ -1718,6 +1718,7 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
                    "bufferDeviceAddressCaptureReplayEXT");
    HK_ALIAS_REASON(ext->KHR_external_memory_fd, "KHR_external_memory_fd");
    HK_ALIAS_REASON(ext->EXT_external_memory_dma_buf, "EXT_external_memory_dma_buf");
+   HK_ALIAS_REASON(ext->KHR_external_memory_win32, "KHR_external_memory_win32");
    HK_ALIAS_REASON(ext->EXT_external_memory_host &&
                       !instance->drirc.misc.host_memory_import_read_only,
                    "EXT_external_memory_host(writable)");

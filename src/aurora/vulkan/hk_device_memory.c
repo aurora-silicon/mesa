@@ -1316,16 +1316,21 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       }
    }
 
-   /* An fd or dma-buf import has an address of its own, and another import,
-    * of this device or of another device or process, may map the same pages.
-    * Non-BDA imports stay scoped per resource/command buffer (tracked via
-    * scoped_fd_live) and promote to device-wide HK_ALIAS_CAUSE_FD only on
-    * BDA, host-import coexistence, vkGetDescriptorEXT, or when scoped_fd is
-    * disabled. An export reaches other devices and processes only across a
-    * submission boundary, after the memory-scoped flush that ends every
-    * command; brought back into this device it is an import, which counts
-    * here. */
-   if (fd_info && fd_info->handleType) {
+   /* An external import (fd, dma-buf, or Win32 handle) has an address of its
+    * own, and another import, of this device or of another device or process,
+    * may map the same pages. Non-BDA imports stay scoped per resource/command
+    * buffer (tracked via scoped_fd_live) and promote to device-wide
+    * HK_ALIAS_CAUSE_FD only on BDA, host-import coexistence,
+    * vkGetDescriptorEXT, or when scoped_fd is disabled. An export reaches
+    * other devices and processes only across a submission boundary, after the
+    * memory-scoped flush that ends every command; brought back into this
+    * device it is an import, which counts here. */
+   bool is_ext_import = (fd_info && fd_info->handleType);
+#ifdef _WIN32
+   if (win32_info != NULL)
+      is_ext_import = true;
+#endif
+   if (is_ext_import) {
       mem->alias_fd = true;
       const VkMemoryAllocateFlags bda_flags =
          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |

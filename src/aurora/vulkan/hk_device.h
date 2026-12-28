@@ -1106,7 +1106,9 @@ hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
    if (!hk_cdm_flush_recorded(dev))
       return false;
 
-   return dev->dev.params.num_clusters_total == 1;
+   return agx_chip_command_stream_generation(dev->dev.chip) !=
+             AGX_CS_GENERATION_AGX2 ||
+          dev->dev.params.num_clusters_total == 1;
 }
 
 /* Whether a compute command whose stream ends with the strong memory-scoped
