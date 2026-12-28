@@ -26751,6 +26751,174 @@ TEST_F(AGX3PackBinary, G18GFragmentKeepQuadOpenClearsSampleGroupEnd)
              code.end());
 }
 
+/* G18G stages the coordinates of a 2D sample with a constant LOD bias at their
+ * GPR number. A later sample with its coordinates in the same registers must
+ * wait until the first one has read them; one with other registers must not.
+ * Chromium's shader for JPEGs samples three planes like this, the last one from
+ * the registers of the first. */
+TEST_F(AGX3PackBinary, G18GPlainSamplesWaitForSharedCoordinateBank)
+{
+   for (bool shared : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "shared=" << shared);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      const unsigned coords[] = {56, 60, shared ? 56u : 52u};
+      for (unsigned s = 0; s < 3; ++s) {
+         agx_index coord = agx_register(coords[s], AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *I = agx_texture_sample_to(
+            b, agx_register(12 + 2 * s, AGX_SIZE_32), coord,
+            agx_immediate(agx_minifloat_encode(-0.5f)), agx_immediate(0),
+            agx_immediate(s), agx_immediate(s + 1), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_AUTO_LOD_BIAS, 0x1, false, false, false,
+            AGX_GATHER_NONE, false);
+         I->mask = 0x1;
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      ASSERT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, shared ? 1u : 0u);
+   }
+}
+
+/* The ninth sample takes the slot of the first, and the tenth that of the
+ * second. Each must wait for the earlier sample exactly once, and what the
+ * first sample held must not outlive it: the tenth sample has its coordinates
+ * in the same halves and only waits for its own slot. */
+TEST_F(AGX3PackBinary, G18GWrappedSampleSlotRetiresOnce)
+{
+   for (bool blocks : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "blocks=" << blocks);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      /* An explicit level puts the operands in the block of the slot, a
+       * constant bias leaves the coordinates at their GPR number. */
+      for (unsigned s = 0; s < 10; ++s) {
+         const bool block = blocks || s == 8;
+         agx_index coord = agx_register(s == 9 ? 56 : 56 - 4 * s, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *I = agx_texture_sample_to(
+            b, agx_register(64 + 2 * s, AGX_SIZE_32), coord,
+            agx_immediate(agx_minifloat_encode(block ? 1.0f : -0.5f)),
+            agx_immediate(0), agx_immediate(s), agx_immediate(s), agx_null(),
+            AGX_DIM_2D,
+            block ? AGX_LOD_MODE_LOD_MIN : AGX_LOD_MODE_AUTO_LOD_BIAS, 0x1,
+            false, false, false, AGX_GATHER_NONE, false);
+         I->mask = 0x1;
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 2u);
+
+      for (unsigned s = 8; s < 10; ++s) {
+         uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C,
+                                                 64 + 2 * s, 1u << (s - 8),
+                                                 wait, &len));
+         EXPECT_NE(std::search(code.begin(), code.end(), wait, wait + len),
+                   code.end());
+      }
+   }
+}
+
+/* An image write picks its slot on its own, and the sample after it gets the
+ * same one. The sample must wait for the write, once, even if their banks are
+ * apart, and drop the write's bank: the next write can use it again. */
+TEST_F(AGX3PackBinary, G18GSampleRetiresImageWriteOnItsSlot)
+{
+   for (bool block : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "block=" << block);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      auto image_write = [&](unsigned image) {
+         agx_index data = agx_register(64, AGX_SIZE_32);
+         data.channels_m1 = 3;
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *W = agx_image_write(b, data, coord, agx_immediate(0),
+                                        agx_uniform(0, AGX_SIZE_64),
+                                        agx_immediate(image), AGX_DIM_2D, false);
+         W->format = AGX_FORMAT_I32;
+      };
+
+      image_write(0);
+      agx_index coord = agx_register(56, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_instr *I = agx_texture_sample_to(
+         b, agx_register(80, AGX_SIZE_32), coord,
+         agx_immediate(agx_minifloat_encode(block ? 1.0f : -0.5f)),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), agx_null(),
+         AGX_DIM_2D, block ? AGX_LOD_MODE_LOD_MIN : AGX_LOD_MODE_AUTO_LOD_BIAS,
+         0x1, false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 0x1;
+      image_write(1);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+
+      uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 80,
+                                              1u << 0, wait, &len));
+      EXPECT_NE(std::search(code.begin(), code.end(), wait, wait + len),
+                code.end());
+
+      /* Both writes use the first bank after the reads, [80, 96). */
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 96u);
+   }
+}
+
+/* A gradient sample uses a fixed block: it retires every sample in flight
+ * before it stages and its own slot right after. The block overlaps the
+ * coordinates of the sample before and of the one after it, and neither may
+ * cost another wait. */
+TEST_F(AGX3PackBinary, G18GFixedSampleBlockRetiresOnce)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   for (unsigned s = 0; s < 3; ++s) {
+      const bool fixed = s == 1;
+      agx_index coord = agx_register(fixed ? 8 : 4, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_index lod = agx_immediate(agx_minifloat_encode(-0.5f));
+      if (fixed) {
+         lod = agx_register(16, AGX_SIZE_32);
+         lod.channels_m1 = 3;
+      }
+      agx_index dest = agx_register(64 + 8 * s, AGX_SIZE_32);
+      dest.channels_m1 = 3;
+      agx_instr *I = agx_texture_sample_to(
+         b, dest, coord, lod, agx_immediate(0), agx_immediate(s),
+         agx_immediate(s), agx_null(), AGX_DIM_2D,
+         fixed ? AGX_LOD_MODE_LOD_GRAD : AGX_LOD_MODE_AUTO_LOD_BIAS, 0xf, false,
+         false, false, AGX_GATHER_NONE, false);
+      I->mask = 0xf;
+   }
+   agx_stop(b);
+
+   agx3_native_stats = {};
+   ASSERT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 2u);
+}
+
 /* On G18G compute/fragment shaders with both texture reads and image writes,
  * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). When texture-read
  * staging reaches past half 80 (e.g. a texelFetch on slot 1 with coord_base
