@@ -563,6 +563,7 @@ test_single_kick(enum agx_chip chip, uint64_t features, bool aurora,
    const uint32_t *tails = f.cs.link_template_tails;
    assert(tails[0] == weak_word && tails[launch_words] == weak_word);
    assert(f.cmd->state.cs.cdm_stream_has_images == writes_images);
+   assert(f.cs.may_write_ro_shadow_buf);
 
    const VkMemoryBarrier2 mb = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,

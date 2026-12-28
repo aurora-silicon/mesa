@@ -223,8 +223,8 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    const bool is_agx3b = enc == AGX_ISA_ENCODING_AGX3B;
    const bool is_agx3c = enc == AGX_ISA_ENCODING_AGX3C;
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
-   const unsigned tex_limit = is_g18g ? 64u : 128u;
+   const bool is_agx3d = agx_is_agx3d(&ctx->key->dev);
+   const unsigned tex_limit = 128u;
    const unsigned tile_limit =
       is_agx3b ? agx3_tile_store_bank((agx_context *)ctx) : UINT16_MAX;
 
@@ -289,17 +289,11 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD ||
           I->op == AGX_OPCODE_IMAGE_LOAD) {
-         if ((is_agx3b || is_g18g) && I->nr_dests >= 1)
+         if (is_agx3b && I->nr_dests >= 1)
             cap_ssa_limit(limits, flags, alloc, I->dest[0], 128u, 0, &any);
-         if (is_g18g) {
+         if (is_agx3d) {
             if (I->agx3_split_coords) {
-               if (I->nr_srcs >= 1)
-                  cap_ssa_limit(limits, flags, alloc, I->src[0], 128u,
-                                SSA_BANK_TEX_GPR, &any);
-               if (I->nr_srcs > 6)
-                  cap_ssa_limit(limits, flags, alloc, I->src[6], 128u,
-                                SSA_BANK_TEX_GPR, &any);
-               if (I->nr_srcs > 7)
+               if (I->dim == AGX_DIM_2D_ARRAY && I->nr_srcs > 7)
                   cap_ssa_limit(limits, flags, alloc, I->src[7], 128u,
                                 SSA_BANK_TEX_GPR, &any);
             } else if (I->nr_srcs >= 1) {
@@ -356,17 +350,6 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
                              SSA_BANK_TEX_GPR, &any);
          }
       }
-
-      if (is_g18g && I->op == AGX_OPCODE_MOV &&
-          I->nr_dests >= 1 && I->nr_srcs >= 1 &&
-          I->src[0].type == AGX_INDEX_UNIFORM)
-         cap_ssa_limit(limits, flags, alloc, I->dest[0],
-                       AGX3_COPY_REG16_DEST_HALVES, 0, &any);
-
-      if (I->op == AGX_OPCODE_PHI && I->nr_dests >= 1 && phi_reads_uniform(I) &&
-          is_g18g)
-         cap_ssa_limit(limits, flags, alloc, I->dest[0],
-                       AGX3_COPY_REG16_DEST_HALVES, 0, &any);
 
       if (is_agx3b && I->op == AGX_OPCODE_LOG2) {
          if (I->nr_dests >= 1)
@@ -735,7 +718,7 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    bool need_banks =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && an->alloc > 0 &&
       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-        !agx_is_g18g(&ctx->key->dev) && !ctx->agx3_mrt_tile_ops_ordered &&
+        !agx_is_agx3d(&ctx->key->dev) && !ctx->agx3_mrt_tile_ops_ordered &&
         file_regs <= 128u);
 
    if (need_banks) {
@@ -3353,7 +3336,7 @@ dag_collect_slice(unsigned v, unsigned orig_alloc, unsigned loop_header,
 /*
  * Sink pure thread-constant coordinate / index DAGs (rooted in GET_SR,
  * MOV_IMM, and read-only uniforms) that are live across a high-pressure
- * M5 compute loop, unused inside the loop body, and only consumed in
+ * compute loop, unused inside the loop body, and only consumed in
  * post-loop blocks dominated by a single post-loop exit/merge block.
  */
 static bool
@@ -3363,10 +3346,7 @@ agx_opt_sink_loop_dead_dags(agx_context *ctx, agx_block **blocks,
                             bool uniforms_written)
 {
    if (ctx->is_preamble || ctx->stage != MESA_SHADER_COMPUTE || !ctx->key ||
-       (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
-        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
-       ctx->key->dev.emit_agx3d || !nr_loops ||
-       uniforms_written || !ctx->alloc)
+       !nr_loops || uniforms_written || !ctx->alloc)
       return false;
 
    const unsigned orig_alloc = ctx->alloc;

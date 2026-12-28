@@ -156,18 +156,75 @@ TEST_F(InsertWaits, SmartWaitsAvoidsMidBurstOverflowOnG14X)
    agx_context *g14g = build_case(AGX_CHIP_G14G, MESA_SHADER_COMPUTE);
    agx_context *g14x = build_case(AGX_CHIP_G14X, MESA_SHADER_COMPUTE);
    agx_context *frag = build_case(AGX_CHIP_G14X, MESA_SHADER_FRAGMENT);
-
    agx_context *g13g_frag = build_case(AGX_CHIP_G13G, MESA_SHADER_FRAGMENT);
+   agx_context *g13g_vert = build_case(AGX_CHIP_G13G, MESA_SHADER_VERTEX);
+   agx_context *g15s_frag = build_case(AGX_CHIP_G15S, MESA_SHADER_FRAGMENT);
 
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13g)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13x)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g14g)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g14x)), 1u);
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(frag)), 1u);
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13g_frag)), 1u);
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13g_vert)), 1u);
    EXPECT_TRUE(agx_shader_equal(g13g, g14x));
    EXPECT_TRUE(agx_shader_equal(g13x, g14x));
    EXPECT_TRUE(agx_shader_equal(g14g, g14x));
-   EXPECT_GE(count_waits_before_first_alu(agx_start_block(frag)), 2u);
    EXPECT_TRUE(agx_shader_equal(frag, g13g_frag));
+   EXPECT_TRUE(agx_shader_equal(g13g_vert, g13g_frag));
+   EXPECT_GE(count_waits_before_first_alu(agx_start_block(g15s_frag)), 2u);
+}
+
+TEST_F(InsertWaits, SmartWaitsProtectsEarlierConsumerFromSlowerTexOp)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      SCOPED_TRACE(stage);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->stage = stage;
+      struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+      key->dev.chip = AGX_CHIP_G13G;
+      b->shader->key = key;
+      agx_block *blk = agx_start_block(b->shader);
+
+      agx_index coords = agx_register(40, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+
+      /* ld0 is consumed immediately (early), ld1 is consumed later, and a newly
+       * issued slower texture_sample is consumed in between: the texture op
+       * must join ld1's slot rather than pulling ld0's earlier consumer onto
+       * the slower texture op. */
+      agx_instr *ld0 = emit_reg_load(b, 0);
+      agx_instr *ld1 = emit_reg_load(b, 2);
+      agx_instr *tex = agx_texture_sample_to(
+         b, agx_register(8, AGX_SIZE_32), coords, agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1, false, false, false,
+         AGX_GATHER_NONE, false);
+
+      agx_instr *use0 = agx_iadd_to(b, agx_register(20, AGX_SIZE_32),
+                                    agx_register(0, AGX_SIZE_32),
+                                    agx_immediate(1), 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_iadd_to(b, agx_register(22, AGX_SIZE_32),
+                     agx_register(22, AGX_SIZE_32), agx_immediate(1), 0);
+      }
+      agx_instr *use_tex = agx_iadd_to(b, agx_register(24, AGX_SIZE_32),
+                                       agx_register(8, AGX_SIZE_32),
+                                       agx_immediate(1), 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_iadd_to(b, agx_register(22, AGX_SIZE_32),
+                     agx_register(22, AGX_SIZE_32), agx_immediate(1), 0);
+      }
+      agx_iadd_to(b, agx_register(26, AGX_SIZE_32),
+                  agx_register(2, AGX_SIZE_32), agx_immediate(1), 0);
+
+      agx_insert_waits(b->shader);
+
+      EXPECT_NE(ld0->scoreboard, ld1->scoreboard);
+      EXPECT_EQ(tex->scoreboard, ld1->scoreboard);
+      EXPECT_EQ(count_waits_before(blk, use0), 1u);
+      EXPECT_EQ(count_waits_before(blk, use_tex), 2u);
+   }
 }
 
 TEST_F(InsertWaits, SmartWaitsLinearOnLongIndependentLoadBlock)
@@ -438,5 +495,154 @@ TEST_F(InsertWaits, IsolatesThreadgroupBarrierDrainingAndCrossingSlots)
        * slot stays in flight until `use` consumes r6 and r12. */
       EXPECT_EQ(count_waits_before(blk, barrier), 1u);
       EXPECT_EQ(count_waits_before(blk, use), 2u);
+   }
+}
+
+TEST_F(InsertWaits, ExitBlockDrainsForNoStopAndSampleLoopOnly)
+{
+   enum ExitMode { OrdinaryStop, NoStop, SampleLoop, NoStopAlreadyConsumed };
+   for (ExitMode mode :
+        {OrdinaryStop, NoStop, SampleLoop, NoStopAlreadyConsumed}) {
+      SCOPED_TRACE(mode);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+      key->dev.chip = AGX_CHIP_G13G;
+      key->no_stop = (mode == NoStop || mode == NoStopAlreadyConsumed);
+      key->fs.inside_sample_loop = (mode == SampleLoop);
+      b->shader->key = key;
+      agx_block *blk = agx_start_block(b->shader);
+
+      if (mode == NoStopAlreadyConsumed) {
+         emit_reg_load(b, 6);
+         agx_iadd_to(b, agx_register(8, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32), agx_immediate(1), 0);
+      } else {
+         agx_device_store(b, agx_register(6, AGX_SIZE_32),
+                          agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                          AGX_FORMAT_I32, 1, 0, false);
+      }
+      if (mode == OrdinaryStop)
+         agx_stop(b);
+
+      agx_insert_waits(b->shader);
+
+      unsigned total_waits = count_waits_before(blk, NULL);
+      if (mode == OrdinaryStop)
+         EXPECT_EQ(total_waits, 0u);
+      else
+         EXPECT_EQ(total_waits, 1u);
+   }
+}
+
+TEST_F(InsertWaits, StackAdjustImageBarriersFlushAndPixBarriersDrain)
+{
+   enum BarrierKind {
+      StackAdjust,
+      ImageBarrier1,
+      ImageBarrier2,
+      ImageBarrier3,
+      ImageBarrier4,
+      FlushMemToTex,
+      WaitPix,
+      SignalPix,
+      ImageBarrierTrain,
+   };
+
+   for (bool smart : {false, true}) {
+      for (BarrierKind kind : {StackAdjust, ImageBarrier1, ImageBarrier2,
+                               ImageBarrier3, ImageBarrier4, FlushMemToTex,
+                               WaitPix, SignalPix, ImageBarrierTrain}) {
+         SCOPED_TRACE(smart);
+         SCOPED_TRACE(kind);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+         key->dev.chip = smart ? AGX_CHIP_G14X : AGX_CHIP_G15S;
+         if (kind == StackAdjust) {
+            key->no_stop = true;
+            key->fs.inside_sample_loop = true;
+         }
+         b->shader->key = key;
+         agx_block *blk = agx_start_block(b->shader);
+
+         if (kind == StackAdjust) {
+            agx_stack_store(b, agx_register(4, AGX_SIZE_32), agx_immediate(16),
+                            AGX_FORMAT_I32, 1);
+         } else {
+            agx_device_store(b, agx_register(4, AGX_SIZE_32),
+                             agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                             AGX_FORMAT_I32, 1, 0, false);
+         }
+
+         agx_instr *bar = NULL;
+         switch (kind) {
+         case StackAdjust:
+            bar = agx_stack_adjust(b, -48);
+            break;
+         case ImageBarrier1:
+            bar = agx_image_barrier_1(b);
+            break;
+         case ImageBarrier2:
+            bar = agx_image_barrier_2(b);
+            break;
+         case ImageBarrier3:
+            bar = agx_image_barrier_3(b);
+            break;
+         case ImageBarrier4:
+            bar = agx_image_barrier_4(b);
+            break;
+         case FlushMemToTex:
+            bar = agx_flush_memory_to_texture(b);
+            break;
+         case WaitPix:
+            bar = agx_wait_pix(b, 0xC);
+            break;
+         case SignalPix:
+            bar = agx_signal_pix(b, 0xC);
+            break;
+         case ImageBarrierTrain:
+            bar = agx_image_barrier_1(b);
+            agx_image_barrier_2(b);
+            agx_image_barrier_3(b);
+            agx_image_barrier_4(b);
+            agx_flush_memory_to_texture(b);
+            break;
+         }
+
+         agx_insert_waits(b->shader);
+
+         EXPECT_EQ(count_waits_before(blk, bar), 1u);
+         EXPECT_EQ(count_waits_before(blk, NULL), 1u);
+      }
+
+      /* Ordinary AGX2 fragment shaders use WAIT_PIX/SIGNAL_PIX around tile
+       * locks and blend/writeout. Read-only texture fetches must stay in
+       * flight across WAIT_PIX and SIGNAL_PIX rather than stalling. */
+      for (bool is_signal : {false, true}) {
+         SCOPED_TRACE(smart);
+         SCOPED_TRACE(is_signal);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+         key->dev.chip = smart ? AGX_CHIP_G14X : AGX_CHIP_G15S;
+         b->shader->key = key;
+         agx_block *blk = agx_start_block(b->shader);
+
+         agx_texture_sample_to(b, agx_register(0, AGX_SIZE_32),
+                               agx_register(4, AGX_SIZE_32), agx_zero(),
+                               agx_zero(), agx_zero(), agx_zero(), agx_zero(),
+                               AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                               false, false, AGX_GATHER_NONE, false);
+         agx_instr *pix =
+            is_signal ? agx_signal_pix(b, 0xC) : agx_wait_pix(b, 0xC);
+         agx_fadd_to(b, agx_register(8, AGX_SIZE_32),
+                     agx_register(0, AGX_SIZE_32), agx_register(0, AGX_SIZE_32));
+
+         agx_insert_waits(b->shader);
+
+         EXPECT_EQ(count_waits_before(blk, pix), 0u);
+         EXPECT_EQ(count_waits_before(blk, NULL), 1u);
+      }
    }
 }

@@ -212,10 +212,30 @@ hk_drm_render_command_g18_pack_priors(
        hk_drm_ranges_overlap(out, sizeof(*out), size_out, sizeof(*size_out)))
       return false;
 
-   if (base->samples != 1u || base->layers != 1u ||
-       base->utile_width_px != 32u || base->utile_height_px != 32u ||
-       (base->sample_size_B != 0u && base->sample_size_B != 8u))
-      return false;
+   const bool wide =
+      (kernel_features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE) != 0;
+   if (wide) {
+      const bool samples_ok =
+         base->samples == 1u || base->samples == 2u || base->samples == 4u;
+      const bool utile_ok =
+         (base->utile_width_px == 16u && base->utile_height_px == 16u) ||
+         (base->utile_width_px == 32u && base->utile_height_px == 16u) ||
+         (base->utile_width_px == 32u && base->utile_height_px == 32u);
+      const uint32_t eff_sample_size_B =
+         base->sample_size_B ? base->sample_size_B : 8u;
+      const uint64_t tile_bytes = (uint64_t)base->utile_width_px *
+                                  base->utile_height_px * base->samples *
+                                  eff_sample_size_B;
+      const uint64_t max_tile_bytes = base->samples > 1u ? 98304u : 131072u;
+      if (!samples_ok || base->layers == 0u || !utile_ok ||
+          tile_bytes > max_tile_bytes)
+         return false;
+   } else {
+      if (base->samples != 1u || base->layers != 1u ||
+          base->utile_width_px != 32u || base->utile_height_px != 32u ||
+          (base->sample_size_B != 0u && base->sample_size_B != 8u))
+         return false;
+   }
 
    struct drm_asahi_g18_render_resources res = *resources;
    if (!res.version)
@@ -257,6 +277,42 @@ hk_drm_render_command_g18_pack_priors(
    }
    staged.resources = res;
 
+   *out = staged;
+   *size_out = sizeof(*out);
+   return true;
+}
+
+bool
+hk_drm_render_command_g18_pack_staged(
+   uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   uint64_t prior_vdm, uint64_t prior_cdm,
+   const struct drm_asahi_g18_render_resources *resources,
+   const struct drm_asahi_render_stage_prefixes *stage_prefixes,
+   struct agx_drm_cmd_render_g18_staged *out, uint16_t *size_out)
+{
+   if (!stage_prefixes || !out || !size_out ||
+       hk_drm_ranges_overlap(out, sizeof(*out), size_out, sizeof(*size_out)))
+      return false;
+
+   if (!(kernel_features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) ||
+       !(kernel_features & (DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
+                            DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2)))
+      return false;
+
+   if (stage_prefixes->reserved0 || stage_prefixes->reserved1 ||
+       stage_prefixes->reserved2 || stage_prefixes->reserved3)
+      return false;
+
+   struct agx_drm_cmd_render_g18_staged staged;
+   memset(&staged, 0, sizeof(staged));
+   uint16_t base_size = 0;
+   if (!hk_drm_render_command_g18_pack_priors(kernel_features, base, prior_vdm,
+                                              prior_cdm, resources, &staged.g18,
+                                              &base_size))
+      return false;
+
+   staged.g18.legacy.legacy.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
+   staged.stage_prefixes = *stage_prefixes;
    *out = staged;
    *size_out = sizeof(*out);
    return true;

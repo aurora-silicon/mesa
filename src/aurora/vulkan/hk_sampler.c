@@ -109,13 +109,15 @@ hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
    if (!cbc_info)
       return info->borderColor;
 
+   const VkSamplerBorderColorComponentMappingCreateInfoEXT *swiz_info =
+      vk_find_struct_const(
+         info->pNext,
+         SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
    /* On chips without borderColorSwizzleFromImage, built-in hardware border
     * colors cannot apply VkSamplerBorderColorComponentMappingCreateInfoEXT.
     * Fail closed so custom-border software swizzling stays active. */
    if (!agx_chip_has_border_color_swizzle_from_image(chip) &&
-       vk_find_struct_const(
-          info->pNext,
-          SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT) != NULL)
+       swiz_info != NULL)
       return info->borderColor;
 
    const uint32_t *u = cbc_info->customBorderColor.uint32;
@@ -135,14 +137,27 @@ hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
       const uint32_t f1 = 0x3f800000u;
       if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f0)
          return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-      /* Native hardware opaque black/white would be rescaled by (2^N - 1) on
-       * scaled views, whereas custom borders pre-divide the coefficient. */
-      if (may_be_scaled)
-         return info->borderColor;
-      if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f1)
-         return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-      if (u[0] == f1 && u[1] == f1 && u[2] == f1 && u[3] == f1)
-         return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      if (!may_be_scaled) {
+         if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+         if (u[0] == f1 && u[1] == f1 && u[2] == f1 && u[3] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      }
+
+      /* Depth comparison compares Dref only against depth channel 0 (border R)
+       * before component swizzle (Vulkan 16.3.6), and +0.0f / -0.0f compare
+       * identically under every IEEE-754 comparison op. Fold single-channel
+       * 0.0 / 1.0 shadow borders (e.g. D3D12 {1,0,0,0}) to built-in hardware
+       * borders when border R is unswizzled. */
+      if (info->compareEnable &&
+          (swiz_info == NULL ||
+           swiz_info->components.r == VK_COMPONENT_SWIZZLE_IDENTITY ||
+           swiz_info->components.r == VK_COMPONENT_SWIZZLE_R)) {
+         if (u[0] == f0 || u[0] == 0x80000000u)
+            return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+         if (!may_be_scaled && u[0] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      }
    } else {
       if (cbc_info->format != VK_FORMAT_UNDEFINED) {
          const enum pipe_format pf = hk_format_to_pipe_format(cbc_info->format);
@@ -414,7 +429,8 @@ hk_CreateSampler(VkDevice device,
    const float api_mip_lod_bias = info->mipLodBias;
    const bool d3d_nearest_mip =
       hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
-      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !info->unnormalizedCoordinates;
    const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
       (info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
        info->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT)
@@ -464,16 +480,16 @@ hk_CreateSampler(VkDevice device,
     * moves explicit level 0 to +1/64. Under any sampler [minLod, maxLod] and
     * view minLod clamp, both clamp either to the same value or into [0, 1/64],
     * which always selects mip level 0. When magnification and minification
-    * share one isotropic, non-comparison, normalized, weighted-average filter
-    * without YCbCr conversion, sampling at 0 and +1/64 is identical. */
+    * share one isotropic, normalized filter without YCbCr conversion
+    * (including depth comparison and MIN/MAX reduction), sampling at 0 and
+    * +1/64 is identical. */
    sampler->d3d_nearest_mip_noop_at_zero =
       d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
       info->magFilter == info->minFilter &&
-      !info->anisotropyEnable &&
-      !info->compareEnable &&
+      translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy) ==
+         1 &&
       !info->unnormalizedCoordinates &&
-      sampler->vk.ycbcr_conversion == NULL &&
-      sampler->vk.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+      sampler->vk.ycbcr_conversion == NULL;
    if (sampler->vk.ycbcr_conversion) {
       sampler->ycbcr = sampler->vk.ycbcr_conversion->state;
       /* Packed 4:2:2 views on native AGX3 and M5 are backed by plain RGBA word
@@ -502,10 +518,14 @@ hk_CreateSampler(VkDevice device,
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
                            is_native_agx3;
    bool int_border_custom = pdev->scaled_sampling;
+   /* Depth comparison is advertised only on depth formats (hk_image.c), never
+    * on R4G4B4A4/B4G4R4A4, so comparison samplers can use native hardware
+    * OPAQUE_BLACK directly without RGBA4 border emulation. */
+   if (info->compareEnable)
+      workaround_rgba4 = false;
    if (cbc_format != VK_FORMAT_UNDEFINED) {
       const enum pipe_format cbc_pf = hk_format_to_pipe_format(cbc_format);
-      if (cbc_pf != PIPE_FORMAT_A4B4G4R4_UNORM &&
-          cbc_pf != PIPE_FORMAT_A4R4G4B4_UNORM)
+      if (!hk_format_needs_opaque_black_emulation(cbc_pf))
          workaround_rgba4 = false;
       if (hk_scaled_texture_format(cbc_pf) == PIPE_FORMAT_NONE)
          int_border_custom = false;
@@ -532,12 +552,12 @@ hk_CreateSampler(VkDevice device,
 
    bool deferred_rgba4_border = false;
    /* Gen10 descriptors use the same alternate heap slots for deferred RGBA4
-    * border emulation. Keep comparison samplers on the depth-gather path. */
+    * border emulation; Gen4 native AGX3 (G15) carries the alternate clamp-to-1
+    * index in min_lod_fp16 so software lod_bias_fp16 stays intact. */
    const bool defer_gen10 =
       agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
       workaround_rgba4 && !info->compareEnable && !HK_PERF(dev, NOBORDER);
    if ((is_native_agx3 || defer_gen10) && workaround_rgba4 &&
-       agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
        !capture && !replay && !sampler->vk.ycbcr_conversion &&
@@ -565,14 +585,19 @@ hk_CreateSampler(VkDevice device,
     * (after any d3d_nearest_mip adjustment above) exists. A sampler whose bias
     * is strictly hk_d3d_nearest_mip's +1/64 no-op at explicit level 0 only sets
     * HK_LOD_BIAS_EMU_NONZERO_ONLY so shaders whose only eligible ops are
-    * txl(0.0) stay bias-free. Publish before the sampler can reach a descriptor
-    * so earlier shaders switch to biased twins on bind/draw. */
+    * txl(0.0) stay bias-free. On AGX3 hardware-bias samplers (HAL200/Gen5),
+    * depth comparison ops always use the hardware sampler's native lod_bias
+    * field (hk_lower_g17p_sampler_bias() skips tex->is_shadow), so comparison
+    * samplers never trigger software LOD-bias emulation there. Publish before
+    * the sampler can reach a descriptor so earlier shaders switch to biased
+    * twins on bind/draw. */
    if (!(info->mipLodBias == 0.0f)) {
       uint32_t lod_bias_bit = 0;
       if (agx_chip_sampler_generation(pdev->dev.chip) ==
              AGX_SAMPLER_GENERATION_GEN4 ||
           (agx_chip_agx3_path(pdev->dev.chip) &&
-           agx_chip_sampler_has_lod_bias(pdev->dev.chip))) {
+           agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
+           !info->compareEnable)) {
          lod_bias_bit = sampler->d3d_nearest_mip_noop_at_zero
                            ? HK_LOD_BIAS_EMU_NONZERO_ONLY
                            : HK_LOD_BIAS_EMU_ALL;

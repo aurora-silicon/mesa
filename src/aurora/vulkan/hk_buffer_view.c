@@ -130,18 +130,23 @@ hk_texel_rgb32(enum pipe_format format)
 static uint32_t
 hk_texel_raw_mode(enum pipe_format format, uint32_t sparse)
 {
-   if (hk_texel_rgb32(format))
-      return AGX_G17P_BUFFER_TEXTURE_RAW_RGB32;
+   if (hk_texel_rgb32(format)) {
+      return util_format_is_float(format)
+                ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT
+                : AGX_G17P_BUFFER_TEXTURE_RAW_RGB32;
+   }
    if (!sparse) {
       switch (format) {
       case PIPE_FORMAT_R32_UINT:
       case PIPE_FORMAT_R32_SINT:
-      case PIPE_FORMAT_R32_FLOAT:
          return AGX_G17P_BUFFER_TEXTURE_RAW_R32;
+      case PIPE_FORMAT_R32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT;
       case PIPE_FORMAT_R32G32_UINT:
       case PIPE_FORMAT_R32G32_SINT:
-      case PIPE_FORMAT_R32G32_FLOAT:
          return AGX_G17P_BUFFER_TEXTURE_RAW_RG32;
+      case PIPE_FORMAT_R32G32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT;
       case PIPE_FORMAT_R32G32B32A32_UINT:
       case PIPE_FORMAT_R32G32B32A32_SINT:
       case PIPE_FORMAT_R32G32B32A32_FLOAT:
@@ -1031,11 +1036,10 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       .elements = elements,
       .offset_el = offset_el,
       .address = info->address,
-      .rgb32 = raw_kind  ? raw_kind
-               : storage ? (hk_texel_rgb32(format)
-                               ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
-                               : AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
-                         : hk_texel_raw_mode(raw_format, sparse),
+      .rgb32 = raw_kind ? raw_kind
+               : (storage && hk_texel_rgb32(format))
+                  ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+                  : hk_texel_raw_mode(raw_format, sparse),
       .sparse = sparse,
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");

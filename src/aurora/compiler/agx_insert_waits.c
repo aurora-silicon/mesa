@@ -40,6 +40,48 @@ async_can_cross_tg_barrier(const agx_instr *I)
    }
 }
 
+static bool
+async_is_tex_op(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
+static bool
+instr_drains_all_slots(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_MEMORY_BARRIER:
+   case AGX_OPCODE_MEMORY_BARRIER_2:
+   case AGX_OPCODE_MEMORY_BARRIER_3:
+   case AGX_OPCODE_DEVICE_BARRIER_1:
+   case AGX_OPCODE_DEVICE_BARRIER_2:
+   case AGX_OPCODE_UNKNOWN_BARRIER_1:
+   case AGX_OPCODE_UNKNOWN_BARRIER_2:
+   case AGX_OPCODE_IMAGE_BARRIER_1:
+   case AGX_OPCODE_IMAGE_BARRIER_2:
+   case AGX_OPCODE_IMAGE_BARRIER_3:
+   case AGX_OPCODE_IMAGE_BARRIER_4:
+   case AGX_OPCODE_FLUSH_MEMORY_TO_TEXTURE:
+   case AGX_OPCODE_STACK_ADJUST:
+   case AGX_OPCODE_DOORBELL:
+   case AGX_OPCODE_STACK_MAP:
+   case AGX_OPCODE_STACK_UNMAP:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+instr_drains_tg_slots(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_THREADGROUP_BARRIER ||
+          I->op == AGX_OPCODE_WAIT_PIX ||
+          I->op == AGX_OPCODE_SIGNAL_PIX;
+}
+
 struct slot {
    /* Set of registers this slot is currently writing */
    BITSET_DECLARE(writes, AGX_NUM_REGS);
@@ -51,6 +93,9 @@ struct slot {
 
    /* Whether a threadgroup barrier must wait for this slot. */
    bool drain_on_tg_barrier;
+
+   /* Whether any pending op on this slot is a higher-latency texture/image op. */
+   bool has_tex;
 };
 
 /*
@@ -110,7 +155,7 @@ compute_first_use_positions(agx_block *block, unsigned *stack_buf,
    unsigned pos = n;
    agx_foreach_instr_in_block_rev(block, I) {
       pos--;
-      if (I->op == AGX_OPCODE_MEMORY_BARRIER) {
+      if (instr_drains_all_slots(I)) {
          first_use[pos] = pos;
          next_mem_barrier = pos;
          next_tg_barrier = pos;
@@ -118,7 +163,7 @@ compute_first_use_positions(agx_block *block, unsigned *stack_buf,
             next_use[r] = pos;
          continue;
       }
-      if (I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
+      if (instr_drains_tg_slots(I)) {
          first_use[pos] = pos;
          next_tg_barrier = pos;
          continue;
@@ -168,8 +213,10 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
    struct slot slots[2] = {0};
    unsigned slot_min_use[2] = {UINT_MAX, UINT_MAX};
    const bool smart_waits =
-      ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
-      agx_chip_is_agx2(ctx->key->dev.chip);
+      (ctx->stage == MESA_SHADER_COMPUTE ||
+       ctx->stage == MESA_SHADER_FRAGMENT ||
+       ctx->stage == MESA_SHADER_VERTEX) &&
+      ctx->key && agx_chip_is_agx2(ctx->key->dev.chip);
    unsigned block_len = 0;
    unsigned stack_first_use[512];
    unsigned *first_use =
@@ -212,12 +259,12 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          }
 
          /* Check for barriers */
-         if (I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
+         if (instr_drains_tg_slots(I)) {
             for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
                if (slots[slot].nr_pending && slots[slot].drain_on_tg_barrier)
                   wait_mask |= BITSET_BIT(slot);
             }
-         } else if (I->op == AGX_OPCODE_MEMORY_BARRIER) {
+         } else if (instr_drains_all_slots(I)) {
             for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
                if (slots[slot].nr_pending)
                   wait_mask |= BITSET_BIT(slot);
@@ -287,15 +334,38 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                   I->scoreboard = 1;
                } else if (p1 >= AGX_MAX_PENDING && p0 < AGX_MAX_PENDING) {
                   I->scoreboard = 0;
+               } else if (p0 >= AGX_MAX_PENDING && p1 >= AGX_MAX_PENDING) {
+                  /* Both slots are full so this issue forces a wait; drain the
+                   * slot with the earliest consumer so far-use ops stay in
+                   * flight. */
+                  I->scoreboard = (u0 <= u1) ? 0u : 1u;
                } else if (d0_tg != d1_tg) {
                   I->scoreboard = (d0_tg == my_drain_on_tg) ? 0u : 1u;
                } else {
-                  unsigned d0 = (my_use > u0) ? (my_use - u0) : (u0 - my_use);
-                  unsigned d1 = (my_use > u1) ? (my_use - u1) : (u1 - my_use);
-                  if (d0 < d1)
+                  const bool my_tex = async_is_tex_op(I);
+                  const bool t0 = slots[0].has_tex;
+                  const bool t1 = slots[1].has_tex;
+                  /* Adding a newly issued op to a slot whose earliest consumer
+                   * is before my_use pulls that earlier consumer's wait onto
+                   * the new op. Penalize pulling earlier consumers (especially
+                   * onto slower texture/image ops) while preserving far-use
+                   * clustering. */
+                  const uint64_t pull0 =
+                     (my_use > u0) ? (uint64_t)(my_use - u0) * 2u +
+                                        ((my_tex && !t0) ? 16u : 0u)
+                                   : (uint64_t)(u0 - my_use) +
+                                        ((!my_tex && t0) ? 16u : 0u);
+                  const uint64_t pull1 =
+                     (my_use > u1) ? (uint64_t)(my_use - u1) * 2u +
+                                        ((my_tex && !t1) ? 16u : 0u)
+                                   : (uint64_t)(u1 - my_use) +
+                                        ((!my_tex && t1) ? 16u : 0u);
+                  if (pull0 < pull1)
                      I->scoreboard = 0;
-                  else if (d1 < d0)
+                  else if (pull1 < pull0)
                      I->scoreboard = 1;
+                  else if (u0 != u1)
+                     I->scoreboard = (u0 > u1) ? 0 : 1;
                   else
                      I->scoreboard = (p0 <= p1) ? 0 : 1;
                }
@@ -317,6 +387,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          BITSET_ZERO(slots[slot].writes);
          slots[slot].nr_pending = 0;
          slots[slot].drain_on_tg_barrier = false;
+         slots[slot].has_tex = false;
          slot_min_use[slot] = UINT_MAX;
       }
 
@@ -333,6 +404,8 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
          if (!async_can_cross_tg_barrier(I))
             slots[I->scoreboard].drain_on_tg_barrier = true;
+         if (async_is_tex_op(I))
+            slots[I->scoreboard].has_tex = true;
 
          slots[I->scoreboard].nr_pending++;
          if (smart_waits && my_use < slot_min_use[I->scoreboard])
@@ -347,10 +420,16 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
    /* If there are outstanding messages, wait for them. An ordinary shader's
     * exit block does not need a wait because nothing executes afterward.
-    * Preamble state stores are different: the main shader consumes their
-    * architectural texture/sampler state after the preamble stops.
+    * Preamble state stores (consumed by the main shader), no_stop shader parts
+    * (which fall through into a linked epilog or wrapper), and fragment shaders
+    * running inside a sample loop must drain before exiting.
     */
-   if (block != agx_exit_block(ctx) || ctx->is_preamble) {
+   const bool drain_exit =
+      ctx->is_preamble ||
+      (ctx->key && (ctx->key->no_stop ||
+                    (ctx->stage == MESA_SHADER_FRAGMENT &&
+                     ctx->key->fs.inside_sample_loop)));
+   if (block != agx_exit_block(ctx) || drain_exit) {
       agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
 
       for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {

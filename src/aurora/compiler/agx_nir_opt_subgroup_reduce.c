@@ -49,6 +49,10 @@ struct tid_info {
    bool subgroup_id;
    /* Match shared nir_variable derefs before nir_lower_explicit_io(). */
    bool deref_mode;
+   /* Whether nir_shuffle_xor butterfly lowering is natively available (AGX3).
+    * When false (AGX2), only full-subgroup associative integer reductions
+    * that lower exclusively to nir_intrinsic_reduce are admitted. */
+   bool allow_shuffle;
    uint16_t wg_size[3];
    unsigned invocations;
 };
@@ -70,6 +74,7 @@ make_tid_info(const nir_shader *shader, bool deref_mode)
       .one_d = active_axes <= 1,
       .one_d_axis = axis,
       .deref_mode = deref_mode,
+      .allow_shuffle = true,
       .wg_size = {wx, wy, wz},
       .invocations = (unsigned)wx * wy * wz,
    };
@@ -869,6 +874,71 @@ is_supported_reduce_op(nir_op op, bool *is_int_assoc)
    default:
       return false;
    }
+}
+
+static bool
+prod_then_cf_list_ok(const struct tid_info *t, struct exec_list *list,
+                     nir_block *tail)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (nir_block_ends_in_jump(blk))
+            return false;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_jump ||
+                instr->type == nir_instr_type_call ||
+                instr->type == nir_instr_type_cmat_call)
+               return false;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_barrier:
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               return false;
+            default:
+               break;
+            }
+            if (blk != tail &&
+                (is_any_shared_op(t, intr) || is_tile_or_unknown_shared(intr)))
+               return false;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *sub = nir_cf_node_as_if(node);
+         if (!prod_then_cf_list_ok(t, &sub->then_list, tail) ||
+             !prod_then_cf_list_ok(t, &sub->else_list, tail))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+match_prod_if_empty_else(const struct tid_info *t, nir_if *nif,
+                         nir_block **then_tail_out)
+{
+   if (!exec_list_is_singular(&nif->else_list))
+      return false;
+   nir_cf_node *en =
+      exec_node_data(nir_cf_node, exec_list_get_head(&nif->else_list), node);
+   if (en->type != nir_cf_node_block)
+      return false;
+   nir_block *eb = nir_cf_node_as_block(en);
+   if (nir_block_ends_in_jump(eb) || !exec_list_is_empty(&eb->instr_list))
+      return false;
+
+   nir_block *tail = nir_if_last_then_block(nif);
+   if (!prod_then_cf_list_ok(t, &nif->then_list, tail))
+      return false;
+
+   *then_tail_out = tail;
+   return true;
 }
 
 static bool
@@ -1921,6 +1991,9 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
          }
       }
 
+      if (!t->allow_shuffle && has_float_array)
+         return false;
+
       if (exact_tree_loads > MAX_EXACT_TREE_LOADS)
          return false;
 
@@ -2230,6 +2303,17 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
    const bool full_subgroup_active =
       (m->start_stride == 16) || (t->invocations == 2 * m->start_stride);
 
+   if (!t->allow_shuffle) {
+      if (!full_subgroup_active)
+         return false;
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         for (unsigned c = 0; c < m->arrays[k].num_components; c++) {
+            if (!m->arrays[k].is_int_assoc[c])
+               return false;
+         }
+      }
+   }
+
    for (unsigned k = 0; k < m->num_arrays; k++) {
       struct red_array *a = &m->arrays[k];
       b.cursor = nir_before_instr(&a->prod_store->instr);
@@ -2409,7 +2493,7 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
             continue;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (!is_single_block_empty_else(nif, &prod_block))
+         if (!match_prod_if_empty_else(t, nif, &prod_block))
             continue;
          if (!cond_exact_tid_lt(t, nir_get_scalar(nif->condition.ssa, 0), true,
                                 6, &prod_bound))
@@ -3266,13 +3350,15 @@ finish_shared_reduce(nir_shader *shader, nir_function_impl *impl,
    return nir_progress(progress, impl, nir_metadata_none);
 }
 
-bool
-agx_nir_opt_shared_tree_reduce(nir_shader *shader)
+static bool
+agx_nir_opt_shared_tree_reduce_impl(nir_shader *shader, bool deref_mode,
+                                    bool allow_shuffle)
 {
    struct tid_info t;
-   nir_function_impl *impl = begin_shared_reduce(shader, &t, false);
+   nir_function_impl *impl = begin_shared_reduce(shader, &t, deref_mode);
    if (!impl)
       return false;
+   t.allow_shuffle = allow_shuffle;
 
    bool progress = false;
    while (try_match_in_cf_list(shader, impl, &t, &impl->body)) {
@@ -3284,20 +3370,27 @@ agx_nir_opt_shared_tree_reduce(nir_shader *shader)
 }
 
 bool
+agx_nir_opt_shared_tree_reduce(nir_shader *shader)
+{
+   return agx_nir_opt_shared_tree_reduce_impl(shader, false, true);
+}
+
+bool
+agx_nir_opt_shared_tree_reduce_int(nir_shader *shader)
+{
+   return agx_nir_opt_shared_tree_reduce_impl(shader, false, false);
+}
+
+bool
 agx_nir_opt_shared_var_tree_reduce(nir_shader *shader)
 {
-   struct tid_info t;
-   nir_function_impl *impl = begin_shared_reduce(shader, &t, true);
-   if (!impl)
-      return false;
+   return agx_nir_opt_shared_tree_reduce_impl(shader, true, true);
+}
 
-   bool progress = false;
-   while (try_match_in_cf_list(shader, impl, &t, &impl->body)) {
-      progress = true;
-      nir_progress(true, impl, nir_metadata_none);
-      nir_divergence_analysis(shader);
-   }
-   return finish_shared_reduce(shader, impl, &t, progress);
+bool
+agx_nir_opt_shared_var_tree_reduce_int(nir_shader *shader)
+{
+   return agx_nir_opt_shared_tree_reduce_impl(shader, true, false);
 }
 
 bool
