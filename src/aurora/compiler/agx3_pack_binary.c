@@ -17668,7 +17668,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                            wait | outstanding_here))
                   AGX3_REFUSE(I);
                outstanding &= (uint16_t)~outstanding_here;
-               agx3_staging_forget(&staging_banks, outstanding_here);
+               agx3_staging_forget(&staging_banks, wait | outstanding_here);
             }
             uint16_t fetch_wait =
                g18_fixed_fetch_record ? 0 :
@@ -17707,9 +17707,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   agx3_staging_conflicts(&staging_banks, fetch_bank, 8) |
                   (outstanding_here & (1u << (slot - 1)));
                if (bank_wait) {
-                  /* The first COPY can carry the wait. */
+                  /* The first COPY can carry the wait. If a register holds the
+                   * level, of a texture or an image, the result does. */
                   fetch_wait |= bank_wait;
-                  if (register_fetch_lod) {
+                  if (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                      agx3_tex_plain_reg(I->src[1])) {
                      if (!agx3_retire_result_wait(emission, enc, I, fetch_wait))
                         AGX3_REFUSE(I);
                      fetch_wait = 0;

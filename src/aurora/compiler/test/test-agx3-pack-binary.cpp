@@ -26834,62 +26834,74 @@ TEST_F(AGX3PackBinary, G18GWrappedSampleSlotRetiresOnce)
 /* A texel fetch stages into the block of its slot, a sample with a constant
  * bias at the GPR number of its coordinates. If those are the same halves, the
  * later one must wait for the earlier one, in both orders: the fetch in its
- * first COPY, the sample in a carrier. If they are not, neither may wait. */
+ * first COPY, or in a carrier if a register holds the level, the sample always
+ * in a carrier. If they are not, neither may wait. Image reads do the same. */
 TEST_F(AGX3PackBinary, G18GFetchAndSampleWaitForSharedBank)
 {
-   for (bool fetch_first : {false, true}) {
-      for (bool shared : {false, true}) {
-         SCOPED_TRACE(testing::Message() << "fetch_first=" << fetch_first
-                                         << " shared=" << shared);
-         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
-         key.dev.chip = AGX_CHIP_G18G;
-         key.dev.emit_agx3d = true;
-         b->shader->stage = MESA_SHADER_FRAGMENT;
+   for (unsigned c = 0; c < 16; ++c) {
+      const bool fetch_first = c & 1, shared = c & 2;
+      const bool level = c & 4, image = c & 8;
+      SCOPED_TRACE(testing::Message() << "fetch_first=" << fetch_first
+                                      << " shared=" << shared
+                                      << " level=" << level
+                                      << " image=" << image);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
 
-         /* The fetch gets [0, 8) on slot 1 or [8, 16) on slot 2. */
-         const unsigned block = fetch_first ? 0 : 8;
-         for (unsigned s = 0; s < 2; ++s) {
-            const bool fetch = fetch_first == (s == 0);
-            agx_index coord =
-               agx_register(fetch ? 32 : (shared ? block + 4 : 56), AGX_SIZE_32);
-            coord.channels_m1 = 1;
-            agx_index dest = agx_register(64 + 8 * s, AGX_SIZE_32);
-            dest.channels_m1 = 3;
-            agx_instr *I;
-            if (fetch) {
-               I = agx_texture_load_to(
-                  b, dest, coord, agx_immediate(0), agx_immediate(0),
-                  agx_immediate(s), agx_immediate(0), agx_null(), AGX_DIM_2D,
-                  AGX_LOD_MODE_LOD_MIN, 0, false, false);
-            } else {
-               I = agx_texture_sample_to(
-                  b, dest, coord, agx_immediate(agx_minifloat_encode(-0.5f)),
-                  agx_immediate(0), agx_immediate(s), agx_immediate(s),
-                  agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS, 0xf, false,
-                  false, false, AGX_GATHER_NONE, false);
-            }
-            I->mask = 0xf;
-         }
-         agx_stop(b);
-
-         agx3_native_stats = {};
-         const std::vector<uint8_t> code = pack(b);
-         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-         EXPECT_EQ(agx3_native_stats.wait_carriers, shared && fetch_first);
-
-         uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
-         if (fetch_first) {
-            ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 72,
-                                                    1u << 0, wait, &len));
+      /* The fetch gets [0, 8) on slot 1 or [8, 16) on slot 2. */
+      const unsigned block = fetch_first ? 0 : 8;
+      for (unsigned s = 0; s < 2; ++s) {
+         const bool fetch = fetch_first == (s == 0);
+         agx_index coord =
+            agx_register(fetch ? 32 : (shared ? block + 4 : 56), AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_index dest = agx_register(64 + 8 * s, AGX_SIZE_32);
+         dest.channels_m1 = 3;
+         agx_instr *I;
+         if (fetch) {
+            const agx_index lod =
+               level ? agx_register(48, AGX_SIZE_16) : agx_immediate(0);
+            I = image ? agx_image_load_to(
+                           b, dest, coord, lod, agx_immediate(0),
+                           agx_immediate(s), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false,
+                           false, false)
+                      : agx_texture_load_to(
+                           b, dest, coord, lod, agx_immediate(0),
+                           agx_immediate(s), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false,
+                           false);
          } else {
-            ASSERT_TRUE(agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3C, block,
-                                                  32, 2, 1u << 0, true, false,
-                                                  wait, &len));
+            I = agx_texture_sample_to(
+               b, dest, coord, agx_immediate(agx_minifloat_encode(-0.5f)),
+               agx_immediate(0), agx_immediate(s), agx_immediate(s),
+               agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS, 0xf, false,
+               false, false, AGX_GATHER_NONE, false);
          }
-         EXPECT_EQ(std::search(code.begin(), code.end(), wait, wait + len) !=
-                      code.end(),
-                   shared);
+         I->mask = 0xf;
       }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers,
+                shared && (fetch_first || level));
+
+      uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+      if (fetch_first || level) {
+         ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 72,
+                                                 1u << 0, wait, &len));
+      } else {
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3C, block,
+                                               32, 2, 1u << 0, true, false,
+                                               wait, &len));
+      }
+      EXPECT_EQ(std::search(code.begin(), code.end(), wait, wait + len) !=
+                   code.end(),
+                shared);
    }
 }
 
