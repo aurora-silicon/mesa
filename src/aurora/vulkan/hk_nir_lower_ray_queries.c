@@ -388,12 +388,16 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_intersection_instance_sbt_index:
       return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), 0xFFFFFF);
    case nir_ray_query_value_intersection_object_ray_direction: {
+      if (!committed)
+         return rq_load_var(b, index, vars->trav.direction);
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       nir_def *wto_matrix[3];
       hk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
       return hk_mul_vec3_mat(b, rq_load_var(b, index, vars->direction), wto_matrix, false);
    }
    case nir_ray_query_value_intersection_object_ray_origin: {
+      if (!committed)
+         return rq_load_var(b, index, vars->trav.origin);
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       nir_def *wto_matrix[3];
       hk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
@@ -512,8 +516,6 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
    nir_variable *inv_dir =
       nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "inv_dir");
-   nir_store_var(b, inv_dir,
-                 hk_safe_inv_dir(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
 
    struct hk_ray_traversal_vars trav_vars = {
       .tmax = rq_deref_var(b, index, vars->closest.t),
@@ -549,6 +551,8 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 
    nir_push_if(b, rq_load_var(b, index, vars->incomplete));
    {
+      nir_store_var(b, inv_dir,
+                    hk_safe_inv_dir(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
       nir_def *incomplete = hk_build_ray_traversal(b, &args);
       rq_store_var(b, index, vars->incomplete,
                    nir_iand(b, rq_load_var(b, index, vars->incomplete), incomplete), 1);
