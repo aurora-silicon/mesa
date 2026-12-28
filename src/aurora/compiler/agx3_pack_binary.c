@@ -18768,7 +18768,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                ? 8
                : (((pub_staged_mask & 4u) || !agx_is_null(I->src[2])) ? 6 : 4);
             resources[active_coord_resource].halves = halves;
-            if (enc == AGX_ISA_ENCODING_AGX3C || array_pub)
+            if (enc == AGX_ISA_ENCODING_AGX3C || halves > 4)
                resources[active_coord_resource].alignment = 8;
             resources[active_coord_resource].fixed_base = UINT16_MAX;
             publication_values[I->imm] = active_coord_resource + 1;
@@ -19145,14 +19145,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 I->nr_srcs != (reg_layer_array ? 4 : (scalar ? 3 : 2)))
                AGX3_PACK_FAIL();
             const unsigned value = resource_count++;
+            const unsigned halves = array_pub
+               ? 8
+               : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6);
             publication_values[I->imm] = value + 1;
             resources[value] = (struct agx3_resource_value){
                .producer = k - 1,
-               .halves = array_pub
-                  ? 8
-                  : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6),
+               .halves = halves,
                .alignment =
-                  (enc == AGX_ISA_ENCODING_AGX3C || array_pub) ? 8 : 4,
+                  (enc == AGX_ISA_ENCODING_AGX3C || halves > 4) ? 8 : 4,
                .fixed_base = UINT16_MAX,
             };
             resource_last_use[value] = k - 1;
@@ -21332,7 +21333,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                            : 0;
                      if (c_relocatable) {
                         const unsigned alignment =
-                           c_m5_banked_2d_grad ? 16 : (inline_span >= 8 ? 8 : 4);
+                           c_m5_banked_2d_grad ? 16
+                           : (inline_span >= 8 ||
+                              (enc == AGX_ISA_ENCODING_AGX3B &&
+                               inline_span > 4)) ? 8 : 4;
                         const unsigned staging_limit =
                            c_m5_banked_2d_grad ? 64 : AGX3_STAGING_HALFS;
                         if (!agx3_staging_plan_above_reserved(
@@ -23135,7 +23139,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                } else if (relocatable_coordinates) {
                   assert(staged_sample);
                   const unsigned alignment =
-                     m5_banked_2d_grad ? 16 : (sample_span >= 8 ? 8 : 4);
+                     m5_banked_2d_grad ? 16
+                     : (sample_span >= 8 ||
+                        (enc == AGX_ISA_ENCODING_AGX3B &&
+                         sample_span > 4)) ? 8 : 4;
                   const unsigned staging_limit =
                      m5_banked_2d_grad ? 64 : AGX3_STAGING_HALFS;
                   if (!agx3_staging_plan_above_reserved(

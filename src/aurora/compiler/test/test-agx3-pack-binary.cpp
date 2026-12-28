@@ -8413,6 +8413,48 @@ TEST_F(AGX3PackBinary, ShadowPublishesXYForColour)
    }
 }
 
+/* On G15C a 2D comparison sample staged at half 4 returned wrong results, so
+ * its six halves start at an eight-half boundary. */
+TEST_F(AGX3PackBinary, Agx3bCompareStagingStartsAtEightHalves)
+{
+   for (bool published : {false, true}) {
+      SCOPED_TRACE(published);
+      memset(&key, 0, sizeof(key));
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15C);
+      key.fs.ignore_tib_dependencies = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      /* The colour sample still holds halves 0..3. */
+      m5_xy_sample(b, 40, AGX_GATHER_NONE);
+      if (published) {
+         agx_publish_texture_scalar_agx3(b, agx_register(10, AGX_SIZE_32),
+                                         agx_register(12, AGX_SIZE_32),
+                                         agx_register(14, AGX_SIZE_32), 1);
+      }
+      agx_instr *depth = m5_xy_sample(b, 32, AGX_GATHER_NONE);
+      depth->shadow = true;
+      depth->mask = 1;
+      depth->dest[0].channels_m1 = 0;
+      if (published) {
+         depth->src[0].type = AGX_INDEX_RESOURCE;
+         depth->src[0].value = 1;
+         depth->src[0].channels_m1 = 2;
+      } else {
+         depth->src[0].value = 16;
+         depth->src[5] = agx_register(14, AGX_SIZE_32);
+      }
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_tex_ops(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                      code.size());
+      ASSERT_EQ(ops.size(), 2u);
+      EXPECT_EQ(ops[0].coord, 0u);
+      EXPECT_EQ(ops[1].coord, 8u);
+   }
+}
+
 TEST_F(AGX3PackBinary, ScalarShadowPublicationKeepsReference)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
