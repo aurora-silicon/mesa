@@ -211,9 +211,6 @@ libagx_reset_compression_metadata(global uint64_t *metadata,
                           metadata_layer_stride_tl);
       metadata[index_tl] = tile_uncompressed;
    }
-
-   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE | CLK_IMAGE_MEM_FENCE,
-                          memory_order_acq_rel, memory_scope_device);
 }
 
 /*
@@ -590,17 +587,11 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
       }
    }
 
-   /* Complete all body stores across the tile before marking the tile
-    * uncompressed, then publish the metadata write at device scope. */
-   barrier(CLK_LOCAL_MEM_FENCE);
-   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel,
-                          memory_scope_device);
-
+   /* Every caller emits a dispatch-level CDM barrier / visibility flush after
+    * decompression (matching libagx_fast_clear and libagx_decompress_3d), so
+    * body and metadata stores publish together without per-tile device fences. */
    if (cl_local_id.x == 0)
       metadata[index_tl] = tile_uncompressed ^ (uint64_t)(fetched & zero);
-
-   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE | CLK_IMAGE_MEM_FENCE,
-                          memory_order_acq_rel, memory_scope_device);
 }
 
 /*
