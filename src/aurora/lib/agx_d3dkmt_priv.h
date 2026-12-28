@@ -408,7 +408,8 @@ int agx_d3dkmt_poll_cpu_fences(
 int agx_d3dkmt_wait_bridge_fences(
    struct agx_d3dkmt_winsys *ws, const agx_kmt_handle *kmt,
    const volatile uint64_t *const *current, const uint64_t *values,
-   uint32_t count, bool wait_any, uint32_t *first_signaled);
+   uint32_t count, bool wait_any, uint32_t timeout_ms,
+   uint32_t *first_signaled);
 
 int agx_d3dkmt_wait_cpu_event(
    struct agx_d3dkmt_winsys *ws, const agx_kmt_handle *kmt,
