@@ -3733,9 +3733,10 @@ unswitch_uniform_ifs(nir_function_impl *impl, const struct util_dynarray *loops)
 }
 
 bool
-agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
-                                unsigned max_instrs, unsigned *widest,
-                                bool rotate_main, bool shared_bounds)
+agx_nir_unroll_runtime_loops_tracked(nir_shader *shader, unsigned factor,
+                                     unsigned max_instrs, unsigned *widest,
+                                     bool rotate_main, bool shared_bounds,
+                                     bool *untracked_unroll)
 {
    bool any = false;
    assert(factor >= 2 && factor <= 16);
@@ -3764,6 +3765,8 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
          nir_index_ssa_defs(impl);
          util_dynarray_clear(&loops);
          collect_loops(&impl->body, &loops);
+         if (untracked_unroll)
+            *untracked_unroll = true;
          unswitched = true;
          any = true;
       }
@@ -3789,6 +3792,8 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
          nir_index_ssa_defs(impl);
          util_dynarray_clear(&loops);
          collect_loops(&impl->body, &loops);
+         if (untracked_unroll)
+            *untracked_unroll = true;
          unswitched = true;
          any = true;
       }
@@ -3811,6 +3816,8 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
                rec->loop->partially_unrolled = true;
          }
          if (peeled) {
+            if (untracked_unroll)
+               *untracked_unroll = true;
             nir_progress(true, impl, nir_metadata_none);
             nir_lower_reg_intrinsics_to_ssa_impl(impl);
             nir_metadata_require(impl,
@@ -3914,6 +3921,15 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
       }
    }
    return any;
+}
+
+bool
+agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
+                                unsigned max_instrs, unsigned *widest,
+                                bool rotate_main, bool shared_bounds)
+{
+   return agx_nir_unroll_runtime_loops_tracked(
+      shader, factor, max_instrs, widest, rotate_main, shared_bounds, NULL);
 }
 
 bool
