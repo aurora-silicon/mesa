@@ -1032,6 +1032,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
          goto fail_alloc;
       }
+      mem->alias_import = true;
       /* Win32 WSI swapchain blit-destination images (created with
        * WSI_IMAGE_CREATE_INFO_MESA and TRANSFER_DST-only pre-augmentation
        * usage) are exclusively GPU-written by WSI present blits and never
@@ -1377,7 +1378,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 #endif
 
-   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
+   if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+       mem->alias_fd || mem->alias_import)
       hk_alias_range_add(dev, &mem->alias_range, hk_device_memory_addr(mem),
                          mem->bo->size);
 

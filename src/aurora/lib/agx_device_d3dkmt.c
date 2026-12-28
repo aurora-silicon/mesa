@@ -180,11 +180,15 @@ static struct agx_d3dkmt_device_lease *agx_d3dkmt_device_leases;
  *
  * Lock hierarchy (strict one-way DAG):
  *   bo_cache.lock -> bo_map_lock -> vma_lock/arena->lock
- *     -> { ws->lock, ext->va_op_lock, ext->deferred_destroy_lock } (disjoint)
- *     -> g_pending_unmap_lock -> ext->va_life_lock (shared)
+ *     -> { ext->va_op_lock, ext->deferred_destroy_lock } (disjoint)
+ *     -> g_pending_unmap_lock -> ext->va_life_lock (shared) -> ws->lock
  *     -> { ws->explicit_dirty_lock, ws->sync_avail_lock } (pure leaf)
  *     -> bridge g_device_gate -> g_ctx_slot_lock[i] -> g_ctx_lock (pure leaf)
  *
+ * d3dkmt_wait_overlapping_unmaps() and d3dkmt_wait_foreign_pending_unmaps()
+ * hold ext->va_life_lock (shared) across d3dkmt_wait_fence_for() ->
+ * agx_d3dkmt_wait_bridge_fences() -> ws->lock, so ws->lock must never acquire
+ * ext->va_life_lock.
  * ext->va_op_lock serializes ws->va_context and ws->va_fence_next across
  * kernel D3DKMTUpdateGpuVirtualAddress syscalls without holding ws->lock.
  * Neither ext->deferred_destroy_lock nor g_pending_unmap_lock is ever held
@@ -646,6 +650,11 @@ agx_d3dkmt_wait_cpu_event(struct agx_d3dkmt_winsys *ws,
       return -1;
    }
 
+   if (agxw_bridge_is_sentinel(ws->device) && timeout_ms > 250u)
+      return agx_d3dkmt_wait_bridge_fences(ws, kmt, current, values, count,
+                                           wait_any, timeout_ms,
+                                           first_signaled);
+
    int slot = -1;
    HANDLE ev = NULL;
    simple_mtx_lock(&ws->lock);
@@ -734,8 +743,10 @@ static int
 agx_d3dkmt_poll_bridge_fences(struct agx_d3dkmt_winsys *ws,
                               const volatile uint64_t *const *current,
                               const uint64_t *values, uint32_t count,
-                              bool wait_any, uint32_t *first_signaled)
+                              bool wait_any, uint32_t timeout_ms,
+                              uint32_t *first_signaled)
 {
+   ULONGLONG start_ms = (timeout_ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
    for (;;) {
       simple_mtx_lock(&ws->lock);
       bool lost = ws->device_lost;
@@ -750,8 +761,25 @@ agx_d3dkmt_poll_bridge_fences(struct agx_d3dkmt_winsys *ws,
          errno = EIO;
          return -1;
       }
+      uint32_t slice = 250u;
+      if (timeout_ms != AGX_D3DKMT_INFINITE) {
+         ULONGLONG elapsed = GetTickCount64() - start_ms;
+         if (elapsed >= timeout_ms) {
+            enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+               current, values, count, wait_any, first_signaled);
+            if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+               MemoryBarrier();
+               return 0;
+            }
+            errno = ETIME;
+            return -1;
+         }
+         uint32_t rem = (uint32_t)(timeout_ms - elapsed);
+         if (rem < slice)
+            slice = rem;
+      }
       if (agx_d3dkmt_poll_cpu_fences(current, values, count, wait_any,
-                                     250u, first_signaled) == 0)
+                                     slice, first_signaled) == 0)
          return 0;
       if (errno != ETIME)
          return -1;
@@ -763,8 +791,10 @@ agx_d3dkmt_wait_bridge_fences(struct agx_d3dkmt_winsys *ws,
                               const agx_kmt_handle *kmt,
                               const volatile uint64_t *const *current,
                               const uint64_t *values, uint32_t count,
-                              bool wait_any, uint32_t *first_signaled)
+                              bool wait_any, uint32_t timeout_ms,
+                              uint32_t *first_signaled)
 {
+   ULONGLONG start_ms = (timeout_ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
    int slot = -1;
    HANDLE ev = NULL;
    simple_mtx_lock(&ws->lock);
@@ -812,7 +842,8 @@ agx_d3dkmt_wait_bridge_fences(struct agx_d3dkmt_winsys *ws,
 
    if (slot < 0)
       return agx_d3dkmt_poll_bridge_fences(ws, current, values, count,
-                                           wait_any, first_signaled);
+                                           wait_any, timeout_ms,
+                                           first_signaled);
 
    struct agx_kmt_waitsyncfromcpu wait = {
       .hDevice = ws->device,
@@ -831,12 +862,36 @@ agx_d3dkmt_wait_bridge_fences(struct agx_d3dkmt_winsys *ws,
       simple_mtx_unlock(&ws->lock);
       if ((uint32_t)st == 0xC00000BBu || (uint32_t)st == 0xC000000Du)
          return agx_d3dkmt_poll_bridge_fences(ws, current, values, count,
-                                              wait_any, first_signaled);
+                                              wait_any, timeout_ms,
+                                              first_signaled);
       return agx_d3dkmt_fail(st);
    }
 
    for (;;) {
-      DWORD wr = WaitForSingleObject(ev, 250u);
+      DWORD slice = 250u;
+      if (timeout_ms != AGX_D3DKMT_INFINITE) {
+         ULONGLONG elapsed = GetTickCount64() - start_ms;
+         if (elapsed >= timeout_ms) {
+            simple_mtx_lock(&ws->lock);
+            ws->wait_events[slot].in_use = false;
+            ws->wait_events[slot].timed_out = true;
+            simple_mtx_unlock(&ws->lock);
+
+            enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+               current, values, count, wait_any, first_signaled);
+            if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+               MemoryBarrier();
+               return 0;
+            }
+            errno = ETIME;
+            return -1;
+         }
+         DWORD rem = (DWORD)(timeout_ms - elapsed);
+         if (rem < slice)
+            slice = rem;
+      }
+
+      DWORD wr = WaitForSingleObject(ev, slice);
       if (wr == WAIT_OBJECT_0) {
          simple_mtx_lock(&ws->lock);
          ws->wait_events[slot].in_use = false;
@@ -948,7 +1003,7 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
 
    if (agxw_bridge_is_sentinel(ws->device))
       return agx_d3dkmt_wait_bridge_fences(ws, handles, current, values,
-                                           1, true, NULL);
+                                           1, true, AGX_D3DKMT_INFINITE, NULL);
 
    struct agx_kmt_waitsyncfromcpu wait = {
       .hDevice = ws->device,
