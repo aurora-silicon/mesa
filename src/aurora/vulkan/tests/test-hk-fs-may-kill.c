@@ -8399,10 +8399,132 @@ check_subrect_depth_clear(enum agx_chip chip)
    free(instance);
 }
 
+static void
+check_salvage_viable_prefilter(void)
+{
+   struct hk_device_memory mem = {
+      .cover_private = true,
+   };
+   const uint32_t buf_size = 256u * 1024u;
+   struct hk_cover_shadow *s = calloc(1, sizeof(*s) + buf_size);
+   CHECK(s != NULL);
+   s->size = buf_size;
+   s->ready = true;
+   s->dst_flags = HK_COVER_DST_VB;
+
+   /* Fill with ordinary non-quad mesh floats (positions/normals/UVs). */
+   uint32_t rng = 0x12345678u;
+   for (uint32_t off = 0; off < buf_size; off += 4) {
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      float f = ((float)(rng & 0xfffffu) / 65536.0f) - 8.0f;
+      memcpy(s->data + off, &f, 4);
+   }
+
+   /* Plant 5 supported shapes across all counts {3,4,6} and planes XY/XZ/YZ. */
+   const float q4_xy[4][4] = {
+      {-1.0f, -1.0f, 0.25f, 1.0f},
+      { 1.0f, -1.0f, 0.35f, 1.0f},
+      {-1.0f,  1.0f, 0.45f, 1.0f},
+      { 1.0f,  1.0f, 0.55f, 1.0f},
+   };
+   memcpy(s->data + 4096, q4_xy, sizeof(q4_xy));
+
+   const float q6_xz[6][5] = {
+      {0.0f, 0.1f, 0.0f, 0.0f, 1.0f},
+      {1.0f, 0.2f, 0.0f, 1.0f, 1.0f},
+      {0.0f, 0.3f, 1.0f, 0.0f, 0.0f},
+      {0.0f, 0.4f, 1.0f, 0.0f, 0.0f},
+      {1.0f, 0.5f, 0.0f, 1.0f, 1.0f},
+      {1.0f, 0.6f, 1.0f, 1.0f, 0.0f},
+   };
+   memcpy(s->data + 65536, q6_xz, sizeof(q6_xz));
+
+   const float t3_yz[3][3] = {
+      {0.5f, -1.0f, -1.0f},
+      {0.5f,  3.0f, -1.0f},
+      {0.5f, -1.0f,  3.0f},
+   };
+   memcpy(s->data + 131072, t3_yz, sizeof(t3_yz));
+
+   const float q4_s8[4][2] = {
+      {-0.0f, 0.0f},
+      { 1.0f, 0.0f},
+      { 0.0f, 1.0f},
+      { 1.0f, 1.0f},
+   };
+   memcpy(s->data + 200000, q4_s8, sizeof(q4_s8));
+
+   const float q6_s32[6][8] = {
+      {-1.0f, -1.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f},
+      { 1.0f, -1.0f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f},
+      {-1.0f,  1.0f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f},
+      {-1.0f,  1.0f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f},
+      { 1.0f, -1.0f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f},
+      { 1.0f,  1.0f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f},
+   };
+   memcpy(s->data + 245760, q6_s32, sizeof(q6_s32));
+
+   struct hk_cover_salvage_buf out;
+   hk_cover_salvage_scan_locked(&mem, s, 0, 0, &out);
+   CHECK(out.count == 5);
+   CHECK(out.slices[0].offset == 4096 && out.slices[0].size == 64);
+   CHECK(out.slices[1].offset == 65536 && out.slices[1].size == 120);
+   CHECK(out.slices[2].offset == 131072 && out.slices[2].size == 36);
+   CHECK(out.slices[3].offset == 200000 && out.slices[3].size == 32);
+   CHECK(out.slices[4].offset == 245760 && out.slices[4].size == 192);
+   free(s);
+
+   /* Cover remaining strides (24, 28) and confirm NaN is never marked viable. */
+   const uint32_t small_size = 1024;
+   struct hk_cover_shadow *s2 = calloc(1, sizeof(*s2) + small_size);
+   CHECK(s2 != NULL);
+   s2->size = small_size;
+   s2->ready = true;
+   s2->dst_flags = HK_COVER_DST_VB;
+   for (uint32_t off = 0; off < small_size; off += 4) {
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      float f = ((float)(rng & 0xfffffu) / 65536.0f) - 8.0f;
+      memcpy(s2->data + off, &f, 4);
+   }
+   const float q4_s24[4][6] = {
+      {0.0f, 0.0f, 0.1f, 0.2f, 0.3f, 0.4f},
+      {1.0f, 0.0f, 0.2f, 0.3f, 0.4f, 0.5f},
+      {0.0f, 1.0f, 0.3f, 0.4f, 0.5f, 0.6f},
+      {1.0f, 1.0f, 0.4f, 0.5f, 0.6f, 0.7f},
+   };
+   const float q4_s28[4][7] = {
+      {-1.0f, -1.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f},
+      { 1.0f, -1.0f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f},
+      {-1.0f,  1.0f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f},
+      { 1.0f,  1.0f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f},
+   };
+   memcpy(s2->data + 128, q4_s24, sizeof(q4_s24));
+   memcpy(s2->data + 512, q4_s28, sizeof(q4_s28));
+   hk_cover_salvage_scan_locked(&mem, s2, 0, 0, &out);
+   CHECK(out.count == 2);
+   CHECK(out.slices[0].offset == 128 && out.slices[0].size == 96);
+   CHECK(out.slices[1].offset == 512 && out.slices[1].size == 112);
+
+   static const uint8_t strides[] = {12, 16, 20, 24, 28, 32, 8};
+   const float nan_q[3][3] = {
+      {0.0f, 0.0f, 0.0f},
+      {1.0f, 0.0f, 0.0f},
+      {NAN,  1.0f, 0.0f},
+   };
+   CHECK(hk_cover_salvage_viable((const uint8_t *)nan_q, sizeof(nan_q), strides,
+                                 ARRAY_SIZE(strides), true, true, true) == 0);
+   free(s2);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   check_salvage_viable_prefilter();
    check_abs_product();
    check_position_control_flow();
    check_subrect_depth_helpers();

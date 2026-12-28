@@ -648,6 +648,36 @@ struct hk_cover_salvage_buf {
    struct hk_cover_salvage_slice slices[HK_COVER_SALVAGE_MAX];
 };
 
+/* The first three vertices of a supported quad or triangle are three different
+ * corners of a rectangle, so on each axis they have exactly two values.
+ * Return one bit per stride that can still match.  This never rejects a real
+ * quad or triangle.
+ */
+static inline uint32_t
+hk_cover_salvage_viable(const uint8_t *data, uint32_t avail,
+                        const uint8_t *strides, unsigned stride_count,
+                        bool xy, bool xz, bool yz)
+{
+   uint32_t viable = 0;
+   for (unsigned si = 0; si < stride_count; ++si) {
+      const uint32_t stride = strides[si];
+      if (3 * stride > avail)
+         continue;
+      const unsigned comps = stride >= 12 ? 3 : 2;
+      float v[3][3];
+      for (unsigned i = 0; i < 3; ++i)
+         memcpy(v[i], data + (size_t)i * stride, comps * 4);
+      bool two[3] = {false, false, false};
+      for (unsigned c = 0; c < comps; ++c)
+         two[c] = (v[0][c] == v[1][c]) + (v[0][c] == v[2][c]) +
+                     (v[1][c] == v[2][c]) == 1;
+      viable |= (uint32_t)((xy && two[0] && two[1]) ||
+                           (xz && two[0] && two[2]) ||
+                           (yz && two[1] && two[2])) << si;
+   }
+   return viable;
+}
+
 static inline void
 hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
                              const struct hk_cover_shadow *s,
@@ -691,10 +721,17 @@ hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
       const bool ok2 = has_u2 && hk_cover_f32_quad_prefilter(u2);
       if ((unsigned)ok0 + (unsigned)ok1 + (unsigned)ok2 < 2)
          continue;
+      const uint32_t viable = hk_cover_salvage_viable(
+         s->data + pos, s->size - pos, strides, ARRAY_SIZE(strides),
+         ok0 && ok1, ok0 && ok2, ok1 && ok2);
+      if (!viable)
+         continue;
       uint32_t matched_span = 0;
       for (unsigned ci = 0; ci < ARRAY_SIZE(counts) && !matched_span; ++ci) {
          const unsigned c = counts[ci];
          for (unsigned si = 0; si < ARRAY_SIZE(strides); ++si) {
+            if (!(viable & (1u << si)))
+               continue;
             const uint32_t stride = strides[si];
             const uint32_t span = c * stride;
             if (span > HK_COVER_SMALL_COPY_MAX || span > s->size - pos)
