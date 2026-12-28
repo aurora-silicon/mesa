@@ -3771,6 +3771,16 @@ hk_sync_poison_mem_buf_va_binds_locked(struct hk_device_memory *mem)
    return aliased;
 }
 
+static inline bool
+hk_mem_is_shared_or_host(const struct hk_device_memory *mem)
+{
+   return mem->alias_import || mem->alias_fd || mem->host_alias_tracked ||
+          mem->vk.export_handle_types != 0 ||
+          mem->vk.import_handle_type != 0 || mem->vk.host_ptr != NULL ||
+          (mem->bo && (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                                         AGX_BO_HOST_PTR)));
+}
+
 void
 hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                         struct hk_device_memory *mem)
@@ -3790,9 +3800,20 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    bool bumped = false;
    bool poison_all = false;
    bool cross_type = false;
+   bool buf_img_alias = false;
+   if (!image->swapchain_memory) {
+      mem->has_any_image_bind = true;
+      if (hk_mem_is_shared_or_host(mem)) {
+         dev->had_shared_img_bind = true;
+         if (dev->had_shared_buf_bind)
+            buf_img_alias = true;
+      }
+   }
    if (!eligible) {
       if (mem_has_multi_dims || img_dim != HK_IMG_DIM_2D)
          cross_type = true;
+      if (!image->swapchain_memory && mem->has_any_buffer_bind)
+         buf_img_alias = true;
       if (!mem->image_va_binds_all_aliased) {
          bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
          poison_all = true;
@@ -3844,6 +3865,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
             }
          }
       }
+      if (buf_overlaps)
+         buf_img_alias = true;
       image->va_bind_lo = lo;
       image->va_bind_hi = hi;
       image->va_bind_mem = mem;
@@ -3859,6 +3882,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
 
    if (cross_type)
       __atomic_store_n(&dev->had_cross_type_image_alias, 1, __ATOMIC_RELEASE);
+   if (buf_img_alias)
+      __atomic_store_n(&dev->had_buf_img_va_alias, 1, __ATOMIC_RELEASE);
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
@@ -3891,7 +3916,16 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    bool buf_aliased = false;
    bool poison_all = false;
    bool poison_buf_all = false;
+   bool buf_img_alias = false;
+   mem->has_any_buffer_bind = true;
+   if (hk_mem_is_shared_or_host(mem)) {
+      dev->had_shared_buf_bind = true;
+      if (dev->had_shared_img_bind)
+         buf_img_alias = true;
+   }
    if (!eligible) {
+      if (mem->has_any_image_bind)
+         buf_img_alias = true;
       if (!mem->image_va_binds_all_aliased) {
          bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
          poison_all = true;
@@ -3904,6 +3938,8 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    } else if (mem->image_va_binds_all_aliased) {
       /* Buffer is not inserted into buffer_va_binds once image_va_binds is
        * poisoned: fall back to memory-wide buffer aliasing for tracked images. */
+      if (mem->has_any_image_bind)
+         buf_img_alias = true;
       if (!mem->buf_va_binds_all_aliased) {
          buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
          poison_buf_all = true;
@@ -3914,6 +3950,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       uinterval_tree_foreach(struct hk_image, img, units, &mem->image_va_binds,
                              va_bind_node) {
          if (img->va_bind_lo < hi && lo < img->va_bind_hi) {
+            buf_img_alias = true;
             if (!__atomic_load_n(&img->has_va_alias, __ATOMIC_RELAXED)) {
                __atomic_store_n(&img->has_va_alias, 1, __ATOMIC_RELAXED);
                bumped = true;
@@ -3937,6 +3974,8 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       p_atomic_set(&mem->has_buffer_va_binds, true);
    }
 
+   if (buf_img_alias)
+      __atomic_store_n(&dev->had_buf_img_va_alias, 1, __ATOMIC_RELEASE);
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
@@ -3975,10 +4014,7 @@ hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
                                     struct hk_device_memory *mem,
                                     bool poison_buf)
 {
-   if (!dev || !mem ||
-       (__atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE) &&
-        (!poison_buf ||
-         __atomic_load_n(&mem->buf_va_binds_all_aliased, __ATOMIC_ACQUIRE))))
+   if (!dev || !mem)
       return;
 
    simple_mtx_lock(&dev->image_va_binds_lock);
@@ -3986,6 +4022,26 @@ hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
    bool buf_aliased = false;
    bool poison_all = false;
    bool poison_buf_all = false;
+   bool buf_img_alias = false;
+   if (poison_buf) {
+      mem->has_any_buffer_bind = true;
+      if (hk_mem_is_shared_or_host(mem)) {
+         dev->had_shared_buf_bind = true;
+         if (dev->had_shared_img_bind)
+            buf_img_alias = true;
+      }
+      if (mem->has_any_image_bind)
+         buf_img_alias = true;
+   } else {
+      mem->has_any_image_bind = true;
+      if (hk_mem_is_shared_or_host(mem)) {
+         dev->had_shared_img_bind = true;
+         if (dev->had_shared_buf_bind)
+            buf_img_alias = true;
+      }
+      if (mem->has_any_buffer_bind)
+         buf_img_alias = true;
+   }
    if (!mem->image_va_binds_all_aliased) {
       bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
       poison_all = true;
@@ -3994,6 +4050,8 @@ hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
       buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
       poison_buf_all = true;
    }
+   if (buf_img_alias)
+      __atomic_store_n(&dev->had_buf_img_va_alias, 1, __ATOMIC_RELEASE);
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
@@ -6870,14 +6928,25 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->sync.heap_reset_only = heap_reset_only;
    cs->sync.kind = heap_reset_only ? 0 : stream_kind(cmd, slot, compute);
    if (!compute &&
-       (!st->in_pass || cmd->in_meta || (cs->sync.kind & HK_SYNC_XFER)))
+       (!st->in_pass || cmd->in_meta || (cs->sync.kind & HK_SYNC_XFER))) {
       cs->sync.has_fs = true;
+      cs->sync.fs_reads_buffers = true;
+   } else if (!compute &&
+              (cmd->state.fs2cs.in_secondary_exec ||
+               ((cmd->state.gfx.render.flags &
+                 VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) &&
+                !(cmd->state.gfx.render.flags &
+                  VK_RENDERING_CONTENTS_INLINE_BIT_KHR)))) {
+      cs->sync.fs_reads_buffers = true;
+   }
    if (compute && (st->brl_transition_active ||
                    (cs->sync.kind & (HK_SYNC_XFER | HK_SYNC_GFX)) ||
                    slot == &cmd->current_cs.pre_gfx ||
                    slot == &cmd->current_cs.post_gfx)) {
       cs->sync.reads_images = true;
       cs->sync.writes_images = true;
+      cs->sync.cdm_read_img_bloom = UINT64_MAX;
+      cs->sync.cdm_write_img_bloom = UINT64_MAX;
    }
    if (compute && (cs->sync.kind & HK_SYNC_XFER)) {
       if (cmd->sync.xfer_depth && !cmd->sync.brl_transition_active &&
@@ -8696,6 +8765,8 @@ hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       it->sync.cdm_img_access_cmds = 0;
       it->sync.reads_images = true;
       it->sync.writes_images = true;
+      it->sync.cdm_read_img_bloom = UINT64_MAX;
+      it->sync.cdm_write_img_bloom = UINT64_MAX;
       if (it == last)
          break;
    }
@@ -8914,6 +8985,8 @@ hk_sync_replace_render_into_cs_ex(struct hk_cmd_buffer *cmd,
    cs->sync.cdm_img_access_cmds = 0;
    cs->sync.reads_images = true;
    cs->sync.writes_images = true;
+   cs->sync.cdm_read_img_bloom = UINT64_MAX;
+   cs->sync.cdm_write_img_bloom = UINT64_MAX;
    take_skip_fallback(cmd, cs, from);
 
    hk_sync_pass_footprints_done(cmd);
@@ -8964,6 +9037,8 @@ hk_sync_flushed_fill_subresource(struct hk_cmd_buffer *cmd,
       it->sync.cdm_img_access_cmds = 0;
       it->sync.reads_images = true;
       it->sync.writes_images = true;
+      it->sync.cdm_read_img_bloom = UINT64_MAX;
+      it->sync.cdm_write_img_bloom = UINT64_MAX;
       if (it == last)
          break;
    }
@@ -9021,8 +9096,17 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    into->sync.kind = hk_sync_with_xfer_mem(into->sync.kind | from->sync.kind,
                                            into->type == HK_CS_VDM);
    into->sync.has_fs |= from->sync.has_fs;
+   into->sync.fs_reads_buffers |= from->sync.fs_reads_buffers;
+   const uint64_t merged_cdm_r =
+      hk_sync_cdm_eff_read_img_bloom(&into->sync) |
+      hk_sync_cdm_eff_read_img_bloom(&from->sync);
+   const uint64_t merged_cdm_w =
+      hk_sync_cdm_eff_write_img_bloom(&into->sync) |
+      hk_sync_cdm_eff_write_img_bloom(&from->sync);
    into->sync.reads_images |= from->sync.reads_images;
    into->sync.writes_images |= from->sync.writes_images;
+   into->sync.cdm_read_img_bloom = merged_cdm_r;
+   into->sync.cdm_write_img_bloom = merged_cdm_w;
    if (sq == HK_SYNC_CDM)
       dep_max(&into->sync.dep_cdm_vdm_ta, &from->sync.dep_cdm_vdm_ta);
    /* A pure ring-heap-slot reset that takes in other work, such as the query
@@ -11657,6 +11741,7 @@ hk_sync_fold_resolve_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->sync.att_img_dims |= hk_image_type_att_dims(dst_image->vk.image_type);
    cs->sync.att_bloom |= dst_bloom;
    cs->sync.has_fs = true;
+   cs->sync.fs_reads_buffers = true;
    if (cs->sync.atts_exact &&
        !hk_sync_att_list_add(&cs->sync.written_atts, dst_image, level, layer,
                              layer + 1, HK_SYNC_ATT_COLOR))
@@ -12802,11 +12887,29 @@ sync_encode_abs_dep(uint64_t base, uint64_t ord, uint16_t *barrier,
    }
 }
 
+struct sync_submit_vdm_ta_info {
+   uint64_t att_bloom;
+   uint64_t read_img_bloom;
+   bool ta_demote_safe;
+   bool has_fs;
+};
+
+static inline uint64_t
+vdm_stream_eff_att_bloom(const struct hk_cs *cs, uint16_t kind,
+                         bool alias_stale)
+{
+   if ((kind & HK_SYNC_GFX_MEM) || alias_stale)
+      return UINT64_MAX;
+   if (cs->sync.written_atts.count > 0 && cs->sync.att_bloom == 0)
+      return UINT64_MAX;
+   return cs->sync.att_bloom;
+}
+
 static inline bool
 vdm_stream_ta_demote_safe(const struct hk_cs *cs, uint16_t kind,
                           bool alias_stale)
 {
-   return cs && cs->type == HK_CS_VDM && !cs->sync.has_fs &&
+   return cs && cs->type == HK_CS_VDM && !cs->sync.fs_reads_buffers &&
           !(kind & HK_SYNC_GFX_MEM) && !cs->sync.alias_image_render &&
           !alias_stale && !cs->sync.brl_transition &&
           render_written_exact(&cs->sync, kind) && !cs->fused_copy &&
@@ -12822,38 +12925,81 @@ vdm_stream_ta_demote_safe(const struct hk_cs *cs, uint16_t kind,
 static inline bool
 cdm_stream_ta_demote_eligible(const struct hk_cs *cs, uint16_t kind,
                               bool alias_mem_stale, bool alias_att_bloom_stale,
-                              bool linear_alias_live)
+                              bool linear_alias_live,
+                              uint64_t *cdm_read_bloom_out,
+                              uint64_t *cdm_write_bloom_out)
 {
-   return cs && cs->type == HK_CS_CDM &&
-          (kind & HK_SYNC_COMPUTE) != 0 &&
-          (kind & ~(HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM |
-                    HK_SYNC_GFX_INDIRECT)) == 0 &&
-          !cs->sync.reads_images && !cs->sync.writes_images &&
-          !cs->sync.brl_transition && !cs->sync.heap_reset_only &&
-          !hk_sync_heap_slots(&cs->sync) &&
-          !cs->render_pack_compute_internal && !cs->imm_writes.size &&
-          !cs->query_access && !cs->query_access_untracked &&
-          !cs->query_access_ranges.size && !cs->imm_write_query_ranges.size &&
-          !cs->imm_write_query_untracked && !cs->g17p_timestamp_query &&
-          !cs->has_host_flush && !cs->query_reset_pending &&
-          !cs->host_qcopies.size && !cs->oq_pending_count &&
-          !cs->oq_stamps.size && !cs->timestamp.start.handle &&
-          !cs->timestamp.end.handle && !cs->timestamp.vtx_end.handle &&
-          hk_cs_end_alias_count(cs) == 0 && !alias_mem_stale &&
-          !alias_att_bloom_stale && !linear_alias_live;
+   if (!cs || cs->type != HK_CS_CDM ||
+       (kind & HK_SYNC_COMPUTE) == 0 ||
+       (kind & ~(HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM |
+                 HK_SYNC_GFX_INDIRECT)) != 0 ||
+       cs->sync.brl_transition || cs->sync.heap_reset_only ||
+       hk_sync_heap_slots(&cs->sync) ||
+       cs->render_pack_compute_internal || cs->imm_writes.size ||
+       cs->query_access || cs->query_access_untracked ||
+       cs->query_access_ranges.size || cs->imm_write_query_ranges.size ||
+       cs->imm_write_query_untracked || cs->g17p_timestamp_query ||
+       cs->has_host_flush || cs->query_reset_pending ||
+       cs->host_qcopies.size || cs->oq_pending_count ||
+       cs->oq_stamps.size || cs->timestamp.start.handle ||
+       cs->timestamp.end.handle || cs->timestamp.vtx_end.handle ||
+       hk_cs_end_alias_count(cs) != 0 || alias_mem_stale ||
+       alias_att_bloom_stale || linear_alias_live)
+      return false;
+
+   const uint64_t eff_read = hk_sync_cdm_eff_read_img_bloom(&cs->sync);
+   const uint64_t eff_write = hk_sync_cdm_eff_write_img_bloom(&cs->sync);
+   if (eff_read == UINT64_MAX || eff_write == UINT64_MAX)
+      return false;
+
+   *cdm_read_bloom_out = eff_read;
+   *cdm_write_bloom_out = eff_write;
+   return true;
+}
+
+static inline bool
+vdm_ta_demote_matches(bool ta_demote_safe, bool has_fs, uint64_t att_bloom,
+                      uint64_t read_img_bloom, uint64_t cdm_read_bloom,
+                      uint64_t cdm_write_bloom, bool buf_img_va_alias_live)
+{
+   if (!ta_demote_safe)
+      return false;
+   if (buf_img_va_alias_live &&
+       (has_fs || att_bloom != 0 || read_img_bloom != 0))
+      return false;
+   /* RAW / WAW / WAR against the render's attachments (color, depth, stencil,
+    * resolve — including read-only attachments). */
+   if (((cdm_read_bloom | cdm_write_bloom) & att_bloom) != 0)
+      return false;
+   /* WAR against images sampled by the render's fragment stage: a compute
+    * stream writing any image overlapping read_img_bloom (including UINT64_MAX
+    * from UAB bindless sets) must wait for 3D completion; buffer-only and
+    * read-only-image compute streams (cdm_write_bloom == 0) have zero WAR
+    * against FS texture reads. */
+   if ((cdm_write_bloom & read_img_bloom) != 0)
+      return false;
+   return true;
 }
 
 static bool
 vdm_ord_ta_demote_safe(const struct hk_sync_queue *q,
                        const struct util_dynarray *submit_vdm_safe,
-                       uint64_t vdm_base, uint64_t ord)
+                       uint64_t vdm_base, uint64_t ord,
+                       uint64_t cdm_read_bloom, uint64_t cdm_write_bloom,
+                       bool buf_img_va_alias_live)
 {
    if (ord > vdm_base) {
       const uint64_t idx = ord - vdm_base;
-      if (!idx || idx > util_dynarray_num_elements(submit_vdm_safe, uint8_t))
+      if (!idx ||
+          idx > util_dynarray_num_elements(submit_vdm_safe,
+                                           struct sync_submit_vdm_ta_info))
          return false;
-      return (*util_dynarray_element(submit_vdm_safe, uint8_t,
-                                     (unsigned)(idx - 1))) != 0;
+      const struct sync_submit_vdm_ta_info *info = util_dynarray_element(
+         submit_vdm_safe, struct sync_submit_vdm_ta_info, (unsigned)(idx - 1));
+      return vdm_ta_demote_matches(
+         info->ta_demote_safe, info->has_fs, info->att_bloom,
+         info->read_img_bloom, cdm_read_bloom, cdm_write_bloom,
+         buf_img_va_alias_live);
    }
    if (ord <= q->recent_vdm_att_evicted)
       return false;
@@ -12861,7 +13007,9 @@ vdm_ord_ta_demote_safe(const struct hk_sync_queue *q,
    for (uint32_t j = 0; j < n; ++j) {
       const struct hk_sync_vdm_att *e = &q->recent_vdm_att[j];
       if (e->ordinal == ord)
-         return e->ta_demote_safe;
+         return vdm_ta_demote_matches(
+            e->ta_demote_safe, e->has_fs, e->att_bloom, e->read_img_bloom,
+            cdm_read_bloom, cdm_write_bloom, buf_img_va_alias_live);
    }
    return false;
 }
@@ -12881,8 +13029,7 @@ vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal,
    const bool exact = !alias_stale && render_written_exact(&cs->sync, kind);
    memset(slot, 0, sizeof(*slot));
    slot->ordinal = ordinal;
-   slot->att_bloom =
-      (mem_writer || alias_stale) ? UINT64_MAX : cs->sync.att_bloom;
+   slot->att_bloom = vdm_stream_eff_att_bloom(cs, kind, alias_stale);
    slot->read_img_bloom = cs->sync.read_img_bloom;
    slot->att_img_dims =
       (mem_writer || alias_stale) ? HK_IMG_DIM_ALL : cs->sync.att_img_dims;
@@ -14068,6 +14215,14 @@ resolve_submit_general(struct hk_queue *queue,
           cmd->sync.alias_att_bloom_gen !=
              __atomic_load_n(&cmd_dev->image_va_alias_gen, __ATOMIC_ACQUIRE));
       const bool linear_alias_live = !hk_sync_no_linear_image_alias(cmd_dev);
+      const bool linear_alias_live_submit =
+         !cmd_dev ||
+         (cmd_dev->host_alias.dynamic
+             ? p_atomic_read(&cmd_dev->live_linear_image_buffer_aliases) != 0
+             : p_atomic_read(&cmd_dev->had_linear_shader_image) != 0);
+      const bool buf_img_va_alias_live =
+         !cmd_dev ||
+         __atomic_load_n(&cmd_dev->had_buf_img_va_alias, __ATOMIC_ACQUIRE) != 0;
       const bool cross_type_img_alias =
          !hk_sync_no_cross_type_image_alias(cmd_dev);
       const bool live_3d_2d_compat =
@@ -14155,12 +14310,15 @@ resolve_submit_general(struct hk_queue *queue,
          const uint16_t carry = hk_sync_stream_carry(&cs->sync, kind);
          const bool is_cdm = cs->type == HK_CS_CDM;
          if (!is_cdm) {
-            const uint8_t safe =
-               vdm_stream_ta_demote_safe(
-                  cs, kind, alias_mem_stale || alias_att_bloom_stale)
-                  ? 1u
-                  : 0u;
-            util_dynarray_append(&submit_vdm_safe, safe);
+            const bool alias_stale = alias_mem_stale || alias_att_bloom_stale;
+            const struct sync_submit_vdm_ta_info info = {
+               .att_bloom = vdm_stream_eff_att_bloom(cs, kind, alias_stale),
+               .read_img_bloom = cs->sync.read_img_bloom,
+               .ta_demote_safe =
+                  vdm_stream_ta_demote_safe(cs, kind, alias_stale),
+               .has_fs = cs->sync.has_fs,
+            };
+            util_dynarray_append(&submit_vdm_safe, info);
          }
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             /* Safety net: a wait on a stream positioned after
@@ -14242,10 +14400,13 @@ resolve_submit_general(struct hk_queue *queue,
                            fs_abs = MAX2(fs_abs, ta_abs);
                            ta_abs = fs_abs;
                         } else {
+                           uint64_t cdm_read_bloom = 0, cdm_write_bloom = 0;
                            if (fs_abs > 0 &&
                                cdm_stream_ta_demote_eligible(
                                   cs, kind, alias_mem_stale,
-                                  alias_att_bloom_stale, linear_alias_live)) {
+                                  alias_att_bloom_stale,
+                                  linear_alias_live_submit, &cdm_read_bloom,
+                                  &cdm_write_bloom)) {
                               const uint64_t floor_ord = MAX2(
                                  queue->sync.retired_ord[HK_SYNC_VDM],
                                  queue->sync.wait_floor[HK_SYNC_VDM]);
@@ -14253,7 +14414,9 @@ resolve_submit_general(struct hk_queue *queue,
                               while (cur > floor_ord) {
                                  if (!vdm_ord_ta_demote_safe(
                                         &queue->sync, &submit_vdm_safe,
-                                        vdm_base_submit, cur))
+                                        vdm_base_submit, cur, cdm_read_bloom,
+                                        cdm_write_bloom,
+                                        buf_img_va_alias_live))
                                     break;
                                  ta_abs = MAX2(ta_abs, cur);
                                  cur--;

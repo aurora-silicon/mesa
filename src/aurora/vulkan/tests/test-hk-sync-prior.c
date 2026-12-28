@@ -22700,17 +22700,28 @@ new_ta_queue(bool exact, bool ta_barriers)
 }
 
 static struct hk_cs *
-add_render_ta(struct hk_cmd_buffer *c, bool has_fs, bool atts_exact,
-              bool gfx_mem)
+add_render_ta_ex(struct hk_cmd_buffer *c, bool has_fs, bool fs_reads_buffers,
+                 bool atts_exact, bool gfx_mem, uint64_t att_bloom,
+                 uint64_t read_img_bloom)
 {
    hk_sync_begin_rendering(c, false);
    c->state.gfx.render.sync_atts_exact = atts_exact;
+   c->state.gfx.render.att_bloom = att_bloom;
    struct hk_cs *r = add(c, false);
    r->sync.has_fs = has_fs;
+   r->sync.fs_reads_buffers = fs_reads_buffers;
+   r->sync.read_img_bloom = read_img_bloom;
    if (gfx_mem)
       hk_sync_note_memory_write(c, r);
    hk_sync_end_rendering(c, false);
    return r;
+}
+
+static struct hk_cs *
+add_render_ta(struct hk_cmd_buffer *c, bool has_fs, bool atts_exact,
+              bool gfx_mem)
+{
+   return add_render_ta_ex(c, has_fs, has_fs, atts_exact, gfx_mem, 0, 0);
 }
 
 static void
@@ -23195,6 +23206,554 @@ test_compute_ta_barriers(void)
            c2c->sync.resolved.ta_split &&
            c2c->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
            c2c->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* 9. Case (b) !fs_reads_buffers generalization (alpha-test FS cascades). */
+   {
+      /* 8a. Intra-submit: R1 (buffer-reading FS) + R2 (alpha-test FS with UAB
+       * bindless read_img_bloom == UINT64_MAX) -> buffer-only CDM demotes R2
+       * while keeping R1 on FS. */
+      struct hk_queue *q = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      add_render_ta_ex(cb, true, true, true, false, 0x01, 0x02);
+      add_render_ta_ex(cb, true, false, true, false, 0x10, UINT64_MAX);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      T("Case (b) alpha-test UAB FS demotes R2 while keeping R1 on FS",
+        submit(q, cb) && c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2 &&
+           c1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      /* 8b. Single alpha-test FS cascade demotes fully to TA-only. */
+      struct hk_queue *q1 = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      add_render_ta_ex(cb1, true, false, true, false, 0x10, 0x04);
+      mem_bar_ta(cb1, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cs1 = add(cb1, true);
+      T("Case (b) single alpha-test FS demotes fully to TA-only",
+        submit(q1, cb1) && cs1->sync.resolved.ta_split &&
+           cs1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cs1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           cs1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           cs1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      /* 8c. 6-cascade shadow chain (1 depth-only + 5 alpha-test FS cascades)
+       * interleaved with buffer-only culling computes: all 5 computes demote
+       * to TA-only! */
+      struct hk_queue *q6 = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb6 = new_cmd();
+      struct hk_cs *cs_chain[5] = {NULL};
+      for (unsigned k = 0; k < 5; ++k) {
+         const bool has_fs = (k != 0);
+         add_render_ta_ex(cb6, has_fs, false, true, false,
+                          UINT64_C(1) << k, has_fs ? UINT64_MAX : 0);
+         mem_bar_ta(cb6, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT);
+         cs_chain[k] = add(cb6, true);
+         mem_bar_ta(cb6, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT);
+      }
+      add_render_ta_ex(cb6, true, false, true, false, UINT64_C(1) << 5,
+                       UINT64_MAX);
+      bool all_demoted = submit(q6, cb6);
+      for (unsigned k = 0; k < 5; ++k) {
+         all_demoted &=
+            cs_chain[k]->sync.resolved.ta_split &&
+            cs_chain[k]->sync.resolved.barrier[HK_SYNC_VDM] ==
+               DRM_ASAHI_BARRIER_NONE &&
+            cs_chain[k]->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+            cs_chain[k]->sync.resolved.barrier_ta[HK_SYNC_VDM] == k + 1;
+      }
+      T("Case (b) 6-cascade shadow chain demotes every interleaved compute to TA",
+        all_demoted);
+
+      /* 8d. Cross-submit: Submit 1 has buffer-reading R1 + alpha-test R2;
+       * Submit 2 buffer-only CDM demotes R2 to prior_ta=2 keeping prior=1. */
+      struct hk_queue *qx = new_ta_queue(true, true);
+      struct hk_cmd_buffer *sx1 = new_cmd();
+      add_render_ta_ex(sx1, true, true, true, false, 0x01, 0x02);
+      add_render_ta_ex(sx1, true, false, true, false, 0x10, UINT64_MAX);
+      T("Case (b) cross-submit alpha-test renders submit", submit(qx, sx1));
+      struct hk_cmd_buffer *sx2 = new_cmd();
+      mem_bar_ta(sx2, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cx = add(sx2, true);
+      T("Case (b) cross-submit alpha-test demotes R2 to prior_ta=2, prior=1",
+        submit(qx, sx2) && cx->sync.resolved.ta_split &&
+           cx->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cx->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           cx->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              DRM_ASAHI_BARRIER_NONE &&
+           cx->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+
+      /* 8e. Mid-pass FS upgrade (and hk_sync_merge) monotonically sets
+       * fs_reads_buffers = true and preserves full 3D wait. */
+      struct hk_queue *qm = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cbm = new_cmd();
+      hk_sync_begin_rendering(cbm, false);
+      cbm->state.gfx.render.sync_atts_exact = true;
+      cbm->state.gfx.render.att_bloom = 0x10;
+      struct hk_cs *rm1 = add(cbm, false);
+      rm1->sync.has_fs = true;
+      rm1->sync.fs_reads_buffers = false;
+      struct hk_cs *rm2 = add(cbm, false);
+      rm2->sync.has_fs = true;
+      rm2->sync.fs_reads_buffers = true;
+      hk_sync_merge(cbm, rm1, rm2);
+      list_del(&rm2->node);
+      hk_sync_end_rendering(cbm, false);
+      mem_bar_ta(cbm, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cm = add(cbm, true);
+      T("Case (b) mid-pass merge with buffer-reading FS fails closed",
+        rm1->sync.fs_reads_buffers && submit(qm, cbm) &&
+           !cm->sync.resolved.ta_split &&
+           cm->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* 8f. Secondary command buffers (in_secondary_exec and secondary-only
+       * dynamic rendering flags) force fs_reads_buffers = true on stream
+       * creation and fail closed. */
+      for (unsigned sec = 0; sec < 2; ++sec) {
+         struct hk_queue *qs = new_ta_queue(true, true);
+         struct hk_cmd_buffer *cbs = new_cmd();
+         hk_sync_begin_rendering(cbs, false);
+         cbs->state.gfx.render.sync_atts_exact = true;
+         cbs->state.gfx.render.att_bloom = 0x10;
+         if (sec == 0)
+            cbs->state.fs2cs.in_secondary_exec = true;
+         else
+            cbs->state.gfx.render.flags =
+               VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+         struct hk_cs *rs = add(cbs, false);
+         cbs->state.fs2cs.in_secondary_exec = false;
+         cbs->state.gfx.render.flags = 0;
+         hk_sync_end_rendering(cbs, false);
+         mem_bar_ta(cbs, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT);
+         struct hk_cs *cs_sec = add(cbs, true);
+         T("Case (b) secondary command buffer forces full 3D wait",
+           rs->sync.fs_reads_buffers && submit(qs, cbs) &&
+              !cs_sec->sync.resolved.ta_split &&
+              cs_sec->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      }
+
+      /* 8g. Non-dynamic UAB device with zero linear shader images still
+       * demotes at submit time, and fails closed once had_linear_shader_image
+       * becomes non-zero. */
+      for (unsigned lin = 0; lin < 2; ++lin) {
+         struct hk_queue *ql = new_ta_queue(true, true);
+         struct hk_cmd_buffer *cbl = new_cmd();
+         struct hk_device *ldev = hk_cmd_buffer_device(cbl);
+         ldev->host_alias.dynamic = false;
+         ldev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind =
+            true;
+         ldev->had_linear_shader_image = lin;
+         add_render_ta_ex(cbl, true, false, true, false, 0x10, UINT64_MAX);
+         mem_bar_ta(cbl, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT);
+         struct hk_cs *cl = add(cbl, true);
+         T("Case (b) non-dynamic UAB checks submit-time had_linear_shader_image",
+           submit(ql, cbl) && cl->sync.resolved.ta_split == (lin == 0));
+      }
+   }
+
+   /* 10. Case (b) disjoint image-bloom CDM overlap, WAR/RAW/WAW hazards, and
+    *    buffer<->image VA alias guards. */
+   {
+      /* 9a. Disjoint image-writing CDM (intra-submit & cross-submit). */
+      struct hk_queue *q = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      add_render_ta_ex(cb, true, false, true, false, 0x10, 0x04);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      c1->sync.reads_images = true;
+      c1->sync.writes_images = true;
+      c1->sync.cdm_read_img_bloom = 0x20 | 0x40;
+      c1->sync.cdm_write_img_bloom = 0x40;
+      T("Case (b) intra-submit disjoint image-writing CDM demotes to TA-only",
+        submit(q, cb) && c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+
+      struct hk_queue *qx = new_ta_queue(true, true);
+      struct hk_cmd_buffer *sx1 = new_cmd();
+      add_render_ta_ex(sx1, true, false, true, false, 0x10, 0x04);
+      T("Case (b) cross-submit disjoint image render submits", submit(qx, sx1));
+      struct hk_cmd_buffer *sx2 = new_cmd();
+      mem_bar_ta(sx2, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+      struct hk_cs *cx = add(sx2, true);
+      cx->sync.reads_images = true;
+      cx->sync.writes_images = true;
+      cx->sync.cdm_read_img_bloom = 0x20 | 0x40;
+      cx->sync.cdm_write_img_bloom = 0x40;
+      T("Case (b) cross-submit disjoint image-writing CDM demotes to prior_ta",
+        submit(qx, sx2) && cx->sync.resolved.ta_split &&
+           cx->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cx->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           cx->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+
+      /* 9b. Read-only image CDM disjoint from R.att_bloom still demotes even
+       * when R.read_img_bloom == UINT64_MAX (UAB): zero WAR on FS reads. */
+      struct hk_queue *qro = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cbro = new_cmd();
+      add_render_ta_ex(cbro, true, false, true, false, 0x10, UINT64_MAX);
+      mem_bar_ta(cbro, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cro = add(cbro, true);
+      cro->sync.reads_images = true;
+      cro->sync.cdm_read_img_bloom = 0x20;
+      T("Case (b) disjoint read-only image CDM demotes even with UAB FS",
+        submit(qro, cbro) && cro->sync.resolved.ta_split &&
+           cro->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cro->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+
+      /* 9c-9f. Hazard rejections: WAR exact, WAR UAB, RAW att, WAW att. */
+      const struct {
+         const char *label;
+         uint64_t r_att;
+         uint64_t r_read;
+         uint64_t c_read;
+         uint64_t c_write;
+      } img_hazards[] = {
+         {"WAR exact FS read_img_bloom vs CDM write", 0x10, 0x04, 0x04, 0x04},
+         {"WAR UAB UINT64_MAX FS read_img_bloom vs CDM write", 0x10, UINT64_MAX,
+          0x40, 0x40},
+         {"RAW R.att_bloom vs CDM read", 0x10, 0x04, 0x10, 0},
+         {"WAW R.att_bloom vs CDM write", 0x10, 0x04, 0x10, 0x10},
+      };
+      for (unsigned h = 0; h < ARRAY_SIZE(img_hazards); ++h) {
+         struct hk_queue *qh = new_ta_queue(true, true);
+         struct hk_cmd_buffer *cbh = new_cmd();
+         add_render_ta_ex(cbh, true, false, true, false, img_hazards[h].r_att,
+                          img_hazards[h].r_read);
+         mem_bar_ta(cbh, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+         struct hk_cs *ch = add(cbh, true);
+         ch->sync.reads_images = img_hazards[h].c_read != 0;
+         ch->sync.writes_images = img_hazards[h].c_write != 0;
+         ch->sync.cdm_read_img_bloom = img_hazards[h].c_read;
+         ch->sync.cdm_write_img_bloom = img_hazards[h].c_write;
+         T(img_hazards[h].label,
+           submit(qh, cbh) && !ch->sync.resolved.ta_split &&
+              ch->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      }
+
+      /* 9g. Merging an untracked reads_images=true (bloom=0) CDM stream with a
+       * tracked bloom preserves UINT64_MAX and fails closed. */
+      struct hk_queue *qmg = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cbmg = new_cmd();
+      add_render_ta_ex(cbmg, true, false, true, false, 0x10, 0x04);
+      mem_bar_ta(cbmg, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cm1 = add(cbmg, true);
+      cm1->sync.reads_images = true;
+      cm1->sync.cdm_read_img_bloom = 0;
+      struct hk_cs *cm2 = add(cbmg, true);
+      cm2->sync.reads_images = true;
+      cm2->sync.cdm_read_img_bloom = 0x20;
+      hk_sync_merge(cbmg, cm1, cm2);
+      list_del(&cm2->node);
+      T("Case (b) hk_sync_merge preserves untracked CDM image bloom as UINT64_MAX",
+        cm1->sync.cdm_read_img_bloom == UINT64_MAX && submit(qmg, cbmg) &&
+           !cm1->sync.resolved.ta_split &&
+           cm1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* 9h. Buffer <-> Image VA alias tracking via real bind helpers:
+       * disjoint image+buffer on same mem stays clean; swapchain+shared-buf
+       * stays clean; overlapping buffer over optimal image flips
+       * had_buf_img_va_alias and fails closed for FS renders! */
+      {
+         struct hk_queue *qa = new_ta_queue(true, true);
+         struct hk_cmd_buffer *cba = new_cmd();
+         struct hk_device *adev = hk_cmd_buffer_device(cba);
+         simple_mtx_init(&adev->image_va_binds_lock, mtx_plain);
+
+         struct hk_device_memory mem = {0};
+         rb_tree_init(&mem.image_va_binds);
+         rb_tree_init(&mem.buffer_va_binds);
+
+         struct hk_image img = {0};
+         img.vk.image_type = VK_IMAGE_TYPE_2D;
+         img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         img.plane_count = 1;
+         img.planes[0].mem = &mem;
+         img.planes[0].addr = UINT64_C(0x10000000);
+         img.planes[0].bo_offset_B = 0;
+         img.planes[0].layout.size_B = 65536;
+
+         struct hk_buffer disj_buf = {0};
+         disj_buf.vk.size = 4096;
+
+         hk_sync_note_image_bind(adev, &img, &mem);
+         hk_sync_note_buffer_va_bind(adev, &disj_buf, &mem, 65536);
+
+         /* Swapchain image + host-ptr buffer must NOT trigger false alias. */
+         struct hk_device_memory mem_wsi = {0}, mem_host = {0};
+         rb_tree_init(&mem_wsi.image_va_binds);
+         rb_tree_init(&mem_wsi.buffer_va_binds);
+         rb_tree_init(&mem_host.image_va_binds);
+         rb_tree_init(&mem_host.buffer_va_binds);
+         mem_wsi.vk.export_handle_types =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+         mem_host.vk.host_ptr = (void *)(uintptr_t)0x1000;
+         struct hk_image wsi_img = {0};
+         wsi_img.vk.image_type = VK_IMAGE_TYPE_2D;
+         wsi_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         wsi_img.swapchain_memory = true;
+         struct hk_buffer host_buf = {0};
+         host_buf.vk.size = 4096;
+         hk_sync_note_image_bind(adev, &wsi_img, &mem_wsi);
+         hk_sync_note_buffer_va_bind(adev, &host_buf, &mem_host, 0);
+
+         T("disjoint buf+img and swapchain+host_ptr keep had_buf_img_va_alias=0",
+           adev->had_buf_img_va_alias == 0);
+
+         add_render_ta_ex(cba, true, false, true, false, 0x10, UINT64_MAX);
+         mem_bar_ta(cba, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT);
+         struct hk_cs *ca1 = add(cba, true);
+         T("Case (b) clean device admits alpha-test FS demotion",
+           submit(qa, cba) && ca1->sync.resolved.ta_split &&
+              ca1->sync.resolved.barrier[HK_SYNC_VDM] ==
+                 DRM_ASAHI_BARRIER_NONE &&
+              ca1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+
+         /* Now bind an overlapping buffer over img -> had_buf_img_va_alias=1
+          * -> fails closed! */
+         struct hk_buffer ov_buf = {0};
+         ov_buf.vk.size = 4096;
+         hk_sync_note_buffer_va_bind(adev, &ov_buf, &mem, 0);
+         T("overlapping buf+img flips had_buf_img_va_alias=1",
+           adev->had_buf_img_va_alias != 0);
+
+         struct hk_cmd_buffer *cba2 = new_cmd();
+         cba2->vk.base.device = &adev->vk;
+         add_render_ta_ex(cba2, true, false, true, false, 0x10, UINT64_MAX);
+         mem_bar_ta(cba2, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT);
+         struct hk_cs *ca2 = add(cba2, true);
+         T("Case (b) buf<->img VA alias fails closed for alpha-test FS",
+           submit(qa, cba2) && !ca2->sync.resolved.ta_split &&
+              ca2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+         /* Sparse buffer then sparse image on same mem also sets
+          * had_buf_img_va_alias (testing both orders). */
+         for (unsigned ord = 0; ord < 2; ++ord) {
+            struct hk_device sdev = {0};
+            simple_mtx_init(&sdev.image_va_binds_lock, mtx_plain);
+            struct hk_device_memory smem = {0};
+            rb_tree_init(&smem.image_va_binds);
+            rb_tree_init(&smem.buffer_va_binds);
+            hk_sync_note_memory_va_alias_all_ex(&sdev, &smem, ord == 0);
+            T("single-type sparse bind keeps had_buf_img_va_alias=0",
+              sdev.had_buf_img_va_alias == 0);
+            hk_sync_note_memory_va_alias_all_ex(&sdev, &smem, ord != 0);
+            T("mixed sparse img+buf on same mem sets had_buf_img_va_alias=1",
+              sdev.had_buf_img_va_alias != 0);
+            simple_mtx_destroy(&sdev.image_va_binds_lock);
+         }
+
+         /* Non-swapchain exportable image + imported buffer on distinct mems
+          * sets had_buf_img_va_alias=1. */
+         {
+            struct hk_device edev = {0};
+            simple_mtx_init(&edev.image_va_binds_lock, mtx_plain);
+            struct hk_device_memory emem1 = {0}, emem2 = {0};
+            rb_tree_init(&emem1.image_va_binds);
+            rb_tree_init(&emem1.buffer_va_binds);
+            rb_tree_init(&emem2.image_va_binds);
+            rb_tree_init(&emem2.buffer_va_binds);
+            emem1.vk.export_handle_types =
+               VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            emem2.vk.import_handle_type =
+               VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            struct hk_image eimg = {0};
+            eimg.vk.image_type = VK_IMAGE_TYPE_2D;
+            eimg.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+            struct hk_buffer ebuf = {0};
+            ebuf.vk.size = 4096;
+            hk_sync_note_image_bind(&edev, &eimg, &emem1);
+            T("exportable image alone keeps had_buf_img_va_alias=0",
+              edev.had_buf_img_va_alias == 0);
+            hk_sync_note_buffer_va_bind(&edev, &ebuf, &emem2, 0);
+            T("exportable non-swapchain img + imported buf sets alias=1",
+              edev.had_buf_img_va_alias != 0);
+            simple_mtx_destroy(&edev.image_va_binds_lock);
+         }
+
+         simple_mtx_destroy(&adev->image_va_binds_lock);
+      }
+
+      /* 9i. hk_shader_fs_reads_buffers() exhaustive field check. */
+      {
+         struct hk_shader s = {0};
+         T("hk_shader_fs_reads_buffers NULL fails closed",
+           hk_shader_fs_reads_buffers(NULL));
+         s.info.stage = MESA_SHADER_VERTEX;
+         T("hk_shader_fs_reads_buffers non-FS fails closed",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.stage = MESA_SHADER_FRAGMENT;
+         T("hk_shader_fs_reads_buffers empty FS is false",
+           !hk_shader_fs_reads_buffers(&s));
+         s.info.reads_images = true;
+         s.info.reads_external_memory = true;
+         s.info.reads_external_images_only = true;
+         T("hk_shader_fs_reads_buffers image-only FS is false",
+           !hk_shader_fs_reads_buffers(&s));
+
+         s.info.reads_external_images_only = false;
+         T("hk_shader_fs_reads_buffers reads_external !images_only is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.reads_external_images_only = true;
+
+         s.info.reads_ubo = true;
+         T("hk_shader_fs_reads_buffers reads_ubo is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.reads_ubo = false;
+
+         s.info.reads_global_memory = true;
+         T("hk_shader_fs_reads_buffers reads_global_memory is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.reads_global_memory = false;
+
+         s.info.reads_texel_buffers = true;
+         T("hk_shader_fs_reads_buffers reads_texel_buffers is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.reads_texel_buffers = false;
+
+         s.info.writes_texel_buffers = true;
+         T("hk_shader_fs_reads_buffers writes_texel_buffers is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.writes_texel_buffers = false;
+
+         s.info.writes_external_memory = true;
+         T("hk_shader_fs_reads_buffers writes_external_memory is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.writes_external_memory = false;
+
+         s.info.writes_images = true;
+         T("hk_shader_fs_reads_buffers writes_images is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.writes_images = false;
+
+         s.info.fs.writes_memory = true;
+         T("hk_shader_fs_reads_buffers fs.writes_memory is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.fs.writes_memory = false;
+
+         s.info.agx3_gen1_fragment_rq = true;
+         T("hk_shader_fs_reads_buffers agx3_gen1_fragment_rq is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.info.agx3_gen1_fragment_rq = false;
+
+         s.b.info.uses_ray_traversal = true;
+         T("hk_shader_fs_reads_buffers uses_ray_traversal is true",
+           hk_shader_fs_reads_buffers(&s));
+         s.b.info.uses_ray_traversal = false;
+      }
+
+      /* 9j. hk_note_gfx_read_images() fails closed to read_img_bloom=UINT64_MAX
+       * when a bound descriptor set or push descriptor set has has_alias_fd=true
+       * (even when gfx_img_unsafe is false). */
+      {
+         struct hk_shader fs_img = {0};
+         fs_img.info.stage = MESA_SHADER_FRAGMENT;
+         fs_img.info.reads_images = true;
+         fs_img.info.reads_external_memory = true;
+         fs_img.info.reads_external_images_only = true;
+         struct hk_api_shader *fs_api = test_api_shader(MESA_SHADER_FRAGMENT);
+         fs_api->variants[0] = fs_img;
+
+         struct hk_descriptor_set_layout layout = {0};
+         struct hk_descriptor_set set_ok = {
+            .layout = &layout,
+            .gfx_img_bloom = 0x40,
+            .has_alias_fd = false,
+         };
+         struct hk_descriptor_set set_fd = {
+            .layout = &layout,
+            .gfx_img_bloom = 0x40,
+            .has_alias_fd = true,
+         };
+         struct hk_push_descriptor_set push_fd = {
+            .gfx_img_bloom = 0x80,
+            .has_alias_fd = true,
+         };
+
+         static int dummy_aurora_v2;
+         struct hk_cmd_buffer *cb_ok = timestamp_cmd(AGX_CHIP_G16G, true);
+         hk_cmd_buffer_device(cb_ok)->dev.aurora_v2 =
+            (struct agx_aurora_v2_state *)&dummy_aurora_v2;
+         cb_ok->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+         cb_ok->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+         cb_ok->state.gfx.descriptors.sets[0] = &set_ok;
+         struct hk_cs *r_ok = add(cb_ok, false);
+         hk_note_gfx_read_images(cb_ok, r_ok, NULL, &fs_img, false);
+         T("hk_note_gfx_read_images tracks exact bloom for clean FS set",
+           r_ok->sync.read_img_bloom == 0x40 &&
+              cb_ok->sync.used_alias_att_bloom);
+
+         struct hk_cmd_buffer *cb_fd = timestamp_cmd(AGX_CHIP_G16G, true);
+         hk_cmd_buffer_device(cb_fd)->dev.aurora_v2 =
+            (struct agx_aurora_v2_state *)&dummy_aurora_v2;
+         cb_fd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+         cb_fd->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+         cb_fd->state.gfx.descriptors.sets[0] = &set_fd;
+         struct hk_cs *r_fd = add(cb_fd, false);
+         hk_note_gfx_read_images(cb_fd, r_fd, NULL, &fs_img, false);
+         T("hk_note_gfx_read_images fails closed on bound set has_alias_fd",
+           r_fd->sync.read_img_bloom == UINT64_MAX);
+
+         struct hk_cmd_buffer *cb_pfd = timestamp_cmd(AGX_CHIP_G16G, true);
+         hk_cmd_buffer_device(cb_pfd)->dev.aurora_v2 =
+            (struct agx_aurora_v2_state *)&dummy_aurora_v2;
+         cb_pfd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+         cb_pfd->state.gfx.descriptors.push_active = BITFIELD_BIT(0);
+         cb_pfd->state.gfx.descriptors.push[0] = &push_fd;
+         struct hk_cs *r_pfd = add(cb_pfd, false);
+         hk_note_gfx_read_images(cb_pfd, r_pfd, NULL, &fs_img, false);
+         T("hk_note_gfx_read_images fails closed on push set has_alias_fd",
+           r_pfd->sync.read_img_bloom == UINT64_MAX);
+      }
    }
 }
 

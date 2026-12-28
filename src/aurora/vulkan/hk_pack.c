@@ -1033,8 +1033,16 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       }
    }
    packet->sync.has_gpu_query_reset |= source->sync.has_gpu_query_reset;
+   if (source->sync.used_alias_att_bloom)
+      hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
+   const uint64_t cdm_r = hk_sync_cdm_eff_read_img_bloom(&cs->sync) |
+                          hk_sync_cdm_eff_read_img_bloom(&item->sync);
+   const uint64_t cdm_w = hk_sync_cdm_eff_write_img_bloom(&cs->sync) |
+                          hk_sync_cdm_eff_write_img_bloom(&item->sync);
    cs->sync.reads_images |= item->sync.reads_images;
    cs->sync.writes_images |= item->sync.writes_images;
+   cs->sync.cdm_read_img_bloom = cdm_r;
+   cs->sync.cdm_write_img_bloom = cdm_w;
    cs->query_access |= item->query_access;
    cs->query_access_untracked |= item->query_access_untracked;
    cs->g17p_timestamp_query |= item->g17p_timestamp_query;

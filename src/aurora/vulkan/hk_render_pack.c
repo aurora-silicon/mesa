@@ -2443,6 +2443,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint8_t vtx_img_dims = 0;
    bool vtx_img_full = false;
    bool has_fs = false;
+   bool fs_reads_buffers = false;
    bool atts_exact = true;
    bool any_atts = false;
    struct hk_sync_att_list written_atts = {0};
@@ -2467,6 +2468,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       vtx_ubo |= item->sync.vtx_ubo;
       vtx_indirect |= item->sync.vtx_indirect;
       has_fs |= item->sync.has_fs;
+      fs_reads_buffers |= item->sync.fs_reads_buffers;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
       zls_elided_all &= item->render_pack_zls_elided_aspects;
@@ -2586,6 +2588,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.vtx_img_dims = vtx_img_dims;
    cs->sync.vtx_img_full = vtx_img_full;
    cs->sync.has_fs = has_fs;
+   cs->sync.fs_reads_buffers = fs_reads_buffers;
    cs->sync.atts_exact = atts_exact;
    cs->sync.written_atts = written_atts;
    cs->sync.excl_atts = excl_atts;
@@ -4352,8 +4355,16 @@ hk_render_pack_pre_cs_coalesce(
             merged.sync.vtx_vb |= s->sync.vtx_vb;
             merged.sync.vtx_ubo |= s->sync.vtx_ubo;
             merged.sync.vtx_indirect |= s->sync.vtx_indirect;
+            const uint64_t cdm_r =
+               hk_sync_cdm_eff_read_img_bloom(&merged.sync) |
+               hk_sync_cdm_eff_read_img_bloom(&s->sync);
+            const uint64_t cdm_w =
+               hk_sync_cdm_eff_write_img_bloom(&merged.sync) |
+               hk_sync_cdm_eff_write_img_bloom(&s->sync);
             merged.sync.reads_images |= s->sync.reads_images;
             merged.sync.writes_images |= s->sync.writes_images;
+            merged.sync.cdm_read_img_bloom = cdm_r;
+            merged.sync.cdm_write_img_bloom = cdm_w;
             merged.sync.xfer_img_bloom |= s->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                hk_sync_dep_merge_prior(&merged.sync.dep[sq],

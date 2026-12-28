@@ -2575,6 +2575,8 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     */
    const bool may_defer =
       !primary_conditional.active && hk_pass_has_only_secondaries(cmd);
+   if (cmd->sync.in_pass && cmd->current_cs.gfx)
+      cmd->current_cs.gfx->sync.fs_reads_buffers = true;
    const bool prev_in_secondary = cmd->state.fs2cs.in_secondary_exec;
    cmd->state.fs2cs.in_secondary_exec = true;
    for (uint32_t i = 0; i < commandBufferCount; ++i) {

@@ -268,6 +268,11 @@ struct hk_device_memory {
    struct rb_tree buffer_va_binds;
    bool has_image_va_binds;
    bool has_buffer_va_binds;
+   /* Sticky flags (guarded by hk_device::image_va_binds_lock) tracking whether
+    * any non-swapchain image or any buffer (direct or sparse, eligible or
+    * untracked) has ever bound this memory object. */
+   bool has_any_image_bind;
+   bool has_any_buffer_bind;
    bool image_va_binds_all_aliased;
    bool buf_va_binds_all_aliased;
    /* Bitmask of enum hk_img_dim_bits ever bound to this memory object

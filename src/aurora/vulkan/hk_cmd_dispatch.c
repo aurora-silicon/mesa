@@ -8712,11 +8712,15 @@ hk_emit_fused_compute_dispatch_agx2(struct hk_device *dev, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
    if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
-       s->b.info.uses_ray_traversal)
+       s->b.info.uses_ray_traversal) {
       cs->sync.reads_images = true;
+      cs->sync.cdm_read_img_bloom = UINT64_MAX;
+   }
    if (s->info.writes_images || s->info.writes_texel_buffers ||
-       s->b.info.uses_ray_traversal)
+       s->b.info.uses_ray_traversal) {
       cs->sync.writes_images = true;
+      cs->sync.cdm_write_img_bloom = UINT64_MAX;
+   }
    cs->stats.calls++;
    cs->stats.flushes++;
    cs->pack_dispatches++;
@@ -9226,11 +9230,15 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
    if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
-       s->b.info.uses_ray_traversal)
+       s->b.info.uses_ray_traversal) {
       cs->sync.reads_images = true;
+      cs->sync.cdm_read_img_bloom = UINT64_MAX;
+   }
    if (s->info.writes_images || s->info.writes_texel_buffers ||
-       s->b.info.uses_ray_traversal)
+       s->b.info.uses_ray_traversal) {
       cs->sync.writes_images = true;
+      cs->sync.cdm_write_img_bloom = UINT64_MAX;
+   }
    cs->stats.calls++;
    if (is_g18)
       cs->stats.flushes++;
@@ -12614,6 +12622,8 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    if (!cmd->m5_rt_capture && cmd->current_cs.cs) {
       cmd->current_cs.cs->sync.reads_images = true;
       cmd->current_cs.cs->sync.writes_images = true;
+      cmd->current_cs.cs->sync.cdm_read_img_bloom = UINT64_MAX;
+      cmd->current_cs.cs->sync.cdm_write_img_bloom = UINT64_MAX;
       hk_cs_note_bda_access(cmd, cmd->current_cs.cs, true);
    }
 

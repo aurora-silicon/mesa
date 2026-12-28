@@ -11913,7 +11913,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
          u_foreach_bit(s, active_sets) {
             if (desc->push_active & BITFIELD_BIT(s)) {
-               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe ||
+                   desc->push[s]->has_alias_fd) {
                   gfx_bloom = UINT64_MAX;
                   break;
                }
@@ -11921,7 +11922,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             } else {
                const struct hk_descriptor_set *set = desc->sets[s];
                if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED) ||
+                   __atomic_load_n(&set->has_alias_fd, __ATOMIC_RELAXED)) {
                   gfx_bloom = UINT64_MAX;
                   break;
                }
@@ -11931,6 +11933,16 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
          const uint64_t prev_bloom = cs->sync.read_img_bloom;
          cs->sync.read_img_bloom = prev_bloom | gfx_bloom;
+         if (gfx_bloom != 0 && gfx_bloom != UINT64_MAX) {
+            const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+            if (dev) {
+               hk_sync_note_alias_att_bloom(
+                  cmd,
+                  __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE));
+            } else {
+               cs->sync.read_img_bloom = UINT64_MAX;
+            }
+         }
          if (cs->sync.read_img_bloom != prev_bloom)
             cs->sync.read_img_def_gen = 0;
          if (likely(!desc->push_dirty))
@@ -12707,8 +12719,11 @@ hk_agx2_shader_uses_images(const struct hk_shader *s,
           s->b.info.uses_ray_traversal;
 }
 
-/* Record whether a compute launch can read or write any VkImage so submit-time
- * CDM -> VDM.ta_stamp demotion (Case (b)) only fires on buffer-only CDM streams.
+/* Record whether a compute launch can read or write any VkImage — and when
+ * exact descriptors are available, the read/write image blooms — so submit-time
+ * CDM -> VDM.ta_stamp demotion (Case (b)) admits both buffer-only CDM streams
+ * and image-accessing CDM streams disjoint from the render's attachments and
+ * fragment-sampled images.
  */
 static inline void
 hk_sync_note_cdm_shader_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
@@ -12720,12 +12735,44 @@ hk_sync_note_cdm_shader_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        s->b.info.uses_ray_traversal) {
       cs->sync.reads_images = true;
       cs->sync.writes_images = true;
+      cs->sync.cdm_read_img_bloom = UINT64_MAX;
+      cs->sync.cdm_write_img_bloom = UINT64_MAX;
       return;
    }
-   if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers)
+   const bool writes_images =
+      s->info.writes_images || s->info.writes_texel_buffers;
+   const bool reads_images =
+      hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers;
+   if (reads_images)
       cs->sync.reads_images = true;
-   if (s->info.writes_images || s->info.writes_texel_buffers)
+   if (writes_images)
       cs->sync.writes_images = true;
+   if (!reads_images && !writes_images)
+      return;
+   if (s->info.reads_texel_buffers || s->info.writes_texel_buffers) {
+      cs->sync.cdm_read_img_bloom = UINT64_MAX;
+      if (writes_images)
+         cs->sync.cdm_write_img_bloom = UINT64_MAX;
+      return;
+   }
+   uint64_t access_bloom = UINT64_MAX;
+   uint64_t write_bloom = writes_images ? UINT64_MAX : 0;
+   hk_cs_compute_image_blooms(cmd, s, linked, writes_images, reads_images,
+                              &access_bloom, &write_bloom);
+   cs->sync.cdm_read_img_bloom |= access_bloom;
+   cs->sync.cdm_write_img_bloom |= write_bloom;
+   if ((access_bloom && access_bloom != UINT64_MAX) ||
+       (write_bloom && write_bloom != UINT64_MAX)) {
+      const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (dev) {
+         hk_sync_note_alias_att_bloom(
+            cmd, __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE));
+      } else {
+         cs->sync.cdm_read_img_bloom = UINT64_MAX;
+         if (writes_images)
+            cs->sync.cdm_write_img_bloom = UINT64_MAX;
+      }
+   }
 }
 
 /* Whether a dispatch is known at record time to launch nothing. */

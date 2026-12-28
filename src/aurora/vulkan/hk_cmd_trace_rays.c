@@ -331,6 +331,8 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       return true;
    cs->sync.reads_images = true;
    cs->sync.writes_images = true;
+   cs->sync.cdm_read_img_bloom = UINT64_MAX;
+   cs->sync.cdm_write_img_bloom = UINT64_MAX;
    hk_ensure_cs_has_space(cmd, cs, 0x40);
    if (m5)
       hk_cdm_visibility_flush(dev, cs, hk_cmd_alias_scope(cmd));

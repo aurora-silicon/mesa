@@ -332,6 +332,15 @@ struct hk_device {
    uint32_t live_3d_image_2d_view_compat;
    uint32_t live_untracked_non2d_images;
    uint32_t had_cross_type_image_alias;
+   /* Sticky 0->1 flag set if any non-swapchain VkImage ever overlaps a
+    * VkBuffer in VkDeviceMemory (or binds untracked alongside a buffer on the
+    * same memory, or both a non-swapchain image and a buffer bind external /
+    * host-ptr memory). Guards Case (b) compute-to-render TA-only demotion for
+    * renders whose fragment stage samples images. had_shared_{img,buf}_bind
+    * are guarded by image_va_binds_lock. */
+   uint32_t had_buf_img_va_alias;
+   bool had_shared_img_bind;
+   bool had_shared_buf_bind;
 
    /* Multi-queue packed-atomic submission coordination: serializes kernel
     * submissions that carry packed global atomics against other non-emulated

@@ -3421,6 +3421,66 @@ test_empty_cb_bridging(void)
         resolve(q, sub, 2) &&
            vcs->sync.resolved.barrier[HK_SYNC_CDM] == pcs->sync.resolved.index);
    }
+
+   /* Folding compute members unions exact CDM image blooms, preserves
+    * untracked reads_images/writes_images as UINT64_MAX, and carries the
+    * earliest alias_att_bloom_gen onto the packet. */
+   {
+      struct hk_cmd_buffer *c0 = plain(1);
+      struct hk_cs *cs0 = first_cs(c0);
+      cs0->sync.reads_images = true;
+      cs0->sync.cdm_read_img_bloom = 0x10;
+      c0->sync.used_alias_att_bloom = true;
+      c0->sync.alias_att_bloom_gen = 7;
+
+      struct hk_cmd_buffer *c1 = plain(1);
+      struct hk_cs *cs1 = first_cs(c1);
+      cs1->sync.reads_images = true;
+      cs1->sync.writes_images = true;
+      cs1->sync.cdm_read_img_bloom = 0x20;
+      cs1->sync.cdm_write_img_bloom = 0x20;
+      c1->sync.used_alias_att_bloom = true;
+      c1->sync.alias_att_bloom_gen = 4;
+
+      struct hk_cmd_buffer *packet = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      pcs->type = HK_CS_CDM;
+      pcs->cmd = packet;
+      pcs->sync.seq = 1;
+      pcs->sync.kind = cs0->sync.kind | cs1->sync.kind;
+      list_addtail(&pcs->node, &packet->control_streams);
+
+      uint16_t preceding = 0;
+      hk_pack_fold_member(packet, pcs, c0, cs0, false, &preceding);
+      hk_pack_fold_member(packet, pcs, c1, cs1, true, &preceding);
+      T("fold propagates CDM image blooms and min alias_att_bloom_gen",
+        pcs->sync.reads_images && pcs->sync.writes_images &&
+           pcs->sync.cdm_read_img_bloom == 0x30 &&
+           pcs->sync.cdm_write_img_bloom == 0x20 &&
+           packet->sync.used_alias_att_bloom &&
+           packet->sync.alias_att_bloom_gen == 4);
+
+      /* Untracked reads_images (bloom=0) must fail closed to UINT64_MAX when
+       * folded with a tracked bloom member. */
+      struct hk_cmd_buffer *cu = plain(1);
+      struct hk_cs *csu = first_cs(cu);
+      csu->sync.reads_images = true;
+      csu->sync.cdm_read_img_bloom = 0;
+
+      struct hk_cmd_buffer *packet_u = new_cmd();
+      struct hk_cs *pcsu = test_alloc(sizeof(*pcsu));
+      pcsu->type = HK_CS_CDM;
+      pcsu->cmd = packet_u;
+      pcsu->sync.seq = 1;
+      pcsu->sync.kind = cs0->sync.kind | csu->sync.kind;
+      list_addtail(&pcsu->node, &packet_u->control_streams);
+
+      preceding = 0;
+      hk_pack_fold_member(packet_u, pcsu, c0, cs0, false, &preceding);
+      hk_pack_fold_member(packet_u, pcsu, cu, csu, true, &preceding);
+      T("fold preserves untracked CDM image bloom as UINT64_MAX",
+        pcsu->sync.cdm_read_img_bloom == UINT64_MAX);
+   }
 }
 
 static void

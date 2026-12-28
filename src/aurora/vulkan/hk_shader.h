@@ -360,15 +360,16 @@ struct hk_shader_info {
     * dep_ta (hk_sync.h). */
    bool reads_external_memory;
 
-   /* Positive proof on unlowered Vulkan NIR that this vertex shader's external
-    * memory reads (covered by SHADER_READ / SHADER_SAMPLED_READ /
-    * SHADER_STORAGE_READ) are exclusively non-buffer VkImage accesses: no
-    * SSBOs, no global/BDA loads, no texel buffers, no ray queries, and no
-    * external writes/atomics. Such a vertex shader still waits on image and
-    * global memory barriers via HK_SYNC_GFX_IMG (and UBO/VB barriers via
-    * HK_SYNC_GFX_VTX_UBO / HK_SYNC_GFX_VTX_VB), but does not need to wait on
-    * pure VkBufferMemoryBarrier2 SHADER_READ barriers (HK_SYNC_GFX_VTX_MEM)
-    * while no linear image aliases a buffer. False is conservative. */
+   /* Positive proof on unlowered Vulkan NIR that this vertex or fragment
+    * shader's external memory reads (covered by SHADER_READ /
+    * SHADER_SAMPLED_READ / SHADER_STORAGE_READ) are exclusively non-buffer
+    * VkImage accesses: no SSBOs, no global/BDA loads, no texel buffers, no ray
+    * queries, and no external writes/atomics. A vertex shader with this set
+    * skips pure VkBufferMemoryBarrier2 SHADER_READ waits (HK_SYNC_GFX_VTX_MEM)
+    * while no linear image aliases a buffer; a fragment shader with this set
+    * and !reads_ubo / !reads_global_memory reads zero buffer memory so
+    * compute-to-render Case (b) barriers can wait on VDM.ta_stamp instead of
+    * VDM.frag_stamp when images do not conflict. False is conservative. */
    bool reads_external_images_only;
 
    /* The shader may read a uniform buffer (VK_ACCESS_2_UNIFORM_READ_BIT),
@@ -2766,6 +2767,32 @@ bool hk_shader_reads_buffer_memory(nir_shader *nir);
 bool hk_shader_writes_optimal_images_only(const nir_shader *nir);
 bool hk_shader_reads_texel_buffers(const nir_shader *nir);
 bool hk_shader_writes_texel_buffers(const nir_shader *nir);
+
+/* Whether a compiled fragment shader may read or write any buffer-backed
+ * external memory (UBO, SSBO, uniform/storage texel buffer, BDA/global/shared,
+ * ray query / acceleration structure, or any external store/atomic). Returns
+ * false ONLY when positively proven on pre-lowering NIR that the FS accesses
+ * at most varyings, push constants, render attachments, and non-buffer VkImage
+ * loads/samples. Callers must separately reject app-writable descriptor buffers
+ * (VK_EXT_descriptor_buffer), DGC GPU-built draws, meta passes, and secondary
+ * command buffers. */
+static inline bool
+hk_shader_fs_reads_buffers(const struct hk_shader *fs)
+{
+   if (!fs || fs->info.stage != MESA_SHADER_FRAGMENT)
+      return true;
+   return fs->info.reads_ubo ||
+          fs->info.reads_global_memory ||
+          fs->info.reads_texel_buffers ||
+          fs->info.writes_texel_buffers ||
+          fs->info.writes_external_memory ||
+          fs->info.writes_images ||
+          fs->info.fs.writes_memory ||
+          fs->info.agx3_gen1_fragment_rq ||
+          fs->b.info.uses_ray_traversal ||
+          (fs->info.reads_external_memory &&
+           !fs->info.reads_external_images_only);
+}
 
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;

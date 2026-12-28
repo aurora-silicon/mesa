@@ -818,9 +818,10 @@ struct hk_sync_vdm_att {
    bool writes_memory;
    /* The render ran a real (non-null) fragment shader or meta fragment pass. */
    bool has_fs;
-   /* Safe for a buffer-only compute stream to wait on this render's TA stage
-    * alone: no fragment shader, no external memory writes, exact attachments,
-    * no queries/timestamps/aliases/transitions. */
+   /* Safe for a compute stream whose image accesses are disjoint from this
+    * render's att_bloom and read_img_bloom to wait on this render's TA stage
+    * alone: fragment stage reads no buffers, no external memory writes, exact
+    * attachments, no queries/timestamps/aliases/transitions. */
    bool ta_demote_safe;
    struct hk_sync_att_list written_atts;
 };
@@ -878,10 +879,18 @@ struct hk_sync_stream {
    /* Render stream executed a non-null fragment shader (or meta/transfer
     * fragment work). */
    bool has_fs;
+   /* Render stream's fragment stage may read or write buffer-backed memory
+    * (UBO/SSBO/texel-buffer/BDA/RQ/descriptor-buffer/DGC, or meta/transfer/
+    * resolve/out-of-pass/secondary command buffer). */
+   bool fs_reads_buffers;
    /* Compute stream reads or writes any VkImage (or conservatively could via
-    * ray traversal, transfer, or meta work). */
+    * ray traversal, transfer, or meta work). When exact, cdm_read_img_bloom
+    * and cdm_write_img_bloom hold the image VA blooms accessed/written by the
+    * compute launches (0 if none, UINT64_MAX if unknown/unsafe). */
    bool reads_images;
    bool writes_images;
+   uint64_t cdm_read_img_bloom;
+   uint64_t cdm_write_img_bloom;
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    /* For a compute stream: direct VDM dependency recorded by a TA-only
@@ -1177,6 +1186,22 @@ hk_sync_heap_slots(const struct hk_sync_stream *sync)
 {
    return sync->packed_heap_slots |
           (sync->heap_slot ? (1u << (sync->heap_slot - 1)) : 0);
+}
+
+static inline uint64_t
+hk_sync_cdm_eff_read_img_bloom(const struct hk_sync_stream *s)
+{
+   if (s->cdm_read_img_bloom)
+      return s->cdm_read_img_bloom;
+   return (s->reads_images || s->writes_images) ? UINT64_MAX : 0;
+}
+
+static inline uint64_t
+hk_sync_cdm_eff_write_img_bloom(const struct hk_sync_stream *s)
+{
+   if (s->cdm_write_img_bloom)
+      return s->cdm_write_img_bloom;
+   return s->writes_images ? UINT64_MAX : 0;
 }
 
 #define HK_SYNC_FRAG_IMG_BARRIERS 16

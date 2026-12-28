@@ -1439,6 +1439,7 @@ struct hk_fs_sample_source {
    bool has_input_attachments;
    uint8_t input_attachment_mask;
    bool api_reads_external_memory;
+   bool api_reads_buffer_memory;
    bool api_reads_ubo;
    bool api_reads_global_memory;
    union hk_key key;
@@ -18310,12 +18311,12 @@ hk_nir_intrinsic_is_texel_buffer(const nir_intrinsic_instr *intr)
    case nir_intrinsic_image_deref_levels:
    case nir_intrinsic_image_deref_samples: {
       const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-      if (d) {
-         const struct glsl_type *t = glsl_without_array(d->type);
-         if (glsl_type_is_image(t) &&
-             glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
-            return true;
-      }
+      if (!d)
+         return true;
+      const struct glsl_type *t = glsl_without_array(d->type);
+      if (!glsl_type_is_image(t) ||
+          glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
+         return true;
       break;
    }
    default:
@@ -21740,6 +21741,8 @@ hk_first_fan_variant_sync(struct hk_shader *main)
    variant->info.fs.uses_sample_shading = main->info.fs.uses_sample_shading;
    variant->info.fs.copy_1to1 = main->info.fs.copy_1to1;
    variant->info.reads_external_memory = main->info.reads_external_memory;
+   variant->info.reads_external_images_only =
+      main->info.reads_external_images_only;
    variant->info.reads_ubo = main->info.reads_ubo;
    variant->info.reads_global_memory = main->info.reads_global_memory;
 }
@@ -21747,6 +21750,7 @@ hk_first_fan_variant_sync(struct hk_shader *main)
 static void
 hk_fs_finalize_reads_external(struct hk_shader *shader,
                               bool api_reads_external_memory,
+                              bool api_reads_buffer_memory,
                               bool api_reads_ubo,
                               bool api_reads_global_memory)
 {
@@ -21754,6 +21758,10 @@ hk_fs_finalize_reads_external(struct hk_shader *shader,
       api_reads_external_memory || shader->info.writes_external_memory ||
       shader->info.reads_images || shader->info.reads_texel_buffers ||
       shader->info.agx3_gen1_fragment_rq;
+   shader->info.reads_external_images_only =
+      !api_reads_buffer_memory && !shader->info.writes_external_memory &&
+      !shader->info.reads_texel_buffers && !shader->info.writes_texel_buffers &&
+      !shader->info.agx3_gen1_fragment_rq && shader->info.reads_images;
    shader->info.reads_ubo = api_reads_ubo;
    shader->info.reads_global_memory =
       api_reads_global_memory || shader->info.writes_external_memory ||
@@ -21764,6 +21772,8 @@ hk_fs_finalize_reads_external(struct hk_shader *shader,
          shader->info.fs.copy_1to1;
       shader->static_tests_variant->info.reads_external_memory =
          shader->info.reads_external_memory;
+      shader->static_tests_variant->info.reads_external_images_only =
+         shader->info.reads_external_images_only;
       shader->static_tests_variant->info.reads_ubo = shader->info.reads_ubo;
       shader->static_tests_variant->info.reads_global_memory =
          shader->info.reads_global_memory;
@@ -22709,7 +22719,8 @@ hk_fs_sample_source_init(struct hk_api_shader *obj, const nir_shader *nir,
                          const struct hk_fs_copy_1to1 *fs_copy,
                          bool has_input_attachments,
                          uint8_t input_attachment_mask,
-                         bool api_reads_external_memory, bool api_reads_ubo,
+                         bool api_reads_external_memory,
+                         bool api_reads_buffer_memory, bool api_reads_ubo,
                          bool api_reads_global_memory,
                          const union hk_key *key,
                          const struct vk_shader_compile_info *info,
@@ -22734,6 +22745,7 @@ hk_fs_sample_source_init(struct hk_api_shader *obj, const nir_shader *nir,
    src->has_input_attachments = has_input_attachments;
    src->input_attachment_mask = input_attachment_mask;
    src->api_reads_external_memory = api_reads_external_memory;
+   src->api_reads_buffer_memory = api_reads_buffer_memory;
    src->api_reads_ubo = api_reads_ubo;
    src->api_reads_global_memory = api_reads_global_memory;
 
@@ -22908,6 +22920,7 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
          obj->variants[i].info.fs.copy_1to1 = src->fs_copy;
       hk_fs_finalize_reads_external(&obj->variants[i],
                                     src->api_reads_external_memory,
+                                    src->api_reads_buffer_memory,
                                     src->api_reads_ubo,
                                     src->api_reads_global_memory);
       if (fs2cs_nir && !obj->variants[i].info.fs.has_input_attachments &&
@@ -23004,6 +23017,8 @@ hk_fs_sample_variant_cache_key(struct hk_device *dev,
                        sizeof(src->input_attachment_mask));
    _mesa_blake3_update(&ctx, &src->api_reads_external_memory,
                        sizeof(src->api_reads_external_memory));
+   _mesa_blake3_update(&ctx, &src->api_reads_buffer_memory,
+                       sizeof(src->api_reads_buffer_memory));
    _mesa_blake3_update(&ctx, &src->api_reads_ubo,
                        sizeof(src->api_reads_ubo));
    _mesa_blake3_update(&ctx, &src->api_reads_global_memory,
@@ -23153,6 +23168,7 @@ struct hk_tier1_source {
    struct hk_fs_copy_1to1 fs_copy;
    bool g17p_collapsed_sample_shading;
    bool api_reads_external_memory;
+   bool api_reads_buffer_memory;
    bool api_reads_ubo;
    bool api_reads_global_memory;
 };
@@ -23974,6 +23990,7 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
                                  uint8_t ia_mask,
                                  bool g17p_collapsed_sample_shading,
                                  bool api_reads_external_memory,
+                                 bool api_reads_buffer_memory,
                                  bool api_reads_ubo,
                                  bool api_reads_global_memory,
                                  cache_key out)
@@ -24005,7 +24022,8 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
       (api_reads_external_memory ? (1u << 10) : 0u) |
       (api_reads_ubo ? (1u << 11) : 0u) |
       ((uint32_t)ia_mask << 12) |
-      (api_reads_global_memory ? (1u << 20) : 0u);
+      (api_reads_global_memory ? (1u << 20) : 0u) |
+      (api_reads_buffer_memory ? (1u << 21) : 0u);
 
    struct mesa_blake3 ctx;
    blake3_hash hash;
@@ -24106,7 +24124,7 @@ hk_tier1_variant_cache_key(struct hk_device *dev, const nir_shader *nir,
    const bool ok = hk_tier1_variant_cache_key_bytes(
       dev, nir_blob.data, nir_blob.size, flags, rs, key, features, hints,
       sw_stage, set_layout_count, static_set_mask, has_ia, ia_mask,
-      g17p_collapsed_sample_shading, false, false, false, out);
+      g17p_collapsed_sample_shading, false, false, false, false, out);
    blob_finish(&nir_blob);
    return ok;
 }
@@ -24134,8 +24152,8 @@ hk_tier1_source_matches(struct hk_device *dev,
                 src->static_set_mask, src->has_input_attachments,
                 src->input_attachment_mask,
                 src->g17p_collapsed_sample_shading,
-                src->api_reads_external_memory, src->api_reads_ubo,
-                src->api_reads_global_memory, actual) &&
+                src->api_reads_external_memory, src->api_reads_buffer_memory,
+                src->api_reads_ubo, src->api_reads_global_memory, actual) &&
       !memcmp(actual, key, sizeof(actual));
    free(uncompressed);
    return match;
@@ -24494,6 +24512,7 @@ hk_tier1_reopt_attach_cached(struct hk_tier1_reopt *reopt,
       if (src->g17p_collapsed_sample_shading)
          shader->info.fs.uses_sample_shading = true;
       hk_fs_finalize_reads_external(shader, src->api_reads_external_memory,
+                                    src->api_reads_buffer_memory,
                                     src->api_reads_ubo,
                                     src->api_reads_global_memory);
       if (reopt->has_fs2cs_eligible && src->nir && src->nir_size &&
@@ -24710,6 +24729,7 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
       if (src->g17p_collapsed_sample_shading)
          shader->info.fs.uses_sample_shading = true;
       hk_fs_finalize_reads_external(shader, src->api_reads_external_memory,
+                                    src->api_reads_buffer_memory,
                                     src->api_reads_ubo,
                                     src->api_reads_global_memory);
    }
@@ -25607,7 +25627,8 @@ enum hk_tier1_source_bits {
    HK_TIER1_SOURCE_READS_EXTERNAL_MEMORY = BITFIELD_BIT(5),
    HK_TIER1_SOURCE_READS_UBO = BITFIELD_BIT(6),
    HK_TIER1_SOURCE_READS_GLOBAL_MEMORY = BITFIELD_BIT(7),
-   HK_TIER1_SOURCE_ALL_BITS = BITFIELD_MASK(8),
+   HK_TIER1_SOURCE_READS_BUFFER_MEMORY = BITFIELD_BIT(8),
+   HK_TIER1_SOURCE_ALL_BITS = BITFIELD_MASK(9),
 };
 
 static void
@@ -25626,7 +25647,7 @@ hk_tier1_source_serialize(struct hk_device *dev, struct blob *blob,
                          tier0->fs2cs_nir_size == src->nir_size &&
                          !memcmp(tier0->fs2cs_nir, src->nir, src->nir_size);
    blob_write_uint32(blob, src->nir_size);
-   blob_write_uint8(
+   blob_write_uint16(
       blob,
       (src->has_robustness ? HK_TIER1_SOURCE_ROBUSTNESS : 0) |
          (src->has_key ? HK_TIER1_SOURCE_KEY : 0) |
@@ -25638,7 +25659,9 @@ hk_tier1_source_serialize(struct hk_device *dev, struct blob *blob,
              ? HK_TIER1_SOURCE_READS_EXTERNAL_MEMORY : 0) |
          (src->api_reads_ubo ? HK_TIER1_SOURCE_READS_UBO : 0) |
          (src->api_reads_global_memory
-             ? HK_TIER1_SOURCE_READS_GLOBAL_MEMORY : 0));
+             ? HK_TIER1_SOURCE_READS_GLOBAL_MEMORY : 0) |
+         (src->api_reads_buffer_memory
+             ? HK_TIER1_SOURCE_READS_BUFFER_MEMORY : 0));
    blob_write_uint32(blob, src->flags);
    if (src->has_robustness)
       blob_write_bytes(blob, &src->robustness, sizeof(src->robustness));
@@ -25672,7 +25695,7 @@ hk_tier1_source_deserialize(struct hk_device *dev, struct blob_reader *blob,
    if (!nir_size)
       return;
 
-   const uint8_t bits = blob_read_uint8(blob);
+   const uint16_t bits = blob_read_uint16(blob);
    src->has_robustness = bits & HK_TIER1_SOURCE_ROBUSTNESS;
    src->has_key = bits & HK_TIER1_SOURCE_KEY;
    src->has_input_attachments = bits & HK_TIER1_SOURCE_INPUT_ATTACHMENTS;
@@ -25680,6 +25703,7 @@ hk_tier1_source_deserialize(struct hk_device *dev, struct blob_reader *blob,
       bits & HK_TIER1_SOURCE_COLLAPSED_SAMPLE_SHADING;
    src->api_reads_external_memory =
       bits & HK_TIER1_SOURCE_READS_EXTERNAL_MEMORY;
+   src->api_reads_buffer_memory = bits & HK_TIER1_SOURCE_READS_BUFFER_MEMORY;
    src->api_reads_ubo = bits & HK_TIER1_SOURCE_READS_UBO;
    src->api_reads_global_memory = bits & HK_TIER1_SOURCE_READS_GLOBAL_MEMORY;
    src->flags = blob_read_uint32(blob);
@@ -30287,7 +30311,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                shader->info.reads_texel_buffers ||
                shader->info.agx3_gen1_fragment_rq;
             shader->info.reads_external_images_only =
-               sw_stage == MESA_SHADER_VERTEX &&
                !api_reads_buffer_memory &&
                !shader->info.writes_external_memory &&
                !shader->info.reads_texel_buffers &&
@@ -30357,6 +30380,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       result = hk_fs_sample_source_init(obj, nir, lr_nir, &lr_info, &fs_copy,
                                         has_ia, ia_mask,
                                         api_reads_external_memory,
+                                        api_reads_buffer_memory,
                                         api_reads_ubo, api_reads_global_memory,
                                         key, info, features, static_set_mask);
       ralloc_free(lr_nir);
@@ -30440,7 +30464,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                info->robustness, key, features, info->hash_hints, sw_stage,
                info->set_layout_count, static_set_mask, has_ia, ia_mask,
                g17p_collapsed_sample_shading, api_reads_external_memory,
-               api_reads_ubo, api_reads_global_memory, tier1_key);
+               api_reads_buffer_memory, api_reads_ubo, api_reads_global_memory,
+               tier1_key);
             if (has_tier1_key &&
                 hk_tier1_variant_load(dev, shader, tier1_key, NULL)) {
                ralloc_free(nir);
@@ -30521,6 +30546,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                .fs_copy = fs_copy,
                .g17p_collapsed_sample_shading = g17p_collapsed_sample_shading,
                .api_reads_external_memory = api_reads_external_memory,
+               .api_reads_buffer_memory = api_reads_buffer_memory,
                .api_reads_ubo = api_reads_ubo,
                .api_reads_global_memory = api_reads_global_memory,
             };
@@ -30672,7 +30698,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          if (store_tier1 && g17p_collapsed_sample_shading)
             shader->info.fs.uses_sample_shading = true;
          hk_fs_finalize_reads_external(shader, api_reads_external_memory,
-                                       api_reads_ubo, api_reads_global_memory);
+                                       api_reads_buffer_memory, api_reads_ubo,
+                                       api_reads_global_memory);
 
          /* A synchronous full compile can populate the same cache as the
           * worker once the API-level flags have been restored.
@@ -30710,7 +30737,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       hk_foreach_variant(obj, v) {
          hk_fs_finalize_reads_external(v, api_reads_external_memory,
-                                       api_reads_ubo, api_reads_global_memory);
+                                       api_reads_buffer_memory, api_reads_ubo,
+                                       api_reads_global_memory);
       }
    }
 
@@ -31251,7 +31279,9 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       : have_base_reads ? base->info.reads_external_memory
                         : true;
    const bool twin_reads_buffer_memory =
-      have_base_reads
+      obj->vk.stage == MESA_SHADER_FRAGMENT && obj->sample_source
+         ? obj->sample_source->api_reads_buffer_memory
+      : have_base_reads
          ? (base->info.reads_external_memory &&
             !base->info.reads_external_images_only)
          : true;
@@ -31793,6 +31823,10 @@ hk_twin_inherit_cached_metadata(const struct hk_api_shader *obj,
       const bool api_reads_ext =
          obj->sample_source ? obj->sample_source->api_reads_external_memory
                             : base->info.reads_external_memory;
+      const bool api_reads_buf =
+         obj->sample_source ? obj->sample_source->api_reads_buffer_memory
+                            : (base->info.reads_external_memory &&
+                               !base->info.reads_external_images_only);
       const bool api_reads_ubo =
          obj->sample_source ? obj->sample_source->api_reads_ubo
                             : base->info.reads_ubo;
@@ -31804,12 +31838,13 @@ hk_twin_inherit_cached_metadata(const struct hk_api_shader *obj,
          if (!v->compiled)
             continue;
          v->info.fs.copy_1to1 = fs_copy;
-         hk_fs_finalize_reads_external(v, api_reads_ext, api_reads_ubo,
-                                       api_reads_global);
+         hk_fs_finalize_reads_external(v, api_reads_ext, api_reads_buf,
+                                       api_reads_ubo, api_reads_global);
       }
       if (twin->sample_source) {
          twin->sample_source->fs_copy = fs_copy;
          twin->sample_source->api_reads_external_memory = api_reads_ext;
+         twin->sample_source->api_reads_buffer_memory = api_reads_buf;
          twin->sample_source->api_reads_ubo = api_reads_ubo;
          twin->sample_source->api_reads_global_memory = api_reads_global;
       }
@@ -34935,6 +34970,9 @@ hk_fs_sample_source_deserialize(struct hk_api_shader *obj,
    src->input_attachment_mask = obj->variants[0].info.fs.input_attachment_mask;
    src->fs_copy = obj->variants[0].info.fs.copy_1to1;
    src->api_reads_external_memory = obj->variants[0].info.reads_external_memory;
+   src->api_reads_buffer_memory =
+      obj->variants[0].info.reads_external_memory &&
+      !obj->variants[0].info.reads_external_images_only;
    src->api_reads_ubo = obj->variants[0].info.reads_ubo;
    src->api_reads_global_memory = obj->variants[0].info.reads_global_memory;
    obj->sample_source = src;
@@ -37605,7 +37643,8 @@ hk_fs2cs_prefusion_disk_key(struct hk_device *dev, const struct hk_shader *vs,
    if (!hk_tier1_variant_cache_key_bytes(
           dev, pre_hash, sizeof(pre_hash), 0, &hk_fs2cs_default_rs, NULL,
           features, VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT, MESA_SHADER_COMPUTE,
-          key->pbe_set + 1, 0, false, 0u, false, false, false, false, variant))
+          key->pbe_set + 1, 0, false, 0u, false, false, false, false, false,
+          variant))
       return false;
 
    static const char tag[] = "hk fs2cs pre v1";

@@ -2645,10 +2645,29 @@ hk_sync_note_draw_fs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (cmd->in_meta ||
-       (gfx->shaders[MESA_SHADER_FRAGMENT] != NULL &&
-        gfx->shaders[MESA_SHADER_FRAGMENT] != dev->null_fs))
+   if (cmd->in_meta) {
       cs->sync.has_fs = true;
+      cs->sync.fs_reads_buffers = true;
+      return;
+   }
+   if (unlikely(cmd->state.fs2cs.in_secondary_exec ||
+                cmd->state.generated.active))
+      cs->sync.fs_reads_buffers = true;
+   const struct hk_api_shader *fs_obj = hk_bound_fs_obj(gfx);
+   if (fs_obj != NULL && fs_obj != dev->null_fs) {
+      cs->sync.has_fs = true;
+      if (!cs->sync.fs_reads_buffers) {
+         const struct hk_shader *fs = hk_bound_fs(cmd);
+         const struct hk_descriptor_state *desc = &gfx->descriptors;
+         const bool app_desc_buf =
+            (desc->buffer_active & ~(uint32_t)desc->embedded_samplers_mask) !=
+            0;
+         if (!fs || app_desc_buf || hk_shader_fs_reads_buffers(fs))
+            cs->sync.fs_reads_buffers = true;
+         else if (!hk_sync_image_class(cmd) && fs->info.reads_images)
+            cs->sync.read_img_bloom = UINT64_MAX;
+      }
+   }
 }
 
 static inline void
@@ -37073,9 +37092,13 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          vk_dynamic_graphics_state_clear_dirty(dyn);
    }
 
-   if (unlikely(flushed_push_desc && fast->hw_vs &&
-                fast->hw_vs->info.reads_images && !desc_rebind_allowed))
-      hk_note_pre_raster_images_ex(cmd, cs, fast->indexed);
+   if (unlikely(flushed_push_desc && !desc_rebind_allowed)) {
+      const struct hk_shader *fs = hk_bound_fs(cmd);
+      if ((fast->hw_vs && (fast->hw_vs->info.reads_images ||
+                           fast->hw_vs->info.reads_texel_buffers)) ||
+          (fs && (fs->info.reads_images || fs->info.reads_texel_buffers)))
+         hk_note_pre_raster_images_ex(cmd, cs, fast->indexed);
+   }
 
    *out_p = out;
    return true;
@@ -44223,6 +44246,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
                                                sizeof(uint32_t));
    }
    hk_m5_note_render_resources(cmd, cs);
+   cs->sync.fs_reads_buffers = true;
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, fs);
       hk_frame_anatomy_note_vs(cs, hw_vs);

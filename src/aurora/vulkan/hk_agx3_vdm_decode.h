@@ -92,9 +92,11 @@ extern "C" {
  * 94 / 80 / 74 add vs.covers_clip_z_mask and vs.covers_clip_z for constant-Z
  * depth-clear coverage analysis.
  * 95 / 81 / 75 add reads_external_images_only, writes_optimal_images_only,
- * reads_img_dims and writes_img_dims in hk_shader_info. */
-#define HK_AGX3_SHADER_BINARY_VERSION 95u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 81u
+ * reads_img_dims and writes_img_dims in hk_shader_info.
+ * 96 / 82 / 76 populate reads_external_images_only on fragment shaders too
+ * (and widen hk_tier1_source flags for api_reads_buffer_memory). */
+#define HK_AGX3_SHADER_BINARY_VERSION 96u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 82u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -108,9 +110,9 @@ extern "C" {
  * of the viewport twin, fs.copy_1to1 (including array indices and
  * push-constant sampler array indexing), fs.flat_inputs, single_instance_zero,
  * per-shader border_set_mask, reads_global_memory, writes_texel_buffers,
- * M5 lazy store-window masks/source, vs.covers_clip_z_{mask,}, and
- * image-dimension / write-class flags. */
-#define HK_AGX2_SHADER_BINARY_VERSION 75u
+ * M5 lazy store-window masks/source, vs.covers_clip_z_{mask,},
+ * image-dimension / write-class flags, and fragment reads_external_images_only. */
+#define HK_AGX2_SHADER_BINARY_VERSION 76u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

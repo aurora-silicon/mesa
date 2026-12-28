@@ -18465,6 +18465,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_indirect = pre->sync.vtx_indirect;
             dst->sync.reads_images = pre->sync.reads_images;
             dst->sync.writes_images = pre->sync.writes_images;
+            dst->sync.cdm_read_img_bloom = pre->sync.cdm_read_img_bloom;
+            dst->sync.cdm_write_img_bloom = pre->sync.cdm_write_img_bloom;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
             dst->sync.indirect_vdm_pre_gfx = pre->sync.indirect_vdm_pre_gfx;
@@ -18536,6 +18538,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.heap_reset_only = post->sync.heap_reset_only;
             dst->sync.reads_images = post->sync.reads_images;
             dst->sync.writes_images = post->sync.writes_images;
+            dst->sync.cdm_read_img_bloom = post->sync.cdm_read_img_bloom;
+            dst->sync.cdm_write_img_bloom = post->sync.cdm_write_img_bloom;
             dst->sync.xfer_img_bloom = post->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = post->sync.dep[sq].prior;
