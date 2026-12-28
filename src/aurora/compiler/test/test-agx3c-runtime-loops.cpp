@@ -4245,3 +4245,144 @@ TEST(M5RuntimeLoops, Agx3cUnrollSpillFallsBackToCompact)
    ralloc_free(compact_ref_nir);
    ralloc_free(b.shader);
 }
+
+static nir_shader *
+build_agx3c_vs_runtime_loops(const char *name, unsigned n_loops,
+                             unsigned n_live_varyings)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "%s", name);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+
+   /* Live values held across all runtime-counted loops so 4x unrolling
+    * pushes AGX3C vertex GPRs across an occupancy boundary without spilling. */
+   std::vector<nir_def *> live(n_live_varyings);
+   for (unsigned k = 0; k < n_live_varyings; ++k) {
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, vid, 8), 16 * k);
+      live[k] = nir_load_global(
+         &b, 4, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, off)), .align_mul = 16);
+   }
+
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_store_var(&b, acc_var, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f), 0xf);
+
+   for (unsigned l = 0; l < n_loops; ++l) {
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, i, n));
+
+         nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, i, 4), 4096 * l);
+         nir_def *row0 = nir_load_global(
+            &b, 4, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, off)), .align_mul = 16);
+         nir_def *row1 = nir_load_global(
+            &b, 4, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, nir_iadd_imm(&b, off, 16))),
+            .align_mul = 16);
+         nir_def *acc = nir_load_var(&b, acc_var);
+         nir_def *prod = nir_ffma(&b, row0, row1, acc);
+         nir_store_var(&b, acc_var, prod, 0xf);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+   }
+
+   nir_def *acc = nir_load_var(&b, acc_var);
+   unsigned slot = 0;
+   for (unsigned c = 0; c < 4; ++c)
+      nir_store_uvs_agx(&b, nir_channel(&b, acc, c),
+                        nir_imm_intN_t(&b, slot++, 16));
+   for (unsigned k = 0; k < n_live_varyings; ++k) {
+      nir_def *out_v = nir_fadd(&b, live[k], acc);
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, nir_channel(&b, out_v, c),
+                           nir_imm_intN_t(&b, slot++, 16));
+   }
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17S);
+   return b.shader;
+}
+
+TEST(M5RuntimeLoops, Agx3cGraphicsUnrollOccupancyDropFallsBackToCompact)
+{
+   /* Non-spilling AGX3C vertex shader with live varyings across runtime loops:
+    * wider runtime unrolling drops occupancy without spilling, so unroll-choice
+    * must back off to a narrower factor that recovers occupancy instead of
+    * keeping bloated lower-occupancy code. */
+   nir_shader *s =
+      build_agx3c_vs_runtime_loops("agx3c_vs_unroll_occ_fallback", 3, 14);
+   nir_shader *compact_ref_nir = nir_shader_clone(NULL, s);
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_key fast_key = key;
+   fast_key.fast_compile = true;
+   struct agx_shader_part compact_ref = {};
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(compact_ref_nir, &fast_key,
+                                                 &compact_ref, NULL, NULL));
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(s, &key, &out, NULL, &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+
+   const unsigned compact_occ =
+      agx_occupancy_for_register_count(compact_ref.info.nr_gprs).max_threads;
+   const unsigned out_occ =
+      agx_occupancy_for_register_count(out.info.nr_gprs).max_threads;
+   EXPECT_EQ(out.info.ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.ra_spill_bytes, 0u);
+   EXPECT_GE(out_occ, compact_occ);
+   /* Should not keep an unrolled compile that blows up code size past compact
+    * while sitting below full occupancy. */
+   if (out_occ < agx_occupancy_for_register_count(0).max_threads) {
+      EXPECT_LE(out.info.stats.instrs, compact_ref.info.stats.instrs * 2u);
+   }
+
+   ralloc_free(post_opt);
+   free(out.binary);
+   free(compact_ref.binary);
+   ralloc_free(compact_ref_nir);
+   ralloc_free(s);
+}
+
+TEST(M5RuntimeLoops, Agx3cGraphicsFullOccupancyKeepsUnroll)
+{
+   /* Negative control: a register-light AGX3C vertex shader that stays at full
+    * occupancy after runtime unrolling must keep its unrolled main+tail loops. */
+   nir_shader *s =
+      build_agx3c_vs_runtime_loops("agx3c_vs_full_occ_keeps_unroll", 1, 0);
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(s, &key, &out, NULL, &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+
+   EXPECT_EQ(agx_occupancy_for_register_count(out.info.nr_gprs).max_threads,
+             agx_occupancy_for_register_count(0).max_threads);
+   EXPECT_EQ(out.info.ra_spill_ops, 0u);
+   EXPECT_GE(count_loops(post_opt), 2u);
+
+   ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(s);
+}
