@@ -16358,6 +16358,7 @@ hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
                                 HK_COVER_PHYS_COPY_MEM);
    }
    buffer->raw_addr_wrapper = true;
+   cmd->cclear.att_only_expose_all_gen++;
    return handle;
 }
 

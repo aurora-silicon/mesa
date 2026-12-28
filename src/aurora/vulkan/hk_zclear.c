@@ -61,6 +61,58 @@ hk_zclear_overlaps(const struct hk_zclear_range *r, uint64_t lo, uint64_t hi)
    return r->lo < hi && lo < r->hi;
 }
 
+/* The texel and metadata ranges of `count` layers of a plane. */
+static void
+hk_zclear_layer_ranges(const struct hk_image *image, unsigned plane,
+                       unsigned first, unsigned count,
+                       struct hk_zclear_range *data,
+                       struct hk_zclear_range *meta)
+{
+   const struct ail_layout *layout = &image->planes[plane].layout;
+   const uint64_t base = hk_image_base_address(image, plane);
+
+   *meta = (struct hk_zclear_range){0, 0};
+   /* A single layer has no layer stride: the whole plane, texels and
+    * metadata, as one range. */
+   if (layout->depth_px == 1) {
+      data->lo = base;
+      data->hi = base + layout->size_B;
+      return;
+   }
+
+   data->lo = base + (uint64_t)first * layout->layer_stride_B;
+   data->hi = data->lo + (uint64_t)count * layout->layer_stride_B;
+   if (layout->compressed) {
+      meta->lo = base + layout->metadata_offset_B +
+                 (uint64_t)first * layout->compression_layer_stride_B;
+      meta->hi =
+         meta->lo + (uint64_t)count * layout->compression_layer_stride_B;
+   }
+}
+
+static bool
+hk_zclear_plane_layer_overlaps(const struct hk_image *image, unsigned plane,
+                               unsigned layer, uint64_t lo, uint64_t hi)
+{
+   const struct hk_image_plane *p = &image->planes[plane];
+   if (!p->addr || !p->layout.size_B)
+      return true;
+
+   if (image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       p->layout.depth_px == image->vk.array_layers &&
+       (p->layout.depth_px == 1 ||
+        (p->layout.layer_stride_B &&
+         (!p->layout.compressed || p->layout.compression_layer_stride_B))) &&
+       !p->layout.sparse_residency && layer < image->vk.array_layers) {
+      struct hk_zclear_range data, meta;
+      hk_zclear_layer_ranges(image, plane, layer, 1, &data, &meta);
+      return hk_zclear_overlaps(&data, lo, hi) ||
+             (meta.lo < meta.hi && hk_zclear_overlaps(&meta, lo, hi));
+   }
+
+   return p->addr < hi && lo < p->addr + p->layout.size_B;
+}
+
 static bool
 hk_zclear_deferred_overlaps(const struct hk_deferred_clear *e, uint64_t lo,
                             uint64_t hi)
@@ -71,21 +123,21 @@ hk_zclear_deferred_overlaps(const struct hk_deferred_clear *e, uint64_t lo,
 
    if (image->plane_count > 1 && hk_split_depth_stencil(image->vk.format)) {
       if (e->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
-         const struct hk_image_plane *p = &image->planes[0];
-         if (!p->addr || !p->layout.size_B)
-            return true;
-         if (p->addr < hi && lo < p->addr + p->layout.size_B)
+         if (hk_zclear_plane_layer_overlaps(image, 0, e->base_array_layer, lo,
+                                            hi))
             return true;
       }
       if (e->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
-         const struct hk_image_plane *p = &image->planes[1];
-         if (!p->addr || !p->layout.size_B)
-            return true;
-         if (p->addr < hi && lo < p->addr + p->layout.size_B)
+         if (hk_zclear_plane_layer_overlaps(image, 1, e->base_array_layer, lo,
+                                            hi))
             return true;
       }
       return false;
    }
+
+   if (image->plane_count == 1)
+      return hk_zclear_plane_layer_overlaps(image, 0, e->base_array_layer, lo,
+                                            hi);
 
    uint64_t ilo, ihi;
    hk_image_va_range(image, &ilo, &ihi);
@@ -143,35 +195,6 @@ hk_zclear_write_image(struct hk_cmd_buffer *cmd, const struct hk_image *image)
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
    hk_zclear_write(cmd, lo, hi);
-}
-
-/* The texel and metadata ranges of `count` layers of a plane. */
-static void
-hk_zclear_layer_ranges(const struct hk_image *image, unsigned plane,
-                       unsigned first, unsigned count,
-                       struct hk_zclear_range *data,
-                       struct hk_zclear_range *meta)
-{
-   const struct ail_layout *layout = &image->planes[plane].layout;
-   const uint64_t base = hk_image_base_address(image, plane);
-
-   *meta = (struct hk_zclear_range){0, 0};
-   /* A single layer has no layer stride: the whole plane, texels and
-    * metadata, as one range. */
-   if (layout->depth_px == 1) {
-      data->lo = base;
-      data->hi = base + layout->size_B;
-      return;
-   }
-
-   data->lo = base + (uint64_t)first * layout->layer_stride_B;
-   data->hi = data->lo + (uint64_t)count * layout->layer_stride_B;
-   if (layout->compressed) {
-      meta->lo = base + layout->metadata_offset_B +
-                 (uint64_t)first * layout->compression_layer_stride_B;
-      meta->hi =
-         meta->lo + (uint64_t)count * layout->compression_layer_stride_B;
-   }
 }
 
 void

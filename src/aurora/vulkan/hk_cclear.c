@@ -562,6 +562,51 @@ hk_cclear_note_image_exposed(struct hk_cmd_buffer *cmd,
    hk_cclear_clear_hidden_range(cmd, lo, hi);
 }
 
+/* True when `buf` is directly bound to a private non-sparse, non-external
+ * device memory object that currently has no image bindings at all. Any later
+ * overlapping image bind sees `buf` in mem->buffer_va_binds, sets
+ * image->has_va_alias=1, and bumps dev->image_va_alias_gen, so no
+ * layout-hidden or dead-clear tracked image can alias `buf`. */
+static bool
+hk_cclear_buffer_cannot_alias_tracked_image(const struct hk_buffer *buf)
+{
+   if (!buf || !buf->va_bind_tracked || !buf->va_bind_mem || buf->va != NULL ||
+       buf->raw_addr_wrapper ||
+       (buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+      return false;
+
+   const struct hk_device_memory *mem = buf->va_bind_mem;
+   if (mem->alias_import || mem->alias_fd || mem->host_alias_tracked ||
+       mem->vk.export_handle_types != 0 || mem->vk.import_handle_type != 0 ||
+       mem->vk.host_ptr != NULL ||
+       (mem->bo && (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                                      AGX_BO_HOST_PTR))))
+      return false;
+
+   return !p_atomic_read(&mem->has_sparse_binding) &&
+          !p_atomic_read(&mem->has_image_binding) &&
+          !p_atomic_read(&mem->has_image_va_binds) &&
+          !__atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_SEQ_CST);
+}
+
+/* True when `image` has explicit non-attachment usage (cannot be bound as a
+ * color or depth/stencil render attachment) and is non-aliased. Any later
+ * overlapping attachment image bind sees `image` in mem->image_va_binds,
+ * marks the attachment aliased, and bumps dev->image_va_alias_gen. Synthetic
+ * zero-usage test images fail closed. */
+static bool
+hk_cclear_image_is_non_att_non_aliased(const struct hk_image *image)
+{
+   if (!image)
+      return false;
+   const VkImageUsageFlags usage = image->vk.usage | image->vk.stencil_usage;
+   if (usage == 0 ||
+       (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+      return false;
+   return hk_cclear_image_is_non_aliased(image);
+}
+
 void
 hk_cclear_note_image_non_att_use(struct hk_cmd_buffer *cmd,
                                  const struct hk_image *image)
@@ -579,6 +624,8 @@ hk_cclear_note_image_non_att_use(struct hk_cmd_buffer *cmd,
       c->att_only_expose_all_gen++;
       return;
    }
+   if (hk_cclear_image_is_non_att_non_aliased(image))
+      return;
    hk_cclear_record_att_only_expose_range(c, lo, hi);
 }
 
@@ -653,6 +700,8 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
          hk_cclear_clear_all_hidden(cmd);
          return;
       }
+      if (hk_cclear_buffer_cannot_alias_tracked_image(buf))
+         continue;
       const uint64_t blo = buf->vk.device_address + b->offset;
       const uint64_t bhi = blo + size;
       hk_cclear_record_expose_range(c, blo, bhi);
@@ -678,6 +727,11 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
          c->att_only_expose_all_gen++;
          hk_cclear_clear_all_hidden(cmd);
          return;
+      }
+      if (hk_cclear_image_is_non_att_non_aliased(b_img)) {
+         if (c->layer_count || cmd->zclear.layer_count)
+            hk_cclear_clear_hidden_range(cmd, ilo, ihi);
+         continue;
       }
 
       const VkImageAspectFlags b_aspects = b->subresourceRange.aspectMask;
@@ -1017,11 +1071,14 @@ hk_cclear_add_pass(struct hk_cmd_buffer *cmd, unsigned programs)
    VK_MULTIALLOC(ma);
    vk_multialloc_add(&ma, &pass, struct hk_cclear_pass, 1);
    VK_MULTIALLOC_DECL(&ma, struct hk_bg_eot, bg, programs);
+   VK_MULTIALLOC_DECL(&ma, uint8_t, masks, programs);
    if (!vk_multialloc_zalloc(&ma, &cmd->vk.pool->alloc,
                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
       return NULL;
 
+   pass->program_count = programs;
    pass->programs = bg;
+   pass->program_masks = masks;
    pass->next = cmd->cclear.passes;
    cmd->cclear.passes = pass;
    return pass;
@@ -1098,11 +1155,80 @@ hk_cclear_layer_recorded(const struct hk_cclear_layer *layer, bool exposed)
 }
 
 static void
+hk_cclear_pick_program(const struct hk_cclear_pass *pass, uint8_t avail_mask,
+                       uint8_t hidden_mask, const struct hk_bg_eot **out_prog,
+                       uint8_t *out_rts, bool *out_all_hidden)
+{
+   *out_prog = NULL;
+   *out_rts = 0;
+   *out_all_hidden = false;
+
+   if (!avail_mask || !pass->count)
+      return;
+
+   uint8_t best_mask = 0;
+   unsigned best_idx = 0;
+   unsigned best_count = 0;
+   unsigned best_uncomp = 0;
+   bool best_hidden = false;
+
+   if (pass->program_masks) {
+      for (unsigned p = 0; p < pass->program_count; ++p) {
+         const uint8_t m = pass->program_masks[p];
+         if (!m || (m & avail_mask) != m)
+            continue;
+         const unsigned cnt = util_bitcount(m);
+         unsigned uncomp = 0;
+         u_foreach_bit(i, m) {
+            if (i < pass->count && !pass->layers[i].compressed)
+               uncomp++;
+         }
+         const bool all_hidden = (m & hidden_mask) == m;
+         if (!best_mask || cnt > best_count ||
+             (cnt == best_count &&
+              (uncomp > best_uncomp ||
+               (uncomp == best_uncomp && all_hidden && !best_hidden)))) {
+            best_mask = m;
+            best_idx = p;
+            best_count = cnt;
+            best_uncomp = uncomp;
+            best_hidden = all_hidden;
+         }
+      }
+   } else {
+      const uint8_t full = (uint8_t)((1u << pass->count) - 1u);
+      if (avail_mask == full) {
+         best_mask = full;
+         best_idx = pass->count > 1 ? pass->count : 0;
+         best_hidden = (full & hidden_mask) == full;
+      } else {
+         const unsigned first = ffs(avail_mask) - 1;
+         best_mask = BITFIELD_BIT(first);
+         best_idx = first;
+         best_hidden = (best_mask & hidden_mask) != 0;
+      }
+   }
+
+   if (!best_mask)
+      return;
+
+   *out_prog = &pass->programs[best_idx];
+   uint8_t rts = 0;
+   u_foreach_bit(i, best_mask) {
+      if (i < pass->count)
+         rts |= BITFIELD_BIT(pass->rt[i]);
+   }
+   *out_rts = rts;
+   *out_all_hidden = best_hidden;
+}
+
+static void
 hk_cclear_decide(const struct hk_device *dev, struct hk_cclear_pass *pass,
                  const struct hk_cclear_layer *live, unsigned live_count)
 {
-   unsigned filled = 0, first = 0, filled_hidden = 0;
-   bool first_hidden = false;
+   uint8_t filled_mask = 0;
+   uint8_t hidden_mask = 0;
+
    for (unsigned i = 0; i < pass->count; ++i) {
       const struct hk_cclear_layer *want = &pass->layers[i];
 
@@ -1116,12 +1242,9 @@ hk_cclear_decide(const struct hk_device *dev, struct hk_cclear_pass *pass,
                want->layout_hidden && !want->exposed &&
                hk_cclear_alias_gen_matches(dev, want->alias_gen,
                                            want->alias_gen_valid);
-            if (!filled++) {
-               first = i;
-               first_hidden = hidden;
-            }
+            filled_mask |= BITFIELD_BIT(i);
             if (hidden)
-               filled_hidden++;
+               hidden_mask |= BITFIELD_BIT(i);
          }
          continue;
       }
@@ -1149,27 +1272,23 @@ hk_cclear_decide(const struct hk_device *dev, struct hk_cclear_pass *pass,
             pass->miss = "reachable";
          } else {
             const bool hidden = still_hidden && !have_exposed;
-            if (!filled++) {
-               first = i;
-               first_hidden = hidden;
-            }
+            filled_mask |= BITFIELD_BIT(i);
             if (hidden)
-               filled_hidden++;
+               hidden_mask |= BITFIELD_BIT(i);
          }
       }
    }
 
-   if (!filled)
+   if (!filled_mask)
       return;
-   if (filled == pass->count) {
-      pass->chosen = &pass->programs[filled > 1 ? filled : 0];
-      pass->chosen_hidden = filled_hidden == filled;
-      for (unsigned i = 0; i < pass->count; ++i)
-         pass->chosen_rts |= BITFIELD_BIT(pass->rt[i]);
-   } else {
-      pass->chosen = &pass->programs[first];
-      pass->chosen_rts = BITFIELD_BIT(pass->rt[first]);
-      pass->chosen_hidden = first_hidden;
+
+   hk_cclear_pick_program(pass, filled_mask, hidden_mask, &pass->chosen,
+                          &pass->chosen_rts, &pass->chosen_hidden);
+   if (!pass->chosen_hidden && hidden_mask) {
+      bool dummy_hidden = false;
+      hk_cclear_pick_program(pass, hidden_mask, hidden_mask,
+                             &pass->chosen_hidden_prog,
+                             &pass->chosen_hidden_rts, &dummy_hidden);
    }
 }
 
@@ -1206,6 +1325,8 @@ hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
          pass->chosen = NULL;
          pass->chosen_rts = 0;
          pass->chosen_hidden = false;
+         pass->chosen_hidden_prog = NULL;
+         pass->chosen_hidden_rts = 0;
          pass->miss = NULL;
          if (bindings_ready && !again && z->enabled && !cmd->state.uses_events)
             hk_cclear_decide(dev, pass, live, live_count);
@@ -1270,10 +1391,29 @@ hk_cclear_background(const struct hk_cs *cs)
    /* The programs of the pass may have changed since: a load of an attachment
     * that the pass covers or never touches was dropped, or a draw writes
     * memory without a layout-hidden proof. */
-   if (pass && pass->chosen &&
-       (!cs->m5_shader_writes_memory ||
-        (pass->chosen_hidden && !cs->cclear_hidden_blocked)) &&
-       pass->base_usc == cs->cr.bg.main.usc)
-      return pass->chosen;
+   if (!pass || pass->base_usc != cs->cr.bg.main.usc)
+      return &cs->cr.bg.main;
+   if (!cs->m5_shader_writes_memory)
+      return pass->chosen ? pass->chosen : &cs->cr.bg.main;
+   if (!cs->cclear_hidden_blocked) {
+      if (pass->chosen && pass->chosen_hidden)
+         return pass->chosen;
+      if (pass->chosen_hidden_prog)
+         return pass->chosen_hidden_prog;
+   }
    return &cs->cr.bg.main;
+}
+
+uint8_t
+hk_cclear_active_rts(const struct hk_cs *cs)
+{
+   const struct hk_cclear_pass *pass = cs->cclear;
+   const struct hk_bg_eot *bg = hk_cclear_background(cs);
+   if (!pass || bg == &cs->cr.bg.main)
+      return 0;
+   if (bg == pass->chosen)
+      return pass->chosen_rts;
+   if (bg == pass->chosen_hidden_prog)
+      return pass->chosen_hidden_rts;
+   return 0;
 }

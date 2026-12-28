@@ -18364,14 +18364,17 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       }
    }
 
-   /* The clear is recorded here, whenever it is emitted. On split D/S,
-    * invalidate only the cleared aspect plane so an untouched sibling plane
-    * keeps its tracked clear state. */
+   /* The clear is recorded here, whenever it is emitted. Invalidate only the
+    * cleared aspect plane and array layer so untouched sibling planes and
+    * layers (for example cubemap faces cleared back-to-back in one command
+    * buffer) keep their tracked clear state. */
    if (image->plane_count > 1 && hk_split_depth_stencil(image->vk.format)) {
       if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
          hk_zclear_write_layers(cmd, image, 0, base_array_layer, 1);
       if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
          hk_zclear_write_layers(cmd, image, 1, base_array_layer, 1);
+   } else if (image->plane_count == 1) {
+      hk_zclear_write_layers(cmd, image, 0, base_array_layer, 1);
    } else {
       hk_zclear_write_image(cmd, image);
    }
@@ -19736,7 +19739,7 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
    if (!is_tail)
       cmd->current_cs.cs = saved_open_cs;
 
-   const uint8_t old_expose_mark = old_vdms[0]->att_only_expose_mark;
+   const uint16_t old_expose_mark = old_vdms[0]->att_only_expose_mark;
    const uint32_t old_expose_gen = old_vdms[0]->att_only_expose_gen;
    const uint32_t old_unknown_gen = old_vdms[0]->zclear_unknown_gen;
 

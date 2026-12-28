@@ -12496,12 +12496,62 @@ hk_build_value_backgrounds(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!count)
       return;
 
-   const unsigned programs = count > 1 ? count + 1 : 1;
+   uint8_t masks[40];
+   unsigned programs = 0;
+#define HK_CCLEAR_ADD_MASK(m_)                                                 \
+   do {                                                                        \
+      const uint8_t _m = (uint8_t)(m_);                                        \
+      if (_m) {                                                                \
+         bool _dup = false;                                                    \
+         for (unsigned _k = 0; _k < programs; ++_k) {                          \
+            if (masks[_k] == _m) {                                             \
+               _dup = true;                                                    \
+               break;                                                          \
+            }                                                                  \
+         }                                                                     \
+         if (!_dup && programs < ARRAY_SIZE(masks))                            \
+            masks[programs++] = _m;                                            \
+      }                                                                        \
+   } while (0)
+
+   const uint8_t full_mask = (uint8_t)((1u << count) - 1u);
+   for (unsigned i = 0; i < count; ++i)
+      HK_CCLEAR_ADD_MASK(BITFIELD_BIT(i));
+   if (count > 1)
+      HK_CCLEAR_ADD_MASK(full_mask);
+
+   if (count <= 4) {
+      for (unsigned m = 1; m < (1u << count); ++m)
+         HK_CCLEAR_ADD_MASK(m);
+   } else {
+      for (unsigned i = 0; i < count; ++i)
+         HK_CCLEAR_ADD_MASK(full_mask & ~BITFIELD_BIT(i));
+      for (unsigned i = 1; i + 1 < count; ++i)
+         HK_CCLEAR_ADD_MASK(full_mask & ~((1u << i) - 1u));
+      for (unsigned i = 2; i < count; ++i)
+         HK_CCLEAR_ADD_MASK((1u << i) - 1u);
+      uint8_t hidden_mask = 0, uncomp_mask = 0, local_mask = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         if (layers[i].layout_hidden)
+            hidden_mask |= BITFIELD_BIT(i);
+         if (!layers[i].compressed)
+            uncomp_mask |= BITFIELD_BIT(i);
+         if (layers[i].local)
+            local_mask |= BITFIELD_BIT(i);
+      }
+      HK_CCLEAR_ADD_MASK(hidden_mask);
+      HK_CCLEAR_ADD_MASK(uncomp_mask);
+      HK_CCLEAR_ADD_MASK(hidden_mask & uncomp_mask);
+      HK_CCLEAR_ADD_MASK(local_mask);
+   }
+#undef HK_CCLEAR_ADD_MASK
+
    struct hk_cclear_pass *pass = hk_cclear_add_pass(cmd, programs);
    if (!pass)
       return;
    memcpy(pass->rt, rt, sizeof(rt[0]) * count);
    memcpy(pass->layers, layers, sizeof(layers[0]) * count);
+   memcpy(pass->program_masks, masks, sizeof(masks[0]) * programs);
 
    for (unsigned p = 0; p < programs; ++p) {
       VkRenderingAttachmentInfo atts[HK_MAX_RTS];
@@ -12511,7 +12561,7 @@ hk_build_value_backgrounds(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       value_info.pColorAttachments = atts;
       uint32_t started = 0;
       for (unsigned i = 0; i < count; ++i) {
-         if (p != i && p != count)
+         if (!(masks[p] & BITFIELD_BIT(i)))
             continue;
          started |= BITFIELD_BIT(rt[i]);
          atts[rt[i]].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;

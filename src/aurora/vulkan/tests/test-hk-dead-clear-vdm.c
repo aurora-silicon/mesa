@@ -16,7 +16,7 @@
  *     - Negative: pre-consumer barrier, STORE_OP_DONT_CARE, partial renderArea
  *       / area_x1 shrink, MSAA, intervening attachment touch, conditional
  *       render, timestamps/OQ/uts_cs/heap_slot, duplicate CB, uses_events,
- *       qcopy_had_untracked_host_xfer, wrote_unknown_gen, alias_gen bump,
+ *       wrote_unknown_gen, alias_gen bump,
  *       cover_draw, !clear_bindings_ready, non-att transfer use, intervening
  *       CDM compute_attachments overlap, missing SPLIT_EMPTY_TILES with high
  *       prim_bound, missing fragment_attachments, partially unconsumed multi-RT
@@ -1293,9 +1293,11 @@ test_select_negative_hazards(void)
       }
    }
 
-   /* Also verify uses_events and qcopy_had_untracked_host_xfer cancel active
-    * candidates across CBs. */
-   for (unsigned flag = 0; flag < 2; ++flag) {
+   /* Verify uses_events cancels active candidates across CBs, while an
+    * unrelated host-buffer transfer (qcopy_had_untracked_host_xfer) does NOT
+    * cancel a non-aliased dead-clear VDM, and an image non-att transfer or
+    * raw-VA expose_all_gen bump DOES cancel it. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
       init_dev(&dev, AGX_CHIP_G17S, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
       init_mem(&mem, &bo, &va, UINT64_C(0x300000000), UINT64_C(0x10000000));
       init_color_image(&img0, &view0, &mem, 0, W, H, 1, 1, true);
@@ -1327,10 +1329,14 @@ test_select_negative_hazards(void)
       hk_cclear_fills_end(&cb0);
 
       init_cmd(&cb_ev, &dev);
-      if (flag == 0)
+      if (mode == 0)
          cb_ev.state.uses_events = true;
-      else
+      else if (mode == 1)
          cb_ev.qcopy_had_untracked_host_xfer = true;
+      else if (mode == 2)
+         hk_cclear_note_image_non_att_use(&cb_ev, &img0);
+      else
+         cb_ev.cclear.att_only_expose_all_gen++;
 
       init_cmd(&cb1, &dev);
       init_vdm_cs(&cb1, &cons_cs, 1, HK_SYNC_GFX, W, H);
@@ -1355,7 +1361,159 @@ test_select_negative_hazards(void)
       bool strip[2] = {0}, pet[2] = {0};
       const unsigned n = hk_queue_select_dead_clear_vdms(
          &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 2, strip, pet);
-      assert(n == 0 && !strip[0] && !pet[1]);
+      if (mode == 1)
+         assert(n == 1 && strip[0] && !strip[1] && !pet[0] && pet[1]);
+      else
+         assert(n == 0 && !strip[0] && !pet[1]);
+   }
+   /* Verify >64 pure-buffer / non-attachment SRV barriers AND >64 (100)
+    * unrelated attachment barriers do not overflow att_only_expose_ranges and
+    * still strip the dead-clear VDM; also verify a partial-subset consumer
+    * with chosen_hidden_prog strips a cleared RT on a mem_write pass. */
+   {
+      init_dev(&dev, AGX_CHIP_G17S, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+      init_mem(&mem, &bo, &va, UINT64_C(0x400000000), UINT64_C(0x40000000));
+      struct hk_device_memory buf_mem;
+      struct agx_bo buf_bo;
+      struct agx_va buf_va;
+      init_mem(&buf_mem, &buf_bo, &buf_va, UINT64_C(0x500000000),
+               UINT64_C(0x10000000));
+
+      init_color_image(&img0, &view0, &mem, 0, W, H, 1, 1, true);
+      img0.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_SAMPLED_BIT;
+      struct hk_cmd_buffer cb0, cb_mid, cb1;
+      struct hk_cs prod_cs, cons_cs;
+      struct hk_dead_clear_info dc_storage;
+      struct hk_cclear_pass pass;
+      struct hk_bg_eot progs[2];
+
+      init_cmd(&cb0, &dev);
+      init_vdm_cs(&cb0, &prod_cs, 1, HK_SYNC_GFX, W, H);
+      prod_cs.sync.att_bloom = hk_image_att_bloom(&img0.vk);
+      struct hk_dead_clear_plane plane;
+      assert(hk_dead_clear_plane_init_color(&dev, &img0, 0,
+                                            PIPE_FORMAT_R32_UINT, &cv,
+                                            dev.image_va_alias_gen, true,
+                                            &plane));
+      add_vdm_att(&prod_cs, plane.lo, plane.hi);
+      add_vdm_att(&prod_cs, plane.meta_lo, plane.meta_hi);
+      prod_cs.dead_clear =
+         make_dead_clear_info(&dc_storage, &cb0, &prod_cs, &plane, 1);
+      cb0.cclear.dead_clears = prod_cs.dead_clear;
+
+      hk_cclear_fills_begin(&cb0);
+      hk_cclear_note_clear_layer_ex(&cb0, &img0, 0, PIPE_FORMAT_R32_UINT, &cv,
+                                    false, true, false, dev.image_va_alias_gen,
+                                    true);
+      hk_cclear_fills_end(&cb0);
+
+      init_cmd(&cb_mid, &dev);
+      /* 80 pure-buffer-heap barriers -> filtered out (0 expose slots). */
+      for (unsigned b = 0; b < 80; ++b) {
+         struct hk_buffer hbuf = {0};
+         hbuf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         hbuf.vk.size = 0x1000;
+         hbuf.vk.device_address = buf_va.addr + (uint64_t)b * 0x1000;
+         hbuf.va_bind_tracked = true;
+         hbuf.va_bind_mem = &buf_mem;
+         VkBufferMemoryBarrier2 bb = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .buffer = hk_buffer_to_handle(&hbuf),
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+         };
+         VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &bb,
+         };
+         hk_cclear_note_barrier(&cb_mid, &dep);
+      }
+      assert(cb_mid.cclear.expose_range_count == 0 &&
+             cb_mid.cclear.att_only_expose_count == 0 &&
+             !cb_mid.cclear.expose_all &&
+             cb_mid.cclear.att_only_expose_all_gen == 0);
+
+      /* 80 pure non-attachment non-aliased SRV image barriers -> filtered. */
+      for (unsigned k = 0; k < 80; ++k) {
+         struct hk_image srv = {0};
+         struct hk_image_view srv_view = {0};
+         init_color_image(&srv, &srv_view, &mem,
+                          UINT64_C(0x1000000) + (uint64_t)k * 0x200000, W, H,
+                          1, 1, true);
+         srv.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = hk_image_to_handle(&srv),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib,
+         };
+         hk_cclear_note_barrier(&cb_mid, &dep);
+      }
+      assert(cb_mid.cclear.expose_range_count == 0 &&
+             cb_mid.cclear.att_only_expose_count == 0);
+
+      /* 90 unrelated attachment transitions (180 data+meta spans > old 64
+       * limit, <= new 256 limit) must NOT overflow att_only_expose_all_gen. */
+      for (unsigned k = 0; k < 90; ++k) {
+         struct hk_image other = {0};
+         struct hk_image_view other_view = {0};
+         init_color_image(&other, &other_view, &mem,
+                          UINT64_C(0x12000000) + (uint64_t)k * 0x200000, W, H,
+                          1, 1, true);
+         other.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_SAMPLED_BIT;
+         VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = hk_image_to_handle(&other),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib,
+         };
+         hk_cclear_note_barrier(&cb_mid, &dep);
+      }
+      assert(!cb_mid.cclear.expose_all &&
+             cb_mid.cclear.att_only_expose_all_gen == 0 &&
+             cb_mid.cclear.att_only_expose_count > 64 &&
+             cb_mid.cclear.att_only_expose_count <= HK_CCLEAR_EXPOSE_RANGES);
+
+      init_cmd(&cb1, &dev);
+      init_vdm_cs(&cb1, &cons_cs, 1, HK_SYNC_GFX, W, H);
+      cons_cs.stats.cmds = 5;
+      cons_cs.eot_stored_mask = 1;
+      cons_cs.eot_full_stored_mask = 1;
+      cons_cs.sync.att_bloom = hk_image_att_bloom(&img0.vk);
+      add_vdm_att(&cons_cs, plane.lo, plane.hi);
+      add_vdm_att(&cons_cs, plane.meta_lo, plane.meta_hi);
+      {
+         struct hk_image_view *vs[1] = {&view0};
+         const uint8_t rts[1] = {0};
+         setup_consumer_cclear(&cb1, &cons_cs, &pass, progs, 1, vs, rts, W, H);
+      }
+
+      struct vk_command_buffer *vk_cbs[3] = {&cb0.vk, &cb_mid.vk, &cb1.vk};
+      hk_cclear_resolve(vk_cbs, 3, true);
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 3,
+         .command_buffers = vk_cbs,
+      };
+      bool strip[2] = {0}, pet[2] = {0};
+      const unsigned n = hk_queue_select_dead_clear_vdms(
+         &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 2, strip, pet);
+      assert(n == 1 && strip[0] && !strip[1] && !pet[0] && pet[1]);
    }
 }
 

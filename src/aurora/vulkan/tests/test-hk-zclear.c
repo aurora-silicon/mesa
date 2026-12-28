@@ -1018,6 +1018,46 @@ test_cross_cb_layout_hidden_and_guards(void)
    cb1.zclear.pass_depth--;
 }
 
+static void
+test_deferred_clear_write_layers_isolated(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+
+   struct hk_cmd_buffer cb;
+   init_cmd(&cb, &f.dev, true);
+
+   cb.state.deferred_clear_count = 2;
+   cb.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &f.img,
+      .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .base_array_layer = 0,
+   };
+   cb.state.deferred_clear[1] = (struct hk_deferred_clear){
+      .image = &f.img,
+      .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .base_array_layer = 1,
+   };
+
+   /* Writing layer 1 must taint only layer 1's deferred clear, not layer 0. */
+   hk_zclear_write_layers(&cb, &f.img, 0, 1, 1);
+   assert(!cb.state.deferred_clear[0].zclear_tainted);
+   assert(cb.state.deferred_clear[1].zclear_tainted);
+
+   /* Writing layer 0's metadata range alone must still taint layer 0. */
+   const uint64_t meta0 =
+      f.img.planes[0].addr + f.img.planes[0].layout.metadata_offset_B;
+   hk_zclear_write(&cb, meta0, meta0 + 64);
+   assert(cb.state.deferred_clear[0].zclear_tainted);
+
+   /* Whole-image write still taints all layers. */
+   cb.state.deferred_clear[0].zclear_tainted = false;
+   cb.state.deferred_clear[1].zclear_tainted = false;
+   hk_zclear_write_image(&cb, &f.img);
+   assert(cb.state.deferred_clear[0].zclear_tainted);
+   assert(cb.state.deferred_clear[1].zclear_tainted);
+}
+
 int
 main(void)
 {
@@ -1029,6 +1069,7 @@ main(void)
    test_non_qualifying_render_passes_rejected();
    test_split_depth_stencil_and_uncompressed();
    test_cross_cb_layout_hidden_and_guards();
+   test_deferred_clear_write_layers_isolated();
    printf("test-hk-zclear: PASS\n");
    return 0;
 }

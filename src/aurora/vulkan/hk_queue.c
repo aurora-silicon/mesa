@@ -2147,12 +2147,12 @@ hk_dead_clear_plane_matches_consumer(const struct hk_cs *cs,
       return false;
 
    if (p->kind == HK_DEAD_CLEAR_COLOR) {
-      if (!cs->cclear || !cs->cclear->chosen ||
-          hk_cclear_background(cs) != cs->cclear->chosen)
+      const uint8_t active_rts = hk_cclear_active_rts(cs);
+      if (!active_rts)
          return false;
       for (unsigned k = 0; k < cs->cclear->count; ++k) {
          const uint8_t rt_bit = BITFIELD_BIT(cs->cclear->rt[k]);
-         if (!(cs->cclear->chosen_rts & rt_bit) ||
+         if (!(active_rts & rt_bit) ||
              !(cs->eot_full_stored_mask & rt_bit))
             continue;
          const struct hk_cclear_layer *l = &cs->cclear->layers[k];
@@ -2314,7 +2314,13 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
    for (unsigned i = 0; i < n_cbs; ++i) {
       const struct hk_cmd_buffer *cmdbuf =
          (const struct hk_cmd_buffer *)submit->command_buffers[i];
-      if (cmdbuf->state.uses_events || cmdbuf->qcopy_had_untracked_host_xfer) {
+      /* Events allow mid-submit host synchronization/observation of cleared
+       * images. Host-buffer transfers (qcopy_had_untracked_host_xfer) only
+       * track buffer-backed host_qcopy ordering; image transfers record
+       * hk_cclear_note_image_non_att_use(), raw-address transfers bump
+       * att_only_expose_all_gen, and buffer-aliased images are already
+       * rejected via has_va_alias / image_va_alias_gen. */
+      if (cmdbuf->state.uses_events) {
          active_count = 0;
          list_for_each_entry(const struct hk_cs, cs, &cmdbuf->control_streams,
                              node) {
@@ -2328,7 +2334,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
       const bool alias_att_bloom_stale =
          !has_frag_atts && cmdbuf->sync.used_alias_att_bloom &&
          cmdbuf->sync.alias_att_bloom_gen != alias_gen;
-      uint8_t cb_expose_pos = 0;
+      uint16_t cb_expose_pos = 0;
       uint32_t cb_expose_gen = 0;
       uint32_t cb_unknown_gen = 0;
 
@@ -2337,7 +2343,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          const unsigned cur_idx = stream_idx++;
          assert(cur_idx < stream_count);
 
-         const uint8_t cs_mark =
+         const uint16_t cs_mark =
             MIN2(cs->att_only_expose_mark, cc->att_only_expose_count);
          if (cs->att_only_expose_gen > cb_expose_gen ||
              cs->zclear_unknown_gen > cb_unknown_gen) {
@@ -2458,7 +2464,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          if (cs->dead_clear && !is_fused_prod && cs != uts_cs &&
              !dead_clear_pet_mask[cur_idx] && hk_dead_clear_cs_eligible(cs)) {
             const struct hk_dead_clear_info *dc = cs->dead_clear;
-            const uint8_t dc_mark =
+            const uint16_t dc_mark =
                MIN2(dc->att_only_expose_mark, cc->att_only_expose_count);
             if (dc->att_only_expose_gen > cb_expose_gen ||
                 dc->zclear_unknown_gen > cb_unknown_gen) {
@@ -16161,7 +16167,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             cmd->zclear.wrote_unknown_gen++;
          if (source->cclear.att_only_expose_all_gen != 0)
             cmd->cclear.att_only_expose_all_gen++;
-         for (uint8_t r_exp = 0; r_exp < source->cclear.att_only_expose_count;
+         for (uint16_t r_exp = 0; r_exp < source->cclear.att_only_expose_count;
               ++r_exp) {
             if (cmd->cclear.att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
                cmd->cclear.att_only_expose_all_gen++;

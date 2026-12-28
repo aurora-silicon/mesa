@@ -2188,11 +2188,16 @@ render_pack_fold_bridge_clear_state(struct hk_cmd_buffer *packet,
             cs->zclear.stencil.hidden_intact = false;
       }
       if (cs->cclear && !cs->cclear_hidden_blocked) {
-         if (sc->expose_all) {
+         const uint8_t hidden_rts = cs->cclear->chosen_hidden
+                                       ? cs->cclear->chosen_rts
+                                       : cs->cclear->chosen_hidden_rts;
+         if (!hidden_rts) {
+            /* No layout-hidden cclear subset to guard. */
+         } else if (sc->expose_all) {
             cs->cclear_hidden_blocked = true;
          } else {
             for (unsigned i = 0; i < cs->cclear->count; ++i) {
-               if (!(cs->cclear->chosen_rts & BITFIELD_BIT(cs->cclear->rt[i])))
+               if (!(hidden_rts & BITFIELD_BIT(cs->cclear->rt[i])))
                   continue;
                const struct hk_cclear_layer *l = &cs->cclear->layers[i];
                if (hk_cclear_ranges_overlap(sc->expose_ranges,
@@ -2209,7 +2214,7 @@ render_pack_fold_bridge_clear_state(struct hk_cmd_buffer *packet,
       packet->cclear.att_only_expose_all_gen++;
    if (source->zclear.wrote_unknown_gen)
       packet->zclear.wrote_unknown_gen++;
-   for (uint8_t r = 0; r < sc->att_only_expose_count; ++r) {
+   for (uint16_t r = 0; r < sc->att_only_expose_count; ++r) {
       if (packet->cclear.att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
          packet->cclear.att_only_expose_all_gen++;
          break;
@@ -2813,13 +2818,17 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
               cs->zclear.stencil.layer.meta.lo,
               cs->zclear.stencil.layer.meta.hi)))
          cs->zclear.stencil.hidden_intact = false;
-      if (cs->cclear && cs->cclear->chosen && cs->cclear->chosen_hidden &&
-          !cs->cclear_hidden_blocked) {
-         if (sc->expose_all) {
+      if (cs->cclear && !cs->cclear_hidden_blocked) {
+         const uint8_t hidden_rts = cs->cclear->chosen_hidden
+                                       ? cs->cclear->chosen_rts
+                                       : cs->cclear->chosen_hidden_rts;
+         if (!hidden_rts) {
+            /* No layout-hidden cclear subset to guard. */
+         } else if (sc->expose_all) {
             cs->cclear_hidden_blocked = true;
          } else {
             for (unsigned i = 0; i < cs->cclear->count; ++i) {
-               if (!(cs->cclear->chosen_rts & BITFIELD_BIT(cs->cclear->rt[i])))
+               if (!(hidden_rts & BITFIELD_BIT(cs->cclear->rt[i])))
                   continue;
                const struct hk_cclear_layer *l = &cs->cclear->layers[i];
                if (hk_cclear_ranges_overlap(sc->expose_ranges,
@@ -2840,7 +2849,7 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    {
       packet->state.uses_events |= source->state.uses_events;
       const struct hk_cclear_state *sc = &source->cclear;
-      const uint8_t pre_end =
+      const uint16_t pre_end =
          last ? MIN2(item->att_only_expose_mark, sc->att_only_expose_count)
               : sc->att_only_expose_count;
       if ((last ? item->att_only_expose_gen : sc->att_only_expose_all_gen) != 0)
@@ -2848,7 +2857,7 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       if ((last ? item->zclear_unknown_gen : source->zclear.wrote_unknown_gen) !=
           0)
          packet->zclear.wrote_unknown_gen++;
-      for (uint8_t r = 0; r < pre_end; ++r) {
+      for (uint16_t r = 0; r < pre_end; ++r) {
          if (packet->cclear.att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
             packet->cclear.att_only_expose_all_gen++;
             break;
@@ -2865,7 +2874,7 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             packet->cclear.att_only_expose_all_gen++;
          if (source->zclear.wrote_unknown_gen > item->zclear_unknown_gen)
             packet->zclear.wrote_unknown_gen++;
-         for (uint8_t r = pre_end; r < sc->att_only_expose_count; ++r) {
+         for (uint16_t r = pre_end; r < sc->att_only_expose_count; ++r) {
             if (packet->cclear.att_only_expose_count ==
                 HK_CCLEAR_EXPOSE_RANGES) {
                packet->cclear.att_only_expose_all_gen++;
@@ -3394,8 +3403,8 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    if (!carry_tail_req && last_orig->node.next != &source->control_streams) {
       const struct hk_cs *next_cs =
          list_entry(last_orig->node.next, const struct hk_cs, node);
-      const uint8_t n_exp = MIN2(next_cs->att_only_expose_mark,
-                                 source->cclear.att_only_expose_count);
+      const uint16_t n_exp = MIN2(next_cs->att_only_expose_mark,
+                                  source->cclear.att_only_expose_count);
       slice->cclear.att_only_expose_count = n_exp;
       slice->cclear.att_only_expose_all_gen = next_cs->att_only_expose_gen;
       if (n_exp) {
@@ -3405,7 +3414,7 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
       }
       slice->zclear.wrote_unknown_gen = next_cs->zclear_unknown_gen;
    } else {
-      const uint8_t n_exp = source->cclear.att_only_expose_count;
+      const uint16_t n_exp = source->cclear.att_only_expose_count;
       slice->cclear.att_only_expose_count = n_exp;
       slice->cclear.att_only_expose_all_gen =
          source->cclear.att_only_expose_all_gen;
