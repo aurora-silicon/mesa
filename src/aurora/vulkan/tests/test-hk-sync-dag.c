@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include "util/ralloc.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_drm_prior_core.h"
 #include "hk_image.h"
@@ -1038,6 +1040,642 @@ test_dag_harmonization(void)
    }
 }
 
+static struct hk_descriptor_set_layout *
+make_late_image_layout(bool vertex)
+{
+   struct hk_descriptor_set_layout *l =
+      rzalloc_size(ctx, sizeof(*l) + sizeof(l->binding[0]));
+   l->has_update_after_bind = true;
+   l->has_uab_vs_images = vertex;
+   l->has_uab_cs_images = !vertex;
+   l->binding_count = 1;
+   l->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = vertex ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                     : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .stage_flags =
+         vertex ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_COMPUTE_BIT,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .array_size = 1,
+   };
+   return l;
+}
+
+static void
+test_uab_buf_resolver_and_cache(void)
+{
+   /* 1. Multi-binding UBO + SSBO + ignored image/dynamic bindings, stage/kind/
+    *    ssbo_binding_mask filtering, buf_written_end truncation, cache hits,
+    *    generation invalidation, and fail-closed negative cases. */
+   struct hk_descriptor_set_layout *layout =
+      rzalloc_size(ctx, sizeof(*layout) + 6 * sizeof(layout->binding[0]));
+   layout->descriptor_generation = AGX_DESCRIPTOR_GENERATION_9;
+   layout->binding_count = 6;
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+      .array_size = 2,
+      .offset = 0,
+      .stride = sizeof(struct hk_buffer_address),
+   };
+   layout->binding[1] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .stage_flags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .array_size = 1,
+      .offset = 64,
+      .stride = sizeof(struct hk_storage_buffer_address),
+   };
+   layout->binding[2] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .stage_flags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .array_size = 1,
+      .offset = 128,
+      .stride = sizeof(struct hk_storage_buffer_address),
+   };
+   layout->binding[3] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .stage_flags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .array_size = 1,
+      .offset = 192,
+      .stride = 64,
+   };
+   layout->binding[4] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+      .stage_flags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .array_size = 1,
+      .offset = 0,
+      .stride = 0,
+   };
+   layout->binding[5] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .stage_flags = VK_SHADER_STAGE_VERTEX_BIT,
+      .array_size = 1,
+      .offset = 256,
+      .stride = sizeof(struct hk_buffer_address),
+   };
+
+   uint8_t mem[320] = {0};
+   struct hk_buffer_address ubo0 = {.base_addr = 0x100000, .size = 0x1000};
+   struct hk_buffer_address ubo1 = {0}; /* Null descriptor must be skipped. */
+   struct hk_storage_buffer_address ssbo1 = {
+      .base = {.base_addr = 0x200000, .size = 0x1000},
+      .size64 = 0x4000, /* size64 > base.size takes precedence. */
+   };
+   struct hk_storage_buffer_address ssbo2 = {
+      .base = {.base_addr = 0x300000, .size = 0x2000},
+      .size64 = 0x2000,
+   };
+   struct hk_buffer_address vtx_ubo = {.base_addr = 0x400000, .size = 0x800};
+   memcpy(mem + 0, &ubo0, sizeof(ubo0));
+   memcpy(mem + sizeof(ubo0), &ubo1, sizeof(ubo1));
+   memcpy(mem + 64, &ssbo1, sizeof(ssbo1));
+   memcpy(mem + 128, &ssbo2, sizeof(ssbo2));
+   memcpy(mem + 256, &vtx_ubo, sizeof(vtx_ubo));
+
+   struct hk_descriptor_set set = {
+      .layout = layout,
+      .mapped_ptr = mem,
+      .size = sizeof(mem),
+      .alloc_id = 42,
+      .buf_update_gen = 2,
+      .buf_written_end_valid = true,
+      .buf_written_end = sizeof(mem),
+   };
+
+   struct hk_sync_va_ranges base, scratch;
+   hk_sync_va_ranges_init_exact(&base);
+   CHECK(hk_sync_va_ranges_add(&base, 0x50000, 0x51000));
+
+   /* Empty deferred list returns base directly without using scratch. */
+   struct hk_sync_deferred_buf_sets empty_def = {0};
+   CHECK(hk_sync_resolve_cs_buf_ranges(NULL, &base, &empty_def, NULL) == &base);
+
+   /* Poisoned base fails closed immediately. */
+   struct hk_sync_va_ranges poisoned;
+   hk_sync_va_ranges_poison(&poisoned);
+   CHECK(hk_sync_resolve_cs_buf_ranges(NULL, &poisoned, &empty_def, &scratch) ==
+         NULL);
+
+   struct hk_sync_uab_buf_cache cache = {0};
+   struct hk_sync_deferred_buf_sets def = {0};
+   CHECK(hk_sync_deferred_buf_sets_add(&def, &set, 42,
+                                       VK_SHADER_STAGE_COMPUTE_BIT,
+                                       HK_SYNC_BUF_KIND_UBO, 0));
+
+   /* Oversized count or NULL scratch fails closed. */
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, NULL) == NULL);
+   def.count = HK_SYNC_MAX_DEFERRED_BUF_SETS + 1;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   def.count = 1;
+
+   /* UBO-only on COMPUTE stage captures base + binding[0] (not SSBO or VS). */
+   const struct hk_sync_va_ranges *r =
+      hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch);
+   CHECK(r == &scratch && r->exact && r->count == 2);
+   CHECK(r->r[0].lo == 0x50000 && r->r[0].hi == 0x51000);
+   CHECK(r->r[1].lo == 0x100000 && r->r[1].hi == 0x101000);
+
+   /* Cache hit returns identical ranges; gen bump invalidates cache cleanly. */
+   r = hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch);
+   CHECK(r == &scratch && r->exact && r->count == 2 && r->r[1].lo == 0x100000);
+   ubo0.base_addr = 0x180000;
+   memcpy(mem + 0, &ubo0, sizeof(ubo0));
+   set.buf_update_gen += 2;
+   r = hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch);
+   CHECK(r == &scratch && r->exact && r->count == 2 &&
+         r->r[1].lo == 0x180000 && r->r[1].hi == 0x181000);
+
+   /* SSBO binding mask selects binding[1] only (using size64 = 0x4000). */
+   struct hk_sync_deferred_buf_sets def_b1 = {0};
+   CHECK(hk_sync_deferred_buf_sets_add(&def_b1, &set, 42,
+                                       VK_SHADER_STAGE_COMPUTE_BIT,
+                                       HK_SYNC_BUF_KIND_SSBO,
+                                       BITFIELD64_BIT(1)));
+   r = hk_sync_resolve_cs_buf_ranges(&cache, &base, &def_b1, &scratch);
+   CHECK(r == &scratch && r->exact && r->count == 2);
+   CHECK(r->r[1].lo == 0x200000 && r->r[1].hi == 0x204000);
+
+   /* SSBO UINT64_MAX captures both binding[1] and binding[2]. */
+   struct hk_sync_deferred_buf_sets def_all_ssbo = {0};
+   CHECK(hk_sync_deferred_buf_sets_add(&def_all_ssbo, &set, 42,
+                                       VK_SHADER_STAGE_COMPUTE_BIT,
+                                       HK_SYNC_BUF_KIND_SSBO, UINT64_MAX));
+   r = hk_sync_resolve_cs_buf_ranges(&cache, &base, &def_all_ssbo, &scratch);
+   CHECK(r == &scratch && r->exact && r->count == 3);
+   CHECK(r->r[1].lo == 0x200000 && r->r[1].hi == 0x204000);
+   CHECK(r->r[2].lo == 0x300000 && r->r[2].hi == 0x302000);
+
+   /* buf_written_end truncation skips binding[2] at offset 128 when end=128. */
+   set.buf_written_end = 128;
+   set.buf_update_gen += 2;
+   r = hk_sync_resolve_cs_buf_ranges(&cache, &base, &def_all_ssbo, &scratch);
+   CHECK(r == &scratch && r->exact && r->count == 2 &&
+         r->r[1].lo == 0x200000 && r->r[1].hi == 0x204000);
+   set.buf_written_end = sizeof(mem);
+   set.buf_update_gen += 2;
+
+   /* Fail-closed checks: concurrent writer, alias_fd, unsafe_buf, alloc_id,
+    * sparse_map_page, VA overflow, unsupported types, UPDATE_UNUSED_WHILE_PENDING,
+    * VARIABLE_DESCRIPTOR_COUNT, and out-of-bounds layout offsets. */
+   set.buf_update_writers = 1;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   set.buf_update_writers = 0;
+
+   set.has_alias_fd = true;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   set.has_alias_fd = false;
+
+   set.has_unsafe_buf = true;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   set.has_unsafe_buf = false;
+
+   set.alloc_id = 43;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   set.alloc_id = 42;
+
+   /* sparse_map_page in descriptor fails closed. */
+   struct hk_buffer_address sparse_ubo = {
+      .base_addr = 0x180000, .size = 0x1000, .sparse_map_page = 1,
+   };
+   memcpy(mem + 0, &sparse_ubo, sizeof(sparse_ubo));
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+
+   /* VA overflow (base_addr + size wraps) fails closed. */
+   struct hk_buffer_address ovf_ubo = {
+      .base_addr = UINT64_MAX - 0x80, .size = 0x100,
+   };
+   memcpy(mem + 0, &ovf_ubo, sizeof(ovf_ubo));
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+
+   /* Zero base_addr with nonzero size fails closed. */
+   struct hk_buffer_address zero_ubo = {.base_addr = 0, .size = 0x100};
+   memcpy(mem + 0, &zero_ubo, sizeof(zero_ubo));
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+
+   memcpy(mem + 0, &ubo0, sizeof(ubo0));
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) != NULL);
+
+   /* UPDATE_UNUSED_WHILE_PENDING and VARIABLE_DESCRIPTOR_COUNT fail closed. */
+   layout->binding[0].flags |=
+      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   layout->binding[0].flags =
+      VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   layout->binding[0].flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+
+   /* UNIFORM_TEXEL_BUFFER fails closed under UBO mask, ignored under SSBO-only. */
+   layout->binding[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def, &scratch) == NULL);
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def_b1, &scratch) !=
+         NULL);
+   /* MUTABLE_EXT fails closed under any mask. */
+   layout->binding[0].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+   set.buf_update_gen += 2;
+   CHECK(hk_sync_resolve_cs_buf_ranges(&cache, &base, &def_b1, &scratch) ==
+         NULL);
+   layout->binding[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+
+   /* Round-robin cache eviction across > HK_SYNC_UAB_BUF_CACHE_SLOTS sets. */
+   struct hk_descriptor_set many_sets[HK_SYNC_UAB_BUF_CACHE_SLOTS + 3];
+   uint8_t many_mem[HK_SYNC_UAB_BUF_CACHE_SLOTS + 3][320];
+   memset(many_mem, 0, sizeof(many_mem));
+   for (unsigned i = 0; i < ARRAY_SIZE(many_sets); ++i) {
+      struct hk_buffer_address a = {
+         .base_addr = 0x1000000ull + i * 0x10000ull, .size = 0x1000,
+      };
+      memcpy(many_mem[i], &a, sizeof(a));
+      many_sets[i] = (struct hk_descriptor_set){
+         .layout = layout,
+         .mapped_ptr = many_mem[i],
+         .size = sizeof(many_mem[i]),
+         .alloc_id = 1000 + i,
+         .buf_update_gen = 2,
+      };
+      struct hk_sync_deferred_buf_sets d = {0};
+      CHECK(hk_sync_deferred_buf_sets_add(&d, &many_sets[i], 1000 + i,
+                                          VK_SHADER_STAGE_COMPUTE_BIT,
+                                          HK_SYNC_BUF_KIND_UBO, 0));
+      r = hk_sync_resolve_cs_buf_ranges(&cache, &base, &d, &scratch);
+      CHECK(r == &scratch && r->exact && r->count == 2 &&
+            r->r[1].lo == 0x1000000ull + i * 0x10000ull);
+   }
+
+   /* 2. Direct `against` validation via hk_sync_deferred_buf_sets_disjoint_cl():
+    *    40 disjoint UAB buffers force coarsening in the compact union, so
+    *    compact overlap reports a false positive for a write in a folded gap,
+    *    while direct re-validation proves disjointness and still catches real
+    *    or same-128B-cache-line overlaps and concurrent writers. */
+   const unsigned n_arr = HK_SYNC_MAX_VA_RANGES + 8;
+   struct hk_descriptor_set_layout *arr_layout =
+      rzalloc_size(ctx, sizeof(*arr_layout) + sizeof(arr_layout->binding[0]));
+   arr_layout->descriptor_generation = AGX_DESCRIPTOR_GENERATION_9;
+   arr_layout->binding_count = 1;
+   arr_layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .stage_flags = VK_SHADER_STAGE_VERTEX_BIT,
+      .array_size = n_arr,
+      .offset = 0,
+      .stride = sizeof(struct hk_buffer_address),
+   };
+   const size_t arr_bytes = n_arr * sizeof(struct hk_buffer_address);
+   uint8_t *arr_mem = rzalloc_size(ctx, arr_bytes);
+   for (unsigned i = 0; i < n_arr; ++i) {
+      struct hk_buffer_address a = {
+         .base_addr = 0x8000000ull + i * 0x1000ull, .size = 0x40,
+      };
+      memcpy(arr_mem + i * sizeof(a), &a, sizeof(a));
+   }
+   struct hk_descriptor_set arr_set = {
+      .layout = arr_layout,
+      .mapped_ptr = arr_mem,
+      .size = arr_bytes,
+      .alloc_id = 777,
+      .buf_update_gen = 4,
+   };
+   struct hk_sync_deferred_buf_sets arr_def = {0};
+   CHECK(hk_sync_deferred_buf_sets_add(&arr_def, &arr_set, 777,
+                                       VK_SHADER_STAGE_VERTEX_BIT,
+                                       HK_SYNC_BUF_KIND_UBO, 0));
+   struct hk_sync_va_ranges empty_base, coarsened;
+   hk_sync_va_ranges_init_exact(&empty_base);
+   r = hk_sync_resolve_cs_buf_ranges(&cache, &empty_base, &arr_def, &coarsened);
+   CHECK(r == &coarsened && coarsened.exact && coarsened.coarsened);
+
+   /* Find a folded gap inside coarsened ranges and test direct re-validation. */
+   struct hk_sync_va_ranges wr_gap;
+   hk_sync_va_ranges_init_exact(&wr_gap);
+   CHECK(hk_sync_va_ranges_add_size(&wr_gap, 0x8000000ull + 0x200, 0x40));
+   CHECK(hk_sync_va_ranges_overlap_cl(&wr_gap, &coarsened));
+   CHECK(hk_sync_deferred_buf_sets_disjoint_cl(&arr_def, &wr_gap));
+
+   /* Same 128B cache line [0x800007c, 0x8000080) as element 0 [0x8000000, 0x8000040)
+    * MUST fail closed (not disjoint). */
+   struct hk_sync_va_ranges wr_same_cl;
+   hk_sync_va_ranges_init_exact(&wr_same_cl);
+   CHECK(hk_sync_va_ranges_add_size(&wr_same_cl, 0x800007cull, 4));
+   CHECK(!hk_sync_deferred_buf_sets_disjoint_cl(&arr_def, &wr_same_cl));
+
+   /* Next 128B cache line [0x8000080, 0x8000084) is disjoint. */
+   struct hk_sync_va_ranges wr_next_cl;
+   hk_sync_va_ranges_init_exact(&wr_next_cl);
+   CHECK(hk_sync_va_ranges_add_size(&wr_next_cl, 0x8000080ull, 4));
+   CHECK(hk_sync_deferred_buf_sets_disjoint_cl(&arr_def, &wr_next_cl));
+
+   /* Poisoned against or contended writer fails closed. */
+   CHECK(!hk_sync_deferred_buf_sets_disjoint_cl(&arr_def, &poisoned));
+   arr_set.buf_update_writers = 1;
+   CHECK(!hk_sync_deferred_buf_sets_disjoint_cl(&arr_def, &wr_gap));
+   arr_set.buf_update_writers = 0;
+   CHECK(hk_sync_deferred_buf_sets_disjoint_cl(&empty_def, &wr_gap));
+}
+
+static void
+test_uab_cs_write_img_bloom_resolver(void)
+{
+   struct hk_descriptor_set_layout *uab_layout = make_late_image_layout(false);
+   struct hk_descriptor_set uab_set = {
+      .layout = uab_layout,
+      .alloc_id = 77,
+      .uab_cs_storage_img_bloom = 0,
+   };
+   struct hk_sync_deferred_img_sets def = {0};
+   uint64_t resolved = 123;
+
+   /* Empty deferred sets pass through base_bloom (except UINT64_MAX). */
+   CHECK(hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved) &&
+         resolved == 0);
+   CHECK(hk_sync_resolve_cs_write_img_bloom(BITFIELD64_BIT(3), &def,
+                                            &resolved) &&
+         resolved == BITFIELD64_BIT(3));
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(UINT64_MAX, &def, &resolved));
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, NULL));
+
+   CHECK(hk_sync_deferred_img_sets_add(&def, &uab_set, 77));
+
+   /* Unwritten deferred UAB set (total == 0) fails closed. */
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+
+   /* Late pre-submit storage image write resolves cleanly and unions base. */
+   const uint64_t b_rt0 = hk_sync_image_bloom(0x400000);
+   const uint64_t b_rt1 = hk_sync_image_bloom(0x500000);
+   uab_set.uab_cs_storage_img_bloom = b_rt0;
+   CHECK(hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved) &&
+         resolved == b_rt0);
+   CHECK(hk_sync_resolve_cs_write_img_bloom(b_rt1, &def, &resolved) &&
+         resolved == (b_rt0 | b_rt1));
+
+   /* Saturated bloom fails closed. */
+   uab_set.uab_cs_storage_img_bloom = UINT64_MAX;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+   uab_set.uab_cs_storage_img_bloom = b_rt0;
+
+   /* Fail-closed checks: writers, unsafe, alias_fd, alloc_id, layout flags,
+    * oversized deferred count. */
+   uab_set.uab_cs_storage_img_writers = 1;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+   uab_set.uab_cs_storage_img_writers = 0;
+
+   uab_set.uab_cs_storage_img_unsafe = true;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+   uab_set.uab_cs_storage_img_unsafe = false;
+
+   uab_set.has_alias_fd = true;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+   uab_set.has_alias_fd = false;
+
+   uab_set.alloc_id = 78;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+   uab_set.alloc_id = 77;
+
+   uab_layout->has_uab_cs_storage_update_unused = true;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+   uab_layout->has_uab_cs_storage_update_unused = false;
+
+   uab_layout->has_uab_cs_images = false;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+   uab_layout->has_uab_cs_images = true;
+
+   def.count = HK_SYNC_MAX_DEFERRED_IMG_SETS + 1;
+   CHECK(!hk_sync_resolve_cs_write_img_bloom(0, &def, &resolved));
+}
+
+static void
+test_uab_vtx_img_bloom_and_late_collision_resolver(void)
+{
+   /* Verify two distinct plane VAs hash into the same Bloom bucket. */
+   const uint64_t read_va = UINT64_C(0x5f80600000);
+   const uint64_t write_va = UINT64_C(0x5fb7000000);
+   const uint64_t bit = hk_sync_image_bloom(read_va);
+   CHECK(bit != 0 && hk_sync_image_bloom(write_va) == bit);
+
+   /* 1. Direct hk_sync_resolve_vtx_img_bloom() checks and fail-closed paths. */
+   struct hk_sync_stream s = {0};
+   CHECK(hk_sync_resolve_vtx_img_bloom(NULL) == 0);
+   s.vtx_img_bloom = BITFIELD64_BIT(5);
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == BITFIELD64_BIT(5));
+
+   s.vtx_img_unsafe = true;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0); /* !vtx_img_deferred */
+
+   struct hk_descriptor_set_layout *vl = make_late_image_layout(true);
+   struct hk_descriptor_set vs_set = {
+      .layout = vl,
+      .alloc_id = 42,
+      .vs_img_bloom = bit,
+   };
+   vs_set.uab_vs_img_vas.va[0] = read_va;
+   s.vtx_img_bloom = 0;
+   s.vtx_img_deferred = true;
+   CHECK(hk_sync_deferred_img_sets_add(&s.vtx_uab_img_sets, &vs_set, 42));
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == bit);
+
+   /* Negative checks on hk_sync_resolve_vtx_img_bloom(). */
+   vs_set.alloc_id = 43;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vs_set.alloc_id = 42;
+
+   vs_set.uab_vs_img_writers = 1;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vs_set.uab_vs_img_writers = 0;
+
+   vs_set.vs_img_bloom = 0;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vs_set.vs_img_bloom = bit;
+
+   vs_set.has_alias_fd = true;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vs_set.has_alias_fd = false;
+
+   vs_set.vs_img_unsafe = true;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vs_set.vs_img_unsafe = false;
+
+   vs_set.vs_img_alias_state = 1;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vs_set.vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
+
+   vl->binding[0].flags |= VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vl->binding[0].flags = 0; /* !tracked */
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vl->binding[0].flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+
+   vl->binding[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == 0);
+   vl->binding[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+   CHECK(hk_sync_resolve_vtx_img_bloom(&s) == bit);
+
+   /* 2. Bloom-collision per-plane VA disambiguation across 30 VS UAB sets and
+    *    4 CS UAB sets, plus every fail-closed condition. */
+   enum {
+      COLLISION, REAL_RAW, STATIC_VS, STATIC_CS, LOST_VS, LOST_CS, MISSING_VA,
+      STALE_VS, STALE_CS, WRITER_VS, WRITER_CS, ALIAS_VS, PENDING_VS,
+      PENDING_CS, NOT_DEFERRED,
+   };
+   for (unsigned mode = COLLISION; mode <= NOT_DEFERRED; ++mode) {
+      struct hk_descriptor_set_layout *cl = make_late_image_layout(false);
+      struct hk_descriptor_set_layout *vlay = make_late_image_layout(true);
+      struct hk_descriptor_set *cs_sets =
+         rzalloc_array(ctx, struct hk_descriptor_set, 4);
+      struct hk_sync_deferred_img_sets cdm_def = {0};
+      uint64_t writes = 0;
+      for (unsigned i = 0; i < 4; ++i) {
+         cs_sets[i].layout = cl;
+         cs_sets[i].alloc_id = 100 + i;
+         uint64_t va = write_va + i * 0x10000;
+         cs_sets[i].uab_cs_storage_img_vas.va[0] = va;
+         cs_sets[i].uab_cs_storage_img_bloom = hk_sync_image_bloom(va);
+         if (i == 3) {
+            va = mode == REAL_RAW ? read_va : write_va + 0x40000;
+            cs_sets[i].uab_cs_storage_img_vas.va[1] = va;
+            cs_sets[i].uab_cs_storage_img_bloom |= hk_sync_image_bloom(va);
+         }
+         writes |= cs_sets[i].uab_cs_storage_img_bloom;
+         CHECK(hk_sync_deferred_img_sets_add(&cdm_def, &cs_sets[i],
+                                             cs_sets[i].alloc_id));
+      }
+
+      struct hk_sync_stream r = {
+         .vtx_images = true,
+         .vtx_img_unsafe = true,
+         .vtx_img_deferred = mode != NOT_DEFERRED,
+      };
+      struct hk_descriptor_set *vs_sets =
+         rzalloc_array(ctx, struct hk_descriptor_set, 30);
+      uint64_t reads = 0;
+      for (unsigned i = 0; i < 30; ++i) {
+         vs_sets[i].layout = vlay;
+         vs_sets[i].alloc_id = i + 1;
+         uint64_t va = read_va + (i % 9) * 0x10000;
+         vs_sets[i].uab_vs_img_vas.va[0] = va;
+         vs_sets[i].vs_img_bloom = hk_sync_image_bloom(va);
+         reads |= vs_sets[i].vs_img_bloom;
+         CHECK(hk_sync_deferred_img_sets_add(&r.vtx_uab_img_sets, &vs_sets[i],
+                                             vs_sets[i].alloc_id));
+      }
+      CHECK(r.vtx_uab_img_sets.count == 30);
+      CHECK((reads & writes) == bit);
+
+      uint64_t cdm_static = 0;
+      if (mode == STATIC_VS)
+         r.vtx_img_bloom = bit;
+      if (mode == STATIC_CS)
+         cdm_static = bit;
+      if (mode == LOST_VS)
+         vs_sets[0].uab_vs_img_vas.incomplete = true;
+      if (mode == LOST_CS)
+         cs_sets[0].uab_cs_storage_img_vas.incomplete = true;
+      if (mode == MISSING_VA)
+         cs_sets[0].uab_cs_storage_img_vas.va[0] = 0;
+      if (mode == STALE_VS)
+         ++vs_sets[29].alloc_id;
+      if (mode == STALE_CS)
+         ++cs_sets[3].alloc_id;
+      if (mode == WRITER_VS)
+         vs_sets[29].uab_vs_img_writers = 1;
+      if (mode == WRITER_CS)
+         cs_sets[3].uab_cs_storage_img_writers = 1;
+      if (mode == ALIAS_VS)
+         vs_sets[0].has_alias_fd = true;
+      if (mode == PENDING_VS)
+         vlay->binding[0].flags |=
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+      if (mode == PENDING_CS)
+         cl->has_uab_cs_storage_update_unused = true;
+
+      const bool disjoint =
+         hk_sync_late_images_disjoint(&r, cdm_static, &cdm_def, reads, writes);
+      CHECK(disjoint == (mode == COLLISION));
+   }
+}
+
+static void
+test_submit_linear_alias_uab_independence(void)
+{
+   /* At submit time, enabled UAB / descriptor_buffer features must not force
+    * linear_alias=true while no linear shader image exists (or, under
+    * host_alias.dynamic, while live_linear_image_buffer_aliases == 0). */
+   const bool saved_uab_s =
+      dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind;
+   const bool saved_uab_st =
+      dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind;
+   const bool saved_db = dev->vk.enabled_extensions.EXT_descriptor_buffer;
+   const bool saved_dyn = dev->host_alias.dynamic;
+   const uint32_t saved_had = dev->had_linear_shader_image;
+   const uint32_t saved_live = dev->live_linear_image_buffer_aliases;
+
+   dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind = true;
+   dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind = true;
+   dev->vk.enabled_extensions.EXT_descriptor_buffer = true;
+
+   for (unsigned dyn = 0; dyn < 2; ++dyn) {
+      dev->host_alias.dynamic = dyn != 0;
+      for (unsigned alias = 0; alias < 2; ++alias) {
+         dev->had_linear_shader_image = (!dyn && alias) ? 1 : 0;
+         dev->live_linear_image_buffer_aliases = (dyn && alias) ? 1 : 0;
+
+         /* (a) ta_compute_images skips a pure-optimal-image CDM on TA when
+          *     linear_alias is false, and fails closed when true. */
+         {
+            struct hk_cmd_buffer *cmd = cmd_new();
+            struct hk_cs *c = node(cmd, true);
+            c->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+            c->stats.cmds = 1;
+            c->sync.cdm_pure_opt_img_cmds = 1;
+            c->sync.cdm_write_img_dims = HK_IMG_DIM_2D;
+            c->sync.cdm_write_img_bloom = hk_sync_image_bloom(0x100000);
+            barrier(cmd, comp, write_access, vs | fs, read_access);
+            struct hk_cs *r = node(cmd, false);
+            hk_sync_vertex_images_bloom(cmd, r, hk_sync_image_bloom(0x200000));
+            submit(queue_new(), cmd);
+            CHECK(r->sync.resolved.barrier[cdm] == 1);
+            CHECK(r->sync.resolved.barrier_ta[cdm] == (alias ? 1 : none));
+         }
+
+         /* (b) TA-only demote of a depth-only render succeeds when
+          *     linear_alias is false, and fails closed when true. */
+         {
+            int img;
+            struct hk_cmd_buffer *cmd = cmd_new();
+            struct hk_cs *r = render(cmd, &img, 0x400000, true);
+            r->sync.has_fs = false;
+            barrier(cmd, vs | fs, read_access, comp, write_access);
+            struct hk_cs *c = node(cmd, true);
+            c->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+            submit(queue_new(), cmd);
+            if (!alias) {
+               CHECK(c->sync.resolved.barrier[vdm] == none);
+               CHECK(c->sync.resolved.barrier_ta[vdm] == 1);
+               CHECK(c->sync.resolved.ta_split);
+            } else {
+               CHECK(c->sync.resolved.barrier[vdm] == 1);
+            }
+         }
+      }
+   }
+
+   dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind =
+      saved_uab_s;
+   dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind =
+      saved_uab_st;
+   dev->vk.enabled_extensions.EXT_descriptor_buffer = saved_db;
+   dev->host_alias.dynamic = saved_dyn;
+   dev->had_linear_shader_image = saved_had;
+   dev->live_linear_image_buffer_aliases = saved_live;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1065,6 +1703,10 @@ main(int argc, char **argv)
    test_classic_as();
    test_render_consumers();
    test_dag_harmonization();
+   test_uab_buf_resolver_and_cache();
+   test_uab_cs_write_img_bloom_resolver();
+   test_uab_vtx_img_bloom_and_late_collision_resolver();
+   test_submit_linear_alias_uab_independence();
    ralloc_free(ctx);
    printf("%u checks passed\n", checks);
    return 0;
