@@ -681,6 +681,8 @@ struct aurora_device {
    bool is_dwm;
    UINT64 last_qpc_timestamp;
    bool predication_active;
+   struct aurora_query *predication_query;
+   bool predication_value;
    /* Immediate-context draw/dispatch counter for periodic amortized processing
     * in offscreen loops that rarely call Flush() or Present(). */
    uint32_t amortized_ops;

@@ -4242,6 +4242,15 @@ aurora_DestroyQuery(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
    aurora_lock(dev);
    if (dev->active_oq == q)
       dev->active_oq = NULL;
+   if (dev->predication_query == q) {
+      if (dev->pctx && dev->pctx->render_condition) {
+         dev->pctx->render_condition(dev->pctx, NULL, false,
+                                     PIPE_RENDER_COND_NO_WAIT);
+      }
+      dev->predication_query = NULL;
+      dev->predication_active = false;
+      dev->predication_value = false;
+   }
    aurora_pending_event_unlink_locked(dev, q);
    if (q->pq && dev->pctx) {
       dev->pctx->destroy_query(dev->pctx, q->pq);
@@ -4586,6 +4595,8 @@ aurora_SetPredication(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hPred,
    if (q && q->pq)
       aurora_flush_all_pending_clears_locked(dev);
    dev->predication_active = (q && q->pq);
+   dev->predication_query = dev->predication_active ? q : NULL;
+   dev->predication_value = (PredicateValue != FALSE);
    dev->pctx->render_condition(dev->pctx, q ? q->pq : NULL,
                                PredicateValue != FALSE,
                                PIPE_RENDER_COND_NO_WAIT);

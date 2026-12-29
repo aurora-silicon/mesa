@@ -2639,8 +2639,10 @@ aurora_clear_device_state_locked(struct aurora_device *dev)
    aurora_bind_rast_locked(dev, dev->default_rast_cso);
 
    /* 8. Predication. */
-   if (dev->predication_active) {
+   if (dev->predication_active || dev->predication_query) {
       dev->predication_active = false;
+      dev->predication_query = NULL;
+      dev->predication_value = false;
       if (dev->pctx->render_condition) {
          dev->pctx->render_condition(dev->pctx, NULL, false,
                                      PIPE_RENDER_COND_NO_WAIT);

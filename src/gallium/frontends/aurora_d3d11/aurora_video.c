@@ -4050,6 +4050,58 @@ vp_create_2d_slice_view_locked(struct aurora_device *dev,
    return dev->pctx->create_sampler_view(dev->pctx, prsrc, &templ);
 }
 
+/* Clip caller-supplied destination rect into target_rect and proportionally
+ * adjust source rect in 64-bit arithmetic so extreme LONG coordinates in
+ * st->dst_rect cannot overflow signed 32-bit subtraction and negative scrolled
+ * coordinates never reach pipe_context::blit(). */
+static bool
+vp_clip_blit_rects(const RECT *srect, const RECT *drect, const RECT *target,
+                   RECT *cs_out, RECT *cd_out)
+{
+   int64_t cd_left = MAX2((int64_t)drect->left, (int64_t)target->left);
+   int64_t cd_top = MAX2((int64_t)drect->top, (int64_t)target->top);
+   int64_t cd_right = MIN2((int64_t)drect->right, (int64_t)target->right);
+   int64_t cd_bottom = MIN2((int64_t)drect->bottom, (int64_t)target->bottom);
+   if (cd_right <= cd_left || cd_bottom <= cd_top)
+      return false;
+
+   int64_t dw_orig = (int64_t)drect->right - (int64_t)drect->left;
+   int64_t dh_orig = (int64_t)drect->bottom - (int64_t)drect->top;
+   int64_t sw_orig = (int64_t)srect->right - (int64_t)srect->left;
+   int64_t sh_orig = (int64_t)srect->bottom - (int64_t)srect->top;
+   if (dw_orig <= 0 || dh_orig <= 0 || sw_orig <= 0 || sh_orig <= 0)
+      return false;
+
+   int64_t off_l = cd_left - (int64_t)drect->left;
+   int64_t off_t = cd_top - (int64_t)drect->top;
+   int64_t off_r = cd_right - (int64_t)drect->left;
+   int64_t off_b = cd_bottom - (int64_t)drect->top;
+
+   int64_t cs_left = (int64_t)srect->left + (off_l * sw_orig) / dw_orig;
+   int64_t cs_top = (int64_t)srect->top + (off_t * sh_orig) / dh_orig;
+   int64_t cs_right =
+      (int64_t)srect->left + (off_r * sw_orig + dw_orig - 1) / dw_orig;
+   int64_t cs_bottom =
+      (int64_t)srect->top + (off_b * sh_orig + dh_orig - 1) / dh_orig;
+
+   cs_left = CLAMP(cs_left, (int64_t)srect->left, (int64_t)srect->right);
+   cs_top = CLAMP(cs_top, (int64_t)srect->top, (int64_t)srect->bottom);
+   cs_right = CLAMP(cs_right, cs_left, (int64_t)srect->right);
+   cs_bottom = CLAMP(cs_bottom, cs_top, (int64_t)srect->bottom);
+   if (cs_right <= cs_left || cs_bottom <= cs_top)
+      return false;
+
+   cd_out->left = (LONG)cd_left;
+   cd_out->top = (LONG)cd_top;
+   cd_out->right = (LONG)cd_right;
+   cd_out->bottom = (LONG)cd_bottom;
+   cs_out->left = (LONG)cs_left;
+   cs_out->top = (LONG)cs_top;
+   cs_out->right = (LONG)cs_right;
+   cs_out->bottom = (LONG)cs_bottom;
+   return true;
+}
+
 static void
 vp_draw_quad_pass_locked(struct aurora_device *dev,
                          struct pipe_resource *dst_prsrc, UINT dst_level,
@@ -4060,6 +4112,14 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
 {
    UINT dw = u_minify(dst_prsrc->width0, dst_level);
    UINT dh = u_minify(dst_prsrc->height0, dst_level);
+
+   struct pipe_scissor_state sc;
+   sc.minx = (unsigned)CLAMP(scissor_rect->left, 0, (LONG)dw);
+   sc.miny = (unsigned)CLAMP(scissor_rect->top, 0, (LONG)dh);
+   sc.maxx = (unsigned)CLAMP(scissor_rect->right, 0, (LONG)dw);
+   sc.maxy = (unsigned)CLAMP(scissor_rect->bottom, 0, (LONG)dh);
+   if (sc.maxx <= sc.minx || sc.maxy <= sc.miny)
+      return;
 
    struct pipe_framebuffer_state fb;
    memset(&fb, 0, sizeof(fb));
@@ -4075,8 +4135,8 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
 
    float vx = (float)dst_rect->left;
    float vy = (float)dst_rect->top;
-   float vw = (float)(dst_rect->right - dst_rect->left);
-   float vh = (float)(dst_rect->bottom - dst_rect->top);
+   float vw = (float)((int64_t)dst_rect->right - (int64_t)dst_rect->left);
+   float vh = (float)((int64_t)dst_rect->bottom - (int64_t)dst_rect->top);
    struct pipe_viewport_state vp;
    memset(&vp, 0, sizeof(vp));
    vp.scale[0] = 0.5f * vw;
@@ -4090,17 +4150,14 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
    vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
    vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
    dev->pctx->set_viewport_states(dev->pctx, 0, 1, &vp);
-
-   struct pipe_scissor_state sc;
-   sc.minx = (unsigned)CLAMP(scissor_rect->left, 0, (LONG)dw);
-   sc.miny = (unsigned)CLAMP(scissor_rect->top, 0, (LONG)dh);
-   sc.maxx = (unsigned)CLAMP(scissor_rect->right, 0, (LONG)dw);
-   sc.maxy = (unsigned)CLAMP(scissor_rect->bottom, 0, (LONG)dh);
-   if (sc.maxx <= sc.minx || sc.maxy <= sc.miny) {
-      dev->fb_dirty = true;
-      return;
-   }
    dev->pctx->set_scissor_states(dev->pctx, 0, 1, &sc);
+
+   bool suspended_predication = false;
+   if (dev->predication_active && dev->pctx->render_condition) {
+      dev->pctx->render_condition(dev->pctx, NULL, false,
+                                  PIPE_RENDER_COND_NO_WAIT);
+      suspended_predication = true;
+   }
 
    void *saved_velems = dev->bound_velems_cso;
    void *saved_vs = dev->bound_vs_cso;
@@ -4186,6 +4243,12 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
    } else {
       dev->pctx->set_scissor_states(dev->pctx, 0, 1, &dev->scissors[0]);
       dev->scissor_dirty = true;
+   }
+   if (suspended_predication && dev->pctx->render_condition) {
+      dev->pctx->render_condition(
+         dev->pctx,
+         dev->predication_query ? dev->predication_query->pq : NULL,
+         dev->predication_value, PIPE_RENDER_COND_NO_WAIT);
    }
    dev->fb_dirty = true;
 }
@@ -4505,25 +4568,29 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
 
       if (src_is_yuv && dst_is_yuv) {
          /* YUV -> YUV (NV12/P010 scaling/crop/format-convert via linear GPU blit). */
+         RECT cs, cd;
+         if (!vp_clip_blit_rects(&srect, &drect, &target_rect, &cs, &cd))
+            continue;
+
          struct pipe_blit_info info;
          memset(&info, 0, sizeof(info));
          info.dst.resource = dst->prsrc;
          info.dst.level = dst_mip;
          info.dst.format = dst->prsrc->format;
-         info.dst.box.x = drect.left;
-         info.dst.box.y = drect.top;
+         info.dst.box.x = cd.left;
+         info.dst.box.y = cd.top;
          info.dst.box.z = (int)dst_slice;
-         info.dst.box.width = drect.right - drect.left;
-         info.dst.box.height = drect.bottom - drect.top;
+         info.dst.box.width = cd.right - cd.left;
+         info.dst.box.height = cd.bottom - cd.top;
          info.dst.box.depth = 1;
          info.src.resource = src->prsrc;
          info.src.level = src_mip;
          info.src.format = src->prsrc->format;
-         info.src.box.x = srect.left;
-         info.src.box.y = srect.top;
+         info.src.box.x = cs.left;
+         info.src.box.y = cs.top;
          info.src.box.z = (int)src_slice;
-         info.src.box.width = srect.right - srect.left;
-         info.src.box.height = srect.bottom - srect.top;
+         info.src.box.width = cs.right - cs.left;
+         info.src.box.height = cs.bottom - cs.top;
          info.src.box.depth = 1;
          info.mask = PIPE_MASK_RGBA;
          info.filter = PIPE_TEX_FILTER_LINEAR;
@@ -4538,20 +4605,20 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
          info.dst.resource = dst->yuv_uv_prsrc;
          info.dst.level = dst_mip;
          info.dst.format = dst->yuv_uv_prsrc->format;
-         info.dst.box.x = drect.left / 2;
-         info.dst.box.y = drect.top / 2;
+         info.dst.box.x = cd.left / 2;
+         info.dst.box.y = cd.top / 2;
          info.dst.box.z = (int)dst_slice;
-         info.dst.box.width = MAX2((drect.right - drect.left + 1) / 2, 1);
-         info.dst.box.height = MAX2((drect.bottom - drect.top + 1) / 2, 1);
+         info.dst.box.width = MAX2((cd.right - cd.left + 1) / 2, 1);
+         info.dst.box.height = MAX2((cd.bottom - cd.top + 1) / 2, 1);
          info.dst.box.depth = 1;
          info.src.resource = src->yuv_uv_prsrc;
          info.src.level = src_mip;
          info.src.format = src->yuv_uv_prsrc->format;
-         info.src.box.x = srect.left / 2;
-         info.src.box.y = srect.top / 2;
+         info.src.box.x = cs.left / 2;
+         info.src.box.y = cs.top / 2;
          info.src.box.z = (int)src_slice;
-         info.src.box.width = MAX2((srect.right - srect.left + 1) / 2, 1);
-         info.src.box.height = MAX2((srect.bottom - srect.top + 1) / 2, 1);
+         info.src.box.width = MAX2((cs.right - cs.left + 1) / 2, 1);
+         info.src.box.height = MAX2((cs.bottom - cs.top + 1) / 2, 1);
          info.src.box.depth = 1;
          info.mask = PIPE_MASK_RGBA;
          info.filter = PIPE_TEX_FILTER_LINEAR;
@@ -4565,26 +4632,30 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
          dst->yuv_gpu_dirty = true;
          dev->has_unflushed_work = true;
       } else if (!src_is_yuv && !dst_is_yuv) {
-         /* RGB -> RGB linear GPU blit. */
+         /* RGB -> RGB linear GPU blit (clipped to target_rect). */
+         RECT cs, cd;
+         if (!vp_clip_blit_rects(&srect, &drect, &target_rect, &cs, &cd))
+            continue;
+
          struct pipe_blit_info info;
          memset(&info, 0, sizeof(info));
          info.dst.resource = dst->prsrc;
          info.dst.level = dst_mip;
          info.dst.format = util_format_linear(dst->prsrc->format);
-         info.dst.box.x = drect.left;
-         info.dst.box.y = drect.top;
+         info.dst.box.x = cd.left;
+         info.dst.box.y = cd.top;
          info.dst.box.z = (int)dst_slice;
-         info.dst.box.width = drect.right - drect.left;
-         info.dst.box.height = drect.bottom - drect.top;
+         info.dst.box.width = cd.right - cd.left;
+         info.dst.box.height = cd.bottom - cd.top;
          info.dst.box.depth = 1;
          info.src.resource = src->prsrc;
          info.src.level = src_mip;
          info.src.format = util_format_linear(src->prsrc->format);
-         info.src.box.x = srect.left;
-         info.src.box.y = srect.top;
+         info.src.box.x = cs.left;
+         info.src.box.y = cs.top;
          info.src.box.z = (int)src_slice;
-         info.src.box.width = srect.right - srect.left;
-         info.src.box.height = srect.bottom - srect.top;
+         info.src.box.width = cs.right - cs.left;
+         info.src.box.height = cs.bottom - cs.top;
          info.src.box.depth = 1;
          info.mask = PIPE_MASK_RGBA;
          info.filter = PIPE_TEX_FILTER_LINEAR;
@@ -4656,8 +4727,8 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
             /* UV plane (BT.709 studio 16..240) */
             RECT uv_drect = {
                drect.left / 2, drect.top / 2,
-               MAX2((drect.right + 1) / 2, drect.left / 2 + 1),
-               MAX2((drect.bottom + 1) / 2, drect.top / 2 + 1),
+               (LONG)MAX2(((int64_t)drect.right + 1) / 2, (int64_t)(drect.left / 2) + 1),
+               (LONG)MAX2(((int64_t)drect.bottom + 1) / 2, (int64_t)(drect.top / 2) + 1),
             };
             RECT uv_trect = {
                target_rect.left / 2, target_rect.top / 2,
