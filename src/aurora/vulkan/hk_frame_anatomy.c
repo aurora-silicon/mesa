@@ -49,7 +49,7 @@
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 
-#define HK_FA_TEXT_MAX       1024
+#define HK_FA_TEXT_MAX       8192
 #define HK_FA_STAMPS         4
 #define HK_FA_TS_BO_SIZE     (256 * 1024)
 #define HK_FA_RING_RECS      (HK_FA_TS_BO_SIZE / (HK_FA_STAMPS * sizeof(uint64_t)))
@@ -1059,10 +1059,11 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       const struct agx2_stats *st = &fs->b.info.stats;
       const uint32_t hash = hk_fa_shader_hash(fs);
       hk_fa_dump_fs(fa, hash, fs, "fs");
-      HK_FA_APPEND(" fs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:ss%u", hash,
+      HK_FA_APPEND(" fs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:ss%u:u%u:x%u:a%u:ic%u", hash,
                    cs->anatomy_fs[i].draws, st->instrs, st->gprs, st->threads,
                    st->spills + st->fills, st->scratch,
-                   fs->info.fs.uses_sample_shading);
+                   fs->info.fs.uses_sample_shading, st->uniforms,
+                   st->texture_operations, st->alu, st->ic);
    }
    if (cs->anatomy_fs_other)
       HK_FA_APPEND(" fs_other=%u", cs->anatomy_fs_other);

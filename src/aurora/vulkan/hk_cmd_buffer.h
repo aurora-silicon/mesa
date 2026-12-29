@@ -2790,7 +2790,7 @@ enum hk_cs_type {
 
 /* Fragment programs a control stream records for the frame anatomy
  * profiler (hk_frame_anatomy.h). */
-#define HK_FA_FS_MAX 4
+#define HK_FA_FS_MAX 64
 
 struct hk_compute_pair_dispatch;
 
