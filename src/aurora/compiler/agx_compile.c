@@ -35238,7 +35238,50 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                AGX_SAMPLED_CAP_OFF, rt_budget, opt_select_shifted_half,
                &shifted, next, false, agx2_sched_mode, 0, 0, 0, 0, 0, NULL,
                NULL, &snap, &remat_gate);
-            if (ok && agx2_occupancy_remat_better(out, &info, next)) {
+            bool accepted = ok && agx2_occupancy_remat_better(out, &info, next);
+            unsigned sel_hoist_win = 0;
+            if (!accepted && ok && agx2_gfx_hoist && agx2_hoist_window_sel > 0 &&
+                info.nr_gprs > 0 && info.nr_gprs <= next &&
+                agx_spill_ops(&info.stats) == 0 &&
+                agx_effective_scratch_B(&info) == 0 &&
+                info.waits > out->waits) {
+               /* Baseline out was compiled with load hoisting, so comparing it
+                * against an unhoisted remat trial can reject a real occupancy
+                * tier lift purely on waits. Re-evaluate the cached post-remat
+                * schedule with tier-safe hoisting strictly inside next. */
+               agx_drop_trial(&trial, refusal);
+               struct util_dynarray htrial = {0};
+               char hrefusal[AGX_REFUSAL_SIZE];
+               if (agx_begin_trial(&htrial, binary, prefix, hrefusal)) {
+                  struct agx_shader_info hinfo = saved_out;
+                  struct agx_shader_key hkey = saved_key;
+                  unsigned hoffset = 0;
+                  bool hshifted = false;
+                  const unsigned hcap =
+                     next >= AGX_NUM_REGS
+                        ? AGX_NUM_REGS - 16u
+                        : (next > 8u ? next - 8u : next);
+                  const bool hok = agx_compile_function_nir_ex(
+                     nir, impl, &hkey, &htrial, &hinfo, &hoffset, 0,
+                     AGX_SAMPLED_CAP_OFF, rt_budget, opt_select_shifted_half,
+                     &hshifted, next, false, agx2_sched_mode, AGX_HOIST_WINDOW,
+                     hcap, 0, 0, 0, NULL, NULL, &snap, &remat_gate);
+                  if (hok && agx2_occupancy_remat_better(out, &hinfo, next)) {
+                     trial = htrial;
+                     trial_key = hkey;
+                     info = hinfo;
+                     offset = hoffset;
+                     shifted = hshifted;
+                     accepted = true;
+                     sel_hoist_win = AGX_HOIST_WINDOW;
+                  } else {
+                     agx_drop_trial(&htrial, hrefusal);
+                  }
+               }
+            } else if (!accepted) {
+               agx_drop_trial(&trial, refusal);
+            }
+            if (accepted) {
                util_dynarray_fini(binary);
                *binary = trial;
                *key = trial_key;
@@ -35247,9 +35290,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                if (did_select_shifted_half)
                   *did_select_shifted_half = shifted;
                agx2_remat_cap_sel = next;
-               agx2_hoist_window_sel = 0;
+               agx2_hoist_window_sel = sel_hoist_win;
             } else {
-               agx_drop_trial(&trial, refusal);
                break;
             }
          }
