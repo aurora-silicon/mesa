@@ -124,13 +124,15 @@ TEST_F(PreamblePriority, LoadsInNestedIfsBeatTopLevelArithmetic)
    }
 }
 
-/* Older AGX2 encoding keeps the plain unweighted order. */
-TEST_F(PreamblePriority, UnweightedOnAGX2)
+/* AGX2 uses the same execution-weighted priority order so cold-branch scalar
+ * work does not evict unconditional top-level loads. */
+TEST_F(PreamblePriority, WeightedOnAGX2)
 {
    nir_shader *s = cold_branch_shader();
    unsigned sizes[] = {0, 1000, 1000};
    ASSERT_TRUE(agx_nir_opt_preamble(s, sizes, false, false, &flatten));
-   EXPECT_GT(main_loads(s, 4), 0u);
+   EXPECT_EQ(main_loads(s, 4), 0u);
+   EXPECT_GT(main_loads(s, 1), 0u);
    ralloc_free(s);
 }
 

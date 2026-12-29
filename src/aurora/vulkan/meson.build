@@ -1938,6 +1938,14 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_agx2_preamble_budget', executable('hk_agx2_preamble_budget_test',
+    files('tests/test-hk-agx2-preamble-budget.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_shader_opt_flags', executable('hk_shader_opt_flags_test',
     files('tests/test-hk-shader-opt-flags.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

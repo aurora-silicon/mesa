@@ -1333,6 +1333,69 @@ agx3c_span_and_use_multiplier(const nir_def *def, bool count_same_block_uses)
 }
 
 static float
+agx2_bindless_use_weight(const nir_def *def, const void *data)
+{
+   float sum = 0.0f;
+   nir_foreach_use_including_if(use, def) {
+      sum += execution_weight(src_use_block(use), data);
+   }
+   if (sum <= 0.0f)
+      return execution_weight(nir_def_block(def), data);
+   return MIN2(sum, 64.0f);
+}
+
+static bool
+agx2_is_buffer_descriptor_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx &&
+       intr->intrinsic != nir_intrinsic_load_global_constant)
+      return false;
+   return (nir_intrinsic_access(intr) &
+           (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_BUFFER_BINDING_AGX)) != 0;
+}
+
+static float
+instr_cost_agx2(nir_instr *instr, const void *data)
+{
+   nir_def *def = nir_instr_def(instr);
+   if (def && data && agx3_is_bindless_descriptor_instr(instr))
+      return 2.5f * agx2_bindless_use_weight(def, data);
+
+   float weight = def ? agx3c_execution_weight(def, data)
+                      : execution_weight(instr->block, data);
+   float base = instr_cost(instr, data);
+
+   if (def && data) {
+      if (agx3c_is_load_bonus_instr(instr)) {
+         if (agx2_is_buffer_descriptor_load(instr) ||
+             agx3_is_descriptor_load_instr(instr)) {
+            weight = MAX2(weight, 1.0f / 24.0f);
+            base *= 2.0f * agx3c_span_and_use_multiplier(def, true);
+         } else {
+            base *= agx3c_span_and_use_multiplier(def, false);
+         }
+      } else if (agx3c_is_addr_pack_instr(instr)) {
+         unsigned budget = 16u;
+         if (agx3_def_feeds_tex_or_image_descriptor(def, 2u, &budget))
+            weight = MAX2(weight, 1.0f / 24.0f);
+         base = 12.0f * agx3c_span_and_use_multiplier(def, true);
+      } else if (instr->type == nir_instr_type_alu &&
+                 nir_instr_as_alu(instr)->op == nir_op_bounds_agx) {
+         base *= agx3c_span_and_use_multiplier(def, true);
+      } else if (instr->type == nir_instr_type_alu &&
+                 agx3_is_single_use_cheap_uniform_alu(nir_instr_as_alu(instr))) {
+         base *= 0.25f;
+      }
+      apply_hot_pressure_cost(instr, def, data, &base, &weight);
+   }
+
+   return base * weight;
+}
+
+static float
 instr_cost_agx3c(nir_instr *instr, const void *data)
 {
    nir_def *def = nir_instr_def(instr);
@@ -1466,6 +1529,24 @@ static float
 rewrite_cost(nir_def *def, const void *data)
 {
    return rewrite_cost_impl(def, false, false, false);
+}
+
+static float
+rewrite_cost_agx2(nir_def *def, const void *data)
+{
+   if (data && agx3_is_bindless_descriptor_instr(nir_def_instr(def)))
+      return rewrite_cost_impl(def, false, true, true) *
+             agx2_bindless_use_weight(def, data);
+
+   const struct preamble_weight_ctx *wctx = data;
+   nir_block *block = nir_def_block(def);
+   float weight = agx3c_execution_weight(def, data);
+   if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
+       is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
+       !is_dominant_early_out_guard(wctx, nir_cf_node_prev(&block->cf_node)))
+      weight /= 8.0f;
+
+   return rewrite_cost_impl(def, false, true, true) * weight;
 }
 
 static float
@@ -1957,12 +2038,42 @@ agx3d_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
 }
 
 static bool
+agx2_avoid_instr(const nir_instr *instr, const void *data)
+{
+   return is_reduced_bound(instr) ||
+          is_reclaimed_bitmask_instr(instr, data);
+}
+
+static bool
 agx3b_avoid_instr(const nir_instr *instr, const void *data)
 {
    return is_reduced_bound(instr) ||
           is_reclaimed_bitmask_instr(instr, data) ||
           keep_half_loop_operand_in_registers(instr, data) ||
           agx3_avoid_zero_hi_pack_impl(instr, true, false);
+}
+
+static bool
+allow_general_fallback(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return true;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_bindless_image_agx:
+      /* Lowering a general-class bindless_image_agx strips the handle wrapper
+       * and exports src[0] into general uniforms. Only fall back when src[0]
+       * actually computes or loads something; exporting a compile-time
+       * constant offset burns general uniform halves and preamble instructions
+       * for zero savings in main.
+       */
+      return !nir_src_is_const(intr->src[0]);
+   case nir_intrinsic_bindless_sampler_agx:
+      return !nir_src_is_const(intr->src[1]);
+   default:
+      return true;
+   }
 }
 
 static const nir_opt_preamble_options preamble_options = {
@@ -1974,6 +2085,7 @@ static const nir_opt_preamble_options preamble_options = {
    .instr_cost_cb = instr_cost,
    .rewrite_cost_cb = rewrite_cost,
    .avoid_instr_cb = avoid_instr,
+   .allow_general_fallback_cb = allow_general_fallback,
 
    /* Custom-border emulation and DXVK's per-sample descriptor reads repeat
     * one uniform expression at every guarded sample site; give them one slot
@@ -5536,6 +5648,39 @@ agx_nir_opt_preamble_capped_ex(nir_shader *nir, unsigned *sizes, bool g17p,
          weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
          options.cb_data = &weight_ctx;
       }
+   } else {
+      /* AGX2 has the full 512-half uniform file with no AGX3 fragment epilog
+       * tail. Budget up to 504 general halves by default (leaving 8 halves for
+       * constant promotion), reserving up to 24 halves below 512 when main has
+       * hot repeated/loop 32-bit constants, and rank candidates with
+       * execution-weighted priorities so cold-branch ALU never evicts
+       * unconditional descriptors, UBO loads, or multi-tap textures. */
+      nir_divergence_analysis(nir);
+      nir_metadata_require(nir_shader_get_entrypoint(nir),
+                           nir_metadata_block_index);
+      options.instr_cost_cb = instr_cost_agx2;
+      options.rewrite_cost_cb = rewrite_cost_agx2;
+      options.avoid_instr_cb = agx2_avoid_instr;
+      options.preamble_storage_size[nir_preamble_class_general] = 504;
+      if (max_general_uniforms)
+         options.preamble_storage_size[nir_preamble_class_general] =
+            MIN2(options.preamble_storage_size[nir_preamble_class_general],
+                 max_general_uniforms);
+      const unsigned const_reserve = agx3b_promoted_constant_reserve(nir);
+      if (const_reserve && AGX_NUM_UNIFORMS > const_reserve) {
+         options.preamble_storage_size[nir_preamble_class_general] =
+            MIN2(options.preamble_storage_size[nir_preamble_class_general],
+                 AGX_NUM_UNIFORMS - const_reserve);
+      }
+      const unsigned eff_limit =
+         options.preamble_storage_size[nir_preamble_class_general];
+      branches = surviving_branches(nir, &options, sizes, flatten,
+                                    eff_limit > 480u ? &exceeded_480 : NULL);
+      weight_ctx.branches = branches;
+      find_dominant_early_out_guards(nir, &weight_ctx);
+      weight_ctx.min_weight = min_execution_weight(nir);
+      weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
+      options.cb_data = &weight_ctx;
    }
 
    const unsigned eff_limit =
@@ -5556,7 +5701,7 @@ agx_nir_opt_preamble_capped_ex(nir_shader *nir, unsigned *sizes, bool g17p,
          promoted_speculative = NULL;
       }
    }
-   if (agx3b || agx3c_non_g18g) {
+   if (!g17p || agx3b || agx3c_non_g18g) {
       const unsigned sat_threshold = 16u;
       const unsigned collect_threshold =
          speculative ? UINT_MAX : sat_threshold - 1u;

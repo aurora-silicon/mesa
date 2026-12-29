@@ -18527,9 +18527,9 @@ pre_preamble_resumed:
          }
       }
 
-      /* AGX3: collapse surviving 64-byte UBO granule bounds_agx groups in main
+      /* Collapse surviving 64-byte UBO granule bounds_agx groups in main
        * and non-DMA @preamble into one zero-page pointer mux per granule. */
-      if (byte_indices || m5) {
+      {
          bool collapsed = false;
          NIR_PASS(collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
          if (collapsed) {
@@ -18540,12 +18540,12 @@ pre_preamble_resumed:
          }
       }
 
-      /* AGX3: check surviving constant-program constant-offset buffer reads
+      /* Check surviving constant-program constant-offset buffer reads
        * past 255 bytes in words (or 64B granules), so their ends stay
        * immediates (agx_nir_lower_word_bounds.c). Run after uniform DMA
        * lowering and granule collapse so DMA still matches original bounds and
        * surviving single-word preamble reads still get compact checks. */
-      if (byte_indices || m5) {
+      {
          bool words = false;
          NIR_PASS(words, nir, agx_nir_lower_word_bounds);
          if (words) {
@@ -18555,15 +18555,14 @@ pre_preamble_resumed:
          }
       }
 
-      /* Let the main program's surviving robust reads of one structure share
-       * their end computation (agx_nir_share_bounds.c). Run after uniform DMA
-       * lowering so DMA still sees the original constant ends it can drop.
-       * Only M5 caps buffer descriptor sizes (at INT32_MAX & ~15u), so only M5
-       * also shares saturating ends. On AGX2, enable bounds-sharing and field-
-       * offset folding for vertex shaders; keep UBO granule zero-page AGX3-only. */
-      const bool share_bounds_vs_agx2 =
-         !(byte_indices || m5) && nir->info.stage == MESA_SHADER_VERTEX;
-      if (byte_indices || m5 || share_bounds_vs_agx2) {
+      /* Let the main program's surviving robust reads of one structure
+       * share their end computation (agx_nir_share_bounds.c). Run after
+       * uniform DMA lowering so DMA still sees the original constant ends it
+       * can drop. Only M5 caps buffer descriptor sizes (at INT32_MAX & ~15u),
+       * so only M5 also shares saturating ends. */
+      {
+         const bool share_bounds_vs_agx2 =
+            !(byte_indices || m5) && nir->info.stage == MESA_SHADER_VERTEX;
          bool shared = false;
          bool folded = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
@@ -18574,8 +18573,7 @@ pre_preamble_resumed:
             NIR_PASS(folded, nir, agx_nir_fold_field_offsets);
          if (shared || folded) {
             bool dyn_collapsed = false;
-            if (byte_indices || m5)
-               NIR_PASS(dyn_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
+            NIR_PASS(dyn_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_copy_prop);
             if (dyn_collapsed || folded)
@@ -18600,8 +18598,8 @@ pre_preamble_resumed:
       /* if something other than the txf sampler is written... */
       if (ss_count && state_promotion && sizes[2] > 1)
          *ss_count = sizes[2];
-   } else if (byte_indices || m5) {
-      if (allow_coarse_ubo) {
+   } else {
+      if (allow_coarse_ubo && (byte_indices || m5)) {
          bool coarse = false;
          unsigned coarse_instrs = 0;
          NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, NULL, false, 0,
@@ -18668,7 +18666,7 @@ pre_preamble_resumed:
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_dce);
       }
-      if (byte_indices || m5) {
+      {
          bool dom_ubo = false;
          NIR_PASS(dom_ubo, nir, agx_nir_subsume_dom_ubo_bounds, soft_fault);
          if (dom_ubo) {
@@ -40795,13 +40793,23 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                   &push_count);
          info->push_count = push_count;
       }
-   } else if (!is_agx3 &&
-              agx_should_place_preamble_bases_low(nir, key, form_preamble,
-                                                  info->push_count)) {
-      unsigned push_count = info->push_count;
-      NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_bases_low,
-               key->reserved_preamble, push_count, &push_count);
-      info->push_count = push_count;
+   } else if (!is_agx3 && form_preamble) {
+      bool cleanup_progress = false;
+      NIR_PASS(cleanup_progress, nir, agx_nir_cancel_preamble_fneg,
+               key->reserved_preamble);
+      NIR_PASS(cleanup_progress, nir, agx_nir_remove_unused_preamble_exports,
+               key->reserved_preamble);
+      if (cleanup_progress) {
+         post_opt_progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      if (agx_should_place_preamble_bases_low(nir, key, form_preamble,
+                                              info->push_count)) {
+         unsigned push_count = info->push_count;
+         NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_bases_low,
+                  key->reserved_preamble, push_count, &push_count);
+         info->push_count = push_count;
+      }
    }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {

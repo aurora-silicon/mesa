@@ -140,3 +140,130 @@ TEST(AGXPreamblePayload, LegacyImageClassSlots)
    nir_validate_shader(b.shader, "legacy image class slots");
    ralloc_free(b.shader);
 }
+
+/* Constant-offset bindless_image_agx descriptors beyond the 16 texture state
+ * registers must stay in main rather than spilling constant offsets into
+ * general uniform slots. */
+TEST(AGXPreamblePayload, ConstantOffsetOverflowAvoidsGeneralUniforms)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "const offset overflow");
+   nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+   nir_def *acc = nir_imm_vec4(&b, 0, 0, 0, 0);
+   nir_def *smp = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 20; ++i) {
+      nir_def *tex_h =
+         agx_test_bindless_image_agx(&b, nir_imm_int(&b, i * 64), 4);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_offset, smp);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_fadd(&b, acc, &tex->def);
+   }
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0x1000));
+
+   unsigned sizes[] = {8, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, false, false, NULL));
+   EXPECT_EQ(sizes[nir_preamble_class_image], 32u);
+   EXPECT_EQ(sizes[nir_preamble_class_general], 8u);
+   unsigned general_stores = 0;
+   nir_foreach_block(block, nir_shader_get_preamble(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+         if (I->intrinsic == nir_intrinsic_store_preamble &&
+             nir_intrinsic_preamble_class(I) == nir_preamble_class_general)
+            general_stores++;
+      }
+   }
+   EXPECT_EQ(general_stores, 0u);
+   nir_validate_shader(b.shader, "const offset overflow");
+   ralloc_free(b.shader);
+}
+
+/* On AGX2, unconditional multi-tap textures must outbid cold-branch single-tap
+ * textures for the 16 dedicated texture state register slots. */
+TEST(AGXPreamblePayload, HotTexturesBeatColdTexturesOnAGX2)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "hot vs cold tex");
+   nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+   nir_def *flags = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                 nir_imm_int(&b, 0), .align_mul = 4,
+                                 .range = 256);
+   nir_def *smp = nir_imm_int(&b, 0);
+   nir_def *zero4 = nir_imm_vec4(&b, 0, 0, 0, 0);
+   nir_def *acc = zero4;
+
+   /* 16 cold single-tap textures declared first. */
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << i), 0));
+      nir_def *tex_h =
+         agx_test_bindless_image_agx(&b, nir_imm_int(&b, (i + 1) * 64), 4);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_offset, smp);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *r = &tex->def;
+      nir_pop_if(&b, NULL);
+      acc = nir_fadd(&b, acc, nir_if_phi(&b, r, zero4));
+   }
+
+   /* 4 unconditional 4-tap textures declared later (offsets 0x1000..0x10c0). */
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *tex_h =
+         agx_test_bindless_image_agx(&b, nir_imm_int(&b, 0x1000 + i * 64), 4);
+      for (unsigned t = 0; t < 4; ++t) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_tex;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(
+            nir_tex_src_coord, nir_fadd_imm(&b, uv, 0.01f * (float)t));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_offset, smp);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         acc = nir_fadd(&b, acc, &tex->def);
+      }
+   }
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0x1000));
+
+   static const nir_opt_peephole_select_options flatten = {
+      .limit = 64,
+      .expensive_alu_ok = true,
+   };
+   unsigned sizes[] = {8, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, false, false, &flatten));
+   EXPECT_EQ(sizes[nir_preamble_class_image], 32u);
+
+   unsigned hot_hoisted = 0;
+   nir_foreach_block(block, nir_shader_get_preamble(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+         if (I->intrinsic == nir_intrinsic_bindless_image_agx &&
+             nir_src_is_const(I->src[0]) &&
+             nir_src_as_uint(I->src[0]) >= 0x1000u)
+            hot_hoisted++;
+      }
+   }
+   EXPECT_EQ(hot_hoisted, 4u);
+   nir_validate_shader(b.shader, "hot vs cold tex");
+   ralloc_free(b.shader);
+}
