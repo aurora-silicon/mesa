@@ -5730,6 +5730,50 @@ can_hoist_split_producer(const agx_context *ctx, const agx_instr *P,
    }
 }
 
+/* Update running register demand across instruction I for hoist_vector_splits.
+ * Mirrors min_algorithm's non-coalesced late-kill accounting while omitting
+ * rematerializable constants and uniforms during remat_only trials.
+ */
+static void
+hoist_demand_step(const agx_context *ctx, const agx_instr *I,
+                  const uint8_t *widths, bool remat_only,
+                  unsigned *demand, unsigned *late_kill)
+{
+   if (I->op == AGX_OPCODE_PHI)
+      return;
+   if (remat_only && (I->op == AGX_OPCODE_MOV_IMM ||
+                      agx_can_rematerialize_uniform(ctx, I)))
+      return;
+
+   *demand -= *late_kill;
+   *late_kill = 0;
+
+   const bool split = agx_trial_coalesces_split(ctx, I);
+   agx_foreach_src(I, s) {
+      if (!I->src[s].kill || I->src[s].type != AGX_INDEX_NORMAL ||
+          I->src[s].memory || I->src[s].value >= ctx->alloc)
+         continue;
+      bool skip = false;
+      for (unsigned b = 0; b < s; ++b) {
+         if (agx_is_equiv(I->src[b], I->src[s])) {
+            skip = true;
+            break;
+         }
+      }
+      if (!skip) {
+         if (split)
+            *demand -= widths[I->src[s].value];
+         else
+            *late_kill += widths[I->src[s].value];
+      }
+   }
+
+   agx_foreach_ssa_dest(I, dst) {
+      if (!I->dest[dst].memory && I->dest[dst].value < ctx->alloc)
+         *demand += widths[I->dest[dst].value];
+   }
+}
+
 /* Hoist single-use killed SPLIT instructions immediately after their producer.
  *
  * 1) Padded vectors (such as vec3 rounded from 6 to 8 halves) and sparse
@@ -5753,6 +5797,8 @@ hoist_vector_splits(agx_context *ctx, unsigned k, bool remat_only)
    agx_instr **single_split = rzalloc_array(tmp, agx_instr *, ctx->alloc);
    agx_block **split_block = rzalloc_array(tmp, agx_block *, ctx->alloc);
    uint8_t *widths = rzalloc_array(tmp, uint8_t, ctx->alloc);
+   const bool agx2 =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -5788,144 +5834,208 @@ hoist_vector_splits(agx_context *ctx, unsigned k, bool remat_only)
       }
    }
 
-   bool moved_cross_block = false;
-
-   agx_foreach_block(ctx, block) {
-      /* Compute initial block demand and peak so non-coalesced remat_only
-       * hoists never raise peak demand above the target budget or original
-       * peak.
-       */
-      unsigned init_demand = 0;
-      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
-         if (lv < ctx->alloc)
-            init_demand += widths[lv];
-      }
-
-      unsigned orig_peak = init_demand;
-      if (remat_only) {
-         unsigned d = init_demand;
+   unsigned *block_peak =
+      remat_only ? rzalloc_array(tmp, unsigned, MAX2(ctx->num_blocks, 1u))
+                 : NULL;
+   if (block_peak) {
+      agx_foreach_block(ctx, block) {
+         unsigned d = 0;
+         U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
+            if (lv < ctx->alloc)
+               d += widths[lv];
+         }
+         unsigned peak = d;
          unsigned lk = 0;
          agx_foreach_instr_in_block(block, I) {
-            if (I->op == AGX_OPCODE_PHI)
-               continue;
-            if (I->op == AGX_OPCODE_MOV_IMM ||
-                agx_can_rematerialize_uniform(ctx, I))
-               continue;
-            d -= lk;
-            lk = 0;
-            const bool split = agx_trial_coalesces_split(ctx, I);
-            agx_foreach_src(I, s) {
-               if (!I->src[s].kill || I->src[s].type != AGX_INDEX_NORMAL ||
-                   I->src[s].memory || I->src[s].value >= ctx->alloc)
-                  continue;
-               bool skip = false;
-               for (unsigned b = 0; b < s; ++b) {
-                  if (agx_is_equiv(I->src[b], I->src[s])) {
-                     skip = true;
-                     break;
-                  }
+            hoist_demand_step(ctx, I, widths, remat_only, &d, &lk);
+            peak = MAX2(peak, d);
+         }
+         if (block->index < ctx->num_blocks)
+            block_peak[block->index] = peak;
+      }
+   }
+
+   bool moved_cross_block = false;
+   const unsigned nr_passes = (remat_only && agx2) ? 2u : 1u;
+   bool any_sparse_async = false;
+
+   for (unsigned pass = 0; pass < nr_passes; ++pass) {
+      if (pass == 1u) {
+         if (!any_sparse_async)
+            break;
+         if (moved_cross_block) {
+            agx_compute_liveness(ctx);
+            moved_cross_block = false;
+         }
+         if (block_peak) {
+            agx_foreach_block(ctx, block) {
+               unsigned d = 0;
+               U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
+                  if (lv < ctx->alloc)
+                     d += widths[lv];
                }
-               if (!skip) {
-                  if (split)
-                     d -= widths[I->src[s].value];
-                  else
-                     lk += widths[I->src[s].value];
+               unsigned peak = d;
+               unsigned lk = 0;
+               agx_foreach_instr_in_block(block, I) {
+                  hoist_demand_step(ctx, I, widths, remat_only, &d, &lk);
+                  peak = MAX2(peak, d);
                }
+               if (block->index < ctx->num_blocks)
+                  block_peak[block->index] = peak;
             }
-            agx_foreach_ssa_dest(I, dst) {
-               if (!I->dest[dst].memory && I->dest[dst].value < ctx->alloc)
-                  d += widths[I->dest[dst].value];
-            }
-            orig_peak = MAX2(orig_peak, d);
          }
       }
 
-      unsigned demand = init_demand;
-      unsigned late_kill = 0;
-      for (struct list_head *node = block->instructions.next;
-           node != &block->instructions; node = node->next) {
-         agx_instr *P = list_entry(node, agx_instr, link);
-
-         if (P->op != AGX_OPCODE_PHI &&
-             !(remat_only && (P->op == AGX_OPCODE_MOV_IMM ||
-                              agx_can_rematerialize_uniform(ctx, P)))) {
-            demand -= late_kill;
-            late_kill = 0;
-            const bool split = agx_trial_coalesces_split(ctx, P);
-            agx_foreach_src(P, s) {
-               if (!P->src[s].kill || P->src[s].type != AGX_INDEX_NORMAL ||
-                   P->src[s].memory || P->src[s].value >= ctx->alloc)
-                  continue;
-               bool skip = false;
-               for (unsigned b = 0; b < s; ++b) {
-                  if (agx_is_equiv(P->src[b], P->src[s])) {
-                     skip = true;
-                     break;
-                  }
-               }
-               if (!skip) {
-                  if (split)
-                     demand -= widths[P->src[s].value];
-                  else
-                     late_kill += widths[P->src[s].value];
-               }
-            }
-            agx_foreach_ssa_dest(P, dst) {
-               if (!P->dest[dst].memory && P->dest[dst].value < ctx->alloc)
-                  demand += widths[P->dest[dst].value];
-            }
+      agx_foreach_block(ctx, block) {
+         /* Compute initial block demand and peak so non-coalesced remat_only
+          * hoists never raise peak demand above the target budget or original
+          * peak.
+          */
+         unsigned init_demand = 0;
+         U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
+            if (lv < ctx->alloc)
+               init_demand += widths[lv];
          }
 
-         if (P->nr_dests != 1 || P->dest[0].type != AGX_INDEX_NORMAL ||
-             P->dest[0].memory)
-            continue;
+         const unsigned orig_peak =
+            (block_peak && block->index < ctx->num_blocks)
+               ? block_peak[block->index]
+               : init_demand;
 
-         const unsigned v = P->dest[0].value;
-         if (v >= ctx->alloc || use_count[v] != 1)
-            continue;
+         unsigned demand = init_demand;
+         unsigned late_kill = 0;
+         for (struct list_head *node = block->instructions.next;
+              node != &block->instructions; node = node->next) {
+            agx_instr *P = list_entry(node, agx_instr, link);
 
-         agx_instr *S = single_split[v];
-         if (!S || P->link.next == &S->link ||
-             !can_hoist_split_producer(ctx, P, S))
-            continue;
+            hoist_demand_step(ctx, P, widths, remat_only, &demand, &late_kill);
 
-         const unsigned src_w =
-            util_next_power_of_two(agx_index_size_16(S->src[0]));
-         unsigned dst_w = 0;
-         agx_foreach_ssa_dest(S, d)
-            dst_w += util_next_power_of_two(agx_index_size_16(S->dest[d]));
-         if (dst_w > src_w)
-            continue;
-
-         const bool shrinks = dst_w < src_w;
-         const bool coalesces = agx_trial_coalesces_split(ctx, S);
-         const bool unif_vec =
-            is_uniform_mov(P) &&
-            (agx_channels(P->dest[0]) > 1 ||
-             (P->dest[0].size == AGX_SIZE_32 && S->nr_dests == 2 &&
-              agx_split_width(S) == AGX_SIZE_16));
-         const bool spill_decompose =
-            !remat_only && coalesces && agx_channels(S->src[0]) > 1;
-
-         if (!shrinks && !spill_decompose &&
-             !(unif_vec && coalesces))
-            continue;
-
-         if (!coalesces && remat_only) {
-            const unsigned demand_at_split = demand - late_kill + dst_w;
-            const unsigned cap =
-               orig_peak > k ? orig_peak - 1 : k;
-            if (demand_at_split > cap)
+            if (P->nr_dests != 1 || P->dest[0].type != AGX_INDEX_NORMAL ||
+                P->dest[0].memory)
                continue;
+
+            const unsigned v = P->dest[0].value;
+            if (v >= ctx->alloc || use_count[v] != 1)
+               continue;
+
+            agx_instr *S = single_split[v];
+            if (!S || P->link.next == &S->link ||
+                !can_hoist_split_producer(ctx, P, S))
+               continue;
+
+            const unsigned src_w =
+               util_next_power_of_two(agx_index_size_16(S->src[0]));
+            unsigned dst_w = 0;
+            agx_foreach_ssa_dest(S, d)
+               dst_w += util_next_power_of_two(agx_index_size_16(S->dest[d]));
+            if (dst_w > src_w)
+               continue;
+
+            const bool shrinks = dst_w < src_w;
+            const bool coalesces = agx_trial_coalesces_split(ctx, S);
+            const bool unif_vec =
+               is_uniform_mov(P) &&
+               (agx_channels(P->dest[0]) > 1 ||
+                (P->dest[0].size == AGX_SIZE_32 && S->nr_dests == 2 &&
+                 agx_split_width(S) == AGX_SIZE_16));
+            const bool spill_decompose =
+               !remat_only && coalesces && agx_channels(S->src[0]) > 1;
+
+            if (!shrinks && !spill_decompose &&
+                !(unif_vec && coalesces))
+               continue;
+
+            /* On AGX2, agx_insert_waits tracks the full destination width of
+             * each scoreboarded async instruction regardless of its write mask.
+             * Hoisting a sparse SPLIT immediately after a masked async op frees
+             * the unmasked lanes inside that range before the op completes,
+             * letting RA reuse them and forcing premature WAW waits. During
+             * remat_only trials, hoist safe splits (e.g. dense padded vec3
+             * loads) in pass 0 first, then in pass 1 leave sparse async splits
+             * anchored near their consumer whenever the resulting span already
+             * fits within budget k (and hoist over-k spans only to just before
+             * the first over-k instruction).
+             */
+            bool sparse_async = false;
+            if (remat_only && agx2 &&
+                (agx_opcodes_info[P->op].immediates &
+                 AGX_IMMEDIATE_SCOREBOARD)) {
+               agx_foreach_dest(S, d)
+                  sparse_async |= agx_is_null(S->dest[d]);
+            }
+            if (nr_passes == 2u) {
+               if (pass == 0u) {
+                  if (sparse_async) {
+                     any_sparse_async = true;
+                     continue;
+                  }
+               } else {
+                  if (!sparse_async)
+                     continue;
+
+                  unsigned span_d = demand;
+                  unsigned span_lk = late_kill;
+                  unsigned span_peak = 0;
+                  agx_instr *first_over_k = NULL;
+                  for (struct list_head *q = P->link.next;
+                       q != &block->instructions; q = q->next) {
+                     agx_instr *Q = list_entry(q, agx_instr, link);
+                     if (Q == S)
+                        break;
+                     hoist_demand_step(ctx, Q, widths, remat_only, &span_d,
+                                       &span_lk);
+                     span_peak = MAX2(span_peak, span_d);
+                     if (span_d > k && !first_over_k)
+                        first_over_k = Q;
+                  }
+                  if (split_block[v] != block && block_peak) {
+                     agx_foreach_block(ctx, b) {
+                        if (b != block && b->index < ctx->num_blocks &&
+                            u_sparse_bitset_test(&b->live_in, v))
+                           span_peak = MAX2(span_peak, block_peak[b->index]);
+                     }
+                  }
+                  if (span_peak <= k)
+                     continue;
+
+                  struct list_head *insert_after =
+                     first_over_k ? first_over_k->link.prev : &P->link;
+                  if (insert_after == &S->link)
+                     continue;
+
+                  if (!coalesces) {
+                     const unsigned cap =
+                        orig_peak > k ? orig_peak - 1 : k;
+                     if (first_over_k == NULL &&
+                         demand - late_kill + dst_w > cap)
+                        continue;
+                  }
+
+                  if (split_block[v] != block)
+                     moved_cross_block = true;
+
+                  list_del(&S->link);
+                  list_add(&S->link, insert_after);
+                  continue;
+               }
+            }
+
+            if (!coalesces && remat_only) {
+               const unsigned demand_at_split = demand - late_kill + dst_w;
+               const unsigned cap =
+                  orig_peak > k ? orig_peak - 1 : k;
+               if (demand_at_split > cap)
+                  continue;
+            }
+
+            if (split_block[v] != block)
+               moved_cross_block = true;
+
+            list_del(&S->link);
+            list_add(&S->link, &P->link);
+            /* Next loop iteration visits S at P->link.next and updates running
+             * demand/late_kill accurately. */
          }
-
-         if (split_block[v] != block)
-            moved_cross_block = true;
-
-         list_del(&S->link);
-         list_add(&S->link, &P->link);
-         /* Next loop iteration visits S at P->link.next and updates running
-          * demand/late_kill accurately. */
       }
    }
 
