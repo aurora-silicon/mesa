@@ -13052,11 +13052,11 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
             for (unsigned i = 0; i < count; ++i)
                clamp_to_1_border[i] = orig[i];
             if (g17p_alt_clamp1 && may_alt_clamp1) {
-               /* A deferred G17P FLOAT_OPAQUE_BLACK standalone sampler keeps
-                * native OPAQUE_BLACK in sampler_index for border-free shaders
-                * and stores its OPAQUE_WHITE clamp-to-1 heap index in
-                * lod_bias_fp16 / min_lod_fp16. Re-sample clamp-to-1 from that
-                * index when border emulation is live. */
+               /* A deferred FLOAT_OPAQUE_BLACK standalone sampler keeps native
+                * OPAQUE_BLACK in sampler_index (and inline sw.sampler on AGX2)
+                * for border-free shaders and stores its OPAQUE_WHITE clamp-to-1
+                * heap index in lod_bias_fp16 / min_lod_fp16. Re-sample
+                * clamp-to-1 from that index when border emulation is live. */
                nir_def *use_alt = has_custom_border_alt(b, group[0]);
                nir_push_if(b, use_alt);
                nir_def *alt_defs[HK_BORDER_COALESCE_MAX];
@@ -13179,7 +13179,8 @@ hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
    nir_scalar c = nir_scalar_chase_alu_src(index, 0);
    const uint32_t expected_mask =
       (descriptor_generation == 9 ||
-       agx_chip_gen10_deferred_border_sampler(chip))
+       agx_chip_gen10_deferred_border_sampler(chip) ||
+       hk_descriptor_generation_is_agx2(descriptor_generation))
          ? HK_BORDER_INDEX_MASK
          : HK_BORDER_IS_INT_BIT - 1;
    if (!nir_scalar_is_const(mask) ||
@@ -15866,7 +15867,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          }
       }
       NIR_PASS(lowered_border, nir, agx_nir_lower_custom_border, &layouts,
-               agx_chip_native_agx3(dev->dev.chip));
+               agx_chip_native_agx3(dev->dev.chip) ||
+                  hk_descriptor_generation_is_agx2(
+                     agx_chip_descriptor_generation(dev->dev.chip)));
       if (lowered_border) {
          NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
          lowered_complex = true;

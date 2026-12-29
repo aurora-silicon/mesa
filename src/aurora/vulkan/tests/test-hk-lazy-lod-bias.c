@@ -2743,6 +2743,79 @@ test_gen4_immutable_sampler(enum agx_chip chip)
    destroy_fake_device(instance, pdev, dev);
 }
 
+static void
+test_agx2_post_desc_alt_clamp1_lod_bias(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   const struct hk_sampled_image_descriptor_layout native8 =
+      hk_sampled_image_descriptor_layout(8);
+   const uint64_t desc = 0x10000;
+   const uint64_t want_bias_addr = desc + native8.lod_bias;
+
+   /* On AGX2 (Gen7/Gen8), deferred RGBA4 clamp-to-1 alt samples lower their
+    * sampler handle to a bare 16-bit load from native.min_lod without
+    * bindless_sampler_agx. Verify scalar load_global_constant,
+    * load_global_constant_offset, and vectorized (lod_bias, min_lod) all
+    * resolve to native.lod_bias on Gen8 while Gen9 rejects bare loads. */
+   for (unsigned shape = 0; shape < 3; ++shape) {
+      for (unsigned gen = 8; gen <= 9; ++gen) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &opts, "agx2_alt_clamp1_lod_bias");
+         nir_def *handle;
+         if (shape == 0) {
+            handle = nir_load_global_constant(
+               &b, 1, 16, nir_imm_int64(&b, desc + native8.min_lod),
+               .align_mul = 2);
+         } else if (shape == 1) {
+            handle = nir_load_global_constant_offset(
+               &b, 1, 16, nir_imm_int64(&b, desc),
+               nir_imm_int(&b, native8.min_lod), .align_mul = 2);
+         } else {
+            nir_def *pair = nir_load_global_constant(
+               &b, 2, 16, nir_imm_int64(&b, desc + native8.lod_bias),
+               .align_mul = 4);
+            handle = nir_channel(&b, pair, 1);
+         }
+
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_tex;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_imm_vec2(&b, 0.25f, 0.5f));
+         tex->src[1] = nir_tex_src_for_ssa(
+            nir_tex_src_texture_handle,
+            nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, handle);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_store_output(&b, &tex->def, nir_imm_int(&b, 0),
+                          .io_semantics.location = FRAG_RESULT_DATA0);
+
+         const bool lowered = hk_nir_lower_lod_bias_post_desc(b.shader, gen);
+         nir_validate_shader(b.shader, "after agx2 alt clamp1 lod bias");
+         if (gen == 9) {
+            CHECK(!lowered);
+         } else {
+            CHECK(lowered);
+            CHECK(tex->op == nir_texop_txb);
+            nir_opt_constant_folding(b.shader);
+            const int bias_idx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+            CHECK(bias_idx >= 0);
+            nir_instr *bi = nir_def_instr(tex->src[bias_idx].src.ssa);
+            CHECK(bi->type == nir_instr_type_intrinsic &&
+                  nir_instr_as_intrinsic(bi)->intrinsic ==
+                     nir_intrinsic_load_global_constant);
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(bi);
+            CHECK(nir_src_is_const(load->src[0]) &&
+                  nir_src_as_uint(load->src[0]) == want_bias_addr);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -2751,6 +2824,7 @@ main(void)
    cnd_init(&gate.cond);
 
    test_post_desc_lod_bias_bcsel_and_g15_lod();
+   test_agx2_post_desc_alt_clamp1_lod_bias();
    test_post_desc_vectorized_clamp0(CLAMP0_CONSTANT);
    test_post_desc_vectorized_clamp0(CLAMP0_CONSTANT_OFFSET);
    test_post_desc_vectorized_clamp0(CLAMP0_IN_SET);

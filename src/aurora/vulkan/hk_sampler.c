@@ -552,12 +552,16 @@ hk_CreateSampler(VkDevice device,
 
    bool deferred_rgba4_border = false;
    /* Gen10 descriptors use the same alternate heap slots for deferred RGBA4
-    * border emulation; Gen4 native AGX3 (G15) carries the alternate clamp-to-1
-    * index in min_lod_fp16 so software lod_bias_fp16 stays intact. */
+    * border emulation; Gen4 native AGX3 (G15) and AGX2 (G13/G14) carry the
+    * alternate clamp-to-1 index in min_lod_fp16 so software lod_bias_fp16
+    * stays intact. */
+   const bool is_agx2_desc =
+      hk_descriptor_generation_is_agx2(
+         agx_chip_descriptor_generation(pdev->dev.chip));
    const bool defer_gen10 =
       agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
       workaround_rgba4 && !info->compareEnable && !HK_PERF(dev, NOBORDER);
-   if ((is_native_agx3 || defer_gen10) && workaround_rgba4 &&
+   if ((is_native_agx3 || defer_gen10 || is_agx2_desc) && workaround_rgba4 &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
        !capture && !replay && !sampler->vk.ycbcr_conversion &&
@@ -632,9 +636,6 @@ hk_CreateSampler(VkDevice device,
       warned_custom_border = true;
    }
 
-   const bool is_agx2_desc =
-      hk_descriptor_generation_is_agx2(
-         agx_chip_descriptor_generation(pdev->dev.chip));
    VkSamplerCreateInfo minmax_point_info = *info;
    if (needs_minmax_emu) {
       minmax_point_info.magFilter = VK_FILTER_NEAREST;
