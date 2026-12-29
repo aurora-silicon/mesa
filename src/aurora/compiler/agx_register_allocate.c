@@ -1128,7 +1128,8 @@ region_has_pending_async(const struct ra_ctx *rctx, unsigned base,
                          unsigned size)
 {
    if (!rctx->pending_async || !rctx->shader->key ||
-       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
+       !(agx_isa_is_agx3(rctx->shader->key->dev.encoding) ||
+         rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX2))
       return false;
    if (rctx->touched_async &&
        util_dynarray_num_elements(rctx->touched_async, unsigned) == 0)
@@ -4213,7 +4214,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          BITSET_CLEAR_COUNT(used_regs_gpr, reg + (I->nr_dests * width), trail);
 
          if (rctx->pending_async && rctx->shader->key &&
-             agx_isa_is_agx3(rctx->shader->key->dev.encoding) &&
+             (agx_isa_is_agx3(rctx->shader->key->dev.encoding) ||
+              rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX2) &&
              I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
              BITSET_TEST(rctx->pending_async, I->src[0].value)) {
             BITSET_CLEAR(rctx->pending_async, I->src[0].value);

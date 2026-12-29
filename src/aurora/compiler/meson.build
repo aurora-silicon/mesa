@@ -1850,6 +1850,22 @@ if with_tests
     suite : ['asahi'],
   )
 
+  test(
+    'agx2_ilp_sample_order',
+    executable(
+      'agx2_ilp_sample_order_test',
+      files('test/test-agx2-ilp-sample-order.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_agx_opcodes_h,
+                      idep_agx_builder_h, idep_agx_pack, idep_mesautil],
+      link_with : [libasahi_compiler, libagx2_disasm],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
   # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
   # The meson test runs strict in-domain mode (-x); edge probing stays
