@@ -362,6 +362,25 @@ bool hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
                                                uint32_t flags);
 bool hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep);
 
+/* Whether a sync2 dependency orders COMPUTE_SHADER storage writes strictly to
+ * COMPUTE_SHADER (and optionally non-indirect graphics shader stages) with
+ * explicit SHADER_STORAGE_{READ,WRITE} accesses only (no image barriers, no
+ * SHADER_READ/UNIFORM_READ/MEMORY_READ/INDIRECT/ALL_GRAPHICS). Safe for an
+ * AGX2 mid-stream 0x170 barrier while arming pending_gfx_visibility_flush
+ * (0x1ff at stream end) when *has_gfx_dst is true. */
+bool hk_dependency_is_agx2_pure_ssbo_compute_gfx(const VkDependencyInfo *dep,
+                                                 bool *has_gfx_dst);
+
+/* Whether a sync2 dependency orders transfer writes (COPY/CLEAR/ALL_TRANSFER)
+ * strictly to COMPUTE_SHADER (and optionally non-indirect graphics shader
+ * stages) with explicit SHADER_STORAGE_{READ,WRITE} destination accesses only
+ * (no image barriers, no SHADER_READ/UNIFORM_READ/MEMORY_READ/INDIRECT/
+ * ALL_GRAPHICS). Safe for an AGX2 mid-stream 0x170 barrier after pure-buffer
+ * global-store transfers, with 0x1ff materialized before image/indirect
+ * consumers or stream close. */
+bool hk_dependency_is_agx2_buf_xfer_to_ssbo(const VkDependencyInfo *dep,
+                                            bool *has_gfx_dst);
+
 /* Whether a dependency orders only transfers among themselves: every stage it
  * names is a transfer stage, and it transfers no ownership. Queued transfers
  * may stay open across one that is recorded in place: that orders the work

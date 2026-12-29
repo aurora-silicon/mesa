@@ -143,6 +143,7 @@ alloc_fake_bo(struct agx_device *dev, size_t size)
 
 /* Captured meta calls, descriptors, push constants, and shader compilations. */
 static unsigned compute_dispatches;
+static unsigned precomp_dispatches;
 static unsigned pipeline_barrier_calls;
 static unsigned vk_meta_blit_calls;
 static unsigned vk_meta_copy_image_gfx_calls;
@@ -208,6 +209,7 @@ static void
 reset_counters(void)
 {
    compute_dispatches = 0;
+   precomp_dispatches = 0;
    pipeline_barrier_calls = 0;
    vk_meta_blit_calls = 0;
    vk_meta_copy_image_gfx_calls = 0;
@@ -220,6 +222,9 @@ reset_counters(void)
    last_dispatch_in_meta = false;
 }
 
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd,
+                                struct agx_grid grid, enum agx_barrier barrier,
+                                unsigned idx, void *data, size_t data_size);
 struct agx_bo *__wrap_hk_code_alloc(struct hk_device *dev, size_t size,
                                     uint64_t *offset_out);
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, unsigned size,
@@ -433,6 +438,21 @@ __wrap_vk_meta_blit_image(struct vk_command_buffer *cmd,
    (void)regions;
    (void)filter;
    vk_meta_blit_calls++;
+}
+
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, unsigned idx, void *data,
+                           size_t data_size)
+{
+   (void)grid;
+   (void)barrier;
+   (void)idx;
+   (void)data;
+   (void)data_size;
+   last_dispatch_in_xfer = cmd->sync.xfer_depth > 0;
+   last_dispatch_in_meta = cmd->in_meta;
+   precomp_dispatches++;
 }
 
 void
@@ -1253,6 +1273,7 @@ test_gen10_mip_blit(enum agx_chip chip, bool gen10)
       bool alias;
    } cases[] = {
       {false, false, 1, false},
+      {false, false, 1, true},
       {false, true,  1, false},
       {true,  false, 1, false},
       {true,  true,  1, false},
@@ -1262,7 +1283,8 @@ test_gen10_mip_blit(enum agx_chip chip, bool gen10)
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       /* AGX2 has an independent compressed mip path. Check the plain
-       * fallback there without constraining that implementation.
+       * uncompressed precomp path and alias fallback there without
+       * constraining the compressed path.
        */
       if (!gen10 && (cases[i].src_compressed || cases[i].dst_compressed))
          continue;
@@ -1290,14 +1312,19 @@ test_gen10_mip_blit(enum agx_chip chip, bool gen10)
       reset_cmd(&env);
       reset_counters();
       hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
+      const bool agx2_precomp =
+         !gen10 && !cases[i].src_compressed && !cases[i].dst_compressed &&
+         !cases[i].alias;
       const bool compute = gen10 && !cases[i].alias;
       CHECK(env.cmd->vk.record_result == VK_SUCCESS);
+      CHECK(precomp_dispatches == (unsigned)agx2_precomp);
       CHECK(compute_dispatches == (unsigned)compute);
-      CHECK(vk_meta_blit_calls == (unsigned)!compute);
+      CHECK(vk_meta_blit_calls == (unsigned)(!compute && !agx2_precomp));
       CHECK(env.cmd->sync.xfer_depth == 0);
-      if (compute) {
+      if (compute || agx2_precomp) {
          CHECK(last_dispatch_in_xfer && last_dispatch_in_meta);
-         CHECK(last_push_size == 0);
+         if (compute)
+            CHECK(last_push_size == 0);
          CHECK(attachment_set_contains(&env.cs.compute_attachments, src_va));
          CHECK(attachment_set_contains(&env.cs.compute_attachments, dst_va));
       }
