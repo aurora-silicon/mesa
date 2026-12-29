@@ -4138,6 +4138,45 @@ txf_texture_size(nir_builder *b, nir_tex_instr *tex)
 }
 
 /*
+ * AGX2 (Gen7/Gen8) texture descriptors store (depth - 1) directly in word 3
+ * bits [29:14] (16 bits) and, for extended non-compressed linear 2D/1D arrays,
+ * (depth_linear - 1) in word 4 bits [10:0] (11 bits). Reading those fields
+ * directly avoids libagx_txs()'s word-0 layout load, word-2/3
+ * AGX_ZERO_PAGE_ADDRESS null check (null descriptors pack depth = 1, raw = 0,
+ * extended = 0, so clamping to max_layer = 0 keeps them on layer 0), and the
+ * +1/-1 round-trip.
+ */
+static nir_def *
+agx2_array_max_layer(nir_builder *b, nir_tex_instr *tex, bool want_u16)
+{
+   nir_def *ptr = texture_descriptor_ptr(b, tex);
+   const bool may_be_linear =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+      tex->sampler_dim == GLSL_SAMPLER_DIM_1D;
+
+   nir_def *w34 = nir_load_global_constant(
+      b, may_be_linear ? 2 : 1, 32, nir_iadd_imm(b, ptr, 12), .align_mul = 4);
+   nir_def *w3 = may_be_linear ? nir_channel(b, w34, 0) : w34;
+   nir_def *depth_max = nir_iand_imm(b, nir_ushr_imm(b, w3, 14), 0xffffu);
+
+   if (!may_be_linear)
+      return want_u16 ? nir_u2u16(b, depth_max) : depth_max;
+
+   nir_def *w4 = nir_channel(b, w34, 1);
+   nir_def *linear_max = nir_iand_imm(b, w4, 0x7ffu);
+   /* Word 3 bit 31 = Extended (bit 127), bit 7 = Compressed (bit 103).
+    * On AGX2, Extended is set only for compressed textures (Compressed = 1)
+    * or linear 2D/1D arrays (Compressed = 0, depth_linear in word 4). */
+   nir_def *is_extended = nir_ilt_imm(b, w3, 0);
+   nir_def *is_uncompressed =
+      nir_ieq_imm(b, nir_iand_imm(b, w3, 1u << 7), 0);
+   nir_def *max_layer =
+      nir_bcsel(b, nir_iand(b, is_extended, is_uncompressed), linear_max,
+                depth_max);
+   return want_u16 ? nir_u2u16(b, max_layer) : max_layer;
+}
+
+/*
  * NIR indexes into array textures with unclamped floats (integer for txf). AGX
  * requires the index to be a clamped integer. Lower tex_src_coord into
  * tex_src_backend1 for array textures by type-converting and clamping.
@@ -4465,10 +4504,21 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
        */
       if (!(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP) && !is_txf &&
           !skip_layer_clamp) {
-         nir_def *txs = nir_get_texture_size(b, tex);
-         nir_def *nr_layers = nir_channel(b, txs, lidx);
-         nir_def *max_layer = nir_iadd_imm(b, nr_layers, -1);
-         layer = nir_umin(b, unclamped_layer, max_layer);
+         nir_scalar unclamped_scalar =
+            nir_scalar_chase_movs(nir_scalar_resolved(unclamped_layer, 0));
+         if (nir_scalar_is_const(unclamped_scalar) &&
+             nir_scalar_as_uint(unclamped_scalar) == 0) {
+            layer = unclamped_layer;
+         } else {
+            const bool fits_u16 =
+               scalar_fits_u16(b->shader, options ? options->ranges : NULL,
+                               unclamped_scalar);
+            nir_def *max_layer = agx2_array_max_layer(b, tex, fits_u16);
+            if (fits_u16)
+               layer = nir_umin(b, nir_u2u16(b, unclamped_layer), max_layer);
+            else
+               layer = nir_umin(b, unclamped_layer, max_layer);
+         }
       } else if (is_txf && hw_txf_bounds &&
                  unclamped_layer->bit_size > 16 &&
                  !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP) &&
