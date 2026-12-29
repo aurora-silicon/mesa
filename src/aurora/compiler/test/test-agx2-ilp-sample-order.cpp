@@ -1759,4 +1759,150 @@ TEST(Agx2IlpSampleOrder, SubpeakBatcherPreservesHighPressurePeakAndBatchesLaterP
    ralloc_free(b.shader);
 }
 
+/* Verify AGX2 remat_only spilling does not hoist sparse async SPLITs right
+ * after masked async producers on sub-k spans (which would expose unmasked
+ * lanes to WAW reuse before wait completion), while still hoisting dense
+ * padded non-sparse splits to recover register alignment padding. */
+TEST(Agx2IlpSampleOrder, RematOnlySpillGuardsSparseAsyncSplitHoistingOnAgx2)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
+
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->out = rzalloc(mem, agx_shader_info);
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index ptr = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   /* Sparse async split (2 of 4 lanes live) after a masked texture_sample,
+    * separated by independent ALU well below k = 104. */
+   agx_index tv = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(b, tv, coords, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0x3, false, false,
+                         false, AGX_GATHER_NONE, false);
+
+   agx_index acc = agx_fadd(b, cx, cy);
+   for (unsigned i = 0; i < 6; ++i)
+      acc = agx_fadd(b, acc, cx);
+
+   agx_instr *sparse_sp = agx_split(b, 4, tv);
+   sparse_sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+   sparse_sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+   acc = agx_fadd(b, acc, sparse_sp->dest[0]);
+   acc = agx_fadd(b, acc, sparse_sp->dest[1]);
+
+   /* Dense padded vec3 device_load split (all 3 lanes live, 8 -> 6 halves). */
+   agx_index dl = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+   agx_device_load_to(b, dl, ptr, agx_immediate(0), AGX_FORMAT_I32, 0x7, 0,
+                      false);
+   for (unsigned i = 0; i < 4; ++i)
+      acc = agx_fadd(b, acc, cy);
+
+   agx_instr *dense_sp = agx_split(b, 3, dl);
+   for (unsigned i = 0; i < 3; ++i)
+      dense_sp->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+   acc = agx_fadd(b, acc, dense_sp->dest[0]);
+   acc = agx_fadd(b, acc, dense_sp->dest[1]);
+   acc = agx_fadd(b, acc, dense_sp->dest[2]);
+
+   agx_unit_test(b, acc);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 104, true);
+
+   int tex_pos = -1, sparse_pos = -1, ld_pos = -1, dense_pos = -1;
+   int idx = 0;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
+         tex_pos = idx;
+      else if (I == sparse_sp)
+         sparse_pos = idx;
+      else if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         ld_pos = idx;
+      else if (I == dense_sp)
+         dense_pos = idx;
+      idx++;
+   }
+
+   EXPECT_GE(tex_pos, 0);
+   EXPECT_GT(sparse_pos, tex_pos + 1);
+   EXPECT_GE(ld_pos, 0);
+   EXPECT_EQ(dense_pos, ld_pos + 1);
+   ralloc_free(mem);
+}
+
+/* Verify AGX2 ILP scheduling anchors sparse async SPLITs immediately before
+ * their first consumer (past independent intervening ALU) when within the
+ * static occupancy tier ceiling. */
+TEST(Agx2IlpSampleOrder, IlpScheduleAnchorsSparseAsyncSplitsNearConsumerOnAgx2)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
+
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->out = rzalloc(mem, agx_shader_info);
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   /* Sparse split placed right after a masked texture_sample, followed by an
+    * independent ALU chain before the split result is actually consumed. */
+   agx_index tv = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(b, tv, coords, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0x1, false, false,
+                         false, AGX_GATHER_NONE, false);
+
+   agx_instr *sparse_sp = agx_split(b, 4, tv);
+   sparse_sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index work = agx_fadd(b, cx, cy);
+   for (unsigned i = 0; i < 6; ++i)
+      work = agx_fadd(b, work, cx);
+
+   agx_instr *consumer = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), work,
+                                     sparse_sp->dest[0]);
+   agx_unit_test(b, consumer->dest[0]);
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "agx2 ilp sparse split anchor");
+
+   int tex_pos = -1, sparse_pos = -1, consumer_pos = -1;
+   int idx = 0;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
+         tex_pos = idx;
+      else if (I == sparse_sp)
+         sparse_pos = idx;
+      else if (I == consumer)
+         consumer_pos = idx;
+      idx++;
+   }
+
+   EXPECT_GE(tex_pos, 0);
+   EXPECT_GT(sparse_pos, tex_pos + 1);
+   EXPECT_EQ(sparse_pos, consumer_pos - 1);
+   ralloc_free(mem);
+}
+
 } /* namespace */

@@ -2986,6 +2986,362 @@ ilp_place_exit_compare(agx_block *block, struct sched_node **nodes,
    return changed;
 }
 
+static bool
+ilp_async_op_can_cross_tg_barrier(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+      return true;
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+      return I->memory_can_reorder;
+   default:
+      return false;
+   }
+}
+
+static bool
+ilp_instr_drains_async_slot(const agx_instr *I, bool crosses_tg)
+{
+   switch (I->op) {
+   case AGX_OPCODE_MEMORY_BARRIER:
+   case AGX_OPCODE_MEMORY_BARRIER_2:
+   case AGX_OPCODE_MEMORY_BARRIER_3:
+   case AGX_OPCODE_DEVICE_BARRIER_1:
+   case AGX_OPCODE_DEVICE_BARRIER_2:
+   case AGX_OPCODE_UNKNOWN_BARRIER_1:
+   case AGX_OPCODE_UNKNOWN_BARRIER_2:
+   case AGX_OPCODE_IMAGE_BARRIER_1:
+   case AGX_OPCODE_IMAGE_BARRIER_2:
+   case AGX_OPCODE_IMAGE_BARRIER_3:
+   case AGX_OPCODE_IMAGE_BARRIER_4:
+   case AGX_OPCODE_FLUSH_MEMORY_TO_TEXTURE:
+   case AGX_OPCODE_STACK_ADJUST:
+   case AGX_OPCODE_DOORBELL:
+   case AGX_OPCODE_STACK_MAP:
+   case AGX_OPCODE_STACK_UNMAP:
+      return true;
+   case AGX_OPCODE_THREADGROUP_BARRIER:
+   case AGX_OPCODE_WAIT_PIX:
+   case AGX_OPCODE_SIGNAL_PIX:
+      return !crosses_tg;
+   default:
+      return false;
+   }
+}
+
+/*
+ * On AGX2, agx_insert_waits marks all agx_index_size_16(dest[0]) consecutive
+ * half-registers as written by a scoreboarded async instruction regardless of
+ * its write mask. When ilp_schedule_block places a sparse SPLIT immediately
+ * after a masked async op (e.g. texture_sample ..., xyz), RA sees the null
+ * lanes as dead immediately and allocates unrelated work into them before the
+ * async op is consumed, triggering premature WAW waits.
+ *
+ * Sink each sparse SPLIT of an in-block async op down to just before its first
+ * DAG dependent (or a slot-draining barrier / logical block end), matching
+ * agx2_ilp_batch_subpeak_block. Moving strictly later before every dependent
+ * preserves all DAG edges.
+ */
+static signed
+agx2_instrs_coalesced_ra_demand(const agx_context *ctx,
+                                agx_instr *const *ins, unsigned n,
+                                const BITSET_WORD *live_end,
+                                const uint8_t *ra_size16,
+                                BITSET_WORD *scratch, size_t live_bytes)
+{
+   memcpy(scratch, live_end, live_bytes);
+   signed live_after = ilp_ra_reserved_halves(ctx);
+   unsigned v;
+   BITSET_FOREACH_SET(v, scratch, ctx->alloc)
+      live_after += ra_size16[v];
+
+   signed max_demand = live_after;
+   for (unsigned i = n; i-- > 0;) {
+      const agx_instr *I = ins[i];
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+
+      signed killed_w = 0;
+      agx_foreach_ssa_src(I, src) {
+         bool dupe = false;
+         for (unsigned k = 0; k < src; ++k) {
+            if (agx_is_equiv(I->src[k], I->src[src])) {
+               dupe = true;
+               break;
+            }
+         }
+         if (!dupe && !BITSET_TEST(scratch, I->src[src].value))
+            killed_w += ra_size16[I->src[src].value];
+      }
+
+      signed read_dest_w = 0, unread_dest_w = 0;
+      agx_foreach_ssa_dest(I, d) {
+         const unsigned dv = I->dest[d].value;
+         if (BITSET_TEST(scratch, dv))
+            read_dest_w += ra_size16[dv];
+         else
+            unread_dest_w += ra_size16[dv];
+      }
+
+      /* AGX2 RA unconditionally coalesces a killed SPLIT in place with its
+       * source vector, so source and destination lanes do not coexist. */
+      signed demand_at_i =
+         (I->op == AGX_OPCODE_SPLIT && killed_w > 0)
+            ? MAX2(live_after + unread_dest_w,
+                   live_after - read_dest_w + killed_w)
+            : (live_after + unread_dest_w + killed_w);
+      if (I->op == AGX_OPCODE_PRELOAD) {
+         signed floor =
+            (signed)(I->src[0].value + agx_size_align_16(I->src[0].size));
+         demand_at_i = MAX2(demand_at_i, floor);
+      } else if (I->op == AGX_OPCODE_EXPORT) {
+         signed floor = (signed)(I->imm + agx_size_align_16(I->src[0].size));
+         demand_at_i = MAX2(demand_at_i, floor);
+      }
+      max_demand = MAX2(max_demand, demand_at_i);
+
+      live_after = live_after - read_dest_w + killed_w;
+      sched_liveness_update_dense(scratch, I);
+      max_demand = MAX2(max_demand, live_after);
+   }
+   return max_demand;
+}
+
+static bool
+agx2_sink_sparse_async_splits_block(agx_context *ctx, agx_block *block,
+                                    const uint8_t *ra_size16, void *memctx)
+{
+   if (!ctx->alloc)
+      return false;
+
+   unsigned n = 0;
+   bool any_async = false;
+   agx_instr *first_after = NULL;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I)) {
+         first_after = I;
+         break;
+      }
+      if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD)
+         any_async = true;
+      n++;
+   }
+   if (n < 2 || !any_async)
+      return false;
+
+   void *local = ralloc_context(memctx);
+   if (!local)
+      return false;
+
+   if (!ra_size16) {
+      uint8_t *tmp = rzalloc_array(local, uint8_t, MAX2(ctx->alloc, 1));
+      if (!tmp) {
+         ralloc_free(local);
+         return false;
+      }
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_dest(I, d) {
+            tmp[I->dest[d].value] =
+               util_next_power_of_two(agx_index_size_16(I->dest[d]));
+         }
+      }
+      ra_size16 = tmp;
+   }
+
+   agx_instr **ins = ralloc_array(local, agx_instr *, n);
+   const unsigned words = BITSET_WORDS(ctx->alloc);
+   const size_t bytes = words * sizeof(BITSET_WORD);
+   BITSET_WORD *async_defs = rzalloc_array(local, BITSET_WORD, words);
+   BITSET_WORD *async_crosses_tg = rzalloc_array(local, BITSET_WORD, words);
+   BITSET_WORD *live_end = rzalloc_array(local, BITSET_WORD, words);
+   BITSET_WORD *scratch = rzalloc_array(local, BITSET_WORD, words);
+   if (!ins || !async_defs || !async_crosses_tg || !live_end || !scratch) {
+      ralloc_free(local);
+      return false;
+   }
+
+   unsigned idx = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I == first_after)
+         break;
+      ins[idx++] = I;
+      if (!(agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD))
+         continue;
+      const bool crosses_tg = ilp_async_op_can_cross_tg_barrier(I);
+      agx_foreach_ssa_dest(I, d) {
+         const unsigned v = I->dest[d].value;
+         if (v < ctx->alloc) {
+            BITSET_SET(async_defs, v);
+            if (crosses_tg)
+               BITSET_SET(async_crosses_tg, v);
+         }
+      }
+   }
+   assert(idx == n);
+
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+      if (v < ctx->alloc)
+         BITSET_SET(live_end, v);
+   }
+   if (first_after) {
+      agx_foreach_instr_in_block_rev(block, I) {
+         sched_liveness_update_dense(live_end, I);
+         if (I == first_after)
+            break;
+      }
+   }
+
+   const signed pre_sink_ra = agx2_instrs_coalesced_ra_demand(
+      ctx, ins, n, live_end, ra_size16, scratch, bytes);
+   const signed tier_top =
+      ctx->occupancy_remat_cap > 0
+         ? MIN2((signed)ctx->occupancy_remat_cap, AGX_NUM_REGS)
+         : (signed)agx_occupancy_for_register_count(
+              MIN2((unsigned)MAX2(pre_sink_ra, 0), AGX_NUM_REGS))
+              .max_registers;
+   const signed tier_margin =
+      tier_top >= AGX_NUM_REGS ? 16 : (ctx->occupancy_remat_cap > 0 ? 4 : 6);
+   const signed sink_limit = MAX2(pre_sink_ra, tier_top - tier_margin);
+
+   struct agx2_split_cand {
+      agx_instr *instr;
+      unsigned gap;
+   };
+   struct agx2_split_cand *cands =
+      ralloc_array(local, struct agx2_split_cand, n);
+   if (!cands) {
+      ralloc_free(local);
+      return false;
+   }
+
+   unsigned nr_cands = 0;
+   for (unsigned p = 0; p < n; ++p) {
+      agx_instr *I = ins[p];
+      if (I->op != AGX_OPCODE_SPLIT || I->nr_srcs != 1 ||
+          I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+          I->src[0].value >= ctx->alloc ||
+          !BITSET_TEST(async_defs, I->src[0].value))
+         continue;
+
+      bool sparse = false;
+      bool dests_ok = true;
+      agx_foreach_dest(I, d) {
+         if (agx_is_null(I->dest[d]))
+            sparse = true;
+         else if (I->dest[d].type != AGX_INDEX_NORMAL || I->dest[d].memory)
+            dests_ok = false;
+      }
+      if (!dests_ok || !sparse)
+         continue;
+
+      const bool crosses_tg = BITSET_TEST(async_crosses_tg, I->src[0].value);
+      bool saw_real = false;
+      unsigned q = p + 1;
+      for (; q < n; ++q) {
+         const agx_instr *Q = ins[q];
+         if (ilp_instr_drains_async_slot(Q, crosses_tg))
+            break;
+         bool reads_dest = false;
+         agx_foreach_ssa_src(Q, s) {
+            agx_foreach_ssa_dest(I, d) {
+               if (Q->src[s].value == I->dest[d].value) {
+                  reads_dest = true;
+                  break;
+               }
+            }
+            if (reads_dest)
+               break;
+         }
+         if (reads_dest)
+            break;
+         if (Q->op != AGX_OPCODE_SPLIT)
+            saw_real = true;
+      }
+      if (q > p + 1 && saw_real) {
+         cands[nr_cands++] = (struct agx2_split_cand){
+            .instr = I,
+            .gap = q - 1 - p,
+         };
+      }
+   }
+
+   /* Prioritize largest producer-to-consumer gap first so limited tier
+    * headroom protects the longest async latency windows. */
+   for (unsigned i = 1; i < nr_cands; ++i) {
+      struct agx2_split_cand key = cands[i];
+      unsigned j = i;
+      while (j > 0 && key.gap > cands[j - 1].gap) {
+         cands[j] = cands[j - 1];
+         j--;
+      }
+      cands[j] = key;
+   }
+
+   bool moved = false;
+   for (unsigned ci = 0; ci < nr_cands; ++ci) {
+      agx_instr *I = cands[ci].instr;
+      unsigned p = 0;
+      while (p < n && ins[p] != I)
+         p++;
+      if (p >= n)
+         continue;
+
+      const bool crosses_tg = BITSET_TEST(async_crosses_tg, I->src[0].value);
+      bool saw_real = false;
+      unsigned q = p + 1;
+      for (; q < n; ++q) {
+         const agx_instr *Q = ins[q];
+         if (ilp_instr_drains_async_slot(Q, crosses_tg))
+            break;
+         bool reads_dest = false;
+         agx_foreach_ssa_src(Q, s) {
+            agx_foreach_ssa_dest(I, d) {
+               if (Q->src[s].value == I->dest[d].value) {
+                  reads_dest = true;
+                  break;
+               }
+            }
+            if (reads_dest)
+               break;
+         }
+         if (reads_dest)
+            break;
+         if (Q->op != AGX_OPCODE_SPLIT)
+            saw_real = true;
+      }
+
+      if (q <= p + 1 || !saw_real)
+         continue;
+
+      memmove(&ins[p], &ins[p + 1], (q - 1 - p) * sizeof(ins[0]));
+      ins[q - 1] = I;
+
+      if (agx2_instrs_coalesced_ra_demand(ctx, ins, n, live_end, ra_size16,
+                                          scratch, bytes) > sink_limit) {
+         memmove(&ins[p + 1], &ins[p], (q - 1 - p) * sizeof(ins[0]));
+         ins[p] = I;
+      } else {
+         moved = true;
+      }
+   }
+
+   if (moved) {
+      for (unsigned i = 0; i < n; ++i)
+         agx_remove_instruction(ins[i]);
+      for (unsigned i = 0; i < n; ++i) {
+         if (first_after)
+            list_addtail(&ins[i]->link, &first_after->link);
+         else
+            list_addtail(&ins[i]->link, &block->instructions);
+      }
+   }
+
+   ralloc_free(local);
+   return moved;
+}
+
 /*
  * Pixel-wait placement.
  *
@@ -6522,11 +6878,18 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
          ralloc_free(memctx);
          return;
       }
+      const bool agx2_remat_trial =
+         (agx2_fragment_ilp || agx2_vertex_ilp) &&
+         ctx->occupancy_remat_cap > 0;
       agx_foreach_instr_global(ctx, I) {
+         const bool is_remat =
+            agx2_remat_trial &&
+            (I->op == AGX_OPCODE_MOV_IMM ||
+             (!native_uniforms && agx_can_rematerialize_uniform(ctx, I)));
          agx_foreach_ssa_dest(I, d) {
-            const uint8_t sz = agx_index_size_16(I->dest[d]);
+            const uint8_t sz = is_remat ? 0 : agx_index_size_16(I->dest[d]);
             size16[I->dest[d].value] = sz;
-            ra_size16[I->dest[d].value] = util_next_power_of_two(sz);
+            ra_size16[I->dest[d].value] = sz ? util_next_power_of_two(sz) : 0;
          }
       }
    }
@@ -9998,6 +10361,11 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                                false, &dag_state);
          }
       }
+   }
+
+   if (agx2 && !ctx->is_preamble) {
+      agx_foreach_block(ctx, block)
+         agx2_sink_sparse_async_splits_block(ctx, block, ra_size16, memctx);
    }
 
    agx_foreach_instr_global(ctx, I) {
