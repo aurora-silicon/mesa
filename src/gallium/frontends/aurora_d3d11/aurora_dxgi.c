@@ -554,22 +554,45 @@ aurora_DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
     * On WDDM 2.0/2.1 devices whose Gallium render queue is registered with
     * d3d11.dll (render_hctx != NULL), submitting asynchronously to KMD without
     * a CPU fence_finish wait lets IDXGIKeyedMutex::ReleaseSync / WDDM 2.1
-    * ReleaseResource / DComp monitored fences serialize cross-process readers
-    * directly on the GPU without stalling the submitting CPU thread. Fall back
-    * to synchronous CPU wait only on legacy non-WDDM2.0 devices where d3d11.dll
-    * has no registered render_hctx to attach a GPU signal to. */
+    * ReleaseResource / DComp monitored fences serialize cross-process GPU
+    * readers directly on render_hctx without stalling the submitting CPU
+    * thread.
+    *
+    * Fall back to a synchronous GPU wait only when cross-engine/CPU visibility
+    * requires it:
+    *   - res == NULL (unknown target resource; unconditionally calls
+    *     aurora_flush_and_wait() even after an earlier async Flush());
+    *   - GDI-compatible surfaces (D3D11_RESOURCE_MISC_GDI_COMPATIBLE = 0x200),
+    *     where IDXGISurface1::GetDC() reads the surface on the CPU/win32k path
+    *     without queueing a GPU wait on render_hctx;
+    *   - Legacy non-WDDM2.0 devices where d3d11.dll has no registered
+    *     render_hctx to attach a GPU signal to. */
    aurora_lock(dev);
    if (dev->pctx) {
-      if (res)
-         aurora_flush_pending_clears_for_res_locked(dev, res);
-      if (dev->has_unflushed_work || dev->pending_clear_count > 0u ||
-          dev->pending_event_head != NULL) {
-         if (aurora_device_has_registered_render_ctx(dev))
-            aurora_flush_locked(dev, NULL);
-         else
-            aurora_flush_and_wait(dev);
+      if (!res) {
+         aurora_flush_and_wait(dev);
       } else {
-         agx_context_flush_deferred(dev->pctx);
+         aurora_flush_pending_clears_for_res_locked(dev, res);
+         if (dev->has_unflushed_work || dev->pending_clear_count > 0u ||
+             dev->pending_event_head != NULL) {
+            aurora_flush_locked(dev, NULL);
+         } else {
+            agx_context_flush_deferred(dev->pctx);
+         }
+         /* Check render_hctx after flushing so the very first submit has
+          * already created and registered the Gallium render queue. */
+         bool has_render_ctx = aurora_device_has_registered_render_ctx(dev);
+         bool is_gdi = (res->misc_flags & 0x200u) != 0u;
+         if (!has_render_ctx || is_gdi) {
+            if (res->prsrc || res->yuv_uv_prsrc) {
+               if (res->prsrc)
+                  agx_context_sync_resource(dev->pctx, res->prsrc);
+               if (res->yuv_uv_prsrc)
+                  agx_context_sync_resource(dev->pctx, res->yuv_uv_prsrc);
+            } else {
+               aurora_flush_and_wait(dev);
+            }
+         }
       }
    }
    aurora_unlock(dev);
