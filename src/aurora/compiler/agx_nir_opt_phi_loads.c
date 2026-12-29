@@ -288,7 +288,7 @@ static void
 load_words(nir_builder *b, nir_def *addr, nir_def *index_phi,
            unsigned raw_flags, bool sign_extend,
            struct phi_word *const *words, unsigned count, unsigned ref,
-           int64_t origin_B)
+           int64_t origin_B, bool has_byte_offset)
 {
    const struct loaded_word *first = &words[0]->side[ref];
    const struct loaded_word *last = &words[count - 1]->side[ref];
@@ -306,16 +306,33 @@ load_words(nir_builder *b, nir_def *addr, nir_def *index_phi,
    }
 
    b->cursor = before_first_use(words, count, words[0]->target);
-   nir_def *index = index_phi ? index_phi : nir_imm_int(b, 0);
-   if (!index_phi)
-      index->divergent = false;
    const unsigned num_components =
       (last->offset_B - first->offset_B) / (int)size_B + 1;
    assert((last->offset_B - first->offset_B) % (int)size_B == 0);
-   const unsigned base =
-      ((unsigned)(uint16_t)(first->offset_B - origin_B)
-       << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
-      raw_flags;
+   const int64_t delta_B = first->offset_B - origin_B;
+   nir_def *index;
+   unsigned base;
+   if (has_byte_offset) {
+      index = index_phi ? index_phi : nir_imm_int(b, 0);
+      if (!index_phi)
+         index->divergent = false;
+      base = ((unsigned)(uint16_t)delta_B << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
+             raw_flags;
+   } else if (index_phi) {
+      /* AGX2 device_load has no signed immediate byte_offset field. */
+      assert(delta_B == 0);
+      index = index_phi;
+      base = raw_flags;
+   } else {
+      /* AGX2 encodes constant offsets via the scaled 16-bit unsigned index. */
+      assert(delta_B >= 0 && (delta_B % (int64_t)size_B) == 0);
+      const uint64_t elem_offset = (uint64_t)delta_B / size_B;
+      assert(elem_offset <= UINT16_MAX);
+      assert(raw_flags == 0 && !sign_extend);
+      index = nir_imm_int(b, (uint32_t)elem_offset);
+      index->divergent = false;
+      base = 0;
+   }
    const enum pipe_format format = nir_intrinsic_format(first->load);
    nir_def *load =
       constant
@@ -376,6 +393,20 @@ offsets_fit(struct phi_word *const *words, unsigned count, unsigned side)
    return true;
 }
 
+static bool
+agx2_offsets_fit(struct phi_word *const *words, unsigned count, unsigned side,
+                 int64_t origin_B)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      const int64_t size_B = words[i]->side[side].load->def.bit_size / 8;
+      const int64_t delta_B = words[i]->side[side].offset_B - origin_B;
+      if (delta_B < 0 || (delta_B % size_B) != 0 ||
+          (uint64_t)(delta_B / size_B) > UINT16_MAX)
+         return false;
+   }
+   return true;
+}
+
 /*
  * The moved loads use the offsets that the words have on side `ref`, relative
  * to `origin_B`. Prefer the lower offsets of the two sides as they are, so that
@@ -383,10 +414,33 @@ offsets_fit(struct phi_word *const *words, unsigned count, unsigned side)
  */
 static bool
 choose_offsets(struct phi_word *const *words, unsigned count, unsigned *ref,
-               int64_t *origin_B)
+               int64_t *origin_B, bool has_byte_offset)
 {
    *ref = words[0]->side[0].offset_B < words[0]->side[1].offset_B ? 0 : 1;
    *origin_B = 0;
+
+   if (!has_byte_offset) {
+      if (agx2_offsets_fit(words, count, *ref, 0))
+         return true;
+      if (agx2_offsets_fit(words, count, !*ref, 0)) {
+         *ref = !*ref;
+         return true;
+      }
+
+      int64_t min_B = INT64_MAX;
+      for (unsigned i = 0; i < count; ++i)
+         min_B = MIN2(min_B, words[i]->side[*ref].offset_B);
+
+      *origin_B = min_B;
+      if (agx2_offsets_fit(words, count, *ref, *origin_B))
+         return true;
+
+      /* If a 16-bit field at 4k+2 precedes a 32-bit field at 4k+4, align the
+       * origin down to 4 bytes so both offsets stay element-aligned. */
+      *origin_B = min_B & ~(int64_t)3;
+      return agx2_offsets_fit(words, count, *ref, *origin_B);
+   }
+
    if (offsets_fit(words, count, *ref))
       return true;
 
@@ -452,7 +506,7 @@ def_only_feeds_group(nir_def *def, struct phi_word *const *group,
 
 static bool
 opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
-          struct util_dynarray *group)
+          struct util_dynarray *group, bool has_byte_offset)
 {
    nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
    nir_block *preds[2] = {nir_if_last_then_block(nif),
@@ -548,6 +602,7 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
          w0->sign_extend == w1->sign_extend && w0->offset_B == w1->offset_B &&
          nir_block_dominates(nir_def_instr(w0->base)->block, merge);
       if (use_index_phi) {
+         int64_t min_off = INT64_MAX;
          for (unsigned i = 0; i < count; ++i) {
             const struct loaded_word *a = &sorted[i]->side[0];
             const struct loaded_word *b_w = &sorted[i]->side[1];
@@ -558,7 +613,22 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
                use_index_phi = false;
                break;
             }
+            /* Without immediate byte offsets (AGX2), index_phi can only serve a
+             * single coalesced load starting at byte offset 0. Otherwise fall
+             * back to the 64-bit address phi + scaled immediate index path. */
+            if (!has_byte_offset) {
+               if (a->raw_base_flags > 3 ||
+                   sorted[i]->target != sorted[0]->target ||
+                   a->load != w0->load || b_w->load != w1->load ||
+                   a->offset_B < 0) {
+                  use_index_phi = false;
+                  break;
+               }
+               min_off = MIN2(min_off, a->offset_B);
+            }
          }
+         if (!has_byte_offset && min_off != 0)
+            use_index_phi = false;
       }
 
       unsigned moved_halves = 0;
@@ -602,7 +672,7 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
          load_raw_flags = w0->raw_base_flags;
          load_sign_extend = w0->sign_extend;
       } else {
-         if (!choose_offsets(sorted, count, &ref, &origin_B))
+         if (!choose_offsets(sorted, count, &ref, &origin_B, has_byte_offset))
             continue;
 
          nir_def *addr[2];
@@ -643,7 +713,7 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
                break;
          }
          load_words(b, load_addr, load_index, load_raw_flags, load_sign_extend,
-                    &sorted[i], end - i, ref, origin_B);
+                    &sorted[i], end - i, ref, origin_B, has_byte_offset);
       }
       progress = true;
    }
@@ -694,8 +764,10 @@ agx_nir_has_phi_load_candidate(nir_shader *shader)
 }
 
 bool
-agx_nir_opt_phi_loads(nir_shader *shader)
+agx_nir_opt_phi_loads_for_encoding(nir_shader *shader,
+                                   enum agx_isa_encoding encoding)
 {
+   const bool has_byte_offset = agx_isa_is_agx3(encoding);
    bool progress = false;
    struct util_dynarray words = UTIL_DYNARRAY_INIT;
    struct util_dynarray group = UTIL_DYNARRAY_INIT;
@@ -711,7 +783,8 @@ agx_nir_opt_phi_loads(nir_shader *shader)
       nir_foreach_block(block, impl) {
          nir_cf_node *node = nir_cf_node_prev(&block->cf_node);
          if (node && node->type == nir_cf_node_if &&
-             opt_merge(&b, nir_cf_node_as_if(node), &words, &group)) {
+             opt_merge(&b, nir_cf_node_as_if(node), &words, &group,
+                       has_byte_offset)) {
             nir_index_instrs(impl);
             impl_progress = true;
          }
@@ -722,4 +795,10 @@ agx_nir_opt_phi_loads(nir_shader *shader)
    util_dynarray_fini(&words);
    util_dynarray_fini(&group);
    return progress;
+}
+
+bool
+agx_nir_opt_phi_loads(nir_shader *shader)
+{
+   return agx_nir_opt_phi_loads_for_encoding(shader, AGX_ISA_ENCODING_AGX3B);
 }

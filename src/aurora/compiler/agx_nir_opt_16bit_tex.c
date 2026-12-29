@@ -10,23 +10,24 @@
 
 /*
  * Narrow 32-bit float texture sample/fetch instructions directly to 16-bit
- * returns (AGX3_TEX_W16) when every consumer is an unrestricted float32 ->
- * float16 conversion (f2f16 / f2fmp).
+ * returns (AGX2 dsample Rt=0 / AGX3_TEX_W16) when every consumer is an
+ * unrestricted float32 -> float16 conversion (f2f16 / f2fmp).
  *
  * This eliminates the trailing f2f16 conversions and reduces vec3/vec4 texture
  * destination footprints from 6/8 halves to 4 halves.
  *
  * Target constraints:
+ * - AGX2 (G13/G14): supports Rt=0 (16-bit destination) uniformly on
+ *   TEXTURE_SAMPLE and TEXTURE_LOAD (immediate and indexed/bindless).
  * - AGX3B (G15/G16/G17P): supports AGX3_TEX_W16 on both immediate (ep3) and
  *   indexed/register/uniform (ep4) samples and fetches.
  * - AGX3C / AGX3D (G17S/G17G/G18G): supports AGX3_TEX_W16 on samples and
  *   immediate-descriptor fetches; agx3_tex_encode_fetch() refuses W16 on
  *   non-immediate AGX3C fetches, so those stay 32-bit.
- * - AGX2 is excluded by the caller.
  */
 
 static bool
-tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5)
+tex_op_supports_w16(const nir_tex_instr *tex, bool agx2, bool agx3b, bool m5)
 {
    if (tex->is_sparse)
       return false;
@@ -41,7 +42,7 @@ tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5)
 
    case nir_texop_txf:
    case nir_texop_txf_ms:
-      if (agx3b)
+      if (agx2 || agx3b)
          return true;
       if (!m5)
          return false;
@@ -66,12 +67,12 @@ tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5)
 }
 
 static bool
-try_narrow_tex_16bit(nir_tex_instr *tex, bool agx3b, bool m5)
+try_narrow_tex_16bit(nir_tex_instr *tex, bool agx2, bool agx3b, bool m5)
 {
    if (tex->dest_type != nir_type_float32 || tex->def.bit_size != 32)
       return false;
 
-   if (!tex_op_supports_w16(tex, agx3b, m5))
+   if (!tex_op_supports_w16(tex, agx2, agx3b, m5))
       return false;
 
    if (list_is_empty(&tex->def.uses))
@@ -108,15 +109,15 @@ try_narrow_tex_16bit(nir_tex_instr *tex, bool agx3b, bool m5)
 }
 
 bool
-agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx3b, bool m5)
+agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx2, bool agx3b, bool m5)
 {
-   if (!agx3b && !m5)
+   if (!agx2 && !agx3b && !m5)
       return false;
 
    /* Leave shaders with explicit FP16 float-control rounding or FTZ
-    * requirements on the 32-bit + explicit ALU conversion path. AGX3
-    * hardware W16 preserves FP16 denorms natively, so DENORM_PRESERVE_FP16
-    * is safe. */
+    * requirements on the 32-bit + explicit ALU conversion path. AGX2 and AGX3
+    * hardware 16-bit texture returns preserve FP16 denorms natively, so
+    * DENORM_PRESERVE_FP16 is safe. */
    const uint32_t mode = nir->info.float_controls_execution_mode;
    if (nir_get_rounding_mode_from_float_controls(mode, nir_type_float16) !=
        nir_rounding_mode_undef)
@@ -137,7 +138,7 @@ agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx3b, bool m5)
             if (instr->type != nir_instr_type_tex)
                continue;
             impl_progress |=
-               try_narrow_tex_16bit(nir_instr_as_tex(instr), agx3b, m5);
+               try_narrow_tex_16bit(nir_instr_as_tex(instr), agx2, agx3b, m5);
          }
       }
 

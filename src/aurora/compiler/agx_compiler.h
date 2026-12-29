@@ -2152,6 +2152,9 @@ bool agx_same_spills_but_shorter(const struct agx_shader_info *base,
 bool agx2_occupancy_remat_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand,
                                  unsigned target);
+bool agx2_nir_pressure_better(const struct agx_shader_info *base,
+                              const struct agx_shader_info *cand,
+                              bool is_fragment, bool allow_same_occ_gpr_drop);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
 bool agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
