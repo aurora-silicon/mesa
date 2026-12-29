@@ -7658,6 +7658,13 @@ typedef struct nir_opt_preamble_options {
     */
    nir_instr_filter_cb allow_general_fallback_cb;
 
+   /* Optional filter for saturated-ancestor promotion: instructions returning
+    * true (such as 64-bit granule-muxed buffer base pointers on AGX2) bypass
+    * the memory-load-only ALU guard and may compete in Phase A eviction when
+    * their consumers spill to main. NULL disables this hook (default).
+    */
+   nir_instr_filter_cb promote_saturated_addr_cb;
+
    /* Give candidates that compute the same value one storage slot. Equal
     * movable expressions in blocks that do not dominate each other (for
     * example the two arms of an if, or two guarded uses of one descriptor)
