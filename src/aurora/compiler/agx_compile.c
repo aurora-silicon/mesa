@@ -38227,6 +38227,8 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
          (r && out->nr_gprs)
             ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
             : agx2_max_threads;
+      unsigned agx2_active_hoist_window = agx2_hoist_window;
+      unsigned agx2_active_hoist_ra_cap = agx2_hoist_ra_cap;
       /* Guard AGX2 VS/FS load hoisting against any refusal, new spill, or
        * static occupancy-tier drop using the cached post-schedule snapshot. */
       if (agx2_gfx_hoist &&
@@ -38270,6 +38272,8 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
+            agx2_active_hoist_window = 0;
+            agx2_active_hoist_ra_cap = 0;
             r = true;
             if (agx2_main)
                agx_trial_budget_set_compiled(out->stats.instrs);
@@ -38379,8 +38383,8 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
             ok = ok && agx_compile_function_nir_ex(
                agx2_remat_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
                AGX_SAMPLED_CAP_DENSE, rt_budget, opt_select_shifted_half,
-               &shifted, 0, false, agx2_sched_mode, agx2_hoist_window,
-               agx2_hoist_ra_cap, 0, 0, 0, NULL, NULL, &cand_snap, NULL);
+               &shifted, 0, false, agx2_sched_mode, agx2_active_hoist_window,
+               agx2_active_hoist_ra_cap, 0, 0, 0, NULL, NULL, &cand_snap, NULL);
 
             taken = ok && agx_spill_ops(&info.stats) == 0 &&
                     agx_effective_scratch_B(&info) == 0 &&
@@ -38413,6 +38417,181 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
          if (!taken) {
             ralloc_free(agx2_remat_nir);
             agx2_remat_nir = NULL;
+         }
+      }
+
+      /* Trial-gated NIR register-pressure recovery on AGX2 (M1/M2): for
+       * spilling or below-max-occupancy user CS/FS/VS shaders, try structural
+       * NIR pressure passes (phi-load sinking, disjoint-phi packing, LCA
+       * sinking, fan-in ALU hoisting, and aggressive loop sinking). Accept
+       * only bounded spill/scratch reductions or zero-overhead occupancy-tier
+       * lifts, preserving active VS/FS load hoisting and skipping packing on
+       * rejected trials via agx_pack_gate. */
+      nir_shader *agx2_owned_nirs[5] = {NULL};
+      if (r && agx2_occ_remat && !nir->info.internal && !key->secondary &&
+          out->stats.instrs <= agx2_max_trial_instrs) {
+         for (unsigned pi = 0; pi < ARRAY_SIZE(agx2_owned_nirs); ++pi) {
+            if (agx_compile_should_abort())
+               break;
+            const unsigned cur_spills = agx_spill_ops(&out->stats);
+            const unsigned cur_scratch = agx_effective_scratch_B(out);
+            const bool is_spilling = cur_spills != 0 || cur_scratch != 0;
+            const unsigned cur_threads =
+               out->nr_gprs
+                  ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
+                  : agx2_max_threads;
+            if (!is_spilling && cur_threads >= agx2_max_threads)
+               break;
+
+            const unsigned next_tier =
+               cur_threads < agx2_max_threads
+                  ? agx_max_registers_for_occupancy(cur_threads + 1)
+                  : 0;
+            if (pi == 0) {
+               if (impl->num_blocks < 5 || !agx_nir_has_phi_load_candidate(nir))
+                  continue;
+            } else if (pi == 1) {
+               if (impl->num_blocks < 5 ||
+                   !agx_nir_has_pack_disjoint_phi_candidate(nir))
+                  continue;
+            } else if (pi == 2) {
+               if (impl->num_blocks < 3 || (!is_spilling && out->nr_gprs < 128u))
+                  continue;
+            } else if (pi == 3) {
+               const bool near_cliff =
+                  next_tier > 0 && out->nr_gprs > next_tier &&
+                  out->nr_gprs - next_tier <= 16u;
+               if (!is_spilling && !near_cliff && out->nr_gprs < 152u)
+                  continue;
+            } else {
+               if (!agx_nir_has_loop(nir))
+                  continue;
+            }
+
+            nir_shader *cand_nir = nir_shader_clone(NULL, nir);
+            if (!cand_nir)
+               continue;
+            cand_nir->options = nir->options;
+
+            bool changed = false;
+            nir_divergence_analysis(cand_nir);
+            if (pi == 0) {
+               changed = agx_nir_opt_phi_loads_for_encoding(
+                  cand_nir, AGX_ISA_ENCODING_AGX2);
+               if (changed)
+                  nir_opt_dce(cand_nir);
+            } else if (pi == 1) {
+               changed = agx_nir_opt_pack_disjoint_phis(cand_nir);
+               if (changed)
+                  nir_opt_dce(cand_nir);
+            } else if (pi == 2) {
+               changed = agx_nir_opt_sink_to_lca_split(
+                  cand_nir, AGX_ISA_ENCODING_AGX2, is_spilling, false);
+            } else if (pi == 3) {
+               changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
+            } else {
+               changed = agx_nir_opt_sink_past_loops_ex(
+                  cand_nir, AGX_ISA_ENCODING_AGX2, true);
+               if (changed)
+                  nir_opt_dce(cand_nir);
+            }
+            if (!changed) {
+               ralloc_free(cand_nir);
+               continue;
+            }
+
+            nir_function_impl *cand_impl = nir_shader_get_entrypoint(cand_nir);
+            struct agx_pre_ilp_snapshot cand_snap = {.keep_schedules = true};
+            struct agx_pack_gate nir_gate = {0};
+            struct agx_pack_gate *nir_gate_ptr = NULL;
+            if (is_spilling) {
+               nir_gate = (struct agx_pack_gate){
+                  .cur_gprs = out->nr_gprs,
+                  .cur_threads = cur_threads,
+                  .cur_spills = out->stats.spills,
+                  .cur_fills = out->stats.fills,
+                  .cur_scratch = out->scratch_size,
+                  .require_no_more_total_spills = true,
+                  .require_occ_or_spill_win = true,
+                  .ungated_fallback = true,
+               };
+               nir_gate_ptr = &nir_gate;
+            } else if (next_tier > 0) {
+               nir_gate = (struct agx_pack_gate){
+                  .max_gprs = next_tier,
+                  .require_zero_spills = true,
+                  .ungated_fallback = true,
+               };
+               nir_gate_ptr = &nir_gate;
+            }
+            struct util_dynarray trial = {0};
+            char refusal[AGX_REFUSAL_SIZE];
+            bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+            struct agx_shader_info info = saved_out;
+            struct agx_shader_key trial_key = saved_key;
+            unsigned offset = 0;
+            bool shifted = false;
+            ok = ok && agx_compile_function_nir_ex(
+               cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
+               AGX_SAMPLED_CAP_DENSE, rt_budget, opt_select_shifted_half,
+               &shifted, 0, false, agx2_sched_mode, agx2_active_hoist_window,
+               agx2_active_hoist_ra_cap, 0, 0, 0, NULL, NULL, &cand_snap,
+               nir_gate_ptr);
+            const unsigned trial_spills = agx_spill_ops(&info.stats);
+            const unsigned trial_scratch = agx_effective_scratch_B(&info);
+            const unsigned trial_threads =
+               (ok && info.nr_gprs)
+                  ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
+                  : 0;
+            bool take = false;
+            if (ok &&
+                info.stats.texture_operations <= out->stats.texture_operations) {
+               if (is_spilling) {
+                  const bool structural_spill_pass = (pi == 0 || pi == 1);
+                  const bool spill_better =
+                     structural_spill_pass
+                        ? agx_nir_pressure_spill_better(out, &info)
+                        : agx_m5_sampled_sched_better(out, &info);
+                  const unsigned load_slack =
+                     ((pi == 2 || pi == 4) && cur_spills > trial_spills)
+                        ? (cur_spills - trial_spills) / 2u
+                        : 0u;
+                  const unsigned wait_slack =
+                     agx_spill_saving_wait_slack(out, &info);
+                  const bool loads_and_waits_ok =
+                     info.device_loads <= out->device_loads + load_slack &&
+                     info.shared_loads <= out->shared_loads &&
+                     info.waits <= out->waits + wait_slack;
+                  take = spill_better && loads_and_waits_ok &&
+                         (pi != 4 || agx_frag_sink_retry_better(out, &info));
+               } else {
+                  take = trial_spills == 0 && trial_scratch == 0 &&
+                         trial_threads > cur_threads &&
+                         info.stats.instrs <= out->stats.instrs &&
+                         info.stats.native <= out->stats.native &&
+                         info.device_loads <= out->device_loads &&
+                         info.shared_loads <= out->shared_loads &&
+                         info.waits <= out->waits;
+               }
+            }
+            if (take) {
+               util_dynarray_fini(binary);
+               *binary = trial;
+               *key = trial_key;
+               *out = info;
+               *offset_out = offset;
+               if (did_select_shifted_half)
+                  *did_select_shifted_half = shifted;
+               ralloc_free(snap.ctx);
+               snap = cand_snap;
+               agx2_owned_nirs[pi] = cand_nir;
+               nir = cand_nir;
+               impl = cand_impl;
+            } else {
+               ralloc_free(cand_snap.ctx);
+               ralloc_free(cand_nir);
+               agx_drop_trial(&trial, refusal);
+            }
          }
       }
 
@@ -38472,8 +38651,10 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
             }
          }
       }
-      ralloc_free(agx2_remat_nir);
       ralloc_free(snap.ctx);
+      ralloc_free(agx2_remat_nir);
+      for (unsigned pi = 0; pi < ARRAY_SIZE(agx2_owned_nirs); ++pi)
+         ralloc_free(agx2_owned_nirs[pi]);
       if (agx_compile_should_abort())
          return false;
       return r;

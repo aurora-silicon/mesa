@@ -15,6 +15,7 @@ extern "C" {
 #include "agx_compile.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
+#include "aurora/isa/disasm.h"
 }
 
 TEST(Agx3SpillSplitOccupancy, FragmentSpillTrialCoalescesKilledSplit)
@@ -1051,4 +1052,232 @@ TEST(Agx3SpillSplitOccupancy, EndToEndSpillingLoopFragment)
          EXPECT_GT(info.nr_gprs, 0u);
       }
    }
+}
+
+/* Trial-gated NIR pressure recovery on AGX2 (M1/M2) sinks epilogue-only
+ * pre-loop readonly loads past a high-pressure lighting loop, eliminating
+ * spills and scratch completely. */
+TEST(Agx2PressureRecovery, SpillingLoopFragmentEliminatesSpills)
+{
+   for (agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G14G}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "AGX2 spilling loop fragment");
+      b.shader->info.internal = false;
+
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *trip = agx_test_load_preamble(&b, 1, 32, 8);
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+      nir_def *row = nir_iadd(&b, base, nir_u2u64(&b, nir_imul_imm(&b, idx, 16)));
+
+      const unsigned npost = 20;
+      std::vector<nir_def *> post;
+      post.reserve(npost);
+      for (unsigned i = 0; i < npost; ++i) {
+         nir_def *v = nir_load_global_constant(
+            &b, 4, 32, nir_iadd_imm(&b, row, (uint64_t)i * 16));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(v), 16, 0);
+         nir_intrinsic_set_access(
+            nir_def_as_intrinsic(v),
+            (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+         post.push_back(v);
+      }
+
+      const unsigned nstate = 22;
+      std::vector<nir_variable *> state(nstate);
+      for (unsigned k = 0; k < nstate; ++k) {
+         state[k] = nir_local_variable_create(b.impl, glsl_vec4_type(), "a");
+         nir_def *init = nir_load_global_constant(
+            &b, 4, 32, nir_iadd_imm(&b, row, 1024 + (uint64_t)k * 16));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(init), 16, 0);
+         nir_store_var(&b, state[k], init, 0xf);
+      }
+      nir_variable *var_i =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, var_i, nir_imm_int(&b, 0), 0x1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, var_i);
+         nir_push_if(&b, nir_uge(&b, i, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         std::vector<nir_def *> cur(nstate);
+         for (unsigned k = 0; k < nstate; ++k)
+            cur[k] = nir_load_var(&b, state[k]);
+         for (unsigned k = 0; k < nstate; ++k) {
+            nir_def *nxt = cur[(k + 1) % nstate];
+            nir_def *upd = nir_ffma(&b, cur[k], nir_imm_float(&b, 0.92f),
+                                    nir_fmul_imm(&b, nxt, 0.04f));
+            nir_store_var(&b, state[k], upd, 0xf);
+         }
+         nir_store_var(&b, var_i, nir_iadd_imm(&b, i, 1), 0x1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *res = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned k = 0; k < nstate; ++k)
+         res = nir_fadd(&b, res, nir_load_var(&b, state[k]));
+      for (unsigned i = 0; i < npost; ++i)
+         res = nir_ffma(&b, post[i], nir_imm_float(&b, 0.25f), res);
+
+      nir_intrinsic_instr *st = nir_store_global(
+         &b, res, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
+      nir_intrinsic_set_align(st, 16, 0);
+
+      agx_preprocess_nir(b.shader);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 12;
+      key.has_scratch = true;
+
+      agx_shader_part part = {};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      ASSERT_TRUE(ok) << agx_last_compile_refusal();
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.stats.instrs, 0u);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(part.info.stats.fills, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Trial-gated NIR pressure recovery on AGX2 sinks branch-selected struct loads
+ * past the merge and loop (agx_nir_opt_phi_loads + sink_past_loops), cutting
+ * spills and scratch on register-heavy compute shaders. */
+TEST(Agx2PressureRecovery, BranchPhiLoadsReducesComputeSpills)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "AGX2 branch phi loads spilling compute");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *trip = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *cond = nir_ieq_imm(&b, nir_iand_imm(&b, gid, 1), 0);
+
+   const unsigned nfields = 16;
+   nir_def *b0 = nir_iadd(&b, base,
+                          nir_u2u64(&b, nir_imul_imm(&b, nir_iand_imm(&b, gid, 15), 16)));
+   nir_def *b1 = nir_iadd(
+      &b, base,
+      nir_u2u64(&b, nir_imul_imm(&b, nir_iadd_imm(&b, nir_iand_imm(&b, gid, 15), 32), 16)));
+
+   std::vector<nir_def *> arm0(nfields), arm1(nfields), merged(nfields);
+   nir_push_if(&b, cond);
+   for (unsigned k = 0; k < nfields; ++k) {
+      nir_def *v = nir_load_global_constant(&b, 4, 32, nir_iadd_imm(&b, b0, (uint64_t)k * 16));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(v), 16, 0);
+      nir_intrinsic_set_access(
+         nir_def_as_intrinsic(v),
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+      arm0[k] = v;
+   }
+   nir_push_else(&b, NULL);
+   for (unsigned k = 0; k < nfields; ++k) {
+      nir_def *v = nir_load_global_constant(&b, 4, 32, nir_iadd_imm(&b, b1, (uint64_t)k * 16));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(v), 16, 0);
+      nir_intrinsic_set_access(
+         nir_def_as_intrinsic(v),
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+      arm1[k] = v;
+   }
+   nir_pop_if(&b, NULL);
+   for (unsigned k = 0; k < nfields; ++k)
+      merged[k] = nir_if_phi(&b, arm0[k], arm1[k]);
+
+   const unsigned nstate = 20;
+   std::vector<nir_variable *> state(nstate);
+   for (unsigned k = 0; k < nstate; ++k) {
+      state[k] = nir_local_variable_create(b.impl, glsl_vec4_type(), "s");
+      nir_def *init =
+         nir_load_global_constant(&b, 4, 32, nir_iadd_imm(&b, base, 2048 + (uint64_t)k * 16));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(init), 16, 0);
+      nir_store_var(&b, state[k], init, 0xf);
+   }
+   nir_variable *var_i = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, var_i, nir_imm_int(&b, 0), 0x1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, var_i);
+      nir_push_if(&b, nir_uge(&b, i, trip));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      std::vector<nir_def *> cur(nstate);
+      for (unsigned k = 0; k < nstate; ++k)
+         cur[k] = nir_load_var(&b, state[k]);
+      for (unsigned k = 0; k < nstate; ++k) {
+         nir_def *nxt = cur[(k + 1) % nstate];
+         nir_def *upd = nir_ffma(&b, cur[k], nir_imm_float(&b, 0.95f),
+                                 nir_fmul_imm(&b, nxt, 0.04f));
+         nir_store_var(&b, state[k], upd, 0xf);
+      }
+      nir_store_var(&b, var_i, nir_iadd_imm(&b, i, 1), 0x1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned k = 0; k < nstate; ++k)
+      acc = nir_fadd(&b, acc, nir_load_var(&b, state[k]));
+   for (unsigned k = 0; k < nfields; ++k)
+      acc = nir_fadd(&b, acc, merged[k]);
+
+   nir_intrinsic_instr *st = nir_store_global(
+      &b, acc, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, gid, 16))));
+   nir_intrinsic_set_align(st, 16, 0);
+
+   agx_preprocess_nir(b.shader);
+
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
+   key.no_preamble = true;
+   key.reserved_preamble = 12;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_EQ(part.info.stats.fills, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+
+   /* Verify AGX2 disassembly encodes distinct non-zero field offsets on the
+    * moved device_load instructions (never dropping offsets to 0 via the
+    * AGX3-only memory_byte_offset field). */
+   char *disasm = NULL;
+   size_t disasm_len = 0;
+   FILE *fp = open_memstream(&disasm, &disasm_len);
+   ASSERT_NE(fp, nullptr);
+   EXPECT_FALSE(agx2_disassemble(
+      static_cast<uint8_t *>(part.binary) + part.info.main_offset,
+      part.info.main_size, fp));
+   fclose(fp);
+   ASSERT_NE(disasm, nullptr);
+   /* Fields k = 1..15 are encoded as scaled AGX2 immediate indices (1..15 with
+    * lsl 2 on i32 xyzw loads, i.e. 16..240 byte offsets). */
+   EXPECT_NE(strstr(disasm, "load "), nullptr) << disasm;
+   EXPECT_NE(strstr(disasm, ", 1, lsl 2"), nullptr) << disasm;
+   EXPECT_NE(strstr(disasm, ", 8, lsl 2"), nullptr) << disasm;
+   EXPECT_NE(strstr(disasm, ", 15, lsl 2"), nullptr) << disasm;
+   free(disasm);
+
+   free(part.binary);
+   ralloc_free(b.shader);
 }

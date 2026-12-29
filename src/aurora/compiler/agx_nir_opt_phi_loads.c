@@ -36,6 +36,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "util/format/u_format.h"
 #include "util/u_dynarray.h"
+#include "agx_compiler.h"
 #include "agx_nir.h"
 #include "nir.h"
 
@@ -288,7 +289,7 @@ static void
 load_words(nir_builder *b, nir_def *addr, nir_def *index_phi,
            unsigned raw_flags, bool sign_extend,
            struct phi_word *const *words, unsigned count, unsigned ref,
-           int64_t origin_B)
+           int64_t origin_B, bool allow_byte_offset)
 {
    const struct loaded_word *first = &words[0]->side[ref];
    const struct loaded_word *last = &words[count - 1]->side[ref];
@@ -306,26 +307,67 @@ load_words(nir_builder *b, nir_def *addr, nir_def *index_phi,
    }
 
    b->cursor = before_first_use(words, count, words[0]->target);
-   nir_def *index = index_phi ? index_phi : nir_imm_int(b, 0);
-   if (!index_phi)
-      index->divergent = false;
+   const int64_t rel_B = first->offset_B - origin_B;
+   nir_def *load_addr = addr;
+   nir_def *index = index_phi;
    const unsigned num_components =
       (last->offset_B - first->offset_B) / (int)size_B + 1;
    assert((last->offset_B - first->offset_B) % (int)size_B == 0);
-   const unsigned base =
-      ((unsigned)(uint16_t)(first->offset_B - origin_B)
-       << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
-      raw_flags;
+   unsigned base = raw_flags;
+   if (allow_byte_offset) {
+      base |= (unsigned)(uint16_t)rel_B << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT;
+   } else if (rel_B != 0) {
+      /* AGX2 has no immediate memory_byte_offset on device_load. Encode
+       * aligned non-negative displacements in the scaled index immediate when
+       * no dynamic index phi is present; otherwise fold into the 64-bit base
+       * address in 32-bit steps. */
+      if (!index_phi && raw_flags == 0 && (rel_B % (int64_t)size_B) == 0 &&
+          rel_B / (int64_t)size_B >= 0 &&
+          rel_B / (int64_t)size_B <= UINT16_MAX) {
+         index = nir_imm_int(b, (uint32_t)(rel_B / (int64_t)size_B));
+         index->divergent = false;
+         sign_extend = false;
+      } else {
+         nir_instr *prev = NULL;
+         if (b->cursor.option == nir_cursor_before_instr)
+            prev = nir_instr_prev(b->cursor.instr);
+         else if (b->cursor.option == nir_cursor_after_instr)
+            prev = b->cursor.instr;
+         else if (b->cursor.option == nir_cursor_after_block)
+            prev = nir_block_last_instr(b->cursor.block);
+         nir_def *lo, *hi;
+         split_64(b, addr, &lo, &hi);
+         const uint32_t rel_hi = (uint64_t)rel_B >> 32;
+         add_64(b, &lo, &hi, nir_imm_int(b, (uint32_t)rel_B),
+                rel_hi ? nir_imm_int(b, rel_hi) : NULL);
+         load_addr = nir_pack_64_2x32_split(b, lo, hi);
+         nir_instr *end_instr = nir_def_instr(load_addr);
+         for (nir_instr *ins = prev ? nir_instr_next(prev)
+                                    : nir_block_first_instr(words[0]->target);
+              ins; ins = nir_instr_next(ins)) {
+            nir_def *def = nir_instr_def(ins);
+            if (def)
+               def->divergent =
+                  addr->divergent && ins->type != nir_instr_type_load_const;
+            if (ins == end_instr)
+               break;
+         }
+      }
+   }
+   if (!index) {
+      index = nir_imm_int(b, 0);
+      index->divergent = false;
+   }
    const enum pipe_format format = nir_intrinsic_format(first->load);
    nir_def *load =
       constant
-         ? nir_load_constant_agx(b, num_components, bit_size, addr, index,
+         ? nir_load_constant_agx(b, num_components, bit_size, load_addr, index,
                                  .access = access, .base = base,
                                  .format = format, .sign_extend = sign_extend)
-         : nir_load_agx(b, num_components, bit_size, addr, index,
+         : nir_load_agx(b, num_components, bit_size, load_addr, index,
                         .access = access, .base = base, .format = format,
                         .sign_extend = sign_extend);
-   load->divergent = addr->divergent || index->divergent;
+   load->divergent = load_addr->divergent || index->divergent;
 
    for (unsigned i = 0; i < count; ++i) {
       nir_def *word = load;
@@ -366,11 +408,13 @@ compare_words(const void *a_, const void *b_)
 }
 
 static bool
-offsets_fit(struct phi_word *const *words, unsigned count, unsigned side)
+offsets_fit(struct phi_word *const *words, unsigned count, unsigned side,
+            bool allow_negative)
 {
+   const int64_t lo = allow_negative ? INT16_MIN : 0;
    for (unsigned i = 0; i < count; ++i) {
       const int64_t offset_B = words[i]->side[side].offset_B;
-      if (offset_B < INT16_MIN || offset_B > INT16_MAX)
+      if (offset_B < lo || offset_B > INT16_MAX)
          return false;
    }
    return true;
@@ -383,14 +427,14 @@ offsets_fit(struct phi_word *const *words, unsigned count, unsigned side)
  */
 static bool
 choose_offsets(struct phi_word *const *words, unsigned count, unsigned *ref,
-               int64_t *origin_B)
+               int64_t *origin_B, bool allow_byte_offset)
 {
    *ref = words[0]->side[0].offset_B < words[0]->side[1].offset_B ? 0 : 1;
    *origin_B = 0;
-   if (offsets_fit(words, count, *ref))
+   if (offsets_fit(words, count, *ref, allow_byte_offset))
       return true;
 
-   if (offsets_fit(words, count, !*ref)) {
+   if (offsets_fit(words, count, !*ref, allow_byte_offset)) {
       *ref = !*ref;
       return true;
    }
@@ -452,7 +496,7 @@ def_only_feeds_group(nir_def *def, struct phi_word *const *group,
 
 static bool
 opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
-          struct util_dynarray *group)
+          struct util_dynarray *group, bool allow_byte_offset)
 {
    nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
    nir_block *preds[2] = {nir_if_last_then_block(nif),
@@ -554,6 +598,7 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
             if (a->raw_base_flags != w0->raw_base_flags ||
                 b_w->raw_base_flags != w0->raw_base_flags ||
                 a->offset_B != b_w->offset_B ||
+                (!allow_byte_offset && a->offset_B != 0) ||
                 a->offset_B < INT16_MIN || a->offset_B > INT16_MAX) {
                use_index_phi = false;
                break;
@@ -602,7 +647,8 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
          load_raw_flags = w0->raw_base_flags;
          load_sign_extend = w0->sign_extend;
       } else {
-         if (!choose_offsets(sorted, count, &ref, &origin_B))
+         if (!choose_offsets(sorted, count, &ref, &origin_B,
+                             allow_byte_offset))
             continue;
 
          nir_def *addr[2];
@@ -643,7 +689,7 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
                break;
          }
          load_words(b, load_addr, load_index, load_raw_flags, load_sign_extend,
-                    &sorted[i], end - i, ref, origin_B);
+                    &sorted[i], end - i, ref, origin_B, allow_byte_offset);
       }
       progress = true;
    }
@@ -694,8 +740,10 @@ agx_nir_has_phi_load_candidate(nir_shader *shader)
 }
 
 bool
-agx_nir_opt_phi_loads(nir_shader *shader)
+agx_nir_opt_phi_loads_for_encoding(nir_shader *shader,
+                                   enum agx_isa_encoding encoding)
 {
+   const bool allow_byte_offset = agx_isa_is_agx3(encoding);
    bool progress = false;
    struct util_dynarray words = UTIL_DYNARRAY_INIT;
    struct util_dynarray group = UTIL_DYNARRAY_INIT;
@@ -711,7 +759,8 @@ agx_nir_opt_phi_loads(nir_shader *shader)
       nir_foreach_block(block, impl) {
          nir_cf_node *node = nir_cf_node_prev(&block->cf_node);
          if (node && node->type == nir_cf_node_if &&
-             opt_merge(&b, nir_cf_node_as_if(node), &words, &group)) {
+             opt_merge(&b, nir_cf_node_as_if(node), &words, &group,
+                       allow_byte_offset)) {
             nir_index_instrs(impl);
             impl_progress = true;
          }
@@ -722,4 +771,10 @@ agx_nir_opt_phi_loads(nir_shader *shader)
    util_dynarray_fini(&words);
    util_dynarray_fini(&group);
    return progress;
+}
+
+bool
+agx_nir_opt_phi_loads(nir_shader *shader)
+{
+   return agx_nir_opt_phi_loads_for_encoding(shader, AGX_ISA_ENCODING_AGX3B);
 }
