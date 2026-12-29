@@ -6102,12 +6102,14 @@ sync_vertex_images_impl(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 void
 hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   cs->sync.vtx_img_deferred = false;
    sync_vertex_images_impl(cmd, cs, true);
 }
 
 void
 hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   cs->sync.vtx_img_deferred = false;
    hk_sync_restore_usc_inval(cmd, cs);
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool upgrade_pre =
@@ -9375,6 +9377,12 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
          hk_sync_restore_usc_inval(cmd, into);
    }
    into->sync.vtx_img_bloom |= from->sync.vtx_img_bloom;
+   into->sync.vtx_img_deferred =
+      (into->sync.vtx_img_deferred || from->sync.vtx_img_deferred) &&
+      (!into->sync.vtx_img_unsafe || into->sync.vtx_img_deferred) &&
+      (!from->sync.vtx_img_unsafe || from->sync.vtx_img_deferred) &&
+      hk_sync_deferred_img_sets_merge(&into->sync.vtx_uab_img_sets,
+                                      &from->sync.vtx_uab_img_sets);
    into->sync.xfer_img_bloom |= from->sync.xfer_img_bloom;
    into->sync.dep_ta_img_prior |= from->sync.dep_ta_img_prior;
    into->sync.dep_ta_cdm_img_prior |= from->sync.dep_ta_cdm_img_prior;

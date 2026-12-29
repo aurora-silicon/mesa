@@ -396,6 +396,9 @@ struct hk_queue {
 
    /* Kinds of streams this queue has ever run, see hk_sync.h. */
    struct hk_sync_queue sync;
+   /* Per-queue submit-time cache of resolved UAB / large-array buffer VA
+    * ranges (referenced by queue->sync.uab_buf_cache). */
+   struct hk_sync_uab_buf_cache uab_buf_cache;
    /* Counts restarts of sync's ordinals (a new kernel queue or sibling use):
     * a binary semaphore's record of them is only valid in its generation
     * (hk_gpu_waits.h). */

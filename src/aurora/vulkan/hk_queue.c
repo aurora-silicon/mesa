@@ -5071,6 +5071,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    const bool load_hazard_frag = queue->sync.load_hazard_frag;
    const bool load_hazard_frag_cdm = queue->sync.load_hazard_frag_cdm;
    const bool ta_waits_previous = queue->sync.ta_waits_previous;
+   struct hk_sync_uab_buf_cache *uab_buf_cache = queue->sync.uab_buf_cache;
 
    memset(&queue->sync, 0, sizeof(queue->sync));
    queue->gpu_wait_generation++;
@@ -5083,6 +5084,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    queue->sync.load_hazard_frag = load_hazard_frag;
    queue->sync.load_hazard_frag_cdm = load_hazard_frag_cdm;
    queue->sync.ta_waits_previous = ta_waits_previous;
+   queue->sync.uab_buf_cache = uab_buf_cache;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
    hk_queue_set_sib_used(queue, false);
@@ -22603,6 +22605,7 @@ hk_queue_create(struct hk_device *dev,
    hk_g17p_storage_queue_init(dev, queue, kick);
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
+   queue->sync.uab_buf_cache = &queue->uab_buf_cache;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
    queue->sync.load_hazard_frag_cdm = dev->load_hazard_frag_cdm;
    queue->sync.ta_waits_previous =
