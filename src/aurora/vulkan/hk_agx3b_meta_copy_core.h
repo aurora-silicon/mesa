@@ -334,6 +334,16 @@ hk_g17p_compressed_mip_level_through_pbe_format(enum agx_chip chip,
                                               width, height);
 }
 
+/* Whether a chip supports the raw AIL-addressed Morton-order compute copy
+ * paths (buffer <-> image raw element/block copies, batched tiled uploads,
+ * and raw image-to-image copies). AGX2 and AGX3 share identical AIL Morton
+ * tiling and 64-bit global load/store addressing. */
+static inline bool
+hk_raw_tiled_copy_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip);
+}
+
 /* Whether a chip supports the AGX3 compute copy from a losslessly compressed
  * colour source into an uncompressed destination. The shader reads through
  * the hardware texture unit (nir_txf) and writes raw AIL tiles/rows

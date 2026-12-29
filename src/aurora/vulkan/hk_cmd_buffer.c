@@ -5020,16 +5020,22 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
     * Across deferrable transfer visibility and coherent transfer barriers, the
     * queue stays open only when no image or app-compute work is open and no
     * memory has a second address. */
+   const bool keep_agx3_xfer =
+      agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+      (hk_dependency_is_deferrable_xfer_visibility(dep) ||
+       hk_dependency_is_coherent_xfer_barrier_ex(
+          dep, !hk_cs_has_unflushed_fs2cs(dev, cs)
+                  ? HK_COHERENT_XFER_ALLOW_ATT_WRITE
+                  : 0));
+   const bool keep_agx2_xfer =
+      agx_chip_is_agx2(dev->dev.chip) &&
+      hk_dependency_is_deferrable_xfer_visibility(dep);
    if (!hk_dependency_is_xfer_only(dep) &&
-       (!agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
+       ((!keep_agx3_xfer && !keep_agx2_xfer) ||
         cmd->state.cs.cdm_stream_has_images || hk_cmd_alias_scope(cmd) ||
+        (keep_agx2_xfer && hk_agx2_cdm_alias_active(dev)) ||
         (cs && (!cs->has_unflushed_xfer_write ||
-                cs->has_unflushed_sparse_xfer_dst)) ||
-        (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
-         !hk_dependency_is_coherent_xfer_barrier_ex(
-            dep, !hk_cs_has_unflushed_fs2cs(dev, cs)
-                    ? HK_COHERENT_XFER_ALLOW_ATT_WRITE
-                    : 0))))
+                cs->has_unflushed_sparse_xfer_dst))))
       return false;
 
    /* brl_discard_init_prepare() can turn a buffer or memory barrier

@@ -2819,7 +2819,7 @@ hk_g17p_compute_blit_supported(const struct hk_device *dev,
                                const struct hk_image *dst,
                                const VkBlitImageInfo2 *info)
 {
-   if (!agx_chip_native_agx3(dev->dev.chip) || info->regionCount == 0)
+   if (!hk_g17p_block_mip_supported(dev->dev.chip) || info->regionCount == 0)
       return false;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
@@ -7950,7 +7950,7 @@ hk_g17p_copy_buffer_to_image_supported(
 static bool
 hk_g17p_block_copy_format(struct hk_device *dev, VkFormat format)
 {
-   if (!dev || !agx_chip_agx3_path(dev->dev.chip))
+   if (!dev || !hk_raw_tiled_copy_chip_supported(dev->dev.chip))
       return false;
 
    switch (hk_g17p_block_format_family(format)) {
@@ -8544,8 +8544,8 @@ hk_g17p_tiled_upload_shape_raw(const struct hk_device *dev, bool dest_tiled,
                                struct hk_g17p_tiled_upload_key *key,
                                uint32_t groups[3])
 {
-   if (!agx_chip_agx3_path(dev->dev.chip) || !dest_tiled || !width_el ||
-       !height_el)
+   if (!hk_raw_tiled_copy_chip_supported(dev->dev.chip) || !dest_tiled ||
+       !width_el || !height_el)
       return false;
 
    if (!util_is_power_of_two_nonzero(block_size_B) || block_size_B > 16)
@@ -9067,7 +9067,7 @@ hk_g17p_tiled_upload_enqueue(
       return false;
    /* A host query copy capture (hk_qcopy_dst_capture_begin()) sees only the
     * work its CopyBufferToImage records, so dispatch those uploads now. */
-   if (!agx_chip_agx3_path(dev->dev.chip) ||
+   if (!hk_raw_tiled_copy_chip_supported(dev->dev.chip) ||
        cmd->state.deferred_clear_count ||
        (dev->host_qcopy_enabled &&
         hk_cmd_track_qcopy_dst_buf(cmd, src_buffer)) ||
@@ -9200,7 +9200,8 @@ hk_g17p_copy_uncompressed_buffer_to_image_supported(
    struct hk_device *dev, const struct hk_buffer *buffer,
    const struct hk_image *image, const VkCopyBufferToImageInfo2 *info)
 {
-   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0)
+   if (!hk_raw_tiled_copy_chip_supported(dev->dev.chip) ||
+       info->regionCount == 0)
       return false;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
@@ -9246,14 +9247,17 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
 
    /* Transfer regions, mips, and layers without an intervening pipeline
     * barrier are disjoint under Vulkan synchronization rules, so consecutive
-    * raw image copies can overlap on AGX3 CDM. */
+    * raw image copies can overlap on AGX2 and AGX3 CDM. */
+   const bool was_meta_overlap = cmd->state.meta_overlap;
    const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.meta_overlap = true;
    if (cmd->state.xfer_upload_recording)
       cmd->state.xfer_global_store_recording = true;
    libagx_copy_image_struct(
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
    cmd->state.xfer_global_store_recording = was_global_store;
+   cmd->state.meta_overlap = was_meta_overlap;
    if (args.dest_tiled && cmd->current_cs.cs &&
        cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
@@ -9947,6 +9951,34 @@ hk_g17p_copy_compressed_buffer_to_image(
 
    for (unsigned r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
+      struct hk_g17p_compressed_copy_plan check_plan;
+      if (!hk_g17p_compressed_buffer_to_image_copy_plan(
+             &(const struct hk_g17p_buffer_to_image_copy){
+                .chip = dev->dev.chip,
+                .format = image->vk.format,
+                .layout = info->dstImageLayout,
+                .image_type = image->vk.image_type,
+                .samples = image->vk.samples,
+                .plane_count = image->plane_count,
+                .mip_levels = image->vk.mip_levels,
+                .array_layers = image->vk.array_layers,
+                .image_extent = image->vk.extent,
+                .aspect = region->imageSubresource.aspectMask,
+                .mip_level = region->imageSubresource.mipLevel,
+                .base_array_layer =
+                   region->imageSubresource.baseArrayLayer,
+                .layer_count = region->imageSubresource.layerCount,
+                .image_offset = region->imageOffset,
+                .copy_extent = region->imageExtent,
+                .buffer_row_length = region->bufferRowLength,
+                .buffer_image_height = region->bufferImageHeight,
+             },
+             region->bufferOffset, buffer->vk.size, &check_plan))
+         return false;
+   }
+
+   for (unsigned r = 0; r < info->regionCount; ++r) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
       const uint32_t level = region->imageSubresource.mipLevel;
       struct hk_g17p_compressed_copy_plan plan;
       if (!hk_g17p_compressed_buffer_to_image_copy_plan(
@@ -10093,6 +10125,34 @@ hk_g17p_copy_compressed_image_to_buffer(
 
    for (unsigned r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
+      struct hk_g17p_compressed_copy_plan check_plan;
+      if (!hk_g17p_compressed_image_to_buffer_copy_plan(
+             &(const struct hk_g17p_buffer_to_image_copy){
+                .chip = dev->dev.chip,
+                .format = image->vk.format,
+                .layout = info->srcImageLayout,
+                .image_type = image->vk.image_type,
+                .samples = image->vk.samples,
+                .plane_count = image->plane_count,
+                .mip_levels = image->vk.mip_levels,
+                .array_layers = image->vk.array_layers,
+                .image_extent = image->vk.extent,
+                .aspect = region->imageSubresource.aspectMask,
+                .mip_level = region->imageSubresource.mipLevel,
+                .base_array_layer =
+                   region->imageSubresource.baseArrayLayer,
+                .layer_count = region->imageSubresource.layerCount,
+                .image_offset = region->imageOffset,
+                .copy_extent = region->imageExtent,
+                .buffer_row_length = region->bufferRowLength,
+                .buffer_image_height = region->bufferImageHeight,
+             },
+             region->bufferOffset, buffer->vk.size, &check_plan))
+         return false;
+   }
+
+   for (unsigned r = 0; r < info->regionCount; ++r) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
       const uint32_t level = region->imageSubresource.mipLevel;
       struct hk_g17p_compressed_copy_plan plan;
       if (!hk_g17p_compressed_image_to_buffer_copy_plan(
@@ -10183,7 +10243,7 @@ hk_g17p_raw_image_copy_supported(struct hk_device *dev,
                                  const struct hk_image *dst,
                                  const VkCopyImageInfo2 *info)
 {
-   if (!agx_chip_agx3_path(dev->dev.chip) ||
+   if (!hk_raw_tiled_copy_chip_supported(dev->dev.chip) ||
        info->regionCount == 0 ||
        src->vk.samples != dst->vk.samples ||
        (src->vk.samples != VK_SAMPLE_COUNT_1_BIT &&
@@ -10486,9 +10546,12 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                    dst_addr, dst_off, dst_layout->size_B, src_addr, src_off,
                    src_layout->size_B, linear_slice_B)) {
                const uint32_t uint4s = (uint32_t)(linear_slice_B >> 4);
+               const bool was_meta_overlap = cmd->state.meta_overlap;
+               cmd->state.meta_overlap = true;
                libagx_copy_uint4(cmd, agx_1d(agx_copy_uint4_threads_x(uint4s)),
                                  AGX_BARRIER_OVERLAP, dst_addr, src_addr,
                                  uint4s);
+               cmd->state.meta_overlap = was_meta_overlap;
                if (vk_command_buffer_has_error(&cmd->vk))
                   return;
                continue;
@@ -13696,6 +13759,30 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
          return;
       }
       gfx = true;
+   } else if (agx_chip_is_agx2(dev->dev.chip)) {
+      if (hk_g17p_block_copy_format(dev, dst_image->vk.format)) {
+         struct hk_meta_save save;
+         const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+         cmd->state.xfer_upload_recording = true;
+         hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         const bool handled = hk_g17p_copy_compressed_buffer_to_image(
+            cmd, dst_image, pCopyBufferToImageInfo);
+         hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         cmd->state.xfer_upload_recording = was_xfer_upload;
+         if (handled)
+            return;
+      } else if (hk_g17p_copy_uncompressed_buffer_to_image_supported(
+                    dev, src_buffer, dst_image, pCopyBufferToImageInfo)) {
+         struct hk_meta_save save;
+         const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+         cmd->state.xfer_upload_recording = true;
+         hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         hk_g17p_copy_uncompressed_buffer_to_image(
+            cmd, src_buffer, dst_image, pCopyBufferToImageInfo);
+         hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         cmd->state.xfer_upload_recording = was_xfer_upload;
+         return;
+      }
    }
    if (gfx && agx_compute_only(&dev->dev)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -13830,10 +13917,16 @@ hk_xfer_copyimagetobuffer2(VkCommandBuffer commandBuffer,
    } else if (hk_g17p_block_copy_format(dev, src_image->vk.format)) {
       /* A compressed Vulkan copy preserves the encoded block bytes.  The
        * common meta path samples and decodes the source, so use the symmetric
-       * raw AIL-addressed path on G17P instead. */
+       * raw AIL-addressed path instead. */
       if (!hk_g17p_copy_compressed_image_to_buffer(
-             cmd, src_image, pCopyImageToBufferInfo))
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+             cmd, src_image, pCopyImageToBufferInfo)) {
+         if (agx_chip_agx3_path(dev->dev.chip))
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
+         else
+            hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta,
+                                          pCopyImageToBufferInfo);
+      }
    } else if (agx_chip_agx3_path(dev->dev.chip) &&
               hk_m5_copy_compressed_r11_image_to_buffer(
                  cmd, src_image, pCopyImageToBufferInfo)) {

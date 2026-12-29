@@ -2701,6 +2701,7 @@ if with_tests and ld_args_gc_sections.length() > 0
         inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
       dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
       link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_dispatch_precomp',
         '-Wl,--wrap=hk_code_alloc',
         '-Wl,--wrap=agx_bo_create',
         '-Wl,--wrap=agx_bo_unreference',

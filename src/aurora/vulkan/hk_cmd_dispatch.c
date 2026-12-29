@@ -1951,6 +1951,45 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
       const bool any_chain =
          chains_cdm || chains_fetch || xfer_chains_cdm || chains_cdm_host;
 
+      /* Pure-buffer global-store transfers followed strictly by compute (and
+       * optionally non-indirect graphics shader) SSBO accesses only need an
+       * AGX2 0x170 mid-stream barrier (dropping PBE/texture/USC cache inval
+       * bits while still ordering global stores to L2/DRAM). Any image/indirect
+       * consumer, graphics-dst stream close, or aliasing upgrades to 0x1ff /
+       * 0xfffff. */
+      bool xfer_ssbo_has_gfx = false;
+      if (!host_barrier && !gfx_open && !fs2cs_stream && !any_chain &&
+          open_cs && open_cs->stats.cmds > 0 &&
+          open_cs->has_unflushed_xfer_write &&
+          open_cs->has_unflushed_xfer_buffer_only &&
+          !open_cs->has_unflushed_xfer_image_write &&
+          !open_cs->has_unflushed_tiled_upload &&
+          !open_cs->has_unflushed_sparse_xfer_dst &&
+          !open_cs->pending_xfer_visibility_flush &&
+          !cmd->state.cs.cdm_stream_has_images && !hk_agx2_cdm_alias_active(dev) &&
+          !cmd->state.as_build_recording && !open_cs->as_build &&
+          !cmd->copy_pending.batch.count && !cmd->tiled_upload_pending.count &&
+          !open_cs->imm_writes.size &&
+          !hk_dependency_has_host_dst_stage(dep) &&
+          !hk_dependency_has_qf_transfer_or_pnext(dep) &&
+          hk_dependency_is_agx2_buf_xfer_to_ssbo(dep, &xfer_ssbo_has_gfx)) {
+         if (open_cs->current != open_cs->strong_flush_end) {
+            if (!cmd->state.cs.cdm_barrier_pending) {
+               cmd->state.cs.cdm_barrier_pending = true;
+               cmd->state.cs.cdm_barrier_full_needed = false;
+               cmd->state.cs.cdm_barrier_war_only = false;
+            } else {
+               cmd->state.cs.cdm_barrier_war_only = false;
+            }
+            if (xfer_ssbo_has_gfx) {
+               open_cs->pending_gfx_visibility_flush = true;
+               open_cs->pending_gfx_vis_images_only = false;
+               hk_sync_note_gfx_chain(open_cs, dep);
+            }
+         }
+         return false;
+      }
+
       /* Defer a TRANSFER_WRITE -> non-TRANSFER upload visibility barrier across
        * subsequent independent uploads in the same AGX2 CDM stream. Full 0x1ff
        * (or 0xfffff when sparse or VA aliasing is active) is materialized
@@ -1960,7 +1999,7 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           open_cs->stats.cmds > 0 && open_cs->has_unflushed_xfer_write &&
           !fs2cs_stream && !cmd->state.as_build_recording &&
           !open_cs->as_build && !cmd->copy_pending.batch.count &&
-          !cmd->tiled_upload_pending.count && !open_cs->imm_writes.size &&
+          !open_cs->imm_writes.size &&
           !hk_dependency_has_host_dst_stage(dep) &&
           !hk_dependency_has_qf_transfer_or_pnext(dep) &&
           hk_dependency_is_deferrable_xfer_visibility(dep)) {
@@ -2001,6 +2040,31 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
          return false;
       }
 
+      /* A barrier whose source scope contains no compute or active transfer
+       * work (e.g. GFX -> GFX, GFX -> COMPUTE, or a closed XFER -> GFX barrier
+       * when this stream has no unflushed transfer writes) does not order
+       * in-flight dispatches of this open AGX2 CDM stream. Skip arming a
+       * spurious mid-stream 0x1ff flush when no images are dirty in this
+       * stream (or no image barriers are present). */
+      if (!host_barrier && !gfx_open && !fs2cs_stream && !any_chain &&
+          !cmd->state.cs.cdm_barrier_pending && open_cs &&
+          open_cs->stats.cmds > 0 && !hk_agx2_cdm_alias_active(dev) &&
+          !cmd->state.as_build_recording &&
+          !open_cs->as_build && !cmd->copy_pending.batch.count &&
+          !cmd->tiled_upload_pending.count && !open_cs->imm_writes.size &&
+          !open_cs->unflushed_avail && !open_cs->has_unflushed_xfer_write &&
+          !open_cs->pending_xfer_visibility_flush &&
+          !open_cs->pending_gfx_visibility_flush &&
+          !hk_dependency_has_host_dst_stage(dep) &&
+          !hk_dependency_has_qf_transfer_or_pnext(dep) &&
+          !(src_kinds & HK_SYNC_COMPUTE) &&
+          (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER)) && dst_kinds &&
+          (!cmd->state.cs.cdm_stream_has_images ||
+           dep->imageMemoryBarrierCount == 0) &&
+          hk_dependency_is_non_cdm_src_only(dep, true, true, true)) {
+         return false;
+      }
+
       const bool exec_only =
          !host_barrier &&
          !(!gfx_open && !fs2cs_stream
@@ -2025,15 +2089,23 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
       } else {
          cmd->state.cs.cdm_barrier_war_only &= war_exec_only;
       }
-      if (gfx_open || host_barrier || any_chain || !open_cs ||
+      bool ssbo_has_gfx_dst = false;
+      const bool agx2_pure_ssbo =
+         !cmd->state.cs.cdm_stream_has_images &&
+         hk_dependency_is_agx2_pure_ssbo_compute_gfx(dep, &ssbo_has_gfx_dst);
+      if (gfx_open || host_barrier || any_chain ||
+          hk_agx2_cdm_alias_active(dev) || !open_cs ||
           open_cs->stats.cmds == 0 ||
           (open_cs->strong_flush_end &&
            open_cs->current == open_cs->strong_flush_end) ||
-          (!war_exec_only &&
-           (cmd->state.cs.cdm_stream_has_images ||
-            !hk_dependency_is_pure_compute_ssbo(dep)))) {
+          (!war_exec_only && !agx2_pure_ssbo)) {
          cmd->state.cs.cdm_barrier_full_needed = true;
          cmd->state.cs.cdm_barrier_war_only = false;
+      } else if (!war_exec_only && ssbo_has_gfx_dst &&
+                 !cmd->state.cs.cdm_barrier_full_needed) {
+         open_cs->pending_gfx_visibility_flush = true;
+         open_cs->pending_gfx_vis_images_only = false;
+         hk_sync_note_gfx_chain(open_cs, dep);
       }
       if (open_cs && (open_cs->pending_gfx_visibility_flush ||
                       open_cs->pending_xfer_visibility_flush)) {
@@ -2329,8 +2401,11 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
       cs->cdm_flush_pending = true;
       if (cs == cs->cmd->current_cs.cs &&
           (cs->cmd->sync.xfer_depth || cs->cmd->state.xfer_upload_recording)) {
-         cs->has_unflushed_xfer_write = true;
-         cs->has_unflushed_xfer_buffer_only = false;
+         hk_cs_note_xfer_write_flags(cs->cmd, cs);
+         if (cs->cmd->state.sparse_xfer_dst_recording) {
+            cs->has_unflushed_sparse_xfer_dst = true;
+            cs->has_unflushed_xfer_buffer_only = false;
+         }
       }
    } else {
       hk_cdm_cache_flush(dev, cs);

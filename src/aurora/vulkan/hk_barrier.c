@@ -1309,6 +1309,160 @@ hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep)
    return hk_dependency_is_coherent_xfer_barrier_ex(dep, 0);
 }
 
+static const VkPipelineStageFlags2 agx2_ssbo_gfx_shader_stages =
+   VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+   VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+   VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+   VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+   VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+   VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+   VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+
+static bool
+agx2_pure_ssbo_compute_gfx_entry_ok(VkPipelineStageFlags2 src_stage,
+                                    VkAccessFlags2 src_access,
+                                    VkPipelineStageFlags2 dst_stage,
+                                    VkAccessFlags2 dst_access,
+                                    bool *has_gfx_dst)
+{
+   const VkAccessFlags2 ssbo_access =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   const VkPipelineStageFlags2 allowed_dst =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | agx2_ssbo_gfx_shader_stages;
+
+   if (src_stage != VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+      return false;
+   if ((dst_stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) == 0 ||
+       (dst_stage & ~allowed_dst) != 0)
+      return false;
+   if (((src_access | dst_access) & ~ssbo_access) != 0)
+      return false;
+   if (dst_stage & agx2_ssbo_gfx_shader_stages)
+      *has_gfx_dst = true;
+   return true;
+}
+
+bool
+hk_dependency_is_agx2_pure_ssbo_compute_gfx(const VkDependencyInfo *dep,
+                                            bool *has_gfx_dst)
+{
+   if (has_gfx_dst)
+      *has_gfx_dst = false;
+   if (!dep || dep->pNext != NULL ||
+       (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0 ||
+       dep->imageMemoryBarrierCount != 0)
+      return false;
+   if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0)
+      return false;
+   if ((dep->memoryBarrierCount && !dep->pMemoryBarriers) ||
+       (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers))
+      return false;
+
+   bool gfx = false;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          !agx2_pure_ssbo_compute_gfx_entry_ok(b->srcStageMask, b->srcAccessMask,
+                                               b->dstStageMask, b->dstAccessMask,
+                                               &gfx))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          !agx2_pure_ssbo_compute_gfx_entry_ok(b->srcStageMask, b->srcAccessMask,
+                                               b->dstStageMask, b->dstAccessMask,
+                                               &gfx))
+         return false;
+   }
+
+   if (has_gfx_dst)
+      *has_gfx_dst = gfx;
+   return true;
+}
+
+static bool
+agx2_buf_xfer_to_ssbo_entry_ok(VkPipelineStageFlags2 src_stage,
+                               VkAccessFlags2 src_access,
+                               VkPipelineStageFlags2 dst_stage,
+                               VkAccessFlags2 dst_access,
+                               bool *has_gfx_dst)
+{
+   const VkPipelineStageFlags2 buf_xfer_src =
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   const VkPipelineStageFlags2 allowed_src =
+      buf_xfer_src | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkAccessFlags2 allowed_src_access =
+      VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+   const VkPipelineStageFlags2 allowed_dst =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | agx2_ssbo_gfx_shader_stages;
+   const VkAccessFlags2 ssbo_access =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+   if ((src_stage & buf_xfer_src) == 0 || (src_stage & ~allowed_src) != 0)
+      return false;
+   if ((src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) == 0 ||
+       (src_access & ~allowed_src_access) != 0)
+      return false;
+   if ((dst_stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) == 0 ||
+       (dst_stage & ~allowed_dst) != 0)
+      return false;
+   if (dst_access == 0 || (dst_access & ~ssbo_access) != 0)
+      return false;
+   if (dst_stage & agx2_ssbo_gfx_shader_stages)
+      *has_gfx_dst = true;
+   return true;
+}
+
+bool
+hk_dependency_is_agx2_buf_xfer_to_ssbo(const VkDependencyInfo *dep,
+                                       bool *has_gfx_dst)
+{
+   if (has_gfx_dst)
+      *has_gfx_dst = false;
+   if (!dep || dep->pNext != NULL ||
+       (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0 ||
+       dep->imageMemoryBarrierCount != 0)
+      return false;
+   if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0)
+      return false;
+   if ((dep->memoryBarrierCount && !dep->pMemoryBarriers) ||
+       (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers))
+      return false;
+
+   bool gfx = false;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          !agx2_buf_xfer_to_ssbo_entry_ok(b->srcStageMask, b->srcAccessMask,
+                                          b->dstStageMask, b->dstAccessMask,
+                                          &gfx))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          !agx2_buf_xfer_to_ssbo_entry_ok(b->srcStageMask, b->srcAccessMask,
+                                          b->dstStageMask, b->dstAccessMask,
+                                          &gfx))
+         return false;
+   }
+
+   if (has_gfx_dst)
+      *has_gfx_dst = gfx;
+   return true;
+}
+
 bool
 hk_dependency_is_xfer_only(const VkDependencyInfo *dep)
 {

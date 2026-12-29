@@ -220,7 +220,7 @@ hk_g17p_compressed_copy_plan(
       memset(plan, 0, sizeof(*plan));
 
    if (!copy || !plan ||
-       !agx_chip_agx3_path(copy->chip) ||
+       !hk_raw_tiled_copy_chip_supported(copy->chip) ||
        hk_g17p_block_format_family(copy->format) ==
           HK_G17P_BLOCK_FORMAT_NONE ||
        !(image_is_source
@@ -397,6 +397,10 @@ hk_g17p_uncompressed_upload_format(VkFormat format)
            block_B == 16);
 }
 
+static bool
+hk_buffer_to_image_copy_supported_impl(
+   const struct hk_g17p_buffer_to_image_copy *copy, bool allow_agx2);
+
 bool
 hk_g17p_uncompressed_buffer_to_image_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
@@ -412,7 +416,7 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
         copy->image_type != VK_IMAGE_TYPE_3D) ||
        copy->plane_count != 1 ||
        copy->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
-       !hk_g17p_buffer_to_image_copy_supported(copy))
+       !hk_buffer_to_image_copy_supported_impl(copy, true))
       return false;
 
    const uint32_t block_B = vk_format_get_blocksize(copy->format);
@@ -491,14 +495,16 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
    return true;
 }
 
-bool
-hk_g17p_buffer_to_image_copy_supported(
-   const struct hk_g17p_buffer_to_image_copy *copy)
+static bool
+hk_buffer_to_image_copy_supported_impl(
+   const struct hk_g17p_buffer_to_image_copy *copy, bool allow_agx2)
 {
    const bool one_dimensional =
       copy && copy->image_type == VK_IMAGE_TYPE_1D;
    const bool volume = copy && copy->image_type == VK_IMAGE_TYPE_3D;
-   if (!copy || !agx_chip_agx3_path(copy->chip) ||
+   if (!copy ||
+       !(allow_agx2 ? hk_raw_tiled_copy_chip_supported(copy->chip)
+                    : agx_chip_agx3_path(copy->chip)) ||
        !hk_g17p_transfer_dst_layout_supported(copy->layout) ||
        (!one_dimensional && copy->image_type != VK_IMAGE_TYPE_2D && !volume) ||
        copy->samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -651,6 +657,13 @@ hk_g17p_buffer_to_image_copy_supported(
 }
 
 bool
+hk_g17p_buffer_to_image_copy_supported(
+   const struct hk_g17p_buffer_to_image_copy *copy)
+{
+   return hk_buffer_to_image_copy_supported_impl(copy, false);
+}
+
+bool
 hk_g17p_image_copy_slice(enum agx_chip chip, VkImageType src_type,
                          VkImageType dst_type, uint32_t src_layers,
                          uint32_t dst_layers, const VkImageCopy2 *region,
@@ -675,7 +688,7 @@ hk_g17p_image_copy_slice(enum agx_chip chip, VkImageType src_type,
    const bool two_d_three_d = (src_1d_or_2d && dst_3d) ||
                               (dst_1d_or_2d && src_3d);
    const bool valid_pair = same_type || one_d_two_d || two_d_three_d;
-   if (!agx_chip_agx3_path(chip) ||
+   if (!hk_raw_tiled_copy_chip_supported(chip) ||
        !region || !out || !valid_types ||
        !valid_pair || src_layers == 0 ||
        src_layers != dst_layers || slice >= src_layers ||
