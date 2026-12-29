@@ -2439,12 +2439,14 @@ hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
 
 /* Complete graphics pipelines without a fragment shader cannot consume user
  * varyings (VAR0..VAR31) and can fix an empty interpolation contract so UVS
- * outputs stay on immediate-index UVSW: every AGX3 path chip (native AGX3,
- * M5, and G18G). */
+ * outputs stay on immediate-index UVSW. Sound on both AGX2 and AGX3: GPL
+ * libraries and shader objects keep state == NULL / partial stages, and
+ * transform feedback is already gated out by hk_pipeline_has_no_fragment_shader. */
 static inline bool
 hk_chip_prune_fragmentless_varyings(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip);
+   (void)chip;
+   return true;
 }
 
 static inline enum agx_robustness_level

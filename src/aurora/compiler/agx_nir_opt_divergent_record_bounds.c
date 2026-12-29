@@ -82,6 +82,7 @@ struct rec_load {
    nir_def *root;
    uint32_t delta;        /* additional byte offset to fold into load base */
    int16_t existing_off;  /* existing memory_byte_offset on load */
+   bool can_fold_byte_offset;
    uint32_t need_span;    /* required bytes from root */
    unsigned purity_epoch;
    unsigned load_idx;
@@ -290,11 +291,64 @@ record_bounds_use(nir_alu_instr *c, const nir_src *use, nir_alu_instr **rem_io,
    return true;
 }
 
+static nir_def *
+unwrap_load_base_ptr(nir_def *ptr)
+{
+   for (unsigned depth = 0; depth < 2; depth++) {
+      nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(ptr, 0));
+      if (s.comp != 0 || s.def->bit_size != 64 || s.def->num_components != 1)
+         break;
+      ptr = s.def;
+      if (!nir_scalar_is_alu(s))
+         break;
+      nir_alu_instr *alu = nir_def_as_alu(s.def);
+      if (alu->op == nir_op_ulea_agx || alu->op == nir_op_ilea_agx) {
+         nir_scalar base = nir_scalar_chase_movs(
+            nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         if (base.comp == 0 && base.def->bit_size == 64 &&
+             base.def->num_components == 1) {
+            ptr = base.def;
+            continue;
+         }
+         break;
+      }
+      if (alu->op == nir_op_iadd) {
+         bool stepped = false;
+         for (unsigned i = 0; i < 2; i++) {
+            nir_scalar rhs = nir_scalar_chase_movs(nir_scalar_resolved(
+               alu->src[i].src.ssa, alu->src[i].swizzle[0]));
+            bool is_offset =
+               nir_scalar_is_const(rhs) ||
+               (nir_scalar_is_alu(rhs) &&
+                (nir_scalar_alu_op(rhs) == nir_op_u2u64 ||
+                 nir_scalar_alu_op(rhs) == nir_op_i2i64));
+            if (!is_offset)
+               continue;
+            nir_scalar lhs = nir_scalar_chase_movs(nir_scalar_resolved(
+               alu->src[1 - i].src.ssa, alu->src[1 - i].swizzle[0]));
+            if (lhs.comp == 0 && lhs.def->bit_size == 64 &&
+                lhs.def->num_components == 1) {
+               ptr = lhs.def;
+               stepped = true;
+               break;
+            }
+         }
+         if (stepped)
+            continue;
+      }
+      break;
+   }
+   return ptr;
+}
+
 static bool
 match_rec_load(nir_intrinsic_instr *load, nir_block *block,
                const unsigned *epoch_by_idx, struct rec_load *out)
 {
-   if (load->intrinsic != nir_intrinsic_load_agx)
+   const bool is_load_agx = load->intrinsic == nir_intrinsic_load_agx;
+   const bool is_load_const_agx =
+      load->intrinsic == nir_intrinsic_load_constant_agx;
+   if (!is_load_agx && !is_load_const_agx)
       return false;
 
    if (load->def.bit_size != 32 || load->def.num_components < 1 ||
@@ -306,29 +360,42 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
       return false;
 
    const unsigned acc = nir_intrinsic_access(load);
-   const unsigned req =
-      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
-   if ((acc & req) != req || (acc & ACCESS_VOLATILE))
-      return false;
+   if (is_load_agx) {
+      const unsigned req =
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+      if ((acc & req) != req || (acc & ACCESS_VOLATILE))
+         return false;
+   } else {
+      if (!(acc & ACCESS_CAN_SPECULATE) || (acc & ACCESS_VOLATILE))
+         return false;
+   }
 
    if (nir_intrinsic_format(load) != PIPE_FORMAT_R32_UINT ||
        nir_intrinsic_sign_extend(load))
       return false;
 
    const uint32_t base = nir_intrinsic_base(load);
-   if ((base & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) != AGX_NIR_MEMORY_INDEX_BYTES)
+   const bool byte_indexed =
+      is_load_agx &&
+      (base & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) == AGX_NIR_MEMORY_INDEX_BYTES;
+   const bool agx2_scaled = !byte_indexed && (base & ~3u) == 0 && (base & 3u) <= 2u;
+   if (!byte_indexed && !agx2_scaled)
       return false;
 
    const int16_t existing_off =
-      (int16_t)(base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+      byte_indexed ? (int16_t)(base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) : 0;
    if (existing_off < 0)
       return false;
 
-   nir_scalar off_sc = nir_scalar_chase_movs(nir_get_scalar(load->src[1].ssa, 0));
-   if (off_sc.comp != 0 || off_sc.def->bit_size != 32 ||
-       off_sc.def->num_components != 1 || nir_def_is_const(off_sc.def))
-      return false;
-   nir_def *off = off_sc.def;
+   nir_def *off = NULL;
+   if (byte_indexed) {
+      nir_scalar off_sc =
+         nir_scalar_chase_movs(nir_get_scalar(load->src[1].ssa, 0));
+      if (off_sc.comp != 0 || off_sc.def->bit_size != 32 ||
+          off_sc.def->num_components != 1 || nir_def_is_const(off_sc.def))
+         return false;
+      off = off_sc.def;
+   }
 
    const unsigned load_idx = load->instr.index;
    const unsigned load_epoch = epoch_by_idx[load_idx];
@@ -391,29 +458,45 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
       return false;
    nir_def *rem_off = rem_off_sc.def;
 
-   nir_def *root = off;
+   nir_def *root = NULL;
+   nir_def *delta_def = NULL;
    uint32_t delta = 0;
    uint32_t need_span = 0;
 
-   if (existing_off == 0) {
-      decompose_add_delta(off, &root, &delta);
-      if (rem_off == off) {
-         /* Unfolded: rem = usub_sat(size, root + delta). */
-         need_span = delta + max_imm_end;
-      } else if (delta > 0 && rem_off == root) {
-         /* Already-folded bounds check: rem = usub_sat(size, root). */
-         need_span = MAX2(max_imm_end, delta + 1u);
+   if (byte_indexed) {
+      root = off;
+      if (existing_off == 0) {
+         decompose_add_delta(off, &root, &delta);
+         delta_def = off;
+         if (rem_off == off) {
+            /* Unfolded: rem = usub_sat(size, root + delta). */
+            need_span = delta + max_imm_end;
+         } else if (delta > 0 && rem_off == root) {
+            /* Already-folded bounds check: rem = usub_sat(size, root). */
+            need_span = MAX2(max_imm_end, delta + 1u);
+         } else {
+            return false;
+         }
       } else {
-         return false;
+         /* Already-folded load_agx(ptr, root) + existing_off: require rem to
+          * check directly against root with imm_end covering existing_off. */
+         if (rem_off != off || max_imm_end <= (uint32_t)existing_off)
+            return false;
+         root = off;
+         delta = 0;
+         need_span = max_imm_end;
       }
    } else {
-      /* Already-folded load_agx(ptr, root) + existing_off: require rem to
-       * check directly against root with imm_end covering existing_off. */
-      if (rem_off != off || max_imm_end <= (uint32_t)existing_off)
+      /* AGX2 element-scaled or unpeeled load_agx / load_constant_agx:
+       * bounds_agx compares imm_end against rem = usub_sat(size, rem_off)
+       * in bytes. We keep the load's address and ACCESS_CAN_SPECULATE intact
+       * and only eliminate bounds_agx on the fast path, so grouping and span
+       * soundness depend solely on rem_off = root + delta. */
+      if (nir_def_is_const(rem_off))
          return false;
-      root = off;
-      delta = 0;
-      need_span = max_imm_end;
+      decompose_add_delta(rem_off, &root, &delta);
+      delta_def = rem_off;
+      need_span = delta + max_imm_end;
    }
 
    if (need_span == 0 || need_span > DIV_REC_MAX_SPAN_BYTES)
@@ -427,8 +510,8 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
    unsigned start_idx = load_idx;
    if (rem->instr.block == block && epoch_by_idx[rem->instr.index] == load_epoch)
       start_idx = MIN2(start_idx, rem->instr.index);
-   if (delta > 0) {
-      nir_instr *add_instr = nir_def_instr(off);
+   if (delta > 0 && delta_def) {
+      nir_instr *add_instr = nir_def_instr(delta_def);
       if (add_instr->block == block &&
           epoch_by_idx[add_instr->index] == load_epoch)
          start_idx = MIN2(start_idx, add_instr->index);
@@ -437,11 +520,13 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
    *out = (struct rec_load){
       .load = load,
       .rem = rem,
-      .ptr = load->src[0].ssa,
+      .ptr = byte_indexed ? load->src[0].ssa
+                          : unwrap_load_base_ptr(load->src[0].ssa),
       .size_sc = size_sc,
       .root = root,
       .delta = delta,
       .existing_off = existing_off,
+      .can_fold_byte_offset = byte_indexed,
       .need_span = need_span,
       .purity_epoch = load_epoch,
       .load_idx = load_idx,
@@ -1063,18 +1148,23 @@ apply_cluster_plan(nir_shader *nir, const struct cluster_plan *plan,
          nir_intrinsic_instr *fast_load =
             nir_instr_as_intrinsic(nir_def_instr((nir_def *)le->data));
 
-         nir_intrinsic_set_access(
-            fast_load, nir_intrinsic_access(fast_load) &
-                          ~(ACCESS_CAN_SPECULATE | ACCESS_ROBUST_PER_COMPONENT));
+         if (rl->can_fold_byte_offset) {
+            nir_intrinsic_set_access(
+               fast_load, nir_intrinsic_access(fast_load) &
+                             ~(ACCESS_CAN_SPECULATE | ACCESS_ROBUST_PER_COMPONENT));
 
-         if (fold_byte_offsets && rl->delta > 0) {
-            const int32_t new_off = (int32_t)rl->existing_off + (int32_t)rl->delta;
-            assert(new_off >= 0 && new_off <= INT16_MAX);
-            const uint32_t base =
-               (nir_intrinsic_base(fast_load) & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) |
-               ((uint32_t)(uint16_t)new_off << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
-            nir_intrinsic_set_base(fast_load, base);
-            nir_src_rewrite(&fast_load->src[1], rec->root);
+            if (fold_byte_offsets && rl->delta > 0) {
+               const int32_t new_off =
+                  (int32_t)rl->existing_off + (int32_t)rl->delta;
+               assert(new_off >= 0 && new_off <= INT16_MAX);
+               const uint32_t base =
+                  (nir_intrinsic_base(fast_load) &
+                   ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) |
+                  ((uint32_t)(uint16_t)new_off
+                   << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+               nir_intrinsic_set_base(fast_load, base);
+               nir_src_rewrite(&fast_load->src[1], rec->root);
+            }
          }
 
          for (unsigned bi = 0; bi < rl->num_bounds; bi++) {

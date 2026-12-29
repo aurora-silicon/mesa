@@ -691,8 +691,8 @@ TEST_F(DivergentRecordBounds, SkipsEnclosingBoundsGuardElse)
 }
 
 /* End-to-end compilation across G15S (AGX3B), G16G (AGX3B), G17S (AGX3C), and
- * G14G (AGX2 negative control) for a 4-bone skinned VS and an AGX_PROFILE_VERTEX
- * 8-bone skinned VS. */
+ * G14G (AGX2, bounds-only without byte-offset folding) for a 4-bone skinned VS
+ * and an AGX_PROFILE_VERTEX 8-bone skinned VS. */
 TEST_F(DivergentRecordBounds, EndToEndCompileAcrossGenerations)
 {
    struct {
@@ -779,6 +779,117 @@ TEST_F(DivergentRecordBounds, EndToEndCompileAcrossGenerations)
 
       struct agx_shader_key key = {};
       agx_device_key_set_target(&key.dev, c.chip);
+      key.dev.soft_fault = true;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.ra_spill_ops, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Verify AGX2 element-scaled (shift 0..2) and unpeeled ulea_agx loads version
+ * divergent multi-record bounds cleanly without emitting AGX3 byte-offset
+ * flags or dropping ACCESS_CAN_SPECULATE, and compile cleanly for G14G. */
+TEST_F(DivergentRecordBounds, AGX2ElementScaledAndUnpeeledLoads)
+{
+   for (unsigned mode = 0; mode < 2; mode++) {
+      SCOPED_TRACE(mode == 0 ? "scaled_shift2" : "unpeeled_ulea");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "agx2_div_records");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(VARYING_SLOT_POS);
+
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *bone_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *bone_size = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *idx_word = nir_load_constant_agx(
+         &b, 1, 32, bone_ptr, nir_imul_imm(&b, vid, 4),
+         .access = ACCESS_CAN_SPECULATE, .base = 0,
+         .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (unsigned k = 0; k < 4; k++) {
+         nir_def *bi = nir_iand_imm(&b, nir_ushr_imm(&b, idx_word, k * 8), 0xff);
+         nir_def *root = nir_imul_imm(&b, bi, 64);
+         for (unsigned r = 0; r < 3; r++) {
+            nir_def *off = r ? nir_iadd_imm(&b, root, 16 * r) : root;
+            nir_def *ld;
+            if (mode == 0) {
+               nir_def *vec4_idx =
+                  r ? nir_iadd_imm(&b, nir_imul_imm(&b, bi, 4), r)
+                    : nir_imul_imm(&b, bi, 4);
+               ld = nir_load_agx(&b, 4, 32, bone_ptr, vec4_idx,
+                                 .access = kRobustReadAccess, .base = 2,
+                                 .format = PIPE_FORMAT_R32_UINT,
+                                 .sign_extend = 0);
+            } else {
+               nir_def *addr = nir_ulea_agx(&b, bone_ptr, off, nir_imm_int(&b, 0));
+               ld = nir_load_agx(&b, 4, 32, addr, nir_imm_int(&b, 0),
+                                 .access = kRobustReadAccess, .base = 0,
+                                 .format = PIPE_FORMAT_R32_UINT,
+                                 .sign_extend = 0);
+            }
+            nir_def *rem = nir_usub_sat(&b, bone_size, off);
+            for (unsigned j = 0; j < 4; j++) {
+               nir_def *v = nir_bounds_agx(&b, nir_channel(&b, ld, j),
+                                           nir_imm_int(&b, 4 * (j + 1)), rem);
+               acc = nir_fadd(&b, acc, v);
+            }
+         }
+      }
+
+      emit_store_uvs_vec4(&b, acc, acc, acc, nir_imm_float(&b, 1.0f), 0);
+      nir_divergence_analysis(b.shader);
+
+      ASSERT_TRUE(agx_nir_opt_divergent_record_bounds(b.shader, false));
+      nir_validate_shader(b.shader, "agx2_div_records");
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_if *nif = NULL;
+      foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+         if (n->type == nir_cf_node_if) {
+            nif = nir_cf_node_as_if(n);
+            break;
+         }
+      }
+      ASSERT_NE(nif, nullptr);
+
+      /* Fast path drops all 48 bounds_agx and never emits AGX3 byte-offset
+       * flags or clears ACCESS_CAN_SPECULATE on AGX2 loads. */
+      unsigned then_bounds = 0, else_bounds = 0;
+      nir_foreach_block_in_cf_node(blk, &nif->cf_node) {
+         bool in_then = blk == nir_if_first_then_block(nif);
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_bounds_agx) {
+               if (in_then)
+                  then_bounds++;
+               else
+                  else_bounds++;
+            } else if (instr->type == nir_instr_type_intrinsic &&
+                       nir_instr_as_intrinsic(instr)->intrinsic ==
+                          nir_intrinsic_load_agx) {
+               nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+               EXPECT_EQ(nir_intrinsic_base(ld) & AGX_NIR_MEMORY_INDEX_BYTES,
+                         0u);
+               EXPECT_EQ(
+                  nir_intrinsic_base(ld) & AGX_NIR_MEMORY_BYTE_OFFSET_MASK, 0u);
+               EXPECT_NE(nir_intrinsic_access(ld) & ACCESS_CAN_SPECULATE, 0u);
+            }
+         }
+      }
+      EXPECT_EQ(then_bounds, 0u);
+      EXPECT_EQ(else_bounds, 48u);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
       key.dev.soft_fault = true;
       key.no_preamble = true;
       key.reserved_preamble = 16;

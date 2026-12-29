@@ -33909,10 +33909,7 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                 enum agx_primitive topology,
                                 uint32_t *alloc_B)
 {
-   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
-   if (!agx_chip_agx3_path(dev->dev.chip) ||
-       cmd->uses_heap ||
+   if (cmd->uses_heap ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
        (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq) ||
        draw->index_buffer_range_B > HK_ROBUST_INDEX_INLINE_MAX_B)
@@ -35434,16 +35431,10 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
                       struct agx_draw draw, enum agx_primitive topology,
                       uint32_t restart_index)
 {
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
-   /* On all AGX3 helper dispatch paths (native AGX3 hk_dispatch_precomp_g17p(),
-    * M5 hk_dispatch_precomp_m5(), and G18G hk_dispatch_precomp()): pre-graphics
-    * batching launches up to 64 repairs in one libagx_draw_robust_index_jobs
-    * dispatch and small bindings use per-command-buffer inline scratch instead
-    * of leasing the geometry heap. AGX2 keeps a launch per draw. */
-   if (!agx_chip_agx3_path(dev->dev.chip))
-      return false;
-
+   /* On both AGX2 and AGX3 helper dispatch paths: pre-graphics batching
+    * launches up to 64 repairs in one libagx_draw_robust_index_jobs dispatch
+    * and small bindings use per-command-buffer inline scratch instead of
+    * leasing the geometry heap. */
    if (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq)
       return false;
 
@@ -42680,7 +42671,7 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
                           uint32_t draw_count, uint32_t stride)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_agx3_path(dev->dev.chip) || draw_count <= 1)
+   if (draw_count <= 1)
       return false;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -42688,7 +42679,12 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
    struct hk_addr_range buf = gfx->index.buffer;
    struct agx_draw first =
       agx_draw_indexed_indirect(buffer, buf.addr, buf.range, 0, 0);
-   hk_g17p_normalize_indirect_draw(cmd, &first);
+   if (agx_chip_agx3_path(dev->dev.chip)) {
+      hk_g17p_normalize_indirect_draw(cmd, &first);
+   } else {
+      first.restart = dyn->ia.primitive_restart_enable;
+      first.index_size = gfx->index.size;
+   }
 
    if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||

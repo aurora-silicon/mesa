@@ -1616,7 +1616,7 @@ fold_standalone_vbo_chunks(const struct vbo_coalesce_item *items, unsigned n,
 
          bool allow = false;
          if (base_versioned) {
-            allow = (fits_byte_off || ctx->rs.level >= AGX_ROBUSTNESS_D3D) &&
+            allow = (fits_byte_off || ctx->rs.level >= AGX_ROBUSTNESS_GL) &&
                     vbo_versioned_fold_fits_budget(
                        items, chunks, total_chunks, k, k_end, ctx, impl, lctx,
                        extra_live_halves, group_first_io);
@@ -1662,11 +1662,12 @@ plan_same_block_vbo_chunks(const struct vbo_coalesce_item *items, unsigned n,
                                         impl, lctx, 0u, NULL);
    }
 
-   if (ctx->rs.level < AGX_ROBUSTNESS_D3D)
+   if (ctx->rs.level < AGX_ROBUSTNESS_GL)
       return 0;
 
    uint32_t covered_slots = 0;
    unsigned total_chunks = 0;
+   nir_intrinsic_instr *group_first = NULL;
    for (unsigned k = 0; k < n && total_chunks < max_chunks;) {
       if (covered[k]) {
          k++;
@@ -1679,21 +1680,40 @@ plan_same_block_vbo_chunks(const struct vbo_coalesce_item *items, unsigned n,
 
       const bool native_fetch = vbo_format_has_native_fetch(items[k].format);
       const bool agx2_soft_fault_wide =
-         !ctx->native_raw && ctx->rs.soft_fault && items[k].size_B > 8u;
+         !ctx->native_raw && ctx->rs.level >= AGX_ROBUSTNESS_D3D &&
+         ctx->rs.soft_fault && items[k].size_B > 8u;
       if ((items[k].offset & 3u) == 0 && (items[k].size_B & 3u) == 0 &&
           !native_fetch && !agx2_soft_fault_wide) {
-         chunks[total_chunks++] = (struct vbo_coalesce_chunk){
-            .start_idx = k,
-            .end_idx = k_end,
-            .off = items[k].offset,
-            .end_B = (uint32_t)items[k].offset + items[k].size_B,
-         };
-         covered_slots |= 1u << items[k].index;
+         bool allow = true;
+         if (ctx->rs.level == AGX_ROBUSTNESS_GL && total_chunks > 0) {
+            if (!group_first)
+               group_first = vbo_chunks_first_intr(items, chunks, total_chunks);
+            allow = vbo_versioned_fold_fits_budget(
+               items, chunks, total_chunks, k, k_end, ctx, impl, lctx, 0u,
+               &group_first);
+         }
+         if (allow) {
+            chunks[total_chunks++] = (struct vbo_coalesce_chunk){
+               .start_idx = k,
+               .end_idx = k_end,
+               .off = items[k].offset,
+               .end_B = (uint32_t)items[k].offset + items[k].size_B,
+            };
+            covered_slots |= 1u << items[k].index;
+         }
       }
       k = k_end + 1;
    }
 
-   if (util_bitcount(covered_slots) < 2)
+   const bool needs_ver =
+      total_chunks > 0 &&
+      vbo_chunks_need_versioned(items, chunks, total_chunks, ctx);
+   const unsigned min_slots =
+      (ctx->rs.level == AGX_ROBUSTNESS_GL && needs_ver &&
+       !ctx->native_raw && !ctx->dynamic_strides)
+         ? 3u
+         : 2u;
+   if (util_bitcount(covered_slots) < min_slots)
       return 0;
 
    return total_chunks;
@@ -2478,7 +2498,7 @@ coalesce_interleaved_vbos_in_region(nir_builder *b, nir_block **region_blocks,
                const bool allow_sb =
                   span_ok &&
                   (acc_versioned
-                      ? ((fits_byte_off || ctx->rs.level >= AGX_ROBUSTNESS_D3D) &&
+                      ? ((fits_byte_off || ctx->rs.level >= AGX_ROBUSTNESS_GL) &&
                          vbo_versioned_fold_fits_budget(
                             g_items, cand, n_acc, g_lo, g_hi, ctx, b->impl,
                             lctx, acc_extra_halves, &acc_first_intr))

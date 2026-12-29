@@ -387,14 +387,15 @@ main(void)
       }
    }
 
-   /* Inline robust-index scratch eligibility on G17P / native AGX3 / M5 / G18G:
-    * odd-size R16_UINT index buffers up to 64 KiB use lazy command-pool scratch
-    * without setting cmd->uses_heap, while larger buffers, point lists,
-    * simultaneous-use CBs, and exhausted CB budgets fall back to the heap. */
+   /* Inline robust-index scratch eligibility across both AGX2 (G13G / G14G)
+    * and AGX3 (G15G / G16G / G17P / G17C / G18G): bounded index buffers up to
+    * 64 KiB use lazy command-pool scratch without setting cmd->uses_heap,
+    * while larger buffers, point lists, simultaneous-use CBs, and exhausted
+    * CB budgets fall back to the geometry heap. */
    {
       static const enum agx_chip inline_chips[] = {
-         AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C,
-         AGX_CHIP_G18G,
+         AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G16G,
+         AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G,
       };
       for (unsigned c = 0; c < ARRAY_SIZE(inline_chips); ++c) {
          init_cmd(&dev, &cmd, inline_chips[c], true);
@@ -404,7 +405,7 @@ main(void)
             struct agx_draw d = agx_draw_indexed_indirect(
                UINT64_C(0x200000000), UINT64_C(0x100000000), odd_ranges[r],
                AGX_INDEX_SIZE_U16, false);
-            if (odd_ranges[r] & 3)
+            if (!agx_chip_agx3_path(inline_chips[c]) || (odd_ranges[r] & 3))
                assert(hk_needs_index_robustness(&cmd, &d, NULL));
             uint32_t alloc_B = 0;
             assert(hk_robust_index_inline_eligible(
@@ -460,17 +461,15 @@ main(void)
          cmd.robust_index_inline_used_B = 0;
       }
 
-      /* Non-AGX3 chips keep the existing geometry-heap path. */
-      init_cmd(&dev, &cmd, AGX_CHIP_G13G, true);
-      struct agx_draw small_odd = agx_draw_indexed_indirect(
-         UINT64_C(0x200000000), UINT64_C(0x100000000), 66,
-         AGX_INDEX_SIZE_U16, false);
-      assert(!hk_robust_index_inline_eligible(
-         &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
-
-      init_cmd(&dev, &cmd, AGX_CHIP_G13G, true);
-      assert(!hk_robust_index_inline_eligible(
-         &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+      /* AGX2 (G14G) zero-range index buffer still folds to the zero page
+       * without needing software index rewrite (not normalized to range 4). */
+      init_cmd(&dev, &cmd, AGX_CHIP_G14G, true);
+      struct agx_draw empty_ib = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 0, AGX_INDEX_SIZE_U16,
+         false);
+      assert(!hk_needs_index_robustness(&cmd, &empty_ib, NULL));
+      assert(empty_ib.index_buffer == AGX_ZERO_PAGE_ADDRESS &&
+             empty_ib.index_buffer_range_B == 4);
    }
 
    /* Verify hk_cdm_end_stream_flush() behavior for pure robust-index pre_gfx
