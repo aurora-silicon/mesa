@@ -361,9 +361,10 @@ main(void)
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G13G));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G14X));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G15P));
-   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G13G));
-   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G14X));
-   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G15P));
+   assert(hk_chip_prune_fragmentless_varyings(AGX_CHIP_G13G));
+   assert(hk_chip_prune_fragmentless_varyings(AGX_CHIP_G14G));
+   assert(hk_chip_prune_fragmentless_varyings(AGX_CHIP_G14X));
+   assert(hk_chip_prune_fragmentless_varyings(AGX_CHIP_G15P));
 
    /* AGX3 path chips (native AGX3, M5, and G18G) and G13G derive border color
     * swizzling from the VkImageView without requiring a sampler component

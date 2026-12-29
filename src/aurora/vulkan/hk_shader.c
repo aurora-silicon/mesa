@@ -1921,11 +1921,12 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
                           sizeof(static_first_provoking_tri_list));
    }
 
-   /* Every AGX3-path chip removes user varyings and omits the default layer
-    * from fragmentless pipelines, and all chips omit the patch index that an
-    * evaluation shader writes for gl_PrimitiveID, so the same
-    * pre-rasterization shader compiles differently for a library. */
-   if ((agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) ||
+   /* Complete fragmentless pipelines remove user varyings (and omit default
+    * layer on AGX3) and omit the patch index that an evaluation shader writes
+    * for gl_PrimitiveID, so the same pre-rasterization shader compiles
+    * differently for a library. */
+   if ((hk_chip_prune_fragmentless_varyings(
+           ((struct hk_physical_device *)device)->dev.chip) ||
         (stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) &&
        !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
       const bool no_fragment_shader = hk_pipeline_has_no_fragment_shader(state);

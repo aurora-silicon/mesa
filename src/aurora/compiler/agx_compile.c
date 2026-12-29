@@ -18555,22 +18555,27 @@ pre_preamble_resumed:
          }
       }
 
-      /* AGX3: let the main program's surviving robust reads of one structure
-       * share their end computation (agx_nir_share_bounds.c). Run after
-       * uniform DMA lowering so DMA still sees the original constant ends it
-       * can drop. Only M5 caps buffer descriptor sizes (at INT32_MAX & ~15u),
-       * so only M5 also shares saturating ends. */
-      if (byte_indices || m5) {
+      /* Let the main program's surviving robust reads of one structure share
+       * their end computation (agx_nir_share_bounds.c). Run after uniform DMA
+       * lowering so DMA still sees the original constant ends it can drop.
+       * Only M5 caps buffer descriptor sizes (at INT32_MAX & ~15u), so only M5
+       * also shares saturating ends. On AGX2, enable bounds-sharing and field-
+       * offset folding for vertex shaders; keep UBO granule zero-page AGX3-only. */
+      const bool share_bounds_vs_agx2 =
+         !(byte_indices || m5) && nir->info.stage == MESA_SHADER_VERTEX;
+      if (byte_indices || m5 || share_bounds_vs_agx2) {
          bool shared = false;
          bool folded = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
          /* Preserve the per-row usub_sat pattern matched later by
-          * AGX_PROFILE_VERTEX guard_full_rows(). */
-         if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
+          * AGX_PROFILE_VERTEX guard_full_rows() on AGX3. */
+         if (share_bounds_vs_agx2 ||
+             agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
             NIR_PASS(folded, nir, agx_nir_fold_field_offsets);
          if (shared || folded) {
             bool dyn_collapsed = false;
-            NIR_PASS(dyn_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
+            if (byte_indices || m5)
+               NIR_PASS(dyn_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_copy_prop);
             if (dyn_collapsed || folded)
@@ -40342,15 +40347,19 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
     * the original constant ends it can drop, while surviving robust record
     * reads share their subtraction. Only AGX3C caps buffer descriptor sizes
     * below UINT32_MAX, so only AGX3C also shares saturating ends. */
-   if (is_agx3 && !form_preamble) {
+   const bool post_share_bounds_vs_agx2 =
+      !is_agx3 && stage == MESA_SHADER_VERTEX;
+   if ((is_agx3 || post_share_bounds_vs_agx2) && !form_preamble) {
       const bool post_dma_m5 =
          key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
       bool shared = false;
       NIR_PASS(shared, nir, agx_nir_share_bounds, post_dma_m5);
-      if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
+      if (post_share_bounds_vs_agx2 ||
+          agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
          NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
       if (shared) {
-         NIR_PASS(_, nir, agx_nir_opt_ubo_granule_zero_page);
+         if (is_agx3)
+            NIR_PASS(_, nir, agx_nir_opt_ubo_granule_zero_page);
          post_opt_progress = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_cse);
@@ -41262,8 +41271,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
     * compute, where hoisting already stops at barriers/stores/ray-queries and
     * sinking stops at scoreboard drains); see
     * agx_nir_opt_sink_loop_sample_uses.c. */
-   if (is_agx3 &&
-       nir->info.stage != MESA_SHADER_FRAGMENT) {
+   if ((is_agx3 && nir->info.stage != MESA_SHADER_FRAGMENT) ||
+       nir->info.stage == MESA_SHADER_VERTEX) {
       NIR_PASS(_, nir, agx_nir_opt_sink_loop_sample_uses);
 
       /* Every control-flow instruction retires the samples in flight, so
@@ -41435,10 +41444,10 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    bool opt_divergent_records = false;
-   if (is_agx3 && !key->is_helper && !nir->info.internal &&
-       !mesa_shader_stage_is_compute(stage)) {
+   if ((is_agx3 || stage == MESA_SHADER_VERTEX) && !key->is_helper &&
+       !nir->info.internal && !mesa_shader_stage_is_compute(stage)) {
       NIR_PASS(opt_divergent_records, nir,
-               agx_nir_opt_divergent_record_bounds, true);
+               agx_nir_opt_divergent_record_bounds, is_agx3);
       if (opt_divergent_records) {
          NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
          NIR_PASS(_, nir, nir_opt_copy_prop);

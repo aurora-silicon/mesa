@@ -4294,6 +4294,174 @@ check_agx2_vbo_coalescing_and_d3d_fold(void)
       CHECK(count_load_constant_agx(b.shader, NULL) == 2);
       ralloc_free(b.shader);
    }
+
+   /* 7. AGX2 GL (Vulkan robustBufferAccess, coalesce_runtime_bounds = true)
+    *    standalone folding into an already-versioned coalesced chunk:
+    *    pos@0 (vec2) + uv@8 (vec2) coalesce into chunk 0 (0..16), and
+    *    col@16 (vec4) folds into the SAME uniform GL versioned `if` with 0
+    *    extra branches, 2 fast loads, and exact in-bounds / OOB / undersized
+    *    buffer results. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_gl_fold_with_chunk");
+      nir_def *pos = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                    .base = 0, .dest_type = nir_type_float32);
+      nir_def *uv = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *col = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                    .base = 2, .dest_type = nir_type_float32);
+      nir_store_global(&b, nir_vec4(&b, nir_channel(&b, pos, 0),
+                                    nir_channel(&b, pos, 1),
+                                    nir_channel(&b, uv, 0),
+                                    nir_channel(&b, uv, 1)),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+      nir_store_global(&b, col, nir_imm_int64(&b, 0x10004000010ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[3] = {
+         {.format = PIPE_FORMAT_R32G32_FLOAT, .stride = 32,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0,
+          .coalesce_runtime_bounds = true},
+         {.format = PIPE_FORMAT_R32G32_FLOAT, .stride = 32,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 8,
+          .coalesce_runtime_bounds = true},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 32,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 16,
+          .coalesce_runtime_bounds = true},
+      };
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_GL,
+         .soft_fault = true,
+      };
+      CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_agx2_gl_fold_with_chunk");
+      CHECK(count_cf_ifs(&b.impl->body) == 1);
+
+      nir_if *nif = find_first_if(b.impl);
+      unsigned tl = 0, tb = 0, el = 0;
+      count_if_branch_loads(nif, &tl, &tb, &el);
+      CHECK(tl == 2 && tb == 1 && el == 3);
+
+      uint32_t mem[8] = {
+         fui(1.0f), fui(2.0f), fui(3.0f), fui(4.0f),
+         fui(5.0f), fui(6.0f), fui(7.0f), fui(8.0f),
+      };
+      /* mode 0: in-bounds; mode 1: OOB vertex index (clamps on uniform GL
+       * fast path -> 2 loads); mode 2: undersized 16B buffer (col@16 goes to
+       * zero page -> takes slow else path -> 3 loads). */
+      const size_t buf_sz = mode == 2 ? 16u : sizeof(mem);
+      uint64_t bases[3];
+      uint32_t clamps[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                             buf_sz, attribs[i].stride,
+                                             attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, mode == 1 ? 3u : 0u,
+                      (const uint8_t *)mem, mem_base, buf_sz, false,
+                      &loads_exec, &oob_faults);
+      CHECK(loads_exec == (mode == 2 ? 3u : 2u));
+      CHECK(oob_faults == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 8. AGX2 GL 3+ standalone same-block attributes (pos@0 vec4 + norm@16 vec4
+    *    + uv@32 vec2) coalesce under ONE shared uniform GL bounds check even
+    *    with soft_fault = true (GL robustness never uses rs_address_fixup). */
+   for (unsigned sf = 0; sf < 2; ++sf) {
+      for (unsigned oob = 0; oob < 2; ++oob) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_gl_3_standalone");
+         nir_def *pos = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                       .base = 0, .dest_type = nir_type_float32);
+         nir_def *nrm = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                       .base = 1, .dest_type = nir_type_float32);
+         nir_def *uv = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                      .base = 2, .dest_type = nir_type_float32);
+         nir_store_global(&b, nir_fadd(&b, pos, nrm),
+                          nir_imm_int64(&b, 0x10004000000ull),
+                          .align_mul = 4, .write_mask = 0xf);
+         nir_store_global(&b, uv, nir_imm_int64(&b, 0x10004000010ull),
+                          .align_mul = 4, .write_mask = 0x3);
+
+         struct agx_velem_key attribs[3] = {
+            {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 40,
+             .has_binding = true, .binding = 0, .has_offset = true, .offset = 0,
+             .coalesce_runtime_bounds = true},
+            {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 40,
+             .has_binding = true, .binding = 0, .has_offset = true, .offset = 16,
+             .coalesce_runtime_bounds = true},
+            {.format = PIPE_FORMAT_R32G32_FLOAT, .stride = 40,
+             .has_binding = true, .binding = 0, .has_offset = true, .offset = 32,
+             .coalesce_runtime_bounds = true},
+         };
+         struct agx_robustness rs = {
+            .level = AGX_ROBUSTNESS_GL,
+            .soft_fault = sf != 0,
+         };
+         CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+         nir_validate_shader(b.shader, "vbo_agx2_gl_3_standalone");
+         CHECK(count_cf_ifs(&b.impl->body) == 1);
+
+         nir_if *nif = find_first_if(b.impl);
+         unsigned tl = 0, tb = 0, el = 0;
+         count_if_branch_loads(nif, &tl, &tb, &el);
+         CHECK(tl == 3 && tb == 1 && el == 3);
+
+         uint32_t mem[10] = {
+            fui(1.0f), fui(2.0f), fui(3.0f), fui(4.0f),
+            fui(10.0f), fui(20.0f), fui(30.0f), fui(40.0f),
+            fui(0.25f), fui(0.75f),
+         };
+         uint64_t bases[3];
+         uint32_t clamps[3];
+         for (unsigned i = 0; i < 3; ++i) {
+            clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                                sizeof(mem), attribs[i].stride,
+                                                attribs[i].offset, &bases[i]);
+         }
+         unsigned loads_exec = 0, oob_faults = 0;
+         eval_vbo_shader(b.shader, bases, clamps, NULL, oob ? 4u : 0u,
+                         (const uint8_t *)mem, mem_base, sizeof(mem), false,
+                         &loads_exec, &oob_faults);
+         CHECK(loads_exec == 3u);
+         CHECK(oob_faults == 0);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 9. AGX2 GL 2 standalone static-stride attributes stay branchless so we do
+    *    not trade 3 CF instructions to save a single clamp. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_gl_2_standalone_skip");
+      nir_def *a0 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_float32);
+      nir_def *a1 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_store_global(&b, nir_fadd(&b, a0, a1),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[2] = {
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 32,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0,
+          .coalesce_runtime_bounds = true},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 32,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 16,
+          .coalesce_runtime_bounds = true},
+      };
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_GL,
+         .soft_fault = true,
+      };
+      CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_agx2_gl_2_standalone_skip");
+      CHECK(count_cf_ifs(&b.impl->body) == 0);
+      ralloc_free(b.shader);
+   }
 }
 
 /* The versioned fetch of a coalesced group adds a branch to the VS prolog.
