@@ -315,6 +315,28 @@ hk_dev_zls_precise(const struct agx_device *dev)
           hk_dev_has_partial_zls_store(dev);
 }
 
+/* Per-queue multi-render fence tracking without single-fence clobbering
+ * across overlapping 3D renders (mapped 1:1 from
+ * DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP). */
+static inline bool
+hk_dev_has_multi_render_overlap(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP) != 0;
+}
+
+/* Unconditional end-of-pass 3D->3D serialization fallback:
+ * AGX3 (G15/G16/G17/G18) schedules independent render passes concurrently by
+ * default. On AGX2 (Tier 3 G13/G14), lift the end-of-pass GFX->GFX_FRAG
+ * barrier strictly when the kernel advertises
+ * DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP, preserving the safe 3D->3D
+ * serialization fallback on older unfixed Tier 3 / legacy kernels. */
+static inline bool
+hk_dev_serialize_render_passes(const struct agx_device *dev)
+{
+   return !agx_chip_agx3_path(dev->chip) &&
+          !hk_dev_has_multi_render_overlap(dev);
+}
+
 /* Bitmask classifying samplers that require software custom-border emulation
  * inside a descriptor set, layout, or descriptor buffer:
  * - HK_BORDER_SAMPLER_CUSTOM: unconditional custom border (non-native RGBA,

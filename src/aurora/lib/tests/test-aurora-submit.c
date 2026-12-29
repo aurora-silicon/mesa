@@ -4786,6 +4786,173 @@ test_partial_zls_store_feature(void)
    }
 }
 
+static void
+test_multi_render_overlap_feature(void)
+{
+   static_assert(DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP == (1ULL << 34),
+                 "DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP must remain 64-bit bit 34");
+   static_assert(DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP == (1ULL << 63),
+                 "DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP must remain 64-bit bit 63");
+   static_assert((DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP &
+                  (DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS |
+                   DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE)) == 0,
+                 "DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP must not collide with bits 61/62");
+
+   const struct {
+      uint32_t gpu_gen;
+      uint32_t gpu_var;
+      uint32_t hal_gen;
+      uint32_t sched_tier;
+   } tiers[] = {
+      {13, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {14, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {14, 'S', 100, DRM_AURORA_TIER_CLASSIC},
+      {15, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {16, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {17, 'P', 200, DRM_AURORA_TIER_SKSM_HAL200},
+      {17, 'S', 300, DRM_AURORA_TIER_SKSM_HAL300},
+      {18, 'G', 400, DRM_AURORA_TIER_SKSM_HAL300},
+   };
+
+   const struct {
+      uint64_t feat_compat;
+      bool expect_multi_render;
+      bool expect_partial_zls;
+      bool expect_compute_ta;
+   } masks[] = {
+      {0, false, false, false},
+      /* 32-bit truncated alias of bit 34 (34 & 31 == 2) must NOT set bit 63. */
+      {1ULL << 2, false, false, false},
+      /* Bits 32/33 alone must NOT set bit 63. */
+      {DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS | DRM_AURORA_FEAT_PARTIAL_ZLS_STORE,
+       false, true, true},
+      /* Bit 34 alone must set bit 63 without touching bits 61/62. */
+      {DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP, true, false, false},
+      /* All three high 64-bit feat_compat bits propagate independently. */
+      {DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS | DRM_AURORA_FEAT_PARTIAL_ZLS_STORE |
+          DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP,
+       true, true, true},
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(tiers); ++t) {
+      for (unsigned m_idx = 0; m_idx < ARRAY_SIZE(masks); ++m_idx) {
+         struct agx_device dev;
+         struct drm_aurora_queue_progress progress;
+         uint8_t ring_buf[TEST_RING_BYTES];
+         struct mock_kick_ctx m;
+         setup_device_and_queue(&dev, &progress, ring_buf, &m);
+         m.info.size = sizeof(m.info);
+         m.info.gpu_generation = tiers[t].gpu_gen;
+         m.info.gpu_variant = tiers[t].gpu_var;
+         m.info.hal_generation = tiers[t].hal_gen;
+         m.info.sched_tier = tiers[t].sched_tier;
+         m.info.feat_compat = masks[m_idx].feat_compat;
+
+         struct drm_asahi_params_global params;
+         assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+                sizeof(params));
+         assert(!!(params.features & DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP) ==
+                masks[m_idx].expect_multi_render);
+         assert(!!(params.features & DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE) ==
+                masks[m_idx].expect_partial_zls);
+         assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS) ==
+                masks[m_idx].expect_compute_ta);
+         teardown_device_and_queue(&dev);
+      }
+   }
+
+   /* Tier 3 G14G submission with EXACT_RENDER_PRIOR | PARTIAL_ZLS_STORE |
+    * MULTI_RENDER_OVERLAP: two independent renders emit frag_prior_render == 0
+    * (3D||3D overlap) and ta_prior_render == 0, while a fragment-barriered
+    * render emits ta_prior_render == 0 and frag_prior_render == 1. */
+   {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      static struct cmd_stream cs;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.gpu_generation = 14;
+      dev.aurora_v2->info.gpu_variant = 'G';
+      dev.aurora_v2->info.hal_generation = 100;
+      dev.aurora_v2->info.sched_tier = DRM_AURORA_TIER_CLASSIC;
+      dev.aurora_v2->info.feat_compat =
+         DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+         DRM_AURORA_FEAT_PARTIAL_ZLS_STORE |
+         DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP;
+
+      memset(&cs, 0, sizeof(cs));
+      struct drm_asahi_cmd_render r0 = {
+         .vdm_ctrl_stream_base = 0x20000ull,
+         .width_px = 128,
+         .height_px = 128,
+         .layers = 1,
+         .samples = 1,
+      };
+      struct drm_asahi_cmd_render r1 = {
+         .vdm_ctrl_stream_base = 0x20100ull,
+         .width_px = 128,
+         .height_px = 128,
+         .layers = 1,
+         .samples = 1,
+      };
+      struct drm_asahi_cmd_render r2 = {
+         .flags = DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+         .vdm_ctrl_stream_base = 0x20200ull,
+         .width_px = 128,
+         .height_px = 128,
+         .layers = 1,
+         .samples = 1,
+      };
+      struct drm_asahi_cmd_header h0 = {
+         .cmd_type = DRM_ASAHI_CMD_RENDER,
+         .size = sizeof(r0),
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      struct drm_asahi_cmd_header h1 = {
+         .cmd_type = DRM_ASAHI_CMD_RENDER,
+         .size = sizeof(r1),
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      struct drm_asahi_cmd_header h2 = {
+         .cmd_type = DRM_ASAHI_CMD_RENDER,
+         .size = sizeof(r2),
+         .vdm_barrier = 2,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      memcpy(cs.buf + cs.size, &h0, sizeof(h0));
+      cs.size += sizeof(h0);
+      memcpy(cs.buf + cs.size, &r0, sizeof(r0));
+      cs.size += sizeof(r0);
+      memcpy(cs.buf + cs.size, &h1, sizeof(h1));
+      cs.size += sizeof(h1);
+      memcpy(cs.buf + cs.size, &r1, sizeof(r1));
+      cs.size += sizeof(r1);
+      memcpy(cs.buf + cs.size, &h2, sizeof(h2));
+      cs.size += sizeof(h2);
+      memcpy(cs.buf + cs.size, &r2, sizeof(r2));
+      cs.size += sizeof(r2);
+
+      assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 3);
+
+      uint32_t off = 0;
+      struct drm_aurora_pkt_render pr[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         struct drm_aurora_pkt_hdr hdr;
+         memcpy(&hdr, ring_buf + off, sizeof(hdr));
+         assert(hdr.type == DRM_AURORA_PKT_RENDER);
+         memcpy(&pr[i], ring_buf + off + sizeof(hdr), sizeof(pr[i]));
+         off += hdr.size_bytes;
+      }
+      assert(pr[0].ta_prior_render == 0 && pr[0].frag_prior_render == 0);
+      assert(pr[1].ta_prior_render == 0 && pr[1].frag_prior_render == 0);
+      assert(pr[2].ta_prior_render == 0 && pr[2].frag_prior_render == 1);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -4846,6 +5013,7 @@ main(void)
    test_bo_bind_multichunk_partial_failure();
    test_compute_ta_barriers();
    test_partial_zls_store_feature();
+   test_multi_render_overlap_feature();
    printf("ok\n");
    return 0;
 }

@@ -400,6 +400,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS;
    if (info.feat_compat & DRM_AURORA_FEAT_PARTIAL_ZLS_STORE)
       f |= DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE;
+   if (info.feat_compat & DRM_AURORA_FEAT_MULTI_RENDER_OVERLAP)
+      f |= DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP;
    p->features = f;
 
    return sizeof(*p);

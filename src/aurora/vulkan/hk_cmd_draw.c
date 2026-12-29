@@ -15767,17 +15767,18 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       perf_debug(cmd, "Folded zero-draw MSAA resolve render pass into render pass EOT");
    }
 
-   /* Classic upstream submits each render after its predecessor. In
-    * particular, coherent advanced blending in a later render pass must
-    * load the earlier pass's stored colour without an application barrier.
-    * The native dependency tracker otherwise permits full-tile passes to
-    * overlap. Retain fragment/attachment pass ordering on AGX2 (including
-    * across command buffers/submissions through the tracker's prior
-    * requirements) while leaving pre-rasterization (tiling) free to overlap
-    * under queue->sync.stage_overlap when no explicit vertex dependency
-    * exists. M5 and G18G schedule their render passes like native AGX3. */
-   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_agx3_path(chip))
+   /* Classic upstream and pre-fix Tier 3 kernels serialize each render pass
+    * after its predecessor (older Tier 3 kernels held only a single render
+    * fence per queue). Retain the safe fragment/attachment pass ordering
+    * barrier on AGX2 whenever the kernel does not advertise
+    * DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP, while leaving pre-rasterization
+    * (tiling) free to overlap under queue->sync.stage_overlap when no explicit
+    * vertex dependency exists. When DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP is
+    * present (and always on AGX3 / M5 / G18G), independent render passes
+    * overlap (3D||3D) while same-attachment LOAD_OP_LOAD / partial-tile passes
+    * and explicit barriers remain ordered by hk_sync. */
+   const struct agx_device *agx_dev = &hk_cmd_buffer_device(cmd)->dev;
+   if (hk_dev_serialize_render_passes(agx_dev))
       hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
    if (unlikely(cmd->state.evicted_carry_clear_count))

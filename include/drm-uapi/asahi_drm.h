@@ -702,6 +702,17 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE ((1ULL) << 62)
 
+/*
+ * DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP: the kernel guarantees per-queue
+ * multi-render fence tracking without single-fence clobbering across
+ * overlapping 3D renders and resolves exact prior-distance counts across all
+ * admitted prior ranges. Userspace may lift its AGX2 3D->3D render-pass
+ * serialization fallback and allow independent 3D||3D render overlap with
+ * exact frag_prior_render. A feature bit like those of enum drm_asahi_feature,
+ * defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_MULTI_RENDER_OVERLAP ((1ULL) << 63)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3
