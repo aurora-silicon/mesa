@@ -23,11 +23,11 @@ hk_pass_merge_supported(enum agx_chip chip)
 /* Whether consecutive 2x/4x MSAA render-pass instances may continue in one
  * render stream.
  *
- * HAL200 (G16G, G17P), HAL300/M5 (G17G, G17S, G17C), and G18G (M6) share the
- * partial-render per-sample store/reload programs required by render-pass
- * continuation. On chips whose hardware multisample background reload drops
- * sample bytes above AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE on
- * uncovered tiles (agx_chip_uncovered_tile_ms_reload_defect), wide
+ * AGX2 (G13/G14), HAL200 (G15/G16/G17P), HAL300/M5 (G17G, G17S, G17C), and
+ * G18G (M6) share the partial-render per-sample store/reload programs required
+ * by render-pass continuation. On chips whose hardware multisample background
+ * reload drops sample bytes above AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE
+ * on uncovered tiles (agx_chip_uncovered_tile_ms_reload_defect), wide
  * multisample tilebuffers stay unmerged so a continuation split or partial
  * render never reloads wide samples through bg.partial.
  */
@@ -37,7 +37,7 @@ hk_msaa_pass_merge_supported(enum agx_chip chip, uint32_t chip_id,
 {
    if (samples != 2 && samples != 4)
       return false;
-   if (!agx_chip_agx3_path(chip))
+   if (!agx_chip_agx3_path(chip) && !agx_chip_is_agx2(chip))
       return false;
    if (sample_size_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE &&
        agx_chip_uncovered_tile_ms_reload_defect(chip, chip_id, samples))

@@ -450,7 +450,16 @@ test_set_guards_events_duplicates_and_sparse(void)
    hk_zclear_resolve_mode(&f.dev, ok, 2, true);
    assert(!pass.zclear.depth.start_from_value);
 
-   /* Enabled on all AGX3 path chips (native AGX3, M5, and G18G); AGX2 stays disabled. */
+   /* Enabled on all admitted AGX2 and AGX3 path chips; unadmitted chips stay
+    * disabled. */
+   f.dev.dev.chip = AGX_CHIP_G13G;
+   assert(hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G13X;
+   assert(hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G14G;
+   assert(hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G14X;
+   assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G15G;
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G15S;
@@ -459,8 +468,6 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17P;
    assert(hk_zclear_device_enabled(&f.dev));
-   f.dev.dev.chip = AGX_CHIP_G13G;
-   assert(!hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17G;
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17S;
@@ -471,6 +478,8 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G18G;
    assert(hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_UNKNOWN;
+   assert(!hk_zclear_device_enabled(&f.dev));
 
    /* Mid-recording deferred-clear flushes stay excluded from hk_zclear_set(),
     * while flushes at vkEndCommandBuffer() (deferred_clear_flushing_at_end)
@@ -1211,6 +1220,140 @@ test_general_sync_chains_and_inpass_barrier(void)
    assert(!hk_zclear_stream_starts_depth(&p1));
 }
 
+static void
+test_agx2_depth_stencil_elision_and_invalidation(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+   f.dev.dev.chip = AGX_CHIP_G14G;
+   assert(hk_zclear_device_enabled(&f.dev));
+
+   /* Compressed D32_SFLOAT depth + S8 stencil on AGX2 (G14G): a fast clear in
+    * cb0 lets cb1's full-area LOAD pass start directly from isp_bgobjdepth /
+    * isp_bgobjvals without reloading DRAM, while shader memory writes drop it
+    * when the depth layer is not hidden. */
+   struct hk_image ds_img;
+   struct hk_image_view ds_view;
+   memset(&ds_img, 0, sizeof(ds_img));
+   memset(&ds_view, 0, sizeof(ds_view));
+   ds_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   ds_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   ds_img.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   ds_img.vk.extent = (VkExtent3D){1920, 1080, 1};
+   ds_img.vk.mip_levels = 1;
+   ds_img.vk.array_layers = 1;
+   ds_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   ds_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   ds_img.vk.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT;
+   ds_img.plane_count = 2;
+   ds_img.planes[0].mem = &f.mem;
+   ds_img.planes[0].addr = f.mem_va.addr;
+   ds_img.planes[0].bo_offset_B = 0;
+   ds_img.planes[0].layout = (struct ail_layout){
+      .width_px = 1920,
+      .height_px = 1080,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+   };
+   ail_make_miptree(&ds_img.planes[0].layout);
+   ds_img.planes[1].mem = &f.mem;
+   ds_img.planes[1].addr = f.mem_va.addr + UINT64_C(0x2000000);
+   ds_img.planes[1].bo_offset_B = UINT64_C(0x2000000);
+   ds_img.planes[1].layout = (struct ail_layout){
+      .width_px = 1920,
+      .height_px = 1080,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_S8_UINT,
+   };
+   ail_make_miptree(&ds_img.planes[1].layout);
+
+   ds_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   ds_view.vk.image = &ds_img.vk;
+   ds_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+   ds_view.vk.format = ds_img.vk.format;
+   ds_view.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   ds_view.vk.base_mip_level = 0;
+   ds_view.vk.level_count = 1;
+   ds_view.vk.base_array_layer = 0;
+   ds_view.vk.layer_count = 1;
+
+   struct hk_cmd_buffer cb0, cb1;
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+
+   const VkClearDepthStencilValue clear_ds = {.depth = 1.0f, .stencil = 0x5au};
+   hk_zclear_note_clear_aspect(&cb0, &ds_img,
+                               VK_IMAGE_ASPECT_DEPTH_BIT |
+                                  VK_IMAGE_ASPECT_STENCIL_BIT,
+                               0, 1, &clear_ds, false);
+   assert(cb0.zclear.layer_count == 2);
+
+   VkRenderingAttachmentInfo z_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&ds_view),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingAttachmentInfo s_att = z_att;
+   VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {1920, 1080}},
+      .layerCount = 1,
+      .pDepthAttachment = &z_att,
+      .pStencilAttachment = &s_att,
+   };
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.depth.use == HK_ZCLEAR_USE_ENTRY);
+   assert(cb1.zclear.pending.stencil.use == HK_ZCLEAR_USE_ENTRY);
+
+   struct hk_cs pass = {0};
+   pass.cmd = &cb1;
+   pass.type = HK_CS_VDM;
+   pass.g17p_pass_begins = true;
+   pass.g17p_pass_ends = true;
+   pass.tib.nr_samples = 1;
+   pass.cr.depth.buffer = ds_img.planes[0].addr;
+   pass.cr.depth.meta =
+      ds_img.planes[0].addr + ds_img.planes[0].layout.metadata_offset_B;
+   pass.cr.stencil.buffer = ds_img.planes[1].addr;
+   pass.cr.stencil.meta =
+      ds_img.planes[1].addr + ds_img.planes[1].layout.metadata_offset_B;
+   pass.zclear = cb1.zclear.pending;
+   cb1.zclear.has_passes = true;
+   cb1.zclear.pending = (struct hk_zclear_pass){0};
+   list_addtail(&pass.node, &cb1.control_streams);
+
+   struct vk_command_buffer *sub[2] = {&cb0.vk, &cb1.vk};
+   hk_zclear_resolve(&f.dev, sub, 2, true);
+   assert(hk_zclear_stream_starts_depth(&pass));
+   assert(hk_zclear_stream_starts_stencil(&pass));
+   assert(pass.zclear.depth.value == 0x3f800000u);
+   assert(pass.zclear.stencil.value == 0x5au);
+
+   /* Attachment-only depth/stencil survives shader-only storage writes, while
+    * an all-shader write (e.g. XFB/mesh/tess/geom) invalidates tracked layers
+    * on AGX2 just as on AGX3. */
+   hk_zclear_write_shader(&cb0);
+   hk_zclear_resolve(&f.dev, sub, 2, true);
+   assert(hk_zclear_stream_starts_depth(&pass));
+   assert(hk_zclear_stream_starts_stencil(&pass));
+
+   hk_zclear_write_all(&cb0, HK_ZCLEAR_STAT_ALL_SHADER);
+   hk_zclear_resolve(&f.dev, sub, 2, true);
+   assert(!hk_zclear_stream_starts_depth(&pass));
+   assert(!hk_zclear_stream_starts_stencil(&pass));
+}
+
 int
 main(void)
 {
@@ -1223,6 +1366,7 @@ main(void)
    test_split_depth_stencil_and_uncompressed();
    test_cross_cb_layout_hidden_and_guards();
    test_general_sync_chains_and_inpass_barrier();
+   test_agx2_depth_stencil_elision_and_invalidation();
    printf("test-hk-zclear: PASS\n");
    return 0;
 }
