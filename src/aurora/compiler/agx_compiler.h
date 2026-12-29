@@ -2557,6 +2557,7 @@ bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);
+bool agx_nir_pair_preamble_stores(nir_shader *nir);
 bool agx_should_place_preamble_bases_low(const nir_shader *nir,
                                          const struct agx_shader_key *key,
                                          bool form_preamble,

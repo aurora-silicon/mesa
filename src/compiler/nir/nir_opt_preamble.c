@@ -1919,7 +1919,8 @@ instr_is_buffer_descriptor_load(const nir_instr *instr)
       return false;
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    return nir_intrinsic_has_access(intr) &&
-          (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX);
+          (nir_intrinsic_access(intr) &
+           (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_BUFFER_BINDING_AGX));
 }
 
 static bool
@@ -1995,7 +1996,8 @@ candidate_protected_from_eviction(const nir_def *def)
        intr->intrinsic == nir_intrinsic_bindless_sampler_agx)
       return true;
    return nir_intrinsic_has_access(intr) &&
-          (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX);
+          (nir_intrinsic_access(intr) &
+           (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_BUFFER_BINDING_AGX));
 }
 
 struct evicted_dep_ctx {
@@ -2170,8 +2172,13 @@ promote_saturated_ancestors(opt_preamble_ctx *ctx, nir_function_impl *impl,
          /* Do not cut right below an un-hoisted memory/descriptor load by
           * promoting a pure address/index ALU whose only staying consumers are
           * memory loads: the load still executes in main and shortening its
-          * address chain can hurt downstream rematerialization heuristics. */
-         if (instr->type == nir_instr_type_alu &&
+          * address chain can hurt downstream rematerialization heuristics.
+          * Drivers may opt in specific 64-bit buffer base packs via
+          * promote_saturated_addr_cb (e.g. AGX2 granule-muxed base pointers). */
+         const bool promote_addr =
+            options->promote_saturated_addr_cb &&
+            options->promote_saturated_addr_cb(instr, options->cb_data);
+         if (!promote_addr && instr->type == nir_instr_type_alu &&
              all_staying_uses_feed_only_mem_loads(ctx, def, 0))
             continue;
 
@@ -2350,11 +2357,15 @@ promote_saturated_ancestors(opt_preamble_ctx *ctx, nir_function_impl *impl,
       if (true_saved <= 0.0f || true_benefit <= 0.0f)
          continue;
 
-      /* Only evict existing preamble slots to promote a uniform if/else phi
-       * that eliminates a uniform control-flow diamond (and its loads) from
-       * main. Never evict slots for standalone loads or ALU ops. */
+      /* Evict existing preamble slots to promote a uniform if/else phi that
+       * eliminates a uniform control-flow diamond from main, or a driver-opted
+       * 64-bit buffer base pack whose spilled memory loads stay in main.
+       * Never evict slots for standalone loads or generic ALU ops. */
       const nir_instr *pi = nir_def_instr(p.def);
-      if (pi->type != nir_instr_type_phi)
+      const bool is_promoted_addr =
+         options->promote_saturated_addr_cb &&
+         options->promote_saturated_addr_cb(pi, options->cb_data);
+      if (pi->type != nir_instr_type_phi && !is_promoted_addr)
          continue;
 
       const float true_density = true_saved / p.eff_size;

@@ -17429,6 +17429,24 @@ agx_lower_fminmax_with_fp_ctrl(nir_shader *nir, bool signed_zero_select,
    return progress;
 }
 
+static bool
+agx_fold_unpack_pack_64_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_unpack_64_2x32_split_x &&
+       alu->op != nir_op_unpack_64_2x32_split_y)
+      return false;
+
+   nir_alu_instr *pack = nir_def_as_alu_or_null(alu->src[0].src.ssa);
+   if (!pack || pack->op != nir_op_pack_64_2x32_split)
+      return false;
+
+   const unsigned comp = alu->op == nir_op_unpack_64_2x32_split_y ? 1u : 0u;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *rep = nir_mov_alu(b, pack->src[comp], 1);
+   nir_def_replace(&alu->def, rep);
+   return true;
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool discard_word, bool m5,
@@ -18474,6 +18492,32 @@ pre_preamble_resumed:
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
+      }
+
+      /* On AGX2 without soft-fault, collapse 64-byte UBO granule bounds_agx
+       * groups into zero-page pointer muxes before preamble formation. Without
+       * soft-fault, raw bounds_agx UBO loads cannot be speculated into
+       * @preamble; collapsing them here makes hoisted UBO vector loads
+       * speculatable and exposes the granule-muxed pack_64_2x32_split base
+       * pointers to preamble hoisting and <256 low-uniform placement when UBO
+       * loads spill to main. With soft-fault enabled, UBO loads are already
+       * speculatable, so preserving scalar bounds_agx lets preamble selection
+       * trim individual components under saturation before the post-preamble
+       * granule collapse runs. */
+      if (!byte_indices && !m5 && !g18_scans && !soft_fault) {
+         bool pre_collapsed = false;
+         NIR_PASS(pre_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
+         if (pre_collapsed) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_lower_int64);
+            NIR_PASS(_, nir, nir_shader_alu_pass, agx_fold_unpack_pack_64_instr,
+                     nir_metadata_control_flow, NULL);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
       }
 
       bool preamble_over_480 = false;
@@ -32045,7 +32089,7 @@ agx_should_place_preamble_bases_low(const nir_shader *nir,
                                     const struct agx_shader_key *key,
                                     bool form_preamble, unsigned push_count)
 {
-   return form_preamble && nir->info.stage == MESA_SHADER_COMPUTE &&
+   return form_preamble &&
           key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
           push_count > key->reserved_preamble;
 }
@@ -40809,6 +40853,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_bases_low,
                   key->reserved_preamble, push_count, &push_count);
          info->push_count = push_count;
+      }
+      bool paired_stores = false;
+      NIR_PASS(paired_stores, nir, agx_nir_pair_preamble_stores);
+      if (paired_stores) {
+         post_opt_progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
       }
    }
 
