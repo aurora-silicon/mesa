@@ -510,6 +510,40 @@ main(void)
       assert(hk_dev_has_g18_partial_depth_store(&g18_new));
       assert(!hk_dev_has_g18_partial_depth_store(&g17g_bit));
    }
+
+   /* Generic partial-render ZLS store preservation (DRM_AURORA_FEAT_PARTIAL_ZLS_STORE
+    * -> DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE, bit 62) enables zls_precise strictly
+    * from the kernel UAPI bit across all chips (including Tier 3 G13/G14) with no
+    * chip-ID gating and no 32-bit bit-aliasing. */
+   static_assert(DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE == (1ULL << 62),
+                 "DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE matches kernel UAPI");
+   {
+      const enum agx_chip zls_chips[] = {
+         AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
+         AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G18G,
+      };
+      const uint64_t decoy_bits =
+         (1ULL << 30) | (1ULL << 33) | DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS;
+      for (unsigned i = 0; i < ARRAY_SIZE(zls_chips); ++i) {
+         struct agx_device off = {
+            .chip = zls_chips[i],
+            .params.features = 0,
+         };
+         struct agx_device decoy = {
+            .chip = zls_chips[i],
+            .params.features = decoy_bits,
+         };
+         struct agx_device on = {
+            .chip = zls_chips[i],
+            .params.features = DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE,
+         };
+         assert(!hk_dev_has_partial_zls_store(&off));
+         assert(!hk_dev_has_partial_zls_store(&decoy));
+         assert(hk_dev_has_partial_zls_store(&on));
+         assert(hk_dev_zls_precise(&off) == agx_chip_agx3bc_path(zls_chips[i]));
+         assert(hk_dev_zls_precise(&on));
+      }
+   }
    {
 
       const enum pipe_format mixed_565[3] = {

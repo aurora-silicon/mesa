@@ -292,6 +292,29 @@ hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE) != 0;
 }
 
+/* Precise final depth/stencil store elision (zls_precise) is safe on any
+ * kernel advertising DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE (mapped 1:1 from
+ * DRM_AURORA_FEAT_PARTIAL_ZLS_STORE), which guarantees firmware partial
+ * renders preserve attached depth and stencil planes across TVB overflow even
+ * when the render packet clears Z_STORE/S_STORE or Z_LOAD/S_LOAD. */
+static inline bool
+hk_dev_has_partial_zls_store(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE) != 0;
+}
+
+/* Precise final depth/stencil store elision (zls_precise): enabled on any
+ * kernel advertising DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE (including Tier 3
+ * G13/G14, Classic G15/G16, and SKSM), as well as legacy kernels on native
+ * AGX3 / M5 or G18G with DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE. */
+static inline bool
+hk_dev_zls_precise(const struct agx_device *dev)
+{
+   return agx_chip_agx3bc_path(dev->chip) ||
+          hk_dev_has_g18_partial_depth_store(dev) ||
+          hk_dev_has_partial_zls_store(dev);
+}
+
 /* Bitmask classifying samplers that require software custom-border emulation
  * inside a descriptor set, layout, or descriptor buffer:
  * - HK_BORDER_SAMPLER_CUSTOM: unconditional custom border (non-native RGBA,

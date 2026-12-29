@@ -4395,14 +4395,15 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  *    stores per storeOp/resolve.
  *
  * Suspending passes keep the forced store (a later command buffer reloads).
- * Firmware partial renders (TVB overflow) are unaffected on native AGX3 / M5:
- * the G17/M5 kernel derives their ZLS word with both load and store forced
- * (g17_uapi.rs partial_depth_flags). On G18G, kernels advertising
- * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE force depth store bit 19 on
- * partial stores (and depth load bit 15 on partial loads) just like stencil;
- * older G18 kernels copy p.depth_flags verbatim for depth, so zls_precise
- * stays gated on agx_chip_agx3bc_path() ||
- * hk_dev_has_g18_partial_depth_store(). Stencil follows the same
+ * Firmware partial renders (TVB overflow) are unaffected wherever the kernel
+ * advertises DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE (mapped from
+ * DRM_AURORA_FEAT_PARTIAL_ZLS_STORE: Tier 3 G13/G14, Classic G15/G16, and
+ * SKSM HAL200/300/400 all derive partial-render ZLS words with load+store
+ * forced for attached planes), as well as legacy kernels on native AGX3 / M5
+ * (g17_uapi.rs partial_depth_flags) and G18G kernels advertising
+ * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE. Older kernels without those
+ * guarantees copy zls_control verbatim into partial renders, so zls_precise
+ * stays gated on hk_dev_zls_precise(). Stencil follows the same
  * rule. The CTS failure in hk_pack_zls_control()'s TODO
  * (renderpass ... d32_sfloat_s8_uint.input.dont_care.store.
  * self_dep_clear_draw_use_input_aspect) is the store of a stream that does
@@ -6802,10 +6803,10 @@ hk_g17p_shrink_unused_color_tib(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 #undef HK_COVER_REJECT_IF
 #undef HK_COVER_REJECT
 
-static void
+void
 hk_pack_zls_control_final(struct agx_zls_control_packed *packed,
-                          struct ail_layout *z_layout,
-                          struct ail_layout *s_layout,
+                          const struct ail_layout *z_layout,
+                          const struct ail_layout *s_layout,
                           const VkRenderingAttachmentInfo *z,
                           const VkRenderingAttachmentInfo *s,
                           bool incomplete_z, bool incomplete_s,
@@ -10689,10 +10690,8 @@ retry_eval:
          cs->cr.zls_control = render->cr.zls_control;
          cs->cr.zls_control_partial = render->cr.zls_control_partial;
          cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
-         render->zls_precise =
-            (agx_chip_agx3bc_path(dev->dev.chip) ||
-             hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
-            (z_layout != NULL || s_layout != NULL);
+         render->zls_precise = hk_dev_zls_precise(&dev->dev) &&
+                               (z_layout != NULL || s_layout != NULL);
          const bool ds_precise =
             agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
          if (depth_added && ds_precise && z_layout &&
@@ -13189,13 +13188,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* Per-aspect ZLS elision (untouched plane removal and read-only store
     * elision) is safe across all agx3_path chips (including G18G) and
     * hardware-verified G13G (M1). Precise final stores
-    * (hk_pack_zls_control_final() and pending_zs_store_mask) run on native
-    * AGX3 / M5 and on G18G kernels advertising
-    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE; AGX2 keeps zls_precise off. */
+    * (hk_pack_zls_control_final() and pending_zs_store_mask) run whenever
+    * hk_dev_zls_precise() holds: any kernel advertising
+    * DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE (including Tier 3 G13/G14), native
+    * AGX3 / M5, or G18G kernels advertising
+    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE. */
    const bool ds_precise =
       agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
-   render->zls_precise = (agx_chip_agx3bc_path(dev->dev.chip) ||
-                          hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
+   render->zls_precise = hk_dev_zls_precise(&dev->dev) &&
                          (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
    render->g17p_zls_written = 0;

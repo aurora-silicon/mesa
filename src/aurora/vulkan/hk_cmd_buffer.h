@@ -13582,6 +13582,14 @@ bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
 
 bool hk_attachmentless_render(const struct hk_cs *cs);
 
+void hk_pack_zls_control_final(struct agx_zls_control_packed *packed,
+                               const struct ail_layout *z_layout,
+                               const struct ail_layout *s_layout,
+                               const VkRenderingAttachmentInfo *z,
+                               const VkRenderingAttachmentInfo *s,
+                               bool incomplete_z, bool incomplete_s,
+                               bool later_stream);
+
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
 
