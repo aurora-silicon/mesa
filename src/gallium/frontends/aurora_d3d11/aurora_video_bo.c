@@ -30,7 +30,10 @@ aurora_video_alloc_dummy_dma_bo(struct pipe_screen *pscreen,
       return NULL;
 
    struct agx_bo *bo =
-      agx_bo_create(agx_dev, 4096u, 4096u, AGX_BO_WRITEBACK, "AVD Node1 DMA");
+      agx_bo_create(agx_dev, 4096u, 4096u,
+                    AGX_BO_WRITEBACK | AGX_BO_EXPLICIT_CPU_SYNC |
+                    AGX_BO_NO_AMBIENT_CPU_READ,
+                    "AVD Node1 DMA");
    if (!bo)
       return NULL;
    if (!bo->va || bo->va->addr == 0u) {
