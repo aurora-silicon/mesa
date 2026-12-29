@@ -18,8 +18,10 @@
  * one, which has the address elsewhere.
  */
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 #include <gtest/gtest.h>
@@ -1027,5 +1029,625 @@ TEST(TextureLayerLowering, BoundedHwTxfAndImageLoadElideU16Saturation)
       LayerLowerCounts c = count_layer_ops(b.shader);
       EXPECT_EQ(c.umin_65535, bounded ? 0u : 1u) << "bounded=" << bounded;
       ralloc_free(b.shader);
+   }
+}
+
+namespace {
+
+struct Agx2ArrayClampEvaluator {
+   static constexpr uint64_t DESC_ADDR = UINT64_C(0x20000);
+
+   using Value = std::array<uint64_t, NIR_MAX_VEC_COMPONENTS>;
+   std::unordered_map<nir_def *, Value> values;
+   struct agx_texture_packed desc = {};
+   uint32_t layer_input_bits = 0;
+   uint32_t clamped_layer = 0xdeadbeefu;
+   unsigned desc_loads = 0;
+   unsigned tex_ops = 0;
+   Value output = {};
+
+   static float bits_to_f32(uint64_t v)
+   {
+      uint32_t u = uint32_t(v);
+      float f;
+      memcpy(&f, &u, sizeof(f));
+      return f;
+   }
+
+   static uint64_t f32_to_bits(float f)
+   {
+      uint32_t u;
+      memcpy(&u, &f, sizeof(u));
+      return u;
+   }
+
+   static int64_t sext(uint64_t v, unsigned bits)
+   {
+      if (bits >= 64)
+         return int64_t(v);
+      uint64_t sign = UINT64_C(1) << (bits - 1);
+      uint64_t mask = (UINT64_C(1) << bits) - 1;
+      v &= mask;
+      return int64_t((v ^ sign) - sign);
+   }
+
+   uint64_t scalar(nir_def *def, unsigned c = 0)
+   {
+      auto it = values.find(def);
+      EXPECT_NE(it, values.end());
+      return it == values.end() ? 0 : it->second[c];
+   }
+
+   void run(nir_shader *shader)
+   {
+      values.clear();
+      clamped_layer = 0xdeadbeefu;
+      desc_loads = 0;
+      tex_ops = 0;
+      output = {};
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            Value result = {};
+            nir_def *def = nullptr;
+
+            if (instr->type == nir_instr_type_load_const) {
+               nir_load_const_instr *c = nir_instr_as_load_const(instr);
+               def = &c->def;
+               for (unsigned i = 0; i < def->num_components; ++i)
+                  result[i] =
+                     nir_const_value_as_uint(c->value[i], def->bit_size);
+            } else if (instr->type == nir_instr_type_undef) {
+               def = &nir_instr_as_undef(instr)->def;
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               def = &alu->def;
+               for (unsigned c = 0; c < def->num_components; ++c) {
+                  auto src = [&](unsigned i) {
+                     return scalar(alu->src[i].src.ssa, alu->src[i].swizzle[c]);
+                  };
+                  auto src_bits = [&](unsigned i) {
+                     return alu->src[i].src.ssa->bit_size;
+                  };
+                  switch (alu->op) {
+                  case nir_op_mov: result[c] = src(0); break;
+                  case nir_op_vec2:
+                  case nir_op_vec3:
+                  case nir_op_vec4:
+                     result[c] =
+                        scalar(alu->src[c].src.ssa, alu->src[c].swizzle[0]);
+                     break;
+                  case nir_op_iadd: result[c] = src(0) + src(1); break;
+                  case nir_op_isub: result[c] = src(0) - src(1); break;
+                  case nir_op_ishl: result[c] = src(0) << (src(1) & 63); break;
+                  case nir_op_ushr: result[c] = src(0) >> (src(1) & 63); break;
+                  case nir_op_iand: result[c] = src(0) & src(1); break;
+                  case nir_op_ior: result[c] = src(0) | src(1); break;
+                  case nir_op_ieq: result[c] = src(0) == src(1); break;
+                  case nir_op_ine: result[c] = src(0) != src(1); break;
+                  case nir_op_ilt:
+                     result[c] =
+                        sext(src(0), src_bits(0)) < sext(src(1), src_bits(1));
+                     break;
+                  case nir_op_ige:
+                     result[c] =
+                        sext(src(0), src_bits(0)) >= sext(src(1), src_bits(1));
+                     break;
+                  case nir_op_ult: result[c] = src(0) < src(1); break;
+                  case nir_op_umin: result[c] = MIN2(src(0), src(1)); break;
+                  case nir_op_umax: result[c] = MAX2(src(0), src(1)); break;
+                  case nir_op_imax:
+                     result[c] = uint64_t(MAX2(sext(src(0), src_bits(0)),
+                                               sext(src(1), src_bits(1))));
+                     break;
+                  case nir_op_bcsel:
+                     result[c] = src(0) ? src(1) : src(2);
+                     break;
+                  case nir_op_u2u16:
+                  case nir_op_u2u32:
+                  case nir_op_u2u64:
+                  case nir_op_b2i32:
+                     result[c] = src(0);
+                     break;
+                  case nir_op_fmax: {
+                     float a = bits_to_f32(src(0));
+                     float b = bits_to_f32(src(1));
+                     /* NIR fmax returns the non-NaN operand if one is NaN. */
+                     float r = std::isnan(a) ? b : (std::isnan(b) ? a : (a > b ? a : b));
+                     result[c] = f32_to_bits(r);
+                     break;
+                  }
+                  case nir_op_fround_even: {
+                     float a = bits_to_f32(src(0));
+                     float r = std::nearbyint(a);
+                     result[c] = f32_to_bits(r);
+                     break;
+                  }
+                  case nir_op_f2u32: {
+                     float a = bits_to_f32(src(0));
+                     uint32_t r = 0;
+                     if (std::isnan(a) || a <= 0.0f)
+                        r = 0u;
+                     else if (a >= 4294967296.0f)
+                        r = UINT32_MAX;
+                     else
+                        r = uint32_t(a);
+                     result[c] = r;
+                     break;
+                  }
+                  case nir_op_ubitfield_extract: {
+                     unsigned off = unsigned(src(1)) & 63;
+                     unsigned bits = unsigned(src(2)) & 63;
+                     uint64_t mask = bits >= 64 ? ~UINT64_C(0)
+                                                : ((UINT64_C(1) << bits) - 1);
+                     result[c] = (src(0) >> off) & mask;
+                     break;
+                  }
+                  case nir_op_u2f32:
+                     result[c] = f32_to_bits(float(uint32_t(src(0))));
+                     break;
+                  case nir_op_extract_u16:
+                     result[c] = (src(0) >> (16u * unsigned(src(1)))) & 0xffffu;
+                     break;
+                  case nir_op_unpack_64_2x32_split_x:
+                     result[c] = src(0) & 0xffffffffu;
+                     break;
+                  case nir_op_unpack_64_2x32_split_y:
+                     result[c] = (src(0) >> 32) & 0xffffffffu;
+                     break;
+                  case nir_op_pack_64_2x32_split:
+                     result[c] = (src(0) & 0xffffffffu) |
+                                 ((src(1) & 0xffffffffu) << 32);
+                     break;
+                  case nir_op_pack_32_2x16_split:
+                     result[c] =
+                        (src(0) & 0xffffu) | ((src(1) & 0xffffu) << 16);
+                     break;
+                  default:
+                     ADD_FAILURE() << "Unhandled ALU op "
+                                   << nir_op_infos[alu->op].name;
+                  }
+               }
+            } else if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               int b1 = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+               ASSERT_GE(b1, 0);
+               nir_def *coords = tex->src[b1].src.ssa;
+               /* Packed layer sits in the last coordinate component for
+                * 2D_ARRAY (comp 2, 16-bit packed into 32-bit word) and
+                * CUBE_ARRAY (comp 3). */
+               clamped_layer = uint32_t(scalar(coords, coords->num_components - 1)) &
+                               0xffffu;
+               ++tex_ops;
+               def = &tex->def;
+               result = {clamped_layer, 0, 0, 0};
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               def = nir_intrinsic_infos[intr->intrinsic].has_dest ? &intr->def
+                                                                   : nullptr;
+               switch (intr->intrinsic) {
+               case nir_intrinsic_load_global_invocation_id:
+                  result[0] = layer_input_bits;
+                  break;
+               case nir_intrinsic_load_from_texture_handle_agx:
+                  result[0] = DESC_ADDR + scalar(intr->src[0].ssa);
+                  break;
+               case nir_intrinsic_load_global_constant: {
+                  uint64_t addr = scalar(intr->src[0].ssa);
+                  EXPECT_GE(addr, DESC_ADDR);
+                  uint64_t off = addr - DESC_ADDR;
+                  unsigned step = intr->def.bit_size / 8;
+                  EXPECT_LE(off + step * intr->def.num_components, sizeof(desc));
+                  for (unsigned c = 0; c < intr->def.num_components; ++c) {
+                     uint64_t v = 0;
+                     memcpy(&v,
+                            reinterpret_cast<const uint8_t *>(&desc) + off +
+                               c * step,
+                            step);
+                     result[c] = v;
+                  }
+                  ++desc_loads;
+                  break;
+               }
+               case nir_intrinsic_store_global:
+                  output = values.at(intr->src[0].ssa);
+                  break;
+               default:
+                  ADD_FAILURE() << "Unhandled intrinsic "
+                                << nir_intrinsic_infos[intr->intrinsic].name;
+               }
+            }
+
+            if (def) {
+               if (def->bit_size < 64) {
+                  uint64_t mask = (UINT64_C(1) << def->bit_size) - 1;
+                  for (unsigned c = 0; c < def->num_components; ++c)
+                     result[c] &= mask;
+               }
+               values[def] = result;
+            }
+         }
+      }
+   }
+};
+
+static nir_shader *
+build_agx2_array_sample_shader(enum glsl_sampler_dim dim, bool const0_layer,
+                               bool bounded_u16_layer)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_array_clamp_eval");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *raw = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *layer = const0_layer
+                       ? nir_imm_float(&b, 0.0f)
+                       : (bounded_u16_layer
+                             ? nir_u2f32(&b, nir_iand_imm(&b, raw, 0x3ffu))
+                             : raw);
+   nir_def *coord = dim == GLSL_SAMPLER_DIM_CUBE
+                       ? nir_vec4(&b, nir_imm_float(&b, 1.0f),
+                                  nir_imm_float(&b, 0.0f),
+                                  nir_imm_float(&b, 0.0f), layer)
+                       : nir_vec3(&b, nir_imm_float(&b, 0.5f),
+                                  nir_imm_float(&b, 0.5f), layer);
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = dim;
+   tex->is_array = true;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = coord->num_components;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
+                                     nir_imm_int(&b, 0));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle,
+                                     nir_imm_intN_t(&b, 28, 16));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x80000), .align_mul = 16);
+   return b.shader;
+}
+
+static uint32_t
+expected_vulkan_array_layer(float f, uint32_t depth)
+{
+   if (std::isnan(f) || f <= 0.0f)
+      return 0u;
+   float r = std::nearbyint(f);
+   if (r <= 0.0f)
+      return 0u;
+   uint32_t max_layer = depth > 0 ? depth - 1u : 0u;
+   if (r >= float(max_layer))
+      return max_layer;
+   return uint32_t(r);
+}
+
+} /* namespace */
+
+TEST(TextureLayerLowering, Agx2ArrayMaxLayerDirectDescriptorRead)
+{
+   for (unsigned gen : {7u, 8u}) {
+      SCOPED_TRACE(gen);
+
+      /* 1. 2D_ARRAY dynamic float layer: 1 single vec2 32-bit load at ptr+12
+       *    (no word-0 layout load, no word-2 null-address check, no txs). */
+      {
+         nir_shader *s =
+            build_agx2_array_sample_shader(GLSL_SAMPLER_DIM_2D, false, false);
+         lower_agx2_buffer_shader(s, gen);
+
+         unsigned loads = 0, txs_ops = 0;
+         nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_tex &&
+                      nir_instr_as_tex(instr)->op == nir_texop_txs)
+                     txs_ops++;
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+                     EXPECT_EQ(intr->def.num_components, 2u);
+                     EXPECT_EQ(intr->def.bit_size, 32u);
+                     loads++;
+                  }
+               }
+            }
+         }
+         EXPECT_EQ(loads, 1u);
+         EXPECT_EQ(txs_ops, 0u);
+
+         Agx2ArrayClampEvaluator eval;
+         const float float_inputs[] = {
+            -5.0f, -0.6f, -0.4f, -0.0f, 0.0f, 0.5f, 1.0f, 1.5f,
+            3.0f, 6.0f, 7.0f, 2047.0f, 2048.0f, 65535.0f, 70000.0f,
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+         };
+
+         /* (a) Uncompressed twiddled 2D array with adjacent word-3 bits set
+          *     and non-zero garbage in word 4. */
+         for (uint32_t depth : {1u, 2u, 4u, 2048u, 65536u}) {
+            struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+            cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+            cfg.channels = AGX_CHANNELS_R16G16B16A16;
+            cfg.type = AGX_TEXTURE_TYPE_FLOAT;
+            cfg.width = 64;
+            cfg.height = 64;
+            cfg.depth = depth;
+            cfg.address = UINT64_C(0x40000000);
+            cfg.page_aligned_layers = true;
+            cfg.srgb = true;
+            cfg.unk_mipmapped = true;
+            cfg.compressed = false;
+            cfg.extended = false;
+            memset(&eval.desc, 0, sizeof(eval.desc));
+            AGX_TEXTURE_pack(eval.desc.opaque, &cfg);
+            eval.desc.opaque[4] = 0xdeadbeefu;
+
+            for (float f : float_inputs) {
+               eval.layer_input_bits = uint32_t(eval.f32_to_bits(f));
+               eval.run(s);
+               EXPECT_EQ(eval.desc_loads, 1u);
+               EXPECT_EQ(eval.tex_ops, 1u);
+               EXPECT_EQ(eval.clamped_layer,
+                         expected_vulkan_array_layer(f, depth))
+                  << "twiddled depth=" << depth << " f=" << f;
+            }
+         }
+
+         /* (b) Compressed twiddled 2D array (extended=1, compressed=1) with
+          *     non-zero acceleration_buffer occupying word 4 low 11 bits:
+          *     must select word-3 depth, NOT word-4 depth_linear! */
+         for (uint32_t depth : {1u, 7u, 1024u, 65536u}) {
+            struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+            cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+            cfg.channels = AGX_CHANNELS_R16G16B16A16;
+            cfg.type = AGX_TEXTURE_TYPE_FLOAT;
+            cfg.width = 64;
+            cfg.height = 64;
+            cfg.depth = depth;
+            cfg.address = UINT64_C(0x40000000);
+            cfg.compressed = true;
+            cfg.extended = true;
+            cfg.acceleration_buffer = UINT64_C(0x123456780);
+            memset(&eval.desc, 0, sizeof(eval.desc));
+            AGX_TEXTURE_pack(eval.desc.opaque, &cfg);
+
+            for (float f : float_inputs) {
+               eval.layer_input_bits = uint32_t(eval.f32_to_bits(f));
+               eval.run(s);
+               EXPECT_EQ(eval.clamped_layer,
+                         expected_vulkan_array_layer(f, depth))
+                  << "compressed depth=" << depth << " f=" << f;
+            }
+         }
+
+         /* (c) Linear 2D array (extended=1, compressed=0): must select
+          *     word-4 depth_linear even when word-3 depth differs. */
+         for (uint32_t depth_lin : {1u, 7u, 2048u}) {
+            struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+            cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+            cfg.layout = AGX_LAYOUT_LINEAR;
+            cfg.channels = AGX_CHANNELS_R8G8B8A8;
+            cfg.type = AGX_TEXTURE_TYPE_UNORM;
+            cfg.width = 64;
+            cfg.height = 64;
+            cfg.depth = 500;
+            cfg.depth_linear = depth_lin;
+            cfg.stride = 256 - 16;
+            cfg.address = UINT64_C(0x40000000);
+            cfg.compressed = false;
+            cfg.extended = true;
+            memset(&eval.desc, 0, sizeof(eval.desc));
+            AGX_TEXTURE_pack(eval.desc.opaque, &cfg);
+
+            for (float f : float_inputs) {
+               eval.layer_input_bits = uint32_t(eval.f32_to_bits(f));
+               eval.run(s);
+               EXPECT_EQ(eval.clamped_layer,
+                         expected_vulkan_array_layer(f, depth_lin))
+                  << "linear depth=" << depth_lin << " f=" << f;
+            }
+         }
+
+         /* (d) Null texture descriptor (matching agx_set_null_texture) and
+          *     all-zero descriptor clamp every input layer safely to 0. */
+         auto pack_null_tex = [](struct agx_texture_packed *out) {
+            struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+            cfg.channels = AGX_CHANNELS_R8;
+            cfg.type = AGX_TEXTURE_TYPE_UNORM;
+            cfg.swizzle_r = AGX_CHANNEL_0;
+            cfg.swizzle_g = AGX_CHANNEL_0;
+            cfg.swizzle_b = AGX_CHANNEL_0;
+            cfg.swizzle_a = AGX_CHANNEL_0;
+            cfg.address = AGX_ZERO_PAGE_ADDRESS;
+            AGX_TEXTURE_pack(out->opaque, &cfg);
+         };
+         for (bool all_zero : {false, true}) {
+            memset(&eval.desc, 0, sizeof(eval.desc));
+            if (!all_zero)
+               pack_null_tex(&eval.desc);
+            for (float f : float_inputs) {
+               eval.layer_input_bits = uint32_t(eval.f32_to_bits(f));
+               eval.run(s);
+               EXPECT_EQ(eval.clamped_layer, 0u)
+                  << "null all_zero=" << all_zero << " f=" << f;
+            }
+         }
+
+         ralloc_free(s);
+      }
+
+      /* 2. CUBE_ARRAY cannot be linear: emits 1 single scalar 32-bit load at
+       *    ptr+12 (never loads word 4) and clamps against depth - 1. */
+      {
+         nir_shader *s = build_agx2_array_sample_shader(GLSL_SAMPLER_DIM_CUBE,
+                                                        false, false);
+         lower_agx2_buffer_shader(s, gen);
+
+         unsigned loads = 0;
+         nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+                     EXPECT_EQ(intr->def.num_components, 1u);
+                     EXPECT_EQ(intr->def.bit_size, 32u);
+                     loads++;
+                  }
+               }
+            }
+         }
+         EXPECT_EQ(loads, 1u);
+
+         Agx2ArrayClampEvaluator eval;
+         for (uint32_t cubes : {1u, 4u, 10922u}) {
+            struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+            cfg.dimension = AGX_TEXTURE_DIMENSION_CUBE_ARRAY;
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+            cfg.channels = AGX_CHANNELS_R16G16B16A16;
+            cfg.type = AGX_TEXTURE_TYPE_FLOAT;
+            cfg.width = 64;
+            cfg.height = 64;
+            cfg.depth = cubes;
+            cfg.address = UINT64_C(0x40000000);
+            cfg.compressed = true;
+            cfg.extended = true;
+            cfg.acceleration_buffer = UINT64_C(0x876543210);
+            memset(&eval.desc, 0, sizeof(eval.desc));
+            AGX_TEXTURE_pack(eval.desc.opaque, &cfg);
+
+            for (float f : {-1.0f, 0.0f, 2.0f, 3.0f, 100.0f, 20000.0f}) {
+               eval.layer_input_bits = uint32_t(eval.f32_to_bits(f));
+               eval.run(s);
+               EXPECT_EQ(eval.clamped_layer,
+                         expected_vulkan_array_layer(f, cubes))
+                  << "cube_array cubes=" << cubes << " f=" << f;
+            }
+         }
+         ralloc_free(s);
+      }
+
+      /* 3. Constant layer 0 elides the descriptor load and clamp completely. */
+      {
+         nir_shader *s =
+            build_agx2_array_sample_shader(GLSL_SAMPLER_DIM_2D, true, false);
+         lower_agx2_buffer_shader(s, gen);
+
+         unsigned loads = 0;
+         nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(instr)->intrinsic ==
+                         nir_intrinsic_load_global_constant)
+                     loads++;
+               }
+            }
+         }
+         EXPECT_EQ(loads, 0u);
+         ralloc_free(s);
+      }
+
+      /* 4. Bounded u16 integer layer narrows max_layer clamp to 16-bit umin
+       *    and produces exact clamped indices. */
+      {
+         nir_shader *s =
+            build_agx2_array_sample_shader(GLSL_SAMPLER_DIM_2D, false, true);
+         lower_agx2_buffer_shader(s, gen);
+
+         unsigned umin16 = 0, umin32 = 0;
+         nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->op == nir_op_umin) {
+                     if (alu->def.bit_size == 16)
+                        umin16++;
+                     else
+                        umin32++;
+                  }
+               }
+            }
+         }
+         EXPECT_EQ(umin16, 1u);
+         EXPECT_EQ(umin32, 0u);
+
+         Agx2ArrayClampEvaluator eval;
+         struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+         cfg.layout = AGX_LAYOUT_TWIDDLED;
+         cfg.channels = AGX_CHANNELS_R16G16B16A16;
+         cfg.type = AGX_TEXTURE_TYPE_FLOAT;
+         cfg.width = 64;
+         cfg.height = 64;
+         cfg.depth = 4;
+         cfg.address = UINT64_C(0x40000000);
+         memset(&eval.desc, 0, sizeof(eval.desc));
+         AGX_TEXTURE_pack(eval.desc.opaque, &cfg);
+
+         for (uint32_t x : {0u, 1u, 3u, 4u, 500u, 1023u}) {
+            eval.layer_input_bits = x;
+            eval.run(s);
+            EXPECT_EQ(eval.clamped_layer, MIN2(x & 0x3ffu, 3u));
+         }
+         ralloc_free(s);
+      }
+
+      /* 5. Explicit OpImageQuerySize (nir_texop_txs) retains full libagx_txs
+       *    null-descriptor semantics (returns 0 on AGX_ZERO_PAGE_ADDRESS). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_txs_null");
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_tex_instr *txs = nir_tex_instr_create(b.shader, 2);
+         txs->op = nir_texop_txs;
+         txs->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         txs->is_array = true;
+         txs->dest_type = nir_type_int32;
+         txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
+                                           nir_imm_int(&b, 0));
+         txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+         nir_def_init(&txs->instr, &txs->def, 3, 32);
+         nir_builder_instr_insert(&b, &txs->instr);
+         nir_store_global(&b, &txs->def, nir_imm_int64(&b, 0x80000),
+                          .align_mul = 16);
+
+         lower_agx2_buffer_shader(b.shader, gen);
+         Agx2ArrayClampEvaluator eval;
+         memset(&eval.desc, 0, sizeof(eval.desc));
+         {
+            struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+            cfg.channels = AGX_CHANNELS_R8;
+            cfg.type = AGX_TEXTURE_TYPE_UNORM;
+            cfg.swizzle_r = AGX_CHANNEL_0;
+            cfg.swizzle_g = AGX_CHANNEL_0;
+            cfg.swizzle_b = AGX_CHANNEL_0;
+            cfg.swizzle_a = AGX_CHANNEL_0;
+            cfg.address = AGX_ZERO_PAGE_ADDRESS;
+            AGX_TEXTURE_pack(eval.desc.opaque, &cfg);
+         }
+         eval.run(b.shader);
+         EXPECT_EQ(eval.output[0], 0u);
+         EXPECT_EQ(eval.output[1], 0u);
+         EXPECT_EQ(eval.output[2], 0u);
+         ralloc_free(b.shader);
+      }
    }
 }
