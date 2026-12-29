@@ -169,6 +169,8 @@ bool agx_nir_has_pack_disjoint_phi_candidate(struct nir_shader *shader);
 bool agx_nir_opt_pack_disjoint_phis(struct nir_shader *shader);
 bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
 bool agx_nir_opt_phi_loads(struct nir_shader *shader);
+bool agx_nir_opt_phi_loads_for_encoding(struct nir_shader *shader,
+                                        enum agx_isa_encoding encoding);
 bool agx_nir_has_phi_vertex_outputs(struct nir_shader *shader,
                                     bool allow_before_tex);
 bool agx_nir_all_vertex_outputs_phi_trapped(struct nir_shader *shader,
@@ -289,7 +291,8 @@ bool agx_nir_opt_ubo_zero_page(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
 bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir,
                                    bool allow_multi_self);
-bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
+bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx2,
+                                   bool agx3b, bool m5);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_subsume_dom_ubo_bounds(struct nir_shader *s, bool soft_fault);

@@ -4,7 +4,9 @@
  */
 
 #include <array>
+#include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "agx_compiler.h"
@@ -29,6 +31,33 @@ struct decoded_tex_stats {
    unsigned smp_w32 = 0;
    unsigned narrow_f2f16 = 0;
 };
+
+static void
+decode_agx2_binary(const uint8_t *code, size_t size, decoded_tex_stats *out)
+{
+   *out = {};
+   for (size_t at = 0; at < size;) {
+      const char *display = nullptr;
+      int len = agx2_instr_length(code + at, size - at, &display);
+      ASSERT_GT(len, 0) << "failed to measure AGX2 instruction at byte " << at;
+      if (display && strncmp(display, "trap", 4) == 0)
+         break;
+
+      if (display && (strncmp(display, "smpf", 4) == 0 ||
+                      strncmp(display, "smpi", 4) == 0)) {
+         /* AGX2 smpf/smpi bit 8 (Rt): 0 = 16-bit dest, 1 = 32-bit dest. */
+         if (code[at + 1] & 1u)
+            out->smp_w32++;
+         else
+            out->smp_w16++;
+      } else if (display && strncmp(display, "fadd", 4) == 0 &&
+                 (code[at + 1] & 1u) == 0) {
+         /* AGX2 fadd with 16-bit dest (bit 8 == 0) is an f32->f16 narrowing. */
+         out->narrow_f2f16++;
+      }
+      at += (size_t)len;
+   }
+}
 
 static void
 decode_agx3_binary(const struct agx_device_key *dev, const uint8_t *code,
@@ -199,12 +228,15 @@ compile_and_decode(nir_shader *s, enum agx_chip chip, struct agx_shader_info *in
 
    if (info)
       *info = part.info;
-   if (decoded && agx_isa_is_agx3(key.dev.encoding)) {
+   if (decoded) {
       const uint8_t *bin =
          static_cast<const uint8_t *>(part.binary) + part.info.main_offset;
       const size_t sz =
          part.info.main_size ? part.info.main_size : part.info.binary_size;
-      decode_agx3_binary(&key.dev, bin, sz, decoded);
+      if (agx_isa_is_agx3(key.dev.encoding))
+         decode_agx3_binary(&key.dev, bin, sz, decoded);
+      else
+         decode_agx2_binary(bin, sz, decoded);
    }
 
    free(part.binary);
@@ -560,15 +592,18 @@ TEST(Agx3Tex16BitReturns, PositiveDenormPreserveFp16AcrossAgx3Targets)
       }
    }
 
-   /* AGX2 (G14G) stays untouched even with DenormPreserve(FP16). */
+   /* AGX2 (G14G) also narrows cleanly to 16-bit dest (Rt=0) with DenormPreserve(FP16). */
    {
       nir_shader *s = make_compute_tex_shader(
          "agx2_tex_dp", nir_texop_txl, nir_type_float32, 0xf, false, 0,
          nir_op_f2f16, nir_fp_fast_math, FLOAT_CONTROLS_DENORM_PRESERVE_FP16,
          false);
       struct agx_shader_info info = {};
-      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G14G, &info, NULL));
-      EXPECT_GE(info.stats.alu, 4u);
+      decoded_tex_stats stats = {};
+      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G14G, &info, &stats));
+      EXPECT_EQ(stats.smp_w16, 1u);
+      EXPECT_EQ(stats.smp_w32, 0u);
+      EXPECT_EQ(stats.narrow_f2f16, 0u);
       ralloc_free(s);
    }
 }
@@ -750,16 +785,66 @@ TEST(Agx3Tex16BitReturns, NegativeM5IndexedFetchG18GAndAgx2StayW32)
       }
    }
 
-   /* AGX2 (G14G) stays untouched and compiles cleanly. */
-   {
+   /* AGX2 (G14G) supports native 16-bit texture destinations (Rt=0) for
+    * filtered samples, gathers, immediate fetches, and indexed fetches
+    * (texture_index > 15), while preserving W32 on negative precision /
+    * float-control / mixed / sparse cases. */
+   for (const auto &tc : std::array<std::tuple<const char *, nir_texop, unsigned>, 4>{{
+           {"agx2_txl_imm", nir_texop_txl, 0u},
+           {"agx2_tg4_imm", nir_texop_tg4, 0u},
+           {"agx2_txf_imm", nir_texop_txf, 0u},
+           {"agx2_txf_idx20", nir_texop_txf, 20u},
+        }}) {
+      SCOPED_TRACE(std::get<0>(tc));
       nir_shader *s = make_compute_tex_shader(
-         "agx2_tex", nir_texop_txl, nir_type_float32, 0xf, false, 0,
-         nir_op_f2f16, nir_fp_fast_math, 0, false);
+         std::get<0>(tc), std::get<1>(tc), nir_type_float32, 0xf,
+         false, std::get<2>(tc), nir_op_f2f16, nir_fp_fast_math, 0, false);
       struct agx_shader_info info = {};
-      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G14G, &info, NULL));
-      /* 4 f2f16 narrowing ALUs remain on AGX2 (in addition to coord setup). */
-      EXPECT_GE(info.stats.alu, 4u);
+      decoded_tex_stats stats = {};
+      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G14G, &info, &stats));
+      EXPECT_EQ(info.stats.spills, 0u);
+      EXPECT_EQ(stats.smp_w16, 1u);
+      EXPECT_EQ(stats.smp_w32, 0u);
+      EXPECT_EQ(stats.narrow_f2f16, 0u);
       ralloc_free(s);
+   }
+
+   /* AGX2 negative controls: exact f2f16, FP16 RTZ/FTZ, mixed f32 use,
+    * sparse, and integer txf must stay W32 (Rt=1). */
+   {
+      nir_shader *s_exact = make_compute_tex_shader(
+         "agx2_exact", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+         nir_op_f2f16, nir_fp_exact, 0, false);
+      decoded_tex_stats stats = {};
+      ASSERT_TRUE(compile_and_decode(s_exact, AGX_CHIP_G14G, NULL, &stats));
+      EXPECT_EQ(stats.smp_w16, 0u);
+      EXPECT_EQ(stats.smp_w32, 1u);
+      ralloc_free(s_exact);
+
+      nir_shader *s_ftz16 = make_compute_tex_shader(
+         "agx2_ftz16", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+         nir_op_f2f16, nir_fp_fast_math,
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16, false);
+      ASSERT_TRUE(compile_and_decode(s_ftz16, AGX_CHIP_G14G, NULL, &stats));
+      EXPECT_EQ(stats.smp_w16, 0u);
+      EXPECT_EQ(stats.smp_w32, 1u);
+      ralloc_free(s_ftz16);
+
+      nir_shader *s_mixed = make_compute_tex_shader(
+         "agx2_mixed", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+         nir_op_f2f16, nir_fp_fast_math, 0, true);
+      ASSERT_TRUE(compile_and_decode(s_mixed, AGX_CHIP_G14G, NULL, &stats));
+      EXPECT_EQ(stats.smp_w16, 0u);
+      EXPECT_EQ(stats.smp_w32, 1u);
+      ralloc_free(s_mixed);
+
+      nir_shader *s_sparse = make_compute_tex_shader(
+         "agx2_sparse", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+         nir_op_f2f16, nir_fp_fast_math, 0, false, true);
+      ASSERT_TRUE(compile_and_decode(s_sparse, AGX_CHIP_G14G, NULL, &stats));
+      EXPECT_EQ(stats.smp_w16, 0u);
+      EXPECT_EQ(stats.smp_w32, 1u);
+      ralloc_free(s_sparse);
    }
 }
 

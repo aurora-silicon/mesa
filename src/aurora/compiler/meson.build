@@ -1766,6 +1766,21 @@ if with_tests
   )
 
   test(
+    'agx2_gfx_loops_occ_narrowing',
+    executable(
+      'agx2_gfx_loops_occ_narrowing_test',
+      files('test/test-agx2-gfx-loops-occ-narrowing.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
+  test(
     'agx3b_subgroup_partitioned',
     executable(
       'agx3b_subgroup_partitioned_test',
