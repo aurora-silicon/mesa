@@ -1640,6 +1640,8 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool flush_pending = cs->cdm_flush_pending;
    const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
    bool barrier_pending = false;
+   const bool as_build_pending =
+      cs == cmd->current_cs.cs && cmd->state.cs.cdm_stream_has_as_build;
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
@@ -1665,7 +1667,8 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cs->has_unflushed_xfer_write || sparse_xfer_dst ||
       cs->pending_xfer_visibility_flush || cs->pending_robust_index_flush ||
       cs->pending_indirect_vdm_flush || cs->pending_dgc_prep_flush ||
-      pre_gfx_overlap_pending || pre_gfx_end_flush || cs->pending_att_flush;
+      pre_gfx_overlap_pending || pre_gfx_end_flush || cs->pending_att_flush ||
+      as_build_pending;
    cs->pending_att_flush = false;
    cs->pending_ssbo_barrier_end = NULL;
    cs->pending_ssbo_image_flush = false;
@@ -3660,7 +3663,9 @@ hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
                                      const struct hk_shader *s,
                                      const struct hk_linked_shader *linked)
 {
-   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+   const bool meta_blocks =
+      cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
+   if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
        s->b.info.uses_ray_traversal ||
        (cs && cs->has_unflushed_sparse_xfer_dst))
@@ -3773,7 +3778,10 @@ hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool pure_ssbo_xfer_can_skip =
       cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
       !cs->has_unflushed_sparse_xfer_dst && !flush_memory_read &&
-      !cmd->state.xfer_upload_recording && !cmd->in_meta && !needs_flush &&
+      !cmd->state.xfer_upload_recording &&
+      (!cmd->in_meta ||
+       (cmd->state.as_build_recording && !cmd->sync.xfer_depth)) &&
+      !needs_flush &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
       ((!writes_images &&

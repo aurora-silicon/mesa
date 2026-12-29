@@ -6277,7 +6277,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    } else if (cs && cs->has_unflushed_xfer_write &&
               !HK_PERF(dev, FULLCDMBARRIER) && hk_cdm_flush_recorded(dev) &&
               !init && !gfx_open && !cmd->state.as_build_recording &&
-              !cs->as_build && !cmd->copy_pending.batch.count &&
+              !cmd->state.cs.cdm_stream_has_as_build &&
+              !cmd->copy_pending.batch.count &&
               !cs->imm_writes.size &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               (cs->current == cs->weak_barrier_end ||
@@ -6335,7 +6336,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               (!(alias_scope || stream_opt_img_alias) || one_address_xfer) &&
               !HK_PERF(dev, FULLCDMBARRIER) && hk_cdm_flush_recorded(dev) &&
               !init && !gfx_open && !cmd->state.as_build_recording &&
-              !cs->as_build && !cs->imm_writes.size &&
+              !cs->imm_writes.size &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->link_weak_end ||
@@ -6435,7 +6436,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               agx_chip_is_agx3_single_die(dev->dev.chip) && !gfx_open &&
               !fs2cs_stream && !init && !HK_PERF(dev, FULLCDMBARRIER) &&
               hk_cdm_flush_recorded(dev) && !cs->g18_dispatch_sealed &&
-              !cmd->state.as_build_recording && !cs->as_build &&
+              !cmd->state.as_build_recording &&
+              !cmd->state.cs.cdm_stream_has_as_build &&
               !cmd->copy_pending.batch.count &&
               !cmd->tiled_upload_pending.count && !cs->imm_writes.size &&
               !cs->has_unflushed_xfer_write &&
@@ -6474,7 +6476,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !agx_cdm_ordering_memory_scope(&dev->dev) && !gfx_open && !init &&
               !HK_PERF(dev, FULLCDMBARRIER) && hk_cdm_flush_recorded(dev) &&
               !cs->g18_dispatch_sealed && !cmd->state.as_build_recording &&
-              !cs->as_build && !cmd->copy_pending.batch.count &&
+              !cmd->state.cs.cdm_stream_has_as_build &&
+              !cmd->copy_pending.batch.count &&
               !cmd->tiled_upload_pending.count && !cs->imm_writes.size &&
               !cs->has_unflushed_xfer_write &&
               !cs->has_unflushed_sparse_xfer_dst && !xfer_forgets_to_gfx &&
@@ -6533,7 +6536,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                 !cmd->tiled_upload_pending.count && !xfer_forgets_to_gfx &&
                 (!cs->pending_xfer_visibility_flush ||
                  cs->pending_xfer_requires_global_store || !chain_links))) &&
-              !cmd->state.as_build_recording && !cs->as_build &&
+              !cmd->state.as_build_recording &&
+              !cmd->state.cs.cdm_stream_has_as_build &&
               (!cmd->state.cs.cdm_stream_has_images ||
                (cmd->state.cs.cdm_stream_optimal_images_only &&
                 no_linear_image_alias)) &&
