@@ -13933,7 +13933,7 @@ hk_compressed_copy_use_tile_pass(const struct hk_cmd_buffer *cmd,
 }
 
 /*
- * Fast 128-bit raw compute copy for identical GPU-tiled images (AGX3 / M5).
+ * Fast 128-bit raw compute copy for identical GPU-tiled images (AGX2 / AGX3).
  *
  * When source and destination have byte-identical AIL layouts (including
  * compressed color targets, compressed/uncompressed D32S8 depth+stencil, and
@@ -13941,8 +13941,8 @@ hk_compressed_copy_use_tile_pass(const struct hk_cmd_buffer *cmd,
  * single-mip layers, copy the tiled body (and compression metadata) directly
  * with 128-bit uvec4 compute loads/stores via hk_copy_batch — avoiding
  * decompress+recompress or multi-pass graphics render passes. Large compressed
- * colour images are left to the tile renderer, which moves fewer bytes
- * (hk_compressed_copy_use_tile_pass()).
+ * colour images are left to the tile renderer / compressed PBE path, which
+ * moves fewer bytes (hk_compressed_copy_use_tile_pass()).
  */
 static bool
 hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
@@ -13950,7 +13950,9 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                              const VkCopyImageInfo2 *info)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0 ||
+   if (!(agx_chip_agx3_path(dev->dev.chip) ||
+         agx_chip_is_agx2(dev->dev.chip)) ||
+       info->regionCount == 0 ||
        src->vk.image_type != dst->vk.image_type ||
        src->vk.samples != dst->vk.samples ||
        src->vk.mip_levels != dst->vk.mip_levels ||

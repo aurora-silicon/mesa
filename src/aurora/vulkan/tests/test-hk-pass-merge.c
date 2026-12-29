@@ -43,7 +43,8 @@ main(void)
 
             /* Generic chip_id = 0 (conservative for reload defect). */
             const bool expect_generic =
-               agx_chip_agx3_path(chip) && valid_msaa &&
+               (agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip)) &&
+               valid_msaa &&
                !(wide && agx_chip_uncovered_tile_ms_reload_defect(chip, 0, s));
             CHECK(hk_msaa_pass_merge_supported(chip, 0, s, b) ==
                   expect_generic);
@@ -109,12 +110,22 @@ main(void)
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 1, 8));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 8, 8));
 
-   /* Non-AGX3B/non-M5/non-G18G chips stay off. */
-   /* AGX2 (G13/G14): single-sample pass merge enabled; MSAA stays off. */
-   CHECK(hk_pass_merge_supported(AGX_CHIP_G13G));
-   CHECK(hk_pass_merge_supported(AGX_CHIP_G14G));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G13G, 0, 2, 8));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G14G, 0, 4, 8));
+   /* AGX2 (G13/G14): single-sample and 2x/4x MSAA pass merge enabled across
+    * all sample sizes (no uncovered-tile reload defect); 1x/8x stay off. */
+   static const enum agx_chip agx2_chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
+   };
+   for (unsigned i = 0; i < sizeof(agx2_chips) / sizeof(agx2_chips[0]); ++i) {
+      CHECK(hk_pass_merge_supported(agx2_chips[i]));
+      CHECK(hk_msaa_pass_merge_supported(agx2_chips[i], 0, 2, 0));
+      CHECK(hk_msaa_pass_merge_supported(agx2_chips[i], 0, 2, 8));
+      CHECK(hk_msaa_pass_merge_supported(agx2_chips[i], 0, 4, 8));
+      CHECK(hk_msaa_pass_merge_supported(agx2_chips[i], 0, 2, 16));
+      CHECK(hk_msaa_pass_merge_supported(agx2_chips[i], 0, 4, 16));
+      CHECK(hk_msaa_pass_merge_supported(agx2_chips[i], 0, 4, 32));
+      CHECK(!hk_msaa_pass_merge_supported(agx2_chips[i], 0, 1, 8));
+      CHECK(!hk_msaa_pass_merge_supported(agx2_chips[i], 0, 8, 8));
+   }
 
    /* Attachment-subset pass merging policy across all chips. */
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
@@ -1431,6 +1442,62 @@ main(void)
 
       info.colorAttachmentCount = HK_PASS_MERGE_MAX_COLOR + 1;
       CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
+   }
+
+   /* AGX2 (G14G) 4x MSAA RGBA16F + D32 continuation and trailing resolve. */
+   {
+      struct hk_pass_merge_pass_desc p1 = {
+         .area = {.offset = {0, 0}, .extent = {1920, 1080}},
+         .layer_count = 1,
+         .color_count = 1,
+         .samples = 4,
+         .whole_attachments = true,
+         .zls_precise = false,
+         .width = 1920,
+         .height = 1080,
+      };
+      p1.color[0] = (struct hk_pass_merge_att_desc){
+         .iview = &view_tokens[0],
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 4,
+      };
+      p1.depth = (struct hk_pass_merge_att_desc){
+         .iview = &view_tokens[8],
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 4,
+      };
+
+      /* Pass 2 continues 4x MSAA color + depth with LOAD/STORE. */
+      struct hk_pass_merge_pass_desc p2 = p1;
+      p2.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      p2.depth.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      struct hk_pass_merge_subset_result res;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G14G, &p1, &p2, &res) == NULL);
+      CHECK(res.active_color_mask == 0x1 && res.active_depth &&
+            !res.color_eot_changed && !res.any_resolve);
+
+      /* Pass 2 continues 4x MSAA and folds trailing AVERAGE resolve + color
+       * store drop into the merged EOT. */
+      struct hk_pass_merge_pass_desc p2_res = p2;
+      p2_res.color[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      p2_res.color[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      p2_res.color[0].resolve_iview = &view_tokens[1];
+      p2_res.color[0].resolve_width = 1920;
+      p2_res.color[0].resolve_height = 1080;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G14G, &p1, &p2_res, &res) ==
+            NULL);
+      CHECK(res.active_color_mask == 0x1 && res.active_depth &&
+            res.color_eot_changed && res.any_resolve);
+
+      /* Without zls_precise on AGX2, dropping depth store stays rejected. */
+      struct hk_pass_merge_pass_desc p2_zdrop = p2;
+      p2_zdrop.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G14G, &p1, &p2_zdrop, &res) !=
+            NULL);
    }
 
    printf("hk_pass_merge policy: %u checks passed\n", checks);

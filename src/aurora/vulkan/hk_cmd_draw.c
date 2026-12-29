@@ -2654,9 +2654,11 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    hk_sync_note_draw_fs(cmd, cs);
-   /* Native AGX3 chips publish no render resources. hk_flush_gfx_state() has
-    * already added the memory writes of every bound program to the stream. */
-   if (likely(agx_chip_native_agx3(dev->dev.chip))) {
+   /* Native AGX3 and AGX2 chips publish no render resources.
+    * hk_flush_gfx_state() has already added the memory writes of every bound
+    * program to the stream. */
+   if (likely(agx_chip_native_agx3(dev->dev.chip) ||
+              agx_chip_is_agx2(dev->dev.chip))) {
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
@@ -7477,6 +7479,8 @@ static bool hk_m5_image_is_attachment(const struct hk_rendering_state *render,
                                       const struct vk_image *image);
 static bool hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
                                            const struct vk_image *image);
+static uint8_t hk_agx2_color_resolve_mask(const struct hk_device *dev,
+                                          const struct hk_rendering_state *render);
 
 /* `before` is what the barriers of earlier commands order. */
 static void
@@ -10429,6 +10433,7 @@ retry_eval:
       }
    } else if (color_eot_changed) {
       render->g17p_direct_color_resolve = false;
+      render->agx2_resolve_mask = 0;
       VkRenderingAttachmentInfo eot_atts[HK_MAX_RTS];
       assert(prev->color_att_count <= HK_MAX_RTS);
       for (uint32_t i = 0; i < prev->color_att_count; ++i) {
@@ -10475,6 +10480,8 @@ retry_eval:
             };
          }
       }
+      render->agx2_resolve_mask =
+         render->active_color_mask ? hk_agx2_color_resolve_mask(dev, render) : 0;
       VkRenderingInfo eot_info = *info;
       eot_info.colorAttachmentCount = prev->color_att_count;
       eot_info.pColorAttachments = eot_atts;
@@ -10499,7 +10506,7 @@ retry_eval:
                  render->cr.eot.main.staging_storage_B);
       }
 
-      if (render->g17p_direct_color_resolve) {
+      if (render->g17p_direct_color_resolve || render->agx2_resolve_mask) {
          cs->cr.process_empty_tiles = true;
          render->empty_tiles_other = true;
 

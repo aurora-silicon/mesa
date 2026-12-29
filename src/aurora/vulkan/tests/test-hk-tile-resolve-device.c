@@ -1599,7 +1599,9 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
       CHECK(!vk_command_buffer_has_error(&cmd->vk));
 
       agx_unpack(NULL, &cs1->cr.zls_control, ZLS_CONTROL, zls);
-      const bool folded = cs1->cr.eot.main.usc != store_only_usc;
+      const unsigned n_streams = list_length(&cmd->control_streams);
+      const bool folded =
+         n_streams == 1 && cs1->cr.eot.main.usc != store_only_usc;
       const bool z_dropped = !zls.z_store;
       const bool expect_z_drop = agx_chip_agx3bc_path(chip);
       if (expect_z_drop)

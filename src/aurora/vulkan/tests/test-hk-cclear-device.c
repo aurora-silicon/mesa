@@ -385,9 +385,9 @@ report(bool ok, const char *what)
 static void
 expect(const struct hk_cs *cs, unsigned rts, uint32_t value)
 {
-   const bool agx3 = agx_chip_agx3_path(dev->dev.chip);
+   const bool enabled = agx_chip_zclear_depth_load(dev->dev.chip);
    const struct hk_bg_eot *bg = hk_cclear_background(cs);
-   if (!agx3)
+   if (!enabled)
       rts = 0;
 
    unsigned got = 0;
@@ -463,8 +463,10 @@ check_same_command_buffer(void)
    if (agx_chip_agx3_path(dev->dev.chip)) {
       report(!launches(a) && OP(&cs->cr.bg.main, 0) == AGX_BG_CLEAR,
              "the pass takes the clear");
+      report(!cs->cclear, "and nothing is left to decide");
+   } else {
+      expect(cs, 1, 7);
    }
-   report(!cs->cclear, "and nothing is left to decide");
    RELEASE(a);
 }
 
@@ -578,8 +580,9 @@ check_between(enum between what, unsigned where, unsigned image)
       starts = cs == first && where == 1;
       break;
    case CLEAR_AGAIN:
-      /* The pass takes a clear of its own command buffer. */
-      starts = where != 1;
+      /* The pass takes a clear of its own command buffer on chips that defer
+       * clears, or starts from the later clear via hk_cclear on AGX2. */
+      starts = where != 1 || !agx_chip_agx3_path(dev->dev.chip);
       value = 9;
       break;
    default:
@@ -694,7 +697,7 @@ create_fmt_image(VkFormat format, VkImageAspectFlags aspects,
 static void
 check_gbuffer_formats_and_empty_clear_pass(void)
 {
-   const bool agx3 = agx_chip_agx3_path(dev->dev.chip);
+   const bool agx3 = agx_chip_zclear_depth_load(dev->dev.chip);
    const VkFormat cfmts[3] = {
       VK_FORMAT_B10G11R11_UFLOAT_PACK32,
       VK_FORMAT_R8G8B8A8_UNORM,
