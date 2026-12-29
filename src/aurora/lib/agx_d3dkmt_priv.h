@@ -359,7 +359,7 @@ agx_d3dkmt_mark_device_lost(struct agx_d3dkmt_winsys *ws,
                             struct agx_d3dkmt_ctx *ctx)
 {
    simple_mtx_lock(&ws->lock);
-   ws->device_lost = true;
+   __atomic_store_n(&ws->device_lost, true, __ATOMIC_RELEASE);
    if (ctx != NULL)
       ctx->submit_failed = true;
    simple_mtx_unlock(&ws->lock);
@@ -371,7 +371,7 @@ agx_d3dkmt_mark_completion_unknown(struct agx_d3dkmt_winsys *ws,
                                     struct agx_d3dkmt_ctx *ctx)
 {
    simple_mtx_lock(&ws->lock);
-   ws->device_lost = true;
+   __atomic_store_n(&ws->device_lost, true, __ATOMIC_RELEASE);
    ctx->submit_failed = true;
    ctx->completion_unknown = true;
    simple_mtx_unlock(&ws->lock);

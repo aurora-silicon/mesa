@@ -800,6 +800,11 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
                                        (uint32_t)(timeout_ms - elapsed), NULL);
    }
 
+   if (__atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE)) {
+      errno = EIO;
+      return -1;
+   }
+
    struct agx_kmt_waitsyncfromcpu wait = {
       .hDevice = ws->device,
       .ObjectCount = 1,
@@ -7038,10 +7043,6 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
       signals[i] = ctx->defer_sigs[i].kmt;
       signal_values[i] = ctx->defer_sigs[i].val;
    }
-   const uint64_t retire = ++ctx->fence_next;
-   signals[n_out] = ctx->fence;
-   signal_values[n_out] = retire;
-   const uint32_t n_sig = n_out + 1;
    const agx_kmt_handle hContext = ctx->hContext;
    d3dkmt_explicit_dirty_commit_locked(ws, NULL, 0, 0);
    simple_mtx_unlock(&ws->lock);
@@ -7156,6 +7157,17 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    if (d3dkmt_sync_residency_for_submit(ws, hContext) != 0)
       goto out;
 
+   /* Advance ctx->fence_next only after all fallible pre-submit work
+    * (staging, read-set, layout validation, cache sync, residency paging)
+    * succeeds, mirroring d3dkmt_submit() so transient errors never strand
+    * ctx->fence_next ahead of any queued SignalSynchronizationObject. */
+   simple_mtx_lock(&ws->lock);
+   const uint64_t retire = ++ctx->fence_next;
+   signals[n_out] = ctx->fence;
+   signal_values[n_out] = retire;
+   const uint32_t n_sig = n_out + 1;
+   simple_mtx_unlock(&ws->lock);
+
    if (n_wait > 0) {
       struct agx_kmt_waitsyncfromgpu wait = {
          .hContext = hContext,
@@ -7230,7 +7242,7 @@ out:
       /* This deferred batch was already accepted by d3dkmt_submit(); failing
        * to flush it leaves its output syncobjs unsignalled forever, so mark
        * the device lost to wake all waiters fail-closed. */
-      ws->device_lost = true;
+      __atomic_store_n(&ws->device_lost, true, __ATOMIC_RELEASE);
       ctx->submit_failed = true;
    }
    ctx->defer_cmdbuf_size = 0;
