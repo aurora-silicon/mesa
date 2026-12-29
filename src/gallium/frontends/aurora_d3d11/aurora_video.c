@@ -223,11 +223,14 @@ struct aurora_video_decoder {
    uint8_t last_status;
 
    /* Best-effort WDDM Node 1 (AGXW_NODE_VIDEO_DECODE) context + resident 4 KiB
-    * dummy DMA BO for Task Manager Video Decode engine utilization bracketing
-    * around IOCTL_AVD_SUBMIT. */
+    * dummy DMA BO + monitored fence for Task Manager Video Decode engine
+    * utilization bracketing around IOCTL_AVD_SUBMIT. */
    HANDLE wddm_node1_ctx;
    struct agx_bo *wddm_node1_dma_bo;
    uint64_t wddm_node1_dma_va;
+   D3DKMT_HANDLE wddm_node1_fence;
+   const volatile uint64_t *wddm_node1_fence_va;
+   uint64_t wddm_node1_fence_val;
    bool wddm_node1_attempted;
 };
 
@@ -240,6 +243,24 @@ void aurora_video_free_dummy_dma_bo(struct pipe_screen *pscreen,
  * WDDM Node 1 (Video Decode) Task Manager Utilization Bracket (Non-Fatal)
  * ========================================================================= */
 static volatile LONG64 g_avd_wddm_tag_seq = 0;
+
+static inline uint64_t
+avd_read_fence_u64(const volatile uint64_t *p)
+{
+#if defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
+   return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+   /* Monitored fence CPU pages are read-only; avoid cmpxchg8b writes on x86. */
+   const volatile uint32_t *w = (const volatile uint32_t *)p;
+   uint32_t hi1, lo, hi2;
+   do {
+      hi1 = w[1];
+      lo = w[0];
+      hi2 = w[1];
+   } while (hi1 != hi2);
+   return ((uint64_t)hi2 << 32) | (uint64_t)lo;
+#endif
+}
 
 static void
 avd_ensure_wddm_node1_ctx(struct aurora_device *dev,
@@ -287,8 +308,32 @@ avd_ensure_wddm_node1_ctx(struct aurora_device *dev,
    if (SUCCEEDED(hr) && cc.hContext != NULL) {
       dec->wddm_node1_ctx = cc.hContext;
       dec->wddm_node1_dma_bo = dma_bo;
-      aurora_log("AVD WDDM Node 1 context created hCtx=%p dma_va=0x%llx",
-                 dec->wddm_node1_ctx, (unsigned long long)dec->wddm_node1_dma_va);
+      if (dev->kt_callbacks.pfnCreateSynchronizationObject2Cb &&
+          dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
+         D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 cso;
+         memset(&cso, 0, sizeof(cso));
+         cso.Info.Type = D3DDDI_MONITORED_FENCE;
+         cso.Info.MonitoredFence.InitialFenceValue = 0u;
+         HRESULT shr = dev->kt_callbacks.pfnCreateSynchronizationObject2Cb(
+            dev->hRTDevice.handle, &cso);
+         if (SUCCEEDED(shr) && cso.hSyncObject != 0u &&
+             cso.Info.MonitoredFence.FenceValueCPUVirtualAddress != NULL) {
+            dec->wddm_node1_fence = cso.hSyncObject;
+            dec->wddm_node1_fence_va =
+               (const volatile uint64_t *)cso.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+            dec->wddm_node1_fence_val = 0u;
+         } else if (SUCCEEDED(shr) && cso.hSyncObject != 0u &&
+                    dev->kt_callbacks.pfnDestroySynchronizationObjectCb) {
+            D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT dso;
+            memset(&dso, 0, sizeof(dso));
+            dso.hSyncObject = cso.hSyncObject;
+            (void)dev->kt_callbacks.pfnDestroySynchronizationObjectCb(
+               dev->hRTDevice.handle, &dso);
+         }
+      }
+      aurora_log("AVD WDDM Node 1 context created hCtx=%p dma_va=0x%llx fence=0x%x",
+                 dec->wddm_node1_ctx, (unsigned long long)dec->wddm_node1_dma_va,
+                 (unsigned)dec->wddm_node1_fence);
    } else {
       aurora_video_free_dummy_dma_bo(dev->screen, dma_bo);
       dec->wddm_node1_dma_va = 0u;
@@ -312,6 +357,19 @@ avd_destroy_wddm_node1_ctx(struct aurora_device *dev,
       }
       dec->wddm_node1_ctx = NULL;
    }
+   if (dec->wddm_node1_fence != 0u) {
+      if (dev->hRTDevice.handle &&
+          dev->kt_callbacks.pfnDestroySynchronizationObjectCb) {
+         D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT dso;
+         memset(&dso, 0, sizeof(dso));
+         dso.hSyncObject = dec->wddm_node1_fence;
+         (void)dev->kt_callbacks.pfnDestroySynchronizationObjectCb(
+            dev->hRTDevice.handle, &dso);
+      }
+      dec->wddm_node1_fence = 0u;
+   }
+   dec->wddm_node1_fence_va = NULL;
+   dec->wddm_node1_fence_val = 0u;
    if (dec->wddm_node1_dma_bo) {
       aurora_video_free_dummy_dma_bo(dev->screen, dec->wddm_node1_dma_bo);
       dec->wddm_node1_dma_bo = NULL;
@@ -332,6 +390,14 @@ avd_wddm_begin_decode(struct aurora_device *dev,
        !dev->hRTDevice.handle || !dev->kt_callbacks.pfnSubmitCommandCb)
       return false;
 
+   /* Keep at most one telemetry packet in flight per decoder on Node 1 so
+    * VidSch's SW queue can never accumulate a multi-packet backlog while a
+    * prior submission has not retired yet. */
+   if (dec->wddm_node1_fence != 0u && dec->wddm_node1_fence_va != NULL) {
+      if (avd_read_fence_u64(dec->wddm_node1_fence_va) < dec->wddm_node1_fence_val)
+         return false;
+   }
+
    uint64_t seq = (uint64_t)InterlockedIncrement64(&g_avd_wddm_tag_seq);
    uint64_t tag = (((uint64_t)GetCurrentProcessId() & 0xffffffffull) << 32) |
                   (seq & 0xffffffffull);
@@ -343,7 +409,7 @@ avd_wddm_begin_decode(struct aurora_device *dev,
    priv.magic = AGXW_VIDEO_DMA_MAGIC;
    priv.version = AGXW_VIDEO_DMA_VERSION;
    priv.op = AGXW_VIDEO_DMA_OP_BEGIN;
-   priv.timeout_ms = 1500u;
+   priv.timeout_ms = 250u;
    priv.tag = tag;
 
    /* Pass non-zero CommandLength (16B) at a resident dummy GPU VA so Windows
@@ -361,6 +427,22 @@ avd_wddm_begin_decode(struct aurora_device *dev,
    HRESULT hr = dev->kt_callbacks.pfnSubmitCommandCb(dev->hRTDevice.handle, &sc);
    if (FAILED(hr))
       return false;
+   if (dec->wddm_node1_fence != 0u && dec->wddm_node1_fence_va != NULL &&
+       dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
+      uint64_t next_val = dec->wddm_node1_fence_val + 1u;
+      D3DKMT_HANDLE sync_arr[1] = { dec->wddm_node1_fence };
+      UINT64 val_arr[1] = { next_val };
+      D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sg;
+      memset(&sg, 0, sizeof(sg));
+      sg.hContext = dec->wddm_node1_ctx;
+      sg.ObjectCount = 1u;
+      sg.ObjectHandleArray = sync_arr;
+      sg.MonitoredFenceValueArray = val_arr;
+      if (SUCCEEDED(dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
+             dev->hRTDevice.handle, &sg))) {
+         dec->wddm_node1_fence_val = next_val;
+      }
+   }
    if (out_tag)
       *out_tag = tag;
    return true;
