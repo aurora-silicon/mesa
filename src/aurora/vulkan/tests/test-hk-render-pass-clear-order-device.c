@@ -2003,8 +2003,7 @@ check_lazy_general_clear_and_carried_zs(VkCommandPool pool, VkSampler sampler,
       };
       PROC(CmdBeginRendering)(cb, &p1);
       const bool zls_precise = cmd->state.gfx.render.zls_precise;
-      CHECK(zls_precise == (agx_chip_agx3bc_path(dev->dev.chip) ||
-                            hk_dev_has_g18_partial_depth_store(&dev->dev)));
+      CHECK(zls_precise == hk_dev_zls_precise(&dev->dev));
       draw(cb, dyn_color_zs, KNOWN, safe_set);
       struct hk_cs *p1_cs = cmd->current_cs.gfx;
       CHECK(p1_cs != NULL);

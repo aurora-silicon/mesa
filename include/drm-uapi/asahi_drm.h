@@ -692,6 +692,16 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS ((1ULL) << 61)
 
+/*
+ * DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE: firmware partial renders triggered by
+ * tiler-heap (TVB) overflow preserve attached depth and stencil planes even
+ * when the render command's zls_ctrl clears Z_STORE/S_STORE or Z_LOAD/S_LOAD
+ * (for example STORE_OP_DONT_CARE or LOAD_OP_CLEAR). Unsplit renders execute
+ * with the caller's zls_ctrl untouched. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE ((1ULL) << 62)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3

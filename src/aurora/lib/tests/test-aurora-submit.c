@@ -4719,6 +4719,73 @@ test_compute_ta_barriers(void)
    teardown_device_and_queue(&dev);
 }
 
+static void
+test_partial_zls_store_feature(void)
+{
+   static_assert(DRM_AURORA_FEAT_PARTIAL_ZLS_STORE == (1ULL << 33),
+                 "DRM_AURORA_FEAT_PARTIAL_ZLS_STORE must remain 64-bit bit 33");
+   static_assert(DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE == (1ULL << 62),
+                 "DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE must remain 64-bit bit 62");
+
+   const struct {
+      uint32_t gpu_gen;
+      uint32_t gpu_var;
+      uint32_t hal_gen;
+      uint32_t sched_tier;
+   } tiers[] = {
+      {13, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {14, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {14, 'S', 100, DRM_AURORA_TIER_CLASSIC},
+      {15, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {16, 'G', 100, DRM_AURORA_TIER_CLASSIC},
+      {17, 'P', 200, DRM_AURORA_TIER_SKSM_HAL200},
+      {17, 'S', 300, DRM_AURORA_TIER_SKSM_HAL300},
+      {18, 'G', 400, DRM_AURORA_TIER_SKSM_HAL300},
+   };
+
+   const struct {
+      uint64_t feat_compat;
+      bool expect_partial_zls;
+      bool expect_compute_ta;
+   } masks[] = {
+      {0, false, false},
+      /* 32-bit truncated alias of bit 33 (33 & 31 == 1) must NOT set bit 62. */
+      {1ULL << 1, false, false},
+      /* Bit 32 (COMPUTE_TA_BARRIERS) must set bit 61 only, not bit 62. */
+      {DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS, false, true},
+      /* Bit 33 alone must set bit 62 without touching bit 61. */
+      {DRM_AURORA_FEAT_PARTIAL_ZLS_STORE, true, false},
+      /* Both high 64-bit feat_compat bits propagate independently. */
+      {DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS | DRM_AURORA_FEAT_PARTIAL_ZLS_STORE,
+       true, true},
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(tiers); ++t) {
+      for (unsigned m_idx = 0; m_idx < ARRAY_SIZE(masks); ++m_idx) {
+         struct agx_device dev;
+         struct drm_aurora_queue_progress progress;
+         uint8_t ring_buf[TEST_RING_BYTES];
+         struct mock_kick_ctx m;
+         setup_device_and_queue(&dev, &progress, ring_buf, &m);
+         m.info.size = sizeof(m.info);
+         m.info.gpu_generation = tiers[t].gpu_gen;
+         m.info.gpu_variant = tiers[t].gpu_var;
+         m.info.hal_generation = tiers[t].hal_gen;
+         m.info.sched_tier = tiers[t].sched_tier;
+         m.info.feat_compat = masks[m_idx].feat_compat;
+
+         struct drm_asahi_params_global params;
+         assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+                sizeof(params));
+         assert(!!(params.features & DRM_ASAHI_FEATURE_PARTIAL_ZLS_STORE) ==
+                masks[m_idx].expect_partial_zls);
+         assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS) ==
+                masks[m_idx].expect_compute_ta);
+         teardown_device_and_queue(&dev);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -4778,6 +4845,7 @@ main(void)
    test_unsupported_state_fastpath_gate();
    test_bo_bind_multichunk_partial_failure();
    test_compute_ta_barriers();
+   test_partial_zls_store_feature();
    printf("ok\n");
    return 0;
 }
