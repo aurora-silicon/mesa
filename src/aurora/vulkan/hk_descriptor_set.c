@@ -1035,6 +1035,8 @@ write_sampled_image_view_desc_general(
                   if (generation == 9 || generation == 10)
                      desc[0].sw.g17p.unbiased_sampler_index =
                         alt_unbiased->index;
+                  else
+                     desc[0].sw.sampler = sampler->rgba4_clamp_1_hw->key;
                }
 
                desc[0].sw.clamp_0_sampler_index_or_negative =
@@ -1047,9 +1049,10 @@ write_sampled_image_view_desc_general(
                   /* Keep native OPAQUE_BLACK in sampler_index for border-free
                    * shaders and carry OPAQUE_WHITE in unused Gen9/Gen10
                    * sampler fields for border-emulating twins if RGBA4
-                   * appears later. Gen4 native AGX3 keeps software LOD bias in
-                   * lod_bias_fp16 and has no unbiased companion sampler, so it
-                   * carries OPAQUE_WHITE in min_lod_fp16 instead. */
+                   * appears later. Gen4 native AGX3 and AGX2 keep software LOD
+                   * bias in lod_bias_fp16 and have no unbiased companion
+                   * sampler, so they carry OPAQUE_WHITE in min_lod_fp16
+                   * instead. */
                   if (layout->sampler_lod_bias_in_desc) {
                      desc[0].sw.min_lod_fp16 = hk_sampler_descriptor_index(
                         layout, sampler->rgba4_clamp_1_hw->index);

@@ -58,6 +58,8 @@
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_entrypoints.h"
 #include "aurora/vulkan/hk_fs2cs.h"
+#include "aurora/vulkan/hk_image.h"
+#include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_instance.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
 #include "aurora/vulkan/hk_nir_lower_sampler_minmax.h"
@@ -65,6 +67,7 @@
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_queue.h"
 #include "aurora/vulkan/hk_sampler.h"
+#include "aurora/vulkan/hk_sampler_index.h"
 #include "aurora/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
@@ -1136,9 +1139,11 @@ test_fold_custom_border_color_and_sampler_creation(void)
       free(f);
    }
 
-   /* hk_CreateSampler() integration on Gen9 Gen4 (G15G), Gen9 HAL200 (G17P),
-    * and Gen10 (G17S). */
+   /* hk_CreateSampler() integration on AGX2 (G13G/G14G), Gen9 Gen4 (G15G),
+    * Gen9 HAL200 (G17P), and Gen10 (G17S). */
    const enum agx_chip deferred_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G14G,
       AGX_CHIP_G15G,
       AGX_CHIP_G17P,
       AGX_CHIP_G17S,
@@ -1272,7 +1277,8 @@ test_chip_scoped_custom_border(enum agx_chip chip)
    VkCommandBuffer vk_cmd = hk_cmd_buffer_to_handle(&f->cmd);
    const bool has_deferred_rgba4 =
       agx_chip_native_agx3(chip) ||
-      agx_chip_gen10_deferred_border_sampler(chip);
+      agx_chip_gen10_deferred_border_sampler(chip) ||
+      hk_descriptor_generation_is_agx2(agx_chip_descriptor_generation(chip));
 
    /* 1. Sampler creation: native vs genuine custom border vs deferred RGBA4. */
    VkSampler normal_samp = create_border_sampler(
@@ -2436,15 +2442,438 @@ test_gen4_m3_deferred_rgba4_lod_bias_layout(void)
    free(f);
 }
 
+static void
+init_test_sampled_image_heap(struct hk_device *dev,
+                             struct hk_native_texture_descriptor **heap_out)
+{
+   const uint32_t heap_entries = 64;
+   struct hk_native_texture_descriptor *heap =
+      calloc(heap_entries, sizeof(*heap));
+   CHECK(heap);
+   simple_mtx_init(&dev->sampled_images.mutex, mtx_plain);
+   dev->sampled_images.desc_size = sizeof(*heap);
+   dev->sampled_images.alloc = heap_entries;
+   dev->sampled_images.max_alloc = heap_entries;
+   dev->sampled_images.next_desc = 1;
+   dev->sampled_images.map = heap;
+   dev->sampled_images.available.word_count = DIV_ROUND_UP(heap_entries, 64u);
+   dev->sampled_images.available.words =
+      calloc(dev->sampled_images.available.word_count,
+             sizeof(*dev->sampled_images.available.words));
+   CHECK(dev->sampled_images.available.words);
+   *heap_out = heap;
+}
+
+static void
+finish_test_sampled_image_heap(struct hk_device *dev,
+                               struct hk_native_texture_descriptor *heap)
+{
+   free(dev->sampled_images.available.words);
+   dev->sampled_images.available.words = NULL;
+   free(heap);
+   dev->sampled_images.map = NULL;
+   simple_mtx_destroy(&dev->sampled_images.mutex);
+}
+
+static void
+create_2d_image_and_view(struct hk_device *dev, VkFormat format,
+                         VkImage *image_out, VkImageView *view_out)
+{
+   VkDevice vk_dev = hk_device_to_handle(dev);
+   const VkImageCreateInfo img_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = {64, 64, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage image = VK_NULL_HANDLE;
+   CHECK(hk_CreateImage(vk_dev, &img_ci, NULL, &image) == VK_SUCCESS);
+   hk_image_from_handle(image)->planes[0].addr = UINT64_C(0x4000100000);
+
+   const VkImageViewCreateInfo view_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = format,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .baseMipLevel = 0,
+         .levelCount = 1,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+   };
+   VkImageView view = VK_NULL_HANDLE;
+   CHECK(hk_CreateImageView(vk_dev, &view_ci, NULL, &view) == VK_SUCCESS);
+   *image_out = image;
+   *view_out = view;
+}
+
+static void
+test_agx2_deferred_rgba4_border_and_activation(enum agx_chip chip)
+{
+   const unsigned desc_gen = agx_chip_descriptor_generation(chip);
+   CHECK(hk_descriptor_generation_is_agx2(desc_gen));
+   CHECK(!agx_chip_sampler_has_lod_bias(chip));
+
+   /* (a)+(b)+(c) Sampler deferral, real non-RGBA4 vs RGBA4 image-view
+    * activation, combined inline sw.sampler patching, and standalone
+    * mipLodBias + bare heap-index clamp-to-1-alt lowering on AGX2. */
+   {
+      struct scoped_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      struct hk_native_texture_descriptor *img_heap = NULL;
+      init_test_sampled_image_heap(&f->dev, &img_heap);
+      VkDevice vk_dev = hk_device_to_handle(&f->dev);
+
+      const VkSamplerCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .mipLodBias = -1.5f,
+         .maxAnisotropy = 1.0f,
+         .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+      };
+      VkSampler samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(vk_dev, &ci, NULL, &samp) == VK_SUCCESS);
+      struct hk_sampler *hs = hk_sampler_from_handle(samp);
+      CHECK(hs->has_border && hs->deferred_rgba4_border);
+      CHECK(hs->rgba4_clamp_1_hw != NULL && hs->rgba4_clamp_1_unbiased == NULL);
+      CHECK(memcmp(&hs->planes[0].hw->key, &hs->rgba4_clamp_1_hw->key,
+                   sizeof(hs->planes[0].hw->key)) != 0);
+      CHECK(p_atomic_read(&f->pdev.has_rgba4_border_sampler) == 1);
+      CHECK(p_atomic_read(&f->pdev.has_rgba4_image) == 0);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
+
+      const uint16_t expected_bias = _mesa_float_to_half(-1.5f);
+      const uint16_t base_idx =
+         (uint16_t)(hs->planes[0].hw->index + HK_SAMPLER_AGX2_BIAS);
+      const uint16_t clamp0_idx =
+         (uint16_t)(hs->planes[1].hw->index + HK_SAMPLER_AGX2_BIAS);
+      const uint16_t alt_idx =
+         (uint16_t)(hs->rgba4_clamp_1_hw->index + HK_SAMPLER_AGX2_BIAS);
+      CHECK(hs->lod_bias_fp16 == expected_bias);
+
+      /* Non-RGBA4 views must NOT activate has_rgba4_image or border_emulation. */
+      VkImage img_f16 = VK_NULL_HANDLE, img_u8 = VK_NULL_HANDLE;
+      VkImageView view_f16 = VK_NULL_HANDLE, view_u8 = VK_NULL_HANDLE;
+      create_2d_image_and_view(&f->dev, VK_FORMAT_R16G16B16A16_SFLOAT,
+                               &img_f16, &view_f16);
+      create_2d_image_and_view(&f->dev, VK_FORMAT_R8G8B8A8_UNORM,
+                               &img_u8, &view_u8);
+      CHECK(!hk_image_view_from_handle(view_f16)->is_rgba4);
+      CHECK(!hk_image_view_from_handle(view_u8)->is_rgba4);
+      CHECK(p_atomic_read(&f->pdev.has_rgba4_image) == 0);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
+      CHECK(p_atomic_read(&f->pdev.border_desc_update_gen) == 0);
+
+      /* Standalone descriptor via hk_GetDescriptorEXT preserves inline
+       * OPAQUE_BLACK sw.sampler, software lod_bias_fp16, and carries
+       * OPAQUE_WHITE heap index in min_lod_fp16. */
+      const struct hk_sampled_image_descriptor_layout native =
+         hk_sampled_image_descriptor_layout(desc_gen);
+      uint8_t raw_buf[HK_MAX_DESCRIPTOR_SIZE] = {0};
+      const VkDescriptorGetInfoEXT get_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .data.pSampler = &samp,
+      };
+      hk_GetDescriptorEXT(vk_dev, &get_info, native.stride, raw_buf);
+      struct hk_sampled_image_descriptor_sw raw_sw = {0};
+      memcpy(&raw_sw, raw_buf + native.sampler, sizeof(raw_sw));
+      CHECK(memcmp(&raw_sw.sampler, &hs->planes[0].hw->key,
+                   sizeof(raw_sw.sampler)) == 0);
+      CHECK(raw_sw.sampler_index == base_idx);
+      CHECK(raw_sw.clamp_0_sampler_index_or_negative ==
+            (int16_t)(clamp0_idx | HK_BORDER_CLAMP_1_ALT_BIT));
+      CHECK(raw_sw.lod_bias_fp16 == expected_bias);
+      CHECK(raw_sw.min_lod_fp16 == alt_idx);
+
+      VkDescriptorSetLayout comb_layout = create_set_layout(
+         &f->dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, 0, NULL);
+      VkDescriptorSetLayout sep_layout =
+         create_separate_set_layout(&f->dev, 0, 0, NULL);
+      const VkDescriptorPoolSize pool_sizes[3] = {
+         {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .descriptorCount = 4},
+         {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 4},
+         {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 4},
+      };
+      const VkDescriptorPoolCreateInfo pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 4,
+         .poolSizeCount = 3,
+         .pPoolSizes = pool_sizes,
+      };
+      VkDescriptorPool pool = VK_NULL_HANDLE;
+      CHECK(hk_CreateDescriptorPool(vk_dev, &pool_ci, NULL, &pool) ==
+            VK_SUCCESS);
+      VkDescriptorSetLayout alloc_ls[3] = {comb_layout, comb_layout, sep_layout};
+      VkDescriptorSet sets[3] = {0};
+      const VkDescriptorSetAllocateInfo set_ai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = pool,
+         .descriptorSetCount = 3,
+         .pSetLayouts = alloc_ls,
+      };
+      CHECK(hk_AllocateDescriptorSets(vk_dev, &set_ai, sets) == VK_SUCCESS);
+
+      /* Combined image sampler + non-RGBA4 view keeps native OPAQUE_BLACK and
+       * clamp_0 == -1 without marking border_sampler_flags. */
+      const VkDescriptorImageInfo img_info_f16 = {
+         .sampler = samp,
+         .imageView = view_f16,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkWriteDescriptorSet w_f16 = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = sets[0],
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &img_info_f16,
+      };
+      hk_UpdateDescriptorSets(vk_dev, 1, &w_f16, 0, NULL);
+      struct hk_descriptor_set *hset_f16 =
+         hk_descriptor_set_from_handle(sets[0]);
+      CHECK(hset_f16->border_sampler_flags == 0);
+      struct hk_sampled_image_descriptor_sw d_f16 = {0};
+      memcpy(&d_f16,
+             (const uint8_t *)hset_f16->mapped_ptr +
+                hset_f16->layout->binding[0].offset + native.sampler,
+             sizeof(d_f16));
+      CHECK(memcmp(&d_f16.sampler, &hs->planes[0].hw->key,
+                   sizeof(d_f16.sampler)) == 0);
+      CHECK(d_f16.sampler_index == base_idx);
+      CHECK(d_f16.clamp_0_sampler_index_or_negative == -1);
+
+      /* Real R4G4B4A4 view creation activates has_rgba4_image, bumps
+       * border_desc_update_gen, and flips pdev->border_emulation = 1. */
+      const uint32_t gen_before_r4 =
+         p_atomic_read(&f->pdev.border_desc_update_gen);
+      VkImage img_r4 = VK_NULL_HANDLE;
+      VkImageView view_r4 = VK_NULL_HANDLE;
+      create_2d_image_and_view(&f->dev, VK_FORMAT_R4G4B4A4_UNORM_PACK16,
+                               &img_r4, &view_r4);
+      CHECK(hk_image_view_from_handle(view_r4)->is_rgba4);
+      CHECK(p_atomic_read(&f->pdev.has_rgba4_image) == 1);
+      CHECK(p_atomic_read(&f->pdev.border_desc_update_gen) ==
+            gen_before_r4 + 1);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 1);
+
+      /* Combined image sampler + RGBA4 view MUST update BOTH sampler_index AND
+       * inline sw.sampler to OPAQUE_WHITE (rgba4_clamp_1_hw->key). */
+      const VkDescriptorImageInfo img_info_r4 = {
+         .sampler = samp,
+         .imageView = view_r4,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkWriteDescriptorSet w_r4 = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = sets[1],
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &img_info_r4,
+      };
+      hk_UpdateDescriptorSets(vk_dev, 1, &w_r4, 0, NULL);
+      struct hk_descriptor_set *hset_r4 = hk_descriptor_set_from_handle(sets[1]);
+      CHECK(hset_r4->border_sampler_flags == HK_BORDER_SAMPLER_CUSTOM);
+      struct hk_sampled_image_descriptor_sw d_r4 = {0};
+      memcpy(&d_r4,
+             (const uint8_t *)hset_r4->mapped_ptr +
+                hset_r4->layout->binding[0].offset + native.sampler,
+             sizeof(d_r4));
+      CHECK(memcmp(&d_r4.sampler, &hs->rgba4_clamp_1_hw->key,
+                   sizeof(d_r4.sampler)) == 0);
+      CHECK(d_r4.sampler_index == alt_idx);
+      CHECK(d_r4.clamp_0_sampler_index_or_negative == (int16_t)clamp0_idx);
+
+      /* Standalone sampler written into a real descriptor set. */
+      write_sampler_to_binding(&f->dev, sets[2], 1, VK_DESCRIPTOR_TYPE_SAMPLER,
+                               samp);
+      struct hk_descriptor_set *hset_sep =
+         hk_descriptor_set_from_handle(sets[2]);
+      const struct hk_descriptor_set_layout *hlayout = hset_sep->layout;
+      CHECK(hlayout->sampler_lod_bias_in_desc);
+      CHECK(hset_sep->border_sampler_flags == HK_BORDER_SAMPLER_DEFERRED_RGBA4);
+      struct hk_sampled_image_descriptor_sw d_sep = {0};
+      memcpy(&d_sep,
+             (const uint8_t *)hset_sep->mapped_ptr +
+                hlayout->binding[1].offset + native.sampler,
+             sizeof(d_sep));
+      CHECK(memcmp(&d_sep.sampler, &hs->planes[0].hw->key,
+                   sizeof(d_sep.sampler)) == 0);
+      CHECK(d_sep.sampler_index == base_idx);
+      CHECK(d_sep.clamp_0_sampler_index_or_negative ==
+            (int16_t)(clamp0_idx | HK_BORDER_CLAMP_1_ALT_BIT));
+      CHECK(d_sep.lod_bias_fp16 == expected_bias);
+      CHECK(d_sep.min_lod_fp16 == alt_idx);
+
+      /* Lowering HK_TEXTURE_FLAG_CLAMP_TO_1_ALT on AGX2 must read
+       * native.min_lod as a bare 16-bit load (NOT bindless_sampler_agx), and
+       * hk_nir_lower_lod_bias_post_desc() must still resolve native.lod_bias. */
+      struct vk_descriptor_set_layout *vk_layouts[1] = {
+         vk_descriptor_set_layout_from_handle(sep_layout),
+      };
+      nir_shader *s = build_separate_2d_fs(0);
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex) {
+                  nir_tex_instr *tex = nir_instr_as_tex(instr);
+                  tex->backend_flags |= HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+               }
+            }
+         }
+      }
+      CHECK(hk_nir_lower_descriptors(s, &f->dev.vk.robustness_state, 1,
+                                     vk_layouts, false, false, 0, false, false,
+                                     false, false, false, false, false));
+      nir_opt_constant_folding(s);
+      nir_tex_instr *alt_tex = NULL;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex)
+                  alt_tex = nir_instr_as_tex(instr);
+            }
+         }
+      }
+      CHECK(alt_tex != NULL);
+      const int samp_src =
+         nir_tex_instr_src_index(alt_tex, nir_tex_src_sampler_handle);
+      CHECK(samp_src >= 0);
+      nir_instr *samp_def_instr =
+         nir_def_instr(alt_tex->src[samp_src].src.ssa);
+      CHECK(samp_def_instr->type == nir_instr_type_intrinsic);
+      nir_intrinsic_instr *samp_load = nir_instr_as_intrinsic(samp_def_instr);
+      CHECK(samp_load->intrinsic == nir_intrinsic_load_global_constant_offset);
+      CHECK(samp_load->def.bit_size == 16);
+      CHECK(nir_src_is_const(samp_load->src[1]) &&
+            nir_src_as_uint(samp_load->src[1]) ==
+               hlayout->binding[1].offset + native.min_lod);
+
+      CHECK(hk_nir_lower_lod_bias_post_desc(s, desc_gen));
+      nir_validate_shader(s, "after AGX2 clamp_to_1_alt post-desc lod bias");
+      ralloc_free(s);
+
+      /* End-to-end AGX2 border + lod_bias twin compilation. */
+      struct hk_api_shader *fs = compile_stage(
+         &f->dev, MESA_SHADER_FRAGMENT, build_separate_2d_fs(0), 1, vk_layouts);
+      CHECK(fs->border_source != NULL && fs->lod_bias_emulating);
+      struct hk_api_shader *fs_twin = hk_border_twin(&f->dev, fs);
+      CHECK(fs_twin && fs_twin != fs && fs_twin->border_emulating);
+      unsigned txl = 0, alt_iand = 0;
+      count_fs_nir_border_ops(fs_twin, HK_BORDER_CLAMP_1_ALT_BIT, &txl,
+                              &alt_iand);
+      CHECK(txl == 3 && alt_iand == 1);
+
+      hk_api_shader_destroy(&f->dev.vk, &fs->vk, &f->dev.vk.alloc);
+      hk_DestroyImageView(vk_dev, view_r4, NULL);
+      hk_DestroyImage(vk_dev, img_r4, NULL);
+      hk_DestroyImageView(vk_dev, view_u8, NULL);
+      hk_DestroyImage(vk_dev, img_u8, NULL);
+      hk_DestroyImageView(vk_dev, view_f16, NULL);
+      hk_DestroyImage(vk_dev, img_f16, NULL);
+      hk_DestroyDescriptorPool(vk_dev, pool, NULL);
+      vk_common_DestroyDescriptorSetLayout(vk_dev, sep_layout, NULL);
+      vk_common_DestroyDescriptorSetLayout(vk_dev, comb_layout, NULL);
+      hk_DestroySampler(vk_dev, samp, NULL);
+      finish_test_sampled_image_heap(&f->dev, img_heap);
+      fixture_finish(f);
+      free(f);
+   }
+
+   /* (d) Real custom border colors (float and int) flip border_emulation = 1
+    *     immediately on AGX2 even when has_rgba4_image == 0. */
+   for (unsigned is_int = 0; is_int < 2; ++is_int) {
+      struct scoped_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      VkDevice vk_dev = hk_device_to_handle(&f->dev);
+
+      const VkClearColorValue c_flt = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}};
+      const VkClearColorValue c_int = {.uint32 = {1u, 2u, 3u, 4u}};
+      VkSampler s = create_border_sampler(
+         &f->dev,
+         is_int ? VK_BORDER_COLOR_INT_CUSTOM_EXT
+                : VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+         is_int ? &c_int : &c_flt, VK_FORMAT_UNDEFINED);
+      const struct hk_sampler *hs = hk_sampler_from_handle(s);
+      CHECK(hs->has_border && !hs->deferred_rgba4_border);
+      CHECK(p_atomic_read(&f->pdev.has_rgba4_image) == 0);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 1);
+
+      hk_DestroySampler(vk_dev, s, NULL);
+      fixture_finish(f);
+      free(f);
+   }
+
+   /* (e) Reverse order (RGBA4-class view created BEFORE sampler) across
+    *     B4G4R4A4 and R5G5B5A1: view sets has_rgba4_image = 1 without flipping
+    *     border_emulation; subsequent FLOAT_OPAQUE_BLACK sampler materializes
+    *     eagerly and flips border_emulation = 1 immediately. */
+   static const VkFormat rgba4_views[] = {
+      VK_FORMAT_B4G4R4A4_UNORM_PACK16,
+      VK_FORMAT_R5G5B5A1_UNORM_PACK16,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(rgba4_views); ++i) {
+      struct scoped_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      struct hk_native_texture_descriptor *img_heap = NULL;
+      init_test_sampled_image_heap(&f->dev, &img_heap);
+      VkDevice vk_dev = hk_device_to_handle(&f->dev);
+
+      VkImage img = VK_NULL_HANDLE;
+      VkImageView view = VK_NULL_HANDLE;
+      create_2d_image_and_view(&f->dev, rgba4_views[i], &img, &view);
+      CHECK(hk_image_view_from_handle(view)->is_rgba4);
+      CHECK(p_atomic_read(&f->pdev.has_rgba4_image) == 1);
+      CHECK(p_atomic_read(&f->pdev.border_desc_update_gen) == 1);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
+
+      VkSampler s = create_border_sampler(
+         &f->dev, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, NULL,
+         VK_FORMAT_UNDEFINED);
+      const struct hk_sampler *hs = hk_sampler_from_handle(s);
+      CHECK(hs->has_border && !hs->deferred_rgba4_border);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 1);
+
+      hk_DestroySampler(vk_dev, s, NULL);
+      hk_DestroyImageView(vk_dev, view, NULL);
+      hk_DestroyImage(vk_dev, img, NULL);
+      finish_test_sampled_image_heap(&f->dev, img_heap);
+      fixture_finish(f);
+      free(f);
+   }
+}
+
 int
 main(void)
 {
    test_fold_custom_border_color_and_sampler_creation();
    test_gen4_m3_deferred_rgba4_lod_bias_layout();
+   test_agx2_deferred_rgba4_border_and_activation(AGX_CHIP_G13G);
+   test_agx2_deferred_rgba4_border_and_activation(AGX_CHIP_G14G);
    test_chip_scoped_custom_border(AGX_CHIP_G13G);
+   test_chip_scoped_custom_border(AGX_CHIP_G14G);
    test_chip_scoped_custom_border(AGX_CHIP_G15G);
    test_chip_scoped_custom_border(AGX_CHIP_G17P);
    test_chip_scoped_custom_border(AGX_CHIP_G17S);
+   test_deferred_rgba4_alt_elision(AGX_CHIP_G13G);
+   test_deferred_rgba4_alt_elision(AGX_CHIP_G14G);
    test_deferred_rgba4_alt_elision(AGX_CHIP_G15G);
    test_deferred_rgba4_alt_elision(AGX_CHIP_G17P);
    test_deferred_rgba4_alt_elision(AGX_CHIP_G17S);

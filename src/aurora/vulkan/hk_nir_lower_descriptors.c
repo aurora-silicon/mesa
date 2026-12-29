@@ -3102,15 +3102,23 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       nir_def *index = load_resource_deref_desc(
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
+      const bool is_agx2 =
+         hk_descriptor_generation_is_agx2(ctx->descriptor_generation);
       if (clamp_to_0) {
          const uint32_t mask =
-            (ctx->descriptor_generation == 9 || ctx->gen10_alt_border)
+            (ctx->descriptor_generation == 9 || ctx->gen10_alt_border ||
+             is_agx2)
                ? HK_BORDER_INDEX_MASK
                : HK_BORDER_IS_INT_BIT - 1;
          index = nir_iand_imm(b, index, mask);
       }
 
-      if (!clamp_to_0) {
+      /* On AGX2, agx_nir_opt_preamble() may promote bindless_sampler_agx to a
+       * sampler-state register loaded directly from the inline sw.sampler word
+       * (dropping the 16-bit heap index). Keep clamp_to_1_alt as a bare heap
+       * index on AGX2 so it samples the deferred OPAQUE_WHITE entry in the
+       * sampler heap rather than the inline native OPAQUE_BLACK state word. */
+      if (!clamp_to_0 && !(clamp_to_1_alt && is_agx2)) {
          uint32_t set, binding;
          nir_def *idx;
          get_resource_deref_binding(b,

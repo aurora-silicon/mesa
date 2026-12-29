@@ -381,7 +381,7 @@ resolve_clamp0_lod_bias_addr(nir_builder *b, nir_scalar s,
 }
 
 static bool
-can_resolve_lod_bias_addr(nir_scalar s, unsigned depth)
+can_resolve_lod_bias_addr(nir_scalar s, unsigned depth, bool allow_alt_clamp1)
 {
    if (depth > 16)
       return false;
@@ -389,8 +389,13 @@ can_resolve_lod_bias_addr(nir_scalar s, unsigned depth)
    s = nir_scalar_chase_movs(s);
    nir_instr *instr = nir_def_instr(s.def);
    if (instr->type == nir_instr_type_intrinsic) {
-      return nir_instr_as_intrinsic(instr)->intrinsic ==
-             nir_intrinsic_bindless_sampler_agx;
+      if (nir_instr_as_intrinsic(instr)->intrinsic ==
+          nir_intrinsic_bindless_sampler_agx)
+         return true;
+      /* On AGX2, deferred RGBA4 clamp-to-1 alt samples lower their sampler
+       * handle to a bare 16-bit load from native.min_lod without
+       * bindless_sampler_agx. */
+      return allow_alt_clamp1 && can_resolve_clamp0_lod_bias_addr(s);
    }
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -402,9 +407,9 @@ can_resolve_lod_bias_addr(nir_scalar s, unsigned depth)
          nir_scalar c = nir_scalar_chase_alu_src(s, 0);
          return c.def->bit_size == 1 &&
                 can_resolve_lod_bias_addr(nir_scalar_chase_alu_src(s, 1),
-                                          depth + 1) &&
+                                          depth + 1, allow_alt_clamp1) &&
                 can_resolve_lod_bias_addr(nir_scalar_chase_alu_src(s, 2),
-                                          depth + 1);
+                                          depth + 1, allow_alt_clamp1);
       }
    }
    return false;
@@ -415,13 +420,14 @@ can_resolve_lod_bias_addr(nir_scalar s, unsigned depth)
  * and ensuring only the selected arm's descriptor address is ever dereferenced. */
 static nir_def *
 resolve_lod_bias_addr(nir_builder *b, nir_scalar s, int64_t delta_B,
-                      int64_t clamp0_delta_B)
+                      int64_t clamp0_delta_B, int64_t alt_delta_B)
 {
    s = nir_scalar_chase_movs(s);
    nir_instr *instr = nir_def_instr(s.def);
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *handle = nir_instr_as_intrinsic(instr);
-      assert(handle->intrinsic == nir_intrinsic_bindless_sampler_agx);
+      if (handle->intrinsic != nir_intrinsic_bindless_sampler_agx)
+         return resolve_clamp0_lod_bias_addr(b, s, alt_delta_B);
       nir_def *set_addr =
          nir_load_descriptor_set_agx(b, nir_intrinsic_desc_set(handle));
       if (delta_B > 0) {
@@ -449,25 +455,27 @@ resolve_lod_bias_addr(nir_builder *b, nir_scalar s, int64_t delta_B,
    assert(alu->op == nir_op_bcsel);
    nir_def *cond = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
    nir_def *t = resolve_lod_bias_addr(b, nir_scalar_chase_alu_src(s, 1),
-                                      delta_B, clamp0_delta_B);
+                                      delta_B, clamp0_delta_B, alt_delta_B);
    nir_def *f = resolve_lod_bias_addr(b, nir_scalar_chase_alu_src(s, 2),
-                                      delta_B, clamp0_delta_B);
+                                      delta_B, clamp0_delta_B, alt_delta_B);
    return nir_bcsel(b, cond, t, f);
 }
 
 static nir_def *
 load_lod_bias_from_handle(nir_builder *b, nir_def *sampler_def,
                           unsigned delta_B, unsigned clamp0_delta_B,
+                          int64_t alt_delta_B, bool allow_alt_clamp1,
                           nir_def **addr_out)
 {
    nir_scalar s = nir_get_scalar(sampler_def, 0);
-   if (!can_resolve_lod_bias_addr(s, 0)) {
+   if (!can_resolve_lod_bias_addr(s, 0, allow_alt_clamp1)) {
       mesa_logw_once("hk: unrecognized post-desc sampler handle shape in "
                      "load_lod_bias_from_handle");
       return NULL;
    }
 
-   nir_def *addr = resolve_lod_bias_addr(b, s, delta_B, clamp0_delta_B);
+   nir_def *addr =
+      resolve_lod_bias_addr(b, s, delta_B, clamp0_delta_B, alt_delta_B);
    if (addr_out)
       *addr_out = addr;
    return nir_load_global_constant(
@@ -669,7 +677,8 @@ static bool
 lower_lod_bias_post_desc_tex(
    nir_builder *b, nir_tex_instr *tex, unsigned descriptor_generation,
    const struct hk_sampled_image_descriptor_layout *native, unsigned delta_B,
-   unsigned clamp0_delta_B, struct util_dynarray *cache)
+   unsigned clamp0_delta_B, int64_t alt_delta_B, bool allow_alt_clamp1,
+   struct util_dynarray *cache)
 {
    if (!hk_nir_tex_needs_lod_bias(tex) ||
        (tex->backend_flags & AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED))
@@ -697,6 +706,7 @@ lower_lod_bias_post_desc_tex(
    b->cursor = nir_before_instr(&tex->instr);
    if (!bias) {
       bias = load_lod_bias_from_handle(b, key, delta_B, clamp0_delta_B,
+                                       alt_delta_B, allow_alt_clamp1,
                                        &bias_addr);
       if (!bias)
          return false;
@@ -733,6 +743,10 @@ hk_nir_lower_lod_bias_post_desc(nir_shader *nir, unsigned descriptor_generation)
    const unsigned delta_B = native.lod_bias - native.sampler;
    const unsigned clamp0_delta_B =
       native.lod_bias - native.clamp_0_sampler_index;
+   const int64_t alt_delta_B =
+      (int64_t)native.lod_bias - (int64_t)native.min_lod;
+   const bool allow_alt_clamp1 =
+      hk_descriptor_generation_is_agx2(descriptor_generation);
    assert((delta_B & 3u) == 0);
 
    bool progress = false;
@@ -749,7 +763,8 @@ hk_nir_lower_lod_bias_post_desc(nir_shader *nir, unsigned descriptor_generation)
             if (instr->type == nir_instr_type_tex) {
                impl_progress |= lower_lod_bias_post_desc_tex(
                   &b, nir_instr_as_tex(instr), descriptor_generation, &native,
-                  delta_B, clamp0_delta_B, &cache);
+                  delta_B, clamp0_delta_B, alt_delta_B, allow_alt_clamp1,
+                  &cache);
             }
          }
       }
@@ -935,7 +950,7 @@ lower_g17p_sampler_bias_post_desc_tex(
 
    nir_def *key = tex->src[handle_idx].src.ssa;
    nir_scalar s = nir_get_scalar(key, 0);
-   if (!can_resolve_lod_bias_addr(s, 0)) {
+   if (!can_resolve_lod_bias_addr(s, 0, false)) {
       mesa_logw_once("hk: unrecognized post-desc sampler handle shape in "
                      "lower_g17p_sampler_bias_post_desc_tex");
       return false;
@@ -961,7 +976,7 @@ lower_g17p_sampler_bias_post_desc_tex(
       unbiased_pair = cached->unbiased_pair;
       bias = cached->bias;
    } else {
-      sw_addr = resolve_lod_bias_addr(b, s, 0, clamp0_delta_B);
+      sw_addr = resolve_lod_bias_addr(b, s, 0, clamp0_delta_B, 0);
 
       /* Load unbiased_sampler_index (bits 0..15), unbiased_clamp_0_sampler_index
        * (bits 16..31), and lod_bias (word 1) via one 8-byte aligned 2x32 load:

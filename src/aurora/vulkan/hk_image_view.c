@@ -1441,7 +1441,9 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       view->is_rgba4 = hk_format_needs_opaque_black_emulation(logical);
       if (unlikely(view->is_rgba4) &&
           (agx_chip_native_agx3(dev->dev.chip) ||
-           agx_chip_gen10_deferred_border_sampler(dev->dev.chip))) {
+           agx_chip_gen10_deferred_border_sampler(dev->dev.chip) ||
+           hk_descriptor_generation_is_agx2(
+              agx_chip_descriptor_generation(dev->dev.chip)))) {
          struct hk_physical_device *pdev = hk_device_physical(dev);
          if (!__atomic_exchange_n(&pdev->has_rgba4_image, 1u,
                                   __ATOMIC_ACQ_REL)) {
