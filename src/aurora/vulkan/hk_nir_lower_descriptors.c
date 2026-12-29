@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "pipe/p_defines.h"
+#include "util/hash_table.h"
 #include "util/u_debug.h"
 #include "util/set.h"
 #include "util/u_dynarray.h"
@@ -25,6 +26,7 @@
 
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "nir_deref.h"
 #include "nir_builder_opcodes.h"
 #include "nir_intrinsics.h"
@@ -3660,11 +3662,91 @@ rebuild_buffer_deref(nir_builder *b, nir_deref_instr *lowered,
    return nir_build_deref_follower(b, parent, deref);
 }
 
-static bool
-lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
-                          void *_data)
+static inline unsigned
+sparse_addr_expected_comps(const struct lower_descriptors_ctx *ctx)
 {
-   const struct lower_descriptors_ctx *ctx = _data;
+   return storage_address_is_64bit(ctx) ? 4
+                                        : (storage_address_has_map(ctx) ? 5 : 4);
+}
+
+static inline unsigned
+sparse_addr_expected_bits(const struct lower_descriptors_ctx *ctx)
+{
+   return storage_address_is_64bit(ctx) ? 64 : 32;
+}
+
+static inline unsigned
+sparse_addr_map_comp(const struct lower_descriptors_ctx *ctx)
+{
+   return storage_address_is_64bit(ctx)
+             ? 3
+             : (storage_address_has_map(ctx) ? 4 : 3);
+}
+
+static nir_scalar
+sparse_addr_map_page_scalar(const struct lower_descriptors_ctx *ctx,
+                            nir_def *addr)
+{
+   return nir_scalar_resolved(addr, sparse_addr_map_comp(ctx));
+}
+
+static bool
+sparse_addr_map_page_is_zero(const struct lower_descriptors_ctx *ctx,
+                             nir_def *addr)
+{
+   nir_scalar s = sparse_addr_map_page_scalar(ctx, addr);
+   return nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0;
+}
+
+static nir_def *
+sparse_emit_map_page(nir_builder *b, const struct lower_descriptors_ctx *ctx,
+                     nir_def *addr)
+{
+   if (storage_address_is_64bit(ctx))
+      return nir_u2u32(b, nir_channel(b, addr, 3));
+   return nir_channel(b, addr, storage_address_has_map(ctx) ? 4 : 3);
+}
+
+static nir_def *
+sparse_emit_base_ptr(nir_builder *b, const struct lower_descriptors_ctx *ctx,
+                     nir_def *addr)
+{
+   return storage_address_is_64bit(ctx)
+             ? nir_channel(b, addr, 0)
+             : nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
+}
+
+static nir_def *
+sparse_emit_zero_map_addr(nir_builder *b,
+                          const struct lower_descriptors_ctx *ctx,
+                          nir_def *addr, nir_def *base)
+{
+   if (base == NULL) {
+      nir_def *zero =
+         storage_address_is_64bit(ctx) ? nir_imm_int64(b, 0) : nir_imm_int(b, 0);
+      return nir_vector_insert_imm(b, addr, zero, sparse_addr_map_comp(ctx));
+   }
+   if (storage_address_is_64bit(ctx)) {
+      return nir_vec4(b, base, nir_channel(b, addr, 1), nir_channel(b, addr, 2),
+                      nir_imm_int64(b, 0));
+   }
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, base);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, base);
+   if (storage_address_has_map(ctx)) {
+      nir_def *parts[] = {lo, hi, nir_channel(b, addr, 2),
+                          nir_channel(b, addr, 3), nir_imm_int(b, 0)};
+      return nir_vec(b, parts, 5);
+   }
+   return nir_vec4(b, lo, hi, nir_channel(b, addr, 2), nir_imm_int(b, 0));
+}
+
+static bool
+sparse_classify_deref_intr(const struct lower_descriptors_ctx *ctx,
+                           nir_intrinsic_instr *intr, bool *is_load_out,
+                           bool *is_store_out, bool *is_atomic_out,
+                           bool *needs_check_out, nir_deref_path *path_out,
+                           nir_def **addr_out)
+{
    if (!is_buffer_deref_access(intr->intrinsic))
       return false;
 
@@ -3673,10 +3755,10 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
    const bool is_store =
       intr->intrinsic == nir_intrinsic_store_deref ||
       intr->intrinsic == nir_intrinsic_store_deref_block_intel;
+   const bool is_atomic = is_buffer_deref_atomic(intr->intrinsic);
    if (ctx->sparse_soft_unmapped &&
-       (is_load ||
-        (is_store && ctx->sparse_guarded_stores &&
-         !_mesa_set_search(ctx->sparse_guarded_stores, intr))))
+       (is_load || (is_store && ctx->sparse_guarded_stores &&
+                    !_mesa_set_search(ctx->sparse_guarded_stores, intr))))
       return false;
 
    nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
@@ -3686,191 +3768,1419 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
    nir_deref_path path;
    nir_deref_path_init(&path, leaf, NULL);
    nir_deref_instr *root = path.path[0];
-   const unsigned expected_comps =
-      storage_address_is_64bit(ctx) ? 4 : (storage_address_has_map(ctx) ? 5 : 4);
-   const unsigned expected_bits = storage_address_is_64bit(ctx) ? 64 : 32;
    if (root->deref_type != nir_deref_type_cast ||
-       root->parent.ssa->num_components != expected_comps ||
-       root->parent.ssa->bit_size != expected_bits) {
+       root->parent.ssa->num_components != sparse_addr_expected_comps(ctx) ||
+       root->parent.ssa->bit_size != sparse_addr_expected_bits(ctx)) {
       nir_deref_path_finish(&path);
       return false;
    }
 
-   b->cursor = nir_before_instr(&intr->instr);
-
    nir_def *addr = root->parent.ssa;
-   nir_def *base =
-      storage_address_is_64bit(ctx)
-         ? nir_channel(b, addr, 0)
-         : nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
-   nir_def *resident = NULL;
-
-   if (is_load || is_buffer_deref_atomic(intr->intrinsic) ||
-       (is_store && ctx->sparse_soft_unmapped)) {
-      static_assert(AIL_PAGESIZE == (1u << 14), "update shader lookup");
-
-      nir_def *map_page =
-         storage_address_is_64bit(ctx)
-            ? nir_u2u32(b, nir_channel(b, addr, 3))
-            : nir_channel(b, addr, storage_address_has_map(ctx) ? 4 : 3);
-      nir_def *has_map = nir_ine_imm(b, map_page, 0);
-
-      /* Ordinary buffers have no residency map. Keep their accesses on the
-       * direct path via a dont_flatten guard and do not mark the map header or
-       * bitmap loads ACCESS_CAN_SPECULATE: conditional simplification folds
-       * `has_map` to true inside the branch, so ACCESS_CAN_SPECULATE would let
-       * preamble/LICM hoist a raw `map_page << 14` load (VA 0x0 for ordinary
-       * buffers) out of the branch. Without ACCESS_CAN_SPECULATE, uniform
-       * top-level checks still hoist inside a reconstructed `if (has_map)`. */
-      nir_if *map_if = nir_push_if(b, has_map);
-      map_if->control = nir_selection_control_dont_flatten;
-      nir_def *map_base =
-         nir_ishl_imm(b, nir_u2u64(b, map_page), 14);
-      nir_def *resource_base = nir_load_global_constant(
-         b, 1, 64,
-         nir_iadd_imm(b, map_base,
-                      offsetof(struct hk_sparse_buffer_map_header,
-                               resource_base)),
-         .align_mul = alignof(uint64_t),
-         .access = ACCESS_CAN_REORDER);
-      nir_def *page_count = nir_load_global_constant(
-         b, 1, 32,
-         nir_iadd_imm(b, map_base,
-                      offsetof(struct hk_sparse_buffer_map_header,
-                               page_count)),
-         .align_mul = alignof(uint32_t),
-         .access = ACCESS_CAN_REORDER);
-      nir_def *cur_addr =
-         storage_address_is_64bit(ctx)
-            ? nir_vector_insert_imm(b, addr, nir_imm_int64(b, 0), 3)
-            : (storage_address_has_map(ctx)
-                  ? addr
-                  : nir_vector_insert_imm(b, addr, nir_imm_int(b, 0), 3));
-      for (unsigned k = 1; path.path[k]; ++k) {
-         cur_addr = nir_explicit_io_address_from_deref(
-            b, path.path[k], cur_addr, ctx->ssbo_addr_format);
-      }
-      nir_def *byte_offset =
-         nir_channel(b, cur_addr, storage_address_is_64bit(ctx) ? 2 : 3);
-      nir_def *rw_base = nir_iand_imm(b, base, ~ctx->sparse_ro_offset);
-      nir_def *access_addr =
-         nir_iadd(b, rw_base,
-                  storage_address_is_64bit(ctx) ? byte_offset
-                                                : nir_u2u64(b, byte_offset));
-      nir_def *resource_offset = nir_isub(b, access_addr, resource_base);
-      nir_def *page = nir_ushr_imm(b, resource_offset, 14);
-      nir_def *page_in_range = nir_ult(b, page, nir_u2u64(b, page_count));
-      /* When page_in_range holds, page < page_count <= UINT32_MAX fits in
-       * 32 bits, so ((page32 >> 5) + header_words) << 2 fits in 30 bits
-       * (<= 0x2000000c) with no 64-bit shift or carry, and avoids hoisting a
-       * separate 64-bit map_base + header add (with carry) per sparse buffer
-       * into @preamble. */
-      static_assert((sizeof(struct hk_sparse_buffer_map_header) % 4) == 0 &&
-                       sizeof(struct hk_sparse_buffer_map_header) <= 64,
-                    "bitmap header offset fits in 32-bit word offset");
-      nir_def *page32 = nir_u2u32(b, page);
-      nir_def *word_idx = nir_iadd_imm(
-         b, nir_ushr_imm(b, page32, 5),
-         sizeof(struct hk_sparse_buffer_map_header) / 4);
-      nir_def *map_addr =
-         nir_iadd(b, map_base, nir_u2u64(b, nir_ishl_imm(b, word_idx, 2)));
-      nir_def *safe_map_addr = nir_bcsel(
-         b, page_in_range, map_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
-      nir_def *resident_word = nir_load_global_constant(
-         b, 1, 32, safe_map_addr, .align_mul = sizeof(uint32_t),
-         .access = ACCESS_CAN_REORDER);
-      /* A variable MASK, not `(word >> (page & 31)) & 1`: that shape folds
-       * into a one-bit ubitfield_extract whose offset never gets AGX's shift
-       * mask back, so a buffer past the first bitmap word (512 KB) reads its
-       * residency from the raw page number.  See the same note in
-       * agx_nir_lower_texture.c's lower_sparse_buffer_texture(). */
-      nir_def *resident_bit = nir_iand(
-         b, resident_word,
-         nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, page32, 31)));
-      resident = nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0));
-
-      if (is_load) {
-         nir_def *zero_base = nir_ior_imm(b, base, ctx->sparse_ro_offset);
-         base = nir_bcsel(b, resident, base, zero_base);
-      }
-
-      nir_def *mapped_base = base;
-      nir_def *mapped_resident = resident;
-      nir_push_else(b, map_if);
-      nir_def *direct_base =
-         storage_address_is_64bit(ctx)
-            ? nir_channel(b, addr, 0)
-            : nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
-      nir_def *direct_resident = nir_imm_true(b);
-      nir_pop_if(b, map_if);
-      base = nir_if_phi(b, mapped_base, direct_base);
-      resident = nir_if_phi(b, mapped_resident, direct_resident);
+   if (sparse_addr_map_page_is_zero(ctx, addr)) {
+      nir_deref_path_finish(&path);
+      return false;
    }
 
-   nir_def *lowered_addr;
-   if (storage_address_is_64bit(ctx)) {
-      lowered_addr = nir_vec4(b, base, nir_channel(b, addr, 1),
-                              nir_channel(b, addr, 2), nir_imm_int64(b, 0));
-   } else {
-      lowered_addr =
-         nir_vec4(b, nir_unpack_64_2x32_split_x(b, base),
-                  nir_unpack_64_2x32_split_y(b, base), nir_channel(b, addr, 2),
-                  nir_imm_int(b, 0));
-      if (storage_address_has_map(ctx)) {
-         nir_def *parts[] = {nir_channel(b, lowered_addr, 0),
-            nir_channel(b, lowered_addr, 1), nir_channel(b, lowered_addr, 2),
-            nir_channel(b, addr, 3), nir_imm_int(b, 0)};
-         lowered_addr = nir_vec(b, parts, 5);
+   if (is_load_out)
+      *is_load_out = is_load;
+   if (is_store_out)
+      *is_store_out = is_store;
+   if (is_atomic_out)
+      *is_atomic_out = is_atomic;
+   if (needs_check_out)
+      *needs_check_out =
+         is_load || is_atomic || (is_store && ctx->sparse_soft_unmapped);
+   if (addr_out)
+      *addr_out = addr;
+   if (path_out)
+      *path_out = path;
+   else
+      nir_deref_path_finish(&path);
+   return true;
+}
+
+static bool
+sparse_cf_node_inside(const nir_cf_node *node, const nir_cf_node *ancestor)
+{
+   for (const nir_cf_node *cur = node; cur; cur = cur->parent) {
+      if (cur == ancestor)
+         return true;
+   }
+   return false;
+}
+
+static void
+sparse_collect_cf_list_instrs(struct exec_list *cf_list, struct set *instrs,
+                              unsigned *count)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         sparse_collect_cf_list_instrs(&nif->then_list, instrs, count);
+         sparse_collect_cf_list_instrs(&nif->else_list, instrs, count);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         sparse_collect_cf_list_instrs(&loop->body, instrs, count);
+         sparse_collect_cf_list_instrs(&loop->continue_list, instrs, count);
+      } else if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instrs)
+               _mesa_set_add(instrs, instr);
+            if (count)
+               (*count)++;
+         }
       }
    }
-   nir_deref_instr *lowered = nir_build_deref_cast_with_alignment(
-      b, lowered_addr, root->modes, root->type, root->cast.ptr_stride,
-      root->cast.align_mul, root->cast.align_offset);
+}
 
-   lowered = rebuild_buffer_deref(b, lowered, root, leaf);
+static void
+strip_sparse_ssbo_deref_map_collect(struct exec_list *cf_list,
+                                    const struct lower_descriptors_ctx *ctx,
+                                    struct util_dynarray *targets)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         strip_sparse_ssbo_deref_map_collect(&nif->then_list, ctx, targets);
+         strip_sparse_ssbo_deref_map_collect(&nif->else_list, ctx, targets);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         strip_sparse_ssbo_deref_map_collect(&loop->body, ctx, targets);
+         strip_sparse_ssbo_deref_map_collect(&loop->continue_list, ctx, targets);
+      } else if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!is_buffer_deref_access(intr->intrinsic))
+               continue;
+            nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+            if (!leaf || !(leaf->modes & nir_var_mem_ssbo))
+               continue;
+            nir_deref_path path;
+            nir_deref_path_init(&path, leaf, NULL);
+            nir_deref_instr *root = path.path[0];
+            bool match =
+               root->deref_type == nir_deref_type_cast &&
+               root->parent.ssa->num_components ==
+                  sparse_addr_expected_comps(ctx) &&
+               root->parent.ssa->bit_size == sparse_addr_expected_bits(ctx) &&
+               !sparse_addr_map_page_is_zero(ctx, root->parent.ssa);
+            nir_deref_path_finish(&path);
+            if (match)
+               util_dynarray_append(targets, intr);
+         }
+      }
+   }
+}
 
-   nir_src_rewrite(&intr->src[0], &lowered->def);
-   nir_deref_path_finish(&path);
+static void
+strip_sparse_ssbo_deref_map_list(nir_function_impl *impl,
+                                 struct exec_list *cf_list,
+                                 const struct lower_descriptors_ctx *ctx)
+{
+   struct util_dynarray targets = UTIL_DYNARRAY_INIT;
+   strip_sparse_ssbo_deref_map_collect(cf_list, ctx, &targets);
+   nir_builder b = nir_builder_create(impl);
 
-   if (is_store && resident) {
+   util_dynarray_foreach(&targets, nir_intrinsic_instr *, intrp) {
+      nir_intrinsic_instr *intr = *intrp;
+      nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+      nir_deref_path path;
+      nir_deref_path_init(&path, leaf, NULL);
+      nir_deref_instr *root = path.path[0];
+      nir_def *addr = root->parent.ssa;
+
+      b.cursor = nir_before_instr(&intr->instr);
+      nir_def *lowered_addr = sparse_emit_zero_map_addr(&b, ctx, addr, NULL);
+      nir_deref_instr *lowered = nir_build_deref_cast_with_alignment(
+         &b, lowered_addr, root->modes, root->type, root->cast.ptr_stride,
+         root->cast.align_mul, root->cast.align_offset);
+      lowered = rebuild_buffer_deref(&b, lowered, root, leaf);
+      nir_src_rewrite(&intr->src[0], &lowered->def);
+      nir_deref_path_finish(&path);
+
       if (ctx->sparse_guarded_stores)
          _mesa_set_remove_key(ctx->sparse_guarded_stores, intr);
-      nir_if *nif = nir_push_if(b, resident);
-      nir_instr_remove(&intr->instr);
-      nir_builder_instr_insert(b, &intr->instr);
-      nir_pop_if(b, nif);
    }
 
-   if (is_buffer_deref_atomic(intr->intrinsic)) {
-      assert(resident != NULL);
-      const bool return_value = !nir_def_is_unused(&intr->def);
-      nir_def old_result;
+   util_dynarray_fini(&targets);
+}
 
-      if (return_value) {
-         old_result = intr->def;
-         list_replace(&intr->def.uses, &old_result.uses);
-         nir_def_init(&intr->instr, &intr->def, old_result.num_components,
-                      old_result.bit_size);
-      }
+static bool
+sparse_instr_hoistable(nir_instr *instr, const struct set *inside_instrs,
+                       struct set *visited);
 
-      nir_if *nif = nir_push_if(b, resident);
-      nir_instr_remove(&intr->instr);
-      nir_builder_instr_insert(b, &intr->instr);
-
-      if (return_value) {
-         nir_push_else(b, nif);
-         nir_def *zero =
-            nir_imm_zero(b, old_result.num_components, old_result.bit_size);
-         nir_pop_if(b, nif);
-         nir_def *result = nir_if_phi(b, &intr->def, zero);
-         result->divergent = old_result.divergent;
-         nir_def_rewrite_uses(&old_result, result);
-      } else {
-         nir_pop_if(b, nif);
-      }
+static bool
+sparse_src_hoistable_cb(nir_src *src, void *state)
+{
+   struct {
+      const struct set *inside_instrs;
+      struct set *visited;
+      bool ok;
+   } *st = state;
+   if (!st->ok)
+      return false;
+   if (!sparse_instr_hoistable(nir_def_instr(src->ssa), st->inside_instrs,
+                               st->visited)) {
+      st->ok = false;
+      return false;
    }
-
    return true;
+}
+
+static bool
+sparse_instr_hoistable(nir_instr *instr, const struct set *inside_instrs,
+                       struct set *visited)
+{
+   if (!_mesa_set_search(inside_instrs, instr))
+      return true;
+   if (_mesa_set_search(visited, instr))
+      return true;
+   _mesa_set_add(visited, instr);
+
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_alu:
+      break;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_root_agx:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_push_constant:
+         break;
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_global_constant_offset:
+      case nir_intrinsic_load_global_constant_bounded: {
+         unsigned acc = nir_intrinsic_access(intr);
+         if (!(acc & ACCESS_CAN_SPECULATE) ||
+             (acc & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+      break;
+   }
+   default:
+      return false;
+   }
+
+   struct {
+      const struct set *inside_instrs;
+      struct set *visited;
+      bool ok;
+   } st = {inside_instrs, visited, true};
+   nir_foreach_src(instr, sparse_src_hoistable_cb, &st);
+   return st.ok;
+}
+
+static bool
+sparse_def_hoistable(nir_def *def, const struct set *inside_instrs)
+{
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   bool ok = sparse_instr_hoistable(nir_def_instr(def), inside_instrs, visited);
+   _mesa_set_destroy(visited, NULL);
+   return ok;
+}
+
+static void
+sparse_hoist_instr_to_cursor(nir_instr *instr, nir_cursor cursor,
+                             struct set *inside_instrs, struct set *moved);
+
+static bool
+sparse_hoist_src_cb(nir_src *src, void *state)
+{
+   struct {
+      nir_cursor cursor;
+      struct set *inside_instrs;
+      struct set *moved;
+   } *st = state;
+   sparse_hoist_instr_to_cursor(nir_def_instr(src->ssa), st->cursor,
+                                st->inside_instrs, st->moved);
+   return true;
+}
+
+static void
+sparse_hoist_instr_to_cursor(nir_instr *instr, nir_cursor cursor,
+                             struct set *inside_instrs, struct set *moved)
+{
+   if (!_mesa_set_search(inside_instrs, instr) ||
+       _mesa_set_search(moved, instr))
+      return;
+   _mesa_set_add(moved, instr);
+
+   struct {
+      nir_cursor cursor;
+      struct set *inside_instrs;
+      struct set *moved;
+   } st = {cursor, inside_instrs, moved};
+   nir_foreach_src(instr, sparse_hoist_src_cb, &st);
+
+   _mesa_set_remove_key(inside_instrs, instr);
+   nir_instr_move(cursor, instr);
+}
+
+static void
+sparse_collect_live_outs_list(struct exec_list *cf_list,
+                              const nir_cf_node *outer_if_node,
+                              struct util_dynarray *live_outs)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         sparse_collect_live_outs_list(&nif->then_list, outer_if_node,
+                                       live_outs);
+         sparse_collect_live_outs_list(&nif->else_list, outer_if_node,
+                                       live_outs);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         sparse_collect_live_outs_list(&loop->body, outer_if_node, live_outs);
+         sparse_collect_live_outs_list(&loop->continue_list, outer_if_node,
+                                       live_outs);
+      } else if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def)
+               continue;
+            bool has_ext = false;
+            nir_foreach_use_including_if(src, def) {
+               const nir_cf_node *use_node =
+                  nir_src_is_if(src) ? &nir_src_use_if(src)->cf_node
+                                     : &nir_src_use_instr(src)->block->cf_node;
+               if (!sparse_cf_node_inside(use_node, outer_if_node)) {
+                  has_ext = true;
+                  break;
+               }
+            }
+            if (has_ext)
+               util_dynarray_append(live_outs, def);
+         }
+      }
+   }
+}
+
+static void
+sparse_repair_live_outs(nir_shader *shader, nir_if *fast_if,
+                        struct hash_table *remap)
+{
+   struct util_dynarray live_outs = UTIL_DYNARRAY_INIT;
+   sparse_collect_live_outs_list(&fast_if->else_list, &fast_if->cf_node,
+                                 &live_outs);
+
+   nir_block *after_if =
+      nir_cf_node_as_block(nir_cf_node_next(&fast_if->cf_node));
+   nir_block *then_end = nir_if_last_then_block(fast_if);
+   nir_block *else_end = nir_if_last_else_block(fast_if);
+
+   util_dynarray_foreach(&live_outs, nir_def *, defp) {
+      nir_def *orig_def = *defp;
+      struct hash_entry *he = _mesa_hash_table_search(remap, orig_def);
+      assert(he);
+      nir_def *cloned_def = he->data;
+
+      nir_phi_instr *phi = nir_phi_instr_create(shader);
+      nir_def_init(&phi->instr, &phi->def, orig_def->num_components,
+                   orig_def->bit_size);
+      nir_phi_instr_add_src(phi, then_end, cloned_def);
+      nir_phi_instr_add_src(phi, else_end, orig_def);
+      nir_instr_insert(nir_before_block(after_if), &phi->instr);
+
+      nir_foreach_use_including_if_safe(src, orig_def) {
+         if (nir_src_is_if(src)) {
+            if (sparse_cf_node_inside(&nir_src_use_if(src)->cf_node,
+                                      &fast_if->cf_node))
+               continue;
+         } else {
+            nir_instr *parent = nir_src_use_instr(src);
+            if (parent == &phi->instr ||
+                sparse_cf_node_inside(&parent->block->cf_node,
+                                      &fast_if->cf_node))
+               continue;
+         }
+         nir_src_rewrite(src, &phi->def);
+      }
+   }
+
+   util_dynarray_fini(&live_outs);
+}
+
+#define SPARSE_MAX_VERSION_ADDRS 8
+
+struct sparse_addr_collect {
+   const struct lower_descriptors_ctx *ctx;
+   const struct set *inside_instrs;
+   nir_def *addrs[SPARSE_MAX_VERSION_ADDRS];
+   nir_scalar map_scalars[SPARSE_MAX_VERSION_ADDRS];
+   unsigned unique_count;
+   unsigned guarded_count;
+   bool ok;
+   bool has_disqualifying_jump;
+};
+
+static bool
+sparse_add_unique_addr(struct sparse_addr_collect *col, nir_def *addr)
+{
+   nir_scalar ms = sparse_addr_map_page_scalar(col->ctx, addr);
+   if (ms.def->divergent || !sparse_def_hoistable(addr, col->inside_instrs)) {
+      col->ok = false;
+      return false;
+   }
+   for (unsigned i = 0; i < col->unique_count; ++i) {
+      if (col->addrs[i] == addr || nir_scalar_equal(col->map_scalars[i], ms))
+         return true;
+   }
+   if (col->unique_count >= SPARSE_MAX_VERSION_ADDRS) {
+      col->ok = false;
+      return false;
+   }
+   col->addrs[col->unique_count] = addr;
+   col->map_scalars[col->unique_count] = ms;
+   col->unique_count++;
+   return true;
+}
+
+static void
+sparse_scan_loop_for_unswitch(struct exec_list *cf_list,
+                              struct sparse_addr_collect *col)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (!col->ok || col->has_disqualifying_jump)
+         return;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         sparse_scan_loop_for_unswitch(&nif->then_list, col);
+         sparse_scan_loop_for_unswitch(&nif->else_list, col);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         sparse_scan_loop_for_unswitch(&loop->body, col);
+         sparse_scan_loop_for_unswitch(&loop->continue_list, col);
+      } else if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_jump) {
+               nir_jump_type jt = nir_instr_as_jump(instr)->type;
+               if (jt == nir_jump_return || jt == nir_jump_halt) {
+                  col->has_disqualifying_jump = true;
+                  return;
+               }
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool needs_check = false;
+            nir_def *addr = NULL;
+            if (!sparse_classify_deref_intr(col->ctx, intr, NULL, NULL, NULL,
+                                            &needs_check, NULL, &addr) ||
+                !needs_check)
+               continue;
+            col->guarded_count++;
+            if (!sparse_add_unique_addr(col, addr))
+               return;
+         }
+      }
+   }
+}
+
+static nir_def *
+sparse_emit_all_non_sparse_cond(nir_builder *b,
+                                const struct lower_descriptors_ctx *ctx,
+                                nir_def *const *addrs, unsigned count)
+{
+   assert(count >= 1);
+   nir_def *acc = sparse_emit_map_page(b, ctx, addrs[0]);
+   for (unsigned i = 1; i < count; ++i)
+      acc = nir_ior(b, acc, sparse_emit_map_page(b, ctx, addrs[i]));
+   return nir_ieq_imm(b, acc, 0);
+}
+
+static bool
+unswitch_sparse_ssbo_loop(nir_function_impl *impl, nir_loop *loop,
+                          struct lower_descriptors_ctx *ctx,
+                          unsigned *cloned_budget,
+                          struct hash_table *known_mapped_ifs,
+                          struct set *versioned_ifs)
+{
+   nir_block *after_loop =
+      nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   if (after_loop->predecessors.size == 0)
+      return false;
+
+   struct set *inside_instrs = _mesa_pointer_set_create(NULL);
+   unsigned body_instrs = 0;
+   sparse_collect_cf_list_instrs(&loop->body, inside_instrs, &body_instrs);
+   sparse_collect_cf_list_instrs(&loop->continue_list, inside_instrs,
+                                 &body_instrs);
+   if (body_instrs == 0 || body_instrs > 384 || body_instrs > *cloned_budget) {
+      _mesa_set_destroy(inside_instrs, NULL);
+      return false;
+   }
+
+   struct sparse_addr_collect col = {
+      .ctx = ctx,
+      .inside_instrs = inside_instrs,
+      .ok = true,
+   };
+   sparse_scan_loop_for_unswitch(&loop->body, &col);
+   if (col.ok && !col.has_disqualifying_jump)
+      sparse_scan_loop_for_unswitch(&loop->continue_list, &col);
+
+   if (!col.ok || col.has_disqualifying_jump || col.guarded_count == 0 ||
+       col.unique_count == 0) {
+      _mesa_set_destroy(inside_instrs, NULL);
+      return false;
+   }
+
+   struct set *moved = _mesa_pointer_set_create(NULL);
+   nir_cursor hoist_cursor = nir_before_cf_node(&loop->cf_node);
+   for (unsigned i = 0; i < col.unique_count; ++i) {
+      sparse_hoist_instr_to_cursor(nir_def_instr(col.addrs[i]), hoist_cursor,
+                                   inside_instrs, moved);
+   }
+   _mesa_set_destroy(moved, NULL);
+   _mesa_set_destroy(inside_instrs, NULL);
+
+   nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+   nir_def *cond = sparse_emit_all_non_sparse_cond(&b, ctx, col.addrs,
+                                                   col.unique_count);
+   nir_if *fast_if = nir_push_if(&b, cond);
+   fast_if->control = nir_selection_control_dont_flatten;
+   nir_pop_if(&b, fast_if);
+
+   nir_cf_list extracted;
+   nir_cf_extract(&extracted, nir_before_cf_node(&loop->cf_node),
+                  nir_after_cf_node(&loop->cf_node));
+
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   nir_cf_list_clone_and_reinsert(
+      &extracted, &fast_if->cf_node,
+      nir_after_block(nir_if_last_then_block(fast_if)), remap);
+   nir_cf_reinsert(&extracted,
+                   nir_before_block(nir_if_first_else_block(fast_if)));
+
+   /* Keep the cold sparse-residency fallback loop rolled so loop unrolling
+    * cannot clone its residency guards across all iterations, while the
+    * non-sparse fast-path clone stays unrollable. */
+   loop->control = nir_loop_control_dont_unroll;
+
+   sparse_repair_live_outs(impl->function->shader, fast_if, remap);
+   _mesa_hash_table_destroy(remap, NULL);
+
+   strip_sparse_ssbo_deref_map_list(impl, &fast_if->then_list, ctx);
+
+   _mesa_set_add(versioned_ifs, fast_if);
+   if (col.unique_count == 1)
+      _mesa_hash_table_insert(known_mapped_ifs, fast_if, col.addrs[0]);
+
+   *cloned_budget -= body_instrs;
+   return true;
+}
+
+static bool
+unswitch_sparse_ssbo_loops_list(nir_function_impl *impl,
+                                struct exec_list *cf_list,
+                                struct lower_descriptors_ctx *ctx,
+                                unsigned *cloned_budget,
+                                struct hash_table *known_mapped_ifs,
+                                struct set *versioned_ifs)
+{
+   bool progress = false;
+   struct util_dynarray nodes = UTIL_DYNARRAY_INIT;
+   foreach_list_typed(nir_cf_node, node, node, cf_list)
+      util_dynarray_append(&nodes, node);
+
+   util_dynarray_foreach(&nodes, nir_cf_node *, nodep) {
+      if (*cloned_budget == 0)
+         break;
+      nir_cf_node *node = *nodep;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= unswitch_sparse_ssbo_loops_list(
+            impl, &nif->then_list, ctx, cloned_budget, known_mapped_ifs,
+            versioned_ifs);
+         progress |= unswitch_sparse_ssbo_loops_list(
+            impl, &nif->else_list, ctx, cloned_budget, known_mapped_ifs,
+            versioned_ifs);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (unswitch_sparse_ssbo_loop(impl, loop, ctx, cloned_budget,
+                                       known_mapped_ifs, versioned_ifs)) {
+            progress = true;
+         } else {
+            progress |= unswitch_sparse_ssbo_loops_list(
+               impl, &loop->body, ctx, cloned_budget, known_mapped_ifs,
+               versioned_ifs);
+         }
+      }
+   }
+
+   util_dynarray_fini(&nodes);
+   return progress;
+}
+
+static bool
+sparse_instr_is_exec_barrier(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return intr->intrinsic == nir_intrinsic_barrier &&
+          nir_intrinsic_execution_scope(intr) != SCOPE_NONE;
+}
+
+static bool
+sparse_cf_list_is_straight_line_safe(struct exec_list *cf_list,
+                                     const struct lower_descriptors_ctx *ctx,
+                                     unsigned *guarded_out,
+                                     unsigned *instrs_out)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop)
+         return false;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!sparse_cf_list_is_straight_line_safe(&nif->then_list, ctx,
+                                                   guarded_out, instrs_out) ||
+             !sparse_cf_list_is_straight_line_safe(&nif->else_list, ctx,
+                                                   guarded_out, instrs_out))
+            return false;
+      } else if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_jump ||
+                sparse_instr_is_exec_barrier(instr))
+               return false;
+            (*instrs_out)++;
+            if (instr->type == nir_instr_type_intrinsic) {
+               bool needs_check = false;
+               if (sparse_classify_deref_intr(ctx, nir_instr_as_intrinsic(instr),
+                                              NULL, NULL, NULL, &needs_check,
+                                              NULL, NULL) &&
+                   needs_check)
+                  (*guarded_out)++;
+            }
+         }
+      }
+   }
+   return true;
+}
+
+struct sparse_region_span {
+   bool has_first;
+   nir_instr *first_instr;
+   nir_cf_node *first_node;
+   nir_instr *last_instr;
+   nir_cf_node *last_node;
+   unsigned guarded_count;
+};
+
+static bool
+try_version_sparse_region(nir_function_impl *impl,
+                          const struct sparse_region_span *span,
+                          struct lower_descriptors_ctx *ctx,
+                          unsigned *cloned_budget,
+                          struct hash_table *known_mapped_ifs,
+                          struct set *versioned_ifs)
+{
+   if (!span->has_first || span->guarded_count < 4 || *cloned_budget == 0)
+      return false;
+
+   nir_cf_node *start_node =
+      span->first_instr ? &span->first_instr->block->cf_node : span->first_node;
+   nir_cf_node *end_node =
+      span->last_instr ? &span->last_instr->block->cf_node : span->last_node;
+
+   struct set *inside_instrs = _mesa_pointer_set_create(NULL);
+   unsigned span_instrs = 0;
+
+   for (nir_cf_node *cur = start_node;; cur = nir_cf_node_next(cur)) {
+      if (cur->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(cur);
+         bool active = (cur != start_node || !span->first_instr);
+         nir_foreach_instr(instr, blk) {
+            if (cur == start_node && instr == span->first_instr)
+               active = true;
+            if (active) {
+               _mesa_set_add(inside_instrs, instr);
+               span_instrs++;
+            }
+            if (cur == end_node && instr == span->last_instr)
+               break;
+         }
+      } else if (cur->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(cur);
+         sparse_collect_cf_list_instrs(&nif->then_list, inside_instrs,
+                                       &span_instrs);
+         sparse_collect_cf_list_instrs(&nif->else_list, inside_instrs,
+                                       &span_instrs);
+      }
+      if (cur == end_node)
+         break;
+   }
+
+   if (span_instrs == 0 || span_instrs > 2048 || span_instrs > *cloned_budget) {
+      _mesa_set_destroy(inside_instrs, NULL);
+      return false;
+   }
+
+   struct sparse_addr_collect col = {
+      .ctx = ctx,
+      .inside_instrs = inside_instrs,
+      .ok = true,
+   };
+   struct set *seen_leaves = _mesa_pointer_set_create(NULL);
+   unsigned distinct_guarded = 0;
+   set_foreach(inside_instrs, entry) {
+      nir_instr *instr = (nir_instr *)entry->key;
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      bool needs_check = false;
+      nir_def *addr = NULL;
+      if (!sparse_classify_deref_intr(ctx, intr, NULL, NULL, NULL, &needs_check,
+                                      NULL, &addr) ||
+          !needs_check)
+         continue;
+      col.guarded_count++;
+      nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+      if (!_mesa_set_search(seen_leaves, leaf)) {
+         _mesa_set_add(seen_leaves, leaf);
+         distinct_guarded++;
+      }
+      if (!sparse_add_unique_addr(&col, addr))
+         break;
+   }
+   _mesa_set_destroy(seen_leaves, NULL);
+
+   /* Only version a straight-line span when it eliminates multiple distinct
+    * residency guards per descriptor; single-check-per-descriptor spans are
+    * already handled without code duplication by same-offset dedup. */
+   if (!col.ok || distinct_guarded < 4 || col.unique_count == 0 ||
+       distinct_guarded < 2u * col.unique_count) {
+      _mesa_set_destroy(inside_instrs, NULL);
+      return false;
+   }
+
+   nir_cursor hoist_cursor = span->first_instr
+                                ? nir_before_instr(span->first_instr)
+                                : nir_before_cf_node(span->first_node);
+   struct set *moved = _mesa_pointer_set_create(NULL);
+   for (unsigned i = 0; i < col.unique_count; ++i) {
+      sparse_hoist_instr_to_cursor(nir_def_instr(col.addrs[i]), hoist_cursor,
+                                   inside_instrs, moved);
+   }
+   _mesa_set_destroy(moved, NULL);
+   _mesa_set_destroy(inside_instrs, NULL);
+
+   nir_cursor if_cursor = span->first_instr
+                             ? nir_before_instr(span->first_instr)
+                             : nir_before_cf_node(span->first_node);
+   nir_builder b = nir_builder_at(if_cursor);
+   nir_def *cond = sparse_emit_all_non_sparse_cond(&b, ctx, col.addrs,
+                                                   col.unique_count);
+   nir_if *fast_if = nir_push_if(&b, cond);
+   fast_if->control = nir_selection_control_dont_flatten;
+   nir_pop_if(&b, fast_if);
+
+   nir_cursor ext_start = span->first_instr
+                             ? nir_before_instr(span->first_instr)
+                             : nir_before_cf_node(span->first_node);
+   nir_cursor ext_end = span->last_instr ? nir_after_instr(span->last_instr)
+                                         : nir_after_cf_node(span->last_node);
+   nir_cf_list extracted;
+   nir_cf_extract(&extracted, ext_start, ext_end);
+
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   nir_cf_list_clone_and_reinsert(
+      &extracted, &fast_if->cf_node,
+      nir_after_block(nir_if_last_then_block(fast_if)), remap);
+   nir_cf_reinsert(&extracted,
+                   nir_before_block(nir_if_first_else_block(fast_if)));
+
+   sparse_repair_live_outs(impl->function->shader, fast_if, remap);
+   _mesa_hash_table_destroy(remap, NULL);
+
+   strip_sparse_ssbo_deref_map_list(impl, &fast_if->then_list, ctx);
+
+   _mesa_set_add(versioned_ifs, fast_if);
+   if (col.unique_count == 1)
+      _mesa_hash_table_insert(known_mapped_ifs, fast_if, col.addrs[0]);
+
+   *cloned_budget -= span_instrs;
+   return true;
+}
+
+static bool
+version_sparse_ssbo_regions_list(nir_function_impl *impl,
+                                 struct exec_list *cf_list,
+                                 struct lower_descriptors_ctx *ctx,
+                                 unsigned *cloned_budget,
+                                 struct hash_table *known_mapped_ifs,
+                                 struct set *versioned_ifs)
+{
+   bool progress = false;
+   struct util_dynarray spans = UTIL_DYNARRAY_INIT;
+   struct util_dynarray recurse_ifs = UTIL_DYNARRAY_INIT;
+
+   struct sparse_region_span cur = {0};
+
+#define FLUSH_SPAN()                                                           \
+   do {                                                                        \
+      if (cur.has_first && cur.guarded_count >= 4)                             \
+         util_dynarray_append(&spans, cur);                                    \
+      memset(&cur, 0, sizeof(cur));                                            \
+   } while (0)
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop) {
+         FLUSH_SPAN();
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (_mesa_set_search(versioned_ifs, nif)) {
+            FLUSH_SPAN();
+            continue;
+         }
+         unsigned if_guarded = 0, if_instrs = 0;
+         if (sparse_cf_list_is_straight_line_safe(&nif->then_list, ctx,
+                                                  &if_guarded, &if_instrs) &&
+             sparse_cf_list_is_straight_line_safe(&nif->else_list, ctx,
+                                                  &if_guarded, &if_instrs)) {
+            if (if_guarded > 0) {
+               if (!cur.has_first) {
+                  cur.has_first = true;
+                  cur.first_node = node;
+               }
+               cur.last_instr = NULL;
+               cur.last_node = node;
+               cur.guarded_count += if_guarded;
+            }
+            util_dynarray_append(&recurse_ifs, nif);
+         } else {
+            FLUSH_SPAN();
+            util_dynarray_append(&recurse_ifs, nif);
+         }
+      } else if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_jump ||
+                sparse_instr_is_exec_barrier(instr)) {
+               FLUSH_SPAN();
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            bool needs_check = false;
+            if (sparse_classify_deref_intr(ctx, nir_instr_as_intrinsic(instr),
+                                           NULL, NULL, NULL, &needs_check, NULL,
+                                           NULL) &&
+                needs_check) {
+               if (!cur.has_first) {
+                  cur.has_first = true;
+                  cur.first_instr = instr;
+               }
+               cur.last_instr = instr;
+               cur.last_node = NULL;
+               cur.guarded_count++;
+            }
+         }
+      }
+   }
+   FLUSH_SPAN();
+#undef FLUSH_SPAN
+
+   util_dynarray_foreach(&spans, struct sparse_region_span, sp) {
+      if (try_version_sparse_region(impl, sp, ctx, cloned_budget,
+                                    known_mapped_ifs, versioned_ifs))
+         progress = true;
+   }
+
+   /* Recurse into child ifs that were not already wrapped inside a versioned
+    * region at this level. */
+   util_dynarray_foreach(&recurse_ifs, nir_if *, nifp) {
+      nir_if *nif = *nifp;
+      if (_mesa_set_search(versioned_ifs, nif))
+         continue;
+      bool wrapped = false;
+      for (const nir_cf_node *p = nif->cf_node.parent; p; p = p->parent) {
+         if (p->type == nir_cf_node_if &&
+             _mesa_set_search(versioned_ifs, nir_cf_node_as_if(p))) {
+            wrapped = true;
+            break;
+         }
+      }
+      if (wrapped)
+         continue;
+      progress |= version_sparse_ssbo_regions_list(
+         impl, &nif->then_list, ctx, cloned_budget, known_mapped_ifs,
+         versioned_ifs);
+      progress |= version_sparse_ssbo_regions_list(
+         impl, &nif->else_list, ctx, cloned_budget, known_mapped_ifs,
+         versioned_ifs);
+   }
+
+   util_dynarray_fini(&recurse_ifs);
+   util_dynarray_fini(&spans);
+   return progress;
+}
+
+static bool
+sparse_block_in_versioned_else(const nir_block *block,
+                               const struct set *versioned_ifs)
+{
+   if (!versioned_ifs || versioned_ifs->entries == 0)
+      return false;
+
+   const nir_cf_node *child = &block->cf_node;
+   for (const nir_cf_node *parent = child->parent; parent;
+        child = parent, parent = parent->parent) {
+      if (parent->type != nir_cf_node_if)
+         continue;
+      const nir_if *nif = nir_cf_node_as_if(parent);
+      if (!_mesa_set_search(versioned_ifs, nif))
+         continue;
+      foreach_list_typed(nir_cf_node, n, node, &nif->else_list) {
+         if (n == child)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+sparse_block_known_mapped(const nir_block *block, const nir_def *addr,
+                          const struct hash_table *known_mapped_ifs)
+{
+   if (!known_mapped_ifs || known_mapped_ifs->entries == 0)
+      return false;
+
+   const nir_cf_node *child = &block->cf_node;
+   for (const nir_cf_node *parent = child->parent; parent;
+        child = parent, parent = parent->parent) {
+      if (parent->type != nir_cf_node_if)
+         continue;
+      const nir_if *nif = nir_cf_node_as_if(parent);
+      struct hash_entry *he = _mesa_hash_table_search(known_mapped_ifs, nif);
+      if (!he || he->data != addr)
+         continue;
+      foreach_list_typed(nir_cf_node, n, node, &nif->else_list) {
+         if (n == child)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+sparse_deref_paths_equal(const nir_deref_path *a, const nir_deref_path *b)
+{
+   for (unsigned k = 0;; ++k) {
+      nir_deref_instr *da = a->path[k];
+      nir_deref_instr *db = b->path[k];
+      if (!da && !db)
+         return true;
+      if (!da || !db)
+         return false;
+      if (da == db)
+         continue;
+      if (da->deref_type != db->deref_type || da->type != db->type)
+         return false;
+      switch (da->deref_type) {
+      case nir_deref_type_cast:
+         if (da->parent.ssa != db->parent.ssa ||
+             da->cast.ptr_stride != db->cast.ptr_stride)
+            return false;
+         break;
+      case nir_deref_type_array:
+      case nir_deref_type_ptr_as_array:
+         if (!nir_scalar_equal(nir_scalar_resolved(da->arr.index.ssa, 0),
+                               nir_scalar_resolved(db->arr.index.ssa, 0)))
+            return false;
+         break;
+      case nir_deref_type_struct:
+         if (da->strct.index != db->strct.index)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+}
+
+struct sparse_deref_op {
+   nir_intrinsic_instr *intr;
+   nir_deref_instr *leaf;
+   nir_deref_path path;
+   nir_def *addr;
+   nir_block *orig_block;
+   bool is_load;
+   bool is_store;
+   bool is_atomic;
+   bool needs_check;
+   bool known_mapped;
+   int reuse_idx;
+   nir_def *resident;
+};
+
+struct sparse_addr_group {
+   nir_def *addr;
+   nir_block *lca;
+   int first_op_in_lca;
+   unsigned distinct_count;
+   bool all_known_mapped;
+   bool in_versioned_else;
+   bool hoisted;
+   nir_def *has_map;
+   nir_def *map_base;
+   nir_def *base_offset;
+   nir_def *page_count;
+};
+
+static nir_def *
+sparse_emit_bitmap_check(nir_builder *b,
+                         const struct lower_descriptors_ctx *ctx,
+                         const nir_deref_path *path, nir_def *addr,
+                         nir_def *map_base, nir_def *base_offset,
+                         nir_def *page_count)
+{
+   static_assert(AIL_PAGESIZE == (1u << 14), "update shader lookup");
+   static_assert((sizeof(struct hk_sparse_buffer_map_header) % 4) == 0 &&
+                    sizeof(struct hk_sparse_buffer_map_header) <= 64,
+                 "bitmap header offset fits in 32-bit word offset");
+
+   nir_def *cur_addr =
+      storage_address_is_64bit(ctx)
+         ? nir_vector_insert_imm(b, addr, nir_imm_int64(b, 0), 3)
+         : (storage_address_has_map(ctx)
+               ? addr
+               : nir_vector_insert_imm(b, addr, nir_imm_int(b, 0), 3));
+   for (unsigned k = 1; path->path[k]; ++k) {
+      cur_addr = nir_explicit_io_address_from_deref(b, path->path[k], cur_addr,
+                                                    ctx->ssbo_addr_format);
+   }
+   nir_def *byte_offset =
+      nir_channel(b, cur_addr, storage_address_is_64bit(ctx) ? 2 : 3);
+   nir_def *resource_offset =
+      nir_iadd(b, base_offset,
+               storage_address_is_64bit(ctx) ? byte_offset
+                                             : nir_u2u64(b, byte_offset));
+   nir_def *page = nir_ushr_imm(b, resource_offset, 14);
+   nir_def *page_in_range = nir_ult(b, page, nir_u2u64(b, page_count));
+   /* When page_in_range holds, page < page_count <= UINT32_MAX fits in
+    * 32 bits, so ((page32 >> 5) + header_words) << 2 fits in 30 bits
+    * (<= 0x2000000c) with no 64-bit shift or carry, and avoids hoisting a
+    * separate 64-bit map_base + header add (with carry) per sparse buffer
+    * into @preamble. */
+   nir_def *page32 = nir_u2u32(b, page);
+   nir_def *word_idx =
+      nir_iadd_imm(b, nir_ushr_imm(b, page32, 5),
+                   sizeof(struct hk_sparse_buffer_map_header) / 4);
+   nir_def *map_addr =
+      nir_iadd(b, map_base, nir_u2u64(b, nir_ishl_imm(b, word_idx, 2)));
+   nir_def *safe_map_addr = nir_bcsel(
+      b, page_in_range, map_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   nir_def *resident_word = nir_load_global_constant(
+      b, 1, 32, safe_map_addr, .align_mul = sizeof(uint32_t),
+      .access = ACCESS_CAN_REORDER);
+   /* A variable MASK, not `(word >> (page & 31)) & 1`: that shape folds
+    * into a one-bit ubitfield_extract whose offset never gets AGX's shift
+    * mask back, so a buffer past the first bitmap word (512 KB) reads its
+    * residency from the raw page number.  See the same note in
+    * agx_nir_lower_texture.c's lower_sparse_buffer_texture(). */
+   nir_def *resident_bit = nir_iand(
+      b, resident_word,
+      nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, page32, 31)));
+   return nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0));
+}
+
+static bool
+lower_sparse_buffer_derefs_impl(nir_function_impl *impl,
+                                struct lower_descriptors_ctx *ctx,
+                                const struct hash_table *known_mapped_ifs,
+                                const struct set *versioned_ifs)
+{
+   nir_metadata_require(impl, nir_metadata_dominance |
+                                 nir_metadata_dominance_lca |
+                                 nir_metadata_block_index);
+
+   struct util_dynarray ops = UTIL_DYNARRAY_INIT;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         struct sparse_deref_op op = {
+            .intr = intr,
+            .orig_block = block,
+            .reuse_idx = -1,
+         };
+         if (!sparse_classify_deref_intr(ctx, intr, &op.is_load, &op.is_store,
+                                         &op.is_atomic, &op.needs_check,
+                                         NULL, &op.addr))
+            continue;
+         op.leaf = nir_src_as_deref(intr->src[0]);
+         op.known_mapped =
+            sparse_block_known_mapped(block, op.addr, known_mapped_ifs);
+         util_dynarray_append(&ops, op);
+      }
+   }
+
+   const unsigned n_ops =
+      util_dynarray_num_elements(&ops, struct sparse_deref_op);
+   if (n_ops == 0) {
+      util_dynarray_fini(&ops);
+      return false;
+   }
+
+   struct sparse_deref_op *op_arr = ops.data;
+   for (unsigned i = 0; i < n_ops; ++i)
+      nir_deref_path_init(&op_arr[i].path, op_arr[i].leaf, NULL);
+
+   /* Reuse dominating residency checks on the same (addr, deref path). */
+   for (unsigned j = 0; j < n_ops; ++j) {
+      if (!op_arr[j].needs_check)
+         continue;
+      for (unsigned i = 0; i < j; ++i) {
+         if (!op_arr[i].needs_check || op_arr[i].reuse_idx >= 0)
+            continue;
+         if (op_arr[i].addr != op_arr[j].addr)
+            continue;
+         if (!nir_block_dominates(op_arr[i].orig_block, op_arr[j].orig_block))
+            continue;
+         if (op_arr[i].leaf == op_arr[j].leaf ||
+             sparse_deref_paths_equal(&op_arr[i].path, &op_arr[j].path)) {
+            op_arr[j].reuse_idx = (int)i;
+            break;
+         }
+      }
+   }
+
+   /* Group distinct checks by addr and hoist hk_sparse_buffer_map_header loads
+    * once at the dominance LCA when at least one guarded op executes directly
+    * in the LCA (preserving PARTIALLY_BOUND descriptor safety). */
+   struct hash_table *groups = _mesa_pointer_hash_table_create(NULL);
+   struct util_dynarray group_list = UTIL_DYNARRAY_INIT;
+
+   for (unsigned i = 0; i < n_ops; ++i) {
+      if (!op_arr[i].needs_check || op_arr[i].reuse_idx >= 0)
+         continue;
+      struct hash_entry *he = _mesa_hash_table_search(groups, op_arr[i].addr);
+      struct sparse_addr_group *grp;
+      if (he) {
+         grp = he->data;
+         grp->lca = nir_dominance_lca(grp->lca, op_arr[i].orig_block);
+         grp->distinct_count++;
+      } else {
+         grp = rzalloc(groups, struct sparse_addr_group);
+         grp->addr = op_arr[i].addr;
+         grp->lca = op_arr[i].orig_block;
+         grp->first_op_in_lca = -1;
+         grp->distinct_count = 1;
+         _mesa_hash_table_insert(groups, op_arr[i].addr, grp);
+         util_dynarray_append(&group_list, grp);
+      }
+   }
+
+   for (unsigned i = 0; i < n_ops; ++i) {
+      if (!op_arr[i].needs_check || op_arr[i].reuse_idx >= 0)
+         continue;
+      struct hash_entry *he = _mesa_hash_table_search(groups, op_arr[i].addr);
+      assert(he);
+      struct sparse_addr_group *grp = he->data;
+      if (grp->first_op_in_lca < 0 && op_arr[i].orig_block == grp->lca)
+         grp->first_op_in_lca = (int)i;
+   }
+
+   nir_builder b = nir_builder_create(impl);
+
+   util_dynarray_foreach(&group_list, struct sparse_addr_group *, grpp) {
+      struct sparse_addr_group *grp = *grpp;
+      if (grp->distinct_count < 2 || grp->first_op_in_lca < 0)
+         continue;
+
+      grp->all_known_mapped =
+         sparse_block_known_mapped(grp->lca, grp->addr, known_mapped_ifs);
+      grp->in_versioned_else =
+         sparse_block_in_versioned_else(grp->lca, versioned_ifs);
+      b.cursor = nir_before_instr(&op_arr[grp->first_op_in_lca].intr->instr);
+
+      nir_def *map_page = sparse_emit_map_page(&b, ctx, grp->addr);
+      nir_def *map_base = nir_ishl_imm(&b, nir_u2u64(&b, map_page), 14);
+      nir_def *base = sparse_emit_base_ptr(&b, ctx, grp->addr);
+      nir_def *rw_base = nir_iand_imm(&b, base, ~ctx->sparse_ro_offset);
+
+      if (grp->all_known_mapped) {
+         nir_def *resource_base = nir_load_global_constant(
+            &b, 1, 64,
+            nir_iadd_imm(&b, map_base,
+                         offsetof(struct hk_sparse_buffer_map_header,
+                                  resource_base)),
+            .align_mul = alignof(uint64_t), .access = ACCESS_CAN_REORDER);
+         nir_def *page_count = nir_load_global_constant(
+            &b, 1, 32,
+            nir_iadd_imm(&b, map_base,
+                         offsetof(struct hk_sparse_buffer_map_header,
+                                  page_count)),
+            .align_mul = alignof(uint32_t), .access = ACCESS_CAN_REORDER);
+         grp->base_offset = nir_isub(&b, rw_base, resource_base);
+         grp->page_count = page_count;
+         grp->map_base = map_base;
+         grp->has_map = NULL;
+      } else {
+         nir_def *has_map = nir_ine_imm(&b, map_page, 0);
+         nir_if *hdr_if = nir_push_if(&b, has_map);
+         hdr_if->control = nir_selection_control_dont_flatten;
+         nir_def *resource_base = nir_load_global_constant(
+            &b, 1, 64,
+            nir_iadd_imm(&b, map_base,
+                         offsetof(struct hk_sparse_buffer_map_header,
+                                  resource_base)),
+            .align_mul = alignof(uint64_t), .access = ACCESS_CAN_REORDER);
+         nir_def *page_count = nir_load_global_constant(
+            &b, 1, 32,
+            nir_iadd_imm(&b, map_base,
+                         offsetof(struct hk_sparse_buffer_map_header,
+                                  page_count)),
+            .align_mul = alignof(uint32_t), .access = ACCESS_CAN_REORDER);
+         nir_def *base_offset = nir_isub(&b, rw_base, resource_base);
+         nir_push_else(&b, hdr_if);
+         nir_def *zero_off = nir_imm_int64(&b, 0);
+         nir_def *zero_pc = nir_imm_int(&b, 0);
+         nir_pop_if(&b, hdr_if);
+         grp->base_offset = nir_if_phi(&b, base_offset, zero_off);
+         grp->page_count = nir_if_phi(&b, page_count, zero_pc);
+         grp->map_base = map_base;
+         grp->has_map = has_map;
+      }
+      grp->hoisted = true;
+   }
+
+   for (unsigned i = 0; i < n_ops; ++i) {
+      struct sparse_deref_op *op = &op_arr[i];
+      nir_intrinsic_instr *intr = op->intr;
+      nir_deref_instr *root = op->path.path[0];
+      nir_def *addr = op->addr;
+
+      b.cursor = nir_before_instr(&intr->instr);
+      nir_def *base = sparse_emit_base_ptr(&b, ctx, addr);
+      nir_def *resident = NULL;
+
+      if (op->needs_check) {
+         if (op->reuse_idx >= 0) {
+            resident = op_arr[op->reuse_idx].resident;
+            assert(resident != NULL);
+            if (op->is_load) {
+               nir_def *zero_base = nir_ior_imm(&b, base, ctx->sparse_ro_offset);
+               base = nir_bcsel(&b, resident, base, zero_base);
+            }
+         } else {
+            struct hash_entry *he = _mesa_hash_table_search(groups, addr);
+            struct sparse_addr_group *grp = he ? he->data : NULL;
+
+            if (grp && grp->hoisted &&
+                (grp->all_known_mapped || grp->in_versioned_else)) {
+               nir_def *mapped_resident = sparse_emit_bitmap_check(
+                  &b, ctx, &op->path, addr, grp->map_base, grp->base_offset,
+                  grp->page_count);
+               resident = grp->all_known_mapped
+                             ? mapped_resident
+                             : nir_ior(&b, nir_inot(&b, grp->has_map),
+                                       mapped_resident);
+               if (op->is_load) {
+                  nir_def *zero_base =
+                     nir_ior_imm(&b, base, ctx->sparse_ro_offset);
+                  base = nir_bcsel(&b, resident, base, zero_base);
+               }
+            } else if (grp && grp->hoisted) {
+               nir_if *map_if = nir_push_if(&b, grp->has_map);
+               map_if->control = nir_selection_control_dont_flatten;
+               nir_def *mapped_resident = sparse_emit_bitmap_check(
+                  &b, ctx, &op->path, addr, grp->map_base, grp->base_offset,
+                  grp->page_count);
+               nir_def *mapped_base = base;
+               if (op->is_load) {
+                  nir_def *zero_base =
+                     nir_ior_imm(&b, base, ctx->sparse_ro_offset);
+                  mapped_base =
+                     nir_bcsel(&b, mapped_resident, base, zero_base);
+               }
+               nir_push_else(&b, map_if);
+               nir_def *direct_base = sparse_emit_base_ptr(&b, ctx, addr);
+               nir_def *direct_resident = nir_imm_true(&b);
+               nir_pop_if(&b, map_if);
+               base = nir_if_phi(&b, mapped_base, direct_base);
+               resident = nir_if_phi(&b, mapped_resident, direct_resident);
+            } else if (op->known_mapped) {
+               nir_def *map_page = sparse_emit_map_page(&b, ctx, addr);
+               nir_def *map_base = nir_ishl_imm(&b, nir_u2u64(&b, map_page), 14);
+               nir_def *resource_base = nir_load_global_constant(
+                  &b, 1, 64,
+                  nir_iadd_imm(&b, map_base,
+                               offsetof(struct hk_sparse_buffer_map_header,
+                                        resource_base)),
+                  .align_mul = alignof(uint64_t), .access = ACCESS_CAN_REORDER);
+               nir_def *page_count = nir_load_global_constant(
+                  &b, 1, 32,
+                  nir_iadd_imm(&b, map_base,
+                               offsetof(struct hk_sparse_buffer_map_header,
+                                        page_count)),
+                  .align_mul = alignof(uint32_t), .access = ACCESS_CAN_REORDER);
+               nir_def *rw_base = nir_iand_imm(&b, base, ~ctx->sparse_ro_offset);
+               nir_def *base_offset = nir_isub(&b, rw_base, resource_base);
+               resident = sparse_emit_bitmap_check(
+                  &b, ctx, &op->path, addr, map_base, base_offset, page_count);
+               if (op->is_load) {
+                  nir_def *zero_base =
+                     nir_ior_imm(&b, base, ctx->sparse_ro_offset);
+                  base = nir_bcsel(&b, resident, base, zero_base);
+               }
+            } else {
+               nir_def *map_page = sparse_emit_map_page(&b, ctx, addr);
+               nir_def *has_map = nir_ine_imm(&b, map_page, 0);
+
+               /* Ordinary buffers have no residency map. Keep their accesses on
+                * the direct path via a dont_flatten guard and do not mark the
+                * map header or bitmap loads ACCESS_CAN_SPECULATE: conditional
+                * simplification folds `has_map` to true inside the branch, so
+                * ACCESS_CAN_SPECULATE would let preamble/LICM hoist a raw
+                * `map_page << 14` load (VA 0x0 for ordinary buffers) out of the
+                * branch. */
+               nir_if *map_if = nir_push_if(&b, has_map);
+               map_if->control = nir_selection_control_dont_flatten;
+               nir_def *map_base = nir_ishl_imm(&b, nir_u2u64(&b, map_page), 14);
+               nir_def *resource_base = nir_load_global_constant(
+                  &b, 1, 64,
+                  nir_iadd_imm(&b, map_base,
+                               offsetof(struct hk_sparse_buffer_map_header,
+                                        resource_base)),
+                  .align_mul = alignof(uint64_t), .access = ACCESS_CAN_REORDER);
+               nir_def *page_count = nir_load_global_constant(
+                  &b, 1, 32,
+                  nir_iadd_imm(&b, map_base,
+                               offsetof(struct hk_sparse_buffer_map_header,
+                                        page_count)),
+                  .align_mul = alignof(uint32_t), .access = ACCESS_CAN_REORDER);
+               nir_def *rw_base = nir_iand_imm(&b, base, ~ctx->sparse_ro_offset);
+               nir_def *base_offset = nir_isub(&b, rw_base, resource_base);
+               nir_def *mapped_resident = sparse_emit_bitmap_check(
+                  &b, ctx, &op->path, addr, map_base, base_offset, page_count);
+               nir_def *mapped_base = base;
+               if (op->is_load) {
+                  nir_def *zero_base =
+                     nir_ior_imm(&b, base, ctx->sparse_ro_offset);
+                  mapped_base =
+                     nir_bcsel(&b, mapped_resident, base, zero_base);
+               }
+
+               nir_push_else(&b, map_if);
+               nir_def *direct_base = sparse_emit_base_ptr(&b, ctx, addr);
+               nir_def *direct_resident = nir_imm_true(&b);
+               nir_pop_if(&b, map_if);
+               base = nir_if_phi(&b, mapped_base, direct_base);
+               resident = nir_if_phi(&b, mapped_resident, direct_resident);
+            }
+         }
+         op->resident = resident;
+      }
+
+      nir_def *lowered_addr =
+         sparse_emit_zero_map_addr(&b, ctx, addr, op->is_load ? base : NULL);
+      nir_deref_instr *lowered = nir_build_deref_cast_with_alignment(
+         &b, lowered_addr, root->modes, root->type, root->cast.ptr_stride,
+         root->cast.align_mul, root->cast.align_offset);
+      lowered = rebuild_buffer_deref(&b, lowered, root, op->leaf);
+      nir_src_rewrite(&intr->src[0], &lowered->def);
+
+      if (op->is_store && resident) {
+         if (ctx->sparse_guarded_stores)
+            _mesa_set_remove_key(ctx->sparse_guarded_stores, intr);
+         nir_if *nif = nir_push_if(&b, resident);
+         nir_instr_remove(&intr->instr);
+         nir_builder_instr_insert(&b, &intr->instr);
+         nir_pop_if(&b, nif);
+      }
+
+      if (op->is_atomic) {
+         assert(resident != NULL);
+         const bool return_value = !nir_def_is_unused(&intr->def);
+         nir_def old_result;
+
+         if (return_value) {
+            old_result = intr->def;
+            list_replace(&intr->def.uses, &old_result.uses);
+            nir_def_init(&intr->instr, &intr->def, old_result.num_components,
+                         old_result.bit_size);
+         }
+
+         nir_if *nif = nir_push_if(&b, resident);
+         nir_instr_remove(&intr->instr);
+         nir_builder_instr_insert(&b, &intr->instr);
+
+         if (return_value) {
+            nir_push_else(&b, nif);
+            nir_def *zero = nir_imm_zero(&b, old_result.num_components,
+                                         old_result.bit_size);
+            nir_pop_if(&b, nif);
+            nir_def *result = nir_if_phi(&b, &intr->def, zero);
+            result->divergent = old_result.divergent;
+            nir_def_rewrite_uses(&old_result, result);
+         } else {
+            nir_pop_if(&b, nif);
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < n_ops; ++i)
+      nir_deref_path_finish(&op_arr[i].path);
+   util_dynarray_fini(&group_list);
+   _mesa_hash_table_destroy(groups, NULL);
+   util_dynarray_fini(&ops);
+   return true;
+}
+
+static bool
+lower_sparse_buffer_derefs(nir_shader *nir, struct lower_descriptors_ctx *ctx)
+{
+   /* Deduplicate identical lowered descriptor loads and deref chains so
+    * multi-store shaders share a single descriptor address across all stages. */
+   nir_opt_copy_prop(nir);
+   nir_opt_cse(nir);
+   nir_divergence_analysis(nir);
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      struct hash_table *known_mapped_ifs =
+         _mesa_pointer_hash_table_create(NULL);
+      struct set *versioned_ifs = _mesa_pointer_set_create(NULL);
+      unsigned loop_budget = 1024;
+      unsigned region_budget = 2560;
+
+      bool impl_progress = false;
+      if (unswitch_sparse_ssbo_loops_list(impl, &impl->body, ctx, &loop_budget,
+                                          known_mapped_ifs, versioned_ifs)) {
+         impl_progress = true;
+         nir_progress(true, impl, nir_metadata_none);
+      }
+
+      if (version_sparse_ssbo_regions_list(impl, &impl->body, ctx,
+                                           &region_budget, known_mapped_ifs,
+                                           versioned_ifs)) {
+         impl_progress = true;
+         nir_progress(true, impl, nir_metadata_none);
+      }
+
+      if (lower_sparse_buffer_derefs_impl(impl, ctx, known_mapped_ifs,
+                                          versioned_ifs))
+         impl_progress = true;
+
+      _mesa_set_destroy(versioned_ifs, NULL);
+      _mesa_hash_table_destroy(known_mapped_ifs, NULL);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+   return progress;
 }
 
 bool
@@ -3976,8 +5286,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
 
    bool pass_sparse_buffers = false;
    if (lower_sparse) {
-      pass_sparse_buffers = nir_shader_intrinsics_pass(
-         nir, lower_sparse_buffer_deref, nir_metadata_none, &ctx);
+      pass_sparse_buffers = lower_sparse_buffer_derefs(nir, &ctx);
    }
    if (ctx.sparse_guarded_stores)
       _mesa_set_destroy(ctx.sparse_guarded_stores, NULL);
@@ -4031,8 +5340,7 @@ hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
       collect_sparse_guarded_stores(nir, ctx.sparse_guarded_stores);
    }
 
-   bool progress = nir_shader_intrinsics_pass(
-      nir, lower_sparse_buffer_deref, nir_metadata_none, &ctx);
+   bool progress = lower_sparse_buffer_derefs(nir, &ctx);
 
    if (ctx.sparse_guarded_stores)
       _mesa_set_destroy(ctx.sparse_guarded_stores, NULL);

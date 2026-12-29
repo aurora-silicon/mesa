@@ -388,6 +388,31 @@ hk_device_lazy_sparse_bda(const struct agx_device *dev)
    return hk_chip_lazy_sparse_bda(dev->chip) || agx_sparse_map_scheme(dev);
 }
 
+/* On soft-fault chips (hk_sparse_buffer_unmapped()), hardware soft faults
+ * already return zero on reads of unbound sparse buffer pages, so only sparse
+ * residency buffers that shaders can write need to latch shader-side
+ * sparse_bda_residency guards. */
+static inline bool
+hk_sparse_buffer_latches_residency(const struct agx_device *dev,
+                                   VkBufferCreateFlags create_flags,
+                                   VkBufferUsageFlags2 usage)
+{
+   if (!hk_device_lazy_sparse_bda(dev) ||
+       !(create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT))
+      return false;
+
+   if (!hk_sparse_buffer_unmapped(dev))
+      return true;
+
+   const VkBufferUsageFlags2 shader_write_usage =
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+      VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+      VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
+   return (usage & shader_write_usage) != 0;
+}
+
 /* Sparse buffers on soft-fault chips (G17P / M5 / G18G) leave unbound primary
  * pages unmapped (hardware zero-read / dropped-write), so shader and meta
  * reads can use the single primary VA without creating an internal RW/RO VA
