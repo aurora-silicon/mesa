@@ -678,6 +678,400 @@ build_ao_8iter_depth_loop_fs(void)
    return b.shader;
 }
 
+/* 5. Giant single-block ~3,500-inst PBR + shadow PCF + IBL/reflection FS
+ *    with 48 texture operations at mid-tier register pressure (~112-160 halves,
+ *    < 1024 threads, 0 spills), matching live M2 Ride Around SF uber-FS shape. */
+static nir_shader *
+build_giant_pbr_48tap_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "giant_pbr_48tap_fs");
+   b.shader->info.io_lowered = true;
+   b.shader->info.internal = false;
+
+   nir_def *ubo_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *light_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *mat_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *uv = nir_fmul_imm(&b, nir_channels(&b, fc, 0x3), 1.0f / 1024.0f);
+   nir_def *uv_det = nir_fmul_imm(&b, uv, 4.0f);
+   nir_def *pix_idx =
+      nir_iadd(&b, nir_f2u32(&b, nir_channel(&b, fc, 0)),
+               nir_imul_imm(&b, nir_f2u32(&b, nir_channel(&b, fc, 1)), 19));
+
+   /* Per-frame / per-object basis vectors (moderate live set -> mid-tier GPRs). */
+   nir_def *v_wpos = nir_load_global(&b, 4, 32, ubo_ptr, .align_mul = 16);
+   nir_def *v_cpos =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 16), .align_mul = 16);
+   nir_def *v_nrm =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 32), .align_mul = 16);
+   nir_def *v_tan =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 48), .align_mul = 16);
+   nir_def *v_bitan =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 64), .align_mul = 16);
+   nir_def *v_sun =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 80), .align_mul = 16);
+   nir_def *v_suncol =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 96), .align_mul = 16);
+   nir_def *v_sh0 =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 112), .align_mul = 16);
+   nir_def *v_sh1 =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ubo_ptr, 128), .align_mul = 16);
+   nir_def *v_mat = nir_load_global(&b, 4, 32, mat_ptr, .align_mul = 16);
+
+   nir_def *world_pos = nir_channels(&b, v_wpos, 0x7);
+   nir_def *cam_pos = nir_channels(&b, v_cpos, 0x7);
+   nir_def *base_N = vec3_normalize(&b, nir_channels(&b, v_nrm, 0x7));
+   nir_def *base_T = vec3_normalize(&b, nir_channels(&b, v_tan, 0x7));
+   nir_def *base_B = vec3_normalize(&b, nir_channels(&b, v_bitan, 0x7));
+   nir_def *sun_dir = vec3_normalize(&b, nir_channels(&b, v_sun, 0x7));
+   nir_def *sun_col = nir_channels(&b, v_suncol, 0x7);
+   nir_def *sh_uv0 = nir_channels(&b, v_sh0, 0x3);
+   nir_def *sh_z0 = nir_channel(&b, v_sh0, 2);
+   nir_def *sh_uv1 = nir_channels(&b, v_sh1, 0x3);
+   nir_def *sh_z1 = nir_channel(&b, v_sh1, 2);
+   nir_def *cascade_blend = nir_fsat(&b, nir_channel(&b, v_sh1, 3));
+   nir_def *layer0 = nir_iand_imm(&b, pix_idx, 3);
+   nir_def *layer1 = nir_iadd_imm(&b, layer0, 1);
+
+   /* Phase 1: 8 layered PBR material AUTO_LOD texture samples. */
+   nir_def *t_alb0 = emit_tex2d_auto(&b, uv, 0, 0);
+   nir_def *t_nrm0 = emit_tex2d_auto(&b, uv, 1, 0);
+   nir_def *t_mr0 = emit_tex2d_auto(&b, uv, 2, 0);
+   nir_def *t_emis = emit_tex2d_auto(&b, uv, 3, 0);
+   nir_def *t_alb1 = emit_tex2d_auto(&b, uv_det, 4, 0);
+   nir_def *t_nrm1 = emit_tex2d_auto(&b, uv_det, 5, 0);
+   nir_def *t_coat = emit_tex2d_auto(&b, uv_det, 6, 0);
+   nir_def *t_mask = emit_tex2d_auto(&b, uv, 7, 0);
+
+   nir_def *blend_w = nir_fsat(&b, nir_channel(&b, t_mask, 0));
+   nir_def *albedo = nir_fmul(
+      &b,
+      nir_flrp(&b, nir_channels(&b, t_alb0, 0x7), nir_channels(&b, t_alb1, 0x7),
+               blend_w),
+      nir_channels(&b, v_mat, 0x7));
+   nir_def *ts_n0 =
+      nir_fadd_imm(&b, nir_fmul_imm(&b, nir_channels(&b, t_nrm0, 0x7), 2.0f), -1.0f);
+   nir_def *ts_n1 =
+      nir_fadd_imm(&b, nir_fmul_imm(&b, nir_channels(&b, t_nrm1, 0x7), 2.0f), -1.0f);
+   nir_def *ts_n = vec3_normalize(&b, nir_flrp(&b, ts_n0, ts_n1, blend_w));
+   nir_def *N = vec3_normalize(
+      &b,
+      nir_fadd(&b,
+               nir_fadd(&b, nir_fmul(&b, base_T, nir_channel(&b, ts_n, 0)),
+                        nir_fmul(&b, base_B, nir_channel(&b, ts_n, 1))),
+               nir_fmul(&b, base_N, nir_channel(&b, ts_n, 2))));
+   nir_def *coat_ts =
+      nir_fadd_imm(&b, nir_fmul_imm(&b, nir_channels(&b, t_coat, 0x7), 2.0f), -1.0f);
+   nir_def *coat_N = vec3_normalize(
+      &b,
+      nir_fadd(&b,
+               nir_fadd(&b, nir_fmul(&b, base_T, nir_channel(&b, coat_ts, 0)),
+                        nir_fmul(&b, base_B, nir_channel(&b, coat_ts, 1))),
+               nir_fmul(&b, base_N, nir_channel(&b, coat_ts, 2))));
+   nir_def *V = vec3_normalize(&b, nir_fsub(&b, cam_pos, world_pos));
+   nir_def *roughness =
+      nir_fmax(&b, nir_channel(&b, t_mr0, 1), nir_imm_float(&b, 0.045f));
+   nir_def *metallic = nir_fsat(&b, nir_channel(&b, t_mr0, 2));
+   nir_def *ao = nir_fmul(&b, nir_channel(&b, t_mr0, 0), nir_channel(&b, t_mask, 1));
+   nir_def *coat_rough =
+      nir_fmax(&b, nir_channel(&b, t_coat, 3), nir_imm_float(&b, 0.04f));
+   nir_def *F0 =
+      nir_flrp(&b, nir_imm_vec3(&b, 0.04f, 0.04f, 0.04f), albedo, metallic);
+
+   /* Phase 2: 18-tap cascade-blended 2D_ARRAY shadow PCF (AUTO_LOD compare). */
+   static const float pcf_w[9] = {
+      0.0625f, 0.125f, 0.0625f,
+      0.125f,  0.25f,  0.125f,
+      0.0625f, 0.125f, 0.0625f,
+   };
+   nir_def *texel = nir_imm_float(&b, 1.0f / 2048.0f);
+   nir_def *s0 = nir_imm_float(&b, 0.0f);
+   nir_def *s1 = nir_imm_float(&b, 0.0f);
+   for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+         const unsigned idx = (dy + 1) * 3 + (dx + 1);
+         nir_def *off = nir_vec2(&b, nir_fmul_imm(&b, texel, (float)dx),
+                                 nir_fmul_imm(&b, texel, (float)dy));
+         nir_def *t0 = emit_shadow_2d_array_compare(
+            &b, nir_fadd(&b, sh_uv0, off), layer0, sh_z0, 8, 1);
+         s0 = nir_ffma(&b, t0, nir_imm_float(&b, pcf_w[idx]), s0);
+      }
+   }
+   for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+         const unsigned idx = (dy + 1) * 3 + (dx + 1);
+         nir_def *off = nir_vec2(&b, nir_fmul_imm(&b, texel, (float)dx * 1.5f),
+                                 nir_fmul_imm(&b, texel, (float)dy * 1.5f));
+         nir_def *t1 = emit_shadow_2d_array_compare(
+            &b, nir_fadd(&b, sh_uv1, off), layer1, sh_z1, 8, 1);
+         s1 = nir_ffma(&b, t1, nir_imm_float(&b, pcf_w[idx]), s1);
+      }
+   }
+   nir_def *shadow = nir_flrp(&b, s0, s1, cascade_blend);
+
+   /* Phase 3: 12-tap IBL / environment / reflection / BRDF LUT (txl). */
+   nir_def *ndotv = nir_fmax(&b, vec3_dot(&b, N, V), nir_imm_float(&b, 1e-4f));
+   nir_def *R = nir_fsub(&b, nir_fmul(&b, N, nir_fmul_imm(&b, ndotv, 2.0f)), V);
+   nir_def *env_uv = nir_vec2(
+      &b, nir_ffma(&b, nir_channel(&b, R, 0), nir_imm_float(&b, 0.25f), nir_imm_float(&b, 0.5f)),
+      nir_ffma(&b, nir_channel(&b, R, 1), nir_imm_float(&b, 0.25f), nir_imm_float(&b, 0.5f)));
+   nir_def *lod_base = nir_fmul_imm(&b, roughness, 6.0f);
+   nir_def *ibl_acc = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < 12; ++i) {
+      const float ox = (float)((int)(i % 4) - 1) * 0.004f;
+      const float oy = (float)((int)(i / 4) - 1) * 0.004f;
+      nir_def *puv = nir_fadd(&b, env_uv, nir_imm_vec2(&b, ox, oy));
+      nir_def *plod = nir_f2f16(&b, nir_fadd_imm(&b, lod_base, (float)(i & 3) * 0.5f));
+      nir_def *tap = emit_tex2d_lod(&b, puv, plod, 9 + (i % 3), 0, 4);
+      nir_def *w = nir_fmul_imm(&b, nir_channel(&b, tap, 3), 1.0f / 12.0f);
+      ibl_acc = nir_ffma(&b, nir_channels(&b, tap, 0x7), w, ibl_acc);
+   }
+
+   /* Phase 4: 10-tap screen-space / contact-shadow / decal probes (AUTO_LOD). */
+   nir_def *decal_acc = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < 10; ++i) {
+      const float ox = (float)((int)(i % 5) - 2) * (1.0f / 512.0f);
+      const float oy = (float)((int)(i / 5) - 0) * (1.0f / 512.0f);
+      nir_def *duv = nir_fadd(&b, uv, nir_imm_vec2(&b, ox, oy));
+      nir_def *tap = emit_tex2d_auto(&b, duv, 12 + (i % 2), 0);
+      decal_acc = nir_ffma(&b, nir_channels(&b, tap, 0x7),
+                           nir_imm_float(&b, 0.1f), decal_acc);
+   }
+
+   /* Phase 5: Dual-lobe (base + clearcoat) GGX across sun + 25 local lights
+    * (~3,500 instructions total). */
+   nir_def *coat_F0 = nir_imm_vec3(&b, 0.04f, 0.04f, 0.04f);
+   nir_def *coat_met = nir_imm_float(&b, 0.0f);
+   nir_def *color = nir_fmul(
+      &b,
+      nir_fadd(
+         &b,
+         ggx_light(&b, N, V, sun_dir, albedo, F0, roughness, metallic, sun_col),
+         nir_fmul_imm(
+            &b,
+            ggx_light(&b, coat_N, V, sun_dir, albedo, coat_F0, coat_rough,
+                      coat_met, sun_col),
+            0.35f)),
+      shadow);
+
+   for (unsigned li = 0; li < 25; ++li) {
+      nir_def *lpos_r = nir_load_global(
+         &b, 4, 32, nir_iadd_imm(&b, light_ptr, (uint64_t)(li * 32)),
+         .align_mul = 16);
+      nir_def *lcol_i = nir_load_global(
+         &b, 4, 32, nir_iadd_imm(&b, light_ptr, (uint64_t)(li * 32 + 16)),
+         .align_mul = 16);
+      nir_def *to_l = nir_fsub(&b, nir_channels(&b, lpos_r, 0x7), world_pos);
+      nir_def *dist2 =
+         nir_fmax(&b, vec3_dot(&b, to_l, to_l), nir_imm_float(&b, 1e-4f));
+      nir_def *L = nir_fmul(&b, to_l, nir_frsq(&b, dist2));
+      nir_def *att = nir_frcp(
+         &b, nir_ffma(&b, dist2, nir_channel(&b, lpos_r, 3),
+                      nir_imm_float(&b, 1.0f)));
+      nir_def *rad =
+         nir_fmul(&b, nir_channels(&b, lcol_i, 0x7),
+                  nir_fmul(&b, att, nir_channel(&b, lcol_i, 3)));
+      nir_def *base_l =
+         ggx_light(&b, N, V, L, albedo, F0, roughness, metallic, rad);
+      nir_def *coat_l =
+         ggx_light(&b, coat_N, V, L, albedo, coat_F0, coat_rough, coat_met, rad);
+      color = nir_fadd(&b, color, nir_ffma(&b, coat_l, nir_imm_float(&b, 0.25f), base_l));
+   }
+
+   color = nir_ffma(&b, nir_fadd(&b, ibl_acc, decal_acc), ao, color);
+   color = nir_fadd(&b, color, nir_channels(&b, t_emis, 0x7));
+
+   /* ACES tonemap */
+   nir_def *c_num = nir_fmul(
+      &b, color,
+      nir_ffma(&b, color, nir_imm_float(&b, 2.51f), nir_imm_float(&b, 0.03f)));
+   nir_def *c_den =
+      nir_ffma(&b, color, nir_imm_float(&b, 2.43f), nir_imm_float(&b, 0.59f));
+   c_den = nir_ffma(&b, color, c_den, nir_imm_float(&b, 0.14f));
+   nir_def *mapped = nir_fsat(&b, nir_fmul(&b, c_num, nir_frcp(&b, c_den)));
+   nir_def *out = nir_vec4(&b, nir_channel(&b, mapped, 0),
+                           nir_channel(&b, mapped, 1),
+                           nir_channel(&b, mapped, 2),
+                           nir_channel(&b, t_alb0, 3));
+   nir_store_local_pixel_agx(&b, nir_f2f16(&b, out),
+                             nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16),
+                             .base = 0, .write_mask = 0xf,
+                             .format = PIPE_FORMAT_R16_FLOAT);
+   return b.shader;
+}
+
+/* 6. Heavy ~700-inst VS with 39 texture operations (~96 half-regs), matching
+ *    live M2 Ride Around SF texture-heavy vertex shaders (bone/morph skinning
+ *    + terrain/wind displacement + instance LUT fetches). */
+static nir_shader *
+build_heavy_39tap_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "heavy_39tap_vs");
+   b.shader->info.io_lowered = true;
+   b.shader->info.internal = false;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(0) |
+                                    VARYING_BIT_VAR(1) | VARYING_BIT_VAR(2) |
+                                    VARYING_BIT_VAR(3);
+
+   nir_def *vbo_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *inst_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *cam_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *inv_w = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *inv_h = nir_load_preamble(&b, 1, 32, .base = 14);
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *iid = nir_load_instance_id(&b);
+
+   nir_def *vbase = nir_iadd(&b, vbo_ptr, nir_u2u64(&b, nir_imul_imm(&b, vid, 64)));
+   nir_def *pos_u = nir_load_global(&b, 4, 32, vbase, .align_mul = 16);
+   nir_def *nrm_v =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, vbase, 16), .align_mul = 16);
+   nir_def *joints =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, vbase, 32), .align_mul = 16);
+   nir_def *weights =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, vbase, 48), .align_mul = 16);
+
+   nir_def *ibase =
+      nir_iadd(&b, inst_ptr, nir_u2u64(&b, nir_imul_imm(&b, iid, 64)));
+   nir_def *anim_meta = nir_load_global(&b, 4, 32, ibase, .align_mul = 16);
+   nir_def *wind_meta =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, ibase, 16), .align_mul = 16);
+
+   nir_def *vp0 = nir_load_global(&b, 4, 32, cam_ptr, .align_mul = 16);
+   nir_def *vp1 =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, cam_ptr, 16), .align_mul = 16);
+   nir_def *vp2 =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, cam_ptr, 32), .align_mul = 16);
+   nir_def *vp3 =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, cam_ptr, 48), .align_mul = 16);
+
+   nir_def *lod0 = nir_imm_float(&b, 0.0f);
+   nir_def *anim_v =
+      nir_fmul(&b, nir_fadd_imm(&b, nir_channel(&b, anim_meta, 0), 0.5f), inv_h);
+   nir_def *anim_v2 =
+      nir_fmul(&b, nir_fadd_imm(&b, nir_channel(&b, anim_meta, 1), 0.5f), inv_h);
+
+   /* 16 bone palette rows (4 bones x 4 rows) */
+   nir_def *skin_m[4];
+   for (unsigned r = 0; r < 4; ++r)
+      skin_m[r] = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned bi = 0; bi < 4; ++bi) {
+      nir_def *j = nir_channel(&b, joints, bi);
+      nir_def *w = nir_channel(&b, weights, bi);
+      nir_def *j4 = nir_ishl_imm(&b, j, 2);
+      for (unsigned r = 0; r < 4; ++r) {
+         nir_def *col_f = nir_u2f32(&b, nir_iadd_imm(&b, j4, r));
+         nir_def *u = nir_fmul(&b, nir_fadd_imm(&b, col_f, 0.5f), inv_w);
+         nir_def *row = emit_tex2d_lod(&b, nir_vec2(&b, u, anim_v), lod0, 0, 0);
+         skin_m[r] = nir_ffma(&b, row, w, skin_m[r]);
+      }
+   }
+
+   /* 12 secondary morph / blendshape textureLod fetches */
+   nir_def *morph_pos = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
+   nir_def *morph_nrm = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
+   nir_def *vid_u = nir_fmul(&b, nir_fadd_imm(&b, nir_u2f32(&b, vid), 0.5f), inv_w);
+   for (unsigned m = 0; m < 6; ++m) {
+      nir_def *mv = nir_fadd_imm(&b, anim_v2, (float)m * 0.0625f);
+      nir_def *mw = nir_channel(&b, wind_meta, m & 3);
+      nir_def *dp = emit_tex2d_lod(&b, nir_vec2(&b, vid_u, mv), lod0, 1, 0);
+      nir_def *dn = emit_tex2d_lod(&b, nir_vec2(&b, vid_u, mv), lod0, 2, 0);
+      morph_pos = nir_ffma(&b, nir_channels(&b, dp, 0x7), mw, morph_pos);
+      morph_nrm = nir_ffma(&b, nir_channels(&b, dn, 0x7), mw, morph_nrm);
+   }
+
+   nir_def *base_pos = nir_fadd(&b, nir_channels(&b, pos_u, 0x7), morph_pos);
+   nir_def *base_nrm =
+      vec3_normalize(&b, nir_fadd(&b, nir_channels(&b, nrm_v, 0x7), morph_nrm));
+
+   nir_def *sk_pos = nir_fadd(
+      &b,
+      nir_fadd(&b, nir_fmul(&b, skin_m[0], nir_channel(&b, base_pos, 0)),
+               nir_fmul(&b, skin_m[1], nir_channel(&b, base_pos, 1))),
+      nir_fadd(&b, nir_fmul(&b, skin_m[2], nir_channel(&b, base_pos, 2)),
+               skin_m[3]));
+   nir_def *sk_nrm = vec3_normalize(
+      &b,
+      nir_fadd(
+         &b,
+         nir_fadd(&b,
+                  nir_fmul(&b, nir_channels(&b, skin_m[0], 0x7),
+                           nir_channel(&b, base_nrm, 0)),
+                  nir_fmul(&b, nir_channels(&b, skin_m[1], 0x7),
+                           nir_channel(&b, base_nrm, 1))),
+         nir_fmul(&b, nir_channels(&b, skin_m[2], 0x7),
+                  nir_channel(&b, base_nrm, 2))));
+
+   /* 11 terrain height + wind field + foliage LUT textureLod fetches (16+12+11=39) */
+   nir_def *wuv = nir_fmul_imm(&b, nir_channels(&b, sk_pos, 0x3), 0.002f);
+   nir_def *disp = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
+   nir_def *tint = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned k = 0; k < 11; ++k) {
+      nir_def *off =
+         nir_imm_vec2(&b, (float)((int)(k % 4) - 1) * 0.005f,
+                      (float)((int)(k / 4) - 1) * 0.005f);
+      nir_def *tap =
+         emit_tex2d_lod(&b, nir_fadd(&b, wuv, off), lod0, 3 + (k % 2), 0);
+      disp = nir_ffma(&b, nir_channels(&b, tap, 0x7),
+                      nir_imm_float(&b, 0.05f), disp);
+      tint = nir_ffma(&b, tap, nir_imm_float(&b, 1.0f / 11.0f), tint);
+   }
+
+   nir_def *wpos3 = nir_fadd(&b, nir_channels(&b, sk_pos, 0x7), disp);
+   /* Per-vertex wind flutter + atmospheric/SH hemisphere pre-lighting (~230
+    * ALU instructions, bringing the shader to ~700 insts / 39 tex matching
+    * live M2 Ride Around SF heavy vertex shaders). */
+   nir_def *phase =
+      nir_fadd(&b,
+               nir_fadd(&b, nir_fmul_imm(&b, nir_channel(&b, wpos3, 0), 0.17f),
+                        nir_fmul_imm(&b, nir_channel(&b, wpos3, 2), 0.13f)),
+               nir_channel(&b, wind_meta, 0));
+   nir_def *sway = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
+   nir_def *sh_col = nir_channels(&b, tint, 0x7);
+   for (unsigned h = 0; h < 6; ++h) {
+      nir_def *ang = nir_fadd_imm(&b, nir_fmul_imm(&b, phase, 1.0f + 0.37f * (float)h),
+                                  (float)h * 0.71f);
+      nir_def *s = nir_fsin(&b, ang);
+      nir_def *c = nir_fcos(&b, ang);
+      nir_def *amp = nir_imm_float(&b, 0.015f / (float)(h + 1));
+      nir_def *hdir = vec3_normalize(
+         &b, nir_vec3(&b, c, nir_fadd_imm(&b, s, 0.5f), nir_fmul(&b, s, c)));
+      nir_def *ndoth = nir_fmax(&b, vec3_dot(&b, sk_nrm, hdir),
+                                nir_imm_float(&b, 0.0f));
+      sway = nir_fadd(&b, sway,
+                      nir_vec3(&b, nir_fmul(&b, s, amp),
+                               nir_fmul(&b, nir_fmul(&b, s, c), amp),
+                               nir_fmul(&b, c, amp)));
+      sh_col = nir_ffma(&b, hdir, nir_fmul_imm(&b, ndoth, 0.12f), sh_col);
+   }
+   wpos3 = nir_fadd(&b, wpos3, sway);
+   tint = nir_vec4(&b, nir_channel(&b, sh_col, 0), nir_channel(&b, sh_col, 1),
+                   nir_channel(&b, sh_col, 2), nir_channel(&b, tint, 3));
+   nir_def *clip = nir_fadd(
+      &b,
+      nir_fadd(&b, nir_fmul(&b, vp0, nir_channel(&b, wpos3, 0)),
+               nir_fmul(&b, vp1, nir_channel(&b, wpos3, 1))),
+      nir_fadd(&b, nir_fmul(&b, vp2, nir_channel(&b, wpos3, 2)), vp3));
+
+   for (unsigned c = 0; c < 4; ++c)
+      nir_store_uvs_agx(&b, nir_channel(&b, clip, c),
+                        nir_imm_intN_t(&b, c, 16));
+   for (unsigned c = 0; c < 3; ++c)
+      nir_store_uvs_agx(&b, nir_channel(&b, sk_nrm, c),
+                        nir_imm_intN_t(&b, 4 + c, 16));
+   nir_store_uvs_agx(&b, nir_channel(&b, pos_u, 3), nir_imm_intN_t(&b, 7, 16));
+   nir_store_uvs_agx(&b, nir_channel(&b, nrm_v, 3), nir_imm_intN_t(&b, 8, 16));
+   for (unsigned c = 0; c < 3; ++c)
+      nir_store_uvs_agx(&b, nir_channel(&b, wpos3, c),
+                        nir_imm_intN_t(&b, 9 + c, 16));
+   for (unsigned c = 0; c < 4; ++c)
+      nir_store_uvs_agx(&b, nir_channel(&b, tint, c),
+                        nir_imm_intN_t(&b, 12 + c, 16));
+   return b.shader;
+}
+
 TEST(Agx2IlpSampleOrder, StressHarnessG14G)
 {
    {
@@ -686,6 +1080,13 @@ TEST(Agx2IlpSampleOrder, StressHarnessG14G)
       print_g14g_metrics("1_heavy_pbr_18tap_fs", info);
       EXPECT_EQ(info.stats.spills, 0u);
       EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_LE(info.nr_gprs, 232u);
+      EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                448u);
+      EXPECT_LE(info.waits, 20u);
+      EXPECT_GE(info.nonloop_sample_overlaps, 100u);
+      EXPECT_GE(info.nonloop_sample_issue_dist, 600u);
+      EXPECT_GE(info.nonloop_mem_overlaps, 450u);
       ralloc_free(s);
    }
    {
@@ -694,6 +1095,10 @@ TEST(Agx2IlpSampleOrder, StressHarnessG14G)
       print_g14g_metrics("2_9tap_shadow_pbr_fs", info);
       EXPECT_EQ(info.stats.spills, 0u);
       EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_LE(info.nr_gprs, 104u);
+      EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                1024u);
+      EXPECT_LE(info.waits, 7u);
       ralloc_free(s);
    }
    {
@@ -702,6 +1107,10 @@ TEST(Agx2IlpSampleOrder, StressHarnessG14G)
       print_g14g_metrics("3_bone_skinning_16tap_vs", info);
       EXPECT_EQ(info.stats.spills, 0u);
       EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_LE(info.nr_gprs, 128u);
+      EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                832u);
+      EXPECT_LE(info.waits, 9u);
       ralloc_free(s);
    }
    {
@@ -712,6 +1121,48 @@ TEST(Agx2IlpSampleOrder, StressHarnessG14G)
       fprintf(stderr, "       -> ao_disasm_sample_to_wait_dist=%u\n", wdist);
       EXPECT_EQ(info.stats.spills, 0u);
       EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                1024u);
+      EXPECT_LE(info.waits, 3u);
+      /* With AGX2 graphics loop rotation (nir_opt_loop_rotate) enabled, loop
+       * guard/continue sinking leaves 3 independent ALU instructions in the
+       * entry block (dist=4) and 2 in the rotated loop body (dist=3), making
+       * wdist=7 the exact theoretical maximum while agx_hoist_loads hoists the
+       * in-loop kernel load across the entire body (loop_mem_issue_dist >= 50,
+       * vs ~10 under AGX_MESA_DEBUG=nosched). */
+      EXPECT_GE(wdist, 7u);
+      EXPECT_GE(info.loop_mem_overlaps, 1u);
+      EXPECT_GE(info.loop_mem_issue_dist, 50u);
+      ralloc_free(s);
+   }
+   {
+      nir_shader *s = build_giant_pbr_48tap_fs();
+      agx_shader_info info = compile_g14g(s);
+      print_g14g_metrics("5_giant_pbr_48tap_fs", info);
+      EXPECT_EQ(info.stats.spills, 0u);
+      EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_LE(info.nr_gprs, 144u);
+      EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                704u);
+      EXPECT_LE(info.waits, 72u);
+      EXPECT_GE(info.nonloop_sample_overlaps, 180u);
+      EXPECT_GE(info.nonloop_sample_issue_dist, 1000u);
+      EXPECT_GE(info.nonloop_mem_overlaps, 400u);
+      ralloc_free(s);
+   }
+   {
+      nir_shader *s = build_heavy_39tap_vs();
+      agx_shader_info info = compile_g14g(s);
+      print_g14g_metrics("6_heavy_39tap_vs", info);
+      EXPECT_EQ(info.stats.spills, 0u);
+      EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_LE(info.nr_gprs, 112u);
+      EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                896u);
+      EXPECT_LE(info.waits, 24u);
+      EXPECT_GE(info.nonloop_sample_overlaps, 100u);
+      EXPECT_GE(info.nonloop_sample_issue_dist, 1000u);
+      EXPECT_GE(info.nonloop_mem_overlaps, 200u);
       ralloc_free(s);
    }
 }
@@ -1162,6 +1613,150 @@ TEST(Agx2IlpSampleOrder, OverlapTelemetryPopulatedOnAgx2)
    EXPECT_GT(info.nonloop_sample_issue_dist, 0u);
    EXPECT_GT(info.nonloop_mem_overlaps, 0u);
    ralloc_free(s);
+}
+
+/* Verify AGX2 scheduling and sub-peak batching never hoist AUTO_LOD texture
+ * samples across a fragment discard (SAMPLE_MASK) and never hoist device loads
+ * across a MEMORY_BARRIER. */
+TEST(Agx2IlpSampleOrder, SubpeakBatcherDoesNotHoistAutoLodAcrossDiscardOrBarrier)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
+
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->out = rzalloc(mem, agx_shader_info);
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index mask = agx_preload(b, agx_register(4, AGX_SIZE_16));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   /* Emit a discard before >16 AUTO_LOD texture samples (exercising both ILP
+    * scheduling and the AGX2 sub-peak batcher), followed by a MEMORY_BARRIER
+    * before independent device loads. */
+   agx_index work = agx_fadd(b, cx, cy);
+   agx_sample_mask(b, agx_immediate(0xff), mask);
+
+   agx_index acc = work;
+   for (unsigned i = 0; i < 18; ++i) {
+      agx_index tv = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, tv, coords, agx_immediate(0), agx_immediate(0),
+                            agx_immediate(i & 3u), agx_immediate(0), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, tv);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+   }
+
+   agx_memory_barrier(b);
+
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index ld = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, ld, agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(i * 4u), AGX_FORMAT_I32, 0x1, 0, false);
+      acc = agx_fadd(b, acc, ld);
+   }
+   agx_unit_test(b, acc);
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "agx2 subpeak auto_lod barrier safety");
+
+   int mask_pos = -1, barrier_pos = -1, first_tex_pos = -1, first_ld_pos = -1;
+   int idx = 0;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I->op == AGX_OPCODE_SAMPLE_MASK)
+         mask_pos = idx;
+      else if (I->op == AGX_OPCODE_MEMORY_BARRIER)
+         barrier_pos = idx;
+      else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && first_tex_pos < 0)
+         first_tex_pos = idx;
+      else if (I->op == AGX_OPCODE_DEVICE_LOAD && first_ld_pos < 0)
+         first_ld_pos = idx;
+      idx++;
+   }
+   EXPECT_GE(mask_pos, 0);
+   EXPECT_GT(first_tex_pos, mask_pos);
+   EXPECT_GT(barrier_pos, mask_pos);
+   EXPECT_GT(first_ld_pos, barrier_pos);
+   ralloc_free(mem);
+}
+
+/* Verify a single-block AGX2 fragment shader with an isolated high-pressure
+ * live phase (~220 halves) followed by sub-peak AUTO_LOD texture samples and
+ * device loads preserves the peak without spilling while batching the later
+ * async phases. */
+TEST(Agx2IlpSampleOrder, SubpeakBatcherPreservesHighPressurePeakAndBatchesLaterPhase)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options,
+      "agx2_single_block_peak_then_subpeak_async");
+   b.shader->info.io_lowered = true;
+   b.shader->info.internal = false;
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *uv = nir_fmul_imm(&b, nir_channels(&b, fc, 0x3), 1.0f / 1024.0f);
+
+   /* Phase 1: isolated high-pressure live range (~220 halves peak), collapsed
+    * to a single scalar before Phase 2. */
+   std::vector<nir_def *> vals;
+   for (unsigned i = 0; i < 27; ++i) {
+      nir_def *v = nir_load_global(&b, 4, 32,
+                                   nir_iadd_imm(&b, ptr, (uint64_t)i * 16),
+                                   .align_mul = 16);
+      vals.push_back(v);
+   }
+   nir_def *acc4 = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < vals.size(); ++i)
+      acc4 = nir_ffma(&b, vals[i], vals[vals.size() - 1 - i], acc4);
+   nir_def *sum = nir_fadd(&b,
+                           nir_fadd(&b, nir_channel(&b, acc4, 0),
+                                    nir_channel(&b, acc4, 1)),
+                           nir_fadd(&b, nir_channel(&b, acc4, 2),
+                                    nir_channel(&b, acc4, 3)));
+
+   /* Phase 2: sub-peak 12-tap AUTO_LOD texture burst. */
+   for (unsigned i = 0; i < 12; ++i) {
+      nir_def *off =
+         nir_imm_vec2(&b, (float)(i % 4) * 0.002f, (float)(i / 4) * -0.002f);
+      nir_def *t = emit_tex2d_auto(&b, nir_fadd(&b, uv, off), i & 3u, 0);
+      sum = nir_ffma(&b, nir_channel(&b, t, 0), nir_imm_float(&b, 0.08f), sum);
+      sum = nir_ffma(&b, nir_channel(&b, t, 1), nir_imm_float(&b, 0.04f), sum);
+   }
+
+   /* Phase 3: sub-peak independent global device loads. */
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *v = nir_load_global(
+         &b, 4, 32, nir_iadd_imm(&b, ptr, (uint64_t)(64 + i) * 16),
+         .align_mul = 16);
+      sum = nir_ffma(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1), sum);
+      sum = nir_ffma(&b, nir_channel(&b, v, 2), nir_channel(&b, v, 3), sum);
+   }
+
+   nir_def *out = nir_vec4(&b, sum, sum, sum, nir_imm_float(&b, 1.0f));
+   nir_store_local_pixel_agx(&b, nir_f2f16(&b, out),
+                             nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16),
+                             .base = 0, .write_mask = 0xf,
+                             .format = PIPE_FORMAT_R16_FLOAT);
+
+   agx_shader_info info = compile_g14g(b.shader);
+   print_g14g_metrics("unit_single_block_peak_subpeak_fs", info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_LE(info.nr_gprs, 232u);
+   EXPECT_LE(info.waits, 14u);
+   EXPECT_GE(info.nonloop_sample_overlaps, 12u);
+   EXPECT_GT(info.nonloop_mem_overlaps, 0u);
+   ralloc_free(b.shader);
 }
 
 } /* namespace */
