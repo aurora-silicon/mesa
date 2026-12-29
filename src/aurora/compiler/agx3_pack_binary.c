@@ -17668,8 +17668,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                            wait | outstanding_here))
                   AGX3_REFUSE(I);
                outstanding &= (uint16_t)~outstanding_here;
+               agx3_staging_forget(&staging_banks, wait | outstanding_here);
             }
-            const uint16_t fetch_wait =
+            uint16_t fetch_wait =
                g18_fixed_fetch_record ? 0 :
                wait | ((ctx->key->dev.emit_agx3d &&
                         (I->dim == AGX_DIM_2D_MS ||
@@ -17696,14 +17697,30 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                register_fetch_lod && I->dim == AGX_DIM_2D) ||
                 g18_sample_colour_stores || g18_ms_fragment_fetch) &&
                !g17p_colour_open;
-            /* A slot may wrap while its previous read still owns this
-             * explicit block. Retire that consumer before republishing. */
-            if (g18g_rotated_fetch &&
-                (outstanding_here & (1u << (slot - 1))) &&
-                !(fetch_wait & (1u << (slot - 1))) &&
-                !agx3_retire_slots_noop(emission, enc,
-                                          (uint16_t)(1u << (slot - 1))))
-               AGX3_REFUSE(I);
+            /* A sample on another slot can still read its coordinates from
+             * the halves of this block, and the slot itself can still belong
+             * to an image write. Retire both before staging into the block. */
+            const uint16_t fetch_bank = g18g_rotated_fetch ? 8 * (slot - 1) : 0;
+            if (g18g_rotated_fetch) {
+               agx3_staging_release(&staging_banks, outstanding_here);
+               const uint16_t bank_wait =
+                  agx3_staging_conflicts(&staging_banks, fetch_bank, 8) |
+                  (outstanding_here & (1u << (slot - 1)));
+               if (bank_wait) {
+                  /* The first COPY can carry the wait. If a register holds the
+                   * level, of a texture or an image, the result does. */
+                  fetch_wait |= bank_wait;
+                  if (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                      agx3_tex_plain_reg(I->src[1])) {
+                     if (!agx3_retire_result_wait(emission, enc, I, fetch_wait))
+                        AGX3_REFUSE(I);
+                     fetch_wait = 0;
+                  }
+                  outstanding &= (uint16_t)~bank_wait;
+                  outstanding |= (uint16_t)(1u << (slot - 1));
+                  agx3_staging_forget(&staging_banks, bank_wait);
+               }
+            }
             uint16_t staged_end = 0;
             const bool share_fetch_coords =
                enc == AGX_ISA_ENCODING_AGX3C &&
@@ -17785,6 +17802,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   }
                }
             }
+            if (g18g_rotated_fetch &&
+                !agx3_staging_hold(&staging_banks, fetch_bank, 8, slot))
+               AGX3_REFUSE(I);
             if (g18_fixed_fetch_record) {
                const uint16_t consumer = (uint16_t)(1u << (slot - 1));
                if (!agx3_retire_slots_noop(emission, enc, consumer))
