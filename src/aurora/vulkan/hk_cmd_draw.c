@@ -41982,6 +41982,189 @@ hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
    *can_merge_runs_out = true;
 }
 
+#define HK_INDIRECT_VDM_JOBS 256u
+static_assert(HK_INDIRECT_VDM_JOBS * sizeof(struct libagx_indirect_vdm_job) <=
+                 HK_CMD_BO_SIZE,
+              "indirect VDM batch fits in one upload");
+
+static void
+hk_indirect_vdm_append(struct hk_indirect_vdm_batch *batch, uint64_t desc,
+                       uint32_t chunks)
+{
+   struct libagx_indirect_vdm_job *jobs = batch->jobs.cpu;
+   assert(batch->chunks + batch->singles + MAX2(chunks, 1u) <= batch->capacity);
+   if (chunks) {
+      for (uint32_t i = 0; i < chunks; ++i) {
+         jobs[batch->chunks++] = (struct libagx_indirect_vdm_job){
+            .desc = desc, .chunk = i,
+         };
+      }
+   } else {
+      jobs[batch->capacity - ++batch->singles] =
+         (struct libagx_indirect_vdm_job){.desc = desc};
+   }
+}
+
+/* All slices own disjoint VDM, vertex program, draw-ID and compacted command
+ * ranges. Their links, not dispatch order, determine the VDM execution order.
+ * Keep the eight-lane jobs out of the coalescer's scans and shared memory. */
+static void
+hk_launch_indirect_vdm(struct hk_cmd_buffer *cmd, uint64_t direct,
+                       uint64_t jobs, uint32_t threads, bool coalesce,
+                       bool recycled)
+{
+   /* Publish the class before dispatch so even a launch that seals the
+    * stream gets the required visibility scope on its last barrier. */
+   struct hk_pre_gfx_overlap_scope scope;
+   const enum agx_barrier barrier =
+      hk_pre_gfx_overlap_begin(cmd, HK_PRE_GFX_OVERLAP_VDM, &scope);
+   if (coalesce) {
+      libagx_build_indirect_vdm_coalesce(cmd, agx_1d(threads), barrier, direct,
+                                         jobs);
+   } else {
+      libagx_build_indirect_vdm(
+         cmd, agx_1d(threads), barrier, direct, jobs,
+         jobs ? threads / LIBAGX_INDIRECT_VDM_SINGLE_LANES : 0);
+   }
+   hk_pre_gfx_overlap_end(cmd, &scope);
+
+   struct hk_cs *pre = cmd->current_cs.pre_gfx;
+   if (!pre || vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   if (recycled && !pre->uses_indirect_ioto_block) {
+      hk_sync_pre_gfx_overwrites_programs(cmd, pre);
+      pre->uses_indirect_ioto_block = true;
+   }
+   if (barrier & AGX_BARRIER_OVERLAP)
+      pre->pending_indirect_vdm_flush = true;
+}
+
+void
+hk_flush_indirect_vdm_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_indirect_vdm_batch *batch = &cs->indirect_vdm;
+   const struct hk_indirect_vdm_batch b = *batch;
+   if (!b.chunks && !b.singles)
+      return;
+
+   /* Detach before the launch reacquires pre_gfx. Keep only the unused
+    * middle of the upload for later batches, never rewrite a live job. */
+   batch->chunks = batch->singles = 0;
+   batch->direct = 0;
+   const size_t stride = sizeof(struct libagx_indirect_vdm_job);
+   if (!b.direct) {
+      batch->jobs.cpu = (uint8_t *)b.jobs.cpu + b.chunks * stride;
+      batch->jobs.gpu += b.chunks * stride;
+      batch->capacity -= b.chunks + b.singles;
+   }
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+   if (cmd->current_cs.pre_gfx != cs) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
+   const bool saved = cmd->state.indirect_vdm_recording;
+   const bool saved_ro = cmd->state.pre_gfx_reads_ro_shadow;
+   const bool saved_dgc = cmd->state.dgc_prep_recording;
+   const bool saved_robust = cmd->state.robust_index_recording;
+   cmd->state.indirect_vdm_recording = true;
+   cmd->state.dgc_prep_recording = false;
+   cmd->state.robust_index_recording = false;
+   /* The first launch may seal its stream. Carry both sparse reads and
+    * the recycled-program wait onto the stream receiving the second. */
+   cmd->state.pre_gfx_reads_ro_shadow = cs->reads_ro_shadow;
+   const bool recycled = cs->uses_indirect_ioto_block;
+   hk_zclear_internal_begin(cmd);
+   if (b.chunks) {
+      hk_launch_indirect_vdm(cmd, b.direct, b.direct ? 0 : b.jobs.gpu,
+                             b.chunks * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE,
+                             true, recycled);
+   }
+   if (b.singles && !vk_command_buffer_has_error(&cmd->vk)) {
+      const uint64_t jobs =
+         b.direct ? 0 : b.jobs.gpu + (b.capacity - b.singles) * stride;
+      hk_launch_indirect_vdm(cmd, b.direct, jobs,
+                             b.singles * LIBAGX_INDIRECT_VDM_SINGLE_LANES,
+                             false, recycled);
+   }
+   hk_zclear_internal_end(cmd);
+   cmd->state.pre_gfx_reads_ro_shadow = saved_ro;
+   cmd->state.dgc_prep_recording = saved_dgc;
+   cmd->state.robust_index_recording = saved_robust;
+   cmd->state.indirect_vdm_recording = saved;
+}
+
+void
+hk_queue_indirect_vdm(struct hk_cmd_buffer *cmd, uint64_t desc, uint32_t draws,
+                      uint32_t chunks, bool recycled)
+{
+   const bool saved = cmd->state.indirect_vdm_recording;
+   cmd->state.indirect_vdm_recording = true;
+   hk_zclear_internal_begin(cmd);
+   for (;;) {
+      struct hk_cs *pre =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      if (!pre)
+         break;
+
+      /* Larger plain draws have a variable number of lanes. Keep them and
+       * oversized slices direct, as well as launches which may need to
+       * change the open ray-query stream's workgroup window. */
+      const bool direct = (!chunks && draws != 1) ||
+                          chunks > HK_INDIRECT_VDM_JOBS || pre->m5_native_rq;
+      struct hk_indirect_vdm_batch *batch = &pre->indirect_vdm;
+      const uint32_t used = batch->chunks + batch->singles;
+      const uint32_t need = MAX2(chunks, 1u);
+      const uint32_t limit =
+         batch->direct ? HK_INDIRECT_VDM_JOBS : batch->capacity;
+      if (used && (direct || need > limit - used)) {
+         hk_flush_indirect_vdm_pending(cmd, pre);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            break;
+         continue;
+      }
+      if (direct) {
+         const uint32_t threads =
+            chunks ? chunks * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE
+                   : (draws + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+         hk_launch_indirect_vdm(cmd, desc, 0, threads, chunks != 0, recycled);
+         break;
+      }
+
+      if (recycled && !pre->uses_indirect_ioto_block) {
+         hk_sync_pre_gfx_overwrites_programs(cmd, pre);
+         pre->uses_indirect_ioto_block = true;
+      }
+      if (!used) {
+         batch->direct = desc;
+         batch->chunks = chunks;
+         batch->singles = !chunks;
+         break;
+      }
+
+      if (batch->direct) {
+         if (used + need > batch->capacity) {
+            batch->jobs = hk_pool_alloc(
+               cmd, HK_INDIRECT_VDM_JOBS * sizeof(struct libagx_indirect_vdm_job),
+               8);
+            if (!batch->jobs.cpu)
+               break;
+            batch->capacity = HK_INDIRECT_VDM_JOBS;
+         }
+         const uint32_t first_chunks = batch->chunks;
+         batch->chunks = batch->singles = 0;
+         hk_indirect_vdm_append(batch, batch->direct, first_chunks);
+         batch->direct = 0;
+      }
+      hk_indirect_vdm_append(batch, desc, chunks);
+      break;
+   }
+   hk_zclear_internal_end(cmd);
+   cmd->state.indirect_vdm_recording = saved;
+}
+
 /* Build records first_record..first_record + max_draw_count - 1 of a
  * multi-draw. `in` is the first of them; the count at count_addr is the whole
  * draw's. */
@@ -42593,43 +42776,13 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
                                    max_draw_count, stride);
    }
 
-   const bool overlap = hk_pre_gfx_can_overlap(dev);
-   const enum agx_barrier barrier =
-      (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
-   const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
-   cmd->state.indirect_vdm_recording = true;
-   hk_zclear_internal_begin(cmd);
    for (uint32_t s = 0; s < num_slices; ++s) {
-      /* Slices write disjoint VDM/Ioto/draw-ID/coalesced spans; overlap
-       * earlier slices and carry the caller's barrier policy on the last. */
-      const enum agx_barrier slice_bar =
-         (!overlap || s + 1u == num_slices)
-            ? barrier
-            : (AGX_PREGFX | AGX_BARRIER_OVERLAP);
-      if (coalesce) {
-         libagx_build_indirect_vdm_coalesce(
-            cmd,
-            agx_1d(slices[s].coalesce_wgs *
-                   LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE),
-            slice_bar, slices[s].desc_gpu);
-      } else {
-         libagx_build_indirect_vdm(
-            cmd,
-            agx_1d((slices[s].draws + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
-            slice_bar, slices[s].desc_gpu);
-      }
-
-      struct hk_cs *pre_gfx = cmd->current_cs.pre_gfx;
-      if (in_ioto_block && ioto_block->recycled && pre_gfx &&
-          !pre_gfx->uses_indirect_ioto_block) {
-         hk_sync_pre_gfx_overwrites_programs(cmd, pre_gfx);
-         pre_gfx->uses_indirect_ioto_block = true;
-      }
+      hk_queue_indirect_vdm(cmd, slices[s].desc_gpu, slices[s].draws,
+                            slices[s].coalesce_wgs,
+                            in_ioto_block && ioto_block->recycled);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         break;
    }
-   hk_zclear_internal_end(cmd);
-   cmd->state.indirect_vdm_recording = saved_indirect_vdm;
-   if (overlap && cmd->current_cs.pre_gfx)
-      cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
    if (republishes) {
       /* The GPU-built sub-stream ends on the last draw's vertex program rather
        * than draw 0's; clear host draw-ID/loader caches so a subsequent draw

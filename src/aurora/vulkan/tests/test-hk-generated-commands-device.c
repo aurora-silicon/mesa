@@ -1533,6 +1533,47 @@ check_counted_only_bounds(void)
    printf("ok   %s\n", name);
 }
 
+/* Mix 110 multi-draw calls spanning 130 chunks with nine single draws.
+ * A direct draw in between needs no CDM work and must not split the batch. */
+static void
+check_indirect_vdm_batch(void)
+{
+   name = "mixed indirect VDM batch";
+   const struct test t = {name, DRAW, .plain = true};
+   const bool builds_vdm = agx_vdm_stream_link_core_supported(dev->dev.chip);
+   pipeline = create_pipeline(&t);
+   keep_uploads = false;
+   VkCommandBuffer cb = begin(&t, 0);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   for (unsigned i = 0; i < (builds_vdm ? 110 : 2); ++i) {
+      PROC(CmdDrawIndirectCount)(cb, buffer, VERTEX_B, buffer, COUNT_B,
+                                 i < 20 ? 257 : 16, 16);
+      if (i % 12 == 0 && i < 108)
+         PROC(CmdDrawIndirectCount)(cb, buffer, VERTEX_B, buffer, COUNT_B, 1, 16);
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+   }
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   struct hk_cs *pre = cmd->current_cs.pre_gfx;
+   if (builds_vdm) {
+      CHECK(pre && pre->indirect_vdm.chunks == 130);
+      CHECK(pre->indirect_vdm.singles == 9 && pre->stats.cmds == 0);
+   } else {
+      CHECK(!pre || !hk_cs_has_indirect_vdm_pending(pre));
+   }
+   end(&t, cb);
+   if (builds_vdm) {
+      CHECK(!hk_cs_has_indirect_vdm_pending(pre));
+      CHECK(pre->stats.cmds == 2);
+   }
+
+   printf("ok   %s (%s)\n", name,
+          builds_vdm ? "119 indirect calls, 2 launches" : "fallback");
+   keep_uploads = true;
+   upload_count = 0;
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyPipeline)(device, pipeline, NULL);
+}
+
 /* What vkd3d-proton asks for before it uses the extension, and the least the
  * specification allows. */
 static void
@@ -1724,6 +1765,7 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &f13,
       .bufferDeviceAddress = VK_TRUE,
+      .drawIndirectCount = VK_TRUE,
    };
    VkPhysicalDeviceVulkan11Features f11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -1778,6 +1820,7 @@ main(void)
    check_many();
    check_batched_gfx();
    check_counted_only_bounds();
+   check_indirect_vdm_batch();
 
    PROC(DestroyPipelineLayout)(device, layout, NULL);
    PROC(DestroyImageView)(device, color_view, NULL);

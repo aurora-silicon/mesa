@@ -56,6 +56,12 @@ static uint32_t last_cs_alloc_size;
 
 static unsigned dispatch_precomp_calls;
 static enum libagx_program last_dispatch_precomp_prog;
+static bool capture_vdm;
+static struct {
+   uint64_t direct, jobs;
+   uint32_t threads;
+   enum libagx_program prog;
+} launches[12];
 
 static bool capture_begin_generated_draws;
 static unsigned begin_generated_draws_calls;
@@ -120,6 +126,31 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 {
    dispatch_precomp_calls++;
    last_dispatch_precomp_prog = idx;
+   if (capture_vdm) {
+      CHECK(dispatch_precomp_calls <= ARRAY_SIZE(launches));
+      CHECK(barrier & AGX_PREGFX);
+      CHECK(cmd->state.indirect_vdm_recording && cmd->zclear.internal_depth);
+      CHECK(!cmd->state.dgc_prep_recording);
+      CHECK(hk_cmd_pre_gfx_overlap_class(cmd) == HK_PRE_GFX_OVERLAP_VDM);
+      CHECK(!hk_cs_has_indirect_vdm_pending(cmd->current_cs.pre_gfx));
+      const unsigned n = dispatch_precomp_calls - 1;
+      launches[n].threads = grid.count[0];
+      launches[n].prog = idx;
+      if (idx == LIBAGX_BUILD_INDIRECT_VDM) {
+         const struct libagx_build_indirect_vdm_args *a = data;
+         CHECK(data_size == sizeof(*a));
+         CHECK(!a->singles || a->single_count * 8 == grid.count[0]);
+         launches[n].direct = a->desc;
+         launches[n].jobs = a->singles;
+      } else {
+         CHECK(idx == LIBAGX_BUILD_INDIRECT_VDM_COALESCE);
+         const struct libagx_build_indirect_vdm_coalesce_args *a = data;
+         CHECK(data_size == sizeof(*a));
+         launches[n].direct = a->direct;
+         launches[n].jobs = a->chunks;
+      }
+      return;
+   }
    __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
 }
 
@@ -154,6 +185,7 @@ reset_hooks(void)
    last_slow_pool_alloc_align = 0;
    cs_alloc_calls = 0;
    last_cs_alloc_size = 0;
+   capture_vdm = false;
    dispatch_precomp_calls = 0;
    last_dispatch_precomp_prog = 0;
    capture_begin_generated_draws = false;
@@ -700,6 +732,104 @@ test_dgc_trailing_token_xfer_coverage(void)
 }
 
 static void
+test_indirect_vdm_batch(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G16G);
+   reset_hooks();
+   capture_vdm = true;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_cs pre = {.cmd = cmd, .type = HK_CS_CDM};
+   cmd->current_cs.pre_gfx = &pre;
+
+   /* One complete table, then a new job. Its first descriptor must survive
+    * rollover and every chunk index must restart at its own descriptor. */
+   hk_queue_indirect_vdm(cmd, 0x1000, 1, 0, false);
+   CHECK(!cmd->uploader.main.offset);
+
+   /* Reusing Ioto memory must order the whole batch after the last render,
+    * even if the first job did not need that wait. */
+   struct hk_cs render = {.cmd = cmd, .type = HK_CS_VDM, .sync.seq = 1};
+   pre.sync.seq = 2;
+   list_addtail(&render.node, &cmd->control_streams);
+   CHECK(!pre.uses_indirect_ioto_block && !pre.sync.dep[HK_SYNC_VDM].cut);
+   hk_queue_indirect_vdm(cmd, 0x2000, 257, 2, true);
+   CHECK(pre.uses_indirect_ioto_block);
+   CHECK(pre.sync.dep[HK_SYNC_VDM].cut == &render);
+   cmd->state.pre_gfx_reads_ro_shadow = true;
+   hk_queue_indirect_vdm(cmd, 0x3000, 253 * 256, 253, false);
+   cmd->state.pre_gfx_reads_ro_shadow = false;
+   CHECK(!dispatch_precomp_calls && pre.reads_ro_shadow);
+   const struct libagx_indirect_vdm_job *jobs = pre.indirect_vdm.jobs.cpu;
+   const uint64_t gpu = pre.indirect_vdm.jobs.gpu;
+   hk_queue_indirect_vdm(cmd, 0x4000, 1, 0, false);
+   CHECK(dispatch_precomp_calls == 2);
+   CHECK(launches[0].prog == LIBAGX_BUILD_INDIRECT_VDM_COALESCE);
+   CHECK(launches[0].jobs == gpu && launches[0].threads == 255 * 256);
+   CHECK(launches[1].prog == LIBAGX_BUILD_INDIRECT_VDM);
+   CHECK(launches[1].jobs == gpu + 255 * sizeof(*jobs));
+   CHECK(launches[1].threads == 8 && !cmd->state.pre_gfx_reads_ro_shadow);
+   CHECK(pre.indirect_vdm.direct == 0x4000);
+   hk_queue_indirect_vdm(cmd, 0x5000, 1, 0, false);
+
+   /* A different client acquires pre_gfx. It must observe all earlier
+    * builders already launched and recover its own overlap class. */
+   cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_DGC_PREP;
+   cmd->state.dgc_prep_recording = true;
+   CHECK(hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true) ==
+         &pre);
+   CHECK(cmd->state.pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_DGC_PREP);
+   CHECK(cmd->state.dgc_prep_recording && !cmd->state.indirect_vdm_recording);
+   cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+   cmd->state.dgc_prep_recording = false;
+   CHECK(dispatch_precomp_calls == 3 && launches[2].threads == 16);
+   CHECK(launches[2].jobs >= gpu + 256 * sizeof(*jobs));
+   CHECK(!hk_cs_has_indirect_vdm_pending(&pre));
+   CHECK(jobs[255].desc == 0x1000);
+   for (unsigned i = 0; i < 255; ++i) {
+      CHECK(jobs[i].desc == (i < 2 ? 0x2000 : 0x3000));
+      CHECK(jobs[i].chunk == (i < 2 ? i : i - 2));
+   }
+
+   /* Reuse only the untouched middle, then exercise both direct fallbacks. */
+   const struct libagx_indirect_vdm_job *next = pre.indirect_vdm.jobs.cpu;
+   hk_queue_indirect_vdm(cmd, 0x6000, 4, 1, false);
+   hk_queue_indirect_vdm(cmd, 0x7000, 1, 0, false);
+   hk_queue_indirect_vdm(cmd, 0x8000, 3, 0, false);
+   CHECK(dispatch_precomp_calls == 6);
+   CHECK(next[0].desc == 0x6000 && next[253].desc == 0x7000);
+   CHECK(next[254].desc == 0x5000 && next[255].desc == 0x4000);
+   CHECK(launches[5].direct == 0x8000 && launches[5].threads == 16);
+   hk_queue_indirect_vdm(cmd, 0x9000, 257 * 256, 257, false);
+   CHECK(dispatch_precomp_calls == 7 && launches[6].direct == 0x9000);
+   CHECK(!launches[6].jobs && launches[6].threads == 257 * 256);
+   hk_queue_indirect_vdm(cmd, 0xa000, 257, 2, false);
+   hk_flush_indirect_vdm_pending(cmd, &pre);
+   CHECK(dispatch_precomp_calls == 8 && launches[7].direct == 0xa000);
+   CHECK(!launches[7].jobs && launches[7].threads == 512);
+   CHECK(cmd->vk.record_result == VK_SUCCESS && !cmd->zclear.internal_depth);
+
+   /* A live ray-query window may force a stream change at launch time. */
+   pre.m5_native_rq = true;
+   hk_queue_indirect_vdm(cmd, 0xa100, 1, 0, false);
+   CHECK(dispatch_precomp_calls == 9 && launches[8].direct == 0xa100);
+   CHECK(!launches[8].jobs && !hk_cs_has_indirect_vdm_pending(&pre));
+   pre.m5_native_rq = false;
+
+   /* No launch after a failed upload, including a subsequent stream drain. */
+   cmd->uploader.main.offset = cmd->uploader.main.capacity;
+   fail_slow_pool_alloc = true;
+   hk_queue_indirect_vdm(cmd, 0xb000, 255 * 256, 255, false);
+   hk_queue_indirect_vdm(cmd, 0xc000, 1, 0, false);
+   CHECK(cmd->vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   hk_flush_indirect_vdm_pending(cmd, &pre);
+   CHECK(!hk_cs_has_indirect_vdm_pending(&pre));
+   CHECK(dispatch_precomp_calls == 9 && !cmd->zclear.internal_depth);
+   fixture_fini(&f);
+   reset_hooks();
+}
+
+static void
 test_predicate_indirect_precomp(void)
 {
    static const uint32_t *const *const tables[] = {
@@ -741,6 +871,8 @@ main(void)
    printf("ok   dgc_counted_action_only_avail_size\n");
    test_dgc_trailing_token_xfer_coverage();
    printf("ok   dgc_trailing_token_xfer_coverage\n");
+   test_indirect_vdm_batch();
+   printf("ok   indirect_vdm_batch\n");
    test_predicate_indirect_precomp();
    printf("ok   predicate_indirect_precomp\n");
    printf("PASS hk_indirect_count_overflow\n");
