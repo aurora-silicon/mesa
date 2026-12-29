@@ -356,6 +356,8 @@ struct aurora_srv {
    uint32_t buf_size;
    struct pipe_sampler_view templ;
    struct pipe_sampler_view *view;
+   struct pipe_sampler_view *alt_view;
+   enum pipe_texture_target alt_target;
 };
 
 struct aurora_uav {
@@ -925,6 +927,9 @@ bool aurora_rtv_fill_surface(struct aurora_rtv *rtv, struct pipe_surface *out);
 bool aurora_dsv_fill_surface(struct aurora_dsv *dsv, struct pipe_surface *out);
 struct pipe_sampler_view *aurora_srv_get_view(struct aurora_device *dev,
                                               struct aurora_srv *srv);
+struct pipe_sampler_view *aurora_srv_get_view_for_dim(struct aurora_device *dev,
+                                                      struct aurora_srv *srv,
+                                                      uint8_t shader_srv_dim);
 void aurora_sync_framebuffer(struct aurora_device *dev);
 void aurora_sync_stage_resources(struct aurora_device *dev,
                                  enum aurora_stage stage);

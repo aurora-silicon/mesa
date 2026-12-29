@@ -3665,6 +3665,7 @@ sm5_translate_inst(struct sm5_ctx *c)
       if (slot < AURORA_MAX_SRV_SLOTS) {
          c->srvs[slot].declared = true;
          c->srvs[slot].dim = sm5_decode_dcl_res_dim(tok0);
+         c->info.srv_dim[slot] = (uint8_t)c->srvs[slot].dim;
          c->srvs[slot].samples = (tok0 >> 16) & 0x7fu;
          for (unsigned k = 0; k < 4; ++k)
             c->srvs[slot].ret_type[k] = (enum sm5_return_type)((rtt >> (4u * k)) & 0xfu);

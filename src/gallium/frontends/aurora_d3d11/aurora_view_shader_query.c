@@ -626,12 +626,76 @@ aurora_DestroySRV(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
    if (srv->view && dev->pctx) {
       pipe_sampler_view_reference(&srv->view, NULL);
    }
+   if (srv->alt_view && dev->pctx) {
+      pipe_sampler_view_reference(&srv->alt_view, NULL);
+   }
+   srv->alt_target = PIPE_BUFFER;
    srv->res = NULL;
    aurora_unlock(dev);
 }
 
+static enum pipe_texture_target
+aurora_srv_target_for_shader_dim(enum pipe_texture_target base_target,
+                                 uint8_t sm5_dim)
+{
+   switch (sm5_dim) {
+   case SM5_DIM_TEXTURE1D:
+      if (base_target == PIPE_TEXTURE_1D_ARRAY)
+         return PIPE_TEXTURE_1D;
+      break;
+   case SM5_DIM_TEXTURE1DARRAY:
+      if (base_target == PIPE_TEXTURE_1D)
+         return PIPE_TEXTURE_1D_ARRAY;
+      break;
+   case SM5_DIM_TEXTURE2D:
+   case SM5_DIM_TEXTURE2DMS:
+      if (base_target == PIPE_TEXTURE_2D_ARRAY)
+         return PIPE_TEXTURE_2D;
+      break;
+   case SM5_DIM_TEXTURE2DARRAY:
+   case SM5_DIM_TEXTURE2DMSARRAY:
+      if (base_target == PIPE_TEXTURE_2D)
+         return PIPE_TEXTURE_2D_ARRAY;
+      break;
+   case SM5_DIM_TEXTURECUBE:
+      if (base_target == PIPE_TEXTURE_CUBE_ARRAY)
+         return PIPE_TEXTURE_CUBE;
+      break;
+   case SM5_DIM_TEXTURECUBEARRAY:
+      if (base_target == PIPE_TEXTURE_CUBE)
+         return PIPE_TEXTURE_CUBE_ARRAY;
+      break;
+   default:
+      break;
+   }
+   return base_target;
+}
+
+static void
+aurora_mark_srv_dirty_on_shader_change_locked(struct aurora_device *dev,
+                                              enum aurora_stage stage,
+                                              const struct aurora_shader *sh)
+{
+   if (!dev || !sh || dev->srv_dirty[stage])
+      return;
+   UINT limit = MIN2(dev->max_srv_slot[stage], PIPE_MAX_SHADER_SAMPLER_VIEWS);
+   limit = MIN2(limit, AURORA_MAX_SRV_SLOTS);
+   for (UINT i = 0; i < limit; ++i) {
+      struct aurora_srv *srv = dev->srvs[stage][i];
+      if (!srv || srv->is_raw_or_struct)
+         continue;
+      enum pipe_texture_target want =
+         aurora_srv_target_for_shader_dim(srv->templ.target, sh->info.srv_dim[i]);
+      if (want != srv->templ.target || srv->alt_view != NULL) {
+         dev->srv_dirty[stage] = true;
+         return;
+      }
+   }
+}
+
 struct pipe_sampler_view *
-aurora_srv_get_view(struct aurora_device *dev, struct aurora_srv *srv)
+aurora_srv_get_view_for_dim(struct aurora_device *dev, struct aurora_srv *srv,
+                            uint8_t shader_srv_dim)
 {
    struct pipe_resource *tex =
       srv ? aurora_res_plane_prsrc(srv->res, srv->is_uv_plane) : NULL;
@@ -647,15 +711,48 @@ aurora_srv_get_view(struct aurora_device *dev, struct aurora_srv *srv)
    }
    if (srv->res_gen != srv->res->gen ||
        srv->res_min_lod_gen != srv->res->min_lod_gen ||
-       !srv->view || srv->view->texture != tex) {
+       (srv->view && srv->view->texture != tex) ||
+       (srv->alt_view && srv->alt_view->texture != tex)) {
       pipe_sampler_view_reference(&srv->view, NULL);
-      struct pipe_sampler_view effective;
-      aurora_srv_apply_min_lod(&srv->templ, srv->res->min_lod, &effective);
-      srv->view = dev->pctx->create_sampler_view(dev->pctx, tex, &effective);
+      pipe_sampler_view_reference(&srv->alt_view, NULL);
+      srv->alt_target = PIPE_BUFFER;
       srv->res_gen = srv->res->gen;
       srv->res_min_lod_gen = srv->res->min_lod_gen;
    }
-   return srv->view;
+
+   enum pipe_texture_target want_target =
+      aurora_srv_target_for_shader_dim(srv->templ.target, shader_srv_dim);
+   if (want_target == srv->templ.target) {
+      if (!srv->view) {
+         struct pipe_sampler_view effective;
+         aurora_srv_apply_min_lod(&srv->templ, srv->res->min_lod, &effective);
+         srv->view = dev->pctx->create_sampler_view(dev->pctx, tex, &effective);
+      }
+      return srv->view;
+   }
+
+   if (!srv->alt_view || srv->alt_target != want_target) {
+      pipe_sampler_view_reference(&srv->alt_view, NULL);
+      struct pipe_sampler_view effective;
+      aurora_srv_apply_min_lod(&srv->templ, srv->res->min_lod, &effective);
+      effective.target = want_target;
+      if (want_target == PIPE_TEXTURE_1D || want_target == PIPE_TEXTURE_2D) {
+         effective.u.tex.last_layer = effective.u.tex.first_layer;
+      } else if (want_target == PIPE_TEXTURE_CUBE) {
+         UINT max_layer = MAX2(tex->array_size, 1u) - 1u;
+         effective.u.tex.last_layer =
+            MIN2(effective.u.tex.first_layer + 5u, max_layer);
+      }
+      srv->alt_view = dev->pctx->create_sampler_view(dev->pctx, tex, &effective);
+      srv->alt_target = want_target;
+   }
+   return srv->alt_view;
+}
+
+struct pipe_sampler_view *
+aurora_srv_get_view(struct aurora_device *dev, struct aurora_srv *srv)
+{
+   return aurora_srv_get_view_for_dim(dev, srv, 0u);
 }
 
 /* =========================================================================
@@ -3767,6 +3864,7 @@ aurora_VsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
       if (dev->vs != sh) {
          dev->vs = sh;
          dev->ssbo_dirty[AURORA_STAGE_VS] = true;
+         aurora_mark_srv_dirty_on_shader_change_locked(dev, AURORA_STAGE_VS, sh);
          if (sh && sh->info.uses_interfaces)
             dev->iface_dirty[AURORA_STAGE_VS] = true;
       }
@@ -3793,6 +3891,7 @@ aurora_PsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (dev->ps != sh) {
       dev->ps = sh;
       dev->ssbo_dirty[AURORA_STAGE_PS] = true;
+      aurora_mark_srv_dirty_on_shader_change_locked(dev, AURORA_STAGE_PS, sh);
       if (sh && sh->info.uses_interfaces)
          dev->iface_dirty[AURORA_STAGE_PS] = true;
    }
@@ -3812,6 +3911,7 @@ aurora_CsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
       if (dev->cs != sh) {
          dev->cs = sh;
          dev->ssbo_dirty[AURORA_STAGE_CS] = true;
+         aurora_mark_srv_dirty_on_shader_change_locked(dev, AURORA_STAGE_CS, sh);
          if (sh && sh->info.uses_interfaces)
             dev->iface_dirty[AURORA_STAGE_CS] = true;
       }
@@ -3831,6 +3931,7 @@ aurora_GsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (dev->gs != sh) {
       dev->gs = sh;
       dev->ssbo_dirty[AURORA_STAGE_GS] = true;
+      aurora_mark_srv_dirty_on_shader_change_locked(dev, AURORA_STAGE_GS, sh);
       if (sh && sh->info.uses_interfaces)
          dev->iface_dirty[AURORA_STAGE_GS] = true;
       if (!sh)
@@ -3852,6 +3953,7 @@ aurora_HsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (dev->hs != sh) {
       dev->hs = sh;
       dev->ssbo_dirty[AURORA_STAGE_HS] = true;
+      aurora_mark_srv_dirty_on_shader_change_locked(dev, AURORA_STAGE_HS, sh);
       if (sh && sh->info.uses_interfaces)
          dev->iface_dirty[AURORA_STAGE_HS] = true;
       if (dev->pctx->bind_tcs_state)
@@ -3871,6 +3973,7 @@ aurora_DsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (dev->ds != sh) {
       dev->ds = sh;
       dev->ssbo_dirty[AURORA_STAGE_DS] = true;
+      aurora_mark_srv_dirty_on_shader_change_locked(dev, AURORA_STAGE_DS, sh);
       if (sh && sh->info.uses_interfaces)
          dev->iface_dirty[AURORA_STAGE_DS] = true;
       if (dev->pctx->bind_tes_state)
