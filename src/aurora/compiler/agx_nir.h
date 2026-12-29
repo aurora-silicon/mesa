@@ -160,6 +160,7 @@ bool agx_nir_opt_sink_frag_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_sink_loop_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_pair_cond_tex(struct nir_shader *shader);
+bool agx_nir_opt_sparse_loop(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu_ex(struct nir_shader *shader,
