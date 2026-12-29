@@ -57,6 +57,7 @@ typedef struct def_state {
    bool candidate;
    bool must_stay;
    bool may_replace;
+   bool no_general_fallback;
 
    unsigned can_move_users;
 
@@ -1222,7 +1223,7 @@ assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
                size[c] = aligned + state->size;
             } else {
                /* Try falling back on the default class. */
-               if (general_full)
+               if (general_full || state->no_general_fallback)
                   continue;
 
                const unsigned prev_gen = size[nir_preamble_class_general];
@@ -1362,6 +1363,9 @@ fill_storage_gaps(opt_preamble_ctx *ctx, nir_function_impl *impl,
          state->replaced = true;
          continue;
       }
+
+      if (state->no_general_fallback)
+         continue;
 
       /* Try alignment padding gaps first. */
       bool placed = false;
@@ -2883,6 +2887,10 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
                options->def_size(def, &state->size, &state->align,
                                  &state->class);
                state->orig_class = state->class;
+               state->no_general_fallback =
+                  state->class != nir_preamble_class_general &&
+                  options->allow_general_fallback_cb &&
+                  !options->allow_general_fallback_cb(instr, options->cb_data);
                state->full_size = state->size;
                state->components = nir_component_mask(def->num_components);
                trim |= options->trim_unused_components &&

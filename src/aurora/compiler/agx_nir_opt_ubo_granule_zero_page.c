@@ -295,7 +295,8 @@ scalar_is_ubo_desc_size(const nir_shader *nir, nir_scalar s, bool in_preamble,
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
-          (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_BUFFER_BINDING_AGX)) &&
           intr->def.num_components == 4 && s.comp == 2) {
          *align_tz_out = 6u;
          return true;

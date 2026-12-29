@@ -7650,6 +7650,14 @@ typedef struct nir_opt_preamble_options {
     */
    nir_instr_filter_cb avoid_instr_cb;
 
+   /* Optional filter invoked when a candidate in a non-general class overflows
+    * its dedicated storage and would fall back to nir_preamble_class_general.
+    * Returning false declines the fallback (keeping the expression in main
+    * rather than burning general uniform slots when only the specialized class
+    * is profitable). NULL allows all fallbacks (default).
+    */
+   nir_instr_filter_cb allow_general_fallback_cb;
+
    /* Give candidates that compute the same value one storage slot. Equal
     * movable expressions in blocks that do not dominate each other (for
     * example the two arms of an if, or two guarded uses of one descriptor)
