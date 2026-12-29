@@ -2794,7 +2794,6 @@ hk_agx3_refit_save_batch(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    static const unsigned phases[] = {
       HK_AGX3_REFIT_SAVE,
-      HK_AGX3_REFIT_NUMBER,
       HK_AGX3_REFIT_COUNT_LEVELS,
       HK_AGX3_REFIT_LIST_LEVELS,
    };
@@ -2824,7 +2823,7 @@ hk_agx3_refit_save_batch(VkCommandBuffer commandBuffer,
       (uint64_t)save_count * sizeof(struct hk_agx3_refit_args);
    const uint64_t ends_bytes = (uint64_t)save_count * sizeof(uint32_t);
    const uint64_t upload_bytes = tasks_bytes + ends_bytes;
-   if (save_count > 1 && total_groups <= max_wg_x &&
+   if (save_count >= 1 && total_groups <= max_wg_x &&
        total_groups <= UINT32_MAX / HK_AGX3_REFIT_GROUP_SIZE &&
        upload_bytes <= UINT32_MAX) {
       VkPipeline pipeline;

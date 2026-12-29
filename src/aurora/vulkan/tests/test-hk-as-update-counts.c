@@ -840,7 +840,7 @@ gen1_build(struct context *ctx, const struct input *in, const struct scratch *s,
    dispatch(ctx, GEN1_ENVELOPE, &envelope, sizeof(envelope), 1);
 
    static const uint32_t phases[] = {
-      HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_NUMBER, HK_AGX3_REFIT_COUNT_LEVELS,
+      HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_COUNT_LEVELS,
       HK_AGX3_REFIT_LIST_LEVELS,
    };
    for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {

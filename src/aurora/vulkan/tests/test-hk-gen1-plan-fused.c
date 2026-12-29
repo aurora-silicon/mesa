@@ -1421,7 +1421,7 @@ save_jobs(struct context *ctx, const struct tree *tree,
    memset(retained, 0x5a, reserved);
 
    static const uint32_t phases[] = {
-      HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_NUMBER, HK_AGX3_REFIT_COUNT_LEVELS,
+      HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_COUNT_LEVELS,
       HK_AGX3_REFIT_LIST_LEVELS,
    };
    for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {

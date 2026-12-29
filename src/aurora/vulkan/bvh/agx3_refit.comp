@@ -163,6 +163,12 @@ node_index(uint offset)
              : args.leaf_bound + (offset - args.root_offset) / SIZEOF(vk_ir_box_node);
 }
 
+/* Save and number the plan's jobs leaf-first in one parallel pass: leaf jobs
+ * take retained ids from 0 and inner jobs down from job_count - 1, counted via
+ * subgroup-aggregated atomics in plan_state (groups_y/groups_z start at 1 from
+ * planning and are unused after node encoding). Also clears leaf slots and
+ * arrival counters; count_levels() writes leaf_jobs/inner_jobs into retained
+ * state and populates leaf slots after the barrier. */
 void
 save(uint id)
 {
@@ -172,65 +178,79 @@ save(uint id)
    REF(hk_agx3_retained_state) state = REF(hk_agx3_retained_state)(args.retained);
    uint64_t records = args.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
    uint64_t offsets = records + uint64_t(jobs) * uint64_t(HK_AGX3_RETAINED_JOB_BYTES);
-   if (id == 0) {
-      uint root = args.leaf_bound + DEREF(args.header).ir_internal_node_count - 1u;
-      hk_agx3_retained_state saved;
-      saved.job_count = jobs;
-      saved.root_job = jobs != 0u && root < args.node_bound
-         ? DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, root)).job : 0xffffffffu;
-      saved.end_slot = plan.next_slot;
-      saved.depth = plan.depth;
-      saved.deepest_level = 0;
-      saved.active_leaves = leaves;
-      saved.leaf_jobs = 0;
-      saved.inner_jobs = 0;
-      DEREF(state) = saved;
+   if (id == 0u) {
+      DEREF(state).job_count = jobs;
+      DEREF(state).end_slot = plan.next_slot;
+      DEREF(state).depth = plan.depth;
+      DEREF(state).deepest_level = 0u;
+      DEREF(state).active_leaves = leaves;
+      if (jobs == 0u) {
+         DEREF(state).root_job = 0xffffffffu;
+         DEREF(state).leaf_jobs = 0u;
+         DEREF(state).inner_jobs = 0u;
+      }
       uint64_t table = level_table(args.retained, jobs, leaves);
-      for (uint i = 0; i < HK_AGX3_REFIT_LEVELS * 2u; ++i)
+      for (uint i = 0u; i < HK_AGX3_REFIT_LEVELS * 2u; ++i)
          DEREF(INDEX(uint32_t, table, i)) = 0u;
    }
    if (id < leaves)
       DEREF(INDEX(uint32_t, args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, leaves)),
                   id)) = ~0u;
-   if (id >= jobs)
-      return;
-   DEREF(INDEX(uint32_t,
-               args.retained + uint64_t(HK_AGX3_RETAINED_ARRIVALS(jobs, leaves)),
-               id)) = 0u;
-   hk_agx3_leaf_job job = DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id));
-   uint count = min(job.child_count, 8u);
-   /* Hand out the job's child offsets or positions only, and keep the
-    * first in its status: number() writes its record under its new id. */
+   if (id < jobs)
+      DEREF(INDEX(uint32_t,
+                  args.retained + uint64_t(HK_AGX3_RETAINED_ARRIVALS(jobs, leaves)),
+                  id)) = 0u;
+
+   bool live = id < jobs;
+   hk_agx3_leaf_job job;
+   uint count = 0u;
+   bool is_inner = false;
+   if (live) {
+      job = DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id));
+      count = min(job.child_count, 8u);
+      is_inner = job.node_kind == HK_AGX3_NODE_INNER;
+   }
+   uint inner_c = (live && is_inner) ? count : 0u;
+   uint leaf_c = (live && !is_inner) ? count : 0u;
+   uint inner_n = (live && is_inner) ? 1u : 0u;
+   uint leaf_n = (live && !is_inner) ? 1u : 0u;
+
+   uint sg_inner_c_off = subgroupExclusiveAdd(inner_c);
+   uint sg_inner_c_tot = subgroupAdd(inner_c);
+   uint sg_leaf_c_off = subgroupExclusiveAdd(leaf_c);
+   uint sg_leaf_c_tot = subgroupAdd(leaf_c);
+   uint sg_inner_n_off = subgroupExclusiveAdd(inner_n);
+   uint sg_inner_n_tot = subgroupAdd(inner_n);
+   uint sg_leaf_n_off = subgroupExclusiveAdd(leaf_n);
+   uint sg_leaf_n_tot = subgroupAdd(leaf_n);
+
    REF(hk_agx3_plan_state) cursors = REF(hk_agx3_plan_state)(args.plan_state);
-   uint first;
-   if (job.node_kind == HK_AGX3_NODE_INNER) {
-      first = atomicAdd(DEREF(cursors).saved_positions, count);
-   } else {
-      first = atomicAdd(DEREF(cursors).saved_offsets, count);
-      for (uint c = 0; c < count; ++c)
+   uint base_pos = 0u, base_off = 0u, base_inner = 0u, base_leaf = 0u;
+   if (subgroupElect()) {
+      if (sg_inner_c_tot != 0u)
+         base_pos = atomicAdd(DEREF(cursors).saved_positions, sg_inner_c_tot);
+      if (sg_leaf_c_tot != 0u)
+         base_off = atomicAdd(DEREF(cursors).saved_offsets, sg_leaf_c_tot);
+      if (sg_inner_n_tot != 0u)
+         base_inner = atomicAdd(DEREF(cursors).groups_z, sg_inner_n_tot) - 1u;
+      if (sg_leaf_n_tot != 0u)
+         base_leaf = atomicAdd(DEREF(cursors).groups_y, sg_leaf_n_tot) - 1u;
+   }
+   base_pos = subgroupBroadcastFirst(base_pos);
+   base_off = subgroupBroadcastFirst(base_off);
+   base_inner = subgroupBroadcastFirst(base_inner);
+   base_leaf = subgroupBroadcastFirst(base_leaf);
+
+   if (!live)
+      return;
+
+   uint first = is_inner ? (base_pos + sg_inner_c_off) : (base_off + sg_leaf_c_off);
+   uint retained = is_inner ? (jobs - 1u - (base_inner + sg_inner_n_off))
+                            : (base_leaf + sg_leaf_n_off);
+   if (!is_inner) {
+      for (uint c = 0u; c < count; ++c)
          DEREF(INDEX(uint32_t, offsets, first + c)) = job.triangle_offsets[c];
    }
-   DEREF(INDEX(uint32_t, args.status, id)) = first;
-}
-
-/* Give job `id` of the plan its retained id, leaf jobs from 0 and inner
- * jobs down from job_count - 1, counted in the retained state. Write its
- * record but for its parent and position, which count_levels() links, give
- * a triangle leaf job's leaves their slots, the indices of their child
- * offsets, and leave the retained id in the job's status. */
-void
-number(uint id)
-{
-   REF(hk_agx3_retained_state) state = REF(hk_agx3_retained_state)(args.retained);
-   uint jobs = DEREF(state).job_count;
-   if (id >= jobs)
-      return;
-   hk_agx3_leaf_job job = DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id));
-   uint first = DEREF(INDEX(uint32_t, args.status, id));
-   uint retained = job.node_kind == HK_AGX3_NODE_INNER
-      ? jobs - 1u - atomicAdd(DEREF(state).inner_jobs, 1u)
-      : atomicAdd(DEREF(state).leaf_jobs, 1u);
-   uint64_t records = args.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
    REF(hk_agx3_retained_job) record = INDEX(hk_agx3_retained_job, records, retained);
    DEREF(record).root_slot = job.root_slot;
    DEREF(record).child_slot = job.child_slot;
@@ -240,15 +260,6 @@ number(uint id)
       DEREF(record).parent = 0xffffffffu;
       DEREF(record).position = jobs - 1u;
       DEREF(state).root_job = retained;
-   }
-   if (job.node_kind == HK_AGX3_NODE_LEAF) {
-      uint leaves = DEREF(state).active_leaves;
-      uint64_t slots = args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, leaves));
-      for (uint c = 0; c < min(job.child_count, 8u); ++c) {
-         uint leaf = job.triangle_offsets[c] / leaf_size();
-         if (leaf < leaves)
-            DEREF(INDEX(uint32_t, slots, leaf)) = first + c;
-      }
    }
    DEREF(INDEX(uint32_t, args.status, id)) = retained;
 }
@@ -281,8 +292,14 @@ count_levels(uint id)
 {
    REF(hk_agx3_retained_state) state = REF(hk_agx3_retained_state)(args.retained);
    uint jobs = DEREF(state).job_count;
+   uint leaves = DEREF(state).active_leaves;
+   if (id == 0u && jobs != 0u) {
+      hk_agx3_plan_state plan = DEREF(REF(hk_agx3_plan_state)(args.plan_state));
+      DEREF(state).leaf_jobs = plan.groups_y - 1u;
+      DEREF(state).inner_jobs = plan.groups_z - 1u;
+   }
    uint64_t records = args.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
-   uint64_t table = level_table(args.retained, jobs, DEREF(state).active_leaves);
+   uint64_t table = level_table(args.retained, jobs, leaves);
    uint deepest = 0;
    hk_agx3_leaf_job job;
    bool inner = false;
@@ -317,6 +334,15 @@ count_levels(uint id)
          if (level < HK_AGX3_REFIT_LEVELS)
             atomicAdd(DEREF(INDEX(uint32_t, table, level)), 1u);
          deepest = max(deepest, level);
+      }
+   } else if (id < jobs && job.node_kind == HK_AGX3_NODE_LEAF) {
+      uint retained = DEREF(INDEX(uint32_t, args.status, id));
+      uint first = DEREF(INDEX(hk_agx3_retained_job, records, retained)).first;
+      uint64_t slots = args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, leaves));
+      for (uint c = 0u; c < min(job.child_count, 8u); ++c) {
+         uint leaf = job.triangle_offsets[c] / leaf_size();
+         if (leaf < leaves)
+            DEREF(INDEX(uint32_t, slots, leaf)) = first + c;
       }
    }
    deepest = subgroupMax(deepest);
@@ -653,10 +679,8 @@ main()
       save(id);
    else if (phase == HK_AGX3_REFIT_COUNT_LEVELS)
       count_levels(id);
-   else if (phase == HK_AGX3_REFIT_LIST_LEVELS)
-      list_levels(id);
    else
-      number(id);
+      list_levels(id);
 #elif defined(HK_AGX3_REFIT_PREPARE_BATCHED)
    uint wg, wg_count;
    uint task = hk_agx3_batch_find_task(batch.group_ends, batch.count,
@@ -685,8 +709,6 @@ main()
       count_levels(id);
    else if (phase == HK_AGX3_REFIT_LIST_LEVELS)
       list_levels(id);
-   else if (phase == HK_AGX3_REFIT_NUMBER)
-      number(id);
    else
       inner(id);
 #endif

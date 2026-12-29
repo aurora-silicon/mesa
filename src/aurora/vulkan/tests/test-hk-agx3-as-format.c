@@ -2311,6 +2311,9 @@ static const uint32_t gen1_range_batch_leaf_triangles_spv[] = {
 static const uint32_t gen1_range_batch_leaf_instances_spv[] = {
 #include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
 };
+static const uint32_t agx3_refit_save_batched_spv[] = {
+#include "bvh/hk_agx3_refit_save_batched.spv.h"
+};
 
 static void
 check_gen1_range_batch_leaf_compile(void)
@@ -2347,6 +2350,11 @@ check_gen1_range_batch_leaf_compile(void)
       assert(tri.scratch_size == 0 && tri.spill_ops == 0);
       assert(inst.scratch_size == 0 && inst.spill_ops == 0);
       assert(tri.threads >= gen.threads && inst.threads >= gen.threads);
+      const struct compiled save_b = compile_spirv(
+         chips[c], "agx3_refit_save_batched", agx3_refit_save_batched_spv,
+         sizeof(agx3_refit_save_batched_spv), NULL);
+      assert(save_b.scratch_size == 0 && save_b.spill_ops == 0);
+      assert(save_b.threads >= 1024u);
    }
    vtn_free_specialization(spec);
    glsl_type_singleton_decref();
