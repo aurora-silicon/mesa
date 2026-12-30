@@ -1060,6 +1060,12 @@ VkFormat
 hk_g17p_block_upload_view_format(VkFormat image_format)
 {
    switch (image_format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_SNORM:
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R8_SRGB:
+      return VK_FORMAT_R8_UINT;
    case VK_FORMAT_R8G8B8A8_UNORM:
    case VK_FORMAT_R8G8B8A8_SNORM:
    case VK_FORMAT_R8G8B8A8_UINT:
@@ -1076,24 +1082,68 @@ hk_g17p_block_upload_view_format(VkFormat image_format)
    case VK_FORMAT_A8B8G8R8_SINT_PACK32:
    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
       return VK_FORMAT_R8G8B8A8_UINT;
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R16G16_SNORM:
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R16G16_SINT:
+   case VK_FORMAT_R16G16_SFLOAT:
+      return VK_FORMAT_R16G16_UINT;
    case VK_FORMAT_R32_UINT:
    case VK_FORMAT_R32_SINT:
    case VK_FORMAT_R32_SFLOAT:
       return VK_FORMAT_R32_UINT;
+   case VK_FORMAT_R16G16B16A16_UNORM:
+   case VK_FORMAT_R16G16B16A16_SNORM:
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R16G16B16A16_SINT:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return VK_FORMAT_R16G16B16A16_UINT;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_R32G32_SFLOAT:
+      return VK_FORMAT_R32G32_UINT;
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return VK_FORMAT_R32G32B32A32_UINT;
    default:
       return VK_FORMAT_UNDEFINED;
    }
 }
 
+uint32_t
+hk_g17p_block_upload_blocksize(VkFormat view_format)
+{
+   switch (view_format) {
+   case VK_FORMAT_R8_UINT:
+      return 1;
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R32_UINT:
+      return 4;
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R32G32_UINT:
+      return 8;
+   case VK_FORMAT_R32G32B32A32_UINT:
+      return 16;
+   default:
+      return 0;
+   }
+}
+
 bool
 hk_g17p_block_upload_row_pitch(uint32_t width, uint32_t buffer_row_length,
-                               uint32_t *pitch_B)
+                               uint32_t blocksize_B, uint32_t *pitch_B)
 {
    if (pitch_B)
       *pitch_B = 0;
 
+   if (blocksize_B != 1u && blocksize_B != 4u && blocksize_B != 8u &&
+       blocksize_B != 16u)
+      return false;
+
    const uint32_t row_texels = buffer_row_length ? buffer_row_length : width;
-   const uint64_t pitch = (uint64_t)row_texels * 4;
+   const uint64_t pitch = (uint64_t)row_texels * blocksize_B;
    if (!pitch_B || !width || row_texels < width || pitch > UINT32_MAX)
       return false;
 
@@ -1123,14 +1173,35 @@ hk_g17p_block_upload_region_aligned(uint32_t mip_w, uint32_t mip_h, int32_t x,
 
 bool
 hk_g17p_block_upload_use_vec4(uint64_t src_addr, uint32_t row_pitch_B,
-                              uint32_t width, uint32_t height)
+                              uint32_t width, uint32_t height,
+                              uint32_t blocksize_B)
 {
+   uint32_t texels_per_vec4;
+   uint32_t shift;
+   switch (blocksize_B) {
+   case 4u:
+      texels_per_vec4 = 4u;
+      shift = 2u;
+      break;
+   case 8u:
+      texels_per_vec4 = 2u;
+      shift = 1u;
+      break;
+   case 16u:
+      texels_per_vec4 = 1u;
+      shift = 0u;
+      break;
+   default:
+      return false;
+   }
+
    if (!src_addr || (src_addr & 15u) != 0 || (row_pitch_B & 15u) != 0 ||
-       width < 4u || (width & 3u) != 0 || !height)
+       width < texels_per_vec4 || (width & (texels_per_vec4 - 1u)) != 0 ||
+       !height)
       return false;
 
    const uint64_t pitch_vec4 = row_pitch_B >> 4;
-   const uint64_t row_vec4 = width >> 2;
+   const uint64_t row_vec4 = width >> shift;
    if (pitch_vec4 < row_vec4)
       return false;
 

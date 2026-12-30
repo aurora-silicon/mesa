@@ -843,7 +843,7 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
       direct_resolve = hk_agx3_g17p_mixed_direct_color_resolve_supported(
          &framebuffer_key->tib, resolve_targets, count, partial_render,
          !render->cr.whole_attachments, suspend_resume, any_unstored_resolve,
-         color_and_resolve_views);
+         color_and_resolve_views, hk_eot_r11g11b10_own_class(&dev->dev));
    }
    key.multisample_store = store && !direct_resolve && key.tib.nr_samples > 1;
 
@@ -972,6 +972,11 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                : render->color_att[logical_rts[rt]].g17p_uncompressed_eot;
          pbe_arguments[rt] =
             hk_render_view_eot_pbe(dev, target, key.tib.layered, uncomp);
+         if (direct_resolve &&
+             util_format_is_srgb(hk_format_to_pipe_format(views[rt]->vk.format)) &&
+             !(render->color_att[logical_rts[rt]].flags &
+               VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR))
+            ((uint8_t *)&pbe_arguments[rt])[15] |= 0x20;
       }
 
       const uint64_t pbe_argument_va = hk_g17p_bg_eot_upload(

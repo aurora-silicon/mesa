@@ -273,7 +273,7 @@ bool hk_agx3_g17p_mixed_direct_color_resolve_supported(
    const struct hk_agx3_g17p_mixed_resolve_target *stored_targets,
    unsigned stored_count, bool partial_render, bool incomplete_render_area,
    bool suspend_resume, bool any_unstored_resolve,
-   unsigned color_and_resolve_views);
+   unsigned color_and_resolve_views, bool r11g11b10_own_class);
 
 /* The single colour attachment of a pass whose final end-of-tile program
  * would both store the multisample samples and resolve them. */

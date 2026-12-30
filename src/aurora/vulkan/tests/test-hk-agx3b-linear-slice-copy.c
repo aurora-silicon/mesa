@@ -642,9 +642,9 @@ static void
 check_vec4_va_wrap_and_uncomp_stride(void)
 {
    /* Top of 64-bit VA space: 16B single uvec4 fits, 2 rows (32B) wraps! */
-   EXPECT(hk_g17p_block_upload_use_vec4(UINT64_MAX - 15u, 16, 4, 1),
+   EXPECT(hk_g17p_block_upload_use_vec4(UINT64_MAX - 15u, 16, 4, 1, 4),
           "exact top-of-VA single uvec4 rejected");
-   EXPECT(!hk_g17p_block_upload_use_vec4(UINT64_MAX - 15u, 16, 4, 2),
+   EXPECT(!hk_g17p_block_upload_use_vec4(UINT64_MAX - 15u, 16, 4, 2, 4),
           "64-bit VA wraparound accepted in block_upload_use_vec4");
 
    /* Single-row uncompressed copy with buffer_row_length < width must fail
