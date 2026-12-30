@@ -1090,6 +1090,102 @@ test_agx3_fs_speclm_and_att_desc_filter(void)
    dev.dev.chip = AGX_CHIP_G13G;
    assert(hk_agx3_fs_speclm_sample_size_B(&dev, &tib) == 0);
 
+   /* Non-HAL300 AGX3 render packets must align sample_size_B to the 8B SPECLM
+    * layout unless Classic ZLS_DEPTH_ONLY (zls_ctrl bit 0) requires 0B. */
+   struct hk_cs render_cs = {
+      .tib = tib,
+      .agx3_fs_speclm_sample_size_B = 8,
+   };
+   const enum agx_chip non_hal300_agx3[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(non_hal300_agx3); ++i) {
+      dev.dev.chip = non_hal300_agx3[i];
+      assert(hk_agx3_fs_speclm_sample_size_B(&dev, &tib) == 8);
+      assert(hk_agx3_render_sample_size_B(&dev, &render_cs, 0) == 8);
+      assert(hk_agx3_render_sample_size_B(&dev, &render_cs, 1) == 0);
+   }
+   dev.dev.chip = AGX_CHIP_G13G;
+   assert(hk_agx3_render_sample_size_B(&dev, &render_cs, 0) == 0);
+   dev.dev.chip = AGX_CHIP_G14G;
+   assert(hk_agx3_render_sample_size_B(&dev, &render_cs, 0) == 0);
+   dev.dev.chip = AGX_CHIP_G17G;
+   assert(hk_agx3_render_sample_size_B(&dev, &render_cs, 0) == 0);
+   dev.dev.chip = AGX_CHIP_G18G;
+   assert(hk_agx3_render_sample_size_B(&dev, &render_cs, 0) == 0);
+   render_cs.tib.sample_size_B = 16;
+   dev.dev.chip = AGX_CHIP_G15S;
+   assert(hk_agx3_render_sample_size_B(&dev, &render_cs, 0) == 16);
+
+   /* AGX_BG_EOT_NONE SPECLM selection preserves attachmentless nr_samples == 0,
+    * single-layer multiview render->tilebuffer.layered == true, and Classic
+    * ZLS_DEPTH_ONLY (0B) while promoting non-ZLS_DEPTH_ONLY 1x passes to 8B. */
+   {
+      struct hk_rendering_state render = {
+         .tilebuffer = tib,
+      };
+      struct agx_tilebuffer_layout orig_tib = tib;
+      dev.dev.chip = AGX_CHIP_G15S;
+      dev.dev.params.features = DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+
+      /* 1x non-layered depth+stencil with z_store is still a ZLS_DEPTH_ONLY
+       * candidate because hk_g17p_zls_elide() can elide unused stencil before
+       * submit: start at 0B (+ 8B fallback STOP) so stencil elision keeps 0B
+       * and retained stencil swaps to 8B at submit. */
+      render.cr.depth.buffer = 0x10000;
+      render.cr.stencil.buffer = 0x20000;
+      agx_pack(&render.cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_store = true;
+      }
+      assert(hk_agx3_classic_zls_depth_only_candidate(&dev, &render, &tib));
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 0);
+
+      /* Classic ZLS_DEPTH_ONLY (depth-only, stencil elided, z_store) -> 0B. */
+      render.cr.stencil.buffer = 0;
+      assert(hk_agx3_classic_zls_depth_only_candidate(&dev, &render, &tib));
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 0);
+
+      /* Layered / single-layer multiview depth-only pass is NEVER a
+       * ZLS_DEPTH_ONLY candidate (stays 0B without requesting an 8B STOP). */
+      struct agx_tilebuffer_layout layered_tib = tib;
+      layered_tib.layered = true;
+      render.tilebuffer.layered = true;
+      assert(!hk_agx3_classic_zls_depth_only_candidate(&dev, &render,
+                                                      &layered_tib));
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 0);
+      render.tilebuffer.layered = false;
+
+      /* Without ZLS_DEPTH_ONLY feature -> 8B. */
+      dev.dev.params.features = 0;
+      assert(!hk_agx3_classic_zls_depth_only_candidate(&dev, &render, &tib));
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 8);
+      dev.dev.params.features = DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+
+      /* Depth-only with neither z_load nor z_store -> 8B. */
+      memset(&render.cr.zls_control, 0, sizeof(render.cr.zls_control));
+      assert(!hk_agx3_classic_zls_depth_only_candidate(&dev, &render, &tib));
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 8);
+
+      /* Attachmentless (nr_samples == 0) -> 0B. */
+      render.cr.depth.buffer = 0;
+      orig_tib.nr_samples = 0;
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 0);
+
+      /* Single-layer multiview (orig_tib.layered == false from cr.layers == 1,
+       * render.tilebuffer.layered == true from viewMask == 0x1) -> 0B. */
+      orig_tib = tib;
+      orig_tib.layered = false;
+      render.tilebuffer.layered = true;
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 0);
+
+      /* AGX2 stays 0B. */
+      render.tilebuffer.layered = false;
+      dev.dev.chip = AGX_CHIP_G13G;
+      assert(hk_agx3_bg_eot_none_sample_size_B(&dev, &render, &orig_tib) == 0);
+   }
+
    /* Exact VkImage matching for ordered pass-merge descriptor filtering:
     * a bloom collision on a distinct non-aliased image does not force a split,
     * while a real image match or any fail-closed condition does. */

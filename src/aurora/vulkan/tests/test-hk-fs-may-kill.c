@@ -22,7 +22,7 @@ struct fake_bo {
    struct agx_va va;
 };
 
-static struct fake_bo bos[32];
+static struct fake_bo bos[64];
 static unsigned bo_count;
 static enum agx_bg_eot_op background_op;
 static enum agx_bg_eot_op background_ops[HK_MAX_RTS];
@@ -5516,6 +5516,422 @@ check_stencil_depth_store_elision(struct hk_device *dev)
    free(cmd);
 }
 
+/* Whether the empty BG/EOT program emitted in cmd->ioto carries this SPECLM. */
+static bool
+bg_eot_has_speclm(const struct hk_cmd_buffer *cmd, const struct hk_bg_eot *prog,
+                  const uint8_t expected[AGX_IOTO_SPECLM_SIZE])
+{
+   const size_t size = AGX_IOTO_G17P_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE;
+   CHECK(prog->usc >= cmd->ioto.base &&
+         prog->usc + size <= cmd->ioto.base + cmd->ioto.capacity);
+   const uint8_t *bytes =
+      (const uint8_t *)cmd->ioto.map + (prog->usc - cmd->ioto.base);
+   for (size_t off = 0; off + AGX_IOTO_SPECLM_SIZE <= size; ++off) {
+      if (!memcmp(bytes + off, expected, AGX_IOTO_SPECLM_SIZE))
+         return true;
+   }
+   return false;
+}
+
+/* A command buffer that records whole render passes with real BG/EOT programs
+ * and control streams. */
+struct speclm_fixture {
+   struct hk_instance instance;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   struct hk_cmd_pool pool;
+   struct hk_cmd_buffer cmd;
+   struct hk_image z_image, s_image;
+   struct hk_image_view z_view, s_view;
+   uint8_t streams[256 * 1024], vdm[16 * 1024];
+};
+
+static void
+speclm_fixture_image(struct hk_image *image, struct hk_image_view *view,
+                     VkFormat format, enum pipe_format layout_format,
+                     VkImageAspectFlags aspect, uint64_t addr)
+{
+   image->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   image->vk.image_type = VK_IMAGE_TYPE_2D;
+   image->vk.format = format;
+   image->vk.extent = (VkExtent3D){64, 64, 1};
+   image->vk.array_layers = image->vk.mip_levels = 1;
+   image->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   image->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   image->vk.aspects = aspect;
+   image->vk.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+   image->plane_count = 1;
+   image->planes[0].addr = addr;
+   image->planes[0].layout = (struct ail_layout){
+      .width_px = 64,
+      .height_px = 64,
+      .depth_px = 1,
+      .levels = 1,
+      .format = layout_format,
+      .tiling = AIL_TILING_TWIDDLED,
+      .sample_count_sa = 1,
+      .renderable = true,
+   };
+   ail_make_miptree(&image->planes[0].layout);
+   view->vk = (struct vk_image_view){
+      .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+      .image = &image->vk,
+      .view_type = VK_IMAGE_VIEW_TYPE_2D,
+      .format = format,
+      .aspects = aspect,
+      .extent = image->vk.extent,
+      .level_count = 1,
+      .layer_count = 1,
+   };
+}
+
+static struct speclm_fixture *
+speclm_fixture_create(enum agx_chip chip)
+{
+   struct speclm_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f && !bo_count);
+   list_inithead(&f->instance.vk.debug_utils.callbacks);
+   list_inithead(&f->instance.vk.debug_utils.instance_callbacks);
+   mtx_init(&f->instance.vk.debug_utils.callbacks_mutex, mtx_plain);
+   f->pdev.vk.instance = &f->instance.vk;
+   f->pdev.dev.chip = chip;
+   f->pdev.dev.shader_base = UINT64_C(0x100000000);
+   f->pdev.dev.params.num_clusters_total = 1;
+   f->pdev.dev.params.num_cores_per_cluster = 10;
+   f->pdev.dev.params.features = DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+   f->pdev.queue_family_count = 1;
+   f->pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device *dev = &f->dev;
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &f->pdev.vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = f->pdev.dev;
+   agx_bg_eot_init(&dev->bg_eot, &dev->dev);
+   dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+
+   f->pool.vk.base.type = VK_OBJECT_TYPE_COMMAND_POOL;
+   f->pool.vk.base.device = &dev->vk;
+   list_inithead(&f->pool.free_cs);
+
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.pool = &f->pool.vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd->control_streams);
+   list_inithead(&cmd->vdm_allocations);
+   cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd->render_pack);
+
+   struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 16384, 0, 0, NULL);
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = ioto, .map = ioto->_map, .base = ioto->va->addr, .capacity = ioto->size,
+   };
+   struct agx_bo *usc = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   cmd->uploader.usc = (struct hk_uploader){
+      .map = usc->_map, .base = usc->va->addr, .capacity = usc->size,
+      .cpu_cached = true,
+   };
+   struct agx_bo *data = __wrap_agx_bo_create(&dev->dev, 65536, 0, 0, NULL);
+   cmd->uploader.main = (struct hk_uploader){
+      .map = data->_map, .base = data->va->addr, .capacity = data->size,
+      .cpu_cached = true,
+   };
+   /* Streams in the VDM window need no alias, but their state does. */
+   cmd->uploader.streams = (struct hk_uploader){
+      .map = f->streams, .base = AGX_G17P_VDM_USER_BASE + 0x100000,
+      .capacity = sizeof(f->streams), .cpu_cached = true,
+   };
+   cmd->uploader.vdm = (struct hk_uploader){
+      .map = f->vdm, .base = AGX_G17P_VDM_USER_BASE + 0x200000,
+      .capacity = sizeof(f->vdm), .vdm_alias = AGX_G17P_VDM_ALIAS_BASE,
+      .cpu_cached = true,
+   };
+   list_inithead(&cmd->uploader.main.bos);
+   list_inithead(&cmd->uploader.usc.bos);
+   list_inithead(&cmd->uploader.root.bos);
+   list_inithead(&cmd->uploader.streams.bos);
+   list_inithead(&cmd->uploader.vdm.bos);
+
+   speclm_fixture_image(&f->z_image, &f->z_view, VK_FORMAT_D32_SFLOAT,
+                        PIPE_FORMAT_Z32_FLOAT, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        0x10000000);
+   speclm_fixture_image(&f->s_image, &f->s_view, VK_FORMAT_S8_UINT,
+                        PIPE_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT,
+                        0x20000000);
+   return f;
+}
+
+static void
+speclm_fixture_destroy(struct speclm_fixture *f)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &f->pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_pass_records);
+   util_dynarray_fini(&cmd->render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd->render_pack_undef_alias_images);
+   hk_cmd_buffer_release_bos(cmd, &f->dev.dev);
+   util_dynarray_fini(&cmd->large_bos);
+   free(cmd->retained_set);
+   agx_bg_eot_cleanup(&f->dev.bg_eot);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   mtx_destroy(&f->instance.vk.debug_utils.callbacks_mutex);
+   free(f);
+}
+
+static void
+speclm_build(uint8_t out[AGX_IOTO_SPECLM_SIZE], unsigned sample_size_B,
+             unsigned samples, unsigned tile_size_px)
+{
+   const struct agx_ioto_g17p_imageblock ib = {
+      .sample_size_B = sample_size_B,
+      .nr_samples = samples,
+      .tile_size_px = tile_size_px,
+   };
+   CHECK(agx_ioto_g17p_fragment_speclm_build(&ib, out, AGX_IOTO_SPECLM_SIZE));
+}
+
+/* The main and partial programs of a pass or stream all carry this SPECLM. */
+static void
+check_all_bg_eot_speclm(const struct hk_cmd_buffer *cmd,
+                        const struct hk_bg_eot *const programs[4],
+                        const uint8_t expected[AGX_IOTO_SPECLM_SIZE])
+{
+   for (unsigned i = 0; i < 4; ++i)
+      CHECK(bg_eot_has_speclm(cmd, programs[i], expected));
+}
+
+#define CHECK_CR_SPECLM(cmd, cr, expected)                                     \
+   check_all_bg_eot_speclm(                                                    \
+      cmd,                                                                     \
+      (const struct hk_bg_eot *const[4]){&(cr).bg.main, &(cr).bg.partial,      \
+                                         &(cr).eot.main, &(cr).eot.partial},   \
+      expected)
+
+/* An attachmentless pass learns its sample count from its draws, and may change
+ * it between them (variableMultisampleRate). BG/EOT must follow the tilebuffer
+ * layout of the stream that the draw goes to, although a multisample layout
+ * without attachments has an 8B sample. */
+static void
+check_attachmentless_samples_speclm(enum agx_chip chip)
+{
+   static const struct {
+      /* Samples of the pass's draws, in order. */
+      unsigned samples[4];
+   } passes[] = {
+      {{1}},
+      {{2}},
+      {{4}},
+      {{1, 2, 1}},
+      {{1, 4, 1}},
+      {{4, 1, 4}},
+      {{2, 4, 2}},
+   };
+
+   uint8_t none[AGX_IOTO_SPECLM_SIZE], speclm[5][AGX_IOTO_SPECLM_SIZE];
+   speclm_build(none, 0, 1, 32 * 32);
+   speclm_build(speclm[1], 8, 1, 32 * 32);
+   speclm_build(speclm[2], 8, 2, 32 * 32);
+   speclm_build(speclm[4], 8, 4, 32 * 16);
+   CHECK(memcmp(none, speclm[1], sizeof(none)));
+   CHECK(memcmp(speclm[1], speclm[2], sizeof(none)));
+   CHECK(memcmp(speclm[1], speclm[4], sizeof(none)));
+   CHECK(memcmp(speclm[2], speclm[4], sizeof(none)));
+
+   for (unsigned p = 0; p < ARRAY_SIZE(passes); ++p) {
+      struct speclm_fixture *f = speclm_fixture_create(chip);
+      struct hk_cmd_buffer *cmd = &f->cmd;
+      struct hk_rendering_state *render = &cmd->state.gfx.render;
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {64, 64},
+         .layerCount = 1,
+      };
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(render->tilebuffer.nr_samples == 0 && !render->active_color_mask);
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      CHECK(cs);
+      CHECK_CR_SPECLM(cmd, render->cr, none);
+      CHECK_CR_SPECLM(cmd, cs->cr, none);
+
+      /* The programs and cache entry of each layout seen so far. */
+      uint64_t usc[5] = {render->cr.bg.main.usc};
+      const struct hk_g17p_bg_eot_cache_entry *entries[5] = {
+         hk_g17p_bg_eot_cache_get(cmd, &info, false),
+      };
+
+      for (unsigned d = 0; d < ARRAY_SIZE(passes[p].samples); ++d) {
+         const unsigned samples = passes[p].samples[d];
+         if (!samples)
+            break;
+
+         struct hk_cs *prev = cs;
+         const struct agx_tilebuffer_layout prev_tib = prev->tib;
+         cmd->vk.dynamic_graphics_state.ms.rasterization_samples = samples;
+         CHECK(hk_render_needs_attachmentless_samples_update(
+            &cmd->state.gfx, &cmd->vk.dynamic_graphics_state));
+         CHECK(hk_update_attachmentless_samples(cmd, NULL, samples));
+         CHECK(!hk_render_needs_attachmentless_samples_update(
+            &cmd->state.gfx, &cmd->vk.dynamic_graphics_state));
+
+         /* The first count goes into the open stream. A later one ends it and
+          * leaves it as its draws were recorded. */
+         CHECK((cmd->current_cs.gfx == prev) == (d == 0));
+         if (d) {
+            CHECK(!cmd->current_cs.gfx);
+            CHECK(!memcmp(&prev->tib, &prev_tib, sizeof(prev_tib)));
+            CHECK_CR_SPECLM(cmd, prev->cr, speclm[passes[p].samples[d - 1]]);
+         }
+         cs = hk_cmd_buffer_get_cs(cmd, false);
+         CHECK(cs && !vk_command_buffer_has_error(&cmd->vk));
+         CHECK((cs == prev) == (d == 0));
+
+         const unsigned tile_size = samples == 4 ? 32 * 16 : 32 * 32;
+         CHECK(cs->tib.nr_samples == samples);
+         CHECK(cs->tib.tile_size == tile_size);
+         CHECK(cs->tib.sample_size_B == (samples == 1 ? 0 : 8));
+         CHECK(cs->agx3_fs_speclm_sample_size_B == 8);
+         CHECK(hk_agx3_render_sample_size_B(&f->dev, cs, 0) == 8);
+         CHECK_CR_SPECLM(cmd, render->cr, speclm[samples]);
+         CHECK_CR_SPECLM(cmd, cs->cr, speclm[samples]);
+
+         const struct hk_g17p_bg_eot_cache_entry *entry =
+            hk_g17p_bg_eot_cache_get(cmd, &info, false);
+         CHECK(entry && entry->valid_variants);
+         CHECK(entry->program[0].usc == cs->cr.bg.main.usc);
+         for (unsigned i = 0; i < ARRAY_SIZE(entries); ++i) {
+            if (!entries[i])
+               continue;
+            CHECK((entries[i] == entry) == (i == samples));
+            CHECK((usc[i] == cs->cr.bg.main.usc) == (i == samples));
+         }
+         entries[samples] = entry;
+         usc[samples] = cs->cr.bg.main.usc;
+
+         /* As if the draw was recorded. */
+         cs->stats.cmds++;
+         cs->uploaded_scissor = cs->uploaded_zbias = 1;
+      }
+      speclm_fixture_destroy(f);
+   }
+}
+
+/* A stencil-only pass has 8B BG/EOT and no fallback. When the next pass
+ * continues it and adds depth, the merged pass may take ZLS_DEPTH_ONLY if
+ * nothing used the stencil: it needs 0B BG/EOT, and the 8B fallback if
+ * something did. */
+static void
+check_merge_depth_added_speclm(enum agx_chip chip)
+{
+   uint8_t none[AGX_IOTO_SPECLM_SIZE], speclm_8b[AGX_IOTO_SPECLM_SIZE];
+   speclm_build(none, 0, 1, 32 * 32);
+   speclm_build(speclm_8b, 8, 1, 32 * 32);
+
+   for (unsigned stencil_used = 0; stencil_used < 2; ++stencil_used) {
+      struct speclm_fixture *f = speclm_fixture_create(chip);
+      struct hk_device *dev = &f->dev;
+      struct hk_cmd_buffer *cmd = &f->cmd;
+      struct hk_rendering_state *render = &cmd->state.gfx.render;
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      const VkRenderingEndInfoKHR end = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+      };
+      const VkRenderingAttachmentInfo z_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&f->z_view),
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&f->s_view),
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {64, 64},
+         .layerCount = 1,
+         .pStencilAttachment = &s_att,
+      };
+
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      CHECK(cs && !cs->cr.depth.buffer && cs->cr.stencil.buffer);
+      CHECK(cs->agx3_fs_speclm_sample_size_B == 8);
+      CHECK_CR_SPECLM(cmd, render->cr, speclm_8b);
+      CHECK_CR_SPECLM(cmd, cs->cr, speclm_8b);
+      CHECK(!render->cr.agx3_speclm_8B_stop.usc);
+      CHECK(!cs->cr.agx3_speclm_8B_stop.usc);
+
+      /* As if a draw was recorded. */
+      uint32_t pass_type = 0;
+      cs->stats.cmds = 1;
+      cmd->m5_superset.pass_type_sites[0] = &pass_type;
+      cmd->m5_superset.pass_type_site_count = 1;
+      cs->uploaded_scissor = cs->uploaded_zbias = 1;
+      if (stencil_used)
+         render->g17p_zls_touched = render->g17p_zls_written =
+            VK_IMAGE_ASPECT_STENCIL_BIT;
+      hk_CmdEndRendering2KHR(cb, &end);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(cmd->pass_merge.valid && cmd->pass_merge.cs == cs);
+
+      info.pDepthAttachment = &z_att;
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(cmd->current_cs.gfx == cs && cs->m5_continued_pass);
+      CHECK(render->active_depth && render->active_stencil);
+      CHECK(cs->cr.depth.buffer && cs->cr.stencil.buffer);
+      CHECK(hk_agx3_classic_zls_depth_only_candidate(dev, render, &cs->tib));
+      CHECK_CR_SPECLM(cmd, render->cr, none);
+      CHECK_CR_SPECLM(cmd, cs->cr, none);
+      CHECK(render->cr.agx3_speclm_8B_stop.usc);
+      CHECK(cs->cr.agx3_speclm_8B_stop.usc ==
+            render->cr.agx3_speclm_8B_stop.usc);
+      CHECK(bg_eot_has_speclm(cmd, &cs->cr.agx3_speclm_8B_stop, speclm_8b));
+
+      cs->stats.cmds++;
+      cs->uploaded_scissor = cs->uploaded_zbias = 1;
+      render->g17p_zls_touched |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      render->g17p_zls_written |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (stencil_used) {
+         render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_written |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+      hk_CmdEndRendering2KHR(cb, &end);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(cs->cr.depth.buffer);
+      CHECK(!!cs->cr.stencil.buffer == stencil_used);
+
+      /* What asahi_fill_vdm_command_ex() decides on. */
+      struct drm_asahi_cmd_render c = {.samples = 1};
+      memcpy(&c.zls_ctrl, &cs->cr.zls_control, sizeof(c.zls_ctrl));
+      hk_apply_zls_depth_only(&dev->dev, cs, &c);
+      CHECK((c.zls_ctrl & 1) == !stencil_used);
+      CHECK(hk_agx3_render_sample_size_B(dev, cs, c.zls_ctrl) ==
+            (stencil_used ? 8 : 0));
+      CHECK_CR_SPECLM(cmd, cs->cr, none);
+      CHECK(bg_eot_has_speclm(cmd, &cs->cr.agx3_speclm_8B_stop, speclm_8b));
+      speclm_fixture_destroy(f);
+   }
+}
+
 static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
@@ -5554,7 +5970,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
 
-   struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 16384, 0, 0, NULL);
    cmd->ioto = (struct hk_ioto_arena){
       .bo = ioto, .map = ioto->_map, .base = ioto->va->addr, .capacity = ioto->size,
    };
@@ -6002,6 +6418,170 @@ check_chip(enum agx_chip chip, unsigned clusters)
       gfx->render = saved_render;
    }
 
+   /* Native AGX3 AGX_BG_EOT_NONE SPECLM emission & cache isolation:
+    * attachmentless (nr_samples == 0), single-layer multiview (viewMask=1,
+    * layers=1), and Classic ZLS_DEPTH_ONLY keep 0B SPECLM, while 1x
+    * depth+stencil and the ZLS_DEPTH_ONLY 8B fallback STOP emit 8B, and
+    * MSAA 4x keeps its 8B 4x 32x16 layout. */
+   if (agx_chip_native_agx3(dev->dev.chip)) {
+      struct hk_rendering_state saved_render = gfx->render;
+      uint8_t speclm_0b[AGX_IOTO_SPECLM_SIZE];
+      uint8_t speclm_8b[AGX_IOTO_SPECLM_SIZE];
+      uint8_t speclm_4x_8b[AGX_IOTO_SPECLM_SIZE];
+      const struct agx_ioto_g17p_imageblock ib_0b = {
+         .sample_size_B = 0, .nr_samples = 1, .tile_size_px = 32 * 32,
+      };
+      const struct agx_ioto_g17p_imageblock ib_8b = {
+         .sample_size_B = 8, .nr_samples = 1, .tile_size_px = 32 * 32,
+      };
+      const struct agx_ioto_g17p_imageblock ib_4x_8b = {
+         .sample_size_B = 8, .nr_samples = 4, .tile_size_px = 32 * 16,
+      };
+      CHECK(agx_ioto_g17p_fragment_speclm_build(&ib_0b, speclm_0b,
+                                                sizeof(speclm_0b)));
+      CHECK(agx_ioto_g17p_fragment_speclm_build(&ib_8b, speclm_8b,
+                                                sizeof(speclm_8b)));
+      CHECK(agx_ioto_g17p_fragment_speclm_build(&ib_4x_8b, speclm_4x_8b,
+                                                sizeof(speclm_4x_8b)));
+      CHECK(memcmp(speclm_0b, speclm_8b, sizeof(speclm_0b)) != 0);
+
+      const VkRenderingInfo empty_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {32, 32},
+         .layerCount = 1,
+         .colorAttachmentCount = 0,
+      };
+      const uint64_t saved_features = dev->dev.params.features;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+
+      #define CHECK_BG_SPECLM(bg_prog, expected) \
+         CHECK(bg_eot_has_speclm(cmd, &(bg_prog), (expected)))
+
+      gfx->render.color_att_count = 0;
+      gfx->render.active_color_mask = 0;
+      gfx->render.cr.layers = 1;
+      gfx->render.layer_count = 1;
+      gfx->render.view_mask = 0;
+      gfx->render.cr.depth.buffer = 0;
+      gfx->render.cr.stencil.buffer = 0;
+      memset(&gfx->render.cr.zls_control, 0,
+             sizeof(gfx->render.cr.zls_control));
+
+      /* 1. Attachmentless (nr_samples == 0) -> 0B SPECLM. */
+      gfx->render.tilebuffer =
+         hk_tilebuffer_layout(dev, NULL, 0, 0, 0, false, false, 0);
+      struct hk_g17p_bg_eot_cache_entry *ce_attless =
+         hk_g17p_bg_eot_cache_get(cmd, &empty_info, false);
+      const struct hk_bg_eot bg_attless =
+         hk_build_bg_eot(cmd, &empty_info, false, false, false, ce_attless);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(bg_attless, speclm_0b);
+
+      /* 2. Single-layer multiview (viewMask == 0x1, cr.layers == 1) with
+       * depth-only -> 0B, NOT a ZLS_DEPTH_ONLY candidate, and must never
+       * poison empty_bg_eot_cache.agx3_speclm_8B_stop with a 0B STOP. */
+      VkRenderingInfo mv1_info = empty_info;
+      mv1_info.viewMask = 0x1;
+      gfx->render.view_mask = 0x1;
+      gfx->render.tilebuffer =
+         hk_tilebuffer_layout(dev, NULL, 0, 0, 1, true, false, 0);
+      gfx->render.cr.depth.buffer = 0x10000;
+      gfx->render.cr.stencil.buffer = 0;
+      agx_pack(&gfx->render.cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_store = true;
+      }
+      CHECK(!hk_agx3_classic_zls_depth_only_candidate(
+         dev, &gfx->render, &gfx->render.tilebuffer));
+      struct hk_g17p_bg_eot_cache_entry *ce_mv1 =
+         hk_g17p_bg_eot_cache_get(cmd, &mv1_info, false);
+      const struct hk_bg_eot bg_mv1 =
+         hk_build_bg_eot(cmd, &mv1_info, false, false, false, ce_mv1);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(bg_mv1, speclm_0b);
+      /* Defensively verify hk_get_agx3_speclm_8B_stop() still produces an
+       * 8B STOP even if invoked while render->tilebuffer.layered == true. */
+      cmd->empty_bg_eot_cache.agx3_speclm_8B_valid = false;
+      const struct hk_bg_eot stop_8b_from_mv1 =
+         hk_get_agx3_speclm_8B_stop(cmd);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(stop_8b_from_mv1, speclm_8b);
+
+      /* 3. Non-multiview 1x colour-free without ZLS_DEPTH_ONLY (neither
+       * z_load nor z_store) -> 8B, distinct cache entry from 0B! */
+      gfx->render.view_mask = 0;
+      gfx->render.tilebuffer =
+         hk_tilebuffer_layout(dev, NULL, 0, 0, 1, false, false, 0);
+      gfx->render.cr.depth.buffer = 0x10000;
+      gfx->render.cr.stencil.buffer = 0x20000;
+      memset(&gfx->render.cr.zls_control, 0,
+             sizeof(gfx->render.cr.zls_control));
+      CHECK(!hk_agx3_classic_zls_depth_only_candidate(
+         dev, &gfx->render, &gfx->render.tilebuffer));
+      struct hk_g17p_bg_eot_cache_entry *ce_8b =
+         hk_g17p_bg_eot_cache_get(cmd, &empty_info, false);
+      CHECK(ce_8b != ce_mv1);
+      const struct hk_bg_eot bg_8b =
+         hk_build_bg_eot(cmd, &empty_info, false, false, false, ce_8b);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(bg_8b, speclm_8b);
+
+      /* 4. Non-layered 1x depth+stencil with z_store -> ZLS_DEPTH_ONLY
+       * candidate (0B BG/EOT + cached 8B fallback STOP) so unused stencil
+       * elision keeps 0B while retained stencil swaps to 8B at submit. */
+      agx_pack(&gfx->render.cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_store = true;
+      }
+      CHECK(hk_agx3_classic_zls_depth_only_candidate(
+         dev, &gfx->render, &gfx->render.tilebuffer));
+      struct hk_g17p_bg_eot_cache_entry *ce_ds_cand =
+         hk_g17p_bg_eot_cache_get(cmd, &empty_info, false);
+      CHECK(ce_ds_cand != ce_8b);
+      const struct hk_bg_eot bg_ds_cand =
+         hk_build_bg_eot(cmd, &empty_info, false, false, false, ce_ds_cand);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(bg_ds_cand, speclm_0b);
+      const struct hk_bg_eot stop_8b = hk_get_agx3_speclm_8B_stop(cmd);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(stop_8b, speclm_8b);
+      struct hk_cs ds_submit_cs = {
+         .tib = gfx->render.tilebuffer,
+         .agx3_fs_speclm_sample_size_B =
+            hk_agx3_fs_speclm_sample_size_B(dev, &gfx->render.tilebuffer),
+      };
+      /* Stencil elided -> zls_ctrl bit 0 set -> submit keeps 0B. */
+      CHECK(hk_agx3_render_sample_size_B(dev, &ds_submit_cs, 1) == 0);
+      /* Stencil retained -> zls_ctrl bit 0 clear -> submit swaps to 8B. */
+      CHECK(hk_agx3_render_sample_size_B(dev, &ds_submit_cs, 0) == 8);
+
+      /* 5. Classic ZLS_DEPTH_ONLY (depth-only, no stencil) -> 0B + 8B STOP. */
+      gfx->render.cr.stencil.buffer = 0;
+      CHECK(hk_agx3_classic_zls_depth_only_candidate(
+         dev, &gfx->render, &gfx->render.tilebuffer));
+      struct hk_g17p_bg_eot_cache_entry *ce_zdo =
+         hk_g17p_bg_eot_cache_get(cmd, &empty_info, false);
+      CHECK(ce_zdo != ce_8b);
+      const struct hk_bg_eot bg_zdo =
+         hk_build_bg_eot(cmd, &empty_info, false, false, false, ce_zdo);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(bg_zdo, speclm_0b);
+      cmd->empty_bg_eot_cache.agx3_speclm_8B_valid = false;
+      const struct hk_bg_eot stop_8b_zdo = hk_get_agx3_speclm_8B_stop(cmd);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(stop_8b_zdo, speclm_8b);
+
+      /* 6. MSAA 4x colour-free -> 8B 4x 32x16 SPECLM. */
+      gfx->render.cr.depth.buffer = 0;
+      gfx->render.tilebuffer =
+         hk_tilebuffer_layout(dev, NULL, 0, 0, 4, false, false, 0);
+      const struct hk_bg_eot bg_ms4 =
+         hk_build_bg_eot(cmd, &empty_info, false, false, false, NULL);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK_BG_SPECLM(bg_ms4, speclm_4x_8b);
+
+      #undef CHECK_BG_SPECLM
+      dev->dev.params.features = saved_features;
+      gfx->render = saved_render;
+   }
    /* Negative-Z fullscreen triangle (z = -0.5, w = 1.0): sets
     * HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT; rejected under default [0,1] depth
     * clip, accepted with negativeOneToOne or depthClampEnable. */
@@ -8505,6 +9085,13 @@ main(void)
    check_split_interlock_epilog_link(AGX_CHIP_G17P);
    check_split_interlock_epilog_link(AGX_CHIP_G17G);
    check_split_interlock_epilog_link(AGX_CHIP_G18G);
+   static const enum agx_chip native_agx3[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(native_agx3); ++i) {
+      check_attachmentless_samples_speclm(native_agx3[i]);
+      check_merge_depth_added_speclm(native_agx3[i]);
+   }
    check_chip(AGX_CHIP_G13G, 1);
    check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);

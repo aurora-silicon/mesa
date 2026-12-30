@@ -1808,6 +1808,12 @@ struct hk_render_registers {
       struct hk_bg_eot partial;
    } eot;
 
+   /* Native AGX3 Classic ZLS_DEPTH_ONLY fallback STOP program (8B SPECLM).
+    * Populated when a colour-free depth-only pass builds 0B BG/EOT for
+    * ZLS_DEPTH_ONLY so submit-time selection can switch to 8B if ZLS_DEPTH_ONLY
+    * is later disabled (e.g. shader memory writes or ZLS elision). */
+   struct hk_bg_eot agx3_speclm_8B_stop;
+
    /* Frame anatomy profiler only: bit i set when colour attachment i's image
     * layout is compressed. Zero unless HK_FRAME_ANATOMY is set. */
    uint8_t color_compressed_mask;
@@ -7260,15 +7266,18 @@ struct hk_cmd_buffer {
    bool g17p_bg_eot_cache_used;
 
    /* Fast 1-entry cache for zero-color-attachment (depth-only / attachmentless)
-    * BG/EOT programs, keyed strictly by (tilebuffer, layered). Avoids cache-key
-    * hashing, scan, and redundant partial-variant builds across consecutive
-    * shadow cascades and Z-prepasses. */
+    * BG/EOT programs, keyed strictly by (tilebuffer, layered, SPECLM size).
+    * Avoids cache-key hashing, scan, and redundant partial-variant builds
+    * across consecutive shadow cascades and Z-prepasses. */
    struct {
       struct agx_tilebuffer_layout tib;
       struct hk_bg_eot bg;
       struct hk_bg_eot eot;
+      struct hk_bg_eot agx3_speclm_8B_stop;
+      uint8_t speclm_sample_size_B;
       bool layered;
       bool valid;
+      bool agx3_speclm_8B_valid;
    } empty_bg_eot_cache;
 
    /* Set when any of the four contiguous native graphics caches inside
@@ -12519,6 +12528,60 @@ hk_agx3_fs_speclm_sample_size_B(const struct hk_device *dev,
        tib->nr_samples == 1 && tib->tile_size == 32 * 32 && !tib->layered)
       return 8;
    return tib->sample_size_B;
+}
+
+/* On non-HAL300 AGX3 (G15/G16/G17P), Classic tilebuffer_control derives
+ * directly from c->sample_size_B (HAL300 already promotes 0 -> 4/8B in the
+ * kernel or G18G packet encoder). When a colour-free pass emitted 8B SPECLM
+ * and did not enable Classic ZLS_DEPTH_ONLY (which requires sample_size_B == 0),
+ * submit 8B so tilebuffer_control, BG/EOT, and FS SPECLM all agree on 8B. */
+static inline uint8_t
+hk_agx3_render_sample_size_B(const struct hk_device *dev,
+                             const struct hk_cs *cs, uint64_t zls_ctrl)
+{
+   if (agx_chip_native_agx3(dev->dev.chip) && !cs->tib.sample_size_B &&
+       cs->agx3_fs_speclm_sample_size_B && !(zls_ctrl & 1))
+      return cs->agx3_fs_speclm_sample_size_B;
+   return cs->tib.sample_size_B;
+}
+
+/* Whether a colour-free native AGX3 render pass can still take Classic
+ * ZLS_DEPTH_ONLY (zls_ctrl bit 0) at submit time (including depth+stencil
+ * passes whose unused stencil may be elided by hk_g17p_zls_elide()). Classic
+ * ZLS_DEPTH_ONLY requires c->sample_size_B == 0 in tilebuffer_control, so
+ * BG/EOT keeps 0B and pairs with an 8B fallback STOP if submit clears bit 0. */
+static inline bool
+hk_agx3_classic_zls_depth_only_candidate(
+   const struct hk_device *dev, const struct hk_rendering_state *render,
+   const struct agx_tilebuffer_layout *tib)
+{
+   if (!agx_chip_native_agx3(dev->dev.chip) ||
+       !agx_has_zls_depth_only(&dev->dev) ||
+       tib->sample_size_B != 0 ||
+       hk_agx3_fs_speclm_sample_size_B(dev, tib) != 8 ||
+       !render->cr.depth.buffer)
+      return false;
+
+   agx_unpack(NULL, &render->cr.zls_control, ZLS_CONTROL, zls);
+   return zls.z_load || zls.z_store;
+}
+
+/* Effective imageblock sample_size_B for a native AGX3 AGX_BG_EOT_NONE
+ * program, computed from the unmutated pass tilebuffer layout (preserving
+ * attachmentless nr_samples == 0 and single-layer multiview layered == true)
+ * and keeping 0B when Classic ZLS_DEPTH_ONLY is eligible. */
+static inline uint8_t
+hk_agx3_bg_eot_none_sample_size_B(const struct hk_device *dev,
+                                  const struct hk_rendering_state *render,
+                                  const struct agx_tilebuffer_layout *orig_tib)
+{
+   struct agx_tilebuffer_layout tib = *orig_tib;
+   tib.layered = orig_tib->layered || render->tilebuffer.layered;
+   const uint8_t sample_size_B = hk_agx3_fs_speclm_sample_size_B(dev, &tib);
+   if (!tib.sample_size_B && sample_size_B &&
+       hk_agx3_classic_zls_depth_only_candidate(dev, render, &tib))
+      return 0;
+   return sample_size_B;
 }
 
 static inline bool
