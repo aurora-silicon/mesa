@@ -297,6 +297,7 @@ main(void)
             HK_IOTO_RELOC_AGX3D | HK_IOTO_RELOC_AGX3D_HI_16;
          plan.short_relocs[plan.short_count++] = (uint8_t)r;
       }
+      hk_ioto_patch_plan_update_apply_kind(&plan);
       /* Fits arbitrary 48-bit VAs including lo==0 and hi==0xffff; refuses >48-bit. */
       struct agx3_ioto_uniform_range targets[2] = {
          {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x001500000000)},

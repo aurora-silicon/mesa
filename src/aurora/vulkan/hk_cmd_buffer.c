@@ -9810,6 +9810,7 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
          if (sm & HK_IOTO_RELOC_AGX3D_CONSTRAINED)
             plan.short_relocs[plan.short_count++] = (uint8_t)r;
       }
+      hk_ioto_patch_plan_update_apply_kind(&plan);
       prog_bytes = agx3d_code.data;
       prog_len = agx3d_code.size;
    }
@@ -9872,6 +9873,7 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
          out_r++;
       }
       plan.reloc_count = (uint8_t)out_r;
+      hk_ioto_patch_plan_update_apply_kind(&plan);
    }
 
    /* Partition non-AGX3D relocations with no short-lo entries into
