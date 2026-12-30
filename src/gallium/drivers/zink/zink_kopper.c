@@ -488,7 +488,7 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
 
    cdt = CALLOC_STRUCT(kopper_displaytarget);
    if (!cdt)
-      return NULL;
+      goto out;
 
    cdt->refcount = 1;
    cdt->loader_private = (void*)loader_private;
@@ -520,10 +520,10 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
    VkResult ret = update_swapchain(screen, cdt, width, height);
    /* the old swapchain stays with its display target */
    cdt->old_swapchain = NULL;
-   if (old)
-      zink_kopper_displaytarget_destroy(screen, old);
    if (ret != VK_SUCCESS)
       goto out;
+   if (old)
+      zink_kopper_displaytarget_destroy(screen, old);
 
    simple_mtx_lock(&screen->dt_lock);
    switch (cdt->type) {
@@ -568,6 +568,8 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
 
 //moar cleanup
 out:
+   if (old)
+      zink_kopper_displaytarget_destroy(screen, old);
    FREE(cdt);
    return NULL;
 }
