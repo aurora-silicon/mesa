@@ -20494,9 +20494,9 @@ hk_g17p_mono_layout_mismatch(const struct agx_shader_part *a,
 #define HK_MONO_FIELD(x)                                                       \
    if (a->info.x != m->info.x)                                                 \
       return #x;
-   /* A program with its own constant program launches with its own uniform
-    * layout (hk_linked_shader::g17p_layout): only the resources and varyings
-    * the draw still takes from the API shader must agree. */
+   /* A program with its own layout (hk_linked_shader::g17p_layout) launches
+    * with it: only the resources and varyings the draw still takes from the
+    * API shader must agree. */
    if (own_layout)
       goto resources;
    /* The draw loads the main's whole uniform window, so the monolithic
@@ -20517,24 +20517,9 @@ hk_g17p_mono_layout_mismatch(const struct agx_shader_part *a,
       }
    } else if (a->info.agx3_uniform_dma_count) {
       unsigned min_dest = a->info.agx3_uniform_dma[0].dest;
-      unsigned max_dma_end = min_dest + a->info.agx3_uniform_dma[0].halfs;
-      for (unsigned i = 1; i < a->info.agx3_uniform_dma_count; ++i) {
+      for (unsigned i = 1; i < a->info.agx3_uniform_dma_count; ++i)
          min_dest = MIN2(min_dest, a->info.agx3_uniform_dma[i].dest);
-         max_dma_end = MAX2(max_dma_end,
-                            a->info.agx3_uniform_dma[i].dest +
-                               a->info.agx3_uniform_dma[i].halfs);
-      }
-      /* When neither program has a preamble and the monolithic fallback drops
-       * uniform DMA while placing its promoted rodata at the main's
-       * rodata.base_uniform (>= max_dma_end), all non-rodata uniforms stay
-       * below min_dest and m's rodata is verified byte-for-byte below. */
-      const bool rodata_above_dma =
-         !a->info.has_preamble && !m->info.has_preamble &&
-         m->info.rodata.size_16 &&
-         m->info.rodata.base_uniform >= max_dma_end &&
-         m->info.push_count ==
-            m->info.rodata.base_uniform + m->info.rodata.size_16;
-      if (!rodata_above_dma && m->info.push_count > min_dest)
+      if (m->info.push_count > min_dest)
          return "push_count over dma";
    }
    if (m->info.rodata.size_16 == 0) {
@@ -20579,7 +20564,10 @@ resources:
  * occlusion query, no attachment or visibility counter can observe coverage
  * kills. Strip kill-only sample_mask_agx instructions when every later side
  * effect is already software-guarded (ACCESS_INCLUDE_HELPERS) and no later
- * helper-invocation query depends on hardware lane demotion. */
+ * helper-invocation query depends on hardware lane demotion. The kill is also
+ * what ends a quad whose lanes are all dead. Straight-line code bounds what
+ * such a quad runs without it; a loop does not, so keep a kill that comes
+ * before or inside one. */
 static bool
 hk_g17p_cf_has_sample_mask(struct exec_list *cf_list)
 {
@@ -20680,11 +20668,10 @@ hk_g17p_check_strip_attachmentless_cf(struct exec_list *cf_list,
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         if (!*seen_sample_mask &&
-             (hk_g17p_cf_has_sample_mask(&loop->body) ||
-              (nir_loop_has_continue_construct(loop) &&
-               hk_g17p_cf_has_sample_mask(&loop->continue_list))))
-            *seen_sample_mask = true;
+         if (*seen_sample_mask || hk_g17p_cf_has_sample_mask(&loop->body) ||
+             (nir_loop_has_continue_construct(loop) &&
+              hk_g17p_cf_has_sample_mask(&loop->continue_list)))
+            return false;
          if (!hk_g17p_check_strip_attachmentless_cf(&loop->body,
                                                     seen_sample_mask,
                                                     sample_mask_count))
@@ -20783,13 +20770,23 @@ hk_g17p_mono_resolve_exports(nir_shader *nir)
    return true;
 }
 
-/* Whether an inline-blend program carries its own constant program
- * (hk_g17p_inline_blend_own_layout()). */
+/* Whether an inline-blend program launches with its own uniform layout: it
+ * carries its own constant program (hk_g17p_inline_blend_own_layout()), or it
+ * is an attachmentless program that has none and disagrees with the API
+ * shader's layout. Eliding the kills and the late depth of the latter can
+ * leave a uniform-DMA span of the main unread, and the compile then packs the
+ * spans it still needs elsewhere. Its own spans are right for it as they are;
+ * compiling it again without DMA would load them once per pixel instead. */
 static bool
 hk_g17p_mono_own_layout(const struct hk_shader *shader,
-                        const struct agx_shader_part *part)
+                        const struct agx_shader_part *part,
+                        bool attachmentless_sidefx)
 {
-   return hk_g17p_inline_blend_own_layout(&shader->b, part);
+   if (hk_g17p_inline_blend_own_layout(&shader->b, part))
+      return true;
+
+   return attachmentless_sidefx && !part->info.has_preamble &&
+          hk_g17p_mono_layout_mismatch(&shader->b, part, false) != NULL;
 }
 
 /* Every native AGX3 / M5 fragment program that touches the tile opens the
@@ -20801,7 +20798,7 @@ static const char *
 hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
                           const struct agx_shader_part *expected,
                           const struct agx_shader_part *part,
-                          const char **check)
+                          bool attachmentless_sidefx, const char **check)
 {
    *check = "pixel protocol";
    const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
@@ -20843,8 +20840,10 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
              : !has_gate                 ? "no pixel entry"
                                          : "no final pixel release";
 
-   const bool own_layout = hk_g17p_mono_own_layout(shader, part);
-   if (own_layout && !hk_g17p_native_cprog_qualified(&part->info)) {
+   const bool own_layout =
+      hk_g17p_mono_own_layout(shader, part, attachmentless_sidefx);
+   if (own_layout && part->info.has_preamble &&
+       !hk_g17p_native_cprog_qualified(&part->info)) {
       *check = "constant program";
       return "constant program outside the native protocol";
    }
@@ -21683,7 +21682,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                : inline_samples
                   ? hk_g17p_mono_layout_mismatch(&expected, part, false)
                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, &expected,
-                                              part, &check);
+                                              part, ekey->attachmentless_sidefx,
+                                              &check);
             if (cached_why) {
                check = "cached program";
                HK_MONO_FAIL(cached_why);
@@ -22057,15 +22057,6 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
          HK_MONO_FAIL("oom");
       key.no_preamble = false;
       key.g17p_native_uniforms = true;
-   } else if (ekey->attachmentless_sidefx &&
-              shader->b.info.agx3_uniform_dma_count) {
-      /* Stripping kill-only sample_mask_agx and late-Z exports can DCE one or
-       * more of the main shader's uniform DMA spans, shifting the remaining
-       * spans' destination registers; fall back to root-pointer loads below
-       * the main's DMA window if the DMA layout no longer matches. */
-      without = nir_shader_clone(mem, nir);
-      if (!without)
-         HK_MONO_FAIL("oom");
    }
 
    /* An M5 inline-samples program keeps the main's layout (its emulated
@@ -22107,9 +22098,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
             : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
-                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
-                                                         &expected, part,
-                                                         &check);
+                             : hk_g17p_mono_part_refusal(
+                                  dev->dev.chip, shader, &expected, part,
+                                  ekey->attachmentless_sidefx, &check);
       if (!why || !without)
          break;
 
@@ -22125,8 +22116,6 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       without = NULL;
       key.no_preamble = shader->g17p_mono_key.no_preamble;
       key.g17p_native_uniforms = shader->g17p_mono_key.g17p_native_uniforms;
-      if (ekey->attachmentless_sidefx)
-         key.g17p_uniform_dma = false;
    }
    if (early_z_candidate && (dev->dev.debug & AGX_DBG_PERF)) {
       fprintf(stderr,
@@ -22665,7 +22654,9 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
     * describing that layout. */
    const bool m5_blend = uniform_blend && !agx2;
    const bool own_layout =
-      !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
+      !m5_blend &&
+      (agx2 || hk_g17p_mono_own_layout(shader, mono,
+                                       key->epilog.attachmentless_sidefx));
    struct hk_shader *layout =
       own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
    struct hk_linked_shader *mono_linked = NULL;

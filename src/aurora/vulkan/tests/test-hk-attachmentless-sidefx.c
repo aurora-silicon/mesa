@@ -6,7 +6,9 @@
  * so ISP HSR cannot drop overlapping side-effecting geometry, unlock hardware
  * triangle merging on HAL200, compile cleanly in both split and monolithic
  * forms across AGX2/AGX3B/AGX3C/AGX3D, and invalidate cached fast-link state
- * on mid-pass occlusion query changes.
+ * on mid-pass occlusion query changes. Also check which kills may be stripped,
+ * and that a program whose uniform-DMA spans moved launches with its own
+ * layout from a single compile.
  */
 #include "../hk_cmd_draw.c"
 #include "hk_instance.h"
@@ -56,6 +58,59 @@ __wrap_hk_code_alloc(struct hk_device *dev, size_t size, uint64_t *offset_out)
 {
    *offset_out = 0;
    return __wrap_agx_bo_create(&dev->dev, size, 0, 0, NULL);
+}
+
+/* Backend compiles of a link: the monolithic program is one of these. */
+static unsigned backend_compiles;
+
+bool __real_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out);
+bool __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out);
+bool __real_agx_compile_shader_nir_preoptimized(nir_shader *nir,
+                                                struct agx_shader_key *key,
+                                                struct agx_shader_part *out,
+                                                bool reoptimize,
+                                                bool preamble_newly_enabled);
+bool __wrap_agx_compile_shader_nir_preoptimized(nir_shader *nir,
+                                                struct agx_shader_key *key,
+                                                struct agx_shader_part *out,
+                                                bool reoptimize,
+                                                bool preamble_newly_enabled);
+bool __real_agx_compile_shader_nir_postopt(nir_shader *nir,
+                                           struct agx_shader_key *key,
+                                           struct agx_shader_part *out);
+bool __wrap_agx_compile_shader_nir_postopt(nir_shader *nir,
+                                           struct agx_shader_key *key,
+                                           struct agx_shader_part *out);
+
+bool
+__wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                              struct agx_shader_part *out)
+{
+   backend_compiles++;
+   return __real_agx_compile_shader_nir(nir, key, out);
+}
+
+bool
+__wrap_agx_compile_shader_nir_preoptimized(nir_shader *nir,
+                                           struct agx_shader_key *key,
+                                           struct agx_shader_part *out,
+                                           bool reoptimize,
+                                           bool preamble_newly_enabled)
+{
+   backend_compiles++;
+   return __real_agx_compile_shader_nir_preoptimized(
+      nir, key, out, reoptimize, preamble_newly_enabled);
+}
+
+bool
+__wrap_agx_compile_shader_nir_postopt(nir_shader *nir,
+                                      struct agx_shader_key *key,
+                                      struct agx_shader_part *out)
+{
+   backend_compiles++;
+   return __real_agx_compile_shader_nir_postopt(nir, key, out);
 }
 
 static struct hk_api_shader *
@@ -293,8 +348,20 @@ check_chip(enum agx_chip chip, bool with_discard)
    /* Monolithic link on AGX3 (G15S, G17P, G17G, G18G). */
    if (agx_chip_agx3_path(chip)) {
       dev->fs_mono_at_creation = true;
+      backend_compiles = 0;
       struct hk_linked_shader *mono = hk_get_fast_linked(dev, fs, &key);
       CHECK(mono && mono->b.bo);
+      /* The elided late depth leaves uniform-DMA spans of the main unread and
+       * the others move. The program launches with its own spans: one compile,
+       * none of them traded for loads in the shader. */
+      CHECK(backend_compiles == 1);
+      CHECK(!fs->b.info.has_preamble && fs->b.info.agx3_uniform_dma_count > 1);
+      CHECK(mono->g17p_layout);
+      const struct agx_shader_info *mi = &mono->g17p_layout->b.info;
+      CHECK(!mi->has_preamble && mi->agx3_uniform_dma_count);
+      CHECK(mi->agx3_uniform_dma_count < fs->b.info.agx3_uniform_dma_count);
+      CHECK(mi->device_loads <= fs->b.info.device_loads);
+      CHECK(hk_linked_shader_source(fs, mono) == mono->g17p_layout);
       CHECK(!mono->mono_on_draw && !mono->mono_job);
       CHECK(mono->fast_key.fs.epilog.attachmentless_sidefx);
 
@@ -469,10 +536,236 @@ check_chip(enum agx_chip chip, bool with_discard)
    free(instance);
 }
 
+/* Side effects after a kill, as agx_nir_lower_helper_writes() leaves them
+ * (guarded) or as an intrinsic it does not know would (unguarded). */
+static void
+store(nir_builder *b, bool guarded)
+{
+   nir_store_global(b, nir_imm_int(b, 1), nir_imm_int64(b, 0x1000),
+                    .access = guarded ? ACCESS_INCLUDE_HELPERS : 0);
+}
+
+static void
+kill_lanes(nir_builder *b)
+{
+   nir_sample_mask_agx(b, nir_u2u16(b, nir_load_sample_mask_in(b)),
+                       nir_imm_intN_t(b, 0, 16));
+}
+
+enum strip_case {
+   STRIP_NO_KILL,
+   STRIP_GUARDED,
+   STRIP_UNGUARDED_BEFORE,
+   STRIP_HELPER_BEFORE,
+   STRIP_LOOP_BEFORE,
+   STRIP_TEXTURE_AFTER,
+   STRIP_OTHER_BRANCH,
+   STRIP_UNGUARDED_AFTER,
+   STRIP_UNGUARDED_AFTER_IF,
+   STRIP_IS_HELPER_AFTER,
+   STRIP_LOAD_HELPER_AFTER,
+   STRIP_LIVE_SAMPLES,
+   STRIP_DYNAMIC_LIVE,
+   STRIP_ZS_AFTER,
+   STRIP_LOOP_AFTER,
+   STRIP_LOOP_AROUND,
+   STRIP_CASES,
+};
+
+static void
+check_strip(enum strip_case c)
+{
+   nir_builder _b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "strip");
+   nir_builder *b = &_b;
+   b->shader->info.fs.uses_discard = true;
+   nir_def *cond = nir_ilt_imm(b, nir_load_sample_mask_in(b), 2);
+
+   /* What must not follow a kill may still precede it. */
+   if (c == STRIP_UNGUARDED_BEFORE)
+      store(b, false);
+   if (c == STRIP_HELPER_BEFORE) {
+      nir_push_if(b, nir_is_helper_invocation(b, 1));
+      store(b, true);
+      nir_pop_if(b, NULL);
+   }
+   if (c == STRIP_LOOP_BEFORE || c == STRIP_LOOP_AROUND) {
+      nir_push_loop(b);
+      if (c == STRIP_LOOP_AROUND)
+         kill_lanes(b);
+      nir_break_if(b, cond);
+      nir_pop_loop(b, NULL);
+   }
+
+   switch (c) {
+   case STRIP_NO_KILL:
+   case STRIP_LOOP_AROUND:
+      break;
+   case STRIP_LIVE_SAMPLES:
+      nir_sample_mask_agx(b, nir_imm_intN_t(b, 0xff, 16),
+                          nir_imm_intN_t(b, 0xff, 16));
+      break;
+   case STRIP_DYNAMIC_LIVE:
+      nir_sample_mask_agx(b, nir_imm_intN_t(b, 0xff, 16),
+                          nir_u2u16(b, nir_load_sample_mask_in(b)));
+      break;
+   case STRIP_OTHER_BRANCH:
+   case STRIP_UNGUARDED_AFTER_IF:
+      nir_push_if(b, cond);
+      kill_lanes(b);
+      nir_push_else(b, NULL);
+      store(b, c == STRIP_UNGUARDED_AFTER_IF);
+      nir_pop_if(b, NULL);
+      break;
+   default:
+      kill_lanes(b);
+      break;
+   }
+
+   switch (c) {
+   case STRIP_UNGUARDED_AFTER:
+   case STRIP_UNGUARDED_AFTER_IF:
+      store(b, false);
+      break;
+   case STRIP_IS_HELPER_AFTER:
+      nir_push_if(b, nir_is_helper_invocation(b, 1));
+      store(b, true);
+      nir_pop_if(b, NULL);
+      break;
+   case STRIP_LOAD_HELPER_AFTER:
+      nir_push_if(b, nir_load_helper_invocation(b, 1));
+      store(b, true);
+      nir_pop_if(b, NULL);
+      break;
+   case STRIP_ZS_AFTER:
+      nir_store_zs_agx(b, nir_imm_intN_t(b, 0xff, 16), nir_imm_float(b, 0.5f),
+                       nir_undef(b, 1, 16), .base = 1);
+      break;
+   case STRIP_LOOP_AFTER:
+      nir_push_loop(b);
+      nir_break_if(b, cond);
+      nir_pop_loop(b, NULL);
+      break;
+   case STRIP_TEXTURE_AFTER: {
+      nir_def *t = nir_tex(b, nir_imm_vec2(b, 0.5f, 0.5f),
+                           .dim = GLSL_SAMPLER_DIM_2D,
+                           .dest_type = nir_type_float32);
+      nir_store_global(b, nir_channel(b, t, 0), nir_imm_int64(b, 0x2000),
+                       .access = ACCESS_INCLUDE_HELPERS);
+      break;
+   }
+   default:
+      break;
+   }
+   store(b, true);
+
+   const bool strips = c >= STRIP_GUARDED && c <= STRIP_OTHER_BRANCH;
+   const unsigned before =
+      hk_g17p_count_intrinsics(b->shader, nir_intrinsic_sample_mask_agx);
+   const unsigned stores =
+      hk_g17p_count_intrinsics(b->shader, nir_intrinsic_store_global);
+   CHECK((before == 0) == (c == STRIP_NO_KILL));
+   if (hk_g17p_strip_attachmentless_sample_mask(b->shader) != strips) {
+      fprintf(stderr, "strip case %u: expected %u\n", c, strips);
+      abort();
+   }
+   /* A refusal leaves the program as it was. */
+   CHECK(hk_g17p_count_intrinsics(b->shader, nir_intrinsic_sample_mask_agx) ==
+         (strips ? 0 : before));
+   CHECK(hk_g17p_count_intrinsics(b->shader, nir_intrinsic_store_global) ==
+         stores);
+   CHECK(b->shader->info.fs.uses_discard == !strips);
+   nir_validate_shader(b->shader, "after strip");
+   ralloc_free(b->shader);
+}
+
+static bool
+reason_is(const char *reason, const char *expected)
+{
+   return reason && !strcmp(reason, expected);
+}
+
+/* Which layout an attachmentless program without a constant program launches
+ * with, and what is still refused. */
+static void
+check_own_layout(void)
+{
+   struct hk_shader *api = calloc(1, sizeof(*api));
+   CHECK(api);
+   uint8_t code[64] = {0};
+   api->b.binary = code;
+   api->b.info.binary_size = sizeof(code);
+   api->b.info.push_count = 64;
+   api->b.info.texture_state_count = 1;
+   api->b.info.agx3_uniform_dma_count = 2;
+   api->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER, .dest = 16, .halfs = 8};
+   api->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER, .dest = 24, .halfs = 8,
+      .offset_B = 64};
+   struct agx_shader_part part = api->b;
+
+   /* The API shader's spans: its layout, shared by every draw of it. */
+   CHECK(!hk_g17p_mono_layout_mismatch(&api->b, &part, false));
+   CHECK(!hk_g17p_mono_own_layout(api, &part, true));
+
+   /* The first span is gone and the second moved down. Only an attachmentless
+    * program takes its own layout for that. */
+   part.info.agx3_uniform_dma_count = 1;
+   part.info.agx3_uniform_dma[0] = api->b.info.agx3_uniform_dma[1];
+   part.info.agx3_uniform_dma[0].dest = 16;
+   part.info.push_count = 56;
+   CHECK(reason_is(hk_g17p_mono_layout_mismatch(&api->b, &part, false),
+                   "agx3_uniform_dma_count"));
+   CHECK(!hk_g17p_mono_own_layout(api, &part, false));
+   CHECK(hk_g17p_mono_own_layout(api, &part, true));
+   CHECK(!hk_g17p_mono_layout_mismatch(&api->b, &part, true));
+
+   /* The same number of spans, one of them moved. */
+   part = api->b;
+   part.info.agx3_uniform_dma[1].dest = 28;
+   CHECK(reason_is(hk_g17p_mono_layout_mismatch(&api->b, &part, false),
+                   "agx3_uniform_dma"));
+   CHECK(!hk_g17p_mono_own_layout(api, &part, false));
+   CHECK(hk_g17p_mono_own_layout(api, &part, true));
+
+   /* Uniforms where the API shader's DMA lands need the layout too: rodata
+    * above the spans does not make the ones below it right. */
+   part = api->b;
+   part.info.agx3_uniform_dma_count = 0;
+   part.info.push_count = 48;
+   part.info.rodata.base_uniform = 40;
+   part.info.rodata.size_16 = 8;
+   CHECK(reason_is(hk_g17p_mono_layout_mismatch(&api->b, &part, false),
+                   "push_count over dma"));
+   CHECK(hk_g17p_mono_own_layout(api, &part, true));
+
+   /* The draw takes its resources from the API shader whatever the layout. */
+   part = api->b;
+   part.info.agx3_uniform_dma_count = 1;
+   part.info.texture_state_count = 0;
+   CHECK(hk_g17p_mono_own_layout(api, &part, true));
+   CHECK(reason_is(hk_g17p_mono_layout_mismatch(&api->b, &part, true),
+                   "texture_state_count"));
+
+   /* A constant program outside its binary cannot be launched. */
+   part = api->b;
+   part.info.agx3_uniform_dma_count = 1;
+   part.info.has_preamble = true;
+   part.info.preamble_offset = sizeof(code);
+   part.info.preamble_size = 16;
+   CHECK(!hk_g17p_mono_own_layout(api, &part, true));
+   CHECK(hk_g17p_mono_layout_mismatch(&api->b, &part, false));
+   free(api);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < STRIP_CASES; ++c)
+      check_strip(c);
+   check_own_layout();
    static const enum agx_chip chips[] = {
       AGX_CHIP_G13G,
       AGX_CHIP_G14G,
