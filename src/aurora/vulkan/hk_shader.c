@@ -16369,11 +16369,11 @@ static struct agx_bo *
 hk_shader_code_upload(struct hk_device *dev, const void *data, size_t size,
                       uint32_t *offset)
 {
-   /* Real devices initialize code_heap.dedup_ht in hk_code_heap_init(). Unit
+   /* Real devices initialize code_heap.dedup in hk_code_heap_init(). Unit
     * tests that mock hk_device without calling hk_code_heap_init() wrap the
     * external hk_code_alloc() symbol directly, so fall back to it when the
     * dedup table is absent. */
-   if (likely(dev->code_heap.dedup_ht))
+   if (likely(dev->code_heap.dedup))
       return hk_code_upload(dev, data, size, offset);
 
    struct agx_bo *bo = hk_code_alloc(dev, size, offset);
@@ -16432,25 +16432,27 @@ hk_shader_upload_aux(struct hk_device *dev, struct hk_shader *shader,
    if (!aux_size || aux_size > UINT32_MAX)
       return false;
 
+   const uint8_t *bytes = binary;
+   const uint8_t *buf;
    uint8_t stack_buf[4096];
    uint8_t *heap_buf = NULL;
-   uint8_t *buf = stack_buf;
-   if (aux_size > sizeof(stack_buf)) {
-      heap_buf = calloc(1, aux_size);
-      if (!heap_buf)
-         return false;
-      buf = heap_buf;
+   if (!has_rodata) {
+      buf = bytes + shader->b.info.preamble_offset;
+   } else if (!has_preamble) {
+      buf = bytes + rodata->offset;
    } else {
-      memset(buf, 0, aux_size);
-   }
-
-   if (has_rodata) {
-      memcpy(buf, (const uint8_t *)binary + rodata->offset, rodata_bytes);
-   }
-   if (has_preamble) {
-      memcpy(buf + preamble_rel,
-             (const uint8_t *)binary + shader->b.info.preamble_offset,
+      uint8_t *packed = stack_buf;
+      if (aux_size > sizeof(stack_buf)) {
+         heap_buf = malloc(aux_size);
+         if (!heap_buf)
+            return false;
+         packed = heap_buf;
+      }
+      memcpy(packed, bytes + rodata->offset, rodata_bytes);
+      memset(packed + rodata_bytes, 0, preamble_rel - rodata_bytes);
+      memcpy(packed + preamble_rel, bytes + shader->b.info.preamble_offset,
              preamble_bytes);
+      buf = packed;
    }
 
    shader->bo = hk_shader_code_upload(dev, buf, aux_size, &shader->bo_offset);
