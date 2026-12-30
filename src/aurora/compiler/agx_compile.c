@@ -39134,8 +39134,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       !impl->function->is_preamble && !key->is_helper;
    const bool try_hoist_loops =
       agx3_main && impl->function->is_entrypoint && !key->fast_compile &&
-      (nir->info.stage == MESA_SHADER_FRAGMENT ||
-       nir->info.stage == MESA_SHADER_COMPUTE) &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
       agx_nir_has_hoist_before_loops_candidate(nir);
 
