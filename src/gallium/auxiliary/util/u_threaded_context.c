@@ -24,6 +24,8 @@
  *
  **************************************************************************/
 
+#include <limits.h>
+
 #include "util/u_threaded_context.h"
 #include "util/u_cpu_detect.h"
 #include "util/format/u_format.h"
@@ -3736,9 +3738,15 @@ tc_texture_subdata(struct pipe_context *_pipe,
 
    last_row_stride = box->width * util_format_get_blocksize(resource->format);
 
-   size = (box->depth - 1) * layer_stride +
-          (box->height - 1) * (uint64_t)stride +
-          last_row_stride;
+   const uint64_t row_bytes =
+      (box->height - 1) * (uint64_t)stride + last_row_stride;
+   /* An unrepresentable byte count must not wrap into the small upload
+    * path; leave such a layout to the direct driver upload. */
+   if (box->depth > 1 &&
+       layer_stride > (UINT64_MAX - row_bytes) / (box->depth - 1))
+      size = UINT64_MAX;
+   else
+      size = (uint64_t)(box->depth - 1) * layer_stride + row_bytes;
    if (!size)
       return;
 
@@ -3773,8 +3781,10 @@ tc_texture_subdata(struct pipe_context *_pipe,
       /* buf2img copies can only express block-aligned strides that cover the box */
       if (!can_unsync && resource->usage != PIPE_USAGE_STAGING &&
           tc->options.parse_renderpass_info && tc->in_renderpass &&
-          stride >= last_row_stride && stride % util_format_get_blocksize(resource->format) == 0 &&
-          layer_stride >= (uint64_t)stride * box->height && layer_stride % stride == 0) {
+          stride && stride >= last_row_stride &&
+          stride % util_format_get_blocksize(resource->format) == 0 &&
+          layer_stride >= (uint64_t)stride * box->height && layer_stride % stride == 0 &&
+          layer_stride <= UINT_MAX / (unsigned)box->depth && size <= UINT_MAX) {
          /* upload to staging buffer and then buf2img copy */
          struct pipe_resource *pres = pipe_buffer_create(pipe->screen, 0, PIPE_USAGE_STREAM, layer_stride * box->depth);
          tc->base.buffer_subdata(&tc->base, pres, 0, 0, size, data);
