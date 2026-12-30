@@ -24770,7 +24770,44 @@ struct agx_pre_ilp_snapshot {
    struct agx_sched_snapshot *sched;
 };
 
+/* Necessary conditions for agx3_frag_latency_recovery_better() and the
+ * AGX3B sub-peak trial's stricter overlap checks. All these distances and
+ * overlaps are final before register allocation. Even a fully batched
+ * shader can still gain issue distance, lose waits or lift occupancy.
+ */
+bool
+agx3b_frag_subpeak_candidate(const struct agx_shader_info *base,
+                             const struct agx_shader_info *cand)
+{
+   if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
+       cand->loop_sample_overlaps < base->loop_sample_overlaps ||
+       cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps ||
+       cand->loop_mem_overlaps < base->loop_mem_overlaps)
+      return false;
+
+   if (cand->nonloop_sample_overlaps > base->nonloop_sample_overlaps ||
+       cand->loop_sample_overlaps > base->loop_sample_overlaps ||
+       cand->nonloop_mem_overlaps > base->nonloop_mem_overlaps ||
+       cand->loop_mem_overlaps > base->loop_mem_overlaps)
+      return true;
+
+   const unsigned base_dist =
+      base->nonloop_mem_issue_dist + base->loop_mem_issue_dist;
+   const unsigned cand_dist =
+      cand->nonloop_mem_issue_dist + cand->loop_mem_issue_dist;
+   if (cand->nonloop_sample_issue_dist < base->nonloop_sample_issue_dist ||
+       cand_dist < base_dist)
+      return false;
+
+   return cand->nonloop_sample_issue_dist > base->nonloop_sample_issue_dist ||
+          cand_dist > base_dist || base->stats.carriers || base->folded_waits ||
+          base->nr_gprs > agx_occupancy_for_register_count(0).max_registers;
+}
+
 struct agx_pack_gate {
+   /* Only for the AGX3B fragment sub-peak ladder. */
+   const struct agx_shader_info *subpeak_base;
+
    bool ray_trial;
 
    /* Compile with agx3_split_image_writes(), failing if it does nothing. */
@@ -25958,7 +25995,11 @@ after_pre_ilp:
     * let an explicit cap take over below. */
    ctx->m5_hoist_ra_cap = 0;
    agx_schedule_before_hoist(ctx);
-   if (can_use_snap && snap->ctx && snap->keep_schedules)
+   /* The sub-peak ladder visits each cap once. Do not clone a schedule
+    * that cannot be reused or evict a reusable one from the cache.
+    */
+   if (can_use_snap && snap->ctx && snap->keep_schedules &&
+       !(pack_gate && pack_gate->subpeak_base))
       agx_save_sched_snapshot(snap, &sched_params, ctx, nir);
 
 after_schedule:
@@ -26006,6 +26047,19 @@ after_schedule:
       out->loop_mem_issue_dist = ov.loop_mem_issue_dist;
       out->has_dense_sample_block = ov.has_nonloop_multi_sample;
       out->has_multi_mem_block = ov.has_multi_mem_block;
+
+      /* Skip the rest of the backend, including RA and packing, if this
+       * schedule cannot win. Leave recursive allocation fallbacks alone.
+       */
+      if (pack_gate && pack_gate->subpeak_base &&
+          (m5_dense_sample_cap & AGX_DENSE_CAP_AGX3B_SUBPEAK) &&
+          !force_spill_pcopy_prefix && !ra_budget_cut &&
+          !agx3b_frag_subpeak_candidate(pack_gate->subpeak_base, out)) {
+         pack_gate->rejected = true;
+         binary->size = initial_binary_size;
+         ralloc_free(ctx);
+         return false;
+      }
    }
    if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
        out->has_pure_load_block) {
@@ -38444,6 +38498,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                bool shifted = false;
                unsigned trial_hoist_dist = 0;
                struct agx_pack_gate dense_gate = {
+                  .subpeak_base = out,
                   .max_gprs = agx3b_mid_subpeak_tier,
                   .require_zero_spills = true,
                };

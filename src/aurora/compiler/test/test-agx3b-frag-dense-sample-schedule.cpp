@@ -175,6 +175,39 @@ make_info(unsigned gprs, unsigned instrs, unsigned native, unsigned stg,
    return info;
 }
 
+TEST(Agx3BFragDenseSampleSchedule, SubpeakNeedsAnOpportunityBeforeRA)
+{
+   /* Pair overlap is saturated. The retry can still put the first use
+    * farther away, even at full occupancy with no wait carriers.
+    */
+   auto base = make_info(48, 80, 80, 0, 0, 0, 0, 2, 1, 6);
+   base.nonloop_mem_issue_dist = 6;
+   auto cand = base;
+   EXPECT_FALSE(agx3b_frag_subpeak_candidate(&base, &cand));
+   cand.nonloop_sample_issue_dist = 9;
+   EXPECT_TRUE(agx3b_frag_subpeak_candidate(&base, &cand));
+   cand.nonloop_mem_issue_dist = 5;
+   EXPECT_FALSE(agx3b_frag_subpeak_candidate(&base, &cand));
+
+   cand = base;
+   cand.loop_mem_overlaps = 1;
+   EXPECT_TRUE(agx3b_frag_subpeak_candidate(&base, &cand));
+   cand.nonloop_sample_overlaps = 0;
+   EXPECT_FALSE(agx3b_frag_subpeak_candidate(&base, &cand));
+
+   cand = base;
+   base.stats.carriers = 1;
+   EXPECT_TRUE(agx3b_frag_subpeak_candidate(&base, &cand));
+   base.stats.carriers = 0;
+   base.folded_waits = 1;
+   EXPECT_TRUE(agx3b_frag_subpeak_candidate(&base, &cand));
+   base.folded_waits = 0;
+   base.nr_gprs = 104;
+   EXPECT_FALSE(agx3b_frag_subpeak_candidate(&base, &cand));
+   base.nr_gprs = 108;
+   EXPECT_TRUE(agx3b_frag_subpeak_candidate(&base, &cand));
+}
+
 TEST(Agx3BFragDenseSampleSchedule, TierLimitPreservesGranulesAndOccupancySteps)
 {
    EXPECT_EQ(agx3b_frag_dense_tier_limit(0), 0u);

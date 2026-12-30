@@ -2006,6 +2006,8 @@ bool agx3_cs_spill_dense_sched_better(const struct agx_shader_info *base,
 #define AGX_ILP_AGX3B_MAX_HALVES 184
 
 unsigned agx3b_frag_dense_tier_limit(unsigned nr_gprs);
+bool agx3b_frag_subpeak_candidate(const struct agx_shader_info *base,
+                                  const struct agx_shader_info *cand);
 bool agx3b_frag_dense_sample_sched_better(const struct agx_shader_info *base,
                                           const struct agx_shader_info *cand,
                                           unsigned tier_limit);
