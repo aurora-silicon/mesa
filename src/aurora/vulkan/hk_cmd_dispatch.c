@@ -1661,6 +1661,9 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool sparse_xfer_dst = cs->has_unflushed_sparse_xfer_dst;
    const bool pre_gfx_overlap_pending =
       cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE;
+   const bool decomp_mem =
+      cs->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP &&
+      hk_cdm_metadata_flush_memory(dev);
    const bool pre_gfx_end_flush = cs->pre_gfx_needs_end_flush;
    const bool ssbo_image_flush =
       cs->pending_ssbo_image_flush || cs->pending_image_write_flush ||
@@ -1758,7 +1761,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_cdm_opt_img_alias_active(dev) && opt_img_writes;
    const bool flush_mem_scope =
       alias_scope || sparse_ro_xfer || sparse_xfer_dst || opt_img_alias_end ||
-      gfx_vis_alias ||
+      gfx_vis_alias || decomp_mem ||
       (pre_gfx_end_flush &&
        (hk_cdm_visible_completion(dev) ||
         agx_chip_indirect_geometry_flush(dev->dev.chip))) ||
@@ -3734,7 +3737,9 @@ hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
       const bool need_mem =
          hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd) ||
-         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes) ||
+         (pending_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP &&
+          hk_cdm_metadata_flush_memory(dev));
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
          hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);

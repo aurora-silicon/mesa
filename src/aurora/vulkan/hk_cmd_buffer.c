@@ -4875,8 +4875,10 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
 
    const uint8_t *cached_ops = cmd->g17p_storage.barrier_ops.data;
    const size_t cached_op_count = cmd->g17p_storage.barrier_ops.size;
+   const bool metadata_mem = hk_cdm_metadata_flush_memory(dev);
    struct hk_storage_batch batch = {0};
    bool ax03_decoded = false;
+   bool wrote_metadata = false;
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
@@ -4919,6 +4921,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
          hk_clear_image(cmd, image, PIPE_FORMAT_NONE, zero,
                         &bar->subresourceRange, true);
       }
+      wrote_metadata = true;
       if (!tracked && cmd->current_cs.cs) {
          /* An untracked clear (> HK_STORAGE_BATCH_MAX_OPS or non-overlapping)
           * cannot be checked for VA overlap by later storage ops in the same
@@ -4926,9 +4929,9 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
          struct hk_cs *cur = cmd->current_cs.cs;
          if ((i + 1 < info->imageMemoryBarrierCount ||
               cmd->g17p_storage.barrier_buf_alias_flush) &&
-             hk_cdm_visibility_flush_needed(dev, cur, false)) {
+             hk_cdm_visibility_flush_needed(dev, cur, metadata_mem)) {
             hk_cdm_ensure_flush_space(cmd, cur);
-            hk_cdm_visibility_flush(dev, cur, false);
+            hk_cdm_visibility_flush(dev, cur, metadata_mem);
          }
          cur->overlap_precomp_end = NULL;
       }
@@ -4937,6 +4940,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    if (cmd->g17p_storage.barrier_buf_alias_flush)
       hk_g17p_storage_flush_buf_alias_dirty(cmd, &batch, info);
    const bool had_batch = batch.count != 0;
+   wrote_metadata |= had_batch;
    batch.count = 0;
    util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
    cmd->g17p_storage.barrier_buf_alias_flush = false;
@@ -4949,9 +4953,10 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    struct hk_cs *cs = cmd->current_cs.cs;
    if (cs && (had_batch || dst_kinds || ax03_decoded)) {
       const bool need_mem =
-         (dst_kinds || ax03_decoded) &&
-         (alias_scope || (hk_cdm_opt_img_alias_active(dev) &&
-                          hk_cs_has_opt_img_alias_writes(cmd, cs)));
+         (wrote_metadata && metadata_mem) ||
+         ((dst_kinds || ax03_decoded) &&
+          (alias_scope || (hk_cdm_opt_img_alias_active(dev) &&
+                           hk_cs_has_opt_img_alias_writes(cmd, cs))));
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
          hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);

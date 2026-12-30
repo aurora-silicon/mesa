@@ -13571,6 +13571,17 @@ void brl_discard_init_record(struct hk_cmd_buffer *cmd,
 void hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs,
                              bool memory);
 
+/* Whether the flush behind launches that rewrite compression metadata (an
+ * in-place decompression, a metadata reset or a fast clear) needs memory
+ * scope. They store it with raw global stores, and on M5 texture units and
+ * render targets read it back only after FLUSH_MEMORY (0x6000157c), the
+ * record that hk_cdm_cache_flush() and an AGX_BARRIER_ALL launch end in. */
+static inline bool
+hk_cdm_metadata_flush_memory(const struct hk_device *dev)
+{
+   return agx_chip_g17_m5(dev->dev.chip);
+}
+
 /* The flush before a store that tells the host to read memory earlier work
  * in the stream wrote: a query's availability, or an event. The host polls
  * that store while the submission is still running, so nothing but this
@@ -14362,6 +14373,9 @@ bool hk_agx3_decompress_image_level_rect(
    unsigned level, unsigned layer, uint32_t layer_count, uint16_t tile_x_off,
    uint16_t tile_y_off, uint16_t rect_width_tl, uint16_t rect_height_tl,
    bool reset_only, unsigned barrier);
+
+/* Flush behind overlapping launches of the pre-graphics stream `cs`. */
+void hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
                                     const struct hk_image *image,

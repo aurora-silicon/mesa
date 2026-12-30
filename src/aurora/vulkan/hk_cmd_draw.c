@@ -12466,7 +12466,7 @@ hk_pre_gfx_note_weak_output(struct hk_cmd_buffer *cmd, enum agx_barrier barrier)
       cmd->current_cs.pre_gfx->pre_gfx_needs_end_flush = true;
 }
 
-static void
+void
 hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    if (!cs || cs->stats.cmds == 0)
@@ -12492,7 +12492,9 @@ hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    const uint8_t prev_cls = cs->pending_pre_gfx_overlap_class;
    const bool need_mem =
-      hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd);
+      hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd) ||
+      (prev_cls == HK_PRE_GFX_OVERLAP_DECOMP &&
+       hk_cdm_metadata_flush_memory(dev));
    if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, need_mem);

@@ -8124,7 +8124,8 @@ test_pre_gfx_overlap_classes(void)
          f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
 
          /* (d) DECOMP -> VDM flushes and records an alias patch site when
-          *     host_alias.dynamic is active and !expect_mem. */
+          *     host_alias.dynamic is active. M5 flushes memory after the
+          *     metadata writes, so it has nothing to patch. */
          f.dev.host_alias.dynamic = true;
          util_dynarray_clear(&f.cmd.alias_sites);
          f.cs.alias_sites = 0;
@@ -8139,7 +8140,10 @@ test_pre_gfx_overlap_classes(void)
          hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
          assert(f.cs.stats.flushes == 1);
          assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
-         assert((f.cs.alias_sites == 1) == !expect_mem);
+         const bool decomp_mem =
+            expect_mem || hk_cdm_metadata_flush_memory(&f.dev);
+         assert((f.cs.memory_flush_end == f.cs.current) == decomp_mem);
+         assert((f.cs.alias_sites == 1) == !decomp_mem);
          f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
          f.dev.host_alias.dynamic = false;
 
