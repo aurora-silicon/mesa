@@ -8568,6 +8568,11 @@ hk_host_qcopy_wait_conflicts_ex(struct hk_device *dev,
          wait_reasons = 0;
          bool wait_unarmed = false;
          list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+            /* The worker signals the point of a job before it takes w->lock
+             * to unlink it, so a job that is done can still be listed: it has
+             * no hazard left, and waiting for it again is not a conflict. */
+            if (__atomic_load_n(&job->ops_done, __ATOMIC_ACQUIRE))
+               continue;
             const uint32_t alias_r = hk_host_ts_alias_ops_conflict_mask(
                job->ts_aliases, job->ts_alias_count, cmds, count, skip_mask,
                skip_count);

@@ -89,6 +89,8 @@ static bool mock_so_used[MOCK_SYNCOBJ_MAX];
 static uint32_t mock_so_alias[MOCK_SYNCOBJ_MAX];
 static struct mock_syncobj_obj mock_so_objs[MOCK_SYNCOBJ_MAX];
 static struct mock_syncobj_fd_entry mock_so_fds[128];
+static uint32_t mock_so_hold_handle;
+static bool mock_so_held;
 
 static void
 mock_so_lock(void)
@@ -328,8 +330,49 @@ drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points,
       mock_so_objs[obj].has_fence = true;
    }
    pthread_cond_broadcast(&mock_so_cond);
+   /* The host_qcopy worker signals its timeline before it takes its lock to
+    * unlink the job. Keep it there while a test asks for it. */
+   if (handle_count == 1 && mock_so_hold_handle &&
+       handles[0] == mock_so_hold_handle) {
+      mock_so_held = true;
+      pthread_cond_broadcast(&mock_so_cond);
+      while (mock_so_hold_handle)
+         pthread_cond_wait(&mock_so_cond, &mock_so_mtx);
+      mock_so_held = false;
+      pthread_cond_broadcast(&mock_so_cond);
+   }
    mock_so_unlock();
    return 0;
+}
+
+/* Stop the thread that next signals the timeline of `handle` right behind the
+ * signal, until mock_so_release_signaler(). */
+static void
+mock_so_hold_signaler(uint32_t handle)
+{
+   mock_so_lock();
+   mock_so_hold_handle = handle;
+   mock_so_unlock();
+}
+
+static void
+mock_so_wait_signaler_held(void)
+{
+   mock_so_lock();
+   while (!mock_so_held)
+      pthread_cond_wait(&mock_so_cond, &mock_so_mtx);
+   mock_so_unlock();
+}
+
+static void
+mock_so_release_signaler(void)
+{
+   mock_so_lock();
+   mock_so_hold_handle = 0;
+   pthread_cond_broadcast(&mock_so_cond);
+   while (mock_so_held)
+      pthread_cond_wait(&mock_so_cond, &mock_so_mtx);
+   mock_so_unlock();
 }
 
 int
@@ -1937,6 +1980,12 @@ main(void)
       const uint64_t demoted_before =
          p_atomic_read(&hq->host_qcopy.stats_demoted_mems);
 
+      /* The worker signals the host point that Submit 2 waits for before it
+       * unlinks the job. Keep the finished job of Submit 1 on the list for the
+       * rest of this case: it must not count as a conflict again. */
+      VK(PROC(QueueWaitIdle)(queue));
+      mock_so_hold_signaler(hq->host_qcopy.timeline_syncobj);
+
       /* Submit 1: stripped onto host worker, blocked on hold_sem. */
       reset_submit_log();
       VK(PROC(QueueSubmit)(
@@ -1987,6 +2036,8 @@ main(void)
 
       /* Submit 3 + 4: copy_mem is demoted, so copy runs on GPU with zero
        * host_qcopy offload and zero conflict waits! */
+      mock_so_wait_signaler_held();
+      CHECK(p_atomic_read(&hq->host_qcopy.inflight) == 1);
       const uint64_t ops_after_demote = hq->host_qcopy.stats_offloaded_ops;
       const uint64_t waits_after_demote =
          p_atomic_read(&hq->host_qcopy.stats_conflict_waits);
@@ -2013,6 +2064,8 @@ main(void)
       VK(PROC(ResetFences)(device, 1, &fence));
       CHECK(p_atomic_read(&hq->host_qcopy.stats_conflict_waits) ==
             waits_after_demote);
+      CHECK(p_atomic_read(&hq->host_qcopy.inflight) == 1);
+      mock_so_release_signaler();
 
       PROC(DestroySemaphore)(device, hold_sem, NULL);
       PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb1);
