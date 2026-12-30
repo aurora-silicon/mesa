@@ -37,7 +37,9 @@
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
 #else
-#include "util/libsync.h"
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #endif
 
 static void
@@ -157,6 +159,39 @@ fence_wait_submit(struct zink_batch_state *bs, uint64_t timeout_ns, int64_t abs_
    return true;
 }
 
+#ifndef _WIN32
+/* poll() accepts signed milliseconds. Preserve the caller's finite timeout
+ * across large waits and interruptions; only the infinite sentinel maps to
+ * a negative timeout. Round up sub-millisecond waits.
+ */
+static bool
+zink_wait_sync_file(int fd, uint64_t timeout_ns)
+{
+   const bool infinite = timeout_ns == OS_TIMEOUT_INFINITE;
+   const uint64_t start = os_time_get_nano();
+   uint64_t remaining = timeout_ns;
+
+   for (;;) {
+      const uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
+      const int timeout_ms = infinite ? -1 : ms > INT_MAX ? INT_MAX : (int)ms;
+      struct pollfd pfd = {.fd = fd, .events = POLLIN};
+      const int ret = poll(&pfd, 1, timeout_ms);
+
+      if (ret > 0)
+         return (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLNVAL));
+      if (ret < 0 && errno != EINTR && errno != EAGAIN)
+         return false;
+
+      if (!infinite) {
+         const uint64_t elapsed = (uint64_t)os_time_get_nano() - start;
+         if (elapsed >= timeout_ns)
+            return false;
+         remaining = timeout_ns - elapsed;
+      }
+   }
+}
+#endif
+
 static bool
 zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct zink_tc_fence *mfence,
                   uint64_t timeout_ns)
@@ -166,6 +201,12 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
 
    if (screen->device_lost)
       return true;
+
+#ifndef _WIN32
+   /* Imported sync files never have a batch or a TC token to flush. */
+   if (mfence->sync_fd >= 0)
+      return zink_wait_sync_file(mfence->sync_fd, timeout_ns);
+#endif
 
    if (pctx && mfence->deferred_ctx == pctx) {
       if (mfence->fence == ctx->deferred_fence &&
@@ -183,12 +224,6 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
    /* the submit thread hasn't finished yet */
    if (!tc_finish)
       return false;
-#ifndef _WIN32
-   /* an imported sync file has no batch: wait on the sync file itself */
-   if (mfence->sync_fd >= 0)
-      return !sync_wait(mfence->sync_fd, timeout_ns >= INT_MAX * 1000000ull ? -1 :
-                                         DIV_ROUND_UP(timeout_ns, 1000000));
-#endif
    /* this was an invalid flush, just return completed */
    if (!mfence->fence)
       return true;
@@ -362,6 +397,15 @@ zink_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **pfenc
    if (dup_fd < 0)
       goto fail_fd_dup;
 
+   /* Keep a second reference for host waits before Vulkan takes the first.
+    * If either duplication fails, no incomplete fence can be published.
+    */
+   if (type == PIPE_FD_TYPE_NATIVE_SYNC) {
+      mfence->sync_fd = os_dupfd_cloexec(fd);
+      if (mfence->sync_fd < 0)
+         goto fail_sem_import;
+   }
+
    static const VkExternalSemaphoreHandleTypeFlagBits handle_type[] = {
       [PIPE_FD_TYPE_NATIVE_SYNC] = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
       [PIPE_FD_TYPE_SYNCOBJ] = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
@@ -389,15 +433,13 @@ zink_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **pfenc
       goto fail_sem_import;
    }
 
-   if (type == PIPE_FD_TYPE_NATIVE_SYNC)
-      mfence->sync_fd = os_dupfd_cloexec(fd);
    *pfence = (struct pipe_fence_handle *)mfence;
    return;
 
 fail_sem_import:
    close(dup_fd);
 fail_fd_dup:
-   VKSCR(DestroySemaphore)(screen->dev, mfence->sem, NULL);
+   destroy_fence(screen, mfence);
 }
 
 #ifdef _WIN32
