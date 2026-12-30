@@ -4456,7 +4456,64 @@ build_sized_preamble_480_shader(const char *name, unsigned fma_pairs,
    return b.shader;
 }
 
-TEST(M5RuntimeLoops, OversizedShaderSkipsOptionalUnrollRetries)
+/* The unroll limits produce distinct loop bodies. Recompile the captured
+ * winner on its own to measure its complete retry sequence independently
+ * of the selector and check that we packed the same program. */
+static void
+check_compute_unroll(unsigned live, bool wide, unsigned expected_limit,
+                     bool spilling)
+{
+   nir_shader *s = build_sized_unroll_shader("rank_unroll", 8, live, wide);
+   agx_preprocess_nir_native(s, AGX_CHIP_G17S);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_key replay_key = key;
+   struct agx_shader_part out = {}, replay = {};
+   nir_shader *post_opt = NULL;
+   ScopedOuterRetryCounts scoped;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(s, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(post_opt, nullptr);
+   const auto ranked = scoped.counts;
+   EXPECT_EQ(ranked.unroll_factor4, 1u);
+   EXPECT_EQ(ranked.unroll_compact, 1u);
+   EXPECT_EQ(ranked.attempts_before_retries, 3u);
+   EXPECT_EQ(ranked.unroll_winner, expected_limit);
+   EXPECT_EQ(out.info.ra_spill_ops != 0, spilling);
+
+   scoped.counts = {};
+   ASSERT_TRUE(agx_compile_shader_nir_postopt(post_opt, &replay_key, &replay));
+   if (spilling) {
+      EXPECT_GT(scoped.counts.main_attempts, 1u);
+   }
+
+   /* Exactly the two losing first passes are additional work. */
+   EXPECT_EQ(ranked.main_attempts, scoped.counts.main_attempts + 2u);
+   ASSERT_EQ(out.info.binary_size, replay.info.binary_size);
+   EXPECT_EQ(memcmp(out.binary, replay.binary, out.info.binary_size), 0);
+   free(replay.binary);
+   free(out.binary);
+   ralloc_free(post_opt);
+   ralloc_free(s);
+}
+
+TEST(M5RuntimeLoops, SpillFreeCompactCompetes)
+{
+   check_compute_unroll(44, true, 1, false);
+}
+
+TEST(M5RuntimeLoops, OnlyWinningUnrollRetries)
+{
+   check_compute_unroll(84, false, 8, false);
+   check_compute_unroll(132, false, 1, true);
+}
+
+TEST(M5RuntimeLoops, OversizedShaderRanksLimitsButSkipsFullRetries)
 {
    /* 1. AGX3B below cutoff: the exact same loop + 52 outer live values hits
     *    nr_gprs > AGX3B_NUM_REGS / 2 and runs BOTH factor-4 and compact
@@ -4488,8 +4545,8 @@ TEST(M5RuntimeLoops, OversizedShaderSkipsOptionalUnrollRetries)
       ralloc_free(s);
    }
 
-   /* 2. AGX3B above AGX_MAX_TRIAL_INSTRS: keeps the valid first unrolled
-    *    compile and skips BOTH optional factor-4 and factor-1 retries. */
+   /* 2. Even above AGX_MAX_TRIAL_INSTRS all three limits compete, but
+    *    the winner does not run the optional backend retries. */
    {
       nir_shader *s =
          build_sized_unroll_shader("agx3b_above_cutoff", 35000, 52, false);
@@ -4509,16 +4566,16 @@ TEST(M5RuntimeLoops, OversizedShaderSkipsOptionalUnrollRetries)
       ASSERT_NE(post_opt, nullptr);
       EXPECT_GT(out.info.stats.instrs, (unsigned)AGX_MAX_TRIAL_INSTRS);
       EXPECT_GT(out.info.nr_gprs, (unsigned)(AGX3B_NUM_REGS / 2));
-      EXPECT_EQ(scoped.counts.unroll_factor4, 0u);
-      EXPECT_EQ(scoped.counts.unroll_compact, 0u);
-      EXPECT_GE(count_alu_in_loops(post_opt, nir_op_ffma), 8u);
+      EXPECT_EQ(scoped.counts.unroll_factor4, 1u);
+      EXPECT_EQ(scoped.counts.unroll_compact, 1u);
+      EXPECT_EQ(scoped.counts.main_attempts, 3u);
+      EXPECT_EQ(count_alu_in_loops(post_opt, nir_op_ffma), 1u);
       ralloc_free(post_opt);
       free(out.binary);
       ralloc_free(s);
    }
 
-   /* 3. AGX3C above AGX_MAX_TRIAL_INSTRS with spilling: skips optional compact
-    *    factor-1 retry and retains the valid first unrolled compile. */
+   /* 3. The same bound applies to a spilling AGX3C compute shader. */
    {
       nir_shader *s =
          build_sized_unroll_shader("agx3c_above_cutoff", 35000, 114, true);
@@ -4538,8 +4595,10 @@ TEST(M5RuntimeLoops, OversizedShaderSkipsOptionalUnrollRetries)
       ASSERT_NE(post_opt, nullptr);
       EXPECT_GT(out.info.stats.instrs, (unsigned)AGX_MAX_TRIAL_INSTRS);
       EXPECT_GT(out.info.ra_spill_ops, 0u);
-      EXPECT_EQ(scoped.counts.unroll_compact, 0u);
-      EXPECT_GE(count_alu_in_loops(post_opt, nir_op_ffma), 8u);
+      EXPECT_EQ(scoped.counts.unroll_factor4, 1u);
+      EXPECT_EQ(scoped.counts.unroll_compact, 1u);
+      EXPECT_EQ(scoped.counts.main_attempts, 3u);
+      EXPECT_EQ(count_alu_in_loops(post_opt, nir_op_ffma), 2u);
       ralloc_free(post_opt);
       free(out.binary);
       ralloc_free(s);
@@ -4570,6 +4629,8 @@ TEST(M5RuntimeLoops, OversizedShaderSkipsOptionalUnrollRetries)
       } else {
          EXPECT_LE(out.info.stats.instrs, (unsigned)AGX_MAX_TRIAL_INSTRS);
          EXPECT_EQ(scoped.counts.shifted_index, 1u);
+         EXPECT_EQ(scoped.counts.unroll_factor4, 1u);
+         EXPECT_EQ(scoped.counts.unroll_compact, 1u);
       }
       free(out.binary);
       ralloc_free(s);
