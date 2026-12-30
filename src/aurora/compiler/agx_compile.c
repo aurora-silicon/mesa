@@ -41702,7 +41702,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (agx_isa_is_agx3(key->dev.encoding) &&
+   if ((agx_isa_is_agx3(key->dev.encoding) ||
+        key->dev.encoding == AGX_ISA_ENCODING_AGX2) &&
        nir->info.stage == MESA_SHADER_FRAGMENT && !key->is_helper &&
        !nir->info.internal) {
       /* One rewrite per walk. Revisit nested selects exposed when
