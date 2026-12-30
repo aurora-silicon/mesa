@@ -74,6 +74,7 @@ struct kopper_loader_info {
    int initial_swap_interval;
    bool present_opaque;
    uint32_t compression;
+   uint32_t drawable_id; /* the native window's address can be reused */
 };
 
 struct __DRIkopperLoaderExtensionRec {
