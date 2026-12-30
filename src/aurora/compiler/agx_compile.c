@@ -38891,16 +38891,16 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    const bool can_early_vtx =
       agx3_main && early_min_gprs > 0u &&
       nir->info.stage == MESA_SHADER_VERTEX && retry_remat && can_retry &&
-      !key->secondary && !key->is_helper &&
+      !key->secondary && !key->is_helper && out->nr_gprs > 0 &&
+      (out->nr_gprs > early_min_gprs || agx_spill_ops(&out->stats) > 0 ||
+       agx_effective_scratch_B(out) > 0) &&
       agx3_can_early_vertex_outputs(snap.ctx, nir);
    nir_shader *phi_vary_nir = NULL;
    struct agx_pre_ilp_snapshot phi_snap = {
       .keep_schedules = true,
    };
    unsigned orig_early_failed_t0_gprs = 0;
-   if (can_early_vtx && out->nr_gprs > 0 &&
-       (out->nr_gprs > early_min_gprs || agx_spill_ops(&out->stats) > 0 ||
-        agx_effective_scratch_B(out) > 0)) {
+   if (can_early_vtx) {
       const unsigned pref_hw =
          m5_hoist ? MAX2(hoist_window, AGX_HOIST_WINDOW) : hoist_window;
       const struct agx_shader_info orig_out = *out;
