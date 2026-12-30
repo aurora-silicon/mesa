@@ -148,7 +148,7 @@ hk_agx3_g17p_mixed_direct_color_resolve_supported(
    const struct hk_agx3_g17p_mixed_resolve_target *stored_targets,
    unsigned stored_count, bool partial_render, bool incomplete_render_area,
    bool suspend_resume, bool any_unstored_resolve,
-   unsigned color_and_resolve_views)
+   unsigned color_and_resolve_views, bool r11g11b10_own_class)
 {
    if (!framebuffer_tib || !stored_targets || stored_count == 0 ||
        stored_count > AGX_MAX_RENDER_TARGETS)
@@ -180,26 +180,25 @@ hk_agx3_g17p_mixed_direct_color_resolve_supported(
          return false;
 
       /* Check the unmapped API/view format as well as the EOT key format:
-       * on chips with hk_eot_r11g11b10_own_class() (G17P, see hk_image.h),
-       * hk_eot_key_format() remaps R11G11B10_FLOAT to R10G10B10A2_UNORM and
-       * selects the format's own PBE class, which averages packed floats
-       * accurately; on chips without it (G15x, and G16G without the own
-       * class), the PBE uses raw R32_UINT and averages raw bits. Refusing
-       * R11G11B10_FLOAT via both formats here is required on raw-class chips
-       * and conservative (forgoing the mixed-MRT fast path) on G17P. Also
-       * exclude sRGB and pure integer formats via the unmapped view format so
-       * mixed direct resolve never depends on hk_eot_key_format() leaving them
-       * intact. */
+       * on chips with hk_eot_r11g11b10_own_class() (native AGX3, see
+       * hk_image.h), hk_eot_key_format() remaps R11G11B10_FLOAT to
+       * R10G10B10A2_UNORM and selects the format's own PBE class (0x75),
+       * which averages packed floats accurately; on chips without it, the
+       * PBE uses raw R32_UINT and averages raw bits so shader resolve is
+       * required. sRGB targets average in linear space when the caller sets
+       * the PBE sRGB transfer bit (byte 15 |= 0x20, matching single-RT direct
+       * resolve). Pure integer and raw-word float formats always require
+       * shader resolve. */
+      const bool raw_r11g11b10 =
+         !r11g11b10_own_class && (t->format == PIPE_FORMAT_R11G11B10_FLOAT ||
+                                  t->view_format == PIPE_FORMAT_R11G11B10_FLOAT);
       if (t->format == PIPE_FORMAT_NONE ||
           t->view_format == PIPE_FORMAT_NONE ||
           (unsigned)t->format >= PIPE_FORMAT_COUNT ||
           (unsigned)t->view_format >= PIPE_FORMAT_COUNT ||
           hk_agx3_format_needs_shader_resolve(t->format) ||
           hk_agx3_format_needs_shader_resolve(t->view_format) ||
-          t->format == PIPE_FORMAT_R11G11B10_FLOAT ||
-          t->view_format == PIPE_FORMAT_R11G11B10_FLOAT ||
-          util_format_is_srgb(t->format) ||
-          util_format_is_srgb(t->view_format) ||
+          raw_r11g11b10 ||
           util_format_is_pure_integer(t->format) ||
           util_format_is_pure_integer(t->view_format))
          return false;

@@ -1956,40 +1956,41 @@ test_g17p_mixed_direct_color_resolve(void)
 
    /* Final EOT on full render area with 5 MSAA + 1 resolve view (6 <= 14). */
    CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &one, 1, false, false, false, false, 6));
+      &tib, &one, 1, false, false, false, false, 6, true));
 
    /* SNORM resolve targets are admitted (hardware PBE averages signed lanes). */
    struct hk_agx3_g17p_mixed_resolve_target snorm = one;
    snorm.format = PIPE_FORMAT_R8G8B8A8_SNORM;
    snorm.view_format = PIPE_FORMAT_R8G8B8A8_SNORM;
    CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &snorm, 1, false, false, false, false, 6));
+      &tib, &snorm, 1, false, false, false, false, 6, true));
    snorm.format = PIPE_FORMAT_R16G16B16A16_SNORM;
    snorm.view_format = PIPE_FORMAT_R16G16B16A16_SNORM;
    CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &snorm, 1, false, false, false, false, 6));
+      &tib, &snorm, 1, false, false, false, false, 6, true));
 
-   /* sRGB resolve targets are rejected via the unmapped view format, even if
-    * the EOT key format were remapped to linear UNORM. */
+   /* sRGB resolve targets are admitted: the EOT caller sets byte 15 |= 0x20
+    * on the resolve PBE so hardware averages in linear space before sRGB
+    * encoding (matching single-RT direct resolve). */
    struct hk_agx3_g17p_mixed_resolve_target srgb = one;
    srgb.format = PIPE_FORMAT_B8G8R8A8_SRGB;
    srgb.view_format = PIPE_FORMAT_B8G8R8A8_SRGB;
-   CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &srgb, 1, false, false, false, false, 6));
+   CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, &srgb, 1, false, false, false, false, 6, true));
    srgb.format = PIPE_FORMAT_B8G8R8A8_UNORM;
    srgb.view_format = PIPE_FORMAT_B8G8R8A8_SRGB;
-   CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &srgb, 1, false, false, false, false, 6));
+   CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, &srgb, 1, false, false, false, false, 6, true));
 
    /* 2x MSAA is admitted; 1x and 8x are refused. */
    struct agx_tilebuffer_layout tib2 =
       agx_build_tilebuffer_layout(deferred_formats, 5, 2, false);
    CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib2, &one, 1, false, false, false, false, 6));
+      &tib2, &one, 1, false, false, false, false, 6, true));
    struct agx_tilebuffer_layout tib1 =
       agx_build_tilebuffer_layout(deferred_formats, 5, 1, false);
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib1, &one, 1, false, false, false, false, 6));
+      &tib1, &one, 1, false, false, false, false, 6, true));
 
    /* Partial render, incomplete render area (including sparse multiview
     * viewMask), suspended/resumed dynamic rendering
@@ -1997,52 +1998,51 @@ test_g17p_mixed_direct_color_resolve(void)
     * resolve, and exceeding the 14 color+resolve write-range budget all fall
     * back. */
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &one, 1, true, false, false, false, 6));
+      &tib, &one, 1, true, false, false, false, 6, true));
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &one, 1, false, true, false, false, 6));
+      &tib, &one, 1, false, true, false, false, 6, true));
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &one, 1, false, false, true, false, 6));
+      &tib, &one, 1, false, false, true, false, 6, true));
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &one, 1, false, false, false, true, 6));
+      &tib, &one, 1, false, false, false, true, 6, true));
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
       &tib, &one, 1, false, false, false, false,
-      HK_AGX3_G17P_MAX_COLOR_RESOLVE_WRITE_RANGES + 1));
+      HK_AGX3_G17P_MAX_COLOR_RESOLVE_WRITE_RANGES + 1, true));
    CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
       &tib, &one, 1, false, false, false, false,
-      HK_AGX3_G17P_MAX_COLOR_RESOLVE_WRITE_RANGES));
+      HK_AGX3_G17P_MAX_COLOR_RESOLVE_WRITE_RANGES, true));
 
    /* STORE_OP_STORE, non-AVERAGE, missing/mismatched/MS resolve view fall back. */
    struct hk_agx3_g17p_mixed_resolve_target bad = one;
    bad.store_source = true;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &bad, 1, false, false, false, false, 6));
+      &tib, &bad, 1, false, false, false, false, 6, true));
    bad = one;
    bad.average_resolve = false;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &bad, 1, false, false, false, false, 6));
+      &tib, &bad, 1, false, false, false, false, 6, true));
    bad = one;
    bad.has_resolve_target = false;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &bad, 1, false, false, false, false, 6));
+      &tib, &bad, 1, false, false, false, false, 6, true));
    bad = one;
    bad.resolve_pbe_valid = false;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &bad, 1, false, false, false, false, 6));
+      &tib, &bad, 1, false, false, false, false, 6, true));
    bad = one;
    bad.resolve_format_matches = false;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &bad, 1, false, false, false, false, 6));
+      &tib, &bad, 1, false, false, false, false, 6, true));
    bad = one;
    bad.resolve_samples = 4;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &bad, 1, false, false, false, false, 6));
+      &tib, &bad, 1, false, false, false, false, 6, true));
 
-   /* Raw-word formats (R32F, RGB9E5, R11G11B10F) and pure integers fall back. */
+   /* Raw-word formats (R32F, RGB9E5) and pure integers always fall back. */
    const enum pipe_format shader_resolve_formats[] = {
       PIPE_FORMAT_R32_FLOAT,
       PIPE_FORMAT_R32G32B32A32_FLOAT,
       PIPE_FORMAT_R9G9B9E5_FLOAT,
-      PIPE_FORMAT_R11G11B10_FLOAT,
       PIPE_FORMAT_R8G8B8A8_UINT,
       PIPE_FORMAT_R16G16_SINT,
    };
@@ -2051,33 +2051,49 @@ test_g17p_mixed_direct_color_resolve(void)
       bad.format = shader_resolve_formats[i];
       bad.view_format = shader_resolve_formats[i];
       CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-         &tib, &bad, 1, false, false, false, false, 6));
+         &tib, &bad, 1, false, false, false, false, 6, true));
    }
 
-   /* On G17P hk_eot_key_format() remaps R11G11B10_FLOAT to R10G10B10A2_UNORM
-    * in key.tib.logical_format[]. Direct resolve must still reject it via the
-    * unmapped view_format. */
-   bad = one;
-   bad.format = PIPE_FORMAT_R10G10B10A2_UNORM;
-   bad.view_format = PIPE_FORMAT_R11G11B10_FLOAT;
+   /* R11G11B10_FLOAT is admitted when the chip supports its own PBE class
+    * (hk_eot_r11g11b10_own_class() == true, remapped to R10G10B10A2_UNORM in
+    * key.tib.logical_format[]), and refused on chips without it. */
+   struct hk_agx3_g17p_mixed_resolve_target r11 = one;
+   r11.format = PIPE_FORMAT_R10G10B10A2_UNORM;
+   r11.view_format = PIPE_FORMAT_R11G11B10_FLOAT;
+   CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, &r11, 1, false, false, false, false, 6, true));
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &bad, 1, false, false, false, false, 6));
+      &tib, &r11, 1, false, false, false, false, 6, false));
+   r11.format = PIPE_FORMAT_R11G11B10_FLOAT;
+   CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, &r11, 1, false, false, false, false, 6, true));
+   CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, &r11, 1, false, false, false, false, 6, false));
 
    /* Multi-target direct resolve succeeds when every stored target qualifies
-    * and falls back if any target stores source or needs shader resolve. */
+    * (including R11G11B10F + RGBA16F and R11G11B10F + sRGB pairs) and falls
+    * back if any target stores source or needs shader resolve. */
    struct hk_agx3_g17p_mixed_resolve_target pair[2] = {one, one};
+   pair[0].format = PIPE_FORMAT_R10G10B10A2_UNORM;
+   pair[0].view_format = PIPE_FORMAT_R11G11B10_FLOAT;
    pair[1].format = PIPE_FORMAT_R16G16B16A16_FLOAT;
    pair[1].view_format = PIPE_FORMAT_R16G16B16A16_FLOAT;
    CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, pair, 2, false, false, false, false, 7));
+      &tib, pair, 2, false, false, false, false, 7, true));
+   CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, pair, 2, false, false, false, false, 7, false));
+   pair[1].format = PIPE_FORMAT_R8G8B8A8_SRGB;
+   pair[1].view_format = PIPE_FORMAT_R8G8B8A8_SRGB;
+   CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, pair, 2, false, false, false, false, 7, true));
    pair[1].store_source = true;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, pair, 2, false, false, false, false, 7));
+      &tib, pair, 2, false, false, false, false, 7, true));
    pair[1].store_source = false;
    pair[1].format = PIPE_FORMAT_R32_FLOAT;
    pair[1].view_format = PIPE_FORMAT_R32_FLOAT;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, pair, 2, false, false, false, false, 7));
+      &tib, pair, 2, false, false, false, false, 7, true));
 
    /* Spilled tilebuffers refuse direct resolve. */
    const enum pipe_format spill_formats[] = {
@@ -2089,7 +2105,7 @@ test_g17p_mixed_direct_color_resolve(void)
       spill_formats, 3, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE);
    CHECK(agx_tilebuffer_spills(&spilled));
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &spilled, &one, 1, false, false, false, false, 4));
+      &spilled, &one, 1, false, false, false, false, 4, true));
 
    /* Verify the Ioto EOT program generator accepts both the single-stored-RT
     * deferred shape (count=1 at offset 20 B in a 24 B/sample MSAA4 tile) and a
@@ -2415,11 +2431,11 @@ test_format_bounds_guards(void)
    };
    target.format = (enum pipe_format)-1;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &target, 1, false, false, false, false, 2));
+      &tib, &target, 1, false, false, false, false, 2, true));
    target.format = PIPE_FORMAT_R8G8B8A8_UNORM;
    target.view_format = PIPE_FORMAT_COUNT;
    CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
-      &tib, &target, 1, false, false, false, false, 2));
+      &tib, &target, 1, false, false, false, false, 2, true));
 
    /* Store-and-resolve must reject out-of-range logical_format[0]. */
    const struct hk_agx3_g17p_store_and_resolve_target sr = {

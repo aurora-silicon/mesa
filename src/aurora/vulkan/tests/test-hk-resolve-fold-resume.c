@@ -550,10 +550,10 @@ test_in_cb_resume_forbids_direct_resolve(void)
       };
       CHECK(hk_agx3_g17p_mixed_direct_color_resolve_supported(
          &f.cmd.state.gfx.render.tilebuffer, &target, 1, false, false,
-         false /* non-resumed */, false, 3));
+         false /* non-resumed */, false, 3, true));
       CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
          &f.cmd.state.gfx.render.tilebuffer, &target, 1, false, false,
-         suspend_resume, false, 3));
+         suspend_resume, false, 3, true));
 
       /* Single-RT store_and_resolve (RT0 LOAD/STORE + AVERAGE resolve) must
        * also stay blocked when gated by !suspend_resume. */
