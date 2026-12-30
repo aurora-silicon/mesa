@@ -7147,7 +7147,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     * hk_g17p_inline_epilog_part()): single-sample, uniform colour.
     */
    const bool m5 = agx_chip_g17_m5(dev->chip);
-   if (!((agx_chip_native_agx3(dev->chip) &&
+   if (true || !((agx_chip_native_agx3(dev->chip) &&
           agx_dev_native_graphics_preamble(dev)) ||
          (m5 && MAX2(ekey->nr_samples, 1) == 1)) ||
        !main->inline_blend_nir ||
@@ -7931,7 +7931,7 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
 {
    const struct agx_stage *s = &ctx->stage[MESA_SHADER_FRAGMENT];
    const struct pipe_constant_buffer *cb = &s->cb[0];
-   unsigned n = so->info.nr_inlinable_uniforms;
+   unsigned n = 0; /* test: never build uniform values in */
 
    if (!n || !(s->cb_mask & BITFIELD_BIT(0)) || !cb->buffer ||
        !(cb->buffer->flags & PIPE_RESOURCE_FLAG_DRV_PRIV))
