@@ -6466,6 +6466,20 @@ struct hk_rt_stack_replay {
  * native AGX3 dispatches reuse the same shader, reuse the published Ioto
  * program directly (exact root hit) or patch the cached loader inline on
  * push-constant and descriptor-set/descriptor-buffer root updates. */
+#define HK_G17P_COMPUTE_LAUNCH_CACHE_RING 3u
+#define HK_M5_COMPUTE_LAUNCH_CACHE_KIND   0xffu
+
+struct hk_g17p_compute_range_meta {
+   uint64_t root_range_mask;
+   uint64_t push_range_mask;
+   uint64_t set_range_mask;
+   uint64_t buffer_range_mask;
+   bool has_non_fast_dma;
+   uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
+   uint16_t buf_desc_offsets[HK_G17P_COMPUTE_MAX_RANGES];
+   uint32_t set_offsets[HK_G17P_COMPUTE_MAX_RANGES];
+};
+
 struct hk_g17p_compute_launch_cache {
    bool valid;
    bool has_non_fast_dma;
@@ -6485,6 +6499,10 @@ struct hk_g17p_compute_launch_cache {
    uint64_t non_push_generation;
    uint64_t g18_cache_instance_id;
    uint64_t g18_entry_gen;
+   uint64_t m5_shader_va;
+   uint32_t m5_scratch_size;
+   uint32_t m5_tg_mem_B;
+   struct agx3_cdm_direct_template_sources m5_launch_sources;
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
@@ -6528,6 +6546,7 @@ struct hk_agx3_direct_dispatch_fast {
    struct hk_linked_shader *linked;
    struct hk_cs *cs;
    const void *loader;
+   const void *ioto_template_loader;
    uint64_t cs_chunk_gpu;
    void *expected_cs_current;
    uint64_t sync_epoch;
@@ -6551,6 +6570,9 @@ struct hk_agx3_direct_dispatch_fast {
    uint32_t wg_target_threads;
    uint32_t num_cores;
    uint32_t instrs;
+   uint32_t m5_scratch_size;
+   uint32_t m5_tg_mem_B;
+   uint32_t m5_last_threads;
    uint16_t api_local[3];
    uint16_t launch_local[3];
    uint16_t last_local[3];
@@ -6571,6 +6593,9 @@ struct hk_agx3_direct_dispatch_fast {
    bool desc_rebind_ready;
    bool root_patch_ready;
    bool root_inline_ioto;
+   bool ioto_bytes_pending;
+   bool buffer_range_repatch;
+   bool is_m5;
    bool cached_cmd_mem;
    bool has_loops;
    bool uses_global_atomics;
@@ -7091,8 +7116,11 @@ struct hk_cmd_buffer {
    bool g17p_gfx_caches_used;
 
    struct hk_g17p_compute_launch_cache g17p_cs_cache;
+   struct hk_g17p_compute_launch_cache
+      g17p_cs_cache_ring[HK_G17P_COMPUTE_LAUNCH_CACHE_RING];
    struct hk_g17p_cs_tex_cache g17p_cs_tex_cache;
    struct hk_agx3_direct_dispatch_fast g17p_cs_fast;
+   uint8_t g17p_cs_cache_ring_next;
    bool g17p_cs_cache_used;
 
    /* Ray-tracing bind point state lives outside `state` so graphics and
@@ -13163,6 +13191,10 @@ bool hk_m5_compute_uniform_dma_ranges_for_bind_point(
 bool hk_m5_compute_uniform_dma_ranges(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count);
+bool hk_m5_compute_uniform_dma_ranges_meta(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count,
+   struct hk_g17p_compute_range_meta *meta_out);
 bool hk_fs2cs_build_uniform_ranges(
    struct hk_cmd_buffer *cmd,
    const struct hk_root_descriptor_table *root_copy,

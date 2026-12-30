@@ -644,9 +644,9 @@ test_barriered_g17p_cs_cache_desc_rebind(void)
 static void
 test_declines_rollback_and_zero_range(void)
 {
-   /* 4a. Full-coverage AGX3_UNIFORM_DMA_BUFFER uses g17p_cs_cache inline
-    *     range patching (buffer_range_mask) while declining fast-inline
-    *     desc_rebind; partial/OOB coverage falls back cleanly. */
+   /* 4a. Full-coverage AGX3_UNIFORM_DMA_BUFFER uses fast-inline
+    *     buffer_range_repatch (with g17p_cs_cache inline range patching);
+    *     partial/OOB coverage declines fast-inline and falls back cleanly. */
    {
       struct test_fixture f;
       fixture_init(&f);
@@ -677,17 +677,14 @@ test_declines_rollback_and_zero_range(void)
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
       CHECK(!cmd->g17p_cs_cache.has_non_fast_dma);
       CHECK(cmd->g17p_cs_cache.buffer_range_mask != 0);
-      CHECK(!cmd->g17p_cs_fast.desc_rebind_ready);
+      CHECK(cmd->g17p_cs_fast.desc_rebind_ready);
+      CHECK(cmd->g17p_cs_fast.buffer_range_repatch);
       const void *buf_loader = cmd->g17p_cs_cache.loader;
 
       desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x89000000);
       desc->generation++;
       desc->non_push_generation++;
-      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
-
-      /* Dispatch through hk_g17p_build_compute_program: reuses cached loader
-       * and patches buffer range inline on subsequent rebinds. */
-      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
       CHECK(cmd->g17p_cs_cache.valid && !cmd->g17p_cs_cache.has_non_fast_dma);
       CHECK(cmd->g17p_cs_cache.buffer_range_mask != 0);
       CHECK(cmd->g17p_cs_cache.loader == buf_loader);
@@ -710,10 +707,12 @@ test_declines_rollback_and_zero_range(void)
                                 cmd->g17p_cs_cache.program_bytes,
                                 cmd->g17p_cs_cache.program_length, false);
 
-      /* Partial coverage (< 16 B) falls back cleanly to slow split path. */
+      /* Partial coverage (< 16 B) declines fast-inline and falls back cleanly
+       * to the slow split path. */
       desc->root.dynamic_buffers[0].size = 8;
       desc->generation++;
       desc->non_push_generation++;
+      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
       CHECK(cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.has_non_fast_dma);
       CHECK(cmd->g17p_cs_cache.buffer_range_mask == 0);

@@ -320,8 +320,9 @@ out:
 }
 
 static const struct hk_m5_compute_loader *
-hk_m5_loader_get(struct hk_device *dev, struct hk_linked_shader *linked,
-                  const struct agx3_g17p_graphics_program_desc *d)
+hk_m5_loader_get_ex(struct hk_device *dev, struct hk_linked_shader *linked,
+                    const struct agx3_g17p_graphics_program_desc *d,
+                    const struct hk_shader *base_group_shader)
 {
    unsigned shapes = 0;
    for (struct hk_m5_compute_loader *l =
@@ -336,7 +337,15 @@ hk_m5_loader_get(struct hk_device *dev, struct hk_linked_shader *linked,
     * fall back to fresh composition rather than lengthening GPU programs. */
    if (shapes >= HK_G17P_LOADER_MAX_SHAPES)
       return NULL;
-   struct hk_m5_compute_loader *created = hk_m5_loader_create(dev, d);
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   struct agx3_g17p_graphics_program_desc create_desc = *d;
+   if (!create_desc.base_groups && base_group_shader &&
+       hk_ioto_compute_compute_base_groups(base_group_shader,
+                                           d->uniform_ranges,
+                                           d->uniform_range_count,
+                                           base_groups))
+      create_desc.base_groups = base_groups;
+   struct hk_m5_compute_loader *created = hk_m5_loader_create(dev, &create_desc);
    if (!created)
       return NULL;
    while (true) {
@@ -353,6 +362,63 @@ hk_m5_loader_get(struct hk_device *dev, struct hk_linked_shader *linked,
       if (p_atomic_cmpxchg_ptr(&linked->m5_compute_templates, first, created) == first)
          return created;
    }
+}
+
+static const struct hk_m5_compute_loader *
+hk_m5_loader_get(struct hk_device *dev, struct hk_linked_shader *linked,
+                 const struct agx3_g17p_graphics_program_desc *d)
+{
+   return hk_m5_loader_get_ex(dev, linked, d, NULL);
+}
+
+static bool
+hk_m5_loader_emit(struct hk_cmd_buffer *cmd,
+                  const struct hk_m5_compute_loader *l,
+                  const struct agx3_ioto_uniform_range *ranges,
+                  uint64_t *program_va, const uint8_t **bytes_out)
+{
+   struct hk_ioto_arena *arena = &cmd->ioto;
+   const uint32_t len = l->length;
+   const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
+   uint8_t *dst = NULL;
+   uint64_t va = 0;
+   struct hk_ioto_reservation r;
+   bool slow = false;
+
+   if (likely(len != 0 && arena->map && arena->cursor <= arena->capacity &&
+              arena->cursor <= UINT32_MAX - mask)) {
+      const uint32_t offset = (arena->cursor + mask) & ~mask;
+      if (likely(offset <= arena->capacity && len <= arena->capacity - offset)) {
+         dst = arena->map + offset;
+         va = arena->base + offset;
+         arena->cursor = offset + len;
+         arena->programs++;
+         arena->program_bytes += len;
+         if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)))
+            agx_bo_assert_range(arena->bo, offset, len);
+      }
+   }
+
+   if (unlikely(!dst)) {
+      if (!hk_cmd_reserve_ioto_program(cmd, len, "M5 compute", &r))
+         return false;
+      dst = r.map;
+      slow = true;
+   }
+
+   memcpy(dst, l->bytes, len);
+   hk_ioto_patch_plan_apply(&l->plan, ranges, dst);
+
+   if (unlikely(slow)) {
+      va = hk_cmd_publish_ioto_program(cmd, &r, len);
+      if (!va)
+         return false;
+   }
+
+   *program_va = va;
+   if (bytes_out)
+      *bytes_out = dst;
+   return true;
 }
 
 /* Hot recording needs only the published loader bytes for tracing and the
@@ -527,7 +593,8 @@ hk_g17p_ranges_overlap(const struct agx3_ioto_uniform_range *ranges,
 static const struct hk_g17p_loader *
 hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
                       const struct agx3_g17p_compute_program_desc *desc,
-                      bool force_independent)
+                      bool force_independent,
+                      const struct hk_shader *base_group_shader)
 {
    unsigned shapes = 0;
    for (struct hk_g17p_loader *l = p_atomic_read(head); l; l = l->next) {
@@ -546,6 +613,15 @@ hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
        hk_g17p_ranges_overlap(desc->uniform_ranges, desc->uniform_range_count))
       return NULL;
 
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   struct agx3_g17p_compute_program_desc create_desc = *desc;
+   if (!force_independent && !create_desc.base_groups && base_group_shader &&
+       hk_ioto_compute_compute_base_groups(base_group_shader,
+                                           desc->uniform_ranges,
+                                           desc->uniform_range_count,
+                                           base_groups))
+      create_desc.base_groups = base_groups;
+
    /* A layout whose ranges keep moving relative to each other first widens
     * LDIMMs while keeping lockstep base_groups shared, then falls back to one
     * base per range if intra-group offsets ever fail to fit. */
@@ -556,7 +632,7 @@ hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
        * 8-byte long_ldimm only if a prior independent shape failed fits(). */
       create_long_ldimm = shapes > 0;
    } else {
-      if (desc->base_groups) {
+      if (create_desc.base_groups) {
          if (shapes > HK_G17P_LOADER_MAX_SHAPES) {
             create_ind = true;
             create_long_ldimm = shapes > HK_G17P_LOADER_MAX_SHAPES + 1;
@@ -569,7 +645,7 @@ hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
       }
    }
    struct hk_g17p_loader *created =
-      hk_g17p_loader_create(dev, desc, create_ind, create_long_ldimm);
+      hk_g17p_loader_create(dev, &create_desc, create_ind, create_long_ldimm);
    if (!created)
       return NULL;
    if (force_independent && created->plan.shared) {
@@ -597,7 +673,7 @@ static const struct hk_g17p_loader *
 hk_g17p_loader_get(struct hk_device *dev, void **head,
                    const struct agx3_g17p_compute_program_desc *desc)
 {
-   return hk_g17p_loader_get_ex(dev, head, desc, false);
+   return hk_g17p_loader_get_ex(dev, head, desc, false, NULL);
 }
 
 /* Copy the loader into the command buffer with ranges' addresses. */
@@ -2438,16 +2514,6 @@ hk_g17p_compute_shader_supported(const struct agx_device *adev,
  * consumes the same VBO, draw-parameter and vertex-parameter ranges that the
  * legacy USC builder uploads.  Ioto copies these byte-identical ranges into
  * the uniform file before launching the compute-stage binary. */
-struct hk_g17p_compute_range_meta {
-   uint64_t root_range_mask;
-   uint64_t push_range_mask;
-   uint64_t set_range_mask;
-   uint64_t buffer_range_mask;
-   bool has_non_fast_dma;
-   uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
-   uint16_t buf_desc_offsets[HK_G17P_COMPUTE_MAX_RANGES];
-   uint32_t set_offsets[HK_G17P_COMPUTE_MAX_RANGES];
-};
 
 static bool
 hk_g17p_compute_uniform_ranges(
@@ -2848,6 +2914,58 @@ hk_g17p_build_compute_program_raw(
                               out);
 }
 
+static inline bool
+hk_cs_cache_entry_matches(const struct hk_g17p_compute_launch_cache *e,
+                          const struct hk_shader *s,
+                          const struct hk_linked_shader *linked,
+                          uint8_t kind, uint64_t texture_pointers)
+{
+   return e->valid && e->s == s && e->linked == linked && e->kind == kind &&
+          e->texture_pointers == texture_pointers;
+}
+
+static inline bool
+hk_cs_cache_lookup_promote(struct hk_cmd_buffer *cmd,
+                           const struct hk_shader *s,
+                           const struct hk_linked_shader *linked,
+                           uint8_t kind, uint64_t texture_pointers)
+{
+   if (likely(hk_cs_cache_entry_matches(&cmd->g17p_cs_cache, s, linked, kind,
+                                        texture_pointers)))
+      return true;
+   for (unsigned i = 0; i < HK_G17P_COMPUTE_LAUNCH_CACHE_RING; ++i) {
+      if (hk_cs_cache_entry_matches(&cmd->g17p_cs_cache_ring[i], s, linked,
+                                    kind, texture_pointers)) {
+         struct hk_g17p_compute_launch_cache tmp = cmd->g17p_cs_cache;
+         cmd->g17p_cs_cache = cmd->g17p_cs_cache_ring[i];
+         cmd->g17p_cs_cache_ring[i] = tmp;
+         return true;
+      }
+   }
+   return false;
+}
+
+static inline void
+hk_cs_cache_prepare_insert(struct hk_cmd_buffer *cmd,
+                           const struct hk_shader *s,
+                           const struct hk_linked_shader *linked,
+                           uint8_t kind, uint64_t texture_pointers)
+{
+   if (!cmd->g17p_cs_cache.valid ||
+       hk_cs_cache_entry_matches(&cmd->g17p_cs_cache, s, linked, kind,
+                                 texture_pointers))
+      return;
+   for (unsigned i = 0; i < HK_G17P_COMPUTE_LAUNCH_CACHE_RING; ++i) {
+      if (!cmd->g17p_cs_cache_ring[i].valid) {
+         cmd->g17p_cs_cache_ring[i] = cmd->g17p_cs_cache;
+         return;
+      }
+   }
+   const unsigned slot =
+      cmd->g17p_cs_cache_ring_next++ % HK_G17P_COMPUTE_LAUNCH_CACHE_RING;
+   cmd->g17p_cs_cache_ring[slot] = cmd->g17p_cs_cache;
+}
+
 static bool
 hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               struct hk_shader *s,
@@ -2875,9 +2993,9 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const uint64_t np_gen = cmd->state.cs.descriptors.non_push_generation;
 
    const bool prev_same_shader =
-      cache_eligible && cache->valid && cache->s == s &&
-      cache->linked == linked && cache->kind == (uint8_t)kind &&
-      cache->texture_pointers == texture_pointers;
+      cache_eligible &&
+      hk_cs_cache_lookup_promote(cmd, s, linked, (uint8_t)kind,
+                                 texture_pointers);
    const bool prev_np_changed =
       prev_same_shader && cache->non_push_generation != np_gen;
 
@@ -3011,10 +3129,6 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
-   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
-   if (!internal_graphics &&
-       hk_ioto_compute_compute_base_groups(s, ranges, range_count, base_groups))
-      desc.base_groups = base_groups;
 
    /* The recorded Ioto program dereferences these executable/constant BOs
     * after vkQueueSubmit returns. Their originating pipeline need not remain
@@ -3029,7 +3143,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !hk_g17p_ranges_overlap(ranges, range_count);
    const struct hk_g17p_loader *l =
       hk_g17p_loader_get_ex(dev, &linked->g17p_compute_templates, &desc,
-                            promote_ind);
+                            promote_ind, !internal_graphics ? s : NULL);
    if (!l) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
@@ -3039,6 +3153,8 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (ok) {
       *range_count_out = range_count;
       if (cache_eligible && range_count <= HK_G17P_COMPUTE_MAX_RANGES) {
+         hk_cs_cache_prepare_insert(cmd, s, linked, (uint8_t)kind,
+                                    texture_pointers);
          cache->valid = true;
          cache->has_non_fast_dma = range_meta.has_non_fast_dma;
          cache->kind = (uint8_t)kind;
@@ -4983,6 +5099,65 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
 }
 
 
+static ATTRIBUTE_NOINLINE bool
+hk_m5_compute_program_emit_slow(
+   struct hk_cmd_buffer *cmd, struct hk_device *dev, struct hk_shader *s,
+   bool internal, struct agx3_g17p_graphics_program_desc *desc,
+   const struct hk_m5_compute_loader *loader,
+   const struct agx3_ioto_uniform_range *ranges, size_t count,
+   uint64_t *program_va_out, const uint8_t **program_bytes_out,
+   uint16_t *program_length_out, bool *cmd_error_out)
+{
+   *cmd_error_out = false;
+   size_t capacity;
+   if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count,
+                                         &capacity))
+      return false;
+   if (s->b.info.has_preamble)
+      capacity = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
+   struct hk_ioto_reservation reservation;
+   if (!hk_cmd_reserve_ioto_program(cmd, capacity, "M5 compute",
+                                    &reservation)) {
+      *cmd_error_out = true;
+      return false;
+   }
+   desc->program_va = reservation.va;
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   if (!internal && !desc->base_groups &&
+       hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
+      desc->base_groups = base_groups;
+
+   struct agx3_g17p_graphics_program program;
+   if (loader) {
+      program.length = loader->length;
+      memcpy(program.bytes, loader->bytes, loader->length);
+      hk_ioto_patch_plan_apply(&loader->plan, ranges, program.bytes);
+      if (dev->dev.debug & AGX_DBG_VERIFY) {
+         struct agx3_g17p_graphics_program fresh;
+         if (!hk_m5_compute_program_generate(dev, desc, &fresh) ||
+             fresh.length != program.length ||
+             memcmp(fresh.bytes, program.bytes, program.length)) {
+            mesa_loge("M5 cached compute launch differs from fresh composition");
+            return false;
+         }
+      }
+   } else if (!hk_m5_compute_program_generate(dev, desc, &program)) {
+      return false;
+   }
+
+   memcpy(reservation.map, program.bytes, program.length);
+   const uint64_t va =
+      hk_cmd_publish_ioto_program(cmd, &reservation, program.length);
+   if (!va) {
+      *cmd_error_out = true;
+      return false;
+   }
+   *program_va_out = va;
+   *program_bytes_out = reservation.map;
+   *program_length_out = program.length;
+   return true;
+}
+
 __attribute__((hot)) void
 hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                       struct hk_shader *s, struct agx_grid grid,
@@ -5035,117 +5210,258 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       ? dev->rodata.indexed_heap_pointers : 0;
    if (s->info.agx3_indexed_sampler_valid && !texture_pointers)
       goto refused;
-   struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
-   size_t count = 0;
-   const bool collected = internal
-      ? hk_g17p_internal_graphics_uniform_ranges(cmd, s, linked, root, texture_pointers, ranges, &count)
-      : hk_g17p_compute_uniform_ranges(dev->dev.chip, cmd, s, root, texture_pointers, ranges, &count, NULL);
-   if (!collected)
-      goto refused;
-   if (!internal && s->b.info.agx3_uniform_dma_count &&
-       !hk_m5_compute_uniform_dma_ranges(cmd, s, root, ranges,
-                                         ARRAY_SIZE(ranges), &count))
-      goto refused;
-   if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
-      if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
-         goto refused;
-      ranges[count++] = (struct agx3_ioto_uniform_range){
-         .start_halfs = HK_M5_RT_UNIFORM_BASE,
-         .size_halfs = HK_M5_RT_UNIFORM_HALFS,
-         .address = dev->m5_rt.as_table_uniform->va->addr,
-      };
-      hk_cmd_buffer_retain_bo(cmd, dev->m5_rt.as_table_uniform);
-   }
-   size_t capacity;
-   if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &capacity))
-      goto refused;
-   if (s->b.info.has_preamble)
-      capacity = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
-   struct hk_ioto_reservation reservation;
-   if (!hk_cmd_reserve_ioto_program(cmd, capacity, "M5 compute", &reservation))
-      return;
-   const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
-   struct agx3_g17p_graphics_program_desc desc = {
-      .program_va = reservation.va, .shader_va = shader_va,
-      .uniform_ranges = ranges, .uniform_range_count = count,
-      .shader_binary_size = linked->b.size,
-      .nr_gprs = MAX2(linked->b.nr_gprs, s->b.info.nr_preamble_gprs),
-      /* The constant program's TPS frame is the launch's thread-invariant
-       * spill buffer (below), not the main program's per-thread frame. */
-      .scratch_size = MAX3(s->b.info.scratch_size, linked->b.scratch_size,
-                           linked->b.agx3_spectpr_scratch_size),
-      .compiler_d_valid = s->b.info.agx3_staging_known,
-      .compiler_d = MAX2((uint32_t)s->b.info.agx3_staging_halfs * 2,
-                         (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
-      .threadgroup_memory_size_B = s->b.info.local_size
-         ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u)) : 0,
-   };
-   if (s->b.info.has_preamble) {
-      if (internal || !s->bo || !s->bo->va ||
-          !hk_shader_constant_program(s, &desc.constant_program))
-         goto refused;
-      desc.constant_program.force_external = true;
-      desc.constant_program.absolute_branch = true;
-      desc.constant_program.request_prelude = s->b.info.agx3_preamble_uniform_inputs;
-      if (s->b.info.agx3_preamble_tps_inputs)
-         desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
-   }
-   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
-   if (!internal &&
-       hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
-      desc.base_groups = base_groups;
-   hk_m5_compute_program_desc_set_device(dev, &desc);
-   struct agx3_g17p_graphics_program program;
-   const struct hk_m5_compute_loader *loader =
-      hk_m5_loader_get(dev, linked, &desc);
-   struct agx3_g17p_native_compute_program_desc launch_desc = {
-      .program_va = reservation.va, .shader_va = shader_va,
-   };
+
+   const bool cache_eligible =
+      !internal && !s->b.info.uses_ray_traversal && !cmd->m5_rt_capture &&
+      !(dev->dev.debug & AGX_DBG_VERIFY) &&
+      cmd->state.cs.descriptors.push_dirty == 0;
+   struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
+   const uint64_t np_gen = cmd->state.cs.descriptors.non_push_generation;
    struct agx3_compute_program launch;
-   if (loader) {
-      program.length = loader->length;
-      memcpy(program.bytes, loader->bytes, loader->length);
-      hk_ioto_patch_plan_apply(&loader->plan, ranges, program.bytes);
-      if (dev->dev.debug & AGX_DBG_VERIFY) {
-         struct agx3_g17p_graphics_program fresh;
-         if (!hk_m5_compute_program_generate(dev, &desc, &fresh) ||
-             fresh.length != program.length ||
-             memcmp(fresh.bytes, program.bytes, program.length)) {
-            mesa_loge("M5 cached compute launch differs from fresh composition");
+   uint32_t scratch_size = 0;
+   uint32_t tg_mem_B = 0;
+   bool cache_hit = false;
+
+   if (likely(cache_eligible &&
+              hk_cs_cache_lookup_promote(cmd, s, linked,
+                                         HK_M5_COMPUTE_LAUNCH_CACHE_KIND,
+                                         texture_pointers))) {
+      const bool same_np = cache->non_push_generation == np_gen;
+      if ((cache->root_ptr == root || cache->root_range_mask == 0) &&
+          (same_np || (!cache->has_non_fast_dma && cache->set_range_mask == 0 &&
+                       cache->buffer_range_mask == 0))) {
+         cache->non_push_generation = np_gen;
+         launch = cache->launch;
+         scratch_size = cache->m5_scratch_size;
+         tg_mem_B = cache->m5_tg_mem_B;
+         cache_hit = true;
+      } else if (same_np || !cache->has_non_fast_dma) {
+         const struct hk_m5_compute_loader *ml =
+            (const struct hk_m5_compute_loader *)cache->loader;
+         const uint64_t delta = root - cache->root_ptr;
+         const struct hk_descriptor_state *dstate = &cmd->state.cs.descriptors;
+         struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+         bool patch_ranges_ok = ml != NULL;
+         for (unsigned i = 0; patch_ranges_ok && i < cache->range_count; ++i) {
+            ranges[i] = cache->ranges[i];
+            if (cache->root_range_mask & BITFIELD64_BIT(i)) {
+               ranges[i].address += delta;
+            } else if (!same_np && (cache->set_range_mask & BITFIELD64_BIT(i))) {
+               const uint64_t set_base = dstate->root.sets[cache->set_ids[i]];
+               const uint32_t off_B = cache->set_offsets[i];
+               if (set_base > UINT64_MAX - off_B) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               const uint64_t addr =
+                  set_base ? set_base + off_B : AGX_ZERO_PAGE_ADDRESS;
+               if (addr & 3) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               ranges[i].address = addr;
+            } else if (!same_np &&
+                       (cache->buffer_range_mask & BITFIELD64_BIT(i))) {
+               struct hk_buffer_address buffer;
+               const int set =
+                  cache->set_ids[i] == HK_IOTO_LAUNCH_ROOT_SET
+                     ? -1
+                     : (int)cache->set_ids[i];
+               const uint32_t off_B = cache->set_offsets[i];
+               const uint64_t req_B =
+                  (uint64_t)off_B + 2u * (uint64_t)ranges[i].size_halfs;
+               const uint64_t avail_B =
+                  hk_g17p_dma_buffer_in(dstate, set,
+                                        cache->buf_desc_offsets[i], &buffer)
+                     ? ((uint64_t)buffer.size & ~UINT64_C(3))
+                     : 0;
+               if (avail_B < req_B || buffer.base_addr > UINT64_MAX - off_B) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               const uint64_t addr = buffer.base_addr + off_B;
+               if (addr & 3) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               ranges[i].address = addr;
+            }
+         }
+         if (likely(patch_ranges_ok &&
+                    hk_ioto_patch_plan_fits(&ml->plan, ranges))) {
+            uint64_t program_va = 0;
+            const uint8_t *program_bytes = NULL;
+            if (!hk_m5_loader_emit(cmd, ml, ranges, &program_va,
+                                   &program_bytes))
+               return;
+            cache->root_ptr = root;
+            cache->non_push_generation = np_gen;
+            cache->program_bytes = program_bytes;
+            cache->program_length = ml->length;
+            cache->launch.program_va = program_va;
+            memcpy(cache->ranges, ranges,
+                   cache->range_count * sizeof(ranges[0]));
+            launch = cache->launch;
+            scratch_size = cache->m5_scratch_size;
+            tg_mem_B = cache->m5_tg_mem_B;
+            cache_hit = true;
+         }
+      }
+   }
+
+   if (unlikely(!cache_hit)) {
+      struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+      size_t count = 0;
+      struct hk_g17p_compute_range_meta range_meta = {0};
+      const bool collected = internal
+         ? hk_g17p_internal_graphics_uniform_ranges(cmd, s, linked, root,
+                                                    texture_pointers, ranges,
+                                                    &count)
+         : hk_g17p_compute_uniform_ranges(dev->dev.chip, cmd, s, root,
+                                          texture_pointers, ranges, &count,
+                                          cache_eligible ? &range_meta : NULL);
+      if (!collected)
+         goto refused;
+      if (!internal && s->b.info.agx3_uniform_dma_count &&
+          !hk_m5_compute_uniform_dma_ranges_meta(
+             cmd, s, root, ranges, ARRAY_SIZE(ranges), &count,
+             cache_eligible ? &range_meta : NULL))
+         goto refused;
+      if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
+         if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
+            goto refused;
+         ranges[count++] = (struct agx3_ioto_uniform_range){
+            .start_halfs = HK_M5_RT_UNIFORM_BASE,
+            .size_halfs = HK_M5_RT_UNIFORM_HALFS,
+            .address = dev->m5_rt.as_table_uniform->va->addr,
+         };
+         hk_cmd_buffer_retain_bo(cmd, dev->m5_rt.as_table_uniform);
+      }
+      const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
+      scratch_size = MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+                          linked->b.agx3_spectpr_scratch_size);
+      tg_mem_B = s->b.info.local_size
+                    ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
+                    : 0;
+      struct agx3_g17p_graphics_program_desc desc = {
+         .program_va = dev->dev.shader_base + 0x10000,
+         .shader_va = shader_va,
+         .uniform_ranges = ranges,
+         .uniform_range_count = count,
+         .shader_binary_size = linked->b.size,
+         .nr_gprs = MAX2(linked->b.nr_gprs, s->b.info.nr_preamble_gprs),
+         /* The constant program's TPS frame is the launch's thread-invariant
+          * spill buffer (below), not the main program's per-thread frame. */
+         .scratch_size = scratch_size,
+         .compiler_d_valid = s->b.info.agx3_staging_known,
+         .compiler_d = MAX2((uint32_t)s->b.info.agx3_staging_halfs * 2,
+                            (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
+         .threadgroup_memory_size_B = tg_mem_B,
+      };
+      if (s->b.info.has_preamble) {
+         if (internal || !s->bo || !s->bo->va ||
+             !hk_shader_constant_program(s, &desc.constant_program))
+            goto refused;
+         desc.constant_program.force_external = true;
+         desc.constant_program.absolute_branch = true;
+         desc.constant_program.request_prelude =
+            s->b.info.agx3_preamble_uniform_inputs;
+         if (s->b.info.agx3_preamble_tps_inputs)
+            desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
+      }
+      hk_m5_compute_program_desc_set_device(dev, &desc);
+
+      struct agx3_g17p_native_compute_program_desc launch_desc = {
+         .shader_va = shader_va,
+      };
+      if (!agx3_cdm_direct_template_sources_compute(
+             s->b.info.uses_resource_info_query, s->b.info.uses_ray_traversal,
+             s->b.info.ray_traversal_depth_nonzero,
+             &launch_desc.launch_sources))
+         goto refused;
+      /* A constant program's TPS frame is the launch's thread-invariant spill
+       * buffer (word 1 bits 3..20): the loader publishes the CProg's inputs to
+       * TPS from half 8 and the CProg's RLDs read them back from that frame.
+       * With a zero-sized frame the RLDs never write their destinations. Native
+       * M5 launches of TPS-importing CProgs size it as the 16-byte-aligned
+       * input frame (32 B for 4 and 8 input halves, 48 B for 16 halves), which
+       * is agx3_cprog_inputs::storage_bytes; the CProg's own TPS spills share
+       * the frame, so cover preamble_scratch_size too. */
+      if (s->b.info.has_preamble) {
+         const unsigned cprog_frame =
+            ALIGN_POT(MAX2((unsigned)s->b.info.agx3_preamble_inputs.storage_bytes,
+                           s->b.info.preamble_scratch_size), 16);
+         launch_desc.launch_sources.ti_spill_bytes =
+            MAX2(launch_desc.launch_sources.ti_spill_bytes, cprog_frame);
+      }
+
+      const struct hk_m5_compute_loader *loader =
+         hk_m5_loader_get_ex(dev, linked, &desc, !internal ? s : NULL);
+      uint64_t program_va = 0;
+      const uint8_t *program_bytes = NULL;
+      uint16_t program_length = 0;
+      if (likely(loader && !(dev->dev.debug & AGX_DBG_VERIFY))) {
+         if (!hk_m5_loader_emit(cmd, loader, ranges, &program_va,
+                                &program_bytes))
+            return;
+         program_length = loader->length;
+      } else {
+         bool cmd_error = false;
+         if (!hk_m5_compute_program_emit_slow(
+                cmd, dev, s, internal, &desc, loader, ranges, count,
+                &program_va, &program_bytes, &program_length, &cmd_error)) {
+            if (cmd_error)
+               return;
             goto refused;
          }
       }
-   } else if (!hk_m5_compute_program_generate(dev, &desc, &program)) {
-      goto refused;
+      launch_desc.program_va = program_va;
+      if (!hk_m5_compute_launch_bind(dev, &launch_desc, &launch))
+         goto refused;
+
+      hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+      if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
+         hk_cmd_buffer_retain_bo(cmd, s->bo);
+
+      if (cache_eligible && loader && count <= HK_G17P_COMPUTE_MAX_RANGES) {
+         hk_cs_cache_prepare_insert(cmd, s, linked,
+                                    HK_M5_COMPUTE_LAUNCH_CACHE_KIND,
+                                    texture_pointers);
+         cache->valid = true;
+         cache->has_non_fast_dma = range_meta.has_non_fast_dma;
+         cache->kind = HK_M5_COMPUTE_LAUNCH_CACHE_KIND;
+         cache->range_count = (uint16_t)count;
+         cache->program_length = program_length;
+         cache->root_range_mask = range_meta.root_range_mask;
+         cache->push_range_mask = range_meta.push_range_mask;
+         cache->set_range_mask = range_meta.set_range_mask;
+         cache->buffer_range_mask = range_meta.buffer_range_mask;
+         cache->s = s;
+         cache->linked = linked;
+         cache->loader = loader;
+         cache->program_bytes = program_bytes;
+         cache->root_ptr = root;
+         cache->texture_pointers = texture_pointers;
+         cache->non_push_generation = np_gen;
+         cache->launch = launch;
+         cache->m5_shader_va = shader_va;
+         cache->m5_scratch_size = scratch_size;
+         cache->m5_tg_mem_B = tg_mem_B;
+         cache->m5_launch_sources = launch_desc.launch_sources;
+         memcpy(cache->ranges, ranges, count * sizeof(ranges[0]));
+         if (range_meta.set_range_mask || range_meta.buffer_range_mask) {
+            memcpy(cache->set_ids, range_meta.set_ids,
+                   count * sizeof(cache->set_ids[0]));
+            memcpy(cache->set_offsets, range_meta.set_offsets,
+                   count * sizeof(cache->set_offsets[0]));
+            if (range_meta.buffer_range_mask) {
+               memcpy(cache->buf_desc_offsets, range_meta.buf_desc_offsets,
+                      count * sizeof(cache->buf_desc_offsets[0]));
+            }
+         }
+         cmd->g17p_cs_cache_used = true;
+      }
    }
-   if (!agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
-                                                 s->b.info.uses_ray_traversal,
-                                                 s->b.info.ray_traversal_depth_nonzero,
-                                                 &launch_desc.launch_sources))
-      goto refused;
-   /* A constant program's TPS frame is the launch's thread-invariant spill
-    * buffer (word 1 bits 3..20): the loader publishes the CProg's inputs to
-    * TPS from half 8 and the CProg's RLDs read them back from that frame.
-    * With a zero-sized frame the RLDs never write their destinations. Native
-    * M5 launches of TPS-importing CProgs size it as the 16-byte-aligned input
-    * frame (32 B for 4 and 8 input halves, 48 B for 16 halves), which is
-    * agx3_cprog_inputs::storage_bytes; the CProg's own TPS spills share the
-    * frame, so cover preamble_scratch_size too. */
-   if (s->b.info.has_preamble) {
-      const unsigned cprog_frame =
-         ALIGN_POT(MAX2((unsigned)s->b.info.agx3_preamble_inputs.storage_bytes,
-                        s->b.info.preamble_scratch_size), 16);
-      launch_desc.launch_sources.ti_spill_bytes =
-         MAX2(launch_desc.launch_sources.ti_spill_bytes, cprog_frame);
-   }
-   if (!hk_m5_compute_launch_bind(dev, &launch_desc, &launch))
-      goto refused;
-   memcpy(reservation.map, program.bytes, program.length);
-   if (!hk_cmd_publish_ioto_program(cmd, &reservation, program.length))
-      return;
-   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
-   if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
-      hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    if (!cmd->m5_rt_capture) {
       const bool indirect_needs_flush =
@@ -5261,8 +5577,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
       }
       cmd->m5_rt_captured = true;
-      hk_m5_compute_resources(cs, desc.scratch_size, 0,
-                              desc.threadgroup_memory_size_B,
+      hk_m5_compute_resources(cs, scratch_size, 0, tg_mem_B,
                               local[0] * local[1] * local[2]);
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
       cs->stats.cmds++;
@@ -5299,13 +5614,13 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool overlap_trace_rays = is_trace_rays && !cs->rt_global_stack_bo;
    const bool overlap_meta =
       cmd->state.meta_overlap && !internal &&
-      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool app_dispatch =
       (!cmd->in_meta || cmd->state.as_build_recording ||
        cmd->state.meta_overlap) && !internal &&
       (cmd->state.meta_overlap || overlap_trace_rays || !is_trace_rays) &&
-      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool elide_prev =
       (app_dispatch && cs->app_dispatch_end &&
@@ -5384,8 +5699,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
    cs->overlap_precomp_end = overlap_meta ? cs->current : NULL;
-   hk_m5_compute_resources(cs, desc.scratch_size, 0,
-                           desc.threadgroup_memory_size_B,
+   hk_m5_compute_resources(cs, scratch_size, 0, tg_mem_B,
                            local[0] * local[1] * local[2]);
    cs->m5_native_rq |= s->b.info.uses_ray_traversal;
    if (hk_compute_launch_may_write_ro_shadow_buf(cmd, s, cmd->state.cs.shader))
@@ -6173,12 +6487,10 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           dev, s, linked, AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3, ranges,
           count, &desc))
       return false;
-   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
-   if (hk_ioto_compute_compute_base_groups(s, ranges, count, base_groups))
-      desc.base_groups = base_groups;
 
    const struct hk_g17p_loader *loader =
-      hk_g17p_loader_get_ex(dev, &linked->g17p_compute_templates, &desc, false);
+      hk_g17p_loader_get_ex(dev, &linked->g17p_compute_templates, &desc, false,
+                            s);
    if (!loader)
       return false;
 
@@ -10666,15 +10978,14 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
 }
 
 static bool
-hk_g17p_cs_loader_has_patch_conflict(const struct hk_g17p_loader *l,
-                                     uint64_t group_a_mask,
-                                     uint64_t group_b_mask,
-                                     uint64_t indep_mask)
+hk_ioto_patch_plan_has_conflict(const struct hk_ioto_patch_plan *plan,
+                                uint64_t group_a_mask, uint64_t group_b_mask,
+                                uint64_t indep_mask)
 {
-   if (!l->plan.shared)
+   if (!plan->shared)
       return false;
-   for (unsigned i = 0; i < l->plan.range_count; ++i) {
-      const unsigned leader = l->plan.leader[i];
+   for (unsigned i = 0; i < plan->range_count; ++i) {
+      const unsigned leader = plan->leader[i];
       if ((indep_mask & BITFIELD64_BIT(i)) && leader != i)
          return true;
       if ((indep_mask & BITFIELD64_BIT(leader)) && i != leader)
@@ -10687,6 +10998,16 @@ hk_g17p_cs_loader_has_patch_conflict(const struct hk_g17p_loader *l,
          return true;
    }
    return false;
+}
+
+static bool
+hk_g17p_cs_loader_has_patch_conflict(const struct hk_g17p_loader *l,
+                                     uint64_t group_a_mask,
+                                     uint64_t group_b_mask,
+                                     uint64_t indep_mask)
+{
+   return hk_ioto_patch_plan_has_conflict(&l->plan, group_a_mask, group_b_mask,
+                                          indep_mask);
 }
 
 static const struct hk_g17p_loader *
@@ -10705,7 +11026,7 @@ hk_g17p_cs_loader_for_fast(struct hk_device *dev, struct hk_shader *s,
              cache->ranges, cache->range_count, &ind_desc))
          return NULL;
       const struct hk_g17p_loader *ind = hk_g17p_loader_get_ex(
-         dev, &linked->g17p_compute_templates, &ind_desc, true);
+         dev, &linked->g17p_compute_templates, &ind_desc, true, NULL);
       if (!ind || ind->plan.shared || !ind->length ||
           ind->length > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
          return NULL;
@@ -10924,14 +11245,19 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
 
    struct hk_shader *selected = s;
-   struct hk_copy4_dispatch_cert copy4_cert = {.role = HK_COMPUTE_PAIR_NONE};
+   struct hk_copy4_dispatch_cert copy4_cert;
+   copy4_cert.role = HK_COMPUTE_PAIR_NONE;
    enum hk_compute_pair_alt_kind selected_alt_kind = HK_COMPUTE_PAIR_ALT_NONE;
-   uint64_t pack_loop_params[HK_PACK_LOOP_PARAM_COUNT] = {0};
+   uint64_t pack_loop_params[HK_PACK_LOOP_PARAM_COUNT];
+   bool pack_loop_params_init = false;
    uint64_t loop_bound = 0;
    bool has_im2col_push = false;
    uint32_t im2col_push_off = 0;
-   struct hk_im2col_push im2col_push = {0};
+   struct hk_im2col_push im2col_push;
    if (match_kernels && api && api->identity_copy4 && !api->compute_pair && !in_threads && !invocation_stat) {
+      memset(&copy4_cert, 0, sizeof(copy4_cert));
+      copy4_cert.role = HK_COMPUTE_PAIR_NONE;
+      memset(&im2col_push, 0, sizeof(im2col_push));
       selected = hk_select_identity_copy4(cmd, api, s, &grid, &copy4_cert, &loop_bound,
                                           &has_im2col_push, &im2col_push_off, &im2col_push);
       /* Record-time no-op self-copy elision: runs after
@@ -10954,6 +11280,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    } else if (match_kernels && api && api->depthwise_vec4 && api->compute_pair &&
               api->compute_pair->role == HK_COMPUTE_PAIR_DEPTHWISE &&
               !in_threads && !invocation_stat) {
+      memset(pack_loop_params, 0, sizeof(pack_loop_params));
+      pack_loop_params_init = true;
       selected = hk_select_depthwise_vec4(cmd, api, s, &grid, pack_loop_params, &loop_bound);
       if (selected == api->depthwise_vec4)
          selected_alt_kind = HK_COMPUTE_PAIR_ALT_DEPTHWISE_VEC4;
@@ -10964,6 +11292,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
               api->compute_pair &&
               api->compute_pair->role == HK_COMPUTE_PAIR_GEMM &&
               !in_threads && !invocation_stat) {
+      memset(pack_loop_params, 0, sizeof(pack_loop_params));
+      pack_loop_params_init = true;
       selected = hk_select_gemm_cmat(cmd, api, s, &grid, &selected_alt_kind,
                                      pack_loop_params, &loop_bound);
       local_size = agx_workgroup(selected->b.info.workgroup_size[0],
@@ -11206,10 +11536,14 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       match_kernels &&
       hk_compute_pair_fusion_chip(hk_cmd_buffer_device(cmd)->dev.chip);
    if (pair_chip && !in_threads && !invocation_stat && api && api->compute_pair &&
-       (selected == s || selected_alt_kind != HK_COMPUTE_PAIR_ALT_NONE))
+       (selected == s || selected_alt_kind != HK_COMPUTE_PAIR_ALT_NONE)) {
+      if (!pack_loop_params_init) {
+         memset(pack_loop_params, 0, sizeof(pack_loop_params));
+         pack_loop_params_init = true;
+      }
       hk_record_compute_pair(cmd, cs, api, selected, selected_alt_kind,
                              pack_loop_params, orig_groups, grid);
-   else if (pair_chip && !in_threads && !invocation_stat &&
+   } else if (pair_chip && !in_threads && !invocation_stat &&
             copy4_cert.role != HK_COMPUTE_PAIR_NONE)
       hk_record_copy4_pair(cmd, cs, api, selected, &copy4_cert, orig_groups,
                            grid);
@@ -11243,6 +11577,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
           grid.count[0] <= (uint32_t)INT32_MAX &&
           grid.count[1] <= (uint32_t)INT32_MAX &&
           grid.count[2] <= (uint32_t)INT32_MAX) {
+         if (!pack_loop_params_init) {
+            memset(pack_loop_params, 0, sizeof(pack_loop_params));
+            pack_loop_params_init = true;
+         }
          hk_pack_eval_effective_instrs_dispatch(
             &selected->pack_loop_bound, selected->b.info.stats.instrs,
             pack_loop_params, desc->root.push, sizeof(desc->root.push),
@@ -11285,13 +11623,20 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       cs->render_pack_compute_internal = true;
 
    /* Arm the native AGX3 steady-state direct-dispatch fast path when the
-    * launch landed through hk_dispatch_g17p_native() with an elidable weak
-    * trailing barrier and a valid g17p_cs_cache entry. */
+    * launch landed through hk_dispatch_g17p_native() or hk_dispatch_m5_native()
+    * with an elidable weak trailing barrier and a valid g17p_cs_cache entry. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
    fast->valid = false;
-   if (agx_chip_native_agx3(dev->dev.chip) &&
-       agx_dev_native_compute_preamble(&dev->dev) &&
+   const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
+   const bool native_fast_chip =
+      (is_m5 && !(dev->dev.debug & AGX_DBG_VERIFY)) ||
+      (agx_chip_native_agx3(dev->dev.chip) &&
+       agx_dev_native_compute_preamble(&dev->dev));
+   const uint8_t expect_cache_kind =
+      is_m5 ? HK_M5_COMPUTE_LAUNCH_CACHE_KIND
+            : (uint8_t)AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3;
+   if (native_fast_chip &&
        !cmd->in_meta && !cmd->m5_rt_capture && !agx_is_indirect(grid) &&
        !in_threads &&
        !invocation_stat &&
@@ -11309,25 +11654,26 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !cs->g18_dispatch_sealed &&
        cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
        cmd->g17p_cs_cache.linked == s->only_linked &&
-       cmd->g17p_cs_cache.kind == AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3 &&
+       cmd->g17p_cs_cache.kind == expect_cache_kind &&
        cmd->g17p_cs_cache.non_push_generation == desc->non_push_generation &&
        desc->push_dirty == 0) {
       struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
       struct hk_linked_shader *linked = s->only_linked;
-      const struct hk_g17p_loader *l =
-         (const struct hk_g17p_loader *)cache->loader;
+      const void *loader_ptr = cache->loader;
       uint8_t barrier_bytes[AGX3_CDM_BARRIER_SIZE];
       const struct agx3_cdm_barrier_info weak_info = {
          .chip = dev->dev.chip,
          .flags = 0,
          .wide_visibility = false,
+         .flush_memory = is_m5 && agx_cdm_ordering_memory_scope(&dev->dev),
       };
-      if (l && agx3_cdm_barrier_pack(&weak_info, barrier_bytes)) {
+      if (loader_ptr && agx3_cdm_barrier_pack(&weak_info, barrier_bytes)) {
          fast->api_shader = api;
          fast->s = s;
          fast->linked = linked;
          fast->cs = cs;
-         fast->loader = l;
+         fast->loader = loader_ptr;
+         fast->ioto_template_loader = NULL;
          fast->cs_chunk_gpu = cs->chunk.gpu;
          fast->expected_cs_current = cs->current;
          fast->sync_epoch = cmd->sync.epoch;
@@ -11342,6 +11688,13 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          fast->word1_base = cache->launch.launch_template.word1;
          memcpy(&fast->weak_barrier_word, barrier_bytes,
                 sizeof(fast->weak_barrier_word));
+         fast->m5_scratch_size = cache->m5_scratch_size;
+         fast->m5_tg_mem_B = cache->m5_tg_mem_B;
+         fast->m5_last_threads =
+            (uint32_t)local_size.x * local_size.y * local_size.z;
+         fast->is_m5 = is_m5;
+         fast->ioto_bytes_pending = false;
+         fast->buffer_range_repatch = false;
          fast->last_groups[0] = orig_groups[0];
          fast->last_groups[1] = orig_groups[1];
          fast->last_groups[2] = orig_groups[2];
@@ -11436,136 +11789,226 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          fast->ioto_length = 0;
          fast->last_push_va = 0;
 
-         const bool non_push_desc_safe =
+         const bool desc_image_safe =
             !cache->has_non_fast_dma &&
-            cache->buffer_range_mask == 0 &&
             !s->info.agx3_combined_sampler_valid &&
             !s->info.agx3_txf_texture_valid &&
             !s->info.agx3_storage_image_valid &&
             !s->info.agx3_sampled_storage_valid;
-         const uint64_t set_mask =
-            non_push_desc_safe ? cache->set_range_mask : 0;
-         const uint64_t push_mask = cache->push_range_mask;
-         const bool uses_root_uniform =
-            !s->b.info.agx3_root_uniform_usage_valid ||
-            s->b.info.agx3_main_uses_root_uniform ||
-            (s->b.info.has_preamble &&
-             s->b.info.agx3_preamble_uses_root_uniform);
-         bool non_push_overlaps_push = false;
-         const uint64_t push_lo_va =
-            cache->root_ptr + hk_root_descriptor_offset(push);
-         const uint64_t push_hi_va = push_lo_va + HK_MAX_PUSH_SIZE;
-         const uint64_t other_root_mask =
-            cache->root_range_mask & ~push_mask & ~BITFIELD64_BIT(0);
-         for (unsigned i = 0; other_root_mask && i < cache->range_count; ++i) {
-            if (!(other_root_mask & BITFIELD64_BIT(i)))
-               continue;
-            const uint64_t r_lo = cache->ranges[i].address;
-            const uint64_t r_hi = r_lo + 2u * (uint64_t)cache->ranges[i].size_halfs;
-            if (r_lo < push_hi_va && r_hi > push_lo_va) {
-               non_push_overlaps_push = true;
-               break;
-            }
-         }
-
-         const bool root_ptr_unused =
-            !uses_root_uniform &&
-            !(s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS);
-         const bool want_push =
-            root_ptr_unused && push_mask != 0 && !non_push_overlaps_push;
-         const bool want_sets_slice =
-            !late_lazy && root_ptr_unused && other_root_mask == 0 &&
-            non_push_desc_safe &&
-            (cache->root_range_mask & BITFIELD64_BIT(0)) != 0 &&
-            s->info.set_count > 0 && cache->ranges[0].address == cache->root_ptr;
-         const uint64_t root_non_push_mask =
-            non_push_desc_safe ? (cache->root_range_mask & ~push_mask) : 0;
-         const bool want_root_non_push =
-            want_push && non_push_desc_safe && !want_sets_slice &&
-            root_non_push_mask != 0;
-         const bool want_set_dma =
-            !late_lazy && non_push_desc_safe && set_mask != 0;
-
-         if (cache->range_count == 0 && non_push_desc_safe) {
+         if (is_m5) {
+            fast->root_patch_ready = true;
+            fast->desc_rebind_ready = desc_image_safe;
+            fast->buffer_range_repatch =
+               desc_image_safe && cache->buffer_range_mask != 0;
+         } else if (desc_image_safe && cache->buffer_range_mask != 0) {
+            fast->root_patch_ready = true;
             fast->desc_rebind_ready = true;
-         } else if (root_ptr_unused && other_root_mask == 0 && !want_push &&
-                    !want_sets_slice && !want_set_dma &&
-                    (!late_lazy || set_mask == 0)) {
-            fast->desc_rebind_ready = non_push_desc_safe;
-         } else if (want_push || want_sets_slice ||
-                    (root_ptr_unused && other_root_mask == 0 && want_set_dma)) {
-            const uint64_t root_group_mask =
-               want_sets_slice    ? BITFIELD64_BIT(0)
-               : want_root_non_push ? root_non_push_mask
-                                    : 0;
-            const struct hk_g17p_loader *pl = hk_g17p_cs_loader_for_fast(
-               dev, s, linked, cache, l, want_push ? push_mask : 0,
-               root_group_mask, want_set_dma ? set_mask : 0);
-            if (pl) {
-               uint32_t min_B = HK_MAX_PUSH_SIZE;
-               uint32_t max_B = 0;
-               bool push_ok = !want_push;
-               uint8_t push_rel_count = 0;
-               if (want_push) {
-                  const uint64_t push_base =
-                     cache->root_ptr + hk_root_descriptor_offset(push);
-                  push_ok = true;
-                  for (unsigned i = 0; i < cache->range_count; ++i) {
-                     if (!(push_mask & BITFIELD64_BIT(i)))
-                        continue;
-                     const uint64_t addr = cache->ranges[i].address;
-                     const uint32_t len_B = 2u * cache->ranges[i].size_halfs;
-                     if (addr < push_base ||
-                         addr - push_base > HK_MAX_PUSH_SIZE ||
-                         len_B >
-                            HK_MAX_PUSH_SIZE - (uint32_t)(addr - push_base)) {
-                        push_ok = false;
-                        break;
+            fast->buffer_range_repatch = true;
+         } else {
+            const struct hk_g17p_loader *l =
+               (const struct hk_g17p_loader *)loader_ptr;
+            const bool non_push_desc_safe =
+               desc_image_safe && cache->buffer_range_mask == 0;
+            const uint64_t set_mask =
+               non_push_desc_safe ? cache->set_range_mask : 0;
+            const uint64_t push_mask = cache->push_range_mask;
+            const bool uses_root_uniform =
+               !s->b.info.agx3_root_uniform_usage_valid ||
+               s->b.info.agx3_main_uses_root_uniform ||
+               (s->b.info.has_preamble &&
+                s->b.info.agx3_preamble_uses_root_uniform);
+            bool non_push_overlaps_push = false;
+            const uint64_t push_lo_va =
+               cache->root_ptr + hk_root_descriptor_offset(push);
+            const uint64_t push_hi_va = push_lo_va + HK_MAX_PUSH_SIZE;
+            const uint64_t other_root_mask =
+               cache->root_range_mask & ~push_mask & ~BITFIELD64_BIT(0);
+            for (unsigned i = 0; other_root_mask && i < cache->range_count; ++i) {
+               if (!(other_root_mask & BITFIELD64_BIT(i)))
+                  continue;
+               const uint64_t r_lo = cache->ranges[i].address;
+               const uint64_t r_hi =
+                  r_lo + 2u * (uint64_t)cache->ranges[i].size_halfs;
+               if (r_lo < push_hi_va && r_hi > push_lo_va) {
+                  non_push_overlaps_push = true;
+                  break;
+               }
+            }
+
+            const bool root_ptr_unused =
+               !uses_root_uniform &&
+               !(s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS);
+            const bool want_push =
+               root_ptr_unused && push_mask != 0 && !non_push_overlaps_push;
+            const bool want_sets_slice =
+               !late_lazy && root_ptr_unused && other_root_mask == 0 &&
+               non_push_desc_safe &&
+               (cache->root_range_mask & BITFIELD64_BIT(0)) != 0 &&
+               s->info.set_count > 0 &&
+               cache->ranges[0].address == cache->root_ptr;
+            const uint64_t root_non_push_mask =
+               non_push_desc_safe ? (cache->root_range_mask & ~push_mask) : 0;
+            const bool want_root_non_push =
+               want_push && non_push_desc_safe && !want_sets_slice &&
+               root_non_push_mask != 0;
+            const bool want_set_dma =
+               !late_lazy && non_push_desc_safe && set_mask != 0;
+
+            if (cache->range_count == 0 && non_push_desc_safe) {
+               fast->desc_rebind_ready = true;
+            } else if (root_ptr_unused && other_root_mask == 0 && !want_push &&
+                       !want_sets_slice && !want_set_dma &&
+                       (!late_lazy || set_mask == 0)) {
+               fast->desc_rebind_ready = non_push_desc_safe;
+            } else if (want_push || want_sets_slice ||
+                       (root_ptr_unused && other_root_mask == 0 &&
+                        want_set_dma)) {
+               const uint64_t root_group_mask =
+                  want_sets_slice      ? BITFIELD64_BIT(0)
+                  : want_root_non_push ? root_non_push_mask
+                                       : 0;
+               const struct hk_g17p_loader *pl = hk_g17p_cs_loader_for_fast(
+                  dev, s, linked, cache, l, want_push ? push_mask : 0,
+                  root_group_mask, want_set_dma ? set_mask : 0);
+               if (pl) {
+                  uint32_t min_B = HK_MAX_PUSH_SIZE;
+                  uint32_t max_B = 0;
+                  bool push_ok = !want_push;
+                  uint8_t push_rel_count = 0;
+                  if (want_push) {
+                     const uint64_t push_base =
+                        cache->root_ptr + hk_root_descriptor_offset(push);
+                     push_ok = true;
+                     for (unsigned i = 0; i < cache->range_count; ++i) {
+                        if (!(push_mask & BITFIELD64_BIT(i)))
+                           continue;
+                        const uint64_t addr = cache->ranges[i].address;
+                        const uint32_t len_B = 2u * cache->ranges[i].size_halfs;
+                        if (addr < push_base ||
+                            addr - push_base > HK_MAX_PUSH_SIZE ||
+                            len_B >
+                               HK_MAX_PUSH_SIZE - (uint32_t)(addr - push_base)) {
+                           push_ok = false;
+                           break;
+                        }
+                        const uint32_t rel_B = (uint32_t)(addr - push_base);
+                        min_B = MIN2(min_B, rel_B);
+                        max_B = MAX2(max_B, rel_B + len_B);
                      }
-                     const uint32_t rel_B = (uint32_t)(addr - push_base);
-                     min_B = MIN2(min_B, rel_B);
-                     max_B = MAX2(max_B, rel_B + len_B);
+                     if (push_ok && max_B > min_B) {
+                        for (unsigned r = 0; r < pl->plan.reloc_count; ++r) {
+                           const struct hk_ioto_patch_reloc *rel =
+                              &pl->plan.relocs[r];
+                           if (!(push_mask & BITFIELD64_BIT(rel->range)))
+                              continue;
+                           const uint32_t rel_B =
+                              (uint32_t)(cache->ranges[rel->range].address -
+                                         push_base);
+                           fast->ioto_relocs[push_rel_count++] =
+                              (struct hk_agx3_push_ioto_reloc){
+                                 .dest = {rel->dest[0], rel->dest[1]},
+                                 .delta = (rel_B - min_B) + rel->delta,
+                                 .offset = rel->offset,
+                                 .short_mask = rel->short_mask,
+                              };
+                        }
+                     }
+                     push_ok = push_ok && max_B > min_B && push_rel_count > 0;
                   }
-                  if (push_ok && max_B > min_B) {
+
+                  uint8_t root0_rel_count = 0;
+                  bool root0_ok = root_group_mask == 0;
+                  if (root_group_mask != 0) {
+                     root0_ok = true;
                      for (unsigned r = 0; r < pl->plan.reloc_count; ++r) {
                         const struct hk_ioto_patch_reloc *rel =
                            &pl->plan.relocs[r];
-                        if (!(push_mask & BITFIELD64_BIT(rel->range)))
+                        if (!(root_group_mask & BITFIELD64_BIT(rel->range)))
                            continue;
-                        const uint32_t rel_B =
-                           (uint32_t)(cache->ranges[rel->range].address -
-                                      push_base);
-                        fast->ioto_relocs[push_rel_count++] =
+                        const uint64_t addr = cache->ranges[rel->range].address;
+                        if (root0_rel_count >= ARRAY_SIZE(fast->root0_relocs) ||
+                            addr < cache->root_ptr ||
+                            addr - cache->root_ptr >
+                               sizeof(struct hk_root_descriptor_table)) {
+                           root0_ok = false;
+                           break;
+                        }
+                        const uint32_t rel_B = (uint32_t)(addr - cache->root_ptr);
+                        fast->root0_relocs[root0_rel_count++] =
                            (struct hk_agx3_push_ioto_reloc){
                               .dest = {rel->dest[0], rel->dest[1]},
-                              .delta = (rel_B - min_B) + rel->delta,
+                              .delta = rel_B + rel->delta,
                               .offset = rel->offset,
                               .short_mask = rel->short_mask,
                            };
                      }
+                     root0_ok = root0_ok && root0_rel_count > 0;
                   }
-                  push_ok = push_ok && max_B > min_B && push_rel_count > 0;
-               }
 
-               uint8_t root0_rel_count = 0;
-               bool root0_ok = root_group_mask == 0;
-               if (root_group_mask != 0) {
-                  root0_ok = true;
-                  for (unsigned r = 0; r < pl->plan.reloc_count; ++r) {
-                     const struct hk_ioto_patch_reloc *rel =
-                        &pl->plan.relocs[r];
-                     if (!(root_group_mask & BITFIELD64_BIT(rel->range)))
+                  uint8_t set_rel_count = 0;
+                  const bool set_ok =
+                     !want_set_dma ||
+                     hk_g17p_cs_collect_set_relocs(pl, cache, set_mask,
+                                                   fast->set_relocs,
+                                                   &set_rel_count);
+
+                  if (push_ok && (want_push || (root0_ok && set_ok))) {
+                     fast->ioto_template_loader = pl;
+                     fast->ioto_bytes_pending = true;
+                     fast->ioto_length = pl->length;
+                     if (want_push) {
+                        fast->push_min_B = (uint16_t)min_B;
+                        fast->push_size_B = (uint16_t)(max_B - min_B);
+                        fast->ioto_reloc_count = push_rel_count;
+                        fast->last_push_va =
+                           cache->root_ptr + hk_root_descriptor_offset(push) +
+                           min_B;
+                        fast->push_bypass_ready = true;
+                     }
+                     if (non_push_desc_safe && root0_ok && set_ok) {
+                        if (root_group_mask != 0) {
+                           fast->root0_reloc_count = root0_rel_count;
+                           if (want_sets_slice) {
+                              fast->sets_slice_size_B =
+                                 (uint16_t)(8u * (1u + s->info.set_count));
+                              fast->sets_slice_bypass = true;
+                           }
+                        }
+                        if (!late_lazy || set_mask == 0) {
+                           fast->set_reloc_count = set_rel_count;
+                           fast->desc_rebind_ready = true;
+                        }
+                     }
+                  }
+               }
+            }
+            fast->root_patch_ready = !fast->push_bypass_ready &&
+                                     !fast->sets_slice_bypass &&
+                                     !fast->desc_rebind_ready &&
+                                     cache->root_range_mask != 0;
+            if (!fast->push_bypass_ready && !fast->sets_slice_bypass &&
+                !fast->desc_rebind_ready &&
+                (fast->root_patch_ready || set_mask != 0) && l->length &&
+                l->length <= sizeof(fast->ioto_bytes)) {
+               const uint64_t root_mask = cache->root_range_mask;
+               const struct hk_g17p_loader *rl = hk_g17p_cs_loader_for_fast(
+                  dev, s, linked, cache, l, root_mask, 0, set_mask);
+               if (rl) {
+                  uint8_t rel_count = 0;
+                  bool rels_ok = true;
+                  for (unsigned r = 0; r < rl->plan.reloc_count; ++r) {
+                     const struct hk_ioto_patch_reloc *rel = &rl->plan.relocs[r];
+                     if (!(root_mask & BITFIELD64_BIT(rel->range)))
                         continue;
                      const uint64_t addr = cache->ranges[rel->range].address;
-                     if (root0_rel_count >= ARRAY_SIZE(fast->root0_relocs) ||
-                         addr < cache->root_ptr ||
+                     if (addr < cache->root_ptr ||
                          addr - cache->root_ptr >
                             sizeof(struct hk_root_descriptor_table)) {
-                        root0_ok = false;
+                        rels_ok = false;
                         break;
                      }
                      const uint32_t rel_B = (uint32_t)(addr - cache->root_ptr);
-                     fast->root0_relocs[root0_rel_count++] =
+                     fast->ioto_relocs[rel_count++] =
                         (struct hk_agx3_push_ioto_reloc){
                            .dest = {rel->dest[0], rel->dest[1]},
                            .delta = rel_B + rel->delta,
@@ -11573,96 +12016,21 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                            .short_mask = rel->short_mask,
                         };
                   }
-                  root0_ok = root0_ok && root0_rel_count > 0;
-               }
-
-               uint8_t set_rel_count = 0;
-               const bool set_ok =
-                  !want_set_dma ||
-                  hk_g17p_cs_collect_set_relocs(pl, cache, set_mask,
-                                                fast->set_relocs,
-                                                &set_rel_count);
-
-               if (push_ok && (want_push || (root0_ok && set_ok))) {
-                  memcpy(fast->ioto_bytes, pl->bytes, pl->length);
-                  hk_ioto_patch_plan_apply(&pl->plan, cache->ranges,
-                                           fast->ioto_bytes);
-                  fast->ioto_length = pl->length;
-                  if (want_push) {
-                     fast->push_min_B = (uint16_t)min_B;
-                     fast->push_size_B = (uint16_t)(max_B - min_B);
-                     fast->ioto_reloc_count = push_rel_count;
-                     fast->last_push_va =
-                        cache->root_ptr + hk_root_descriptor_offset(push) +
-                        min_B;
-                     fast->push_bypass_ready = true;
+                  uint8_t set_rel_count = 0;
+                  const bool sets_ok =
+                     !set_mask ||
+                     hk_g17p_cs_collect_set_relocs(rl, cache, set_mask,
+                                                   fast->set_relocs,
+                                                   &set_rel_count);
+                  if (rels_ok && (!root_mask || rel_count > 0) && sets_ok) {
+                     fast->ioto_template_loader = rl;
+                     fast->ioto_bytes_pending = true;
+                     fast->ioto_length = rl->length;
+                     fast->ioto_reloc_count = rel_count;
+                     fast->set_reloc_count = set_rel_count;
+                     fast->root_inline_ioto = true;
+                     fast->desc_rebind_ready = non_push_desc_safe;
                   }
-                  if (non_push_desc_safe && root0_ok && set_ok) {
-                     if (root_group_mask != 0) {
-                        fast->root0_reloc_count = root0_rel_count;
-                        if (want_sets_slice) {
-                           fast->sets_slice_size_B =
-                              (uint16_t)(8u * (1u + s->info.set_count));
-                           fast->sets_slice_bypass = true;
-                        }
-                     }
-                     if (!late_lazy || set_mask == 0) {
-                        fast->set_reloc_count = set_rel_count;
-                        fast->desc_rebind_ready = true;
-                     }
-                  }
-               }
-            }
-         }
-         fast->root_patch_ready = !fast->push_bypass_ready &&
-                                  !fast->sets_slice_bypass &&
-                                  !fast->desc_rebind_ready &&
-                                  cache->root_range_mask != 0;
-         if (!fast->push_bypass_ready && !fast->sets_slice_bypass &&
-             !fast->desc_rebind_ready &&
-             (fast->root_patch_ready || set_mask != 0) && l->length &&
-             l->length <= sizeof(fast->ioto_bytes)) {
-            const uint64_t root_mask = cache->root_range_mask;
-            const struct hk_g17p_loader *rl = hk_g17p_cs_loader_for_fast(
-               dev, s, linked, cache, l, root_mask, 0, set_mask);
-            if (rl) {
-               uint8_t rel_count = 0;
-               bool rels_ok = true;
-               for (unsigned r = 0; r < rl->plan.reloc_count; ++r) {
-                  const struct hk_ioto_patch_reloc *rel = &rl->plan.relocs[r];
-                  if (!(root_mask & BITFIELD64_BIT(rel->range)))
-                     continue;
-                  const uint64_t addr = cache->ranges[rel->range].address;
-                  if (addr < cache->root_ptr ||
-                      addr - cache->root_ptr >
-                         sizeof(struct hk_root_descriptor_table)) {
-                     rels_ok = false;
-                     break;
-                  }
-                  const uint32_t rel_B = (uint32_t)(addr - cache->root_ptr);
-                  fast->ioto_relocs[rel_count++] =
-                     (struct hk_agx3_push_ioto_reloc){
-                        .dest = {rel->dest[0], rel->dest[1]},
-                        .delta = rel_B + rel->delta,
-                        .offset = rel->offset,
-                        .short_mask = rel->short_mask,
-                     };
-               }
-               uint8_t set_rel_count = 0;
-               const bool sets_ok =
-                  !set_mask ||
-                  hk_g17p_cs_collect_set_relocs(rl, cache, set_mask,
-                                                fast->set_relocs,
-                                                &set_rel_count);
-               if (rels_ok && (!root_mask || rel_count > 0) && sets_ok) {
-                  memcpy(fast->ioto_bytes, rl->bytes, rl->length);
-                  hk_ioto_patch_plan_apply(&rl->plan, cache->ranges,
-                                           fast->ioto_bytes);
-                  fast->ioto_length = rl->length;
-                  fast->ioto_reloc_count = rel_count;
-                  fast->set_reloc_count = set_rel_count;
-                  fast->root_inline_ioto = true;
-                  fast->desc_rebind_ready = non_push_desc_safe;
                }
             }
          }
@@ -11929,6 +12297,27 @@ hk_agx3_apply_set_relocs(uint8_t *ioto_cpu,
    }
 }
 
+static inline bool
+hk_agx3_fast_materialize_ioto_bytes(struct hk_cmd_buffer *cmd,
+                                    struct hk_agx3_direct_dispatch_fast *fast)
+{
+   if (likely(!fast->ioto_bytes_pending))
+      return true;
+   const struct hk_g17p_loader *tl =
+      (const struct hk_g17p_loader *)fast->ioto_template_loader;
+   if (unlikely(!tl || !cmd->g17p_cs_cache.valid ||
+                cmd->g17p_cs_cache.s != fast->s ||
+                cmd->g17p_cs_cache.linked != fast->linked ||
+                tl->length != fast->ioto_length ||
+                !hk_ioto_patch_plan_fits(&tl->plan, cmd->g17p_cs_cache.ranges)))
+      return false;
+   memcpy(fast->ioto_bytes, tl->bytes, tl->length);
+   hk_ioto_patch_plan_apply(&tl->plan, cmd->g17p_cs_cache.ranges,
+                            fast->ioto_bytes);
+   fast->ioto_bytes_pending = false;
+   return true;
+}
+
 static ATTRIBUTE_NOINLINE bool
 hk_agx3_fast_direct_dispatch_repatch_root(
    struct hk_cmd_buffer *cmd, struct hk_agx3_direct_dispatch_fast *fast,
@@ -11956,6 +12345,8 @@ hk_agx3_fast_direct_dispatch_repatch_root(
       if (unlikely(!hk_agx3_check_predicted_compute_root_relocs(
                       cmd, fast->s, fast->ioto_relocs, fast->ioto_reloc_count,
                       0)))
+         return false;
+      if (unlikely(!hk_agx3_fast_materialize_ioto_bytes(cmd, fast)))
          return false;
 
       const uint64_t root_ptr =
@@ -12009,23 +12400,32 @@ hk_agx3_fast_direct_dispatch_repatch_root(
    if (fast->root_patch_ready && cmd->g17p_cs_cache.valid &&
        cmd->g17p_cs_cache.s == fast->s &&
        cmd->g17p_cs_cache.linked == fast->linked &&
-       (!non_push_changed || (!cmd->g17p_cs_cache.has_non_fast_dma &&
-                              cmd->g17p_cs_cache.buffer_range_mask == 0))) {
+       (!non_push_changed ||
+        (!cmd->g17p_cs_cache.has_non_fast_dma &&
+         (cmd->g17p_cs_cache.buffer_range_mask == 0 ||
+          fast->buffer_range_repatch)))) {
       struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
-      const struct hk_g17p_loader *l =
-         (const struct hk_g17p_loader *)cache->loader;
-      /* Validate set ranges, shared-leader independence, short relocations, and
-       * Ioto space before uploading a new compute root so a decline cannot
-       * leave committed root uploads behind. */
+      const struct hk_g17p_loader *gl =
+         fast->is_m5 ? NULL : (const struct hk_g17p_loader *)cache->loader;
+      const struct hk_m5_compute_loader *ml =
+         fast->is_m5 ? (const struct hk_m5_compute_loader *)cache->loader
+                     : NULL;
+      const struct hk_ioto_patch_plan *plan =
+         fast->is_m5 ? (ml ? &ml->plan : NULL) : (gl ? &gl->plan : NULL);
+      const uint32_t loader_len =
+         fast->is_m5 ? (ml ? ml->length : 0) : (gl ? gl->length : 0);
+      /* Validate set/buffer ranges, shared-leader independence, short
+       * relocations, and Ioto space before uploading a new compute root so a
+       * decline cannot leave committed root uploads behind. */
       struct hk_ioto_arena *arena = &cmd->ioto;
       const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
-      if (unlikely(!l || !l->length || !arena->map ||
+      if (unlikely(!plan || !loader_len || !arena->map ||
                    arena->cursor > arena->capacity ||
                    arena->cursor > UINT32_MAX - mask))
          return false;
       const uint32_t ioto_off = (arena->cursor + mask) & ~mask;
       if (unlikely(ioto_off > arena->capacity ||
-                   l->length > arena->capacity - ioto_off))
+                   loader_len > arena->capacity - ioto_off))
          return false;
 
       struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
@@ -12041,14 +12441,53 @@ hk_agx3_fast_direct_dispatch_repatch_root(
             if (unlikely(addr & 3))
                return false;
             ranges[i].address = addr;
+         } else if (non_push_changed &&
+                    (cache->buffer_range_mask & BITFIELD64_BIT(i))) {
+            struct hk_buffer_address buffer;
+            const int set =
+               cache->set_ids[i] == HK_IOTO_LAUNCH_ROOT_SET
+                  ? -1
+                  : (int)cache->set_ids[i];
+            const uint32_t off_B = cache->set_offsets[i];
+            const uint64_t req_B =
+               (uint64_t)off_B + 2u * (uint64_t)ranges[i].size_halfs;
+            if (unlikely(!hk_g17p_dma_buffer_in(desc, set,
+                                                cache->buf_desc_offsets[i],
+                                                &buffer)))
+               return false;
+            const uint64_t avail_B =
+               fast->is_m5 ? ((uint64_t)buffer.size & ~UINT64_C(3))
+                           : ALIGN_POT((uint64_t)buffer.size, 4);
+            if (unlikely(avail_B < req_B ||
+                         buffer.base_addr > UINT64_MAX - off_B))
+               return false;
+            const uint64_t addr = buffer.base_addr + off_B;
+            if (unlikely(addr & 3))
+               return false;
+            ranges[i].address = addr;
          }
       }
-      if (unlikely(hk_g17p_cs_loader_has_patch_conflict(
-                      l, cache->root_range_mask, 0,
-                      non_push_changed ? cache->set_range_mask : 0)))
-         return false;
+      const uint64_t indep_mask =
+         non_push_changed ? (cache->set_range_mask | cache->buffer_range_mask)
+                          : 0;
+      if (unlikely(plan->shared)) {
+         for (unsigned i = 0; i < plan->range_count; ++i) {
+            const unsigned l = plan->leader[i];
+            if (l == i)
+               continue;
+            const bool i_root =
+               (cache->root_range_mask & BITFIELD64_BIT(i)) != 0;
+            const bool l_root =
+               (cache->root_range_mask & BITFIELD64_BIT(l)) != 0;
+            if (i_root != l_root)
+               return false;
+            if (ranges[i].address - plan->address[i] !=
+                ranges[l].address - plan->address[l])
+               return false;
+         }
+      }
       if (unlikely(!hk_agx3_check_predicted_compute_root_short_plan(
-                      cmd, fast->s, &l->plan, ranges, cache->root_range_mask,
+                      cmd, fast->s, plan, ranges, cache->root_range_mask,
                       cache->root_ptr)))
          return false;
 
@@ -12056,24 +12495,33 @@ hk_agx3_fast_direct_dispatch_repatch_root(
          hk_cmd_buffer_upload_compute_root(cmd, fast->s);
       if (unlikely(!root_ptr))
          return false;
-      if (root_ptr != cache->root_ptr ||
-          (non_push_changed && cache->set_range_mask != 0)) {
+      if (root_ptr != cache->root_ptr || indep_mask != 0) {
          const uint64_t delta = root_ptr - cache->root_ptr;
          for (unsigned i = 0; i < cache->range_count; ++i) {
             if (cache->root_range_mask & BITFIELD64_BIT(i))
                ranges[i].address += delta;
          }
-         if (unlikely(!hk_ioto_patch_plan_fits(&l->plan, ranges)))
+         if (unlikely(!hk_ioto_patch_plan_fits(plan, ranges)))
             return false;
          uint64_t prog_va = 0;
-         struct hk_g17p_compute_program_ref ref;
-         if (unlikely(!hk_g17p_loader_emit(cmd, l, ranges, &prog_va, &ref)))
-            return false;
+         if (fast->is_m5) {
+            const uint8_t *prog_bytes = NULL;
+            if (unlikely(!hk_m5_loader_emit(cmd, ml, ranges, &prog_va,
+                                            &prog_bytes)))
+               return false;
+            cache->program_bytes = prog_bytes;
+            cache->program_length = ml->length;
+            cache->launch.program_va = prog_va;
+         } else {
+            struct hk_g17p_compute_program_ref ref;
+            if (unlikely(!hk_g17p_loader_emit(cmd, gl, ranges, &prog_va, &ref)))
+               return false;
+            cache->program_bytes = ref.bytes;
+            cache->program_length = ref.length;
+            cache->launch = ref.launch;
+         }
          cache->root_ptr = root_ptr;
          cache->non_push_generation = desc->non_push_generation;
-         cache->program_bytes = ref.bytes;
-         cache->program_length = ref.length;
-         cache->launch = ref.launch;
          memcpy(cache->ranges, ranges, cache->range_count * sizeof(ranges[0]));
          fast->last_root_ptr = root_ptr;
          fast->last_root_cpu = desc->uploaded_root.cpu;
@@ -12132,6 +12580,8 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
       if (unlikely(need_set_dma &&
                    !hk_agx3_check_set_relocs(fast->set_relocs,
                                              fast->set_reloc_count, desc)))
+         return false;
+      if (unlikely(!hk_agx3_fast_materialize_ioto_bytes(cmd, fast)))
          return false;
 
       const bool push_from_full_root =
@@ -12421,6 +12871,10 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
             local_size[2] = reshaped[2];
          }
       }
+      if (unlikely(fast->is_m5 && cs->m5_native_rq &&
+                   (uint32_t)local_size[0] * local_size[1] * local_size[2] >
+                      cs->m5_max_workgroup_threads))
+         return false;
    }
 
    const bool desc_changed =
@@ -12449,6 +12903,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          const uint32_t ioto_off = (arena->cursor + mask) & ~mask;
          if (unlikely(ioto_off > arena->capacity ||
                       ioto_len > arena->capacity - ioto_off))
+            return false;
+         if (unlikely(!hk_agx3_fast_materialize_ioto_bytes(cmd, fast)))
             return false;
 
          const uint32_t up_off = align(up->offset, 4);
@@ -12584,7 +13040,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                                local_size[2] != fast->launch_local[2],
             .split_local = fast->s->b.info.launch_size[0] != 0,
             .in_threads = false,
-            .g15_hal200_launch = true,
+            .g15_hal200_launch = !fast->is_m5,
          },
       };
       hk_cmd_lazy_twin_site_init_border(cmd, &site, &cmd->state.cs.descriptors,
@@ -12609,6 +13065,15 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       fast->last_local[0] = local_size[0];
       fast->last_local[1] = local_size[1];
       fast->last_local[2] = local_size[2];
+      if (unlikely(fast->is_m5)) {
+         const uint32_t cur_threads =
+            (uint32_t)local_size[0] * local_size[1] * local_size[2];
+         if (unlikely(cur_threads != fast->m5_last_threads)) {
+            hk_m5_compute_resources(cs, fast->m5_scratch_size, 0,
+                                    fast->m5_tg_mem_B, cur_threads);
+            fast->m5_last_threads = cur_threads;
+         }
+      }
    }
 
    const uint64_t threads =
