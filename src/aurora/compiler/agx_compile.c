@@ -39137,7 +39137,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       (nir->info.stage == MESA_SHADER_FRAGMENT ||
        nir->info.stage == MESA_SHADER_COMPUTE) &&
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
-      agx_nir_has_hoist_before_loops_candidate(nir);
+      agx_nir_has_hoist_before_loops_candidate(nir) && false;
 
    if (!try_hoist_loops) {
       return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
