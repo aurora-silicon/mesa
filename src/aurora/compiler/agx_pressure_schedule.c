@@ -208,6 +208,9 @@ struct sched_dag_state {
    unsigned tile_bank;
    unsigned tile_reserved;
    bool allow_drain;
+
+   /* Pressure checks for the last successful strict schedule. */
+   signed ra_after, growth;
 };
 
 enum sched_mem_space {
@@ -5249,6 +5252,9 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             ctx, order, n, live_end, size16, scratch, live_bytes);
          if (ra_after > ra_before + slack || (cap > 0 && ra_after > cap))
             return false;
+
+         dag_state->ra_after = ra_after;
+         dag_state->growth = MAX2(after - before, ra_after - ra_before);
       } else if (cap > 0 && live_past_end + after > cap) {
          return false;
       }
@@ -6220,6 +6226,8 @@ ilp_schedule_agx3_frag_dense_sample_block(
    struct sched_dag_state *dag_state)
 {
    const bool allow_drain = dag_state->allow_drain;
+   const unsigned prev_min = ctx->subpeak_min_cap;
+   ctx->subpeak_min_cap = 0;
    const unsigned raw_cap = ilp_dense_sample_cap_val(ctx);
    if (!dense_ra_sizes || raw_cap == 0 ||
        frag_max <= 4 || file_budget <= 4 ||
@@ -6232,8 +6240,11 @@ ilp_schedule_agx3_frag_dense_sample_block(
       ilp_block_ra_demand(ctx, block, dense_ra_sizes, memctx);
    if (ra_peak <= 0 || dense_cap <= 0)
       return false;
-   if (skip_above_cap && dense_cap < max_dense_cap && ra_peak > dense_cap)
+   if (skip_above_cap && dense_cap < max_dense_cap && ra_peak > dense_cap) {
+      /* Every tighter sub-peak cap will skip this block too. */
+      ctx->subpeak_min_cap = prev_min;
       return false;
+   }
 
    signed cap = dense_cap;
    signed sample_growth = 0;
@@ -6292,6 +6303,7 @@ ilp_schedule_agx3_frag_dense_sample_block(
                16 * alu_latency, sample_growth, cap, dense_ra_sizes, false,
                true, fwd_caps[fi], sample_windows[w], false, false, true, false,
                false, true, false, false, false, true, false, dag_state);
+            const bool first = scheduled && w == 0;
             if (!scheduled && allow_drain) {
                scheduled = ilp_schedule_block_drain(
                   ctx, block, memctx, native_uniforms, alu_latency,
@@ -6307,6 +6319,21 @@ ilp_schedule_agx3_frag_dense_sample_block(
                   true, fwd_caps[fi], sample_windows[w], false, false, true,
                   false, false, false, false, false, false, true, false,
                   dag_state);
+            }
+
+            /* At the first forward limit the order is independent of
+             * dense_cap. Invert the final pressure checks to find the
+             * caps accepting the same order on every block. A plain
+             * trial can only predict the first window (no drain). In a
+             * descending sub-peak search, earlier rejected windows stay
+             * rejected as both the growth and RA limits tighten.
+             */
+            if (scheduled && prev_min && fi == 0 && (first || skip_above_cap)) {
+               const signed min_cap =
+                  MAX2(dag_state->ra_after,
+                       MAX2(peak, ra_peak) + MAX2(1, dag_state->growth));
+               if (min_cap <= max_dense_cap)
+                  ctx->subpeak_min_cap = MAX2(prev_min, (unsigned)min_cap);
             }
          }
       }
@@ -6358,6 +6385,7 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
 {
    const unsigned alu_latency = AGX_ILP_ALU_LATENCY;
 
+   ctx->subpeak_min_cap = 0;
    if (!live_sets_valid)
       agx_compute_liveness(ctx);
    void *memctx = ralloc_context(ctx);
@@ -6424,6 +6452,7 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
       (ctx->stage == MESA_SHADER_FRAGMENT ||
        ctx->stage == MESA_SHADER_VERTEX) &&
       is_agx3;
+   bool array_sample = false;
    bool agx3_gfx_dense_trial = false;
    if (agx3_gfx_dense_stage &&
        ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut &&
@@ -6435,6 +6464,9 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
             total_samples++;
          else if (I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
             total_dev_loads++;
+         else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                  I->dim == AGX_DIM_2D_ARRAY)
+            array_sample = true;
       }
       agx3_gfx_dense_trial = total_samples >= 2 || total_dev_loads >= 4;
    }
@@ -6963,6 +6995,14 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
          }
       }
    }
+
+   /* A sub-peak trial can relocate register-descriptor array samples
+    * that an ordinary dense trial cannot. Start with the full cap range
+    * only when the sample classification is the same.
+    */
+   if (agx3_gfx_dense_trial && agx3b_fragment_ilp &&
+       (!array_sample || agx3b_frag_dense_subpeak))
+      ctx->subpeak_min_cap = 1;
 
    agx_foreach_block(ctx, block) {
       if (block->index >= nr_blocks)
@@ -8103,6 +8143,13 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
             samples >= AGX_ILP_FS_MIN_SAMPLES &&
             gfx_device_loads >= 4 &&
             ilp_block_has_chained_loads(ctx, block, memctx, true);
+         /* Only the fixed-granule load path ignores the dense cap.
+          * Check before the cap-dependent load eligibility test.
+          */
+         if (agx3b_fragment_ilp && gfx_device_loads >= 2 &&
+             (!agx3b_has_step_cap || agx3b_frag_spilling || gfx_fs_chained))
+            ctx->subpeak_min_cap = 0;
+
          const bool flat_vertex_chained =
             flat_vertex && gfx_device_loads >= 2 &&
             ilp_block_has_chained_loads(ctx, block, memctx, samples > 0);
@@ -9055,6 +9102,8 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
             }
          } else if (agx3b_fragment && !agx3b_wait_pix_interlock &&
                     !ilp_block_has_discard_or_zs(block)) {
+            /* Loop and non-dense sample recovery have their own caps. */
+            ctx->subpeak_min_cap = 0;
             const signed ra_peak =
                ra_size16 ? ilp_block_ra_demand(ctx, block, ra_size16, memctx) : 0;
             const bool agx3b_subpeak_mode =
