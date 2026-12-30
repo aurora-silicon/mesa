@@ -1621,9 +1621,29 @@ test_ioto_arena_deferred_clean_and_bucketed_spans(void)
    printf("PASS test_ioto_arena_deferred_clean_and_bucketed_spans\n");
 }
 
+static void
+test_stream_root_sizes(void)
+{
+   const enum agx_chip linkable[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(linkable); ++i) {
+      assert(hk_cs_root_size(linkable[i], true) == 16384);
+      assert(hk_cs_root_size(linkable[i], false) == 32768);
+   }
+
+   assert(hk_cs_root_size(AGX_CHIP_G18G, true) == 32768);
+   assert(hk_cs_root_size(AGX_CHIP_UNKNOWN, true) == HK_CS_ROOT_SIZE);
+   assert(hk_cs_root_size(AGX_CHIP_UNKNOWN, false) == HK_CS_ROOT_SIZE);
+}
+
 int
 main(void)
 {
+   test_stream_root_sizes();
    test_rt_launch_slot_read_ahead();
    test_retired_and_burned_bo_bounds();
    test_retired_vdm_span_bounds();
