@@ -151,16 +151,17 @@ struct hk_sampler_heap {
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
- * from progressively grown chunks. A chunk lives while anything allocated
- * from it does (or until the next slow-path sweep after its last user drops
- * its reference). Identical immutable uploads are deduplicated via dedup_ht. */
+ * from progressively grown chunks. All hash shards share one allocator.
+ * Refills gradually reclaim chunks after their last user drops its reference.
+ * USC pressure triggers a full sweep before allocation can fail. */
 struct hk_code_heap {
    simple_mtx_t lock;
+   simple_mtx_t refill_lock;
    struct agx_bo *chunk;
    uint32_t offset;
    uint32_t next_chunk_size;
    uint32_t max_chunk_size;
-   struct hash_table *dedup_ht;
+   struct hk_code_dedup *dedup;
    struct hash_table *dedup_bo_ht;
    struct list_head dedup_bos;
 };
