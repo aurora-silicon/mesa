@@ -21452,7 +21452,14 @@ agx_batch_note_draw_prims(struct agx_batch *batch,
    if (batch->prims_unknown)
       return;
 
-   if (info->primitive_restart ||
+   /* Restart indices can only reduce the number of complete triangle
+    * lists. Bound the count without reading the index buffer. Leave other
+    * topologies and counts outside the small direct-draw case conservative.
+    */
+   if ((info->primitive_restart &&
+        (info->mode != MESA_PRIM_TRIANGLES || !info->index_size ||
+         draw->count < 3 ||
+         draw->count > 3 * AGX_NO_OVERFLOW_PRIMITIVES + 2)) ||
        info->instance_count > AGX_NO_OVERFLOW_PRIMITIVES) {
       batch->prims_unknown = true;
       return;
