@@ -25637,7 +25637,28 @@ agx_schedule_before_hoist(agx_context *ctx)
    }
 }
 
-const struct agx_sched_snapshot *
+/* A failed sampled-compute limit can be shared only for the same
+ * post-schedule hoist. Follow exactly the transition taken on RA failure,
+ * including levels the allocator skipped and the reset of the dense hint.
+ */
+bool
+agx_follow_sampled_retry(const struct agx_sched_snapshot *sched,
+                         unsigned hoist_window, unsigned hoist_ra_cap,
+                         struct agx_sched_params *params)
+{
+   if (!sched || sched->retry_level <= params->sampled_cap_level ||
+       sched->retry_level > AGX_SAMPLED_CAP_OFF ||
+       sched->retry_window != hoist_window ||
+       sched->retry_ra_cap != hoist_ra_cap)
+      return false;
+
+   assert(agx_sched_params_equal(&sched->params, params));
+   params->sampled_cap_level = sched->retry_level;
+   params->dense_sample_cap = 0;
+   return true;
+}
+
+struct agx_sched_snapshot *
 agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params)
 {
@@ -25681,6 +25702,7 @@ agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
 
    ralloc_steal(snap->ctx, slot->ctx);
    slot->params = *params;
+   slot->retry_level = 0;
    slot->out = *ctx->out;
    slot->key = *ctx->key;
 }
@@ -25915,7 +25937,19 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       snap && !impl->function->is_preamble && !key->is_helper &&
       !(agx_compiler_debug & AGX_DBG_SHADERS);
 
-   const struct agx_sched_params sched_params = agx_make_sched_params(
+   /* Pack thresholds only reject uncapped allocations. Exclude trials
+    * that transform the scheduled program or change spill reservations.
+    */
+   const bool reuse_spill_rejection =
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      sampled_cap_level < AGX_SAMPLED_CAP_OFF &&
+      can_use_snap && snap->keep_schedules && !ra_budget_cut &&
+      !force_spill_pcopy_prefix && !occupancy_remat_cap && !m5_rt_budget &&
+      !frag_register_budget && !m5_load_width_target &&
+      !(pack_gate && (pack_gate->split_image_writes || pack_gate->ray_trial ||
+                      pack_gate->subpeak_base));
+
+   struct agx_sched_params sched_params = agx_make_sched_params(
       nir->info.stage, ra_budget_cut, sampled_cap_level, m5_rt_budget,
       frag_register_budget, vs_split ? 0 : occupancy_remat_cap,
       !vs_split && compute_split_remat, sample_sched_mode,
@@ -25927,6 +25961,13 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (can_use_snap && snap->ctx) {
       const struct agx_sched_snapshot *sched =
          agx_find_sched_snapshot(snap, &sched_params);
+      while (reuse_spill_rejection &&
+             agx_follow_sampled_retry(sched, m5_hoist_window, m5_hoist_ra_cap,
+                                      &sched_params)) {
+         sampled_cap_level = sched_params.sampled_cap_level;
+         m5_dense_sample_cap = 0;
+         sched = agx_find_sched_snapshot(snap, &sched_params);
+      }
       *out = sched ? sched->out : snap->out;
       *key = sched ? sched->key : snap->key;
       ctx =
@@ -26712,6 +26753,15 @@ after_schedule:
       if (ctx->sampled_cap_applied) {
          assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
          const unsigned next_level = ctx->sampled_cap_applied_level + 1;
+         if (reuse_spill_rejection && ctx->sampled_cap_spill_rejected) {
+            struct agx_sched_snapshot *sched =
+               agx_find_sched_snapshot(snap, &sched_params);
+            if (sched) {
+               sched->retry_level = next_level;
+               sched->retry_window = m5_hoist_window;
+               sched->retry_ra_cap = m5_hoist_ra_cap;
+            }
+         }
          ralloc_free(ctx);
          binary->size = initial_binary_size;
          *out = initial_out;

@@ -1214,6 +1214,8 @@ typedef struct {
     * max_possible_regs on this attempt, with the level it applied. */
    bool sampled_cap_applied;
    bool sampled_cap_fast_reject;
+   /* A deterministic spill rejection, distinct from allocation failure. */
+   bool sampled_cap_spill_rejected;
    unsigned sampled_cap_applied_level;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
@@ -2602,6 +2604,8 @@ struct agx_sched_params {
 
 struct agx_sched_snapshot {
    struct agx_sched_params params;
+   /* Zero means no known spill rejection for this schedule. */
+   unsigned retry_level, retry_window, retry_ra_cap;
    agx_context *ctx;
    struct agx_shader_info out;
    struct agx_shader_key key;
@@ -2639,7 +2643,10 @@ struct agx_sched_params agx_make_sched_params(
    bool early_vertex_outputs);
 bool agx_sched_params_equal(const struct agx_sched_params *a,
                             const struct agx_sched_params *b);
-const struct agx_sched_snapshot *
+bool agx_follow_sampled_retry(const struct agx_sched_snapshot *sched,
+                              unsigned hoist_window, unsigned hoist_ra_cap,
+                              struct agx_sched_params *params);
+struct agx_sched_snapshot *
 agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params);
 void agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,

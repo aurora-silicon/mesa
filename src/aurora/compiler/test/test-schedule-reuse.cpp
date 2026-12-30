@@ -328,6 +328,57 @@ TEST_F(ScheduleReuse, GraphicsDenseTrialHoistZeroDoesNotCollide)
    EXPECT_TRUE(agx_sched_params_equal(&cs_hw128, &cs_hw0));
 }
 
+TEST_F(ScheduleReuse, SampledRetryFollowsOnlyTheRejectedAllocation)
+{
+   agx_context *ctx = build(MESA_SHADER_COMPUTE, isas[3]);
+   struct agx_pre_ilp_snapshot snap = {};
+   snap.ctx = agx_clone_pre_ilp_ctx(ctx, ctx->nir, NULL, NULL);
+   ASSERT_NE(snap.ctx, nullptr);
+   snap.keep_schedules = true;
+   snap.sched =
+      rzalloc_array(snap.ctx, struct agx_sched_snapshot, AGX_SCHED_SNAPSHOTS);
+
+   struct agx_sched_params p = agx_make_sched_params(
+      MESA_SHADER_COMPUTE, 0, AGX_SAMPLED_CAP_DENSE, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 104, 64, false);
+   EXPECT_FALSE(agx_follow_sampled_retry(nullptr, 64, 96, &p));
+   agx_save_sched_snapshot(&snap, &p, ctx, ctx->nir);
+   auto *hit = agx_find_sched_snapshot(&snap, &p);
+   ASSERT_NE(hit, nullptr);
+   EXPECT_FALSE(agx_follow_sampled_retry(hit, 64, 96, &p));
+
+   /* The allocator applied TIGHT on the first try, so retry at LOOSE. */
+   hit->retry_level = AGX_SAMPLED_CAP_LOOSE;
+   hit->retry_window = 64;
+   hit->retry_ra_cap = 96;
+   EXPECT_FALSE(agx_follow_sampled_retry(hit, 0, 96, &p));
+   EXPECT_FALSE(agx_follow_sampled_retry(hit, 64, 0, &p));
+   EXPECT_EQ(p.sampled_cap_level, AGX_SAMPLED_CAP_DENSE);
+   EXPECT_EQ(p.dense_sample_cap, 104u);
+   EXPECT_TRUE(agx_follow_sampled_retry(hit, 64, 96, &p));
+   EXPECT_FALSE(agx_follow_sampled_retry(hit, 64, 96, &p));
+   EXPECT_EQ(p.sampled_cap_level, AGX_SAMPLED_CAP_LOOSE);
+   EXPECT_EQ(p.dense_sample_cap, 0u);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p), nullptr);
+
+   agx_save_sched_snapshot(&snap, &p, ctx, ctx->nir);
+   auto *next = agx_find_sched_snapshot(&snap, &p);
+   ASSERT_NE(next, nullptr);
+   next->retry_level = AGX_SAMPLED_CAP_OFF;
+   EXPECT_TRUE(agx_follow_sampled_retry(next, 0, 0, &p));
+   EXPECT_EQ(p.sampled_cap_level, AGX_SAMPLED_CAP_OFF);
+
+   /* The first eviction replaces slot 1. Its rejection must not survive. */
+   for (unsigned i = 2; i <= AGX_SCHED_SNAPSHOTS; ++i) {
+      p.dense_sample_cap = i * 8;
+      agx_save_sched_snapshot(&snap, &p, ctx, ctx->nir);
+   }
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p), next);
+   EXPECT_EQ(next->retry_level, 0u);
+   EXPECT_EQ(hit->retry_level, AGX_SAMPLED_CAP_LOOSE);
+   ralloc_free(snap.ctx);
+}
+
 TEST_F(ScheduleReuse, NormalizedSchedParamsPreserveValidReuse)
 {
    /* ra_budget_cut is only tested as a boolean before RA. */

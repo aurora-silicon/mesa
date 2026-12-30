@@ -6176,12 +6176,15 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
             if (excessive)
                break;
          }
+         const bool have_loop_depth = loop_depth != NULL;
          free(loop_depth);
          if (excessive ||
              scalar_spills > AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS ||
              scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS ||
              weighted_spill_ops >
                 weighted_samples * AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE) {
+            /* An allocation failure can change the loop weights. */
+            ctx->sampled_cap_spill_rejected = have_loop_depth;
             ctx->ra_failed = true;
             return;
          }

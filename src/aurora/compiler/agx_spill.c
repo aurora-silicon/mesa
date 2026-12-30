@@ -6911,6 +6911,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       min_algorithm(&sctx);
       if (sctx.aborted) {
          ralloc_free(memctx);
+         ctx->sampled_cap_spill_rejected = ctx->sampled_cap_applied;
          ctx->ra_failed = true;
          return;
       }
