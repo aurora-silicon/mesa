@@ -24829,6 +24829,8 @@ struct agx_pack_gate {
    unsigned cur_fills;
    unsigned cur_scratch;
    unsigned max_gprs;
+   /* Return whether the schedule passes the gate, without packing a binary. */
+   bool probe_only;
    bool require_zero_spills;
    bool require_no_more_spills;
    bool require_no_more_total_spills;
@@ -26721,6 +26723,12 @@ after_schedule:
       binary->size = initial_binary_size;
       ralloc_free(ctx);
       return false;
+   }
+
+   if (pack_gate && pack_gate->probe_only) {
+      binary->size = initial_binary_size;
+      ralloc_free(ctx);
+      return true;
    }
 
    /* Upload constants before the binary instead after to reduce the chance they
@@ -33846,14 +33854,40 @@ agx_compile_initial_variant(
       AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0, hoist_max_dist_out,
       attempt, snap, NULL);
 
-   /* A clean hoist needs no comparison. On a spill, compare the original
-    * at the same initial budget, before trying other budgets, schedules or
-    * NIR rewrites. Only the winner gets those retries. Its cached schedules
-    * must follow its NIR, even if both initial allocations failed. */
-   const bool try_original =
+   bool try_original =
       hoisted && (!compiled ||
                   (out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
                    (agx_spill_ops(&out->stats) || agx_effective_scratch_B(out))));
+
+   /* Moving loads earlier can cause spills even when moving the post-loop
+    * reduction before the loop saves registers. If the same schedule fits
+    * without load hoisting, keep the loop hoist and let the usual retries
+    * choose the load window. The probe reuses the schedule and needs no
+    * binary of its own. */
+   if (try_original && compiled &&
+       agx_needs_unhoisted_trial(hoist_window, compiled, *hoist_max_dist_out) &&
+       !agx_compile_should_abort()) {
+      struct util_dynarray trial = {0};
+      char refusal[AGX_REFUSAL_SIZE];
+      if (agx_begin_trial(&trial, binary, prefix, refusal)) {
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         struct agx_pack_gate gate = {
+            .probe_only = true,
+            .require_zero_spills = true,
+         };
+         unsigned offset = 0;
+         try_original = !agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, first_budget, opt_select_shifted_half,
+            NULL, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0,
+            NULL, NULL, snap, &gate);
+         agx_drop_trial(&trial, refusal);
+      }
+   }
+
+   /* Compare at the same initial budget. Only the winner gets the remaining
+    * retries, with its own cached schedules even if both allocations failed. */
    if (try_original && !agx_compile_should_abort()) {
       struct util_dynarray trial = {0};
       char refusal[AGX_REFUSAL_SIZE];
