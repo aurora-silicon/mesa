@@ -462,6 +462,8 @@ query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
    if (!is_timestamp || get_num_starts(q) == 0) {
       size_t size = q->starts.capacity;
       start = util_dynarray_grow(&q->starts, struct zink_query_start, 1);
+      if (!start)
+         return false;
       if (size != q->starts.capacity) {
          /* when resizing, always zero the new data to avoid garbage */
          uint8_t *data = q->starts.data;
