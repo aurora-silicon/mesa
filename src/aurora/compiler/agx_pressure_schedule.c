@@ -12230,7 +12230,10 @@ agx_remat_high_pressure_chains_ex(agx_context *ctx, bool live_sets_valid)
          memset(stack_ra_peaks, 0, nr_blocks * sizeof(*ra_peaks));
 
       if (cb_live && ra_size16 && ra_peaks) {
+         bool has_sample = false;
          agx_foreach_instr_global(ctx, I) {
+            has_sample |= I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                          I->op == AGX_OPCODE_TEXTURE_LOAD;
             agx_foreach_ssa_dest(I, d) {
                const unsigned dv = I->dest[d].value;
                if (dv >= ctx->alloc)
@@ -12674,6 +12677,28 @@ agx_remat_high_pressure_chains_ex(agx_context *ctx, bool live_sets_valid)
 
                      if (!reach_ok || cand.nr_use_blks == 0)
                         continue;
+
+                     /* Sinking every consumer of a pre-loop load into the
+                      * outer loop can replace a folded wait with a control-flow
+                      * drain. Keep one local consumer in the split occupancy
+                      * trial so the load can still retire before the loop. */
+                     if (compute_split_trial && check_occ_cap && !spill_mode &&
+                         ctx->stage == MESA_SHADER_COMPUTE && has_sample &&
+                         def_depth == 0 && loop_depth[cand.use_blks[0]->index] &&
+                         nr_ssa_srcs == 1 && !cb_locked[ssa_srcs[0]]) {
+                        unsigned src = ssa_srcs[0];
+                        const agx_instr *def = def_instr[src];
+                        if (def && def->op == AGX_OPCODE_SPLIT &&
+                            def->src[0].type == AGX_INDEX_NORMAL &&
+                            def->src[0].value < orig_alloc)
+                           src = def->src[0].value;
+
+                        if (def_block[src] == def_b &&
+                            def_instr[src]->op == AGX_OPCODE_DEVICE_LOAD) {
+                           cb_locked[ssa_srcs[0]] = true;
+                           continue;
+                        }
+                     }
 
                      util_dynarray_append(&cands, cand);
                      cb_split[v] = true;

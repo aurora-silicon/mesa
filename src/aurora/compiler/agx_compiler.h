@@ -2190,6 +2190,9 @@ bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
  * entered on the current thread when installed via
  * agx_set_outer_retry_counts(). */
 struct agx_outer_retry_counts {
+   unsigned main_attempts;
+   unsigned attempts_before_retries;
+   unsigned unroll_winner;
    unsigned unroll_factor4;
    unsigned unroll_compact;
    unsigned shifted_index;

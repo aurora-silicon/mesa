@@ -881,10 +881,8 @@ TEST(SampledComputeRegisterCap, ExtendedRematDoesNotSinkIntoUnrelatedLoop)
    ralloc_free(mem);
 }
 
-/* A texture-dense AGX3C compute shader whose initial dense-cap compile lands
- * at 768 threads (136 halves) because pre-loop uniform selects stay live
- * across a hot inner loop lifts cleanly via m5_dense_tex_remat to <= 128
- * halves (832 threads) with zero spills. */
+/* The compact first pass wins at 832 threads. Keep the load feeding the
+ * outer-loop selects from gaining a control-flow drain during the retry. */
 TEST(SampledComputeRegisterCap, DenseTextureShaderRematTierLiftReaches832Threads)
 {
    auto build_nir = []() {
@@ -1007,9 +1005,8 @@ TEST(SampledComputeRegisterCap, DenseTextureShaderRematTierLiftReaches832Threads
       return b.shader;
    };
 
-   /* Without optional_spills (no sampled_cap_dense), the near-occupancy-cliff
-    * NIR sink lifts the shader from 768 to 832 threads (<= 128 halves) with
-    * zero spills, while still remaining above 112 halves (896 threads). */
+   unsigned drains, loop_drains;
+   /* Without optional spills the compact loop fits the 832-thread tier. */
    {
       nir_shader *nir = build_nir();
       ASSERT_NE(nir, nullptr);
@@ -1027,21 +1024,20 @@ TEST(SampledComputeRegisterCap, DenseTextureShaderRematTierLiftReaches832Threads
       EXPECT_GT(part.info.nr_gprs, 112u);
       EXPECT_LE(part.info.nr_gprs, 128u);
       EXPECT_EQ(part.info.scratch_size, 0u);
+      drains = part.info.stats.cf_drains;
+      loop_drains = part.info.stats.loop_cf_drains;
       free(part.binary);
       ralloc_free(nir);
    }
 
-   /* With optional_spills + dense texture cap, m5_dense_tex_remat lifts the
-    * shader to <= 128 halves (832 threads) with zero spills. */
+   /* Split rematerialization can still lift the compact loop to 896. */
    {
       nir_shader *nir = build_nir();
       ASSERT_NE(nir, nullptr);
       agx_shader_part part = {};
       ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
-      /* With optional_spills, m5_dense_tex_remat lifts step 0 to <= 128 halves
-       * (832 threads) and clears sampled_cap_dense, allowing the follow-up
-       * m5_loose_tex_remat step 1 to lift cleanly to 896 threads with zero
-       * spills. */
+      EXPECT_LE(part.info.stats.cf_drains, drains);
+      EXPECT_LE(part.info.stats.loop_cf_drains, loop_drains);
       EXPECT_LE(part.info.nr_gprs, 112u);
       EXPECT_EQ(part.info.scratch_size, 0u);
       EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
@@ -2455,15 +2451,13 @@ TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
    glsl_type_singleton_decref();
 }
 
-/* Non-dense (loose) sampled AGX3C compute shaders with optional_spills retry
- * occupancy rematerialization at the next tier without pressure-first
- * scheduling, while optional_spills=false, G18G (emit_agx3d), and pure
- * non-texture compute shaders stay untouched. */
+/* Non-dense sampled compute shaders with optional spills can retry
+ * rematerialization on AGX3C and AGX3D. */
 TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
 {
    glsl_type_singleton_init_or_ref();
 
-   auto build_loose_nir = [](bool with_tex, bool var_scale) {
+   auto build_loose_nir = [](bool with_tex, bool var_scale, unsigned live) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "loose sampled remat");
       b.shader->info.workgroup_size[0] = 32;
@@ -2539,7 +2533,7 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
                tex_sum = nir_fadd(&b, tex_sum, nir_channel(&b, &tex->def, 0));
             }
 
-            std::vector<nir_def *> vals(40);
+            std::vector<nir_def *> vals(live);
             nir_def *prev = nir_fadd(&b, base, nir_u2f32(&b, ii));
             for (unsigned i = 0; i < vals.size(); ++i) {
                prev = nir_fadd(&b, prev, delta);
@@ -2581,8 +2575,8 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
    };
 
    auto compile = [&](bool with_tex, bool opt_spills, bool emit_agx3d,
-                      agx_shader_part *part) {
-      nir_shader *nir = build_loose_nir(with_tex, emit_agx3d);
+                      agx_shader_part *part, unsigned live = 42) {
+      nir_shader *nir = build_loose_nir(with_tex, emit_agx3d, live);
       ASSERT_NE(nir, nullptr);
       agx_shader_key key = {};
       agx_device_key_set_target(&key.dev,
@@ -2597,6 +2591,24 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
       ralloc_free(nir);
    };
 
+   /* At 40 live values the spill-free compact loop already reaches the
+    * former remat winner's tier, even without optional spills. */
+   for (bool agx3d : {false, true}) {
+      for (bool opt : {false, true}) {
+         agx_shader_part part = {};
+         ASSERT_NO_FATAL_FAILURE(compile(true, opt, agx3d, &part, 40));
+         EXPECT_GE(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+                   896u);
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         EXPECT_EQ(part.info.stats.spills, 0u);
+         EXPECT_EQ(part.info.stats.fills, 0u);
+         EXPECT_EQ(part.info.stats.cf_drains, 0u);
+         EXPECT_EQ(part.info.stats.carriers, 0u);
+         free(part.binary);
+      }
+   }
+
+   /* Two more live values keep a strict tier lift in reach of the retry. */
    agx_shader_part base = {}, loose = {}, g18g_base = {}, g18g_opt = {},
                    notex_base = {}, notex_opt = {};
    ASSERT_NO_FATAL_FAILURE(compile(true, false, false, &base));
