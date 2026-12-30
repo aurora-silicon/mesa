@@ -1334,4 +1334,152 @@ TEST(RematHighPressureChains, ReadonlyLocalLoadElseBlockFromNir)
    }
 }
 
+TEST(RematHighPressureChains, FanOutSiblingCrossBlockRemat)
+{
+   /* 1-to-N fan-out sibling cross-block remat on AGX3B compute with
+    * occupancy_remat_cap <= 104: three siblings derived from one shared
+    * non-live-in scalar root defined in b0 are live-through hot block b1
+    * (peaking above 104h) and consumed in b2. Extending the single root
+    * (+2h) to remat all three siblings (-6h) nets -4h across b1.
+    * Guard checks: must NOT fire when occupancy_remat_cap > 104, on
+    * MESA_SHADER_FRAGMENT, or when the root is a PRELOAD. */
+   struct case_cfg {
+      mesa_shader_stage stage;
+      unsigned cap;
+      bool preload_root;
+      bool expect_remat;
+   } cases[] = {
+      {MESA_SHADER_COMPUTE, 104u, false, true},
+      {MESA_SHADER_COMPUTE, 112u, false, false},
+      {MESA_SHADER_FRAGMENT, 104u, false, false},
+      {MESA_SHADER_COMPUTE, 104u, true, false},
+   };
+
+   for (const case_cfg &cfg : cases) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *tb = agx_test_builder(mem);
+      agx_context *ctx = tb->shader;
+      struct agx_shader_key key = {};
+      struct agx_shader_info info = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G15S;
+      ctx->key = &key;
+      ctx->out = &info;
+      ctx->stage = cfg.stage;
+      ctx->occupancy_remat_cap = cfg.cap;
+
+      agx_block *b0 = agx_start_block(ctx);
+      agx_block *b1 = agx_test_block(ctx);
+      agx_block *b2 = agx_test_block(ctx);
+      agx_block_add_successor(b0, b1);
+      agx_block_add_successor(b1, b2);
+
+      agx_builder b = agx_init_builder(ctx, agx_after_block(b0));
+      agx_index base = agx_preload(&b, agx_register(0, AGX_SIZE_64));
+      agx_index root;
+      if (cfg.preload_root) {
+         root = agx_preload(&b, agx_register(4, AGX_SIZE_32));
+      } else {
+         root = agx_temp(ctx, AGX_SIZE_32);
+         agx_device_load_to(&b, root, base, agx_immediate(0), AGX_FORMAT_I32,
+                            1, 0, false);
+      }
+
+      /* Three siblings derived from the single root via pure ALU. */
+      agx_index s0 = agx_iadd(&b, root, agx_immediate(11), 0);
+      agx_index s1 = agx_iadd(&b, root, agx_immediate(23), 0);
+      agx_index s2 = agx_iadd(&b, root, agx_immediate(37), 0);
+
+      /* Hot intermediate block b1 exceeds 104 halves while carrying s0, s1, s2
+       * live-through (root itself is NOT used in b1). */
+      b.cursor = agx_after_block(b1);
+      agx_index hot = emit_load_burst(&b, base, agx_mov_imm(&b, 32, 1), 54);
+
+      /* Consumer block b2 uses s0, s1, s2 (all three siblings). */
+      b.cursor = agx_after_block(b2);
+      agx_index acc = agx_iadd(&b, hot, s0, 0);
+      acc = agx_iadd(&b, acc, s1, 0);
+      acc = agx_iadd(&b, acc, s2, 0);
+      agx_device_store(&b, acc, base, agx_immediate(256), AGX_FORMAT_I32, 1, 0,
+                       false);
+      agx_stop(&b);
+
+      agx_validate(ctx, "before fanout sibling remat");
+      agx_remat_high_pressure_chains(ctx);
+      agx_validate(ctx, "after fanout sibling remat");
+
+      const unsigned cloned = count_iadd_imm_in_block(b2, 11) +
+                              count_iadd_imm_in_block(b2, 23) +
+                              count_iadd_imm_in_block(b2, 37);
+      if (cfg.expect_remat) {
+         EXPECT_EQ(cloned, 3u);
+         EXPECT_EQ(count_ssa_uses_in_block(b2, s0.value), 0u);
+         EXPECT_EQ(count_ssa_uses_in_block(b2, s1.value), 0u);
+         EXPECT_EQ(count_ssa_uses_in_block(b2, s2.value), 0u);
+      } else {
+         EXPECT_EQ(cloned, 0u);
+      }
+
+      ralloc_free(mem);
+   }
+}
+
+TEST(RematHighPressureChains, TiedOperandIntraBlockClampChainRemat)
+{
+   /* Tied-operand 2-op clamp chain (`icmpsel(a, 0, a, 0)` ->
+    * `icmpsel(t, u, t, u)`) uses the intermediate `t` in two operand slots of
+    * one instruction. Deduplicating per-instruction uses on compute
+    * occupancy_remat_cap <= 104 lets intra-block remat walk through `t` to the
+    * already-live root and clone the clamp chain right before the late use. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *tb = agx_test_builder(mem);
+   agx_context *ctx = tb->shader;
+   struct agx_shader_key key = {};
+   struct agx_shader_info info = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G15S;
+   ctx->key = &key;
+   ctx->out = &info;
+   ctx->stage = MESA_SHADER_COMPUTE;
+   ctx->occupancy_remat_cap = 104u;
+   ctx->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+
+   agx_block *b0 = agx_start_block(ctx);
+   agx_builder b = agx_init_builder(ctx, agx_after_block(b0));
+   agx_index base = agx_preload(&b, agx_register(0, AGX_SIZE_64));
+   agx_index root = agx_preload(&b, agx_register(4, AGX_SIZE_32));
+
+   agx_index clamped_lo =
+      agx_icmpsel(&b, root, agx_zero(), root, agx_zero(), AGX_ICOND_SGT);
+   agx_index clamped = agx_icmpsel(&b, clamped_lo, agx_immediate(63),
+                                   clamped_lo, agx_immediate(63),
+                                   AGX_ICOND_SLT);
+
+   /* First use early, then high-pressure burst (>104h), then late use while
+    * `root` remains live past the burst. */
+   agx_index acc = agx_iadd(&b, clamped, agx_immediate(1), 0);
+   acc = emit_load_burst(&b, base, acc, 54);
+   agx_index late = agx_iadd(&b, acc, clamped, 0);
+   agx_index out = agx_iadd(&b, late, root, 0);
+   agx_device_store(&b, out, base, agx_immediate(256), AGX_FORMAT_I32, 1, 0,
+                    false);
+   agx_stop(&b);
+
+   agx_validate(ctx, "before tied clamp remat");
+   const bool progress = agx_remat_high_pressure_chains(ctx);
+   agx_validate(ctx, "after tied clamp remat");
+
+   EXPECT_TRUE(progress);
+   unsigned icmpsel_count = 0;
+   agx_foreach_instr_in_block(b0, I) {
+      if (I->op == AGX_OPCODE_ICMPSEL)
+         icmpsel_count++;
+   }
+   /* Original 2 icmpsels + 2 cloned icmpsels before the late use. */
+   EXPECT_GE(icmpsel_count, 4u);
+
+   ralloc_free(mem);
+}
+
 } /* namespace */

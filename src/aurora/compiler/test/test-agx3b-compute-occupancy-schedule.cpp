@@ -3880,3 +3880,132 @@ TEST_F(Agx3bComputeOccupancySchedule,
 
    EXPECT_TRUE(ctx->out->m5_matmad_ilp_capped);
 }
+
+TEST_F(Agx3bComputeOccupancySchedule,
+       ComputeTexSlicePairingMax2AndEagerWeightReduction)
+{
+   /* Model an FSR2-style compute block with:
+    *  - an early setup texture (t_setup) feeding all 6 weight LUT lookups,
+    *  - 6 color texture loads (c0..c5, each vec3 = 6h) issued up front,
+    *  - 6 paired weight LUT samples (w0..w5) co-multiplied with c0..c5,
+    *  - 6 non-texture per-tap spatial weights (g0..g5) used in each tap and
+    *    summed into a running scalar weight sum consumed at the end.
+    *
+    * Verify that in PRESSURE_FIRST_TEXTURES mode with occupancy_remat_cap=104,
+    * MAX2 pairing prevents t_setup from clobbering paired slices, interleaves
+    * each color load with its paired weight lookup, eagerly reduces the dying
+    * non-texture spatial weights instead of carrying all 6 to the end, and
+    * strictly lowers peak live pressure. */
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, 64);
+   agx_context *ctx = b->shader;
+   ctx->occupancy_remat_cap = 104;
+   ctx->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+
+   agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+   b->cursor = agx_after_block(blk);
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index ux = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index uy = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+   /* Hold 24 live scalar values across the block (48h) so the unscheduled
+    * 10-tap block exceeds the 104h occupancy target and exercises tex_slice. */
+   std::vector<agx_index> held;
+   for (unsigned h = 0; h < 24; ++h) {
+      agx_index v = agx_temp(ctx, AGX_SIZE_32);
+      agx_device_load_to(b, v, base, agx_immediate((h + 1) * 4),
+                         AGX_FORMAT_I32, 1, 0, false);
+      held.push_back(v);
+   }
+
+   /* Early setup texture that feeds all weight LUT coords. */
+   agx_index setup_coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+   agx_instr *scol = agx_collect_to(b, setup_coord, 2);
+   scol->src[0] = ux;
+   scol->src[1] = uy;
+   agx_index t_setup = agx_temp(ctx, AGX_SIZE_32);
+   agx_texture_sample_to(b, t_setup, setup_coord, agx_zero(), agx_zero(),
+                         agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D,
+                         AGX_LOD_MODE_AUTO_LOD, 1, false, false, false,
+                         AGX_GATHER_NONE, false);
+
+   constexpr unsigned NTAPS = 10;
+   agx_index c_r[NTAPS], c_g[NTAPS], c_b[NTAPS];
+   /* All NTAPS color loads emitted first (worst-case original order). */
+   for (unsigned k = 0; k < NTAPS; ++k) {
+      agx_index cx = agx_iadd(b, ux, agx_immediate(k + 1), 0);
+      agx_index cy = agx_iadd(b, uy, agx_immediate(k + 9), 0);
+      agx_index ccoord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *ccol = agx_collect_to(b, ccoord, 2);
+      ccol->src[0] = cx;
+      ccol->src[1] = cy;
+      agx_index color = agx_vec_temp(ctx, AGX_SIZE_32, 3);
+      agx_texture_load_to(b, color, ccoord, agx_zero(), agx_zero(), agx_zero(),
+                          agx_zero(), agx_null(), AGX_DIM_2D,
+                          AGX_LOD_MODE_LOD_MIN, 0x7, false, false);
+      agx_instr *sp = agx_split(b, 3, color);
+      for (unsigned c = 0; c < 3; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      c_r[k] = sp->dest[0];
+      c_g[k] = sp->dest[1];
+      c_b[k] = sp->dest[2];
+   }
+
+   /* Paired weight LUT samples + non-texture spatial weight sum + color
+    * reduction (all fed by t_setup and c_r/c_g/c_b). */
+   agx_index acc_r = agx_mov_imm(b, 32, 0);
+   agx_index acc_g = agx_mov_imm(b, 32, 0);
+   agx_index acc_b = agx_mov_imm(b, 32, 0);
+   agx_index g_weights[NTAPS];
+   for (unsigned k = 0; k < NTAPS; ++k) {
+      agx_index off = agx_mov_imm(b, 32, 0x3f800000u + k * 0x10000u);
+      agx_index wx = agx_ffma(b, t_setup, off, ux);
+      agx_index wcoord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *wcol = agx_collect_to(b, wcoord, 2);
+      wcol->src[0] = wx;
+      wcol->src[1] = uy;
+      agx_index w = agx_temp(ctx, AGX_SIZE_32);
+      agx_texture_sample_to(b, w, wcoord, agx_zero(), agx_zero(), agx_zero(),
+                            agx_zero(), agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 1, false, false, false,
+                            AGX_GATHER_NONE, false);
+
+      /* Non-texture per-tap spatial weight used in tap k and summed at end. */
+      agx_index gw = agx_fmul(b, ux, off);
+      gw = agx_fadd(b, gw, uy);
+      g_weights[k] = gw;
+
+      acc_r = agx_ffma(b, w, c_r[k], acc_r);
+      acc_g = agx_ffma(b, w, c_g[k], acc_g);
+      acc_b = agx_ffma(b, gw, c_b[k], acc_b);
+   }
+
+   /* Chained non-texture reduction of all NTAPS spatial weights consumed only
+    * after all taps complete. */
+   agx_index g_sum = g_weights[0];
+   for (unsigned k = 1; k < NTAPS; ++k)
+      g_sum = agx_fadd(b, g_sum, g_weights[k]);
+
+   agx_index out = agx_fadd(b, agx_fadd(b, acc_r, acc_g),
+                            agx_fadd(b, acc_b, g_sum));
+   for (agx_index v : held)
+      out = agx_fadd(b, out, v);
+   agx_device_store(b, out, base, agx_immediate(0), AGX_FORMAT_I32, 1, 0,
+                    false);
+   agx_stop(b);
+
+   agx_validate(ctx, "before tex_slice pairing");
+   const int before = block_peak_halves(ctx, blk);
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after tex_slice pairing");
+   const int after = block_peak_halves(ctx, blk);
+
+   /* Interleaving paired color+weight taps and folding spatial weights must
+    * dramatically cut peak pressure from above 104h down into <= 104h. */
+   EXPECT_GT(before, 112);
+   EXPECT_LE(after, 104);
+   EXPECT_LT(after, before - 24);
+}

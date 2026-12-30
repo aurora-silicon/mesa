@@ -1136,6 +1136,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
          uint32_t stack_sink[256];
          struct tex_slice_key stack_keys[64];
          bool stack_nontex[256];
+         int32_t stack_single_tex[256];
+         int32_t stack_partner[256];
          uint32_t *dist =
             nr_dag <= ARRAY_SIZE(stack_dist)
                ? stack_dist
@@ -1152,14 +1154,25 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             nr_dag <= ARRAY_SIZE(stack_nontex)
                ? stack_nontex
                : calloc(nr_dag, sizeof(*is_nontex));
+         int32_t *single_tex =
+            nr_dag <= ARRAY_SIZE(stack_single_tex)
+               ? stack_single_tex
+               : malloc(nr_dag * sizeof(*single_tex));
+         int32_t *partner =
+            nr_dag <= ARRAY_SIZE(stack_partner)
+               ? stack_partner
+               : malloc(nr_dag * sizeof(*partner));
 
-         if (dist && max_sink && keys && is_nontex) {
+         if (dist && max_sink && keys && is_nontex && single_tex && partner) {
             if (dist == stack_dist)
                memset(stack_dist, 0, nr_dag * sizeof(*dist));
             if (is_nontex == stack_nontex)
                memset(stack_nontex, 0, nr_dag * sizeof(*is_nontex));
-            for (unsigned u = 0; u < nr_dag; ++u)
+            for (unsigned u = 0; u < nr_dag; ++u) {
                max_sink[u] = u;
+               single_tex[u] = -1;
+               partner[u] = -1;
+            }
 
             for (unsigned u = nr_dag; u > 0; --u) {
                const unsigned idx = u - 1;
@@ -1193,6 +1206,67 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             for (unsigned r = 0; r < nr_tex; ++r)
                nodes[keys[r].node_index]->tex_slice = (int32_t)r;
 
+            /* Pair 1-to-1 co-multiplied texture reads in compute shaders (e.g.
+             * a color tap multiplied by its LUT weight in FMUL/FFMA) into the
+             * same slice so both reads retire together instead of keeping all
+             * taps live across another reduction phase until all weights run. */
+            if (ctx->stage == MESA_SHADER_COMPUTE) {
+               for (unsigned u = 0; u < nr_dag; ++u) {
+                  const agx_instr *I = nodes[u]->instr;
+                  if (is_pressure_tex_read(I)) {
+                     single_tex[u] = (int32_t)u;
+                     continue;
+                  }
+                  int32_t st = -1;
+                  agx_foreach_ssa_src(I, src) {
+                     const unsigned v = I->src[src].value;
+                     struct sched_node *def = s->def_node[v];
+                     if (!def || def->index >= nr_dag)
+                        continue;
+                     const int32_t d = single_tex[def->index];
+                     if (d == -1)
+                        continue;
+                     if (d == -2 || (st >= 0 && st != d)) {
+                        st = -2;
+                        break;
+                     }
+                     st = d;
+                  }
+                  single_tex[u] = st;
+
+                  if ((I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_FFMA) &&
+                      I->src[0].type == AGX_INDEX_NORMAL &&
+                      I->src[1].type == AGX_INDEX_NORMAL) {
+                     struct sched_node *d0 = s->def_node[I->src[0].value];
+                     struct sched_node *d1 = s->def_node[I->src[1].value];
+                     if (d0 && d0->index < nr_dag && d1 && d1->index < nr_dag) {
+                        const int32_t t0 = single_tex[d0->index];
+                        const int32_t t1 = single_tex[d1->index];
+                        if (t0 >= 0 && t1 >= 0 && t0 != t1) {
+                           if (partner[t0] == -1)
+                              partner[t0] = t1;
+                           else if (partner[t0] != t1)
+                              partner[t0] = -2;
+                           if (partner[t1] == -1)
+                              partner[t1] = t0;
+                           else if (partner[t1] != t0)
+                              partner[t1] = -2;
+                        }
+                     }
+                  }
+               }
+
+               for (unsigned u = 0; u < nr_dag; ++u) {
+                  const int32_t p = partner[u];
+                  if (p >= 0 && (int32_t)u < p && partner[p] == (int32_t)u) {
+                     const int32_t shared =
+                        MAX2(nodes[u]->tex_slice, nodes[p]->tex_slice);
+                     nodes[u]->tex_slice = shared;
+                     nodes[p]->tex_slice = shared;
+                  }
+               }
+            }
+
             for (unsigned u = 0; u < nr_dag; ++u) {
                struct sched_node *nu = nodes[u];
                int32_t su = nu->tex_slice;
@@ -1218,11 +1292,123 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                   }
                }
             }
+
+            /* Eagerly reduce non-texture multi-input nodes in compute shaders
+             * (such as a running sum of per-tap spatial weights) at the slice
+             * where their inputs finish, whenever retiring dying producers
+             * shrinks live pressure instead of carrying all inputs forward to
+             * the final slice. */
+            if (ctx->stage == MESA_SHADER_COMPUTE) {
+               int32_t stack_top1[256], stack_top2[256];
+               int32_t *top1 =
+                  nr_dag <= ARRAY_SIZE(stack_top1)
+                     ? stack_top1
+                     : malloc(nr_dag * sizeof(*top1));
+               int32_t *top2 =
+                  nr_dag <= ARRAY_SIZE(stack_top2)
+                     ? stack_top2
+                     : malloc(nr_dag * sizeof(*top2));
+               if (top1 && top2) {
+                  for (unsigned u = 0; u < nr_dag; ++u) {
+                     top1[u] = -1;
+                     top2[u] = -1;
+                  }
+                  for (unsigned u = 0; u < nr_dag; ++u) {
+                     const int32_t su = nodes[u]->tex_slice;
+                     if (su < 0)
+                        continue;
+                     util_dynarray_foreach(&nodes[u]->dag.edges,
+                                           struct dag_edge, e) {
+                        const unsigned p =
+                           ((struct sched_node *)e->child)->index;
+                        if (p >= nr_dag)
+                           continue;
+                        if (su >= top1[p]) {
+                           top2[p] = top1[p];
+                           top1[p] = su;
+                        } else if (su > top2[p]) {
+                           top2[p] = su;
+                        }
+                     }
+                  }
+                  for (unsigned u = 0; u < nr_dag; ++u) {
+                     struct sched_node *nu = nodes[u];
+                     const int32_t su = nu->tex_slice;
+                     if (!is_nontex[u] || su < 0 ||
+                         nu->instr->op == AGX_OPCODE_COLLECT)
+                        continue;
+                     unsigned nr_prods = 0;
+                     int32_t mp = -1;
+                     bool all_sliced = true;
+                     util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                        const unsigned p =
+                           ((struct sched_node *)e->child)->index;
+                        if (p >= nr_dag)
+                           continue;
+                        const int32_t sp = nodes[p]->tex_slice;
+                        if (sp < 0) {
+                           all_sliced = false;
+                           break;
+                        }
+                        nr_prods++;
+                        if (sp > mp)
+                           mp = sp;
+                     }
+                     if (!all_sliced || nr_prods < 2 || mp >= su)
+                        continue;
+                     unsigned u_sz = 0;
+                     agx_foreach_ssa_dest(nu->instr, d)
+                        u_sz += agx_index_size_16(nu->instr->dest[d]);
+                     unsigned dying_sz = 0;
+                     util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                        const unsigned p =
+                           ((struct sched_node *)e->child)->index;
+                        if (p >= nr_dag)
+                           continue;
+                        const agx_instr *PI = nodes[p]->instr;
+                        bool p_live_out = false;
+                        unsigned p_sz = 0;
+                        agx_foreach_ssa_dest(PI, d) {
+                           p_sz += agx_index_size_16(PI->dest[d]);
+                           if (u_sparse_bitset_test(&block->live_out,
+                                                    PI->dest[d].value))
+                              p_live_out = true;
+                        }
+                        if (p_live_out)
+                           continue;
+                        const int32_t other_max =
+                           (top1[p] == su) ? top2[p] : top1[p];
+                        if (other_max <= mp)
+                           dying_sz += p_sz;
+                     }
+                     if (dying_sz > u_sz) {
+                        nu->tex_slice = mp;
+                        /* Update producer top slices so chained reductions
+                         * (e.g. s1 = w0 + w1, s2 = s1 + w2) also fold eagerly. */
+                        util_dynarray_foreach(&nu->dag.edges,
+                                              struct dag_edge, e) {
+                           const unsigned p =
+                              ((struct sched_node *)e->child)->index;
+                           if (p < nr_dag && top1[p] == su)
+                              top1[p] = MAX2(top2[p], mp);
+                        }
+                     }
+                  }
+               }
+               if (top1 != stack_top1)
+                  free(top1);
+               if (top2 != stack_top2)
+                  free(top2);
+            }
          } else {
             complete = false;
             tex_slice = false;
          }
 
+         if (partner != stack_partner)
+            free(partner);
+         if (single_tex != stack_single_tex)
+            free(single_tex);
          if (is_nontex != stack_nontex)
             free(is_nontex);
          if (keys != stack_keys)
@@ -2092,10 +2278,20 @@ agx_pressure_schedule(agx_context *ctx)
                            /* Accept texture-slice rescheduling only when it
                             * reaches target_tier (avoiding gratuitous
                             * latency-hiding loss when unavoidable live
-                            * accumulators prevent crossing up a tier). */
+                            * accumulators prevent crossing up a tier), except
+                            * on compute PRESSURE_FIRST_TEXTURES remat trials
+                            * where downstream remat + RA close the final gap. */
+                           const bool remat_tex_pf =
+                              ctx->stage == MESA_SHADER_COMPUTE &&
+                              ctx->occupancy_remat_cap > 0 &&
+                              ctx->occupancy_remat_cap <= 104 &&
+                              ctx->sample_sched_mode ==
+                                 AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
+                              best_remat > target_tier;
                            const bool better =
                               remat_trial
-                                 ? (cand_remat <= target_tier &&
+                                 ? ((remat_tex_pf ||
+                                     cand_remat <= target_tier) &&
                                     cand_ra <= orig_ra &&
                                     ((ctx->sample_sched_mode ==
                                          AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
@@ -7879,15 +8075,23 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                          samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
                          agx3_cs_step_ra_cap > 0 && ra_size16))) {
                bool scheduled = false;
-               if (!agx3_small_compute_samples && (!dynamic || growth > 0)) {
+               const bool agx3b_tight_remat =
+                  agx3b_compute && ctx->occupancy_remat_cap > 4 &&
+                  ctx->occupancy_remat_cap <= 104;
+               const bool skip_for_agx3b_dense =
+                  m5_dense_sample_trial && !in_loop[block->index] && !copy &&
+                  agx3b_tight_remat &&
+                  samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16;
+               if (!skip_for_agx3b_dense && !agx3_small_compute_samples &&
+                   (!dynamic || growth > 0)) {
                   scheduled = ilp_schedule_block(
                      ctx, block, memctx, native_uniforms, alu_latency,
                      16 * alu_latency, growth, 0, NULL, false, true,
                      AGX_ILP_FS_SAMPLE_HALVES,
                      copy ? AGX_ILP_M5_COPY_SAMPLES : AGX_ILP_FS_HOIST_SAMPLES,
                      copy, !ctx->key->dev.emit_agx3d && loads > 0, false, false,
-                     false, false, false, false,
-                     false, false, false, &dag_state);
+                     false, false, false, false, false, false, false,
+                     &dag_state);
                }
                if (!scheduled && !copy && (dynamic || m5_dense_sample_trial) &&
                    (m5_compute || agx3b_compute) &&
@@ -11859,12 +12063,28 @@ agx_remat_high_pressure_chains_ex(agx_context *ctx, bool live_sets_valid)
             }
          }
       }
+      const bool dedup_instr_uses =
+         ctx->stage == MESA_SHADER_COMPUTE && ctx->occupancy_remat_cap > 0 &&
+         ctx->occupancy_remat_cap <= 104 &&
+         ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
       for (unsigned i = 0; i < nr_ins; ++i) {
          const agx_instr *I = ins_arr[i];
          agx_foreach_ssa_src(I, s) {
             const unsigned v = I->src[s].value;
             if (v >= orig_alloc)
                continue;
+            if (dedup_instr_uses) {
+               bool dup = false;
+               for (unsigned s2 = 0; s2 < s; ++s2) {
+                  if (I->src[s2].type == AGX_INDEX_NORMAL &&
+                      I->src[s2].value == v) {
+                     dup = true;
+                     break;
+                  }
+               }
+               if (dup)
+                  continue;
+            }
             last_use[v] = (int32_t)i;
             use_count[v]++;
          }
@@ -12651,6 +12871,436 @@ agx_remat_high_pressure_chains_ex(agx_context *ctx, bool live_sets_valid)
 
                      if (!nr_over)
                         break;
+                  }
+
+                  /* 1-to-N fan-out sibling cross-block remat: when hot blocks
+                   * are still above target, look for groups of >= 2 pure ALU
+                   * live-through values defined in the same block that all
+                   * depend on one shared non-live-in scalar root defined in
+                   * that same block (for example world-position reconstruction
+                   * `pos = origin + dir * t` or vector normalization
+                   * `v * rsqrt(d)` carried across intermediate blocks).
+                   * Extending the single root (+ra_size16[root]) to remat all
+                   * N siblings (-sum ra_size16[v_k]) strictly reduces live
+                   * register pressure across every shared bottleneck block. */
+                  if (nr_over > 0 && !spill_mode &&
+                      ctx->occupancy_remat_cap > 0 &&
+                      ctx->occupancy_remat_cap <= 104 && is_agx3 &&
+                      ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble) {
+                     struct fanout_cand {
+                        unsigned v;
+                        unsigned root;
+                        agx_block *def_b;
+                        unsigned nr_use_blks;
+                        agx_block *use_blks[8];
+                        unsigned extra_srcs[2];
+                        unsigned nr_extra_srcs;
+                        uint64_t hot_sig;
+                        unsigned nr_relieved;
+                     };
+                     struct util_dynarray fcands = UTIL_DYNARRAY_INIT;
+
+                     unsigned fv;
+                     BITSET_FOREACH_SET(fv, cand_set, orig_alloc) {
+                        if (cb_locked[fv] || cb_split[fv])
+                           continue;
+                        agx_instr *I = def_instr[fv];
+                        agx_block *def_b = def_block[fv];
+                        if (!I || !def_b || def_b->index >= nr_blocks)
+                           continue;
+                        if (!remat_chain_is_pure_alu(I, uniforms_written))
+                           continue;
+
+                        unsigned ssa_srcs[3];
+                        unsigned nr_ssa_srcs = 0;
+                        bool src_ok = true;
+                        agx_foreach_ssa_src(I, s) {
+                           const unsigned sv = I->src[s].value;
+                           if (sv >= orig_alloc || cb_split[sv]) {
+                              src_ok = false;
+                              break;
+                           }
+                           if (extended_remat &&
+                               remat_is_imm_or_uniform(ctx, def_instr[sv],
+                                                       uniforms_written))
+                              continue;
+                           bool dup = false;
+                           for (unsigned k = 0; k < nr_ssa_srcs; ++k)
+                              dup |= sv == ssa_srcs[k];
+                           if (dup)
+                              continue;
+                           if (nr_ssa_srcs >= 3) {
+                              src_ok = false;
+                              break;
+                           }
+                           ssa_srcs[nr_ssa_srcs++] = sv;
+                        }
+                        if (!src_ok || nr_ssa_srcs == 0)
+                           continue;
+
+                        memset(reach, 0, BITSET_BYTES(nr_blocks));
+                        memset(relieved_hot, 0, BITSET_BYTES(nr_blocks));
+                        unsigned qh = 0, qt = 0;
+                        unsigned hits_hot = 0;
+                        unsigned hits_over = 0;
+                        uint64_t hot_sig = 14695981039346656037ull;
+
+                        for (uint32_t k = hot_off[fv]; k < hot_off[fv + 1]; ++k) {
+                           agx_block *H = hot[hot_list[k]];
+                           bool used_in_H = false;
+                           agx_foreach_instr_in_block(H, HI) {
+                              agx_foreach_ssa_src(HI, s) {
+                                 if (HI->src[s].value == fv) {
+                                    used_in_H = true;
+                                    break;
+                                 }
+                              }
+                              if (used_in_H)
+                                 break;
+                           }
+                           if (used_in_H)
+                              continue;
+                           hits_hot++;
+                           if (rem_over[H->index] > 0)
+                              hits_over++;
+                           BITSET_SET(relieved_hot, H->index);
+                           hot_sig ^= (uint64_t)(H->index + 1u);
+                           hot_sig *= 1099511628211ull;
+                           agx_foreach_successor(H, succ) {
+                              if (succ->index < nr_blocks &&
+                                  !BITSET_TEST(reach, succ->index)) {
+                                 BITSET_SET(reach, succ->index);
+                                 bfs_q[qt++] = succ->index;
+                              }
+                           }
+                        }
+                        if (!hits_hot || !hits_over)
+                           continue;
+
+                        bool reach_ok = true;
+                        while (qh < qt) {
+                           const unsigned bi = bfs_q[qh++];
+                           agx_block *B = blk_by_idx[bi];
+                           if (!B)
+                              continue;
+                           if (B == def_b) {
+                              reach_ok = false;
+                              break;
+                           }
+                           agx_foreach_successor(B, succ) {
+                              if (succ->index < nr_blocks &&
+                                  !BITSET_TEST(reach, succ->index)) {
+                                 BITSET_SET(reach, succ->index);
+                                 bfs_q[qt++] = succ->index;
+                              }
+                           }
+                        }
+                        if (!reach_ok)
+                           continue;
+
+                        struct fanout_cand fc = {
+                           .v = fv,
+                           .root = ~0u,
+                           .def_b = def_b,
+                           .hot_sig = hot_sig,
+                           .nr_relieved = hits_hot,
+                        };
+                        const unsigned def_depth = loop_depth[def_b->index];
+                        bool src_missing[3] = {false, false, false};
+
+                        unsigned bi;
+                        BITSET_FOREACH_SET(bi, reach, nr_blocks) {
+                           agx_block *U = blk_by_idx[bi];
+                           if (!U)
+                              continue;
+
+                           bool phi_use = false;
+                           int32_t first_v_pos = -1;
+                           int32_t last_src_pos[3] = {-1, -1, -1};
+                           int32_t pos = 0;
+
+                           agx_foreach_instr_in_block(U, UI) {
+                              if (UI->op == AGX_OPCODE_PHI) {
+                                 agx_foreach_ssa_src(UI, s) {
+                                    if (UI->src[s].value == fv)
+                                       phi_use = true;
+                                 }
+                              } else {
+                                 agx_foreach_ssa_src(UI, s) {
+                                    const unsigned sv = UI->src[s].value;
+                                    if (sv == fv && first_v_pos < 0)
+                                       first_v_pos = pos;
+                                    for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
+                                       if (sv == ssa_srcs[k])
+                                          last_src_pos[k] = pos;
+                                    }
+                                 }
+                              }
+                              pos++;
+                           }
+
+                           if (phi_use) {
+                              reach_ok = false;
+                              break;
+                           }
+                           if (first_v_pos < 0)
+                              continue;
+
+                           if (loop_depth[bi] > def_depth ||
+                               fc.nr_use_blks >= ARRAY_SIZE(fc.use_blks) ||
+                               !u_sparse_bitset_test(&U->live_in, fv)) {
+                              reach_ok = false;
+                              break;
+                           }
+
+                           for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
+                              const unsigned sv = ssa_srcs[k];
+                              if (!u_sparse_bitset_test(&U->live_in, sv)) {
+                                 src_missing[k] = true;
+                              } else {
+                                 const bool sv_still_live =
+                                    u_sparse_bitset_test(&U->live_out, sv) ||
+                                    last_src_pos[k] >= first_v_pos;
+                                 if (!sv_still_live)
+                                    src_missing[k] = true;
+                              }
+                           }
+
+                           fc.use_blks[fc.nr_use_blks++] = U;
+                        }
+
+                        if (!reach_ok || fc.nr_use_blks == 0)
+                           continue;
+
+                        unsigned nr_missing = 0;
+                        unsigned missing_idx = 0;
+                        for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
+                           if (src_missing[k]) {
+                              nr_missing++;
+                              missing_idx = k;
+                           }
+                        }
+                        if (nr_missing != 1)
+                           continue;
+
+                        const unsigned root = ssa_srcs[missing_idx];
+                        if (root >= orig_alloc || cb_split[root] ||
+                            !def_instr[root] ||
+                            def_instr[root]->op == AGX_OPCODE_PRELOAD ||
+                            def_block[root] != def_b ||
+                            ra_size16[root] > ra_size16[fv])
+                           continue;
+
+                        fc.root = root;
+                        for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
+                           if (k != missing_idx)
+                              fc.extra_srcs[fc.nr_extra_srcs++] = ssa_srcs[k];
+                        }
+                        util_dynarray_append(&fcands, fc);
+                     }
+
+                     const unsigned nr_fc = util_dynarray_num_elements(
+                        &fcands, struct fanout_cand);
+                     struct fanout_cand *farr = fcands.data;
+                     bool *fc_used = nr_fc ? calloc(nr_fc, sizeof(*fc_used))
+                                           : NULL;
+
+                     for (unsigned fi = 0; fi < nr_fc && fc_used && nr_over > 0;
+                          ++fi) {
+                        if (fc_used[fi])
+                           continue;
+                        const unsigned root = farr[fi].root;
+                        agx_block *def_b = farr[fi].def_b;
+                        if (cb_split[root])
+                           continue;
+
+                        unsigned grp[16];
+                        unsigned nr_grp = 0;
+                        unsigned total_halves = 0;
+                        for (unsigned fj = fi;
+                             fj < nr_fc && nr_grp < ARRAY_SIZE(grp); ++fj) {
+                           if (fc_used[fj] || farr[fj].root != root ||
+                               farr[fj].def_b != def_b ||
+                               farr[fj].hot_sig != farr[fi].hot_sig ||
+                               farr[fj].nr_relieved != farr[fi].nr_relieved ||
+                               farr[fj].nr_use_blks != farr[fi].nr_use_blks)
+                              continue;
+                           bool same_uses = true;
+                           for (unsigned ui = 0; ui < farr[fi].nr_use_blks;
+                                ++ui) {
+                              if (farr[fj].use_blks[ui] !=
+                                  farr[fi].use_blks[ui]) {
+                                 same_uses = false;
+                                 break;
+                              }
+                           }
+                           if (!same_uses || cb_locked[farr[fj].v] ||
+                               cb_split[farr[fj].v])
+                              continue;
+                           grp[nr_grp++] = fj;
+                           total_halves += ra_size16[farr[fj].v];
+                        }
+
+                        if (nr_grp < 2 ||
+                            total_halves < (unsigned)ra_size16[root] + 2u)
+                           continue;
+
+                        /* Verify every member relieves the exact same set of
+                         * hot blocks so extending `root` never regresses any
+                         * hot block where fewer members were live-through, and
+                         * confirm at least one hot block still needs relief. */
+                        const unsigned fv0 = farr[grp[0]].v;
+                        memset(relieved_hot, 0, BITSET_BYTES(nr_blocks));
+                        unsigned verified_hot = 0;
+                        unsigned still_over_hot = 0;
+                        for (uint32_t k = hot_off[fv0]; k < hot_off[fv0 + 1];
+                             ++k) {
+                           agx_block *H = hot[hot_list[k]];
+                           bool all_ok = true;
+                           for (unsigned g = 0; g < nr_grp && all_ok; ++g) {
+                              const unsigned gv = farr[grp[g]].v;
+                              if (!u_sparse_bitset_test(&H->live_in, gv) ||
+                                  !u_sparse_bitset_test(&H->live_out, gv)) {
+                                 all_ok = false;
+                                 break;
+                              }
+                              agx_foreach_instr_in_block(H, HI) {
+                                 agx_foreach_ssa_src(HI, s) {
+                                    if (HI->src[s].value == gv) {
+                                       all_ok = false;
+                                       break;
+                                    }
+                                 }
+                                 if (!all_ok)
+                                    break;
+                              }
+                           }
+                           if (all_ok) {
+                              BITSET_SET(relieved_hot, H->index);
+                              verified_hot++;
+                              if (rem_over[H->index] > 0)
+                                 still_over_hot++;
+                           }
+                        }
+                        if (verified_hot != farr[fi].nr_relieved ||
+                            !still_over_hot)
+                           continue;
+
+                        /* Check no other hot block H' outside relieved_hot
+                         * lies on a path from def_b to use_blks without root
+                         * already live through it. */
+                        memset(reach, 0, BITSET_BYTES(nr_blocks));
+                        unsigned qh = 0, qt = 0;
+                        agx_foreach_successor(def_b, succ) {
+                           if (succ->index < nr_blocks &&
+                               !BITSET_TEST(reach, succ->index)) {
+                              BITSET_SET(reach, succ->index);
+                              bfs_q[qt++] = succ->index;
+                           }
+                        }
+                        while (qh < qt) {
+                           const unsigned bi = bfs_q[qh++];
+                           agx_block *B = blk_by_idx[bi];
+                           if (!B || B == def_b)
+                              continue;
+                           bool is_use_blk = false;
+                           for (unsigned ui = 0; ui < farr[fi].nr_use_blks;
+                                ++ui) {
+                              if (farr[fi].use_blks[ui] == B) {
+                                 is_use_blk = true;
+                                 break;
+                              }
+                           }
+                           if (is_use_blk)
+                              continue;
+                           agx_foreach_successor(B, succ) {
+                              if (succ->index < nr_blocks &&
+                                  !BITSET_TEST(reach, succ->index)) {
+                                 BITSET_SET(reach, succ->index);
+                                 bfs_q[qt++] = succ->index;
+                              }
+                           }
+                        }
+                        bool hot_safe = true;
+                        for (unsigned h = 0; h < nr_hot; ++h) {
+                           agx_block *H = hot[h];
+                           if (H == def_b ||
+                               BITSET_TEST(relieved_hot, H->index) ||
+                               !BITSET_TEST(reach, H->index))
+                              continue;
+                           /* Use blocks themselves replace N live-in siblings
+                            * with the single root, strictly lowering entry
+                            * pressure. */
+                           bool is_use_blk = false;
+                           for (unsigned ui = 0; ui < farr[fi].nr_use_blks;
+                                ++ui) {
+                              if (farr[fi].use_blks[ui] == H) {
+                                 is_use_blk = true;
+                                 break;
+                              }
+                           }
+                           if (is_use_blk)
+                              continue;
+                           if (u_sparse_bitset_test(&H->live_in, root) &&
+                               u_sparse_bitset_test(&H->live_out, root))
+                              continue;
+                           /* If H is reachable between def_b and use_blks and
+                            * is a hot block not relieved by the group, check
+                            * whether H actually can reach any use_blk. */
+                           bool can_reach_use = false;
+                           for (unsigned ui = 0; ui < farr[fi].nr_use_blks;
+                                ++ui) {
+                              if (H->index < farr[fi].use_blks[ui]->index) {
+                                 can_reach_use = true;
+                                 break;
+                              }
+                           }
+                           if (can_reach_use) {
+                              hot_safe = false;
+                              break;
+                           }
+                        }
+                        if (!hot_safe)
+                           continue;
+
+                        cb_locked[root] = true;
+                        for (unsigned g = 0; g < nr_grp; ++g) {
+                           struct fanout_cand *fcp = &farr[grp[g]];
+                           fc_used[grp[g]] = true;
+                           struct cb_cand cand = {
+                              .v = fcp->v,
+                              .nr_use_blks = fcp->nr_use_blks,
+                           };
+                           for (unsigned ui = 0; ui < fcp->nr_use_blks; ++ui)
+                              cand.use_blks[ui] = fcp->use_blks[ui];
+                           util_dynarray_append(&cands, cand);
+                           cb_split[fcp->v] = true;
+                           for (unsigned ek = 0; ek < fcp->nr_extra_srcs; ++ek)
+                              cb_locked[fcp->extra_srcs[ek]] = true;
+                        }
+
+                        unsigned hi_idx;
+                        BITSET_FOREACH_SET(hi_idx, relieved_hot, nr_blocks) {
+                           agx_block *H = blk_by_idx[hi_idx];
+                           if (!H || rem_over[hi_idx] <= 0)
+                              continue;
+                           const unsigned root_cost =
+                              (u_sparse_bitset_test(&H->live_in, root) &&
+                               u_sparse_bitset_test(&H->live_out, root))
+                                 ? 0u
+                                 : (unsigned)ra_size16[root];
+                           const signed net_save =
+                              (signed)total_halves - (signed)root_cost;
+                           if (net_save > 0) {
+                              rem_over[hi_idx] -= net_save;
+                              if (rem_over[hi_idx] <= 0)
+                                 nr_over--;
+                           }
+                        }
+                     }
+
+                     free(fc_used);
+                     util_dynarray_fini(&fcands);
                   }
                }
 
