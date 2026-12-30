@@ -56,11 +56,18 @@ struct sched_node {
    /* Original block position, reused for head insertion order in the heap. */
    unsigned index;
 
-   /* Cached pressure delta for the current live set */
-   int32_t delta;
+   /* Pressure and ILP build separate, zero-initialized DAGs. */
+   union {
+      struct {
+         int32_t delta;
+         unsigned heap_pos; /* one-based, zero outside the heap */
+      };
+      struct {
+         signed ilp_grow;
+         unsigned ilp_dest_plus_one; /* zero until growth is fixed */
+      };
+   };
 
-   /* One-based heap position, zero outside the heap. */
-   unsigned heap_pos;
    enum {
       READY_WAIT,
       READY_NORMAL,
@@ -4620,6 +4627,7 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       }
    }
 
+   unsigned first_word = 0;
    unsigned cycle = 0;
    unsigned ic_ready = 0;
    bool changed = false;
@@ -4633,15 +4641,26 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       signed best_grow = 0;
       signed best_dest_grow = 0;
       bool best_fits = true;
-      unsigned i;
-      BITSET_FOREACH_SET(i, ready_bits, n) {
+      /* Preserve ascending block order for ties. Skip empty words at
+       * either end instead of walking the entire bitset for every issue.
+       */
+      while (!ready_bits[first_word])
+         first_word++;
+      const unsigned start = first_word * BITSET_WORDBITS;
+      unsigned offset, remaining = ready_count;
+      BITSET_FOREACH_SET(offset, ready_bits + first_word, n - start) {
+         const unsigned i = start + offset;
          unsigned t = MAX2(ready[i], cycle);
          if (split_int_pipes && ilp_instr_pipe(nodes[i]->instr, true) == ILP_PIPE_IC)
             t = MAX2(t, ic_ready);
          signed dest_grow = 0;
          signed grow = 0;
-         if (fwd_cap > 0) {
+         if (fwd_cap > 0 && nodes[i]->ilp_dest_plus_one) {
+            dest_grow = nodes[i]->ilp_dest_plus_one - 1;
+            grow = nodes[i]->ilp_grow;
+         } else if (fwd_cap > 0) {
             const agx_instr *I = nodes[i]->instr;
+            bool fixed = true;
             agx_foreach_ssa_dest(I, d)
                dest_grow += agx_index_size_16(I->dest[d]);
             grow = dest_grow;
@@ -4660,8 +4679,20 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                      occ++;
                   }
                }
-               if (!seen_before && uses_left[v] == occ)
+               if (seen_before)
+                  continue;
+               if (uses_left[v] == occ)
                   grow -= agx_index_size_16(I->src[si]);
+               else
+                  fixed = false;
+            }
+
+            /* Once every dying source is used only here, no other issue
+             * can change this delta. Still check it against live each time.
+             */
+            if (fixed) {
+               nodes[i]->ilp_grow = grow;
+               nodes[i]->ilp_dest_plus_one = dest_grow + 1;
             }
          }
          const bool fits =
@@ -5025,6 +5056,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             best_dest_grow = dest_grow;
             best_fits = fits;
          }
+         if (--remaining == 0)
+            break;
       }
 
       BITSET_CLEAR(ready_bits, best);
@@ -5132,6 +5165,7 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             ilp_reads_result(nodes[*d]->instr, nodes[best]->instr);
          if (--ndeps[*d] == 0) {
             BITSET_SET(ready_bits, *d);
+            first_word = MIN2(first_word, BITSET_BITWORD(*d));
             ready_count++;
          }
          ready[*d] = MAX2(ready[*d], best_t + (data ? lat : 1));
