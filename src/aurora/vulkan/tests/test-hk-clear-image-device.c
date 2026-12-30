@@ -610,8 +610,9 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
     * Mode 6: Empty vkCmdBeginRendering(COLOR_ATTACHMENT_OPTIMAL) ->
     *         barrier(COLOR_ATTACHMENT -> GENERAL, SHADER_SAMPLED_READ_BIT) ->
     *         EndCB -> multi-queue signal: must decompress (>= 1).
-    * Mode 7: Empty vkCmdBeginRendering(COLOR_ATTACHMENT_OPTIMAL) -> EndCB ->
-    *         external signal: must decompress (>= 1).
+    * Mode 7: Empty vkCmdBeginRendering(COLOR_ATTACHMENT_OPTIMAL) on private
+    *         memory -> EndCB -> external signal: stays hidden (0 decompresses,
+    *         dirty entry marked external_signaled).
     * Mode 8: vkCmdClearColorImage(TRANSFER_DST_OPTIMAL) with cmd->in_meta=true
     *         -> EndCB -> multi-queue signal: must decompress (>= 1).
     * Mode 9: Multi-mip non-deferred vkCmdClearColorImage(TRANSFER_DST_OPTIMAL)
@@ -813,11 +814,20 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       const unsigned decomp = count_agx3_decompresses();
       VK_FROM_HANDLE(hk_device_memory, mem_obj, mem_h);
       const bool expect_hidden =
-         (mode == 0 || mode == 1 || mode == 9 || mode == 11 || mode == 13 ||
-          (mode == 15 && !mem_obj->host_visible));
+         (mode == 0 || mode == 1 || mode == 7 || mode == 9 || mode == 11 ||
+          mode == 13 || (mode == 15 && !mem_obj->host_visible));
       bool ok = fc >= 1;
       if (expect_hidden) {
          ok &= (effective == &submit && decomp == 0);
+         if (mode == 7) {
+            bool found_ext_sig = false;
+            util_dynarray_foreach(&dev->g17p_storage_decomp.dirty,
+                                  struct hk_g17p_storage_dirty_entry, e) {
+               if (e->image == img && e->layout_hidden && e->external_signaled)
+                  found_ext_sig = true;
+            }
+            ok &= found_ext_sig;
+         }
       } else if (mode == 5) {
          ok &= (effective == &submit && decomp >= 1 &&
                 cmd->g17p_storage.dirty.size == 0);

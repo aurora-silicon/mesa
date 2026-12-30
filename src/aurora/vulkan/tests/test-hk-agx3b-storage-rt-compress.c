@@ -4938,6 +4938,986 @@ test_cross_queue_layout_hidden_targets(void)
    layout_fixture_finish(&f);
 }
 
+/* External/shareable semaphore signals (e.g. OPAQUE_FD timeline sync with
+ * another accelerator) must keep layout-hidden private targets compressed:
+ * no external device can access non-aliased private VkDeviceMemory, while
+ * non-hidden/aliased targets still drain and another queue on the same
+ * VkDevice waiting on a re-imported external semaphore safely head-preps once
+ * it explicitly exposes the target via a layout barrier. */
+static void layout_menu_frame(struct layout_fixture *f);
+
+static void
+test_external_signal_keeps_layout_hidden_targets(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+   struct hk_queue q0 = {0}, q1 = {0}, q2 = {0};
+   hk_g17p_storage_queue_init(f.m.dev, &q0, false);
+   hk_g17p_storage_queue_init(f.m.dev, &q1, false);
+   hk_g17p_storage_queue_init(f.m.dev, &q2, false);
+
+   const struct vk_sync_type mock_syncobj_type = {
+      .finish = vk_drm_syncobj_finish,
+   };
+   struct vk_sync ext_sig = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE,
+   };
+   struct vk_sync ext_imp = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED,
+   };
+   struct vk_sync int_sem = {
+      .type = &mock_syncobj_type,
+      .flags = 0,
+   };
+   struct vk_sync_signal signal_ext = {.sync = &ext_sig, .signal_value = 1};
+   struct vk_sync_wait wait_imp = {.sync = &ext_imp, .wait_value = 1};
+   struct vk_sync_signal signal_int = {.sync = &int_sem};
+   struct vk_sync_wait wait_int = {.sync = &int_sem};
+
+   /* 1. Hidden private render target stays compressed across external signal. */
+   struct hk_cmd_buffer cb;
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   struct vk_command_buffer *cbs[1] = {&cb.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .signal_count = 1,
+      .signals = &signal_ext,
+   };
+   struct hk_g17p_storage_submit_ctx ctx;
+   struct vk_queue_submit *effective = NULL;
+   assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &submit, &ctx,
+                                         &effective) == VK_SUCCESS);
+   assert(effective == &submit);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+   const struct hk_g17p_storage_dirty_entry *d0 = f.dev_st->dirty.data;
+   assert(d0->layout_hidden && d0->external_signaled &&
+          d0->external_expose_queue == NULL);
+   hk_g17p_storage_submit_retire(f.m.dev, &q0, &ctx, VK_SUCCESS, 10);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 2. Foreign queue waiting on a distinct re-imported external semaphore:
+    * unrelated storage work leaves the hidden target untouched, while an
+    * explicit exposing barrier + storage shader safely head-preps it. */
+   struct vk_queue_submit after_imp = {.wait_count = 1, .waits = &wait_imp};
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q1, 60,
+                                            &after_imp, &cb.g17p_storage,
+                                            &f.prep, NULL);
+   assert(f.prep.size == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+   layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q1, 61,
+                                            &after_imp, &cb.g17p_storage,
+                                            &f.prep, NULL);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 3. Transitive handoff: q0 signals ext_sig -> q1 waits ext_imp and
+    * signals int_sem -> q2 waits int_sem, exposes target, and runs storage. */
+   util_dynarray_clear(&f.prep);
+   q1.g17p_storage.observed_external = false;
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &submit, &ctx,
+                                         &effective) == VK_SUCCESS);
+   assert(effective == &submit);
+   hk_g17p_storage_submit_retire(f.m.dev, &q0, &ctx, VK_SUCCESS, 20);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   struct vk_queue_submit q1_bridge = {
+      .wait_count = 1,
+      .waits = &wait_imp,
+      .signal_count = 1,
+      .signals = &signal_int,
+   };
+   assert(hk_g17p_storage_submit_prepare(f.m.dev, &q1, &q1_bridge, &ctx,
+                                         &effective) == VK_SUCCESS);
+   assert(effective == &q1_bridge);
+   hk_g17p_storage_submit_retire(f.m.dev, &q1, &ctx, VK_SUCCESS, 21);
+
+   struct vk_queue_submit q2_after = {.wait_count = 1, .waits = &wait_int};
+   layout_cb_init(&f, &cb);
+   layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q2, 62,
+                                            &q2_after, &cb.g17p_storage,
+                                            &f.prep, NULL);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 4. Non-hidden (GENERAL) target STILL triggers a trailing drain prep CB on
+    * external signal (observed via mock_fail_create_command_pool). */
+   util_dynarray_clear(&f.prep);
+   f.m.dev->vk.dispatch_table.CreateCommandPool = mock_fail_create_command_pool;
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_GENERAL);
+   assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &submit, &ctx,
+                                         &effective) ==
+          VK_ERROR_OUT_OF_HOST_MEMORY);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 5. Demoted hidden target submitted with an external signal must not be
+    * falsely counted as a pending exposure in update_demotion(). */
+   {
+      struct layout_fixture fd;
+      layout_fixture_init(&fd, &ci);
+      for (unsigned i = 0; i < 200; ++i)
+         layout_menu_frame(&fd);
+      assert(p_atomic_read(&fd.img->g17p_storage_demoted) == 1);
+      for (unsigned i = 0; i < 20; ++i) {
+         for (unsigned pass = 0; pass < 5; ++pass) {
+            layout_cb_init(&fd, &cb);
+            layout_render(&fd, &cb, LAYOUT_COLOR);
+            struct vk_queue_submit ext_sub = {
+               .signal_count = 1,
+               .signals = &signal_ext,
+            };
+            hk_g17p_storage_dev_apply_cmd_state_full(
+               fd.m.dev, fd.dev_st, NULL, 70 + i * 5 + pass, &ext_sub,
+               &cb.g17p_storage, &fd.prep, NULL);
+            hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+         }
+      }
+      assert(p_atomic_read(&fd.img->g17p_storage_demoted) == 0);
+      assert(fd.dev_st->stats.promoted == 1);
+      layout_fixture_finish(&fd);
+   }
+
+   hk_g17p_storage_queue_finish(f.m.dev, &q2);
+   hk_g17p_storage_queue_finish(f.m.dev, &q1);
+   hk_g17p_storage_queue_finish(f.m.dev, &q0);
+   layout_fixture_finish(&f);
+}
+
+/* Scoped external-exposure ordering and transitive/dormant external-signal
+ * coverage:
+ * 1. Three-queue unrelated-C ordering: A signals external sem -> B waits and
+ *    submits a barrier-only CB exposing A's target -> unsynchronized queue C
+ *    (even if C waited on an unrelated external sem) must NOT head-prep A's
+ *    in-flight dirty entry; B itself, a queue D ordered after B via an
+ *    internal sem, and C after A actually retires must all head-prep cleanly.
+ * 2. Transitive producer handoff: q0 --(internal sem)--> q1 --(external sem)-->
+ *    q2 stamps external_signaled on q0's dirty entry so q2 head-preps after
+ *    waiting on the re-imported external semaphore and exposing.
+ * 3. Dormant-at-signal promotion: q0 renders while dormant (no STORAGE view),
+ *    signals external sem -> q1 creates a STORAGE view (promoting dormant ->
+ *    dirty), waits on re-imported external sem, exposes, and head-preps.
+ * 4. hk_g17p_storage_dev_note_signals ORs observed_external rather than
+ *    overwriting an existing true bit back to false. */
+static void
+test_external_signal_scoped_ordering_transitive_and_dormant(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   const struct vk_sync_type mock_syncobj_type = {
+      .finish = vk_drm_syncobj_finish,
+   };
+   struct vk_sync ext_sig = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE,
+   };
+   struct vk_sync ext_imp = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED,
+   };
+   struct vk_sync ext_other = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED,
+   };
+   struct vk_sync int_sem = {
+      .type = &mock_syncobj_type,
+      .flags = 0,
+   };
+   struct vk_sync int_sem2 = {
+      .type = &mock_syncobj_type,
+      .flags = 0,
+   };
+   struct vk_sync_signal signal_ext = {.sync = &ext_sig, .signal_value = 1};
+   struct vk_sync_wait wait_imp = {.sync = &ext_imp, .wait_value = 1};
+   struct vk_sync_wait wait_other = {.sync = &ext_other, .wait_value = 1};
+   struct vk_sync_signal signal_int = {.sync = &int_sem};
+   struct vk_sync_wait wait_int = {.sync = &int_sem};
+   struct vk_sync_signal signal_int2 = {.sync = &int_sem2};
+   struct vk_sync_wait wait_int2 = {.sync = &int_sem2};
+
+   /* 1. Three-queue unrelated-C ordering + valid B / transitive D / retired A. */
+   {
+      struct layout_fixture f;
+      layout_fixture_init(&f, &ci);
+      struct hk_queue qa = {0}, qb = {0}, qc = {0}, qd = {0};
+      hk_g17p_storage_queue_init(f.m.dev, &qa, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qb, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qc, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qd, false);
+
+      struct hk_cmd_buffer cb;
+      struct vk_command_buffer *cbs[1] = {&cb.vk};
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+
+      /* A renders hidden private target and signals external sem (in-flight). */
+      layout_cb_init(&f, &cb);
+      layout_render(&f, &cb, LAYOUT_COLOR);
+      struct vk_queue_submit sub_a = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_ext,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a, &ctx,
+                                            &effective) == VK_SUCCESS);
+      assert(effective == &sub_a);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 10);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      assert(p_atomic_read(&qa.drm.signalled_value) < 10);
+
+      /* B waits on re-imported external sem and submits a barrier-only CB. */
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      struct vk_queue_submit sub_b_bar = {
+         .wait_count = 1,
+         .waits = &wait_imp,
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_int2,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b_bar, &ctx,
+                                            &effective) == VK_SUCCESS);
+      assert(effective == &sub_b_bar);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 20);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *de = f.dev_st->dirty.data;
+      assert(!de->layout_hidden && de->external_signaled &&
+             de->external_expose_queue == &qb);
+
+      /* C has NO wait and NO clock coverage of A or B: unrelated storage CB
+       * must NOT head-prep A's still-in-flight entry. */
+      struct vk_queue_submit sub_c_nowait = {0};
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qc, 100,
+                                               &sub_c_nowait, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(f.prep.size == 0);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+      /* Even if C waited on an unrelated external semaphore, C still has no
+       * proven ordering after B's exposure or A's producer point. */
+      struct vk_queue_submit sub_c_other_ext = {
+         .wait_count = 1,
+         .waits = &wait_other,
+      };
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qc, 101,
+                                               &sub_c_other_ext,
+                                               &cb.g17p_storage, &f.prep, NULL);
+      assert(f.prep.size == 0);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+      /* B submits its actual storage CB: B is the exposing queue, so B validly
+       * head-preps A's target. */
+      struct vk_queue_submit sub_b_store = {0};
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qb, 102,
+                                               &sub_b_store, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* Re-run A -> B barrier-only (+ signal_int2) -> D waits int_sem2 +
+       * storage: D is ordered after B's exposure via vector clock, so D
+       * validly head-preps while A is still in flight. */
+      util_dynarray_clear(&f.prep);
+      layout_cb_init(&f, &cb);
+      layout_render(&f, &cb, LAYOUT_COLOR);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 11);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b_bar, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 21);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      struct vk_queue_submit sub_d = {.wait_count = 1, .waits = &wait_int2};
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qd, 103,
+                                               &sub_d, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* Retired producer: A signals external -> B exposes -> A retires -> C
+       * (no wait) safely head-preps once A has retired. */
+      util_dynarray_clear(&f.prep);
+      layout_cb_init(&f, &cb);
+      layout_render(&f, &cb, LAYOUT_COLOR);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 12);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b_bar, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 22);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      p_atomic_set(&qa.drm.signalled_value, 12);
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qc, 104,
+                                               &sub_c_nowait, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      hk_g17p_storage_queue_finish(f.m.dev, &qd);
+      hk_g17p_storage_queue_finish(f.m.dev, &qc);
+      hk_g17p_storage_queue_finish(f.m.dev, &qb);
+      hk_g17p_storage_queue_finish(f.m.dev, &qa);
+      layout_fixture_finish(&f);
+   }
+
+   /* 2. Transitive q0 --(int)--> q1 --(ext)--> q2 stamps external_signaled on
+    * q0's dirty entry when q1 signals the external semaphore. */
+   {
+      struct layout_fixture f;
+      layout_fixture_init(&f, &ci);
+      struct hk_queue q0 = {0}, q1 = {0}, q2 = {0};
+      hk_g17p_storage_queue_init(f.m.dev, &q0, false);
+      hk_g17p_storage_queue_init(f.m.dev, &q1, false);
+      hk_g17p_storage_queue_init(f.m.dev, &q2, false);
+
+      struct hk_cmd_buffer cb;
+      struct vk_command_buffer *cbs[1] = {&cb.vk};
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+
+      layout_cb_init(&f, &cb);
+      layout_render(&f, &cb, LAYOUT_COLOR);
+      struct vk_queue_submit sub0 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_int,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &sub0, &ctx,
+                                            &effective) == VK_SUCCESS);
+      assert(effective == &sub0);
+      hk_g17p_storage_submit_retire(f.m.dev, &q0, &ctx, VK_SUCCESS, 30);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *d0 = f.dev_st->dirty.data;
+      assert(!d0->external_signaled);
+
+      /* q1 waits int_sem from q0 and signals ext_sig. */
+      struct vk_queue_submit sub1 = {
+         .wait_count = 1,
+         .waits = &wait_int,
+         .signal_count = 1,
+         .signals = &signal_ext,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &q1, &sub1, &ctx,
+                                            &effective) == VK_SUCCESS);
+      assert(effective == &sub1);
+      hk_g17p_storage_submit_retire(f.m.dev, &q1, &ctx, VK_SUCCESS, 31);
+      d0 = f.dev_st->dirty.data;
+      assert(d0->external_signaled);
+
+      /* q2 waits re-imported ext_imp (no clock entry for q0), exposes, and
+       * runs storage: must head-prep q0's dirty entry. */
+      struct vk_queue_submit sub2 = {.wait_count = 1, .waits = &wait_imp};
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q2, 110,
+                                               &sub2, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* Also verify hk_g17p_storage_dev_note_signals ORs observed_external. */
+      q1.g17p_storage.observed_external = true;
+      q0.g17p_storage.observed_external = false;
+      struct vk_queue_submit sig_only = {.signal_count = 1, .signals = &signal_int};
+      hk_g17p_storage_dev_note_signals(f.dev_st, &q1, 200, &sig_only);
+      hk_g17p_storage_dev_note_signals(f.dev_st, &q0, 201, &sig_only);
+      bool found_sig = false;
+      util_dynarray_foreach(&f.dev_st->sync_signals,
+                            struct hk_g17p_storage_sync_signal, s) {
+         if (s->sync == &int_sem) {
+            assert(s->observed_external);
+            found_sig = true;
+         }
+      }
+      assert(found_sig);
+
+      hk_g17p_storage_queue_finish(f.m.dev, &q2);
+      hk_g17p_storage_queue_finish(f.m.dev, &q1);
+      hk_g17p_storage_queue_finish(f.m.dev, &q0);
+      layout_fixture_finish(&f);
+   }
+
+   /* 3. Dormant-at-signal promoted later: q0 renders while dormant (no STORAGE
+    * view), signals external sem -> q1 creates STORAGE view (promoting dormant
+    * to dirty with external_signaled preserved), waits ext_imp, exposes, and
+    * head-preps before q0 retires. */
+   {
+      struct layout_fixture f;
+      layout_fixture_init(&f, &ci);
+      /* Start dormant (no STORAGE_BIT view created yet). */
+      __atomic_store_n(&f.img->g17p_storage_view_created, 0u, __ATOMIC_SEQ_CST);
+      struct hk_queue q0 = {0}, q1 = {0};
+      hk_g17p_storage_queue_init(f.m.dev, &q0, false);
+      hk_g17p_storage_queue_init(f.m.dev, &q1, false);
+
+      struct hk_cmd_buffer cb;
+      struct vk_command_buffer *cbs[1] = {&cb.vk};
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+
+      layout_cb_init(&f, &cb);
+      layout_render(&f, &cb, LAYOUT_COLOR);
+      struct vk_queue_submit sub0 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_ext,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &sub0, &ctx,
+                                            &effective) == VK_SUCCESS);
+      assert(effective == &sub0);
+      hk_g17p_storage_submit_retire(f.m.dev, &q0, &ctx, VK_SUCCESS, 40);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      assert(p_atomic_read(&f.dev_st->dormant_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *dm = f.dev_st->dormant.data;
+      assert(dm->external_signaled);
+
+      /* q1 creates a STORAGE_BIT view, promoting dormant -> dirty. */
+      hk_g17p_storage_note_storage_view(f.m.dev, f.img);
+      assert(p_atomic_read(&f.dev_st->dormant_count) == 0);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *pr = f.dev_st->dirty.data;
+      assert(pr->external_signaled);
+
+      /* q1 waits on re-imported external sem, exposes, and runs storage. */
+      struct vk_queue_submit sub1 = {.wait_count = 1, .waits = &wait_imp};
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q1, 120,
+                                               &sub1, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      hk_g17p_storage_queue_finish(f.m.dev, &q1);
+      hk_g17p_storage_queue_finish(f.m.dev, &q0);
+      layout_fixture_finish(&f);
+   }
+
+   /* 4. Fresh producer generation must NOT inherit stale external_signaled /
+    * external_expose_* provenance (both full overlap and partial mip overlap):
+    * A1 -> ext -> B(expose) -> int -> D, then A2 writes a fresh compressed
+    * generation in GENERAL (full range and partial mip 0 of a 2-mip target). */
+   {
+      VkImageCreateInfo ci_mip =
+         base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+      ci_mip.mipLevels = 2;
+      struct layout_fixture f;
+      layout_fixture_init(&f, &ci_mip);
+      struct hk_queue qa = {0}, qb = {0}, qd = {0};
+      hk_g17p_storage_queue_init(f.m.dev, &qa, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qb, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qd, false);
+
+      struct hk_cmd_buffer cb;
+      struct vk_command_buffer *cbs[1] = {&cb.vk};
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+
+      /* 4a. Full-range fresh write A2 in GENERAL: D (which only waited on B's
+       * exposure of A1) must NOT head-prep A2 while A2 is still in flight. */
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 2, 0, 1, true);
+      struct vk_queue_submit sub_a1 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_ext,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a1, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 10);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      layout_cb_init(&f, &cb);
+      VkImageMemoryBarrier2 bar_all = make_img_barrier(
+         f.img_h, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      bar_all.subresourceRange.levelCount = 2;
+      const VkDependencyInfo dep_all = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_all,
+      };
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_all);
+      struct vk_queue_submit sub_b = {
+         .wait_count = 1,
+         .waits = &wait_imp,
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_int2,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 20);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* A2 writes a fresh generation over mip 0 only in GENERAL (partial
+       * overlap): mip 0 must lose stale external_signaled / external_expose_*
+       * while untouched mip 1 keeps A1's exposure for D. */
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, false);
+      struct vk_queue_submit sub_a2 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a2, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 30);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* D waits on int_sem2 (covering B point 20 only, not A point 30) and runs
+       * storage: D may head-prep ONLY untouched mip 1, NEVER overwritten mip 0. */
+      struct vk_queue_submit sub_d = {.wait_count = 1, .waits = &wait_int2};
+      util_dynarray_clear(&f.prep);
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qd, 130,
+                                               &sub_d, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      const struct hk_g17p_storage_dirty_entry *prepped = f.prep.data;
+      assert(prepped->base_mip == 1 && prepped->mip_count == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *rem = f.dev_st->dirty.data;
+      assert(rem->base_mip == 0 && rem->mip_count == 1 &&
+             !rem->external_signaled && rem->external_expose_queue == NULL &&
+             rem->producer_point == 30);
+
+      /* Once A2 (point 30) retires, D can safely head-prep mip 0. */
+      p_atomic_set(&qa.drm.signalled_value, 30);
+      util_dynarray_clear(&f.prep);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qd, 131,
+                                               &sub_d, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* 4b. Full-range fresh write A2 over A1 -> D must head-prep 0 entries. */
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 2, 0, 1, true);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a1, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 40);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_all);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 50);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 2, 0, 1, false);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a2, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 60);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      util_dynarray_clear(&f.prep);
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qd, 132,
+                                               &sub_d, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(f.prep.size == 0);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      hk_g17p_storage_queue_finish(f.m.dev, &qd);
+      hk_g17p_storage_queue_finish(f.m.dev, &qb);
+      hk_g17p_storage_queue_finish(f.m.dev, &qa);
+      layout_fixture_finish(&f);
+   }
+
+   /* 5. Dormant external-signaled target exposed by B BEFORE STORAGE_BIT
+    * VkImageView creation: exposure (layout_hidden=false + external_expose_*)
+    * must be recorded on dev_st->dormant, stamped on submit retire, preserved
+    * across view promotion into dev_st->dirty, and head-prepped by B. */
+   {
+      struct layout_fixture f;
+      layout_fixture_init(&f, &ci);
+      __atomic_store_n(&f.img->g17p_storage_view_created, 0u, __ATOMIC_SEQ_CST);
+      struct hk_queue qa = {0}, qb = {0};
+      hk_g17p_storage_queue_init(f.m.dev, &qa, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qb, false);
+
+      struct hk_cmd_buffer cb;
+      struct vk_command_buffer *cbs[1] = {&cb.vk};
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+
+      layout_cb_init(&f, &cb);
+      layout_render(&f, &cb, LAYOUT_COLOR);
+      struct vk_queue_submit sub_a = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_ext,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 70);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      assert(p_atomic_read(&f.dev_st->dormant_count) == 1);
+
+      /* B waits on ext_imp and exposes to GENERAL BEFORE any STORAGE_BIT view. */
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      struct vk_queue_submit sub_b_exp = {
+         .wait_count = 1,
+         .waits = &wait_imp,
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b_exp, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 80);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      assert(p_atomic_read(&f.dev_st->dormant_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *dm = f.dev_st->dormant.data;
+      assert(!dm->layout_hidden && dm->external_signaled &&
+             dm->external_expose_queue == &qb &&
+             dm->external_expose_point == 80);
+
+      /* Now create the STORAGE_BIT VkImageView -> promotes dormant -> dirty
+       * with layout_hidden=false and external_expose_* intact. */
+      hk_g17p_storage_note_storage_view(f.m.dev, f.img);
+      assert(p_atomic_read(&f.dev_st->dormant_count) == 0);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *pr = f.dev_st->dirty.data;
+      assert(!pr->layout_hidden && pr->external_signaled &&
+             pr->external_expose_queue == &qb &&
+             pr->external_expose_point == 80);
+
+      /* B's storage shader head-preps before A retires. */
+      struct vk_queue_submit sub_b_store = {0};
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qb, 140,
+                                               &sub_b_store, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      hk_g17p_storage_queue_finish(f.m.dev, &qb);
+      hk_g17p_storage_queue_finish(f.m.dev, &qa);
+      layout_fixture_finish(&f);
+   }
+
+   /* 6. Preserving earliest valid external_expose_* tuple across repeated /
+    * failed exposing CB2 on B and a second external-waiting queue B2. */
+   {
+      struct layout_fixture f;
+      layout_fixture_init(&f, &ci);
+      struct hk_queue qa = {0}, qb = {0}, qb2 = {0}, qd = {0};
+      hk_g17p_storage_queue_init(f.m.dev, &qa, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qb, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qb2, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qd, false);
+
+      struct hk_cmd_buffer cb;
+      struct vk_command_buffer *cbs[1] = {&cb.vk};
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+
+      /* A renders hidden and signals externally. */
+      layout_cb_init(&f, &cb);
+      layout_render(&f, &cb, LAYOUT_COLOR);
+      struct vk_queue_submit sub_a = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_ext,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 10);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* B submits CB1 exposing target and signaling internal int_sem2. */
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      struct vk_queue_submit sub_b1 = {
+         .wait_count = 1,
+         .waits = &wait_imp,
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_int2,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b1, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 20);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      const struct hk_g17p_storage_dirty_entry *de = f.dev_st->dirty.data;
+      const uint64_t cb1_submit_id = de->external_expose_submit_id;
+      assert(de->external_expose_queue == &qb &&
+             de->external_expose_point == 20 && cb1_submit_id != 0);
+
+      /* B submits a second exposing CB2 that FAILS in kernel submit: CB1's
+       * valid tuple (qb, 20, cb1_submit_id) must NOT be overwritten or wiped. */
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      struct vk_queue_submit sub_b2 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b2, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_ERROR_DEVICE_LOST, 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      de = f.dev_st->dirty.data;
+      assert(de->external_expose_queue == &qb &&
+             de->external_expose_point == 20 &&
+             de->external_expose_submit_id == cb1_submit_id);
+
+      /* Another external-waiting queue B2 submits an exposing barrier: must NOT
+       * overwrite B's earlier valid exposure tuple. */
+      layout_cb_init(&f, &cb);
+      layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      struct vk_queue_submit sub_b2q = {
+         .wait_count = 1,
+         .waits = &wait_imp,
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb2, &sub_b2q, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb2, &ctx, VK_SUCCESS, 30);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      de = f.dev_st->dirty.data;
+      assert(de->external_expose_queue == &qb &&
+             de->external_expose_point == 20 &&
+             de->external_expose_submit_id == cb1_submit_id);
+
+      /* Downstream queue D (waiting only on CB1's int_sem2) still covers CB1
+       * and validly head-preps A's target while A is still in flight. */
+      struct vk_queue_submit sub_d = {.wait_count = 1, .waits = &wait_int2};
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qd, 150,
+                                               &sub_d, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(util_dynarray_num_elements(&f.prep,
+                                        struct hk_g17p_storage_dirty_entry) == 1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      hk_g17p_storage_queue_finish(f.m.dev, &qd);
+      hk_g17p_storage_queue_finish(f.m.dev, &qb2);
+      hk_g17p_storage_queue_finish(f.m.dev, &qb);
+      hk_g17p_storage_queue_finish(f.m.dev, &qa);
+      layout_fixture_finish(&f);
+   }
+
+   /* 7. External-exposed foreign slice must NOT block the consuming queue's
+    * own overlapping dirty slice (or leave superseded zombies), while an
+    * unrelated third queue C remains blocked. */
+   {
+      VkImageCreateInfo ci_2x2 = ci;
+      ci_2x2.mipLevels = 2;
+      ci_2x2.arrayLayers = 2;
+
+      struct layout_fixture f;
+      layout_fixture_init(&f, &ci_2x2);
+      struct hk_queue qa = {0}, qb = {0}, qc = {0};
+      hk_g17p_storage_queue_init(f.m.dev, &qa, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qb, false);
+      hk_g17p_storage_queue_init(f.m.dev, &qc, false);
+
+      struct hk_cmd_buffer cb;
+      struct vk_command_buffer *cbs[1] = {&cb.vk};
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+
+      /* 7a. A renders (mip 0..2, layer 0..1) hidden and signals ext_sig (point 10,
+       * still in-flight). */
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 2, 0, 1, true);
+      struct vk_queue_submit sub_a = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = &signal_ext,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 10);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* B waits on ext_imp and renders (mip 1..2, layer 0..2) hidden. */
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 1, 1, 0, 2, true);
+      struct vk_queue_submit sub_b1 = {
+         .wait_count = 1,
+         .waits = &wait_imp,
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b1, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 20);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* B exposes (mip 0..1, layer 0..1) -> splits eA into [eA_mip0, eB, eA_mip1]. */
+      VkImageMemoryBarrier2 bar_m0l0 = make_img_barrier(
+         f.img_h, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      bar_m0l0.subresourceRange.baseMipLevel = 0;
+      bar_m0l0.subresourceRange.levelCount = 1;
+      bar_m0l0.subresourceRange.baseArrayLayer = 0;
+      bar_m0l0.subresourceRange.layerCount = 1;
+      VkDependencyInfo dep_m0l0 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_m0l0,
+      };
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_m0l0);
+      struct vk_queue_submit sub_b2 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b2, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 30);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* Unrelated queue C (has NOT observed A or B) still cannot flush eA_mip0
+       * or eB while they are live foreign entries. */
+      struct vk_queue_submit sub_c = {0};
+      util_dynarray_clear(&f.prep);
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qc, 159,
+                                               &sub_c, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      assert(f.prep.size == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* B exposes (mip 1..2, layer 0..2) + runs storage shader: BOTH layers
+       * (0 and 1) of mip 1 (plus exposed mip 0 layer 0) must be covered in
+       * prep, and dirty_count must drop to 0 (eA_mip1 must NOT block eB). */
+      VkImageMemoryBarrier2 bar_m1all = make_img_barrier(
+         f.img_h, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_STORAGE);
+      bar_m1all.subresourceRange.baseMipLevel = 1;
+      bar_m1all.subresourceRange.levelCount = 1;
+      bar_m1all.subresourceRange.baseArrayLayer = 0;
+      bar_m1all.subresourceRange.layerCount = 2;
+      VkDependencyInfo dep_m1all = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_m1all,
+      };
+      struct vk_queue_submit sub_b3 = {0};
+      util_dynarray_clear(&f.prep);
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_m1all);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &qb, 160,
+                                               &sub_b3, &cb.g17p_storage,
+                                               &f.prep, NULL);
+      bool saw_m1_l0 = false, saw_m1_l1 = false;
+      util_dynarray_foreach(&f.prep, struct hk_g17p_storage_dirty_entry, pe) {
+         if (pe->base_mip <= 1 && pe->base_mip + pe->mip_count > 1) {
+            if (pe->base_layer <= 0 && pe->base_layer + pe->layer_count > 0)
+               saw_m1_l0 = true;
+            if (pe->base_layer <= 1 && pe->base_layer + pe->layer_count > 1)
+               saw_m1_l1 = true;
+         }
+      }
+      assert(saw_m1_l0 && saw_m1_l1);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* 7b. dynarray_subtract_superseded(): once B exposes A's hidden write
+       * and then overwrites it with its own compressed write, A's superseded
+       * entry must be removed (no zombie eA left behind). */
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qa, &sub_a, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qa, &ctx, VK_SUCCESS, 40);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_m0l0);
+      hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+      assert(hk_g17p_storage_submit_prepare(f.m.dev, &qb, &sub_b1, &ctx,
+                                            &effective) == VK_SUCCESS);
+      hk_g17p_storage_submit_retire(f.m.dev, &qb, &ctx, VK_SUCCESS, 50);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *only = f.dev_st->dirty.data;
+      assert(only->producer_queue == &qb && only->producer_point == 50);
+
+      hk_g17p_storage_queue_finish(f.m.dev, &qc);
+      hk_g17p_storage_queue_finish(f.m.dev, &qb);
+      hk_g17p_storage_queue_finish(f.m.dev, &qa);
+      layout_fixture_finish(&f);
+   }
+}
+
 /* A frame of a menu: cleared once, then used as a storage image. */
 static void
 layout_menu_frame(struct layout_fixture *f)
@@ -8905,6 +9885,8 @@ main(void)
    test_demoted_alias_general_barrier_and_uncomp_write_safety();
    test_storage_shader_keeps_layout_hidden_targets();
    test_cross_queue_layout_hidden_targets();
+   test_external_signal_keeps_layout_hidden_targets();
+   test_external_signal_scoped_ordering_transitive_and_dormant();
    test_demotion_follows_recent_use();
    test_merged_pass_and_initial_transition_general_decomp();
    test_clear_preserve_layout_hidden();
