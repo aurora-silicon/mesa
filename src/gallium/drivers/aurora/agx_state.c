@@ -7931,7 +7931,7 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
 {
    const struct agx_stage *s = &ctx->stage[MESA_SHADER_FRAGMENT];
    const struct pipe_constant_buffer *cb = &s->cb[0];
-   unsigned n = so->info.nr_inlinable_uniforms;
+   unsigned n = 0; /* test: never build uniform values in */
 
    if (!n || !(s->cb_mask & BITFIELD_BIT(0)) || !cb->buffer ||
        !(cb->buffer->flags & PIPE_RESOURCE_FLAG_DRV_PRIV))
