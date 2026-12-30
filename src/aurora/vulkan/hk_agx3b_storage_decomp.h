@@ -163,6 +163,7 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
    struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
    struct hk_cs *dormant_open_cs;
+   uint64_t storage_img_bloom;
    uint32_t checked_view_gen;
    bool dormant_untracked;
    bool uses_storage_shader;
@@ -234,6 +235,10 @@ bool hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
 bool hk_g17p_storage_cmd_has_pending_dirty(struct hk_cmd_buffer *cmd);
 /* Whether a storage shader must take hk_g17p_storage_flush_dirty_compute(). */
 bool hk_g17p_storage_cmd_needs_flush(const struct hk_g17p_storage_cmd_state *st);
+bool hk_g17p_storage_cmd_needs_flush_for_bloom(
+   const struct hk_g17p_storage_cmd_state *st, uint64_t storage_bloom);
+void hk_g17p_storage_cmd_note_storage_bloom(
+   struct hk_g17p_storage_cmd_state *st, uint64_t storage_bloom);
 
 void hk_g17p_storage_dev_forget_image(struct hk_device *dev,
                                       struct hk_image *image);
@@ -364,8 +369,22 @@ void hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
 void hk_g17p_storage_batch_end(struct hk_cmd_buffer *cmd,
                                struct hk_storage_batch *batch);
 
-void hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd);
-void hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd);
+void hk_g17p_storage_flush_dirty_compute_bloom(struct hk_cmd_buffer *cmd,
+                                               uint64_t storage_bloom);
+void hk_g17p_storage_flush_dirty_gfx_bloom(struct hk_cmd_buffer *cmd,
+                                           uint64_t storage_bloom);
+
+static inline void
+hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
+{
+   hk_g17p_storage_flush_dirty_compute_bloom(cmd, UINT64_MAX);
+}
+
+static inline void
+hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd)
+{
+   hk_g17p_storage_flush_dirty_gfx_bloom(cmd, UINT64_MAX);
+}
 
 void hk_g17p_storage_queue_init(struct hk_device *dev, struct hk_queue *queue,
                                 bool kick);

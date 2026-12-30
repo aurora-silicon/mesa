@@ -6541,6 +6541,7 @@ struct hk_agx3_direct_dispatch_fast {
    uint64_t program_va;
    uint64_t wg_min_wgs;
    uint64_t max_static_work;
+   uint64_t storage_img_bloom;
    uint32_t word0_base;
    uint32_t word1_base;
    uint32_t weak_barrier_word;
@@ -8517,6 +8518,176 @@ hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
       *uab_base_out = base_bloom;
    if (uab_sets_out)
       *uab_sets_out = local_sets;
+}
+
+/* Exact bloom filter of VkImages bound as STORAGE_IMAGE descriptors reachable
+ * by a compute storage shader, used by hk_g17p_storage_flush_dirty_compute()
+ * and submit-time cross-CB prep so unrelated compressed COLOR_ATTACHMENT |
+ * STORAGE targets (e.g. HDR_SceneColor sampled via SAMPLED_IMAGE while a
+ * post-process compute shader writes BloomMip0 via STORAGE_IMAGE) stay
+ * compressed without spurious decompresses, HK_SYNC_ALL drains, or demotion.
+ * Fails closed to UINT64_MAX on meta, ray tracing/queries, descriptor buffers,
+ * update-after-bind sets, unsafe/aliasing descriptors, or empty blooms. */
+static inline uint64_t
+hk_cs_storage_image_bloom(const struct hk_cmd_buffer *cmd,
+                          const struct hk_shader *s)
+{
+   if (!cmd || !s || cmd->in_meta || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->b.info.uses_ray_traversal)
+      return UINT64_MAX;
+
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (desc->root.cs.trace_rays_addr != 0 || desc->buffer_active != 0)
+      return UINT64_MAX;
+
+   const bool reads_storage = s->info.reads_storage_images;
+   const bool writes_storage = s->info.writes_images;
+   if (!reads_storage && !writes_storage)
+      return UINT64_MAX;
+
+   const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   uint32_t storage_sets = 0;
+   if (reads_storage)
+      storage_sets |= s->info.img_read_sets_mask
+                         ? (uint32_t)s->info.img_read_sets_mask
+                         : all_sets;
+   if (writes_storage)
+      storage_sets |= s->info.img_write_sets_mask
+                         ? (uint32_t)s->info.img_write_sets_mask
+                         : all_sets;
+   if (!storage_sets)
+      return UINT64_MAX;
+
+   const struct hk_device *dev =
+      cmd->vk.base.device ? hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd)
+                          : NULL;
+   uint64_t bloom = 0;
+   uint32_t active_sets =
+      (desc->bound_sets_mask | desc->push_active) & storage_sets;
+   u_foreach_bit(idx, active_sets) {
+      const uint32_t bit = BITFIELD_BIT(idx);
+      if (desc->push_active & bit) {
+         const struct hk_push_descriptor_set *push = desc->push[idx];
+         if (!push || push->cs_storage_img_unsafe)
+            return UINT64_MAX;
+         const uint64_t alias_state = push->cs_img_alias_state;
+         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE))
+               return UINT64_MAX;
+         }
+         bloom |= push->cs_storage_img_bloom;
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[idx];
+         if (!set || !set->layout || set->layout->has_uab_cs_images ||
+             __atomic_load_n(&set->cs_storage_img_unsafe, __ATOMIC_RELAXED))
+            return UINT64_MAX;
+         const uint64_t alias_state =
+            __atomic_load_n(&set->cs_img_alias_state, __ATOMIC_ACQUIRE);
+         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE))
+               return UINT64_MAX;
+         }
+         bloom |=
+            __atomic_load_n(&set->cs_storage_img_bloom, __ATOMIC_RELAXED);
+      }
+   }
+
+   return bloom ? bloom : UINT64_MAX;
+}
+
+/* Exact bloom filter of VkImages bound as graphics-visible STORAGE_IMAGE
+ * descriptors reachable by the bound graphics stages using storage images.
+ * Fails closed to UINT64_MAX on meta, ray queries, descriptor buffers,
+ * update-after-bind sets, unsafe/aliasing descriptors, or empty blooms. */
+static inline uint64_t
+hk_gfx_storage_image_bloom(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd || cmd->in_meta)
+      return UINT64_MAX;
+
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (desc->buffer_active != 0)
+      return UINT64_MAX;
+
+   const uint32_t stages_mask = cmd->state.gfx.shaders_use_storage_images_mask;
+   if (!stages_mask)
+      return UINT64_MAX;
+
+   const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   uint32_t storage_sets = 0;
+   u_foreach_bit(stage, stages_mask) {
+      if (stage >= ARRAY_SIZE(cmd->state.gfx.shaders))
+         return UINT64_MAX;
+      const struct hk_api_shader *api = cmd->state.gfx.shaders[stage];
+      if (!api)
+         return UINT64_MAX;
+      const unsigned n_vars = hk_api_num_variants(api);
+      bool stage_matched = false;
+      for (unsigned vi = 0; vi < n_vars; ++vi) {
+         const struct hk_shader *v = &api->variants[vi];
+         if (v->b.info.uses_ray_traversal)
+            return UINT64_MAX;
+         if (!hk_shader_uses_storage_images(v))
+            continue;
+         stage_matched = true;
+         if (v->info.reads_storage_images)
+            storage_sets |= v->info.img_read_sets_mask
+                               ? (uint32_t)v->info.img_read_sets_mask
+                               : all_sets;
+         if (v->info.writes_images)
+            storage_sets |= v->info.img_write_sets_mask
+                               ? (uint32_t)v->info.img_write_sets_mask
+                               : all_sets;
+      }
+      if (!stage_matched)
+         return UINT64_MAX;
+   }
+   if (!storage_sets)
+      return UINT64_MAX;
+
+   const struct hk_device *dev =
+      cmd->vk.base.device ? hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd)
+                          : NULL;
+   uint64_t bloom = 0;
+   uint32_t active_sets =
+      (desc->bound_sets_mask | desc->push_active) & storage_sets;
+   u_foreach_bit(idx, active_sets) {
+      const uint32_t bit = BITFIELD_BIT(idx);
+      if (desc->push_active & bit) {
+         const struct hk_push_descriptor_set *push = desc->push[idx];
+         if (!push || push->gfx_storage_img_unsafe)
+            return UINT64_MAX;
+         const uint64_t alias_state = push->gfx_img_alias_state;
+         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE))
+               return UINT64_MAX;
+         }
+         bloom |= push->gfx_storage_img_bloom;
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[idx];
+         if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+             __atomic_load_n(&set->gfx_storage_img_unsafe, __ATOMIC_RELAXED))
+            return UINT64_MAX;
+         const uint64_t alias_state =
+            __atomic_load_n(&set->gfx_img_alias_state, __ATOMIC_ACQUIRE);
+         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE))
+               return UINT64_MAX;
+         }
+         bloom |=
+            __atomic_load_n(&set->gfx_storage_img_bloom, __ATOMIC_RELAXED);
+      }
+   }
+
+   return bloom ? bloom : UINT64_MAX;
 }
 
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier

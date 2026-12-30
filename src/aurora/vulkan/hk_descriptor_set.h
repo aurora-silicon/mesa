@@ -230,6 +230,7 @@ struct hk_descriptor_set {
    uint64_t vs_img_bloom;
    uint64_t gfx_img_bloom;
    uint64_t gfx_img_alias_bloom;
+   uint64_t gfx_storage_img_bloom;
    uint64_t cs_img_bloom;
    uint64_t cs_storage_img_bloom;
    uint64_t vs_img_alias_state;
@@ -238,6 +239,7 @@ struct hk_descriptor_set {
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
    bool gfx_img_alias_unsafe;
+   bool gfx_storage_img_unsafe;
    bool cs_img_unsafe;
    bool cs_storage_img_unsafe;
    /* Allocated element capacity of storage_backings for reuse across pool resets. */
@@ -373,6 +375,7 @@ struct hk_push_descriptor_set {
    uint64_t vs_img_bloom;
    uint64_t gfx_img_bloom;
    uint64_t gfx_img_alias_bloom;
+   uint64_t gfx_storage_img_bloom;
    uint64_t cs_img_bloom;
    uint64_t cs_storage_img_bloom;
    uint64_t vs_img_alias_state;
@@ -381,6 +384,7 @@ struct hk_push_descriptor_set {
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
    bool gfx_img_alias_unsafe;
+   bool gfx_storage_img_unsafe;
    bool cs_img_unsafe;
    bool cs_storage_img_unsafe;
    /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
