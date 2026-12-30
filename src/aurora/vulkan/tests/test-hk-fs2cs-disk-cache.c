@@ -189,7 +189,7 @@ build(struct hk_device *dev, struct hk_fs2cs_key key, unsigned sets,
    ralloc_free(fs);
 
    const unsigned before = compiles, reads = lookups, writes = stores;
-   struct hk_shader *shader = hk_fs2cs_compile_shader(dev, cs, sets);
+   struct hk_shader *shader = hk_fs2cs_compile_shader(dev, cs, sets, 0);
    CHECK(compiles == before + (expected != HIT));
    CHECK(lookups == reads + (expected != DISABLED));
    CHECK(stores == writes + (expected == MISS));
@@ -361,7 +361,7 @@ check_g18g_mrt_scratch(struct hk_device *dev)
    nir_shader *cs_ok =
       hk_nir_build_fs2cs(vs, fs, &key, (struct agx_robustness){0}, NULL);
    CHECK(cs_ok);
-   struct hk_shader *shader = hk_fs2cs_compile_shader(dev, cs_ok, 3);
+   struct hk_shader *shader = hk_fs2cs_compile_shader(dev, cs_ok, 3, 0);
    CHECK(shader && shader->compiled && shader->only_linked &&
          shader->only_linked->b.bo && shader->b.info.scratch_size > 0);
    hk_fs2cs_destroy_shader(dev, shader);
@@ -372,7 +372,7 @@ check_g18g_mrt_scratch(struct hk_device *dev)
    nir_shader *cs_no =
       hk_nir_build_fs2cs(vs, fs, &key, (struct agx_robustness){0}, NULL);
    CHECK(cs_no);
-   CHECK(!hk_fs2cs_compile_shader(dev, cs_no, 3));
+   CHECK(!hk_fs2cs_compile_shader(dev, cs_no, 3, 0));
 
    ralloc_free(vs);
    ralloc_free(fs);
