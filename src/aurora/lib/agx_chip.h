@@ -1006,6 +1006,21 @@ agx_chip_native_g15(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_G15;
 }
 
+/* D3DKMT's T8122 runtime owns the compact context aperture itself.
+ * Keep the same layout selection for the VM plan, USC size and bootstrap.
+ */
+static inline bool
+agx_chip_d3dkmt_t8122_layout(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G15G;
+}
+
+static inline bool
+agx_chip_d3dkmt_needs_g15_context_store(enum agx_chip chip)
+{
+   return agx_chip_native_g15(chip) && !agx_chip_d3dkmt_t8122_layout(chip);
+}
+
 /* Whether the kernel presents the T8140 native render context: a fixed Bind0
  * and seven low context views at 0x1000000000 that every render job needs.
  * This is a HAL200 firmware construct; the G15 firmware has none. */

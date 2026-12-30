@@ -2603,8 +2603,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
       initialized |= AGX_INIT_CONTEXT_SLOTS;
    }
 #ifdef _WIN32
-   else if (agx_chip_native_g15(dev->chip)) {
-      /* Match 26B123 g16/vm.rs: every G15C/G16 client VM owns a zeroed 64 KiB
+   else if (agx_chip_d3dkmt_needs_g15_context_store(dev->chip)) {
+      /* The T8122 VM plan leaves this aperture to the kernel runtime.
+       * Match 26B123 g16/vm.rs: every G15C/G16 client VM owns a zeroed 64 KiB
        * WC context store at G15_COMPACT_BASE (0x10_0000_0000). Without it,
        * dVDM_SSD takes unmapped reads at 0x10_0000_0100/0x10_0000_0340 under
        * heavy 3D mesh/render workloads. */
