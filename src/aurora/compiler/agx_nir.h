@@ -114,6 +114,8 @@ bool agx_nir_opt_sink_branch_alu(struct nir_shader *shader,
                                  bool keep_light_phi);
 bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_load_diamonds(struct nir_shader *shader);
+bool agx_nir_opt_sink_load_diamonds_ex(struct nir_shader *shader,
+                                       bool defer_late);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
 bool agx_nir_opt_merge_loop_exits(struct nir_shader *shader);
 bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);

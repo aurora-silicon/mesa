@@ -18495,7 +18495,8 @@ pre_preamble:
    const bool late_single_block = agx_nir_is_single_block(nir);
    if (!nir->info.internal && !late_single_block) {
       bool sunk_diamonds = false;
-      NIR_PASS(sunk_diamonds, nir, agx_nir_opt_sink_load_diamonds);
+      NIR_PASS(sunk_diamonds, nir, agx_nir_opt_sink_load_diamonds_ex,
+               !fast_compile);
       if (sunk_diamonds) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);

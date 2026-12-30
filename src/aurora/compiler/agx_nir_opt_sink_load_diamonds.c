@@ -2002,7 +2002,7 @@ opt_defer_late_zero_arm_diamonds_impl(nir_shader *shader,
 }
 
 bool
-agx_nir_opt_sink_load_diamonds(nir_shader *shader)
+agx_nir_opt_sink_load_diamonds_ex(nir_shader *shader, bool defer_late)
 {
    bool progress = false;
 
@@ -2026,7 +2026,7 @@ agx_nir_opt_sink_load_diamonds(nir_shader *shader)
                          nir_metadata_block_index);
       }
 
-      if (opt_defer_late_zero_arm_diamonds_impl(shader, impl))
+      if (defer_late && opt_defer_late_zero_arm_diamonds_impl(shader, impl))
          impl_progress = true;
 
       if (impl_progress) {
@@ -2038,4 +2038,10 @@ agx_nir_opt_sink_load_diamonds(nir_shader *shader)
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_sink_load_diamonds(nir_shader *shader)
+{
+   return agx_nir_opt_sink_load_diamonds_ex(shader, true);
 }
