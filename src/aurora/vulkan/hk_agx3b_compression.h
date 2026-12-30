@@ -1073,3 +1073,79 @@ hk_m5_depth_msaa_transfer_eligible(enum agx_chip chip, unsigned plane,
    return hk_m5_depth_msaa_compression_eligible(chip, plane, &base,
                                                 kernel_features);
 }
+
+/* Speculative lossless compression shape for AGX3 (Gen9 + Gen10) optimal 2D
+ * single-mip, single-layer, single-sample color images created with
+ * VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and no VkImageFormatListCreateInfo.
+ *
+ * Because ail_initialize_gpu_tiled() produces a bit-identical pixel body for
+ * compressed and uncompressed 1-mip 1-layer 1x 2D images (with metadata placed
+ * strictly after the body), such images start compressed and permanently demote
+ * to uncompressed with lazy in-place decompression (libagx_agx3_decompress) if
+ * an incompatible bitcast VkImageView is ever created.
+ *
+ * Raw image-atomic formats (R32_UINT, R32_SINT, R32_SFLOAT, and 64-bit
+ * R32G32_* that could alias R64_UINT/SINT) with STORAGE_BIT are strictly
+ * excluded here and in the storage policies. */
+static inline bool
+hk_mutable_lazy_compression_shape(enum agx_chip chip, unsigned plane,
+                                  const VkImageCreateInfo *info)
+{
+   if (!agx_chip_agx3_path(chip) || plane != 0 || !info)
+      return false;
+
+   if (!(info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+      return false;
+
+   if (info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+       info->imageType != VK_IMAGE_TYPE_2D ||
+       info->extent.depth != 1 || info->mipLevels != 1 ||
+       info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
+       info->extent.width < 16 || info->extent.height < 16)
+      return false;
+
+   if (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                      VK_IMAGE_CREATE_DISJOINT_BIT))
+      return false;
+
+   if (hk_image_chain_is_shared(info->pNext))
+      return false;
+
+   for (const void *next = info->pNext; next;) {
+      VkStructureType type;
+      const void *following;
+      memcpy(&type, next, sizeof(type));
+      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
+             sizeof(following));
+      if (type == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+         VkImageFormatListCreateInfo list;
+         memcpy(&list, next, sizeof(list));
+         if (list.viewFormatCount > 0)
+            return false;
+      } else if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA ||
+                 type == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR) {
+         return false;
+      }
+      next = following;
+   }
+
+   if (info->usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+      switch (info->format) {
+      case VK_FORMAT_R32_UINT:
+      case VK_FORMAT_R32_SINT:
+      case VK_FORMAT_R32_SFLOAT:
+      case VK_FORMAT_R32G32_UINT:
+      case VK_FORMAT_R32G32_SINT:
+      case VK_FORMAT_R32G32_SFLOAT:
+         return false;
+      default:
+         break;
+      }
+   }
+
+   return hk_g17p_compression_color_format(info->format) ||
+          hk_g17p_compression_color_format_16b(info->format) ||
+          info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+}

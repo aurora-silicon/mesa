@@ -1237,10 +1237,23 @@ test_compression_admission(void)
          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       assert(image_compresses(all_gens[g], &depth));
 
-      /* Multi-layout 32-bit class without format list stays plain. */
+      /* Multi-layout 32-bit class without format list stays plain on AGX2,
+       * while AGX3 speculatively compresses single-mip single-layer 2D color
+       * targets with lazy in-place decompression on incompatible views.
+       * Multi-mip / multi-layer mutable targets without a format list stay
+       * plain across all generations. */
       VkImageCreateInfo rgba8 = r8;
       rgba8.format = VK_FORMAT_R8G8B8A8_UNORM;
-      assert(!image_compresses(all_gens[g], &rgba8));
+      assert(image_compresses(all_gens[g], &rgba8) ==
+             agx_chip_agx3_path(all_gens[g]));
+
+      VkImageCreateInfo rgba8_mips = rgba8;
+      rgba8_mips.mipLevels = 2;
+      assert(!image_compresses(all_gens[g], &rgba8_mips));
+
+      VkImageCreateInfo rgba8_layers = rgba8;
+      rgba8_layers.arrayLayers = 2;
+      assert(!image_compresses(all_gens[g], &rgba8_layers));
 
       /* Disjoint images (multi-plane YCbCr planes and single-plane images
        * aliasing a plane via ALIAS_BIT | DISJOINT_BIT) stay plain across all

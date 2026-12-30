@@ -4,6 +4,7 @@
  */
 
 #include "hk_agx3b_storage_decomp.h"
+#include "hk_agx3b_compression.h"
 
 #include <sched.h>
 #include <stdlib.h>
@@ -863,9 +864,12 @@ hk_g17p_storage_decomp_device_init(struct hk_device *dev, enum agx_chip chip)
    st->inflight = UTIL_DYNARRAY_INIT;
    st->mem_binds = UTIL_DYNARRAY_INIT;
    st->sync_signals = UTIL_DYNARRAY_INIT;
+   st->mutable_mem_binds = UTIL_DYNARRAY_INIT;
+   st->mutable_demoted_images = UTIL_DYNARRAY_INIT;
    st->demote_threshold = 2;
    st->stats_enabled = (dev->dev.debug & AGX_DBG_PERF) != 0;
    st->enabled = agx_chip_native_agx3(chip);
+   st->mutable_enabled = agx_chip_agx3_path(chip);
    st->initialized = true;
 }
 
@@ -885,9 +889,13 @@ hk_g17p_storage_decomp_device_finish(struct hk_device *dev)
    util_dynarray_fini(&st->mem_binds);
    dev_clear_sync_signals(st);
    util_dynarray_fini(&st->sync_signals);
+   util_dynarray_fini(&st->mutable_mem_binds);
+   util_dynarray_fini(&st->mutable_demoted_images);
    p_atomic_set(&st->dirty_count, 0);
    p_atomic_set(&st->dormant_count, 0);
    p_atomic_set(&st->inflight_count, 0);
+   p_atomic_set(&st->mutable_demoted_count, 0);
+   p_atomic_set(&st->mutable_demoted_comp_storage_count, 0);
    simple_mtx_unlock(&st->lock);
 
    simple_mtx_destroy(&st->lock);
@@ -1146,7 +1154,8 @@ static void
 update_demotion(struct hk_g17p_storage_dev_state *st, struct hk_image *image,
                 uint32_t new_decomps, uint32_t new_sweeps)
 {
-   if (!st || !st->demote_threshold || !image || !image->g17p_storage_decomp)
+   if (!st || !st->demote_threshold || !image || !image->g17p_storage_decomp ||
+       hk_image_mutable_is_demoted(image))
       return;
 
    const uint32_t decomps = __atomic_add_fetch(
@@ -1333,6 +1342,20 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static void
+mutable_sync_counts_locked(struct hk_g17p_storage_dev_state *st)
+{
+   uint32_t total = 0;
+   uint32_t comp_storage = 0;
+   util_dynarray_foreach(&st->mutable_demoted_images, struct hk_image *, it) {
+      total++;
+      if (*it && p_atomic_read(&(*it)->mutable_had_comp_storage_view))
+         comp_storage++;
+   }
+   p_atomic_set(&st->mutable_demoted_count, total);
+   p_atomic_set(&st->mutable_demoted_comp_storage_count, comp_storage);
+}
+
 void
 hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
 {
@@ -1341,14 +1364,18 @@ hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
 
    const bool has_mem_binds =
       p_atomic_read(&image->g17p_storage_mem_bind_count) != 0;
-   if (!image->g17p_storage_decomp && !has_mem_binds)
+   const bool has_mutable_binds =
+      p_atomic_read(&image->mutable_mem_bind_count) != 0;
+   const bool is_mutable_demoted = hk_image_mutable_is_demoted(image);
+   if (!image->g17p_storage_decomp && !has_mem_binds &&
+       !image->mutable_lazy_uncomp && !has_mutable_binds)
       return;
 
    struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
-   if (!st->initialized || !st->enabled)
+   if (!st->initialized || (!st->enabled && !st->mutable_enabled))
       return;
 
-   if (!has_mem_binds &&
+   if (!has_mem_binds && !has_mutable_binds && !is_mutable_demoted &&
        p_atomic_read(&st->dirty_count) == 0 &&
        p_atomic_read(&st->inflight_count) == 0 &&
        !p_atomic_read(&image->g17p_storage_dev_dirty) &&
@@ -1398,8 +1425,40 @@ hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
       }
       p_atomic_set(&image->g17p_storage_mem_bind_count, 0);
    }
+   if (p_atomic_read(&image->mutable_mem_bind_count) != 0) {
+      if (st->mutable_mem_binds.size != 0) {
+         struct hk_g17p_storage_mem_bind *items = st->mutable_mem_binds.data;
+         const size_t count =
+            util_dynarray_num_elements(&st->mutable_mem_binds,
+                                       struct hk_g17p_storage_mem_bind);
+         size_t out = 0;
+         for (size_t i = 0; i < count; ++i) {
+            if (items[i].image != image)
+               items[out++] = items[i];
+         }
+         st->mutable_mem_binds.size =
+            out * sizeof(struct hk_g17p_storage_mem_bind);
+      }
+      p_atomic_set(&image->mutable_mem_bind_count, 0);
+   }
+   if (st->mutable_demoted_images.size != 0) {
+      struct hk_image **items = st->mutable_demoted_images.data;
+      const size_t count =
+         util_dynarray_num_elements(&st->mutable_demoted_images,
+                                    struct hk_image *);
+      size_t out = 0;
+      for (size_t i = 0; i < count; ++i) {
+         if (items[i] != image)
+            items[out++] = items[i];
+      }
+      if (out != count) {
+         st->mutable_demoted_images.size = out * sizeof(struct hk_image *);
+         mutable_sync_counts_locked(st);
+      }
+   }
    p_atomic_set(&image->g17p_storage_dev_dirty, 0);
    __atomic_store_n(&image->g17p_storage_ever_compressed, 0u, __ATOMIC_RELEASE);
+   __atomic_store_n(&image->mutable_needs_decompress, 0u, __ATOMIC_RELEASE);
    util_dynarray_foreach(&st->inflight, struct hk_g17p_storage_inflight, inf) {
       if (inf->image == image)
          inf->forgotten = true;
@@ -1419,7 +1478,13 @@ hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
       return;
 
    struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
-   if (!st->initialized || !st->enabled)
+   if (!st->initialized || (!st->enabled && !st->mutable_enabled))
+      return;
+
+   if (!st->enabled &&
+       p_atomic_read(&st->inflight_count) == 0 &&
+       p_atomic_read(&st->mutable_demoted_count) == 0 &&
+       st->mutable_mem_binds.size == 0)
       return;
 
    simple_mtx_lock(&st->lock);
@@ -1477,6 +1542,26 @@ hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
       }
       st->mem_binds.size = out * sizeof(struct hk_g17p_storage_mem_bind);
    }
+   if (st->mutable_mem_binds.size != 0) {
+      struct hk_g17p_storage_mem_bind *items = st->mutable_mem_binds.data;
+      const size_t count =
+         util_dynarray_num_elements(&st->mutable_mem_binds,
+                                    struct hk_g17p_storage_mem_bind);
+      size_t out = 0;
+      for (size_t i = 0; i < count; ++i) {
+         if (items[i].mem == mem) {
+            if (items[i].image) {
+               assert(p_atomic_read(
+                         &items[i].image->mutable_mem_bind_count) > 0);
+               p_atomic_dec(&items[i].image->mutable_mem_bind_count);
+            }
+            continue;
+         }
+         items[out++] = items[i];
+      }
+      st->mutable_mem_binds.size =
+         out * sizeof(struct hk_g17p_storage_mem_bind);
+   }
    util_dynarray_foreach(&st->inflight, struct hk_g17p_storage_inflight, inf) {
       if (inf->mem == mem)
          inf->forgotten = true;
@@ -1505,12 +1590,16 @@ hk_g17p_storage_cmd_init(struct hk_g17p_storage_cmd_state *st)
    st->evict_vas_before_storage = UTIL_DYNARRAY_INIT;
    st->evict_vas_after = UTIL_DYNARRAY_INIT;
    st->barrier_ops = UTIL_DYNARRAY_INIT;
+   st->mutable_barrier_ops = UTIL_DYNARRAY_INIT;
+   st->mutable_decompressed = UTIL_DYNARRAY_INIT;
    st->dormant_open_cs = NULL;
    st->checked_view_gen = 0;
+   st->mutable_demote_gen = 0;
    st->dormant_untracked = false;
    st->uses_storage_shader = false;
    st->writes_buffer_mem = false;
    st->barrier_buf_alias_flush = false;
+   st->mutable_barrier_global_flush = false;
    st->any_use_exposed = false;
 }
 
@@ -1531,12 +1620,16 @@ hk_g17p_storage_cmd_reset(struct hk_g17p_storage_cmd_state *st)
    util_dynarray_clear(&st->evict_vas_before_storage);
    util_dynarray_clear(&st->evict_vas_after);
    util_dynarray_clear(&st->barrier_ops);
+   util_dynarray_clear(&st->mutable_barrier_ops);
+   util_dynarray_clear(&st->mutable_decompressed);
    st->dormant_open_cs = NULL;
    st->checked_view_gen = 0;
+   st->mutable_demote_gen = 0;
    st->dormant_untracked = false;
    st->uses_storage_shader = false;
    st->writes_buffer_mem = false;
    st->barrier_buf_alias_flush = false;
+   st->mutable_barrier_global_flush = false;
    st->any_use_exposed = false;
 }
 
@@ -1557,12 +1650,16 @@ hk_g17p_storage_cmd_fini(struct hk_g17p_storage_cmd_state *st)
    util_dynarray_fini(&st->evict_vas_before_storage);
    util_dynarray_fini(&st->evict_vas_after);
    util_dynarray_fini(&st->barrier_ops);
+   util_dynarray_fini(&st->mutable_barrier_ops);
+   util_dynarray_fini(&st->mutable_decompressed);
    st->dormant_open_cs = NULL;
    st->checked_view_gen = 0;
+   st->mutable_demote_gen = 0;
    st->dormant_untracked = false;
    st->uses_storage_shader = false;
    st->writes_buffer_mem = false;
    st->barrier_buf_alias_flush = false;
+   st->mutable_barrier_global_flush = false;
    st->any_use_exposed = false;
 }
 
@@ -2548,16 +2645,22 @@ storage_target_cs(const struct hk_cmd_buffer *cmd, unsigned target)
                                    : cmd->current_cs.cs;
 }
 
-/* The plain strong flush an AGX_BARRIER_ALL launch ends in. */
+/* The strong flush an AGX_BARRIER_ALL launch ends in: plain strong
+ * (0x60001560) on G15/G16/G17P/G18G, and memory-scoped FLUSH_MEMORY
+ * (0x6000157c) on M5 (matching agx3_m5_native_compute_dispatch_append()
+ * flags=5 and hk_cdm_cache_flush()) so raw global stores to compression
+ * metadata and pixel bodies are visible to subsequent texture/PBE/EOT
+ * compression-metadata consumers. */
 static void
 storage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!cs || !hk_cdm_visibility_flush_needed(dev, cs, false))
+   const bool need_mem = agx_chip_g17_m5(dev->dev.chip);
+   if (!cs || !hk_cdm_visibility_flush_needed(dev, cs, need_mem))
       return;
 
    hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-   hk_cdm_visibility_flush(dev, cs, false);
+   hk_cdm_visibility_flush(dev, cs, need_mem);
 }
 
 /* Launch one level. Launches that touch separate levels, layers or images run
@@ -4471,7 +4574,7 @@ append_prep_items(struct hk_device *dev,
       util_dynarray_append_typed(&ctx->inflight_slots,
                                  struct hk_g17p_storage_inflight, inf);
       struct hk_g17p_storage_dirty_entry restore = *e;
-      restore.skip_restore = !restore_on_fail;
+      restore.skip_restore = e->skip_restore || !restore_on_fail;
       util_dynarray_append_typed(&ctx->prepped_dirty,
                                  struct hk_g17p_storage_dirty_entry, restore);
       added++;
@@ -4592,23 +4695,33 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
    *effective_out = submit;
 
    struct hk_g17p_storage_dev_state *dev_st = &dev->g17p_storage_decomp;
-   if (!dev_st->initialized || !dev_st->enabled || !submit)
+   if (!dev_st->initialized || (!dev_st->enabled && !dev_st->mutable_enabled) ||
+       !submit)
       return VK_SUCCESS;
 
-   const bool has_dirty = p_atomic_read(&dev_st->dirty_count) != 0;
-   const bool has_dormant = p_atomic_read(&dev_st->dormant_count) != 0;
+   const bool has_mutable_demoted =
+      dev_st->mutable_enabled &&
+      p_atomic_read(&dev_st->mutable_demoted_count) != 0;
+   if (!dev_st->enabled && !has_mutable_demoted)
+      return VK_SUCCESS;
+
+   const bool has_dirty =
+      dev_st->enabled && p_atomic_read(&dev_st->dirty_count) != 0;
+   const bool has_dormant =
+      dev_st->enabled && p_atomic_read(&dev_st->dormant_count) != 0;
    const bool has_dev_entries = has_dirty || has_dormant;
    const bool multi_queue_hint = p_atomic_read(&dev_st->created_queue_count) > 1;
    const bool track_sync =
-      (submit->signal_count > 0 &&
-       (has_dirty || (has_dormant && multi_queue_hint))) ||
-      (submit->wait_count > 0 && has_dev_entries && multi_queue_hint);
+      dev_st->enabled &&
+      ((submit->signal_count > 0 &&
+        (has_dirty || (has_dormant && multi_queue_hint))) ||
+       (submit->wait_count > 0 && has_dev_entries && multi_queue_hint));
 
    if (submit->command_buffer_count == 0 && !track_sync)
       return VK_SUCCESS;
 
-   bool any_activity = has_dirty || track_sync;
-   if (!any_activity) {
+   bool any_activity = has_dirty || track_sync || has_mutable_demoted;
+   if (!any_activity && dev_st->enabled) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
          struct hk_cmd_buffer *cmd =
             container_of(submit->command_buffers[i], struct hk_cmd_buffer, vk);
@@ -4653,16 +4766,88 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
       }
       ctx->has_saved_observed = true;
    }
-   hk_g17p_storage_dev_observe_waits(dev_st, queue, submit);
+   if (dev_st->enabled)
+      hk_g17p_storage_dev_observe_waits(dev_st, queue, submit);
+
+   const uint32_t cur_mutable_demote_gen =
+      p_atomic_read(&dev_st->mutable_demote_gen);
+
    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmd =
          container_of(submit->command_buffers[i], struct hk_cmd_buffer, vk);
       util_dynarray_clear(&cb_prep);
       util_dynarray_clear(&cb_intra);
 
-      hk_g17p_storage_dev_apply_cmd_state_full(
-         dev, dev_st, queue, submit_id, submit, &cmd->g17p_storage, &cb_prep,
-         &cb_intra);
+      if (dev_st->enabled) {
+         hk_g17p_storage_dev_apply_cmd_state_full(
+            dev, dev_st, queue, submit_id, submit, &cmd->g17p_storage, &cb_prep,
+            &cb_intra);
+      }
+
+      /* Speculative mutable lazy decompression safety net: before CB 0 (or
+       * before any CB following a pre-demotion / compressed-storage-view CB),
+       * decompress any bound demoted mutable image whose compressed tiles have
+       * not yet been flushed to tile_uncompressed. */
+      if (unlikely(dev_st->mutable_demoted_images.size != 0)) {
+         util_dynarray_foreach(&dev_st->mutable_demoted_images,
+                               struct hk_image *, it) {
+            struct hk_image *mimg = *it;
+            if (!mimg || !hk_image_base_address(mimg, 0))
+               continue;
+            if (__atomic_load_n(&mimg->mutable_needs_decompress,
+                                __ATOMIC_ACQUIRE) == 0u)
+               continue;
+            bool already_in_prep = false;
+            util_dynarray_foreach(&cb_prep, struct hk_g17p_storage_dirty_entry,
+                                  pe) {
+               if (pe->image == mimg && !pe->reset_only) {
+                  already_in_prep = true;
+                  break;
+               }
+            }
+            if (!already_in_prep) {
+               struct hk_g17p_storage_dirty_entry me = {
+                  .image = mimg,
+                  .va_lo = hk_image_base_address(mimg, 0),
+                  .va_hi = hk_image_base_address(mimg, 0) +
+                           mimg->planes[0].layout.size_B,
+                  .base_mip = 0,
+                  .mip_count = 1,
+                  .base_layer = 0,
+                  .layer_count = 1,
+                  .reset_only = false,
+                  .skip_restore = true,
+               };
+               util_dynarray_append_typed(
+                  &cb_prep, struct hk_g17p_storage_dirty_entry, me);
+            }
+            __atomic_store_n(&mimg->mutable_needs_decompress, 0u,
+                             __ATOMIC_RELEASE);
+         }
+
+         /* A CB recorded before demotion may still contain compressed EOT or
+          * storage writes to a now-demoted image; likewise, a demoted image
+          * with a pre-existing Gen10 compressed storage view could have tiles
+          * re-compressed by shader imageStore inside this CB. Re-arm
+          * mutable_needs_decompress for the following CB / submit. */
+         const bool pre_demote_cb =
+            cmd->g17p_storage.mutable_demote_gen < cur_mutable_demote_gen;
+         const bool has_comp_storage_views =
+            p_atomic_read(&dev_st->mutable_demoted_comp_storage_count) != 0;
+         if (pre_demote_cb || has_comp_storage_views) {
+            util_dynarray_foreach(&dev_st->mutable_demoted_images,
+                                  struct hk_image *, it) {
+               struct hk_image *mimg = *it;
+               if (!mimg || !hk_image_base_address(mimg, 0))
+                  continue;
+               if (pre_demote_cb ||
+                   p_atomic_read(&mimg->mutable_had_comp_storage_view)) {
+                  __atomic_store_n(&mimg->mutable_needs_decompress, 1u,
+                                   __ATOMIC_RELEASE);
+               }
+            }
+         }
+      }
 
       if (unlikely(cb_intra.size != 0)) {
          struct hk_g17p_storage_intra_cb_entry *ic_arr = cb_intra.data;
@@ -4741,7 +4926,8 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
     * - Single-queue internal timeline/binary semaphore signals skip trailing
     *   drains for non-buffer-aliased images, draining only buffer-aliased
     *   dirty entries. */
-   if (dev_st->dirty.size != 0 || dev_st->dormant.size != 0) {
+   if (dev_st->enabled &&
+       (dev_st->dirty.size != 0 || dev_st->dormant.size != 0)) {
       const bool drain_all_queue =
          has_external_signal || (multi_queue && submit->signal_count > 0);
       util_dynarray_clear(&cb_prep);
@@ -4751,7 +4937,39 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
       append_prep_splice(dev, dev_st, queue, ctx, &all_items, &splices,
                          &cb_prep, submit->command_buffer_count);
    }
-   if (dev_st->dirty.size != 0 || dev_st->dormant.size != 0) {
+   if (unlikely(dev_st->mutable_demoted_images.size != 0) &&
+       (has_external_signal || (multi_queue && submit->signal_count > 0))) {
+      util_dynarray_clear(&cb_prep);
+      util_dynarray_foreach(&dev_st->mutable_demoted_images,
+                            struct hk_image *, it) {
+         struct hk_image *mimg = *it;
+         if (!mimg || !hk_image_base_address(mimg, 0))
+            continue;
+         if (__atomic_load_n(&mimg->mutable_needs_decompress,
+                             __ATOMIC_ACQUIRE) == 0u)
+            continue;
+         struct hk_g17p_storage_dirty_entry me = {
+            .image = mimg,
+            .va_lo = hk_image_base_address(mimg, 0),
+            .va_hi = hk_image_base_address(mimg, 0) +
+                     mimg->planes[0].layout.size_B,
+            .base_mip = 0,
+            .mip_count = 1,
+            .base_layer = 0,
+            .layer_count = 1,
+            .reset_only = false,
+            .skip_restore = true,
+         };
+         util_dynarray_append_typed(
+            &cb_prep, struct hk_g17p_storage_dirty_entry, me);
+         __atomic_store_n(&mimg->mutable_needs_decompress, 0u,
+                          __ATOMIC_RELEASE);
+      }
+      append_prep_splice(dev, dev_st, queue, ctx, &all_items, &splices,
+                         &cb_prep, submit->command_buffer_count);
+   }
+   if (dev_st->enabled &&
+       (dev_st->dirty.size != 0 || dev_st->dormant.size != 0)) {
       ctx->stamp_submit_id = submit_id;
       hk_g17p_storage_dev_note_signals(dev_st, queue, submit_id, submit);
    } else if (ctx->prepped_dirty.size != 0) {
@@ -5116,6 +5334,11 @@ hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
                         if (!prepped[k].reset_only)
                            note_decompress_count(dev_st, prepped[k].image);
                      } else {
+                        if (hk_image_mutable_is_demoted(prepped[k].image)) {
+                           __atomic_store_n(
+                              &prepped[k].image->mutable_needs_decompress, 1u,
+                              __ATOMIC_RELEASE);
+                        }
                         image_clear_uncomp_mips(prepped[k].image,
                                                 prepped[k].base_mip,
                                                 prepped[k].mip_count,
@@ -5191,4 +5414,392 @@ hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
       ctx->has_saved_observed = false;
    }
    ctx->active = false;
+}
+
+/* --- Speculative mutable compression + lazy in-place decompression (AGX3) --- */
+
+bool
+hk_mutable_view_is_incompatible(const struct hk_image *image,
+                                VkFormat view_vk_format)
+{
+   if (!image || !image->mutable_lazy_uncomp ||
+       !image->planes[0].layout.compressed)
+      return false;
+
+   const enum pipe_format view_pf = hk_format_to_pipe_format(view_vk_format);
+   if (view_pf == PIPE_FORMAT_NONE ||
+       view_pf == PIPE_FORMAT_R64_UINT ||
+       view_pf == PIPE_FORMAT_R64_SINT)
+      return true;
+
+   return !ail_is_view_compatible(&image->planes[0].layout, view_pf);
+}
+
+static bool
+mutable_images_alias_compatible(const struct hk_image *a,
+                                const struct hk_image *b)
+{
+   return a && b && a->vk.format == b->vk.format &&
+          a->vk.extent.width == b->vk.extent.width &&
+          a->vk.extent.height == b->vk.extent.height;
+}
+
+static void
+mutable_demote_one_locked(struct hk_g17p_storage_dev_state *st,
+                          struct hk_image *image)
+{
+   if (!image || !image->mutable_lazy_uncomp)
+      return;
+
+   __atomic_store_n(&image->mutable_needs_decompress, 1u, __ATOMIC_RELEASE);
+   if (image->g17p_storage_decomp)
+      __atomic_store_n(&image->g17p_storage_demoted, 1u, __ATOMIC_RELEASE);
+
+   if (__atomic_exchange_n(&image->mutable_demoted, 1u, __ATOMIC_ACQ_REL) ==
+       0u) {
+      util_dynarray_append_typed(&st->mutable_demoted_images,
+                                 struct hk_image *, image);
+      __atomic_add_fetch(&st->mutable_demote_gen, 1u, __ATOMIC_ACQ_REL);
+      mutable_sync_counts_locked(st);
+   }
+}
+
+void
+hk_mutable_demote_image(struct hk_device *dev, struct hk_image *image)
+{
+   if (!dev || !image || !image->mutable_lazy_uncomp)
+      return;
+
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->mutable_enabled)
+      return;
+
+   simple_mtx_lock(&st->lock);
+   mutable_demote_one_locked(st, image);
+
+   /* Propagate demotion to overlapping same-(format, width, height) ALIAS_BIT
+    * siblings sharing the same VkDeviceMemory range, without falsely demoting
+    * unrelated transient pool textures of other formats/sizes. */
+   if (p_atomic_read(&image->mutable_mem_bind_count) != 0 &&
+       st->mutable_mem_binds.size != 0) {
+      struct hk_device_memory *mem = image->planes[0].mem;
+      const uint64_t lo = image->planes[0].bo_offset_B;
+      const uint64_t hi = lo + image->planes[0].layout.size_B;
+      if (mem && hi > lo) {
+         util_dynarray_foreach(&st->mutable_mem_binds,
+                               struct hk_g17p_storage_mem_bind, b) {
+            if (b->mem == mem && b->image && b->image != image &&
+                b->lo < hi && lo < b->hi &&
+                mutable_images_alias_compatible(image, b->image)) {
+               mutable_demote_one_locked(st, b->image);
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&st->lock);
+}
+
+void
+hk_mutable_note_image_bind(struct hk_device *dev,
+                           struct hk_device_memory *mem,
+                           struct hk_image *image,
+                           uint64_t lo, uint64_t hi)
+{
+   if (!dev || !mem || !image || !image->mutable_lazy_uncomp || hi <= lo)
+      return;
+
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->mutable_enabled)
+      return;
+
+   simple_mtx_lock(&st->lock);
+   bool sibling_demoted = false;
+   const bool self_demoted = hk_image_mutable_is_demoted(image);
+   util_dynarray_foreach(&st->mutable_mem_binds,
+                         struct hk_g17p_storage_mem_bind, b) {
+      if (b->mem == mem && b->image && b->image != image &&
+          b->lo < hi && lo < b->hi &&
+          mutable_images_alias_compatible(image, b->image)) {
+         if (hk_image_mutable_is_demoted(b->image))
+            sibling_demoted = true;
+         else if (self_demoted)
+            mutable_demote_one_locked(st, b->image);
+      }
+   }
+   if (sibling_demoted)
+      mutable_demote_one_locked(st, image);
+
+   util_dynarray_append_typed(&st->mutable_mem_binds,
+                              struct hk_g17p_storage_mem_bind,
+                              ((struct hk_g17p_storage_mem_bind){
+                                 .mem = mem,
+                                 .image = image,
+                                 .lo = lo,
+                                 .hi = hi,
+                              }));
+   p_atomic_inc(&image->mutable_mem_bind_count);
+   simple_mtx_unlock(&st->lock);
+}
+
+void
+hk_mutable_note_image_view(struct hk_device *dev,
+                           struct hk_image *image,
+                           VkFormat view_vk_format,
+                           VkImageUsageFlags view_usage)
+{
+   if (!dev || !image || !image->mutable_lazy_uncomp)
+      return;
+
+   if (hk_mutable_view_is_incompatible(image, view_vk_format)) {
+      hk_mutable_demote_image(dev, image);
+      return;
+   }
+
+   if (hk_image_mutable_is_demoted(image))
+      return;
+
+   if (view_usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+      __atomic_store_n(&image->mutable_had_comp_sampled_view, 1u,
+                       __ATOMIC_RELEASE);
+   }
+
+   if ((view_usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+       hk_chip_supports_compressed_storage_pbe(dev->dev.chip) &&
+       __atomic_load_n(&image->mutable_had_comp_storage_view,
+                       __ATOMIC_RELAXED) == 0u) {
+      struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+      if (st->initialized && st->mutable_enabled) {
+         simple_mtx_lock(&st->lock);
+         if (!hk_image_mutable_is_demoted(image)) {
+            __atomic_store_n(&image->mutable_had_comp_storage_view, 1u,
+                             __ATOMIC_RELEASE);
+         }
+         simple_mtx_unlock(&st->lock);
+      } else {
+         __atomic_store_n(&image->mutable_had_comp_storage_view, 1u,
+                          __ATOMIC_RELEASE);
+      }
+   }
+}
+
+void
+hk_mutable_cmd_note_begin(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd)
+      return;
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   cmd->g17p_storage.mutable_demote_gen =
+      p_atomic_read(&dev->g17p_storage_decomp.mutable_demote_gen);
+   util_dynarray_clear(&cmd->g17p_storage.mutable_decompressed);
+}
+
+bool
+hk_mutable_cmd_already_decompressed(const struct hk_cmd_buffer *cmd,
+                                    const struct hk_image *image)
+{
+   if (!cmd || !image || cmd->g17p_storage.mutable_decompressed.size == 0)
+      return false;
+   util_dynarray_foreach(&cmd->g17p_storage.mutable_decompressed,
+                         struct hk_image *, it) {
+      if (*it == image)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_mutable_cmd_mark_decompressed(struct hk_cmd_buffer *cmd,
+                                 struct hk_image *image)
+{
+   if (!cmd || !image || hk_mutable_cmd_already_decompressed(cmd, image))
+      return;
+   util_dynarray_append_typed(&cmd->g17p_storage.mutable_decompressed,
+                              struct hk_image *, image);
+}
+
+static bool
+mutable_barrier_has_shader_or_mem_write(VkPipelineStageFlags2 src_stage,
+                                        VkAccessFlags2 src_access)
+{
+   const VkAccessFlags2 write_access =
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+   if (src_access & write_access)
+      return true;
+   if (src_access == 0 &&
+       (src_stage & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)))
+      return true;
+   return false;
+}
+
+enum hk_g17p_storage_barrier_op
+hk_mutable_classify_barrier(const struct hk_cmd_buffer *cmd,
+                            const struct hk_image *image,
+                            const VkImageMemoryBarrier2 *bar,
+                            uint32_t queue_family_index,
+                            bool *acquire_out)
+{
+   if (acquire_out)
+      *acquire_out = false;
+   if (!cmd || !image || !bar || !image->mutable_lazy_uncomp)
+      return HK_G17P_STORAGE_BAR_NONE;
+
+   if (image->vk.sharing_mode == VK_SHARING_MODE_EXCLUSIVE &&
+       bar->srcQueueFamilyIndex != bar->dstQueueFamilyIndex) {
+      if (bar->dstQueueFamilyIndex != queue_family_index)
+         return HK_G17P_STORAGE_BAR_NONE;
+      if (acquire_out)
+         *acquire_out = true;
+   }
+
+   const VkImageLayout old_layout =
+      (image->undefined_reads_zero &&
+       bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+         ? VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
+         : bar->oldLayout;
+
+   if (!hk_image_mutable_is_demoted(image)) {
+      /* Aliased or storage-capable compressed images transitioned from
+       * UNDEFINED can inherit arbitrary bytes from an aliased sibling or
+       * reused BO in their compression metadata region (and on G17S, stale
+       * texture metadata cache entries for those VAs). Reset metadata via
+       * libagx_agx3_reset_compression_metadata so partial storage PBE RMWs
+       * and subsequent texture reads never decode stale/corrupt tile state. */
+      if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED &&
+          bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+          image->planes[0].layout.compressed &&
+          ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+           (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT))) {
+         return HK_G17P_STORAGE_BAR_RESET;
+      }
+      return HK_G17P_STORAGE_BAR_NONE;
+   }
+
+   if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      if (bar->newLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+         return HK_G17P_STORAGE_BAR_NONE;
+      if (p_atomic_read(&image->mutable_had_comp_sampled_view) ||
+          p_atomic_read(&image->mutable_had_comp_storage_view) ||
+          (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+          (p_atomic_read(&image->mutable_needs_decompress) &&
+           !hk_mutable_cmd_already_decompressed(cmd, image)))
+         return HK_G17P_STORAGE_BAR_RESET;
+      return HK_G17P_STORAGE_BAR_NONE;
+   }
+
+   if ((p_atomic_read(&image->mutable_needs_decompress) &&
+        !hk_mutable_cmd_already_decompressed(cmd, image)) ||
+       (p_atomic_read(&image->mutable_had_comp_storage_view) &&
+        mutable_barrier_has_shader_or_mem_write(bar->srcStageMask,
+                                                bar->srcAccessMask))) {
+      return HK_G17P_STORAGE_BAR_DECOMPRESS;
+   }
+
+   return HK_G17P_STORAGE_BAR_NONE;
+}
+
+bool
+hk_mutable_dep_needs_global_flush(const struct hk_cmd_buffer *cmd,
+                                  const VkDependencyInfo *info)
+{
+   if (!cmd || !info || info->memoryBarrierCount == 0)
+      return false;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->mutable_enabled ||
+       p_atomic_read(&st->mutable_demoted_count) == 0)
+      return false;
+
+   bool has_write_barrier = false;
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *mb = &info->pMemoryBarriers[i];
+      if (mutable_barrier_has_shader_or_mem_write(mb->srcStageMask,
+                                                  mb->srcAccessMask) ||
+          (mb->srcAccessMask & (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT))) {
+         has_write_barrier = true;
+         break;
+      }
+   }
+   if (!has_write_barrier)
+      return false;
+
+   bool needed = false;
+   simple_mtx_lock(&st->lock);
+   util_dynarray_foreach(&st->mutable_demoted_images, struct hk_image *, it) {
+      const struct hk_image *img = *it;
+      if (!img || !hk_image_base_address(img, 0))
+         continue;
+      if ((p_atomic_read(&img->mutable_needs_decompress) &&
+           !hk_mutable_cmd_already_decompressed(cmd, img)) ||
+          p_atomic_read(&img->mutable_had_comp_storage_view)) {
+         needed = true;
+         break;
+      }
+   }
+   simple_mtx_unlock(&st->lock);
+   return needed;
+}
+
+bool
+hk_mutable_emit_image(struct hk_cmd_buffer *cmd,
+                      struct hk_storage_batch *batch,
+                      struct hk_image *image, bool reset_only)
+{
+   if (!cmd || !image || !image->mutable_lazy_uncomp)
+      return false;
+   const bool demoted = hk_image_mutable_is_demoted(image);
+   if (!demoted && (!reset_only || !image->planes[0].layout.compressed))
+      return false;
+
+   const uint64_t base = hk_image_base_address(image, 0);
+   if (!base)
+      return false;
+
+   const bool ok = emit_layout_entry(
+      cmd, batch, image->vk.image_type, &image->planes[0].layout, base,
+      0, 1, 0, 1, reset_only, 0, NULL);
+   if (ok && demoted)
+      hk_mutable_cmd_mark_decompressed(cmd, image);
+   return ok;
+}
+
+void
+hk_mutable_flush_global_demoted(struct hk_cmd_buffer *cmd,
+                                struct hk_storage_batch *batch)
+{
+   if (!cmd)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->mutable_enabled ||
+       p_atomic_read(&st->mutable_demoted_count) == 0)
+      return;
+
+   struct util_dynarray imgs = UTIL_DYNARRAY_INIT;
+   simple_mtx_lock(&st->lock);
+   util_dynarray_foreach(&st->mutable_demoted_images, struct hk_image *, it) {
+      struct hk_image *img = *it;
+      if (!img || !hk_image_base_address(img, 0))
+         continue;
+      if ((p_atomic_read(&img->mutable_needs_decompress) &&
+           !hk_mutable_cmd_already_decompressed(cmd, img)) ||
+          p_atomic_read(&img->mutable_had_comp_storage_view)) {
+         util_dynarray_append_typed(&imgs, struct hk_image *, img);
+      }
+   }
+   simple_mtx_unlock(&st->lock);
+
+   util_dynarray_foreach(&imgs, struct hk_image *, it) {
+      hk_mutable_emit_image(cmd, batch, *it, false);
+   }
+   util_dynarray_fini(&imgs);
 }

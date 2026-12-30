@@ -211,11 +211,22 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          const uint64_t layer_stride_uint4_64 = layout->layer_stride_B / 16;
 
+         const bool mutable_demoted = hk_image_mutable_is_demoted(image);
          const bool skip_fast_clear =
-            !compressed_only && image->g17p_storage_decomp &&
-            hk_g17p_storage_should_write_uncompressed(cmd, image, level, 1,
-                                                      base_array_layer,
-                                                      layer_count);
+            !compressed_only &&
+            (mutable_demoted ||
+             (image->g17p_storage_decomp &&
+              hk_g17p_storage_should_write_uncompressed(
+                 cmd, image, level, 1, base_array_layer, layer_count)));
+         if (!compressed_only && mutable_demoted &&
+             ail_is_level_logically_compressed(layout, level) &&
+             ((p_atomic_read(&image->mutable_needs_decompress) != 0 &&
+               !hk_mutable_cmd_already_decompressed(cmd, image)) ||
+              p_atomic_read(&image->mutable_had_comp_storage_view) != 0)) {
+            struct hk_storage_batch batch = {0};
+            hk_mutable_emit_image(cmd, &batch, image, true);
+            hk_g17p_storage_batch_end(cmd, &batch);
+         }
          if (ail_is_level_logically_compressed(layout, level) &&
              !skip_fast_clear) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");

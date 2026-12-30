@@ -207,12 +207,16 @@ void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum libagx_program idx, void *data,
                                 size_t data_size);
 
+static struct hk_cs *wrapped_open_cs;
+
 void
 __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, enum libagx_program idx,
                            void *data, size_t data_size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!cmd->current_cs.cs && wrapped_open_cs)
+      cmd->current_cs.cs = wrapped_open_cs;
    struct hk_cs *cs = cmd->current_cs.cs;
    assert(!(barrier & (AGX_PREGFX | AGX_POSTGFX)));
 
@@ -233,14 +237,18 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    words[1] = WEAK_RECORD;
    cs->current = &words[2];
    if (g18 || (barrier & AGX_BARRIER_ALL)) {
+      const bool m5_mem =
+         (barrier & AGX_BARRIER_ALL) && agx_chip_g17_m5(dev->dev.chip);
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
-      assert(hk_cdm_pack_visibility_flush(dev, false, packed));
+      assert(hk_cdm_pack_visibility_flush(dev, m5_mem, packed));
       memcpy(&words[1], packed, sizeof(packed));
       if (g18) {
          cs->strong_flush_end = cs->current;
          cs->weak_barrier_end = NULL;
       } else {
          hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
+         if (m5_mem)
+            cs->memory_flush_end = cs->current;
       }
    } else {
       cs->weak_barrier_end = cs->current;
@@ -324,6 +332,12 @@ check_stream(enum agx_chip chip, uint32_t perftest, bool alias, bool again,
    hk_g17p_storage_batch_end(&f.cmd, &batch);
    assert(batch.count == 0);
    assert(f.cs.current == f.cs.strong_flush_end);
+   const bool expect_mem = agx_chip_g17_m5(chip);
+   if (expect_mem) {
+      assert(f.cs.memory_flush_end == f.cs.current);
+   } else if (!perftest && !alias) {
+      assert(f.cs.memory_flush_end == NULL);
+   }
 
    /* Nothing is left to flush. */
    void *end = f.cs.current;
@@ -333,8 +347,10 @@ check_stream(enum agx_chip chip, uint32_t perftest, bool alias, bool again,
    uint32_t strong;
    uint8_t packed[AGX3_CDM_BARRIER_SIZE];
    static_assert(sizeof(packed) == sizeof(strong), "one-word CDM barrier");
-   assert(hk_cdm_pack_visibility_flush(&f.dev, false, packed));
+   assert(hk_cdm_pack_visibility_flush(&f.dev, expect_mem, packed));
    memcpy(&strong, packed, sizeof(strong));
+   if (expect_mem)
+      assert(strong == 0x6000157cu);
 
    char records[64];
    unsigned count = 0;
@@ -381,12 +397,133 @@ test_streams(void)
    }
 }
 
+static void
+check_discard_init_memory_flush(enum agx_chip chip, bool mutable_alias)
+{
+   static struct stream_fixture f;
+   memset(&f, 0, sizeof(f));
+   f.dev.dev.chip = chip;
+   f.sampler_va.addr = UINT64_C(0x90000000);
+   f.sampler_bo.va = &f.sampler_va;
+   f.dev.samplers.table.bo = &f.sampler_bo;
+   hk_g17p_storage_decomp_device_init(&f.dev, chip);
+
+   struct vk_command_pool pool = {0};
+   f.cmd.vk.base.device = &f.dev.vk;
+   f.cmd.vk.pool = &pool;
+   list_inithead(&f.cmd.control_streams);
+   list_inithead(&f.cmd.uploader.main.bos);
+   f.cmd.uploader.main.map = f.upload_buf;
+   f.cmd.uploader.main.capacity = sizeof(f.upload_buf);
+   f.cmd.uploader.main.base = UINT64_C(0x30000000);
+   hk_g17p_storage_cmd_init(&f.cmd.g17p_storage);
+   f.cs.cmd = &f.cmd;
+   f.cs.type = HK_CS_CDM;
+   f.cs.start = f.cs.current = f.stream;
+   f.cs.end = f.stream + ARRAY_SIZE(f.stream);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   wrapped_open_cs = &f.cs;
+
+   struct hk_image images[2] = {0};
+   VkImageMemoryBarrier2 bars[2] = {0};
+   const uint32_t img_count = mutable_alias ? 2 : 1;
+   for (uint32_t i = 0; i < img_count; ++i) {
+      struct hk_image *image = &images[i];
+      const unsigned levels = mutable_alias ? 1 : 7;
+      image->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      image->vk.image_type = VK_IMAGE_TYPE_2D;
+      image->vk.extent = (VkExtent3D){64, 64, 1};
+      image->vk.array_layers = 1;
+      image->vk.mip_levels = levels;
+      image->vk.usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT;
+      image->vk.create_flags =
+         mutable_alias
+            ? (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+            : 0;
+      image->plane_count = 1;
+      image->g17p_storage_decomp = !mutable_alias;
+      image->mutable_lazy_uncomp = mutable_alias;
+      image->planes[0].addr = UINT64_C(0x1000000000) + i * 0x1000000;
+      image->planes[0].layout =
+         make_layout(64, 64, 1, 1, levels, PIPE_FORMAT_R8G8B8A8_UNORM);
+      if (!mutable_alias)
+         hk_g17p_storage_note_storage_view(&f.dev, image);
+
+      bars[i] = (VkImageMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+         .srcAccessMask = VK_ACCESS_2_NONE,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(image),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = VK_REMAINING_MIP_LEVELS,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+         },
+      };
+   }
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = img_count,
+      .pImageMemoryBarriers = bars,
+   };
+
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&f.cmd, &dep, 0, &dst_kinds));
+   brl_discard_init_record(&f.cmd, &dep, dst_kinds);
+   wrapped_open_cs = NULL;
+
+   /* Batched metadata reset overlaps intra-batch launches and coalesces the
+    * trailing visibility flush. On M5 (G17S), raw global metadata stores
+    * require FLUSH_MEMORY (0x6000157c, memory_flush_end == current); G17P
+    * stays on plain strong (0x60001560). */
+   const uint32_t expected_cmds = mutable_alias ? 2 : 3;
+   assert(f.cs.stats.cmds == expected_cmds);
+   assert(f.cs.current == f.cs.strong_flush_end);
+   const uint32_t expected_tail =
+      agx_chip_g17_m5(chip) ? 0x6000157cu : 0x60001560u;
+   if (agx_chip_g17_m5(chip)) {
+      assert(f.cs.memory_flush_end == f.cs.current);
+   } else {
+      assert(f.cs.memory_flush_end == NULL);
+   }
+
+   char records[16];
+   unsigned count = 0;
+   for (uint32_t *w = f.stream; w < (uint32_t *)f.cs.current; ++w) {
+      assert(count + 1 < sizeof(records));
+      records[count++] = *w == LAUNCH_RECORD ? 'L'
+                         : *w == WEAK_RECORD ? 'w'
+                         : *w == expected_tail ? 'S'
+                                               : '?';
+   }
+   records[count] = '\0';
+   assert(!strcmp(records, mutable_alias ? "LLS" : "LLLS"));
+
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+   hk_g17p_storage_decomp_device_finish(&f.dev);
+}
+
+static void
+test_m5_discard_init_memory_flush(void)
+{
+   check_discard_init_memory_flush(AGX_CHIP_G17S, true);
+   check_discard_init_memory_flush(AGX_CHIP_G17P, true);
+   check_discard_init_memory_flush(AGX_CHIP_G17P, false);
+}
+
 int
 main(void)
 {
    test_footprints();
    test_rules();
    test_streams();
+   test_m5_discard_init_memory_flush();
    puts("hk_storage_batch: ok");
    return 0;
 }

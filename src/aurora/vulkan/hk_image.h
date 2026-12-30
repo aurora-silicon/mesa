@@ -246,6 +246,29 @@ struct hk_image {
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
 
+   /* Speculative mutable lossless compression with lazy in-place decompression
+    * (AGX3, optimal 2D 1-mip 1-layer 1x color image created with
+    * VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and no VkImageFormatList). Starts
+    * compressed and permanently demotes to uncompressed on the first
+    * incompatible VkImageView on this image or an overlapping same-(format,
+    * width, height) ALIAS_BIT sibling. */
+   bool mutable_lazy_uncomp;
+   /* Atomic 0/1: permanently demoted to uncompressed. */
+   uint32_t mutable_demoted;
+   /* Atomic 0/1: compressed tiles/metadata may still exist and must be
+    * decompressed in place via libagx_agx3_decompress(). */
+   uint32_t mutable_needs_decompress;
+   /* Atomic 0/1: a compatible compressed SAMPLED/INPUT/attachment view was
+    * created before demotion, so metadata tiles must stay at tile_uncompressed
+    * even across UNDEFINED layout transitions (reset_only = true). */
+   uint32_t mutable_had_comp_sampled_view;
+   /* Atomic 0/1: a compatible compressed Gen10 STORAGE view was created before
+    * demotion; subsequent barriers/submits with shader writes re-decompress
+    * (libagx_agx3_decompress early-exits already-uncompressed tiles). */
+   uint32_t mutable_had_comp_storage_view;
+   /* Atomic count of live entries for this image in dev->g17p_storage_decomp.mutable_mem_binds. */
+   uint32_t mutable_mem_bind_count;
+
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
 
@@ -306,6 +329,13 @@ hk_image_is_sparse_ro_only(const struct hk_image *image)
    return image &&
           __atomic_load_n(&image->sparse_ro_only, __ATOMIC_ACQUIRE) != 0 &&
           (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
+}
+
+static inline bool
+hk_image_mutable_is_demoted(const struct hk_image *image)
+{
+   return image && image->mutable_lazy_uncomp &&
+          __atomic_load_n(&image->mutable_demoted, __ATOMIC_ACQUIRE) != 0;
 }
 
 void hk_image_promote_alias_fd(struct hk_device *dev,

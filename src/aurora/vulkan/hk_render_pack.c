@@ -104,8 +104,7 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          if (y->g17p_uncompressed_eot)
             return "g17p storage uncompressed eot";
       }
-      if (is_color && x->g17p_storage_decomp &&
-          x->g17p_uncompressed_eot != y->g17p_uncompressed_eot)
+      if (is_color && x->g17p_uncompressed_eot != y->g17p_uncompressed_eot)
          return "g17p storage eot mismatch";
       if (y->store_op != x->store_op && !store_drop && !zs_store_drop &&
           !zs_store_keep)
@@ -5048,8 +5047,7 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
          if (store_drop || y->g17p_uncompressed_eot)
             return false;
       }
-      if (x->g17p_storage_decomp &&
-          x->g17p_uncompressed_eot != y->g17p_uncompressed_eot)
+      if (x->g17p_uncompressed_eot != y->g17p_uncompressed_eot)
          return false;
       if (y->store_op != x->store_op && !store_drop)
          return false;

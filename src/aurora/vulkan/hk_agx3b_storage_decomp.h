@@ -129,6 +129,8 @@ struct hk_g17p_storage_dev_state {
    struct util_dynarray inflight;     /* struct hk_g17p_storage_inflight */
    struct util_dynarray mem_binds;    /* struct hk_g17p_storage_mem_bind */
    struct util_dynarray sync_signals; /* struct hk_g17p_storage_sync_signal */
+   struct util_dynarray mutable_mem_binds;      /* struct hk_g17p_storage_mem_bind */
+   struct util_dynarray mutable_demoted_images; /* struct hk_image * */
    uint64_t next_inflight_id;
    uint64_t next_submit_id;
    uint64_t next_queue_id;
@@ -138,9 +140,13 @@ struct hk_g17p_storage_dev_state {
    uint32_t created_queue_count;   /* atomic count of created non-kick queues */
    uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view */
    uint32_t demote_threshold;      /* decompresses before adaptive demotion (0 = off) */
+   uint32_t mutable_demote_gen;              /* atomic generation on mutable demotion */
+   uint32_t mutable_demoted_count;           /* atomic count of live demoted mutable images */
+   uint32_t mutable_demoted_comp_storage_count; /* atomic count of demoted images with prior compressed Gen10 storage views */
    struct hk_g17p_storage_stats stats;
    bool stats_enabled;
    bool enabled;
+   bool mutable_enabled;
    bool initialized;
 };
 
@@ -162,12 +168,16 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray evict_vas_before_storage; /* hk_g17p_storage_va_range */
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
    struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
+   struct util_dynarray mutable_barrier_ops;      /* uint8_t (enum hk_g17p_storage_barrier_op) */
+   struct util_dynarray mutable_decompressed;     /* struct hk_image * */
    struct hk_cs *dormant_open_cs;
    uint32_t checked_view_gen;
+   uint32_t mutable_demote_gen;
    bool dormant_untracked;
    bool uses_storage_shader;
    bool writes_buffer_mem;
    bool barrier_buf_alias_flush;
+   bool mutable_barrier_global_flush;
    bool any_use_exposed; /* any uses[].exposed */
 };
 
@@ -417,5 +427,34 @@ void hk_g17p_storage_dev_apply_cmd_state(
    struct hk_g17p_storage_dev_state *dev_st,
    const struct hk_g17p_storage_cmd_state *cmd_st,
    struct util_dynarray *prep_out);
+
+/* Speculative mutable compression + lazy in-place decompression (AGX3). */
+bool hk_mutable_view_is_incompatible(const struct hk_image *image,
+                                     VkFormat view_vk_format);
+void hk_mutable_note_image_bind(struct hk_device *dev,
+                                struct hk_device_memory *mem,
+                                struct hk_image *image,
+                                uint64_t lo, uint64_t hi);
+void hk_mutable_note_image_view(struct hk_device *dev,
+                                struct hk_image *image,
+                                VkFormat view_vk_format,
+                                VkImageUsageFlags view_usage);
+void hk_mutable_demote_image(struct hk_device *dev, struct hk_image *image);
+void hk_mutable_cmd_note_begin(struct hk_cmd_buffer *cmd);
+bool hk_mutable_cmd_already_decompressed(const struct hk_cmd_buffer *cmd,
+                                         const struct hk_image *image);
+void hk_mutable_cmd_mark_decompressed(struct hk_cmd_buffer *cmd,
+                                      struct hk_image *image);
+enum hk_g17p_storage_barrier_op hk_mutable_classify_barrier(
+   const struct hk_cmd_buffer *cmd, const struct hk_image *image,
+   const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index,
+   bool *acquire_out);
+bool hk_mutable_dep_needs_global_flush(const struct hk_cmd_buffer *cmd,
+                                       const VkDependencyInfo *info);
+bool hk_mutable_emit_image(struct hk_cmd_buffer *cmd,
+                           struct hk_storage_batch *batch,
+                           struct hk_image *image, bool reset_only);
+void hk_mutable_flush_global_demoted(struct hk_cmd_buffer *cmd,
+                                     struct hk_storage_batch *batch);
 
 #endif /* HK_AGX3B_STORAGE_DECOMP_H */

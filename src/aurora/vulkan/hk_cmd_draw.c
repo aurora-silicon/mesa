@@ -9967,7 +9967,10 @@ retry_eval:
          const struct vk_image *image = v->vk.image;
          struct hk_image *img = container_of(image, struct hk_image, vk);
 
-         if (dev->g17p_storage_decomp.enabled && img->g17p_storage_decomp) {
+         if (hk_image_mutable_is_demoted(img)) {
+            att->g17p_uncompressed_eot = true;
+         } else if (dev->g17p_storage_decomp.enabled &&
+                    img->g17p_storage_decomp) {
             const uint32_t layers = MIN2(render->cr.layers, v->vk.layer_count);
             att->g17p_uncompressed_eot =
                hk_g17p_storage_should_write_uncompressed(
@@ -10213,8 +10216,10 @@ retry_eval:
                const struct hk_image_view *v = new_color_att[i].iview;
                const struct vk_image *image = v->vk.image;
                struct hk_image *img = container_of(image, struct hk_image, vk);
-               if (dev->g17p_storage_decomp.enabled &&
-                   img->g17p_storage_decomp) {
+               if (hk_image_mutable_is_demoted(img)) {
+                  new_color_att[i].g17p_uncompressed_eot = true;
+               } else if (dev->g17p_storage_decomp.enabled &&
+                          img->g17p_storage_decomp) {
                   const uint32_t layers =
                      MIN2(render->cr.layers, v->vk.layer_count);
                   new_color_att[i].g17p_uncompressed_eot =
@@ -10492,11 +10497,13 @@ retry_eval:
                render->color_att[i].resolve_mode = att->resolveMode;
                render->color_att[i].resolve_iview = res_iview;
                render->color_att[i].g17p_uncompressed_resolve_eot = false;
-               if (dev->g17p_storage_decomp.enabled && res_iview &&
-                   res_iview->vk.image) {
+               if (res_iview && res_iview->vk.image) {
                   struct hk_image *res_img =
                      container_of(res_iview->vk.image, struct hk_image, vk);
-                  if (res_img->g17p_storage_decomp) {
+                  if (hk_image_mutable_is_demoted(res_img)) {
+                     render->color_att[i].g17p_uncompressed_resolve_eot = true;
+                  } else if (dev->g17p_storage_decomp.enabled &&
+                             res_img->g17p_storage_decomp) {
                      const uint32_t layers =
                         MIN2(render->cr.layers, res_iview->vk.layer_count);
                      render->color_att[i].g17p_uncompressed_resolve_eot =
@@ -12802,34 +12809,38 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          continue;
       att->undef_load = (undef.color_mask & BITFIELD_BIT(i)) != 0;
       render->active_color_mask |= BITFIELD_BIT(i);
-      if (dev->g17p_storage_decomp.enabled) {
-         if (att->iview->vk.image) {
-            const struct hk_image_view *v = att->iview;
-            struct hk_image *img =
-               container_of(v->vk.image, struct hk_image, vk);
-            if (img->g17p_storage_decomp) {
-               const uint32_t layers = MIN2(layer_count, v->vk.layer_count);
-               att->g17p_uncompressed_eot =
-                  hk_g17p_storage_should_write_uncompressed(
-                     cmd, img, v->vk.base_mip_level, 1,
-                     v->vk.base_array_layer, layers);
-               if (cmd->render_pack.head && !cmd->render_pack.head_ended &&
-                   i < cmd->render_pack.head_pass.color_count)
-                  cmd->render_pack.head_pass.att[i].g17p_uncompressed_eot =
-                     att->g17p_uncompressed_eot;
-            }
+      if (att->iview->vk.image) {
+         const struct hk_image_view *v = att->iview;
+         struct hk_image *img =
+            container_of(v->vk.image, struct hk_image, vk);
+         if (hk_image_mutable_is_demoted(img)) {
+            att->g17p_uncompressed_eot = true;
+         } else if (dev->g17p_storage_decomp.enabled &&
+                    img->g17p_storage_decomp) {
+            const uint32_t layers = MIN2(layer_count, v->vk.layer_count);
+            att->g17p_uncompressed_eot =
+               hk_g17p_storage_should_write_uncompressed(
+                  cmd, img, v->vk.base_mip_level, 1,
+                  v->vk.base_array_layer, layers);
          }
-         if (att->resolve_iview && att->resolve_iview->vk.image) {
-            const struct hk_image_view *v = att->resolve_iview;
-            struct hk_image *img =
-               container_of(v->vk.image, struct hk_image, vk);
-            if (img->g17p_storage_decomp) {
-               const uint32_t layers = MIN2(layer_count, v->vk.layer_count);
-               att->g17p_uncompressed_resolve_eot =
-                  hk_g17p_storage_should_write_uncompressed(
-                     cmd, img, v->vk.base_mip_level, 1,
-                     v->vk.base_array_layer, layers);
-            }
+         if (att->g17p_uncompressed_eot && cmd->render_pack.head &&
+             !cmd->render_pack.head_ended &&
+             i < cmd->render_pack.head_pass.color_count)
+            cmd->render_pack.head_pass.att[i].g17p_uncompressed_eot = true;
+      }
+      if (att->resolve_iview && att->resolve_iview->vk.image) {
+         const struct hk_image_view *v = att->resolve_iview;
+         struct hk_image *img =
+            container_of(v->vk.image, struct hk_image, vk);
+         if (hk_image_mutable_is_demoted(img)) {
+            att->g17p_uncompressed_resolve_eot = true;
+         } else if (dev->g17p_storage_decomp.enabled &&
+                    img->g17p_storage_decomp) {
+            const uint32_t layers = MIN2(layer_count, v->vk.layer_count);
+            att->g17p_uncompressed_resolve_eot =
+               hk_g17p_storage_should_write_uncompressed(
+                  cmd, img, v->vk.base_mip_level, 1,
+                  v->vk.base_array_layer, layers);
          }
       }
       if (unlikely(dev->frame_anatomy)) {
@@ -13711,6 +13722,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                      hk_g17p_storage_cmd_mark_clean(cmd, image, level, 1,
                                                     layer, layer_count);
                   }
+                  if (hk_image_mutable_is_demoted(image))
+                     hk_mutable_cmd_mark_decompressed(cmd, image);
                   continue;
                }
 
@@ -13818,6 +13831,79 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
 
       if (decomp_unbarriered && cmd->current_cs.pre_gfx)
+         hk_sync_pre_gfx_unbarriered_write(cmd, cmd->current_cs.pre_gfx);
+   }
+
+   if (dev->g17p_storage_decomp.mutable_enabled &&
+       p_atomic_read(&dev->g17p_storage_decomp.mutable_demoted_count) != 0) {
+      struct hk_storage_batch decomp_batch = {0};
+      const bool decomp_can_overlap =
+         hk_pre_gfx_can_overlap(dev) && !hk_cmd_alias_scope(cmd);
+      bool decomp_emitted = false;
+      for (unsigned i = 0; i < render->color_att_count; ++i) {
+         struct hk_image_view *views[2] = {
+            render->color_att[i].iview,
+            render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE
+               ? render->color_att[i].resolve_iview
+               : NULL,
+         };
+         for (unsigned v = 0; v < 2; ++v) {
+            struct hk_image_view *view = views[v];
+            if (!view || !view->vk.image)
+               continue;
+            struct hk_image *image =
+               container_of(view->vk.image, struct hk_image, vk);
+            if (!hk_image_mutable_is_demoted(image) ||
+                ((!p_atomic_read(&image->mutable_needs_decompress) ||
+                  hk_mutable_cmd_already_decompressed(cmd, image)) &&
+                 !p_atomic_read(&image->mutable_had_comp_storage_view)))
+               continue;
+
+            const uint8_t image_plane = view->planes[0].image_plane;
+            const struct ail_layout *layout = &image->planes[image_plane].layout;
+            const unsigned level = view->vk.base_mip_level;
+            const unsigned layer = view->vk.base_array_layer;
+            if (!ail_is_level_logically_compressed(layout, level))
+               continue;
+
+            const struct hk_storage_batch_op decomp_op = {
+               .layout = layout,
+               .base = hk_image_base_address(image, image_plane),
+               .level = level,
+               .layer = layer,
+               .layer_count = layer_count,
+            };
+            struct hk_pre_gfx_overlap_scope overlap_scope;
+            const enum agx_barrier decomp_barrier = hk_pre_gfx_decomp_begin(
+               cmd, &decomp_batch, &decomp_op, decomp_can_overlap,
+               &overlap_scope);
+            bool ok;
+            if (v == 0) {
+               ok = hk_agx3_decompress_attachment(
+                  cmd, render, image, image_plane, level, layer, layer_count,
+                  pRenderingInfo->pColorAttachments[i].loadOp,
+                  pRenderingInfo->flags, incomplete_render_area,
+                  decomp_barrier);
+            } else {
+               const bool full_overwrite =
+                  !incomplete_render_area &&
+                  u_minify(image->vk.extent.width, level) == render->cr.width &&
+                  u_minify(image->vk.extent.height, level) == render->cr.height;
+               ok = hk_agx3_decompress_image_level(
+                  cmd, image, image_plane, level, layer, layer_count,
+                  full_overwrite, decomp_barrier);
+            }
+            hk_pre_gfx_overlap_end(cmd, &overlap_scope);
+            if (!ok) {
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_FEATURE_NOT_PRESENT);
+               return;
+            }
+            hk_mutable_cmd_mark_decompressed(cmd, image);
+            decomp_emitted = true;
+         }
+      }
+      if (decomp_emitted && cmd->current_cs.pre_gfx)
          hk_sync_pre_gfx_unbarriered_write(cmd, cmd->current_cs.pre_gfx);
    }
 
@@ -16506,10 +16592,17 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
           region->extent.width, region->extent.height))
       return false;
 
+   if (hk_image_mutable_is_demoted(dst_image) &&
+       ((p_atomic_read(&dst_image->mutable_needs_decompress) &&
+         !hk_mutable_cmd_already_decompressed(cmd, dst_image)) ||
+        p_atomic_read(&dst_image->mutable_had_comp_storage_view)))
+      return false;
+
    const bool dst_uncomp =
-      dst_image->g17p_storage_decomp &&
-      hk_g17p_storage_should_write_uncompressed(cmd, dst_image, dst_level, 1,
-                                                dst_layer, 1);
+      hk_image_mutable_is_demoted(dst_image) ||
+      (dst_image->g17p_storage_decomp &&
+       hk_g17p_storage_should_write_uncompressed(cmd, dst_image, dst_level, 1,
+                                                 dst_layer, 1));
    struct hk_native_pbe_descriptor dst_pbe;
    if (!hk_image_pack_eot_pbe_ex(dev, dst_image, dst_level, dst_layer,
                                  dst_uncomp, &dst_pbe))
@@ -16629,10 +16722,17 @@ hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
        dst_extent.depth != 1)
       return false;
 
+   if (hk_image_mutable_is_demoted(dst_image) &&
+       ((p_atomic_read(&dst_image->mutable_needs_decompress) &&
+         !hk_mutable_cmd_already_decompressed(cmd, dst_image)) ||
+        p_atomic_read(&dst_image->mutable_had_comp_storage_view)))
+      return false;
+
    const bool dst_uncomp =
-      dst_image->g17p_storage_decomp &&
-      hk_g17p_storage_should_write_uncompressed(cmd, dst_image, dst_level, 1,
-                                                dst_layer, 1);
+      hk_image_mutable_is_demoted(dst_image) ||
+      (dst_image->g17p_storage_decomp &&
+       hk_g17p_storage_should_write_uncompressed(cmd, dst_image, dst_level, 1,
+                                                 dst_layer, 1));
    struct hk_native_pbe_descriptor dst_pbe;
    if (!hk_image_pack_eot_pbe_ex(dev, dst_image, dst_level, dst_layer,
                                  dst_uncomp, &dst_pbe))
