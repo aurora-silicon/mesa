@@ -152,25 +152,47 @@ fence_wait_submit(struct zink_batch_state *bs, uint64_t timeout_ns, int64_t abs_
    return true;
 }
 
+/* A real deferred fence has no exported semaphore. Server-sync fences
+ * can change deferred_ctx on the submit path, but cannot need this flush.
+ * Read these fields only after ready is signalled.
+ */
+static bool
+fence_has_pending_deferred_flush(struct zink_tc_fence *mfence)
+{
+   if (!mfence->fence || mfence->sem || !mfence->deferred_ctx)
+      return false;
+
+   struct zink_batch_state *bs = zink_batch_state(mfence->fence);
+   mtx_lock(&bs->usage.mtx);
+   bool pending = bs->usage.submit_count == mfence->submit_count;
+   mtx_unlock(&bs->usage.mtx);
+   return pending;
+}
+
 static bool
 zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct zink_tc_fence *mfence,
                   uint64_t timeout_ns)
 {
-   pctx = pipe_get_driver_context(threaded_context_unwrap_sync(pctx));
+   /* Syncing tc runs its whole queue. Only drain it if the fence may be unflushed. */
+   bool sync_tc = !util_queue_fence_is_signalled(&mfence->ready) ||
+                  fence_has_pending_deferred_flush(mfence);
+   if (sync_tc)
+      pctx = threaded_context_unwrap_sync(pctx);
+   pctx = pipe_get_driver_context(pctx);
    struct zink_context *ctx = zink_context(pctx);
 
    if (screen->device_lost)
       return true;
 
-   if (pctx && mfence->deferred_ctx == pctx) {
-      if (mfence->fence == ctx->deferred_fence &&
-          zink_batch_state(mfence->fence)->usage.submit_count == mfence->submit_count) {
-         zink_context(pctx)->bs->has_work = true;
-         /* this must be the current batch */
-         pctx->flush(pctx, NULL, !timeout_ns ? PIPE_FLUSH_ASYNC : 0);
-         if (!timeout_ns)
-            return false;
-      }
+   /* Driver-owned context state is only safe to inspect after the sync. */
+   if (sync_tc && pctx && util_queue_fence_is_signalled(&mfence->ready) &&
+       fence_has_pending_deferred_flush(mfence) &&
+       mfence->deferred_ctx == pctx && mfence->fence == ctx->deferred_fence) {
+      zink_context(pctx)->bs->has_work = true;
+      /* this must be the current batch */
+      pctx->flush(pctx, NULL, !timeout_ns ? PIPE_FLUSH_ASYNC : 0);
+      if (!timeout_ns)
+         return false;
    }
 
    /* need to ensure the tc mfence has been flushed before we wait */
