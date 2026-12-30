@@ -29,6 +29,11 @@ struct sched_ctx {
    /* Dependency graph */
    struct dag *dag;
 
+   /* Heap of ready instructions for large blocks. */
+   struct sched_node **ready;
+   unsigned nr_ready, next_ready;
+   bool lifo_collect, tex_slice;
+
    /* Dense live set for the current block */
    BITSET_WORD *live;
 
@@ -48,14 +53,21 @@ struct sched_node {
    /* Instruction this node represents */
    agx_instr *instr;
 
-   /* Original position within the block (ILP scheduler only) */
+   /* Original block position, reused for head insertion order in the heap. */
    unsigned index;
 
    /* Cached pressure delta for the current live set */
    int32_t delta;
 
-   /* Whether this node roots a net live-in-shrinking chain */
-   bool defers_live_in;
+   /* One-based heap position, zero outside the heap. */
+   unsigned heap_pos;
+   enum {
+      READY_WAIT,
+      READY_NORMAL,
+      READY_DEFER_LIVE_IN,
+      READY_HOIST,
+      READY_VARY,
+   } priority;
 
    /* Texture-slice rank for topological texture-slice pressure scheduling */
    int32_t tex_slice;
@@ -565,16 +577,183 @@ sched_liveness_update_dense(BITSET_WORD *live, const agx_instr *I)
       BITSET_SET(live, I->src[s].value);
 }
 
+/* Pick bottom-up. A non-positive collect beats even a more negative ALU
+ * instruction in LIFO mode. Prefer a wide read only when all deltas are
+ * positive. Within each class use the smallest delta.
+ */
+static inline unsigned
+ready_class(const struct sched_node *n)
+{
+   if (n->delta <= 0)
+      return n->instr->op == AGX_OPCODE_COLLECT ? 0 : 1;
+
+   return is_pressure_tex_read(n->instr) && n->instr->nr_dests == 1 &&
+          agx_index_size_16(n->instr->dest[0]) >= 4 ? 2 : 3;
+}
+
+static inline int32_t
+vary_producer_delta(const struct sched_ctx *s, const struct sched_node *n)
+{
+   if (n->instr->nr_srcs >= 2 && n->instr->src[1].type == AGX_INDEX_NORMAL) {
+      const struct sched_node *def = s->def_node[n->instr->src[1].value];
+      if (def)
+         return def->delta;
+   }
+   return INT32_MAX;
+}
+
+/* In a scan, a is always newer than b. In the heap, index records the
+ * order in which nodes became heads (including the initial heads).
+ */
+static inline bool
+ready_before(const struct sched_ctx *s, const struct sched_node *a,
+             const struct sched_node *b, bool heap)
+{
+   const bool newer = !heap || a->index > b->index;
+   if (a->priority != b->priority)
+      return a->priority < b->priority;
+
+   /* Sink the first WAIT_PIX and hoist pixel tests and releases, in FIFO
+    * order, to release locks and discard quads as early as possible.
+    */
+   if (a->priority == READY_WAIT || a->priority == READY_HOIST)
+      return !newer;
+
+   /* These stores also depend on the delta of a possibly unready producer.
+    * Keep this uncommon vertex mode on the direct scan.
+    */
+   if (a->priority == READY_VARY) {
+      if (a->delta != b->delta)
+         return a->delta < b->delta;
+      int32_t da = vary_producer_delta(s, a);
+      int32_t db = vary_producer_delta(s, b);
+      return da != db ? da < db : a->index > b->index;
+   }
+
+   if (s->tex_slice) {
+      /* Drain pressure reductions across all slices first, newest on ties. */
+      if (a->delta < 0 || b->delta < 0)
+         return a->delta != b->delta ? a->delta < b->delta : newer;
+      if (a->tex_slice != b->tex_slice)
+         return a->tex_slice > b->tex_slice;
+   }
+
+   if (s->lifo_collect) {
+      unsigned ca = ready_class(a), cb = ready_class(b);
+      if (ca != cb)
+         return ca < cb;
+   }
+
+   if (a->delta != b->delta)
+      return a->delta < b->delta;
+   return s->lifo_collect ? newer : !newer;
+}
+
+static inline void
+ready_put(struct sched_ctx *s, unsigned pos, struct sched_node *n)
+{
+   s->ready[pos] = n;
+   n->heap_pos = pos + 1;
+}
+
+static void
+ready_up(struct sched_ctx *s, unsigned pos, struct sched_node *n)
+{
+   while (pos) {
+      unsigned parent = (pos - 1) / 2;
+      if (!ready_before(s, n, s->ready[parent], true))
+         break;
+      ready_put(s, pos, s->ready[parent]);
+      pos = parent;
+   }
+   ready_put(s, pos, n);
+}
+
+static void
+ready_down(struct sched_ctx *s, unsigned pos, struct sched_node *n)
+{
+   while (pos < s->nr_ready / 2) {
+      unsigned child = 2 * pos + 1;
+      if (child + 1 < s->nr_ready &&
+          ready_before(s, s->ready[child + 1], s->ready[child], true))
+         child++;
+      if (!ready_before(s, s->ready[child], n, true))
+         break;
+      ready_put(s, pos, s->ready[child]);
+      pos = child;
+   }
+   ready_put(s, pos, n);
+}
+
+static inline void
+adjust_delta(struct sched_ctx *s, struct sched_node *n, int32_t change)
+{
+   n->delta += change;
+   if (n->heap_pos) {
+      if (change < 0)
+         ready_up(s, n->heap_pos - 1, n);
+      else
+         ready_down(s, n->heap_pos - 1, n);
+   }
+}
+
+static struct sched_node *
+choose_instr(struct sched_ctx *s)
+{
+   if (!s->next_ready) {
+      unsigned count = 0;
+      struct sched_node *best = NULL;
+      struct sched_node *vary = NULL;
+      list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+         if (s->ready && ++count == 32)
+            goto build_heap;
+
+         if (n->priority == READY_WAIT)
+            return n;
+
+         if (n->priority == READY_VARY) {
+            if (!vary || ready_before(s, n, vary, false))
+               vary = n;
+         } else if (!best || ready_before(s, n, best, false)) {
+            best = n;
+         }
+      }
+
+      /* A ready store counts as non-deferred for live-in scheduling. */
+      if (vary && (!best || best->priority == READY_DEFER_LIVE_IN))
+         return vary;
+      return best;
+   }
+
+build_heap:
+
+   /* dag_prune_head appends newly unblocked children in edge order. Move
+    * each head into the heap exactly once. A self-linked node can still
+    * be pruned normally.
+    */
+   list_for_each_entry_safe(struct sched_node, n, &s->dag->heads, dag.link) {
+      list_delinit(&n->dag.link);
+      n->index = s->next_ready++;
+      ready_up(s, s->nr_ready++, n);
+   }
+
+   struct sched_node *best = s->ready[0];
+   best->heap_pos = 0;
+   if (--s->nr_ready)
+      ready_down(s, 0, s->ready[s->nr_ready]);
+   return best;
+}
+
 static inline void
 sched_adjust_deltas(struct sched_ctx *s, unsigned v, int32_t sign)
 {
    struct sched_node *def = s->def_node[v];
    if (def)
-      def->delta += sign * (int32_t)s->def_size[v];
+      adjust_delta(s, def, sign * (int32_t)s->def_size[v]);
 
    const struct sched_use_entry *entries = s->use_pool->data;
    for (int32_t idx = s->use_head[v]; idx >= 0; idx = entries[idx].next)
-      entries[idx].node->delta += sign * (int32_t)entries[idx].size16;
+      adjust_delta(s, entries[idx].node, sign * (int32_t)entries[idx].size16);
 }
 
 static inline void
@@ -595,165 +774,6 @@ sched_apply_instr(struct sched_ctx *s, const agx_instr *I)
          sched_adjust_deltas(s, v, -1);
       }
    }
-}
-
-/*
- * Choose the next instruction, bottom-up. For now we use a simple greedy
- * heuristic: choose the instruction that has the best effect on liveness, while
- * hoisting sample_mask.
- */
-static struct sched_node *
-choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
-             bool tex_slice, bool defer_vary_store, bool hoist_signal_pix)
-{
-   int32_t min_delta = INT32_MAX;
-   struct sched_node *best = NULL;
-   int32_t min_collect_delta = 1;
-   struct sched_node *best_collect = NULL;
-   int32_t min_load_delta = INT32_MAX;
-   struct sched_node *best_load = NULL;
-   int32_t min_neg_delta = 0;
-   struct sched_node *best_neg = NULL;
-   int32_t max_slice = INT32_MIN;
-   struct sched_node *sample_mask_fallback = NULL;
-   struct sched_node *vary_store_fallback = NULL;
-   int32_t best_vary_delta = INT32_MAX;
-   int32_t best_vary_prod_delta = INT32_MAX;
-   bool have_non_deferred = false;
-
-   if (defer_live_in) {
-      list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
-         if (!n->defers_live_in &&
-             n->instr->op != AGX_OPCODE_SAMPLE_MASK &&
-             n->instr->op != AGX_OPCODE_SAMPLE_MASK_AGX3 &&
-             n->instr->op != AGX_OPCODE_ZS_EMIT &&
-             n->instr->op != AGX_OPCODE_ZS_EMIT_AGX3 &&
-             !(hoist_signal_pix && n->instr->op == AGX_OPCODE_SIGNAL_PIX)) {
-            have_non_deferred = true;
-            break;
-         }
-      }
-   }
-
-   list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
-      if (have_non_deferred && n->defers_live_in)
-         continue;
-      /* Heuristic: hoist sample_mask/zs_emit/signal_pix. This allows
-       * depth/stencil tests to run earlier, potentially discarding the entire
-       * quad invocation earlier, and releases pixel locks immediately after
-       * the guarded operation instead of holding them across later independent
-       * work.
-       *
-       * Since we schedule backwards, we make that happen by only choosing
-       * these instructions when all other instructions have been exhausted.
-       */
-      if (n->instr->op == AGX_OPCODE_SAMPLE_MASK ||
-          n->instr->op == AGX_OPCODE_SAMPLE_MASK_AGX3 ||
-          n->instr->op == AGX_OPCODE_ZS_EMIT ||
-          n->instr->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
-          (hoist_signal_pix && n->instr->op == AGX_OPCODE_SIGNAL_PIX)) {
-
-         if (tex_slice) {
-            if (!sample_mask_fallback)
-               sample_mask_fallback = n;
-         } else if (!best) {
-            best = n;
-            assert(min_delta == INT32_MAX);
-         }
-
-         continue;
-      }
-
-      /* Heuristic: sink wait_pix to increase parallelism. Since wait_pix does
-       * not read or write registers, this has no effect on pressure.
-       */
-      if (n->instr->op == AGX_OPCODE_WAIT_PIX)
-         return n;
-
-      /* In spilling or pressure-aware early-writeout vertex-output blocks,
-       * defer opening the next ST_VARY until the ready producers of
-       * already-scheduled ST_VARYs have drained, so live output values retire
-       * per varying instead of accumulating until STOP. Prefer zero-delta
-       * stores (immediates, uniforms, or already-live sources), then stores
-       * whose producer introduces the fewest new live registers (closing
-       * shared intermediates promptly), tie-broken by highest block index to
-       * preserve contiguous vector batches in forward order. */
-      if (defer_vary_store && n->instr->op == AGX_OPCODE_ST_VARY) {
-         const int32_t vdelta = n->delta;
-         int32_t pdelta = INT32_MAX;
-         if (n->instr->nr_srcs >= 2 &&
-             n->instr->src[1].type == AGX_INDEX_NORMAL) {
-            struct sched_node *def = s->def_node[n->instr->src[1].value];
-            if (def)
-               pdelta = def->delta;
-         }
-         if (!vary_store_fallback || vdelta < best_vary_delta ||
-             (vdelta == best_vary_delta &&
-              (pdelta < best_vary_prod_delta ||
-               (pdelta == best_vary_prod_delta &&
-                n->index > vary_store_fallback->index)))) {
-            vary_store_fallback = n;
-            best_vary_delta = vdelta;
-            best_vary_prod_delta = pdelta;
-         }
-         continue;
-      }
-
-      assert(n->delta == calculate_pressure_delta_dense(n->instr, s->live));
-      int32_t delta = n->delta;
-
-      if (tex_slice) {
-         /* Immediately drain any instruction that strictly reduces live
-          * pressure (e.g. MOV_IMM weights, ready texture reads whose consumers
-          * are all scheduled, narrowing converts) before picking within the
-          * highest active texture slice. */
-         if (delta < 0 && delta <= min_neg_delta) {
-            best_neg = n;
-            min_neg_delta = delta;
-         }
-
-         if (n->tex_slice < max_slice)
-            continue;
-         if (n->tex_slice > max_slice) {
-            max_slice = n->tex_slice;
-            min_delta = INT32_MAX;
-            best = NULL;
-            min_collect_delta = 1;
-            best_collect = NULL;
-            min_load_delta = INT32_MAX;
-            best_load = NULL;
-         }
-      }
-
-      if (lifo_collect && n->instr->op == AGX_OPCODE_COLLECT &&
-          delta <= 0 && delta <= min_collect_delta) {
-         best_collect = n;
-         min_collect_delta = delta;
-      }
-
-      if (lifo_collect && is_pressure_tex_read(n->instr) &&
-          n->instr->nr_dests == 1 &&
-          agx_index_size_16(n->instr->dest[0]) >= 4 &&
-          delta <= min_load_delta) {
-         best_load = n;
-         min_load_delta = delta;
-      }
-
-      if (lifo_collect ? (delta <= min_delta) : (delta < min_delta)) {
-         best = n;
-         min_delta = delta;
-      }
-   }
-
-   if (best_neg)
-      return best_neg;
-   if (best_collect)
-      return best_collect;
-   if (best_load && min_delta > 0)
-      return best_load;
-   if (best)
-      return best;
-   return vary_store_fallback ? vary_store_fallback : sample_mask_fallback;
 }
 
 static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
@@ -1030,6 +1050,17 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       }
 
       node->delta = delta;
+      if (I->op == AGX_OPCODE_WAIT_PIX)
+         node->priority = READY_WAIT;
+      else if (I->op == AGX_OPCODE_SAMPLE_MASK ||
+               I->op == AGX_OPCODE_SAMPLE_MASK_AGX3 ||
+               I->op == AGX_OPCODE_ZS_EMIT || I->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
+               (!ctx->any_interlock && I->op == AGX_OPCODE_SIGNAL_PIX))
+         node->priority = READY_HOIST;
+      else if (defer_vary_store && I->op == AGX_OPCODE_ST_VARY)
+         node->priority = READY_VARY;
+      else
+         node->priority = READY_NORMAL;
    }
 
    bool complete = true;
@@ -1086,7 +1117,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                }
                kill_in[u] = (uint16_t)MIN2(kh, 65535u);
                const unsigned dsz = agx_index_size_16(I->dest[0]);
-               nu->defers_live_in = kill_in[u] > dsz;
+               if (kill_in[u] > dsz && nu->priority == READY_NORMAL)
+                  nu->priority = READY_DEFER_LIVE_IN;
             }
          }
          util_dynarray_foreach(all_nodes, struct sched_node *, np) {
@@ -1235,10 +1267,17 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
    unsigned nr_ins = 0;
 
-   while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node =
-         choose_instr(s, lifo_collect, defer_live_in, tex_slice,
-                      defer_vary_store, !ctx->any_interlock);
+   /* Long reductions can leave thousands of producers ready at once.
+    * Reuse the now-dead block order as an indexed heap. Small blocks and
+    * producer-sensitive varying stores keep the direct scan.
+    */
+   s->ready = !defer_vary_store ? all_nodes->data : NULL;
+   s->nr_ready = s->next_ready = 0;
+   s->lifo_collect = lifo_collect;
+   s->tex_slice = tex_slice;
+
+   while (s->nr_ready || !list_is_empty(&s->dag->heads)) {
+      struct sched_node *node = choose_instr(s);
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
