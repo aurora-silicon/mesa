@@ -206,29 +206,24 @@ check_chip(enum agx_chip chip, bool with_discard)
    /* AGX3B (G15/G16/G17P) defers both force-never and demote_if/discard to the
     * epilog (writes_sample_mask == false). AGX2 uses NaN depth for force-never
     * (writes_sample_mask == false when !with_discard) and inline sample_mask
-    * for discard. AGX3C/D (M5/M6) lowers force-never directly to
-    * sample_mask_agx in the main shader (writes_sample_mask == true), so the
-    * architectural !writes_sample_mask check leaves M5/M6 untouched. */
+    * for discard. AGX3C/D (M5/M6) lowers force-never and demote_if directly to
+    * kill-only sample_mask_agx in the main shader (writes_sample_mask == true),
+    * which monolithic attachmentless_sidefx linking strips when safe. */
    const bool expect_elided =
-      agx_chip_native_agx3(chip) ||
+      agx_chip_agx3_path(chip) ||
       (agx_chip_is_agx2(chip) && !with_discard);
-   CHECK(fs->b.info.writes_sample_mask == !expect_elided);
+   CHECK(fs->b.info.writes_sample_mask ==
+         (agx_chip_hal300_path(chip) ||
+          (agx_chip_is_agx2(chip) && with_discard)));
 
    /* 1. Positive case: attachmentless + no OQ -> elide dead late Z/S and keep
-    *    TRANSLUCENT (never OPAQUE) whenever the main shader itself does not
-    *    already emit sample_mask (all AGX3 shaders, plus non-discard AGX2). */
+    *    TRANSLUCENT (never OPAQUE) whenever elided (all AGX3 shaders via
+    *    monolithic linking, plus non-discard AGX2). */
    struct hk_fast_link_key_fs key;
    CHECK(hk_fs_link_key_build(dev, fs, &base_in, &key, false));
    CHECK(key.epilog.attachmentless_sidefx == expect_elided);
    if (!expect_elided) {
       CHECK(key.epilog.link.write_z == fs->info.fs.epilog_key.write_z);
-      /* On HAL300 (M5/M6), tri-merging across side effects without derivatives
-       * is still unlocked even though force-never stays inline in the main FS. */
-      if (agx_chip_hal300_path(chip)) {
-         CHECK(agx_chip_tri_merge_across_side_effects(chip));
-         CHECK(fs->b.info.disable_tri_merging);
-         CHECK(!fs->b.info.needs_quad_derivatives);
-      }
       hk_api_shader_destroy(&dev->vk, &fs_api->vk, &dev->vk.alloc);
       hk_api_shader_destroy(&dev->vk, &vs_api->vk, &dev->vk.alloc);
       hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
@@ -267,7 +262,14 @@ check_chip(enum agx_chip chip, bool with_discard)
       CHECK(linked_split && linked_split->b.bo);
       split_size = linked_split->b.size;
       agx_unpack(NULL, &linked_split->b.fragment_control, FRAGMENT_CONTROL, fc);
-      CHECK(fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT);
+      if (agx_chip_hal300_path(chip)) {
+         /* Split link keeps the precompiled HAL300 main shader (which still
+          * contains inline sample_mask_agx), so split stays punch-through. */
+         CHECK(fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
+               fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+      } else {
+         CHECK(fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT);
+      }
       CHECK(!fc.tag_write_disable);
 
       /* On HAL200 (AGX3B), verify hk_g17p_draw_state() unlocks tri-merge. */
@@ -299,6 +301,11 @@ check_chip(enum agx_chip chip, bool with_discard)
       agx_unpack(NULL, &mono->b.fragment_control, FRAGMENT_CONTROL, mfc);
       CHECK(mfc.pass_type == AGX_PASS_TYPE_TRANSLUCENT);
       CHECK(!mfc.tag_write_disable);
+      if (agx_chip_hal300_path(chip)) {
+         agx_unpack(NULL, &mono->b.fragment_props, USC_FRAGMENT_PROPERTIES,
+                    mfp);
+         CHECK(mfp.early_z_testing);
+      }
 
       /* Compare against OQ-active monolithic variant (must retain late Z/S). */
       struct hk_fs_link_inputs oq_in = base_in;
@@ -314,7 +321,7 @@ check_chip(enum agx_chip chip, bool with_discard)
       agx_unpack(NULL, &oq_linked->b.fragment_control, FRAGMENT_CONTROL, oq_fc);
       CHECK(oq_fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
             oq_fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
-      if (fs->info.fs.epilog_key.write_z) {
+      if (fs->info.fs.epilog_key.write_z || agx_chip_hal300_path(chip)) {
          /* Elided monolithic program drops late-Z/coverage feedback, shrinking
           * linked binary size strictly below the OQ-active variant (and no
           * larger than the aligned split link). */
@@ -423,6 +430,7 @@ check_chip(enum agx_chip chip, bool with_discard)
          .cb = NULL,
       };
       dev->fs_mono_at_creation = true;
+      dev->perftest |= HK_PERF_PRELINKFS;
       hk_prelink_pipeline_fragment(dev, vs, pre_api, &pstate);
       CHECK(pre_fs->linked.ht &&
             _mesa_hash_table_num_entries(pre_fs->linked.ht) == 1);
@@ -471,6 +479,7 @@ main(void)
       AGX_CHIP_G15S,
       AGX_CHIP_G17P,
       AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
       AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
