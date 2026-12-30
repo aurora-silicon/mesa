@@ -199,3 +199,88 @@ TEST(TrialPackGateDeathTest, UnreachedPreambleCapIsNotCompiledTwice)
     * file and the preamble is far below the cap, so both are the same. */
    EXPECT_EXIT(_exit(compare_preamble_caps()), testing::ExitedWithCode(0), "");
 }
+
+/* Only the last twelve loads are independent of the loop. They feed
+ * the post-loop dot product, which can be reduced to one live-through scalar
+ * unless the multiply-adds are exact. */
+static nir_shader *
+build_loop_hoist(unsigned live, bool exact)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "loop-hoist");
+   b.shader->info.io_lowered = true;
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *end = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+   std::vector<nir_def *> values(live + 12);
+   for (unsigned i = 0; i < values.size(); ++i) {
+      values[i] = nir_load_agx(&b, 1, 32, base, nir_imm_int(&b, i * 4),
+                               .access = ACCESS_VOLATILE, .base = 2,
+                               .format = PIPE_FORMAT_R32_UINT);
+   }
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *acc = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc->instr, &acc->def, 1, 32);
+   nir_phi_instr_add_src(acc, nir_loop_predecessor_block(loop), zero);
+   nir_def *sum = &acc->def;
+   for (unsigned i = 0; i < live; ++i)
+      sum = nir_ffma(&b, sum, values[i], values[(i + 1) % live]);
+   nir_break_if(&b, nir_uge(&b, sum, end));
+   nir_phi_instr_add_src(acc, nir_loop_last_block(loop), sum);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &acc->instr);
+   nir_pop_loop(&b, loop);
+
+   for (unsigned i = live; i < values.size(); i += 2) {
+      sum = nir_ffma(&b, values[i], values[i + 1], sum);
+      if (exact)
+         nir_def_as_alu(sum)->fp_math_ctrl = nir_fp_exact;
+   }
+   nir_store_agx(&b, sum, base, zero, .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_validate_shader(b.shader, "loop-hoist");
+   return b.shader;
+}
+
+static int
+check_loop_hoist(unsigned live, bool spills)
+{
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+   key.reserved_preamble = 8;
+   key.no_preamble = true;
+   key.has_scratch = true;
+   key.max_scratch_B = 16384;
+
+   agx_shader_info orig = {}, hoisted = {};
+   unsigned plain = count_packed(build_loop_hoist(live, true), key, &orig);
+   unsigned packs = count_packed(build_loop_hoist(live, false), key, &hoisted);
+   if (!plain || !packs)
+      return 1;
+
+   if (spills) {
+      if (!hoisted.ra_spill_ops || hoisted.ra_spill_ops >= orig.ra_spill_ops ||
+          hoisted.scratch_size >= orig.scratch_size)
+         return 2;
+   } else if (hoisted.ra_spill_ops || hoisted.scratch_size ||
+              hoisted.stats.threads <= orig.stats.threads) {
+      return 3;
+   }
+
+   /* A spilling hoist gets one extra allocation to compare the original.
+    * A clean one skips that comparison entirely. */
+   return packs <= plain + (spills ? 1 : 0) ? 0 : 4;
+}
+
+TEST(TrialPackGateDeathTest, LoopHoistSharesSpillRetries)
+{
+   GTEST_FLAG_SET(death_test_style, "threadsafe");
+   EXPECT_EXIT(_exit(check_loop_hoist(105, true)),
+               testing::ExitedWithCode(0), "");
+}
+
+TEST(TrialPackGateDeathTest, CleanLoopHoistLiftsOccupancy)
+{
+   GTEST_FLAG_SET(death_test_style, "threadsafe");
+   EXPECT_EXIT(_exit(check_loop_hoist(39, false)),
+               testing::ExitedWithCode(0), "");
+}
