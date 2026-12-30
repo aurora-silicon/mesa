@@ -8954,6 +8954,7 @@ hk_emit_fused_compute_dispatch_agx2(struct hk_device *dev, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
    cs->sync.cdm_write_img_bloom = UINT64_MAX;
+   cs->sync.cdm_img_dim_poisoned = true;
    cs->sync.cdm_access_uab_poisoned = true;
    if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
        s->b.info.uses_ray_traversal)
@@ -9471,6 +9472,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
    cs->sync.cdm_write_img_bloom = UINT64_MAX;
+   cs->sync.cdm_img_dim_poisoned = true;
    cs->sync.cdm_access_uab_poisoned = true;
    if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
        s->b.info.uses_ray_traversal)
@@ -11132,6 +11134,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    hk_dispatch_with_local_size(cmd, cs, selected, grid, local_size);
    const uint32_t cmds_added = cs->stats.cmds - cmds_before;
    uint64_t wb = 0;
+   uint64_t acc_dim[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   uint64_t wr_dim[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   bool dim_ok = false;
    if (!cmd->in_meta && !cmd->m5_rt_capture && !invocation_stat &&
        !selected->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr) {
       const bool accesses_imgs =
@@ -11145,6 +11150,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          hk_cs_compute_image_blooms_uab(cmd, selected, NULL,
                                         selected->info.writes_images, true, &ab,
                                         &wb, &uab_ok, &uab_base, &uab_sets);
+         dim_ok = hk_cs_compute_image_blooms_dim(
+            cmd, selected, selected->info.writes_images, true, acc_dim, wr_dim);
          cs->sync.cdm_img_access_bloom |= ab;
          if (ab != UINT64_MAX) {
             cs->sync.cdm_access_uab_base_bloom |= ab;
@@ -11173,7 +11180,16 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (cmds_added > 0) {
          const uint64_t eff_wb = wb ? wb : UINT64_MAX;
          cs->sync.cdm_write_img_bloom |= eff_wb;
-         if (eff_wb != UINT64_MAX) {
+         if (dim_ok && (wr_dim[0] | wr_dim[1])) {
+            cs->sync.cdm_img_dim_cmds += cmds_added;
+            cs->sync.cdm_write_img_dim[0] |= wr_dim[0];
+            cs->sync.cdm_write_img_dim[1] |= wr_dim[1];
+            cs->sync.cdm_access_img_dim[0] |= acc_dim[0];
+            cs->sync.cdm_access_img_dim[1] |= acc_dim[1];
+         } else {
+            cs->sync.cdm_img_dim_poisoned = true;
+         }
+         if (eff_wb != UINT64_MAX || (dim_ok && (wr_dim[0] | wr_dim[1]))) {
             const struct hk_device *dev = hk_cmd_buffer_device(cmd);
             hk_sync_note_alias_att_bloom(
                cmd, dev ? __atomic_load_n(&dev->image_va_alias_gen,
@@ -11184,6 +11200,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    } else if (cmds_added > 0) {
       cs->sync.cdm_pure_opt_img_poisoned = true;
       cs->sync.cdm_write_img_bloom = UINT64_MAX;
+      cs->sync.cdm_img_dim_poisoned = true;
    }
    cmd->state.cs.lazy_unsplit_local[0] = 0;
    cmd->state.cs.lazy_unsplit_local[1] = 0;
@@ -12667,6 +12684,9 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    cs->stats.cmds++;
    hk_sync_note_cdm_shader_images(cmd, cs, fast->s, fast->linked);
    uint64_t wb = 0;
+   uint64_t acc_dim[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   uint64_t wr_dim[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   bool dim_ok = false;
    if (!cmd->m5_rt_capture) {
       const bool accesses_imgs =
          fast->s->info.writes_images ||
@@ -12679,6 +12699,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          hk_cs_compute_image_blooms_uab(cmd, fast->s, NULL,
                                         fast->s->info.writes_images, true, &ab,
                                         &wb, &uab_ok, &uab_base, &uab_sets);
+         dim_ok = hk_cs_compute_image_blooms_dim(
+            cmd, fast->s, fast->s->info.writes_images, true, acc_dim, wr_dim);
          cs->sync.cdm_img_access_bloom |= ab;
          if (ab != UINT64_MAX) {
             cs->sync.cdm_access_uab_base_bloom |= ab;
@@ -12704,7 +12726,16 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       cs->sync.cdm_write_img_dims |= fast->writes_img_dims;
       const uint64_t eff_wb = wb ? wb : UINT64_MAX;
       cs->sync.cdm_write_img_bloom |= eff_wb;
-      if (eff_wb != UINT64_MAX) {
+      if (dim_ok && (wr_dim[0] | wr_dim[1])) {
+         cs->sync.cdm_img_dim_cmds++;
+         cs->sync.cdm_write_img_dim[0] |= wr_dim[0];
+         cs->sync.cdm_write_img_dim[1] |= wr_dim[1];
+         cs->sync.cdm_access_img_dim[0] |= acc_dim[0];
+         cs->sync.cdm_access_img_dim[1] |= acc_dim[1];
+      } else {
+         cs->sync.cdm_img_dim_poisoned = true;
+      }
+      if (eff_wb != UINT64_MAX || (dim_ok && (wr_dim[0] | wr_dim[1]))) {
          const struct hk_device *dev = hk_cmd_buffer_device(cmd);
          hk_sync_note_alias_att_bloom(
             cmd, dev ? __atomic_load_n(&dev->image_va_alias_gen,
@@ -12714,6 +12745,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    } else {
       cs->sync.cdm_pure_opt_img_poisoned = true;
       cs->sync.cdm_write_img_bloom = UINT64_MAX;
+      cs->sync.cdm_img_dim_poisoned = true;
    }
    cs->stats.calls++;
    if (unlikely(!fast->api_shader || !fast->api_shader->no_physical_access)) {

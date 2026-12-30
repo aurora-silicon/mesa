@@ -1973,6 +1973,10 @@ struct hk_rendering_state {
    bool m5_attachments_reach_memory;
    /* Bloom filter of plane GPU VAs of all pass/resolve attachments. */
    uint64_t att_bloom;
+   /* Per-dimension-bucket attachment bloom strictly for
+    * compute_render_images(). */
+   struct hk_sync_img_dim_bloom att_dim;
+   bool att_dim_valid;
    /* Bitmask of enum hk_img_dim_bits for all pass/resolve attachments. */
    uint8_t att_img_dims;
    /* The subresources this pass instance can write (complete while
@@ -8541,6 +8545,160 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
    *write_bloom_out = write_bloom;
 }
 
+/* Per-dimension-bucket ([0]=2D, [1]=non-2D) counterpart of
+ * hk_cs_compute_image_blooms() strictly for compute_render_images().
+ * Filters bound sets by s->info.reads_img_dims / writes_img_dims (falling back
+ * to both buckets when unknown/0, or pulling bucket [1] when a set has a 2D
+ * view of a non-2D image). Returns false if any accessed bucket is unsafe,
+ * stale, UAB, or empty when expected. */
+static inline bool
+hk_cs_compute_image_blooms_dim(const struct hk_cmd_buffer *cmd,
+                               const struct hk_shader *s, bool writes_images,
+                               bool accesses_images,
+                               uint64_t access_dim_out[HK_SYNC_IMG_BUCKETS],
+                               uint64_t write_dim_out[HK_SYNC_IMG_BUCKETS])
+{
+   access_dim_out[0] = access_dim_out[1] = 0;
+   write_dim_out[0] = write_dim_out[1] = 0;
+   if (!accesses_images && !writes_images)
+      return true;
+
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
+       desc->buffer_active != 0)
+      return false;
+
+   const bool reads_images =
+      accesses_images &&
+      (!writes_images || s->info.reads_images ||
+       s->b.info.texture_state_count != 0 ||
+       s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+       s->b.info.uses_txf);
+   const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   const uint32_t read_sets =
+      reads_images
+         ? (s->info.img_read_sets_mask ? (uint32_t)s->info.img_read_sets_mask
+                                       : all_sets)
+         : 0;
+   const uint32_t write_sets =
+      writes_images
+         ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
+                                        : all_sets)
+         : 0;
+   const uint32_t bound = desc->bound_sets_mask | desc->push_active;
+   if ((reads_images && s->info.img_read_sets_mask && (read_sets & ~bound)) ||
+       (writes_images && s->info.img_write_sets_mask && (write_sets & ~bound)))
+      return false;
+
+   const uint8_t read_bmask =
+      reads_images ? hk_sync_img_dims_bucket_mask(s->info.reads_img_dims) : 0;
+   const uint8_t write_bmask =
+      writes_images ? hk_sync_img_dims_bucket_mask(s->info.writes_img_dims)
+                    : 0;
+   uint64_t access_dim[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   uint64_t write_dim[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   const struct hk_device *dev =
+      hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
+   const uint32_t active_sets = bound & (read_sets | write_sets);
+   u_foreach_bit(idx, active_sets) {
+      const uint32_t bit = BITFIELD_BIT(idx);
+      const bool want_read = (read_sets & bit) != 0;
+      const bool want_write = (write_sets & bit) != 0;
+      const struct hk_desc_img_dim_state *rdim, *wdim;
+      if (desc->push_active & bit) {
+         const struct hk_push_descriptor_set *push = desc->push[idx];
+         if (!push)
+            return false;
+         rdim = &push->cs_img_dim;
+         wdim = &push->cs_storage_img_dim;
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[idx];
+         if (!set || !set->layout || set->layout->has_uab_cs_images)
+            return false;
+         rdim = &set->cs_img_dim;
+         wdim = &set->cs_storage_img_dim;
+      }
+      if (want_read) {
+         const bool read_storage =
+            s->info.reads_storage_images || !s->info.reads_images;
+         const struct hk_desc_img_dim_state *srcs[2] = {
+            rdim, read_storage ? wdim : NULL,
+         };
+         uint64_t set_any = 0;
+         for (unsigned k = 0; k < 2; ++k) {
+            if (!srcs[k])
+               continue;
+            uint8_t bm = read_bmask;
+            if ((bm & (1u << HK_SYNC_IMG_BUCKET_2D)) &&
+                __atomic_load_n(&srcs[k]->has_2d_view_of_non2d,
+                                __ATOMIC_RELAXED))
+               bm |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_OTHER);
+            if (__atomic_load_n(&srcs[k]->unsafe_mask, __ATOMIC_RELAXED) & bm)
+               return false;
+            u_foreach_bit(b, bm) {
+               const uint64_t alias =
+                  __atomic_load_n(&srcs[k]->alias_state[b], __ATOMIC_ACQUIRE);
+               if (alias != HK_VS_IMG_ALIAS_NONE) {
+                  if (alias == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                      (alias - 1) !=
+                         __atomic_load_n(&dev->image_va_alias_gen,
+                                         __ATOMIC_ACQUIRE))
+                     return false;
+                  hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                               alias - 1);
+               }
+               const uint64_t sb =
+                  __atomic_load_n(&srcs[k]->bloom[b], __ATOMIC_RELAXED);
+               access_dim[b] |= sb;
+               set_any |= sb;
+            }
+         }
+         if (!set_any && s->info.img_read_sets_mask)
+            return false;
+      }
+      if (want_write) {
+         uint8_t bm = write_bmask;
+         if ((bm & (1u << HK_SYNC_IMG_BUCKET_2D)) &&
+             __atomic_load_n(&wdim->has_2d_view_of_non2d, __ATOMIC_RELAXED))
+            bm |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_OTHER);
+         if (__atomic_load_n(&wdim->unsafe_mask, __ATOMIC_RELAXED) & bm)
+            return false;
+         uint64_t set_any = 0;
+         u_foreach_bit(b, bm) {
+            const uint64_t alias =
+               __atomic_load_n(&wdim->alias_state[b], __ATOMIC_ACQUIRE);
+            if (alias != HK_VS_IMG_ALIAS_NONE) {
+               if (alias == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                   (alias - 1) !=
+                      __atomic_load_n(&dev->image_va_alias_gen,
+                                      __ATOMIC_ACQUIRE))
+                  return false;
+               hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                            alias - 1);
+            }
+            const uint64_t sb =
+               __atomic_load_n(&wdim->bloom[b], __ATOMIC_RELAXED);
+            write_dim[b] |= sb;
+            set_any |= sb;
+         }
+         if (!set_any && s->info.img_write_sets_mask)
+            return false;
+      }
+   }
+
+   if (writes_images && !(write_dim[0] | write_dim[1]))
+      return false;
+   if (accesses_images &&
+       !(access_dim[0] | access_dim[1] | write_dim[0] | write_dim[1]))
+      return false;
+   for (unsigned b = 0; b < HK_SYNC_IMG_BUCKETS; ++b) {
+      write_dim_out[b] = write_dim[b];
+      access_dim_out[b] = access_dim[b] | write_dim[b];
+   }
+   return true;
+}
+
 /* Variant of hk_cs_compute_image_blooms() that also checks whether an
  * access_bloom == UINT64_MAX result is solely due to eligible compute
  * UPDATE_AFTER_BIND descriptor sets. When true, *uab_ok_out is set to true,
@@ -12986,6 +13144,362 @@ hk_note_gfx_read_image_views(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* The images a fragment shader can store to through the bound graphics
+ * descriptors, or UINT64_MAX unless it writes no other memory and every one of
+ * them is a tracked optimal image. The counterpart of
+ * hk_cs_compute_image_blooms() for the write half of a draw. */
+static inline uint64_t
+hk_gfx_fs_image_write_bloom(struct hk_cmd_buffer *cmd,
+                            const struct hk_shader *fs)
+{
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (cmd->in_meta || cmd->state.generated.active || desc->buffer_active ||
+       fs->info.stage != MESA_SHADER_FRAGMENT ||
+       !fs->info.writes_optimal_images_only || !fs->info.writes_img_dims ||
+       fs->info.writes_texel_buffers || fs->b.info.uses_ray_traversal)
+      return UINT64_MAX;
+
+   const uint32_t sets = fs->info.img_write_sets_mask
+                            ? fs->info.img_write_sets_mask
+                            : BITFIELD_MASK(HK_MAX_SETS);
+   const uint32_t bound = desc->bound_sets_mask | desc->push_active;
+   if (fs->info.img_write_sets_mask && (sets & ~bound))
+      return UINT64_MAX;
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   uint64_t bloom = 0;
+   u_foreach_bit(s, sets & bound) {
+      uint64_t set_bloom, alias;
+      bool unsafe;
+      if (desc->push_active & BITFIELD_BIT(s)) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (!push)
+            return UINT64_MAX;
+         set_bloom = push->gfx_storage_img_bloom;
+         alias = push->gfx_storage_img_alias_state;
+         unsafe = push->gfx_storage_img_unsafe;
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set || !set->layout || set->layout->has_uab_gfx_images)
+            return UINT64_MAX;
+         set_bloom =
+            __atomic_load_n(&set->gfx_storage_img_bloom, __ATOMIC_RELAXED);
+         alias = __atomic_load_n(&set->gfx_storage_img_alias_state,
+                                 __ATOMIC_ACQUIRE);
+         unsafe =
+            __atomic_load_n(&set->gfx_storage_img_unsafe, __ATOMIC_RELAXED);
+      }
+      if (unsafe || (!set_bloom && fs->info.img_write_sets_mask))
+         return UINT64_MAX;
+      if (alias != HK_VS_IMG_ALIAS_NONE) {
+         if (alias == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+             alias - 1 !=
+                __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE))
+            return UINT64_MAX;
+         hk_sync_note_alias_att_bloom(cmd, alias - 1);
+      }
+      bloom |= set_bloom;
+   }
+   return bloom ? bloom : UINT64_MAX;
+}
+
+/* Dimension-bucketed counterpart of hk_gfx_fs_image_write_bloom() strictly for
+ * compute_render_images(). Filters bound descriptor sets by
+ * fs->info.writes_img_dims and keeps tracked image-only aliased images
+ * (va_bind_tracked && has_va_alias && !has_buf_va_alias && !alias_fd) out of
+ * `unsafe` via `tracked_alias`. */
+static inline struct hk_sync_img_dim_bloom
+hk_gfx_fs_image_write_dim(struct hk_cmd_buffer *cmd,
+                          const struct hk_shader *fs)
+{
+   struct hk_sync_img_dim_bloom out = {0};
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (cmd->in_meta || cmd->state.generated.active || desc->buffer_active ||
+       fs->info.stage != MESA_SHADER_FRAGMENT ||
+       !fs->info.writes_optimal_images_only || !fs->info.writes_img_dims ||
+       fs->info.writes_texel_buffers || fs->b.info.uses_ray_traversal) {
+      out.unsafe = true;
+      return out;
+   }
+
+   const uint32_t sets = fs->info.img_write_sets_mask
+                            ? fs->info.img_write_sets_mask
+                            : BITFIELD_MASK(HK_MAX_SETS);
+   const uint32_t bound = desc->bound_sets_mask | desc->push_active;
+   if (fs->info.img_write_sets_mask && (sets & ~bound)) {
+      out.unsafe = true;
+      return out;
+   }
+
+   const uint8_t base_bmask =
+      hk_sync_img_dims_bucket_mask(fs->info.writes_img_dims);
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   u_foreach_bit(s, sets & bound) {
+      const struct hk_desc_img_dim_state *dim;
+      if (desc->push_active & BITFIELD_BIT(s)) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (!push) {
+            out.unsafe = true;
+            return out;
+         }
+         dim = &push->gfx_storage_img_dim;
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set || !set->layout || set->layout->has_uab_gfx_images) {
+            out.unsafe = true;
+            return out;
+         }
+         dim = &set->gfx_storage_img_dim;
+      }
+      uint8_t bm = base_bmask;
+      if ((bm & (1u << HK_SYNC_IMG_BUCKET_2D)) &&
+          __atomic_load_n(&dim->has_2d_view_of_non2d, __ATOMIC_RELAXED))
+         bm |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_OTHER);
+      if (__atomic_load_n(&dim->unsafe_mask, __ATOMIC_RELAXED) & bm) {
+         out.unsafe = true;
+         return out;
+      }
+      uint64_t set_any = 0;
+      u_foreach_bit(b, bm) {
+         const uint64_t alias =
+            __atomic_load_n(&dim->alias_state[b], __ATOMIC_ACQUIRE);
+         if (alias != HK_VS_IMG_ALIAS_NONE) {
+            if (alias == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                alias - 1 !=
+                   __atomic_load_n(&dev->image_va_alias_gen,
+                                   __ATOMIC_ACQUIRE)) {
+               out.unsafe = true;
+               return out;
+            }
+            hk_sync_note_alias_att_bloom(cmd, alias - 1);
+         }
+         const uint64_t sb =
+            __atomic_load_n(&dim->bloom[b], __ATOMIC_RELAXED);
+         out.bloom[b] |= sb;
+         set_any |= sb;
+      }
+      const uint8_t tm =
+         __atomic_load_n(&dim->tracked_alias_mask, __ATOMIC_RELAXED) & bm;
+      if (tm)
+         out.tracked_alias = true;
+      if (!set_any && !tm && fs->info.img_write_sets_mask) {
+         out.unsafe = true;
+         return out;
+      }
+   }
+   if (!hk_sync_img_dim_has_any(&out))
+      out.unsafe = true;
+   return out;
+}
+
+/* Add what this draw writes besides its attachments to the render's
+ * gfx_img_write_bloom (and bucketed gfx_img_write_dim for
+ * compute_render_images()). Every draw whose shaders or descriptors changed
+ * comes through here before the stream is marked HK_SYNC_GFX_MEM for it
+ * (hk_sync_note_draw_memory_write()), so a memory writer with an empty bloom
+ * has writes nothing accounted for. */
+static inline void
+hk_note_gfx_image_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         const struct hk_shader *fs, bool pre_raster_complex)
+{
+   struct hk_sync_stream *s = &cs->sync;
+   if (likely(!pre_raster_complex &&
+              !(fs && fs->info.writes_external_memory)))
+      return;
+   if (s->gfx_img_write_bloom != UINT64_MAX) {
+      if (pre_raster_complex || !hk_sync_image_class(cmd) ||
+          (!s->gfx_img_write_bloom && (s->kind & HK_SYNC_GFX_MEM)))
+         s->gfx_img_write_bloom = UINT64_MAX;
+      else
+         s->gfx_img_write_bloom |= hk_gfx_fs_image_write_bloom(cmd, fs);
+   }
+   if (!s->gfx_img_write_dim.unsafe) {
+      if (pre_raster_complex || !hk_sync_image_class(cmd) ||
+          (!hk_sync_img_dim_has_any(&s->gfx_img_write_dim) &&
+           (s->kind & HK_SYNC_GFX_MEM))) {
+         s->gfx_img_write_dim.unsafe = true;
+      } else {
+         const struct hk_sync_img_dim_bloom w =
+            hk_gfx_fs_image_write_dim(cmd, fs);
+         hk_sync_img_dim_merge(&s->gfx_img_write_dim, &w);
+      }
+      s->gfx_img_write_dim_valid = true;
+   }
+}
+
+/* Dimension-bucketed graphics image read tracking strictly for
+ * compute_render_images(). Runs independently of cs->sync.read_img_bloom so
+ * tracked image-only aliased 2D images (which still poison read_img_bloom to
+ * UINT64_MAX for other passes) do not abort tracking of subsequent draws or
+ * other dimension buckets. */
+static inline void
+hk_note_gfx_read_images_dim(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            const struct hk_shader *hw_vs,
+                            const struct hk_shader *fs,
+                            bool pre_raster_complex)
+{
+   struct hk_sync_stream *st = &cs->sync;
+   if (!hk_sync_image_class(cmd) || st->read_img_dim.unsafe)
+      return;
+
+   const bool any_read =
+      pre_raster_complex ||
+      (hw_vs &&
+       (hw_vs->info.reads_images || hw_vs->info.reads_texel_buffers ||
+        hw_vs->b.info.uses_ray_traversal)) ||
+      (fs && (fs->info.reads_images || fs->info.reads_texel_buffers ||
+              fs->b.info.uses_ray_traversal));
+   if (!any_read)
+      return;
+
+   st->read_img_dim_valid = true;
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (unlikely(pre_raster_complex || desc->buffer_active ||
+                (hw_vs && (hw_vs->info.reads_texel_buffers ||
+                           hw_vs->b.info.uses_ray_traversal)) ||
+                (fs && (fs->info.reads_texel_buffers ||
+                        fs->b.info.uses_ray_traversal)))) {
+      st->read_img_dim.unsafe = true;
+      return;
+   }
+
+   const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   uint32_t needed[2 * HK_SYNC_IMG_BUCKETS] = {0, 0, 0, 0};
+   uint32_t named_sets = 0;
+   if (hw_vs && hw_vs->info.reads_images) {
+      const uint8_t bm =
+         hk_sync_img_dims_bucket_mask(hw_vs->info.reads_img_dims);
+      const uint32_t sets = hw_vs->info.img_read_sets_mask
+                               ? (uint32_t)hw_vs->info.img_read_sets_mask
+                               : all_sets;
+      named_sets |= hw_vs->info.img_read_sets_mask;
+      u_foreach_bit(b, bm) {
+         needed[b] |= sets;
+         if (hw_vs->info.reads_storage_images)
+            needed[HK_SYNC_IMG_BUCKETS + b] |= sets;
+      }
+   }
+   if (fs && fs->info.reads_images) {
+      const uint8_t bm = hk_sync_img_dims_bucket_mask(fs->info.reads_img_dims);
+      const uint32_t sets = fs->info.img_read_sets_mask
+                               ? (uint32_t)fs->info.img_read_sets_mask
+                               : all_sets;
+      named_sets |= fs->info.img_read_sets_mask;
+      u_foreach_bit(b, bm) {
+         needed[b] |= sets;
+         if (fs->info.reads_storage_images)
+            needed[HK_SYNC_IMG_BUCKETS + b] |= sets;
+      }
+   }
+
+   const bool gen_changed =
+      st->read_img_dim_desc_gen != desc->non_dynbuf_generation + 1;
+   if (gen_changed)
+      memset(st->read_img_dim_sets_scanned, 0,
+             sizeof(st->read_img_dim_sets_scanned));
+   uint32_t to_scan[2 * HK_SYNC_IMG_BUCKETS];
+   uint32_t any_scan = 0;
+   for (unsigned k = 0; k < 2 * HK_SYNC_IMG_BUCKETS; ++k) {
+      to_scan[k] = unlikely(desc->push_dirty)
+                      ? needed[k]
+                      : (needed[k] & ~(uint32_t)st->read_img_dim_sets_scanned[k]);
+      any_scan |= to_scan[k];
+   }
+   if (!any_scan)
+      return;
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint32_t bound = desc->bound_sets_mask | desc->push_active;
+   if (unlikely((any_scan & ~bound) & named_sets)) {
+      st->read_img_dim.unsafe = true;
+      return;
+   }
+
+   uint32_t scanned_clean[2 * HK_SYNC_IMG_BUCKETS] = {0, 0, 0, 0};
+   u_foreach_bit(s, any_scan & bound) {
+      const uint32_t sbit = BITFIELD_BIT(s);
+      const struct hk_desc_img_dim_state *dims[2];
+      if (desc->push_active & sbit) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (!push) {
+            st->read_img_dim.unsafe = true;
+            return;
+         }
+         dims[0] = &push->gfx_img_dim;
+         dims[1] = &push->gfx_storage_img_dim;
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set || !set->layout || set->layout->has_uab_gfx_images) {
+            st->read_img_dim.unsafe = true;
+            return;
+         }
+         dims[0] = &set->gfx_img_dim;
+         dims[1] = &set->gfx_storage_img_dim;
+      }
+      uint64_t set_any = 0;
+      uint8_t set_tm = 0;
+      for (unsigned kind_idx = 0; kind_idx < 2; ++kind_idx) {
+         const unsigned base = kind_idx * HK_SYNC_IMG_BUCKETS;
+         uint8_t bm = 0;
+         if (to_scan[base + HK_SYNC_IMG_BUCKET_2D] & sbit)
+            bm |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_2D);
+         if (to_scan[base + HK_SYNC_IMG_BUCKET_OTHER] & sbit)
+            bm |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_OTHER);
+         if (!bm)
+            continue;
+         const struct hk_desc_img_dim_state *dim = dims[kind_idx];
+         if ((bm & (1u << HK_SYNC_IMG_BUCKET_2D)) &&
+             __atomic_load_n(&dim->has_2d_view_of_non2d, __ATOMIC_RELAXED))
+            bm |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_OTHER);
+         if (__atomic_load_n(&dim->unsafe_mask, __ATOMIC_RELAXED) & bm) {
+            st->read_img_dim.unsafe = true;
+            return;
+         }
+         bool had_alias_gen = false;
+         u_foreach_bit(b, bm) {
+            const uint64_t alias =
+               __atomic_load_n(&dim->alias_state[b], __ATOMIC_ACQUIRE);
+            if (alias != HK_VS_IMG_ALIAS_NONE) {
+               if (alias == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                   (alias - 1) !=
+                      __atomic_load_n(&dev->image_va_alias_gen,
+                                      __ATOMIC_ACQUIRE)) {
+                  st->read_img_dim.unsafe = true;
+                  return;
+               }
+               hk_sync_note_alias_att_bloom(cmd, alias - 1);
+               had_alias_gen = true;
+            }
+            const uint64_t sb =
+               __atomic_load_n(&dim->bloom[b], __ATOMIC_RELAXED);
+            st->read_img_dim.bloom[b] |= sb;
+            set_any |= sb;
+         }
+         set_tm |=
+            __atomic_load_n(&dim->tracked_alias_mask, __ATOMIC_RELAXED) & bm;
+         if (!had_alias_gen) {
+            u_foreach_bit(b, bm)
+               scanned_clean[base + b] |= sbit;
+         }
+      }
+      if (set_tm)
+         st->read_img_dim.tracked_alias = true;
+      if (!set_any && !set_tm && (named_sets & sbit)) {
+         st->read_img_dim.unsafe = true;
+         return;
+      }
+   }
+   if (unlikely(!hk_sync_img_dim_has_any(&st->read_img_dim))) {
+      st->read_img_dim.unsafe = true;
+      return;
+   }
+   if (likely(!desc->push_dirty)) {
+      st->read_img_dim_desc_gen = desc->non_dynbuf_generation + 1;
+      for (unsigned k = 0; k < 2 * HK_SYNC_IMG_BUCKETS; ++k)
+         st->read_img_dim_sets_scanned[k] |= (uint16_t)scanned_clean[k];
+   }
+}
+
 /* Record the bloom of images read by any graphics stage of this render so
  * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order when
  * a later render writes one of those images as an attachment, and materialize
@@ -12998,6 +13512,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         const struct hk_shader *fs, bool pre_raster_complex)
 {
    hk_note_gfx_read_image_views(cmd, cs, hw_vs, fs, pre_raster_complex);
+   hk_note_gfx_image_writes(cmd, cs, fs, pre_raster_complex);
+   hk_note_gfx_read_images_dim(cmd, cs, hw_vs, fs, pre_raster_complex);
 
    if (!hk_sync_image_class(cmd))
       return;
@@ -13040,6 +13556,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             const struct hk_device *dev = hk_cmd_buffer_device(cmd);
             uint32_t active_sets =
                (desc->bound_sets_mask | desc->push_active) & to_scan;
+            /* Sets a shader names images in that have none on record. */
+            uint32_t empty_sets = to_scan & ~active_sets;
             u_foreach_bit(s, active_sets) {
                if (desc->push_active & BITFIELD_BIT(s)) {
                   const struct hk_push_descriptor_set *push = desc->push[s];
@@ -13061,6 +13579,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      hk_sync_note_alias_att_bloom(cmd, alias_state - 1);
                      gfx_bloom |= push->gfx_img_alias_bloom;
                   }
+                  if (!(push->gfx_img_bloom | push->gfx_img_alias_bloom))
+                     empty_sets |= BITFIELD_BIT(s);
                   gfx_bloom |= push->gfx_img_bloom;
                } else {
                   const struct hk_descriptor_set *set = desc->sets[s];
@@ -13102,8 +13622,11 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      gfx_bloom |= __atomic_load_n(&set->gfx_img_alias_bloom,
                                                   __ATOMIC_RELAXED);
                   }
-                  gfx_bloom |=
+                  const uint64_t set_bloom =
                      __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+                  if (!img_unsafe && !set_bloom)
+                     empty_sets |= BITFIELD_BIT(s);
+                  gfx_bloom |= set_bloom;
                   /* Do not cache alias-checked sets: dev->image_va_alias_gen
                    * may advance between draws and requires re-verification. */
                   if (!img_unsafe && alloc_id != 0) {
@@ -13125,6 +13648,13 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.read_img_bloom = prev_bloom | gfx_bloom;
             if (cs->sync.read_img_bloom != prev_bloom)
                cs->sync.read_img_def_gen = 0;
+            uint32_t named_sets = 0;
+            if (hw_vs && hw_vs->info.reads_images)
+               named_sets |= hw_vs->info.img_read_sets_mask;
+            if (fs && fs->info.reads_images)
+               named_sets |= fs->info.img_read_sets_mask;
+            if (unlikely((empty_sets & named_sets) || !cs->sync.read_img_bloom))
+               cs->sync.gfx_img_write_bloom = UINT64_MAX;
             if (likely(!desc->push_dirty)) {
                cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
                cs->sync.read_img_sets_scanned |= (uint16_t)to_scan;

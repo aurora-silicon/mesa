@@ -5268,6 +5268,15 @@ if with_tests
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_gfx_img_write', executable('hk_gfx_img_write_test',
+    files('tests/test-hk-gfx-img-write.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_ta_flush_slayer', executable('hk_ta_flush_slayer_test',
     files('tests/test-hk-ta-flush-slayer.c'),
     hk_entrypoints[0],

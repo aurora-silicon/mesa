@@ -204,6 +204,8 @@ hk_sync_dag_init(struct hk_sync_dag *d, const struct hk_sync_queue *q,
       memcpy(d->linear, q->tail_buf_mem_linear_img, sizeof(d->linear));
       d->compute_ta = q->tail_cdm_vdm_ta;
       d->cdm_images = q->tail_cdm_img_bloom;
+      d->cdm_skip_first = q->cdm_skip_first;
+      d->cdm_skip_vdm = q->cdm_skip_vdm;
    } else {
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          d->base[sq] = 1;
@@ -236,6 +238,8 @@ hk_sync_dag_commit(const struct hk_sync_dag *d, struct hk_sync_queue *q)
    memcpy(q->tail_buf_mem_linear_img, d->linear, sizeof(d->linear));
    q->tail_cdm_vdm_ta = d->compute_ta;
    q->tail_cdm_img_bloom = d->cdm_images;
+   q->cdm_skip_first = d->cdm_skip_first;
+   q->cdm_skip_vdm = d->cdm_skip_vdm;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
       q->submitted[sq] += d->count[sq];
 }
@@ -444,6 +448,19 @@ compute_at(const struct hk_sync_dag *d, uint64_t ord)
    return NULL;
 }
 
+/* Whether the vertex half of a render does nothing but read what its
+ * vtx_images, vtx_mem and the like describe, so that ta_excludes_render() can
+ * tell an earlier render apart from what it reads. */
+static bool
+ta_only_reads(const struct hk_sync_dag *d, const struct hk_cs *cs)
+{
+   const struct hk_sync_stream *s = &cs->sync;
+   return !s->brl_transition && !s->vtx_exec && !cs->gen1_native_vertex_rq &&
+          !cs->timestamp.start.handle && !cs->timestamp.vtx_end.handle &&
+          !cs->query_access && !cs->g17p_timestamp_query && !d->linear_alias &&
+          !d->stale_images && !d->stale_memory;
+}
+
 /* A suffix of pure storage-image producers may be invisible to TA. Check
  * the dependencies they carry too, including a possible WAR with a render
  * that only read data. Never apply this to general compute or queries. */
@@ -456,11 +473,7 @@ ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
    const bool use_dim = !d->type_alias && hk_sync_stream_dim_ok(s);
    const bool use_bloom =
       !d->stale_images && !s->vtx_img_unsafe && s->vtx_img_bloom != 0;
-   if (!q->exact_prior || s->brl_transition || s->vtx_exec ||
-       cs->gen1_native_vertex_rq ||
-       cs->timestamp.start.handle || cs->timestamp.vtx_end.handle ||
-       cs->query_access || cs->g17p_timestamp_query || d->linear_alias ||
-       d->stale_images || d->stale_memory ||
+   if (!q->exact_prior || !ta_only_reads(d, cs) ||
        (s->vtx_images && !use_dim && !use_bloom))
       return c;
 
@@ -563,7 +576,7 @@ wait_for(const struct hk_sync_dag *d, const struct hk_sync_stream *s,
 static void
 compute_edges(const struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
               const struct hk_cs *cs, uint16_t kind, uint16_t carry,
-              uint64_t *frag, uint64_t *ta)
+              uint64_t *frag, uint64_t *ta, uint64_t *ta_edge)
 {
    const struct hk_sync_stream *s = &cs->sync;
    const struct hk_sync_queue *q = d->q;
@@ -577,6 +590,7 @@ compute_edges(const struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
    const uint64_t direct = producer(d, HK_SYNC_VDM, t);
    const uint64_t chain = inherited(d, HK_SYNC_VDM, t.prior,
                                     hk_sync_chain_kinds(t.prior), !compute);
+   *ta_edge = MAX2(direct, d->compute_ta);
    *frag = MAX2(*frag, chain);
    if (!compute || !q->compute_ta_barriers || !q->exact_prior || q->serialize) {
       *frag = MAX2(*frag, direct);
@@ -599,6 +613,102 @@ compute_edges(const struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
          --*frag;
       }
    }
+}
+
+/* A compute stream that waits for an earlier one used to follow, through it,
+ * the renders the earlier one waited for. compute_render_images() takes that
+ * away, so give the later stream the wait itself. What it was ordered after
+ * stays the same; it may then prove for its own images that it need not be. */
+static void
+order_skipped_renders(const struct hk_sync_dag *d, const struct hk_cs *cs,
+                      uint64_t full[HK_SYNC_NUM_SQ],
+                      uint64_t ta[HK_SYNC_NUM_SQ])
+{
+   const struct hk_sync_queue *q = d->q;
+   const uint64_t through = d->cdm_skip_vdm;
+   if (through <= q->retired_ord[HK_SYNC_VDM])
+      return;
+   if (full[HK_SYNC_CDM] >= d->cdm_skip_first)
+      full[HK_SYNC_VDM] = MAX2(full[HK_SYNC_VDM], through);
+   if (cs->type == HK_CS_CDM) {
+      ta[HK_SYNC_VDM] = MAX2(ta[HK_SYNC_VDM], full[HK_SYNC_VDM]);
+      return;
+   }
+   if (ta[HK_SYNC_CDM] < d->cdm_skip_first)
+      return;
+   const bool images = ta_only_reads(d, cs);
+   const uint64_t floor =
+      MAX2(ta[HK_SYNC_VDM], q->retired_ord[HK_SYNC_VDM]);
+   for (uint64_t v = through; v > floor; --v) {
+      const struct hk_sync_vdm_att *r = images ? render_at(q, v) : NULL;
+      if (!r || !ta_excludes_render(d, &cs->sync, r)) {
+         ta[HK_SYNC_VDM] = v;
+         return;
+      }
+   }
+}
+
+/* A compute stream that writes nothing but optimal storage images need not
+ * wait for a render that touches none of the images either of them writes,
+ * whatever stages the barriers between them name. Walk the wait back over such
+ * renders, up to the first that conflicts or is not fully known.
+ *
+ * What a barrier chain orders after a skipped render is kept separately:
+ *  - Compute work the render itself waits for has to be in this stream's own
+ *    compute prefix, or the render is not skipped.
+ *  - Streams that wait for this one name the skipped renders themselves
+ *    (order_skipped_renders()).
+ * ta_edge is the part of the wait that comes from a barrier with only vertex
+ * stages in its first scope. It stays. */
+static void
+compute_render_images(struct hk_sync_dag *d, const struct hk_cmd_buffer *cmd,
+                      const struct hk_cs *cs, uint16_t kind, uint32_t index,
+                      uint64_t ta_edge, uint64_t full[HK_SYNC_NUM_SQ],
+                      uint64_t ta[HK_SYNC_NUM_SQ])
+{
+   const struct hk_sync_queue *q = d->q;
+   const struct hk_sync_stream *s = &cs->sync;
+   const uint64_t floor =
+      MAX2(q->retired_ord[HK_SYNC_VDM], q->wait_floor[HK_SYNC_VDM]);
+   uint64_t writes[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   uint64_t accesses[HK_SYNC_IMG_BUCKETS] = {0, 0};
+   if (full[HK_SYNC_VDM] <= floor || !index || !q->exact_prior ||
+       q->serialize || cmd->state.uses_events || d->stale_images ||
+       d->stale_memory || d->linear_alias || d->late_buffer_alias ||
+       d->late_non_alias_image_alias ||
+       !hk_sync_pure_image_compute(cs, kind) ||
+       !hk_sync_stream_cdm_dim(s, cs->stats.cmds, writes, accesses))
+      return;
+
+   if (d->type_alias) {
+      const uint64_t all_w = writes[0] | writes[1];
+      const uint64_t all_a = accesses[0] | accesses[1];
+      writes[0] = writes[1] = all_w;
+      accesses[0] = accesses[1] = all_a;
+   }
+
+   const uint64_t compute =
+      MAX2(full[HK_SYNC_CDM], q->retired_ord[HK_SYNC_CDM]);
+   uint64_t v = full[HK_SYNC_VDM];
+   while (v > floor) {
+      const struct hk_sync_vdm_att *r = render_at(q, v);
+      if (!r || !r->cdm_skip_safe || r->img_alias_gen != d->cur_alias_gen ||
+          r->cdm_wait > compute ||
+          (r->write_img_bloom[0] & accesses[0]) ||
+          (r->write_img_bloom[1] & accesses[1]) ||
+          (r->read_img_bloom_dim[0] & writes[0]) ||
+          (r->read_img_bloom_dim[1] & writes[1]))
+         break;
+      --v;
+   }
+   if (v == full[HK_SYNC_VDM])
+      return;
+
+   if (!d->cdm_skip_vdm)
+      d->cdm_skip_first = d->base[HK_SYNC_CDM] + index;
+   d->cdm_skip_vdm = MAX2(d->cdm_skip_vdm, full[HK_SYNC_VDM]);
+   ta[HK_SYNC_VDM] = MAX2(v, ta_edge);
+   full[HK_SYNC_VDM] = q->compute_ta_barriers ? v : ta[HK_SYNC_VDM];
 }
 
 static uint64_t
@@ -641,7 +751,7 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
    const struct hk_sync_stream *s = &cs->sync;
    const uint16_t carry = hk_sync_stream_carry(s, kind);
    const bool compute = cs->type == HK_CS_CDM;
-   uint64_t full[HK_SYNC_NUM_SQ], ta[HK_SYNC_NUM_SQ];
+   uint64_t full[HK_SYNC_NUM_SQ], ta[HK_SYNC_NUM_SQ], ta_edge = 0;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       struct hk_sync_dep edge = recorded_edge(d, cmd, cs, sq, kind, false);
       full[sq] = wait_for(d, s, sq, edge, carry, !compute);
@@ -650,12 +760,17 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
       } else if (sq == HK_SYNC_VDM) {
          const uint16_t chain =
             s->brl_transition ? 0 : hk_sync_chain_kinds(edge.prior);
-         compute_edges(d, cmd, cs, kind, carry | chain, &full[sq], &ta[sq]);
+         compute_edges(d, cmd, cs, kind, carry | chain, &full[sq], &ta[sq],
+                       &ta_edge);
       } else {
          ta[sq] = full[sq];
       }
    }
-   if (!compute)
+   if (d->cdm_skip_vdm)
+      order_skipped_renders(d, cs, full, ta);
+   if (compute)
+      compute_render_images(d, cmd, cs, kind, r->index, ta_edge, full, ta);
+   else
       ta[HK_SYNC_CDM] =
          ta_compute_images(d, cs, ta[HK_SYNC_CDM], ta[HK_SYNC_VDM]);
 

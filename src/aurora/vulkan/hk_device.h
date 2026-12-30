@@ -357,10 +357,21 @@ struct hk_device {
     *   non-optimal tiling).
     * - had_cross_type_image_alias: sticky 0->1 flag set if any two images of
     *   different VkImageType ever overlap in device memory or alias an
-    *   untracked/all-aliased memory object. */
+    *   untracked/all-aliased memory object.
+    * - had_late_buffer_image_alias: sticky 0->1 flag set when a buffer bind, or
+    *   a loss of buffer-alias tracking for a whole memory object, aliases any
+    *   tracked image (has_buf_va_alias 0->1). Descriptors and render records
+    *   of non-ALIAS_BIT or tracked image-only aliased images carry no
+    *   generation to go stale against a later buffer bind.
+    * - had_late_non_alias_image_alias: sticky 0->1 flag set when a tracked
+    *   image without VK_IMAGE_CREATE_ALIAS_BIT becomes aliased by another
+    *   image (has_va_alias 0->1). Compute descriptors of non-ALIAS_BIT images
+    *   carry no generation to go stale against a later overlapping image. */
    uint32_t live_3d_image_2d_view_compat;
    uint32_t live_untracked_non2d_images;
    uint32_t had_cross_type_image_alias;
+   uint32_t had_late_buffer_image_alias;
+   uint32_t had_late_non_alias_image_alias;
 
    /* Multi-queue packed-atomic submission coordination: serializes kernel
     * submissions that carry packed global atomics against other non-emulated

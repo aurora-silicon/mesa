@@ -22,11 +22,17 @@ struct hk_sync_dag {
    hk_sync_frontier last, tail;
    uint64_t indirect[HK_SYNC_NUM_SQ], linear[HK_SYNC_NUM_SQ];
    uint64_t compute_ta, cdm_images;
+   /* hk_sync_queue::cdm_skip_first, cdm_skip_vdm. */
+   uint64_t cdm_skip_first, cdm_skip_vdm;
    uint64_t heap[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
    uint8_t heap_mask[HK_SYNC_NUM_SQ];
 
    /* Stale or absent evidence never proves a resource disjoint. */
    bool stale_memory, stale_images, linear_alias, type_alias, compat_3d;
+   /* A buffer may share memory with an image whose descriptors were written
+    * before the buffer was bound, or a non-ALIAS_BIT image became aliased
+    * after its descriptors were written. */
+   bool late_buffer_alias, late_non_alias_image_alias;
    uint64_t cur_alias_gen;
    uint64_t cdm_start;
    struct hk_sync_cdm_rec local_cdm[HK_SYNC_RECENT_CDM];

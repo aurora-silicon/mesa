@@ -11,6 +11,7 @@
 
 #include "hk_device.h"
 #include "hk_native_descriptor_pack.h"
+#include "hk_sync.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_object.h"
 
@@ -235,9 +236,28 @@ struct hk_descriptor_set {
    uint64_t vs_img_alias_state;
    uint64_t gfx_img_alias_state;
    uint64_t cs_img_alias_state;
+   /* As cs_storage_img_bloom, for the storage images graphics stages can write
+    * (hk_gfx_fs_image_write_bloom()). The alias state is separate from
+    * gfx_img_alias_state, which also counts sampled images. */
+   uint64_t gfx_storage_img_bloom;
+   uint64_t gfx_storage_img_alias_state;
+   /* Per-dimension-bucket ([0]=2D, [1]=non-2D) image bloom state strictly for
+    * compute_render_images(). Non-aliased images go into bloom[b] (with
+    * alias_state[b] for ALIAS_BIT); tracked image-only aliased images
+    * (va_bind_tracked && has_va_alias && !has_buf_va_alias && !alias_fd) set
+    * tracked_alias_mask[b] for graphics categories without poisoning
+    * unsafe_mask[b]. */
+   struct hk_desc_img_dim_state {
+      uint64_t bloom[HK_SYNC_IMG_BUCKETS];
+      uint64_t alias_state[HK_SYNC_IMG_BUCKETS];
+      uint8_t unsafe_mask;
+      uint8_t tracked_alias_mask;
+      bool has_2d_view_of_non2d;
+   } gfx_img_dim, gfx_storage_img_dim, cs_img_dim, cs_storage_img_dim;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
    bool gfx_img_alias_unsafe;
+   bool gfx_storage_img_unsafe;
    bool cs_img_unsafe;
    bool cs_storage_img_unsafe;
    /* Allocated element capacity of storage_backings for reuse across pool resets. */
@@ -378,9 +398,16 @@ struct hk_push_descriptor_set {
    uint64_t vs_img_alias_state;
    uint64_t gfx_img_alias_state;
    uint64_t cs_img_alias_state;
+   uint64_t gfx_storage_img_bloom;
+   uint64_t gfx_storage_img_alias_state;
+   struct hk_desc_img_dim_state gfx_img_dim;
+   struct hk_desc_img_dim_state gfx_storage_img_dim;
+   struct hk_desc_img_dim_state cs_img_dim;
+   struct hk_desc_img_dim_state cs_storage_img_dim;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
    bool gfx_img_alias_unsafe;
+   bool gfx_storage_img_unsafe;
    bool cs_img_unsafe;
    bool cs_storage_img_unsafe;
    /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors

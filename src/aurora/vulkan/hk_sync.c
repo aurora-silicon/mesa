@@ -3263,6 +3263,10 @@ hk_sync_note_input_only_read(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 void
 hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   /* hk_sync_note_draw_memory_write() restores what it knows of a draw. */
+   cs->sync.gfx_img_write_bloom = UINT64_MAX;
+   cs->sync.gfx_img_write_dim = (struct hk_sync_img_dim_bloom){ .unsafe = true };
+   cs->sync.gfx_img_write_dim_valid = false;
    if (cs->sync.att_barrier_fallback) {
       att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
       cs->sync.att_barrier_fallback = NULL;
@@ -3678,8 +3682,33 @@ hk_buffer_va_bind_eligible(const struct hk_buffer *buffer,
    return true;
 }
 
+/* A buffer bind (or memory-wide buffer poison) that aliases any previously
+ * tracked image — including an ALIAS_BIT image whose descriptor set may have
+ * cached tracked_alias_mask while has_buf_va_alias == 0 — permanently disables
+ * compute_render_images(). */
+static void
+note_late_buffer_alias(struct hk_device *dev)
+{
+   __atomic_store_n(&dev->had_late_buffer_image_alias, 1, __ATOMIC_RELEASE);
+}
+
+/* A non-ALIAS_BIT image flipping has_va_alias 0 -> 1 invalidates any already
+ * written descriptor set whose bloom omits alias_gen tracking. */
+static void
+note_late_non_alias_image_alias(struct hk_device *dev,
+                                const struct hk_image *image)
+{
+   if (!(image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+      __atomic_store_n(&dev->had_late_non_alias_image_alias, 1,
+                       __ATOMIC_RELEASE);
+}
+
+/* is_buffer is true if buffers may be what the images alias, false for
+ * image-only poisoning. */
 static bool
-hk_sync_poison_mem_image_va_binds_locked(struct hk_device_memory *mem)
+hk_sync_poison_mem_image_va_binds_locked(struct hk_device *dev,
+                                         struct hk_device_memory *mem,
+                                         bool is_buffer)
 {
    bool bumped = false;
    if (!mem->image_va_binds_all_aliased) {
@@ -3687,6 +3716,12 @@ hk_sync_poison_mem_image_va_binds_locked(struct hk_device_memory *mem)
                       va_bind_node.node) {
          if (!__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
             __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
+            if (dev) {
+               if (is_buffer)
+                  note_late_buffer_alias(dev);
+               else
+                  note_late_non_alias_image_alias(dev, other);
+            }
             bumped = true;
          }
       }
@@ -3695,7 +3730,8 @@ hk_sync_poison_mem_image_va_binds_locked(struct hk_device_memory *mem)
 }
 
 static bool
-hk_sync_poison_mem_buf_va_binds_locked(struct hk_device_memory *mem)
+hk_sync_poison_mem_buf_va_binds_locked(struct hk_device *dev,
+                                       struct hk_device_memory *mem)
 {
    bool aliased = false;
    if (!mem->buf_va_binds_all_aliased) {
@@ -3707,6 +3743,8 @@ hk_sync_poison_mem_buf_va_binds_locked(struct hk_device_memory *mem)
                              __ATOMIC_RELEASE);
             __atomic_store_n(&other->g17p_storage_uncomp_layers_m0, 0ull,
                              __ATOMIC_RELEASE);
+            if (dev)
+               note_late_buffer_alias(dev);
             aliased = true;
          }
       }
@@ -3737,7 +3775,7 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       if (mem_has_multi_dims || img_dim != HK_IMG_DIM_2D)
          cross_type = true;
       if (!mem->image_va_binds_all_aliased) {
-         bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+         bumped = hk_sync_poison_mem_image_va_binds_locked(dev, mem, false);
          poison_all = true;
       }
       if (image->va_bind_mem) {
@@ -3770,6 +3808,7 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                   cross_type = true;
                if (!__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
                   __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
+                  note_late_non_alias_image_alias(dev, other);
                   bumped = true;
                }
             }
@@ -3840,11 +3879,11 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    bool poison_buf_all = false;
    if (!eligible) {
       if (!mem->image_va_binds_all_aliased) {
-         bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+         bumped = hk_sync_poison_mem_image_va_binds_locked(dev, mem, true);
          poison_all = true;
       }
       if (!mem->buf_va_binds_all_aliased) {
-         buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
+         buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(dev, mem);
          poison_buf_all = true;
       }
       buffer->va_bind_tracked = false;
@@ -3853,7 +3892,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       /* Buffer is not inserted into buffer_va_binds once image_va_binds is
        * poisoned: fall back to memory-wide buffer aliasing for tracked images. */
       if (!mem->buf_va_binds_all_aliased) {
-         buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
+         buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(dev, mem);
          poison_buf_all = true;
       }
       buffer->va_bind_tracked = false;
@@ -3865,6 +3904,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
          if (img->va_bind_lo < hi && lo < img->va_bind_hi) {
             if (!__atomic_load_n(&img->has_va_alias, __ATOMIC_RELAXED)) {
                __atomic_store_n(&img->has_va_alias, 1, __ATOMIC_RELAXED);
+               note_late_buffer_alias(dev);
                bumped = true;
             }
             if (!__atomic_load_n(&img->has_buf_va_alias, __ATOMIC_RELAXED)) {
@@ -3873,6 +3913,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
                                 __ATOMIC_RELEASE);
                __atomic_store_n(&img->g17p_storage_uncomp_layers_m0, 0ull,
                                 __ATOMIC_RELEASE);
+               note_late_buffer_alias(dev);
                buf_aliased = true;
             }
          }
@@ -3937,11 +3978,11 @@ hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
    bool poison_all = false;
    bool poison_buf_all = false;
    if (!mem->image_va_binds_all_aliased) {
-      bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+      bumped = hk_sync_poison_mem_image_va_binds_locked(dev, mem, poison_buf);
       poison_all = true;
    }
    if (poison_buf && !mem->buf_va_binds_all_aliased) {
-      buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
+      buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(dev, mem);
       poison_buf_all = true;
    }
    if (bumped) {
@@ -4089,6 +4130,86 @@ uint64_t
 hk_image_att_bloom_cmd(struct hk_cmd_buffer *cmd, const struct vk_image *image)
 {
    return hk_image_att_bloom_impl(cmd, image);
+}
+
+void
+hk_image_att_bloom_dim_cmd(struct hk_cmd_buffer *cmd,
+                           const struct vk_image *image,
+                           struct hk_sync_img_dim_bloom *out)
+{
+   if (!image || !out || out->unsafe)
+      return;
+
+   const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
+   const VkImageCreateFlags sparse_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   if (hk_img->plane_count == 0 ||
+       hk_img->plane_count > ARRAY_SIZE(hk_img->planes) ||
+       hk_img->disjoint ||
+       (hk_img->plane_count > 1 && !hk_split_depth_stencil(image->format)) ||
+       hk_img->swapchain_memory || hk_img->ax03 || hk_img->alias_fd ||
+       image->external_handle_types ||
+       (image->create_flags & sparse_flags) ||
+       image->tiling != VK_IMAGE_TILING_OPTIMAL) {
+      out->unsafe = true;
+      return;
+   }
+
+   uint64_t bloom = 0;
+   for (uint8_t p = 0; p < hk_img->plane_count; ++p) {
+      const struct hk_device_memory *mem = hk_img->planes[p].mem;
+      if (!hk_img->planes[p].addr ||
+          (mem && (mem->alias_fd || mem->alias_import ||
+                   mem->host_alias_tracked ||
+                   mem->vk.export_handle_types != 0 ||
+                   mem->vk.import_handle_type != 0 ||
+                   mem->vk.host_ptr != NULL ||
+                   (mem->bo && (mem->bo->flags & (AGX_BO_SHARED |
+                                                  AGX_BO_SHAREABLE |
+                                                  AGX_BO_HOST_PTR)))))) {
+         out->unsafe = true;
+         return;
+      }
+      bloom |= hk_sync_image_bloom(hk_img->planes[p].addr);
+   }
+   if (!bloom || bloom == UINT64_MAX) {
+      out->unsafe = true;
+      return;
+   }
+
+   const bool is_alias = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+   const bool track_alias_gen = is_alias || hk_img->va_bind_tracked;
+   uint64_t alias_gen = 0;
+   if (track_alias_gen && cmd) {
+      const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (!dev) {
+         out->unsafe = true;
+         return;
+      }
+      alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+   }
+
+   if (__atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
+      if (hk_img->va_bind_tracked &&
+          __atomic_load_n(&hk_img->has_buf_va_alias, __ATOMIC_SEQ_CST) == 0) {
+         out->tracked_alias = true;
+      } else {
+         out->unsafe = true;
+      }
+      return;
+   }
+
+   if (is_alias && !hk_img->va_bind_tracked) {
+      out->unsafe = true;
+      return;
+   }
+
+   if (track_alias_gen && cmd)
+      hk_sync_note_alias_att_bloom(cmd, alias_gen);
+
+   out->bloom[hk_sync_img_dim_bucket(image->image_type)] |= bloom;
 }
 
 void
@@ -7013,9 +7134,14 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          st->in_pass ? cmd->state.gfx.render.att_img_dims : HK_IMG_DIM_ALL;
       if (st->in_pass) {
          const struct hk_rendering_state *render = &cmd->state.gfx.render;
+         cs->sync.att_dim = render->att_dim;
+         cs->sync.att_dim_valid = render->att_dim_valid;
          cs->sync.atts_exact = render->sync_atts_exact;
          cs->sync.written_atts = render->sync_written_atts;
          cs->sync.excl_atts = render->sync_excl_atts;
+      } else {
+         cs->sync.att_dim = (struct hk_sync_img_dim_bloom){ .unsafe = true };
+         cs->sync.att_dim_valid = false;
       }
       cs->sync.att_exact =
          st->in_pass && st->pass_fp_exact && st->pass_fp_count > 0 &&
@@ -7347,8 +7473,19 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             /* Pass records consult only the last stream for shader reads.
              * Carry reads made before a split through each continuation.
              */
-            if (st->pass_tile_last->type == HK_CS_VDM)
+            if (st->pass_tile_last->type == HK_CS_VDM) {
+               if (cs->sync.read_img_dim_valid ||
+                   st->pass_tile_last->sync.read_img_dim_valid) {
+                  struct hk_sync_img_dim_bloom a =
+                     hk_sync_stream_read_dim(&cs->sync);
+                  const struct hk_sync_img_dim_bloom b =
+                     hk_sync_stream_read_dim(&st->pass_tile_last->sync);
+                  hk_sync_img_dim_merge(&a, &b);
+                  cs->sync.read_img_dim = a;
+                  cs->sync.read_img_dim_valid = true;
+               }
                cs->sync.read_img_bloom |= st->pass_tile_last->sync.read_img_bloom;
+            }
          }
          /* An empty suspended instance may have been replaced by compute
           * clears (hk_optimize_empty_vdm()), so graphics work on either
@@ -8115,6 +8252,8 @@ hk_sync_inherit_stream(struct hk_cmd_buffer *cmd, struct hk_cs *dst,
    struct hk_sync_dep prev[HK_SYNC_NUM_SQ] = {0};
    prev[hk_sync_sq(src)].cut = src;
    hk_sync_stream_wait(dst, prev);
+   hk_sync_gfx_img_writes_merge(&dst->sync, &src->sync);
+   hk_sync_stream_gfx_write_dim_merge(&dst->sync, &src->sync);
    dst->sync.kind |= src->sync.kind;
    note_last(cmd, dst);
 }
@@ -8825,8 +8964,10 @@ hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
    st->usc_inval_vdm = NULL;
    st->epoch++;
    first->sync.att_bloom |= from->sync.att_bloom;
+   first->sync.att_dim_valid = false;
    for (struct hk_cs *it = first;; it = list_entry(it->node.next, struct hk_cs, node)) {
       it->sync.cdm_pure_opt_img_poisoned = true;
+      it->sync.cdm_img_dim_poisoned = true;
       it->sync.cdm_write_img_bloom = UINT64_MAX;
       it->sync.cdm_img_access_bloom = UINT64_MAX;
       it->sync.cdm_img_access_cmds = 0;
@@ -9046,7 +9187,9 @@ hk_sync_replace_render_into_cs_ex(struct hk_cmd_buffer *cmd,
    }
    hk_sync_stream_wait(cs, merged);
    cs->sync.att_bloom |= from->sync.att_bloom;
+   cs->sync.att_dim_valid = false;
    cs->sync.cdm_pure_opt_img_poisoned = true;
+   cs->sync.cdm_img_dim_poisoned = true;
    cs->sync.cdm_write_img_bloom = UINT64_MAX;
    cs->sync.cdm_img_access_bloom = UINT64_MAX;
    cs->sync.cdm_img_access_cmds = 0;
@@ -9099,6 +9242,7 @@ hk_sync_flushed_fill_subresource(struct hk_cmd_buffer *cmd,
    cmd->sync.epoch++;
    for (struct hk_cs *it = first;; it = list_entry(it->node.next, struct hk_cs, node)) {
       it->sync.cdm_pure_opt_img_poisoned = true;
+      it->sync.cdm_img_dim_poisoned = true;
       it->sync.cdm_write_img_bloom = UINT64_MAX;
       it->sync.cdm_img_access_bloom = UINT64_MAX;
       it->sync.cdm_img_access_cmds = 0;
@@ -9215,6 +9359,8 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.brl_carry = carry;
       into->sync.brl_transition = true;
    }
+   hk_sync_gfx_img_writes_merge(&into->sync, &from->sync);
+   hk_sync_stream_gfx_write_dim_merge(&into->sync, &from->sync);
    into->sync.kind = hk_sync_with_xfer_mem(into->sync.kind | from->sync.kind,
                                            into->type == HK_CS_VDM);
    into->sync.has_fs |= from->sync.has_fs;
@@ -9236,6 +9382,13 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       assert(!into->sync.heap_slot ||
              into->sync.heap_slot == from->sync.heap_slot);
       into->sync.heap_slot = from->sync.heap_slot;
+   }
+   if (into->sync.att_dim_valid || from->sync.att_dim_valid) {
+      struct hk_sync_img_dim_bloom a = hk_sync_stream_att_dim(&into->sync);
+      const struct hk_sync_img_dim_bloom b = hk_sync_stream_att_dim(&from->sync);
+      hk_sync_img_dim_merge(&a, &b);
+      into->sync.att_dim = a;
+      into->sync.att_dim_valid = true;
    }
    const uint64_t into_att_bloom_before = into->sync.att_bloom;
    into->sync.att_bloom |= from->sync.att_bloom;
@@ -9299,6 +9452,27 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
          into->sync.cdm_img_access_cmds += from->sync.cdm_img_access_cmds;
          into->sync.cdm_img_access_bloom |= from->sync.cdm_img_access_bloom;
       }
+      if (into->sync.cdm_img_dim_poisoned || from->sync.cdm_img_dim_poisoned) {
+         into->sync.cdm_img_dim_poisoned = true;
+      } else if (into->sync.cdm_img_dim_cmds > 0 ||
+                 from->sync.cdm_img_dim_cmds > 0) {
+         if (into->sync.cdm_img_dim_cmds == into->stats.cmds &&
+             from->sync.cdm_img_dim_cmds == from->stats.cmds &&
+             (into->sync.cdm_write_img_dim[0] |
+              into->sync.cdm_write_img_dim[1]) &&
+             (from->sync.cdm_write_img_dim[0] |
+              from->sync.cdm_write_img_dim[1])) {
+            into->sync.cdm_img_dim_cmds += from->sync.cdm_img_dim_cmds;
+            for (unsigned b = 0; b < HK_SYNC_IMG_BUCKETS; ++b) {
+               into->sync.cdm_write_img_dim[b] |=
+                  from->sync.cdm_write_img_dim[b];
+               into->sync.cdm_access_img_dim[b] |=
+                  from->sync.cdm_access_img_dim[b];
+            }
+         } else {
+            into->sync.cdm_img_dim_poisoned = true;
+         }
+      }
    }
    if (!from->sync.atts_exact ||
        !hk_sync_att_list_union(&into->sync.written_atts,
@@ -9309,6 +9483,16 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
     * subset of the true intersection). */
    hk_sync_att_list_intersect(&into->sync.excl_atts, &from->sync.excl_atts);
    into->sync.vtx_img_full |= from->sync.vtx_img_full;
+   if (into->sync.read_img_dim_valid || from->sync.read_img_dim_valid) {
+      struct hk_sync_img_dim_bloom a = hk_sync_stream_read_dim(&into->sync);
+      const struct hk_sync_img_dim_bloom b = hk_sync_stream_read_dim(&from->sync);
+      hk_sync_img_dim_merge(&a, &b);
+      into->sync.read_img_dim = a;
+      into->sync.read_img_dim_valid = true;
+   }
+   into->sync.read_img_dim_desc_gen = 0;
+   memset(into->sync.read_img_dim_sets_scanned, 0,
+          sizeof(into->sync.read_img_dim_sets_scanned));
    into->sync.read_img_bloom |= from->sync.read_img_bloom;
    into->m5_read_img_view_bloom |= from->m5_read_img_view_bloom;
    into->sync.read_img_desc_gen = 0;
@@ -11518,6 +11702,17 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* The reopened stream's earlier draws read images in its vertex half,
     * which also runs the continuation's draws. */
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (cs->sync.att_dim_valid || render->att_dim_valid) {
+      struct hk_sync_img_dim_bloom a = hk_sync_stream_att_dim(&cs->sync);
+      const struct hk_sync_img_dim_bloom b =
+         render->att_dim_valid
+            ? render->att_dim
+            : hk_sync_img_dim_from_bloom(render->att_bloom,
+                                         render->att_img_dims);
+      hk_sync_img_dim_merge(&a, &b);
+      cs->sync.att_dim = a;
+      cs->sync.att_dim_valid = true;
+   }
    const uint64_t cs_att_bloom_before = cs->sync.att_bloom;
    cs->sync.att_bloom |= render->att_bloom;
    if (cs->sync.att_img_dims && render->att_img_dims)
@@ -11904,6 +12099,8 @@ hk_sync_fold_resolve_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    sync_pass_record_append(cmd, &fp, cs, cs);
 
    const uint64_t dst_bloom = hk_image_att_bloom_cmd(cmd, &dst_image->vk);
+   if (cs->sync.att_dim_valid)
+      hk_image_att_bloom_dim_cmd(cmd, &dst_image->vk, &cs->sync.att_dim);
    if (cs->sync.att_img_dims || !cs->sync.att_bloom)
       cs->sync.att_img_dims |= hk_image_type_att_dims(dst_image->vk.image_type);
    cs->sync.att_bloom |= dst_bloom;
@@ -12426,6 +12623,8 @@ sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
          q->tail_buf_mem_linear_img[sq] = 0;
       if (sq == HK_SYNC_VDM && q->tail_cdm_vdm_ta <= ret)
          q->tail_cdm_vdm_ta = 0;
+      if (sq == HK_SYNC_VDM && q->cdm_skip_vdm <= ret)
+         q->cdm_skip_first = q->cdm_skip_vdm = 0;
       if (q->sem_wait_floor[sq] <= ret)
          q->sem_wait_floor[sq] = 0;
    }
@@ -12843,9 +13042,76 @@ vdm_stream_ta_demote_safe(const struct hk_cs *cs, uint16_t kind,
           !cs->g17p_timestamp_query && !cs->has_host_flush;
 }
 
+/* Whether attachments, gfx_img_write_bloom and read_img_bloom are all the
+ * memory this render touches that a compute stream could conflict with, short
+ * of buffers it only reads (struct hk_sync_vdm_att::cdm_skip_safe). */
+static bool
+vdm_stream_cdm_skip_safe(const struct hk_cmd_buffer *cmd,
+                         const struct hk_cs *cs, uint16_t kind,
+                         bool alias_stale,
+                         struct hk_sync_img_dim_bloom *att_out,
+                         struct hk_sync_img_dim_bloom *write_out,
+                         struct hk_sync_img_dim_bloom *read_out)
+{
+   const struct hk_sync_stream *s = &cs->sync;
+   if (alias_stale || cs->type != HK_CS_VDM || !hk_sync_image_class(cmd) ||
+       cmd->state.uses_events || s->alias_image_render || s->brl_transition ||
+       s->vtx_exec || hk_sync_heap_slots(s) || hk_cs_uses_rt(cs) ||
+       (kind & (HK_SYNC_XFER_MEM | HK_SYNC_STAMP | HK_SYNC_QRESET)))
+      return false;
+
+   const struct hk_sync_img_dim_bloom att_dim = hk_sync_stream_att_dim(s);
+   const struct hk_sync_img_dim_bloom write_dim =
+      hk_sync_stream_gfx_write_dim(s);
+   const struct hk_sync_img_dim_bloom read_dim = hk_sync_stream_read_dim(s);
+   const bool has_att = hk_sync_img_dim_has_any(&att_dim);
+   const bool has_stores = hk_sync_img_dim_has_any(&write_dim);
+   if (att_dim.unsafe || write_dim.unsafe || read_dim.unsafe ||
+       !(has_att || has_stores) ||
+       (cs->m5_shader_writes_memory && !has_stores))
+      return false;
+
+   if (cs->fused_copy || cs->oq_pending_count || cs->oq_stamps.size ||
+       cs->oq_stamp[0].handle || cs->oq_stamp[1].handle ||
+       cs->oq_stamp[2].handle || cs->oq_stamp[3].handle ||
+       cs->timestamp.start.handle || cs->timestamp.end.handle ||
+       cs->timestamp.vtx_end.handle || cs->query_access ||
+       cs->query_access_untracked || cs->query_access_ranges.size ||
+       cs->imm_writes.size || cs->imm_write_query_ranges.size ||
+       cs->imm_write_query_untracked || cs->g17p_timestamp_query ||
+       cs->has_host_flush || cs->query_reset_pending ||
+       cs->host_qcopies.size || hk_cs_end_alias_count(cs) != 0)
+      return false;
+
+   *att_out = att_dim;
+   *write_out = write_dim;
+   *read_out = read_dim;
+   return true;
+}
+
+/* A tile hazard found after the render was resolved adds to its waits. */
+static void
+vdm_att_ring_raise_cdm_wait(struct hk_sync_queue *q, uint64_t ordinal,
+                            uint64_t cdm_wait)
+{
+   const uint32_t n = MIN2(q->recent_vdm_att_count, HK_SYNC_RECENT_VDM_ATT);
+   for (uint32_t i = 0; i < n; ++i) {
+      struct hk_sync_vdm_att *e = &q->recent_vdm_att[i];
+      if (e->ordinal != ordinal)
+         continue;
+      if (e->cdm_wait < cdm_wait) {
+         undo_save_vdm_att(q, i);
+         e->cdm_wait = cdm_wait;
+      }
+      return;
+   }
+}
+
 static void
 vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal,
-                 const struct hk_cs *cs, uint16_t kind, bool alias_stale)
+                 const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                 uint16_t kind, const struct hk_sync_resolved *r,
+                 bool alias_stale, uint64_t cur_alias_gen)
 {
    struct hk_sync_vdm_att *slot = &q->recent_vdm_att[q->recent_vdm_att_next];
    if (q->recent_vdm_att_count >= HK_SYNC_RECENT_VDM_ATT)
@@ -12867,6 +13133,23 @@ vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal,
    slot->writes_memory = mem_writer;
    slot->has_fs = cs->sync.has_fs;
    slot->ta_demote_safe = vdm_stream_ta_demote_safe(cs, kind, alias_stale);
+   struct hk_sync_img_dim_bloom att_dim = {0}, write_dim = {0}, read_dim = {0};
+   slot->cdm_skip_safe = vdm_stream_cdm_skip_safe(
+      cmd, cs, kind, alias_stale, &att_dim, &write_dim, &read_dim);
+   if (slot->cdm_skip_safe) {
+      for (unsigned b = 0; b < HK_SYNC_IMG_BUCKETS; ++b) {
+         slot->write_img_bloom[b] = att_dim.bloom[b] | write_dim.bloom[b];
+         slot->read_img_bloom_dim[b] = read_dim.bloom[b];
+      }
+      slot->img_alias_gen = cur_alias_gen;
+      slot->cdm_wait =
+         MAX2(sync_resolved_abs_dep(q->submitted[HK_SYNC_CDM],
+                                    r->barrier[HK_SYNC_CDM],
+                                    r->prior[HK_SYNC_CDM]),
+              sync_resolved_abs_dep(q->submitted[HK_SYNC_CDM],
+                                    r->barrier_ta[HK_SYNC_CDM],
+                                    r->prior_ta[HK_SYNC_CDM]));
+   }
    if (exact)
       slot->written_atts = cs->sync.written_atts;
    q->recent_vdm_att_next =
@@ -13006,6 +13289,12 @@ sync_remap_recent_cdm(struct hk_sync_queue *q, uint64_t base_cdm,
             e->vdm_wait = new_vdm;
          }
       }
+   }
+   /* The compute stream that skipped renders is never one that is stripped.
+    * Rounding down only makes more streams name the renders themselves. */
+   if (q->cdm_skip_first > base_cdm) {
+      const uint64_t off = MIN2(q->cdm_skip_first - base_cdm, max_old_cdm);
+      q->cdm_skip_first = base_cdm + map[off].index;
    }
    if (q->recent_cdm_evicted > base_cdm) {
       const uint64_t off = q->recent_cdm_evicted - base_cdm;
@@ -13447,6 +13736,13 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
                      p_atomic_read(&cmd_dev->live_3d_image_2d_view_compat);
       ss.stale_memory = alias_mem_stale;
       ss.stale_images = alias_att_bloom_stale;
+      ss.late_buffer_alias =
+         !cmd_dev || __atomic_load_n(&cmd_dev->had_late_buffer_image_alias,
+                                     __ATOMIC_ACQUIRE) != 0;
+      ss.late_non_alias_image_alias =
+         !cmd_dev ||
+         __atomic_load_n(&cmd_dev->had_late_non_alias_image_alias,
+                         __ATOMIC_ACQUIRE) != 0;
       if (!simultaneous && unlikely(alias_mem_stale) &&
           cmd->sync.has_usc_inval_elided) {
          list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
@@ -13526,7 +13822,9 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
          hk_sync_dag_node(&ss, cmd, cs, kind, r);
          if (queue->sync.exact_prior && cs->type == HK_CS_VDM)
             vdm_att_ring_add(&queue->sync, ss.base[HK_SYNC_VDM] + r->index,
-                             cs, kind, alias_att_bloom_stale || alias_mem_stale);
+                             cmd, cs, kind, r,
+                             alias_att_bloom_stale || alias_mem_stale,
+                             cur_alias_gen);
 
          if (deferrable) {
             const unsigned hs = cs->sync.heap_slot - 1;
@@ -13617,6 +13915,15 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
             if (ta != HK_SYNC_NONE)
                barrier_at_least(queue, sq, &r->barrier_ta[sq],
                                 &r->prior_ta[sq], ta);
+            if (sq == HK_SYNC_CDM && render_consumer &&
+                queue->sync.exact_prior &&
+                (whole != HK_SYNC_NONE || earlier)) {
+               const uint64_t start = queue->sync.submitted[sq];
+               vdm_att_ring_raise_cdm_wait(
+                  &queue->sync, ss.base[HK_SYNC_VDM] + r->index,
+                  whole != HK_SYNC_NONE ? start + (uint64_t)whole
+                                        : MIN2(earlier, start));
+            }
          }
       }
       if (!direct_footprints) {
@@ -14197,6 +14504,7 @@ hk_sync_strip_fused_copy_vdms(
       sync_remap_vdm_ord_strip(&q->tail_buf_mem_linear_img[HK_SYNC_VDM],
                                base_vdm, vdm_map, old_vdm);
       sync_remap_vdm_ord_strip(&q->tail_cdm_vdm_ta, base_vdm, vdm_map, old_vdm);
+      sync_remap_vdm_ord_strip(&q->cdm_skip_vdm, base_vdm, vdm_map, old_vdm);
       for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
          sync_remap_vdm_ord_strip(&q->last_heap_slot[hs][HK_SYNC_VDM],
                                   base_vdm, vdm_map, old_vdm);
@@ -14226,6 +14534,7 @@ hk_sync_strip_fused_copy_vdms(
             p->writes_memory |= e->writes_memory;
             p->has_fs |= e->has_fs;
             p->ta_demote_safe &= e->ta_demote_safe;
+            p->cdm_skip_safe = false;
             p->att_img_dims = (p->att_img_dims && e->att_img_dims)
                                  ? (p->att_img_dims | e->att_img_dims)
                                  : HK_IMG_DIM_ALL;
@@ -14516,6 +14825,8 @@ hk_sync_strip_dead_clear_vdms(
          &q->tail_cdm_vdm_ta,
          &q->tail[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM], base_vdm,
          older_vdm, vdm_map, old_vdm);
+      sync_remap_vdm_ord_pair_strip(&q->cdm_skip_vdm, NULL, base_vdm, older_vdm,
+                                    vdm_map, old_vdm);
       for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
          sync_remap_vdm_ord_pair_strip(&q->last_heap_slot[hs][HK_SYNC_VDM],
                                        &q->last_heap_slot[hs][HK_SYNC_CDM],
@@ -14541,11 +14852,15 @@ hk_sync_strip_dead_clear_vdms(
             e->read_img_bloom = 0;
             e->has_fs = false;
             e->ta_demote_safe = false;
+            e->cdm_skip_safe = false;
          } else {
             const uint64_t mapped = base_vdm + vdm_map[off].index;
-            if (e->ordinal != mapped) {
+            /* A render takes over the waits of the stripped ones it waits
+             * for. */
+            if (e->ordinal != mapped || e->cdm_wait < vdm_map[off].cdm) {
                undo_save_vdm_att(q, slot);
                e->ordinal = mapped;
+               e->cdm_wait = MAX2(e->cdm_wait, vdm_map[off].cdm);
             }
          }
       }
@@ -14591,6 +14906,8 @@ hk_sync_strip_dead_clear_vdms(
          if (pre_vdm->tail_cdm_vdm_ta > ret_vdm &&
              pre_vdm->tail_cdm_vdm_ta > q->tail_cdm_vdm_ta)
             q->tail_cdm_vdm_ta = pre_vdm->tail_cdm_vdm_ta;
+         if (pre_vdm->cdm_skip_vdm > ret_vdm)
+            q->cdm_skip_vdm = MAX2(q->cdm_skip_vdm, pre_vdm->cdm_skip_vdm);
          for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
             if (pre_vdm->heap_slot[hs] > ret_vdm &&
                 pre_vdm->heap_slot[hs] > q->last_heap_slot[hs][HK_SYNC_VDM])

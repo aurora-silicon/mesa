@@ -1038,6 +1038,813 @@ test_dag_harmonization(void)
    }
 }
 
+/* Compute streams that write only optimal storage images against renders that
+ * touch none of the same images (compute_render_images()). */
+#define IMG(n) (0x1000000ull * (n))
+
+static const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+static const VkAccessFlags2 mem_read = VK_ACCESS_2_MEMORY_READ_BIT;
+static const VkAccessFlags2 mem_write = VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+static void
+full_barrier(struct hk_cmd_buffer *cmd)
+{
+   barrier(cmd, all, mem_write, all, mem_read | mem_write);
+}
+
+static uint64_t
+img(unsigned n)
+{
+   const uint64_t bloom = hk_sync_image_bloom(IMG(n));
+   CHECK(bloom && bloom != UINT64_MAX);
+   return bloom;
+}
+
+/* A pass that renders to image att, samples reads and has draws whose
+ * fragment shaders store to the images of stores. */
+static struct hk_cs *
+image_render(struct hk_cmd_buffer *cmd, unsigned att, uint64_t reads,
+             uint64_t stores)
+{
+   struct hk_cs *cs =
+      render(cmd, (const void *)(uintptr_t)(0x100 + att), IMG(att), true);
+   CHECK(cs->sync.att_bloom == img(att));
+   cs->sync.read_img_bloom = reads;
+   if (stores) {
+      /* As hk_sync_note_draw_memory_write() leaves it. */
+      hk_sync_note_memory_write(cmd, cs);
+      CHECK(cs->sync.gfx_img_write_bloom == UINT64_MAX);
+      cs->sync.gfx_img_write_bloom = stores;
+   }
+   return cs;
+}
+
+static struct hk_cs *
+image_compute(struct hk_cmd_buffer *cmd, uint64_t reads, uint64_t writes)
+{
+   struct hk_cs *cs = node(cmd, true);
+   cs->stats.cmds = 1;
+   cs->sync.reads_images = reads != 0;
+   cs->sync.writes_images = true;
+   cs->sync.cdm_pure_opt_img_cmds = 1;
+   cs->sync.cdm_write_img_dims = HK_IMG_DIM_2D;
+   cs->sync.cdm_write_img_bloom = writes;
+   cs->sync.cdm_img_access_cmds = 1;
+   cs->sync.cdm_img_access_bloom = reads | writes;
+   return cs;
+}
+
+/* A render whose fragment shading runs as compute work instead. */
+static struct hk_cs *
+compute_pass(struct hk_cmd_buffer *cmd, unsigned att)
+{
+   hk_sync_begin_rendering(cmd, false);
+   cmd->state.gfx.render.att_bloom = img(att);
+   cmd->state.gfx.render.sync_atts_exact = true;
+   hk_sync_pass_footprint_va(cmd, (const void *)(uintptr_t)(0x100 + att), 0, 0,
+                             1, 256, 256, (VkRect2D){{0, 0}, {256, 256}}, false,
+                             true, true, IMG(att), IMG(att) + 0x40000);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *r = node(cmd, false);
+   cmd->sync.kind_override = HK_SYNC_GFX;
+   struct hk_cs *cs = node(cmd, true);
+   cmd->sync.kind_override = 0;
+   hk_sync_replace_render(cmd, r, &r->node);
+   hk_sync_forget_stream(cmd, r);
+   list_del(&r->node);
+   hk_sync_end_rendering(cmd, false);
+   return cs;
+}
+
+static uint64_t
+abs_wait(uint64_t base, uint16_t barrier, uint64_t prior)
+{
+   return hk_drm_render_prefix(base, barrier, prior);
+}
+
+/* Submit and drop the waits that others imply, as the queue does. */
+static void
+submit_reduced(struct hk_queue *q, struct hk_cmd_buffer *cmd)
+{
+   uint64_t base[HK_SYNC_NUM_SQ];
+   memcpy(base, q->sync.submitted, sizeof(base));
+   submit(q, cmd);
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+      hk_sync_dag_reduce(&q->sync, base, cs, cs->sync.resolved.index,
+                         &cs->sync.resolved);
+   ++q->drm.timeline_value;
+}
+
+/* What a stream of the first submission waits for. */
+static uint64_t
+waits(const struct hk_cs *cs, unsigned sq)
+{
+   const struct hk_sync_resolved *r = &cs->sync.resolved;
+   return abs_wait(0, r->barrier[sq], r->prior[sq]);
+}
+
+static uint64_t
+waits_ta(const struct hk_cs *cs, unsigned sq)
+{
+   const struct hk_sync_resolved *r = &cs->sync.resolved;
+   return r->ta_split ? abs_wait(0, r->barrier_ta[sq], r->prior_ta[sq])
+                      : waits(cs, sq);
+}
+
+enum skip_case {
+   SKIP_BASE,
+   /* Hazards. */
+   SKIP_RAW_STORE,     /* fragment store -> compute read */
+   SKIP_WAW_STORE,     /* fragment store -> compute write */
+   SKIP_RAW_ATT,       /* attachment -> compute read */
+   SKIP_WAW_ATT,       /* attachment -> compute write */
+   SKIP_WAR,           /* fragment sample -> compute write */
+   SKIP_HAZARDS_END = SKIP_WAR,
+   /* A render that is not fully known. */
+   SKIP_R_UNKNOWN_WRITE,
+   SKIP_R_EMPTY_WRITE,
+   SKIP_R_UNKNOWN_READ,
+   SKIP_R_UNKNOWN_ATT,
+   SKIP_R_SHADER_WRITES,
+   SKIP_R_XFER_MEM,
+   SKIP_R_TRANSITION,
+   SKIP_R_VTX_EXEC,
+   SKIP_R_HEAP,
+   SKIP_R_ALIAS_IMAGE,
+   SKIP_R_FUSED_COPY,
+   SKIP_R_TIMESTAMP,
+   SKIP_R_QUERY,
+   SKIP_R_OCCLUSION,
+   SKIP_R_HOST_FLUSH,
+   SKIP_R_G17P_TS,
+   /* A compute stream that is not fully known. */
+   SKIP_C_BUFFERS,
+   SKIP_C_POISONED,
+   SKIP_C_UNKNOWN_WRITE,
+   SKIP_C_NO_WRITE,
+   SKIP_C_UNKNOWN_ACCESS,
+   SKIP_C_PARTIAL_ACCESS,
+   SKIP_C_STAMP,
+   SKIP_C_QUERY,
+   SKIP_C_TRANSITION,
+   /* A command buffer or device that is not. */
+   SKIP_EVENTS,
+   SKIP_STALE_ALIAS,
+   SKIP_LATE_BUFFER,
+   SKIP_LATE_NON_ALIAS_IMG,
+   SKIP_COUNT,
+};
+
+/* One render, a barrier over everything, one compute stream. */
+static void
+test_render_image_pairs(void)
+{
+   for (enum skip_case c = SKIP_BASE; c < SKIP_COUNT; ++c) {
+      struct hk_queue *q = queue_new();
+      struct hk_cmd_buffer *cmd = cmd_new();
+      cmd->sync.used_alias_att_bloom = true;
+      cmd->sync.alias_att_bloom_gen =
+         __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE);
+
+      struct hk_cs *r = image_render(cmd, 1, img(2), img(3));
+      struct hk_sync_stream *rs = &r->sync;
+      if (c == SKIP_R_UNKNOWN_WRITE)
+         hk_sync_note_memory_write(cmd, r);
+      else if (c == SKIP_R_EMPTY_WRITE)
+         rs->gfx_img_write_bloom = 0;
+      else if (c == SKIP_R_UNKNOWN_READ)
+         rs->read_img_bloom = UINT64_MAX;
+      else if (c == SKIP_R_UNKNOWN_ATT)
+         rs->att_bloom = UINT64_MAX;
+      else if (c == SKIP_R_SHADER_WRITES) {
+         rs->kind &= ~HK_SYNC_GFX_MEM;
+         rs->gfx_img_write_bloom = 0;
+         r->m5_shader_writes_memory = true;
+      } else if (c == SKIP_R_XFER_MEM)
+         rs->kind |= HK_SYNC_XFER; /* A copy that stores to memory. */
+      else if (c == SKIP_R_TRANSITION)
+         rs->brl_transition = true;
+      else if (c == SKIP_R_VTX_EXEC)
+         rs->vtx_exec = true;
+      else if (c == SKIP_R_HEAP)
+         rs->heap_slot = 1;
+      else if (c == SKIP_R_ALIAS_IMAGE)
+         rs->alias_image_render = true;
+      else if (c == SKIP_R_FUSED_COPY)
+         r->fused_copy = rzalloc(ctx, struct hk_fused_copy);
+      else if (c == SKIP_R_TIMESTAMP)
+         r->timestamp.end.handle = 1;
+      else if (c == SKIP_R_QUERY)
+         r->query_access = true;
+      else if (c == SKIP_R_OCCLUSION)
+         r->oq_pending_count = 1;
+      else if (c == SKIP_R_HOST_FLUSH)
+         r->has_host_flush = true;
+      else if (c == SKIP_R_G17P_TS)
+         r->g17p_timestamp_query = true;
+
+      full_barrier(cmd);
+
+      const uint64_t reads = c == SKIP_RAW_STORE ? img(3)
+                             : c == SKIP_RAW_ATT ? img(1)
+                                                 : img(4);
+      const uint64_t writes = c == SKIP_WAW_STORE ? img(3)
+                              : c == SKIP_WAW_ATT ? img(1)
+                              : c == SKIP_WAR     ? img(2)
+                                                  : img(5);
+      struct hk_cs *k = image_compute(cmd, reads, writes);
+      struct hk_sync_stream *ks = &k->sync;
+      if (c == SKIP_C_BUFFERS)
+         k->stats.cmds = ks->cdm_img_access_cmds = 2;
+      else if (c == SKIP_C_POISONED)
+         ks->cdm_pure_opt_img_poisoned = true;
+      else if (c == SKIP_C_UNKNOWN_WRITE)
+         ks->cdm_write_img_bloom = UINT64_MAX;
+      else if (c == SKIP_C_NO_WRITE)
+         ks->cdm_write_img_bloom = 0;
+      else if (c == SKIP_C_UNKNOWN_ACCESS)
+         ks->cdm_img_access_bloom = UINT64_MAX;
+      else if (c == SKIP_C_PARTIAL_ACCESS)
+         ks->cdm_img_access_cmds = 0;
+      else if (c == SKIP_C_STAMP)
+         ks->kind |= HK_SYNC_STAMP;
+      else if (c == SKIP_C_QUERY)
+         k->query_access = true;
+      else if (c == SKIP_C_TRANSITION)
+         ks->brl_transition = true;
+      else if (c == SKIP_EVENTS)
+         cmd->state.uses_events = true;
+      else if (c == SKIP_STALE_ALIAS)
+         __atomic_add_fetch(&dev->image_va_alias_gen, 1, __ATOMIC_ACQ_REL);
+      else if (c == SKIP_LATE_BUFFER)
+         dev->had_late_buffer_image_alias = 1;
+      else if (c == SKIP_LATE_NON_ALIAS_IMG)
+         dev->had_late_non_alias_image_alias = 1;
+
+      submit(q, cmd);
+      dev->had_late_buffer_image_alias = 0;
+      dev->had_late_non_alias_image_alias = 0;
+      if (waits(k, vdm) != (c == SKIP_BASE ? 0 : 1)) {
+         fprintf(stderr, "case %u: compute waits for v%" PRIu64 "\n", c,
+                 waits(k, vdm));
+         CHECK(!"render wait");
+      }
+      CHECK(waits_ta(k, vdm) == waits(k, vdm));
+      CHECK(waits(k, cdm) == 0);
+   }
+
+   /* Sampling the same image in both is no hazard. */
+   struct hk_cmd_buffer *cmd = cmd_new();
+   image_render(cmd, 1, img(2) | img(4), img(3));
+   full_barrier(cmd);
+   struct hk_cs *k = image_compute(cmd, img(2) | img(4), img(5));
+   submit(queue_new(), cmd);
+   CHECK(waits(k, vdm) == 0);
+
+   /* A render without storage writes qualifies too. */
+   cmd = cmd_new();
+   image_render(cmd, 1, img(2), 0);
+   full_barrier(cmd);
+   k = image_compute(cmd, img(4), img(5));
+   submit(queue_new(), cmd);
+   CHECK(waits(k, vdm) == 0);
+
+   /* Not without exact priors, where waits mean less. */
+   struct hk_queue *q = queue_new();
+   q->sync.exact_prior = false;
+   cmd = cmd_new();
+   image_render(cmd, 1, img(2), 0);
+   full_barrier(cmd);
+   k = image_compute(cmd, img(4), img(5));
+   submit(q, cmd);
+   CHECK(k->sync.resolved.barrier[vdm] == 1);
+
+   /* Same bloom bit in 2D vs non-2D buckets skips iff !had_cross_type_image_alias. */
+   for (unsigned cross = 0; cross < 2; ++cross) {
+      dev->had_cross_type_image_alias = cross;
+      cmd = cmd_new();
+      struct hk_cs *r = image_render(cmd, 1, 0, 0);
+      r->sync.att_dim = (struct hk_sync_img_dim_bloom){
+         .bloom = {img(1), 0},
+      };
+      r->sync.att_dim_valid = true;
+      full_barrier(cmd);
+      k = image_compute(cmd, 0, img(1));
+      k->sync.cdm_img_dim_cmds = 1;
+      k->sync.cdm_write_img_dim[HK_SYNC_IMG_BUCKET_OTHER] = img(1);
+      k->sync.cdm_access_img_dim[HK_SYNC_IMG_BUCKET_OTHER] = img(1);
+      submit(queue_new(), cmd);
+      CHECK(waits(k, vdm) == (cross ? 1 : 0));
+      dev->had_cross_type_image_alias = 0;
+   }
+
+   /* Tracked-alias-only render (legacy att_bloom == UINT64_MAX) skips for pure
+    * non-aliased compute while leaving legacy blooms unchanged. */
+   cmd = cmd_new();
+   struct hk_cs *r = image_render(cmd, 1, 0, 0);
+   r->sync.att_bloom = UINT64_MAX;
+   r->sync.att_dim = (struct hk_sync_img_dim_bloom){
+      .tracked_alias = true,
+   };
+   r->sync.att_dim_valid = true;
+   full_barrier(cmd);
+   k = image_compute(cmd, img(4), img(5));
+   submit(queue_new(), cmd);
+   CHECK(waits(k, vdm) == 0);
+}
+
+/* Blender's temple: compute (C 3), four renders of which the first stores to
+ * storage images, compute that shares no image with them (C 8), and a render
+ * that reads what all of them wrote. */
+static void
+test_render_image_temple(void)
+{
+   enum { gbuf = 6, tiles, copy, shadow, light, hiz, hiz_src, final };
+   for (unsigned split = 0; split < 2; ++split) {
+      struct hk_queue *q = queue_new();
+      struct hk_cmd_buffer *cmd = cmd_new();
+      node(cmd, true);
+      full_barrier(cmd);
+      image_render(cmd, hiz_src, 0, 0);
+      full_barrier(cmd);
+      image_render(cmd, hiz_src, 0, 0);
+      full_barrier(cmd);
+      struct hk_cs *c3 = node(cmd, true);
+      full_barrier(cmd);
+      struct hk_cs *r[4];
+      r[0] = image_render(cmd, gbuf, 0, img(tiles));
+      full_barrier(cmd);
+      r[1] = image_render(cmd, copy, img(gbuf), 0);
+      full_barrier(cmd);
+      r[2] = image_render(cmd, shadow, 0, 0);
+      full_barrier(cmd);
+      r[3] = image_render(cmd, light, img(copy) | img(shadow), 0);
+      full_barrier(cmd);
+      struct hk_cs *c8 = image_compute(cmd, img(hiz_src), img(hiz));
+      uint64_t base_v = 0, base_c = 0;
+      if (split) {
+         submit_reduced(q, cmd);
+         base_v = 6;
+         base_c = 3;
+         cmd = cmd_new();
+      }
+      full_barrier(cmd);
+      struct hk_cs *r9 =
+         image_render(cmd, final, img(hiz) | img(light) | img(tiles), 0);
+      full_barrier(cmd);
+      struct hk_cs *c10 = image_compute(cmd, img(light), img(hiz));
+      submit_reduced(q, cmd);
+
+      CHECK(waits(c3, vdm) == 2 && waits(c3, cdm) == 1);
+      for (unsigned i = 0; i < 4; ++i) {
+         CHECK(waits(r[i], vdm) == 2 + i);
+         CHECK(waits(r[i], cdm) == 2);
+      }
+      /* The renders waited for the same C 3 that C 8 does, and C 3 for the one
+       * that wrote what C 8 reads. */
+      CHECK(waits(c8, vdm) == 0 && waits_ta(c8, vdm) == 0);
+      CHECK(waits(c8, cdm) == 2);
+      const struct hk_sync_resolved *res = &r9->sync.resolved;
+      CHECK(abs_wait(base_v, res->barrier[vdm], res->prior[vdm]) == 6);
+      CHECK(abs_wait(base_c, res->barrier[cdm], res->prior[cdm]) == 3);
+      /* Follows C 8 and reads what R 7 rendered: neither R 9 nor R 7 may be
+       * lost with the wait that C 8 no longer has. */
+      res = &c10->sync.resolved;
+      CHECK(abs_wait(base_v, res->barrier[vdm], res->prior[vdm]) >= 6);
+      CHECK(abs_wait(base_c, res->barrier[cdm], res->prior[cdm]) == 3);
+   }
+}
+
+/* Blender's classroom: the last of the renders before C 9 are unrelated, the
+ * first stored to an image that C 9 reads. */
+static void
+test_render_image_classroom(void)
+{
+   for (unsigned conflict = 0; conflict < 5; ++conflict) {
+      struct hk_cmd_buffer *cmd = cmd_new();
+      node(cmd, true);
+      for (unsigned i = 1; i <= 4; ++i) {
+         full_barrier(cmd);
+         image_render(cmd, 6 + i, img(2),
+                      i == conflict ? img(1) | img(5) : img(5));
+      }
+      full_barrier(cmd);
+      struct hk_cs *c9 = image_compute(cmd, img(1), img(3));
+      submit(queue_new(), cmd);
+      CHECK(waits(c9, vdm) == conflict);
+      CHECK(waits(c9, cdm) == 1);
+   }
+}
+
+/* What a skipped render waited for, and who waited for it through the stream
+ * that skips it. */
+static void
+test_render_image_chains(void)
+{
+   /* Compute -> render -> compute, with a barrier between the compute streams
+    * that only the render carries. The first compute writes a buffer the last
+    * could use, so the render may go only if the last waits for the first. */
+   for (unsigned direct = 0; direct < 2; ++direct) {
+      struct hk_cmd_buffer *cmd = cmd_new();
+      node(cmd, true);
+      barrier(cmd, comp, write_access, direct ? fs | comp : fs,
+              read_access | write_access);
+      image_render(cmd, 1, 0, img(3));
+      barrier(cmd, fs, write_access, comp, read_access | write_access);
+      struct hk_cs *k = image_compute(cmd, img(4), img(5));
+      submit(queue_new(), cmd);
+      CHECK(waits(k, vdm) == 0 ? waits(k, cdm) == 1 : waits(k, vdm) == 1);
+      if (direct)
+         CHECK(waits(k, vdm) == 0);
+   }
+
+   /* The render waits for compute work that no barrier before the last stream
+    * names: only the render carries that wait. */
+   for (unsigned carried = 0; carried < 2; ++carried) {
+      struct hk_cmd_buffer *cmd = cmd_new();
+      struct hk_cs *c1 = node(cmd, true);
+      struct hk_cs *r = image_render(cmd, 1, 0, img(3));
+      if (carried)
+         r->sync.dep[cdm].cut = c1;
+      barrier(cmd, fs, write_access, comp, read_access | write_access);
+      struct hk_cs *k = image_compute(cmd, img(4), img(5));
+      submit(queue_new(), cmd);
+      CHECK(waits(r, cdm) == carried);
+      CHECK(waits(k, vdm) == carried && waits(k, cdm) == 0);
+   }
+
+   /* As above, but the render waits because both draw to the same tiles, which
+    * is only found once the waits that barriers ask for are resolved. */
+   for (unsigned same = 0; same < 2; ++same) {
+      struct hk_queue *q = queue_new();
+      struct hk_cmd_buffer *cmd = cmd_new();
+      compute_pass(cmd, 1);
+      submit(q, cmd);
+      ++q->drm.timeline_value;
+      cmd = cmd_new();
+      struct hk_cs *r = image_render(cmd, same ? 1 : 2, 0, 0);
+      submit(q, cmd);
+      ++q->drm.timeline_value;
+      CHECK(r->sync.resolved.prior[cdm] == same);
+      cmd = cmd_new();
+      struct hk_cs *k = image_compute(cmd, img(4), img(5));
+      k->sync.dep[vdm].prior = HK_SYNC_GFX;
+      submit(q, cmd);
+      CHECK(k->sync.resolved.prior[vdm] == same);
+      CHECK(k->sync.resolved.prior[cdm] == 0);
+   }
+
+   /* render -> compute (skips it) -> stream, in one or more submissions. */
+   for (unsigned mode = 0; mode < 12; ++mode) {
+      const bool split = mode & 1;
+      const unsigned last = mode / 2;
+      struct hk_queue *q = queue_new();
+      struct hk_cmd_buffer *cmd = cmd_new();
+      image_render(cmd, 1, 0, img(3));
+      full_barrier(cmd);
+      struct hk_cs *k = image_compute(cmd, img(4), img(5));
+      uint64_t base_v = 0, base_c = 0;
+      if (split) {
+         submit(q, cmd);
+         ++q->drm.timeline_value;
+         base_v = base_c = 1;
+         cmd = cmd_new();
+      }
+      /* Names compute alone. The barrier before k makes it carry the render
+       * too. */
+      struct hk_cs *s;
+      if (last < 3) {
+         barrier(cmd, comp, write_access, comp, read_access | write_access);
+         s = last == 0   ? image_compute(cmd, img(1), img(6))
+             : last == 1 ? image_compute(cmd, img(5), img(6))
+                         : node(cmd, true);
+      } else {
+         barrier(cmd, comp, write_access, last == 3 ? fs : vs | fs,
+                 read_access | write_access);
+         s = image_render(cmd, 7, 0, 0);
+         if (last == 5) {
+            s->sync.vtx_images = true;
+            s->sync.vtx_img_dims = HK_IMG_DIM_2D;
+            s->sync.vtx_img_bloom = img(1);
+         }
+      }
+      submit(q, cmd);
+      CHECK(waits(k, vdm) == 0);
+      const struct hk_sync_resolved *r = &s->sync.resolved;
+      const uint64_t v = abs_wait(base_v, r->barrier[vdm], r->prior[vdm]);
+      const uint64_t c = abs_wait(base_c, r->barrier[cdm], r->prior[cdm]);
+      CHECK(c == 1);
+      /* Only a stream that proves the same for itself need not name it. */
+      CHECK(v == (last == 1 ? 0 : 1));
+      if (last >= 4) {
+         const uint64_t ta_v =
+            r->ta_split ? abs_wait(base_v, r->barrier_ta[vdm], r->prior_ta[vdm])
+                        : v;
+         CHECK(ta_v == 1);
+      }
+   }
+
+   /* The generation moves between the submissions of the render and of the
+    * compute stream: the render's blooms prove nothing any more. */
+   for (unsigned stale = 0; stale < 2; ++stale) {
+      struct hk_queue *q = queue_new();
+      struct hk_cmd_buffer *cmd = cmd_new();
+      image_render(cmd, 1, 0, img(3));
+      submit(q, cmd);
+      ++q->drm.timeline_value;
+      if (stale)
+         __atomic_add_fetch(&dev->image_va_alias_gen, 1, __ATOMIC_ACQ_REL);
+      cmd = cmd_new();
+      cmd->sync.used_alias_att_bloom = true;
+      cmd->sync.alias_att_bloom_gen =
+         __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE);
+      full_barrier(cmd);
+      struct hk_cs *k = image_compute(cmd, img(4), img(5));
+      submit(q, cmd);
+      CHECK(k->sync.resolved.prior[vdm] == stale);
+   }
+
+   /* A render whose record left the ring is not known to be unrelated. */
+   {
+      struct hk_queue *q = queue_new();
+      struct hk_cmd_buffer *cmd = cmd_new();
+      const unsigned renders = HK_SYNC_RECENT_VDM_ATT + 3;
+      for (unsigned i = 0; i < renders; ++i)
+         image_render(cmd, 1, 0, i ? 0 : img(5));
+      full_barrier(cmd);
+      struct hk_cs *k = image_compute(cmd, img(4), img(5));
+      submit(q, cmd);
+      CHECK(waits(k, vdm) == renders - HK_SYNC_RECENT_VDM_ATT);
+   }
+}
+
+/* Two streams recorded as one write what both did. */
+static void
+test_render_image_merge(void)
+{
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      struct hk_cmd_buffer *cmd = cmd_new();
+      struct hk_cs *a = image_render(cmd, 1, 0, mode == 1 ? 0 : img(3));
+      struct hk_cs *b = image_render(cmd, 1, 0, mode == 2 ? 0 : img(4));
+      if (mode == 3)
+         a->sync.gfx_img_write_bloom = 0;
+      else if (mode == 4)
+         b->sync.gfx_img_write_bloom = 0;
+      else if (mode == 5)
+         hk_sync_note_memory_write(cmd, b);
+      hk_sync_merge(cmd, a, b);
+      const uint64_t writes = hk_sync_gfx_img_writes(&a->sync);
+      CHECK(a->sync.kind & HK_SYNC_GFX_MEM);
+      CHECK(writes == (mode == 0   ? img(3) | img(4)
+                       : mode == 1 ? img(4)
+                       : mode == 2 ? img(3)
+                                   : UINT64_MAX));
+   }
+}
+
+/* Random command streams, resolved with and without the skip. Whatever is
+ * ordered without it has to be ordered with it, except for a compute stream
+ * after a render that shares no image with it, and for the vertex half of a
+ * render that reads nothing the earlier one wrote. */
+#define FUZZ_MAX 26
+
+struct fuzz_node {
+   struct hk_cs *cs;
+   uint64_t base[HK_SYNC_NUM_SQ];
+   uint32_t ord;
+   bool compute, pure, known, mem;
+   uint64_t att, reads, writes, vtx;
+   struct hk_sync_resolved res;
+};
+
+struct fuzz_graph {
+   struct fuzz_node n[FUZZ_MAX];
+   unsigned count;
+   /* What has finished before the vertex half (renders only) and before the
+    * rest of each command starts. Bit 2i is the vertex half of command i, bit
+    * 2i + 1 the rest. */
+   uint64_t ta[FUZZ_MAX], full[FUZZ_MAX];
+};
+
+static uint64_t fuzz_state;
+
+static unsigned
+rnd(unsigned n)
+{
+   fuzz_state ^= fuzz_state << 13;
+   fuzz_state ^= fuzz_state >> 7;
+   fuzz_state ^= fuzz_state << 17;
+   return (fuzz_state >> 20) % n;
+}
+
+static uint64_t
+rnd_images(unsigned max)
+{
+   uint64_t bloom = 0;
+   for (unsigned i = rnd(max + 1); i; --i)
+      bloom |= img(1 + rnd(8));
+   return bloom;
+}
+
+static void
+fuzz_barrier(struct hk_cmd_buffer *cmd)
+{
+   static const struct {
+      VkPipelineStageFlags2 src, dst;
+   } stages[] = {
+      {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT},
+      {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT},
+      {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT},
+      {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT},
+      {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT},
+      {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT},
+      {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT},
+      {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+   };
+   const unsigned s = rnd(12);
+   if (s < ARRAY_SIZE(stages))
+      barrier(cmd, stages[s].src, mem_write, stages[s].dst,
+              mem_read | mem_write);
+   else if (s < 10)
+      full_barrier(cmd);
+}
+
+static void
+fuzz_run(uint64_t seed, bool skip, struct fuzz_graph *g)
+{
+   memset(g, 0, sizeof(*g));
+   fuzz_state = seed * 0x9e3779b97f4a7c15ull + 1;
+   dev->had_late_buffer_image_alias = !skip;
+   struct hk_queue *q = queue_new();
+   uint64_t base[HK_SYNC_NUM_SQ] = {0};
+   const unsigned submits = 1 + rnd(3);
+   for (unsigned s = 0; s < submits; ++s) {
+      struct hk_cmd_buffer *cmd = cmd_new();
+      const unsigned first = g->count, streams = 3 + rnd(6);
+      uint32_t count[HK_SYNC_NUM_SQ] = {0};
+      for (unsigned i = 0; i < streams && g->count < FUZZ_MAX; ++i) {
+         fuzz_barrier(cmd);
+         struct fuzz_node *n = &g->n[g->count++];
+         memcpy(n->base, base, sizeof(base));
+         n->compute = rnd(5) < 2;
+         n->reads = rnd_images(2);
+         if (!n->compute && rnd(8) == 0) {
+            n->compute = true;
+            n->cs = compute_pass(cmd, 1 + rnd(8));
+         } else if (n->compute) {
+            n->pure = rnd(5) != 0;
+            n->writes = img(1 + rnd(8)) | rnd_images(1);
+            n->cs = n->pure ? image_compute(cmd, n->reads, n->writes)
+                            : node(cmd, true);
+         } else {
+            const unsigned att = 1 + rnd(8);
+            n->att = img(att);
+            n->writes = rnd(3) ? 0 : img(1 + rnd(8)) | rnd_images(1);
+            n->mem = n->writes != 0;
+            n->known = true;
+            n->cs = image_render(cmd, att, n->reads, n->writes);
+            if (rnd(8) == 0) {
+               hk_sync_note_memory_write(cmd, n->cs);
+               n->known = false;
+               n->mem = true;
+            }
+            if (rnd(3) == 0) {
+               n->vtx = img(1 + rnd(8));
+               n->cs->sync.read_img_bloom |= n->vtx;
+               n->reads |= n->vtx;
+               n->cs->sync.vtx_images = true;
+               n->cs->sync.vtx_img_dims = HK_IMG_DIM_2D;
+               n->cs->sync.vtx_img_bloom = n->vtx;
+            }
+         }
+         n->ord = ++count[n->compute ? cdm : vdm];
+      }
+      submit_reduced(q, cmd);
+      for (unsigned i = first; i < g->count; ++i) {
+         g->n[i].res = g->n[i].cs->sync.resolved;
+         CHECK(g->n[i].res.index == g->n[i].ord);
+      }
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         base[sq] += count[sq];
+   }
+   dev->had_late_buffer_image_alias = 0;
+
+   for (unsigned i = 0; i < g->count; ++i) {
+      const struct fuzz_node *n = &g->n[i];
+      const struct hk_sync_resolved *r = &n->res;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         const uint64_t full =
+            abs_wait(n->base[sq], r->barrier[sq], r->prior[sq]);
+         const uint64_t ta =
+            r->ta_split
+               ? abs_wait(n->base[sq], r->barrier_ta[sq], r->prior_ta[sq])
+               : full;
+         for (unsigned j = 0; j < i; ++j) {
+            const struct fuzz_node *p = &g->n[j];
+            const uint64_t ord = p->base[p->compute ? cdm : vdm] + p->ord;
+            if ((p->compute ? cdm : vdm) != sq)
+               continue;
+            const uint64_t vertex = g->ta[j] | BITFIELD64_BIT(2 * j);
+            const uint64_t whole =
+               vertex | g->full[j] | BITFIELD64_BIT(2 * j + 1);
+            if (ord <= full)
+               g->full[i] |= whole;
+            if (ord <= ta) {
+               /* The vertex half of a render waits for whole commands, a
+                * compute stream for vertex halves. */
+               if (!n->compute)
+                  g->ta[i] |= whole;
+               else if (sq == vdm)
+                  g->full[i] |= vertex;
+            }
+         }
+      }
+      g->full[i] |= g->ta[i];
+   }
+}
+
+static void
+fuzz_dump(uint64_t seed, const char *name, const struct fuzz_graph *g)
+{
+   fprintf(stderr, "seed %" PRIu64 " %s\n", seed, name);
+   for (unsigned i = 0; i < g->count; ++i) {
+      const struct fuzz_node *n = &g->n[i];
+      const struct hk_sync_resolved *r = &n->res;
+      fprintf(stderr,
+              "%2u: %c%" PRIu64 " %s full v%" PRIu64 ",c%" PRIu64
+              " ta v%" PRIu64 ",c%" PRIu64 "%s att %" PRIx64 " r %" PRIx64 " w %" PRIx64
+              " vtx %" PRIx64 "\n",
+              i, n->compute ? 'c' : 'v',
+              n->base[n->compute ? cdm : vdm] + n->ord,
+              n->compute ? (n->pure ? "pure" : "any")
+                         : (n->known ? "known" : "unknown"),
+              abs_wait(n->base[vdm], r->barrier[vdm], r->prior[vdm]),
+              abs_wait(n->base[cdm], r->barrier[cdm], r->prior[cdm]),
+              abs_wait(n->base[vdm], r->barrier_ta[vdm], r->prior_ta[vdm]),
+              abs_wait(n->base[cdm], r->barrier_ta[cdm], r->prior_ta[cdm]),
+              r->ta_split ? " split" : "", n->att, n->reads, n->writes, n->vtx);
+   }
+}
+
+static void
+test_render_image_fuzz(void)
+{
+   static struct fuzz_graph with, without;
+   unsigned skipped = 0, vertex = 0, extra = 0, pairs = 0;
+   for (uint64_t seed = 1; seed <= 20000; ++seed) {
+      void *old = ctx;
+      ctx = ralloc_context(old);
+      fuzz_run(seed, false, &without);
+      fuzz_run(seed, true, &with);
+      ralloc_free(ctx);
+      ctx = old;
+      CHECK(with.count == without.count);
+      for (unsigned i = 0; i < with.count; ++i) {
+         const struct fuzz_node *n = &with.n[i];
+         extra += util_bitcount64(with.full[i] & ~without.full[i]);
+         pairs += util_bitcount64(without.full[i]);
+         u_foreach_bit64(b, without.full[i] & ~with.full[i]) {
+            const struct fuzz_node *p = &with.n[b / 2];
+            if (!n->compute || !n->pure || p->compute || !p->known ||
+                ((p->att | p->writes) & (n->reads | n->writes)) ||
+                (p->reads & n->writes)) {
+               fprintf(stderr, "seed %" PRIu64 ": command %u lost %u.%u\n",
+                       seed, i, (unsigned)b / 2, (unsigned)b % 2);
+               fuzz_dump(seed, "without", &without);
+               fuzz_dump(seed, "with", &with);
+               CHECK(!"ordering kept");
+            }
+            ++skipped;
+         }
+         u_foreach_bit64(b, without.ta[i] & ~with.ta[i]) {
+            const struct fuzz_node *p = &with.n[b / 2];
+            /* ta_compute_images(), ta_excludes_render(). */
+            if (p->compute ? !p->pure || (p->writes & n->vtx)
+                           : p->mem || (p->att & n->vtx)) {
+               fprintf(stderr, "seed %" PRIu64 ": vertex %u lost %u.%u\n",
+                       seed, i, (unsigned)b / 2, (unsigned)b % 2);
+               fuzz_dump(seed, "without", &without);
+               fuzz_dump(seed, "with", &with);
+               CHECK(!"vertex ordering kept");
+            }
+            ++vertex;
+         }
+      }
+   }
+   printf("render images: %u of %u ordered pairs dropped, %u vertex, "
+          "%u added\n", skipped, pairs, vertex, extra);
+   /* The comparison means something only if there was something to drop. */
+   CHECK(skipped > 10000);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1065,6 +1872,12 @@ main(int argc, char **argv)
    test_classic_as();
    test_render_consumers();
    test_dag_harmonization();
+   test_render_image_pairs();
+   test_render_image_temple();
+   test_render_image_classroom();
+   test_render_image_chains();
+   test_render_image_merge();
+   test_render_image_fuzz();
    ralloc_free(ctx);
    printf("%u checks passed\n", checks);
    return 0;

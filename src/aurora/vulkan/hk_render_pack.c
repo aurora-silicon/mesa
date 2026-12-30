@@ -2456,6 +2456,10 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    bool vtx_img_unsafe = false;
    uint64_t att_bloom = 0;
    uint64_t read_img_bloom = 0;
+   uint64_t gfx_img_write_bloom = 0;
+   struct hk_sync_img_dim_bloom att_dim = {0};
+   struct hk_sync_img_dim_bloom read_img_dim = {0};
+   struct hk_sync_img_dim_bloom gfx_img_write_dim = {0};
    uint64_t vtx_img_bloom = 0;
    uint8_t att_img_dims = 0;
    bool att_img_dims_unknown = false;
@@ -2497,6 +2501,16 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       else if (item->sync.att_bloom)
          att_img_dims_unknown = true;
       read_img_bloom |= item->sync.read_img_bloom;
+      gfx_img_write_bloom |= hk_sync_gfx_img_writes(&item->sync);
+      const struct hk_sync_img_dim_bloom item_att_dim =
+         hk_sync_stream_att_dim(&item->sync);
+      const struct hk_sync_img_dim_bloom item_read_dim =
+         hk_sync_stream_read_dim(&item->sync);
+      const struct hk_sync_img_dim_bloom item_write_dim =
+         hk_sync_stream_gfx_write_dim(&item->sync);
+      hk_sync_img_dim_merge(&att_dim, &item_att_dim);
+      hk_sync_img_dim_merge(&read_img_dim, &item_read_dim);
+      hk_sync_img_dim_merge(&gfx_img_write_dim, &item_write_dim);
       vtx_img_bloom |= item->sync.vtx_img_bloom;
       if (item->sync.vtx_images)
          vtx_img_dims |= item->sync.vtx_img_dims ?: HK_IMG_DIM_ALL;
@@ -2601,6 +2615,13 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.att_bloom = att_bloom;
    cs->sync.att_img_dims = att_img_dims_unknown ? HK_IMG_DIM_ALL : att_img_dims;
    cs->sync.read_img_bloom = read_img_bloom;
+   cs->sync.gfx_img_write_bloom = gfx_img_write_bloom;
+   cs->sync.att_dim = att_dim;
+   cs->sync.att_dim_valid = true;
+   cs->sync.read_img_dim = read_img_dim;
+   cs->sync.read_img_dim_valid = true;
+   cs->sync.gfx_img_write_dim = gfx_img_write_dim;
+   cs->sync.gfx_img_write_dim_valid = true;
    cs->sync.vtx_img_bloom = vtx_img_bloom;
    cs->sync.vtx_img_dims = vtx_img_dims;
    cs->sync.vtx_img_full = vtx_img_full;

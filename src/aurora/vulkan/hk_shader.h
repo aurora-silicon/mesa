@@ -556,6 +556,7 @@ struct hk_local_read_shader_meta {
    bool reads_texel_buffers;
    bool writes_texel_buffers;
    bool writes_images;
+   bool writes_optimal_images_only;
    uint8_t reads_img_dims;
    uint8_t writes_img_dims;
    uint16_t img_read_sets_mask;

@@ -2462,6 +2462,47 @@ hk_m5_object_usage_flags(const struct hk_device *dev, bool task)
               ? DRM_ASAHI_RENDER_PROGRAM_TASK : 0);
 }
 
+/* Mark the stream of a draw that writes, or follows one in the same stream
+ * that wrote, memory other than its attachments. Keep the images it writes
+ * apart from the rest of memory if that is all it does. */
+static void
+hk_sync_note_draw_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   const bool pre_raster_writes =
+      !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
+      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+      gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
+      gfx->shaders[MESA_SHADER_MESH];
+   hk_note_gfx_image_writes(
+      cmd, cs, hk_bound_fs(cmd),
+      pre_raster_writes || gfx->render.m5_attachments_reach_memory);
+   const uint64_t images = cs->sync.gfx_img_write_bloom;
+   const struct hk_sync_img_dim_bloom images_dim = cs->sync.gfx_img_write_dim;
+   const bool images_dim_valid = cs->sync.gfx_img_write_dim_valid;
+   hk_sync_note_memory_write(cmd, cs);
+   if (images)
+      cs->sync.gfx_img_write_bloom = images;
+   if (images_dim_valid &&
+       (images_dim.unsafe || hk_sync_img_dim_has_any(&images_dim))) {
+      cs->sync.gfx_img_write_dim = images_dim;
+      cs->sync.gfx_img_write_dim_valid = true;
+   }
+}
+
+static inline void
+hk_render_note_att_image(struct hk_cmd_buffer *cmd,
+                         struct hk_rendering_state *render,
+                         const struct vk_image *image)
+{
+   render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
+   render->att_img_dims |= hk_image_type_att_dims(image->image_type);
+   hk_image_att_bloom_dim_cmd(cmd, image, &render->att_dim);
+   render->att_dim_valid = true;
+}
+
 static ATTRIBUTE_NOINLINE void
 hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2486,7 +2527,7 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    if (cs->m5_shader_writes_memory || gfx->xfb_enabled ||
        gfx->render.m5_attachments_reach_memory)
-      hk_sync_note_memory_write(cmd, cs);
+      hk_sync_note_draw_memory_write(cmd, cs);
    /* A draw that can write memory other than its attachments, in a hardware
     * stage or in the compute work of a software one, may write a depth layer
     * that holds one value (struct hk_zclear_state).
@@ -2663,7 +2704,7 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (likely(agx_chip_native_agx3(dev->dev.chip))) {
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
-         hk_sync_note_memory_write(cmd, cs);
+         hk_sync_note_draw_memory_write(cmd, cs);
       if (unlikely(gfx->xfb_enabled || gfx->shaders[MESA_SHADER_MESH] ||
                    gfx->shaders[MESA_SHADER_TESS_CTRL] ||
                    gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -2678,7 +2719,7 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_g18_note_render_resources(cmd, cs);
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
-         hk_sync_note_memory_write(cmd, cs);
+         hk_sync_note_draw_memory_write(cmd, cs);
       if (unlikely(gfx->xfb_enabled || gfx->shaders[MESA_SHADER_MESH] ||
                    gfx->shaders[MESA_SHADER_TESS_CTRL] ||
                    gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -9979,8 +10020,7 @@ retry_eval:
              !att->g17p_uncompressed_eot)
             render->cr.color_compressed_mask |= BITFIELD_BIT(i);
 
-         render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
-         render->att_img_dims |= hk_image_type_att_dims(image->image_type);
+         hk_render_note_att_image(cmd, render, image);
          if (!img->swapchain_memory) {
             if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
                has_alias_bit = true;
@@ -10222,9 +10262,7 @@ retry_eval:
                         cmd, img, v->vk.base_mip_level, 1,
                         v->vk.base_array_layer, layers);
                }
-               render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
-               render->att_img_dims |=
-                  hk_image_type_att_dims(image->image_type);
+               hk_render_note_att_image(cmd, render, image);
                if (!img->swapchain_memory) {
                   if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
                      has_alias_bit = true;
@@ -10578,9 +10616,7 @@ retry_eval:
             render->cr.depth.meta_stride = 0;
          }
          hk_merge_render_iview(render, view, true);
-         render->att_bloom |= hk_image_att_bloom_cmd(cmd, view->vk.image);
-         render->att_img_dims |=
-            hk_image_type_att_dims(view->vk.image->image_type);
+         hk_render_note_att_image(cmd, render, view->vk.image);
          if (!image->swapchain_memory) {
             if (view->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
                zs_has_alias_bit = true;
@@ -10617,9 +10653,7 @@ retry_eval:
             render->cr.stencil.meta_stride = 0;
          }
          hk_merge_render_iview(render, view, true);
-         render->att_bloom |= hk_image_att_bloom_cmd(cmd, view->vk.image);
-         render->att_img_dims |=
-            hk_image_type_att_dims(view->vk.image->image_type);
+         hk_render_note_att_image(cmd, render, view->vk.image);
          if (!image->swapchain_memory) {
             if (view->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
                zs_has_alias_bit = true;
@@ -10806,8 +10840,7 @@ retry_eval:
          const struct vk_image *image = res_iview->vk.image;
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
-         render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
-         render->att_img_dims |= hk_image_type_att_dims(image->image_type);
+         hk_render_note_att_image(cmd, render, image);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
@@ -13351,6 +13384,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    render->g17p_zls_written = 0;
    render->m5_attachments_reach_memory = false;
    render->att_bloom = 0;
+   render->att_dim = (struct hk_sync_img_dim_bloom){0};
+   render->att_dim_valid = true;
    render->att_img_dims = 0;
    render->m5_attachments_alias_image = false;
    {
@@ -13372,8 +13407,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             continue;
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
-         render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
-         render->att_img_dims |= hk_image_type_att_dims(image->image_type);
+         hk_render_note_att_image(cmd, render, image);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
@@ -39108,9 +39142,12 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          vk_dynamic_graphics_state_clear_dirty(dyn);
    }
 
-   if (unlikely(flushed_push_desc && fast->hw_vs &&
-                fast->hw_vs->info.reads_images && !desc_rebind_allowed))
-      hk_note_pre_raster_images_ex(cmd, cs, fast->indexed);
+   if (unlikely(flushed_push_desc && !desc_rebind_allowed)) {
+      const struct hk_shader *fs = hk_bound_fs(cmd);
+      if ((fast->hw_vs && fast->hw_vs->info.reads_images) ||
+          (fs && (fs->info.reads_images || fs->info.writes_external_memory)))
+         hk_note_pre_raster_images_ex(cmd, cs, fast->indexed);
+   }
 
    *out_p = out;
    return true;

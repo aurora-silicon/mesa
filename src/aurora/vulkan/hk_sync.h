@@ -73,6 +73,93 @@ enum hk_img_dim_bits {
    HK_IMG_DIM_ALL = HK_IMG_DIM_1D | HK_IMG_DIM_2D | HK_IMG_DIM_3D,
 };
 
+/* Dimension buckets for compute_render_images() image blooms:
+ * [0] = VK_IMAGE_TYPE_2D (HK_IMG_DIM_2D),
+ * [1] = non-2D (VK_IMAGE_TYPE_1D / VK_IMAGE_TYPE_3D / other). */
+enum hk_sync_img_bucket {
+   HK_SYNC_IMG_BUCKET_2D = 0,
+   HK_SYNC_IMG_BUCKET_OTHER = 1,
+   HK_SYNC_IMG_BUCKETS = 2,
+   HK_SYNC_IMG_BUCKETS_ALL =
+      (1u << HK_SYNC_IMG_BUCKET_2D) | (1u << HK_SYNC_IMG_BUCKET_OTHER),
+};
+
+static inline unsigned
+hk_sync_img_dim_bucket(VkImageType type)
+{
+   return type == VK_IMAGE_TYPE_2D ? HK_SYNC_IMG_BUCKET_2D
+                                   : HK_SYNC_IMG_BUCKET_OTHER;
+}
+
+static inline uint8_t
+hk_sync_img_dims_bucket_mask(uint8_t dims)
+{
+   if (!dims)
+      return HK_SYNC_IMG_BUCKETS_ALL;
+   uint8_t mask = 0;
+   if (dims & HK_IMG_DIM_2D)
+      mask |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_2D);
+   if (dims & ~HK_IMG_DIM_2D)
+      mask |= (uint8_t)(1u << HK_SYNC_IMG_BUCKET_OTHER);
+   return mask;
+}
+
+static inline bool
+hk_image_view_is_2d_of_non2d(VkImageType image_type,
+                             VkImageViewType view_type)
+{
+   if (image_type == VK_IMAGE_TYPE_2D)
+      return false;
+   return view_type == VK_IMAGE_VIEW_TYPE_2D ||
+          view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+          view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+          view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+}
+
+/* Per-dimension-bucket image blooms tracked strictly for
+ * compute_render_images(). Non-aliased images populate bloom[bucket]; tracked
+ * image-only aliased images (va_bind_tracked && has_va_alias &&
+ * !has_buf_va_alias && !alias_fd) set tracked_alias without setting unsafe. */
+struct hk_sync_img_dim_bloom {
+   uint64_t bloom[HK_SYNC_IMG_BUCKETS];
+   bool tracked_alias;
+   bool unsafe;
+};
+
+static inline bool
+hk_sync_img_dim_has_any(const struct hk_sync_img_dim_bloom *b)
+{
+   return b->bloom[0] != 0 || b->bloom[1] != 0 || b->tracked_alias;
+}
+
+static inline void
+hk_sync_img_dim_merge(struct hk_sync_img_dim_bloom *dst,
+                      const struct hk_sync_img_dim_bloom *src)
+{
+   dst->bloom[0] |= src->bloom[0];
+   dst->bloom[1] |= src->bloom[1];
+   dst->tracked_alias |= src->tracked_alias;
+   dst->unsafe |= src->unsafe;
+}
+
+static inline struct hk_sync_img_dim_bloom
+hk_sync_img_dim_from_bloom(uint64_t bloom, uint8_t dims)
+{
+   struct hk_sync_img_dim_bloom out = {0};
+   if (bloom == UINT64_MAX) {
+      out.unsafe = true;
+      return out;
+   }
+   if (!bloom)
+      return out;
+   const uint8_t bmask = hk_sync_img_dims_bucket_mask(dims);
+   if (bmask & (1u << HK_SYNC_IMG_BUCKET_2D))
+      out.bloom[HK_SYNC_IMG_BUCKET_2D] = bloom;
+   if (bmask & (1u << HK_SYNC_IMG_BUCKET_OTHER))
+      out.bloom[HK_SYNC_IMG_BUCKET_OTHER] = bloom;
+   return out;
+}
+
 /* Which class of Vulkan pipeline stages a stream's work belongs to. Streams
  * the driver adds for its own bookkeeping are HK_SYNC_ALL: every source scope
  * covers them and they wait as their own semantics require. Streams that only
@@ -822,6 +909,19 @@ struct hk_sync_vdm_att {
    bool writes_memory;
    /* The render ran a real (non-null) fragment shader or meta fragment pass. */
    bool has_fs;
+   /* The render touches memory only through its attachments and through images
+    * that write_img_bloom and read_img_bloom_dim name (plus tracked image-only
+    * aliased images that cannot alias any non-aliased compute image), and
+    * records no query, timestamp or transition: a compute stream that
+    * conflicts with neither bloom need not wait for it
+    * (compute_render_images()). Holds only while image_va_alias_gen is still
+    * img_alias_gen and the compute stream itself follows the compute work up
+    * to cdm_wait that the render waits for. */
+   bool cdm_skip_safe;
+   uint64_t write_img_bloom[HK_SYNC_IMG_BUCKETS];
+   uint64_t read_img_bloom_dim[HK_SYNC_IMG_BUCKETS];
+   uint64_t img_alias_gen;
+   uint64_t cdm_wait;
    /* Safe for a buffer-only compute stream to wait on this render's TA stage
     * alone: no fragment shader, no external memory writes, exact attachments,
     * no queries/timestamps/aliases/transitions. */
@@ -980,6 +1080,16 @@ struct hk_sync_stream {
     * effective bloom UINT64_MAX. */
    uint32_t cdm_img_access_cmds;
    uint64_t cdm_img_access_bloom;
+   /* Per-dimension-bucket ([0]=2D, [1]=non-2D) compute image write/access
+    * blooms for compute_render_images(). When !cdm_img_dim_poisoned and
+    * cdm_img_dim_cmds == cs->stats.cmds (> 0), every dispatch recorded its
+    * exact bucketed write/access blooms here; when cdm_img_dim_cmds == 0 and
+    * !cdm_img_dim_poisoned, compute_render_images() falls back conservatively
+    * to cdm_write_img_bloom / cdm_img_access_bloom. */
+   uint32_t cdm_img_dim_cmds;
+   uint64_t cdm_write_img_dim[HK_SYNC_IMG_BUCKETS];
+   uint64_t cdm_access_img_dim[HK_SYNC_IMG_BUCKETS];
+   bool cdm_img_dim_poisoned;
    /* Submit-time UAB compute image access tracking, kept separate from
     * cdm_img_access_bloom/cdm_img_access_cmds so existing sync DAG ordering
     * remains unchanged. When !cdm_access_uab_poisoned and
@@ -1021,6 +1131,27 @@ struct hk_sync_stream {
    uint64_t read_img_desc_gen;
    uint32_t read_img_def_gen;
    uint16_t read_img_sets_scanned;
+   /* Bloom of the optimal storage images this render's fragment shaders may
+    * write. UINT64_MAX once the render does anything to memory that neither
+    * this, att_bloom nor read_img_bloom accounts for. HK_SYNC_GFX_MEM with an
+    * empty bloom is as unknown (hk_sync_gfx_img_writes()). The stream stays
+    * HK_SYNC_GFX_MEM for all other purposes. Only a compute stream that
+    * touches none of the render's images may tell the two apart
+    * (compute_render_images()). */
+   uint64_t gfx_img_write_bloom;
+   /* Per-dimension-bucket blooms strictly for compute_render_images(),
+    * keeping tracked image-only aliased images (va_bind_tracked &&
+    * has_va_alias && !has_buf_va_alias) separate from untracked/buffer-aliased
+    * images without weakening att_bloom, read_img_bloom or
+    * gfx_img_write_bloom for any other pass. */
+   struct hk_sync_img_dim_bloom att_dim;
+   struct hk_sync_img_dim_bloom read_img_dim;
+   struct hk_sync_img_dim_bloom gfx_img_write_dim;
+   uint64_t read_img_dim_desc_gen;
+   uint16_t read_img_dim_sets_scanned[2 * HK_SYNC_IMG_BUCKETS];
+   bool att_dim_valid;
+   bool read_img_dim_valid;
+   bool gfx_img_write_dim_valid;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -1715,6 +1846,13 @@ struct hk_sync_queue {
    uint64_t tail_vtx_indirect[HK_SYNC_NUM_SQ];
    uint64_t tail_cdm_vdm_ta;
    uint64_t tail_buf_mem_linear_img[HK_SYNC_NUM_SQ];
+   /* Exact priors: compute commands from cdm_skip_first on may have been
+    * submitted without the wait for renders up to cdm_skip_vdm that their
+    * barriers ask for, as they share no image (compute_render_images()). A
+    * command that waits for such a compute command no longer follows those
+    * renders through it and has to name them itself
+    * (order_skipped_renders()). Zero while there are none. */
+   uint64_t cdm_skip_first, cdm_skip_vdm;
    uint64_t last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
    /* G17P: the largest render ordinal known to have finished before the tiling
     * kick of render `ta_cover_at` starts (hk_drm_g17p_tiling_ordered()). */
@@ -2083,6 +2221,9 @@ bool hk_image_attachment_reaches_memory(const struct hk_image *image,
 uint64_t hk_image_att_bloom(const struct vk_image *image);
 uint64_t hk_image_att_bloom_cmd(struct hk_cmd_buffer *cmd,
                                 const struct vk_image *image);
+void hk_image_att_bloom_dim_cmd(struct hk_cmd_buffer *cmd,
+                                const struct vk_image *image,
+                                struct hk_sync_img_dim_bloom *out);
 void hk_sync_note_alias_att_bloom(struct hk_cmd_buffer *cmd,
                                   uint64_t alias_gen);
 void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
@@ -2139,6 +2280,100 @@ void hk_sync_vertex_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_indirect_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                    uint64_t addr, uint64_t size);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
+/* The storage images a render writes, or UINT64_MAX if not known. */
+static inline uint64_t
+hk_sync_gfx_img_writes(const struct hk_sync_stream *s)
+{
+   return (s->kind & HK_SYNC_GFX_MEM) && !s->gfx_img_write_bloom
+             ? UINT64_MAX
+             : s->gfx_img_write_bloom;
+}
+
+/* Join what two renders write. Call before their kinds are joined. */
+static inline void
+hk_sync_gfx_img_writes_merge(struct hk_sync_stream *into,
+                             const struct hk_sync_stream *from)
+{
+   into->gfx_img_write_bloom =
+      hk_sync_gfx_img_writes(into) | hk_sync_gfx_img_writes(from);
+}
+
+static inline struct hk_sync_img_dim_bloom
+hk_sync_stream_att_dim(const struct hk_sync_stream *s)
+{
+   if (s->att_dim_valid)
+      return s->att_dim;
+   return hk_sync_img_dim_from_bloom(s->att_bloom, s->att_img_dims);
+}
+
+static inline struct hk_sync_img_dim_bloom
+hk_sync_stream_read_dim(const struct hk_sync_stream *s)
+{
+   if (s->read_img_dim_valid)
+      return s->read_img_dim;
+   return hk_sync_img_dim_from_bloom(s->read_img_bloom, HK_IMG_DIM_ALL);
+}
+
+static inline struct hk_sync_img_dim_bloom
+hk_sync_stream_gfx_write_dim(const struct hk_sync_stream *s)
+{
+   if (s->gfx_img_write_dim_valid) {
+      if ((s->kind & HK_SYNC_GFX_MEM) &&
+          !hk_sync_img_dim_has_any(&s->gfx_img_write_dim)) {
+         struct hk_sync_img_dim_bloom bad = s->gfx_img_write_dim;
+         bad.unsafe = true;
+         return bad;
+      }
+      return s->gfx_img_write_dim;
+   }
+   return hk_sync_img_dim_from_bloom(hk_sync_gfx_img_writes(s), HK_IMG_DIM_ALL);
+}
+
+static inline void
+hk_sync_stream_gfx_write_dim_merge(struct hk_sync_stream *into,
+                                   const struct hk_sync_stream *from)
+{
+   if (!into->gfx_img_write_dim_valid && !from->gfx_img_write_dim_valid)
+      return;
+   struct hk_sync_img_dim_bloom a = hk_sync_stream_gfx_write_dim(into);
+   const struct hk_sync_img_dim_bloom b = hk_sync_stream_gfx_write_dim(from);
+   hk_sync_img_dim_merge(&a, &b);
+   into->gfx_img_write_dim = a;
+   into->gfx_img_write_dim_valid = true;
+}
+
+static inline bool
+hk_sync_stream_cdm_dim(const struct hk_sync_stream *s, uint32_t stats_cmds,
+                       uint64_t write_out[HK_SYNC_IMG_BUCKETS],
+                       uint64_t access_out[HK_SYNC_IMG_BUCKETS])
+{
+   if (s->cdm_img_dim_poisoned)
+      return false;
+   if (s->cdm_img_dim_cmds > 0) {
+      if (s->cdm_img_dim_cmds != stats_cmds ||
+          !(s->cdm_write_img_dim[0] | s->cdm_write_img_dim[1]))
+         return false;
+      for (unsigned b = 0; b < HK_SYNC_IMG_BUCKETS; ++b) {
+         write_out[b] = s->cdm_write_img_dim[b];
+         access_out[b] = s->cdm_access_img_dim[b] | s->cdm_write_img_dim[b];
+      }
+      return true;
+   }
+   const uint64_t writes = s->cdm_write_img_bloom;
+   if (!writes || writes == UINT64_MAX || s->cdm_img_access_cmds != stats_cmds ||
+       s->cdm_img_access_bloom == UINT64_MAX)
+      return false;
+   const uint8_t wb = hk_sync_img_dims_bucket_mask(s->cdm_write_img_dims);
+   write_out[HK_SYNC_IMG_BUCKET_2D] =
+      (wb & (1u << HK_SYNC_IMG_BUCKET_2D)) ? writes : 0;
+   write_out[HK_SYNC_IMG_BUCKET_OTHER] =
+      (wb & (1u << HK_SYNC_IMG_BUCKET_OTHER)) ? writes : 0;
+   const uint64_t acc = s->cdm_img_access_bloom | writes;
+   access_out[HK_SYNC_IMG_BUCKET_2D] = acc;
+   access_out[HK_SYNC_IMG_BUCKET_OTHER] = acc;
+   return true;
+}
 void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);
 bool hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd,
@@ -2700,6 +2935,7 @@ struct hk_sync_vdm_pre_state {
    uint64_t tail_vtx_indirect;
    uint64_t tail_cdm_vdm_ta;
    uint64_t tail_buf_mem_linear_img;
+   uint64_t cdm_skip_vdm;
    uint64_t heap_slot[HK_HEAP_SLOTS];
    uint64_t recent_vdm_att_evicted;
 };
@@ -2715,6 +2951,7 @@ hk_sync_capture_vdm_pre_state(const struct hk_sync_queue *q,
    out->tail_vtx_indirect = q->tail_vtx_indirect[HK_SYNC_VDM];
    out->tail_cdm_vdm_ta = q->tail_cdm_vdm_ta;
    out->tail_buf_mem_linear_img = q->tail_buf_mem_linear_img[HK_SYNC_VDM];
+   out->cdm_skip_vdm = q->cdm_skip_vdm;
    for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
       out->heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_VDM];
    out->recent_vdm_att_evicted = q->recent_vdm_att_evicted;

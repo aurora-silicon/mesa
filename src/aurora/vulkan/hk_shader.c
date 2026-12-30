@@ -19507,14 +19507,18 @@ hk_shader_image_access(const nir_shader *nir)
 
                const char *name = nir_intrinsic_infos[intr->intrinsic].name;
                const bool write = !strstr(name, "_load");
+               const bool read_storage = !strstr(name, "_store");
                img.writes_images |= write;
-               if (!nir_intrinsic_has_image_dim(intr)) {
-                  img.reads_storage = true;
-               } else {
-                  const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-                  img.reads_storage |= dim != GLSL_SAMPLER_DIM_BUF &&
-                                       dim != GLSL_SAMPLER_DIM_SUBPASS &&
-                                       dim != GLSL_SAMPLER_DIM_SUBPASS_MS;
+               if (read_storage) {
+                  if (!nir_intrinsic_has_image_dim(intr)) {
+                     img.reads_storage = true;
+                  } else {
+                     const enum glsl_sampler_dim dim =
+                        nir_intrinsic_image_dim(intr);
+                     img.reads_storage |= dim != GLSL_SAMPLER_DIM_BUF &&
+                                          dim != GLSL_SAMPLER_DIM_SUBPASS &&
+                                          dim != GLSL_SAMPLER_DIM_SUBPASS_MS;
+                  }
                }
                if (!dims_recorded) {
                   const uint8_t dims = hk_nir_intrinsic_image_dim_mask(intr);
@@ -22685,6 +22689,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.reads_texel_buffers = meta->reads_texel_buffers;
    s->info.writes_texel_buffers = meta->writes_texel_buffers;
    s->info.writes_images = meta->writes_images;
+   s->info.writes_optimal_images_only = meta->writes_optimal_images_only;
    s->info.reads_img_dims = meta->reads_img_dims;
    s->info.writes_img_dims = meta->writes_img_dims;
    s->info.img_read_sets_mask = meta->img_read_sets_mask;
@@ -23392,6 +23397,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_img_dims = img.write_dims;
    meta.img_read_sets_mask = img.read_sets;
    meta.img_write_sets_mask = img.write_sets;
+   meta.writes_optimal_images_only = hk_writes_optimal_images_only(nir, &img);
    const struct hk_nir_buf_sets lr_buf_sets = hk_shader_buf_sets_masks(nir);
    meta.buf_sets_mask = lr_buf_sets.ubo_sets | lr_buf_sets.ssbo_read_sets |
                         lr_buf_sets.ssbo_write_sets;

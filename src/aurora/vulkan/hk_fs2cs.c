@@ -3159,6 +3159,8 @@ fs2cs_note_stencil_read(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const struct vk_image *img = stencil_iview->vk.image;
    const uint64_t bloom = hk_image_att_bloom_cmd(cmd, img);
    fs2cs_reads_add(&cs->fs2cs_reads, bloom, &img, 1, 1);
+   if (cs->sync.read_img_dim_valid)
+      hk_image_att_bloom_dim_cmd(cmd, img, &cs->sync.read_img_dim);
    cs->sync.read_img_bloom |= bloom;
 }
 
@@ -4302,6 +4304,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
        * for RAW wait calculation, then prune all Z/S footprints before
        * hk_sync_end_rendering() commits written pass records. */
       vdm_cs->sync.att_bloom = color_att_bloom;
+      vdm_cs->sync.att_dim_valid = false;
       open_cs->sync.reads_images = true;
       open_cs->sync.writes_images = true;
       open_cs->sync.cdm_access_uab_poisoned = true;
@@ -4388,6 +4391,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          cdm_cs->fs2cs_dirty_att_bloom |= rt_bloom;
       }
       vdm_cs->sync.att_bloom = color_att_bloom;
+      vdm_cs->sync.att_dim_valid = false;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_ex(cmd, vdm_cs, before_fills, read_bloom,
                                 cdm_ro_stages);
