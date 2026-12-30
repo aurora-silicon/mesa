@@ -2117,8 +2117,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (workers > 1)
          dev->rt_compile_queue_ok = util_queue_init(
             &dev->rt_compile_queue, "hk:rt", 1, workers, 0, dev);
-      if (dev->rt_compile_queue_ok)
-         hk_twin_prebuild_init(dev);
    }
 
    /* A replay has no workers, but reserves its jobs all the same. */
@@ -2161,6 +2159,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->reopt.replay =
       !dev->reopt.initialized &&
       hk_device_is_replay(&instance->vk.app_info, util_get_process_name());
+   if (dev->rt_compile_queue_ok)
+      hk_twin_prebuild_init(dev);
 
    return VK_SUCCESS;
 
