@@ -2442,6 +2442,9 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->empty_bg_eot_cache.valid = false;
    if (cmd->g17p_cs_cache_used) {
       cmd->g17p_cs_cache.valid = false;
+      for (unsigned i = 0; i < HK_G17P_COMPUTE_LAUNCH_CACHE_RING; ++i)
+         cmd->g17p_cs_cache_ring[i].valid = false;
+      cmd->g17p_cs_cache_ring_next = 0;
       cmd->g17p_cs_fast.valid = false;
       cmd->g17p_cs_tex_cache.write_control_va = 0;
       cmd->g17p_cs_tex_cache.rw_control_va = 0;
@@ -2606,6 +2609,9 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          cmd->state.pending_dual_store = saved_dual_store;
    }
    cmd->g17p_cs_cache.valid = false;
+   for (unsigned i = 0; i < HK_G17P_COMPUTE_LAUNCH_CACHE_RING; ++i)
+      cmd->g17p_cs_cache_ring[i].valid = false;
+   cmd->g17p_cs_cache_ring_next = 0;
    cmd->g17p_cs_fast.valid = false;
 
    /* Secondary command buffers are materialized by replaying their common
@@ -8531,12 +8537,13 @@ hk_g17p_dma_buffer(const struct hk_cmd_buffer *cmd,
  * layouts whose contents cannot be updated after recording (compiler mask).
  * Every dispatch resolves the currently bound compute descriptor state; no
  * pointer-value cache or GPU prepass is introduced. */
-bool
-hk_m5_compute_uniform_dma_ranges_for_bind_point(
+static bool
+hk_m5_compute_uniform_dma_ranges_for_bind_point_ex(
    struct hk_cmd_buffer *cmd, VkPipelineBindPoint bind_point,
    const struct hk_root_descriptor_table *root_override,
    const struct hk_shader *s, uint64_t root_ptr,
-   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count)
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count,
+   struct hk_g17p_compute_range_meta *meta_out)
 {
    if (!cmd || !s || !ranges || !count || *count > capacity)
       return false;
@@ -8565,10 +8572,24 @@ hk_m5_compute_uniform_dma_ranges_for_bind_point(
             const uint64_t address = buffer.base_addr + span->offset_B;
             if (address & 3)
                return false;
+            const size_t idx = *count;
             ranges[(*count)++] = (struct agx3_ioto_uniform_range){
                .start_halfs = span->dest, .size_halfs = covered,
                .address = address,
             };
+            if (meta_out) {
+               if (covered == span->halfs &&
+                   idx < HK_G17P_COMPUTE_MAX_RANGES &&
+                   span->descriptor_B <= UINT16_MAX) {
+                  meta_out->buffer_range_mask |= BITFIELD64_BIT(idx);
+                  meta_out->set_ids[idx] =
+                     set < 0 ? HK_IOTO_LAUNCH_ROOT_SET : (uint8_t)set;
+                  meta_out->buf_desc_offsets[idx] = (uint16_t)span->descriptor_B;
+                  meta_out->set_offsets[idx] = span->offset_B;
+               } else {
+                  meta_out->has_non_fast_dma = true;
+               }
+            }
          }
          if (covered < span->halfs) {
             if (*count >= capacity)
@@ -8578,6 +8599,8 @@ hk_m5_compute_uniform_dma_ranges_for_bind_point(
                .size_halfs = span->halfs - covered,
                .address = AGX_ZERO_PAGE_ADDRESS,
             };
+            if (meta_out)
+               meta_out->has_non_fast_dma = true;
          }
       } else if (span->source == AGX3_UNIFORM_DMA_POINTER) {
          const uint64_t base =
@@ -8590,10 +8613,26 @@ hk_m5_compute_uniform_dma_ranges_for_bind_point(
                                        : AGX_ZERO_PAGE_ADDRESS;
          if (address & 3)
             return false;
+         const size_t idx = *count;
          ranges[(*count)++] = (struct agx3_ioto_uniform_range){
             .start_halfs = span->dest, .size_halfs = span->halfs,
             .address = address,
          };
+         if (meta_out && idx < HK_G17P_COMPUTE_MAX_RANGES) {
+            if (set < 0) {
+               meta_out->root_range_mask |= BITFIELD64_BIT(idx);
+               const unsigned push_off = hk_root_descriptor_offset(push);
+               const uint64_t len_B = 2u * (uint64_t)span->halfs;
+               if (span->offset_B >= push_off &&
+                   span->offset_B - push_off <= HK_MAX_PUSH_SIZE &&
+                   len_B <= HK_MAX_PUSH_SIZE - (span->offset_B - push_off))
+                  meta_out->push_range_mask |= BITFIELD64_BIT(idx);
+            } else {
+               meta_out->set_range_mask |= BITFIELD64_BIT(idx);
+               meta_out->set_ids[idx] = (uint8_t)set;
+               meta_out->set_offsets[idx] = span->offset_B;
+            }
+         }
       } else {
          return false;
       }
@@ -8602,13 +8641,36 @@ hk_m5_compute_uniform_dma_ranges_for_bind_point(
 }
 
 bool
+hk_m5_compute_uniform_dma_ranges_for_bind_point(
+   struct hk_cmd_buffer *cmd, VkPipelineBindPoint bind_point,
+   const struct hk_root_descriptor_table *root_override,
+   const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count)
+{
+   return hk_m5_compute_uniform_dma_ranges_for_bind_point_ex(
+      cmd, bind_point, root_override, s, root_ptr, ranges, capacity, count,
+      NULL);
+}
+
+bool
 hk_m5_compute_uniform_dma_ranges(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count)
 {
-   return hk_m5_compute_uniform_dma_ranges_for_bind_point(
+   return hk_m5_compute_uniform_dma_ranges_for_bind_point_ex(
       cmd, VK_PIPELINE_BIND_POINT_COMPUTE, NULL, s, root_ptr, ranges, capacity,
-      count);
+      count, NULL);
+}
+
+bool
+hk_m5_compute_uniform_dma_ranges_meta(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count,
+   struct hk_g17p_compute_range_meta *meta_out)
+{
+   return hk_m5_compute_uniform_dma_ranges_for_bind_point_ex(
+      cmd, VK_PIPELINE_BIND_POINT_COMPUTE, NULL, s, root_ptr, ranges, capacity,
+      count, meta_out);
 }
 
 /*
@@ -9908,6 +9970,7 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
          if (sm & HK_IOTO_RELOC_AGX3D_CONSTRAINED)
             plan.short_relocs[plan.short_count++] = (uint8_t)r;
       }
+      hk_ioto_patch_plan_update_apply_kind(&plan);
       prog_bytes = agx3d_code.data;
       prog_len = agx3d_code.size;
    }
@@ -9970,6 +10033,7 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
          out_r++;
       }
       plan.reloc_count = (uint8_t)out_r;
+      hk_ioto_patch_plan_update_apply_kind(&plan);
    }
 
    /* Partition non-AGX3D relocations with no short-lo entries into

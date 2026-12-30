@@ -76,6 +76,12 @@ struct hk_ioto_patch_shared_pair {
 static_assert(sizeof(struct hk_ioto_patch_shared_pair) == 8,
               "hk_ioto_patch_shared_pair should stay 8 bytes for cache density");
 
+enum hk_ioto_patch_apply_kind {
+   HK_IOTO_PATCH_APPLY_GENERIC = 0,
+   HK_IOTO_PATCH_APPLY_SHORT_HI = 1,
+   HK_IOTO_PATCH_APPLY_LONG = 2,
+};
+
 struct hk_ioto_patch_plan {
    uint64_t address[HK_IOTO_PATCH_MAX_RANGES];
    uint8_t leader[HK_IOTO_PATCH_MAX_RANGES];
@@ -85,9 +91,25 @@ struct hk_ioto_patch_plan {
     * with a 2-byte LDIMM: what hk_ioto_patch_plan_fits() has to check. */
    bool shared;
    uint8_t short_count;
+   uint8_t apply_kind;
    uint8_t short_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    struct hk_ioto_patch_reloc relocs[HK_IOTO_PATCH_MAX_RELOCS];
 };
+
+static inline void
+hk_ioto_patch_plan_update_apply_kind(struct hk_ioto_patch_plan *plan)
+{
+   bool all_short_hi = plan->reloc_count > 0;
+   bool all_long = plan->reloc_count > 0;
+   for (unsigned r = 0; r < plan->reloc_count; ++r) {
+      const uint8_t sm = plan->relocs[r].short_mask;
+      all_short_hi &= sm == 2;
+      all_long &= sm == 0;
+   }
+   plan->apply_kind = all_short_hi ? HK_IOTO_PATCH_APPLY_SHORT_HI
+                    : all_long     ? HK_IOTO_PATCH_APPLY_LONG
+                                   : HK_IOTO_PATCH_APPLY_GENERIC;
+}
 
 static inline bool
 hk_ioto_patch_plan_init_groups(struct hk_ioto_patch_plan *plan,
@@ -185,6 +207,7 @@ hk_ioto_patch_plan_init_groups(struct hk_ioto_patch_plan *plan,
       if (plan->relocs[r].short_mask)
          plan->short_relocs[plan->short_count++] = r;
    }
+   hk_ioto_patch_plan_update_apply_kind(plan);
    return true;
 }
 
@@ -338,6 +361,16 @@ static inline bool
 hk_ioto_patch_plan_fits(const struct hk_ioto_patch_plan *plan,
                         const struct agx3_ioto_uniform_range *ranges)
 {
+   if (likely(plan->apply_kind == HK_IOTO_PATCH_APPLY_SHORT_HI)) {
+      return hk_ioto_patch_compact_fits_all_short_hi(
+         plan->shared, plan->range_count, plan->address, plan->leader,
+         plan->reloc_count, plan->relocs, ranges);
+   }
+   if (plan->apply_kind == HK_IOTO_PATCH_APPLY_LONG) {
+      return !plan->shared ||
+             hk_ioto_patch_shared_clusters_fit(plan->range_count, plan->address,
+                                               plan->leader, ranges);
+   }
    return hk_ioto_patch_compact_fits(plan->shared, plan->range_count,
                                      plan->address, plan->leader,
                                      plan->short_count, plan->short_relocs,
@@ -473,7 +506,16 @@ hk_ioto_patch_plan_apply(const struct hk_ioto_patch_plan *restrict plan,
                          const struct agx3_ioto_uniform_range *restrict ranges,
                          uint8_t *restrict bytes)
 {
-   hk_ioto_patch_relocs_apply(plan->relocs, plan->reloc_count, ranges, bytes);
+   if (likely(plan->apply_kind == HK_IOTO_PATCH_APPLY_SHORT_HI)) {
+      hk_ioto_patch_relocs_apply_short_hi(plan->relocs, plan->reloc_count,
+                                          ranges, bytes);
+   } else if (plan->apply_kind == HK_IOTO_PATCH_APPLY_LONG) {
+      hk_ioto_patch_relocs_apply_long(plan->relocs, plan->reloc_count, ranges,
+                                      bytes);
+   } else {
+      hk_ioto_patch_relocs_apply(plan->relocs, plan->reloc_count, ranges,
+                                 bytes);
+   }
 }
 
 /* The LDIMMs plan patches, a low then a high half for each relocation: their
