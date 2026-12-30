@@ -481,17 +481,23 @@ bool hk_agx3_gen10_copy_grid_init(uint32_t x0, uint32_t y0, uint32_t width,
                                   struct hk_agx3_gen10_copy_grid *grid);
 
 /* Return the canonical bitwise storage-PBE view format for a HAL200/AGX3B
- * compute imageblock upload (R8G8B8A8_UINT for 4-byte 8-bit formats,
- * R32_UINT for 4-byte 32-bit formats), or VK_FORMAT_UNDEFINED when the format
- * must use the fallback path. */
+ * compute imageblock upload (R8_UINT for 1B, R8G8B8A8_UINT/R16G16_UINT/
+ * R32_UINT for 4B, R16G16B16A16_UINT/R32G32_UINT for 8B, and
+ * R32G32B32A32_UINT for 16B), or VK_FORMAT_UNDEFINED when the format must use
+ * the fallback path. */
 VkFormat hk_g17p_block_upload_view_format(VkFormat image_format);
 
-/* The byte pitch of one buffer row for a 4-byte-texel HAL200/AGX3B compute
- * imageblock upload (hk_g17p_block_upload), given the copy width and the
- * region's bufferRowLength (0: tightly packed). Returns false for an invalid
- * row length or a pitch that does not fit in 32 bits. */
+/* Return the texel byte size (1, 4, 8, or 16) for a canonical view format
+ * returned by hk_g17p_block_upload_view_format(), or 0 if unsupported. */
+uint32_t hk_g17p_block_upload_blocksize(VkFormat view_format);
+
+/* The byte pitch of one buffer row for a HAL200/AGX3B compute imageblock
+ * upload (hk_g17p_block_upload), given the copy width, the region's
+ * bufferRowLength (0: tightly packed), and the texel byte size (1, 4, 8, 16).
+ * Returns false for an invalid row length, unsupported blocksize, or a pitch
+ * that does not fit in 32 bits. */
 bool hk_g17p_block_upload_row_pitch(uint32_t width, uint32_t buffer_row_length,
-                                    uint32_t *pitch_B);
+                                    uint32_t blocksize_B, uint32_t *pitch_B);
 
 /* Whether a 2D copy rectangle aligns to 32x32 PBE block-store tiles without
  * clobbering any neighbour texel outside the copy region (every tile either
@@ -500,12 +506,13 @@ bool hk_g17p_block_upload_region_aligned(uint32_t mip_w, uint32_t mip_h,
                                          int32_t x, int32_t y, uint32_t width,
                                          uint32_t height);
 
-/* Whether one slice of a 4-byte HAL200/AGX3B compute imageblock upload can use
- * the 8x32 workgroup 128-bit coalesced uvec4 load kernel with a 32-bit uvec4
- * element index (16-byte aligned source address and row pitch, multiple-of-4
- * width, and no 32-bit uvec4 index overflow). */
+/* Whether one slice of a 4B, 8B, or 16B HAL200/AGX3B compute imageblock upload
+ * can use 128-bit coalesced uvec4 loads with a 32-bit uvec4 element index
+ * (16-byte aligned source address and row pitch, multiple-of-(16/blocksize_B)
+ * width, and no 32-bit uvec4 index overflow). Always returns false for 1B. */
 bool hk_g17p_block_upload_use_vec4(uint64_t src_addr, uint32_t row_pitch_B,
-                                   uint32_t width, uint32_t height);
+                                   uint32_t width, uint32_t height,
+                                   uint32_t blocksize_B);
 
 bool hk_agx3_compressed_buf2img_grid_init(
    uint32_t x0, uint32_t y0, uint32_t width, uint32_t height,

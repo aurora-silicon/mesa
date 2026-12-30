@@ -29,6 +29,21 @@ static unsigned failures;
 static void
 check_formats(void)
 {
+   static const VkFormat r8_formats[] = {
+      VK_FORMAT_R8_UNORM,
+      VK_FORMAT_R8_SNORM,
+      VK_FORMAT_R8_UINT,
+      VK_FORMAT_R8_SINT,
+      VK_FORMAT_R8_SRGB,
+   };
+   for (unsigned i = 0; i < sizeof(r8_formats) / sizeof(r8_formats[0]); ++i) {
+      EXPECT(hk_g17p_block_upload_view_format(r8_formats[i]) ==
+                VK_FORMAT_R8_UINT,
+             "r8-class format %u did not map to R8_UINT", r8_formats[i]);
+   }
+   EXPECT(hk_g17p_block_upload_blocksize(VK_FORMAT_R8_UINT) == 1,
+          "R8_UINT blocksize mismatch");
+
    static const VkFormat rgba8_formats[] = {
       VK_FORMAT_R8G8B8A8_UNORM,
       VK_FORMAT_R8G8B8A8_SNORM,
@@ -53,6 +68,25 @@ check_formats(void)
              "rgba8-class format %u did not map to R8G8B8A8_UINT",
              rgba8_formats[i]);
    }
+   EXPECT(hk_g17p_block_upload_blocksize(VK_FORMAT_R8G8B8A8_UINT) == 4,
+          "R8G8B8A8_UINT blocksize mismatch");
+
+   static const VkFormat rg16_formats[] = {
+      VK_FORMAT_R16G16_UNORM,
+      VK_FORMAT_R16G16_SNORM,
+      VK_FORMAT_R16G16_UINT,
+      VK_FORMAT_R16G16_SINT,
+      VK_FORMAT_R16G16_SFLOAT,
+   };
+   for (unsigned i = 0; i < sizeof(rg16_formats) / sizeof(rg16_formats[0]);
+        ++i) {
+      EXPECT(hk_g17p_block_upload_view_format(rg16_formats[i]) ==
+                VK_FORMAT_R16G16_UINT,
+             "rg16-class format %u did not map to R16G16_UINT",
+             rg16_formats[i]);
+   }
+   EXPECT(hk_g17p_block_upload_blocksize(VK_FORMAT_R16G16_UINT) == 4,
+          "R16G16_UINT blocksize mismatch");
 
    static const VkFormat r32_formats[] = {
       VK_FORMAT_R32_UINT,
@@ -64,16 +98,60 @@ check_formats(void)
                 VK_FORMAT_R32_UINT,
              "r32-class format %u did not map to R32_UINT", r32_formats[i]);
    }
+   EXPECT(hk_g17p_block_upload_blocksize(VK_FORMAT_R32_UINT) == 4,
+          "R32_UINT blocksize mismatch");
+
+   static const VkFormat rgba16_formats[] = {
+      VK_FORMAT_R16G16B16A16_UNORM,
+      VK_FORMAT_R16G16B16A16_SNORM,
+      VK_FORMAT_R16G16B16A16_UINT,
+      VK_FORMAT_R16G16B16A16_SINT,
+      VK_FORMAT_R16G16B16A16_SFLOAT,
+   };
+   for (unsigned i = 0; i < sizeof(rgba16_formats) / sizeof(rgba16_formats[0]);
+        ++i) {
+      EXPECT(hk_g17p_block_upload_view_format(rgba16_formats[i]) ==
+                VK_FORMAT_R16G16B16A16_UINT,
+             "rgba16-class format %u did not map to R16G16B16A16_UINT",
+             rgba16_formats[i]);
+   }
+   EXPECT(hk_g17p_block_upload_blocksize(VK_FORMAT_R16G16B16A16_UINT) == 8,
+          "R16G16B16A16_UINT blocksize mismatch");
+
+   static const VkFormat rg32_formats[] = {
+      VK_FORMAT_R32G32_UINT,
+      VK_FORMAT_R32G32_SINT,
+      VK_FORMAT_R32G32_SFLOAT,
+   };
+   for (unsigned i = 0; i < sizeof(rg32_formats) / sizeof(rg32_formats[0]);
+        ++i) {
+      EXPECT(hk_g17p_block_upload_view_format(rg32_formats[i]) ==
+                VK_FORMAT_R32G32_UINT,
+             "rg32-class format %u did not map to R32G32_UINT",
+             rg32_formats[i]);
+   }
+   EXPECT(hk_g17p_block_upload_blocksize(VK_FORMAT_R32G32_UINT) == 8,
+          "R32G32_UINT blocksize mismatch");
+
+   static const VkFormat rgba32_formats[] = {
+      VK_FORMAT_R32G32B32A32_UINT,
+      VK_FORMAT_R32G32B32A32_SINT,
+      VK_FORMAT_R32G32B32A32_SFLOAT,
+   };
+   for (unsigned i = 0; i < sizeof(rgba32_formats) / sizeof(rgba32_formats[0]);
+        ++i) {
+      EXPECT(hk_g17p_block_upload_view_format(rgba32_formats[i]) ==
+                VK_FORMAT_R32G32B32A32_UINT,
+             "rgba32-class format %u did not map to R32G32B32A32_UINT",
+             rgba32_formats[i]);
+   }
+   EXPECT(hk_g17p_block_upload_blocksize(VK_FORMAT_R32G32B32A32_UINT) == 16,
+          "R32G32B32A32_UINT blocksize mismatch");
 
    static const VkFormat rejected[] = {
       VK_FORMAT_UNDEFINED,
-      VK_FORMAT_R8_UNORM,
       VK_FORMAT_R8G8_UNORM,
       VK_FORMAT_R16_UINT,
-      VK_FORMAT_R16G16_UINT,
-      VK_FORMAT_R16G16B16A16_SFLOAT,
-      VK_FORMAT_R32G32_SFLOAT,
-      VK_FORMAT_R32G32B32A32_SFLOAT,
       VK_FORMAT_A2B10G10R10_UNORM_PACK32,
       VK_FORMAT_B10G11R11_UFLOAT_PACK32,
       VK_FORMAT_D32_SFLOAT,
@@ -87,29 +165,39 @@ check_formats(void)
 }
 
 static void
-expect_pitch(uint32_t width, uint32_t row_length, bool ok, uint32_t pitch)
+expect_pitch(uint32_t width, uint32_t row_length, uint32_t blocksize_B,
+             bool ok, uint32_t pitch)
 {
    uint32_t got = 0xdeadbeef;
-   const bool got_ok = hk_g17p_block_upload_row_pitch(width, row_length, &got);
+   const bool got_ok =
+      hk_g17p_block_upload_row_pitch(width, row_length, blocksize_B, &got);
    EXPECT(got_ok == ok && (!ok || got == pitch),
-          "width %u row length %u: got %s %u, want %s %u", width, row_length,
-          got_ok ? "pitch" : "refused", got, ok ? "pitch" : "refused", pitch);
+          "width %u row length %u block %u: got %s %u, want %s %u", width,
+          row_length, blocksize_B, got_ok ? "pitch" : "refused", got,
+          ok ? "pitch" : "refused", pitch);
 }
 
 static void
 check_pitches(void)
 {
-   expect_pitch(4096, 0, true, 16384);
-   expect_pitch(2048, 2048, true, 8192);
-   expect_pitch(1, 0, true, 4);
-   expect_pitch(129, 1024, true, 4096);
-   expect_pitch(3840, 4096, true, 16384);
-   expect_pitch(2048, 2047, false, 0);
-   expect_pitch(0, 0, false, 0);
-   expect_pitch(16384, 131072, true, 524288);
-   expect_pitch(1, (1u << 30) - 1, true, UINT32_MAX - 3);
-   expect_pitch(1, 1u << 30, false, 0);
-   expect_pitch(4096, UINT32_MAX, false, 0);
+   expect_pitch(4096, 0, 4, true, 16384);
+   expect_pitch(2048, 2048, 4, true, 8192);
+   expect_pitch(1, 0, 4, true, 4);
+   expect_pitch(129, 1024, 4, true, 4096);
+   expect_pitch(3840, 4096, 4, true, 16384);
+   expect_pitch(2048, 2047, 4, false, 0);
+   expect_pitch(0, 0, 4, false, 0);
+   expect_pitch(16384, 131072, 4, true, 524288);
+   expect_pitch(1, (1u << 30) - 1, 4, true, UINT32_MAX - 3);
+   expect_pitch(1, 1u << 30, 4, false, 0);
+   expect_pitch(4096, UINT32_MAX, 4, false, 0);
+
+   expect_pitch(1024, 0, 1, true, 1024);
+   expect_pitch(1024, 0, 8, true, 8192);
+   expect_pitch(1024, 0, 16, true, 16384);
+   expect_pitch(1, 1u << 29, 8, false, 0);
+   expect_pitch(1, 1u << 28, 16, false, 0);
+   expect_pitch(64, 0, 2, false, 0);
 }
 
 static void
@@ -149,28 +237,40 @@ check_regions(void)
 static void
 check_vec4_gate(void)
 {
-   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 4096 * 4, 4096, 4096),
+   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 4096 * 4, 4096, 4096, 4),
           "4096x4096 aligned vec4 rejected");
-   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 1920 * 4, 1920, 1080),
+   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 1920 * 4, 1920, 1080, 4),
           "1920x1080 aligned vec4 rejected");
-   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 100 * 4, 100, 100),
+   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 100 * 4, 100, 100, 4),
           "100x100 multiple-of-4 width rejected");
-   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 16, 4, 1),
+   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 16, 4, 1, 4),
           "4x1 minimum vec4 rejected");
+
+   /* 8B (2 texels per vec4) and 16B (1 texel per vec4) admission */
+   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 512 * 8, 512, 512, 8),
+          "512x512 8B aligned vec4 rejected");
+   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 16, 2, 1, 8),
+          "2x1 minimum 8B vec4 rejected");
+   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 24, 3, 1, 8),
+          "odd width 8B admitted for vec4");
+   EXPECT(hk_g17p_block_upload_use_vec4(0x10000, 16, 1, 1, 16),
+          "1x1 minimum 16B vec4 rejected");
+   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 512, 512, 512, 1),
+          "1B format must not use vec4");
 
    /* Unaligned address, unaligned pitch, non-multiple-of-4 width, or 32-bit
     * uvec4 index overflow must route to the 32x8 scalar kernel. */
-   EXPECT(!hk_g17p_block_upload_use_vec4(0, 16384, 4096, 4096),
+   EXPECT(!hk_g17p_block_upload_use_vec4(0, 16384, 4096, 4096, 4),
           "null src admitted");
-   EXPECT(!hk_g17p_block_upload_use_vec4(0x10004, 16384, 4096, 4096),
+   EXPECT(!hk_g17p_block_upload_use_vec4(0x10004, 16384, 4096, 4096, 4),
           "4B-aligned src admitted for vec4");
-   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 16388, 4096, 4096),
+   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 16388, 4096, 4096, 4),
           "non-16B pitch admitted for vec4");
-   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 132 * 4, 129, 127),
+   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 132 * 4, 129, 127, 4),
           "non-multiple-of-4 width admitted for vec4");
-   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 16, 2, 16),
+   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, 16, 2, 16, 4),
           "width < 4 admitted for vec4");
-   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, UINT32_MAX - 15u, 4, 64),
+   EXPECT(!hk_g17p_block_upload_use_vec4(0x10000, UINT32_MAX - 15u, 4, 64, 4),
           "32-bit uvec4 index overflow admitted");
 }
 
@@ -184,11 +284,11 @@ simulate_upload(uint32_t mip_w, uint32_t mip_h, uint32_t dst_x0,
                                               (int32_t)dst_y0, width, height),
           "region (%u,%u)+%ux%u in %ux%u failed alignment", dst_x0, dst_y0,
           width, height, mip_w, mip_h);
-   EXPECT(hk_g17p_block_upload_row_pitch(width, row_length, &row_pitch_B),
+   EXPECT(hk_g17p_block_upload_row_pitch(width, row_length, 4, &row_pitch_B),
           "row pitch failed");
 
    const bool vec4 =
-      hk_g17p_block_upload_use_vec4(src_addr, row_pitch_B, width, height);
+      hk_g17p_block_upload_use_vec4(src_addr, row_pitch_B, width, height, 4);
    const bool exact_tile = (width & 31u) == 0 && (height & 31u) == 0;
    const uint32_t row_texels = row_pitch_B / 4u;
    const size_t src_texels = (size_t)(height - 1u) * row_texels + width;

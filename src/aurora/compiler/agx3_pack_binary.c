@@ -7017,12 +7017,13 @@ agx3_emit_compute_block_store(struct util_dynarray *emission,
 
    const agx_index base = I->src[0], index = I->src[1];
    const agx_index offset = I->src[2], coords = I->src[3];
-   const bool f16 = I->format == AGX_FORMAT_F16;
+   const bool raw_w16 = I->format == AGX_FORMAT_F16 ||
+                        I->format == AGX_FORMAT_I16;
    const int width = agx3_tile_format_width(I->format);
    const int lane_class =
       I->format == AGX_FORMAT_I8 ? 0 :
       width < 0 ? -1 :
-      agx3_block_store_lane_class((enum agx3_tile_width)width, f16);
+      agx3_block_store_lane_class((enum agx3_tile_width)width, raw_w16);
    const bool heap =
       base.type == AGX_INDEX_UNIFORM && base.size == AGX_SIZE_64 &&
       agx_channels(base) == 1 && !(base.value & 3) && base.value <= 508 &&
