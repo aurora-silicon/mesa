@@ -2766,7 +2766,10 @@ hk_g17p_compute_blit_region_supported(enum agx_chip chip,
        (!compressed && (src->planes[0].layout.compressed ||
                         dst->planes[0].layout.compressed)) ||
        src->vk.format != dst->vk.format ||
-       !hk_g17p_compute_blit_format(chip, src->vk.format) ||
+       (!hk_g17p_compute_blit_format(chip, src->vk.format) &&
+        !(compressed &&
+          hk_g17p_block_mip_view_format(chip, src->vk.format) !=
+             VK_FORMAT_UNDEFINED)) ||
        region->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
        region->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
        region->srcSubresource.mipLevel >= src->vk.mip_levels ||
@@ -2907,13 +2910,24 @@ hk_compressed_mip_blit_supported(const struct hk_device *dev,
          return false;
    }
 
-   if (!hk_g17p_compute_blit_format(chip, src->vk.format))
+   const bool raw_fmt = hk_g17p_compute_blit_format(chip, src->vk.format);
+   const VkFormat block_mip_view =
+      hk_g17p_block_mip_view_format(chip, src->vk.format);
+   const bool block_mip_only = !raw_fmt && block_mip_view != VK_FORMAT_UNDEFINED;
+   if (!raw_fmt && !block_mip_only)
+      return false;
+
+   if (block_mip_only &&
+       (!dst->planes[0].layout.compressed ||
+        (dst->g17p_storage_decomp &&
+         p_atomic_read(&dst->g17p_storage_demoted))))
       return false;
 
    const bool fp16 = src->vk.format == VK_FORMAT_R16G16B16A16_SFLOAT;
    const VkFormat src_view_fmt =
-      fp16 ? VK_FORMAT_R16G16B16A16_SFLOAT
-           : hk_meta_compressed_copy_format(src->vk.format);
+      block_mip_only ? block_mip_view
+      : fp16         ? VK_FORMAT_R16G16B16A16_SFLOAT
+                     : hk_meta_compressed_copy_format(src->vk.format);
    if (!ail_is_view_compatible(&src->planes[0].layout,
                                hk_format_to_pipe_format(src_view_fmt)))
       return false;
@@ -2943,7 +2957,15 @@ hk_compressed_mip_blit_supported(const struct hk_device *dev,
       const uint32_t height = u_minify(dst->vk.extent.height, level);
       const uint32_t src_width = (uint32_t)region->srcOffsets[1].x;
       const uint32_t src_height = (uint32_t)region->srcOffsets[1].y;
-      if (ail_is_level_logically_compressed(&dst->planes[0].layout, level) &&
+      const bool level_compressed =
+         ail_is_level_logically_compressed(&dst->planes[0].layout, level);
+      if (block_mip_only &&
+          (!level_compressed || (uint32_t)region->dstOffsets[1].x != width ||
+           (uint32_t)region->dstOffsets[1].y != height ||
+           src_width != (uint64_t)width * 2 ||
+           src_height != (uint64_t)height * 2))
+         return false;
+      if (level_compressed &&
           ((uint32_t)region->dstOffsets[1].x != width ||
            (uint32_t)region->dstOffsets[1].y != height ||
            hk_g17p_compressed_mip_level_through_pbe_format(
@@ -3412,14 +3434,19 @@ hk_g17p_mip_pipeline(struct hk_device *dev, const struct hk_g17p_mip_key *key,
 
 struct hk_g17p_block_mip_key {
    enum hk_meta_object_key_type key_type;
+   VkFormat view_format;
 };
 
 static nir_shader *
-build_g17p_block_mip_shader(void)
+build_g17p_block_mip_shader(VkFormat view_format)
 {
    nir_builder build = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, NULL, "hk-g17p-block-mip");
    nir_builder *b = &build;
+   const enum pipe_format p_format = hk_format_to_pipe_format(view_format);
+   const enum pipe_format isa_format = ail_pixel_format[p_format].renderable;
+   assert(isa_format != PIPE_FORMAT_NONE);
+
    b->shader->info.workgroup_size[0] = HK_G17P_BLOCK_MIP_WG;
    b->shader->info.workgroup_size[1] = HK_G17P_BLOCK_MIP_WG;
 
@@ -3435,19 +3462,19 @@ build_g17p_block_mip_shader(void)
       glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "dest");
    image->data.descriptor_set = 0;
    image->data.binding = 1;
+   image->data.image.format = p_format;
    image->data.access = ACCESS_NON_READABLE;
 
    nir_def *lid = nir_trim_vector(b, nir_load_local_invocation_id(b), 2);
    nir_def *tile = nir_imul_imm(
       b, nir_trim_vector(b, nir_load_workgroup_id(b), 2), HK_G17P_BLOCK_MIP_TILE);
    nir_deref_instr *d = nir_build_deref_var(b, texture);
+   nir_def *sample1 = nir_imm_intN_t(b, 1, 16);
 
-   /* The imageblock and the block store take the ISA format. */
-   const enum pipe_format isa_format =
-      ail_pixel_format[PIPE_FORMAT_R8G8B8A8_UNORM].renderable;
    for (unsigned y = 0; y < HK_G17P_BLOCK_MIP_TILE; y += HK_G17P_BLOCK_MIP_WG) {
       for (unsigned x = 0; x < HK_G17P_BLOCK_MIP_TILE; x += HK_G17P_BLOCK_MIP_WG) {
          nir_def *px = nir_iadd(b, lid, nir_imm_ivec2(b, x, y));
+         nir_def *px16 = nir_u2u16(b, px);
          nir_def *pos = nir_iadd(b, tile, px);
          nir_def *u = nir_u2f32(
             b, nir_ior_imm(b, nir_ishl_imm(b, nir_channel(b, pos, 0), 1), 1));
@@ -3456,10 +3483,48 @@ build_g17p_block_mip_shader(void)
          nir_def *texel =
             nir_tex(b, nir_vec2(b, u, v), .lod = nir_imm_float(b, 0.0),
                     .texture_deref = d, .sampler_deref = d);
-         nir_store_local_pixel_agx(b, texel, nir_imm_intN_t(b, 1, 16),
-                                   nir_u2u16(b, px), .base = 0,
-                                   .write_mask = 0xf, .format = isa_format,
-                                   .explicit_coord = true);
+
+         switch (view_format) {
+         case VK_FORMAT_R8G8B8A8_UNORM:
+            nir_store_local_pixel_agx(b, texel, sample1, px16, .base = 0,
+                                      .write_mask = 0xf, .format = isa_format,
+                                      .explicit_coord = true);
+            break;
+         case VK_FORMAT_R8_UNORM:
+            nir_store_local_pixel_agx(b, nir_channel(b, texel, 0), sample1,
+                                      px16, .base = 0, .write_mask = 0x1,
+                                      .format = isa_format,
+                                      .explicit_coord = true);
+            break;
+         case VK_FORMAT_R16G16_SFLOAT: {
+            nir_def *h = nir_f2f16_rtne(b, nir_trim_vector(b, texel, 2));
+            nir_def *w0 = nir_pack_32_2x16_split(b, nir_channel(b, h, 0),
+                                                 nir_channel(b, h, 1));
+            nir_store_local_pixel_agx(
+               b, w0, sample1, px16, .base = 0, .write_mask = 0x1,
+               .format = (enum pipe_format)AIL_ISA_FORMAT_I32,
+               .explicit_coord = true);
+            break;
+         }
+         case VK_FORMAT_R16G16B16A16_SFLOAT: {
+            nir_def *h = nir_f2f16_rtne(b, texel);
+            nir_def *w0 = nir_pack_32_2x16_split(b, nir_channel(b, h, 0),
+                                                 nir_channel(b, h, 1));
+            nir_def *w1 = nir_pack_32_2x16_split(b, nir_channel(b, h, 2),
+                                                 nir_channel(b, h, 3));
+            nir_store_local_pixel_agx(
+               b, w0, sample1, px16, .base = 0, .write_mask = 0x1,
+               .format = (enum pipe_format)AIL_ISA_FORMAT_I32,
+               .explicit_coord = true);
+            nir_store_local_pixel_agx(
+               b, w1, sample1, px16, .base = 4, .write_mask = 0x1,
+               .format = (enum pipe_format)AIL_ISA_FORMAT_I32,
+               .explicit_coord = true);
+            break;
+         }
+         default:
+            UNREACHABLE("unsupported block-mip view format");
+         }
       }
    }
    nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
@@ -3475,19 +3540,23 @@ build_g17p_block_mip_shader(void)
    }
    nir_pop_if(b, NULL);
    b->shader->info.cs.image_block_size_per_thread_agx =
-      util_format_get_blocksize(PIPE_FORMAT_R8G8B8A8_UNORM);
+      util_format_get_blocksize(p_format);
    return b->shader;
 }
 
 static VkResult
-hk_g17p_block_mip_pipeline(struct hk_device *dev, VkPipelineLayout *layout_out,
+hk_g17p_block_mip_pipeline(struct hk_device *dev, VkFormat view_format,
+                           VkPipelineLayout *layout_out,
                            VkPipeline *pipeline_out, VkSampler *sampler_out)
 {
+   static const char sampler_key[] = "hk-g17p-block-mip-sampler";
    const struct hk_g17p_block_mip_key key = {
       .key_type = HK_META_OBJECT_KEY_G17P_BLOCK_MIP,
+      .view_format = view_format,
    };
 
-   VkSampler sampler = vk_meta_lookup_sampler(&dev->meta, &key, sizeof(key));
+   VkSampler sampler =
+      vk_meta_lookup_sampler(&dev->meta, sampler_key, sizeof(sampler_key));
    if (sampler == VK_NULL_HANDLE) {
       const VkSamplerCreateInfo info = {
          .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -3500,7 +3569,8 @@ hk_g17p_block_mip_pipeline(struct hk_device *dev, VkPipelineLayout *layout_out,
          .unnormalizedCoordinates = VK_TRUE,
       };
       VkResult result = vk_meta_create_sampler(&dev->vk, &dev->meta, &info,
-                                               &key, sizeof(key), &sampler);
+                                               sampler_key, sizeof(sampler_key),
+                                               &sampler);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -3541,7 +3611,7 @@ hk_g17p_block_mip_pipeline(struct hk_device *dev, VkPipelineLayout *layout_out,
 
    const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = build_g17p_block_mip_shader(),
+      .nir = build_g17p_block_mip_shader(view_format),
    };
    const VkComputePipelineCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -3560,8 +3630,9 @@ hk_g17p_block_mip_pipeline(struct hk_device *dev, VkPipelineLayout *layout_out,
 }
 
 /* One region of an exact 2x downsample into a compressed level, through the
- * compressed PBE (build_g17p_block_mip_shader()). Both views are RGBA8 UNORM:
- * a BGRA8 image's channels are filtered alike in either order. */
+ * compressed PBE (build_g17p_block_mip_shader()). BGRA8 filters identically
+ * through an RGBA8_UNORM view; R16G16B16A16_SFLOAT, R16G16_SFLOAT, and
+ * R8_UNORM use their native formats. */
 static void
 hk_g17p_block_mip_region(struct hk_cmd_buffer *cmd, struct hk_image *src,
                          struct hk_image *dst, const VkBlitImageInfo2 *info,
@@ -3570,12 +3641,15 @@ hk_g17p_block_mip_region(struct hk_cmd_buffer *cmd, struct hk_image *src,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
    VkCommandBuffer handle = vk_command_buffer_to_handle(&cmd->vk);
+   const VkFormat view_format =
+      hk_g17p_block_mip_view_format(dev->dev.chip, dst->vk.format);
+   assert(view_format != VK_FORMAT_UNDEFINED);
 
    VkPipelineLayout layout;
    VkPipeline pipeline;
    VkSampler sampler;
-   VkResult result =
-      hk_g17p_block_mip_pipeline(dev, &layout, &pipeline, &sampler);
+   VkResult result = hk_g17p_block_mip_pipeline(dev, view_format, &layout,
+                                                &pipeline, &sampler);
    if (unlikely(result != VK_SUCCESS)) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -3595,7 +3669,7 @@ hk_g17p_block_mip_region(struct hk_cmd_buffer *cmd, struct hk_image *src,
          .pNext = &usage,
          .image = hk_image_to_handle(i ? dst : src),
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
-         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .format = view_format,
          .subresourceRange = {
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .baseMipLevel = sub->mipLevel,
@@ -4172,11 +4246,12 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       const bool metadata =
          ail_is_level_logically_compressed(dst_layout, dst_level);
 
-      /* An exact 2x UNORM8x4 level that stays compressed takes the compressed
-       * PBE, where the PBE compresses it; the raw writes below leave it
-       * uncompressed. */
-      if (!fp16 && exact_2x2 && metadata &&
-          hk_g17p_block_mip_supported(dev->dev.chip) &&
+      /* An exact 2x level of a block-mip format that stays compressed takes
+       * the compressed PBE, where the PBE compresses it; the raw writes below
+       * leave it uncompressed. */
+      if (hk_g17p_block_mip_view_format(dev->dev.chip, dst->vk.format) !=
+             VK_FORMAT_UNDEFINED &&
+          exact_2x2 && metadata &&
           !(dst->g17p_storage_decomp &&
             p_atomic_read(&dst->g17p_storage_demoted))) {
          for (uint32_t l = 0; l < layers; ++l) {
@@ -4193,6 +4268,8 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
          }
          continue;
       }
+
+      assert(hk_g17p_compute_blit_format(dev->dev.chip, src->vk.format));
 
       const struct ail_tile dst_tile = dst_layout->tilesize_el[dst_level];
       struct hk_g17p_tile_address_config tiles;

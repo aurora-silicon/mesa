@@ -316,10 +316,35 @@ hk_g17p_mip_blit_format_supported(enum agx_chip chip, VkFormat format)
           format == VK_FORMAT_R16G16B16A16_SFLOAT;
 }
 
+/* Return the canonical view format for an exact 2x2 compressed compute
+ * block-mip dispatch through the workgroup imageblock and compressed PBE, or
+ * VK_FORMAT_UNDEFINED when the format cannot take the compute block-mip path
+ * on this chip. BGRA8 filters identically as RGBA8; UNORM8x4 is shared with
+ * AGX2 while FP16x4, FP16x2, and R8_UNORM are native AGX3/Gen9. */
+static inline VkFormat
+hk_g17p_block_mip_view_format(enum agx_chip chip, VkFormat format)
+{
+   if (!hk_g17p_block_mip_supported(chip))
+      return VK_FORMAT_UNDEFINED;
+
+   switch (format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R8_UNORM:
+      return agx_chip_native_agx3(chip) ? format : VK_FORMAT_UNDEFINED;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
 /* Format-aware PBE crossover for compressed compute mip blits.
- * R16G16B16A16_SFLOAT does not use the 4 B/texel compute block-mip PBE path,
- * so levels at or above the raw-compute crossover stay on a render pass while
- * smaller levels (such as 1x1..256x256 cubemap mips) run in compute. */
+ * Exact 2x2 levels of every format supported by compute block-mip store
+ * compressed tiles directly through the PBE in compute at all sizes, avoiding
+ * render-pass overhead and keeping compression intact; odd levels and formats
+ * without block-mip fall back to a render pass at the raw-compute crossover. */
 static inline bool
 hk_g17p_compressed_mip_level_through_pbe_format(enum agx_chip chip,
                                                 VkFormat format,
@@ -328,10 +353,10 @@ hk_g17p_compressed_mip_level_through_pbe_format(enum agx_chip chip,
                                                 uint32_t width,
                                                 uint32_t height)
 {
-   if (format == VK_FORMAT_R16G16B16A16_SFLOAT)
-      return hk_mip_level_through_pbe(chip, width, height);
-   return hk_compressed_mip_level_through_pbe(chip, src_width, src_height,
-                                              width, height);
+   if (hk_g17p_block_mip_view_format(chip, format) != VK_FORMAT_UNDEFINED)
+      return hk_compressed_mip_level_through_pbe(chip, src_width, src_height,
+                                                 width, height);
+   return hk_mip_level_through_pbe(chip, width, height);
 }
 
 /* Whether a chip supports the AGX3 compute copy from a losslessly compressed

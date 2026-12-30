@@ -626,25 +626,75 @@ check_fp16_mip_blit_core(void)
                                              VK_FORMAT_R16G16_SFLOAT),
           "R16G16_SFLOAT mip blit must be rejected");
 
-   /* Format-aware PBE crossover: R16G16B16A16_SFLOAT keeps compute below
-    * HK_G17P_MIP_PBE_MIN_TEXELS (e.g. 1x1..256x256 cubemap mips) and falls
-    * back to a render pass at or above the crossover (e.g. 512x512). */
+   /* Block-mip canonical view format mapping: UNORM8x4 is shared with AGX2;
+    * FP16x4, FP16x2, and R8_UNORM take the compressed compute block-mip path
+    * on native AGX3/Gen9 chips. */
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G17P,
+                                        VK_FORMAT_R8G8B8A8_UNORM) ==
+             VK_FORMAT_R8G8B8A8_UNORM,
+          "RGBA8_UNORM block-mip view mismatch");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G14G,
+                                        VK_FORMAT_B8G8R8A8_UNORM) ==
+             VK_FORMAT_R8G8B8A8_UNORM,
+          "AGX2 BGRA8_UNORM block-mip view mismatch");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G17P,
+                                        VK_FORMAT_R16G16B16A16_SFLOAT) ==
+             VK_FORMAT_R16G16B16A16_SFLOAT,
+          "RGBA16_SFLOAT block-mip view mismatch");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G16G,
+                                        VK_FORMAT_R16G16_SFLOAT) ==
+             VK_FORMAT_R16G16_SFLOAT,
+          "RG16_SFLOAT block-mip view mismatch");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G15S, VK_FORMAT_R8_UNORM) ==
+             VK_FORMAT_R8_UNORM,
+          "R8_UNORM block-mip view mismatch");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G14G,
+                                        VK_FORMAT_R16G16B16A16_SFLOAT) ==
+             VK_FORMAT_UNDEFINED,
+          "AGX2 must not admit FP16 block-mip");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G17G,
+                                        VK_FORMAT_R16G16B16A16_SFLOAT) ==
+             VK_FORMAT_UNDEFINED,
+          "M5/Gen10 must not admit G17P block-mip");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G17P,
+                                        VK_FORMAT_B10G11R11_UFLOAT_PACK32) ==
+             VK_FORMAT_UNDEFINED,
+          "B10G11R11 must not use compute block-mip");
+   EXPECT(hk_g17p_block_mip_view_format(AGX_CHIP_G17P,
+                                        VK_FORMAT_R32G32B32A32_SFLOAT) ==
+             VK_FORMAT_UNDEFINED,
+          "RGBA32_SFLOAT must not use compute block-mip");
+
+   /* Format-aware PBE crossover: exact 2x2 compressed levels of RGBA16F,
+    * RG16F, R8_UNORM, and RGBA8 stay in compressed compute block-mip at all
+    * sizes on chips with block-mip; odd levels still fall back to a render
+    * pass at or above the raw-compute crossover. */
    EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
              AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 512, 512, 256, 256),
-          "G17P FP16 256x256 exact 2x2 should run in compute");
+          "G17P FP16 256x256 exact 2x2 should run in compute block-mip");
    EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
              AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 256, 256, 128, 128),
-          "G17P FP16 128x128 exact 2x2 should run in compute");
+          "G17P FP16 128x128 exact 2x2 should run in compute block-mip");
    EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
              AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 3, 3, 1, 1),
-          "G17P FP16 1x1 odd should run in compute");
-   EXPECT(hk_g17p_compressed_mip_level_through_pbe_format(
+          "G17P FP16 1x1 odd should run in raw compute");
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
              AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 1024, 1024, 512,
              512),
-          "G17P FP16 512x512 compressed level should stay on render pass");
-   EXPECT(hk_g17p_compressed_mip_level_through_pbe_format(
+          "G17P FP16 512x512 exact 2x2 should run in compute block-mip");
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
              AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 1280, 720, 640, 360),
-          "G17P FP16 640x360 compressed level should stay on render pass");
+          "G17P FP16 640x360 exact 2x2 should run in compute block-mip");
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R16G16_SFLOAT, 1024, 1024, 512, 512),
+          "G17P RG16F 512x512 exact 2x2 should run in compute block-mip");
+   EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R8_UNORM, 1024, 1024, 512, 512),
+          "G17P R8_UNORM 512x512 exact 2x2 should run in compute block-mip");
+   EXPECT(hk_g17p_compressed_mip_level_through_pbe_format(
+             AGX_CHIP_G17P, VK_FORMAT_R16G16B16A16_SFLOAT, 1025, 1025, 512,
+             512),
+          "G17P FP16 512x512 odd level should stay on render pass");
    EXPECT(!hk_g17p_compressed_mip_level_through_pbe_format(
              AGX_CHIP_G17P, VK_FORMAT_R8G8B8A8_UNORM, 1024, 1024, 512, 512),
           "G17P RGBA8 exact 2x2 512x512 should keep compute block-mip");

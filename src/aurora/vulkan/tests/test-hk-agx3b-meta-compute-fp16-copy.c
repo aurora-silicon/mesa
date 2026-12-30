@@ -739,24 +739,25 @@ test_fp16_mip_blit_g17p(void)
       CHECK(last_dispatch_in_meta);
       CHECK(env.cmd->sync.xfer_depth == 0);
       CHECK(last_view_info.format == VK_FORMAT_R16G16B16A16_SFLOAT);
-      CHECK(last_dispatch_groups[0] == DIV_ROUND_UP(dw, 16));
-      CHECK(last_dispatch_groups[1] == DIV_ROUND_UP(dh, 16));
       CHECK(last_dispatch_groups[2] == 1);
       CHECK(attachment_set_contains(&env.cs.compute_attachments,
                                     cube->planes[0].addr));
 
-      struct mip_push_mirror push;
-      CHECK(last_push_size == sizeof(push));
-      memcpy(&push, last_push_bytes, sizeof(push));
-      CHECK(push.width == dw && push.height == dh);
       if (expect_meta) {
-         CHECK(push.metadata != 0);
-         CHECK(push.uncompressed_mode == 0xffffffffu);
-         /* Full-level raw+uncompressed metadata write cleans storage dirty. */
+         /* Exact 2x2 compressed FP16 levels take compute block-mip (32x32
+          * tiles through the compressed PBE, preserving compression). */
+         CHECK(last_dispatch_groups[0] == DIV_ROUND_UP(dw, 32));
+         CHECK(last_dispatch_groups[1] == DIV_ROUND_UP(dh, 32));
          CHECK(util_dynarray_num_elements(
                   &env.cmd->g17p_storage.dirty,
-                  struct hk_g17p_storage_dirty_entry) == 0);
+                  struct hk_g17p_storage_dirty_entry) > 0);
       } else {
+         CHECK(last_dispatch_groups[0] == DIV_ROUND_UP(dw, 16));
+         CHECK(last_dispatch_groups[1] == DIV_ROUND_UP(dh, 16));
+         struct mip_push_mirror push;
+         CHECK(last_push_size == sizeof(push));
+         memcpy(&push, last_push_bytes, sizeof(push));
+         CHECK(push.width == dw && push.height == dh);
          CHECK(push.metadata == 0);
          CHECK(push.uncompressed_mode == 0);
       }
@@ -836,12 +837,17 @@ test_fp16_mip_blit_g17p(void)
                                     plain_dst->planes[0].addr));
    }
 
-   /* 4. Large compressed FP16 level (1024x1024 -> 512x512 >= PBE crossover)
-    *    stays on the graphics render pass so it remains compressed; large
-    *    uncompressed FP16 takes compute. */
+   /* 4. Large exact 2x2 compressed FP16 level (1024x1024 -> 512x512) now runs
+    *    in compressed compute block-mip (32x32 tiles), while a large odd
+    *    compressed level (1025x1025 -> 512x512) stays on the graphics render
+    *    pass so it remains compressed; large uncompressed FP16 takes raw
+    *    compute. Also verify exact 2x2 compressed RG16F and R8_UNORM. */
    struct hk_image *big_comp =
       make_image(env.dev, VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 1024,
                  1024, 1, 2, 1, false, true, 0x260000000ull);
+   struct hk_image *big_odd_comp =
+      make_image(env.dev, VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 1025,
+                 1025, 1, 2, 1, false, true, 0x270000000ull);
    struct hk_image *big_plain =
       make_image(env.dev, VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 1024,
                  1024, 1, 2, 1, false, false, 0x280000000ull);
@@ -866,17 +872,77 @@ test_fp16_mip_blit_g17p(void)
       reset_cmd(&env);
       reset_counters();
       hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
+      CHECK(env.cmd->vk.record_result == VK_SUCCESS);
+      CHECK(vk_meta_blit_calls == 0);
+      CHECK(compute_dispatches == 1);
+      CHECK(last_dispatch_groups[0] == DIV_ROUND_UP(512, 32));
+      CHECK(last_dispatch_groups[1] == DIV_ROUND_UP(512, 32));
+
+      const VkImageBlit2 odd_region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .srcOffsets = {{0, 0, 0}, {1025, 1025, 1}},
+         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+         .dstOffsets = {{0, 0, 0}, {512, 512, 1}},
+      };
+      blit.srcImage = hk_image_to_handle(big_odd_comp);
+      blit.dstImage = hk_image_to_handle(big_odd_comp);
+      blit.pRegions = &odd_region;
+      reset_cmd(&env);
+      reset_counters();
+      hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
       CHECK(vk_meta_blit_calls == 1);
       CHECK(compute_dispatches == 0);
 
       blit.srcImage = hk_image_to_handle(big_plain);
       blit.dstImage = hk_image_to_handle(big_plain);
+      blit.pRegions = &region;
       reset_cmd(&env);
       reset_counters();
       hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
       CHECK(vk_meta_blit_calls == 0);
       CHECK(compute_dispatches == 1);
+      CHECK(last_dispatch_groups[0] == DIV_ROUND_UP(512, 16));
+      CHECK(last_dispatch_groups[1] == DIV_ROUND_UP(512, 16));
+
+      static const VkFormat extra_block_mip_fmts[] = {
+         VK_FORMAT_R16G16_SFLOAT,
+         VK_FORMAT_R8_UNORM,
+      };
+      for (unsigned f = 0; f < ARRAY_SIZE(extra_block_mip_fmts); ++f) {
+         struct hk_image *extra = make_image(
+            env.dev, VK_IMAGE_TYPE_2D, extra_block_mip_fmts[f], 512, 512, 1, 2,
+            1, false, true, 0x290000000ull + f * 0x10000000ull);
+         const VkImageBlit2 er = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{0, 0, 0}, {512, 512, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+            .dstOffsets = {{0, 0, 0}, {256, 256, 1}},
+         };
+         const VkBlitImageInfo2 eb = {
+            .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+            .srcImage = hk_image_to_handle(extra),
+            .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .dstImage = hk_image_to_handle(extra),
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &er,
+            .filter = VK_FILTER_LINEAR,
+         };
+         reset_cmd(&env);
+         reset_counters();
+         hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &eb);
+         CHECK(env.cmd->vk.record_result == VK_SUCCESS);
+         CHECK(vk_meta_blit_calls == 0);
+         CHECK(compute_dispatches == 1);
+         CHECK(last_dispatch_groups[0] == DIV_ROUND_UP(256, 32));
+         CHECK(last_dispatch_groups[1] == DIV_ROUND_UP(256, 32));
+         CHECK(last_view_info.format == extra_block_mip_fmts[f]);
+         destroy_image(extra);
+      }
    }
+   destroy_image(big_odd_comp);
 
    /* 5. Self-overlapping blit (same image, same mip, overlapping layer) and
     *    VA-aliased distinct images are rejected safely. */
