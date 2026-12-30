@@ -8136,6 +8136,7 @@ test_pre_gfx_overlap_classes(void)
          f.cs.stats.cmds = 3;
          f.cs.stats.flushes = 0;
          f.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_DECOMP;
+         hk_cdm_note_metadata_write(&f.cmd, AGX_BARRIER_OVERLAP);
          f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
          hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
          assert(f.cs.stats.flushes == 1);
@@ -20093,6 +20094,148 @@ test_g18g_pipeline_barrier_host_flush(void)
    }
 }
 
+/* A launch that rewrote compression metadata, as the native dispatch paths and
+ * hk_cdm_note_metadata_write() leave it. */
+static void
+record_metadata_write(struct fixture *f)
+{
+   hk_agx3_prepare_cdm_dispatch_ex(&f->cmd, &f->cs, false, false);
+   emit_native_launch(f);
+   hk_cdm_note_metadata_write(&f->cmd, AGX_BARRIER_NONE);
+}
+
+/* Metadata writes reach texture units and tile writers on M5 only through a
+ * memory-scoped flush. No dependency, deferral, stream close or stream merge
+ * may settle for less, and other chips must not pay for it. */
+static void
+test_m5_metadata_write_flush(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 xfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   const VkPipelineStageFlags2 frag = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 att =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_WRITE_BIT;
+   const VkAccessFlags2 sr = VK_ACCESS_2_SHADER_READ_BIT;
+   const VkAccessFlags2 tex = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   const VkAccessFlags2 xw = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkAccessFlags2 xr = VK_ACCESS_2_TRANSFER_READ_BIT;
+   const VkAccessFlags2 aw = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   const VkAccessFlags2 mr = VK_ACCESS_2_MEMORY_READ_BIT;
+   const VkAccessFlags2 mw = VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+   /* Every barrier that makes the write available and visible. */
+   const struct {
+      VkPipelineStageFlags2 src_stage;
+      VkAccessFlags2 src_access;
+      VkPipelineStageFlags2 dst_stage;
+      VkAccessFlags2 dst_access;
+   } barriers[] = {
+      {xfer, xw, xfer, xr | xw}, {xfer, xw, comp, sr},
+      {xfer, xw, comp, tex},     {xfer, xw, frag, tex},
+      {xfer, xw, att, aw},       {comp, sw, comp, sr},
+      {comp, sw, comp, tex},     {comp, sw, xfer, xr | xw},
+      {comp, sw, frag, tex},     {all, mw, all, mr | mw},
+      {all, mw, comp, tex},      {xfer, xw, all, mr},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      const unsigned gen = alias_copy_chips[c].gen;
+      const unsigned clusters = alias_copy_chips[c].clusters;
+      const bool m5 = agx_chip_g17_m5(chip);
+
+      for (unsigned b = 0; b < ARRAY_SIZE(barriers); ++b) {
+         /* The write alone, or with a coherent buffer copy behind it whose
+          * own dependencies could be ordered weakly. */
+         for (unsigned copy = 0; copy < 2; ++copy) {
+            struct fixture f;
+            alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+            const uint32_t mem_word = memory_flush_record(&f);
+            assert(!m5 || mem_word == 0x6000157cu);
+
+            record_metadata_write(&f);
+            assert(f.cs.has_unflushed_metadata_write == m5);
+            assert(hk_cs_needs_memory_flush(&f.cs) == m5);
+            if (copy)
+               record_copy(&f, false, true);
+            assert(f.cs.has_unflushed_metadata_write == m5);
+
+            record_memory_barrier(&f, barriers[b].src_stage,
+                                  barriers[b].src_access,
+                                  barriers[b].dst_stage,
+                                  barriers[b].dst_access);
+            /* A launch that samples cannot come before the flush. */
+            hk_agx3_prepare_cdm_launch(&f.cmd, &f.cs, true, true, false);
+            assert(!f.cs.has_unflushed_metadata_write);
+            assert(!m5 || count_records(&f, mem_word) == 1);
+            assert(!m5 || f.cs.memory_flush_end == f.cs.current);
+            emit_native_launch(&f);
+
+            /* Nothing is left for the end of the stream. */
+            const unsigned count = count_records(&f, mem_word);
+            hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+            assert(count_records(&f, mem_word) == count);
+            alias_copy_fixture_fini(&f);
+         }
+      }
+
+      /* Execution-only and read-only dependencies may stay weak. The write
+       * keeps its need for the end of the stream. */
+      for (unsigned ro = 0; ro < 2; ++ro) {
+         struct fixture f;
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         const uint32_t mem_word = memory_flush_record(&f);
+         record_metadata_write(&f);
+         record_memory_barrier(&f, comp, ro ? sr : 0, comp, ro ? sw : 0);
+         assert(!m5 || f.cs.has_unflushed_metadata_write ||
+                f.cs.memory_flush_end == f.cs.current);
+         record_other_launch(&f, false, false);
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         assert(!f.cs.has_unflushed_metadata_write);
+         assert(count_records(&f, mem_word) == (m5 ? 1 : 0));
+         assert(!m5 || ((uint32_t *)f.cs.current)[-1] == mem_word);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* Streams that merge while the write is unflushed keep the need, from
+       * either side. A memory-scoped flush at the end of both has met it. */
+      for (unsigned which = 0; which < 3; ++which) {
+         struct fixture f;
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         uint32_t a_buf[64] = {0}, b_buf[64] = {0};
+         struct hk_cs a = f.cs, b = f.cs;
+         a.start = a.current = a_buf;
+         a.end = a_buf + ARRAY_SIZE(a_buf);
+         b.start = b.current = b_buf;
+         b.end = b_buf + ARRAY_SIZE(b_buf);
+         struct hk_cs *const cs[2] = {&a, &b};
+         for (unsigned i = 0; i < 2; ++i) {
+            f.cmd.current_cs.cs = cs[i];
+            uint32_t *launch = cs[i]->current;
+            launch[0] = 0;
+            launch[1] = WEAK_RECORD;
+            cs[i]->current = cs[i]->weak_barrier_end = launch + 2;
+            cs[i]->stats.cmds = cs[i]->stats.calls = 1;
+            if (i == which % 2)
+               hk_cdm_note_metadata_write(&f.cmd, AGX_BARRIER_NONE);
+         }
+         if (which == 2)
+            hk_cdm_visibility_flush(&f.dev, &b, true);
+         assert(hk_cs_merge_cdm(&a, &b));
+         assert(a.has_unflushed_metadata_write == (m5 && which != 2));
+         if (which != 2) {
+            hk_cdm_visibility_flush(&f.dev, &a, false);
+            assert((a.memory_flush_end == a.current) == m5);
+         }
+         assert(!a.has_unflushed_metadata_write);
+         f.cmd.current_cs.cs = &f.cs;
+         alias_copy_fixture_fini(&f);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -20195,6 +20338,7 @@ main(void)
    test_agx3_pure_buffer_xfer_bindless_indirect_and_clean_barriers();
    test_uab_set_isolation_and_coherent_xfer_barriers();
    test_g18g_pipeline_barrier_host_flush();
+   test_m5_metadata_write_flush();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

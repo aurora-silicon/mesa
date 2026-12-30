@@ -5282,6 +5282,78 @@ test_explicit_barriers_agx2_copy_and_fill(void)
    }
 }
 
+/* Records one copy to a compressed R11G11B10 image into a real stream, whose
+ * later flushes then go through the driver. However few strong barriers the
+ * copy itself records, the flush behind it has memory scope on M5 when it wrote
+ * compression metadata, and nothing gets one elsewhere. */
+static void
+check_r11_metadata_flush(struct hk_device *dev, struct hk_cmd_pool *pool,
+                         struct hk_cmd_buffer *cmd,
+                         const VkCopyBufferToImageInfo2 *b2i,
+                         const VkCopyImageInfo2 *i2i)
+{
+   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+
+   for (unsigned end_stream = 0; end_stream < 2; ++end_stream) {
+      static uint32_t stream[0x4000];
+      struct hk_cs cs = {
+         .cmd = cmd,
+         .type = HK_CS_CDM,
+         .start = stream,
+         .current = stream,
+         .end = stream + ARRAY_SIZE(stream),
+         .stats.cmds = 1,
+      };
+      memset(stream, 0, sizeof(stream));
+      hk_drm_attachment_set_init(&cs.compute_attachments);
+
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      cmd->current_cs.cs = &cs;
+      simulate_cs_overlap = true;
+      if (b2i) {
+         hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), b2i);
+         hk_tiled_upload_pending_drain(cmd);
+      } else {
+         hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), i2i);
+      }
+      simulate_cs_overlap = false;
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(cmd->current_cs.cs == &cs);
+
+      /* The wrapped launches leave no record of their own. */
+      assert(precomp_launch_count > 0);
+      assert(cs.current == (uint8_t *)cs.start + 4 * precomp_launch_count);
+      assert(!cs.strong_flush_end && !cs.memory_flush_end);
+      assert(cs.has_unflushed_metadata_write == m5);
+
+      if (end_stream) {
+         hk_cdm_end_stream_flush(cmd, &cs);
+      } else {
+         assert(hk_cdm_visibility_flush_needed(dev, &cs, false));
+         hk_cdm_visibility_flush(dev, &cs, false);
+      }
+      assert(!cs.has_unflushed_metadata_write);
+
+      const uint32_t last = ((const uint32_t *)cs.current)[-1];
+      if (m5) {
+         assert(last == 0x6000157cu);
+         assert(cs.memory_flush_end == cs.current);
+         assert(cs.strong_flush_end == cs.current);
+      } else {
+         assert(last != 0x6000157cu);
+         assert(!cs.memory_flush_end);
+         if (!end_stream && dev->dev.chip == AGX_CHIP_G17P)
+            assert(last == 0x60001560u);
+      }
+
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      free(cmd->tiled_upload_regions);
+      free(cmd->tiled_upload_attach);
+   }
+}
+
 static void
 test_explicit_barriers_r11_compressed_copies(void)
 {
@@ -5997,6 +6069,20 @@ test_explicit_barriers_r11_compressed_copies(void)
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(stub_pipeline_barrier_calls == 1);
       vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+
+      /* The flush behind every shape of copy above. */
+      const VkCopyBufferToImageInfo2 *const b2i_copies[] = {
+         &b2i_full_info, &b2i_aligned_partial_info, &b2i_partial_info,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(b2i_copies); ++i)
+         check_r11_metadata_flush(dev, pool, cmd, b2i_copies[i], NULL);
+      const VkCopyImageInfo2 *const i2i_copies[] = {
+         &img_full_info, &img_partial_info, &img_partial_aligned_info,
+         &img_same_info, &drs_info,         &img_4edges_info,
+         &cube_info,     &img_chain_info,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(i2i_copies); ++i)
+         check_r11_metadata_flush(dev, pool, cmd, NULL, i2i_copies[i]);
 
       vk_meta_device_finish(&dev->vk, &dev->meta);
       vk_object_base_finish(&buf.vk.base);

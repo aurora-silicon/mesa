@@ -644,7 +644,7 @@ check_prep_flush(enum agx_chip chip)
 
 /* Decompressions of attachments that overlap in the pre-graphics stream. The
  * flush comes before the next one that does not, before work of another kind,
- * or at the end of the stream. */
+ * at the end of the stream, or with whatever else flushes the stream. */
 static void
 check_pre_gfx_flush(enum agx_chip chip, unsigned how, uint8_t cls)
 {
@@ -652,8 +652,17 @@ check_pre_gfx_flush(enum agx_chip chip, unsigned how, uint8_t cls)
    stream_fixture_init(&f, chip);
    list_addtail(&f.cs.node, &f.cmd.control_streams);
    f.cmd.current_cs.pre_gfx = &f.cs;
-   __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1),
-                              AGX_BARRIER_OVERLAP | AGX_PREGFX, 0, NULL, 0);
+   const enum agx_barrier barrier = AGX_BARRIER_OVERLAP | AGX_PREGFX;
+   if (cls == HK_PRE_GFX_OVERLAP_DECOMP) {
+      const struct ail_layout layout =
+         make_layout(64, 64, 1, 1, 1, PIPE_FORMAT_R8G8B8A8_UNORM);
+      assert(hk_agx3_decompress_layout_level(
+         &f.cmd, VK_IMAGE_TYPE_2D, &layout, UINT64_C(0x1000000000), 0, 0, 1,
+         false, barrier));
+      assert(f.cs.has_unflushed_metadata_write == agx_chip_g17_m5(chip));
+   } else {
+      __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), barrier, 0, NULL, 0);
+   }
    f.cs.pending_pre_gfx_overlap_class = cls;
 
    switch (how) {
@@ -667,8 +676,13 @@ check_pre_gfx_flush(enum agx_chip chip, unsigned how, uint8_t cls)
    case 2:
       hk_cdm_end_stream_flush(&f.cmd, &f.cs);
       break;
+   case 3:
+      /* A device-scoped flush for something else, which clears the class. */
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      break;
    }
    assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
+   assert(!f.cs.has_unflushed_metadata_write);
    if (cls == HK_PRE_GFX_OVERLAP_DECOMP) {
       check_metadata_tail(&f, 1);
    } else {
@@ -676,6 +690,100 @@ check_pre_gfx_flush(enum agx_chip chip, unsigned how, uint8_t cls)
       assert(f.cs.current == f.cs.strong_flush_end);
       assert(!f.cs.memory_flush_end);
    }
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+}
+
+/* A reset that a transition batches with nothing after it: the flush belongs
+ * to the metadata write alone when no later stage waits (dst_kinds == 0). */
+static void
+check_transition_no_dst(enum agx_chip chip)
+{
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   fixture_enable_storage(&f);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   wrapped_open_cs = &f.cs;
+
+   /* An empty dependency behind a launch that wrote no metadata flushes
+    * nothing. */
+   const VkDependencyInfo none = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+   __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_OVERLAP, 0, NULL,
+                              0);
+   brl_discard_init_record(&f.cmd, &none, 0);
+   assert(!f.cs.strong_flush_end);
+
+   struct hk_image image;
+   init_storage_image(&image, UINT64_C(0x1000000000), 7);
+   const VkImageMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = hk_image_to_handle(&image),
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = VK_REMAINING_MIP_LEVELS,
+         .layerCount = VK_REMAINING_ARRAY_LAYERS,
+      },
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&f.cmd, &dep, 0, &dst_kinds));
+   brl_discard_init_record(&f.cmd, &dep, 0);
+   wrapped_open_cs = NULL;
+   assert(!f.cs.has_unflushed_metadata_write);
+   check_metadata_tail(&f, 4);
+
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+   hk_g17p_storage_decomp_device_finish(&f.dev);
+}
+
+/* Launches after a metadata write, and the weak records between them, keep its
+ * need for memory scope. The first strong flush drains it, so a later one is
+ * plain again. */
+static void
+check_metadata_scope_survives(enum agx_chip chip)
+{
+   const bool memory = agx_chip_g17_m5(chip);
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cmd.current_cs.cs = &f.cs;
+
+   const struct ail_layout layout =
+      make_layout(64, 64, 1, 1, 1, PIPE_FORMAT_R8G8B8A8_UNORM);
+   assert(hk_agx3_decompress_layout_level(&f.cmd, VK_IMAGE_TYPE_2D, &layout,
+                                          UINT64_C(0x1000000000), 0, 0, 1,
+                                          true, AGX_BARRIER_NONE));
+   assert(f.cs.has_unflushed_metadata_write == memory);
+   for (unsigned i = 0; i < 2; ++i)
+      __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_NONE, 0, NULL,
+                                 0);
+   assert(f.cs.has_unflushed_metadata_write == memory);
+   assert(hk_cs_needs_memory_flush(&f.cs) == memory);
+   assert(hk_cdm_visibility_flush_needed(&f.dev, &f.cs, false));
+   hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+   check_metadata_tail(&f, 3);
+   assert(!hk_cs_needs_memory_flush(&f.cs));
+   assert(!hk_cdm_visibility_flush_needed(&f.dev, &f.cs, false));
+
+   __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_NONE, 0, NULL, 0);
+   hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+   assert(((uint32_t *)f.cs.current)[-1] == FLUSH_DEVICE_RECORD);
+
+   /* A launch whose own tail has memory scope leaves nothing to drain. */
+   assert(hk_agx3_decompress_layout_level(&f.cmd, VK_IMAGE_TYPE_2D, &layout,
+                                          UINT64_C(0x1000000000), 0, 0, 1,
+                                          false, AGX_BARRIER_ALL));
+   assert(!f.cs.has_unflushed_metadata_write);
+   assert(f.cs.current == f.cs.strong_flush_end);
+   assert(!memory || f.cs.current == f.cs.memory_flush_end);
+
    hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
 }
 
@@ -688,7 +796,9 @@ test_metadata_flush_scope(void)
       check_dirty_flush(chip, false);
       check_dirty_flush(chip, true);
       check_prep_flush(chip);
-      for (unsigned how = 0; how < 3; ++how) {
+      check_transition_no_dst(chip);
+      check_metadata_scope_survives(chip);
+      for (unsigned how = 0; how < 4; ++how) {
          check_pre_gfx_flush(chip, how, HK_PRE_GFX_OVERLAP_DECOMP);
          check_pre_gfx_flush(chip, how, HK_PRE_GFX_OVERLAP_VDM);
       }

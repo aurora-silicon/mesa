@@ -12276,6 +12276,7 @@ hk_agx3_decompress_layout_level_rect(struct hk_cmd_buffer *cmd,
          width_tl, height_tl, tile_x_off, tile_y_off, rect_width_tl,
          rect_height_tl,
          full_rect && hk_compression_metadata_is_dense(width_tl, height_tl));
+      hk_cdm_note_metadata_write(cmd, barrier);
       return true;
    }
 
@@ -12334,6 +12335,7 @@ hk_agx3_decompress_layout_level_rect(struct hk_cmd_buffer *cmd,
          height_tl, tile_x_off, tile_y_off, rect_width_tl, rect_height_tl,
          ail_metadata_tile(layout).height_el, 0, 0,
          util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
+      hk_cdm_note_metadata_write(cmd, barrier);
       return true;
    }
 
@@ -12350,6 +12352,7 @@ hk_agx3_decompress_layout_level_rect(struct hk_cmd_buffer *cmd,
       width_tl, height_tl, tile_x_off, tile_y_off, tile.width_el,
       tile.height_el, ail_metadata_tile(layout).height_el, 0, pack_mode, 0,
       util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
+   hk_cdm_note_metadata_write(cmd, barrier);
    return true;
 }
 
@@ -12492,9 +12495,7 @@ hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    const uint8_t prev_cls = cs->pending_pre_gfx_overlap_class;
    const bool need_mem =
-      hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd) ||
-      (prev_cls == HK_PRE_GFX_OVERLAP_DECOMP &&
-       hk_cdm_metadata_flush_memory(dev));
+      hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd);
    if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, need_mem);

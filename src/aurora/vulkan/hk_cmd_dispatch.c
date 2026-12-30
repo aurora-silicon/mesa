@@ -965,12 +965,14 @@ hk_cdm_flush_has_memory_scope(const struct hk_device *dev, bool memory)
  * dependency left to a later launch (pending_xfer_visibility_flush,
  * pending_att_flush) and clears that state, so it needs the scope which that
  * launch would have given it (hk_agx3_prepare_cdm_launch()). A dependency
- * between one-address transfers knows its scope since it was recorded. */
+ * between one-address transfers knows its scope since it was recorded, and
+ * some writes need it whatever dependency follows them
+ * (hk_cs_needs_memory_flush()). */
 static bool
 hk_cdm_deferred_memory_scope(const struct hk_cs *cs)
 {
    if (cs->pending_xfer_one_address || cs->pending_gfx_visibility_alias ||
-       cs->has_unflushed_sparse_xfer_dst)
+       hk_cs_needs_memory_flush(cs))
       return true;
    if (!cs->cmd)
       return false;
@@ -1224,6 +1226,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             cs->pending_indirect_geom_word = NULL;
             cs->pending_opt_img_alias_flush = false;
             cs->has_unflushed_sparse_xfer_dst = false;
+            cs->has_unflushed_metadata_write = false;
             cs->may_write_ro_shadow_buf = false;
          }
          cs->has_unflushed_xfer_write = false;
@@ -1299,6 +1302,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             cs->pending_indirect_geom_word = NULL;
             cs->pending_opt_img_alias_flush = false;
             cs->has_unflushed_sparse_xfer_dst = false;
+            cs->has_unflushed_metadata_write = false;
             cs->may_write_ro_shadow_buf = false;
          }
          cs->has_unflushed_xfer_write = false;
@@ -1358,6 +1362,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_indirect_geom_word = NULL;
          cs->pending_opt_img_alias_flush = false;
          cs->has_unflushed_sparse_xfer_dst = false;
+         cs->has_unflushed_metadata_write = false;
          cs->may_write_ro_shadow_buf = false;
       }
       cs->has_unflushed_xfer_write = false;
@@ -1661,9 +1666,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool sparse_xfer_dst = cs->has_unflushed_sparse_xfer_dst;
    const bool pre_gfx_overlap_pending =
       cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE;
-   const bool decomp_mem =
-      cs->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP &&
-      hk_cdm_metadata_flush_memory(dev);
+   const bool metadata_write = cs->has_unflushed_metadata_write;
    const bool pre_gfx_end_flush = cs->pre_gfx_needs_end_flush;
    const bool ssbo_image_flush =
       cs->pending_ssbo_image_flush || cs->pending_image_write_flush ||
@@ -1761,7 +1764,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_cdm_opt_img_alias_active(dev) && opt_img_writes;
    const bool flush_mem_scope =
       alias_scope || sparse_ro_xfer || sparse_xfer_dst || opt_img_alias_end ||
-      gfx_vis_alias || decomp_mem ||
+      gfx_vis_alias || metadata_write ||
       (pre_gfx_end_flush &&
        (hk_cdm_visible_completion(dev) ||
         agx_chip_indirect_geometry_flush(dev->dev.chip))) ||
@@ -1769,8 +1772,8 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
         pre_gfx_overlap_pending || cs->pre_gfx_writes_preamble) &&
        hk_cdm_visible_completion(dev));
    if ((alias_scope || sparse_ro_xfer || sparse_xfer_dst || opt_img_alias_end ||
-        gfx_vis_alias || cs->pre_gfx_writes_preamble || ssbo_image_flush ||
-        hk_cs_has_unflushed_fs2cs(dev, cs)) &&
+        gfx_vis_alias || metadata_write || cs->pre_gfx_writes_preamble ||
+        ssbo_image_flush || hk_cs_has_unflushed_fs2cs(dev, cs)) &&
        hk_cdm_visibility_flush_needed(dev, cs, flush_mem_scope)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, flush_mem_scope);
@@ -3670,7 +3673,7 @@ hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
        s->b.info.uses_ray_traversal ||
-       (cs && cs->has_unflushed_sparse_xfer_dst))
+       (cs && hk_cs_needs_memory_flush(cs)))
       return false;
    if (s->info.writes_images &&
        (!cs || !cs->has_unflushed_xfer_buffer_only ||
@@ -3737,9 +3740,7 @@ hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
       const bool need_mem =
          hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd) ||
-         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes) ||
-         (pending_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP &&
-          hk_cdm_metadata_flush_memory(dev));
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
          hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
@@ -3781,7 +3782,7 @@ hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !writes_texel_buffers;
    const bool pure_ssbo_xfer_can_skip =
       cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
-      !cs->has_unflushed_sparse_xfer_dst && !flush_memory_read &&
+      !hk_cs_needs_memory_flush(cs) && !flush_memory_read &&
       !cmd->state.xfer_upload_recording && !cmd->in_meta && !needs_flush &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
@@ -4183,7 +4184,7 @@ hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
       !cmd->state.cs.cdm_stream_has_images ||
       (cmd->state.cs.cdm_stream_optimal_images_only && no_linear_image_alias);
    if (cs != cmd->current_cs.cs || !pure_global || !images_ok ||
-       cs->has_unflushed_sparse_xfer_dst ||
+       hk_cs_needs_memory_flush(cs) ||
        !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) || hk_cmd_alias_scope(cmd) ||
        HK_PERF(dev, FULLCDMBARRIER))
       return true;
@@ -4631,6 +4632,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->has_unflushed_xfer_image_write = false;
       cs->has_unflushed_xfer_buffer_only = false;
       cs->has_unflushed_sparse_xfer_dst = false;
+      cs->has_unflushed_metadata_write = false;
       cs->may_write_ro_shadow_buf = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;

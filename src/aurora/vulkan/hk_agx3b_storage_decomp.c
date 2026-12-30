@@ -2548,17 +2548,16 @@ storage_target_cs(const struct hk_cmd_buffer *cmd, unsigned target)
                                    : cmd->current_cs.cs;
 }
 
-/* The strong flush an AGX_BARRIER_ALL launch ends in. */
+/* The plain strong flush an AGX_BARRIER_ALL launch ends in. */
 static void
 storage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool need_mem = hk_cdm_metadata_flush_memory(dev);
-   if (!cs || !hk_cdm_visibility_flush_needed(dev, cs, need_mem))
+   if (!cs || !hk_cdm_visibility_flush_needed(dev, cs, false))
       return;
 
    hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-   hk_cdm_visibility_flush(dev, cs, need_mem);
+   hk_cdm_visibility_flush(dev, cs, false);
 }
 
 /* Launch one level. Launches that touch separate levels, layers or images run
@@ -3014,11 +3013,10 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
 
    if (emitted && cmd->current_cs.cs) {
       struct hk_cs *cs = cmd->current_cs.cs;
-      const bool need_mem =
-         hk_cmd_alias_scope(cmd) || hk_cdm_metadata_flush_memory(dev);
-      if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-         hk_cdm_visibility_flush(dev, cs, need_mem);
+         hk_cdm_visibility_flush(dev, cs, alias_scope);
       }
       hk_cmd_buffer_end_compute(cmd);
       hk_sync_after_stream(cmd, cs, HK_SYNC_ALL);
@@ -3092,11 +3090,10 @@ hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd)
 
    if (emitted && cmd->current_cs.pre_gfx) {
       struct hk_cs *pre_gfx = cmd->current_cs.pre_gfx;
-      const bool need_mem =
-         hk_cmd_alias_scope(cmd) || hk_cdm_metadata_flush_memory(dev);
-      if (hk_cdm_visibility_flush_needed(dev, pre_gfx, need_mem)) {
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, pre_gfx, alias_scope)) {
          hk_ensure_cs_has_space(cmd, pre_gfx, AGX3_CDM_BARRIER_SIZE);
-         hk_cdm_visibility_flush(dev, pre_gfx, need_mem);
+         hk_cdm_visibility_flush(dev, pre_gfx, alias_scope);
       }
       /* Ensure later passes that read this image without an app barrier from
        * pre_gfx (e.g. concurrent read-only imageLoad vs sampled pass) wait
@@ -4359,11 +4356,10 @@ record_prep_cb(struct hk_device *dev, VkCommandBuffer vk_cb,
 
    if (cmd->current_cs.cs) {
       struct hk_cs *cs = cmd->current_cs.cs;
-      const bool need_mem =
-         hk_cmd_alias_scope(cmd) || hk_cdm_metadata_flush_memory(dev);
-      if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-         hk_cdm_visibility_flush(dev, cs, need_mem);
+         hk_cdm_visibility_flush(dev, cs, alias_scope);
       }
       hk_cmd_buffer_end_compute(cmd);
       hk_sync_after_stream(cmd, cs, HK_SYNC_ALL);
