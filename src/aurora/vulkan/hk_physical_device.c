@@ -167,6 +167,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
         DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
         DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
         DRM_ASAHI_FEATURE_TILE_BUFFER_48K |
+        DRM_ASAHI_FEATURE_M5_MSAA_8X |
         DRM_ASAHI_FEATURE_GPU_TIMESTAMPS_PUBLISHED);
 #else
    const uint64_t features = dev->params.features;
