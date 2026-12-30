@@ -284,3 +284,91 @@ TEST(TrialPackGateDeathTest, CleanLoopHoistLiftsOccupancy)
    EXPECT_EXIT(_exit(check_loop_hoist(39, false)),
                testing::ExitedWithCode(0), "");
 }
+
+/* Keep 15 dependent samples live across a dynamic loop. Moving their
+ * reduction before the loop saves registers, but issuing all the samples
+ * early makes that form spill more (28 stores vs 25). Without load hoisting
+ * the reduction fits and a remat retry lifts it from 640 to 704 threads. */
+TEST(TrialPackGate, LoopHoistSurvivesLoadPressure)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "loop-textures");
+   b.shader->info.io_lowered = true;
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *x = nir_load_preamble(&b, 4, 32, .base = 4);
+   nir_def *y = nir_load_agx(&b, 4, 32, base, nir_imm_int(&b, 4), .base = 2,
+                             .format = PIPE_FORMAT_R32_UINT);
+
+   auto sample = [&](nir_def *xy) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, xy);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                        nir_imm_floatN_t(&b, 0.0f, 16));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      return &tex->def;
+   };
+
+   const unsigned yxwz[] = {1, 0, 3, 2};
+   nir_def *samples[15];
+   for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
+      samples[i] = sample(nir_fmul_imm(&b, nir_channels(&b, y, 3), i + 1));
+      nir_def *v = nir_swizzle(&b, samples[i], yxwz, 4);
+      y = nir_ffract(&b, nir_fadd(&b, nir_fmul_imm(&b, y, 0.707f), v));
+   }
+
+   nir_def *limit = nir_f2i32(&b, nir_fmul_imm(&b, nir_channel(&b, y, 0), 18));
+   limit = nir_iadd_imm(&b, limit, 2);
+   nir_variable *idx = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+   nir_variable *accum =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_store_var(&b, idx, zero, 1);
+   nir_store_var(&b, accum, x, 0xf);
+   nir_loop *loop = nir_push_loop(&b);
+   loop->control = nir_loop_control_dont_unroll;
+   nir_def *i = nir_load_var(&b, idx);
+   nir_def *acc = nir_load_var(&b, accum);
+   nir_break_if(&b, nir_ige(&b, i, limit));
+   const unsigned zx[] = {2, 0};
+   nir_def *uv = nir_fadd(&b, nir_swizzle(&b, acc, zx, 2),
+                          nir_fmul_imm(&b, nir_channels(&b, y, 6), 0.21f));
+   nir_def *next = nir_ffract(&b, nir_fadd(&b, acc, sample(uv)));
+   nir_store_var(&b, accum, next, 0xf);
+   nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+   nir_pop_loop(&b, loop);
+
+   nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
+   nir_def *delta = nir_fmul_imm(&b, nir_channels(&b, x, 12), 0.1f);
+   for (nir_def *v : samples) {
+      nir_def *coords = nir_fadd(&b, nir_channels(&b, v, 3), delta);
+      sum = nir_ffma(&b, v, sample(coords), sum);
+   }
+   nir_store_agx(&b, nir_fadd(&b, sum, acc), base, zero, .base = 2,
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "loop-textures");
+
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G16S);
+   key.reserved_preamble = 12;
+   key.fs.nr_samples = 1;
+   key.no_preamble = true;
+   key.has_scratch = true;
+   key.max_scratch_B = 16384;
+
+   agx_shader_part part = {};
+   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   ralloc_free(b.shader);
+   free(part.binary);
+   ASSERT_TRUE(ok);
+   EXPECT_EQ(part.info.stats.texture_operations, 31u);
+   EXPECT_EQ(part.info.ra_spill_ops, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+   EXPECT_GE(part.info.stats.threads, 704u);
+   EXPECT_LE(part.info.stats.instrs, 383u);
+}
