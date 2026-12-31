@@ -1937,22 +1937,43 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
    image->app_attachment =
       (app_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+   const VkImageUsageFlags strictly_ro_usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageUsageFlags opt_sparse_att_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   const bool single_va_sparse =
+      hk_image_flags_single_va_sparse(dev, pCreateInfo->flags);
+   const bool opt_single_va_sparse =
+      single_va_sparse && pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL;
    const bool strictly_ro =
-      app_usage != 0 &&
-      (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                     VK_IMAGE_USAGE_SAMPLED_BIT)) == 0;
+      app_usage != 0 && (app_usage & ~strictly_ro_usage) == 0;
+   /* On VK_IMAGE_TILING_OPTIMAL single-VA sparse images, render attachments
+    * write only through VDM fixed-function tile/ZLS stores (FS2CS, deferred
+    * clears, and EOT folds all reject sparse images) and TRANSFER_DST commands
+    * self-flush to memory via hk_cmd_finish_sparse_ro_xfer_write(). Separate
+    * CDM STORAGE_IMAGE writability from render/transfer writability so
+    * attachment-capable sparse optimal images without any bound STORAGE_IMAGE
+    * descriptor stay CDM-storage-clean (sparse_ro_only == 1) and do not raise
+    * opt_img_alias_live or sparse_rw_img_direct_live across unrelated compute
+    * streams. */
+   const bool opt_att_ro =
+      !strictly_ro && opt_single_va_sparse && app_usage != 0 &&
+      (app_usage & ~(strictly_ro_usage | opt_sparse_att_usage)) == 0;
+   const VkImageUsageFlags lazy_allowed_usage =
+      strictly_ro_usage | VK_IMAGE_USAGE_STORAGE_BIT |
+      (opt_single_va_sparse ? opt_sparse_att_usage : 0);
    const bool lazy_storage_ro =
-      !strictly_ro &&
-      hk_image_flags_single_va_sparse(dev, pCreateInfo->flags) &&
-      app_usage != 0 &&
-      (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                     VK_IMAGE_USAGE_SAMPLED_BIT |
-                     VK_IMAGE_USAGE_STORAGE_BIT)) == 0;
+      !strictly_ro && !opt_att_ro && single_va_sparse && app_usage != 0 &&
+      (app_usage & ~lazy_allowed_usage) == 0;
    image->sparse_lazy_storage_ro = lazy_storage_ro;
    __atomic_store_n(&image->sparse_ro_only,
-                    (strictly_ro || lazy_storage_ro) ? 1u : 0u,
+                    (strictly_ro || opt_att_ro || lazy_storage_ro) ? 1u : 0u,
                     __ATOMIC_RELAXED);
 
    const VkImageSwapchainCreateInfoKHR *swapchain_create =

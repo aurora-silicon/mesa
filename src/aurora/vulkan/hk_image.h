@@ -157,21 +157,27 @@ struct hk_image {
     * internally for meta operations). */
    bool app_attachment;
 
-   /* Atomic 0/1: 1 while this sparse image is tracked as read-only for
-    * shader/attachment/host writes. Starts at 1 when the application's image
-    * and stencil usages are a non-empty subset of
-    * TRANSFER_SRC | TRANSFER_DST | SAMPLED (before hk_image_init() augments
-    * vk.usage with internal meta bits), OR when sparse_lazy_storage_ro is true
-    * (single-VA sparse image adding only STORAGE_BIT, until the first
-    * application VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor is written).
-    * While 1, TRANSFER_DST commands explicitly flush to memory
+   /* Atomic 0/1: 1 while this sparse image is CDM-storage-clean (no shader or
+    * host writes). Starts at 1 when the application's image and stencil usages
+    * are a non-empty subset of TRANSFER_SRC | TRANSFER_DST | SAMPLED (before
+    * hk_image_init() augments vk.usage with internal meta bits), OR on a
+    * VK_IMAGE_TILING_OPTIMAL single-VA sparse image adding only VDM attachment
+    * usages (COLOR_ATTACHMENT | DEPTH_STENCIL_ATTACHMENT | INPUT_ATTACHMENT |
+    * TRANSIENT_ATTACHMENT | ATTACHMENT_FEEDBACK_LOOP, where FS2CS, deferred
+    * clears, and EOT folds all reject sparse images), OR when
+    * sparse_lazy_storage_ro is true (single-VA sparse image adding STORAGE_BIT
+    * until the first application VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor
+    * or capture/replay STORAGE_BIT image view is created). While 1,
+    * TRANSFER_DST commands explicitly flush to memory
     * (hk_cmd_finish_sparse_ro_xfer_write()). */
    uint32_t sparse_ro_only;
 
    /* True when this single-VA sparse image requested STORAGE_BIT alongside
-    * TRANSFER_SRC | TRANSFER_DST | SAMPLED (no attachment or host-transfer
-    * usage) and starts in sparse_ro_only == 1 until the first application
-    * VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor promotes its bound tiles via
+    * TRANSFER_SRC | TRANSFER_DST | SAMPLED (plus VDM attachment usages on
+    * VK_IMAGE_TILING_OPTIMAL images, and no host-transfer usage) and starts in
+    * sparse_ro_only == 1 until the first application
+    * VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor (or capture/replay
+    * STORAGE_BIT image view) promotes its bound tiles via
     * hk_sparse_alias_promote_image_rw(). */
    bool sparse_lazy_storage_ro;
 

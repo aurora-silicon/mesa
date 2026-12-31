@@ -288,8 +288,9 @@ struct hk_device {
     * (non-sparse) buffer or image. Atomic. The memory of a heap that a buffer
     * covers from end to end and that also backs sparse image tiles is the
     * common case. sparse_rw_img_direct_live counts pages some sparse image may
-    * write from a shader or as an attachment, sparse_ro_img_direct_live pages
-    * whose sparse images are all sparse_ro_only, which only transfers write.
+    * write from a shader (STORAGE_IMAGE) or host, sparse_ro_img_direct_live
+    * pages whose sparse images are all sparse_ro_only (CDM-storage-clean:
+    * written only by VDM attachments or self-flushing transfers).
     *
     * An optimal sparse image and a direct resource never interpret the memory
     * consistently, so no read through one address may return what was written
@@ -1186,6 +1187,16 @@ hk_cdm_sparse_direct_active(const struct hk_device *dev)
    return dev->host_alias.dynamic &&
           (p_atomic_read(&dev->sparse_rw_img_direct_live) |
            p_atomic_read(&dev->sparse_ro_img_direct_live)) != 0;
+}
+
+/* Whether any CDM-storage-writable optimal sparse image shares a page with a
+ * direct resource (excluding read-only and render/transfer-only optimal sparse
+ * images with zero STORAGE_IMAGE writers). */
+static inline bool
+hk_cdm_sparse_rw_direct_active(const struct hk_device *dev)
+{
+   return dev->host_alias.dynamic &&
+          p_atomic_read(&dev->sparse_rw_img_direct_live) != 0;
 }
 
 /* On AGX2 (M1/M2), CDM barrier records upgrade to the full word (0xfffff)
