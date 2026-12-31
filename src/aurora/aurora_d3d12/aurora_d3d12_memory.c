@@ -227,9 +227,11 @@ calc_shared_linear_pitch(const D3D12DDIARG_CREATERESOURCE_0003 *d,
       return 0u;
    uint64_t bpp = aurora_d3d12_format_block_bytes(d->Format);
    if (bpp == 0u)
-      bpp = 4u;
+      return 0u;
+   if (d->Width > (UINT32_MAX - 127u) / bpp)
+      return 0u;
    uint64_t row_bytes = d->Width * bpp;
-   if (row_bytes == 0u || row_bytes > UINT32_MAX - 127u)
+   if (row_bytes == 0u)
       return 0u;
    /* AGX linear texture strides must be 16-byte aligned (ail_initialize_linear).
     * Keep tight row_bytes whenever 16-byte aligned (e.g. 3024*4 = 12096 on
@@ -894,6 +896,267 @@ init_state_is_readback_safe(uint32_t st, bool is_barrier_layout)
           st == (uint32_t)D3D12DDI_RESOURCE_STATE_COMMON;
 }
 
+static bool
+pe_rva_to_file_offset(const IMAGE_SECTION_HEADER *secs, uint16_t num_secs,
+                      uint32_t rva, uint64_t file_size, uint64_t *out_off)
+{
+   for (uint16_t i = 0; i < num_secs; i++) {
+      uint32_t va = secs[i].VirtualAddress;
+      uint32_t span = secs[i].Misc.VirtualSize > secs[i].SizeOfRawData
+                         ? secs[i].Misc.VirtualSize
+                         : secs[i].SizeOfRawData;
+      if (rva >= va && (uint64_t)(rva - va) < (uint64_t)span) {
+         uint64_t delta = (uint64_t)(rva - va);
+         if (delta >= secs[i].SizeOfRawData)
+            return false;
+         uint64_t off = (uint64_t)secs[i].PointerToRawData + delta;
+         if (off >= file_size)
+            return false;
+         *out_off = off;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Inspect a sibling AuroraD3D11*.dll PE export table without loading it into
+ * the process. Returns: 1 = linear shared, 0 = tiled shared, -1 = not found. */
+static int
+probe_pe_d3d11_shared_layout(const wchar_t *path)
+{
+   HANDLE hf = CreateFileW(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (hf == INVALID_HANDLE_VALUE)
+      return -1;
+
+   LARGE_INTEGER fsz;
+   if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < (LONGLONG)sizeof(IMAGE_DOS_HEADER)) {
+      CloseHandle(hf);
+      return -1;
+   }
+   uint64_t file_size = (uint64_t)fsz.QuadPart;
+   HANDLE hm = CreateFileMappingW(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+   CloseHandle(hf);
+   if (!hm)
+      return -1;
+
+   const uint8_t *base = (const uint8_t *)MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+   CloseHandle(hm);
+   if (!base)
+      return -1;
+
+   int result = 0; /* Found DLL, assume legacy tiled unless linear export present */
+   MEMORY_BASIC_INFORMATION mbi;
+   if (!VirtualQuery(base, &mbi, sizeof(mbi)) ||
+       mbi.RegionSize < sizeof(IMAGE_DOS_HEADER))
+      goto out;
+   if ((uint64_t)mbi.RegionSize < file_size)
+      file_size = (uint64_t)mbi.RegionSize;
+   const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+       (uint64_t)dos->e_lfanew + 24u > file_size)
+      goto out;
+
+   const uint8_t *nt = base + (uint64_t)dos->e_lfanew;
+   uint32_t sig = 0;
+   memcpy(&sig, nt, sizeof(sig));
+   if (sig != IMAGE_NT_SIGNATURE)
+      goto out;
+
+   const IMAGE_FILE_HEADER *fh = (const IMAGE_FILE_HEADER *)(nt + 4u);
+   uint64_t opt_off = (uint64_t)dos->e_lfanew + 4u + sizeof(IMAGE_FILE_HEADER);
+   uint64_t sec_off = opt_off + fh->SizeOfOptionalHeader;
+   if (sec_off + (uint64_t)fh->NumberOfSections * sizeof(IMAGE_SECTION_HEADER) > file_size ||
+       fh->SizeOfOptionalHeader < 2u)
+      goto out;
+
+   uint16_t opt_magic = 0;
+   memcpy(&opt_magic, base + opt_off, sizeof(opt_magic));
+   uint32_t export_rva = 0;
+   if (opt_magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+       fh->SizeOfOptionalHeader >= sizeof(IMAGE_OPTIONAL_HEADER64)) {
+      const IMAGE_OPTIONAL_HEADER64 *oh =
+         (const IMAGE_OPTIONAL_HEADER64 *)(base + opt_off);
+      if (oh->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT)
+         export_rva = oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+   } else if (opt_magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+              fh->SizeOfOptionalHeader >= sizeof(IMAGE_OPTIONAL_HEADER32)) {
+      const IMAGE_OPTIONAL_HEADER32 *oh =
+         (const IMAGE_OPTIONAL_HEADER32 *)(base + opt_off);
+      if (oh->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT)
+         export_rva = oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+   }
+   if (export_rva == 0u)
+      goto out;
+
+   const IMAGE_SECTION_HEADER *secs =
+      (const IMAGE_SECTION_HEADER *)(base + sec_off);
+   uint64_t exp_off = 0;
+   if (!pe_rva_to_file_offset(secs, fh->NumberOfSections, export_rva,
+                              file_size, &exp_off) ||
+       exp_off + sizeof(IMAGE_EXPORT_DIRECTORY) > file_size)
+      goto out;
+
+   const IMAGE_EXPORT_DIRECTORY *ed =
+      (const IMAGE_EXPORT_DIRECTORY *)(base + exp_off);
+   uint64_t names_off = 0;
+   if (ed->NumberOfNames == 0u ||
+       !pe_rva_to_file_offset(secs, fh->NumberOfSections, ed->AddressOfNames,
+                              file_size, &names_off) ||
+       names_off + (uint64_t)ed->NumberOfNames * sizeof(uint32_t) > file_size)
+      goto out;
+
+   const uint32_t *name_rvas = (const uint32_t *)(base + names_off);
+   bool has_linear = false;
+   bool has_tiled = false;
+   for (uint32_t i = 0; i < ed->NumberOfNames; i++) {
+      uint64_t n_off = 0;
+      if (!pe_rva_to_file_offset(secs, fh->NumberOfSections, name_rvas[i],
+                                 file_size, &n_off))
+         continue;
+      size_t max_len = (size_t)(file_size - n_off);
+      const char *name = (const char *)(base + n_off);
+      if (max_len >= sizeof("AuroraD3D11SupportsTiledShared") &&
+          memcmp(name, "AuroraD3D11SupportsTiledShared",
+                 sizeof("AuroraD3D11SupportsTiledShared")) == 0) {
+         has_tiled = true;
+         break;
+      }
+      if (max_len >= sizeof("AuroraD3D11IsLinearShared") &&
+          memcmp(name, "AuroraD3D11IsLinearShared",
+                 sizeof("AuroraD3D11IsLinearShared")) == 0) {
+         has_linear = true;
+      }
+   }
+   result = (!has_tiled && has_linear) ? 1 : 0;
+
+out:
+   UnmapViewOfFile(base);
+   return result;
+}
+
+/* Match wsi_win32_d3d11_is_linear_shared(): detect whether the paired D3D11
+ * UMD used by DWM/compositor opens composed shared 2D textures linearly (Mesa
+ * AuroraD3D11, exporting AuroraD3D11IsLinearShared) or plain tiled (legacy
+ * Glass Triton). Pure D3D12 apps do not load AuroraD3D11 in-process, so fall
+ * back to inspecting the sibling DLL in our own DriverStore directory. */
+static bool
+aurora_d3d12_d3d11_is_linear_shared(void)
+{
+   static int cached = -1;
+   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+   if (v >= 0)
+      return v != 0;
+
+   const char *env = getenv("MESA_VK_WSI_D3D11_LINEAR_SHARED");
+   if (env && env[0]) {
+      bool ov = !(env[0] == '0' && env[1] == '\0');
+      __atomic_store_n(&cached, ov ? 1 : 0, __ATOMIC_RELEASE);
+      return ov;
+   }
+
+   bool linear = false;
+   bool decided = false;
+
+   if (GetModuleHandleA("dxvk_d3d11.dll") != NULL) {
+      decided = true;
+      linear = false;
+   }
+
+   if (!decided) {
+      static const char *const kLoadedMods[] = {
+         "AuroraD3D11Triton_arm64.dll",
+         "AuroraD3D11Triton_ec.dll",
+         "AuroraD3D11Triton_x86.dll",
+         "AuroraD3D11Triton.dll",
+         "AuroraD3D11_arm64.dll",
+         "AuroraD3D11_ec.dll",
+         "AuroraD3D11_x86.dll",
+         "AuroraD3D11.dll",
+      };
+      typedef BOOL (WINAPI *PFN_AuroraD3D11Bool)(void);
+      for (unsigned i = 0; i < ARRAY_SIZE(kLoadedMods); i++) {
+         HMODULE mod = NULL;
+         if (!GetModuleHandleExA(0, kLoadedMods[i], &mod) || !mod)
+            continue;
+         PFN_AuroraD3D11Bool tiled_fn =
+            (PFN_AuroraD3D11Bool)GetProcAddress(mod, "AuroraD3D11SupportsTiledShared");
+         if (tiled_fn && tiled_fn()) {
+            linear = false;
+            decided = true;
+            FreeLibrary(mod);
+            break;
+         }
+         PFN_AuroraD3D11Bool lin_fn =
+            (PFN_AuroraD3D11Bool)GetProcAddress(mod, "AuroraD3D11IsLinearShared");
+         if (lin_fn) {
+            linear = (lin_fn() != FALSE);
+            decided = true;
+            FreeLibrary(mod);
+            break;
+         }
+         FreeLibrary(mod);
+         /* Legacy Triton module loaded without AuroraD3D11IsLinearShared. */
+         if (strncmp(kLoadedMods[i], "AuroraD3D11Triton", 17) == 0) {
+            linear = false;
+            decided = true;
+            break;
+         }
+      }
+   }
+
+   if (!decided) {
+      HMODULE self = NULL;
+      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             (LPCWSTR)&aurora_d3d12_d3d11_is_linear_shared,
+                             &self) && self) {
+         wchar_t dir[MAX_PATH];
+         DWORD n = GetModuleFileNameW(self, dir, MAX_PATH);
+         if (n > 0 && n < MAX_PATH) {
+            wchar_t *slash = wcsrchr(dir, L'\\');
+            if (!slash)
+               slash = wcsrchr(dir, L'/');
+            if (slash) {
+               slash[1] = L'\0';
+               static const wchar_t *const kSiblings[] = {
+                  L"AuroraD3D11Triton_arm64.dll",
+                  L"AuroraD3D11Triton_ec.dll",
+                  L"AuroraD3D11Triton_x86.dll",
+                  L"AuroraD3D11Triton.dll",
+                  L"AuroraD3D11_arm64.dll",
+                  L"AuroraD3D11_ec.dll",
+                  L"AuroraD3D11_x86.dll",
+                  L"AuroraD3D11.dll",
+               };
+               for (unsigned i = 0; i < ARRAY_SIZE(kSiblings); i++) {
+                  wchar_t full[MAX_PATH];
+                  if (wcslen(dir) + wcslen(kSiblings[i]) + 1u >= MAX_PATH)
+                     continue;
+                  wcscpy(full, dir);
+                  wcscat(full, kSiblings[i]);
+                  int pr = probe_pe_d3d11_shared_layout(full);
+                  if (pr >= 0) {
+                     linear = (pr != 0);
+                     decided = true;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /* Default to linear when no legacy Triton DLL was found, matching Mesa's
+    * native AuroraD3D11 and AuroraD3D12 OpenHeapAndResource_0003. */
+   if (!decided)
+      linear = true;
+
+   __atomic_store_n(&cached, linear ? 1 : 0, __ATOMIC_RELEASE);
+   return linear;
+}
+
 static HRESULT
 aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
                                 struct aurora_d3d12_heap *heap,
@@ -976,15 +1239,15 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       kmd_flags |= AGXW_ALLOC_EXPLICIT_CPU_SYNC;
    bool is_shareable = (kmd_flags & AGXW_ALLOC_SHAREABLE) != 0;
 
-   /* Match AuroraD3D11Triton (tritonOpenResourceNow) and AuroraD3D12
-    * OpenResource: only allocations tagged AGXW_ALLOC_PRIMARY |
-    * AGXW_ALLOC_DIRECT_SCANOUT use linear layout (TRITON_D3D11_MISC_LINEAR_EXPORT).
-    * Composed non-BGRA or padded swapchain buffers stay ordinary SHAREABLE
-    * allocations without PRIMARY/DIRECT_SCANOUT, so DWM opens them as plain
-    * tiled (VK_IMAGE_TILING_OPTIMAL) via CreateTexture2DFromD3DKMTAllocation.
-    * Creating them linear with a smaller linear byte_size than the tiled
-    * VkMemoryRequirements caused dwm.exe to fail OpenResource (0x8898008d)
-    * and crash-loop on every R8G8B8A8_UNORM D3D12 swapchain. */
+   /* Match the paired D3D11 UMD used by DWM/compositor:
+    * - Mesa's native AuroraD3D11 (AuroraD3D11IsLinearShared) and AuroraD3D12
+    *   OpenHeapAndResource_0003 open ALL composed shared 2D swapchain textures
+    *   LINEAR with pitch aurora_agxw_alloc_pitch_bpp() (setting PITCH_ALIGN128
+    *   when tight row_bytes is not 16-byte aligned).
+    * - Legacy Glass Triton (tritonOpenResourceNow) opens composed SHAREABLE
+    *   non-PRIMARY surfaces plain tiled (VK_IMAGE_TILING_OPTIMAL) and only
+    *   opens PRIMARY | DIRECT_SCANOUT surfaces linearly. */
+   const bool linear_shared = aurora_d3d12_d3d11_is_linear_shared();
    bool linear_primary = false;
    uint32_t primary_row_bytes = 0u;
    if (want_primary && rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
@@ -995,22 +1258,18 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
           rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
       bool need_align128 = false;
       uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
-      if (row_bytes == 0u) {
-         uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
-         if (bpp == 0u)
-            bpp = 4u;
-         uint64_t rb = rdesc->Width * bpp;
-         if ((rb & 15u) != 0u) {
-            need_align128 = true;
-            rb = align_up_u64(rb, 128u);
-         }
-         row_bytes = (uint32_t)rb;
-      }
       uint32_t mips = rdesc->MipLevels ? rdesc->MipLevels : 1u;
       uint32_t layers = rdesc->DepthOrArraySize ? rdesc->DepthOrArraySize : 1u;
       uint32_t samples = rdesc->SampleDesc.Count ? rdesc->SampleDesc.Count : 1u;
+      bool linear_shared_fmt_ok =
+         !aurora_d3d12_format_is_compressed(rdesc->Format) &&
+         !aurora_d3d12_format_is_depth_stencil(rdesc->Format) &&
+         !(rdesc->Flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL) &&
+         aurora_d3d12_format_plane_count(rdesc->Format) == 1u &&
+         aurora_d3d12_dxgi_to_vk_format(rdesc->Format) != VK_FORMAT_UNDEFINED;
       bool direct_scanout = bgra_primary && gpu_only && !need_align128 &&
-                            mips == 1u && layers == 1u && samples <= 1u;
+                            mips == 1u && layers == 1u && samples <= 1u &&
+                            row_bytes > 0u && rdesc->Height > 0u;
       if (direct_scanout) {
          linear_primary = true;
          primary_row_bytes = row_bytes;
@@ -1018,6 +1277,12 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
          kmd_flags |= AGXW_ALLOC_PRIMARY |
                       AGXW_ALLOC_DIRECT_SCANOUT |
                       AGXW_ALLOC_NO_CPU_MAP;
+      } else if (linear_shared && mips == 1u && layers == 1u && samples <= 1u &&
+                 linear_shared_fmt_ok && row_bytes > 0u && rdesc->Height > 0u) {
+         linear_primary = true;
+         primary_row_bytes = row_bytes;
+         if (need_align128)
+            kmd_flags |= AGXW_ALLOC_PITCH_ALIGN128;
       }
    }
 
@@ -1040,7 +1305,9 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
    heap->size = byte_size;
    if (linear_primary) {
       heap->is_primary = true;
-      byte_size = align_up_u64((uint64_t)primary_row_bytes * rdesc->Height, 65536u);
+      uint64_t linear_sz = align_up_u64((uint64_t)primary_row_bytes * rdesc->Height, 65536u);
+      if (linear_sz > byte_size)
+         byte_size = linear_sz;
       heap->size = byte_size;
       heap->linear_row_pitch = primary_row_bytes;
    } else if ((kmd_flags & AGXW_ALLOC_SHAREABLE) && rdesc &&
@@ -1121,26 +1388,29 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       HRESULT hr = dev->rt_callbacks.pfnAllocateCb(dev->rt_device, &a12);
       if (FAILED(hr) && (kmd_flags & AGXW_ALLOC_DIRECT_SCANOUT)) {
          /* If KMD rejects DIRECT_SCANOUT (e.g. primary pool exhausted or legacy
-          * profile), retry as a composed SHAREABLE plain-tiled allocation so
-          * DWM opens it with matching tiled layout and memory size. */
+          * profile), retry as a composed SHAREABLE allocation whose layout
+          * matches the paired D3D11 compositor (linear for Mesa AuroraD3D11,
+          * plain tiled for legacy Glass Triton). */
          aurora_d3d12_log("p12UM DIRECT_SCANOUT AllocateCb hr=0x%08x size=%llu; retrying composed",
                           (unsigned)hr, (unsigned long long)byte_size);
          kmd_flags &= ~(uint32_t)(AGXW_ALLOC_PRIMARY |
                                   AGXW_ALLOC_DIRECT_SCANOUT |
                                   AGXW_ALLOC_NO_CPU_MAP);
-         heap->is_primary = false;
-         heap->linear_row_pitch = 0u;
-         if (rdesc) {
-            uint64_t tiled_sz = 0;
-            calc_resource_layout(dev, rdesc, false, true, false,
-                                 num_castable, castable,
-                                 &tiled_sz, NULL, NULL, NULL);
-            tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
-            if (tiled_sz > byte_size)
-               byte_size = tiled_sz;
+         if (!linear_shared) {
+            heap->is_primary = false;
+            heap->linear_row_pitch = 0u;
+            if (rdesc) {
+               uint64_t tiled_sz = 0;
+               calc_resource_layout(dev, rdesc, false, true, false,
+                                    num_castable, castable,
+                                    &tiled_sz, NULL, NULL, NULL);
+               tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
+               if (tiled_sz > byte_size)
+                  byte_size = tiled_sz;
+            }
+            heap->size = byte_size;
+            ap.size = byte_size;
          }
-         heap->size = byte_size;
-         ap.size = byte_size;
          ap.flags = kmd_flags;
          heap->kmd_flags = kmd_flags;
          ai.Flags = D3D12DDI_ALLOCATION_INFO_FLAGS_0022_NONE;
@@ -1190,19 +1460,21 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
          kmd_flags &= ~(uint32_t)(AGXW_ALLOC_PRIMARY |
                                   AGXW_ALLOC_DIRECT_SCANOUT |
                                   AGXW_ALLOC_NO_CPU_MAP);
-         heap->is_primary = false;
-         heap->linear_row_pitch = 0u;
-         if (rdesc) {
-            uint64_t tiled_sz = 0;
-            calc_resource_layout(dev, rdesc, false, true, false,
-                                 num_castable, castable,
-                                 &tiled_sz, NULL, NULL, NULL);
-            tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
-            if (tiled_sz > byte_size)
-               byte_size = tiled_sz;
+         if (!linear_shared) {
+            heap->is_primary = false;
+            heap->linear_row_pitch = 0u;
+            if (rdesc) {
+               uint64_t tiled_sz = 0;
+               calc_resource_layout(dev, rdesc, false, true, false,
+                                    num_castable, castable,
+                                    &tiled_sz, NULL, NULL, NULL);
+               tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
+               if (tiled_sz > byte_size)
+                  byte_size = tiled_sz;
+            }
+            heap->size = byte_size;
+            ap.size = byte_size;
          }
-         heap->size = byte_size;
-         ap.size = byte_size;
          ap.flags = kmd_flags;
          heap->kmd_flags = kmd_flags;
          ai2.Flags.Primary = 0;

@@ -14798,7 +14798,7 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info,
                       info->regionCount != 1)) ||
        !hk_buffer_has_one_address(src_buffer) ||
        !hk_buffer_has_one_address(dst_buffer) ||
-       !dst_buffer->primary_private ||
+       (dev->dev.primary_write_contract && !dst_buffer->primary_private) ||
        !hk_copy_regions_alloc(cmd))
       return false;
 
