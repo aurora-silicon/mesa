@@ -1433,6 +1433,59 @@ main(void)
       CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
    }
 
+   /* Read-only depth/stencil attachments (proven unwritten by the stream via
+    * prev->depth.read_only / prev->stencil.read_only) do not break
+    * layout_proof for writable color attachments in COLOR_ATTACHMENT_OPTIMAL,
+    * while non-read-only depth or GENERAL color still drops layout_proof. */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {.extent = {3840, 2160}},
+         .layer_count = 1,
+         .color_count = 1,
+         .samples = 1,
+         .whole_attachments = true,
+         .zls_precise = true,
+         .width = 3840,
+         .height = 2160,
+         .color[0] = {
+            .iview = (const void *)0x1000,
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .samples = 1,
+         },
+         .depth = {
+            .iview = (const void *)0x2000,
+            .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+            .samples = 1,
+            .read_only = true,
+         },
+      };
+      struct hk_pass_merge_pass_desc next = prev;
+      bool lp = false;
+      CHECK(hk_pass_merge_ordered_subset_refusal(AGX_CHIP_G17P, &prev, &next,
+                                                 true, true, false, &lp) == NULL);
+      CHECK(lp);
+
+      /* If depth was NOT proven read-only, layout_proof drops and bound
+       * descriptors are refused. */
+      prev.depth.read_only = false;
+      lp = true;
+      CHECK(hk_pass_merge_ordered_subset_refusal(AGX_CHIP_G17P, &prev, &next,
+                                                 true, true, false, &lp) != NULL);
+      CHECK(!lp);
+
+      /* Even with read-only depth, GENERAL color drops layout_proof. */
+      prev.depth.read_only = true;
+      prev.color[0].layout = next.color[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      lp = true;
+      CHECK(hk_pass_merge_ordered_subset_refusal(AGX_CHIP_G17P, &prev, &next,
+                                                 true, true, false, &lp) != NULL);
+      CHECK(!lp);
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }

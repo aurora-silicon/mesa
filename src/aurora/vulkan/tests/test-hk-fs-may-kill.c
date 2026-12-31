@@ -4771,7 +4771,33 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       d.bias = -2;
       CHECK(hk_cover_evaluate(&d) != NULL);
       list.restart = true;
-      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
+      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) == NULL);
+      CHECK(hk_cover_evaluate(&d) == NULL);
+      /* An actual default restart cut index in the IB fails evaluate with "restart". */
+      if (i) {
+         uint32_t bad32[7];
+         memcpy(bad32, i32, sizeof(i32));
+         bad32[3] = UINT32_MAX;
+         memcpy(slab.indices, bad32, sizeof(bad32));
+      } else {
+         uint16_t bad16[7];
+         memcpy(bad16, i16, sizeof(i16));
+         bad16[3] = UINT16_MAX;
+         memcpy(slab.indices, bad16, sizeof(bad16));
+      }
+      CHECK(hk_cover_evaluate(&d) != NULL);
+      /* Custom VK_EXT_primitive_restart_index is honoured too. */
+      memcpy(slab.indices, i ? (void *)i32 : (void *)i16,
+             i ? sizeof(i32) : sizeof(i16));
+      dyn->ia.primitive_restart_enable = true;
+      dyn->ia.primitive_restart_index = 99;
+      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) == NULL);
+      CHECK(hk_cover_evaluate(&d) == NULL);
+      dyn->ia.primitive_restart_index = 2;
+      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) == NULL);
+      CHECK(hk_cover_evaluate(&d) != NULL);
+      dyn->ia.primitive_restart_enable = false;
+      dyn->ia.primitive_restart_index = 0;
       list.restart = false;
       list.start++;
       CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
@@ -4779,25 +4805,61 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    gfx->vb[0].range++;
    CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    gfx->vb[0].range--;
-   const VkFormat formats[] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
-                               VK_FORMAT_R16G16B16A16_SNORM};
+   const VkFormat formats[] = {
+      VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+      VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16_SNORM,
+      VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16B16A16_UNORM,
+   };
    for (unsigned k = 0; k < ARRAY_SIZE(formats); ++k) {
       vi.attributes[0].format = formats[k];
-      dyn->vi_binding_strides[0] = k ? 8 : 4;
+      const bool is_unorm = formats[k] == VK_FORMAT_R16G16_UNORM ||
+                            formats[k] == VK_FORMAT_R16G16B16A16_UNORM;
+      const bool is_snorm = formats[k] == VK_FORMAT_R16G16_SNORM ||
+                            formats[k] == VK_FORMAT_R16G16B16A16_SNORM;
+      const bool is_2comp_16 = formats[k] == VK_FORMAT_R16G16_SFLOAT ||
+                               formats[k] == VK_FORMAT_R16G16_SNORM ||
+                               formats[k] == VK_FORMAT_R16G16_UNORM;
+      dyn->vi_binding_strides[0] = is_2comp_16 ? 4 : 8;
       for (unsigned i = 0; i < 4; ++i) {
          uint8_t *out = (uint8_t *)vertices + i * dyn->vi_binding_strides[0];
          uint16_t xy[] = {i & 1 ? 0x3c00 : 0xbc00, i & 2 ? 0x3c00 : 0xbc00};
          int16_t sn[] = {i & 1 ? 32767 : -32768, i & 2 ? 32767 : -32767, 0, 32767};
-         if (!k)
+         uint16_t un[] = {i & 1 ? 65535 : 0, i & 2 ? 65535 : 0, 0, 65535};
+         if (formats[k] == VK_FORMAT_R16G16_SFLOAT)
             memcpy(out, xy, 4);
-         else if (k == 1)
+         else if (formats[k] == VK_FORMAT_R32G32_SFLOAT)
             memcpy(out, clip_quad[i], 8);
+         else if (is_snorm)
+            memcpy(out, sn, is_2comp_16 ? 4 : 8);
          else
-            memcpy(out, sn, 8);
+            memcpy(out, un, is_2comp_16 ? 4 : 8);
       }
-      CHECK(!hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      struct hk_vs_position fmt_p = p;
+      if (is_unorm) {
+         /* Map [0, 1] -> [-1, 1] via 2*x - 1 so UNORM endpoints cover NDC. */
+         fmt_p = (struct hk_vs_position){
+            .attrib = 0,
+            .components = 2,
+            .program = {
+               .words = 2,
+               .word = {fui(2.0f), fui(-1.0f)},
+               .count = 2,
+               .ops = {
+                  {.op = HK_POS_FMA, .a = 0, .b = 4, .c = 5},
+                  {.op = HK_POS_FMA, .a = 1, .b = 4, .c = 5},
+               },
+               .output = {HK_POS_FIRST_OP, HK_POS_FIRST_OP + 1, 2, 3},
+            },
+         };
+      }
+      CHECK(!hk_cover_record(cmd, &d, &fmt_p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
       CHECK(!hk_cover_evaluate(&d));
-      memset(vertices, 0, 2 * (k == 1 ? 2 : 1));
+      if (is_unorm) {
+         uint16_t mid = 32768;
+         memcpy(vertices, &mid, 2);
+      } else {
+         memset(vertices, 0, 2 * (formats[k] == VK_FORMAT_R32G32_SFLOAT ? 2 : 1));
+      }
       CHECK(hk_cover_evaluate(&d));
    }
    memcpy(vertices, clip_quad, sizeof(clip_quad));

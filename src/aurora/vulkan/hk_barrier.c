@@ -1403,3 +1403,74 @@ hk_dependency_exposes_render_stores(const VkDependencyInfo *dep,
       *stores |= HK_RENDER_STORES_AVAILABLE;
    return exposed;
 }
+
+bool
+hk_barrier_in_pass_can_defer(const VkDependencyInfo *info, uint32_t reasons,
+                             bool allow_pre_gfx_shader, bool *att_available_out)
+{
+   if (att_available_out)
+      *att_available_out = false;
+   if (!info || info->pNext != NULL || !reasons)
+      return false;
+   if (info->memoryBarrierCount == 0 || !info->pMemoryBarriers ||
+       info->bufferMemoryBarrierCount != 0 ||
+       info->imageMemoryBarrierCount != 0)
+      return false;
+
+   const VkDependencyFlags allowed_dep_flags =
+      VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT |
+      VK_DEPENDENCY_VIEW_LOCAL_BIT;
+   if (info->dependencyFlags & ~allowed_dep_flags)
+      return false;
+
+   uint32_t allowed_reasons =
+      (1u << HK_BARRIER_SPLIT_GLOBAL) | (1u << HK_BARRIER_SPLIT_TEXTURE) |
+      (1u << HK_BARRIER_SPLIT_VERTEX) |
+      (1u << HK_BARRIER_SPLIT_COMPUTE_TRANSFER) |
+      (1u << HK_BARRIER_SPLIT_SIDE_STREAM);
+   if (allow_pre_gfx_shader)
+      allowed_reasons |= (1u << HK_BARRIER_SPLIT_SHADER);
+   if (reasons & ~allowed_reasons)
+      return false;
+
+   /* Allow graphics stages plus ALL_GRAPHICS / ALL_COMMANDS / TOP / BOTTOM,
+    * while rejecting any explicit compute, transfer, host, ray-tracing, or
+    * unknown stage bit. */
+   const VkPipelineStageFlags2 allowed_raw_stages =
+      vertex_stages | framebuffer_stages |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+   const VkAccessFlags2 disallowed_access =
+      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+   const VkAccessFlags2 known_access =
+      read_access | attachment_writes | shader_writes |
+      VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_HOST_WRITE_BIT;
+
+   bool att_available = false;
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (b->pNext != NULL)
+         return false;
+      if ((b->srcStageMask | b->dstStageMask) & ~allowed_raw_stages)
+         return false;
+      if ((b->srcAccessMask | b->dstAccessMask) & ~known_access)
+         return false;
+      if ((b->srcAccessMask | b->dstAccessMask) & disallowed_access)
+         return false;
+
+      if ((b->srcAccessMask &
+           (attachment_writes | VK_ACCESS_2_MEMORY_WRITE_BIT)) ||
+          (b->dstAccessMask & image_access))
+         att_available = true;
+   }
+
+   if (att_available_out)
+      *att_available_out = att_available;
+   return true;
+}

@@ -5335,6 +5335,168 @@ hk_split_pass_at_barrier(struct hk_cmd_buffer *cmd, uint32_t reasons)
       cmd->render_pack.head_split = true;
 }
 
+void
+hk_materialize_deferred_in_pass_split(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (!render->deferred_barrier_split)
+      return;
+   const uint32_t reasons = render->deferred_barrier_reasons;
+   render->deferred_barrier_split = false;
+   render->deferred_barrier_desc_dirty = false;
+   render->deferred_barrier_reasons = 0;
+   hk_split_pass_at_barrier(cmd, reasons);
+   hk_sync_pass_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
+}
+
+static bool
+hk_try_defer_in_pass_barrier(struct hk_cmd_buffer *cmd,
+                             const VkDependencyInfo *info, uint32_t reasons)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (!dev || !hk_pass_merge_supported(dev->dev.chip) || !cs ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->in_meta)
+      return false;
+   if (render->flags &
+       (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
+      return false;
+   if (render->deferred_color_mask != 0 || render->barrier_shader_writes ||
+       render->barrier_storage_images || cs->m5_shader_writes_memory ||
+       cmd->state.m5_g17p_storage_merged ||
+       agx_tilebuffer_spills(&render->tilebuffer))
+      return false;
+   if (cmd->current_cs.post_gfx != NULL ||
+       cmd->state.oq_pending_render != NULL ||
+       cmd->state.gfx.occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
+       cmd->state.gfx.occlusion.active_count != 0 ||
+       cmd->state.gfx.occlusion.pending_pool != NULL ||
+       cmd->state.conditional.active)
+      return false;
+
+   const struct hk_cs *pre = cmd->current_cs.pre_gfx;
+   if (pre && (pre->query_access || hk_cs_has_query_access(pre) ||
+               pre->query_reset_pending || pre->oq_pending_count ||
+               pre->oq_stamps.size || pre->imm_writes.size))
+      return false;
+
+   bool att_available = false;
+   if (!hk_barrier_in_pass_can_defer(info, reasons, pre != NULL,
+                                     &att_available))
+      return false;
+
+   const uint64_t alias_gen =
+      __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+   bool layout_proof = hk_pass_merge_layout_proof_supported(dev->dev.chip) &&
+                       !render->m5_attachments_reach_memory &&
+                       !render->m5_attachments_alias_image &&
+                       !cs->m5_att_descriptor_reachable;
+
+   uint64_t bloom = 0;
+   const struct vk_image *imgs[HK_MAX_RTS + 2] = {0};
+   uint8_t img_count = 0;
+   bool any_writable = false;
+
+   const struct hk_attachment *attachments[HK_MAX_RTS + 2];
+   unsigned count = 0;
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      attachments[count++] = &render->color_att[i];
+   attachments[count++] = &render->depth_att;
+   attachments[count++] = &render->stencil_att;
+
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_attachment *att = attachments[i];
+      if (!att->iview || !att->iview->vk.image)
+         continue;
+      const bool is_color = i < render->color_att_count;
+      const bool is_depth = i == render->color_att_count;
+      const VkImageAspectFlags aspect =
+         is_color   ? VK_IMAGE_ASPECT_COLOR_BIT
+         : is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                    : VK_IMAGE_ASPECT_STENCIL_BIT;
+      bool may_write = hk_barrier_attachment_may_write(
+         att->layout, aspect,
+         att->clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : att->load_op,
+         att->resolve_mode);
+      if (is_depth)
+         may_write |= cs->m5_depth_may_write ||
+                      att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      else if (!is_color)
+         may_write |= cs->m5_stencil_may_write ||
+                      att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      if (!may_write)
+         continue;
+
+      any_writable = true;
+      const struct vk_image *image = att->iview->vk.image;
+      if (hk_barrier_image_may_alias(image->create_flags, image->tiling,
+                                     image->external_handle_types) ||
+          (att->flags &
+           VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR) ||
+          att->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+         return false;
+
+      if (is_color) {
+         if (!hk_pass_merge_layout_excludes_descriptors(att->layout))
+            layout_proof = false;
+      } else if (is_depth) {
+         if (!hk_pass_merge_depth_excludes_descriptors(att->layout))
+            layout_proof = false;
+      } else {
+         if (!hk_pass_merge_stencil_excludes_descriptors(att->layout))
+            layout_proof = false;
+      }
+
+      const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
+      if (!hk_img->va_bind_tracked ||
+          (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
+         bloom = UINT64_MAX;
+      } else if (bloom != UINT64_MAX) {
+         bloom |= hk_image_att_bloom_cmd(cmd, image);
+      }
+
+      bool seen = false;
+      for (uint8_t k = 0; k < img_count; ++k) {
+         if (imgs[k] == image) {
+            seen = true;
+            break;
+         }
+      }
+      if (!seen) {
+         if (img_count < ARRAY_SIZE(render->deferred_barrier_att_imgs))
+            imgs[img_count++] = image;
+         else
+            bloom = UINT64_MAX;
+      }
+   }
+   if (any_writable && bloom == 0)
+      bloom = UINT64_MAX;
+
+   hk_tess_batch_flush(cmd);
+
+   if (render->deferred_barrier_split) {
+      render->deferred_barrier_reasons |= reasons;
+      render->deferred_barrier_att_available |= att_available;
+      render->deferred_barrier_layout_proof &= layout_proof;
+   } else {
+      render->deferred_barrier_split = true;
+      render->deferred_barrier_reasons = reasons;
+      render->deferred_barrier_att_available = att_available;
+      render->deferred_barrier_layout_proof = layout_proof;
+   }
+   render->deferred_barrier_desc_dirty = true;
+   render->deferred_barrier_att_bloom = bloom;
+   render->deferred_barrier_alias_gen = alias_gen;
+   render->deferred_barrier_att_img_count = img_count;
+   if (img_count) {
+      memcpy(render->deferred_barrier_att_imgs, imgs,
+             img_count * sizeof(imgs[0]));
+   }
+   hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
+   return true;
+}
+
 /* Host availability, non-attachment alias visibility, and overlapping alias
  * transitions must observe or precede deferred clears in recorded order.
  * An in-pass barrier that exposes a deferred clear to non-attachment stages
@@ -5385,7 +5547,17 @@ hk_pipeline_barrier_in_pass(struct hk_cmd_buffer *cmd,
    const uint32_t reasons =
       hk_classify_pass_barrier(cmd, info, &used_local_read);
    if (reasons) {
-      hk_split_pass_at_barrier(cmd, reasons);
+      if (!hk_try_defer_in_pass_barrier(cmd, info, reasons)) {
+         struct hk_rendering_state *render = &cmd->state.gfx.render;
+         uint32_t all_reasons = reasons;
+         if (unlikely(render->deferred_barrier_split)) {
+            all_reasons |= render->deferred_barrier_reasons;
+            render->deferred_barrier_split = false;
+            render->deferred_barrier_desc_dirty = false;
+            render->deferred_barrier_reasons = 0;
+         }
+         hk_split_pass_at_barrier(cmd, all_reasons);
+      }
    } else {
       if (cmd->current_cs.gfx)
          cmd->state.barrier_stats.kept++;
@@ -8106,9 +8278,12 @@ hk_push_descriptor_set(struct hk_cmd_buffer *cmd,
 {
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
 
-   if (desc == &cmd->state.gfx.descriptors)
+   if (desc == &cmd->state.gfx.descriptors) {
+      if (unlikely(cmd->state.gfx.render.deferred_barrier_split))
+         cmd->state.gfx.render.deferred_barrier_desc_dirty = true;
       hk_m5_note_push_writes(cmd, info->descriptorWriteCount,
                              info->pDescriptorWrites);
+   }
 
    struct hk_push_descriptor_set *push_set =
       hk_cmd_push_descriptors(cmd, desc, info->set);
@@ -8246,9 +8421,12 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
    struct hk_descriptor_set_layout *set_layout = vk_to_hk_descriptor_set_layout(
       pipeline_layout->set_layouts[pPushDescriptorSetWithTemplateInfo->set]);
 
-   if (desc == &cmd->state.gfx.descriptors)
+   if (desc == &cmd->state.gfx.descriptors) {
+      if (unlikely(cmd->state.gfx.render.deferred_barrier_split))
+         cmd->state.gfx.render.deferred_barrier_desc_dirty = true;
       hk_m5_note_push_template(cmd, template,
                                pPushDescriptorSetWithTemplateInfo->pData);
+   }
 
    if (!hk_push_descriptor_set_update_template(
           push_set, set_layout, template,

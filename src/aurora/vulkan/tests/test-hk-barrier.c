@@ -3405,6 +3405,163 @@ test_coherent_xfer_allow_vis_only(void)
          0);
 }
 
+static void
+test_in_pass_barrier_can_defer(void)
+{
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   const VkImage att = (VkImage)(uintptr_t)0x1111;
+   struct hk_barrier_state st = {
+      .color_attachment_count = 1,
+      .attachment_count = 1,
+      .attachments = &att,
+   };
+
+   uint32_t reasons = hk_barrier_classify(&dep, &st);
+   bool att_avail = false;
+   check("in-pass defer: global COLOR->FS SHADER_READ classifies nonzero",
+         reasons != 0, 1);
+   check("in-pass defer: global COLOR->FS SHADER_READ defers",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, &att_avail) &&
+            att_avail,
+         1);
+
+   /* DXVK ALL_COMMANDS -> ALL_COMMANDS with MEMORY_WRITE -> SHADER_READ. */
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   reasons = hk_barrier_classify(&dep, &st);
+   att_avail = false;
+   check("in-pass defer: ALL_COMMANDS MEMORY_WRITE->SHADER_READ defers",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, &att_avail) &&
+            att_avail,
+         1);
+
+   /* Existing read-only pre_gfx sets SHADER+SIDE_STREAM; defers only when
+    * allow_pre_gfx_shader is true (never when caller reports real shader writes). */
+   st.pre_graphics = true;
+   reasons = hk_barrier_classify(&dep, &st);
+   check("in-pass defer: pre_gfx SHADER reason rejected without allow_pre_gfx_shader",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, &att_avail), 0);
+   check("in-pass defer: pre_gfx SHADER reason admitted with allow_pre_gfx_shader",
+         hk_barrier_in_pass_can_defer(&dep, reasons, true, &att_avail) &&
+            att_avail,
+         1);
+   st.pre_graphics = false;
+
+   /* Pure execution barrier with no attachment writes or image reads sets
+    * att_available = false while still deferring. */
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   mb.srcAccessMask = 0;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT;
+   reasons = hk_barrier_classify(&dep, &st);
+   att_avail = true;
+   check("in-pass defer: exec/UBO barrier defers with att_available=false",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, &att_avail) &&
+            !att_avail,
+         1);
+
+   /* Negative fail-closed cases. */
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   reasons = hk_barrier_classify(&dep, &st);
+
+   check("in-pass defer: zero reasons rejected",
+         hk_barrier_in_pass_can_defer(&dep, 0, false, NULL), 0);
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = mb.srcStageMask,
+      .srcAccessMask = mb.srcAccessMask,
+      .dstStageMask = mb.dstStageMask,
+      .dstAccessMask = mb.dstAccessMask,
+      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = att,
+   };
+   dep.imageMemoryBarrierCount = 1;
+   dep.pImageMemoryBarriers = &ib;
+   check("in-pass defer: image barrier rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   dep.imageMemoryBarrierCount = 0;
+   dep.pImageMemoryBarriers = NULL;
+
+   VkBufferMemoryBarrier2 bb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = mb.srcStageMask,
+      .srcAccessMask = mb.srcAccessMask,
+      .dstStageMask = mb.dstStageMask,
+      .dstAccessMask = mb.dstAccessMask,
+      .size = VK_WHOLE_SIZE,
+   };
+   dep.bufferMemoryBarrierCount = 1;
+   dep.pBufferMemoryBarriers = &bb;
+   check("in-pass defer: buffer barrier rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   dep.bufferMemoryBarrierCount = 0;
+   dep.pBufferMemoryBarriers = NULL;
+
+   dep.dependencyFlags = VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT;
+   check("in-pass defer: FEEDBACK_LOOP dependencyFlag rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   dep.dependencyFlags = 0;
+
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   check("in-pass defer: explicit COMPUTE_SHADER stage rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+   check("in-pass defer: explicit COPY stage rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+   check("in-pass defer: explicit HOST stage rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+   mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   check("in-pass defer: TRANSFER_READ access rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   check("in-pass defer: HOST_READ access rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+
+   int dummy_pnext = 0;
+   mb.pNext = &dummy_pnext;
+   check("in-pass defer: barrier pNext rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   mb.pNext = NULL;
+   dep.pNext = &dummy_pnext;
+   check("in-pass defer: dep pNext rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
+   dep.pNext = NULL;
+
+   check("in-pass defer: LAYOUT reason rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons | (1u << HK_BARRIER_SPLIT_LAYOUT),
+                                      true, NULL),
+         0);
+   check("in-pass defer: UNKNOWN reason rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons | (1u << HK_BARRIER_SPLIT_UNKNOWN),
+                                      true, NULL),
+         0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3452,6 +3609,7 @@ main(int argc, char **argv)
    test_non_cdm_src_only_and_att_mem_write_barriers();
    test_coherent_xfer_allow_clean_images();
    test_coherent_xfer_allow_vis_only();
+   test_in_pass_barrier_can_defer();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

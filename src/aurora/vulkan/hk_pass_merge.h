@@ -648,6 +648,10 @@ struct hk_pass_merge_att_desc {
    uint8_t samples;
    bool feedback_loop;
    bool aliasable;
+   /* True only when the stream has never written this depth/stencil aspect
+    * (read-only layout, LOAD/NONE loadOp, no resolve, non-DONT_CARE storeOp,
+    * and no prior pass merged into the stream could write the aspect). */
+   bool read_only;
 };
 
 struct hk_pass_merge_pass_desc {
@@ -1341,10 +1345,10 @@ hk_pass_merge_resident_excludes_descriptors(
    if (!hk_pass_merge_layout_proof_supported(chip) ||
        prev->descriptor_reachable)
       return false;
-   if (prev->depth.iview &&
+   if (prev->depth.iview && !prev->depth.read_only &&
        !hk_pass_merge_depth_excludes_descriptors(prev->depth.layout))
       return false;
-   if (prev->stencil.iview &&
+   if (prev->stencil.iview && !prev->stencil.read_only &&
        !hk_pass_merge_stencil_excludes_descriptors(prev->stencil.layout))
       return false;
    for (uint32_t i = 0; i < prev->color_count; ++i) {

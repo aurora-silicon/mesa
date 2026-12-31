@@ -1992,6 +1992,21 @@ struct hk_rendering_state {
    /* May have written storage memory/XFB anywhere in this API pass, including
     * before a physical render split. Used only for conservative barriers. */
    bool barrier_shader_writes;
+   /* May have bound a shader using storage images anywhere in this API pass. */
+   bool barrier_storage_images;
+
+   /* Deferred mid-pass split for an in-pass global VkMemoryBarrier2
+    * (m>0, b=0, i=0): kept open until a subsequent draw actually poses a
+    * hazard against writable attachments or writes external memory. */
+   bool deferred_barrier_split;
+   bool deferred_barrier_desc_dirty;
+   bool deferred_barrier_att_available;
+   bool deferred_barrier_layout_proof;
+   uint32_t deferred_barrier_reasons;
+   uint64_t deferred_barrier_att_bloom;
+   uint64_t deferred_barrier_alias_gen;
+   const struct vk_image *deferred_barrier_att_imgs[HK_MAX_RTS + 2];
+   uint8_t deferred_barrier_att_img_count;
 
    VkRect2D area;
    uint32_t layer_count;
@@ -4145,6 +4160,8 @@ struct hk_cover_draw {
    uint32_t first, stride, offset, copy_count, first_instance;
    VkFormat format;
    bool negative_one_to_one, depth_clip_disabled;
+   bool restart_enable;
+   uint32_t restart_index;
    int32_t bias;
    uint8_t shape, required, count, index_size, width, components;
    uint8_t mask;
@@ -4841,6 +4858,11 @@ struct hk_cs {
    /* M5: a barrier between continued instances moved a resident attachment
     * (or an aliasing image) to a layout that descriptors may name. */
    bool m5_att_descriptor_reachable;
+   /* Cumulative across render pass instances merged into this stream: whether
+    * depth or stencil may have been written (used to omit strictly read-only
+    * depth/stencil attachments from layout_proof and ordered_att_bloom). */
+   bool m5_depth_may_write;
+   bool m5_stencil_may_write;
 #define HK_PASS_MERGE_BUF_READS_MAX 64u
 #define HK_PASS_MERGE_SEEN_SETS_SLOTS 64u
 #define HK_PASS_MERGE_SEEN_BUF      (1u << 0)
@@ -7885,6 +7907,8 @@ struct hk_cmd_buffer {
       struct hk_pass_merge_order saved_m5_order;
       bool saved_m5_layout_proof;
       bool saved_m5_att_descriptor_reachable;
+      bool saved_m5_depth_may_write;
+      bool saved_m5_stencil_may_write;
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
       uint8_t saved_m5_ordered_att_img_count;
@@ -12530,6 +12554,13 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
    if (cmd->used_gfx) {
       hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
       cmd->state.gfx.render.kept_local_read_barrier = false;
+      if (unlikely(cmd->state.gfx.render.deferred_barrier_split)) {
+         if (final_end && cs)
+            cmd->state.barrier_stats.kept++;
+         cmd->state.gfx.render.deferred_barrier_split = false;
+         cmd->state.gfx.render.deferred_barrier_desc_dirty = false;
+         cmd->state.gfx.render.deferred_barrier_reasons = 0;
+      }
       if (!final_end) {
          cmd->state.gfx.render.lazy_clears.count = 0;
          cmd->state.gfx.render.lazy_clear_pass_cs = NULL;
@@ -12641,6 +12672,7 @@ void hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
  * bookkeeping of the images graphics push descriptors reference. */
 void hk_m5_pass_merge_note_push(struct hk_cmd_buffer *cmd,
                                 struct hk_image_view *iview);
+void hk_materialize_deferred_in_pass_split(struct hk_cmd_buffer *cmd);
 /* On AGX3, mixing fragment IOTO SPECLM records with no_imageblock (0B) and
  * imageblock (8B+) inside one render command causes a tiler fault when a
  * colour-free pass is later merged with a colour-adding continuation.
@@ -12685,9 +12717,35 @@ hk_m5_descriptor_set_may_read_atts(const struct hk_descriptor_set *set,
    return false;
 }
 
+static inline bool
+hk_m5_push_set_may_read_atts(const struct hk_push_descriptor_set *push,
+                             const struct vk_image *const *att_imgs,
+                             uint8_t att_img_count, uint64_t att_bloom)
+{
+   if (!push)
+      return true;
+   if (att_bloom == UINT64_MAX || push->gfx_img_view_unsafe)
+      return true;
+   if ((push->gfx_img_view_bloom & att_bloom) == 0)
+      return false;
+   if (push->gfx_att_img_count > ARRAY_SIZE(push->gfx_att_imgs) ||
+       att_img_count > HK_M5_ORDERED_ATT_IMGS_MAX)
+      return true;
+   for (uint8_t i = 0; i < push->gfx_att_img_count; ++i) {
+      const struct vk_image *img = push->gfx_att_imgs[i];
+      for (uint8_t j = 0; j < att_img_count; ++j) {
+         if (img == att_imgs[j])
+            return true;
+      }
+   }
+   return false;
+}
+
 static inline void
 hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd)
 {
+   if (unlikely(cmd->state.gfx.render.deferred_barrier_split))
+      cmd->state.gfx.render.deferred_barrier_desc_dirty = true;
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (unlikely(cs && cs->m5_ordered_needs_att_split && !cs->m5_layout_proof))
       cmd->state.m5_ordered_split = true;
@@ -12697,6 +12755,8 @@ static inline void
 hk_m5_pass_merge_note_sets_bind(struct hk_cmd_buffer *cmd, uint32_t set_count,
                                 const VkDescriptorSet *sets)
 {
+   if (unlikely(cmd->state.gfx.render.deferred_barrier_split))
+      cmd->state.gfx.render.deferred_barrier_desc_dirty = true;
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (likely(!cs || !cs->m5_ordered_needs_att_split || cs->m5_layout_proof))
       return;

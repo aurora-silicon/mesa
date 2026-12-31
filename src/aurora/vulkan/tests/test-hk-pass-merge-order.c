@@ -764,6 +764,312 @@ test_barrier_layout_transition(enum agx_chip chip)
    }
 }
 
+static void
+test_read_only_depth_and_push_descriptors(enum agx_chip chip)
+{
+   /* Case 1 (NFS Heat 4K HDR + read-only z32f:L-): consecutive passes sharing
+    * a writable color attachment in COLOR_ATTACHMENT_OPTIMAL and a read-only
+    * depth attachment in DEPTH_STENCIL_READ_ONLY_OPTIMAL across DXVK's global
+    * m1:b0:i0 barrier merge even when z32f is actively bound in push
+    * descriptors (and even if color was pushed earlier in the CB before being
+    * overwritten in push[0]). */
+   {
+      struct fixture *f = fixture_create(
+         chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+      f->target.va_bind_tracked = true;
+      f->other.va_bind_tracked = true;
+      f->other.vk.format = VK_FORMAT_D32_SFLOAT;
+      f->other.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      f->other.vk.usage =
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      struct hk_image_view view_z = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &f->other.vk,
+            .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_D32_SFLOAT,
+            .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .level_count = 1,
+            .layer_count = 1,
+         },
+      };
+      VkRenderingAttachmentInfo z_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_z),
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+      f->info.pDepthAttachment = &z_att;
+      f->cmd.pass_merge.render.depth_att = (struct hk_attachment){
+         .iview = &view_z,
+         .vk_format = VK_FORMAT_D32_SFLOAT,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+
+      /* Simulate stale earlier-CB push of target + current push[0] holding z32f. */
+      hk_m5_pass_merge_note_push(&f->cmd, &f->view);
+      struct hk_push_descriptor_set push0 = {
+         .gfx_img_view_bloom = hk_sync_image_bloom(f->other.planes[0].addr),
+         .gfx_att_imgs = {&f->other.vk},
+         .gfx_att_img_count = 1,
+      };
+      f->cmd.state.gfx.descriptors.push[0] = &push0;
+      f->cmd.state.gfx.descriptors.push_active = BITFIELD_BIT(0);
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep);
+
+      CHECK(continues(f),
+            "chip %u, HDR COLOR_ATT + read-only z32f merges with z32f pushed",
+            chip);
+      CHECK(f->cs->m5_ordered && f->cs->m5_layout_proof,
+            "chip %u, read-only z32f preserves layout_proof", chip);
+
+      /* Pushing read-only z32f during continuation must NOT trigger split. */
+      f->cmd.state.m5_ordered_split = false;
+      hk_m5_pass_merge_note_push(&f->cmd, &view_z);
+      CHECK(!f->cmd.state.m5_ordered_split,
+            "chip %u, pushing read-only z32f does not split", chip);
+      if (f->cmd.m5_pushed_images)
+         _mesa_set_destroy(f->cmd.m5_pushed_images, NULL);
+      fixture_destroy(f);
+   }
+
+   /* Case 2: GENERAL color + read-only z32f merges when push[0] only reads
+    * z32f (disjoint from writable color), MUST refuse when push[0] reads color
+    * or is unsafe or when depth was writable (m5_depth_may_write / CLEAR). */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      struct fixture *f =
+         fixture_create(chip, VK_IMAGE_LAYOUT_GENERAL, false);
+      f->target.va_bind_tracked = true;
+      f->other.va_bind_tracked = true;
+      f->other.vk.format = VK_FORMAT_D32_SFLOAT;
+      f->other.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      f->other.vk.usage =
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      struct hk_image_view view_z = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &f->other.vk,
+            .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_D32_SFLOAT,
+            .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .level_count = 1,
+            .layer_count = 1,
+         },
+      };
+      VkRenderingAttachmentInfo z_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_z),
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+      f->info.pDepthAttachment = &z_att;
+      f->cmd.pass_merge.render.depth_att = (struct hk_attachment){
+         .iview = &view_z,
+         .vk_format = VK_FORMAT_D32_SFLOAT,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+
+      struct hk_push_descriptor_set push0 = {
+         .gfx_img_view_bloom = hk_sync_image_bloom(f->other.planes[0].addr),
+         .gfx_att_imgs = {&f->other.vk},
+         .gfx_att_img_count = 1,
+      };
+      if (mode == 1) {
+         /* Active push[0] references writable color target -> MUST refuse. */
+         push0.gfx_img_view_bloom |=
+            hk_sync_image_bloom(f->target.planes[0].addr);
+         push0.gfx_att_imgs[1] = &f->target.vk;
+         push0.gfx_att_img_count = 2;
+      } else if (mode == 2) {
+         /* Unsafe push descriptor -> MUST fail closed. */
+         push0.gfx_img_view_unsafe = true;
+      } else if (mode == 3) {
+         /* Earlier pass in stream wrote depth -> z32f is NOT read-only -> MUST refuse. */
+         f->cs->m5_depth_may_write = true;
+      } else if (mode == 4) {
+         /* Pass 1 cleared depth -> z32f is NOT read-only -> MUST refuse. */
+         f->cmd.pass_merge.render.depth_att.load_op =
+            VK_ATTACHMENT_LOAD_OP_CLEAR;
+      }
+      f->cmd.state.gfx.descriptors.push[0] = &push0;
+      f->cmd.state.gfx.descriptors.push_active = BITFIELD_BIT(0);
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep);
+
+      const bool merged = continues(f);
+      CHECK(merged == (mode == 0), "chip %u, GENERAL+RO_Z mode=%u merged=%u",
+            chip, mode, merged);
+      if (mode == 0 && merged) {
+         /* Pushing read-only z32f does NOT split; pushing writable color DOES split. */
+         f->cmd.state.m5_ordered_split = false;
+         hk_m5_pass_merge_note_push(&f->cmd, &view_z);
+         CHECK(!f->cmd.state.m5_ordered_split,
+               "chip %u, GENERAL+RO_Z pushing z32f does not split", chip);
+         hk_m5_pass_merge_note_push(&f->cmd, &f->view);
+         CHECK(f->cmd.state.m5_ordered_split,
+               "chip %u, GENERAL+RO_Z pushing color DOES split", chip);
+      }
+      if (f->cmd.m5_pushed_images)
+         _mesa_set_destroy(f->cmd.m5_pushed_images, NULL);
+      fixture_destroy(f);
+   }
+}
+
+static void
+test_deferred_in_pass_global_barrier(enum agx_chip chip)
+{
+   /* Verify in-pass global VkMemoryBarrier2 (m1:b0:i0) defers its split
+    * instead of immediately ending cmd->current_cs.gfx, keeps layout_proof
+    * and att_bloom accurately, splits on non-deferrable barriers / shader
+    * writes / aliasable attachments, and counts kept on clean end. */
+   for (unsigned general = 0; general <= 1; ++general) {
+      struct fixture *f = fixture_create(
+         chip,
+         general ? VK_IMAGE_LAYOUT_GENERAL
+                 : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         false);
+      f->target.va_bind_tracked = true;
+      f->other.va_bind_tracked = true;
+
+      /* Re-enter open render pass with active VDM cs. */
+      f->cmd.used_gfx = true;
+      f->cmd.sync.in_pass = true;
+      f->cmd.current_cs.gfx = f->cs;
+      f->cmd.state.gfx.render = f->cmd.pass_merge.render;
+      f->cmd.pass_merge.valid = false;
+      f->cs->uploaded_scissor = f->cs->uploaded_zbias = 1;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+
+      CHECK(f->cmd.current_cs.gfx == f->cs,
+            "chip %u, general=%u global barrier keeps open cs", chip, general);
+      CHECK(f->cmd.state.gfx.render.deferred_barrier_split,
+            "chip %u, general=%u arms deferred_barrier_split", chip, general);
+      CHECK(f->cmd.state.gfx.render.deferred_barrier_att_available,
+            "chip %u, general=%u sets att_available", chip, general);
+      CHECK(f->cmd.state.gfx.render.deferred_barrier_layout_proof == !general,
+            "chip %u, general=%u layout_proof=%u", chip, general,
+            f->cmd.state.gfx.render.deferred_barrier_layout_proof);
+      CHECK(f->cmd.state.gfx.render.deferred_barrier_att_img_count == 1 &&
+               f->cmd.state.gfx.render.deferred_barrier_att_imgs[0] ==
+                  &f->target.vk,
+            "chip %u, general=%u tracks writable target image", chip, general);
+      CHECK(f->cmd.state.barrier_stats.splits == 0,
+            "chip %u, general=%u zero splits before hazard", chip, general);
+
+      /* Descriptor set bind marks deferred_barrier_desc_dirty. */
+      f->cmd.state.gfx.render.deferred_barrier_desc_dirty = false;
+      hk_m5_pass_merge_note_set_bind(&f->cmd);
+      CHECK(f->cmd.state.gfx.render.deferred_barrier_desc_dirty,
+            "chip %u, general=%u set bind marks desc_dirty", chip, general);
+
+      /* Clean final end without hazard counts kept and clears deferred state. */
+      CHECK(hk_cmd_buffer_end_graphics_ex(&f->cmd, true),
+            "chip %u, general=%u final end returns true", chip, general);
+      CHECK(!f->cmd.state.gfx.render.deferred_barrier_split &&
+               f->cmd.state.barrier_stats.kept == 1 &&
+               f->cmd.state.barrier_stats.splits == 0,
+            "chip %u, general=%u clean end records kept=1 splits=0", chip,
+            general);
+      fixture_destroy(f);
+   }
+
+   /* Negative fail-closed: shader_writes or explicit image barrier splits
+    * immediately instead of deferring; materializing a deferred split closes
+    * cs and increments splits. */
+   for (unsigned neg = 0; neg < 3; ++neg) {
+      struct fixture *f = fixture_create(
+         chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+      f->target.va_bind_tracked = true;
+      f->cmd.used_gfx = true;
+      f->cmd.sync.in_pass = true;
+      f->cmd.current_cs.gfx = f->cs;
+      f->cmd.state.gfx.render = f->cmd.pass_merge.render;
+      f->cmd.pass_merge.valid = false;
+      f->cs->uploaded_scissor = f->cs->uploaded_zbias = 1;
+
+      if (neg == 0)
+         f->cmd.state.gfx.render.barrier_shader_writes = true;
+      else if (neg == 1)
+         f->target.vk.create_flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+
+      if (neg < 2) {
+         CHECK(f->cmd.current_cs.gfx == NULL &&
+                  !f->cmd.state.gfx.render.deferred_barrier_split &&
+                  f->cmd.state.barrier_stats.splits == 1,
+               "chip %u, neg=%u must split immediately", chip, neg);
+      } else {
+         /* Materializing after deferral splits cs cleanly and increments splits. */
+         CHECK(f->cmd.current_cs.gfx == f->cs &&
+                  f->cmd.state.gfx.render.deferred_barrier_split,
+               "chip %u, neg=2 defers first", chip);
+         hk_materialize_deferred_in_pass_split(&f->cmd);
+         CHECK(f->cmd.current_cs.gfx == NULL &&
+                  !f->cmd.state.gfx.render.deferred_barrier_split &&
+                  f->cmd.state.barrier_stats.splits == 1,
+               "chip %u, neg=2 materialize splits cs", chip);
+      }
+      fixture_destroy(f);
+   }
+}
+
 int
 main(void)
 {
@@ -786,6 +1092,8 @@ main(void)
       test_attachment_read(chips[c]);
       test_across_instance(chips[c]);
       test_barrier_layout_transition(chips[c]);
+      test_read_only_depth_and_push_descriptors(chips[c]);
+      test_deferred_in_pass_global_barrier(chips[c]);
    }
 
    printf("hk_pass_merge_order: %u checks, %u failed\n", checks, failures);

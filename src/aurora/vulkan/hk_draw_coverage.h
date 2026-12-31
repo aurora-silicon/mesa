@@ -2072,7 +2072,7 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyn->vi;
    if (agx_is_indirect(draw.b) || draw.b.count[1] != 1 ||
-       draw.restart || p->components < 2 || p->components > 4 ||
+       (!draw.indexed && draw.restart) || p->components < 2 || p->components > 4 ||
        !hk_cover_program_valid(&p->program, p->components) ||
        draw.b.count[0] != (shape == HK_VS_COVER_TRI3 ? 3 :
                            shape == HK_VS_COVER_QUAD6_LIST ? 6 : 4) ||
@@ -2088,9 +2088,12 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    case VK_FORMAT_R32G32_SFLOAT: n = 2; break;
    case VK_FORMAT_R32G32B32_SFLOAT: n = 3; break;
    case VK_FORMAT_R32G32B32A32_SFLOAT: n = 4; break;
-   case VK_FORMAT_R16G16_SFLOAT: n = 2; elem = 2; break;
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16G16_SNORM:
+   case VK_FORMAT_R16G16_UNORM: n = 2; elem = 2; break;
    case VK_FORMAT_R16G16B16A16_SFLOAT:
-   case VK_FORMAT_R16G16B16A16_SNORM: n = 4; elem = 2; break;
+   case VK_FORMAT_R16G16B16A16_SNORM:
+   case VK_FORMAT_R16G16B16A16_UNORM: n = 4; elem = 2; break;
    default: return "attr_fmt";
    }
    uint32_t stride = dyn->vi_binding_strides[a.binding];
@@ -2124,12 +2127,16 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    if (miss)
       goto done;
    if (draw.indexed) {
-      if (dyn->ia.primitive_restart_enable ||
-          (draw.index_size != AGX_INDEX_SIZE_U16 &&
-           draw.index_size != AGX_INDEX_SIZE_U32))
+      if (draw.index_size != AGX_INDEX_SIZE_U16 &&
+          draw.index_size != AGX_INDEX_SIZE_U32)
          return "vertex";
       d.index_size = agx_index_size_to_B(draw.index_size);
       d.bias = (int32_t)draw.index_bias;
+      d.restart_enable = draw.restart || dyn->ia.primitive_restart_enable;
+      d.restart_index =
+         dyn->ia.primitive_restart_enable
+            ? dyn->ia.primitive_restart_index
+            : agx_primitive_restart_index(draw.index_size);
       const uint64_t ib_lo = (uint64_t)d.first * d.index_size;
       const uint64_t ib_span = (uint64_t)d.count * d.index_size;
       if ((draw.index_buffer & (d.index_size - 1)) ||
@@ -2378,6 +2385,10 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
       for (unsigned i = 0; i < d->count; ++i) {
          uint32_t raw = 0;
          memcpy(&raw, ib + (size_t)i * d->index_size, d->index_size);
+         if (d->restart_enable && raw == d->restart_index) {
+            miss = "restart";
+            goto out;
+         }
          indices[i] = (int64_t)raw + d->bias;
       }
    } else {
@@ -2478,22 +2489,34 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
       }
 
       /* Vulkan fills absent Z/W with 0/1, including vec4 shader inputs
-       * backed by two-component formats. Only admit exact SNORM endpoints. */
+       * backed by two-component formats. Only admit exact SNORM/UNORM
+       * endpoints. */
       reg[2] = 0;
       reg[3] = 1;
       if (d->format == VK_FORMAT_R16G16_SFLOAT ||
           d->format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-          d->format == VK_FORMAT_R16G16B16A16_SNORM) {
+          d->format == VK_FORMAT_R16G16_SNORM ||
+          d->format == VK_FORMAT_R16G16B16A16_SNORM ||
+          d->format == VK_FORMAT_R16G16_UNORM ||
+          d->format == VK_FORMAT_R16G16B16A16_UNORM) {
          for (unsigned j = 0; j < d->components; ++j) {
             uint16_t bits;
             memcpy(&bits, vb + off + 2 * j, 2);
-            if (d->format == VK_FORMAT_R16G16B16A16_SNORM) {
+            if (d->format == VK_FORMAT_R16G16_SNORM ||
+                d->format == VK_FORMAT_R16G16B16A16_SNORM) {
                int16_t v = bits;
                if (v && v > -32767 && v < 32767) {
                   miss = "attr_snorm";
                   goto out;
                }
                reg[j] = v < 0 ? -1 : v > 0;
+            } else if (d->format == VK_FORMAT_R16G16_UNORM ||
+                       d->format == VK_FORMAT_R16G16B16A16_UNORM) {
+               if (bits && bits != 0xffff) {
+                  miss = "attr_unorm";
+                  goto out;
+               }
+               reg[j] = bits ? 1.0f : 0.0f;
             } else {
                if ((bits & 0x7fff) && (bits & 0x7fff) < 0x400) {
                   miss = "attr_denorm";

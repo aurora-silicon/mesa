@@ -404,3 +404,16 @@ bool hk_barrier_attachment_may_write(VkImageLayout layout,
                                      VkImageAspectFlags aspect,
                                      VkAttachmentLoadOp load_op,
                                      VkResolveModeFlagBits resolve_mode);
+
+/* Whether an in-pass global VkMemoryBarrier2 (m>0, b=0, i=0) that
+ * hk_barrier_classify_ex() flagged with nonzero `reasons` can defer its
+ * physical render pass split until the next draw, when the caller proves no
+ * prior shader memory writes / post_gfx / aliasable attachments exist.
+ * `allow_pre_gfx_shader` admits HK_BARRIER_SPLIT_SHADER only when it came from
+ * an existing read-only pre_gfx stream rather than user shader memory writes.
+ * `*att_available_out` is set true when the barrier may expose attachment
+ * writes to descriptor/image reads. */
+bool hk_barrier_in_pass_can_defer(const VkDependencyInfo *info,
+                                  uint32_t reasons,
+                                  bool allow_pre_gfx_shader,
+                                  bool *att_available_out);

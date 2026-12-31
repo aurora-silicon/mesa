@@ -18821,6 +18821,21 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
       return;
    }
 
+   if (cmd->current_cs.gfx) {
+      for (uint32_t i = 0; i < filtered_count; ++i) {
+         if (filtered[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
+            cmd->current_cs.gfx->m5_depth_may_write = true;
+         if (filtered[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
+            cmd->current_cs.gfx->m5_stencil_may_write = true;
+      }
+   }
+
+   if (unlikely(cmd->used_gfx &&
+                cmd->state.gfx.render.deferred_barrier_split &&
+                (!cmd->current_cs.gfx ||
+                 cmd->current_cs.gfx->stats.cmds == 0)))
+      hk_materialize_deferred_in_pass_split(cmd);
+
    if (hk_try_fold_clear_attachments(cmd, filtered_count, filtered, rectCount,
                                      pRects) ||
        hk_fs2cs_try_defer_clear(cmd, filtered_count, filtered, rectCount,
