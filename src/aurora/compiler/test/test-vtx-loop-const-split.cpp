@@ -784,4 +784,86 @@ TEST_F(VtxLoopConstSplit, SpillingLoopingVsConstSplitBeforeLoadSink)
    }
 }
 
+TEST_F(VtxLoopConstSplit, SinksMultiUseVec4LoadWithScalarizedConsumersIntoIf)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "vec4_lca_cone_sink");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *cond = nir_ine_imm(&b, lid, 0);
+
+   /* Keep entry-block peak pressure >= 96 halves across 16 live vec4 values so
+    * agx_nir_opt_sink_to_lca_split() activates. */
+   nir_def *live_vals[16];
+   for (unsigned i = 0; i < 16; ++i) {
+      live_vals[i] = nir_load_agx(
+         &b, 4, 32, base, nir_iadd_imm(&b, lid, i * 16),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE),
+         .format = PIPE_FORMAT_R32_UINT);
+   }
+
+   /* Candidate 1: vec4 load_agx feeding 4 scalar fadd ops all used only inside
+    * the `then` branch. Must sink together as one cone. */
+   nir_def *v_sink = nir_load_agx(
+      &b, 4, 32, base, nir_iadd_imm(&b, lid, 512),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_def *s_x = nir_fadd_imm(&b, nir_channel(&b, v_sink, 0), 1.0);
+   nir_def *s_y = nir_fadd_imm(&b, nir_channel(&b, v_sink, 1), 2.0);
+   nir_def *s_z = nir_fadd_imm(&b, nir_channel(&b, v_sink, 2), 3.0);
+   nir_def *s_w = nir_fadd_imm(&b, nir_channel(&b, v_sink, 3), 4.0);
+
+   /* Candidate 2: vec4 load_agx where 3 scalar consumers are used inside the
+    * `then` branch, but component .w is also used after the `if`. Must NOT
+    * sink the vec4 load into the `then` branch. */
+   nir_def *v_stay = nir_load_agx(
+      &b, 4, 32, base, nir_iadd_imm(&b, lid, 528),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_def *k_x = nir_fadd_imm(&b, nir_channel(&b, v_stay, 0), 5.0);
+   nir_def *k_y = nir_fadd_imm(&b, nir_channel(&b, v_stay, 1), 6.0);
+   nir_def *k_z = nir_fadd_imm(&b, nir_channel(&b, v_stay, 2), 7.0);
+   nir_def *k_w = nir_fadd_imm(&b, nir_channel(&b, v_stay, 3), 8.0);
+
+   nir_block *entry = nir_cursor_current_block(b.cursor);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, s_x, s_y), nir_fadd(&b, s_z, s_w));
+   sum = nir_fadd(&b, sum, nir_fadd(&b, nir_fadd(&b, k_x, k_y), k_z));
+   for (unsigned i = 0; i < 16; ++i)
+      sum = nir_fadd(&b, sum, nir_channel(&b, live_vals[i], i & 3));
+   nir_store_agx(&b, sum, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_pop_if(&b, nif);
+
+   nir_def *after = k_w;
+   for (unsigned i = 0; i < 16; ++i)
+      after = nir_fadd(&b, after, nir_channel(&b, live_vals[i], (i + 1) & 3));
+   nir_store_agx(&b, after, base, nir_imm_int(&b, 4),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before vec4 cone sink");
+   const unsigned entry_loads_before =
+      count_block_intrinsics(entry, nir_intrinsic_load_agx);
+   ASSERT_EQ(entry_loads_before, 18u);
+
+   EXPECT_TRUE(agx_nir_opt_sink_to_lca_split(
+      b.shader, AGX_ISA_ENCODING_AGX3C, /*sink_loads=*/true,
+      /*split_loop_consts=*/false));
+   nir_validate_shader(b.shader, "after vec4 cone sink");
+
+   /* Exactly v_sink moved into the `then` branch; v_stay and live_vals stay in
+    * entry. */
+   EXPECT_EQ(count_block_intrinsics(entry, nir_intrinsic_load_agx), 17u);
+   EXPECT_EQ(count_cf_intrinsics(&nif->cf_node, nir_intrinsic_load_agx), 1u);
+
+   ralloc_free(b.shader);
+}
+
 } /* namespace */

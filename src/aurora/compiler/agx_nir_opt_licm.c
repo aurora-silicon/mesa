@@ -9655,6 +9655,106 @@ collect_lca_cone_src(nir_src *src, void *data)
    return c->ok;
 }
 
+/* Pull multi-use sinkable producers in @c->src_block (such as a vector
+ * load_agx feeding scalarized ALU or bounds_agx consumers) into @c together
+ * with their sibling consumers in @c->src_block when every use of the producer
+ * and its siblings is dominated by @c->target_lca (or already in @c). Without
+ * this, each scalar consumer alone sees the vector producer as an external leaf
+ * with added_halves > saved_halves and refuses to sink. */
+static void
+expand_lca_cone_multi_use_leaves(struct sink_lca_cone *c)
+{
+   bool changed = true;
+   unsigned rounds = 0;
+   while (changed && c->ok && rounds < 4u) {
+      changed = false;
+      rounds++;
+      for (unsigned ei = 0; ei < c->ext_count && c->ok; ++ei) {
+         nir_def *leaf = c->ext_leaves[ei];
+         if (!leaf || leaf->index >= c->est->ssa_alloc ||
+             BITSET_TEST(c->blk_live_out, leaf->index))
+            continue;
+
+         nir_instr *li = nir_def_instr(leaf);
+         if (li->block != c->src_block || lca_cone_contains(c, li) ||
+             !sink_lca_instr_ok(li, c->src_block, c->target_lca, c->block_loop,
+                                c->block_last_se, c->side_effect_prefix,
+                                c->sink_loads, c->allow_div_const))
+            continue;
+
+         nir_instr *sibs[16];
+         unsigned nr_sibs = 0;
+         bool can_expand = true;
+         nir_foreach_use_including_if(u, leaf) {
+            if (!nir_src_is_if(u) && lca_cone_contains(c, nir_src_use_instr(u)))
+               continue;
+            if (nir_src_is_if(u)) {
+               nir_block *ub = src_use_block_for_dom(u);
+               if (nir_block_is_unreachable(ub) ||
+                   !nir_block_dominates(c->target_lca, ub)) {
+                  can_expand = false;
+                  break;
+               }
+               continue;
+            }
+            nir_instr *ui = nir_src_use_instr(u);
+            if (ui->block == c->src_block) {
+               if (ui->type == nir_instr_type_phi) {
+                  can_expand = false;
+                  break;
+               }
+               bool seen = false;
+               for (unsigned si = 0; si < nr_sibs; ++si) {
+                  if (sibs[si] == ui) {
+                     seen = true;
+                     break;
+                  }
+               }
+               if (seen)
+                  continue;
+               nir_def *udef = nir_instr_def(ui);
+               if (!udef || nr_sibs >= ARRAY_SIZE(sibs) ||
+                   !sink_lca_instr_ok(ui, c->src_block, c->target_lca,
+                                      c->block_loop, c->block_last_se,
+                                      c->side_effect_prefix, c->sink_loads,
+                                      c->allow_div_const) ||
+                   !lca_all_uses_in_cone_or_dom(udef, c)) {
+                  can_expand = false;
+                  break;
+               }
+               sibs[nr_sibs++] = ui;
+            } else {
+               nir_block *ub = src_use_block_for_dom(u);
+               if (nir_block_is_unreachable(ub) ||
+                   !nir_block_dominates(c->target_lca, ub)) {
+                  can_expand = false;
+                  break;
+               }
+            }
+         }
+         if (!can_expand || c->count + 1u + nr_sibs > SINK_LCA_MAX_CONE)
+            continue;
+
+         struct sink_lca_cone saved = *c;
+         c->ext_leaves[ei] = c->ext_leaves[--c->ext_count];
+         c->instrs[c->count++] = li;
+         for (unsigned si = 0; si < nr_sibs; ++si)
+            c->instrs[c->count++] = sibs[si];
+
+         nir_foreach_src(li, collect_lca_cone_src, c);
+         for (unsigned si = 0; si < nr_sibs && c->ok; ++si)
+            nir_foreach_src(sibs[si], collect_lca_cone_src, c);
+
+         if (!c->ok) {
+            *c = saved;
+            continue;
+         }
+         changed = true;
+         break;
+      }
+   }
+}
+
 static unsigned
 cf_list_max_peak(struct exec_list *list, const unsigned *block_peaks)
 {
@@ -10677,6 +10777,7 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                   nir_foreach_src(instr, collect_lca_cone_src, &cone);
                   if (!cone.ok)
                      continue;
+                  expand_lca_cone_multi_use_leaves(&cone);
 
                   if (blk->index == 0 &&
                       lca->cf_node.parent != blk->cf_node.parent) {
