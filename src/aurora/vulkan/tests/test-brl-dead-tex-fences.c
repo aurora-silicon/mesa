@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_device.h"
+#include "hk_native_descriptor.h"
 #include "hk_shader.h"
 #include "compiler/glsl_types.h"
 #include "nir_builder.h"
@@ -389,6 +390,371 @@ test_tail_fences_follow_stream_flush(void)
    }
 }
 
+static void
+emit_bindless_store(nir_builder *b, unsigned set, uint32_t off,
+                    enum gl_access_qualifier access,
+                    enum glsl_sampler_dim dim)
+{
+   nir_def *handle = nir_bindless_image_agx(b, nir_imm_int(b, off),
+                                            .desc_set = set);
+   nir_bindless_image_store(b, handle, nir_imm_ivec4(b, 0, 0, 0, 0),
+                            nir_imm_int(b, 0), nir_imm_ivec4(b, 1, 2, 3, 4),
+                            nir_imm_int(b, 0), .image_dim = dim,
+                            .format = PIPE_FORMAT_R32G32B32A32_UINT,
+                            .access = access, .src_type = nir_type_uint32);
+}
+
+static void
+emit_bindless_load(nir_builder *b, unsigned set, nir_def *off)
+{
+   nir_def *handle = nir_bindless_image_agx(b, off, .desc_set = set);
+   nir_def *v = nir_bindless_image_load(
+      b, 4, 32, handle, nir_imm_ivec4(b, 0, 0, 0, 0), nir_imm_int(b, 0),
+      nir_imm_int(b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+      .format = PIPE_FORMAT_R32G32B32A32_UINT, .dest_type = nir_type_uint32);
+   nir_store_global(b, v, nir_imm_int64(b, 0x8000), .align_mul = 16,
+                    .write_mask = 0xf);
+}
+
+static void
+emit_bindless_tex(nir_builder *b, unsigned set, nir_def *off, bool sampled_txl)
+{
+   nir_def *tex_h = nir_bindless_image_agx(b, off, .desc_set = set);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, sampled_txl ? 4 : 2);
+   tex->op = sampled_txl ? nir_texop_txl : nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = sampled_txl ? nir_type_float32 : nir_type_uint32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(
+      nir_tex_src_coord,
+      sampled_txl ? nir_imm_vec2(b, 0.5f, 0.5f) : nir_imm_ivec2(b, 0, 0));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+   if (sampled_txl) {
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      tex->src[3] = nir_tex_src_for_ssa(
+         nir_tex_src_sampler_handle,
+         nir_bindless_sampler_agx(b, nir_imm_int(b, 0),
+                                  nir_imm_intN_t(b, 0, 16), .desc_set = set));
+   }
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   nir_store_global(b, &tex->def, nir_imm_int64(b, 0x8040), .align_mul = 16,
+                    .write_mask = 0xf);
+}
+
+static void
+test_restrict_disjoint_pbe_fences_pruned(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   const struct hk_storage_image_descriptor_layout native =
+      hk_storage_image_descriptor_layout(
+         agx_chip_descriptor_generation(dev.dev.chip));
+   const enum gl_access_qualifier wo_restrict =
+      ACCESS_RESTRICT | ACCESS_NON_READABLE;
+
+   /* 8 disjoint writeonly restrict bindless image2D stores -> 0 fences. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "restrict-8-disjoint-stores");
+      for (unsigned i = 0; i < 8; ++i) {
+         emit_bindless_store(&b, 0, i * native.stride + native.pbe, wo_restrict,
+                             GLSL_SAMPLER_DIM_2D);
+         nir_fence_pbe_to_tex_agx(&b);
+      }
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after restrict-8-disjoint-stores");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* ACCESS_RESTRICT store followed only by non-aliasing buffer loads/stores/
+    * atomics, sampled txl, and shared-only barrier -> 0 fences. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "restrict-non-aliasing-buffers");
+      emit_bindless_store(&b, 0, native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_def *buf = nir_imm_int64(&b, 0x10000);
+      nir_def *v0 = nir_load_agx(&b, 1, 32, buf, nir_imm_int(&b, 0),
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *v1 = nir_load_constant_agx(&b, 1, 32, buf, nir_imm_int(&b, 4),
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_def *v2 = nir_load_global_constant(&b, 1, 32, buf, .align_mul = 4);
+      nir_def *v3 = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, v0, v1), nir_iadd(&b, v2, v3));
+      nir_store_agx(&b, sum, buf, nir_imm_int(&b, 8),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_global_atomic(&b, 32, buf, sum, .atomic_op = nir_atomic_op_iadd);
+      emit_bindless_tex(&b, 0, nir_imm_int(&b, 0), true);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after restrict-non-aliasing-buffers");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* ACCESS_RESTRICT store(slot 0) + bindless_image_load(slot 1) +
+    * txf(slot 1) + dynamic bindless_image_load in different desc_set -> 0. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "restrict-disjoint-reads");
+      emit_bindless_store(&b, 0, native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_load(&b, 0,
+                         nir_imm_int(&b, native.stride + native.texture));
+      emit_bindless_tex(&b, 0, nir_imm_int(&b, native.stride + native.texture),
+                        false);
+      nir_def *dyn_off = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                                .base = 0, .range = 4);
+      emit_bindless_load(&b, 1, dyn_off);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after restrict-disjoint-reads");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Coalesce 3 disjoint ACCESS_RESTRICT stores before reading all 3 -> 1 fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "restrict-coalesce-3");
+      for (unsigned i = 0; i < 3; ++i) {
+         emit_bindless_store(&b, 0, i * native.stride + native.pbe,
+                             ACCESS_RESTRICT, GLSL_SAMPLER_DIM_2D);
+         nir_fence_pbe_to_tex_agx(&b);
+      }
+      for (unsigned i = 0; i < 3; ++i)
+         emit_bindless_load(&b, 0,
+                            nir_imm_int(&b, i * native.stride + native.texture));
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after restrict-coalesce-3");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* store(A); F1; store(B); F2; load(A) -> exactly 1 fence survives between
+    * store(A) and load(A) (two fences never mutually cancel each other). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "restrict-no-mutual-cancel");
+      emit_bindless_store(&b, 0, 0 * native.stride + native.pbe,
+                          ACCESS_RESTRICT, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_store(&b, 0, 1 * native.stride + native.pbe,
+                          ACCESS_RESTRICT, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_load(&b, 0,
+                         nir_imm_int(&b, 0 * native.stride + native.texture));
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after restrict-no-mutual-cancel");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Loop coalescing: read A & B, then store A; F1; store B; F2 -> 1 fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "restrict-loop-coalesce");
+      nir_def *cond = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      nir_loop *loop = nir_push_loop(&b);
+      emit_bindless_load(&b, 0,
+                         nir_imm_int(&b, 0 * native.stride + native.texture));
+      emit_bindless_load(&b, 0,
+                         nir_imm_int(&b, 1 * native.stride + native.texture));
+      emit_bindless_store(&b, 0, 0 * native.stride + native.pbe,
+                          ACCESS_RESTRICT, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_store(&b, 0, 1 * native.stride + native.pbe,
+                          ACCESS_RESTRICT, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_break_if(&b, cond);
+      nir_pop_loop(&b, loop);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after restrict-loop-coalesce");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_pbe_fences_kept_when_aliasing_possible(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   const struct hk_storage_image_descriptor_layout native =
+      hk_storage_image_descriptor_layout(
+         agx_chip_descriptor_generation(dev.dev.chip));
+
+   /* Same-image ACCESS_RESTRICT store(pbe) -> bindless_image_load(tex) keeps fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "same-image-load-keeps");
+      emit_bindless_store(&b, 0, native.stride + native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_load(&b, 0,
+                         nir_imm_int(&b, native.stride + native.texture));
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Same-image ACCESS_RESTRICT store(pbe) -> txf(tex) keeps fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "same-image-txf-keeps");
+      emit_bindless_store(&b, 0, native.stride + native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_tex(&b, 0, nir_imm_int(&b, native.stride + native.texture),
+                        false);
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Non-ACCESS_RESTRICT store(slot 0) -> bindless_image_load(slot 1) keeps fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "non-restrict-alias-keeps");
+      emit_bindless_store(&b, 0, native.pbe, 0, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_load(&b, 0,
+                         nir_imm_int(&b, native.stride + native.texture));
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Non-ACCESS_RESTRICT store -> load_global_constant keeps fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "non-restrict-global-load-keeps");
+      emit_bindless_store(&b, 0, native.pbe, 0, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_def *v = nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0x1000),
+                                            .align_mul = 4);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x2000), .align_mul = 4,
+                       .write_mask = 1);
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Memory-path image alias (use_lowered_image_to_global) keeps fence before
+    * global load even with ACCESS_RESTRICT. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "lowered-global-image-keeps");
+      b.shader->info.use_lowered_image_to_global = true;
+      emit_bindless_store(&b, 0, native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_def *v = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000),
+                                   .align_mul = 4);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x2000), .align_mul = 4,
+                       .write_mask = 1);
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Raw texel-buffer read metadata bit keeps fence before global load. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "texel-buf-global-keeps");
+      BITSET_SET(b.shader->info.texture_buffers, 0);
+      emit_bindless_store(&b, 0, native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_def *v = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000),
+                                   .align_mul = 4);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x2000), .align_mul = 4,
+                       .write_mask = 1);
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Dynamic-offset bindless_image_load in SAME desc_set keeps fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "dynamic-same-set-keeps");
+      emit_bindless_store(&b, 0, native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_def *dyn_off = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                                .base = 0, .range = 4);
+      emit_bindless_load(&b, 0, dyn_off);
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Consecutive writeonly restrict stores to the SAME image keep intervening
+    * fence (AGX3B/AGX3C completion-slot WAW ordering) and drop trailing fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "same-image-waw-keeps");
+      const enum gl_access_qualifier wo_restrict =
+         ACCESS_RESTRICT | ACCESS_NON_READABLE;
+      emit_bindless_store(&b, 0, native.pbe, wo_restrict, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_bindless_store(&b, 0, native.pbe, wo_restrict, GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after same-image-waw-keeps");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* ACCESS_RESTRICT store -> image memory barrier keeps fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "restrict-image-barrier-keeps");
+      emit_bindless_store(&b, 0, native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_2D);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_image);
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Texel buffer store (GLSL_SAMPLER_DIM_BUF) stays conservative before global
+    * loads even with ACCESS_RESTRICT. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "texel-buf-store-keeps");
+      emit_bindless_store(&b, 0, native.pbe, ACCESS_RESTRICT,
+                          GLSL_SAMPLER_DIM_BUF);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_def *v = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000),
+                                   .align_mul = 4);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x2000), .align_mul = 4,
+                       .write_mask = 1);
+      CHECK(!run_pass(b.shader));
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -401,6 +767,8 @@ main(void)
    test_pbe_before_global_atomic_kept();
    test_live_consumers_and_barrier();
    test_interlock_callee_and_global_consumers();
+   test_restrict_disjoint_pbe_fences_pruned();
+   test_pbe_fences_kept_when_aliasing_possible();
    glsl_type_singleton_decref();
    printf("brl_dead_tex_fences: OK\n");
    return 0;
