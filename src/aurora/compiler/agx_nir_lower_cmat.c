@@ -2581,6 +2581,29 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
 
 
 static bool
+cmat_stride_equal(nir_scalar a, nir_scalar b)
+{
+   if (nir_scalar_equal(a, b))
+      return true;
+   return nir_scalar_is_const(a) && nir_scalar_is_const(b) &&
+          a.def->bit_size == b.def->bit_size &&
+          nir_scalar_as_uint(a) == nir_scalar_as_uint(b);
+}
+
+static bool
+cmat_shared_deref_may_alias(nir_deref_instr *p, const nir_variable *var)
+{
+   if (!p || !nir_deref_mode_may_be(p, nir_var_mem_shared))
+      return false;
+   nir_variable *v = nir_deref_instr_get_variable(p);
+   if (!v || v == var)
+      return true;
+   /* Per SPV_KHR_workgroup_memory_explicit_layout / GL_EXT_shared_memory_block,
+    * distinct shared interface-block variables alias each other. */
+   return glsl_type_is_interface(var->type) || glsl_type_is_interface(v->type);
+}
+
+static bool
 cmat_deref_is_shared_var(nir_deref_instr *deref, nir_variable **var_out)
 {
    if (!deref || !nir_deref_mode_is(deref, nir_var_mem_shared))
@@ -2601,65 +2624,38 @@ cmat_instr_may_access_shared(const nir_instr *instr, const nir_variable *var,
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    switch (intr->intrinsic) {
    case nir_intrinsic_cmat_load: {
-      nir_deref_instr *p = nir_src_as_deref(intr->src[1]);
-      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
-         nir_variable *v = nir_deref_instr_get_variable(p);
-         if (!v || v == var)
-            *may_read = true;
-      }
+      if (cmat_shared_deref_may_alias(nir_src_as_deref(intr->src[1]), var))
+         *may_read = true;
       return true;
    }
    case nir_intrinsic_cmat_store: {
-      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
-      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
-         nir_variable *v = nir_deref_instr_get_variable(p);
-         if (!v || v == var)
-            *may_write = true;
-      }
+      if (cmat_shared_deref_may_alias(nir_src_as_deref(intr->src[0]), var))
+         *may_write = true;
       return true;
    }
    case nir_intrinsic_load_deref: {
-      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
-      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
-         nir_variable *v = nir_deref_instr_get_variable(p);
-         if (!v || v == var)
-            *may_read = true;
-      }
+      if (cmat_shared_deref_may_alias(nir_src_as_deref(intr->src[0]), var))
+         *may_read = true;
       return true;
    }
    case nir_intrinsic_store_deref: {
-      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
-      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
-         nir_variable *v = nir_deref_instr_get_variable(p);
-         if (!v || v == var)
-            *may_write = true;
-      }
+      if (cmat_shared_deref_may_alias(nir_src_as_deref(intr->src[0]), var))
+         *may_write = true;
       return true;
    }
-   case nir_intrinsic_copy_deref: {
-      nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
-      nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
-      if (dst && nir_deref_mode_may_be(dst, nir_var_mem_shared)) {
-         nir_variable *v = nir_deref_instr_get_variable(dst);
-         if (!v || v == var)
-            *may_write = true;
-      }
-      if (src && nir_deref_mode_may_be(src, nir_var_mem_shared)) {
-         nir_variable *v = nir_deref_instr_get_variable(src);
-         if (!v || v == var)
-            *may_read = true;
-      }
+   case nir_intrinsic_copy_deref:
+   case nir_intrinsic_memcpy_deref: {
+      if (cmat_shared_deref_may_alias(nir_src_as_deref(intr->src[0]), var))
+         *may_write = true;
+      if (cmat_shared_deref_may_alias(nir_src_as_deref(intr->src[1]), var))
+         *may_read = true;
       return true;
    }
    case nir_intrinsic_deref_atomic:
    case nir_intrinsic_deref_atomic_swap: {
-      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
-      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
-         nir_variable *v = nir_deref_instr_get_variable(p);
-         if (!v || v == var) {
-            *may_read = true;
-            *may_write = true;
-         }
+      if (cmat_shared_deref_may_alias(nir_src_as_deref(intr->src[0]), var)) {
+         *may_read = true;
+         *may_write = true;
       }
       return true;
    }
@@ -2671,6 +2667,10 @@ cmat_instr_may_access_shared(const nir_instr *instr, const nir_variable *var,
       return true;
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
       *may_read = true;
       *may_write = true;
       return true;
@@ -2698,6 +2698,9 @@ cmat_instr_may_write_var(const nir_instr *instr, const nir_variable *var)
    switch (intr->intrinsic) {
    case nir_intrinsic_store_deref:
    case nir_intrinsic_copy_deref:
+   case nir_intrinsic_memcpy_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
    case nir_intrinsic_cmat_construct:
    case nir_intrinsic_cmat_load:
    case nir_intrinsic_cmat_muladd:
@@ -2771,11 +2774,26 @@ forward_shared_cmat_roundtrips(nir_shader *nir)
                continue;
 
             nir_scalar store_stride = nir_scalar_resolved(store->src[2].ssa, 0);
+            if (nir_scalar_is_const(store_stride)) {
+               if (!glsl_type_is_vector_or_scalar(store_ptr->type))
+                  continue;
+               const uint64_t ptr_elem_bytes =
+                  (uint64_t)glsl_get_vector_elements(store_ptr->type) *
+                  glsl_get_bit_size(store_ptr->type) / 8;
+               const uint64_t elem_bytes =
+                  glsl_base_type_bit_size(src_desc.element_type) / 8;
+               const uint64_t min_bytes = (uint64_t)src_desc.cols * elem_bytes;
+               if (ptr_elem_bytes == 0 ||
+                   nir_scalar_as_uint(store_stride) <
+                      (min_bytes + ptr_elem_bytes - 1) / ptr_elem_bytes)
+                  continue;
+            }
             enum glsl_matrix_layout store_layout =
                nir_intrinsic_matrix_layout(store);
 
-            /* Snapshot src_var into a fresh temp if src_var is modified before
-             * a matching load, or forward directly when src_var is untouched. */
+            /* Forward directly while src_var is untouched; stop forwarding
+             * once src_var is modified, while continuing to check whether
+             * store is overwritten before any other shared read. */
             bool src_clobbered = false;
             bool shared_read_other = false;
             bool overwritten_before_read = false;
@@ -2785,7 +2803,8 @@ forward_shared_cmat_roundtrips(nir_shader *nir)
                nir_instr *cur = next;
                next = nir_instr_next(cur);
 
-               if (cur->type == nir_instr_type_call) {
+               if (cur->type == nir_instr_type_call ||
+                   cur->type == nir_instr_type_cmat_call) {
                   shared_read_other = true;
                   break;
                }
@@ -2798,11 +2817,12 @@ forward_shared_cmat_roundtrips(nir_shader *nir)
                      nir_deref_instr *load_ptr = nir_src_as_deref(cand->src[1]);
                      nir_deref_instr *dst_deref = nir_src_as_deref(cand->src[0]);
                      if (load_ptr && dst_deref &&
+                         load_ptr->type == store_ptr->type &&
                          glsl_type_is_cmat(dst_deref->type) &&
                          (nir_compare_derefs(store_ptr, load_ptr) &
                           nir_derefs_equal_bit) &&
                          nir_intrinsic_matrix_layout(cand) == store_layout &&
-                         nir_scalar_equal(
+                         cmat_stride_equal(
                             store_stride,
                             nir_scalar_resolved(cand->src[2].ssa, 0))) {
                         struct glsl_cmat_description dst_desc =
@@ -2838,11 +2858,12 @@ forward_shared_cmat_roundtrips(nir_shader *nir)
                      nir_deref_instr *other_ptr = nir_src_as_deref(cand->src[0]);
                      nir_deref_instr *other_src = nir_src_as_deref(cand->src[1]);
                      if (!shared_read_other && other_ptr && other_src &&
+                         other_ptr->type == store_ptr->type &&
                          glsl_type_is_cmat(other_src->type) &&
                          (nir_compare_derefs(store_ptr, other_ptr) &
                           nir_derefs_equal_bit) &&
                          nir_intrinsic_matrix_layout(cand) == store_layout &&
-                         nir_scalar_equal(
+                         cmat_stride_equal(
                             store_stride,
                             nir_scalar_resolved(cand->src[2].ssa, 0))) {
                         struct glsl_cmat_description od =
