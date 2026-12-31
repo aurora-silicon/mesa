@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static unsigned checks, failures;
 
@@ -764,6 +765,142 @@ test_barrier_layout_transition(enum agx_chip chip)
    }
 }
 
+static struct hk_api_shader *
+dummy_stage_shader(mesa_shader_stage stage)
+{
+   struct hk_api_shader *s = calloc(1, hk_api_shader_size(stage, 0));
+   if (!s)
+      abort();
+   s->vk.stage = stage;
+   return s;
+}
+
+static void
+test_tess_ordered_draw_hazard(enum agx_chip chip)
+{
+   struct fixture *f = fixture_create(
+      chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+   f->cs->m5_ordered = true;
+   f->cs->m5_layout_proof = true;
+   f->cs->m5_att_descriptor_reachable = false;
+
+   struct hk_api_shader *vs = dummy_stage_shader(MESA_SHADER_VERTEX);
+   struct hk_api_shader *tcs = dummy_stage_shader(MESA_SHADER_TESS_CTRL);
+   struct hk_api_shader *tes = dummy_stage_shader(MESA_SHADER_TESS_EVAL);
+   struct hk_api_shader *fs = dummy_stage_shader(MESA_SHADER_FRAGMENT);
+   struct hk_api_shader *gs = dummy_stage_shader(MESA_SHADER_GEOMETRY);
+   struct hk_api_shader *ms = dummy_stage_shader(MESA_SHADER_MESH);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   gfx->shaders[MESA_SHADER_VERTEX] = vs;
+   gfx->shaders[MESA_SHADER_TESS_CTRL] = tcs;
+   gfx->shaders[MESA_SHADER_TESS_EVAL] = tes;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs;
+
+   /* 1. Positive: layout_proof=true, !att_descriptor_reachable, TCS samples an
+    * image (heightmap), zero memory writes -> stays inside ordered pass. */
+   tcs->variants[0].info.reads_images = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) == NULL,
+         "chip %u, tess with layout proof and TCS image read allowed", chip);
+
+   /* 2. Negative: dropping layout_proof or exposing attachments to descriptors
+    * must refuse when VS/TCS/TES reads images, texel buffers, or global mem. */
+   f->cs->m5_layout_proof = false;
+   const char *why = hk_m5_ordered_draw_hazard(&f->cmd);
+   CHECK(why != NULL && strcmp(why, "tessellation pre-gfx attachment hazard") == 0,
+         "chip %u, !layout_proof + TCS reads_images refused (%s)", chip,
+         why ? why : "NULL");
+
+   f->cs->m5_layout_proof = true;
+   f->cs->m5_att_descriptor_reachable = true;
+   why = hk_m5_ordered_draw_hazard(&f->cmd);
+   CHECK(why != NULL && strcmp(why, "tessellation pre-gfx attachment hazard") == 0,
+         "chip %u, att_descriptor_reachable + TCS reads_images refused (%s)",
+         chip, why ? why : "NULL");
+
+   /* 3. Positive: without layout_proof, pure UBO/VAO tess (no image/texel/
+    * global reads in VS/TCS/TES) still stays inside ordered pass. */
+   tcs->variants[0].info.reads_images = false;
+   f->cs->m5_layout_proof = false;
+   f->cs->m5_att_descriptor_reachable = false;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) == NULL,
+         "chip %u, !layout_proof + read-free VS/TCS/TES allowed", chip);
+
+   tes->variants[HK_VS_VARIANT_HW].info.reads_texel_buffers = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, !layout_proof + TES reads_texel_buffers refused", chip);
+   tes->variants[HK_VS_VARIANT_HW].info.reads_texel_buffers = false;
+
+   vs->variants[HK_VS_VARIANT_SW].info.reads_global_memory = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, !layout_proof + VS reads_global_memory refused", chip);
+   vs->variants[HK_VS_VARIANT_SW].info.reads_global_memory = false;
+
+   /* 4. Negative: attachment aliasing, conditional rendering, deferred color
+    * clears all refuse tessellation in an ordered continuation. */
+   f->cs->m5_layout_proof = true;
+   gfx->render.m5_attachments_reach_memory = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, m5_attachments_reach_memory refused", chip);
+   gfx->render.m5_attachments_reach_memory = false;
+
+   gfx->render.m5_attachments_alias_image = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, m5_attachments_alias_image refused", chip);
+   gfx->render.m5_attachments_alias_image = false;
+
+   f->cmd.state.conditional.active = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, conditional.active refused", chip);
+   f->cmd.state.conditional.active = false;
+
+   gfx->render.deferred_color_mask = 1u;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, deferred_color_mask refused", chip);
+   gfx->render.deferred_color_mask = 0u;
+
+   /* 5. Negative: TCS/TES memory writes, GEOMETRY, MESH, conservative_gs. */
+   tcs->variants[0].info.writes_external_memory = true;
+   why = hk_m5_ordered_draw_hazard(&f->cmd);
+   CHECK(why != NULL && strcmp(why, "shader writes memory") == 0,
+         "chip %u, TCS writes_external_memory refused (%s)", chip,
+         why ? why : "NULL");
+   tcs->variants[0].info.writes_external_memory = false;
+
+   tes->variants[HK_VS_VARIANT_SW].info.writes_external_memory = true;
+   why = hk_m5_ordered_draw_hazard(&f->cmd);
+   CHECK(why != NULL && strcmp(why, "shader writes memory") == 0,
+         "chip %u, TES writes_external_memory refused (%s)", chip,
+         why ? why : "NULL");
+   tes->variants[HK_VS_VARIANT_SW].info.writes_external_memory = false;
+
+   gfx->shaders[MESA_SHADER_GEOMETRY] = gs;
+   why = hk_m5_ordered_draw_hazard(&f->cmd);
+   CHECK(why != NULL && strcmp(why, "software or mesh stages") == 0,
+         "chip %u, GEOMETRY still refused (%s)", chip, why ? why : "NULL");
+   gfx->shaders[MESA_SHADER_GEOMETRY] = NULL;
+
+   gfx->conservative_gs = gs;
+   why = hk_m5_ordered_draw_hazard(&f->cmd);
+   CHECK(why != NULL && strcmp(why, "software or mesh stages") == 0,
+         "chip %u, conservative_gs still refused (%s)", chip, why ? why : "NULL");
+   gfx->conservative_gs = NULL;
+
+   gfx->shaders[MESA_SHADER_MESH] = ms;
+   why = hk_m5_ordered_draw_hazard(&f->cmd);
+   CHECK(why != NULL && strcmp(why, "software or mesh stages") == 0,
+         "chip %u, MESH still refused (%s)", chip, why ? why : "NULL");
+   gfx->shaders[MESA_SHADER_MESH] = NULL;
+
+   free(vs);
+   free(tcs);
+   free(tes);
+   free(fs);
+   free(gs);
+   free(ms);
+   fixture_destroy(f);
+}
+
 int
 main(void)
 {
@@ -786,6 +923,7 @@ main(void)
       test_attachment_read(chips[c]);
       test_across_instance(chips[c]);
       test_barrier_layout_transition(chips[c]);
+      test_tess_ordered_draw_hazard(chips[c]);
    }
 
    printf("hk_pass_merge_order: %u checks, %u failed\n", checks, failures);

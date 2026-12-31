@@ -8388,29 +8388,57 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
    if (gfx->xfb_enabled)
       return "transform feedback";
 
-   /* Software and mesh stages run user programs in pre-graphics compute,
-    * ahead of the whole merged pass; adjacency is materialised there too. */
-   if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
-       gfx->shaders[MESA_SHADER_MESH])
+   /* Geometry, task, mesh, conservative-GS, and adjacency draws run software
+    * pipelines in pre-graphics compute ahead of the merged pass. Pure
+    * tessellation (VS + TCS + TES + FS) can stay inside an ordered merged
+    * pass when pre-graphics neither writes external memory nor can read any
+    * attachment written by an earlier instance in the pass. */
+   if (gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
+       gfx->shaders[MESA_SHADER_MESH] || gfx->conservative_gs)
       return "software or mesh stages";
    if (mesa_prim_has_adjacency(vk_topology_to_mesa(
           cmd->vk.dynamic_graphics_state.ia.primitive_topology)))
       return "adjacency";
 
+   const bool has_tess = gfx->shaders[MESA_SHADER_TESS_CTRL] != NULL ||
+                         gfx->shaders[MESA_SHADER_TESS_EVAL] != NULL;
+   if (has_tess) {
+      if (!gfx->shaders[MESA_SHADER_VERTEX] ||
+          !gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+          !gfx->shaders[MESA_SHADER_TESS_EVAL])
+         return "software or mesh stages";
+      if (cmd->state.conditional.active)
+         return "conditional rendering";
+      if (gfx->render.deferred_color_mask != 0)
+         return "deferred color clear";
+      if (gfx->render.m5_attachments_reach_memory ||
+          gfx->render.m5_attachments_alias_image)
+         return "tessellation pre-gfx attachment hazard";
+   }
+
    if (gfx->shaders_write_memory)
       return "shader writes memory";
 
-   /* All non-VS/FS stages were excluded above. Also check VS/FS directly in
-    * case a unit-test fixture installed a shader without calling
-    * hk_cmd_bind_graphics_shader(). */
-   static const mesa_shader_stage vs_fs[2] = {
+   /* Check shader memory writes across active stages directly in case a
+    * unit-test fixture installed a shader without calling
+    * hk_cmd_bind_graphics_shader(). For tessellation, pre-graphics compute
+    * runs VS/TCS/TES before the merged render, so without layout proof
+    * excluding descriptors from every attachment, those stages must not read
+    * images, texel buffers, or global memory. */
+   const struct hk_cs *cs = cmd->current_cs.gfx;
+   const bool tess_needs_no_att_reads =
+      has_tess &&
+      !(cs && cs->m5_layout_proof && !cs->m5_att_descriptor_reachable);
+
+   static const mesa_shader_stage stages[4] = {
       MESA_SHADER_VERTEX,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
       MESA_SHADER_FRAGMENT,
    };
-   for (unsigned i = 0; i < 2; ++i) {
-      struct hk_api_shader *api = gfx->shaders[vs_fs[i]];
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      const mesa_shader_stage stage = stages[i];
+      struct hk_api_shader *api = gfx->shaders[stage];
       if (!api)
          continue;
       if (likely(api->variant_flags_valid)) {
@@ -8420,6 +8448,13 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
          hk_foreach_variant(api, v) {
             if (v->info.writes_external_memory)
                return "shader writes memory";
+         }
+      }
+      if (tess_needs_no_att_reads && stage != MESA_SHADER_FRAGMENT) {
+         hk_foreach_variant(api, v) {
+            if (v->info.reads_images || v->info.reads_texel_buffers ||
+                v->info.reads_global_memory)
+               return "tessellation pre-gfx attachment hazard";
          }
       }
    }
