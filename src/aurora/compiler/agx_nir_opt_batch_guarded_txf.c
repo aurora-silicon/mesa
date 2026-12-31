@@ -56,9 +56,6 @@
 /* Floor for small shaders that sit comfortably inside the top occupancy tier
  * (1024 threads/core = 104 half-registers). */
 #define AGX_BATCH_GUARDED_TXF_SMALL_PEAK_FLOOR    104u
-/* Maximum cross-block live-out growth allowed above max_block_out once a
- * shader is already past the 104-half top occupancy tier. */
-#define AGX_BATCH_GUARDED_TXF_HIGH_REG_SLACK      16u
 
 struct bool_cond {
    nir_def *def;
@@ -1513,13 +1510,18 @@ batch_fits_pressure_budget(const struct batch_state *st, nir_block *hoist_blk,
    const unsigned peak_budget =
       MAX2(st->shader_peak, AGX_BATCH_GUARDED_TXF_SMALL_PEAK_FLOOR);
    /* Shaders already above the 104-half top occupancy tier sit close to
-    * narrower 8-16 half register cliffs; bound cross-block live-out growth
-    * above max_block_out so hoisting does not push RA down an occupancy tier. */
-   const unsigned budget =
+    * narrower 8-16 half register cliffs; bound live-out growth at the current
+    * occupancy tier ceiling (and never grow past 256 halves) so batching caps
+    * burst width down (e.g. m=4 -> m=2) rather than pushing a >104-half block
+    * across an occupancy cliff. */
+   const unsigned occ_tier_cap =
       st->max_block_out > AGX_BATCH_GUARDED_TXF_SMALL_PEAK_FLOOR
-         ? MIN2(peak_budget,
-                st->max_block_out + AGX_BATCH_GUARDED_TXF_HIGH_REG_SLACK)
+         ? (st->max_block_out < 256u
+               ? agx_occupancy_for_register_count(st->max_block_out)
+                    .max_registers
+               : st->max_block_out)
          : peak_budget;
+   const unsigned budget = MIN2(peak_budget, occ_tier_cap);
 
    /* Peak at the self-anchor fold (before txfs retire) when body-computed
     * coordinates from all m steps are live simultaneously. */

@@ -5332,7 +5332,8 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
             cf_list_has_high_peak_loop(&nif->else_list, block_peaks, 96);
          node_peak = cf_node_peak_from_blocks(&nif->cf_node, block_peaks);
          const unsigned high_if_min =
-            shader->info.stage == MESA_SHADER_VERTEX ? 104u
+            (shader->info.stage == MESA_SHADER_VERTEX ||
+             shader->info.stage == MESA_SHADER_COMPUTE) ? 104u
             : (shader->info.stage == MESA_SHADER_FRAGMENT ? 144u : 192u);
          high_node = has_high_loop || (aggressive && node_peak >= high_if_min);
       }
@@ -5903,8 +5904,9 @@ sink_ifs_past_loops(nir_function_impl *impl, enum agx_isa_encoding encoding)
          }
 
          const unsigned high_if_min =
-            impl->function->shader->info.stage == MESA_SHADER_VERTEX ? 104u
-                                                                     : 144u;
+            (impl->function->shader->info.stage == MESA_SHADER_VERTEX ||
+             impl->function->shader->info.stage == MESA_SHADER_COMPUTE) ? 104u
+                                                                        : 144u;
          bool moved = sink_an_if_past_loop(&impl->body, side_effect_prefix,
                                            block_loop, block_peaks,
                                            high_if_min, sunk_past_if);
@@ -6317,15 +6319,8 @@ sink_fanout_across_single_if(nir_shader *shader, nir_function_impl *impl,
       foreach_list_typed_reverse(nir_cf_node, n, node, hot_list) {
          if (n->type == nir_cf_node_block)
             continue;
-         bool has_loop = false;
-         if (n->type == nir_cf_node_loop) {
-            has_loop = true;
-         } else if (n->type == nir_cf_node_if) {
-            nir_if *inner = nir_cf_node_as_if(n);
-            has_loop = cf_list_has_loop(&inner->then_list) ||
-                       cf_list_has_loop(&inner->else_list);
-         }
-         if (has_loop && cf_node_peak_from_blocks(n, block_peaks) >= 104u) {
+         if ((n->type == nir_cf_node_loop || n->type == nir_cf_node_if) &&
+             cf_node_peak_from_blocks(n, block_peaks) >= 104u) {
             hot_node = n;
             break;
          }
@@ -6958,8 +6953,7 @@ agx_nir_opt_sink_fanout_across_ifs(nir_shader *shader,
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble || exec_list_is_singular(&impl->body) ||
-          !cf_list_has_loop(&impl->body)) {
+      if (impl->function->is_preamble || exec_list_is_singular(&impl->body)) {
          nir_no_progress(impl);
          continue;
       }

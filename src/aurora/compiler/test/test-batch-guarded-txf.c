@@ -836,9 +836,11 @@ test_pressure_budget_bounds_batch(void)
 
    nir_def *anchor = emit_txf2d(&b, nir_vec3(&b, x, y, zero), h);
 
-   /* Pin 56 32-bit values (112 halves > 104) live across the entire chain. */
-   nir_def *pinned[56];
-   for (unsigned i = 0; i < 56; ++i)
+   /* Pin 68 32-bit values (136 halves -> max_block_out in the 184-half tier)
+    * live across the entire chain so a 2-txf burst fits inside the 184-half
+    * occupancy cliff while 3-4 txfs are capped down to <= 2. */
+   nir_def *pinned[68];
+   for (unsigned i = 0; i < 68; ++i)
       pinned[i] = nir_iadd_imm(&b, x, (int)(i + 100));
 
    /* Keep cx[i] live after the chain and build vec3 coords inside each if body
@@ -888,7 +890,7 @@ test_pressure_budget_bounds_batch(void)
    }
 
    nir_def *sum_i = zero;
-   for (unsigned i = 0; i < 56; ++i)
+   for (unsigned i = 0; i < 68; ++i)
       sum_i = nir_iadd(&b, sum_i, pinned[i]);
    for (unsigned i = 0; i < 4; ++i)
       sum_i = nir_iadd(&b, sum_i, cx[i]);
@@ -905,8 +907,9 @@ test_pressure_budget_bounds_batch(void)
    bool progress = agx_nir_opt_batch_guarded_txf(b.shader, true);
    nir_validate_shader(b.shader, "after pressure");
 
-   /* With 4 vec4 txfs (32 halves) exceeding the 16-half high-reg slack above
-    * max_block_out (> 104), the budget caps batching at <= 2 txfs per burst. */
+   /* With 4 vec4 txfs (32 halves) exceeding the remaining 184-half occupancy
+    * tier headroom above max_block_out (> 104), the budget caps batching at
+    * <= 2 txfs per burst. */
    CHECK(progress);
    CHECK(max_tex_in_any_block(b.shader) <= 2);
 
@@ -1693,9 +1696,10 @@ test_adversarial_high_pressure_multi_txf_and_sfu_cap(void)
       nir_def *anchor = emit_txf2d(&b, nir_vec2(&b, x, y), h_d);
       nir_def *a0 = nir_channel(&b, anchor, 0);
 
-      /* Pin 54 32-bit values (>104 halves live across hoist_blk and chain). */
-      nir_def *pinned[54];
-      for (unsigned i = 0; i < 54; ++i)
+      /* Pin 77 32-bit values (max_block_out = 168 in the 184-half occupancy
+       * tier, leaving 16 halves below the 184-half cliff). */
+      nir_def *pinned[77];
+      for (unsigned i = 0; i < 77; ++i)
          pinned[i] = nir_iadd_imm(&b, x, (int)(i + 100));
 
       /* Establish shader_peak = max_block_out + 12 via a local 6-reg spike so
@@ -1736,14 +1740,15 @@ test_adversarial_high_pressure_multi_txf_and_sfu_cap(void)
       nir_def *m0 = &add_scalar_if_phi(b.shader, otb, cur0, oeb, a0, &b)->def;
 
       /* Keep a 9-val temporary spike (18 halves) in the exit block while all
-       * pinned values and cx[0..1] are still live so budget = 138:
-       * 2-step batch (body_live = 135) + 1st SFU (frcp, +2 = 137 <= 138) fits,
-       * while the 2nd SFU (frsq, +2 = 139 > 138) is capped. */
+       * pinned values and cx[0..1] are still live so budget = 184 (the
+       * 184-half occupancy cliff): 2-step batch (body_live = 181) + 1st SFU
+       * (frcp, +2 = 183 <= 184) fits, while the 2nd SFU (frsq, +2 = 185 > 184)
+       * is capped. */
       nir_def *sp[9];
       for (unsigned i = 0; i < 9; ++i)
          sp[i] = nir_iadd_imm(&b, y, (int)(i + 200));
       nir_def *sum_i = zero;
-      for (unsigned i = 0; i < 54; ++i)
+      for (unsigned i = 0; i < 77; ++i)
          sum_i = nir_iadd(&b, sum_i, pinned[i]);
       for (unsigned i = 0; i < 2; ++i)
          sum_i = nir_iadd(&b, sum_i, cx[i]);

@@ -38061,7 +38061,10 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                 out->nr_gprs < 152)
                continue;
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_IFS) {
-            if (impl->num_blocks < 5 || !agx_nir_has_loop(nir))
+            const bool cs_multi_if =
+               m5_compute && !is_spilling && cur_threads < max_threads;
+            if (impl->num_blocks < 5 ||
+                (!agx_nir_has_loop(nir) && !cs_multi_if))
                continue;
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
                     pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
@@ -38073,10 +38076,11 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
              * Inside an aggressive_frag_sink retry, skip pi == NIR_PRESSURE_SINK_LOOPS
              * when NIR has not been modified by an earlier pressure pass. */
             const bool has_loop = agx_nir_has_loop(nir);
-            const bool vtx_multi_if =
-               m5_vertex && !is_spilling && impl->num_blocks >= 8;
+            const bool multi_if =
+               (m5_vertex || (m5_compute && cur_threads < max_threads)) &&
+               !is_spilling && impl->num_blocks >= 8;
             if (!(m5_compute || m5_fragment || (m5_vertex && !is_spilling)) ||
-                (!has_loop && !vtx_multi_if) ||
+                (!has_loop && !multi_if) ||
                 (is_spilling && m5_fragment && !agx3b_main) ||
                 (aggressive_frag_sink && !nir_pressure_improved))
                continue;
