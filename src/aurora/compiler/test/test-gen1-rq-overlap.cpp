@@ -72,6 +72,8 @@ public:
 
    std::vector<Event> events;
    unsigned launches = 0;
+   unsigned continues = 0;
+   unsigned level1_tmax_stores = 0;
    unsigned index = 0; /* What the shader reads at INDEX_VA. */
 
    void run(nir_shader *nir)
@@ -324,6 +326,8 @@ private:
       case nir_intrinsic_store_scs_uniform_agx: {
          const uint32_t address = scs_address(intr, 1);
          const unsigned bytes = scs_bytes(intr, nir_src_bit_size(intr->src[0]));
+         if (address == LEVEL_PAYLOAD + 24)
+            level1_tmax_stores++;
          for (unsigned c = 0; c < nir_src_num_components(intr->src[0]); ++c)
             write(address + c * bytes, uint_src(intr->src[0], c), bytes);
          break;
@@ -361,6 +365,7 @@ private:
       }
       case nir_intrinsic_continue_ray_gen1_agx:
          ASSERT_EQ(nir_intrinsic_base(intr), 1) << "nothing was left pending";
+         continues++;
          traverse();
          break;
       default:
@@ -1235,5 +1240,143 @@ TEST_F(Gen1RqOverlap, ExclusiveScsAabbOpaqueAndNonFused)
       ASSERT_EQ(comm.size(), 1u);
       check(scene, cands, comm[0], false);
    }
+   compile(AGX_CHIP_G15S);
+}
+
+/* Verify dynamic level-1 (+0x20000/+24) refill sync elision:
+ *  - Alpha-test reject refills perform zero level-1 tmax stores.
+ *  - A software confirm followed by a mid-instance refill syncs level-1 tmax
+ *    once so subsequent behind-confirm opaque hits are rejected, and a later
+ *    reject-only refill skips the store again. */
+TEST_F(Gen1RqOverlap, Level1RefillSyncElision)
+{
+   nir_def *q = query();
+   initialize(q, 0);
+   run_to_end(Q_CANDIDATE, q);
+   log(Q_COMMITTED, q, true);
+   lower();
+
+   auto make_tri = [](float t, bool opaque, unsigned leaf) {
+      Prim p = {};
+      p.t = t;
+      p.opaque = opaque;
+      p.aabb = false;
+      p.instance = 0;
+      p.leaf = leaf;
+      p.front_face = true;
+      return p;
+   };
+   auto next_rejected_leaf = [](unsigned &leaf) {
+      while (Gen1RqOverlap::accepts(leaf * 2))
+         leaf++;
+      return leaf++;
+   };
+
+   /* Subtest A: reject-only refills plus a hardware-only opaque commit ->
+    * 2 mid-instance refills, 0 level-1 +0x20000 stores. */
+   {
+      Scene scene;
+      unsigned leaf = 0;
+      for (unsigned i = 0; i < 12; ++i)
+         scene.push_back(make_tri(50.0f, false, next_rejected_leaf(leaf)));
+      scene.push_back(make_tri(20.0f, true, 100));
+      for (unsigned i = 0; i < 10; ++i)
+         scene.push_back(make_tri(10.0f, false, next_rejected_leaf(leaf)));
+
+      Machine machine({scene});
+      machine.run(b.shader);
+      ASSERT_FALSE(HasFatalFailure());
+      EXPECT_EQ(machine.launches, 1u);
+      EXPECT_EQ(machine.continues, 2u);
+      EXPECT_EQ(machine.level1_tmax_stores, 0u);
+      const auto cands = with_tag(machine.events, Q_CANDIDATE);
+      const auto comm = with_tag(machine.events, Q_COMMITTED);
+      ASSERT_EQ(comm.size(), 1u);
+      check(scene, cands, comm[0], false);
+      EXPECT_EQ(uif(comm[0].data[1]), 20.0f);
+   }
+
+   /* Subtest B: confirm in batch 1 -> refill #1 syncs level-1 tmax once ->
+    * behind-confirm opaque hit at t=20 is rejected by HW -> batch 2 all
+    * rejected -> refill #2 skips level-1 tmax store. */
+   {
+      Scene scene;
+      unsigned leaf = 0;
+      for (unsigned i = 0; i < 9; ++i)
+         scene.push_back(make_tri(30.0f, false, next_rejected_leaf(leaf)));
+      scene.push_back(make_tri(15.0f, false, 3)); /* index 6 -> accepted */
+      /* 11th non-opaque triggers mid-instance queue overflow before the opaque
+       * primitive is tested, so the opaque hit runs after refill #1. */
+      scene.push_back(make_tri(10.0f, false, next_rejected_leaf(leaf)));
+      /* After refill #1 (still in instance 0): opaque behind confirmed 15.0. */
+      scene.push_back(make_tri(20.0f, true, 100));
+      for (unsigned i = 0; i < 9; ++i)
+         scene.push_back(make_tri(10.0f, false, next_rejected_leaf(leaf)));
+      /* After refill #2: final rejected candidate triggers 2nd overflow. */
+      scene.push_back(make_tri(12.0f, false, next_rejected_leaf(leaf)));
+
+      Machine machine({scene});
+      machine.run(b.shader);
+      ASSERT_FALSE(HasFatalFailure());
+      EXPECT_EQ(machine.launches, 1u);
+      EXPECT_EQ(machine.continues, 2u);
+      EXPECT_EQ(machine.level1_tmax_stores, 1u);
+      const auto cands = with_tag(machine.events, Q_CANDIDATE);
+      const auto comm = with_tag(machine.events, Q_COMMITTED);
+      ASSERT_EQ(comm.size(), 1u);
+      check(scene, cands, comm[0], false);
+      EXPECT_EQ(comm[0].data[0], 1u);
+      EXPECT_EQ(uif(comm[0].data[1]), 15.0f);
+      EXPECT_EQ(comm[0].data[2], 6u);
+   }
+   compile(AGX_CHIP_G15S);
+}
+
+/* TerminateOnFirstHit statically elides level-1 (+0x20000/+24) refill sync. */
+TEST_F(Gen1RqOverlap, Level1RefillSyncElisionTerminateOnFirstHit)
+{
+   nir_def *q = query();
+   initialize(q, 0, SpvRayFlagsTerminateOnFirstHitKHRMask);
+   run_to_end(Q_CANDIDATE, q);
+   log(Q_COMMITTED, q, true);
+   lower();
+
+   Scene scene;
+   unsigned leaf = 0;
+   auto next_rejected_leaf = [&]() {
+      while (accepts(leaf * 2))
+         leaf++;
+      return leaf++;
+   };
+   for (unsigned i = 0; i < 11; ++i) {
+      Prim p = {};
+      p.t = 20.0f;
+      p.opaque = false;
+      p.instance = 0;
+      p.leaf = next_rejected_leaf();
+      p.front_face = true;
+      scene.push_back(p);
+   }
+   {
+      Prim p = {};
+      p.t = 15.0f;
+      p.opaque = false;
+      p.instance = 0;
+      p.leaf = 3; /* index 6 -> accepted */
+      p.front_face = true;
+      scene.push_back(p);
+   }
+
+   Machine machine({scene});
+   machine.run(b.shader);
+   ASSERT_FALSE(HasFatalFailure());
+   EXPECT_EQ(machine.launches, 1u);
+   EXPECT_EQ(machine.continues, 1u);
+   EXPECT_EQ(machine.level1_tmax_stores, 0u);
+   const auto cands = with_tag(machine.events, Q_CANDIDATE);
+   const auto comm = with_tag(machine.events, Q_COMMITTED);
+   ASSERT_EQ(comm.size(), 1u);
+   check(scene, cands, comm[0], true);
+   EXPECT_EQ(comm[0].data[2], 6u);
    compile(AGX_CHIP_G15S);
 }
