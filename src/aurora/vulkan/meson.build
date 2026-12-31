@@ -1877,6 +1877,15 @@ if with_tests
       '-Wl,--wrap=agx_compile_shader_nir',
       '-Wl,--wrap=agx_compile_shader_nir_capture',
       '-Wl,--wrap=agx_compile_shader_nir_capture_ex'])
+  hk_lazy_first_fan_test = executable('hk_lazy_first_fan_test',
+    files('tests/test-hk-lazy-first-fan.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex'])
 
   test(
     'hk_agx3c_ray_query',
@@ -3377,6 +3386,15 @@ if with_tests
     files('tests/brl_vulkan_inline_blend_mrt_effects.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_bvh_prewarm = executable(
+    'brl-vulkan-bvh-prewarm',
+    files('tests/brl_vulkan_bvh_prewarm.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -5292,6 +5310,15 @@ if with_tests
 
   test('hk_ta_flush_slayer', executable('hk_ta_flush_slayer_test',
     files('tests/test-hk-ta-flush-slayer.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_bg_compile_placement', executable('hk_bg_compile_placement_test',
+    files('tests/test-hk-bg-compile-placement.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],

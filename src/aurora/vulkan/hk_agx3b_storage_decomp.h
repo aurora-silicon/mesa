@@ -12,6 +12,7 @@
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_chip.h"
 #include "hk_storage_batch.h"
+#include "util/rb_tree.h"
 #include "util/rwlock.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
@@ -93,10 +94,18 @@ struct hk_g17p_storage_va_range {
 };
 
 struct hk_g17p_storage_mem_bind {
+   struct uinterval_node node;
    struct hk_device_memory *mem;
    struct hk_image *image;
    uint64_t lo;
    uint64_t hi;
+};
+
+/* One compressed ALIAS_BIT image at `lo` of a memory object. */
+struct hk_mutable_mem_bind {
+   struct hk_device_memory *mem;
+   struct hk_image *image;
+   uint64_t lo;
 };
 
 struct hk_g17p_storage_stats {
@@ -143,9 +152,8 @@ struct hk_g17p_storage_dev_state {
    struct util_dynarray dirty;        /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray dormant;      /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray inflight;     /* struct hk_g17p_storage_inflight */
-   struct util_dynarray mem_binds;    /* struct hk_g17p_storage_mem_bind */
    struct util_dynarray sync_signals; /* struct hk_g17p_storage_sync_signal */
-   struct util_dynarray mutable_mem_binds;      /* struct hk_g17p_storage_mem_bind */
+   struct util_dynarray mutable_mem_binds;      /* struct hk_mutable_mem_bind */
    struct util_dynarray mutable_demoted_images; /* struct hk_image * */
    uint64_t next_inflight_id;
    uint64_t next_submit_id;

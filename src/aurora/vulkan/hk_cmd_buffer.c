@@ -1250,6 +1250,122 @@ hk_cmd_buffer_hold_lazy_twin_ref(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static struct hk_lazy_twin_site *
+hk_lazy_twin_site_alloc_slot(struct hk_cmd_buffer *cmd)
+{
+   struct hk_lazy_twin_site_store *store = &cmd->lazy_twin_sites;
+   const uint32_t idx = store->count;
+   const uint32_t chunk_idx = idx >> HK_LAZY_TWIN_CHUNK_SHIFT;
+   if (unlikely(chunk_idx >= store->chunk_count)) {
+      if (chunk_idx >= store->chunk_cap) {
+         const uint32_t new_cap = store->chunk_cap ? store->chunk_cap * 2u : 8u;
+         struct hk_lazy_twin_site **new_chunks =
+            realloc(store->chunks, new_cap * sizeof(*new_chunks));
+         if (!new_chunks)
+            return NULL;
+         store->chunks = new_chunks;
+         store->chunk_cap = new_cap;
+      }
+      struct hk_cmd_pool *pool =
+         cmd->vk.pool ? hk_cmd_buffer_pool(cmd) : NULL;
+      struct hk_lazy_twin_site *chunk = NULL;
+      if (pool && pool->num_free_lazy_twin_chunks > 0) {
+         chunk =
+            pool->free_lazy_twin_chunks[--pool->num_free_lazy_twin_chunks];
+         pool->free_lazy_twin_chunks[pool->num_free_lazy_twin_chunks] = NULL;
+      } else {
+         chunk = malloc(HK_LAZY_TWIN_CHUNK_SITES * sizeof(*chunk));
+         if (!chunk)
+            return NULL;
+      }
+      store->chunks[store->chunk_count++] = chunk;
+   }
+   store->count = idx + 1u;
+   return &store->chunks[chunk_idx][idx & HK_LAZY_TWIN_CHUNK_MASK];
+}
+
+static inline void
+hk_lazy_twin_site_pop_last(struct hk_cmd_buffer *cmd)
+{
+   assert(cmd->lazy_twin_sites.count > 0);
+   cmd->lazy_twin_sites.count--;
+}
+
+struct hk_lazy_twin_site *
+hk_cmd_buffer_begin_lazy_twin_site(struct hk_cmd_buffer *cmd)
+{
+   struct hk_lazy_twin_site *dst = hk_lazy_twin_site_alloc_slot(cmd);
+   if (!dst) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   memset(dst, 0, sizeof(*dst));
+   return dst;
+}
+
+uint32_t
+hk_cmd_buffer_commit_lazy_twin_site(struct hk_cmd_buffer *cmd,
+                                    struct hk_lazy_twin_site *dst)
+{
+   if (!dst)
+      return 0;
+   assert(cmd->lazy_twin_sites.count > 0 &&
+          dst == hk_lazy_twin_site_at(&cmd->lazy_twin_sites,
+                                      cmd->lazy_twin_sites.count - 1u));
+   if (!dst->record ||
+       (!dst->needs_border && !dst->needs_minmax &&
+        !dst->lod_bias_trigger_mask && !dst->long_texel_trigger_mask &&
+        !dst->store_window_unemulated_mask && !dst->min_lod_unemulated_mask)) {
+      hk_lazy_twin_site_pop_last(cmd);
+      return 0;
+   }
+   bool held;
+   if (dst->kind == HK_LAZY_TWIN_SITE_FS2CS) {
+      if (!dst->fs2cs.vs_ref || !dst->fs2cs.fs_ref) {
+         hk_lazy_twin_site_pop_last(cmd);
+         return 0;
+      }
+      held = hk_cmd_buffer_hold_lazy_twin_ref(cmd, dst->fs2cs.vs_ref) &&
+             hk_cmd_buffer_hold_lazy_twin_ref(cmd, dst->fs2cs.fs_ref);
+   } else {
+      if (!dst->ref) {
+         hk_lazy_twin_site_pop_last(cmd);
+         return 0;
+      }
+      held = hk_cmd_buffer_hold_lazy_twin_ref(cmd, dst->ref);
+   }
+   if (!held) {
+      hk_lazy_twin_site_pop_last(cmd);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return 0;
+   }
+   if (unlikely(cmd->state.generated.active) && !cmd->state.generated.gpu_build &&
+       !cmd->in_meta) {
+      dst->generated_root = hk_cmd_reserve_generated_root(cmd);
+      if (!dst->generated_root) {
+         hk_lazy_twin_site_pop_last(cmd);
+         return 0;
+      }
+   }
+   if (dst->needs_border)
+      cmd->lazy_twin_needs_border = true;
+   if (dst->needs_minmax)
+      cmd->lazy_twin_needs_minmax = true;
+   cmd->lazy_twin_lod_bias_mask |= dst->lod_bias_trigger_mask;
+   cmd->lazy_twin_long_texel_mask |=
+      dst->long_texel_trigger_mask & HK_LONG_TEXEL_MASK;
+   cmd->lazy_twin_store_window_mask |=
+      dst->store_window_unemulated_mask & HK_STORE_WINDOW_MASK;
+   cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
+   const uint32_t index = cmd->lazy_twin_sites.count;
+   if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind)) {
+      dst->next_cdm_site = dst->cs->lazy_twin_sites ? dst->cs->lazy_twin_head : 0;
+      dst->cs->lazy_twin_head = index;
+      dst->cs->lazy_twin_sites++;
+   }
+   return index;
+}
+
 uint32_t
 hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                  const struct hk_lazy_twin_site *site)
@@ -1270,9 +1386,7 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
       held = hk_cmd_buffer_hold_lazy_twin_ref(cmd, site->ref);
    }
    struct hk_lazy_twin_site *dst =
-      held ? util_dynarray_grow(&cmd->lazy_twin_sites,
-                                struct hk_lazy_twin_site, 1)
-           : NULL;
+      held ? hk_lazy_twin_site_alloc_slot(cmd) : NULL;
    if (!dst) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return 0;
@@ -1282,8 +1396,7 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
        !cmd->in_meta) {
       dst->generated_root = hk_cmd_reserve_generated_root(cmd);
       if (!dst->generated_root) {
-         (void)util_dynarray_pop(&cmd->lazy_twin_sites,
-                                 struct hk_lazy_twin_site);
+         hk_lazy_twin_site_pop_last(cmd);
          return 0;
       }
    }
@@ -1297,8 +1410,7 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
    cmd->lazy_twin_store_window_mask |=
       dst->store_window_unemulated_mask & HK_STORE_WINDOW_MASK;
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
-   const uint32_t index =
-      util_dynarray_num_elements(&cmd->lazy_twin_sites, struct hk_lazy_twin_site);
+   const uint32_t index = cmd->lazy_twin_sites.count;
    if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind)) {
       dst->next_cdm_site = dst->cs->lazy_twin_sites ? dst->cs->lazy_twin_head : 0;
       dst->cs->lazy_twin_head = index;
@@ -1315,7 +1427,7 @@ hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_add_lazy_twin_site(cmd, site);
 }
 
-#define HK_LAZY_TWIN_RESET_TRIM_BYTES (128u * 1024u)
+#define HK_LAZY_TWIN_AUX_TRIM_BYTES (64u * 1024u)
 
 static inline void
 hk_dynarray_clear_or_trim(struct util_dynarray *arr, unsigned max_cap_B)
@@ -1330,23 +1442,39 @@ void
 hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   hk_dynarray_clear_or_trim(&cmd->lazy_twin_sites,
-                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
+   struct hk_cmd_pool *pool = cmd->vk.pool ? hk_cmd_buffer_pool(cmd) : NULL;
+   struct hk_lazy_twin_site_store *store = &cmd->lazy_twin_sites;
+   for (uint32_t i = 0; i < store->chunk_count; ++i) {
+      struct hk_lazy_twin_site *chunk = store->chunks[i];
+      store->chunks[i] = NULL;
+      if (pool && pool->num_free_lazy_twin_chunks < HK_LAZY_TWIN_POOL_FREE_MAX) {
+         pool->free_lazy_twin_chunks[pool->num_free_lazy_twin_chunks++] = chunk;
+      } else {
+         free(chunk);
+      }
+   }
+   store->count = 0;
+   store->chunk_count = 0;
+   if (store->chunk_cap > 16u) {
+      free(store->chunks);
+      store->chunks = NULL;
+      store->chunk_cap = 0;
+   }
    if (cmd->lazy_twin_refs.size) {
       util_dynarray_foreach(&cmd->lazy_twin_refs, struct hk_lazy_twin_ref *, ref)
          hk_lazy_twin_ref_unref(*ref);
       memset(cmd->lazy_twin_held, 0, sizeof(cmd->lazy_twin_held));
    }
    hk_dynarray_clear_or_trim(&cmd->lazy_twin_refs,
-                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
+                             HK_LAZY_TWIN_AUX_TRIM_BYTES);
    hk_dynarray_clear_or_trim(&cmd->lazy_twin_border_uab_sets,
-                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
+                             HK_LAZY_TWIN_AUX_TRIM_BYTES);
    hk_dynarray_clear_or_trim(&cmd->lazy_twin_minmax_uab_sets,
-                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
+                             HK_LAZY_TWIN_AUX_TRIM_BYTES);
    util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bo)
       agx_bo_unreference(&dev->dev, *bo);
    hk_dynarray_clear_or_trim(&cmd->lazy_twin_bos,
-                             HK_LAZY_TWIN_RESET_TRIM_BYTES);
+                             HK_LAZY_TWIN_AUX_TRIM_BYTES);
    cmd->lazy_twin_needs_border = false;
    cmd->lazy_twin_needs_minmax = false;
    cmd->lazy_twin_lod_bias_mask = 0;
@@ -1446,7 +1574,7 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
                                     uint8_t *target_store_window_out,
                                     uint32_t *target_min_lod_out)
 {
-   if (!cmd->lazy_twin_sites.size)
+   if (!hk_lazy_twin_site_count(&cmd->lazy_twin_sites))
       return false;
    const struct hk_physical_device *pdev =
       container_of(dev->vk.physical, struct hk_physical_device, vk);
@@ -1464,8 +1592,7 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
             gen_token = 1u;
          if (__atomic_load_n(&cmd->lazy_twin_border_checked_gen,
                              __ATOMIC_ACQUIRE) != gen_token) {
-            util_dynarray_foreach(&cmd->lazy_twin_sites,
-                                  struct hk_lazy_twin_site, site) {
+            hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, site) {
                if (hk_lazy_twin_site_border_triggered(pdev, cmd, site, false)) {
                   need_border = true;
                   break;
@@ -1492,8 +1619,7 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
             gen_token = 1u;
          if (__atomic_load_n(&cmd->lazy_twin_minmax_checked_gen,
                              __ATOMIC_ACQUIRE) != gen_token) {
-            util_dynarray_foreach(&cmd->lazy_twin_sites,
-                                  struct hk_lazy_twin_site, site) {
+            hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, site) {
                if (hk_lazy_twin_site_minmax_triggered(pdev, cmd, site, false)) {
                   need_minmax = true;
                   break;
@@ -1694,9 +1820,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
                   cmd->lazy_twin_store_window_mask))
          : 0;
 
-   const unsigned site_count =
-      util_dynarray_num_elements(&cmd->lazy_twin_sites,
-                                 struct hk_lazy_twin_site);
+   const unsigned site_count = hk_lazy_twin_site_count(&cmd->lazy_twin_sites);
    struct hk_lazy_twin_staged_patch *staged =
       calloc(site_count, sizeof(*staged));
    struct hk_lazy_twin_site **staged_border_sites =
@@ -1722,7 +1846,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    unsigned staged_minmax_count = 0;
    VkResult res = VK_SUCCESS;
 
-   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site) {
+   hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, site) {
       /* Recording failed before the batch that holds this launch was emitted.
        * The command buffer never runs, and there is nothing to patch. */
       if (unlikely(!site->record)) {
@@ -1941,8 +2065,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       }
       if (cmd->lazy_twin_needs_border) {
          bool any_unpatched_border = false;
-         util_dynarray_foreach(&cmd->lazy_twin_sites,
-                               struct hk_lazy_twin_site, site) {
+         hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, site) {
             if (site->needs_border &&
                 !__atomic_load_n(&site->patched_border, __ATOMIC_ACQUIRE)) {
                any_unpatched_border = true;
@@ -1956,8 +2079,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       }
       if (cmd->lazy_twin_needs_minmax) {
          bool any_unpatched_minmax = false;
-         util_dynarray_foreach(&cmd->lazy_twin_sites,
-                               struct hk_lazy_twin_site, site) {
+         hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, site) {
             if (site->needs_minmax &&
                 !__atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE)) {
                any_unpatched_minmax = true;
@@ -2090,7 +2212,8 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
    util_dynarray_fini(&cmd->cover_copies);
-   util_dynarray_fini(&cmd->lazy_twin_sites);
+   free(cmd->lazy_twin_sites.chunks);
+   cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_fini(&cmd->lazy_twin_refs);
    util_dynarray_fini(&cmd->lazy_twin_bos);
    util_dynarray_fini(&cmd->lazy_twin_border_uab_sets);
@@ -2102,6 +2225,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    free(cmd->copy_regions);
    free(cmd->state.fs2cs.multidraw);
    hk_gfx_free_caches(&cmd->state.gfx);
+   hk_g17p_cs_cache_free(cmd);
    free(cmd->tiled_upload_regions);
    free(cmd->tiled_upload_attach);
    hk_as_build_pending_fini(&cmd->as_build_pending);
@@ -2156,7 +2280,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
    cmd->cover_copies = UTIL_DYNARRAY_INIT;
-   cmd->lazy_twin_sites = UTIL_DYNARRAY_INIT;
+   cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    cmd->lazy_twin_refs = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_border_uab_sets = UTIL_DYNARRAY_INIT;
@@ -2442,8 +2566,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    }
    cmd->empty_bg_eot_cache.valid = false;
    if (cmd->g17p_cs_cache_used) {
-      cmd->g17p_cs_cache.valid = false;
-      cmd->g17p_cs_fast.valid = false;
+      hk_g17p_cs_cache_invalidate_all(cmd);
       cmd->g17p_cs_tex_cache.write_control_va = 0;
       cmd->g17p_cs_tex_cache.rw_control_va = 0;
       cmd->g17p_cs_tex_cache.pointers_va = 0;
@@ -2491,8 +2614,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    hk_cclear_reset(cmd);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
-   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
       hk_gfx_free_caches(&cmd->state.gfx);
+      hk_g17p_cs_cache_free(cmd);
+   }
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -2606,8 +2731,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       if (saved_dual_store.cs)
          cmd->state.pending_dual_store = saved_dual_store;
    }
-   cmd->g17p_cs_cache.valid = false;
-   cmd->g17p_cs_fast.valid = false;
+   hk_g17p_cs_cache_invalidate_all(cmd);
 
    /* Secondary command buffers are materialized by replaying their common
     * command queues into the primary through `disp`, so every replayed draw,
@@ -4023,7 +4147,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    const bool eager_lazy_twin_patch =
       cmd->state.alias_host_wait ||
       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
-   if (unlikely(eager_lazy_twin_patch && cmd->lazy_twin_sites.size)) {
+   if (unlikely(eager_lazy_twin_patch &&
+                hk_lazy_twin_site_count(&cmd->lazy_twin_sites))) {
       VkResult patch_res = hk_cmd_buffer_patch_lazy_twin_sites(cmd, true);
       if (patch_res != VK_SUCCESS)
          vk_command_buffer_set_error(&cmd->vk, patch_res);
@@ -6900,6 +7025,19 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
                               const struct hk_descriptor_state *desc)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   if (likely(desc == &gfx->descriptors && fast->valid &&
+              fast->can_retain_desc_root && !gfx->shaders_dirty &&
+              cmd->vk.dynamic_graphics_state.generation ==
+                 fast->dyn_generation &&
+              !p_atomic_read_relaxed(
+                 &gfx->shaders[MESA_SHADER_VERTEX]
+                     ->any_variant_combined_sampler) &&
+              (!fast->fs_api ||
+               !p_atomic_read_relaxed(
+                  &fast->fs_api->any_variant_combined_sampler))))
+      return true;
+
    if (desc != &gfx->descriptors ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
@@ -6947,7 +7085,7 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
    return !combined_sampler || hk_descriptor_sets_unchanged(desc);
 }
 
-static void
+static ATTRIBUTE_NOINLINE void
 hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                         struct hk_descriptor_state *desc,
                         VkPipelineLayout _layout,
@@ -6990,7 +7128,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
       const unsigned s = i + first_set;
       const uint32_t bit = BITFIELD_BIT(s);
       VK_FROM_HANDLE(hk_descriptor_set, set, descriptor_sets[i]);
-      if (unlikely(set && __atomic_load_n(&set->has_alias_fd, __ATOMIC_ACQUIRE)))
+      if (unlikely(set && __atomic_load_n(&set->has_alias_fd, __ATOMIC_RELAXED)))
          hk_cmd_note_alias_fd(cmd);
       const bool same_set =
          desc->sets[s] == set && !(push_or_buf_active & bit);
@@ -7184,21 +7322,99 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
    desc->non_dynbuf_generation++;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
-                         VkPipelineBindPoint pipelineBindPoint,
-                         VkPipelineLayout layout,
-                         uint32_t firstSet,
-                         uint32_t descriptorSetCount,
-                         const VkDescriptorSet *pDescriptorSets,
-                         uint32_t dynamicOffsetCount,
-                         const uint32_t *pDynamicOffsets)
+/* Fast path for steady-state single-set graphics dynamic-offset rebinds
+ * (the common DX11/VK per-draw constant-buffer ring update): avoids the
+ * multi-set loop and callee-saved spills when the bound set, its update_seq,
+ * layout start, and descriptor-root retention proof are all unchanged. */
+static ALWAYS_INLINE bool
+hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
+                             VkPipelineLayout _layout, uint32_t first_set,
+                             VkDescriptorSet _set,
+                             uint32_t dynamic_offset_count,
+                             const uint32_t *dynamic_offsets)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
-      hk_fs2cs_before_state_change(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   VK_FROM_HANDLE(hk_descriptor_set, set, _set);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, _layout);
 
+   const uint32_t bit = BITFIELD_BIT(first_set);
+   if (unlikely(!set || desc->sets[first_set] != set ||
+                ((desc->push_active | desc->buffer_active |
+                  desc->push_dirty) & bit) != 0 ||
+                (desc->dynbuf_valid_mask & bit) == 0 ||
+                desc->push[first_set] != NULL ||
+                __atomic_load_n(&set->has_alias_fd, __ATOMIC_RELAXED) ||
+                desc->set_update_seq[first_set] !=
+                   p_atomic_read_relaxed(&set->update_seq) ||
+                !fast->valid || !fast->can_retain_desc_root ||
+                gfx->shaders_dirty ||
+                cmd->vk.dynamic_graphics_state.generation !=
+                   fast->dyn_generation ||
+                p_atomic_read_relaxed(
+                   &gfx->shaders[MESA_SHADER_VERTEX]
+                       ->any_variant_combined_sampler) ||
+                (fast->fs_api &&
+                 p_atomic_read_relaxed(
+                    &fast->fs_api->any_variant_combined_sampler))))
+      return false;
+
+   const uint8_t dyn_buffer_start =
+      pipeline_layout->dynamic_descriptor_offset[first_set];
+   const struct vk_descriptor_set_layout *vk_sl =
+      pipeline_layout->set_layouts[first_set];
+   if (unlikely(desc->root.set_dynamic_buffer_start[first_set] !=
+                   dyn_buffer_start ||
+                !vk_sl))
+      return false;
+
+   const uint32_t dyn_count = vk_sl->dynamic_descriptor_count;
+   const uint32_t dyn_end = dyn_buffer_start + dyn_count;
+   if (unlikely(!dyn_count || dyn_end > desc->dynamic_buffer_end))
+      return false;
+
+   assert(dyn_end <= HK_MAX_DYNAMIC_BUFFERS);
+   assert(dyn_count <= dynamic_offset_count);
+
+   const struct hk_buffer_address *src_dyn = set->dynamic_buffers;
+   struct hk_buffer_address *dst_dyn =
+      &desc->root.dynamic_buffers[dyn_buffer_start];
+   uint64_t dynbuf_changed_mask = 0;
+   for (uint32_t j = 0; j < dyn_count; ++j) {
+      uint64_t new_addr = src_dyn[j].base_addr;
+      if (likely(src_dyn[j].size))
+         new_addr += dynamic_offsets[j];
+      if (dst_dyn[j].base_addr != new_addr) {
+         dynbuf_changed_mask |= BITFIELD64_BIT(dyn_buffer_start + j);
+         dst_dyn[j].base_addr = new_addr;
+      }
+   }
+
+   hk_upload_stat(cmd, descriptor_binds, 1);
+   if (unlikely(!dynbuf_changed_mask)) {
+      hk_upload_stat(cmd, descriptor_noops, 1);
+      return true;
+   }
+
+   hk_root_mark_dynbuf_dirty(desc, dynbuf_changed_mask);
+   desc->generation++;
+   desc->root_value_gen++;
+   desc->non_push_generation++;
+   return true;
+}
+
+static ATTRIBUTE_NOINLINE void
+hk_cmd_bind_descriptor_sets_slow(struct hk_cmd_buffer *cmd,
+                                 VkPipelineBindPoint pipelineBindPoint,
+                                 VkPipelineLayout layout, uint32_t firstSet,
+                                 uint32_t descriptorSetCount,
+                                 const VkDescriptorSet *pDescriptorSets,
+                                 uint32_t dynamicOffsetCount,
+                                 const uint32_t *pDynamicOffsets)
+{
    if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+      hk_fs2cs_before_state_change(cmd);
       hk_cmd_mark_gfx_used(cmd);
       hk_m5_pass_merge_note_sets_bind(cmd, descriptorSetCount, pDescriptorSets);
       hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors, layout,
@@ -7217,6 +7433,36 @@ hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
    } else {
       UNREACHABLE("Unsupported pipeline bind point");
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                         VkPipelineBindPoint pipelineBindPoint,
+                         VkPipelineLayout layout,
+                         uint32_t firstSet,
+                         uint32_t descriptorSetCount,
+                         const VkDescriptorSet *pDescriptorSets,
+                         uint32_t dynamicOffsetCount,
+                         const uint32_t *pDynamicOffsets)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+              descriptorSetCount == 1 && dynamicOffsetCount > 0 &&
+              cmd->used_gfx &&
+              !cmd->state.fs2cs.pending && !cmd->state.fs2cs.pending_clear)) {
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      if (likely(!(cs && unlikely(cs->m5_ordered_needs_att_split &&
+                                  !cs->m5_layout_proof))) &&
+          likely(hk_bind_gfx_dynbuf_only_fast(cmd, layout, firstSet,
+                                              pDescriptorSets[0],
+                                              dynamicOffsetCount,
+                                              pDynamicOffsets)))
+         return;
+   }
+
+   hk_cmd_bind_descriptor_sets_slow(cmd, pipelineBindPoint, layout, firstSet,
+                                    descriptorSetCount, pDescriptorSets,
+                                    dynamicOffsetCount, pDynamicOffsets);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -10716,10 +10962,9 @@ hk_ioto_cache_promote_history(
       hk_copy_small_inline(hit_ranges, src->loader_ranges,
                            hit_range_count * sizeof(hit_ranges[0]));
    } else if (hit_inline_loader) {
-      if (hit_push_count) {
-         hk_copy_small_inline(hit_push_values, src->inline_push_values,
-                              hit_push_count * sizeof(hit_push_values[0]));
-      }
+      if (hit_push_count)
+         memcpy(hit_push_values, src->inline_push_values,
+                sizeof(hit_push_values));
       if (hit_has_draw_params) {
          hit_draw_params[0] = src->inline_draw_params[0];
          hit_draw_params[1] = src->inline_draw_params[1];
@@ -10750,11 +10995,9 @@ hk_ioto_cache_promote_history(
       hk_copy_small_inline(cached->loader_ranges, hit_ranges,
                            hit_range_count * sizeof(cached->loader_ranges[0]));
    } else if (hit_inline_loader) {
-      if (hit_push_count) {
-         hk_copy_small_inline(cached->inline_push_values, hit_push_values,
-                              hit_push_count *
-                                 sizeof(cached->inline_push_values[0]));
-      }
+      if (hit_push_count)
+         memcpy(cached->inline_push_values, hit_push_values,
+                sizeof(cached->inline_push_values));
       if (hit_has_draw_params) {
          cached->inline_draw_params[0] = hit_draw_params[0];
          cached->inline_draw_params[1] = hit_draw_params[1];
@@ -11187,12 +11430,12 @@ hk_ioto_cache_note_miss(struct hk_graphics_ioto_cache_entry *c)
 /* Publish l with the draw's range addresses, or a cached program when they
  * match an entry already emitted into cmd->ioto. */
 static uint64_t
-hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
-                           struct hk_linked_shader *linked,
-                           struct hk_graphics_ioto_cache_entry *cached,
-                           const struct hk_ioto_gfx_loader *l,
-                           const struct agx3_ioto_uniform_range *ranges,
-                           size_t range_count)
+hk_ioto_gfx_loader_publish_ex(struct hk_cmd_buffer *cmd,
+                              struct hk_linked_shader *linked,
+                              struct hk_graphics_ioto_cache_entry *cached,
+                              const struct hk_ioto_gfx_loader *l,
+                              const struct agx3_ioto_uniform_range *ranges,
+                              size_t range_count, bool *cache_hit_out)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const int prog_stage = hk_ioto_prog_cache_stage(gfx, cached);
@@ -11217,6 +11460,8 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
       if (unlikely(capture_fs))
          hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
                                             cached->loader_program);
+      if (cache_hit_out)
+         *cache_hit_out = true;
       return cached->loader_program;
    }
 
@@ -11236,6 +11481,8 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
          if (unlikely(capture_fs))
             hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
                                                history_hit);
+         if (cache_hit_out)
+            *cache_hit_out = true;
          return history_hit;
       }
    }
@@ -11265,9 +11512,14 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
          if (unlikely(capture_fs))
             hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
                                                prog_hit);
+         if (cache_hit_out)
+            *cache_hit_out = true;
          return prog_hit;
       }
    }
+
+   if (cache_hit_out)
+      *cache_hit_out = false;
 
    const uint64_t published =
       ranges_layout_match
@@ -11304,6 +11556,18 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
    if (unlikely(capture_fs))
       hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count, published);
    return published;
+}
+
+static inline uint64_t
+hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
+                           struct hk_linked_shader *linked,
+                           struct hk_graphics_ioto_cache_entry *cached,
+                           const struct hk_ioto_gfx_loader *l,
+                           const struct agx3_ioto_uniform_range *ranges,
+                           size_t range_count)
+{
+   return hk_ioto_gfx_loader_publish_ex(cmd, linked, cached, l, ranges,
+                                        range_count, NULL);
 }
 
 /* The draw state that selects which ranges hk_g17p_graphics_uniform_ranges()
@@ -12489,16 +12753,20 @@ hk_ioto_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       l = created;
    }
 
-   const uint64_t published =
-      hk_ioto_gfx_loader_publish(cmd, linked, cached, l, ranges, range_count);
+   bool cache_hit = false;
+   const uint64_t published = hk_ioto_gfx_loader_publish_ex(
+      cmd, linked, cached, l, ranges, range_count, &cache_hit);
    if (!published)
       return 0;
 
    /* The program names the linked executable, and promoted constants and the
-    * constant program live with the shader's code. */
-   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
-   if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
-      hk_cmd_buffer_retain_bo(cmd, s->bo);
+    * constant program live with the shader's code. A cache hit in cached
+    * means an earlier publish in this command buffer already retained them. */
+   if (!cache_hit) {
+      hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+      if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+         hk_cmd_buffer_retain_bo(cmd, s->bo);
+   }
    return published;
 }
 
@@ -12718,16 +12986,19 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       l = created;
    }
 
-   const uint64_t published =
-      hk_ioto_gfx_loader_publish(cmd, linked, cached, l, ranges, range_count);
+   bool cache_hit = false;
+   const uint64_t published = hk_ioto_gfx_loader_publish_ex(
+      cmd, linked, cached, l, ranges, range_count, &cache_hit);
    if (!published)
       return 0;
 
    cmd->used_gfx = true;
    cmd->g17p_gfx_caches_used = true;
-   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
-   if (s->b.info.rodata.size_16 != 0 || use_cprog)
-      hk_cmd_buffer_retain_bo(cmd, s->bo);
+   if (!cache_hit) {
+      hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+      if (s->b.info.rodata.size_16 != 0 || use_cprog)
+         hk_cmd_buffer_retain_bo(cmd, s->bo);
+   }
    return published;
 }
 
@@ -13226,6 +13497,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->push_min_B = 0;
    fast->push_size_B = 0;
    fast->vs_has_general_root = false;
+   fast->vs_sync_template = false;
    fast->vs_root_reads = 0;
    fast->vs_dynbuf_reads = 0;
    fast->vs_push_read_dwords = 0;
@@ -13708,6 +13980,13 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       vs_general_allows_vb && (has_vb_base_source ? can_vb_base : true);
    fast->vb_clamp_bypass_ready =
       vs_general_allows_vb && (has_vb_clamp_source ? can_vb_clamp : true);
+   fast->vs_sync_template =
+      ((unsigned)fast->vb_has_base_source +
+       (unsigned)fast->vb_has_clamp_source +
+       (unsigned)(fast->push_reloc_count != 0) +
+       (unsigned)(fast->dynbuf_reloc_count != 0) +
+       (unsigned)(fast->indexed_reloc_count != 0) +
+       (unsigned)(fast->draw_params_reloc_count != 0)) > 1u;
    fast->is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
    return true;
@@ -13821,6 +14100,7 @@ hk_agx3_fs_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[1];
 
    fast->fs_template_ready = false;
+   fast->fs_sync_template = false;
    fast->fs_loader = NULL;
    fast->fs_arm_loader = NULL;
    fast->fs_loader_range_count = 0;
@@ -14072,6 +14352,10 @@ hk_agx3_fs_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
    fast->fs_header_range = header_range;
    fast->fs_header_root_offset = header_root_offset;
    fast->fs_has_header_range = has_header_range;
+   fast->fs_sync_template =
+      ((unsigned)(dynbuf_reloc_count != 0) +
+       (unsigned)(push_reloc_count != 0) +
+       (unsigned)(header_reloc_count != 0)) > 1u;
    fast->is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
    fast->fs_template_ready = true;

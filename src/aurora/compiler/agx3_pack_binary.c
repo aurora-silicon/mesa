@@ -8170,7 +8170,9 @@ agx3_translate_static_spill(const agx_instr *I, bool is_store, uint8_t slot,
  * keeps its cell live whenever another reload of any of its halves comes
  * later in the linearized program, or when it sits in a loop, whose next
  * iteration may read the cell again. Later stores are not taken as ending
- * the lifetime: on another path the value may still be read.
+ * the lifetime: on another path the value may still be read. Loads at computed
+ * offsets do not say which cell they read, so they keep every cell of the
+ * program's own scratch live. They cannot reach the spill slots above it.
  */
 static bool *
 agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
@@ -8208,11 +8210,15 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
    }
 
    uint32_t halves = 0;
+   bool indirect = false;
    for (unsigned i = 0; i < count; ++i) {
       const agx_instr *I = ordered[i];
-      if (I->op == AGX_OPCODE_STACK_LOAD &&
-          I->src[0].type == AGX_INDEX_IMMEDIATE)
+      if (I->op != AGX_OPCODE_STACK_LOAD)
+         continue;
+      if (I->src[0].type == AGX_INDEX_IMMEDIATE)
          halves = MAX2(halves, (I->src[0].value >> 1) + 2);
+      else
+         indirect = true;
    }
 
    BITSET_WORD *read_later =
@@ -8255,7 +8261,8 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
             reread |= BITSET_TEST(read_later, h);
             BITSET_SET(read_later, h);
          }
-         live[k] = reread;
+         /* An indirect load may read any cell below the spill slots. */
+         live[k] = reread || (indirect && first < ctx->spill_base_B / 2);
       }
    }
    assert(k == 0);
@@ -22653,13 +22660,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             } else if (use_stage_cache && ctx->key->dev.emit_agx3d && staged) {
                const bool live_pub_resource = agx3_has_live_pub_resource(
                   resources, resource_last_use, resource_count, instr_index);
-               if (g18g_rotated_fetch && !open_pixel_fetch &&
+               /* When open_pixel_fetch is set, agx3_pixel_colour_entry is
+                * emitted after staging and immediately before the fetch, and
+                * g17p_colour_open becomes true right after it, so the staged
+                * coordinates stay intact across pixel entry for later reads. */
+               if (g18g_rotated_fetch &&
                    !live_pub_resource &&
                    fetch_group.coord + 8u <= 64 &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
                   const bool g18g_disjoint_imgw = g18g_image_write_floor >= 64;
                   const bool allow_samples =
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open ||
+                     open_pixel_fetch ||
                      !ctx->agx3_colour_link.straight_line ||
                      ctx->key->fs.ignore_tib_dependencies;
                   const agx_instr *cand = agx3_m5_next_fetch(
@@ -23321,8 +23333,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   (ctx->key->dev.emit_agx3d && agx3_g17g_staged_block(I, true))
                      ? 8u
                      : sample_span;
+               /* On G18G, open_pixel emits agx3_pixel_colour_entry after
+                * coordinate staging and immediately before SMP, then sets
+                * g17p_colour_open, so the staged bank survives pixel entry and
+                * can populate stage_cache for subsequent samples. */
                if (staged_sample && !published && !native_staged_coords &&
-                   !is_inline_sample && !open_pixel && !live_pub_resource &&
+                   !is_inline_sample &&
+                   (!open_pixel || ctx->key->dev.emit_agx3d) &&
+                   !live_pub_resource &&
                    bank_base + cache_span <= 64 &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
                   const agx_instr *next_sample = NULL;
@@ -23332,7 +23350,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   const bool allow_interleaved =
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open ||
                      (ctx->key->dev.emit_agx3d &&
-                      (!ctx->agx3_colour_link.straight_line ||
+                      (open_pixel ||
+                       !ctx->agx3_colour_link.straight_line ||
                        ctx->key->fs.ignore_tib_dependencies));
                   const bool array = I->dim == AGX_DIM_2D_ARRAY;
                   const bool g18g_block_cache =

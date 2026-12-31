@@ -975,6 +975,7 @@ enum class DirectGemmCase {
    DirectCBiasMutable,
    DirectCBiasAliasedRO,
    DirectCBiasSameBaseAsC,
+   ColumnBaseFromLocalY,
 };
 
 static nir_builder
@@ -1008,6 +1009,8 @@ build_direct_gemm_shader(DirectGemmCase tc, bool sign_extend = false)
    nir_def *x = nir_channel(&b, local, 0);
    nir_def *y8 = nir_ishl_imm(&b, nir_channel(&b, local, 1), 3);
    nir_def *col_orig = nir_ishl_imm(&b, nir_channel(&b, wg, 0), 5);
+   if (tc == DirectGemmCase::ColumnBaseFromLocalY)
+      col_orig = nir_iadd(&b, col_orig, nir_channel(&b, local, 1));
    nir_def *col = nir_iadd(&b, col_orig, x);
    nir_def *row_orig = nir_ishl_imm(&b, nir_channel(&b, wg, 1), 5);
    nir_def *c_row_base = nir_iadd(&b, row_orig, y8);
@@ -1251,6 +1254,28 @@ TEST(GemmMatch, DirectBAndCUnguarded)
    nir_validate_shader(b.shader, "gemm-direct unguarded lowered");
    EXPECT_EQ(b.shader->info.shared_size, 4u * AGX_GEMM_TILE_WORDS);
    ralloc_free(b.shader);
+}
+
+/* An application shader with this workgroup size has local_invocation_id.y
+ * uniform within each subgroup. The tile is one for the whole workgroup: keep
+ * matching the row that comes from Y, and refuse Y as part of a tile base. */
+TEST(GemmMatch, SubgroupUniformIsNotWorkgroupUniform)
+{
+   for (bool y_in_base : {false, true}) {
+      SCOPED_TRACE(y_in_base);
+      nir_builder b = build_direct_gemm_shader(
+         y_in_base ? DirectGemmCase::ColumnBaseFromLocalY
+                   : DirectGemmCase::UnguardedBC);
+      b.shader->info.internal = false;
+      b.impl->valid_metadata &= ~nir_metadata_divergence;
+      ASSERT_EQ(nir_uniform_local_invocation_id_components(
+                   b.shader, agx_nir_options.divergence_analysis_options), 0x6);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_EQ(match.b_direct, !y_in_base);
+      EXPECT_EQ(match.c_direct, !y_in_base);
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(GemmMatch, DirectBAndCKeepSignedOffsets)
@@ -5126,5 +5151,100 @@ TEST(SharedByteOffsets, Wide16BitOffsetLimit)
    EXPECT_EQ(nir_intrinsic_base(l1), 256u);
    EXPECT_EQ(nir_intrinsic_base(l2), 2176u);
    EXPECT_EQ(nir_intrinsic_base(l3), 0u);
+   ralloc_free(b.shader);
+}
+
+/* agx_nir_opt_bitfield_slices tracks ubfe known-zero bits and folds
+ * `iand(ishl(ushr(x, s), pre_sh), mask)` when `pre_sh <= tz`, while keeping
+ * overlapping slices intact. */
+TEST(SharedByteOffsets, BitfieldSlicesUbfeAndShiftedMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "ubfe-shifted-mask");
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, id, 0);
+   nir_def *s = nir_iand_imm(&b, nir_channel(&b, id, 1), 3u);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   /* Disjoint: low 4 bits from ubfe(x, 0, 4), bit 4 from shifted high bit
+    * (q5_0 / q5_K dequant pattern: ior(ubfe(x, 0, 4), iand(ishl(ushr(y, s), 4), 16))). */
+   nir_def *lo4 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *hi1_ok = nir_iand_imm(&b, nir_ishl_imm(&b, nir_ushr(&b, x, s), 4), 16u);
+   nir_def *ok = nir_ior(&b, lo4, hi1_ok);
+
+   /* Overlapping: ubfe(x, 0, 5) overlaps bit 4, so ior cannot become imadshl. */
+   nir_def *lo5 = nir_ubitfield_extract_imm(&b, x, 0, 5);
+   nir_def *hi1_bad = nir_iand_imm(&b, nir_ishl_imm(&b, nir_ushr(&b, x, s), 4), 16u);
+   nir_def *bad = nir_ior(&b, lo5, hi1_bad);
+
+   nir_intrinsic_instr *st0 =
+      nir_store_global(&b, ok, ptr, .align_mul = 4);
+   nir_intrinsic_instr *st1 =
+      nir_store_global(&b, bad, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "ubfe-shifted-mask");
+
+   /* Disjoint shifted ushr folded to imadshl_agx(lo4, 1, ubfe(x, s, 1), 4);
+    * overlapping stays ior. */
+   nir_alu_instr *a0 = nir_def_as_alu(st0->src[0].ssa);
+   EXPECT_EQ(a0->op, nir_op_imadshl_agx);
+   nir_alu_instr *in = nir_src_as_alu(a0->src[2].src);
+   ASSERT_NE(in, nullptr);
+   EXPECT_EQ(in->op, nir_op_ubitfield_extract);
+   EXPECT_EQ(nir_src_as_uint(in->src[2].src), 1u);
+   EXPECT_EQ(nir_def_as_alu(st1->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
+}
+
+TEST(SharedByteOffsets, SmallSharedZeroHiBoundedAndIxorFoldToBase)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "small-shared-zero-hi-ixor");
+   b.shader->info.shared_size = 2048;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *bit = nir_ubitfield_extract_imm(&b, gid, 5, 1);
+   nir_def *inv = nir_ixor(&b, bit, nir_imm_int(&b, 1));
+
+   /* Same-block cluster of bounded e_hi == 0 accesses must fold their full
+    * constant offsets into base (512 / 520 / 528) instead of creating a
+    * per-block non-zero anchor (128 + bit). */
+   nir_def *idx128 = nir_u2u16(&b, nir_iadd_imm(&b, bit, 128));
+   nir_def *idx130 = nir_u2u16(&b, nir_iadd_imm(&b, bit, 130));
+   nir_def *idx132 = nir_u2u16(&b, nir_iadd_imm(&b, bit, 132));
+   nir_def *idx_inv = nir_u2u16(&b, nir_iadd_imm(&b, inv, 128));
+
+   nir_intrinsic_instr *l128 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx128, .align_mul = 4));
+   nir_intrinsic_instr *l130 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx130, .align_mul = 4));
+   nir_intrinsic_instr *l132 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx132, .align_mul = 4));
+   nir_intrinsic_instr *linv = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx_inv, .align_mul = 4));
+
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets_limit(b.shader, 32767u));
+   nir_validate_shader(b.shader, "small-shared-zero-hi-ixor");
+
+   EXPECT_EQ(nir_intrinsic_base(l128), 512u);
+   EXPECT_EQ(nir_intrinsic_base(l130), 520u);
+   EXPECT_EQ(nir_intrinsic_base(l132), 528u);
+   EXPECT_EQ(nir_intrinsic_base(linv), 512u);
+
+   /* Every rewritten offset is u2u16(bit) or u2u16(inv) with no iadd. */
+   nir_intrinsic_instr *loads[4] = {l128, l130, l132, linv};
+   nir_def *expected_src[4] = {bit, bit, bit, inv};
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_scalar s = nir_scalar_resolved(nir_get_io_offset_src(loads[i])->ssa, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(s));
+      EXPECT_EQ(nir_scalar_alu_op(s), nir_op_u2u16);
+      nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+      EXPECT_EQ(inner.def, expected_src[i]);
+   }
    ralloc_free(b.shader);
 }

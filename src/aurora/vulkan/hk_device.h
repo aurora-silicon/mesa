@@ -45,6 +45,7 @@
 #include "vk_meta.h"
 #include "vk_queue.h"
 
+struct hk_bvh_prewarm_job;
 struct hk_physical_device;
 struct hk_shader_binary_cache_entry;
 struct hk_v4l2_ops;
@@ -827,6 +828,17 @@ struct hk_device {
       bool stopping;
       bool ok;
    } twin_prebuild;
+
+   /* Fixed internal BVH build meta-pipelines are pre-warmed here at device
+    * creation when ray tracing / acceleration structures are enabled, off the
+    * application's threads (hk_bvh_prewarm_start()). */
+   struct {
+      struct util_queue queue;
+      bool queue_ok;
+      uint32_t stopping;
+      struct hk_bvh_prewarm_job *jobs;
+      unsigned job_count;
+   } bvh_prewarm;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 
@@ -1691,3 +1703,9 @@ bool hk_device_bg_compile_acquire(struct hk_device *dev,
                                   bool (*cancel_fn)(void *),
                                   void *cancel_data);
 void hk_device_bg_compile_release(struct hk_device *dev);
+bool hk_bg_compile_build_small_cpu_mask(const uint64_t *caps, unsigned num_cpus,
+                                        const uint32_t *initial_mask,
+                                        unsigned mask_bits,
+                                        uint32_t *out_mask);
+void hk_device_bg_compile_apply_thread_placement(void);
+void hk_device_bg_compile_apply_low_priority(void);
