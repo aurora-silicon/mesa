@@ -1045,4 +1045,190 @@ TEST_F(DivergentRecordBounds, ShareBoundsSaturatingEndWhenSizeProvablySubMax)
    ralloc_free(b.shader);
 }
 
+/* Non-zero-base struct loads where agx_nir_share_bounds() factored minimum
+ * field offset +0x14 into rem = usub_sat(size, off + 0x14) while load_agx
+ * folded +0x14/+0x24/+0x34 into memory_byte_offset. */
+TEST_F(DivergentRecordBounds, NonZeroBaseStructOffsetHoistsAndChecksFullSpan)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cs_nonzero_base_struct");
+   b.shader->info.internal = false;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+
+   nir_def *off = nir_imul_imm(&b, nir_channel(&b, gid, 0), 256);
+   nir_def *rem_off = nir_iadd_imm(&b, off, 0x14);
+   nir_def *rem = nir_usub_sat(&b, size, rem_off);
+
+   nir_def *sum = NULL;
+   for (unsigned r = 0; r < 3; r++) {
+      const uint32_t field_off = 0x14u + 16u * r;
+      nir_def *ld = nir_load_agx(
+         &b, 4, 32, ptr, off, .access = kRobustReadAccess,
+         .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                       (field_off << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+         .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      for (unsigned c = 0; c < 4; c++) {
+         nir_def *v = nir_bounds_agx(&b, nir_channel(&b, ld, c),
+                                     nir_imm_int(&b, 16u * r + 4u * (c + 1u)),
+                                     rem);
+         sum = sum ? nir_fadd(&b, sum, v) : v;
+      }
+   }
+   nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+
+   run_pass_and_cleanup(b.shader, true);
+
+   nir_if *nif = find_guard_if(b.shader);
+   ASSERT_NE(nif, nullptr);
+
+   /* Verify guard is ult(off, usub_sat(size, 0x44 - 1)) so both off + 0x14
+    * wraparound and partial-OOB accesses fall back to the slow path. */
+   nir_alu_instr *ult = nir_def_as_alu_or_null(nif->condition.ssa);
+   ASSERT_NE(ult, nullptr);
+   ASSERT_EQ(ult->op, nir_op_ult);
+   EXPECT_EQ(ult->src[0].src.ssa, off);
+   nir_alu_instr *lim = nir_def_as_alu_or_null(ult->src[1].src.ssa);
+   ASSERT_NE(lim, nullptr);
+   ASSERT_EQ(lim->op, nir_op_usub_sat);
+   ASSERT_TRUE(nir_src_is_const(lim->src[1].src));
+   EXPECT_EQ(nir_alu_src_as_uint(lim->src[1]), 0x43u);
+
+   struct stats fast = {}, slow = {};
+   count_cf(&nif->then_list, &fast);
+   count_cf(&nif->else_list, &slow);
+   EXPECT_EQ(fast.bounds_agx, 0u);
+   EXPECT_EQ(fast.folded_loads, 3u);
+   EXPECT_EQ(fast.unfolded_loads, 0u);
+   EXPECT_EQ(fast.can_speculate_loads, 0u);
+   EXPECT_EQ(fast.robust_loads, 0u);
+   EXPECT_EQ(slow.bounds_agx, 12u);
+   EXPECT_EQ(slow.folded_loads, 3u);
+
+   ralloc_free(b.shader);
+}
+
+/* Partial-OOB soundness: when a folded vec4 load at +0x24 only bounds lane 0
+ * (rem_delta + max_imm_end = 0x28), the fast-path guard must still cover the
+ * full unspeculated vec4 load extent [0x24, 0x34) so stripping
+ * ACCESS_CAN_SPECULATE cannot fault on a partial-OOB buffer. */
+TEST_F(DivergentRecordBounds, NonZeroBasePartialOobCoversFullVec4LoadExtent)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cs_nonzero_base_partial_oob");
+   b.shader->info.internal = false;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+
+   nir_def *off = nir_imul_imm(&b, nir_channel(&b, gid, 0), 256);
+   nir_def *rem_off = nir_iadd_imm(&b, off, 0x14);
+   nir_def *rem = nir_usub_sat(&b, size, rem_off);
+
+   nir_def *ld0 = nir_load_agx(
+      &b, 4, 32, ptr, off, .access = kRobustReadAccess,
+      .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                    (0x14u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *sum = NULL;
+   for (unsigned c = 0; c < 4; c++) {
+      nir_def *v = nir_bounds_agx(&b, nir_channel(&b, ld0, c),
+                                  nir_imm_int(&b, 4u * (c + 1u)), rem);
+      sum = sum ? nir_fadd(&b, sum, v) : v;
+   }
+
+   /* Vec4 load at +0x24 with only lane 0 bounded (imm_end = 0x14 -> 0x28). */
+   nir_def *ld1 = nir_load_agx(
+      &b, 4, 32, ptr, off, .access = kRobustReadAccess,
+      .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                    (0x24u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *v1 =
+      nir_bounds_agx(&b, nir_channel(&b, ld1, 0), nir_imm_int(&b, 0x14u), rem);
+   sum = nir_fadd(&b, sum, v1);
+   nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+
+   run_pass_and_cleanup(b.shader, true);
+
+   nir_if *nif = find_guard_if(b.shader);
+   ASSERT_NE(nif, nullptr);
+
+   nir_alu_instr *ult = nir_def_as_alu_or_null(nif->condition.ssa);
+   ASSERT_NE(ult, nullptr);
+   ASSERT_EQ(ult->op, nir_op_ult);
+   nir_alu_instr *lim = nir_def_as_alu_or_null(ult->src[1].src.ssa);
+   ASSERT_NE(lim, nullptr);
+   ASSERT_EQ(lim->op, nir_op_usub_sat);
+   ASSERT_TRUE(nir_src_is_const(lim->src[1].src));
+   /* Guard span must be 0x34 (0x24 + 16), not 0x28 (0x14 + 0x14). */
+   EXPECT_EQ(nir_alu_src_as_uint(lim->src[1]), 0x33u);
+
+   ralloc_free(b.shader);
+}
+
+/* Negative soundness cases for non-zero-base rem_off matching:
+ *  - rem_delta > existing_off must be rejected;
+ *  - rem_delta + max_imm_end <= existing_off must be rejected;
+ *  - mismatched rem_root != off must be rejected. */
+TEST_F(DivergentRecordBounds, NonZeroBaseRejectsInvalidRemDeltaAndMismatchedRoot)
+{
+   struct {
+      const char *name;
+      uint32_t rem_delta;
+      uint32_t field0_off;
+      uint32_t imm_base;
+      bool mismatch_root;
+   } cases[] = {
+      {"rem_delta_gt_existing", 0x40u, 0x14u, 4u, false},
+      {"end_le_existing", 0x10u, 0x24u, 4u, false},
+      {"mismatched_root", 0x14u, 0x14u, 4u, true},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", c.name);
+      b.shader->info.internal = false;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+
+      nir_def *off = nir_imul_imm(&b, nir_channel(&b, gid, 0), 256);
+      nir_def *other = nir_imul_imm(&b, nir_channel(&b, gid, 1), 256);
+      nir_def *rem_off =
+         nir_iadd_imm(&b, c.mismatch_root ? other : off, c.rem_delta);
+      nir_def *rem = nir_usub_sat(&b, size, rem_off);
+
+      nir_def *sum = NULL;
+      for (unsigned r = 0; r < 2; r++) {
+         const uint32_t foff = c.field0_off + 16u * r;
+         nir_def *ld = nir_load_agx(
+            &b, 4, 32, ptr, off, .access = kRobustReadAccess,
+            .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                          (foff << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+            .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+         for (unsigned lane = 0; lane < 4; lane++) {
+            const uint32_t imm =
+               c.imm_base + (c.rem_delta == 0x10u ? 0u : 16u * r) + 4u * lane;
+            nir_def *v =
+               nir_bounds_agx(&b, nir_channel(&b, ld, lane),
+                              nir_imm_int(&b, imm), rem);
+            sum = sum ? nir_fadd(&b, sum, v) : v;
+         }
+      }
+      nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_FALSE(agx_nir_opt_divergent_record_bounds(b.shader, true));
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */
