@@ -5338,6 +5338,8 @@ hk_split_pass_at_barrier(struct hk_cmd_buffer *cmd, uint32_t reasons)
 void
 hk_materialize_deferred_in_pass_split(struct hk_cmd_buffer *cmd)
 {
+   if (!cmd->used_gfx || !cmd->sync.in_pass)
+      return;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    if (!render->deferred_barrier_split)
       return;
@@ -5357,10 +5359,13 @@ hk_try_defer_in_pass_barrier(struct hk_cmd_buffer *cmd,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (!dev || !hk_pass_merge_supported(dev->dev.chip) || !cs ||
-       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->in_meta)
+       !cmd->used_gfx || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->in_meta)
       return false;
-   if (render->flags &
-       (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
+   if ((render->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+       render->resumed_in_cb || render->carry_non_att_clear_active ||
+       render->carry_pending_z_cs != NULL)
       return false;
    if (render->deferred_color_mask != 0 || render->barrier_shader_writes ||
        render->barrier_storage_images || cs->m5_shader_writes_memory ||

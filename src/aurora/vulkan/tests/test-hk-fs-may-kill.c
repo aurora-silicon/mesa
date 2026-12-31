@@ -4839,7 +4839,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
          /* Map [0, 1] -> [-1, 1] via 2*x - 1 so UNORM endpoints cover NDC. */
          fmt_p = (struct hk_vs_position){
             .attrib = 0,
-            .components = 2,
+            .components = 4,
             .program = {
                .words = 2,
                .word = {fui(2.0f), fui(-1.0f)},

@@ -3534,6 +3534,9 @@ test_in_pass_barrier_can_defer(void)
          hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 
+   mb.dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+   check("in-pass defer: INPUT_ATTACHMENT_READ access rejected",
+         hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);
    mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
    check("in-pass defer: TRANSFER_READ access rejected",
          hk_barrier_in_pass_can_defer(&dep, reasons, false, NULL), 0);

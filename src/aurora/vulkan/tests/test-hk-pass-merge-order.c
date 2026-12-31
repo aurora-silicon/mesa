@@ -1017,10 +1017,10 @@ test_deferred_in_pass_global_barrier(enum agx_chip chip)
       fixture_destroy(f);
    }
 
-   /* Negative fail-closed: shader_writes or explicit image barrier splits
-    * immediately instead of deferring; materializing a deferred split closes
-    * cs and increments splits. */
-   for (unsigned neg = 0; neg < 3; ++neg) {
+   /* Negative fail-closed: shader_writes, aliasable attachment, resumed_in_cb,
+    * or carry_non_att_clear_active splits immediately instead of deferring;
+    * materializing a deferred split closes cs and increments splits. */
+   for (unsigned neg = 0; neg < 5; ++neg) {
       struct fixture *f = fixture_create(
          chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
       f->target.va_bind_tracked = true;
@@ -1035,6 +1035,10 @@ test_deferred_in_pass_global_barrier(enum agx_chip chip)
          f->cmd.state.gfx.render.barrier_shader_writes = true;
       else if (neg == 1)
          f->target.vk.create_flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+      else if (neg == 2)
+         f->cmd.state.gfx.render.resumed_in_cb = true;
+      else if (neg == 3)
+         f->cmd.state.gfx.render.carry_non_att_clear_active = true;
 
       const VkMemoryBarrier2 mb = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -1050,7 +1054,7 @@ test_deferred_in_pass_global_barrier(enum agx_chip chip)
       };
       hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
 
-      if (neg < 2) {
+      if (neg < 4) {
          CHECK(f->cmd.current_cs.gfx == NULL &&
                   !f->cmd.state.gfx.render.deferred_barrier_split &&
                   f->cmd.state.barrier_stats.splits == 1,
@@ -1059,12 +1063,12 @@ test_deferred_in_pass_global_barrier(enum agx_chip chip)
          /* Materializing after deferral splits cs cleanly and increments splits. */
          CHECK(f->cmd.current_cs.gfx == f->cs &&
                   f->cmd.state.gfx.render.deferred_barrier_split,
-               "chip %u, neg=2 defers first", chip);
+               "chip %u, neg=4 defers first", chip);
          hk_materialize_deferred_in_pass_split(&f->cmd);
          CHECK(f->cmd.current_cs.gfx == NULL &&
                   !f->cmd.state.gfx.render.deferred_barrier_split &&
                   f->cmd.state.barrier_stats.splits == 1,
-               "chip %u, neg=2 materialize splits cs", chip);
+               "chip %u, neg=4 materialize splits cs", chip);
       }
       fixture_destroy(f);
    }

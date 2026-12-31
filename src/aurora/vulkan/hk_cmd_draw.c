@@ -47046,6 +47046,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    }
 
    if (!count_addr) {
+      hk_materialize_deferred_in_pass_split(cmd);
       hk_m5_pass_merge_end_ordered(cmd, "multi-draw indirect");
       hk_xfer_check_draw(
          cmd, in, in + (uint64_t)stride * (max_draw_count - 1) + cmd_size);
@@ -48931,6 +48932,7 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    hk_fs2cs_end_deferred_cdm(cmd);
 
    perf_debug(cmd, "Draw indirect count");
+   hk_materialize_deferred_in_pass_split(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "indirect count draw");
 
    assert((stride % 4) == 0 && "aligned");
@@ -49085,6 +49087,7 @@ hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
    hk_cmd_mark_gfx_used(cmd);
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
+   hk_materialize_deferred_in_pass_split(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "generated commands");
    if (unlikely(cmd->m5_superset.tracking))
       hk_m5_superset_clear(cmd);
@@ -50217,6 +50220,7 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), counter);
 
    perf_debug(cmd, "Draw indirect byte count");
+   hk_materialize_deferred_in_pass_split(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "indirect byte count draw");
 
    const uint64_t draw =
@@ -50279,6 +50283,7 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
    /* The counter copies write application buffers ahead of the render. */
+   hk_materialize_deferred_in_pass_split(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "transform feedback");
 
    /* Allocate a fresh offset block on each begin so independent render passes
@@ -50431,6 +50436,7 @@ hk_CmdBeginConditionalRenderingEXT(
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    /* Predicated draws patch their records in pre-graphics compute. */
+   hk_materialize_deferred_in_pass_split(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "conditional rendering");
    if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
                 cmd->state.gfx.render.deferred_color_mask &&
@@ -50663,6 +50669,7 @@ hk_CmdDrawIndirectByteCount2EXT(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    perf_debug(cmd, "Draw indirect byte count");
+   hk_materialize_deferred_in_pass_split(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "indirect byte count draw");
 
    const uint64_t draw =
@@ -50786,6 +50793,7 @@ hk_CmdBeginConditionalRendering2EXT(
    hk_copy_pending_drain(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    /* Predicated draws patch their records in pre-graphics compute. */
+   hk_materialize_deferred_in_pass_split(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "conditional rendering");
    if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
                 cmd->state.gfx.render.deferred_color_mask &&
