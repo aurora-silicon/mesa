@@ -539,6 +539,19 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
 }
 
 static bool
+size_provably_below_u32_max(nir_shader *shader, struct hash_table *ranges,
+                            nir_scalar size)
+{
+   if (nir_scalar_is_alu(size) &&
+       nir_scalar_alu_op(size) == nir_op_usub_sat) {
+      nir_scalar sub = nir_scalar_chase_alu_src(size, 1);
+      if (nir_scalar_is_const(sub) && nir_scalar_as_uint(sub) > 0)
+         return true;
+   }
+   return ranges && nir_unsigned_upper_bound(shader, ranges, size) < UINT32_MAX;
+}
+
+static bool
 share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
             struct hash_table *ranges, void *mem_ctx)
 {
@@ -563,8 +576,11 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
 
       struct bound_read read = {.alu = alu};
       nir_scalar x;
-      if (!match_end(b->shader, ranges, end, strict_lt, size_below_u32_max, &x,
-                     &read.c, &read.n, &read.saturating))
+      const bool effective_below_u32_max =
+         size_below_u32_max ||
+         size_provably_below_u32_max(b->shader, ranges, size);
+      if (!match_end(b->shader, ranges, end, strict_lt, effective_below_u32_max,
+                     &x, &read.c, &read.n, &read.saturating))
          continue;
 
       if (!groups) {
