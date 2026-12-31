@@ -17471,6 +17471,28 @@ test_fs2cs_color_att_write_bloom_scoping(void)
       assert(pf.base.cmd.state.cs.cdm_stream_has_images);
       assert(pf.base.cmd.state.cs.cdm_stream_optimal_images_only);
       assert(pf.base.cmd.state.cs.cdm_dirty_img_bloom == bloom_a);
+      /* FS2CS records cdm_img_access_cmds and fails closed to UINT64_MAX when
+       * has_dispatch_read_bloom is unset, or tracks exact read|write bloom
+       * when has_dispatch_read_bloom is populated by fs2cs_dispatch_prepared. */
+      assert(pf.base.cs.sync.cdm_img_access_cmds == pf.base.cs.stats.cmds);
+      assert(pf.base.cs.sync.cdm_img_access_bloom == UINT64_MAX);
+      pf.base.cs.sync.cdm_img_access_bloom = 0;
+      pf.base.cmd.state.fs2cs.has_dispatch_read_bloom = true;
+      pf.base.cmd.state.fs2cs.dispatch_read_bloom = bloom_b;
+      ok = chips[i].is_agx2
+         ? hk_fs2cs_dispatch_agx2(&pf.base.cmd, &pf.base.cs, &shader,
+                                  root_alloc.gpu, 2, 2, 8, NULL)
+         : (chips[i].is_m5
+               ? hk_fs2cs_dispatch_m5(&pf.base.cmd, &pf.base.cs, &shader,
+                                      &root_copy, root_alloc.gpu, 2, 2, 8, NULL)
+               : hk_fs2cs_dispatch_g17p(&pf.base.cmd, &pf.base.cs, &shader,
+                                        &root_copy, root_alloc.gpu, 2, 2, 8,
+                                        NULL));
+      pf.base.cmd.state.fs2cs.has_dispatch_read_bloom = false;
+      pf.base.cmd.state.fs2cs.dispatch_read_bloom = 0;
+      assert(ok);
+      assert(pf.base.cs.sync.cdm_img_access_cmds == pf.base.cs.stats.cmds);
+      assert(pf.base.cs.sync.cdm_img_access_bloom == (bloom_a | bloom_b));
 
       /* (b) On G17P & M5, FS2CS dirty bloom participates in #4784 deferral:
        * disjoint image barrier & compute pass stay deferred, RAW on bloom_a
@@ -20813,6 +20835,64 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
 #undef G17D_INIT
 }
 
+static void
+test_indirect_batch_write_bloom_preservation(void)
+{
+   uint64_t va_a = UINT64_C(0x88000000);
+   uint64_t va_b = UINT64_C(0x89000000);
+   const uint64_t bloom_a = hk_sync_image_bloom(va_a);
+   while (hk_sync_image_bloom(va_b) & bloom_a)
+      va_b += UINT64_C(0x10000);
+   const uint64_t bloom_b = hk_sync_image_bloom(va_b);
+
+   struct agx3_cdm_direct_template_sources sources;
+   assert(agx3_cdm_direct_template_sources_compute(true, false, false,
+                                                   &sources));
+   struct agx3_compute_program prog;
+   struct agx3_g17p_native_compute_program_desc desc = {
+      .chip = AGX_CHIP_G17P,
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .launch_sources = sources,
+   };
+   assert(agx3_g17p_native_compute_program_bind(&desc, &prog));
+
+   /* 1. Queued indirect optimal-image writers preserve exact write_bloom
+    *    without poisoning cdm_dirty_img_bloom or pending_opt_img_alias_flush. */
+   struct fixture f;
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 16, 2, 0);
+   struct hk_g17p_pending_indirect *e0 = hk_g17p_queue_indirect(
+      &f.cs, &prog, UINT64_C(0x10000200000), true);
+   e0->writes_images = true;
+   e0->writes_texel_buffers = false;
+   e0->write_bloom = bloom_a;
+   struct hk_g17p_pending_indirect *e1 = hk_g17p_queue_indirect(
+      &f.cs, &prog, UINT64_C(0x10000200020), true);
+   e1->writes_images = true;
+   e1->writes_texel_buffers = false;
+   e1->write_bloom = bloom_b;
+   hk_flush_pending_indirect(&f.cmd, &f.cs);
+   assert(f.cmd.state.cs.cdm_stream_has_images);
+   assert(f.cmd.state.cs.cdm_stream_optimal_images_only);
+   assert(f.cmd.state.cs.cdm_dirty_img_bloom == (bloom_a | bloom_b));
+   assert(!f.cs.pending_opt_img_alias_flush);
+   alias_copy_fixture_fini(&f);
+
+   /* 2. Unknown write_bloom (0) fails closed to UINT64_MAX. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 16, 2, 0);
+   struct hk_g17p_pending_indirect *e_unk = hk_g17p_queue_indirect(
+      &f.cs, &prog, UINT64_C(0x10000200000), true);
+   e_unk->writes_images = true;
+   e_unk->writes_texel_buffers = false;
+   e_unk->write_bloom = 0;
+   hk_flush_pending_indirect(&f.cmd, &f.cs);
+   assert(f.cmd.state.cs.cdm_stream_has_images);
+   assert(f.cmd.state.cs.cdm_stream_optimal_images_only);
+   assert(f.cmd.state.cs.cdm_dirty_img_bloom == UINT64_MAX);
+   assert(f.cs.pending_opt_img_alias_flush);
+   alias_copy_fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -20917,6 +20997,7 @@ main(void)
    test_uab_set_isolation_and_coherent_xfer_barriers();
    test_g18g_pipeline_barrier_host_flush();
    test_g17d_safe_zero_write_and_stream_close_fast_paths();
+   test_indirect_batch_write_bloom_preservation();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

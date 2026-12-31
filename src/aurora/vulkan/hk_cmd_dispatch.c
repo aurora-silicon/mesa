@@ -3463,6 +3463,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    bool writes_images = false, writes_texel_buffers = false, as_build = false;
    bool may_write_ro_shadow_buf = false;
+   uint64_t write_bloom = 0;
    for (unsigned k = 0; k < count; ++k) {
       struct agx3_compute_dispatch_sink sink = {
          .data = (uint8_t *)cs->current,
@@ -3486,7 +3487,11 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          assert(site->cs == cs && !site->record);
          site->record = sink.data;
       }
-      writes_images |= entries[k].writes_images;
+      if (entries[k].writes_images) {
+         writes_images = true;
+         write_bloom |=
+            entries[k].write_bloom ? entries[k].write_bloom : UINT64_MAX;
+      }
       writes_texel_buffers |= entries[k].writes_texel_buffers;
       as_build |= entries[k].as_build;
       may_write_ro_shadow_buf |= entries[k].may_write_ro_shadow_buf;
@@ -3505,7 +3510,8 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * precede the launch in the stream, so its image writes, RO-shadow buffer
     * writes, or the acceleration structure it builds, still need a flush. */
    if (writes_images) {
-      hk_cdm_note_image_write(cmd, cs, writes_texel_buffers);
+      hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_buffers,
+                                    write_bloom);
       /* Queued indirect dispatches are never transfer uploads; fail closed even
        * when a transfer upload flushes pending_indirect with
        * xfer_upload_recording set. */
@@ -6092,14 +6098,21 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .local_size = {wg_sz, wg_sz, 1u},
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
+      const bool writes_texel_or_alias =
+         s->info.writes_texel_buffers ||
+         hk_fs2cs_writes_aliasing_color_att(cmd);
+      const uint64_t write_bloom =
+         writes_texel_or_alias ? UINT64_MAX
+                               : hk_fs2cs_color_att_write_bloom(cmd);
+      const uint64_t access_bloom =
+         (cmd->state.fs2cs.has_dispatch_read_bloom
+             ? cmd->state.fs2cs.dispatch_read_bloom
+             : UINT64_MAX) |
+         write_bloom;
       cs->stats.cmds++;
+      cs->sync.cdm_img_access_bloom |= access_bloom;
+      cs->sync.cdm_img_access_cmds++;
       if (cs == cmd->current_cs.cs) {
-         const bool writes_texel_or_alias =
-            s->info.writes_texel_buffers ||
-            hk_fs2cs_writes_aliasing_color_att(cmd);
-         const uint64_t write_bloom =
-            writes_texel_or_alias ? UINT64_MAX
-                                  : hk_fs2cs_color_att_write_bloom(cmd);
          hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
                                        write_bloom);
       }
@@ -6194,6 +6207,8 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B, wg_sz * wg_sz);
    cs->stats.cmds++;
+   cs->sync.cdm_img_access_bloom |= access_bloom;
+   cs->sync.cdm_img_access_cmds++;
    cs->fs2cs_flushed = false;
    if (cs == cmd->current_cs.cs)
       hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
@@ -6357,6 +6372,8 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_gen1_compute_resources(dev, cs, s, linked,
                              (struct agx_workgroup){wg_sz, wg_sz, 1u}, false);
    cs->stats.cmds++;
+   cs->sync.cdm_img_access_bloom |= access_bloom;
+   cs->sync.cdm_img_access_cmds++;
    cs->fs2cs_flushed = false;
    if (cs == cmd->current_cs.cs)
       hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
@@ -6426,11 +6443,18 @@ hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (record_out)
       *record_out = cs->last_agx2_cdm_launch;
 
+   const bool writes_texel_or_alias =
+      s->info.writes_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
+   const uint64_t write_bloom =
+      writes_texel_or_alias ? UINT64_MAX : hk_fs2cs_color_att_write_bloom(cmd);
+   const uint64_t access_bloom =
+      (cmd->state.fs2cs.has_dispatch_read_bloom
+          ? cmd->state.fs2cs.dispatch_read_bloom
+          : UINT64_MAX) |
+      write_bloom;
+   cs->sync.cdm_img_access_bloom |= access_bloom;
+   cs->sync.cdm_img_access_cmds++;
    if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end) {
-      const bool writes_texel_or_alias =
-         s->info.writes_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
-      const uint64_t write_bloom =
-         writes_texel_or_alias ? UINT64_MAX : hk_fs2cs_color_att_write_bloom(cmd);
       hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
                                     write_bloom);
    }
@@ -7028,6 +7052,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s);
    const bool writes_texel_buffers =
       internal_graphics || hk_agx3_shader_writes_texel_buffers_for_cdm(cmd, s);
+   uint64_t img_write_bloom = 0;
    if (!cmd->m5_rt_capture) {
       if (inline_indirect_groups) {
          hk_g17p_ensure_indirect_groups_flush(
@@ -7054,7 +7079,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool shader_accesses_images =
          internal_graphics ||
          hk_agx3_shader_accesses_images_for_cdm(cmd, s, linked);
-      uint64_t img_access_bloom = 0, img_write_bloom = 0;
+      uint64_t img_access_bloom = 0;
       if (internal_graphics) {
          img_access_bloom = UINT64_MAX;
          img_write_bloom = UINT64_MAX;
@@ -7105,6 +7130,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_g17p_queue_indirect(cs, &program.launch, geometry_va, can_overlap);
       entry->writes_images = writes_images;
       entry->writes_texel_buffers = writes_texel_buffers;
+      entry->write_bloom =
+         writes_images ? (img_write_bloom ? img_write_bloom : UINT64_MAX) : 0;
       entry->may_write_ro_shadow_buf = may_write_ro_shadow_buf;
       if (unlikely(late_lazy)) {
          const struct hk_lazy_twin_site site = hk_g17p_indirect_lazy_twin_site(

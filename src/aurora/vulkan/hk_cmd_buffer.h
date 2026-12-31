@@ -5775,6 +5775,9 @@ struct hk_g17p_pending_indirect {
    bool writes_images;
    /* The shader may write storage texel buffers (or is meta/unknown). */
    bool writes_texel_buffers;
+   /* Plane VA bloom of optimal images written by this queued indirect launch,
+    * or 0 / UINT64_MAX when unknown (fail-closed in hk_flush_pending_indirect). */
+   uint64_t write_bloom;
    /* Likewise for a launch of an acceleration-structure build. The build may
     * be over when the batch is emitted, so the launch has to remember it. */
    bool as_build;

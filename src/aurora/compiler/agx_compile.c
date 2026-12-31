@@ -17642,6 +17642,7 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
 
    NIR_PASS(_, nir, nir_opt_uub, &(nir_opt_uub_options){0});
    NIR_PASS(_, nir, nir_opt_if_merge);
+   NIR_PASS(_, nir, agx_nir_opt_redundant_tex_fences);
    /* Do not rewrite global_invocation_id[c] to workgroup_id[c] on size-1 axes,
     * although the two are equal in the API: Borealis workgroup coalescing
     * (hk_coalesce_workgroup_size_ex) checks eligibility before backend compile
@@ -43924,6 +43925,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          }
       }
    }
+
+   NIR_PASS(_, nir, agx_nir_opt_redundant_tex_fences);
 
    agx_nir_ensure_scalarized(nir);
 

@@ -218,6 +218,127 @@ test_terminate(void)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_intrinsic(nir_shader *s, nir_intrinsic_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static void
+test_redundant_tex_fences_merged_if(void)
+{
+   /* Simulates nir_opt_if_merge collapsing N raw-vs-PBE buffer-image splits:
+    * a prior global store makes the first fence_mem_to_tex_agx in the else
+    * branch necessary, while the remaining 7 back-to-back mem->tex fences
+    * have no intervening device-memory write and must be eliminated. */
+   nir_builder b = begin("redundant tex fences merged if");
+   nir_def *addr = nir_imm_int64(&b, 0x1000);
+   nir_store_global(&b, nir_imm_int(&b, 1), addr);
+   nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, coord, 0), 0));
+   nir_store_global(&b, nir_imm_int(&b, 2), addr);
+   nir_push_else(&b, NULL);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_fence_mem_to_tex_agx(&b);
+      store(&b);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 8);
+   CHECK(agx_nir_opt_redundant_tex_fences(b.shader));
+   nir_validate_shader(b.shader, "after redundant merged if");
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+test_redundant_tex_fences_pbe_does_not_dirty_mem(void)
+{
+   /* PBE stores dirty only PBE->tex, not mem->tex: after fence_mem -> store ->
+    * fence_pbe -> fence_mem -> store, the second fence_mem is redundant while
+    * fence_pbe and the first fence_mem are kept. */
+   nir_builder b = begin("redundant tex fences pbe vs mem");
+   nir_store_global(&b, nir_imm_int(&b, 1), nir_imm_int64(&b, 0x1000));
+   nir_fence_mem_to_tex_agx(&b);
+   store(&b);
+   nir_fence_pbe_to_tex_agx(&b);
+   nir_fence_mem_to_tex_agx(&b);
+   nir_fence_pbe_to_tex_agx(&b);
+   store(&b);
+
+   CHECK(agx_nir_opt_redundant_tex_fences(b.shader));
+   nir_validate_shader(b.shader, "after pbe vs mem");
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+test_redundant_tex_fences_loop_backedge_preserved(void)
+{
+   /* A device-memory store later in the loop body reaches the fence at the top
+    * of the loop along the back-edge, so the fence must be preserved. */
+   nir_builder b = begin("redundant tex fences loop backedge");
+   nir_loop *loop = nir_push_loop(&b);
+   nir_fence_mem_to_tex_agx(&b);
+   store(&b);
+   nir_store_global(&b, nir_imm_int(&b, 3), nir_imm_int64(&b, 0x2000));
+   nir_break_if(&b, nir_ieq_imm(&b, nir_channel(&b, coord, 0), 0));
+   nir_pop_loop(&b, loop);
+
+   CHECK(!agx_nir_opt_redundant_tex_fences(b.shader));
+   nir_validate_shader(b.shader, "after loop backedge");
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+test_redundant_tex_fences_barrier_and_clean_entry(void)
+{
+   /* At clean entrypoint entry with no prior writes, an initial fence_mem is
+    * redundant, while a fence_mem immediately after a workgroup barrier must
+    * be preserved (fail-closed for other invocations' writes). */
+   nir_builder b = begin("redundant tex fences barrier");
+   nir_fence_mem_to_tex_agx(&b);
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_global);
+   nir_fence_mem_to_tex_agx(&b);
+   store(&b);
+
+   CHECK(agx_nir_opt_redundant_tex_fences(b.shader));
+   nir_validate_shader(b.shader, "after barrier");
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+test_redundant_tex_fences_callee_fail_closed(void)
+{
+   /* Non-entrypoint callees start fail-closed so the first fence is kept, while
+    * a back-to-back second fence with no intervening write is still removed. */
+   nir_builder b = begin("redundant tex fences callee");
+   b.impl->function->is_entrypoint = false;
+   nir_fence_mem_to_tex_agx(&b);
+   nir_fence_mem_to_tex_agx(&b);
+   store(&b);
+
+   CHECK(agx_nir_opt_redundant_tex_fences(b.shader));
+   nir_validate_shader(b.shader, "after callee");
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 1);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -229,6 +350,11 @@ main(void)
    test_barrier();
    test_texture_read();
    test_terminate();
+   test_redundant_tex_fences_merged_if();
+   test_redundant_tex_fences_pbe_does_not_dirty_mem();
+   test_redundant_tex_fences_loop_backedge_preserved();
+   test_redundant_tex_fences_barrier_and_clean_entry();
+   test_redundant_tex_fences_callee_fail_closed();
    glsl_type_singleton_decref();
    if (failures) {
       fprintf(stderr, "%u check(s) failed\n", failures);

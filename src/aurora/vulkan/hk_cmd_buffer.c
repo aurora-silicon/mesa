@@ -5583,6 +5583,108 @@ hk_dependency_is_fs2cs_opt_img_shader_read(const VkDependencyInfo *info,
    return true;
 }
 
+/* Whether @info consists solely of non-host, non-descriptor-buffer
+ * VkMemoryBarrier2 entries (e.g. DXVK global memory barriers) publishing
+ * graphics/FS2CS and/or compute writes to GPU consumers. On single-die AGX3
+ * when an open FS2CS CDM stream wrote only non-aliasing optimal images
+ * (cdm_stream_optimal_images_only && no_linear_image_alias && !unflushed_avail),
+ * keeping the trailing weak 0x60000160 ordering record and deferring the PBE
+ * flush onto pending_image_write_flush (dirty_img_bloom) +
+ * pending_ssbo_image_flush avoids eager strong flushes before disjoint
+ * compute/FS2CS consumers while still flushing before any overlapping image
+ * access, texel-buffer/meta/descriptor-buffer consumer, or stream close. */
+static bool
+hk_dependency_is_fs2cs_opt_img_mem_barrier(const VkDependencyInfo *info)
+{
+   if (!info || info->pNext != NULL ||
+       (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0 ||
+       info->memoryBarrierCount == 0 || !info->pMemoryBarriers ||
+       info->bufferMemoryBarrierCount != 0 ||
+       info->imageMemoryBarrierCount != 0)
+      return false;
+
+   const VkPipelineStageFlags2 allowed_gpu_stages =
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+      VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_BLIT_BIT |
+      VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 allowed_src_stages =
+      allowed_gpu_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 allowed_dst_stages =
+      allowed_gpu_stages | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 producer_src_stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 allowed_access =
+      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+      VK_ACCESS_2_INDEX_READ_BIT |
+      VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+      VK_ACCESS_2_UNIFORM_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+      VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+      VK_ACCESS_2_MEMORY_READ_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+   bool has_producer_src = false;
+   bool has_dst = false;
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          (b->srcStageMask & ~allowed_src_stages) != 0 ||
+          (b->dstStageMask & ~allowed_dst_stages) != 0 ||
+          (b->srcAccessMask & ~allowed_access) != 0 ||
+          (b->dstAccessMask & ~allowed_access) != 0 ||
+          (b->srcAccessMask == 0 && b->dstAccessMask != 0))
+         return false;
+      has_producer_src |= (b->srcStageMask & producer_src_stages) != 0;
+      has_dst |= b->dstStageMask != 0;
+   }
+   return has_producer_src && has_dst;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -6683,6 +6785,60 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       }
       if (dev->host_alias.dynamic)
          cmd->linear_img_deferred_ro_tex = true;
+   } else if (cs && cs->stats.cmds > 0 && cs == cmd->current_cs.cs &&
+              fs2cs_stream && agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+              !agx_cdm_ordering_memory_scope(&dev->dev) && !gfx_open && !init &&
+              !HK_PERF(dev, FULLCDMBARRIER) && hk_cdm_flush_recorded(dev) &&
+              !cs->g18_dispatch_sealed && !cmd->state.as_build_recording &&
+              !cs->as_build && !cmd->copy_pending.batch.count &&
+              !cmd->tiled_upload_pending.count && !cs->imm_writes.size &&
+              !cs->has_unflushed_xfer_write &&
+              !cs->has_unflushed_sparse_xfer_dst && !xfer_forgets_to_gfx &&
+              !chains_fetch && !chains_cdm && !cs->unflushed_avail &&
+              !alias_scope && !stream_opt_img_alias && no_linear_image_alias &&
+              cmd->state.cs.cdm_stream_has_images &&
+              cmd->state.cs.cdm_stream_optimal_images_only &&
+              (src_kinds & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) && dst_kinds &&
+              !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+              !hk_dependency_has_host_dst_stage(pDependencyInfo) &&
+              !hk_dependency_has_qf_transfer_or_pnext(pDependencyInfo) &&
+              (cs->current == cs->weak_barrier_end ||
+               cs->current == cs->link_weak_end ||
+               !hk_cdm_visibility_flush_needed(dev, cs, false)) &&
+              hk_dependency_is_fs2cs_opt_img_mem_barrier(pDependencyInfo)) {
+      /* Global VkMemoryBarrier2 on an open FS2CS+compute CDM stream whose
+       * image writes are strictly non-aliasing optimal images (FS2CS shaders
+       * never write external memory or storage images, only tracked optimal
+       * color attachments). Keep the trailing weak 0x60000160 ordering record
+       * and defer the PBE cache flush onto pending_image_write_flush
+       * (dirty_img_bloom) + pending_ssbo_image_flush so subsequent pure-SSBO
+       * or disjoint-image compute/FS2CS launches avoid an eager strong flush,
+       * while any overlapping image consumer, texel-buffer/meta/indirect/
+       * descriptor-buffer consumer, or stream close materializes the flush. */
+      keeps_record = true;
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+      cs->pending_att_read_order = true;
+      if (cs->current == cs->weak_barrier_end ||
+          cs->current == cs->link_weak_end) {
+         cs->pending_ssbo_barrier_end = cs->current;
+         cs->pending_ssbo_image_flush = true;
+         if (dirty_img_bloom != 0) {
+            if (cs->pending_image_write_flush &&
+                cs->pending_img_flush_bloom == 0)
+               cs->pending_img_flush_bloom = UINT64_MAX;
+            cs->pending_image_write_flush = true;
+            cs->pending_img_flush_bloom |= dirty_img_bloom;
+         }
+         if (hk_dependency_covers_indirect_read(pDependencyInfo))
+            cs->pending_indirect_arg_flush = true;
+         if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
+            cs->pending_memory_read_flush = true;
+      }
+      if (dev->host_alias.dynamic)
+         cmd->linear_img_deferred_ro_tex = true;
+      hk_cdm_note_alias_site_flags(
+         cmd, cs, cs->pending_image_write_flush ? 0 : opt_img_site_flag);
    } else if (cs && cs == cmd->current_cs.cs &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
               !cs->g18_dispatch_sealed && !init && !gfx_open &&

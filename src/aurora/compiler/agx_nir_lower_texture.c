@@ -7079,3 +7079,196 @@ agx_nir_lower_texture_early_with_2d_robustness(nir_shader *s,
 {
    return lower_texture_early(s, support_lod_bias, lower_2d_robustness, false);
 }
+
+enum {
+   AGX_TEX_FENCE_DIRTY_MEM = 1u << 0,
+   AGX_TEX_FENCE_DIRTY_PBE = 1u << 1,
+   AGX_TEX_FENCE_DIRTY_ALL = AGX_TEX_FENCE_DIRTY_MEM |
+                             AGX_TEX_FENCE_DIRTY_PBE,
+};
+
+static uint8_t
+agx_intrinsic_tex_fence_dirty_mask(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   /* PBE image stores dirty only the PBE -> texture cache domain. */
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_store_block_agx:
+   case nir_intrinsic_bindless_image_store_block_agx:
+   case nir_intrinsic_image_deref_store_block_agx:
+      return AGX_TEX_FENCE_DIRTY_PBE;
+
+   /* Device-memory stores/atomics dirty only the mem -> texture cache domain. */
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_agx:
+   case nir_intrinsic_global_atomic_swap_agx:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return AGX_TEX_FENCE_DIRTY_MEM;
+
+   /* Cross-invocation sync, interlock, ray-tracing, and opaque device ops may
+    * expose writes from other invocations or external units: fail closed. */
+   case nir_intrinsic_barrier:
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+   case nir_intrinsic_rt_scs_barrier_agx:
+   case nir_intrinsic_trace_ray:
+   case nir_intrinsic_rt_trace_ray:
+   case nir_intrinsic_hit_object_trace_ray:
+   case nir_intrinsic_execute_callable:
+   case nir_intrinsic_rt_execute_callable:
+   case nir_intrinsic_report_ray_intersection:
+   case nir_intrinsic_doorbell_agx:
+      return AGX_TEX_FENCE_DIRTY_ALL;
+
+   default:
+      if (nir_intrinsic_is_ray_query(intr->intrinsic) ||
+          nir_intrinsic_writes_external_memory(intr) ||
+          !strncmp(nir_intrinsic_infos[intr->intrinsic].name, "cmat_", 5))
+         return AGX_TEX_FENCE_DIRTY_ALL;
+      return 0;
+   }
+}
+
+/* Forward reaching-dirty-write elimination for fence_mem_to_tex_agx and
+ * fence_pbe_to_tex_agx. After nir_opt_if_merge merges per-store raw-vs-PBE
+ * buffer-image splits emitted by lower_buffer_image_raw(), the fallback PBE
+ * branch can contain dozens of back-to-back fence_mem_to_tex_agx instructions
+ * with no intervening device-memory write, and hot paths can contain a second
+ * fence_mem_to_tex_agx after only PBE stores. Delete any fence whose cache
+ * domain is guaranteed clean along every path reaching it. */
+bool
+agx_nir_opt_redundant_tex_fences(nir_shader *s)
+{
+   bool has_fence = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_fence_mem_to_tex_agx ||
+                op == nir_intrinsic_fence_pbe_to_tex_agx) {
+               has_fence = true;
+               break;
+            }
+         }
+         if (has_fence)
+            break;
+      }
+      if (has_fence)
+         break;
+   }
+   if (!has_fence)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_metadata_require(impl, nir_metadata_block_index);
+      const unsigned num_blocks = impl->num_blocks;
+      uint8_t *dirty_in = calloc(num_blocks, sizeof(*dirty_in));
+      uint8_t *dirty_out = calloc(num_blocks, sizeof(*dirty_out));
+      if (!dirty_in || !dirty_out) {
+         free(dirty_in);
+         free(dirty_out);
+         continue;
+      }
+
+      /* Non-entrypoint callees may be invoked with dirty writes from the
+       * caller; fail closed at function entry. */
+      if (!impl->function->is_entrypoint)
+         dirty_in[nir_start_block(impl)->index] = AGX_TEX_FENCE_DIRTY_ALL;
+
+      bool changed;
+      do {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            uint8_t dirty = dirty_in[block->index];
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_call) {
+                  dirty = AGX_TEX_FENCE_DIRTY_ALL;
+                  continue;
+               }
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_fence_mem_to_tex_agx) {
+                  dirty &= ~AGX_TEX_FENCE_DIRTY_MEM;
+               } else if (intr->intrinsic == nir_intrinsic_fence_pbe_to_tex_agx) {
+                  dirty &= ~AGX_TEX_FENCE_DIRTY_PBE;
+               } else {
+                  dirty |= agx_intrinsic_tex_fence_dirty_mask(intr);
+               }
+            }
+            if (dirty != dirty_out[block->index]) {
+               dirty_out[block->index] = dirty;
+               changed = true;
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+               nir_block *succ = block->successors[i];
+               if (!succ)
+                  continue;
+               const uint8_t next = dirty_in[succ->index] | dirty;
+               if (next != dirty_in[succ->index]) {
+                  dirty_in[succ->index] = next;
+                  changed = true;
+               }
+            }
+         }
+      } while (changed);
+
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         uint8_t dirty = dirty_in[block->index];
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_call) {
+               dirty = AGX_TEX_FENCE_DIRTY_ALL;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_fence_mem_to_tex_agx) {
+               if (!(dirty & AGX_TEX_FENCE_DIRTY_MEM)) {
+                  nir_instr_remove(instr);
+                  impl_progress = true;
+               } else {
+                  dirty &= ~AGX_TEX_FENCE_DIRTY_MEM;
+               }
+            } else if (intr->intrinsic == nir_intrinsic_fence_pbe_to_tex_agx) {
+               if (!(dirty & AGX_TEX_FENCE_DIRTY_PBE)) {
+                  nir_instr_remove(instr);
+                  impl_progress = true;
+               } else {
+                  dirty &= ~AGX_TEX_FENCE_DIRTY_PBE;
+               }
+            } else {
+               dirty |= agx_intrinsic_tex_fence_dirty_mask(intr);
+            }
+         }
+      }
+
+      free(dirty_in);
+      free(dirty_out);
+
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_progress(false, impl, nir_metadata_all);
+      }
+   }
+   return progress;
+}
