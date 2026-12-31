@@ -32,6 +32,7 @@ libaurora_d3d11 = static_library(
       'aurora_video_av1.c',
       'aurora_video_av1_grain.c',
       'aurora_video_bo.c',
+      'aurora_video_handle.c',
     ),
     libagx_shaders[0],
   ],

@@ -27,6 +27,7 @@
 #include "aurora_dxva_structs.h"
 #include "aurora_video_av1.h"
 #include "aurora_video_av1_grain.h"
+#include "aurora_video_handle.h"
 #include "aurora_video_vp9.h"
 #include "aurora/lib/agx_d3dkmt_core.h"
 #include "compiler/glsl_types.h"
@@ -193,7 +194,7 @@ struct aurora_av1_state {
 
 struct aurora_video_decoder {
    HANDLE avd_handle;
-   bool owns_avd_handle;
+   bool avd_handle_shared;
    AURORA_AVD_CAPS_OUT caps;
    enum aurora_avd_profile_id profile;
    DXGI_FORMAT output_format;
@@ -566,88 +567,16 @@ avd_fill_comp_420(struct aurora_avd_comp_layout *comp, uint32_t bit_depth,
    comp->size = y + y_meta + uv + uv_meta;
 }
 
-/* Process-wide fallback \\.\AppleAvd handle opened pre-sandbox (e.g. during
- * CreateDevice before Chromium/Edge GPU lowers its LPAC sandbox token). Normal
- * unsandboxed processes still open a private per-decoder handle directly. */
-static SRWLOCK g_avd_fallback_lock = SRWLOCK_INIT;
-static HANDLE g_avd_fallback_handle = INVALID_HANDLE_VALUE;
-static bool g_avd_cached_caps_valid = false;
-static AURORA_AVD_CAPS_OUT g_avd_cached_caps;
-
-static inline bool
-avd_caps_is_ready(const AURORA_AVD_CAPS_OUT *caps)
-{
-   return caps != NULL &&
-          agx_d3dkmt_avd_caps_ready(caps->Ready, caps->QfwActive, caps->Quirks);
-}
-
-void
-aurora_video_preopen_avd(void)
-{
-   AcquireSRWLockExclusive(&g_avd_fallback_lock);
-   if (g_avd_fallback_handle == INVALID_HANDLE_VALUE) {
-      HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-      if (h != INVALID_HANDLE_VALUE) {
-         AURORA_AVD_CAPS_OUT caps;
-         memset(&caps, 0, sizeof(caps));
-         DWORD br = 0;
-         if (DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0,
-                             &caps, sizeof(caps), &br, NULL) &&
-             br >= sizeof(caps) && avd_caps_is_ready(&caps)) {
-            g_avd_fallback_handle = h;
-            g_avd_cached_caps = caps;
-            g_avd_cached_caps_valid = true;
-         } else {
-            CloseHandle(h);
-         }
-      }
-   }
-   ReleaseSRWLockExclusive(&g_avd_fallback_lock);
-}
-
 static bool
 avd_probe_caps(AURORA_AVD_CAPS_OUT *out)
 {
-   memset(out, 0, sizeof(*out));
-   HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (h != INVALID_HANDLE_VALUE) {
-      DWORD br = 0;
-      BOOL ok = DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
-      bool good = ok && br >= sizeof(*out) && avd_caps_is_ready(out);
-      if (good) {
-         AcquireSRWLockExclusive(&g_avd_fallback_lock);
-         if (g_avd_fallback_handle == INVALID_HANDLE_VALUE) {
-            g_avd_fallback_handle = h;
-            h = INVALID_HANDLE_VALUE;
-         }
-         g_avd_cached_caps = *out;
-         g_avd_cached_caps_valid = true;
-         ReleaseSRWLockExclusive(&g_avd_fallback_lock);
-      }
-      if (h != INVALID_HANDLE_VALUE)
-         CloseHandle(h);
-      return good;
-   }
+   bool shared;
+   HANDLE h = aurora_avd_open(out, &shared);
 
-   /* Sandboxed GPU process fallback (e.g. Edge LPAC after LowerToken). */
-   AcquireSRWLockShared(&g_avd_fallback_lock);
-   HANDLE fh = g_avd_fallback_handle;
-   bool have_cached = g_avd_cached_caps_valid;
-   if (have_cached)
-      *out = g_avd_cached_caps;
-   ReleaseSRWLockShared(&g_avd_fallback_lock);
-
-   if (fh != INVALID_HANDLE_VALUE) {
-      DWORD br = 0;
-      BOOL ok = DeviceIoControl(fh, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
-      if (ok && br >= sizeof(*out) && avd_caps_is_ready(out))
-         return true;
-   }
-   return have_cached && avd_caps_is_ready(out);
+   if (h == INVALID_HANDLE_VALUE)
+      return false;
+   aurora_avd_close(h, shared);
+   return true;
 }
 
 static bool
@@ -3768,30 +3697,17 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
    if (p == AURORA_PROF_UNKNOWN || !profile_format_ok(p, args->Desc.OutputFormat))
       return E_INVALIDARG;
 
-   HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   bool owns_handle = true;
-   if (h == INVALID_HANDLE_VALUE) {
-      AcquireSRWLockShared(&g_avd_fallback_lock);
-      h = g_avd_fallback_handle;
-      ReleaseSRWLockShared(&g_avd_fallback_lock);
-      owns_handle = false;
-      if (h == INVALID_HANDLE_VALUE)
-         return E_FAIL;
-   }
-
-   DWORD br = 0;
-   if (!DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, &dec->caps, sizeof(dec->caps), &br, NULL) ||
-       br < sizeof(dec->caps) || !avd_caps_is_ready(&dec->caps) ||
-       !profile_supported_by_caps(p, &dec->caps)) {
-      if (owns_handle)
-         CloseHandle(h);
+   bool shared;
+   HANDLE h = aurora_avd_open(&dec->caps, &shared);
+   if (h == INVALID_HANDLE_VALUE)
+      return E_FAIL;
+   if (!profile_supported_by_caps(p, &dec->caps)) {
+      aurora_avd_close(h, shared);
       return E_FAIL;
    }
 
    dec->avd_handle = h;
-   dec->owns_avd_handle = owns_handle;
+   dec->avd_handle_shared = shared;
    dec->profile = p;
    dec->output_format = args->Desc.OutputFormat;
    dec->sample_width = args->Desc.SampleWidth;
@@ -3803,8 +3719,7 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
                       (size_t)dec->submit_in_max_words * sizeof(uint32_t);
    dec->submit_in = (AURORA_AVD_SUBMIT_IN *)calloc(1, sub_bytes);
    if (!dec->submit_in) {
-      if (dec->owns_avd_handle)
-         CloseHandle(dec->avd_handle);
+      aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
       dec->avd_handle = INVALID_HANDLE_VALUE;
       return E_OUTOFMEMORY;
    }
@@ -3812,8 +3727,7 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
    if (!avd_dma_alloc(dec->avd_handle, AVD_BS_BUF_BYTES, &dec->bs_dma)) {
       free(dec->submit_in);
       dec->submit_in = NULL;
-      if (dec->owns_avd_handle)
-         CloseHandle(dec->avd_handle);
+      aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
       dec->avd_handle = INVALID_HANDLE_VALUE;
       return E_OUTOFMEMORY;
    }
@@ -3824,8 +3738,7 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
          avd_dma_free(dec->avd_handle, &dec->bs_dma);
          free(dec->submit_in);
          dec->submit_in = NULL;
-         if (dec->owns_avd_handle)
-            CloseHandle(dec->avd_handle);
+         aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
          dec->avd_handle = INVALID_HANDLE_VALUE;
          return E_OUTOFMEMORY;
       }
@@ -3838,8 +3751,7 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
          avd_dma_free(dec->avd_handle, &dec->bs_dma);
          free(dec->submit_in);
          dec->submit_in = NULL;
-         if (dec->owns_avd_handle)
-            CloseHandle(dec->avd_handle);
+         aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
          dec->avd_handle = INVALID_HANDLE_VALUE;
          return E_OUTOFMEMORY;
       }
@@ -3848,10 +3760,10 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    avd_ensure_wddm_node1_ctx(dev, dec);
 
-   aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u owns=%d",
+   aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u shared=%d",
               (unsigned)p, dec->sample_width, dec->sample_height,
               (unsigned)dec->output_format, dec->config_bitstream_raw,
-              (int)dec->owns_avd_handle);
+              (int)dec->avd_handle_shared);
    return S_OK;
 }
 
@@ -3874,8 +3786,7 @@ video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
    if (dec->av1)
       free(dec->av1->grain);
    free(dec->av1);
-   if (dec->owns_avd_handle && dec->avd_handle != INVALID_HANDLE_VALUE)
-      CloseHandle(dec->avd_handle);
+   aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
    memset(dec, 0, sizeof(*dec));
 }
 

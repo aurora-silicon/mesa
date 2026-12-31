@@ -7,6 +7,7 @@ aurora_d3d11_link_args = [
   '-static-libgcc',
   '-static-libstdc++',
   '-ladvapi32',
+  '-lcfgmgr32',
   '-lgdi32',
   '-lkernel32',
   '-luser32',
