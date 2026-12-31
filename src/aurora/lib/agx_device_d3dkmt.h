@@ -165,6 +165,33 @@ bool agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
                                  agx_kmt_handle *out_sync,
                                  uint64_t *out_value);
 
+/* Keeps a present on another context ahead of the frame drawn after it.
+ *
+ * Windows gives a node two packets at a time and turns to no other context while
+ * it is full. A present waits for its frame's drawing; the moment that is done,
+ * the drawing context can put the next frame's second packet on the node, and
+ * the present stays behind until a packet of that frame is through. The program
+ * then learns of two finished frames at once.
+ *
+ *    presenting:   wait for the drawing | present | signal this fence
+ *    drawing:      first packet of the next frame | wait for this fence | rest
+ *
+ * The first packet can still queue up behind the frame before it, so the GPU
+ * gets no pause.
+ *
+ * The signal has to be behind the present. It releases the drawing context, and
+ * Windows goes there at once, before whatever is still in the queue it comes
+ * from. So this is only for presents that never wait in their queue themselves,
+ * not for a flip that waits for the display.
+ *
+ * agx_d3dkmt_present_fence() returns the fence and the value to signal, or
+ * false without a queue. After that signal was queued, and only then,
+ * agx_d3dkmt_present_signalled() has the queue wait for it. */
+bool agx_d3dkmt_present_fence(struct agx_device *dev, uint32_t queue_id,
+                              agx_kmt_handle *out_sync, uint64_t *out_value);
+void agx_d3dkmt_present_signalled(struct agx_device *dev, uint32_t queue_id,
+                                  uint64_t value);
+
 /* Flush any deferred coalesced commands queued on `queue_id` (or all queues
  * when `queue_id == 0`) down to KMD as a single multi-command submission. */
 int agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id);

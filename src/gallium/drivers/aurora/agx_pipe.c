@@ -6159,6 +6159,28 @@ agx_context_get_last_submit_fence(struct pipe_context *pctx,
 }
 
 bool
+agx_context_present_fence(struct pipe_context *pctx, uint32_t *out_sync_handle,
+                          uint64_t *out_fence_value)
+{
+   struct agx_context *ctx = agx_context(threaded_context_unwrap_sync(pctx));
+   agx_kmt_handle sync = 0;
+   if (ctx->queue_id == UINT32_MAX ||
+       !agx_d3dkmt_present_fence(agx_device(pctx->screen), ctx->queue_id, &sync,
+                                 out_fence_value))
+      return false;
+   *out_sync_handle = (uint32_t)sync;
+   return true;
+}
+
+void
+agx_context_present_signalled(struct pipe_context *pctx, uint64_t value)
+{
+   struct agx_context *ctx = agx_context(threaded_context_unwrap_sync(pctx));
+   if (ctx->queue_id != UINT32_MAX)
+      agx_d3dkmt_present_signalled(agx_device(pctx->screen), ctx->queue_id, value);
+}
+
+bool
 agx_context_ensure_queue(struct pipe_context *pctx)
 {
    if (!pctx || !pctx->screen)

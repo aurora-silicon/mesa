@@ -162,6 +162,21 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
       aurora_flush_and_wait(dev);
       wait_sync = 0u;
    }
+   /* This present must get its turn before most of the next frame is on the GPU,
+    * or two frames end at once for the program: agx_d3dkmt_present_fence().
+    * Not in the compositor, whose frames are short and follow the display. The
+    * flags do not tell the flip model: its presents come here as blits without a
+    * destination, and only Windows knows that nothing will be copied. But its
+    * buffers rotate. A real copy or flip takes time in the queue, and the next
+    * frame must not wait for that. */
+   uint32_t order_sync = 0u;
+   uint64_t order_val = 0u;
+   const bool flip_model = src->rotates || src_alloc != dev->present_alloc;
+   dev->present_alloc = src_alloc;
+   if (wait_sync != 0u && flip_model && !flags.Flip && !dev->is_dwm &&
+       dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb &&
+       !agx_context_present_fence(dev->pctx, &order_sync, &order_val))
+      order_sync = 0u;
    aurora_unlock(dev);
 
    DXGIDDICB_PRESENT cb;
@@ -190,13 +205,41 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
          aurora_lock(dev);
          aurora_flush_and_wait(dev);
          aurora_unlock(dev);
+         order_sync = 0u;
          if (dev->locks_init)
             EnterCriticalSection(&dev->km_ctx_lock);
       }
    }
    HRESULT hr = dev->pfnPresentCb(dev->hRTDevice.handle, &cb);
+   /* Behind the present, also behind one that failed: Windows leaves this queue
+    * at once when the signal releases the drawing. */
+   if (order_sync != 0u) {
+      const D3DKMT_HANDLE sync_arr[1] = { (D3DKMT_HANDLE)order_sync };
+      const UINT64 val_arr[1] = { order_val };
+      D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU scb;
+      memset(&scb, 0, sizeof(scb));
+      scb.hContext = dev->hKMContext;
+      scb.ObjectCount = 1u;
+      scb.ObjectHandleArray = sync_arr;
+      scb.MonitoredFenceValueArray = val_arr;
+      HRESULT shr = dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
+         dev->hRTDevice.handle, &scb);
+      if (FAILED(shr)) {
+         /* Nobody would ever wake a queue that waits for it. */
+         aurora_log_err("present(%s): no signal for the next frame, hr=0x%08lx",
+                        tag, (unsigned long)shr);
+         order_sync = 0u;
+      }
+   }
    if (dev->locks_init)
       LeaveCriticalSection(&dev->km_ctx_lock);
+
+   if (order_sync != 0u) {
+      aurora_lock(dev);
+      if (dev->pctx)
+         agx_context_present_signalled(dev->pctx, order_val);
+      aurora_unlock(dev);
+   }
 
    InterlockedDecrement(&dev->present_in_flight);
    aurora_perform_amortized_processing(dev);
@@ -322,6 +365,7 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       struct aurora_resource *r =
          (struct aurora_resource *)(uintptr_t)args->pResources[i];
       aurora_flush_pending_clears_for_res_locked(dev, r);
+      r->rotates = true;
    }
 
    /* WDDM RotateResourceIdentities rotates the underlying backing storage

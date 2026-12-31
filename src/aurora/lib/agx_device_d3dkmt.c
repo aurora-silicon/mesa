@@ -7087,6 +7087,33 @@ d3dkmt_patch_cmdbuf_barriers(const uint8_t *src, uint8_t *dst, uint32_t size,
       *out_add_cdm = add_cdm;
 }
 
+/* The caller has just submitted to `ctx` and holds its submit_refs. */
+static void
+d3dkmt_wait_for_present(struct agx_d3dkmt_winsys *ws, struct agx_d3dkmt_ctx *ctx)
+{
+   simple_mtx_lock(&ws->lock);
+   const agx_kmt_handle fence[1] = {ctx->present_fence};
+   const uint64_t value[1] = {ctx->present_due};
+   ctx->present_due = 0;
+   simple_mtx_unlock(&ws->lock);
+
+   if (value[0] == 0 ||
+       (ctx->present_cpu != NULL && *ctx->present_cpu >= value[0]))
+      return;
+
+   const struct agx_kmt_waitsyncfromgpu wait = {
+      .hContext = ctx->hContext,
+      .ObjectCount = 1,
+      .ObjectHandleArray = fence,
+      .MonitoredFenceValueArray = value,
+   };
+   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
+   /* Only the order is lost, no picture depends on it. */
+   if (!AGX_KMT_SUCCESS(st))
+      d3dkmt_log_flushed("present order: wait failed status=0x%08x ctx=0x%x\n",
+                         (unsigned)st, (unsigned)ctx->hContext);
+}
+
 static int
 d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
 {
@@ -7353,6 +7380,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    ctx->staging_slot = (staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
    d3dkmt_explicit_dirty_commit_locked(ws, ctx, dirty_snapshot_gen, retire);
    simple_mtx_unlock(&ws->lock);
+   d3dkmt_wait_for_present(ws, ctx);
    ret = 0;
 
 out:
@@ -8474,6 +8502,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    ctx->staging_slot = (staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
    d3dkmt_explicit_dirty_commit_locked(ws, ctx, dirty_snapshot_gen, retire);
    simple_mtx_unlock(&ws->lock);
+   d3dkmt_wait_for_present(ws, ctx);
    if (n_out > 0)
       agx_d3dkmt_notify_sync_avail(ws);
    ret = 0;
@@ -9666,6 +9695,57 @@ agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
    return pending;
 }
 
+bool
+agx_d3dkmt_present_fence(struct agx_device *dev, uint32_t queue_id,
+                         agx_kmt_handle *out_sync, uint64_t *out_value)
+{
+   struct agx_d3dkmt_winsys *ws = dev != NULL ? agx_d3dkmt_ws(dev) : NULL;
+   if (ws == NULL)
+      return false;
+
+   bool ok = false;
+   simple_mtx_lock(&ws->lock);
+   struct agx_d3dkmt_ctx *ctx = ctx_get(ws, queue_id);
+   if (ctx != NULL && !ws->device_lost && !ctx->submit_failed) {
+      if (ctx->present_fence == 0) {
+         struct agx_kmt_createsyncobj2 fence = {
+            .hDevice = ws->device,
+            .Info = {
+               .Type = AGX_KMT_SYNC_MONITORED_FENCE,
+               .MonitoredFence = {.InitialFenceValue = 0, .EngineAffinity = 1},
+            },
+         };
+         if (agx_d3dkmt_create_monitored_fence(ws, &fence, "present order") == 0) {
+            ctx->present_fence = fence.hSyncObject;
+            ctx->present_cpu = (const volatile uint64_t *)fence.Info
+                                  .MonitoredFence.FenceValueCPUVirtualAddress;
+         }
+      }
+      if (ctx->present_fence != 0) {
+         *out_sync = ctx->present_fence;
+         *out_value = ++ctx->present_next;
+         ok = true;
+      }
+   }
+   simple_mtx_unlock(&ws->lock);
+   return ok;
+}
+
+void
+agx_d3dkmt_present_signalled(struct agx_device *dev, uint32_t queue_id,
+                             uint64_t value)
+{
+   struct agx_d3dkmt_winsys *ws = dev != NULL ? agx_d3dkmt_ws(dev) : NULL;
+   if (ws == NULL)
+      return;
+
+   simple_mtx_lock(&ws->lock);
+   struct agx_d3dkmt_ctx *ctx = ctx_get(ws, queue_id);
+   if (ctx != NULL && value <= ctx->present_next)
+      ctx->present_due = MAX2(ctx->present_due, value);
+   simple_mtx_unlock(&ws->lock);
+}
+
 static int
 d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
 {
@@ -9710,6 +9790,10 @@ d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
 
    struct agx_kmt_destroysyncobj d = {.hSyncObject = local.fence};
    ws->fns.DestroySynchronizationObject(&d);
+   if (local.present_fence != 0) {
+      d.hSyncObject = local.present_fence;
+      ws->fns.DestroySynchronizationObject(&d);
+   }
    return 0;
 }
 
@@ -10468,6 +10552,10 @@ agx_d3dkmt_close_device(struct agx_device *dev)
 
       struct agx_kmt_destroysyncobj ds = {.hSyncObject = ws->ctxs[i].fence};
       ws->fns.DestroySynchronizationObject(&ds);
+      if (ws->ctxs[i].present_fence != 0) {
+         ds.hSyncObject = ws->ctxs[i].present_fence;
+         ws->fns.DestroySynchronizationObject(&ds);
+      }
    }
    free(ws->wb_track);
    ws->wb_track = NULL;

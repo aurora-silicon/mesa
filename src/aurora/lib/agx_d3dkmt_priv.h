@@ -77,6 +77,14 @@ struct agx_d3dkmt_ctx {
    uint64_t fence_next;
    bool fence_shared;
    bool submit_failed;
+
+   /* See agx_d3dkmt_present_fence(). Values start at 1; due is 0 when no
+    * present is ahead of the next submission. */
+   agx_kmt_handle present_fence;
+   const volatile uint64_t *present_cpu;
+   uint64_t present_next;
+   uint64_t present_due;
+
    bool completion_unknown;
    uint32_t submit_refs;
 
