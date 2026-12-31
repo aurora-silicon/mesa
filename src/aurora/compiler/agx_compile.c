@@ -40,6 +40,7 @@
 #include "agx_opcodes.h"
 #include "agx3_pack.h"
 #include "agx3_rt_core.h"
+#include "agx3_uniform_integer_instr.h"
 #include "agx3c_rt_core.h"
 #include "agx3_vary_core.h"
 #include "glsl_types.h"
@@ -6262,8 +6263,19 @@ agx_lower_agx3c_half_bitop(agx_builder *b, agx_instr *I)
          agx_subdivide_to(b, low, I->src[s], 0);
          I->src[s] = low;
          progress = true;
+      } else if (I->src[s].type == AGX_INDEX_UNIFORM &&
+                 I->src[s].size == AGX_SIZE_32) {
+         /* Uniforms are numbered in halves, the low one first. */
+         I->src[s].size = AGX_SIZE_16;
+         progress = true;
       }
    }
+
+   /* agx_materialize_agx3_alu_constants() makes ~(a ^ k) an a ^ ~k. */
+   if (table == UTIL_LUT2(~(a ^ b)) &&
+       (I->src[0].type == AGX_INDEX_IMMEDIATE ||
+        I->src[1].type == AGX_INDEX_IMMEDIATE))
+      return progress;
 
    if (invert_result) {
       agx_index plain = agx_temp(b->shader, AGX_SIZE_16);
@@ -6299,6 +6311,10 @@ agx_lower_agx3_half_int(agx_context *ctx)
 
    const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    const bool g18g = agx_is_g18g(&ctx->key->dev);
+   /* Constant programs move their uniforms to registers later on. */
+   const bool native_cprog =
+      ctx->is_preamble &&
+      (ctx->key->g17p_native_uniforms || ctx->key->agx3_native_cprog);
    bool progress = false;
 
    agx_foreach_instr_global_safe(ctx, I) {
@@ -6308,36 +6324,48 @@ agx_lower_agx3_half_int(agx_context *ctx)
           agx_channels(I->dest[0]) != 1 || I->saturate)
          continue;
 
-      /* Uniform operands have encodings of their own. */
-      bool scalar = true, half = true;
+      bool scalar = true, half = true, uniform = false;
       agx_foreach_src(I, s) {
          const agx_index src = I->src[s];
          if (src.type == AGX_INDEX_IMMEDIATE)
             continue;
-         scalar &= src.type == AGX_INDEX_NORMAL && !src.memory &&
-                   src.size <= AGX_SIZE_32 && agx_channels(src) == 1;
+         scalar &= (src.type == AGX_INDEX_NORMAL ||
+                    src.type == AGX_INDEX_UNIFORM) &&
+                   !src.memory && src.size <= AGX_SIZE_32 &&
+                   agx_channels(src) == 1;
          half &= src.size == AGX_SIZE_16;
+         uniform |= src.type == AGX_INDEX_UNIFORM;
       }
       if (!scalar || (!half && I->op != AGX_OPCODE_BITOP))
+         continue;
+
+      /* Some uniform operands have encodings of their own. For all others,
+       * agx_lower_uniform_sources() only copies the uniform to a register and
+       * leaves the operation as it is, so it has to be split here.
+       */
+      struct agx3_uniform_integer_desc d;
+      if (uniform && !native_cprog &&
+          agx3_uniform_integer_for_encoding(ctx->key->dev.encoding, I, false, &d))
          continue;
 
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
 
       if (I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 && !I->shift &&
           I->src[2].neg &&
-          (I->src[2].type == AGX_INDEX_NORMAL || (agx3c && !g18g))) {
+          I->src[2].type != AGX_INDEX_IMMEDIATE) {
          /* a * b - c: there is no 16-bit multiply-subtract. */
-         agx_index c = I->src[2];
-         if (c.type == AGX_INDEX_IMMEDIATE)
-            c = agx_mov_imm(&b, 16, -(uint32_t)c.value & 0xffff);
-
          agx_index product = agx_temp(ctx, AGX_SIZE_16);
          agx_imad_to(&b, product, I->src[0], I->src[1], agx_zero(), 0);
-         agx_iadd_to(&b, I->dest[0], product, c, 0);
+         agx_iadd_to(&b, I->dest[0], product, I->src[2], 0);
          agx_remove_instruction(I);
          progress = true;
+      } else if (I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 && !I->shift &&
+                 I->src[2].neg && agx3c && !g18g) {
+         /* a * b - 3: add the negated constant from a register. */
+         I->src[2] = agx_mov_imm(&b, 16, -(uint32_t)I->src[2].value & 0xffff);
+         progress = true;
       } else if (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && I->shift &&
-                 I->src[1].type == AGX_INDEX_NORMAL && I->src[1].neg) {
+                 I->src[1].type != AGX_INDEX_IMMEDIATE && I->src[1].neg) {
          /* a - (b << n): only 32-bit operands can be shifted and negated. */
          agx_index src = I->src[1];
          src.neg = false;
@@ -6349,9 +6377,10 @@ agx_lower_agx3_half_int(agx_context *ctx)
          progress = true;
       } else if (I->op == AGX_OPCODE_BFI && I->nr_srcs == 3 && !I->bfi_mask &&
                  !g18g && agx_is_equiv(I->src[0], agx_zero()) &&
-                 I->src[1].type == AGX_INDEX_NORMAL &&
+                 I->src[1].type != AGX_INDEX_IMMEDIATE &&
                  I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value > 8 &&
-                 I->src[2].value < 16) {
+                 I->src[2].value < 16 &&
+                 !agx3b_uniform_shift_instruction(ctx, I, false, NULL)) {
          /* a << n: the packer has 16-bit shifts of up to 8. */
          agx_index shifted = agx_temp(ctx, AGX_SIZE_16);
          agx_bfi_to(&b, shifted, agx_zero(), I->src[1], agx_immediate(8), 0);

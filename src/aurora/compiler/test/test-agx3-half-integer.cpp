@@ -33,8 +33,14 @@ const target targets[] = {
 typedef std::function<nir_def *(nir_builder *, nir_def *, nir_def *, nir_def *)>
    expression;
 
+/* Which of the three operands come from uniforms, such as 16-bit push constants,
+ * instead of registers.
+ */
+enum { X = 1, Y = 2, Z = 4 };
+
 bool
-compiles(agx_chip chip, const expression &build)
+compiles(agx_chip chip, const expression &build, unsigned uniforms = 0,
+         unsigned *instrs = nullptr)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "half");
@@ -50,7 +56,9 @@ compiles(agx_chip chip, const expression &build)
 
    nir_def *half[3];
    for (unsigned i = 0; i < 3; ++i)
-      half[i] = nir_u2u16(&b, nir_channel(&b, in, i));
+      half[i] = (uniforms & (1u << i))
+                   ? agx_test_load_preamble(&b, 1, 16, 4 + i)
+                   : nir_u2u16(&b, nir_channel(&b, in, i));
 
    nir_def *result = build(&b, half[0], half[1], half[2]);
    nir_intrinsic_instr *store =
@@ -65,6 +73,8 @@ compiles(agx_chip chip, const expression &build)
 
    agx_shader_part part = {};
    const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   if (instrs)
+      *instrs = part.info.stats.instrs;
    free(part.binary);
    ralloc_free(b.shader);
    return ok;
@@ -73,8 +83,12 @@ compiles(agx_chip chip, const expression &build)
 void
 check(const std::string &name, const expression &build)
 {
-   for (const target &t : targets)
-      EXPECT_TRUE(compiles(t.chip, build)) << name << " on " << t.name;
+   for (const target &t : targets) {
+      for (unsigned uniforms = 0; uniforms < 8; ++uniforms) {
+         EXPECT_TRUE(compiles(t.chip, build, uniforms))
+            << name << " on " << t.name << " with uniforms " << uniforms;
+      }
+   }
 }
 
 } /* namespace */
