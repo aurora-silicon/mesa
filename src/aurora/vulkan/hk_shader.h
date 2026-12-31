@@ -460,7 +460,7 @@ struct hk_shader_info {
    bool agx3_combined_sampler_valid;
    bool agx3_uses_root;
    bool agx3_gen1_fragment_rq;
-   /* Lowered to compact 88 B/thread Profile 1 SCS (0x0058000060010070). */
+   /* Lowered to compact 88 B/thread Profile 1 SCS (0x0058000040010070). */
    bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;

@@ -317,7 +317,7 @@ compile_touches_enc(const struct touch *want, unsigned count, enum fault fault,
    nir_def *lane = nir_iand_imm(&b, id, 31);
    nir_def *warp = nir_ushr_imm(&b, id, 5);
    nir_def *block = nir_iadd_imm(&b, nir_imul_imm(&b, warp, 256 * 32),
-                                 0x2f8000);
+                                 0x218000);
    nir_def *record = nir_iadd_imm(&b, nir_imul_imm(&b, warp, 48), 0x6000);
    nir_def *address = nir_iadd_imm(&b,
       nir_u2u64(&b, nir_imul_imm(&b, id, 16)), 0x20d0020000ull);

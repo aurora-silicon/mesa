@@ -5970,8 +5970,8 @@ hk_WriteAccelerationStructuresPropertiesKHR(
 uint64_t
 hk_gen1_ray_query_scs_layout_for(bool candidates)
 {
-   return candidates ? UINT64_C(0x0100000060010070) :
-                       UINT64_C(0x0058000060010070);
+   return candidates ? UINT64_C(0x0100000040010070) :
+                       UINT64_C(0x0058000040010070);
 }
 
 uint64_t

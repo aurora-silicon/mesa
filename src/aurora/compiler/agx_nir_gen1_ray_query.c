@@ -2105,7 +2105,7 @@ gen1_rq_scs_query_lane_stride(nir_builder *b, nir_def **out_query,
    nir_def *lane = nir_iand_imm(b, id, 31);
    *out_lane = lane;
    *out_query =
-      nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), stride), 0x2f8000);
+      nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), stride), 0x218000);
 }
 
 static void
@@ -2617,7 +2617,7 @@ gen1_candidate_next(nir_builder *b, nir_deref_instr *active,
    nir_def *id = nir_load_scs_thread_index_agx(b);
    nir_def *lane = nir_iand_imm(b, id, 31);
    nir_def *query = nir_iadd_imm(
-      b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 256 * 32), 0x2f8000);
+      b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 256 * 32), 0x218000);
    /* Cache the SCS control word across iterations of this proceed call so
     * rejected candidates and refills skip redundant load_scs(1792) without
     * adding a live register across the caller's any-hit / intersection body. */
@@ -3089,7 +3089,7 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
    nir_def *id = nir_load_scs_thread_index_agx(b);
    nir_def *lane = nir_iand_imm(b, id, 31);
    nir_def *query = nir_iadd_imm(
-      b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 256 * 32), 0x2f8000);
+      b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 256 * 32), 0x218000);
    gen1_emit_candidate_step(b, id, query, lane, active, cursor, flags, minimum,
                             result, committed_type, committed_t, candidate,
                             refills, ctrl_deref, NULL, &body1_cf, &body2_cf,
@@ -3488,7 +3488,7 @@ gen1_rq_alias_copies(nir_function_impl *impl)
  */
 
 /* The candidate layout: the warps' query blocks from this offset on. */
-#define GEN1_RQ_QUERY_BLOCKS      0x2f8000
+#define GEN1_RQ_QUERY_BLOCKS      0x218000
 
 /* Both candidate (256 B/thread) and compact (88 B/thread) query blocks end
  * with a six-byte current-instance pointer per lane. */
@@ -4573,7 +4573,7 @@ gen1_rq_emit_launch(nir_builder *b,
    nir_def *query = nir_iadd_imm(b,
       nir_imul_imm(b, nir_ushr_imm(b, id, 5),
          layout->candidates ? 256 * 32 : 0xb00),
-      0x2f8000);
+      0x218000);
    nir_def *savebase =
       nir_load_preamble(b, 1, 64, .base = gen1_rq_savebase_uniform(layout));
    nir_def *saveindex = nir_imul_imm(b, nir_ushr_imm(b, id, 5), 12);

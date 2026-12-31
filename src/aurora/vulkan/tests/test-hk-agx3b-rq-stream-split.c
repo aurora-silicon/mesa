@@ -410,22 +410,22 @@ test_agx3b_rq_indirect_contract(void)
       hk_gen1_ray_query_scs_layout_for(false);
    assert(compact_layout == HK_GEN1_RT_COMPACT_LAYOUT);
    assert(hk_gen1_rt_indirect_contract_init(compact_layout, &compact));
-   assert(compact.cliques == 96);
+   assert(compact.cliques == 64);
    assert(compact.physical_slots == HK_GEN1_RQ_PHYSICAL_SLOTS);
-   assert(compact.query_base == 0x2f8000);
+   assert(compact.query_base == 0x218000);
    assert(compact.query_stride == 88u * 32u);
-   assert(compact.driver_end == 0x2f8000 + 96u * 88u * 32u);
+   assert(compact.driver_end == 0x218000 + 64u * 88u * 32u);
 
    struct hk_gen1_rt_indirect_contract candidate = {0};
    const uint64_t candidate_layout =
       hk_gen1_ray_query_scs_layout_for(true);
    assert(candidate_layout == HK_GEN1_RT_CANDIDATE_LAYOUT);
    assert(hk_gen1_rt_indirect_contract_init(candidate_layout, &candidate));
-   assert(candidate.cliques == 96);
+   assert(candidate.cliques == 64);
    assert(candidate.physical_slots == HK_GEN1_RQ_PHYSICAL_SLOTS);
-   assert(candidate.query_base == 0x2f8000);
+   assert(candidate.query_base == 0x218000);
    assert(candidate.query_stride == 256u * 32u);
-   assert(candidate.driver_end == 0x2f8000 + 96u * 256u * 32u);
+   assert(candidate.driver_end == 0x218000 + 64u * 256u * 32u);
 
    /* Every native AGX3B libagx table must satisfy the indirect trace-rays
     * setup metadata contract (including when rodata folds away and push_count

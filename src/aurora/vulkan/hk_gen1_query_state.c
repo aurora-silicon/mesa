@@ -30,7 +30,7 @@ hk_gen1_query_state(struct hk_cmd_buffer *cmd,
       return 0;
 
    const bool compact =
-      scs && scs->packed == UINT64_C(0x0058000060010070);
+      scs && scs->packed == UINT64_C(0x0058000040010070);
    struct agx_bo *cached =
       compact ? dev->gen1_rq_compact_state : dev->gen1_rq_state;
    if (!cached || !cached->va || !cached->va->addr)

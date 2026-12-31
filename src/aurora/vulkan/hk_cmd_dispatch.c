@@ -3078,8 +3078,8 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if(range_count>=HK_G17P_COMPUTE_MAX_RANGES) {
          vk_command_buffer_set_error(&cmd->vk,VK_ERROR_FEATURE_NOT_PRESENT);return false;
       }
-      uint32_t context[28]={0,0,0x60000070,0x280000,0,0,0,0,0,64,1,1,
-                             0,0,1,1,0,0x6f,0,0,0x2f8000,0,0,0,0,0,
+      uint32_t context[28]={0,0,0x40000070,0x280000,0,0,0,0,0,64,1,1,
+                             0,0,1,1,0,0x6f,0,0,0x218000,0,0,0,0,0,
                              0x00400040,0x7fff0005};
       const bool launch_shape =
          s->b.info.workgroup_size[0] == 0 && s->b.info.workgroup_size[1] == 0 &&

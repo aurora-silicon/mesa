@@ -36,7 +36,7 @@ constexpr uint64_t NODE_VA = 0x30000000000ull;
 
 constexpr uint32_t THREAD = 37;
 constexpr uint32_t LANE = THREAD & 31;
-constexpr uint32_t QUERY = 0x2f8000 + (THREAD >> 5) * 256 * 32;
+constexpr uint32_t QUERY = 0x218000 + (THREAD >> 5) * 256 * 32;
 constexpr uint32_t PAYLOAD = 0x8000 + THREAD * 32;
 constexpr uint32_t LEVEL_PAYLOAD = PAYLOAD + 0x20000;
 constexpr uint32_t LAUNCH_HEADER = 0x210000;

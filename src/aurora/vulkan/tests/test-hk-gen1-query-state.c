@@ -16,7 +16,7 @@
 #undef NDEBUG
 #include <assert.h>
 
-static const uint64_t packed = UINT64_C(0x0100000060010070);
+static const uint64_t packed = UINT64_C(0x0100000040010070);
 static const uint64_t table = UINT64_C(0x4321000000);
 static void *allocations[16];
 static uint32_t allocation_sizes[16];
@@ -71,7 +71,7 @@ hk_cmd_buffer_retain_bo(struct hk_cmd_buffer *cmd, struct agx_bo *bo)
 uint64_t
 hk_gen1_ray_query_scs_layout_for(bool candidates)
 {
-   return candidates ? packed : UINT64_C(0x0058000060010070);
+   return candidates ? packed : UINT64_C(0x0058000040010070);
 }
 
 uint64_t
@@ -494,8 +494,8 @@ main(int argc, char **argv)
       assert(read16(u + HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM * 2) == 0x0001);
       assert(read16(u + HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM * 2) == 0);
       assert(read64(u + 32 * 2) == table && read64(u + 96 + 48) == table);
-      assert(context[2] == (uint32_t)UINT64_C(0x0058000060010070));
-      assert(context[3] == (uint32_t)(UINT64_C(0x0058000060010070) >> 32));
+      assert(context[2] == (uint32_t)UINT64_C(0x0058000040010070));
+      assert(context[3] == (uint32_t)(UINT64_C(0x0058000040010070) >> 32));
       reset_allocations();
 
       memset(context, 0, sizeof(context));
@@ -515,8 +515,8 @@ main(int argc, char **argv)
       assert(read16(u + HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM * 2) == 0x0006);
       assert(read16(u + HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM * 2) == 0);
       assert(read64(u + 32 * 2) == table && read64(u + 96 + 48) == table);
-      assert(context[2] == (uint32_t)UINT64_C(0x0100000060010070));
-      assert(context[3] == (uint32_t)(UINT64_C(0x0100000060010070) >> 32));
+      assert(context[2] == (uint32_t)UINT64_C(0x0100000040010070));
+      assert(context[3] == (uint32_t)(UINT64_C(0x0100000040010070) >> 32));
       reset_allocations();
    }
    dev->gen1_rq_compact_state = NULL;

@@ -8,12 +8,12 @@
 #include <stdbool.h>
 
 #define HK_GEN1_AS_TABLE_AS_SLOTS 2048u
-#define HK_GEN1_RQ_PHYSICAL_SLOTS 3072u
+#define HK_GEN1_RQ_PHYSICAL_SLOTS 2048u
 #define HK_GEN1_AS_TABLE_ENTRIES (HK_GEN1_AS_TABLE_AS_SLOTS + HK_GEN1_RQ_PHYSICAL_SLOTS)
 #define HK_GEN1_AS_TABLE_ENTRY_BYTES 16u
 #define HK_GEN1_AS_TABLE_BYTES (HK_GEN1_AS_TABLE_ENTRIES * HK_GEN1_AS_TABLE_ENTRY_BYTES)
-#define HK_GEN1_RT_CANDIDATE_LAYOUT UINT64_C(0x0100000060010070)
-#define HK_GEN1_RT_COMPACT_LAYOUT UINT64_C(0x0058000060010070)
+#define HK_GEN1_RT_CANDIDATE_LAYOUT UINT64_C(0x0100000040010070)
+#define HK_GEN1_RT_COMPACT_LAYOUT UINT64_C(0x0058000040010070)
 
 struct hk_gen1_rt_indirect_contract {
    uint32_t physical_slots, cliques;
@@ -24,7 +24,7 @@ struct hk_gen1_rt_indirect_contract {
 
 /* Same resident-window contract as the direct Gen1 ray-query paths (both
  * candidate 256 B/thread Profile 6 and compact 88 B/thread Profile 1):
- * firmware's Gen1 window word carries 96 cliques and shaders address
+ * firmware's Gen1 window word carries 64 cliques and shaders address
  * SR59-resident slots by warp/lane, independent of logical launch dimensions.
  * Indirect RT remains default-off.
  */
@@ -42,8 +42,8 @@ hk_gen1_rt_indirect_contract_init(uint64_t packed,
    uint64_t stride = (packed >> 48) * 32;
    uint64_t end = (uint64_t)scs.end[5] + cliques * stride;
    const uint64_t expected_stride = compact ? 88u * 32u : 256u * 32u;
-   if (cliques != 96 || slots != HK_GEN1_RQ_PHYSICAL_SLOTS ||
-       scs.end[5] != 0x2f8000 || stride != expected_stride ||
+   if (cliques != 64 || slots != HK_GEN1_RQ_PHYSICAL_SLOTS ||
+       scs.end[5] != 0x218000 || stride != expected_stride ||
        end != scs.end[10] || end != scs.end[12] || end > UINT32_MAX)
       return false;
    if (compact) {
