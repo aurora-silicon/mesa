@@ -6,18 +6,20 @@
 /*
  * Free registers in loops by computing values again after them.
  *
- * Large lighting shaders read a G-buffer, run a light loop, and then combine
- * the result with values that the loop does not need. Sinking moves what only
- * the end of the shader reads. It cannot help if the beginning reads it as well,
- * or if it comes from a texture with other readers. On AGX2 the registers of
- * the most demanding point set the thread count of the whole shader, so values
- * that wait for the loop to end make the loop slower.
+ * Large lighting shaders read a G-buffer or per-light structure, run a loop,
+ * and then combine the result with values that the loop does not need. Sinking
+ * moves what only the end of the shader reads. It cannot help if the beginning
+ * reads it as well, or if it comes from a texture or load with other readers.
+ * Because the worst point in a shader sets its thread count, values that wait
+ * in registers across a loop lower occupancy for the entire shader.
  *
  * What is a pure function of its sources may be computed a second time, whole
  * ifs included. What to keep in registers and what to compute again is a minimum
  * cut of the expression graph: a value costs its registers if it is kept and
  * nothing if the loops hold it anyway. A texture read or load costs `load_cost`
- * registers if the loops need it too, so that it runs twice.
+ * registers if the code before the loop needs it too, so that it runs twice;
+ * warp-uniform buffer loads cost at most 1 half because a single L1 broadcast
+ * serves all 32 lanes, and mutually exclusive if-arms share their load weight.
  */
 
 #include "compiler/nir/nir.h"
@@ -40,14 +42,19 @@ struct use {
 };
 
 struct remat {
+   nir_cf_node *first_node;
    nir_block *pre, *after;
-   unsigned first, last; /* blocks of the loops and of what is between them */
+   unsigned cf_first, cf_last; /* enclosing cf_list block index range */
+   unsigned first, last;       /* blocks of the loop region and between them */
+   unsigned s;
    bool memory_writes, kills;
 
-   uint8_t *held;    /* by index: the loops read it */
-   uint8_t *want;    /* read after the loops */
-   uint8_t *inside;  /* the loops need it, maybe through other values */
-   uint8_t *need;    /* to be computed again */
+   uint8_t *holds_across_loop; /* by block index: live here crosses a loop */
+   uint8_t *held;              /* by ssa index: the loops read it */
+   uint8_t *want;              /* read after the loops in cf_list */
+   uint8_t *inside;            /* needed before/inside region */
+   uint8_t *need;              /* to be computed again */
+   uint8_t *ext_seen;          /* external def already wired in flow graph */
    uint8_t *s_side;
    nir_def **copy;
 
@@ -71,6 +78,75 @@ halves(const nir_def *def)
 {
    return def->bit_size == 1 ? def->num_components
                              : DIV_ROUND_UP(def->num_components * def->bit_size, 16);
+}
+
+static bool cf_list_has_loop(const struct exec_list *list);
+
+static bool
+cf_node_has_loop(const nir_cf_node *node)
+{
+   if (node->type == nir_cf_node_loop)
+      return true;
+   if (node->type == nir_cf_node_if) {
+      const nir_if *nif = nir_cf_node_as_if(node);
+      return cf_list_has_loop(&nif->then_list) ||
+             cf_list_has_loop(&nif->else_list);
+   }
+   return false;
+}
+
+static bool
+cf_list_has_loop(const struct exec_list *list)
+{
+   foreach_list_typed(const nir_cf_node, node, node, list) {
+      if (cf_node_has_loop(node))
+         return true;
+   }
+   return false;
+}
+
+static void
+mark_all_blocks(uint8_t *marks, const nir_cf_node *node)
+{
+   if (node->type == nir_cf_node_block) {
+      marks[nir_cf_node_as_block(node)->index] = true;
+      return;
+   }
+   if (node->type == nir_cf_node_loop) {
+      const nir_loop *loop = nir_cf_node_as_loop(node);
+      foreach_list_typed(const nir_cf_node, child, node, &loop->body)
+         mark_all_blocks(marks, child);
+      return;
+   }
+   if (node->type == nir_cf_node_if) {
+      const nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(const nir_cf_node, child, node, &nif->then_list)
+         mark_all_blocks(marks, child);
+      foreach_list_typed(const nir_cf_node, child, node, &nif->else_list)
+         mark_all_blocks(marks, child);
+   }
+}
+
+static bool
+mark_holds_in_cf_list(uint8_t *marks, const struct exec_list *list)
+{
+   bool seen_loop = false;
+   foreach_list_typed(const nir_cf_node, node, node, list) {
+      if (seen_loop) {
+         mark_all_blocks(marks, node);
+         continue;
+      }
+      if (node->type == nir_cf_node_loop) {
+         mark_all_blocks(marks, node);
+         seen_loop = true;
+      } else if (node->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(node);
+         bool t = mark_holds_in_cf_list(marks, &nif->then_list);
+         bool e = mark_holds_in_cf_list(marks, &nif->else_list);
+         seen_loop |= t || e;
+      }
+   }
+   return seen_loop;
 }
 
 enum kind {
@@ -129,6 +205,8 @@ classify(const struct remat *r, nir_instr *instr)
       case nir_intrinsic_load_pixel_coord:
       case nir_intrinsic_load_global_invocation_id:
       case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_workgroup_id:
       case nir_intrinsic_load_barycentric_pixel:
       case nir_intrinsic_load_interpolated_input:
       case nir_intrinsic_load_coefficients_agx:
@@ -144,8 +222,10 @@ classify(const struct remat *r, nir_instr *instr)
          break;
       }
       const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
-      if (info->has_dest && nir_intrinsic_has_access(intr) &&
+      if (info->has_dest &&
           !(info->flags & (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP)) &&
+          (!nir_intrinsic_has_access(intr) ||
+           !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT))) &&
           nir_intrinsic_can_reorder(intr) && !r->memory_writes)
          return KIND_LOAD;
       return KIND_FIXED;
@@ -156,36 +236,53 @@ classify(const struct remat *r, nir_instr *instr)
    }
 }
 
-/* What the blocks before the insertion point do. This looks at the code itself,
- * as the flags in shader_info may be older than the last lowering. */
+/* What the blocks before the insertion point do. Scan the exact IR prefix
+ * rather than whole-shader shader_info flags so epilogue memory writes after
+ * the loops (standard in compute shaders) do not block rematerialization. */
 static void
-scan_side_effects(struct remat *r, nir_function_impl *impl)
+scan_side_effects(struct remat *r, nir_function_impl *impl, unsigned mem_start,
+                  unsigned mem_end, unsigned kill_end)
 {
+   const unsigned scan_end = MAX2(mem_end, kill_end);
    nir_foreach_block(block, impl) {
-      if (block->index > r->last)
+      if (block->index > scan_end)
          break;
+
+      const bool check_mem =
+         block->index >= mem_start && block->index <= mem_end;
+      const bool check_kill = block->index <= kill_end;
 
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_jump) {
-            const nir_jump_type type = nir_instr_as_jump(instr)->type;
-            r->kills |= type == nir_jump_return || type == nir_jump_halt;
+            if (check_kill) {
+               const nir_jump_type type = nir_instr_as_jump(instr)->type;
+               r->kills |= type == nir_jump_return || type == nir_jump_halt;
+            }
          } else if (instr->type == nir_instr_type_call) {
-            r->memory_writes = r->kills = true;
+            if (check_mem)
+               r->memory_writes = true;
+            if (check_kill)
+               r->kills = true;
          } else if (instr->type == nir_instr_type_intrinsic) {
-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            const nir_intrinsic_op op =
+               nir_instr_as_intrinsic(instr)->intrinsic;
+            switch (op) {
             case nir_intrinsic_demote:
             case nir_intrinsic_demote_if:
             case nir_intrinsic_demote_samples:
             case nir_intrinsic_terminate:
             case nir_intrinsic_terminate_if:
             case nir_intrinsic_sample_mask_agx:
-               r->kills = true;
+               if (check_kill)
+                  r->kills = true;
                break;
             default:
                /* Stores, atomics and barriers of any kind of memory */
-               r->memory_writes |=
-                  !(nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic]
-                       .flags & NIR_INTRINSIC_CAN_ELIMINATE);
+               if (check_mem) {
+                  r->memory_writes |=
+                     !(nir_intrinsic_infos[op].flags &
+                       NIR_INTRINSIC_CAN_ELIMINATE);
+               }
                break;
             }
          }
@@ -214,12 +311,56 @@ cf_list_is_pure(const struct remat *r, struct exec_list *list)
    return true;
 }
 
+static nir_block *
+use_block(nir_src *use)
+{
+   if (nir_src_is_if(use))
+      return nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node));
+   nir_instr *ui = nir_src_use_instr(use);
+   if (ui->type == nir_instr_type_phi)
+      return list_entry(use, nir_phi_src, src)->pred;
+   return ui->block;
+}
+
+struct src_edge_ctx {
+   struct remat *r;
+   nir_def *def;
+   bool inside_enclosing_loop;
+};
+
 static bool
 add_src_edge(nir_src *src, void *data)
 {
-   struct remat *r = ((void **)data)[0];
-   nir_def *def = ((void **)data)[1];
-   add_edge(r, 2 * src->ssa->index + 1, 2 * def->index, INF);
+   struct src_edge_ctx *ctx = data;
+   struct remat *r = ctx->r;
+   nir_def *sdef = src->ssa;
+   const unsigned si = sdef->index;
+
+   /* Values defined outside the current cf_list already dominate `r->after`
+    * and cannot be cloned by copy_cf_list(cf_list). Pin their in-node to `s`
+    * so push_need stops at them, and charge their register cost only if they
+    * are not already held across the loop by an enclosing loop or loop use. */
+   if (nir_def_block(sdef)->index < r->cf_first && !r->ext_seen[si]) {
+      r->ext_seen[si] = true;
+      add_edge(r, r->s, 2 * si, INF);
+      unsigned cost = halves(sdef);
+      if (ctx->inside_enclosing_loop ||
+          classify(r, nir_def_instr(sdef)) == KIND_FREE) {
+         cost = 0;
+      } else {
+         nir_foreach_use_including_if(u, sdef) {
+            const unsigned ub = use_block(u)->index;
+            if ((ub >= r->first && ub <= r->last && r->holds_across_loop[ub]) ||
+                ub > r->cf_last) {
+               cost = 0;
+               break;
+            }
+         }
+      }
+      add_edge(r, 2 * si, 2 * si + 1, cost);
+   }
+
+   add_edge(r, 2 * si + 1, 2 * ctx->def->index, INF);
    return true;
 }
 
@@ -268,17 +409,6 @@ max_flow(struct remat *r, void *ctx, unsigned n, unsigned s, unsigned t,
    return false;
 }
 
-static unsigned
-use_block_index(nir_src *use)
-{
-   if (nir_src_is_if(use))
-      return nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node))->index;
-   nir_instr *ui = nir_src_use_instr(use);
-   if (ui->type == nir_instr_type_phi)
-      return list_entry(use, nir_phi_src, src)->pred->index;
-   return ui->block->index;
-}
-
 struct need_work {
    struct remat *r;
    struct util_dynarray stack;
@@ -288,7 +418,8 @@ static void
 push_need(struct need_work *w, nir_def *def)
 {
    struct remat *r = w->r;
-   if (r->need[def->index] || r->held[def->index] || r->s_side[2 * def->index])
+   if (r->need[def->index] || r->held[def->index] || r->s_side[2 * def->index] ||
+       nir_def_block(def)->index < r->cf_first)
       return;
 
    r->need[def->index] = true;
@@ -337,7 +468,7 @@ copy_cf_list(struct remat *r, nir_builder *b, struct exec_list *list)
    nir_if *copied = NULL;
 
    foreach_list_typed(nir_cf_node, node, node, list) {
-      if (node->type == nir_cf_node_loop)
+      if (node == r->first_node || node->type == nir_cf_node_loop)
          break;
 
       if (node->type == nir_cf_node_if) {
@@ -384,48 +515,91 @@ copy_cf_list(struct remat *r, nir_builder *b, struct exec_list *list)
 }
 
 static bool
-run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
+run_cf_list_single(nir_function_impl *impl, struct exec_list *cf_list,
+                   nir_cf_node *parent_node, bool inside_enclosing_loop,
+                   nir_loop *outermost_loop, unsigned load_cost,
+                   unsigned min_gain)
 {
-   nir_loop *first = NULL, *last = NULL;
-   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-      if (node->type == nir_cf_node_loop) {
-         last = nir_cf_node_as_loop(node);
+   nir_cf_node *first = NULL, *last = NULL;
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (cf_node_has_loop(node)) {
+         last = node;
          first = first ? first : last;
       }
    }
    if (!first)
       return false;
 
+   nir_shader *nir = impl->function->shader;
+   if (!(impl->valid_metadata & nir_metadata_divergence)) {
+      nir_divergence_options opts =
+         nir->options ? nir->options->divergence_analysis_options : 0;
+      nir_divergence_analysis_impl(impl, opts);
+   }
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
    nir_index_ssa_defs(impl);
 
-   struct remat r = {
-      .pre = nir_cf_node_as_block(nir_cf_node_prev(&first->cf_node)),
-      .after = nir_cf_node_as_block(nir_cf_node_next(&last->cf_node)),
-      .edges = UTIL_DYNARRAY_INIT,
-   };
-   r.first = r.pre->index + 1;
-   r.last = r.after->index - 1;
-   const nir_shader *nir = impl->function->shader;
-   r.memory_writes = nir->info.writes_memory;
-   r.kills = nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_discard;
-   scan_side_effects(&r, impl);
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(first));
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(last));
+   if (nir_block_is_unreachable(after))
+      return false;
+
+   nir_block *cf_first_blk =
+      nir_cf_node_as_block(exec_node_data(nir_cf_node, exec_list_get_head(cf_list), node));
+   nir_block *cf_last_blk =
+      nir_cf_node_as_block(exec_node_data(nir_cf_node, exec_list_get_tail(cf_list), node));
 
    const unsigned defs = impl->ssa_alloc, s = 2 * defs, t = s + 1, n = t + 1;
+   struct remat r = {
+      .first_node = first,
+      .pre = pre,
+      .after = after,
+      .cf_first = cf_first_blk->index,
+      .cf_last = cf_last_blk->index,
+      .first = pre->index + 1,
+      .last = after->index - 1,
+      .s = s,
+      .edges = UTIL_DYNARRAY_INIT,
+   };
+
+   const unsigned kill_end =
+      outermost_loop ? MAX2(r.last, nir_loop_last_block(outermost_loop)->index)
+                     : r.last;
+   scan_side_effects(&r, impl, r.cf_first, r.last, kill_end);
+
    void *ctx = ralloc_context(NULL);
+   r.holds_across_loop = rzalloc_array(ctx, uint8_t, impl->num_blocks);
    r.held = rzalloc_array(ctx, uint8_t, defs);
    r.want = rzalloc_array(ctx, uint8_t, defs);
    r.inside = rzalloc_array(ctx, uint8_t, defs);
    r.need = rzalloc_array(ctx, uint8_t, defs);
+   r.ext_seen = rzalloc_array(ctx, uint8_t, defs);
    r.s_side = rzalloc_array(ctx, uint8_t, n);
    r.copy = rzalloc_array(ctx, nir_def *, defs);
    r.head = ralloc_array(ctx, uint32_t, n);
-   if (!r.held || !r.want || !r.inside || !r.need || !r.s_side || !r.copy ||
-       !r.head) {
+   if (!r.holds_across_loop || !r.held || !r.want || !r.inside || !r.need ||
+       !r.ext_seen || !r.s_side || !r.copy || !r.head) {
       ralloc_free(ctx);
       return false;
    }
    memset(r.head, 0xff, n * sizeof(uint32_t));
+
+   bool seen_loop = false;
+   for (nir_cf_node *node = first;; node = nir_cf_node_next(node)) {
+      if (seen_loop) {
+         mark_all_blocks(r.holds_across_loop, node);
+      } else if (node->type == nir_cf_node_loop) {
+         mark_all_blocks(r.holds_across_loop, node);
+         seen_loop = true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool th = mark_holds_in_cf_list(r.holds_across_loop, &nif->then_list);
+         bool el = mark_holds_in_cf_list(r.holds_across_loop, &nif->else_list);
+         seen_loop |= th || el;
+      }
+      if (node == last)
+         break;
+   }
 
    struct util_dynarray uses = UTIL_DYNARRAY_INIT;
    unsigned now = 0;
@@ -433,6 +607,8 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
    nir_foreach_block_reverse(block, impl) {
       if (block->index >= r.first)
          continue;
+      if (block->index < r.cf_first)
+         break;
 
       nir_foreach_instr_reverse(instr, block) {
          nir_def *def = nir_instr_def(instr);
@@ -441,13 +617,20 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
 
          const unsigned i = def->index;
          nir_foreach_use_including_if(use, def) {
-            const unsigned b = use_block_index(use);
-            if (b > r.last) {
+            nir_block *ub = use_block(use);
+            const unsigned b = ub->index;
+            if (b > r.last && b <= r.cf_last &&
+                nir_block_dominates(r.after, ub)) {
                r.want[i] = true;
                struct use u = {use, def};
                util_dynarray_append(&uses, u);
-            } else if (b >= r.first) {
+            } else if (b > r.cf_last ||
+                       (b > r.last && !nir_block_dominates(r.after, ub))) {
                r.held[i] = r.inside[i] = true;
+            } else if (b >= r.first) {
+               r.inside[i] = true;
+               if (r.holds_across_loop[b])
+                  r.held[i] = true;
             } else if (nir_src_is_if(use)) {
                /* Conservative: assume that something in the if stays */
                r.inside[i] = true;
@@ -458,9 +641,10 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
          }
 
          /* copy_cf_list() reaches an if only through the phis after it. What an
-          * arm hands over in another way, because the other arm returns, stays. */
+          * arm hands over in another way, because the other arm returns or
+          * breaks, stays. */
          const bool dominates = nir_block_dominates(block, r.pre);
-         const bool in_if = block->cf_node.parent->type != nir_cf_node_function;
+         const bool in_if = block->cf_node.parent != parent_node;
          const enum kind kind =
             dominates && in_if ? KIND_FIXED : classify(&r, instr);
          if (r.want[i] && !r.held[i] && kind != KIND_FREE)
@@ -474,12 +658,18 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
          if (kind == KIND_FIXED) {
             add_edge(&r, s, 2 * i, INF);
          } else {
-            if (kind == KIND_LOAD && r.inside[i])
-               add_edge(&r, s, 2 * i, load_cost);
-            void *state[2] = {&r, def};
-            nir_foreach_src(instr, add_src_edge, state);
+            if (kind == KIND_LOAD && r.inside[i]) {
+               unsigned cost = load_cost;
+               if (instr->type == nir_instr_type_intrinsic && !def->divergent)
+                  cost = MIN2(cost, 1u);
+               else if (in_if && cost > 1u)
+                  cost = DIV_ROUND_UP(cost, 2u);
+               add_edge(&r, s, 2 * i, cost);
+            }
+            struct src_edge_ctx sctx = {&r, def, inside_enclosing_loop};
+            nir_foreach_src(instr, add_src_edge, &sctx);
             if (kind == KIND_PHI)
-               add_edge(&r, 2 * phi_if(instr)->condition.ssa->index + 1, 2 * i, INF);
+               add_src_edge(&phi_if(instr)->condition, &sctx);
          }
       }
    }
@@ -494,7 +684,7 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
       util_dynarray_fini(&w.stack);
 
       nir_builder b = nir_builder_at(nir_after_phis(r.after));
-      copy_cf_list(&r, &b, &impl->body);
+      copy_cf_list(&r, &b, cf_list);
 
       util_dynarray_foreach(&uses, struct use, u) {
          if (r.copy[u->def->index])
@@ -508,6 +698,42 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
    return progress;
 }
 
+static bool
+run_cf_list(nir_function_impl *impl, struct exec_list *cf_list,
+            nir_cf_node *parent_node, bool inside_enclosing_loop,
+            nir_loop *outermost_loop, unsigned load_cost, unsigned min_gain)
+{
+   bool progress = false;
+   if (run_cf_list_single(impl, cf_list, parent_node, inside_enclosing_loop,
+                          outermost_loop, load_cost, min_gain)) {
+      nir_progress(true, impl, nir_metadata_none);
+      progress = true;
+   }
+
+   foreach_list_typed_safe(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= run_cf_list(impl, &loop->body, &loop->cf_node, true,
+                                 outermost_loop ? outermost_loop : loop,
+                                 load_cost, min_gain);
+      } else if (node->type == nir_cf_node_if && cf_node_has_loop(node)) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop(&nif->then_list)) {
+            progress |= run_cf_list(impl, &nif->then_list, &nif->cf_node,
+                                    inside_enclosing_loop, outermost_loop,
+                                    load_cost, min_gain);
+         }
+         if (cf_list_has_loop(&nif->else_list)) {
+            progress |= run_cf_list(impl, &nif->else_list, &nif->cf_node,
+                                    inside_enclosing_loop, outermost_loop,
+                                    load_cost, min_gain);
+         }
+      }
+   }
+
+   return progress;
+}
+
 bool
 agx_nir_opt_remat_past_loops(nir_shader *nir, unsigned load_cost, unsigned min_gain)
 {
@@ -515,7 +741,11 @@ agx_nir_opt_remat_past_loops(nir_shader *nir, unsigned load_cost, unsigned min_g
    nir_foreach_function_impl(impl, nir) {
       if (impl->function->is_preamble)
          continue;
-      progress |= nir_progress(run_impl(impl, load_cost, min_gain), impl, nir_metadata_none);
+      bool impl_progress = run_cf_list(impl, &impl->body, &impl->cf_node, false,
+                                       NULL, load_cost, min_gain);
+      if (!impl_progress)
+         nir_no_progress(impl);
+      progress |= impl_progress;
    }
    return progress;
 }
