@@ -458,7 +458,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
                 unsigned width, unsigned height, unsigned samples,
                 VkImageCreateFlagBits flags, VkImageUsageFlagBits usage,
                 const void *pNext, bool allow_agx3, bool allow_agx2_r11,
-                bool srgb_pair_views)
+                bool srgb_pair_views, bool allow_mutable_lazy)
 {
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(format);
@@ -583,7 +583,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
          const bool has_twin = util_format_srgb(p_format) != PIPE_FORMAT_NONE ||
                                util_format_is_srgb(p_format);
          if (!hk_format_mutable_class_always_compatible(api_format) &&
-             (!srgb_pair_views || !has_twin))
+             (!srgb_pair_views || !has_twin) && !allow_mutable_lazy)
             return false;
       }
 
@@ -915,9 +915,12 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    /* A mutable image's views may be FLOAT when the image is not: the list
     * check in hk_can_compress() keeps them to the image's channel layout, and
     * single-channel-layout classes (R8, RGBA32) have no image atomics in any
-    * view format. */
+    * view format. Single-mip, single-layer, single-sample 2D images without a
+    * format list (excluding atomic-capable R32_* / R32G32_*) are admitted
+    * speculatively and demoted lazily on any incompatible view. */
    if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list &&
-       !hk_format_mutable_class_always_compatible(info->format))
+       !hk_format_mutable_class_always_compatible(info->format) &&
+       !hk_mutable_lazy_compression_shape(dev->chip, plane, info))
       return false;
    return true;
 }
@@ -1015,7 +1018,7 @@ hk_can_compress_format(const struct agx_device *dev, VkFormat format)
    const bool g17p_shared = hk_g17p_shared_compression_supported(
       dev, format, VK_IMAGE_TYPE_2D, 0, 0, NULL);
    return hk_can_compress(dev, format, 0, 64, 64, 1, 0, 0, NULL, g17p_shared,
-                          false, false);
+                          false, false, false);
 }
 
 bool
@@ -1793,13 +1796,19 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
       !vk_find_struct_const(info->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR) &&
       !vk_find_struct_const(info->pNext, WSI_IMAGE_CREATE_INFO_MESA);
 
+   const bool allow_mutable_lazy =
+      allow_agx3 &&
+      hk_mutable_lazy_compression_shape(dev->chip, plane, info) &&
+      !hk_storage_image_needs_uncompressed_for_coherency(
+         dev, info->format, info->flags, info->usage, info->pNext);
+
    return hk_can_compress(dev, info->format, plane, info->extent.width,
                           info->extent.height, info->samples, info->flags,
                           allow_storage_compress
                              ? info->usage & ~VK_IMAGE_USAGE_STORAGE_BIT
                              : info->usage,
                           info->pNext, allow_agx3, allow_agx2_r11,
-                          srgb_pair_views);
+                          srgb_pair_views, allow_mutable_lazy);
 }
 
 static enum ail_tiling
@@ -2184,6 +2193,11 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
           pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
           (pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT))
          image->g17p_storage_decomp = true;
+      if (plane == 0 && compressed &&
+          dev->g17p_storage_decomp.mutable_enabled &&
+          hk_mutable_lazy_compression_shape(dev->dev.chip, 0, pCreateInfo) &&
+          !hk_format_mutable_class_always_compatible(pCreateInfo->format))
+         image->mutable_lazy_uncomp = true;
 
       image->planes[plane].layout = (struct ail_layout){
          .policy = ail_layout_policy_for_descriptor_generation(
@@ -2276,12 +2290,27 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
          implicit_plane_cursor_B = MAX2(implicit_plane_cursor_B, plane_end_B);
    }
 
+   /* A compressed alias of a lazily demoted image has to demote with it. */
+   image->mutable_demotable =
+      image->mutable_lazy_uncomp ||
+      (dev->g17p_storage_decomp.mutable_enabled &&
+       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+       image->plane_count == 1 && image->planes[0].layout.compressed &&
+       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+       image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+       image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+       !vk_format_is_depth_or_stencil(image->vk.format) &&
+       !image->vk.external_handle_types && !image->swapchain_memory);
+
    image->undefined_reads_zero =
       image->zero_vram &&
       (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
       !image->vk.external_handle_types && !image->swapchain_memory &&
-      image->planes[0].layout.compressed && !image->g17p_storage_decomp;
+      image->planes[0].layout.compressed && !image->g17p_storage_decomp &&
+      !image->mutable_lazy_uncomp;
 
    return VK_SUCCESS;
 }
@@ -2451,8 +2480,9 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
       p_atomic_dec(&dev->live_untracked_non2d_images);
    }
 
-   if (image->g17p_storage_decomp ||
-       p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
+   if (image->g17p_storage_decomp || image->mutable_demotable ||
+       p_atomic_read(&image->g17p_storage_mem_bind_count) != 0 ||
+       p_atomic_read(&image->mutable_mem_bind_count) != 0)
       hk_g17p_storage_dev_forget_image(dev, image);
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -3256,6 +3286,15 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
                   dev, mem, image, p->bo_offset_B,
                   p->bo_offset_B + p->layout.size_B);
             }
+         }
+      }
+
+      if (dev->g17p_storage_decomp.mutable_enabled &&
+          image->mutable_demotable) {
+         const struct hk_image_plane *p = &image->planes[0];
+         if (p->mem == mem && p->layout.size_B) {
+            hk_mutable_note_image_bind(dev, mem, image, p->bo_offset_B,
+                                       p->bo_offset_B + p->layout.size_B);
          }
       }
 

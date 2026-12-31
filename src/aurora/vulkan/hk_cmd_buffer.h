@@ -4320,6 +4320,11 @@ struct hk_cs {
     * memory-scoped flush for has_unflushed_sparse_xfer_dst, keeping submit
     * packing (hk_pack_run_member()) from stripping FLUSH_MEMORY across CBs. */
    bool sparse_xfer_dst_end_flush;
+   /* M5 CDM: a launch of this stream rewrote compression metadata
+    * (hk_cdm_note_metadata_write()) and no memory-scoped flush followed it.
+    * Cleared only by such a flush, so whatever ends up flushing the stream
+    * takes memory scope for it (hk_cdm_deferred_memory_scope()). */
+   bool has_unflushed_metadata_write;
    /* AGX3 CDM: set whenever a launch in this CDM stream could write to a
     * non-transfer-only SPARSE_RESIDENCY_BIT buffer (BDA/physical writes,
     * bound/push sparse writable SSBO/texel-buffer descriptors, UAB sets,
@@ -6188,6 +6193,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->has_unflushed_metadata_write =
+         a->current != a->memory_flush_end &&
+         (a->has_unflushed_metadata_write || b->has_unflushed_metadata_write);
       a->may_write_ro_shadow_buf =
          a->current != a->memory_flush_end &&
          (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
@@ -6255,6 +6263,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->has_unflushed_metadata_write =
+         a->current != a->memory_flush_end &&
+         (a->has_unflushed_metadata_write || b->has_unflushed_metadata_write);
       a->may_write_ro_shadow_buf =
          a->current != a->memory_flush_end &&
          (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
@@ -8423,6 +8434,14 @@ void hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               const VkDependencyInfo *dep);
+
+/* Whether the stream holds writes that only a memory-scoped flush publishes. A
+ * weaker or deferred one cannot stand in for it. */
+static inline bool
+hk_cs_needs_memory_flush(const struct hk_cs *cs)
+{
+   return cs->has_unflushed_sparse_xfer_dst || cs->has_unflushed_metadata_write;
+}
 
 static inline bool
 hk_cs_has_opt_img_alias_writes(const struct hk_cmd_buffer *cmd,
@@ -11898,6 +11917,27 @@ hk_cs_recycle_for_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_cs_recycle(pool, cs);
 }
 
+/* Whether an image was demoted since the last hk_mutable_cmd_sync_gen(). */
+static inline bool
+hk_mutable_cmd_gen_is_stale(struct hk_cmd_buffer *cmd)
+{
+   return cmd->g17p_storage.mutable_seen_gen !=
+          p_atomic_read(&hk_cmd_buffer_device(cmd)
+                            ->g17p_storage_decomp.mutable_demote_gen);
+}
+
+/* Call before recording what may read an image through a view made since the
+ * last call, that is, before application work. */
+static inline void
+hk_mutable_cmd_sync_gen(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(hk_mutable_cmd_gen_is_stale(cmd))) {
+      hk_mutable_cmd_gen_changed(
+         cmd, p_atomic_read(&hk_cmd_buffer_device(cmd)
+                                ->g17p_storage_decomp.mutable_demote_gen));
+   }
+}
+
 void hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                                   VkCommandBufferResetFlags flags,
                                   bool already_reaped);
@@ -12385,7 +12425,8 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
        * storage+RT attachments dirty immediately so a subsequent storage-image
        * draw in the same API render pass decompresses them in pre_gfx. */
       if (!final_end && cmd->sync.in_pass &&
-          dev->g17p_storage_decomp.enabled)
+          (dev->g17p_storage_decomp.enabled ||
+           dev->g17p_storage_decomp.mutable_enabled))
          hk_g17p_storage_mark_render_dirty(cmd, &cmd->state.gfx.render, true);
    }
 
@@ -13733,6 +13774,33 @@ void brl_discard_init_record(struct hk_cmd_buffer *cmd,
 void hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs,
                              bool memory);
 
+/* Whether the flush behind launches that rewrite compression metadata (an
+ * in-place decompression, a metadata reset or a fast clear) needs memory
+ * scope. They store it with raw global stores, and on M5 texture units and
+ * render targets read it back only after FLUSH_MEMORY (0x6000157c), the
+ * record that hk_cdm_cache_flush() and an AGX_BARRIER_ALL launch end in. */
+static inline bool
+hk_cdm_metadata_flush_memory(const struct hk_device *dev)
+{
+   return agx_chip_g17_m5(dev->dev.chip);
+}
+
+/* Call behind every launch that rewrites compression metadata, with the
+ * barrier it was launched with. The stream then keeps the need for memory scope
+ * until a flush has it, however many launches and weaker barriers come first. */
+static inline void
+hk_cdm_note_metadata_write(struct hk_cmd_buffer *cmd, enum agx_barrier barrier)
+{
+   if (!hk_cdm_metadata_flush_memory(hk_cmd_buffer_device(cmd)))
+      return;
+
+   struct hk_cs *cs = (barrier & AGX_POSTGFX)  ? cmd->current_cs.post_gfx
+                      : (barrier & AGX_PREGFX) ? cmd->current_cs.pre_gfx
+                                               : cmd->current_cs.cs;
+   if (cs && cs->current != cs->memory_flush_end)
+      cs->has_unflushed_metadata_write = true;
+}
+
 /* The flush before a store that tells the host to read memory earlier work
  * in the stream wrote: a query's availability, or an event. The host polls
  * that store while the submission is still running, so nothing but this
@@ -14525,6 +14593,9 @@ bool hk_agx3_decompress_image_level_rect(
    unsigned level, unsigned layer, uint32_t layer_count, uint16_t tile_x_off,
    uint16_t tile_y_off, uint16_t rect_width_tl, uint16_t rect_height_tl,
    bool reset_only, unsigned barrier);
+
+/* Flush behind overlapping launches of the pre-graphics stream `cs`. */
+void hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
                                     const struct hk_image *image,

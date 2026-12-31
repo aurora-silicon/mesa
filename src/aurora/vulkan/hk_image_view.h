@@ -63,8 +63,24 @@ struct hk_image_view {
       uint32_t emrt_aligned_width;
       bool storage_pbe_valid, eot_pbe_valid, layered_eot_pbe_valid,
          emrt_pbe_valid;
+      /* `storage` may write compressed tiles of an image that can still be
+       * demoted: see hk_image_view_demoted_storage(). */
+      bool storage_compressed;
    } planes[3];
 };
+
+/* The writable half of a storage image descriptor. */
+struct hk_storage_pbe {
+   struct hk_native_pbe_descriptor pbe;
+   uint64_t atomic_sw;
+   uint32_t window[4];
+};
+
+/* Call before copying planes[0].storage of a view with storage_compressed into
+ * a descriptor. If the image was demoted since the view was made, this returns
+ * the uncompressed form to write instead. */
+bool hk_image_view_demoted_storage(const struct hk_image_view *view,
+                                   struct hk_storage_pbe *out);
 
 bool hk_image_pack_eot_pbe_ex(struct hk_device *dev, struct hk_image *image,
                               uint32_t mip_level, uint32_t base_layer,

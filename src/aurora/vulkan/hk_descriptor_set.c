@@ -1433,6 +1433,19 @@ write_storage_image_view_desc_one(
                     HK_M5_STORE_WINDOW_SIZE,
                  "store window record");
 
+   const struct hk_native_pbe_descriptor *pbe =
+      supported ? &view->planes[0].storage : NULL;
+   const uint64_t *atomic_sw =
+      supported ? &view->planes[0].storage_atomic_sw : NULL;
+   const uint32_t *window = supported ? view->planes[0].storage_window : NULL;
+   struct hk_storage_pbe demoted;
+   if (supported && unlikely(view->planes[0].storage_compressed) &&
+       hk_image_view_demoted_storage(view, &demoted)) {
+      pbe = &demoted.pbe;
+      atomic_sw = &demoted.atomic_sw;
+      window = demoted.window;
+   }
+
    uint8_t packed[HK_MAX_DESCRIPTOR_SIZE];
    if (ctx->full_agx3_record) {
       /* Every byte of the 96-byte AGX3 storage record is written below, so
@@ -1459,12 +1472,11 @@ write_storage_image_view_desc_one(
       }
 
       if (supported) {
-         memcpy(packed + 32, &view->planes[0].storage, 32);
-         memcpy(packed + AGX_G17P_IMAGE_ATOMIC_SW_OFFSET,
-                &view->planes[0].storage_atomic_sw,
-                sizeof(view->planes[0].storage_atomic_sw));
-         memcpy(packed + HK_M5_STORE_WINDOW_OFFSET,
-                view->planes[0].storage_window, HK_M5_STORE_WINDOW_SIZE);
+         memcpy(packed + 32, pbe, 32);
+         memcpy(packed + AGX_G17P_IMAGE_ATOMIC_SW_OFFSET, atomic_sw,
+                sizeof(*atomic_sw));
+         memcpy(packed + HK_M5_STORE_WINDOW_OFFSET, window,
+                HK_M5_STORE_WINDOW_SIZE);
       } else {
          struct hk_native_pbe_descriptor null_pbe = {};
          hk_set_null_native_pbe(ctx->generation, &null_pbe);
@@ -1492,16 +1504,13 @@ write_storage_image_view_desc_one(
    }
 
    if (supported) {
-      memcpy(packed + ctx->native.pbe, &view->planes[0].storage, ctx->pbe_size);
-      if (ctx->stride >=
-          AGX_G17P_IMAGE_ATOMIC_SW_OFFSET +
-             sizeof(view->planes[0].storage_atomic_sw))
-         memcpy(packed + AGX_G17P_IMAGE_ATOMIC_SW_OFFSET,
-                &view->planes[0].storage_atomic_sw,
-                sizeof(view->planes[0].storage_atomic_sw));
+      memcpy(packed + ctx->native.pbe, pbe, ctx->pbe_size);
+      if (ctx->stride >= AGX_G17P_IMAGE_ATOMIC_SW_OFFSET + sizeof(*atomic_sw))
+         memcpy(packed + AGX_G17P_IMAGE_ATOMIC_SW_OFFSET, atomic_sw,
+                sizeof(*atomic_sw));
       if (ctx->stride >= HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE)
-         memcpy(packed + HK_M5_STORE_WINDOW_OFFSET,
-                view->planes[0].storage_window, HK_M5_STORE_WINDOW_SIZE);
+         memcpy(packed + HK_M5_STORE_WINDOW_OFFSET, window,
+                HK_M5_STORE_WINDOW_SIZE);
    } else {
       struct hk_native_pbe_descriptor null_pbe = {};
       hk_set_null_native_pbe(ctx->generation, &null_pbe);

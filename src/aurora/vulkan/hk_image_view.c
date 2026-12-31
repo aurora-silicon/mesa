@@ -558,6 +558,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          usage == HK_DESC_USAGE_STORAGE &&
          !(view->vk.create_flags &
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+      const bool mutable_uncompressed = hk_image_mutable_is_demoted(image);
       const bool fs2cs_tail_uncompressed =
          usage == HK_DESC_USAGE_FS2CS &&
          !util_format_is_depth_or_stencil(p_format) &&
@@ -568,6 +569,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          !(agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
          !g17p_storage_uncompressed &&
+         !mutable_uncompressed &&
          !fs2cs_tail_uncompressed;
       if (compressed_tex) {
          cfg.compressed = true;
@@ -944,9 +946,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          usage == HK_DESC_USAGE_STORAGE &&
          !(view->vk.create_flags &
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+      const bool mutable_uncompressed = hk_image_mutable_is_demoted(image);
 
       if (layout->compressed && usage != HK_DESC_USAGE_EMRT &&
-          !g17p_storage_uncompressed && !force_uncompressed) {
+          !g17p_storage_uncompressed && !mutable_uncompressed &&
+          !force_uncompressed) {
          cfg.compressed = true;
          cfg.extended = true;
 
@@ -959,7 +963,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        */
       if (hk_native_pbe_supported(generation) && !cfg.extended &&
           (layout->writeable_image || usage == HK_DESC_USAGE_EMRT ||
-           g17p_storage_uncompressed)) {
+           g17p_storage_uncompressed || mutable_uncompressed)) {
 
          if (msaa) {
             assert(denom.x == 1 && "no MSAA of block-compressed");
@@ -991,7 +995,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        * native PBE. */
       if (atomic_sw_out && (generation == 9 || generation == 10) && !cfg.extended &&
           (layout->writeable_image || usage == HK_DESC_USAGE_EMRT ||
-           g17p_storage_uncompressed)) {
+           g17p_storage_uncompressed || mutable_uncompressed)) {
          /* A linear image addresses texels through the native PBE's row
           * stride and is never layered here, so its sideband carries no tile
           * geometry or layer stride. */
@@ -1132,6 +1136,33 @@ hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
    return pack_pbe(dev, (struct hk_image_view *)view, view_plane,
                    layered ? HK_DESC_USAGE_LAYERED_BG_EOT : HK_DESC_USAGE_BG_EOT,
                    out, NULL, NULL, true);
+}
+
+bool
+hk_image_view_demoted_storage(const struct hk_image_view *view,
+                              struct hk_storage_pbe *out)
+{
+   struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+
+   /* In this order: mutable_demote_locked() marks the image demoted first and
+    * looks for compressed descriptors after that, so one of the two sides sees
+    * the other. */
+   if (!__atomic_load_n(&image->mutable_demoted, __ATOMIC_SEQ_CST)) {
+      if (!__atomic_load_n(&image->mutable_comp_storage_desc, __ATOMIC_RELAXED))
+         __atomic_store_n(&image->mutable_comp_storage_desc, 1u,
+                          __ATOMIC_SEQ_CST);
+      if (likely(!__atomic_load_n(&image->mutable_demoted, __ATOMIC_SEQ_CST)))
+         return false;
+   }
+
+   struct hk_device *dev =
+      container_of(view->vk.base.device, struct hk_device, vk);
+   memset(out, 0, sizeof(*out));
+   ASSERTED const bool ok =
+      pack_pbe(dev, (struct hk_image_view *)view, 0, HK_DESC_USAGE_STORAGE,
+               &out->pbe, &out->atomic_sw, out->window, true);
+   assert(ok && "the compressed form packed");
+   return true;
 }
 
 bool
@@ -1410,6 +1441,14 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
 
    vk_image_view_init(&dev->vk, &view->vk, pCreateInfo);
 
+   const bool can_demote =
+      image->mutable_demotable &&
+      !(view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+   if (can_demote) {
+      hk_mutable_note_image_view(dev, image, view->vk.view_format,
+                                 view->vk.usage);
+   }
+
    const VkOpaqueCaptureDescriptorDataCreateInfoEXT *replay_info =
       (pCreateInfo->flags &
        VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)
@@ -1610,6 +1649,9 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       }
 
       if (need_storage) {
+         view->planes[p].storage_compressed =
+            can_demote && !hk_image_mutable_is_demoted(image) &&
+            hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
          view->planes[p].storage_pbe_valid = pack_pbe(
             dev, view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].storage,
             &view->planes[p].storage_atomic_sw,
@@ -1739,6 +1781,7 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       hk_sparse_alias_promote_image_rw(dev, image);
    }
    if (view->plane_count == 1 && view->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+       !image->mutable_lazy_uncomp &&
        !ail_is_view_compatible(
           &image->planes[view->planes[0].image_plane].layout,
           hk_format_to_pipe_format(view->vk.view_format))) {

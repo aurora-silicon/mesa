@@ -211,11 +211,13 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          const uint64_t layer_stride_uint4_64 = layout->layer_stride_B / 16;
 
+         const bool mutable_demoted = hk_image_mutable_is_demoted(image);
          const bool skip_fast_clear =
-            !compressed_only && image->g17p_storage_decomp &&
-            hk_g17p_storage_should_write_uncompressed(cmd, image, level, 1,
-                                                      base_array_layer,
-                                                      layer_count);
+            !compressed_only &&
+            (mutable_demoted ||
+             (image->g17p_storage_decomp &&
+              hk_g17p_storage_should_write_uncompressed(
+                 cmd, image, level, 1, base_array_layer, layer_count)));
          if (ail_is_level_logically_compressed(layout, level) &&
              !skip_fast_clear) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
@@ -275,6 +277,12 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                     0, 0);
                }
             }
+            hk_cdm_note_metadata_write(cmd, barrier);
+            hk_mutable_cmd_note_write(cmd,
+                                      (barrier & AGX_PREGFX)
+                                         ? cmd->current_cs.pre_gfx
+                                         : cmd->current_cs.cs,
+                                      image);
             if (image->g17p_storage_decomp) {
                hk_g17p_storage_cmd_mark_dirty_ex(cmd, image, level, 1,
                                                  base_array_layer, layer_count,
@@ -473,6 +481,7 @@ hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
                      tilesize.width_el, tilesize.height_el, 0, 0,
                      meta_tile_h_log2, blocksize_log2, 0, c[0], c[1], c[2],
                      c[3], word, tile_x_off, tile_y_off);
+   hk_cdm_note_metadata_write(cmd, barrier);
 
    const bool full_level =
       x0 == 0 && y0 == 0 && x1 == level_extent.width &&
@@ -854,10 +863,12 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
       cmd->state.sparse_ro_xfer_write = true;
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
+   const bool demote_locked = hk_mutable_op_begin(cmd, image, NULL);
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
                                 hk_image_att_bloom_cmd(cmd, &image->vk));
    hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, NULL);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }

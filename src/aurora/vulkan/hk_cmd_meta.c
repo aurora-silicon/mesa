@@ -3936,6 +3936,7 @@ hk_g17p_block_upload_supported(struct hk_device *dev,
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout) ||
        (image->g17p_storage_decomp &&
         p_atomic_read(&image->g17p_storage_demoted)) ||
+       hk_image_mutable_is_demoted(image) ||
        image->plane_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        vk_format_is_depth_or_stencil(image->vk.format) ||
@@ -4182,7 +4183,8 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       if (!fp16 && exact_2x2 && metadata &&
           hk_g17p_block_mip_supported(dev->dev.chip) &&
           !(dst->g17p_storage_decomp &&
-            p_atomic_read(&dst->g17p_storage_demoted))) {
+            p_atomic_read(&dst->g17p_storage_demoted)) &&
+          !hk_image_mutable_is_demoted(dst)) {
          for (uint32_t l = 0; l < layers; ++l) {
             VkImageBlit2 one = *region;
             one.srcSubresource.baseArrayLayer =
@@ -4384,6 +4386,7 @@ hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
    if (!agx_chip_hal300_path(dev->dev.chip) ||
        !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
        info->regionCount == 0 ||
+       hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst) ||
        src->planes[0].sparse_map || dst->planes[0].sparse_map ||
        (src->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
@@ -5743,6 +5746,8 @@ hk_1to1_rgba8_blit_region_mode(const struct hk_device *dev,
 
    if (dst_layout->compressed &&
        ail_is_level_logically_compressed(dst_layout, dst_level)) {
+      if (hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst))
+         return HK_1TO1_BLIT_MODE_UNSUPPORTED;
       if (!ail_is_view_compatible(dst_layout, PIPE_FORMAT_R8G8B8A8_UINT))
          return HK_1TO1_BLIT_MODE_UNSUPPORTED;
 
@@ -5835,6 +5840,7 @@ hk_1to1_rgba8_blit_supported(const struct hk_cmd_buffer *cmd,
        src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        src->plane_count != 1 || dst->plane_count != 1 ||
+       hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst) ||
        src->planes[0].sparse_map || dst->planes[0].sparse_map ||
        (src->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
@@ -11547,7 +11553,8 @@ hk_agx3_compressed_buffer_to_image_supported(
       return false;
 
    const struct ail_layout *layout = &image->planes[0].layout;
-   if (layout->tiling != AIL_TILING_GPU || !layout->compressed)
+   if (layout->tiling != AIL_TILING_GPU || !layout->compressed ||
+       hk_image_mutable_is_demoted(image))
       return false;
 
    const uint64_t dst_base = hk_image_base_address(image, 0);
@@ -12864,6 +12871,7 @@ hk_g17p_comp_src_copy_supported(const struct hk_device *dev,
    const struct ail_layout *src_layout = &src->planes[0].layout;
    const struct ail_layout *dst_layout = &dst->planes[0].layout;
    if (!src_layout->compressed || dst_layout->compressed ||
+       hk_image_mutable_is_demoted(src) ||
        src_layout->tiling != AIL_TILING_GPU ||
        (dst_layout->tiling != AIL_TILING_GPU &&
         dst_layout->tiling != AIL_TILING_LINEAR))
@@ -13506,6 +13514,7 @@ hk_agx3_gen10_copy_compressed_image_supported(const struct hk_cmd_buffer *cmd,
        src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        src->plane_count != 1 || dst->plane_count != 1 ||
+       hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst) ||
        src->planes[0].sparse_map || dst->planes[0].sparse_map ||
        (src->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
@@ -13518,7 +13527,8 @@ hk_agx3_gen10_copy_compressed_image_supported(const struct hk_cmd_buffer *cmd,
 
    const struct ail_layout *src_layout = &src->planes[0].layout;
    const struct ail_layout *dst_layout = &dst->planes[0].layout;
-   if (dst_layout->tiling != AIL_TILING_GPU || !dst_layout->compressed)
+   if (dst_layout->tiling != AIL_TILING_GPU || !dst_layout->compressed ||
+       hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst))
       return false;
 
    if (src_layout->tiling == AIL_TILING_LINEAR) {
@@ -14723,6 +14733,7 @@ hk_m5_is_compressed_r11(const struct hk_image *image)
    return image->vk.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
           image->plane_count == 1 &&
           image->planes[0].layout.compressed &&
+          !hk_image_mutable_is_demoted(image) &&
           image->planes[0].layout.tiling == AIL_TILING_GPU;
 }
 
@@ -15967,6 +15978,7 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!(hk_m5_is_compressed_r11(src) || hk_m5_is_compressed_r11(dst)) ||
+       hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst) ||
        info->regionCount == 0 || src->plane_count != 1 ||
        dst->plane_count != 1 || src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -16790,6 +16802,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
        (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        (dst->g17p_storage_decomp &&
         p_atomic_read(&dst->g17p_storage_demoted)) ||
+       hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst) ||
        !hk_g17p_transfer_src_layout_supported(info->srcImageLayout) ||
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout))
       return false;
@@ -17393,6 +17406,7 @@ hk_m5_copy_compressed_r11_image_staged(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!(hk_m5_is_compressed_r11(src) || hk_m5_is_compressed_r11(dst)) ||
+       hk_image_mutable_is_demoted(src) || hk_image_mutable_is_demoted(dst) ||
        info->regionCount == 0 || src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        !hk_g17p_transfer_src_layout_supported(info->srcImageLayout) ||
@@ -18282,9 +18296,11 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
+   const bool demote_locked = hk_mutable_op_begin(cmd, src, dst);
    hk_xfer_begin_image_with_src(cmd, pBlitImageInfo->dstImage, pBlitImageInfo->srcImage);
    hk_xfer_blitimage2(commandBuffer, pBlitImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }
@@ -18306,8 +18322,11 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    hk_zclear_write_image(cmd, dst);
    hk_undef_contents_note_write(cmd, dst);
 
-   if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
+   const bool demote_locked = hk_mutable_op_begin(cmd, src, dst);
+   if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo)) {
+      hk_mutable_op_end(cmd, demote_locked, NULL);
       return;
+   }
 
    const bool sparse_ro_dst = hk_image_is_sparse_ro_only(dst);
    const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
@@ -18319,6 +18338,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    hk_xfer_begin_image_with_src(cmd, pResolveImageInfo->dstImage, pResolveImageInfo->srcImage);
    hk_xfer_resolveimage2(commandBuffer, pResolveImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }
@@ -19200,10 +19220,12 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
    if (unlikely(sparse_ro_dst))
       cmd->state.sparse_ro_xfer_write = true;
+   const bool demote_locked = hk_mutable_op_begin(cmd, dst_image, NULL);
    hk_xfer_begin_image(cmd, pCopyBufferToImageInfo->dstImage);
    cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    hk_xfer_copybuffertoimage2(commandBuffer, pCopyBufferToImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst_image);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
    if (qcap.active && pCopyBufferToImageInfo->regionCount > 0) {
@@ -19251,10 +19273,12 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
+   const bool demote_locked = hk_mutable_op_begin(cmd, src_image, NULL);
    hk_xfer_begin_buffer(cmd, pCopyImageToBufferInfo->dstBuffer, 0, UINT64_MAX);
    cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom_cmd(cmd, &src_image->vk);
    hk_xfer_copyimagetobuffer2(commandBuffer, pCopyImageToBufferInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, NULL);
    if (qcap.active && pCopyImageToBufferInfo->regionCount > 0) {
       if (img2buf_track) {
          for (uint32_t r = 0; r < pCopyImageToBufferInfo->regionCount; ++r) {
@@ -19295,8 +19319,11 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    hk_zclear_write_image(cmd, dst);
    hk_undef_contents_note_write(cmd, dst);
 
-   if (hk_try_fold_image_copy(cmd, pCopyImageInfo))
+   const bool demote_locked = hk_mutable_op_begin(cmd, src, dst);
+   if (hk_try_fold_image_copy(cmd, pCopyImageInfo)) {
+      hk_mutable_op_end(cmd, demote_locked, NULL);
       return;
+   }
 
    const bool sparse_ro_dst = hk_image_is_sparse_ro_only(dst);
    const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
@@ -19308,6 +19335,7 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    hk_xfer_begin_image_with_src(cmd, pCopyImageInfo->dstImage, pCopyImageInfo->srcImage);
    hk_xfer_copyimage2(commandBuffer, pCopyImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }

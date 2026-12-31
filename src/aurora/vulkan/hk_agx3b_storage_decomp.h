@@ -13,6 +13,7 @@
 #include "aurora/lib/agx_chip.h"
 #include "hk_storage_batch.h"
 #include "util/rb_tree.h"
+#include "util/rwlock.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 #include "vk_queue.h"
@@ -69,6 +70,21 @@ struct hk_g17p_storage_intra_cb_entry {
     * decompressed if entry.image->g17p_storage_view_created != 0 at submit.
     * NULL means before the first stream of this CB. */
    struct hk_cs *after_cs;
+   /* A compressed write to a demoted image (hk_mutable_write): not storage
+    * state that the dirty list tracks. */
+   bool mutable_write;
+};
+
+/* A stream that wrote compressed tiles of an image that can still demote
+ * (hk_image::mutable_demotable). If the image is demoted by the time the
+ * command buffer is submitted, the submit decompresses it right after that
+ * stream, so nothing recorded later reads or writes compressed tiles. */
+struct hk_mutable_write {
+   /* Only compared, never dereferenced. NULL is any image that has a compressed
+    * storage descriptor: the shaders of the stream stored to images. */
+   const struct hk_image *image;
+   /* NULL once the stream is gone. */
+   struct hk_cs *after_cs;
 };
 
 struct hk_g17p_storage_va_range {
@@ -83,6 +99,13 @@ struct hk_g17p_storage_mem_bind {
    struct hk_image *image;
    uint64_t lo;
    uint64_t hi;
+};
+
+/* One compressed ALIAS_BIT image at `lo` of a memory object. */
+struct hk_mutable_mem_bind {
+   struct hk_device_memory *mem;
+   struct hk_image *image;
+   uint64_t lo;
 };
 
 struct hk_g17p_storage_stats {
@@ -130,6 +153,8 @@ struct hk_g17p_storage_dev_state {
    struct util_dynarray dormant;      /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray inflight;     /* struct hk_g17p_storage_inflight */
    struct util_dynarray sync_signals; /* struct hk_g17p_storage_sync_signal */
+   struct util_dynarray mutable_mem_binds;      /* struct hk_mutable_mem_bind */
+   struct util_dynarray mutable_demoted_images; /* struct hk_image * */
    uint64_t next_inflight_id;
    uint64_t next_submit_id;
    uint64_t next_queue_id;
@@ -139,9 +164,21 @@ struct hk_g17p_storage_dev_state {
    uint32_t created_queue_count;   /* atomic count of created non-kick queues */
    uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view */
    uint32_t demote_threshold;      /* decompresses before adaptive demotion (0 = off) */
+   /* Demotion takes it for writing, before `lock`. A transfer that reads or
+    * writes a demotable image holds it for reading while it records, because
+    * it looks at the state of the image more than once. */
+   struct u_rwlock mutable_demote_lock;
+   uint32_t mutable_demote_gen;      /* atomic generation on mutable demotion */
+   uint32_t mutable_bind_count;      /* atomic count of mutable_mem_binds */
+   uint32_t mutable_demoted_count;   /* atomic count of mutable_demoted_images */
+   uint32_t mutable_pending_count;   /* atomic count of those that need a decompress */
+   uint32_t mutable_demoted_comp_storage_count; /* atomic count of those with a compressed storage descriptor */
    struct hk_g17p_storage_stats stats;
    bool stats_enabled;
    bool enabled;
+   bool mutable_enabled;
+   /* Storage shaders can write compressed tiles (Gen10). */
+   bool mutable_storage_pbe;
    bool initialized;
 };
 
@@ -163,8 +200,14 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray evict_vas_before_storage; /* hk_g17p_storage_va_range */
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
    struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
+   struct util_dynarray mutable_barrier_ops;      /* uint8_t (enum hk_g17p_storage_barrier_op) */
+   struct util_dynarray mutable_writes;           /* struct hk_mutable_write */
    struct hk_cs *dormant_open_cs;
    uint32_t checked_view_gen;
+   uint32_t mutable_demote_gen; /* when recording began */
+   uint32_t mutable_seen_gen;   /* when the compute streams last split for it */
+   uint32_t mutable_op_depth;   /* hk_mutable_op_begin() */
+   bool mutable_gfx_stores;     /* image stores by draws of the open pass */
    bool dormant_untracked;
    bool uses_storage_shader;
    bool writes_buffer_mem;
@@ -190,6 +233,11 @@ enum hk_g17p_storage_barrier_op {
    HK_G17P_STORAGE_BAR_NONE = 0,
    HK_G17P_STORAGE_BAR_RESET,
    HK_G17P_STORAGE_BAR_DECOMPRESS,
+   /* Fill a demoted image with zeros: it leaves ZERO_INITIALIZED_EXT. */
+   HK_G17P_STORAGE_BAR_ZERO,
+   /* brl_barrier_needs_metadata_init() asked for its clear. Kept for an image
+    * that can demote between the two passes over the barrier. */
+   HK_G17P_STORAGE_BAR_INIT,
 };
 
 #define HK_G17P_STORAGE_SUBMIT_INLINE_CBS 32u
@@ -255,6 +303,14 @@ hk_g17p_storage_cmd_forget_cs(struct hk_g17p_storage_cmd_state *st,
    if (st->dormant_open_cs == cs)
       st->dormant_open_cs = NULL;
 
+   /* The write is not known to be gone, only where it was. */
+   if (st->mutable_writes.size != 0) {
+      util_dynarray_foreach(&st->mutable_writes, struct hk_mutable_write, w) {
+         if (w->after_cs == cs)
+            w->after_cs = NULL;
+      }
+   }
+
    if (st->dormant_intra_cb.size == 0)
       return;
 
@@ -269,6 +325,19 @@ hk_g17p_storage_cmd_forget_cs(struct hk_g17p_storage_cmd_state *st,
    }
    st->dormant_intra_cb.size =
       out * sizeof(struct hk_g17p_storage_intra_cb_entry);
+}
+
+/* The commands of `from` run in `to` from here on. */
+static inline void
+hk_mutable_cmd_move_cs(struct hk_g17p_storage_cmd_state *st,
+                       const struct hk_cs *from, struct hk_cs *to)
+{
+   if (st->mutable_writes.size == 0)
+      return;
+   util_dynarray_foreach(&st->mutable_writes, struct hk_mutable_write, w) {
+      if (w->after_cs == from)
+         w->after_cs = to;
+   }
 }
 
 void hk_g17p_storage_queue_mark_internal(struct hk_device *dev,
@@ -418,5 +487,44 @@ void hk_g17p_storage_dev_apply_cmd_state(
    struct hk_g17p_storage_dev_state *dev_st,
    const struct hk_g17p_storage_cmd_state *cmd_st,
    struct util_dynarray *prep_out);
+
+/* Speculative mutable compression + lazy in-place decompression (AGX3). */
+bool hk_mutable_view_is_incompatible(const struct hk_image *image,
+                                     VkFormat view_vk_format);
+void hk_mutable_note_image_bind(struct hk_device *dev,
+                                struct hk_device_memory *mem,
+                                struct hk_image *image,
+                                uint64_t lo, uint64_t hi);
+void hk_mutable_note_image_view(struct hk_device *dev,
+                                struct hk_image *image,
+                                VkFormat view_vk_format,
+                                VkImageUsageFlags view_usage);
+void hk_mutable_demote_image(struct hk_device *dev, struct hk_image *image);
+void hk_mutable_cmd_note_begin(struct hk_cmd_buffer *cmd);
+void hk_mutable_cmd_gen_changed(struct hk_cmd_buffer *cmd, uint32_t gen);
+void hk_mutable_cmd_note_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                               struct hk_image *image);
+bool hk_mutable_cmd_wrote_in(const struct hk_cmd_buffer *cmd,
+                             const struct hk_cs *cs,
+                             const struct hk_image *image);
+bool hk_mutable_pass_merge_blocked(const struct hk_cmd_buffer *cmd,
+                                   const struct hk_cs *cs,
+                                   const VkRenderingInfo *info);
+void hk_mutable_cmd_note_barrier(struct hk_cmd_buffer *cmd,
+                                 const VkDependencyInfo *info);
+bool hk_mutable_op_begin(struct hk_cmd_buffer *cmd, const struct hk_image *a,
+                         const struct hk_image *b);
+void hk_mutable_op_end(struct hk_cmd_buffer *cmd, bool locked,
+                       struct hk_image *written);
+enum hk_g17p_storage_barrier_op hk_mutable_classify_barrier(
+   const struct hk_cmd_buffer *cmd, const struct hk_image *image,
+   const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index,
+   bool *acquire_out);
+bool hk_mutable_emit_reset(struct hk_cmd_buffer *cmd,
+                           struct hk_storage_batch *batch,
+                           struct hk_image *image);
+bool hk_mutable_submit_needs_work(
+   const struct hk_g17p_storage_dev_state *dev_st,
+   const struct vk_queue_submit *submit);
 
 #endif /* HK_AGX3B_STORAGE_DECOMP_H */

@@ -1692,6 +1692,20 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_spilled_metadata_flush_device_test = executable(
+    'hk_spilled_metadata_flush_device_test',
+    [files('tests/test-hk-spilled-metadata-flush-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_build_tilebuffer_layout_resident'])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_local_read_per_vertex_device_test = executable(
     'hk_local_read_per_vertex_device_test',
     [files('tests/test-hk-local-read-per-vertex-device.c'), libagx[1],
@@ -2676,6 +2690,14 @@ if with_tests and ld_args_gc_sections.length() > 0
   test(
     'hk_storage_batch', executable('hk_storage_batch_test',
       files('tests/test-hk-storage-batch.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_dispatch_precomp']), suite : ['asahi'])
+  test(
+    'hk_mutable_compression', executable('hk_mutable_compression_test',
+      files('tests/test-hk-mutable-compression.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
         inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
       dependencies : [hk_deps], link_with : [libhk, libasahi_layout],

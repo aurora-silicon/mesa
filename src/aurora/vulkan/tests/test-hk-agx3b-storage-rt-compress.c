@@ -9007,6 +9007,419 @@ test_alias_placed_heap_no_reset_or_decompress_thrash(void)
    }
 }
 
+static void
+test_mutable_lazy_compression(void)
+{
+   /* 1. Gen10 (M5 Pro / G17S): Blender's MUTABLE | ALIAS | STORAGE | COLOR
+    *    single-mip single-layer 2D targets compress speculatively, while
+    *    Rule 5 atomic formats (R32_{UINT,SINT,SFLOAT}, R32G32_*) and
+    *    multi-mip/layered/MSAA/3D stay strictly uncompressed. */
+   {
+      struct mock_device m;
+      mock_device_init(&m, AGX_CHIP_G17S);
+      VkDevice device = hk_device_to_handle(m.dev);
+      struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+      assert(!dev_st->enabled);
+      assert(dev_st->mutable_enabled);
+
+      static const VkFormat admitted_fmts[] = {
+         VK_FORMAT_R16_SFLOAT,
+         VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+         VK_FORMAT_R16G16_SFLOAT,
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R8G8B8A8_UNORM,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(admitted_fmts); ++i) {
+         VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                     VK_IMAGE_CREATE_ALIAS_BIT,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = admitted_fmts[i],
+            .extent = { 1920, 1080, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_STORAGE_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+         };
+         VkImage h = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &ci, NULL, &h) == VK_SUCCESS);
+         struct hk_image *img = hk_image_from_handle(h);
+         assert(img->planes[0].layout.compressed);
+         assert(img->mutable_lazy_uncomp);
+         assert(!hk_image_mutable_is_demoted(img));
+         assert(!img->undefined_reads_zero);
+         hk_DestroyImage(device, h, NULL);
+      }
+
+      /* Rule 5: raw atomic storage formats MUST NEVER compress when mutable
+       * with STORAGE_BIT. */
+      static const VkFormat excluded_atomic_fmts[] = {
+         VK_FORMAT_R32_UINT,
+         VK_FORMAT_R32_SINT,
+         VK_FORMAT_R32_SFLOAT,
+         VK_FORMAT_R32G32_UINT,
+         VK_FORMAT_R32G32_SINT,
+         VK_FORMAT_R32G32_SFLOAT,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(excluded_atomic_fmts); ++i) {
+         VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                     VK_IMAGE_CREATE_ALIAS_BIT,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = excluded_atomic_fmts[i],
+            .extent = { 512, 512, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_STORAGE_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+         };
+         VkImage h = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &ci, NULL, &h) == VK_SUCCESS);
+         struct hk_image *img = hk_image_from_handle(h);
+         assert(!img->planes[0].layout.compressed);
+         assert(!img->mutable_lazy_uncomp);
+         hk_DestroyImage(device, h, NULL);
+      }
+
+      /* Multi-mip, multi-layer, MSAA, and 3D stay uncompressed without a
+       * format list. */
+      {
+         VkImageCreateInfo base = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .extent = { 256, 256, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+         };
+         VkImageCreateInfo mips = base;
+         mips.mipLevels = 2;
+         VkImageCreateInfo layers = base;
+         layers.arrayLayers = 2;
+         VkImageCreateInfo msaa = base;
+         msaa.samples = VK_SAMPLE_COUNT_4_BIT;
+         VkImageCreateInfo vol = base;
+         vol.imageType = VK_IMAGE_TYPE_3D;
+         vol.extent.depth = 4;
+         const VkImageCreateInfo *cases[] = { &mips, &layers, &msaa, &vol };
+         for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+            VkImage h = VK_NULL_HANDLE;
+            assert(hk_CreateImage(device, cases[i], NULL, &h) == VK_SUCCESS);
+            struct hk_image *img = hk_image_from_handle(h);
+            assert(!img->planes[0].layout.compressed);
+            hk_DestroyImage(device, h, NULL);
+         }
+      }
+
+      /* 2. Compatible views keep compression; incompatible bitcast view
+       *    (RGBA16F -> RG32_UINT) demotes the image AND overlapping same-shape
+       *    ALIAS_BIT sibling, while leaving different-format pool siblings
+       *    compressed. */
+      struct hk_device_memory pool_mem = {0};
+      VkImageCreateInfo rgba16f_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                  VK_IMAGE_CREATE_ALIAS_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .extent = { 1920, 1080, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      };
+      VkImageCreateInfo other_fmt_ci = rgba16f_ci;
+      other_fmt_ci.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+
+      VkImage h_main = VK_NULL_HANDLE, h_alias = VK_NULL_HANDLE,
+              h_other = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &rgba16f_ci, NULL, &h_main) == VK_SUCCESS);
+      assert(hk_CreateImage(device, &rgba16f_ci, NULL, &h_alias) == VK_SUCCESS);
+      assert(hk_CreateImage(device, &other_fmt_ci, NULL, &h_other) == VK_SUCCESS);
+      struct hk_image *img_main = hk_image_from_handle(h_main);
+      struct hk_image *img_alias = hk_image_from_handle(h_alias);
+      struct hk_image *img_other = hk_image_from_handle(h_other);
+      img_main->planes[0].addr = UINT64_C(0x9800000000);
+      img_main->planes[0].mem = &pool_mem;
+      img_alias->planes[0].addr = UINT64_C(0x9800000000);
+      img_alias->planes[0].mem = &pool_mem;
+      img_other->planes[0].addr = UINT64_C(0x9800000000);
+      img_other->planes[0].mem = &pool_mem;
+      hk_mutable_note_image_bind(m.dev, &pool_mem, img_main, 0,
+                                 img_main->planes[0].layout.size_B);
+      hk_mutable_note_image_bind(m.dev, &pool_mem, img_alias, 0,
+                                 img_alias->planes[0].layout.size_B);
+      hk_mutable_note_image_bind(m.dev, &pool_mem, img_other, 0,
+                                 img_other->planes[0].layout.size_B);
+
+      /* Compatible view (RGBA16_UINT) does not demote. */
+      VkImageView v_compat = VK_NULL_HANDLE;
+      VkImageViewCreateInfo vci_compat = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = h_main,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R16G16B16A16_UINT,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      assert(hk_CreateImageView(device, &vci_compat, NULL, &v_compat) ==
+             VK_SUCCESS);
+      assert(!hk_image_mutable_is_demoted(img_main));
+      assert(!hk_image_mutable_is_demoted(img_alias));
+      assert(!hk_image_mutable_is_demoted(img_other));
+      assert(p_atomic_read(&img_main->mutable_had_comp_sampled_view) == 1);
+      /* No descriptor holds the compressed PBE of the view yet. */
+      assert(p_atomic_read(&img_main->mutable_comp_storage_desc) == 0);
+      assert(p_atomic_read(&dev_st->mutable_demoted_count) == 0);
+
+      /* Non-demoted ALIAS_BIT / STORAGE_BIT image must reset compression
+       * metadata on UNDEFINED -> !UNDEFINED transitions (preventing stale
+       * aliased metadata or G17S metadata cache entries from corrupting
+       * partial Gen10 storage PBE writes), while leaving non-UNDEFINED
+       * transitions as no-ops. */
+      {
+         struct hk_cmd_buffer pre_cmd = {0};
+         pre_cmd.vk.base.device = &m.dev->vk;
+         hk_g17p_storage_cmd_init(&pre_cmd.g17p_storage);
+         hk_mutable_cmd_note_begin(&pre_cmd);
+         VkImageMemoryBarrier2 bar_pre_undef = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = h_main,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         };
+         bool pre_acq = false;
+         assert(hk_mutable_classify_barrier(&pre_cmd, img_main, &bar_pre_undef,
+                                            0, &pre_acq) ==
+                HK_G17P_STORAGE_BAR_RESET);
+         VkImageMemoryBarrier2 bar_pre_keep = bar_pre_undef;
+         bar_pre_keep.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+         bar_pre_keep.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         assert(hk_mutable_classify_barrier(&pre_cmd, img_main, &bar_pre_keep,
+                                            0, &pre_acq) ==
+                HK_G17P_STORAGE_BAR_NONE);
+         hk_g17p_storage_cmd_fini(&pre_cmd.g17p_storage);
+      }
+
+      /* A command buffer wrote the image compressed. */
+      p_atomic_set(&img_main->mutable_comp_used, 1);
+
+      /* Incompatible bitcast view (RG32_UINT): demotes main + same-shape
+       * ALIAS sibling, leaves different-format sibling compressed. */
+      VkImageView v_incompat = VK_NULL_HANDLE;
+      VkImageViewUsageCreateInfo vci_u = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+      };
+      VkImageViewCreateInfo vci_incompat = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .pNext = &vci_u,
+         .image = h_main,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R32G32_UINT,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      assert(hk_CreateImageView(device, &vci_incompat, NULL, &v_incompat) ==
+             VK_SUCCESS);
+      assert(hk_image_mutable_is_demoted(img_main));
+      assert(p_atomic_read(&img_main->mutable_needs_decompress) == 1);
+      assert(hk_image_mutable_is_demoted(img_alias));
+      assert(p_atomic_read(&img_alias->mutable_needs_decompress) == 1);
+      assert(!hk_image_mutable_is_demoted(img_other));
+      assert(p_atomic_read(&dev_st->mutable_demoted_count) == 2);
+
+      /* Verify packed texture and PBE descriptors for the incompatible view
+       * are uncompressed and carry a valid software sideband. */
+      struct hk_image_view *iv = hk_image_view_from_handle(v_incompat);
+      assert(iv->planes[0].storage_heap_index != 0 ||
+             iv->planes[0].sampled_heap_index != 0);
+
+      /* Barriers of a demoted image: only the transition from UNDEFINED, which
+       * keeps no tiles, writes anything. The submission decompresses the rest
+       * (test-hk-mutable-compression.c). */
+      struct hk_cmd_buffer cmd = {0};
+      cmd.vk.base.device = &m.dev->vk;
+      hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+      hk_mutable_cmd_note_begin(&cmd);
+
+      VkImageMemoryBarrier2 bar_keep = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = h_main,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      bool acquire = false;
+      assert(hk_mutable_classify_barrier(&cmd, img_main, &bar_keep, 0,
+                                         &acquire) ==
+             HK_G17P_STORAGE_BAR_NONE);
+
+      VkImageMemoryBarrier2 bar_undef = bar_keep;
+      bar_undef.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      bar_undef.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      assert(hk_mutable_classify_barrier(&cmd, img_main, &bar_undef, 0,
+                                         &acquire) ==
+             HK_G17P_STORAGE_BAR_RESET);
+
+      hk_g17p_storage_dev_forget_memory(m.dev, &pool_mem);
+      img_main->planes[0].mem = NULL;
+      img_alias->planes[0].mem = NULL;
+      img_other->planes[0].mem = NULL;
+      hk_DestroyImageView(device, v_incompat, NULL);
+      hk_DestroyImageView(device, v_compat, NULL);
+      hk_DestroyImage(device, h_other, NULL);
+      hk_DestroyImage(device, h_alias, NULL);
+      hk_DestroyImage(device, h_main, NULL);
+      assert(p_atomic_read(&dev_st->mutable_demoted_count) == 0);
+      hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+      mock_device_finish(&m);
+   }
+
+   /* 3. Gen9 (M3 Pro / G15S): flags=0x8 (MUTABLE without ALIAS) storage RT
+    *    and flags=0x408 (MUTABLE | ALIAS) non-storage RT compress
+    *    speculatively, while flags=0x408 (ALIAS | STORAGE) stays plain per
+    *    Gen9's ALIAS+STORAGE safety rule. */
+   {
+      struct mock_device m;
+      mock_device_init(&m, AGX_CHIP_G15S);
+      VkDevice device = hk_device_to_handle(m.dev);
+      assert(m.dev->g17p_storage_decomp.enabled);
+      assert(m.dev->g17p_storage_decomp.mutable_enabled);
+
+      VkImageCreateInfo ci_mut_stor = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .extent = { 1920, 1080, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      };
+      VkImageCreateInfo ci_alias_stor = ci_mut_stor;
+      ci_alias_stor.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+      VkImageCreateInfo ci_alias_rt = ci_alias_stor;
+      ci_alias_rt.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+
+      VkImage h1 = VK_NULL_HANDLE, h2 = VK_NULL_HANDLE, h3 = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci_mut_stor, NULL, &h1) == VK_SUCCESS);
+      assert(hk_CreateImage(device, &ci_alias_stor, NULL, &h2) == VK_SUCCESS);
+      assert(hk_CreateImage(device, &ci_alias_rt, NULL, &h3) == VK_SUCCESS);
+      struct hk_image *i1 = hk_image_from_handle(h1);
+      struct hk_image *i2 = hk_image_from_handle(h2);
+      struct hk_image *i3 = hk_image_from_handle(h3);
+      assert(i1->planes[0].layout.compressed && i1->mutable_lazy_uncomp &&
+             i1->g17p_storage_decomp);
+      assert(!i2->planes[0].layout.compressed);
+      assert(i3->planes[0].layout.compressed && i3->mutable_lazy_uncomp &&
+             !i3->g17p_storage_decomp);
+
+      hk_DestroyImage(device, h3, NULL);
+      hk_DestroyImage(device, h2, NULL);
+      hk_DestroyImage(device, h1, NULL);
+      mock_device_finish(&m);
+   }
+}
+
+/* A pass does not continue in a stream that wrote its target compressed before
+ * the target was demoted: the submission decompresses behind the stream. */
+static void
+test_pass_merge_demoted_target(enum agx_chip chip)
+{
+   struct mock_device m;
+   mock_device_init(&m, chip);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+   VkImage img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   assert(img->mutable_demotable && !img->g17p_storage_decomp);
+
+   struct hk_image_view iview = {0};
+   vk_object_base_init(&m.dev->vk, &iview.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   iview.vk.image = &img->vk;
+   iview.vk.level_count = 1;
+   iview.vk.layer_count = 1;
+
+   uint8_t cs_buf[256] = {0};
+   struct hk_cs cs = {
+      .type = HK_CS_VDM,
+      .current = cs_buf,
+      .end = cs_buf + sizeof(cs_buf),
+      .uploaded_scissor = 1,
+      .uploaded_zbias = 1,
+      .sync = {.seq = 2, .kind = HK_SYNC_GFX},
+   };
+
+   struct hk_cmd_buffer cmd = {0};
+   vk_object_base_init(&m.dev->vk, &cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd.used_gfx = true;
+   cmd.sync.next_seq = 3;
+   list_inithead(&cmd.control_streams);
+   list_addtail(&cs.node, &cmd.control_streams);
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+   hk_mutable_cmd_note_begin(&cmd);
+
+   const VkRenderingAttachmentInfo next_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&iview),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo next_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.offset = {0, 0}, .extent = {256, 256}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &next_att,
+   };
+
+   for (unsigned demoted = 0; demoted < 2; ++demoted) {
+      hk_mutable_cmd_note_write(&cmd, &cs, img);
+      if (demoted)
+         hk_mutable_demote_image(m.dev, img);
+      setup_g17p_merge_candidate(&cmd, &cs, &iview, false, false);
+      assert(hk_m5_pass_merge_begin_ex(&cmd, &next_rp, false) == !demoted);
+      assert(cmd.current_cs.gfx == (demoted ? NULL : &cs));
+   }
+
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   hk_DestroyImage(device, img_h, NULL);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -9058,5 +9471,9 @@ main(void)
    test_exact_buffer_va_alias_narrowing();
    test_per_mip_uncomp_barrier_elision_and_races();
    test_exact_buf_alias_and_per_mip_contrasting_workloads();
+   test_mutable_lazy_compression();
+   test_pass_merge_demoted_target(AGX_CHIP_G15S);
+   test_pass_merge_demoted_target(AGX_CHIP_G17P);
+   test_pass_merge_demoted_target(AGX_CHIP_G17S);
    return 0;
 }

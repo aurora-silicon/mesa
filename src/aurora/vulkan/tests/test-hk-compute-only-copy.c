@@ -16,6 +16,7 @@
 #include "aurora/lib/agx_device_aurora.h"
 #include "agx_pack.h"
 #include "hk_agx3b_meta_copy_core.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_cmd_buffer.h"
@@ -55,6 +56,7 @@ static struct libagx_resolve_unorm8x4_args last_resolve_unorm8x4_args;
 static unsigned resolve_unorm8x4_dispatches;
 static uint32_t last_dispatch_groups[3];
 static bool last_dispatch_meta_overlap;
+static struct hk_cs *last_dispatch_cs;
 static uint32_t last_push_size;
 static uint8_t last_push_bytes[64];
 static uint32_t last_meta_key_size;
@@ -469,6 +471,7 @@ stub_cmd_dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z)
    last_dispatch_groups[1] = y;
    last_dispatch_groups[2] = z;
    last_dispatch_meta_overlap = hcmd->state.meta_overlap;
+   last_dispatch_cs = hcmd->current_cs.cs;
    if (compute_dispatch_count < ARRAY_SIZE(compute_dispatches)) {
       compute_dispatches[compute_dispatch_count++] =
          (struct recorded_compute_dispatch){
@@ -565,6 +568,7 @@ reset_counters(void)
    stub_pipeline_barrier_calls = 0;
    memset(last_dispatch_groups, 0, sizeof(last_dispatch_groups));
    last_dispatch_meta_overlap = false;
+   last_dispatch_cs = NULL;
    last_push_size = 0;
    memset(last_push_bytes, 0, sizeof(last_push_bytes));
    last_meta_key_size = 0;
@@ -5291,6 +5295,78 @@ test_explicit_barriers_agx2_copy_and_fill(void)
    }
 }
 
+/* Records one copy to a compressed R11G11B10 image into a real stream, whose
+ * later flushes then go through the driver. However few strong barriers the
+ * copy itself records, the flush behind it has memory scope on M5 when it wrote
+ * compression metadata, and nothing gets one elsewhere. */
+static void
+check_r11_metadata_flush(struct hk_device *dev, struct hk_cmd_pool *pool,
+                         struct hk_cmd_buffer *cmd,
+                         const VkCopyBufferToImageInfo2 *b2i,
+                         const VkCopyImageInfo2 *i2i)
+{
+   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+
+   for (unsigned end_stream = 0; end_stream < 2; ++end_stream) {
+      static uint32_t stream[0x4000];
+      struct hk_cs cs = {
+         .cmd = cmd,
+         .type = HK_CS_CDM,
+         .start = stream,
+         .current = stream,
+         .end = stream + ARRAY_SIZE(stream),
+         .stats.cmds = 1,
+      };
+      memset(stream, 0, sizeof(stream));
+      hk_drm_attachment_set_init(&cs.compute_attachments);
+
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      cmd->current_cs.cs = &cs;
+      simulate_cs_overlap = true;
+      if (b2i) {
+         hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), b2i);
+         hk_tiled_upload_pending_drain(cmd);
+      } else {
+         hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), i2i);
+      }
+      simulate_cs_overlap = false;
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(cmd->current_cs.cs == &cs);
+
+      /* The wrapped launches leave no record of their own. */
+      assert(precomp_launch_count > 0);
+      assert(cs.current == (uint8_t *)cs.start + 4 * precomp_launch_count);
+      assert(!cs.strong_flush_end && !cs.memory_flush_end);
+      assert(cs.has_unflushed_metadata_write == m5);
+
+      if (end_stream) {
+         hk_cdm_end_stream_flush(cmd, &cs);
+      } else {
+         assert(hk_cdm_visibility_flush_needed(dev, &cs, false));
+         hk_cdm_visibility_flush(dev, &cs, false);
+      }
+      assert(!cs.has_unflushed_metadata_write);
+
+      const uint32_t last = ((const uint32_t *)cs.current)[-1];
+      if (m5) {
+         assert(last == 0x6000157cu);
+         assert(cs.memory_flush_end == cs.current);
+         assert(cs.strong_flush_end == cs.current);
+      } else {
+         assert(last != 0x6000157cu);
+         assert(!cs.memory_flush_end);
+         if (!end_stream && dev->dev.chip == AGX_CHIP_G17P)
+            assert(last == 0x60001560u);
+      }
+
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      free(cmd->tiled_upload_regions);
+      free(cmd->tiled_upload_attach);
+   }
+}
+
 static void
 test_explicit_barriers_r11_compressed_copies(void)
 {
@@ -6006,6 +6082,20 @@ test_explicit_barriers_r11_compressed_copies(void)
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(stub_pipeline_barrier_calls == 1);
       vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+
+      /* The flush behind every shape of copy above. */
+      const VkCopyBufferToImageInfo2 *const b2i_copies[] = {
+         &b2i_full_info, &b2i_aligned_partial_info, &b2i_partial_info,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(b2i_copies); ++i)
+         check_r11_metadata_flush(dev, pool, cmd, b2i_copies[i], NULL);
+      const VkCopyImageInfo2 *const i2i_copies[] = {
+         &img_full_info, &img_partial_info, &img_partial_aligned_info,
+         &img_same_info, &drs_info,         &img_4edges_info,
+         &cube_info,     &img_chain_info,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(i2i_copies); ++i)
+         check_r11_metadata_flush(dev, pool, cmd, NULL, i2i_copies[i]);
 
       vk_meta_device_finish(&dev->vk, &dev->meta);
       vk_object_base_finish(&buf.vk.base);
@@ -7845,6 +7935,182 @@ test_g17p_block_blit_image(void)
    }
 }
 
+/* A mutable image is uploaded compressed, demoted by a view on another thread,
+ * and then read back, all in one command buffer. The copies see the demotion:
+ * the readback leaves the stream of the upload, so that the submit can
+ * decompress between the two, and later uploads are uncompressed. */
+static void
+test_mutable_copy_after_late_demotion(enum agx_chip chip)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 4;
+   pdev->vk.properties.maxComputeWorkGroupCount[0] = 0x7fffffff;
+   pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+
+   struct agx_va sampler_va = {.addr = UINT64_C(0x90000000)};
+   struct agx_bo sampler_bo = {.va = &sampler_va};
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   dev->samplers.table.bo = &sampler_bo;
+   dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+   dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushDescriptorSetKHR =
+      stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+   dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+   dev->vk.dispatch_table.CmdPipelineBarrier2 = stub_cmd_pipeline_barrier2;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   assert(hk_device_init_meta(dev) == VK_SUCCESS);
+   hk_g17p_storage_decomp_device_init(dev, chip);
+
+   struct hk_image img = {0};
+   vk_object_base_init(&dev->vk, &img.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img.vk.image_type = VK_IMAGE_TYPE_2D;
+   img.vk.extent = (VkExtent3D){256, 256, 1};
+   img.vk.mip_levels = 1;
+   img.vk.array_layers = 1;
+   img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   img.vk.create_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   img.vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   img.mutable_demotable = true;
+   img.mutable_lazy_uncomp = true;
+   img.plane_count = 1;
+   img.planes[0].addr = UINT64_C(0x200000000);
+   img.planes[0].layout = (struct ail_layout){
+      .width_px = 256,
+      .height_px = 256,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .renderable = true,
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(chip)),
+      .g18g = agx_chip_is_agx3d(chip),
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   ail_make_miptree(&img.planes[0].layout);
+
+   struct hk_buffer buf = {0};
+   vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   buf.vk.size = 1u << 20;
+   buf.vk.device_address = UINT64_C(0x400000000);
+
+   const VkBufferImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .imageExtent = {256, 256, 1},
+   };
+   const VkCopyBufferToImageInfo2 upload = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&buf),
+      .dstImage = hk_image_to_handle(&img),
+      .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+   const VkCopyImageToBufferInfo2 readback = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+      .srcImage = hk_image_to_handle(&img),
+      .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .dstBuffer = hk_buffer_to_handle(&buf),
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+   init_cmd(cmd, pool, dev);
+   VkCommandBuffer handle = hk_cmd_buffer_to_handle(cmd);
+   const struct util_dynarray *writes = &cmd->g17p_storage.mutable_writes;
+   hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+   hk_mutable_cmd_note_begin(cmd);
+
+   uint32_t words[0x400] = {0};
+   struct hk_cs writer = {
+      .cmd = cmd,
+      .type = HK_CS_CDM,
+      .start = words,
+      .current = words,
+      .end = words + ARRAY_SIZE(words),
+      .stats.cmds = 1,
+   };
+   list_addtail(&writer.node, &cmd->control_streams);
+   cmd->current_cs.cs = &writer;
+
+   reset_counters();
+   hk_CmdCopyBufferToImage2(handle, &upload);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(cmd->current_cs.cs == &writer);
+   assert(util_dynarray_num_elements(writes, struct hk_mutable_write) == 1);
+   const struct hk_mutable_write first =
+      *util_dynarray_element(writes, struct hk_mutable_write, 0);
+   assert(first.image == &img && first.after_cs == &writer);
+
+   /* A readback of the compressed image stays with the upload. */
+   reset_counters();
+   hk_CmdCopyImageToBuffer2(handle, &readback);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(cmd->current_cs.cs == &writer && !writer.g17p_storage_no_merge);
+
+   hk_mutable_demote_image(dev, &img);
+   assert(hk_image_mutable_is_demoted(&img));
+   assert(p_atomic_read(&img.mutable_needs_decompress));
+
+   reset_counters();
+   hk_CmdCopyImageToBuffer2(handle, &readback);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(agx2_compute_dispatches + precomp_dispatches >= 1);
+   assert(last_dispatch_cs == NULL && cmd->current_cs.cs == NULL);
+   assert(writer.g17p_storage_no_merge);
+
+   reset_counters();
+   hk_CmdCopyBufferToImage2(handle, &upload);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(!last_meta_key_equals("hk-agx3-compressed-buf2img-layout"));
+
+   /* Only the first upload wrote it compressed. */
+   assert(util_dynarray_num_elements(writes, struct hk_mutable_write) == 1);
+   assert(!memcmp(util_dynarray_element(writes, struct hk_mutable_write, 0),
+                  &first, sizeof(first)));
+
+   hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+   hk_g17p_storage_dev_forget_image(dev, &img);
+   hk_g17p_storage_decomp_device_finish(dev);
+   vk_meta_device_finish(&dev->vk, &dev->meta);
+   vk_object_base_finish(&buf.vk.base);
+   vk_object_base_finish(&img.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -7890,6 +8156,8 @@ main(void)
    test_explicit_barriers_agx2_copy_and_fill();
    test_explicit_barriers_r11_compressed_copies();
    test_clear_image_rect_subrect();
+   test_mutable_copy_after_late_demotion(AGX_CHIP_G17P);
+   test_mutable_copy_after_late_demotion(AGX_CHIP_G17S);
 
    /* Verify <8-core G17P (e.g. 5-core A18 Pro / J700) takes PBE write-bypass
     * for >= 32 MiB copies onto GPU-cached drm/aurora destinations while
