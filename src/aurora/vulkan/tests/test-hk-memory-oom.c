@@ -50,6 +50,7 @@ __typeof__(agx_bo_export) __wrap_agx_bo_export;
 __typeof__(agx_bo_import) __wrap_agx_bo_import;
 __typeof__(agx_bo_import_host_ptr) __wrap_agx_bo_import_host_ptr;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
+__typeof__(hk_get_evictable_anon_memory) __wrap_hk_get_evictable_anon_memory;
 __typeof__(hk_get_free_memory) __wrap_hk_get_free_memory;
 __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
@@ -60,10 +61,11 @@ __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
  * independent of the machine it runs on. */
 static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
 static uint64_t fake_total = UINT64_C(32) * 1024 * MIB;
-static uint64_t fake_free_ram, fake_swap_free;
+static uint64_t fake_free_ram, fake_swap_free, fake_evictable_anon;
 static int64_t fake_now_ns = INT64_C(1000000000);
 static bool meminfo_readable = true;
 static bool swap_readable = true;
+static bool evictable_anon_readable = true;
 /* hk_AllocateMemory() reads /proc/meminfo only when the BO cache misses, and
  * never below 1 MiB. Count the reads to check that. */
 static unsigned meminfo_reads;
@@ -96,6 +98,19 @@ bool
 __wrap_os_get_total_physical_memory(uint64_t *size)
 {
    *size = fake_total;
+   return true;
+}
+
+bool
+__wrap_hk_get_evictable_anon_memory(const char *proc_meminfo,
+                                    const char *proc_status,
+                                    uint64_t *evictable_anon)
+{
+   (void)proc_meminfo;
+   (void)proc_status;
+   if (!evictable_anon_readable)
+      return false;
+   *evictable_anon = fake_evictable_anon;
    return true;
 }
 
@@ -807,101 +822,143 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    /* 1. Swapless baseline: MemAvailable = 768 MiB (< 1 GiB reserve) refuses
     * 64 MiB and reports zero headroom. */
    fake_swap_free = 0;
+   fake_evictable_anon = 8 * gib;
    swap_readable = true;
+   evictable_anon_readable = true;
    set_fake_available(768 * MIB);
    assert(alloc(dev, 64 * MIB, &mem_a) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(budget_headroom(pdev) == 1);
 
-   /* 2. With 6 GiB swap/zram free (4 GiB credit -> 4.75 GiB effective ->
-    * 3.75 GiB above reserve), 64 MiB is admitted and budget reports positive
-    * headroom. */
+   /* 2. With 6 GiB swap/zram free and 8 GiB evictable anon (50% = 3 GiB credit
+    * -> 3.75 GiB effective -> 2.75 GiB above reserve), 64 MiB is admitted and
+    * budget reports positive headroom. */
    fake_swap_free = 6 * gib;
    pdev->budget_sample.when_ns = 0;
    const uint64_t expected_headroom =
-      vk_physical_device_heap_budget(3 * gib + 768 * MIB, 0.9f, heap->size, 0);
+      vk_physical_device_heap_budget(2 * gib + 768 * MIB, 0.9f, heap->size, 0);
    assert(budget_headroom(pdev) == expected_headroom);
    meminfo_reads = 0;
    assert(alloc(dev, 64 * MIB, &mem_a) == VK_SUCCESS);
    assert(meminfo_reads == 1);
 
    /* 3. Swap-backed admissions must NOT populate the 10 ms meminfo cache:
-    * MemAvailable at 64 MiB (full credit) and during a transient 12 MiB dip
-    * (inside the 4-16 MiB smooth taper) both read live meminfo and admit
-    * bounded allocations while swap is free, whereas dropping to or below the
-    * 4 MiB hard physical floor without advancing fake_now_ns must immediately
-    * refuse the next allocation and report over-budget (heapBudget < heapUsage). */
-   fake_available = 64 * MIB;
+    * on 16 GiB RAM (hard_floor = 128 MiB, full_floor = 256 MiB), MemAvailable
+    * at 256 MiB (full credit) and 192 MiB (taper midpoint) both read live
+    * meminfo and admit bounded allocations while swap is free, whereas
+    * dropping to or below the 128 MiB hard physical floor without advancing
+    * fake_now_ns must immediately refuse the next allocation and report
+    * over-budget (heapBudget < heapUsage). */
+   fake_available = 256 * MIB;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    assert(meminfo_reads == 2);
    hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
 
-   fake_available = 12 * MIB;
+   fake_available = 192 * MIB;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    assert(meminfo_reads == 3);
    hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
 
-   fake_available = 4 * MIB;
+   fake_available = 128 * MIB;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(meminfo_reads == 4);
-   fake_available = 4 * MIB - 1;
+   fake_available = 128 * MIB - 1;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(meminfo_reads == 5);
    pdev->budget_sample.when_ns = 0;
    assert(heap_budget(pdev) < *heap->used);
    assert(heap_budget(pdev) == 1);
 
-   /* Pinned shmem BOs can drive MemAvailable to zero with free RAM still
-    * above the taper. Both entry points must see the drop to the hard floor
-    * immediately, without advancing the cache clock. */
+   /* Negative fixture: pinned shmem BOs can drive MemAvailable to or below
+    * hard_floor (64 MiB on 8 GiB RAM) while MemFree remains elevated (e.g.
+    * 68-128 MiB). Because drm/aurora gates swap_credit() on si_mem_available()
+    * alone, both VK_EXT_memory_budget and admission must withhold all swap
+    * credit below hard_floor rather than letting MemFree override it, and
+    * recover cleanly once MemAvailable rises back to full_floor (128 MiB). */
    fake_total = 8 * gib;
    fake_available = 0;
    fake_free_ram = 68 * MIB;
    fake_swap_free = 2677 * MIB;
-   const uint64_t credit = 2 * fake_swap_free / 3;
-   const uint64_t headroom =
-      vk_physical_device_heap_budget(credit - gib, 0.9f, heap->size, 0);
-   check_budget(dev, "Pinned shmem", headroom);
-   agx_bo_cache_evict_all(&dev->dev);
-
-   fake_free_ram = 3 * MIB;
+   bo_calls = 0;
    assert(heap_budget(pdev) == 1);
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+
+   fake_available = 64 * MIB;
+   fake_free_ram = 128 * MIB;
+   assert(heap_budget(pdev) == 1);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+
+   fake_available = 128 * MIB;
+   fake_free_ram = 0;
+   const uint64_t credit = fake_swap_free / 2;
+   const uint64_t headroom = vk_physical_device_heap_budget(
+      128 * MIB + credit - gib, 0.9f, heap->size, 0);
+   check_budget(dev, "Kernel-aligned full floor", headroom);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* 3b. Live 8 GiB MacBook Neo dynamic-swap burst (7473 MiB RAM -> hard_floor
+    * ~58.38 MiB, full_floor ~116.77 MiB; 4813 MiB free swap):
+    * - At the live HL2 RTX OOM point (MemAvailable ~5 MiB, MemFree 68 MiB),
+    *   VK_EXT_memory_budget reports over-budget and refuses 54 MiB before
+    *   entering kernel GEM creation.
+    * - A transient dip to 96 MiB (inside the taper) admits a 64 MiB allocation
+    *   while rejecting an oversized 2 GiB spike; a deeper dip to 64 MiB with
+    *   2474 MiB swap or exhausting swap refuses early.
+    * - Evicting an idle 38 MiB cached BO lifts MemAvailable from 58 MiB (at
+    *   the kernel hard floor) to 96 MiB (smooth taper) and recovers cleanly. */
+   fake_total = 7473 * MIB;
+   heap->capacity = heap->size = heap->allocation_limit = 6305 * MIB;
+   fake_swap_free = 4813 * MIB;
+   fake_evictable_anon = 4813 * MIB;
+   fake_available = 5 * MIB;
+   fake_free_ram = 68 * MIB;
+   bo_calls = 0;
+   assert(heap_budget(pdev) == 1);
+   assert(alloc(dev, 54 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
    fake_free_ram = 0;
 
-   /* 3b. Live 8 GiB MacBook Neo dynamic-swap burst (7680 MiB RAM, 2474 MiB
-    * free swap): a brief dip to 12 MiB admits a 64 MiB BLAS allocation while
-    * rejecting an oversized 512 MiB spike; dropping to 8 MiB or exhausting
-    * swap cleanly fails with VK_ERROR_OUT_OF_DEVICE_MEMORY, and BO-cache
-    * eviction recovers if freeing idle BOs lifts MemAvailable above the 4 MiB
-    * hard floor. */
-   fake_total = 7680 * MIB;
-   heap->capacity = heap->size = heap->allocation_limit = 6304 * MIB;
+   /* Pinned-anon counterexample: 7470 MiB RAM, MemAvailable = 120 MiB (above
+    * full_floor), SwapFree = 2474 MiB, but evictable_anon = 100 MiB (e.g.
+    * 600 MiB anon minus 500 MiB VmPin). Kernel grants 50 MiB credit ONLY
+    * (170 MiB effective < 1 GiB reserve), so userspace must refuse without
+    * entering kernel BO creation and report over-budget. */
+   fake_total = 7470 * MIB;
+   fake_available = 120 * MIB;
    fake_swap_free = 2474 * MIB;
-   fake_available = 12 * MIB;
+   fake_evictable_anon = 100 * MIB;
+   bo_calls = 0;
+   assert(heap_budget(pdev) == 1);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+   fake_total = 7473 * MIB;
+   fake_swap_free = 4813 * MIB;
+   fake_evictable_anon = 4813 * MIB;
+
+   fake_available = 96 * MIB;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
 
    bo_calls = 0;
-   assert(alloc(dev, 512 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(alloc(dev, 2 * gib, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(bo_calls == 0);
-   fake_available = 8 * MIB;
+   fake_available = 64 * MIB;
+   fake_swap_free = 2474 * MIB;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(bo_calls == 0);
-   fake_available = 12 * MIB;
+   fake_available = 96 * MIB;
    fake_swap_free = gib;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(bo_calls == 0);
 
-   /* Evicting an idle 8 MiB cached BO lifts MemAvailable from 4 MiB (hard
-    * floor, zero swap credit) to 12 MiB (smooth taper) and admits a 64 MiB
-    * request with 2474 MiB free swap. */
-   fake_swap_free = 2474 * MIB;
+   fake_swap_free = 4813 * MIB;
    free_returns_available = true;
-   cache_bo(dev, 8 * MIB);
-   set_fake_available(4 * MIB);
+   cache_bo(dev, 38 * MIB);
+   set_fake_available(58 * MIB);
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
@@ -910,15 +967,28 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    fake_total = 16 * gib;
    heap->capacity = heap->size = heap->allocation_limit = 13 * gib;
    fake_swap_free = 6 * gib;
+   fake_evictable_anon = 8 * gib;
 
-   /* 4. Unreadable swap falls back cleanly to physical RAM only. */
+   /* 4. Unreadable swap or evictable-anon procfs fails closed to physical RAM
+    * only (zero swap credit). */
    set_fake_available(768 * MIB);
    swap_readable = false;
    assert(heap_budget(pdev) == 1);
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    swap_readable = true;
 
-   /* 5. A single allocation larger than effective_avail - reserve (3.75 GiB)
+   evictable_anon_readable = false;
+   assert(heap_budget(pdev) == 1);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   evictable_anon_readable = true;
+
+   /* Unknown total RAM (0) also fails closed to zero swap credit. */
+   fake_total = 0;
+   assert(heap_budget(pdev) == 1);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   fake_total = 16 * gib;
+
+   /* 5. A single allocation larger than effective_avail - reserve (2.75 GiB)
     * is still refused even when swap is active, without entering the kernel BO
     * allocator. Check a < 4 GiB size first so 32-bit hosts exercise the swap
     * admission path, then check >= 4 GiB sizes so 32-bit hosts cannot truncate
@@ -927,7 +997,7 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    fake_swap_free = 6 * gib;
    bo_calls = 0;
    meminfo_reads = 0;
-   assert(alloc(dev, 3 * gib + 896 * MIB, &mem_b) ==
+   assert(alloc(dev, 2 * gib + 896 * MIB, &mem_b) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(meminfo_reads == 1);
    assert(bo_calls == 0);

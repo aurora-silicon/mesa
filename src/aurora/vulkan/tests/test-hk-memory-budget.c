@@ -453,6 +453,136 @@ check_cgroup_hierarchy_cache(void)
 }
 
 static int
+check_evictable_anon_memory(void)
+{
+   const uint64_t mib = UINT64_C(1) << 20;
+   char temp[512];
+   make_temp_dir(temp, sizeof(temp));
+   char meminfo_path[640], status_path[640], missing_path[640];
+   snprintf(meminfo_path, sizeof(meminfo_path), "%s/meminfo", temp);
+   snprintf(status_path, sizeof(status_path), "%s/status", temp);
+   snprintf(missing_path, sizeof(missing_path), "%s/missing", temp);
+
+   /* NULL pointer guards must fail closed without mutating output. */
+   uint64_t out = UINT64_C(0xdeadbeefcafebabe);
+   assert(!hk_get_evictable_anon_memory(NULL, status_path, &out));
+   assert(out == UINT64_C(0xdeadbeefcafebabe));
+   assert(!hk_get_evictable_anon_memory(meminfo_path, status_path, NULL));
+   assert(!hk_get_evictable_anon_memory(missing_path, NULL, &out));
+   assert(out == UINT64_C(0xdeadbeefcafebabe));
+
+#ifdef __linux__
+   /* Live Linux /proc/meminfo + /proc/self/status sanity. */
+   uint64_t live_anon = UINT64_MAX;
+   assert(hk_get_evictable_anon_memory("/proc/meminfo", "/proc/self/status",
+                                       &live_anon));
+   assert(live_anon != UINT64_MAX);
+#endif
+
+   /* End-to-end pinned-anon counterexample:
+    * 7470 MiB RAM (hard_floor = 58.36 MiB, full_floor = 116.72 MiB),
+    * MemAvailable = 120 MiB, SwapFree = 2474 MiB, Active(anon)+Inactive(anon)
+    * = 600 MiB, VmPin = 500 MiB -> evictable_anon = 100 MiB -> swap_credit =
+    * 50 MiB ONLY (NOT 1237 MiB from occupied_ram!). Unevictable/Mlocked lines
+    * are excluded just like Linux NR_ACTIVE_ANON + NR_INACTIVE_ANON. */
+   write_file(meminfo_path,
+              "MemTotal:        7649280 kB\n"
+              "MemAvailable:     122880 kB\n"
+              "Active(anon):     409600 kB\n"
+              "Inactive(anon):   204800 kB\n"
+              "Unevictable:     3072000 kB\n"
+              "Mlocked:          102400 kB\n");
+   write_file(status_path,
+              "Name:\thl2_linux\n"
+              "VmLck:\t  102400 kB\n"
+              "VmPin:\t  512000 kB\n"
+              "VmRSS:\t 4000000 kB\n");
+   assert(hk_get_evictable_anon_memory(meminfo_path, status_path, &out));
+   assert(out == 100 * mib);
+   assert(hk_effective_available_memory(120 * mib, 0, 2474 * mib, out,
+                                        7470 * mib) == 170 * mib);
+   assert(!hk_system_memory_budget_allows(mib, 120 * mib, 0, 2474 * mib, out,
+                                          7470 * mib));
+
+   /* NULL proc_status skips VmPin subtraction (600 MiB raw evictable anon). */
+   assert(hk_get_evictable_anon_memory(meminfo_path, NULL, &out));
+   assert(out == 600 * mib);
+
+   /* VmPin > Active(anon) + Inactive(anon) saturates cleanly to 0. */
+   write_file(status_path, "VmPin:\t  700000 kB");
+   assert(hk_get_evictable_anon_memory(meminfo_path, status_path, &out));
+   assert(out == 0);
+
+   /* EOF without trailing newline in both files parses cleanly. */
+   write_file(meminfo_path, "Active(anon): 10 kB\nInactive(anon): 22 kB");
+   write_file(status_path, "VmPin:\t 2 kB");
+   assert(hk_get_evictable_anon_memory(meminfo_path, status_path, &out));
+   assert(out == 30 * UINT64_C(1024));
+
+   /* Missing proc_status when non-NULL fails closed without mutating output. */
+   out = 77;
+   assert(!hk_get_evictable_anon_memory(meminfo_path, missing_path, &out));
+   assert(out == 77);
+
+   /* Missing required fields fail closed. */
+   write_file(meminfo_path, "Active(anon): 100 kB\n");
+   assert(!hk_get_evictable_anon_memory(meminfo_path, NULL, &out) && out == 77);
+   write_file(meminfo_path, "Inactive(anon): 100 kB\n");
+   assert(!hk_get_evictable_anon_memory(meminfo_path, NULL, &out) && out == 77);
+   write_file(meminfo_path, "Active(anon): 100 kB\nInactive(anon): 50 kB\n");
+   write_file(status_path, "Name:\ttest\nVmLck:\t0 kB\n");
+   assert(!hk_get_evictable_anon_memory(meminfo_path, status_path, &out) &&
+          out == 77);
+
+   /* Malformed, duplicate, bad-unit, negative, overflow, and NUL inputs all
+    * fail closed without mutating output. */
+   const char *bad_meminfos[] = {
+      "Active(anon): -1 kB\nInactive(anon): 10 kB\n",
+      "Active(anon): 10 MB\nInactive(anon): 10 kB\n",
+      "Active(anon): 10 kB extra\nInactive(anon): 10 kB\n",
+      "Active(anon): 10 kB\nActive(anon): 20 kB\nInactive(anon): 10 kB\n",
+      "Active(anon): 10 kB\nInactive(anon): 10 kB\nInactive(anon): 20 kB\n",
+      "Active(anon): 18014398509481984 kB\nInactive(anon): 0 kB\n",
+      "Active(anon): 10000000000000000 kB\nInactive(anon): 10000000000000000 kB\n",
+      "Active(anon): 10kB\nInactive(anon): 10 kB\n",
+   };
+   for (unsigned i = 0; i < sizeof(bad_meminfos) / sizeof(bad_meminfos[0]); i++) {
+      write_file(meminfo_path, bad_meminfos[i]);
+      assert(!hk_get_evictable_anon_memory(meminfo_path, NULL, &out) &&
+             out == 77);
+   }
+
+   /* Embedded NUL in meminfo or status fails closed. */
+   const char nul_meminfo[] =
+      "Active(anon): 10 kB\nInactive(anon): 10 kB\0garbage\n";
+   write_bytes(meminfo_path, nul_meminfo, sizeof(nul_meminfo) - 1);
+   assert(!hk_get_evictable_anon_memory(meminfo_path, NULL, &out) && out == 77);
+
+   write_file(meminfo_path, "Active(anon): 100 kB\nInactive(anon): 50 kB\n");
+   const char *bad_statuses[] = {
+      "VmPin:\t -1 kB\n",
+      "VmPin:\t 10 MB\n",
+      "VmPin:\t 10 kB extra\n",
+      "VmPin:\t 10 kB\nVmPin:\t 20 kB\n",
+      "VmPin:\t 18014398509481984 kB\n",
+   };
+   for (unsigned i = 0; i < sizeof(bad_statuses) / sizeof(bad_statuses[0]); i++) {
+      write_file(status_path, bad_statuses[i]);
+      assert(!hk_get_evictable_anon_memory(meminfo_path, status_path, &out) &&
+             out == 77);
+   }
+   const char nul_status[] = "VmPin:\t 0 kB\0garbage\n";
+   write_bytes(status_path, nul_status, sizeof(nul_status) - 1);
+   assert(!hk_get_evictable_anon_memory(meminfo_path, status_path, &out) &&
+          out == 77);
+
+   assert(!unlink(meminfo_path));
+   assert(!unlink(status_path));
+   assert(!rmdir(temp));
+   return 0;
+}
+
+static int
 check_swap_memory_budget(void)
 {
    const uint64_t mib = UINT64_C(1) << 20;
@@ -482,185 +612,344 @@ check_swap_memory_budget(void)
    assert(hk_memory_reserve_for_total(UINT64_MAX) == UINT64_MAX / 50);
 
    /* Swapless host (swap_free == 0): exact preservation of RAM-only checks. */
-   assert(hk_effective_available_memory(768 * mib, 0, 0, 16 * gib) ==
+   assert(hk_effective_available_memory(768 * mib, 0, 0, 8 * gib, 16 * gib) ==
           768 * mib);
-   assert(!hk_system_memory_budget_allows(mib, gib, 0, 0, 16 * gib));
+   assert(!hk_system_memory_budget_allows(mib, gib, 0, 0, 8 * gib, 16 * gib));
    assert(!hk_system_memory_budget_allows(64 * mib, gib + 64 * mib - 1, 0, 0,
-                                          16 * gib));
-   assert(
-      hk_system_memory_budget_allows(64 * mib, gib + 64 * mib, 0, 0, 16 * gib));
+                                          8 * gib, 16 * gib));
+   assert(hk_system_memory_budget_allows(64 * mib, gib + 64 * mib, 0, 0,
+                                         8 * gib, 16 * gib));
 
    /* Allocations below 1 MiB always pass, even with zero RAM and zero swap. */
-   assert(hk_system_memory_budget_allows(0, 0, 0, 0, 16 * gib));
-   assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1, 0, 0, 0,
+   assert(hk_system_memory_budget_allows(0, 0, 0, 0, 0, 16 * gib));
+   assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1, 0, 0, 0, 0,
                                          16 * gib));
-   assert(
-      !hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN, 0, 0, 0, 16 * gib));
+   assert(!hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN, 0, 0, 0, 0,
+                                          16 * gib));
 
-   /* Swap / RAM-backed zram active: MemAvailable < 1 GiB reserve (e.g. cold
-    * anonymous pages awaiting kswapd under default watermark_scale_factor)
-    * credits two-thirds of SwapFree for ~2.5-3:1 zram compression. */
-   assert(hk_effective_available_memory(768 * mib, 0, 6 * gib, 16 * gib) ==
-          768 * mib + 4 * gib);
+   /* Kernel-aligned hard floor min(total_ram / 128, 256 MiB) and full floor
+    * 2 * hard_floor across RAM tiers (0 when total_ram < 128 -> zero credit). */
+   assert(hk_memory_swap_hard_floor_for_total(0) == 0);
+   assert(hk_memory_swap_full_floor_for_total(0) == 0);
+   assert(hk_memory_swap_hard_floor_for_total(127) == 0);
+   assert(hk_memory_swap_full_floor_for_total(127) == 0);
+   assert(hk_memory_swap_hard_floor_for_total(128) == 1);
+   assert(hk_memory_swap_full_floor_for_total(128) == 2);
+   assert(hk_memory_swap_hard_floor_for_total(gib) == 8 * mib);
+   assert(hk_memory_swap_full_floor_for_total(gib) == 16 * mib);
+   assert(hk_memory_swap_hard_floor_for_total(7473 * mib) ==
+          (7473 * mib) / 128);
+   assert(hk_memory_swap_full_floor_for_total(7473 * mib) ==
+          ((7473 * mib) / 128) * 2);
+   assert(hk_memory_swap_hard_floor_for_total(7680 * mib) == 60 * mib);
+   assert(hk_memory_swap_full_floor_for_total(7680 * mib) == 120 * mib);
+   assert(hk_memory_swap_hard_floor_for_total(8 * gib) == 64 * mib);
+   assert(hk_memory_swap_full_floor_for_total(8 * gib) == 128 * mib);
+   assert(hk_memory_swap_hard_floor_for_total(16 * gib) == 128 * mib);
+   assert(hk_memory_swap_full_floor_for_total(16 * gib) == 256 * mib);
+   assert(hk_memory_swap_hard_floor_for_total(24 * gib) == 192 * mib);
+   assert(hk_memory_swap_full_floor_for_total(24 * gib) == 384 * mib);
+   assert(hk_memory_swap_hard_floor_for_total(32 * gib) == 256 * mib);
+   assert(hk_memory_swap_full_floor_for_total(32 * gib) == 512 * mib);
+   assert(hk_memory_swap_hard_floor_for_total(128 * gib) == 256 * mib);
+   assert(hk_memory_swap_full_floor_for_total(128 * gib) == 512 * mib);
+   assert(hk_memory_swap_hard_floor_for_total(UINT64_MAX) == 256 * mib);
+   assert(hk_memory_swap_full_floor_for_total(UINT64_MAX) == 512 * mib);
+
+   /* Swap / RAM-backed zram active with sufficient evictable anon:
+    * credits half (50%) of min(SwapFree, evictable_anon), matching
+    * drm/aurora SWAP_CREDIT_DIV = 2. */
+   assert(hk_effective_available_memory(768 * mib, 0, 6 * gib, 8 * gib,
+                                        16 * gib) == 768 * mib + 3 * gib);
    assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 0, 6 * gib,
-                                         16 * gib));
-   assert(hk_system_memory_budget_allows(3 * gib + 768 * mib, 768 * mib, 0,
-                                         6 * gib, 16 * gib));
-   assert(!hk_system_memory_budget_allows(3 * gib + 768 * mib + 1, 768 * mib, 0,
-                                          6 * gib, 16 * gib));
+                                         8 * gib, 16 * gib));
+   assert(hk_system_memory_budget_allows(2 * gib + 768 * mib, 768 * mib, 0,
+                                         6 * gib, 8 * gib, 16 * gib));
+   assert(!hk_system_memory_budget_allows(2 * gib + 768 * mib + 1, 768 * mib, 0,
+                                          6 * gib, 8 * gib, 16 * gib));
+
+   /* Zero or small evictable_anon strictly bounds swap credit even when
+    * SwapFree and occupied RAM are huge. */
+   assert(hk_effective_available_memory(768 * mib, 0, 6 * gib, 0, 16 * gib) ==
+          768 * mib);
+   assert(!hk_system_memory_budget_allows(mib, 768 * mib, 0, 6 * gib, 0,
+                                          16 * gib));
+   assert(hk_effective_available_memory(768 * mib, 0, 6 * gib, 1024 * mib,
+                                        16 * gib) == 768 * mib + 512 * mib);
+   assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 0, 6 * gib,
+                                         1024 * mib, 16 * gib));
+   assert(!hk_system_memory_budget_allows(256 * mib + 1, 768 * mib, 0, 6 * gib,
+                                          1024 * mib, 16 * gib));
 
    /* Nearly exhausted swap still enforces the 1 GiB reserve. */
-   assert(hk_effective_available_memory(700 * mib, 0, 384 * mib, 16 * gib) ==
-          956 * mib);
-   assert(
-      !hk_system_memory_budget_allows(mib, 700 * mib, 0, 384 * mib, 16 * gib));
-   assert(hk_effective_available_memory(700 * mib, 0, 768 * mib, 16 * gib) ==
-          1212 * mib);
-   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, 0, 768 * mib,
-                                         16 * gib));
+   assert(hk_effective_available_memory(700 * mib, 0, 640 * mib, 8 * gib,
+                                        16 * gib) == 1020 * mib);
+   assert(!hk_system_memory_budget_allows(mib, 700 * mib, 0, 640 * mib, 8 * gib,
+                                          16 * gib));
+   assert(hk_effective_available_memory(700 * mib, 0, 1024 * mib, 8 * gib,
+                                        16 * gib) == 1212 * mib);
+   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, 0, 1024 * mib,
+                                         8 * gib, 16 * gib));
    assert(!hk_system_memory_budget_allows(188 * mib + 1, 700 * mib, 0,
-                                          768 * mib, 16 * gib));
+                                          1024 * mib, 8 * gib, 16 * gib));
 
-   /* Oversized swap (e.g. 64 GiB swap on 16 GiB RAM) is capped at two-thirds
-    * of currently occupied physical RAM so effective availability never exceeds
-    * total physical RAM. */
+   /* Oversized swap and oversized synthetic evictable_anon (e.g. 64 GiB on
+    * 16 GiB RAM) remain capped at half of currently occupied physical RAM so
+    * effective availability never exceeds total physical RAM. */
    const uint64_t occ_16g = 16 * gib - 512 * mib;
    const uint64_t eff_big_swap =
-      hk_effective_available_memory(512 * mib, 0, 64 * gib, 16 * gib);
-   assert(eff_big_swap ==
-          512 * mib + (occ_16g / 3) * 2 + ((occ_16g % 3) * 2) / 3);
+      hk_effective_available_memory(512 * mib, 0, 64 * gib, 64 * gib, 16 * gib);
+   assert(eff_big_swap == 512 * mib + occ_16g / 2);
    assert(eff_big_swap <= 16 * gib);
    assert(hk_system_memory_budget_allows(eff_big_swap - gib, 512 * mib, 0,
-                                         64 * gib, 16 * gib));
+                                         64 * gib, 64 * gib, 16 * gib));
    assert(!hk_system_memory_budget_allows(eff_big_swap - gib + 1, 512 * mib, 0,
-                                          64 * gib, 16 * gib));
+                                          64 * gib, 64 * gib, 16 * gib));
 
-   /* 8 GiB UMA system with zram / dynamic swap under heavy load:
-    * MemAvailable sits at 32-100 MiB during normal paging and can briefly dip
-    * below 16 MiB (e.g. 12 MiB during a BLAS allocation burst with ~2.4 GiB
-    * free swap). Full credit applies >= 16 MiB, tapers smoothly between 4 MiB
-    * and 16 MiB, and cuts off completely at or below the 4 MiB hard floor. */
-   const uint64_t ram_8g = 7680 * mib;
-   const uint64_t floor_16g = gib / HK_MEMORY_PHYSICAL_FLOOR_DIV;
-   const uint64_t hard_floor_16g = gib / HK_MEMORY_PHYSICAL_HARD_FLOOR_DIV;
-   assert(floor_16g == 16 * mib);
-   assert(hard_floor_16g == 4 * mib);
+   /* 8 GiB UMA system (7473 MiB usable RAM on MacBook Neo) with dynamic swap:
+    * hard floor = 7473 MiB / 128 (~58.38 MiB), full floor = ~116.77 MiB. */
+   const uint64_t ram_neo = 7473 * mib;
+   const uint64_t hard_floor_neo = hk_memory_swap_hard_floor_for_total(ram_neo);
+   const uint64_t full_floor_neo = hk_memory_swap_full_floor_for_total(ram_neo);
+   const uint64_t hard_floor_16g = hk_memory_swap_hard_floor_for_total(16 * gib);
+   const uint64_t full_floor_16g = hk_memory_swap_full_floor_for_total(16 * gib);
+   assert(full_floor_neo == hard_floor_neo * 2);
+   assert(hard_floor_16g == 128 * mib);
+   assert(full_floor_16g == 256 * mib);
 
-   assert(
-      hk_system_memory_budget_allows(512 * mib, 64 * mib, 0, 8 * gib, ram_8g));
-   assert(
-      hk_system_memory_budget_allows(256 * mib, 32 * mib, 0, 2 * gib, ram_8g));
-   assert(!hk_system_memory_budget_allows(mib, 32 * mib, 0, gib, ram_8g));
+   /* Normal paging at/above full_floor with abundant evictable anon: forward
+    * progress with 2474-4813 MiB swap. */
+   assert(hk_effective_available_memory(full_floor_neo, 0, 2474 * mib,
+                                        4813 * mib, ram_neo) ==
+          full_floor_neo + 1237 * mib);
+   assert(hk_effective_available_memory(120 * mib, 0, 2474 * mib, 4813 * mib,
+                                        ram_neo) == 120 * mib + 1237 * mib);
+   assert(hk_system_memory_budget_allows(256 * mib, 120 * mib, 0, 2474 * mib,
+                                         4813 * mib, ram_neo));
+   assert(hk_system_memory_budget_allows(512 * mib, 120 * mib, 0, 4813 * mib,
+                                         4813 * mib, ram_neo));
+   assert(!hk_system_memory_budget_allows(mib, 120 * mib, 0, gib, 4813 * mib,
+                                          ram_neo));
 
-   /* Transient 12 MiB physical-RAM dip with 2474 MiB free swap (live HL2 RTX
-    * burst on 8 GiB MacBook Neo): smooth taper retains ~454 MiB of headroom
-    * rather than collapsing swap credit to zero, while still bounding large
-    * spikes and refusing allocations once physical RAM or swap runs low. */
-   const uint64_t neo_dip_eff =
-      hk_effective_available_memory(12 * mib, 0, 2474 * mib, ram_8g);
-   assert(neo_dip_eff > gib + 450 * mib && neo_dip_eff < gib + 460 * mib);
-   assert(hk_system_memory_budget_allows(64 * mib, 12 * mib, 0, 2474 * mib,
-                                         ram_8g));
-   assert(!hk_system_memory_budget_allows(512 * mib, 12 * mib, 0, 2474 * mib,
-                                          ram_8g));
-   /* Deeper dip (8 MiB) or nearly exhausted swap (1 GiB) still refuses. */
-   assert(!hk_system_memory_budget_allows(mib, 8 * mib, 0, 2474 * mib, ram_8g));
-   assert(!hk_system_memory_budget_allows(mib, 12 * mib, 0, gib, ram_8g));
-   assert(!hk_system_memory_budget_allows(mib, 12 * mib, 0, 0, ram_8g));
-   /* Hard physical RAM floor (reserve / 256 = 4 MiB at the 1 GiB reserve):
-    * with both RAM counters critically low, withhold all swap credit. */
-   assert(
-      !hk_system_memory_budget_allows(mib, hard_floor_16g, 0, 8 * gib, ram_8g));
-   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g - 1, 0, 8 * gib,
-                                          ram_8g));
+   /* Single-client pinned-anon counterexample: client = 3735 MiB (RAM = 7470
+    * MiB, floor = 58.36 MiB), MemAvailable = 120 MiB, SwapFree = 2474 MiB,
+    * anon = 600 MiB, self VmPin = 500 MiB -> evictable_anon = 100 MiB ->
+    * credit = 50 MiB ONLY. */
+   assert(hk_effective_available_memory(120 * mib, 0, 2474 * mib, 100 * mib,
+                                        7470 * mib) == 120 * mib + 50 * mib);
+   assert(!hk_system_memory_budget_allows(mib, 120 * mib, 0, 2474 * mib,
+                                          100 * mib, 7470 * mib));
 
-   assert(hk_effective_available_memory(hard_floor_16g, 0, 16 * gib,
+   /* Multi-client counterexample documenting heuristic scope (NOT a
+    * conservative multi-client lower bound or full kernel admission parity):
+    * RAM = 7470 MiB, MemAvailable = 120 MiB, SwapFree = 2474 MiB,
+    * Active(anon) + Inactive(anon) = 3000 MiB, self VmPin = 0, while another
+    * client holds 2900 MiB of DMA-pinned GEM_USERPTR pages invisible to this
+    * process's /proc/self/status. Userspace heuristic computes credit = 1237
+    * MiB, eff = 1357 MiB (reserve = 1024 MiB -> allows up to 333 MiB), whereas
+    * the kernel shared device ledger sees evictable_anon = 100 MiB -> credit =
+    * 50 MiB, eff = 170 MiB < 233.44 MiB + 64 MiB and remains authoritative. */
+   {
+      const uint64_t ram_mc = 7470 * mib;
+      const uint64_t avail_mc = 120 * mib;
+      const uint64_t swap_mc = 2474 * mib;
+      const uint64_t anon_mc = 3000 * mib;
+      const uint64_t self_pin_mc = 0;
+      const uint64_t other_client_dma_pins = 2900 * mib;
+      const uint64_t reserve_mc = hk_memory_reserve_for_total(ram_mc);
+      const uint64_t userspace_evictable = anon_mc - self_pin_mc;
+      const uint64_t userspace_eff = hk_effective_available_memory(
+         avail_mc, 0, swap_mc, userspace_evictable, ram_mc);
+      const uint64_t userspace_credit = userspace_eff - avail_mc;
+      const uint64_t kernel_evictable = anon_mc - other_client_dma_pins;
+      const uint64_t kernel_credit =
+         (swap_mc < kernel_evictable ? swap_mc : kernel_evictable) / 2;
+      const uint64_t kernel_eff = avail_mc + kernel_credit;
+      const uint64_t kernel_min_headroom = (ram_mc / 32) + 64 * mib;
+
+      assert(reserve_mc == 1024 * mib);
+      assert(userspace_credit == 1237 * mib);
+      assert(userspace_eff == 1357 * mib);
+      assert(hk_system_memory_budget_allows(64 * mib, avail_mc, 0, swap_mc,
+                                            userspace_evictable, ram_mc));
+      assert(kernel_credit == 50 * mib);
+      assert(kernel_eff == 170 * mib);
+      assert(kernel_eff < kernel_min_headroom);
+      assert(userspace_eff > kernel_eff);
+   }
+
+   /* Transient dip inside [hard_floor_neo, full_floor_neo] with 4813 MiB free
+    * swap and 4813 MiB evictable anon: smooth concave taper retains bounded
+    * headroom at 96 MiB for forward progress while rejecting oversized spikes
+    * and refusing near the cliff. */
+   const uint64_t neo_taper_eff = hk_effective_available_memory(
+      96 * mib, 0, 4813 * mib, 4813 * mib, ram_neo);
+   assert(neo_taper_eff > gib + 1100 * mib && neo_taper_eff < gib + 1250 * mib);
+   assert(hk_system_memory_budget_allows(64 * mib, 96 * mib, 0, 4813 * mib,
+                                         4813 * mib, ram_neo));
+   assert(!hk_system_memory_budget_allows(2 * gib, 96 * mib, 0, 4813 * mib,
+                                          4813 * mib, ram_neo));
+   /* Deep dip near kernel cliff (64 MiB) or exhausted swap refuses early. */
+   assert(!hk_system_memory_budget_allows(mib, 64 * mib, 0, 2474 * mib,
+                                          4813 * mib, ram_neo));
+   assert(!hk_system_memory_budget_allows(mib, 96 * mib, 0, gib, 4813 * mib,
+                                          ram_neo));
+   assert(!hk_system_memory_budget_allows(mib, 96 * mib, 0, 0, 4813 * mib,
+                                          ram_neo));
+
+   /* Negative fixtures at/below kernel cliff (including exact live MacBook Neo
+    * HL2 RTX OOM state: MemAvailable=4.6 MiB, SwapFree=4813 MiB, 53.5 MiB req):
+    * withhold all swap credit even when gigabytes of swap and MemFree remain. */
+   assert(hk_effective_available_memory(4710400, 68 * mib, 4813 * mib,
+                                        4813 * mib, ram_neo) == 4710400);
+   assert(!hk_system_memory_budget_allows(54 * mib, 4710400, 68 * mib,
+                                          4813 * mib, 4813 * mib, ram_neo));
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_neo, 128 * mib,
+                                          8 * gib, 4813 * mib, ram_neo));
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_neo - 1, 128 * mib,
+                                          8 * gib, 4813 * mib, ram_neo));
+
+   assert(hk_effective_available_memory(hard_floor_16g, 0, 16 * gib, 16 * gib,
                                         16 * gib) == hard_floor_16g);
-   assert(hk_effective_available_memory(hard_floor_16g - 1, 0, 16 * gib,
-                                        16 * gib) == hard_floor_16g - 1);
-   assert(hk_effective_available_memory(hard_floor_16g - 1, 0, UINT64_MAX,
-                                        16 * gib) == hard_floor_16g - 1);
-   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g, 0, 16 * gib,
-                                          16 * gib));
-   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g - 1, 0, 16 * gib,
-                                          16 * gib));
-   assert(hk_system_memory_budget_allows(
-      HK_MEMORY_CHECK_MIN - 1, hard_floor_16g - 1, 0, 16 * gib, 16 * gib));
-   /* Exact taper midpoint (10 MiB = halfway between 4 MiB and 16 MiB):
-    * 1 - (1/2)^2 = 3/4 of full 4 GiB swap credit = 3 GiB. */
-   assert(hk_effective_available_memory(10 * mib, 0, 6 * gib, 16 * gib) ==
-          10 * mib + 3 * gib);
-   assert(
-      hk_system_memory_budget_allows(2 * gib, 10 * mib, 0, 6 * gib, 16 * gib));
-   /* At the full-credit floor (16 MiB), full swap credit applies cleanly. */
-   assert(hk_effective_available_memory(floor_16g, 0, 6 * gib, 16 * gib) ==
-          floor_16g + 4 * gib);
-   assert(hk_system_memory_budget_allows(256 * mib, floor_16g, 0, 6 * gib,
+   assert(hk_effective_available_memory(hard_floor_16g - 1, 256 * mib, 16 * gib,
+                                        16 * gib, 16 * gib) ==
+          hard_floor_16g - 1);
+   assert(hk_effective_available_memory(hard_floor_16g - 1, 256 * mib,
+                                        UINT64_MAX, UINT64_MAX, 16 * gib) ==
+          hard_floor_16g - 1);
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g, 256 * mib,
+                                          16 * gib, 16 * gib, 16 * gib));
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g - 1, 256 * mib,
+                                          16 * gib, 16 * gib, 16 * gib));
+   assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1,
+                                         hard_floor_16g - 1, 0, 16 * gib,
+                                         16 * gib, 16 * gib));
+   /* Exact taper midpoint on 16 GiB (192 MiB = halfway between 128 and 256 MiB):
+    * 1 - (1/2)^2 = 3/4 of full 3 GiB swap credit = 2304 MiB. */
+   assert(hk_effective_available_memory(192 * mib, 0, 6 * gib, 8 * gib,
+                                        16 * gib) == 192 * mib + 2304 * mib);
+   assert(hk_system_memory_budget_allows(gib, 192 * mib, 0, 6 * gib, 8 * gib,
                                          16 * gib));
+   /* At the full-credit floor (256 MiB), full 50% swap credit applies cleanly. */
+   assert(hk_effective_available_memory(full_floor_16g, 0, 6 * gib, 8 * gib,
+                                        16 * gib) == full_floor_16g + 3 * gib);
+   assert(hk_system_memory_budget_allows(256 * mib, full_floor_16g, 0, 6 * gib,
+                                         8 * gib, 16 * gib));
 
-   /* Above 50 GiB RAM, reserve (2%), hard floor (reserve / 256), and
-    * full-credit floor (reserve / 64) all scale proportionally with RAM. */
-   const uint64_t reserve_128g = (128 * gib) / 50;
-   const uint64_t floor_128g = reserve_128g / HK_MEMORY_PHYSICAL_FLOOR_DIV;
+   /* At >= 32 GiB RAM, hard floor caps at 256 MiB and full floor at 512 MiB
+    * (matching drm/aurora SWAP_PHYSICAL_FLOOR_MAX = 256 MiB), while reserve
+    * still scales at 2% of total RAM above 50 GiB. */
    const uint64_t hard_floor_128g =
-      reserve_128g / HK_MEMORY_PHYSICAL_HARD_FLOOR_DIV;
-   assert(hard_floor_128g > 4 * mib);
-   assert(floor_128g > 16 * mib);
-   assert(hk_effective_available_memory(hard_floor_128g, 0, 64 * gib,
+      hk_memory_swap_hard_floor_for_total(128 * gib);
+   const uint64_t full_floor_128g =
+      hk_memory_swap_full_floor_for_total(128 * gib);
+   assert(hard_floor_128g == 256 * mib);
+   assert(full_floor_128g == 512 * mib);
+   assert(hk_effective_available_memory(hard_floor_128g, 0, 64 * gib, 64 * gib,
                                         128 * gib) == hard_floor_128g);
-   assert(hk_effective_available_memory(hard_floor_128g - 1, 0, 64 * gib,
-                                        128 * gib) == hard_floor_128g - 1);
-   assert(!hk_system_memory_budget_allows(mib, hard_floor_128g - 1, 0, 64 * gib,
-                                          128 * gib));
+   assert(hk_effective_available_memory(hard_floor_128g - 1, 512 * mib,
+                                        64 * gib, 64 * gib, 128 * gib) ==
+          hard_floor_128g - 1);
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_128g - 1, 512 * mib,
+                                          64 * gib, 64 * gib, 128 * gib));
    const uint64_t mid_128g =
-      hard_floor_128g + (floor_128g - hard_floor_128g) / 2;
-   const uint64_t eff_mid_128g =
-      hk_effective_available_memory(mid_128g, 0, 48 * gib, 128 * gib);
-   assert(eff_mid_128g > mid_128g + 23 * gib &&
-          eff_mid_128g <= mid_128g + 24 * gib + mib);
-   assert(hk_effective_available_memory(floor_128g, 0, 48 * gib, 128 * gib) ==
-          floor_128g + 32 * gib);
-   assert(
-      hk_system_memory_budget_allows(gib, floor_128g, 0, 48 * gib, 128 * gib));
+      hard_floor_128g + (full_floor_128g - hard_floor_128g) / 2;
+   assert(hk_effective_available_memory(mid_128g, 0, 48 * gib, 64 * gib,
+                                        128 * gib) == mid_128g + 18 * gib);
+   assert(hk_effective_available_memory(full_floor_128g, 0, 48 * gib, 64 * gib,
+                                        128 * gib) ==
+          full_floor_128g + 24 * gib);
+   assert(hk_system_memory_budget_allows(gib, full_floor_128g, 0, 48 * gib,
+                                         64 * gib, 128 * gib));
 
-   /* Overflow, underflow, total_ram == 0, and avail_ram > total_ram safety. */
-   assert(hk_effective_available_memory(512 * mib, 0, 6 * gib, 0) ==
-          512 * mib + 4 * gib);
-   assert(hk_effective_available_memory(10 * mib, 0, UINT64_MAX, 0) > gib);
-   assert(hk_effective_available_memory(hard_floor_16g, 0, UINT64_MAX, 0) ==
-          hard_floor_16g);
-   assert(hk_effective_available_memory(UINT64_MAX, 0, UINT64_MAX, 0) ==
-          UINT64_MAX);
-   assert(hk_effective_available_memory(UINT64_MAX - 10, 0, UINT64_MAX, 0) ==
-          UINT64_MAX);
-   assert(hk_effective_available_memory(64 * gib, 0, 16 * gib, 32 * gib) ==
-          64 * gib);
-   assert(hk_effective_available_memory(UINT64_MAX, 0, UINT64_MAX,
+   /* Unknown total_ram == 0 and tiny total_ram (< 128) fail closed with ZERO
+    * swap credit; also verify overflow, underflow, and avail > total. */
+   assert(hk_effective_available_memory(512 * mib, 0, 6 * gib, 6 * gib, 0) ==
+          512 * mib);
+   assert(hk_effective_available_memory(96 * mib, 0, UINT64_MAX, UINT64_MAX,
+                                        0) == 96 * mib);
+   assert(hk_effective_available_memory(64 * mib, 0, UINT64_MAX, UINT64_MAX,
+                                        0) == 64 * mib);
+   assert(!hk_system_memory_budget_allows(mib, 512 * mib, 0, 6 * gib, 6 * gib,
+                                          0));
+   assert(hk_effective_available_memory(32, 0, 64, 64, 64) == 32);
+   assert(hk_effective_available_memory(2, 0, 128, 128, 128) == 2 + 63);
+   assert(hk_effective_available_memory(1, 0, 128, 128, 128) == 1);
+   assert(hk_effective_available_memory(UINT64_MAX, 0, UINT64_MAX, UINT64_MAX,
+                                        0) == UINT64_MAX);
+   assert(hk_effective_available_memory(UINT64_MAX - 10, 0, UINT64_MAX,
+                                        UINT64_MAX, 0) == UINT64_MAX - 10);
+   assert(hk_effective_available_memory(64 * gib, 0, 16 * gib, 16 * gib,
+                                        32 * gib) == 64 * gib);
+   assert(hk_effective_available_memory(UINT64_MAX, 0, UINT64_MAX, UINT64_MAX,
                                         UINT64_MAX) == UINT64_MAX);
    assert(!hk_system_memory_budget_allows(UINT64_MAX, UINT64_MAX, 0, UINT64_MAX,
-                                          0));
+                                          UINT64_MAX, 0));
    assert(!hk_system_memory_budget_allows(UINT64_MAX, UINT64_MAX, 0, UINT64_MAX,
-                                          UINT64_MAX));
+                                          UINT64_MAX, UINT64_MAX));
 
-   /* Global monotonicity and continuity across [0, 32 MiB] (fine 256 KiB
-    * steps through hard_floor and full_floor) and [0, 16 GiB]: raising
-    * avail_ram or swap_free never reduces effective availability, and no
-    * single 256 KiB step drops or jumps discontinuously. */
+   /* Global monotonicity, continuity, and strict userspace <= kernel invariant
+    * across RAM tiers and evictable_anon levels (for matched evictable_anon =
+    * active+inactive - pinned; external processes' GEM_USERPTR pins remain
+    * enforced by the kernel ledger). */
+   const uint64_t ram_tiers[] = {
+      gib, ram_neo, 8 * gib, 16 * gib, 32 * gib, 128 * gib,
+   };
+   const uint64_t anon_levels[] = {
+      0, 100 * mib, 1024 * mib, 16 * gib,
+   };
+   for (unsigned t = 0; t < sizeof(ram_tiers) / sizeof(ram_tiers[0]); t++) {
+      const uint64_t ram = ram_tiers[t];
+      const uint64_t kfloor = (ram / 128) < (256 * mib) ? (ram / 128) : (256 * mib);
+      const uint64_t sweep_end = kfloor * 2 + 32 * mib;
+      for (unsigned ai = 0; ai < sizeof(anon_levels) / sizeof(anon_levels[0]);
+           ai++) {
+         const uint64_t anon = anon_levels[ai];
+         uint64_t prev = 0;
+         for (uint64_t a = 0; a <= sweep_end; a += mib) {
+            const uint64_t swap = 8 * gib;
+            const uint64_t eff =
+               hk_effective_available_memory(a, 256 * mib, swap, anon, ram);
+            const uint64_t kswap = swap < anon ? swap : anon;
+            const uint64_t k_eff = a + (a >= kfloor ? kswap / 2 : 0);
+            assert(eff >= prev);
+            assert(eff >= a);
+            assert(eff <= ram);
+            assert(eff <= k_eff);
+            prev = eff;
+         }
+      }
+      /* 1-byte boundary continuity/monotonicity around hard_floor and full_floor. */
+      const uint64_t edges[] = { kfloor, kfloor * 2 };
+      for (unsigned e = 0; e < 2; e++) {
+         if (edges[e] < 4)
+            continue;
+         uint64_t p = 0;
+         for (uint64_t a = edges[e] - 4; a <= edges[e] + 4; a++) {
+            const uint64_t eff = hk_effective_available_memory(
+               a, 256 * mib, 16 * gib, 16 * gib, ram);
+            assert(eff >= p);
+            p = eff;
+         }
+      }
+   }
+
+   /* Fine 256 KiB step continuity across Neo [0, 144 MiB] with 4813 MiB swap. */
    uint64_t prev = 0;
-   for (uint64_t a = 0; a <= 32 * mib; a += mib / 4) {
-      const uint64_t eff =
-         hk_effective_available_memory(a, 0, 2474 * mib, ram_8g);
+   for (uint64_t a = 0; a <= 144 * mib; a += mib / 4) {
+      const uint64_t eff = hk_effective_available_memory(
+         a, 0, 4813 * mib, 4813 * mib, ram_neo);
       assert(eff >= prev);
       assert(eff >= a);
-      assert(eff <= ram_8g);
+      assert(eff <= ram_neo);
       if (a > 0)
-         assert(eff - prev <= 80 * mib);
+         assert(eff - prev <= 32 * mib);
       prev = eff;
    }
    prev = 0;
    for (uint64_t a = 0; a <= 16 * gib; a += 256 * mib) {
       const uint64_t eff =
-         hk_effective_available_memory(a, 0, 16 * gib, 16 * gib);
+         hk_effective_available_memory(a, 0, 16 * gib, 16 * gib, 16 * gib);
       assert(eff >= prev);
       assert(eff >= a);
       assert(eff <= 16 * gib);
@@ -669,7 +958,15 @@ check_swap_memory_budget(void)
    prev = 0;
    for (uint64_t s = 0; s <= 32 * gib; s += 2 * gib) {
       const uint64_t eff =
-         hk_effective_available_memory(12 * mib, 0, s, 16 * gib);
+         hk_effective_available_memory(192 * mib, 0, s, 16 * gib, 16 * gib);
+      assert(eff >= prev);
+      assert(eff <= 16 * gib);
+      prev = eff;
+   }
+   prev = 0;
+   for (uint64_t anon = 0; anon <= 32 * gib; anon += 2 * gib) {
+      const uint64_t eff =
+         hk_effective_available_memory(192 * mib, 0, 16 * gib, anon, 16 * gib);
       assert(eff >= prev);
       assert(eff <= 16 * gib);
       prev = eff;
@@ -684,44 +981,66 @@ check_swap_physical_floor(void)
    const uint64_t mib = UINT64_C(1) << 20;
    const uint64_t total = 8192 * mib;
    const uint64_t reserve = hk_memory_reserve_for_total(total);
+   const uint64_t hard_floor = hk_memory_swap_hard_floor_for_total(total);
+   const uint64_t full_floor = hk_memory_swap_full_floor_for_total(total);
    const uint64_t swap = 2677 * mib;
-   const uint64_t credit = 2 * swap / 3;
+   const uint64_t anon = 4096 * mib;
+   const uint64_t credit = swap / 2;
 
-   /* While shmem BOs are pinned, MemAvailable can reach zero even with
-    * 68 MiB free. Keep full swap credit without adding MemFree to the base. */
-   for (uint64_t avail = 0; avail <= 4 * mib; avail += mib) {
-      const uint64_t effective =
-         hk_effective_available_memory(avail, 68 * mib, swap, total);
-      assert(effective == avail + credit);
-      assert(effective > reserve);
-      assert(hk_system_memory_budget_allows(effective - reserve, avail,
-                                            68 * mib, swap, total));
-      assert(!hk_system_memory_budget_allows(effective - reserve + 1, avail,
-                                             68 * mib, swap, total));
-      assert(hk_effective_available_memory(avail, 68 * mib, 0, total) == avail);
-      assert(hk_effective_available_memory(avail, 3 * mib, swap, total) ==
-             avail);
-      assert(hk_effective_available_memory(avail, 4 * mib, swap, total) ==
-             avail);
+   assert(hard_floor == 64 * mib);
+   assert(full_floor == 128 * mib);
+
+   /* Negative fixture: pinned shmem BOs can leave MemFree elevated (e.g.
+    * 68-256 MiB) while MemAvailable drops to or below hard_floor (64 MiB).
+    * Because drm/aurora withholds swap_credit whenever si_mem_available() <
+    * RAM/128, userspace MUST NOT let MemFree override MemAvailable below
+    * hard_floor. */
+   for (uint64_t avail = 0; avail <= hard_floor; avail += 8 * mib) {
+      assert(hk_effective_available_memory(avail, 68 * mib, swap, anon,
+                                           total) == avail);
+      assert(hk_effective_available_memory(avail, 256 * mib, swap, anon,
+                                           total) == avail);
+      assert(hk_effective_available_memory(avail, 256 * mib, UINT64_MAX,
+                                           UINT64_MAX, total) == avail);
+      assert(!hk_system_memory_budget_allows(mib, avail, 256 * mib, swap, anon,
+                                             total));
    }
 
-   /* Midway through the taper, one quarter of the credit is withheld. */
-   assert(hk_effective_available_memory(0, 10 * mib, swap, total) ==
-          credit - credit / 4);
-   assert(hk_effective_available_memory(0, 16 * mib, swap, total) == credit);
-   assert(hk_effective_available_memory(0, 68 * mib, UINT64_MAX, total) ==
-          2 * total / 3);
+   /* Above hard_floor, taper depends strictly on MemAvailable: midpoint
+    * (96 MiB) withholds 1/4 of credit; full_floor (128 MiB) restores full 50%
+    * credit and admits allocations cleanly (recovery / forward progress). */
+   assert(hk_effective_available_memory(96 * mib, 0, swap, anon, total) ==
+          96 * mib + credit - credit / 4);
+   assert(hk_effective_available_memory(96 * mib, 256 * mib, swap, anon,
+                                        total) ==
+          96 * mib + credit - credit / 4);
+   const uint64_t eff_full =
+      hk_effective_available_memory(full_floor, 0, swap, anon, total);
+   assert(eff_full == full_floor + credit);
+   assert(eff_full > reserve);
+   assert(hk_system_memory_budget_allows(eff_full - reserve, full_floor, 0,
+                                         swap, anon, total));
+   assert(!hk_system_memory_budget_allows(eff_full - reserve + 1, full_floor,
+                                          0, swap, anon, total));
 
-   /* Increase each counter independently, crossing both floors, the point
-    * where the larger RAM counter changes, and the occupied-RAM cap. */
-   const uint64_t step = 512 * mib;
-   for (uint64_t a = 0; a <= 16 * mib; a += mib) {
-      for (uint64_t f = 0; f <= 16 * mib; f += mib) {
+   /* Monotonicity across avail_ram, free_ram, swap_free, and evictable_anon
+    * through both floors and the occupied-RAM cap. */
+   const uint64_t step = 1024 * mib;
+   for (uint64_t a = 0; a <= full_floor + 16 * mib; a += 16 * mib) {
+      for (uint64_t f = 0; f <= full_floor + 16 * mib; f += 64 * mib) {
          for (uint64_t s = 0; s <= total; s += step) {
-            const uint64_t eff = hk_effective_available_memory(a, f, s, total);
-            assert(hk_effective_available_memory(a + mib, f, s, total) >= eff);
-            assert(hk_effective_available_memory(a, f + mib, s, total) >= eff);
-            assert(hk_effective_available_memory(a, f, s + step, total) >= eff);
+            for (uint64_t e = 0; e <= total; e += step) {
+               const uint64_t eff =
+                  hk_effective_available_memory(a, f, s, e, total);
+               assert(hk_effective_available_memory(a + 16 * mib, f, s, e,
+                                                    total) >= eff);
+               assert(hk_effective_available_memory(a, f + 64 * mib, s, e,
+                                                    total) >= eff);
+               assert(hk_effective_available_memory(a, f, s + step, e,
+                                                    total) >= eff);
+               assert(hk_effective_available_memory(a, f, s, e + step,
+                                                    total) >= eff);
+            }
          }
       }
    }
@@ -1011,6 +1330,7 @@ main(int argc, char **argv)
    assert(check_counter_truncation() == 0);
    assert(check_mountinfo_separator() == 0);
    assert(check_cgroup_hierarchy_cache() == 0);
+   assert(check_evictable_anon_memory() == 0);
    assert(check_swap_memory_budget() == 0);
    check_swap_physical_floor();
    assert(check_dynamic_swap_daemon() == 0);

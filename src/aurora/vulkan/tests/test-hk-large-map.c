@@ -63,6 +63,7 @@ __typeof__(agx_bo_bind) __real_agx_bo_bind;
 __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
+__typeof__(hk_get_evictable_anon_memory) __wrap_hk_get_evictable_anon_memory;
 __typeof__(hk_get_free_memory) __wrap_hk_get_free_memory;
 
 static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
@@ -79,6 +80,17 @@ bool
 __wrap_os_get_total_physical_memory(uint64_t *size)
 {
    *size = fake_total;
+   return true;
+}
+
+bool
+__wrap_hk_get_evictable_anon_memory(const char *proc_meminfo,
+                                    const char *proc_status,
+                                    uint64_t *evictable_anon)
+{
+   (void)proc_meminfo;
+   (void)proc_status;
+   *evictable_anon = 0;
    return true;
 }
 

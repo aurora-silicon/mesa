@@ -2073,6 +2073,7 @@ if with_tests
       '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=agx_bo_bind',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
+      '-Wl,--wrap=hk_get_evictable_anon_memory',
       '-Wl,--wrap=hk_get_free_memory']),
     suite : ['asahi'])
   hk_memory_types_env = environment()
@@ -2099,6 +2100,7 @@ if with_tests
       '-Wl,--wrap=agx_bo_export', '-Wl,--wrap=agx_bo_import',
       '-Wl,--wrap=agx_bo_import_host_ptr',
       '-Wl,--wrap=hk_get_cgroup_memory_available',
+      '-Wl,--wrap=hk_get_evictable_anon_memory',
       '-Wl,--wrap=hk_get_free_memory', '-Wl,--wrap=__vk_errorf',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
@@ -4574,6 +4576,7 @@ if with_tests
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
       '-Wl,--wrap=hk_get_cgroup_memory_available',
+      '-Wl,--wrap=hk_get_evictable_anon_memory',
       '-Wl,--wrap=hk_get_free_memory',
       '-Wl,--wrap=hk_get_total_swap_memory',
       '-Wl,--wrap=hk_dynamic_swap_daemon_active']),

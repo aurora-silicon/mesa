@@ -26,6 +26,7 @@ __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
+__typeof__(hk_get_evictable_anon_memory) __wrap_hk_get_evictable_anon_memory;
 __typeof__(hk_get_free_memory) __wrap_hk_get_free_memory;
 __typeof__(hk_get_total_swap_memory) __wrap_hk_get_total_swap_memory;
 __typeof__(hk_dynamic_swap_daemon_active) __wrap_hk_dynamic_swap_daemon_active;
@@ -42,6 +43,8 @@ static uint64_t fake_total_ram_B = MIB(63742);
 static uint64_t fake_avail_ram_B = MIB(48000);
 static uint64_t fake_swap_total_B;
 static uint64_t fake_swap_free_B;
+static uint64_t fake_evictable_anon_B;
+static bool fake_evictable_anon_ok = true;
 static bool fake_swap_total_ok = true;
 static bool fake_dynamic_pager_active;
 static unsigned dynamic_pager_probes;
@@ -75,6 +78,19 @@ __wrap_os_get_available_system_memory(uint64_t *size)
    if (!fake_meminfo_ok)
       return false;
    *size = fake_avail_ram_B;
+   return true;
+}
+
+bool
+__wrap_hk_get_evictable_anon_memory(const char *proc_meminfo,
+                                    const char *proc_status,
+                                    uint64_t *evictable_anon)
+{
+   (void)proc_meminfo;
+   (void)proc_status;
+   if (!fake_evictable_anon_ok)
+      return false;
+   *evictable_anon = fake_evictable_anon_B;
    return true;
 }
 
@@ -838,11 +854,13 @@ test_swap_uma_budget(void)
    assert(heap->size == heap->capacity);
 
    /* With 8 GiB used and MemAvailable = 512 MiB (< 1 GiB reserve), swapless
-    * budget drops below usage, while 6 GiB free swap/zram provides 2/3 credit
-    * (512 MiB + 4 GiB - 1 GiB = 3.5 GiB -> 90%). */
+    * budget drops below usage, while 6 GiB free swap/zram with 8 GiB evictable
+    * anon provides 50% credit (512 MiB + 3 GiB - 1 GiB = 2.5 GiB -> 90%). */
    usage.used[0] = GIB(8);
    fake_avail_ram_B = MIB(512);
    fake_swap_free_B = 0;
+   fake_evictable_anon_B = GIB(8);
+   fake_evictable_anon_ok = true;
    VkPhysicalDeviceMemoryBudgetPropertiesEXT b = query_budget(&pdev);
    assert(b.heapUsage[0] == GIB(8));
    assert(b.heapBudget[0] == GIB(8) - MIB(512));
@@ -850,15 +868,15 @@ test_swap_uma_budget(void)
    fake_swap_free_B = GIB(6);
    b = query_budget(&pdev);
    const uint64_t expected_headroom =
-      vk_physical_device_heap_budget(GIB(3) + MIB(512), 0.9f, heap->size, 0);
+      vk_physical_device_heap_budget(GIB(2) + MIB(512), 0.9f, heap->size, 0);
    assert(b.heapBudget[0] == GIB(8) + expected_headroom);
 
-   /* Physical RAM pressure (avail_ram / 2 <= reserve) must NOT reuse a cached
-    * budget sample within the 500 us window even when swap credit is large.
-    * At 64 MiB, full swap credit applies; at 12 MiB (inside the 4-16 MiB
-    * smooth taper), swap credit tightens smoothly without collapsing budget
-    * below usage; at or below the 4 MiB hard floor, swap credit is withheld
-    * immediately. */
+   /* Physical RAM pressure (avail_ram < reserve + reserve / 4) must NOT reuse
+    * a cached budget sample within the TTL even when swap credit is large.
+    * On 16 GiB RAM (hard_floor = 128 MiB, full_floor = 256 MiB): at 256 MiB,
+    * full 50% swap credit applies; at 192 MiB (taper midpoint), swap credit
+    * tightens smoothly without collapsing budget below usage; at or below the
+    * 128 MiB kernel-aligned hard floor, swap credit is withheld immediately. */
    unsigned reads_before = mem_reads;
    VkPhysicalDeviceMemoryBudgetPropertiesEXT live = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
@@ -867,37 +885,38 @@ test_swap_uma_budget(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
       .pNext = &live,
    };
-   sample_time += 1000; /* Well within 500 us TTL. */
-   fake_avail_ram_B = MIB(64);
+   sample_time += 1000; /* Well within TTL. */
+   fake_avail_ram_B = MIB(256);
    hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
                                          &props);
    assert(mem_reads == reads_before + 1);
    assert(live.heapBudget[0] > live.heapUsage[0]);
-   const uint64_t budget_64m = live.heapBudget[0];
+   const uint64_t budget_256m = live.heapBudget[0];
 
    sample_time += 1000;
-   fake_avail_ram_B = MIB(12);
+   fake_avail_ram_B = MIB(192);
    hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
                                          &props);
    assert(mem_reads == reads_before + 2);
    assert(live.heapBudget[0] > live.heapUsage[0]);
-   assert(live.heapBudget[0] < budget_64m);
+   assert(live.heapBudget[0] < budget_256m);
 
    sample_time += 1000;
-   fake_avail_ram_B = MIB(4);
+   fake_avail_ram_B = MIB(128);
    hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
                                          &props);
    assert(mem_reads == reads_before + 3);
    assert(live.heapBudget[0] < live.heapUsage[0]);
 
    sample_time += 1000;
-   fake_avail_ram_B = MIB(4) - 1;
+   fake_avail_ram_B = MIB(128) - 1;
    hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
                                          &props);
    assert(mem_reads == reads_before + 4);
    assert(live.heapBudget[0] < live.heapUsage[0]);
 
    fake_swap_free_B = 0;
+   fake_evictable_anon_B = 0;
    simple_mtx_destroy(&pdev.budget_sample.lock);
    vk_object_base_finish(&pdev.vk.base);
    vk_object_base_finish(&instance.vk.base);
@@ -951,7 +970,7 @@ test_dynamic_swap_heap_sizing(void)
    assert(heap->size == MIB(6304));
 
    /* Before aurora-pagerd activates a swapfile (SwapFree == 0), budget still
-    * strictly enforces the 1 GiB physical RAM reserve (no phantom credit). */
+    * strictly enforces the 1 GiB physical RAM reserve (zero swap credit). */
    usage.used[0] = MIB(3840);
    fake_avail_ram_B = MIB(512);
    fake_swap_free_B = 0;
@@ -959,17 +978,45 @@ test_dynamic_swap_heap_sizing(void)
    assert(b.heapUsage[0] == MIB(3840));
    assert(b.heapBudget[0] == MIB(3840) - MIB(512));
 
-   /* Once aurora-pagerd grows swapfiles (~2474 MiB free swap) and MemAvailable
-    * briefly dips to 12 MiB during a BLAS burst, budget smoothly tightens
-    * above heapUsage instead of collapsing to 2828 MiB or getting pinned at
-    * the old 3735 MiB swapless ceiling. */
+   /* Once aurora-pagerd grows swapfiles (~2474 MiB free swap) with abundant
+    * evictable anon (3000 MiB) and MemAvailable = 120 MiB (above Neo's
+    * ~116.72 MiB full floor), 50% swap credit (1237 MiB) keeps budget above
+    * heapUsage instead of collapsing or getting pinned at the old 3735 MiB
+    * swapless ceiling. */
    fake_swap_total_B = MIB(6348);
    fake_swap_free_B = MIB(2474);
-   fake_avail_ram_B = MIB(12);
+   fake_evictable_anon_B = MIB(3000);
+   fake_evictable_anon_ok = true;
+   fake_avail_ram_B = MIB(120);
    b = query_budget(&pdev);
    assert(b.heapUsage[0] == MIB(3840));
-   assert(b.heapBudget[0] > MIB(4200) && b.heapBudget[0] < MIB(4300));
+   assert(b.heapBudget[0] > MIB(4100) && b.heapBudget[0] < MIB(4200));
    assert(b.heapBudget[0] <= heap->size);
+
+   /* If anonymous pages are mostly self-pinned (e.g. 600 MiB anon - 500 MiB
+    * self VmPin = 100 MiB evictable_anon), credit drops to 50 MiB (120 + 50 <
+    * 1024 MiB reserve) so budget reports over-budget under this heuristic. */
+   fake_evictable_anon_B = MIB(100);
+   b = query_budget(&pdev);
+   assert(b.heapBudget[0] < b.heapUsage[0]);
+   assert(b.heapBudget[0] == MIB(3840) - (GIB(1) - MIB(170)));
+
+   /* Below Neo's kernel-aligned hard physical floor (~58.36 MiB), e.g. at
+    * 12 MiB MemAvailable, withhold all swap credit even with 3000 MiB
+    * evictable anon and 2474 MiB free swap. */
+   fake_evictable_anon_B = MIB(3000);
+   fake_avail_ram_B = MIB(12);
+   b = query_budget(&pdev);
+   assert(b.heapBudget[0] < b.heapUsage[0]);
+   assert(b.heapBudget[0] == MIB(3840) - (GIB(1) - MIB(12)));
+
+   /* Unreadable evictable-anon procfs fails closed with zero swap credit. */
+   fake_avail_ram_B = MIB(120);
+   fake_evictable_anon_ok = false;
+   b = query_budget(&pdev);
+   assert(b.heapBudget[0] == MIB(3840) - (GIB(1) - MIB(120)));
+   fake_evictable_anon_ok = true;
+   fake_evictable_anon_B = 0;
 
    /* 3. Static swap / zram (SwapTotal > 0): never probes dynamic pager. */
    fake_dynamic_pager_active = false;

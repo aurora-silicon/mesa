@@ -432,6 +432,152 @@ hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
 #endif
 }
 
+/* Parse a Linux procfs "<Key>: <decimal> kB" line (guaranteed NUL-free).
+ * Returns 1 if the line matched `prefix` and parsed cleanly into `*bytes_out`,
+ * 0 if the line did not start with `prefix`, and -1 on malformed syntax or
+ * byte-conversion overflow. */
+static int
+parse_proc_kb_field(const char *line, size_t nread, const char *prefix,
+                    uint64_t *bytes_out)
+{
+   const size_t prefix_len = strlen(prefix);
+   if (nread < prefix_len || memcmp(line, prefix, prefix_len) != 0)
+      return 0;
+
+   const char *p = line + prefix_len;
+   const char *end_line = line + nread;
+   while (p < end_line && (*p == ' ' || *p == '\t'))
+      p++;
+   if (p >= end_line || *p < '0' || *p > '9')
+      return -1;
+
+   errno = 0;
+   char *end = NULL;
+   unsigned long long kb = strtoull(p, &end, 10);
+   if (errno || end == p || kb > UINT64_MAX >> 10)
+      return -1;
+
+   p = end;
+   if (p >= end_line || (*p != ' ' && *p != '\t'))
+      return -1;
+   while (p < end_line && (*p == ' ' || *p == '\t'))
+      p++;
+   if ((size_t)(end_line - p) < 2 || p[0] != 'k' || p[1] != 'B')
+      return -1;
+   p += 2;
+   while (p < end_line && (*p == ' ' || *p == '\t'))
+      p++;
+   if (p < end_line && *p == '\n')
+      p++;
+   if (p != end_line)
+      return -1;
+
+   *bytes_out = (uint64_t)kb << 10;
+   return 1;
+}
+
+bool
+hk_get_evictable_anon_memory(const char *proc_meminfo,
+                             const char *proc_status,
+                             uint64_t *evictable_anon)
+{
+   if (!proc_meminfo || !evictable_anon)
+      return false;
+
+   FILE *file = fopen(proc_meminfo, "re");
+   if (!file)
+      return false;
+
+   bool have_active = false;
+   bool have_inactive = false;
+   bool ok = true;
+   uint64_t active_anon = 0;
+   uint64_t inactive_anon = 0;
+   char *line = NULL;
+   size_t capacity = 0;
+   ssize_t nread;
+
+   while ((nread = getline(&line, &capacity, file)) >= 0) {
+      if (memchr(line, '\0', (size_t)nread) != NULL) {
+         ok = false;
+         break;
+      }
+
+      uint64_t val = 0;
+      int rc = parse_proc_kb_field(line, (size_t)nread, "Active(anon):", &val);
+      if (rc < 0 || (rc > 0 && have_active)) {
+         ok = false;
+         break;
+      }
+      if (rc > 0) {
+         active_anon = val;
+         have_active = true;
+         continue;
+      }
+
+      rc = parse_proc_kb_field(line, (size_t)nread, "Inactive(anon):", &val);
+      if (rc < 0 || (rc > 0 && have_inactive)) {
+         ok = false;
+         break;
+      }
+      if (rc > 0) {
+         inactive_anon = val;
+         have_inactive = true;
+      }
+   }
+   if (ferror(file))
+      ok = false;
+   fclose(file);
+
+   if (!ok || !have_active || !have_inactive ||
+       active_anon > UINT64_MAX - inactive_anon) {
+      free(line);
+      return false;
+   }
+
+   const uint64_t total_anon = active_anon + inactive_anon;
+   uint64_t vm_pin = 0;
+
+   if (proc_status) {
+      file = fopen(proc_status, "re");
+      if (!file) {
+         free(line);
+         return false;
+      }
+
+      bool have_vmpin = false;
+      while ((nread = getline(&line, &capacity, file)) >= 0) {
+         if (memchr(line, '\0', (size_t)nread) != NULL) {
+            ok = false;
+            break;
+         }
+
+         uint64_t val = 0;
+         int rc = parse_proc_kb_field(line, (size_t)nread, "VmPin:", &val);
+         if (rc < 0 || (rc > 0 && have_vmpin)) {
+            ok = false;
+            break;
+         }
+         if (rc > 0) {
+            vm_pin = val;
+            have_vmpin = true;
+         }
+      }
+      if (ferror(file))
+         ok = false;
+      fclose(file);
+
+      if (!ok || !have_vmpin) {
+         free(line);
+         return false;
+      }
+   }
+
+   free(line);
+   *evictable_anon = total_anon > vm_pin ? total_anon - vm_pin : 0;
+   return true;
+}
+
 #ifdef __linux__
 static bool
 proc_net_unix_has_listener(const char *proc_net_unix, const char *socket_path)
@@ -562,10 +708,18 @@ hk_memory_reserve_for_total(uint64_t total_ram)
    return pct > HK_MEMORY_RESERVE_MIN ? pct : HK_MEMORY_RESERVE_MIN;
 }
 
-static uint64_t
-two_thirds_u64(uint64_t x)
+uint64_t
+hk_memory_swap_hard_floor_for_total(uint64_t total_ram)
 {
-   return (x / 3) * 2 + ((x % 3) * 2) / 3;
+   const uint64_t floor = total_ram / HK_MEMORY_SWAP_FLOOR_RAM_DIV;
+   return MIN2(floor, HK_MEMORY_SWAP_FLOOR_MAX);
+}
+
+uint64_t
+hk_memory_swap_full_floor_for_total(uint64_t total_ram)
+{
+   return hk_memory_swap_hard_floor_for_total(total_ram) *
+          HK_MEMORY_SWAP_TAPER_MULT;
 }
 
 /* Compute floor(a * b / d) without 64-bit overflow for 0 <= b <= d, d > 0. */
@@ -604,33 +758,35 @@ mul_div_u64(uint64_t a, uint64_t b, uint64_t d)
 
 uint64_t
 hk_effective_available_memory(uint64_t avail_ram, uint64_t free_ram,
-                              uint64_t swap_free, uint64_t total_ram)
+                              uint64_t swap_free, uint64_t evictable_anon,
+                              uint64_t total_ram)
 {
-   const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
-   const uint64_t full_floor = reserve / HK_MEMORY_PHYSICAL_FLOOR_DIV;
-   const uint64_t hard_floor = reserve / HK_MEMORY_PHYSICAL_HARD_FLOOR_DIV;
+   /* drm/aurora's Ledger::swap_credit() gates strictly on si_mem_available()
+    * (MemAvailable < min(RAM / 128, 256 MiB) -> 0 credit) and ignores MemFree.
+    * Letting MemFree override a low MemAvailable diverges from the kernel's
+    * physical floor check. When total_ram is unknown (0) or too small to
+    * establish a non-zero physical floor, fail closed with zero swap credit.
+    * This remains a single-client userspace heuristic; multi-client DMA pins
+    * and shared ledger limits are enforced authoritatively by the kernel. */
+   (void)free_ram;
 
-   /* When pinned shmem BOs leave little reclaimable memory, subtracting
-    * kernel reserves can drive MemAvailable to zero despite free pages.
-    * Use MemFree only for the taper so we never budget those reserves. */
-   const uint64_t phys_floor_ram = MAX2(avail_ram, free_ram);
-   if (swap_free == 0 || phys_floor_ram <= hard_floor)
+   const uint64_t hard_floor = hk_memory_swap_hard_floor_for_total(total_ram);
+   const uint64_t full_floor = hk_memory_swap_full_floor_for_total(total_ram);
+
+   if (total_ram == 0 || hard_floor == 0 || swap_free == 0 ||
+       evictable_anon == 0 || avail_ram <= hard_floor)
       return avail_ram;
 
-   uint64_t swap_credit = two_thirds_u64(swap_free);
-   if (total_ram > 0) {
-      const uint64_t occupied =
-         total_ram > avail_ram ? total_ram - avail_ram : 0;
-      const uint64_t max_credit = two_thirds_u64(occupied);
-      if (swap_credit > max_credit)
-         swap_credit = max_credit;
-   }
+   const uint64_t occupied =
+      total_ram > avail_ram ? total_ram - avail_ram : 0;
+   const uint64_t swappable = MIN2(MIN2(swap_free, evictable_anon), occupied);
+   uint64_t swap_credit = swappable / HK_MEMORY_SWAP_CREDIT_DIV;
 
-   if (phys_floor_ram < full_floor) {
+   if (avail_ram < full_floor && full_floor > hard_floor) {
       /* Withhold (rem / span)^2 of the credit. Two mul_div_u64() steps
        * keep the taper monotonic without overflowing. */
       const uint64_t span = full_floor - hard_floor;
-      const uint64_t rem = full_floor - phys_floor_ram;
+      const uint64_t rem = full_floor - avail_ram;
       const uint64_t withheld =
          mul_div_u64(mul_div_u64(swap_credit, rem, span), rem, span);
       swap_credit -= withheld;
@@ -643,13 +799,13 @@ hk_effective_available_memory(uint64_t avail_ram, uint64_t free_ram,
 bool
 hk_system_memory_budget_allows(uint64_t alloc_size, uint64_t avail_ram,
                                uint64_t free_ram, uint64_t swap_free,
-                               uint64_t total_ram)
+                               uint64_t evictable_anon, uint64_t total_ram)
 {
    if (alloc_size < HK_MEMORY_CHECK_MIN)
       return true;
 
    const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
-   const uint64_t effective =
-      hk_effective_available_memory(avail_ram, free_ram, swap_free, total_ram);
+   const uint64_t effective = hk_effective_available_memory(
+      avail_ram, free_ram, swap_free, evictable_anon, total_ram);
    return effective >= reserve && alloc_size <= effective - reserve;
 }

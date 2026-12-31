@@ -49,10 +49,12 @@
  * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
  * anonymous pages that kswapd has not yet reclaimed under default
  * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
- * with conservative SwapFree credit (capped at two-thirds for zram/wkdm
- * compression, tapered smoothly between reserve / 64 and reserve / 256, and
- * withheld completely at or below reserve / 256) so allocations are not
- * rejected prematurely while swap remains unused.
+ * using a single-client SwapFree credit heuristic (at most 50% of
+ * min(SwapFree, evictable_anon, occupied_ram), tapered between 2 * hard_floor
+ * and hard_floor = min(RAM / 128, 256 MiB), and withheld at or below
+ * hard_floor) so allocations are not rejected prematurely while swap remains
+ * unused; cross-client pins and hard admission limits remain enforced by the
+ * kernel GEM ledger.
  */
 #define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)
 
@@ -107,13 +109,22 @@ hk_system_memory_fits(uint64_t size)
    }
 
    const bool ram_fits =
-      hk_system_memory_budget_allows(size, available, 0, 0, total_ram);
+      hk_system_memory_budget_allows(size, available, 0, 0, 0, total_ram);
    bool fits = ram_fits;
    if (!ram_fits) {
       uint64_t free_ram, swap_free;
-      if (hk_get_free_memory(&free_ram, &swap_free) && swap_free > 0)
-         fits = hk_system_memory_budget_allows(size, available, free_ram,
-                                               swap_free, total_ram);
+      if (hk_get_free_memory(&free_ram, &swap_free) && swap_free > 0 &&
+          total_ram > 0 && available < total_ram &&
+          available > hk_memory_swap_hard_floor_for_total(total_ram)) {
+         uint64_t evictable_anon = 0;
+         if (hk_get_evictable_anon_memory("/proc/meminfo", "/proc/self/status",
+                                          &evictable_anon) &&
+             evictable_anon > 0) {
+            fits = hk_system_memory_budget_allows(size, available, free_ram,
+                                                  swap_free, evictable_anon,
+                                                  total_ram);
+         }
+      }
    }
 
    simple_mtx_lock(&hk_meminfo_cache_lock);
