@@ -25629,6 +25629,8 @@ struct agx_pack_gate {
    unsigned cur_fills;
    unsigned cur_scratch;
    unsigned max_gprs;
+   /* Return whether the schedule passes the gate, without packing a binary. */
+   bool probe_only;
    bool require_zero_spills;
    bool require_no_more_spills;
    bool require_no_more_total_spills;
@@ -27594,6 +27596,12 @@ after_schedule:
       binary->size = initial_binary_size;
       ralloc_free(ctx);
       return false;
+   }
+
+   if (pack_gate && pack_gate->probe_only) {
+      binary->size = initial_binary_size;
+      ralloc_free(ctx);
+      return true;
    }
 
    /* Upload constants before the binary instead after to reduce the chance they
@@ -35140,16 +35148,63 @@ agx_rt_budget_hopeless(const struct agx_shader_info *info)
           info->ra_spill_ops >= AGX_RT_HOPELESS_SPILL_OPS;
 }
 
+/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
+ * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
+ * shaders with returned atomics remain eligible for occupancy retries. */
+static unsigned
+agx_effective_scratch_B(const struct agx_shader_info *info)
+{
+   return MAX2(info->stats.scratch, info->scratch_size);
+}
+
 static bool
-agx_compile_function_with_rt_budget_retries(
-   nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
-   struct util_dynarray *binary, struct agx_shader_info *out,
-   unsigned *offset_out, bool opt_select_shifted_half,
-   bool *did_select_shifted_half, unsigned hoist_window,
-   unsigned *hoist_max_dist_out, bool retry_rt_budgets, unsigned budget,
+agx_orig_beats_hoist_before_loops(const struct agx_shader_info *hoisted,
+                                  const struct agx_shader_info *orig)
+{
+   if (!orig->nr_gprs)
+      return false;
+
+   const unsigned hoisted_threads =
+      agx_occupancy_for_register_count(hoisted->nr_gprs).max_threads;
+   const unsigned orig_threads =
+      agx_occupancy_for_register_count(orig->nr_gprs).max_threads;
+   const unsigned hoisted_spills = agx_spill_ops(&hoisted->stats);
+   const unsigned orig_spills = agx_spill_ops(&orig->stats);
+   const unsigned hoisted_scratch = agx_effective_scratch_B(hoisted);
+   const unsigned orig_scratch = agx_effective_scratch_B(orig);
+   const bool orig_spilling = orig_spills != 0 || orig_scratch != 0;
+
+   if (!orig_spilling)
+      return orig_threads >= hoisted_threads;
+   if (orig_threads > hoisted_threads && orig_spills <= hoisted_spills &&
+       orig_scratch <= hoisted_scratch)
+      return true;
+   if (orig_threads < hoisted_threads)
+      return false;
+   if (orig_spills < hoisted_spills && orig_scratch <= hoisted_scratch)
+      return true;
+   if (orig_scratch < hoisted_scratch && orig_spills <= hoisted_spills)
+      return true;
+   return orig_spills == hoisted_spills &&
+          orig_scratch == hoisted_scratch &&
+          orig->stats.cf_drains < hoisted->stats.cf_drains &&
+          orig->stats.loop_cf_drains <= hoisted->stats.loop_cf_drains;
+}
+
+static bool
+agx_compile_initial_variant(
+   nir_shader **nir_inout, nir_function_impl **impl_inout, nir_shader *hoisted,
+   struct agx_shader_key *key, struct util_dynarray *binary,
+   struct agx_shader_info *out, unsigned *offset_out,
+   bool opt_select_shifted_half, bool *did_select_shifted_half,
+   unsigned hoist_window, unsigned *hoist_max_dist_out,
+   bool retry_rt_budgets, unsigned budget,
    unsigned *selected_budget_out, struct agx_compile_attempt *attempt,
    struct agx_pre_ilp_snapshot *snap)
 {
+   nir_shader *nir = hoisted ? hoisted : *nir_inout;
+   nir_function_impl *impl =
+      hoisted ? nir_shader_get_entrypoint(hoisted) : *impl_inout;
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const unsigned prefix = binary->size;
@@ -35166,16 +35221,97 @@ agx_compile_function_with_rt_budget_retries(
       if (tiers[i] > budget && tiers[i] <= max_regs)
          top_tier = tiers[i];
    }
-   if (retry_rt_budgets && top_tier &&
-       agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS)) {
-      const bool initial_shifted =
-         did_select_shifted_half ? *did_select_shifted_half : false;
-      const bool ok = agx_compile_function_nir_ex(
-         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
-         top_tier, opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
-         hoist_max_dist_out, attempt, snap, NULL);
-      if (ok && agx_rt_budget_hopeless(out) &&
+
+   const bool probe_top = retry_rt_budgets && top_tier &&
+                          agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS);
+   const unsigned first_budget = probe_top ? top_tier : budget;
+   const bool initial_shifted =
+      did_select_shifted_half ? *did_select_shifted_half : false;
+   bool compiled = agx_compile_function_nir_ex(
+      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+      first_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
+      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0, hoist_max_dist_out,
+      attempt, snap, NULL);
+
+   bool try_original =
+      hoisted && (!compiled ||
+                  (out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+                   (agx_spill_ops(&out->stats) || agx_effective_scratch_B(out))));
+
+   /* Moving loads earlier can cause spills even when moving the post-loop
+    * reduction before the loop saves registers. If the same schedule fits
+    * without load hoisting, keep the loop hoist and let the usual retries
+    * choose the load window. The probe reuses the schedule and needs no
+    * binary of its own. */
+   if (try_original && compiled &&
+       agx_needs_unhoisted_trial(hoist_window, compiled, *hoist_max_dist_out) &&
+       !agx_compile_should_abort()) {
+      struct util_dynarray trial = {0};
+      char refusal[AGX_REFUSAL_SIZE];
+      if (agx_begin_trial(&trial, binary, prefix, refusal)) {
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         struct agx_pack_gate gate = {
+            .probe_only = true,
+            .require_zero_spills = true,
+         };
+         unsigned offset = 0;
+         try_original = !agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, first_budget, opt_select_shifted_half,
+            NULL, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0,
+            NULL, NULL, snap, &gate);
+         agx_drop_trial(&trial, refusal);
+      }
+   }
+
+   /* Compare at the same initial budget. Only the winner gets the remaining
+    * retries, with its own cached schedules even if both allocations failed. */
+   if (try_original && !agx_compile_should_abort()) {
+      struct util_dynarray trial = {0};
+      char refusal[AGX_REFUSAL_SIZE];
+      if (agx_begin_trial(&trial, binary, prefix, refusal)) {
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         struct agx_pre_ilp_snapshot trial_snap = {.keep_schedules = true};
+         struct agx_compile_attempt retry;
+         unsigned offset = 0, dist = 0;
+         bool shifted = initial_shifted;
+         bool ok = agx_compile_function_nir_ex(
+            *nir_inout, *impl_inout, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, first_budget, opt_select_shifted_half,
+            &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
+            0, 0, 0, 0, &dist, &retry, &trial_snap, NULL);
+         if (!compiled ||
+             (ok && agx_orig_beats_hoist_before_loops(out, &info))) {
+            util_dynarray_fini(binary);
+            ralloc_free(snap->ctx);
+            nir = *nir_inout;
+            impl = *impl_inout;
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            *hoist_max_dist_out = dist;
+            *attempt = retry;
+            *snap = trial_snap;
+            compiled = ok;
+         } else {
+            ralloc_free(trial_snap.ctx);
+            agx_drop_trial(&trial, refusal);
+         }
+      }
+   }
+   *nir_inout = nir;
+   *impl_inout = impl;
+
+   if (agx_compile_was_aborted())
+      return false;
+
+   if (probe_top) {
+      if (compiled && agx_rt_budget_hopeless(out) &&
           (attempt->ra_file_alignment == 0 ||
            top_tier % attempt->ra_file_alignment == 0)) {
          if (selected_budget_out)
@@ -35187,13 +35323,13 @@ agx_compile_function_with_rt_budget_retries(
       *key = initial_key;
       if (did_select_shifted_half)
          *did_select_shifted_half = initial_shifted;
+      compiled = agx_compile_function_nir_ex(
+         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+         budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
+         hoist_max_dist_out, attempt, snap, NULL);
    }
 
-   bool compiled = agx_compile_function_nir_ex(
-      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
-      budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0, hoist_max_dist_out,
-      attempt, snap, NULL);
    unsigned ra_file_align = attempt->ra_file_alignment;
    unsigned selected_budget = budget;
 
@@ -35250,15 +35386,6 @@ agx_compile_function_with_rt_budget_retries(
    if (selected_budget_out)
       *selected_budget_out = selected_budget;
    return compiled;
-}
-
-/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
- * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
- * shaders with returned atomics remain eligible for occupancy retries. */
-static unsigned
-agx_effective_scratch_B(const struct agx_shader_info *info)
-{
-   return MAX2(info->stats.scratch, info->scratch_size);
 }
 
 bool
@@ -37314,47 +37441,13 @@ agx2_occupancy_remat_better(const struct agx_shader_info *base,
 #define AGX_MAX_CLEAN_FS_TRIAL_INSTRS 24576
 
 static bool
-agx_orig_beats_hoist_before_loops(const struct agx_shader_info *hoisted,
-                                  const struct agx_shader_info *orig)
-{
-   if (!orig->nr_gprs)
-      return false;
-
-   const unsigned hoisted_threads =
-      agx_occupancy_for_register_count(hoisted->nr_gprs).max_threads;
-   const unsigned orig_threads =
-      agx_occupancy_for_register_count(orig->nr_gprs).max_threads;
-   const unsigned hoisted_spills = agx_spill_ops(&hoisted->stats);
-   const unsigned orig_spills = agx_spill_ops(&orig->stats);
-   const unsigned hoisted_scratch = agx_effective_scratch_B(hoisted);
-   const unsigned orig_scratch = agx_effective_scratch_B(orig);
-   const bool orig_spilling = orig_spills != 0 || orig_scratch != 0;
-
-   if (!orig_spilling)
-      return orig_threads >= hoisted_threads;
-   if (orig_threads > hoisted_threads && orig_spills <= hoisted_spills &&
-       orig_scratch <= hoisted_scratch)
-      return true;
-   if (orig_threads < hoisted_threads)
-      return false;
-   if (orig_spills < hoisted_spills && orig_scratch <= hoisted_scratch)
-      return true;
-   if (orig_scratch < hoisted_scratch && orig_spills <= hoisted_spills)
-      return true;
-   return orig_spills == hoisted_spills &&
-          orig_scratch == hoisted_scratch &&
-          orig->stats.cf_drains < hoisted->stats.cf_drains &&
-          orig->stats.loop_cf_drains <= hoisted->stats.loop_cf_drains;
-}
-
-static bool
 agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                           struct agx_shader_key *key,
                           struct util_dynarray *binary,
                           struct agx_shader_info *out, unsigned *offset_out,
                           bool opt_select_shifted_half,
                           bool *did_select_shifted_half,
-                          bool aggressive_frag_sink)
+                          bool aggressive_frag_sink, nir_shader *hoisted)
 {
    const bool m5_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
@@ -37731,8 +37824,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    unsigned hoist_max_dist = 0;
    unsigned selected_budget = rt_budget;
    struct agx_compile_attempt winner = {0};
-   bool compiled = agx_compile_function_with_rt_budget_retries(
-      nir, impl, key, binary, out, offset_out, opt_select_shifted_half,
+   bool compiled = agx_compile_initial_variant(
+      &nir, &impl, hoisted, key, binary, out, offset_out, opt_select_shifted_half,
       did_select_shifted_half, hoist_window, &hoist_max_dist, retry_rt_budgets,
       rt_budget, &selected_budget, &winner, &snap);
    if (agx_compile_should_abort()) {
@@ -41813,6 +41906,40 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    return true;
 }
 
+static nir_shader *
+agx_hoist_before_loops(nir_shader *nir, nir_function_impl *impl,
+                       const struct agx_shader_key *key)
+{
+   const bool try_hoist_loops =
+      agx_isa_is_agx3(key->dev.encoding) && !key->is_helper &&
+      !impl->function->is_preamble && impl->function->is_entrypoint &&
+      !key->fast_compile &&
+      (nir->info.stage == MESA_SHADER_FRAGMENT ||
+       nir->info.stage == MESA_SHADER_COMPUTE) &&
+      !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
+      agx_nir_has_hoist_before_loops_candidate(nir);
+
+   if (!try_hoist_loops)
+      return NULL;
+
+   nir_shader *hoisted = nir_shader_clone(NULL, nir);
+   if (!hoisted)
+      return NULL;
+
+   hoisted->options = nir->options;
+   unsigned saved_halves = 0;
+   const bool changed = agx_nir_opt_hoist_before_loops_ex(
+      hoisted, key->dev.encoding, &saved_halves);
+   if (!changed || saved_halves < 8u) {
+      ralloc_free(hoisted);
+      return NULL;
+   }
+
+   nir_opt_dce(hoisted);
+   nir_divergence_analysis(hoisted);
+   return hoisted;
+}
+
 static bool
 agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      struct agx_shader_key *key, struct util_dynarray *binary,
@@ -41821,105 +41948,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      bool *did_select_shifted_half,
                      bool aggressive_frag_sink)
 {
-   const bool agx3_main =
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      !impl->function->is_preamble && !key->is_helper;
-   const bool try_hoist_loops =
-      agx3_main && impl->function->is_entrypoint && !key->fast_compile &&
-      (nir->info.stage == MESA_SHADER_FRAGMENT ||
-       nir->info.stage == MESA_SHADER_COMPUTE) &&
-      !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
-      agx_nir_has_hoist_before_loops_candidate(nir);
-
-   if (!try_hoist_loops) {
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-
-   nir_shader *hoist_loops_nir = nir_shader_clone(NULL, nir);
-   if (!hoist_loops_nir) {
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-   hoist_loops_nir->options = nir->options;
-   unsigned saved_halves = 0;
-   const bool changed = agx_nir_opt_hoist_before_loops_ex(
-      hoist_loops_nir, key->dev.encoding, &saved_halves);
-   if (!changed || saved_halves < 8u) {
-      ralloc_free(hoist_loops_nir);
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-
-   nir_opt_dce(hoist_loops_nir);
-   nir_divergence_analysis(hoist_loops_nir);
-   nir_function_impl *hoist_impl = nir_shader_get_entrypoint(hoist_loops_nir);
-
-   const struct agx_shader_info initial_out = *out;
-   const struct agx_shader_key initial_key = *key;
-   const unsigned prefix = binary->size;
-   const bool initial_shifted =
-      did_select_shifted_half ? *did_select_shifted_half : false;
-
+   nir_shader *hoisted = agx_hoist_before_loops(nir, impl, key);
    bool compiled = agx_compile_function_core(
-      hoist_loops_nir, hoist_impl, key, binary, out, offset_out,
-      opt_select_shifted_half, did_select_shifted_half, aggressive_frag_sink);
-   ralloc_free(hoist_loops_nir);
-
-   if (!compiled) {
-      if (agx_compile_should_abort())
-         return false;
-      binary->size = prefix;
-      *key = initial_key;
-      *out = initial_out;
-      if (did_select_shifted_half)
-         *did_select_shifted_half = initial_shifted;
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-
-   /* Hoist-first compiles the lower-pressure NIR once, cutting compile time on
-    * shaders that converge without spilling. Verify against the unhoisted NIR
-    * only when the hoisted compile still spills, so hoisting never worsens
-    * spill or scratch pressure. */
-   const bool cand_spilling =
-      agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0;
-   if (!cand_spilling || agx_compile_should_abort() ||
-       out->stats.instrs > AGX_MAX_TRIAL_INSTRS)
-      return true;
-
-   struct util_dynarray trial = {0};
-   char refusal[AGX_REFUSAL_SIZE];
-   if (agx_begin_trial(&trial, binary, prefix, refusal)) {
-      struct agx_shader_info info = initial_out;
-      struct agx_shader_key trial_key = initial_key;
-      unsigned offset = 0;
-      bool shifted = initial_shifted;
-      bool ok = agx_compile_function_core(
-         nir, impl, &trial_key, &trial, &info, &offset,
-         opt_select_shifted_half, &shifted, aggressive_frag_sink);
-      if (ok && agx_orig_beats_hoist_before_loops(out, &info)) {
-         util_dynarray_fini(binary);
-         *binary = trial;
-         *key = trial_key;
-         *out = info;
-         *offset_out = offset;
-         if (did_select_shifted_half)
-            *did_select_shifted_half = shifted;
-      } else {
-         agx_drop_trial(&trial, refusal);
-      }
-   }
-   return !agx_compile_should_abort();
+      nir, impl, key, binary, out, offset_out, opt_select_shifted_half,
+      did_select_shifted_half, aggressive_frag_sink, hoisted);
+   ralloc_free(hoisted);
+   return compiled;
 }
 
 struct agx_pre_unroll_state {
