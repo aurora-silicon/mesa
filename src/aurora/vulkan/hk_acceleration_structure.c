@@ -4058,15 +4058,15 @@ hk_agx3b_native_build_config(VkDevice device,
        dev->g17p_native_as)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    /* Updateable bottom-level structures keep their initial binary topology
-    * across every subsequent refit frame. Unless PREFER_FAST_BUILD is set,
-    * build that initial binary IR with H-PLOC instead of LBVH so refitted
-    * trees retain SAH quality during ray traversal. */
+    * across every subsequent refit frame, so build that initial binary IR
+    * with H-PLOC instead of LBVH even when PREFER_FAST_BUILD is also set.
+    * Throwaway per-frame builds (PREFER_FAST_BUILD without ALLOW_UPDATE)
+    * still keep LBVH. */
    if (dev->g17p_native_as &&
        state->build_info->type ==
           VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
        state->leaf_node_count > 4 &&
-       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
-       !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
@@ -4392,14 +4392,14 @@ hk_soft_build_config(VkDevice device,
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    /* Updateable bottom-level structures keep their initial binary topology
-    * across every subsequent refit frame. Unless PREFER_FAST_BUILD is set,
-    * build that initial binary IR with H-PLOC instead of LBVH so refitted
-    * trees retain SAH quality during ray traversal. */
+    * across every subsequent refit frame, so build that initial binary IR
+    * with H-PLOC instead of LBVH even when PREFER_FAST_BUILD is also set.
+    * Throwaway per-frame builds (PREFER_FAST_BUILD without ALLOW_UPDATE)
+    * still keep LBVH. */
    if (state->build_info->type ==
           VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
        state->leaf_node_count > 4 &&
-       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
-       !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR &&
        state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)

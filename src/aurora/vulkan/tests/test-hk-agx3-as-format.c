@@ -512,7 +512,10 @@ check_m5_updateable_hploc_config(void)
       /* PREFER_FAST_BUILD keeps LBVH even with ALLOW_UPDATE / COMPACTION. */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         upd | cmp | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
@@ -778,7 +781,10 @@ check_agx3b_updateable_hploc_config(void)
         upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
         upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
@@ -1123,7 +1129,8 @@ check_m5_plan_schedule(void)
       }
    }
 
-   /* AGX3B keeps its separate TLAS area-plan policy. */
+   /* AGX3B plans by area for TLASes, ALLOW_UPDATE structures, and builds
+    * without PREFER_FAST_BUILD. */
    for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
       const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const VkBuildAccelerationStructureFlagsKHR all_flags[] = {
@@ -1131,7 +1138,8 @@ check_m5_plan_schedule(void)
       };
       for (unsigned f = 0; f < ARRAY_SIZE(all_flags); ++f) {
          assert(HK_AGX3B_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
-                (tlas || !(all_flags[f] & fast_build)));
+                (tlas || (all_flags[f] & upd) != 0 ||
+                 !(all_flags[f] & fast_build)));
       }
    }
 }
