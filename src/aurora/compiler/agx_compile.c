@@ -37196,16 +37196,21 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
          did_select_shifted_half ? *did_select_shifted_half : false;
       /* Giant RT kernels (> AGX_RT_HOPELESS_INSTRS) spill heavily under the
        * tight default RT register cap and cannot run the Tier-1 retry ladder
-       * during Tier-0 fast_compile; leave their RT register budget uncapped. */
+       * during Tier-0 fast_compile; pass an explicit top register-file budget
+       * (0 falls back to the 144/160 default cap in RA and ILP scheduling). */
+      const unsigned rt_max_regs =
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+            ? AGX3B_NUM_REGS
+            : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
       const unsigned fast_rt_budget =
          (cap_rt && agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS))
-            ? 0
+            ? rt_max_regs
             : rt_budget;
       bool r = agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_OFF,
          fast_rt_budget, opt_select_shifted_half, did_select_shifted_half, 0,
          false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
-      if (!r && fast_rt_budget != 0) {
+      if (!r && cap_rt && fast_rt_budget < rt_max_regs) {
          *out = saved_out;
          *key = saved_key;
          binary->size = saved_size;
@@ -37213,8 +37218,8 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
             *did_select_shifted_half = saved_shifted;
          r = agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_OFF,
-            0, opt_select_shifted_half, did_select_shifted_half, 0, false,
-            AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
+            rt_max_regs, opt_select_shifted_half, did_select_shifted_half, 0,
+            false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
       }
       return r;
    }
