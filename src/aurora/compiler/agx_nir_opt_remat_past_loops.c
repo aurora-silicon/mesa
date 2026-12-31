@@ -515,6 +515,18 @@ copy_cf_list(struct remat *r, nir_builder *b, struct exec_list *list)
 }
 
 static bool
+impl_has_return(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_instr *last = nir_block_last_instr(block);
+      if (last && last->type == nir_instr_type_jump &&
+          nir_instr_as_jump(last)->type == nir_jump_return)
+         return true;
+   }
+   return false;
+}
+
+static bool
 run_cf_list_single(nir_function_impl *impl, struct exec_list *cf_list,
                    nir_cf_node *parent_node, bool inside_enclosing_loop,
                    nir_loop *outermost_loop, unsigned load_cost,
@@ -531,10 +543,12 @@ run_cf_list_single(nir_function_impl *impl, struct exec_list *cf_list,
       return false;
 
    nir_shader *nir = impl->function->shader;
-   if (!(impl->valid_metadata & nir_metadata_divergence)) {
+   bool have_divergence = (impl->valid_metadata & nir_metadata_divergence) != 0;
+   if (!have_divergence && !impl_has_return(impl)) {
       nir_divergence_options opts =
          nir->options ? nir->options->divergence_analysis_options : 0;
       nir_divergence_analysis_impl(impl, opts);
+      have_divergence = true;
    }
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
    nir_index_ssa_defs(impl);
@@ -660,7 +674,8 @@ run_cf_list_single(nir_function_impl *impl, struct exec_list *cf_list,
          } else {
             if (kind == KIND_LOAD && r.inside[i]) {
                unsigned cost = load_cost;
-               if (instr->type == nir_instr_type_intrinsic && !def->divergent)
+               if (have_divergence && instr->type == nir_instr_type_intrinsic &&
+                   !def->divergent)
                   cost = MIN2(cost, 1u);
                else if (in_if && cost > 1u)
                   cost = DIV_ROUND_UP(cost, 2u);
