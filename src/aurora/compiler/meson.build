@@ -329,6 +329,17 @@ libasahi_compiler = static_library(
   build_by_default : false,
 )
 
+agx_nir_replay = executable(
+  'agx_nir_replay',
+  files('agx_nir_replay.c', '../lib/agx_chip.c'),
+  c_args : [c_msvc_compat_args, no_override_init_args],
+  gnu_symbol_visibility : 'hidden',
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_nir, idep_agx_pack, idep_mesautil],
+  link_with : [libasahi_compiler],
+  install : true,
+)
+
 if with_tests
   # NIR builder macros expand to {0, __VA_ARGS__}, which triggers Clang's
   # -Wc99-designator on every C++ call passing designated arguments.
