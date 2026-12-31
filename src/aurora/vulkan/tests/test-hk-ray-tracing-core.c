@@ -97,13 +97,16 @@ check_bijection(uint32_t w, uint32_t h, uint32_t d)
    for (uint32_t gz = 0; gz < groups[2]; ++gz) {
       for (uint32_t gy = 0; gy < groups[1]; ++gy) {
          for (uint32_t gx = 0; gx < groups[0]; ++gx) {
+            uint32_t sw_x = gx, sw_y = gy;
+            if (tile_2d)
+               hk_rt_swizzle_wg_2d(gx, gy, groups[0], groups[1], &sw_x, &sw_y);
             for (uint32_t lid = 0; lid < HK_RT_WORKGROUP_SIZE_X; ++lid) {
                const uint32_t x = tile_2d
-                  ? ((gx << HK_RT_TILE_2D_X_LOG2) +
+                  ? ((sw_x << HK_RT_TILE_2D_X_LOG2) +
                      (lid & (HK_RT_TILE_2D_X - 1)))
                   : ((gx << HK_RT_WORKGROUP_SIZE_X_LOG2) + lid);
                const uint32_t y = tile_2d
-                  ? ((gy << HK_RT_TILE_2D_Y_LOG2) +
+                  ? ((sw_y << HK_RT_TILE_2D_Y_LOG2) +
                      (lid >> HK_RT_TILE_2D_X_LOG2))
                   : gy;
                const uint32_t z = gz;
@@ -129,6 +132,65 @@ check_bijection(uint32_t w, uint32_t h, uint32_t d)
       assert(seen[i] == 1);
 
    free(seen);
+}
+
+/* Verify workgroup-level 2D Morton super-tile bijection, spatial locality,
+ * and overflow fallback across arbitrary grid dimensions. */
+static void
+check_wg_swizzle_bijection(void)
+{
+   const uint32_t gxs[] = {1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 80, 120, 160, 240};
+   const uint32_t gys[] = {1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 90, 135, 150, 180, 270};
+   for (unsigned yi = 0; yi < ARRAY_SIZE(gys); ++yi) {
+      for (unsigned xi = 0; xi < ARRAY_SIZE(gxs); ++xi) {
+         const uint32_t grid_x = gxs[xi], grid_y = gys[yi];
+         const size_t total = (size_t)grid_x * (size_t)grid_y;
+         uint8_t *seen = calloc(total, 1);
+         assert(seen != NULL);
+         for (uint32_t gy = 0; gy < grid_y; ++gy) {
+            for (uint32_t gx = 0; gx < grid_x; ++gx) {
+               uint32_t sx = 0xdeadbeefu, sy = 0xdeadbeefu;
+               hk_rt_swizzle_wg_2d(gx, gy, grid_x, grid_y, &sx, &sy);
+               assert(sx < grid_x && sy < grid_y);
+               const size_t idx = (size_t)sy * (size_t)grid_x + (size_t)sx;
+               assert(seen[idx] == 0);
+               seen[idx] = 1;
+            }
+         }
+         for (size_t i = 0; i < total; ++i)
+            assert(seen[i] == 1);
+         free(seen);
+      }
+   }
+
+   /* Verify power-of-2 prefix spatial squares on a 1280x720 (160x180 WG) grid. */
+   const uint32_t loc[][3] = {
+      {1, 8, 4},     {2, 8, 8},     {4, 16, 8},
+      {8, 16, 16},   {16, 32, 16},  {32, 32, 32},
+      {64, 64, 32},  {128, 64, 64}, {256, 128, 64},
+   };
+   for (unsigned li = 0; li < ARRAY_SIZE(loc); ++li) {
+      const uint32_t k = loc[li][0];
+      uint32_t min_x = UINT32_MAX, max_x = 0, min_y = UINT32_MAX, max_y = 0;
+      for (uint32_t i = 0; i < k; ++i) {
+         uint32_t sx = 0, sy = 0;
+         hk_rt_swizzle_wg_2d(i % 160u, i / 160u, 160u, 180u, &sx, &sy);
+         const uint32_t px0 = sx << HK_RT_TILE_2D_X_LOG2;
+         const uint32_t py0 = sy << HK_RT_TILE_2D_Y_LOG2;
+         if (px0 < min_x) min_x = px0;
+         if (px0 + HK_RT_TILE_2D_X - 1u > max_x) max_x = px0 + HK_RT_TILE_2D_X - 1u;
+         if (py0 < min_y) min_y = py0;
+         if (py0 + HK_RT_TILE_2D_Y - 1u > max_y) max_y = py0 + HK_RT_TILE_2D_Y - 1u;
+      }
+      assert(max_x - min_x + 1u == loc[li][1]);
+      assert(max_y - min_y + 1u == loc[li][2]);
+   }
+
+   /* Overflow guard: grids with grid_x >= 2^28 fall back to identity cleanly. */
+   uint32_t ox = 0, oy = 0;
+   hk_rt_swizzle_wg_2d(0x1fffffffu, 0x3fffffffu, 0x20000000u, 0x40000000u,
+                       &ox, &oy);
+   assert(ox == 0x1fffffffu && oy == 0x3fffffffu);
 }
 
 /* Group indices and slot stages, as creation and the binary/cache loader
@@ -639,14 +701,17 @@ main(int argc, char **argv)
 
    /* Exhaustive partial edge tile matrix at heights 2, 4, and 5 across
     * partial and tile-aligned widths and 2D/3D depths. */
-   const uint32_t edge_widths[] = {1, 7, 8, 9, 15, 16, 17, 31, 32, 33};
-   const uint32_t edge_heights[] = {2, 4, 5};
+   const uint32_t edge_widths[] = {1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 135};
+   const uint32_t edge_heights[] = {2, 4, 5, 63, 64, 65, 73};
    for (unsigned hi = 0; hi < sizeof(edge_heights) / sizeof(edge_heights[0]); ++hi) {
       for (unsigned wi = 0; wi < sizeof(edge_widths) / sizeof(edge_widths[0]); ++wi) {
          check_bijection(edge_widths[wi], edge_heights[hi], 1);
-         check_bijection(edge_widths[wi], edge_heights[hi], 2);
+         if (edge_widths[wi] <= 65 && edge_heights[hi] <= 65)
+            check_bijection(edge_widths[wi], edge_heights[hi], 2);
       }
    }
+
+   check_wg_swizzle_bijection();
 
    check_bijection(5, 3, 1);
    check_bijection(17, 9, 3);

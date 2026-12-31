@@ -5682,21 +5682,68 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
          def = nir_load_var(b, state->launch_id_var);
          break;
       }
-      nir_def *launch_size_y = nir_channel(
-         b, hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32), 1);
+      nir_def *launch_size =
+         hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32);
+      nir_def *launch_size_x = nir_channel(b, launch_size, 0);
+      nir_def *launch_size_y = nir_channel(b, launch_size, 1);
       nir_def *wg = nir_load_workgroup_id(b);
+      nir_def *wg_x = nir_channel(b, wg, 0);
+      nir_def *wg_y = nir_channel(b, wg, 1);
       nir_def *lid = nir_load_local_invocation_index(b);
       nir_def *tile_2d = nir_ugt_imm(b, launch_size_y, 1);
-      nir_def *x_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
-                                               HK_RT_TILE_2D_X_LOG2),
+
+      /* Bijective 2D workgroup Morton super-tile swizzle (8x16 WGs = 64x64 px)
+       * matching hk_rt_swizzle_wg_2d().  Dispatch-uniform grid bounds hoist to
+       * the preamble; zero integer divisions. */
+      nir_def *grid_x = nir_iadd(
+         b, nir_ushr_imm(b, launch_size_x, HK_RT_TILE_2D_X_LOG2),
+         nir_b2i32(b, nir_ine_imm(b, nir_iand_imm(b, launch_size_x,
+                                                  HK_RT_TILE_2D_X - 1), 0)));
+      nir_def *grid_y = nir_iadd(
+         b, nir_ushr_imm(b, launch_size_y, HK_RT_TILE_2D_Y_LOG2),
+         nir_b2i32(b, nir_ine_imm(b, nir_iand_imm(b, launch_size_y,
+                                                  HK_RT_TILE_2D_Y - 1), 0)));
+      nir_def *full_x = nir_iand_imm(b, grid_x, ~(HK_RT_SWIZZLE_WG_X - 1u));
+      nir_def *full_y = nir_bcsel(
+         b, nir_ult_imm(b, grid_x, HK_RT_SWIZZLE_MAX_GRID_X),
+         nir_iand_imm(b, grid_y, ~(HK_RT_SWIZZLE_WG_Y - 1u)),
+         nir_imm_int(b, 0));
+
+      nir_def *band_y = nir_iand_imm(b, wg_y, ~(HK_RT_SWIZZLE_WG_Y - 1u));
+      nir_def *local_y = nir_iand_imm(b, wg_y, HK_RT_SWIZZLE_WG_Y - 1u);
+      nir_def *local_id = nir_iadd(b, nir_imul(b, local_y, grid_x), wg_x);
+      nir_def *col = nir_ushr_imm(b, local_id, HK_RT_SWIZZLE_WG_Y_LOG2);
+      nir_def *row = nir_iand_imm(b, local_id, HK_RT_SWIZZLE_WG_Y - 1u);
+      nir_def *tile_x = nir_iand_imm(b, col, ~(HK_RT_SWIZZLE_WG_X - 1u));
+
+      static_assert(HK_RT_SWIZZLE_WG_X == 8u && HK_RT_SWIZZLE_WG_Y == 16u,
+                    "Morton deinterleave matches 8x16 WG super-tile");
+      nir_def *s1 = nir_ushr_imm(b, local_id, 1);
+      nir_def *s2 = nir_ushr_imm(b, local_id, 2);
+      nir_def *s3 = nir_ushr_imm(b, local_id, 3);
+      nir_def *mx = nir_ior(
+         b, nir_ior(b, nir_iand_imm(b, s1, 1), nir_iand_imm(b, s2, 2)),
+         nir_iand_imm(b, s3, 4));
+      nir_def *my = nir_ior(
+         b, nir_ior(b, nir_iand_imm(b, local_id, 1), nir_iand_imm(b, s1, 2)),
+         nir_ior(b, nir_iand_imm(b, s2, 4), nir_iand_imm(b, s3, 8)));
+
+      nir_def *in_morton = nir_ult(b, col, full_x);
+      nir_def *sw_x_band = nir_bcsel(b, in_morton, nir_ior(b, tile_x, mx), col);
+      nir_def *sw_y_band = nir_ior(b, band_y, nir_bcsel(b, in_morton, my, row));
+
+      nir_def *in_band = nir_ult(b, wg_y, full_y);
+      nir_def *sw_x = nir_bcsel(b, in_band, sw_x_band, wg_x);
+      nir_def *sw_y = nir_bcsel(b, in_band, sw_y_band, wg_y);
+
+      nir_def *x_2d = nir_iadd(b, nir_ishl_imm(b, sw_x, HK_RT_TILE_2D_X_LOG2),
                                nir_iand_imm(b, lid, HK_RT_TILE_2D_X - 1));
-      nir_def *y_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 1),
-                                               HK_RT_TILE_2D_Y_LOG2),
+      nir_def *y_2d = nir_iadd(b, nir_ishl_imm(b, sw_y, HK_RT_TILE_2D_Y_LOG2),
                                nir_ushr_imm(b, lid, HK_RT_TILE_2D_X_LOG2));
-      nir_def *x_1d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
+      nir_def *x_1d = nir_iadd(b, nir_ishl_imm(b, wg_x,
                                                HK_RT_WORKGROUP_SIZE_X_LOG2),
                                lid);
-      nir_def *y_1d = nir_channel(b, wg, 1);
+      nir_def *y_1d = wg_y;
       def = nir_vec3(b, nir_bcsel(b, tile_2d, x_2d, x_1d),
                      nir_bcsel(b, tile_2d, y_2d, y_1d),
                      nir_channel(b, wg, 2));

@@ -398,7 +398,7 @@ nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env);
 static bool
 nir_eval_can_eval(const nir_def *def, unsigned depth)
 {
-   if (!def || depth > 24)
+   if (!def || depth > 64)
       return false;
    const nir_instr *instr = nir_def_instr(def);
    switch (instr->type) {
@@ -632,11 +632,59 @@ nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env)
       case nir_op_b2i32:
       case nir_op_b2i64:
          return (nir_eval_alu_src(&alu->src[0], comp, env) & 1) ? 1 : 0;
+      case nir_op_iadd3:
+         return (nir_eval_alu_src(&alu->src[0], comp, env) +
+                 nir_eval_alu_src(&alu->src[1], comp, env) +
+                 nir_eval_alu_src(&alu->src[2], comp, env)) & mask;
+      case nir_op_imad:
+         return (nir_eval_alu_src(&alu->src[0], comp, env) *
+                 nir_eval_alu_src(&alu->src[1], comp, env) +
+                 nir_eval_alu_src(&alu->src[2], comp, env)) & mask;
+      case nir_op_bitfield_select: {
+         const uint64_t cond = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t a = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[2], comp, env) & mask;
+         return ((a & cond) | (b & ~cond)) & mask;
+      }
+      case nir_op_bitfield_insert: {
+         const uint64_t base = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t ins = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         const unsigned off = nir_eval_alu_src(&alu->src[2], comp, env) & 63;
+         const unsigned bits = nir_eval_alu_src(&alu->src[3], comp, env) & 63;
+         if (bits == 0)
+            return base;
+         const uint64_t m = nir_eval_mask(bits) << off;
+         return ((base & ~m) | ((ins << off) & m)) & mask;
+      }
+      case nir_op_ishr: {
+         const int64_t a = nir_eval_sext(nir_eval_alu_src(&alu->src[0], comp, env), bs);
+         const unsigned s = nir_eval_alu_src(&alu->src[1], comp, env) & (bs - 1);
+         return ((uint64_t)(a >> s)) & mask;
+      }
+      case nir_op_umin: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         return a < b ? a : b;
+      }
+      case nir_op_umax: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         return a > b ? a : b;
+      }
       case nir_op_ubfe: {
          const uint64_t v = nir_eval_alu_src(&alu->src[0], comp, env);
          const unsigned off = nir_eval_alu_src(&alu->src[1], comp, env) & 63;
          const unsigned bits = nir_eval_alu_src(&alu->src[2], comp, env) & 63;
          return bits == 0 ? 0 : ((v >> off) & nir_eval_mask(bits)) & mask;
+      }
+      case nir_op_ibfe: {
+         const uint64_t v = nir_eval_alu_src(&alu->src[0], comp, env);
+         const unsigned off = nir_eval_alu_src(&alu->src[1], comp, env) & 63;
+         const unsigned bits = nir_eval_alu_src(&alu->src[2], comp, env) & 63;
+         return bits == 0
+                   ? 0
+                   : ((uint64_t)nir_eval_sext((v >> off) & nir_eval_mask(bits),
+                                              bits)) & mask;
       }
       default:
          fprintf(stderr, "unsupported ALU op in nir_eval_def: %s\n",
@@ -658,7 +706,7 @@ nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env)
 static bool
 def_uses_invocation_id(const nir_def *def, unsigned depth)
 {
-   if (!def || depth > 24)
+   if (!def || depth > 64)
       return false;
    const nir_instr *instr = nir_def_instr(def);
    if (instr->type == nir_instr_type_intrinsic) {
@@ -714,6 +762,7 @@ inspect_tiled_launch_oob(nir_shader *nir)
       {1, 2, 1}, {7, 2, 1}, {8, 2, 1}, {9, 2, 1}, {9, 2, 2},
       {1, 4, 1}, {7, 4, 1}, {8, 4, 1}, {9, 4, 1}, {9, 4, 2},
       {1, 5, 1}, {7, 5, 1}, {8, 5, 1}, {9, 5, 1}, {9, 5, 2},
+      {64, 64, 1}, {135, 73, 1},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       const uint32_t w = cases[i][0], h = cases[i][1], d = cases[i][2];

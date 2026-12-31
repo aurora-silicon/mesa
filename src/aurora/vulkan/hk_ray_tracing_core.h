@@ -75,6 +75,66 @@ extern "C" {
 #define HK_RT_TILE_2D_Y      4
 #define HK_RT_TILE_2D_Y_LOG2 2
 
+/*
+ * 2D workgroup super-tile dimensions (in 8x4-pixel workgroups) for Morton
+ * workgroup swizzling in hk_ray_tracing_pipeline.c:
+ * 8 x 16 workgroups = 128 workgroups = 64 x 64 pixels per super-tile.
+ * Within each full band of 16 workgroup rows, every power-of-2 prefix of
+ * workgroups covers a compact 1:1 / 2:1 screen tile (2 -> 8x8, 8 -> 16x16,
+ * 32 -> 32x32, 128 -> 64x64, 256 -> 128x64 px) for L1/L2/SLC BVH, triangle,
+ * and G-buffer locality.
+ */
+#define HK_RT_SWIZZLE_WG_X       8u
+#define HK_RT_SWIZZLE_WG_X_LOG2  3u
+#define HK_RT_SWIZZLE_WG_Y       16u
+#define HK_RT_SWIZZLE_WG_Y_LOG2  4u
+#define HK_RT_SWIZZLE_MAX_GRID_X (1u << (32u - HK_RT_SWIZZLE_WG_Y_LOG2))
+
+/*
+ * Bijective 2D workgroup coordinate swizzle on [0, grid_x) x [0, grid_y).
+ * Partitions the workgroup grid into full horizontal bands of
+ * HK_RT_SWIZZLE_WG_Y (16) rows; within each full band, remaps raster
+ * workgroup order into 8x16-WG (64x64-pixel) Morton super-tiles with zero
+ * integer divisions.  Trailing partial columns (< 8 WGs) walk column-major
+ * within the band, and trailing partial bottom rows (< 16 WGs, or grids with
+ * grid_x >= 2^28 where local_y * grid_x could wrap 32 bits) stay identity.
+ */
+static inline void
+hk_rt_swizzle_wg_2d(uint32_t gx, uint32_t gy, uint32_t grid_x, uint32_t grid_y,
+                    uint32_t *out_x, uint32_t *out_y)
+{
+   const uint32_t full_y =
+      grid_x < HK_RT_SWIZZLE_MAX_GRID_X
+         ? (grid_y & ~(HK_RT_SWIZZLE_WG_Y - 1u))
+         : 0u;
+   if (gy >= full_y) {
+      *out_x = gx;
+      *out_y = gy;
+      return;
+   }
+
+   const uint32_t band_y = gy & ~(HK_RT_SWIZZLE_WG_Y - 1u);
+   const uint32_t local_y = gy & (HK_RT_SWIZZLE_WG_Y - 1u);
+   const uint32_t local_id = local_y * grid_x + gx;
+   const uint32_t col = local_id >> HK_RT_SWIZZLE_WG_Y_LOG2;
+   const uint32_t row = local_id & (HK_RT_SWIZZLE_WG_Y - 1u);
+   const uint32_t full_x = grid_x & ~(HK_RT_SWIZZLE_WG_X - 1u);
+
+   if (col < full_x) {
+      const uint32_t tile_x = col & ~(HK_RT_SWIZZLE_WG_X - 1u);
+      const uint32_t s1 = local_id >> 1u;
+      const uint32_t s2 = local_id >> 2u;
+      const uint32_t s3 = local_id >> 3u;
+      const uint32_t mx = (s1 & 1u) | (s2 & 2u) | (s3 & 4u);
+      const uint32_t my = (local_id & 1u) | (s1 & 2u) | (s2 & 4u) | (s3 & 8u);
+      *out_x = tile_x | mx;
+      *out_y = band_y | my;
+   } else {
+      *out_x = col;
+      *out_y = band_y | row;
+   }
+}
+
 struct hk_ray_tracing_group_handle {
    uint32_t index;
 };
