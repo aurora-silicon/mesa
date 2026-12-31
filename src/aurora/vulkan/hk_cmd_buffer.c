@@ -4831,7 +4831,8 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
           image->planes[0].layout.compressed &&
           !hk_chip_supports_compressed_storage_pbe(chip)) {
          needs_init = true;
-      } else if (!hk_chip_zeroed_compression_reads_zero(chip) &&
+      } else if (hk_cmd_buffer_device(cmd)->dev.is_d3dkmt &&
+                 !hk_chip_zeroed_compression_reads_zero(chip) &&
                  hk_image_range_has_compressed_level(image,
                                                      &bar->subresourceRange) &&
                  !hk_image_meta_init_is_covered(cmd, image,
@@ -7783,7 +7784,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
       return false;
 
    unsigned next_cf = 0;
-   bool has_rhw = false, has_z = false, has_bary = false;
+   bool has_rhw = false, has_z = false;
    unsigned user_bindings = 0;
    for (unsigned i = 0; i < cf->nr_bindings; ++i) {
       const struct agx_cf_binding *b = &cf->bindings[i];
@@ -7806,16 +7807,10 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
              (!point && !line && !triangle && !fan))
             return false;
       }
-      if (b->barycentric) {
-         if (user_bindings || b->count != 2 || !b->smooth ||
-             (b->perspective && !has_rhw) || !cf->reads_barycentrics)
-            return false;
-         has_bary = true;
-      } else if (b->slot == VARYING_SLOT_POS) {
+      if (b->slot == VARYING_SLOT_POS) {
          /* System coefficients precede user coefficients: optional W,
           * then optional Z. agx_link_varyings assigns native Z source1. */
-         if (user_bindings || has_bary || b->count != 1 || b->perspective ||
-             !b->smooth)
+         if (user_bindings || b->count != 1 || b->perspective || !b->smooth)
             return false;
          if (b->offset == 3) {
             if (i != 0 || has_rhw || has_z)
@@ -7950,9 +7945,8 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
       }
       next_cf += b->count;
    }
-   return (user_bindings || has_rhw || has_z || has_bary) &&
-          has_z == cf->reads_z && has_bary == cf->reads_barycentrics &&
-          next_cf == cf->nr_cf;
+   return (user_bindings || has_rhw || has_z) &&
+          has_z == cf->reads_z && next_cf == cf->nr_cf;
 }
 
 /* Evaluated for every draw that republishes its fragment program. The

@@ -70,6 +70,7 @@ extern "C" {
  * ========================================================================= */
 #define AURORA_AGXW_ADAPTER_IDENTITY_MAGIC    0x57584741u /* 'AGXW' */
 #define AURORA_AGXW_ADAPTER_IDENTITY_VERSION  1u
+#define AURORA_AGXW_FEAT_VIDEO_PLANE          (UINT64_C(1) << 54)
 #define AURORA_AGXW_FEAT_D3D11_TEST           (UINT64_C(1) << 59)
 #define AURORA_AGXW_FEAT_D3D11_PRESENT        (UINT64_C(1) << 60)
 #define AURORA_AGXW_FEAT_D3D11_ALL            (UINT64_C(1) << 61)
@@ -373,6 +374,15 @@ struct aurora_uav {
    struct pipe_image_view img_templ;
 };
 
+/* What a pass-through stream output GS copies: the output registers, and a layer
+ * or viewport index that shares its register with something else, which then has
+ * a varying slot of its own (sm5_register_slot()). */
+enum {
+   AURORA_SO_PT_LAYER = 32,
+   AURORA_SO_PT_VIEWPORT,
+   AURORA_SO_PT_SLOTS,
+};
+
 #define AURORA_MAX_SO_DECLS 64u
 struct aurora_shader {
    mesa_shader_stage stage;
@@ -393,7 +403,7 @@ struct aurora_shader {
     * so_pt_cso[] was built from; rebuilt when the source layout changes
     * (NULL-code SO GS follows whichever VS/DS is bound). */
    uint32_t so_pt_present[3];
-   uint32_t so_pt_sysval[3][32];
+   uint32_t so_pt_sysval[3][AURORA_SO_PT_SLOTS];
    /* Output signature. For a pass-through SO GS: of the VS/DS bytecode it
     * was created from (empty for NULL code). For VS/DS shaders: their own
     * outputs, used by a NULL-code SO GS. */
@@ -737,6 +747,15 @@ void aurora_video_preopen_avd(void);
 HRESULT APIENTRY aurora_RetrieveSubObject(
    D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T ParamSize,
    void *pParams, SIZE_T OutputParamSize, void *pOutputParamsBuffer);
+
+/* The kernel driver can show a video picture as a layer of its own under the
+ * desktop, read by the panel instead of drawn by the GPU. */
+static inline bool
+aurora_video_plane_offered(const struct aurora_device *dev)
+{
+   return dev && dev->adapter && dev->adapter->identity_valid &&
+          (dev->adapter->identity.features & AURORA_AGXW_FEAT_VIDEO_PLANE) != 0u;
+}
 
 static inline void
 aurora_lock(struct aurora_device *dev)

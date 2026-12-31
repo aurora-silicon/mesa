@@ -225,6 +225,14 @@ struct agx_bo {
     * InvalidateCache sweeps never touch unmapped or GPU-only WB BOs. */
    bool d3dkmt_wb_cpu_dirty;
 
+   /* Windows D3DKMT only: true when an imported local allocation was created
+    * in KMD with AGXW_ALLOC_EXPLICIT_CPU_SYNC (e.g. D3D12 UPLOAD/READBACK
+    * heaps) even though bo->flags intentionally omits AGX_BO_EXPLICIT_CPU_SYNC
+    * so ambient CPU-read tracking can operate when demoted from WriteWatch.
+    * Ensures dirty-range tracking and WB/WC overflow escalation include
+    * AGXW_SUBMIT_SYNC_EXPLICIT_ONLY so KMD never skips these shadows. */
+   bool d3dkmt_kmd_explicit_sync;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;
