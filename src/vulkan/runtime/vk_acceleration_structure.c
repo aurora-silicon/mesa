@@ -272,10 +272,8 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
 
    if (state->config.triangle_presplit) {
       assert(!state->config.updateable);
-      assert(!state->config.late_pair_compression);
-      assert(!(state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS));
       uint32_t extra = vk_presplit_extra_leaf_count(state->orig_leaf_node_count);
-      if (extra > 0 && !(state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS)) {
+      if (extra > 0) {
          leaf_count = state->orig_leaf_node_count + extra;
          state->leaf_node_count = leaf_count;
          state->internal_node_count = MAX2(leaf_count, 2) - 1;
@@ -1083,8 +1081,21 @@ presplit_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
                    struct vk_meta_device *meta,
                    const struct vk_acceleration_structure_build_args *args,
                    struct vk_acceleration_structure_build_state *states,
-                   uint32_t build_count)
+                   uint32_t build_count, uint32_t build_flags)
 {
+   bool any = false;
+   for (uint32_t i = 0; i < build_count; ++i) {
+      if (states[i].config.triangle_presplit &&
+          states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+          (states[i].config.build_flags & VK_PRESPLIT_BUILD_FLAGS) == build_flags &&
+          vk_as_should_run_presplit(states[i].build_info)) {
+         any = true;
+         break;
+      }
+   }
+   if (!any)
+      return VK_SUCCESS;
+
    VkPipeline analyze_pipeline;
    VkPipeline split_pipeline;
    VkPipelineLayout layout;
@@ -1098,7 +1109,7 @@ presplit_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
 
    result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_PRESPLIT_TRIANGLES,
                                           presplit_triangles_spv, sizeof(presplit_triangles_spv),
-                                          sizeof(struct presplit_args), args, 0,
+                                          sizeof(struct presplit_args), args, build_flags,
                                           &split_pipeline, false /* unaligned_dispatch */);
    if (result != VK_SUCCESS)
       return result;
@@ -1120,6 +1131,7 @@ presplit_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
    for (uint32_t i = 0; i < build_count; ++i) {
       if (!states[i].config.triangle_presplit ||
           states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          (states[i].config.build_flags & VK_PRESPLIT_BUILD_FLAGS) != build_flags ||
           !vk_as_should_run_presplit(states[i].build_info))
          continue;
 
@@ -1145,6 +1157,7 @@ presplit_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
    for (uint32_t i = 0; i < build_count; ++i) {
       if (!states[i].config.triangle_presplit ||
           states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          (states[i].config.build_flags & VK_PRESPLIT_BUILD_FLAGS) != build_flags ||
           !vk_as_should_run_presplit(states[i].build_info))
          continue;
 
@@ -1884,7 +1897,9 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
       else
          batch_state.any_non_updateable = true;
 
-      batch_state.any_late_pair_compression |= states[i].config.late_pair_compression;
+      batch_state.any_late_pair_compression |=
+         states[i].config.late_pair_compression &&
+         states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE;
       batch_state.any_triangle_presplit |=
          states[i].config.triangle_presplit &&
          states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
@@ -2025,7 +2040,8 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
          }
 
          if (batch_state.any_triangle_presplit) {
-            result = presplit_triangles(commandBuffer, device, meta, args, states, infoCount);
+            result = vk_build_stage(presplit_triangles, commandBuffer, device, meta, args, states, infoCount,
+                                    VK_PRESPLIT_BUILD_FLAGS, false);
             if (result != VK_SUCCESS) {
                free(states);
                vk_command_buffer_set_error(cmd_buffer, result);
@@ -2055,9 +2071,21 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
       if (batch_state.any_late_pair_compression) {
-         vk_build_stage(pair_triangles, commandBuffer, device, meta, args, states, infoCount, VK_PAIR_TRIANGLES_BUILD_FLAGS, false);
+         result = vk_build_stage(pair_triangles, commandBuffer, device, meta, args, states, infoCount,
+                                 VK_PAIR_TRIANGLES_BUILD_FLAGS, false);
+         if (result != VK_SUCCESS) {
+            free(states);
+            vk_command_buffer_set_error(cmd_buffer, result);
+            return;
+         }
          vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
-         vk_build_stage(id_prefix_sum, commandBuffer, device, meta, args, states, infoCount, VK_ID_PREFIX_SUM_BUILD_FLAGS, false);
+         result = vk_build_stage(id_prefix_sum, commandBuffer, device, meta, args, states, infoCount,
+                                 VK_ID_PREFIX_SUM_BUILD_FLAGS, false);
+         if (result != VK_SUCCESS) {
+            free(states);
+            vk_command_buffer_set_error(cmd_buffer, result);
+            return;
+         }
          vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
       }
 

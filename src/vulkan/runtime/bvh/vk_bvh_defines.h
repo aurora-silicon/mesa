@@ -615,6 +615,8 @@ struct id_prefix_sum_args {
    REF(vk_prefix_scan_partition) prefix_scan_partitions;
 };
 
+#define VK_PRESPLIT_BUILD_FLAGS (VK_BUILD_FLAG_HAS_QUADS)
+
 struct presplit_args {
    VOID_REF bvh;
    REF(vk_ir_header) header;
