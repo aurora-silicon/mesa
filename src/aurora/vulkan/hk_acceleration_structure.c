@@ -4770,10 +4770,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
        * 16K leaves the build never finished on the M2 (software builder). */
       .morton_phase_dispatch = true,
       /* Subgroup-shuffle H-PLOC neighbour search is faster up to 4K leaves
-       * and slower from 16K; use the same threshold and short TLAS search
-       * across both native and software builders. */
+       * and slower from 16K; use the full SEARCH_RADIUS=16 atomic search for
+       * larger TLAS builds to preserve BVH quality. */
       .hploc_shuffle_max_leaves = 4096,
-      .hploc_short_search_tlas = true,
+      .hploc_short_search_tlas = false,
    };
 
    dev->vk.as_build_ops = dev->g17p_native_as ? &hk_native_as_build_ops : &hk_as_build_ops;

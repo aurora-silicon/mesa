@@ -300,7 +300,7 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
               dev->accel_struct_args.morton_phase_dispatch &&
               dev->accel_struct_args.morton_sort_kvs_per_thread == 4 &&
               dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&
-              dev->accel_struct_args.hploc_short_search_tlas);
+              !dev->accel_struct_args.hploc_short_search_tlas);
    hk_device_finish_accel_struct_state(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&
@@ -374,7 +374,7 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    snprintf(what, sizeof(what), "%s: native AS build arguments", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset == 0x50 &&
               dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&
-              dev->accel_struct_args.hploc_short_search_tlas);
+              !dev->accel_struct_args.hploc_short_search_tlas);
    snprintf(what, sizeof(what), "%s: Morton keys fit threadgroup memory", name);
    T(what, dev->accel_struct_args.morton_sort_kvs_per_thread == 4 &&
               dev->accel_struct_args.morton_sort_workgroup_size *
