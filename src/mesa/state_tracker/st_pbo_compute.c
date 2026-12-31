@@ -1017,8 +1017,10 @@ download_texture_compute(struct st_context *st,
 
    struct pipe_resource *releasebuf = NULL;
    if (!pipe_upload_constant_buffer0(st->pipe, MESA_SHADER_COMPUTE, &cb,
-                                     &releasebuf))
+                                     &releasebuf)) {
+      ST_SET_STATE(st->ctx->NewDriverState, ST_NEW_CS_CONSTANTS);
       return NULL;
+   }
 
    cso_save_compute_state(cso, CSO_BIT_COMPUTE_SHADER | CSO_BIT_COMPUTE_SAMPLERS);
    cso_set_compute_shader_handle(cso, cs);
