@@ -26632,6 +26632,9 @@ hk_prelink_pipeline_fragment(struct hk_device *dev,
    vk_dynamic_graphics_state_fill(&dyn, state);
    if (!has_color && !state->cb)
       dyn.cb.attachment_count = 0;
+   else if (has_color && state->cb &&
+            !(state->rp->attachments & MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS))
+      dyn.cb.attachment_count = state->cb->attachment_count;
 
    const struct vk_render_pass_state *rp = state->rp;
    const bool depth = rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
@@ -37550,22 +37553,23 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
    const bool conditional = hk_conditional_render_is_active(
       &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
 
-   static int indirect_multi_launch = -1;
-   if (unlikely(indirect_multi_launch < 0))
-      indirect_multi_launch =
-         debug_get_bool_option("HK_G17P_INDIRECT_MESH_MULTI_LAUNCH", false) ? 1 : 0;
-
    const struct hk_mesh_info *mesh_info =
       &hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])->info.mesh;
    gfx->mesh.grid = grid;
-   /* A grid that fits one launch goes out as it is (hk_mesh_launch_whole()).
-    * We advertise maxMeshWorkGroupTotalCount == HK_MESH_LAUNCH_WGS (524,287)
-    * and maxMeshWorkGroupCount == {65535, 65535, 65535} (<= HK_MESH_LAUNCH_MAX_Y),
-    * so every spec-valid mesh-only indirect draw fits launch 0 directly without
-    * 10x continuation launches or pre-graphics skip-link CDM kicks that split
-    * render passes and invalidate VDM vertex/bind-tail state. */
+#ifdef _WIN32
+   /* On Windows we advertise maxMeshWorkGroupTotalCount == HK_MESH_LAUNCH_WGS
+    * (524,287) and maxMeshWorkGroupCount == {65535, 65535, 65535}
+    * (<= HK_MESH_LAUNCH_MAX_Y), so every spec-valid mesh-only indirect draw
+    * fits launch 0 directly without 10x continuation launches or pre-graphics
+    * skip-link CDM kicks that split render passes and invalidate VDM
+    * vertex/bind-tail state. */
+   const bool single_launch_indirect = true;
+#else
+   const bool single_launch_indirect = false;
+#endif
+   /* A grid that fits one launch goes out as it is (hk_mesh_launch_whole()). */
    const bool whole =
-      (!cpu_grid && !indirect_multi_launch) ||
+      (!cpu_grid && single_launch_indirect) ||
       (cpu_grid &&
        (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] <= HK_MESH_LAUNCH_WGS &&
        cpu_grid[1] <= HK_MESH_LAUNCH_MAX_Y);
@@ -37587,8 +37591,8 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
       hk_root_mark_dirty(desc);
    }
    const uint32_t launches =
-      !cpu_grid ? (indirect_multi_launch ? HK_MESH_LAUNCHES_MAX : 1)
-      : whole ? 1
+      whole ? 1
+      : !cpu_grid ? HK_MESH_LAUNCHES_MAX
       : DIV_ROUND_UP((uint64_t)cpu_grid[1] * cpu_grid[2],
                      hk_mesh_launch_rows(cpu_grid[0]));
    const uint64_t pred_addr = conditional ? cmd->state.conditional.address : 0;

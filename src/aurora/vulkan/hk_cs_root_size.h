@@ -20,9 +20,13 @@
 /* Every chunk a control stream links on to when it outgrows its root. */
 #define HK_CS_CHUNK_SIZE         65536u
 
+#ifdef _WIN32
 /* M5 roots hold linear multi-dispatch CDM streams (up to ~510 dispatches per
  * 32 KiB root without stream links). */
 #define HK_M5_CDM_ROOT_SIZE   32768u
+#else
+#define HK_M5_CDM_ROOT_SIZE   16384u
+#endif
 
 /* G18G has no grounded CDM stream link (AGX_RECORD_CDM_STREAM_LINK is unset),
  * so a single CDM root must fit a full HK_AGX3D_BATCH_LAUNCHES (256) batch of

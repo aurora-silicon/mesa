@@ -847,7 +847,7 @@ test_destroy_while_mapped(void)
    teardown();
 }
 
-/* On AURORA_AGXW_ALLOC_WRITEBACK heaps, wc_ptr is CPU-cached memory. Verify
+/* On AGXW_ALLOC_WRITEBACK heaps, wc_ptr is CPU-cached memory. Verify
  * that tracked dirty pages are invalidated BEFORE aurora_ww_push_words() stores
  * CPU updates into wc_ptr on submit, nested Map, and UnmapHeap, so a GPU write
  * to word A and a CPU write to word B in the same 64-byte cache line both
@@ -856,7 +856,7 @@ static void
 test_writeback_cacheline_pre_invalidate(void)
 {
    setup("write-back cache-line pre-invalidate");
-   w.heap.kmd_flags |= AURORA_AGXW_ALLOC_WRITEBACK;
+   w.heap.kmd_flags |= AGXW_ALLOC_WRITEBACK;
    w.wb_ram = calloc(1, HEAP_SIZE);
    w.wb_snap = calloc(1, HEAP_SIZE);
    assert(w.wb_ram && w.wb_snap);

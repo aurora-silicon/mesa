@@ -94,17 +94,17 @@ create_command_queue_common(struct aurora_d3d12_device *dev,
    else if (q->qclass == AURORA_QCLASS_VIDEO_ENCODE)
       target_node = AGXW_NODE_VIDEO_ENCODE;
 
-   struct aurora_agxw_context_private priv;
+   struct agxw_context_private priv;
    memset(&priv, 0, sizeof(priv));
-   priv.version = AURORA_AGXW_CONTEXT_PRIVATE_VERSION;
+   priv.version = AGXW_CONTEXT_PRIVATE_VERSION;
    priv.struct_size = sizeof(priv);
-   priv.priority = AURORA_AGXW_PRIORITY_MEDIUM;
-   priv.flags = AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK;
+   priv.priority = AGXW_PRIORITY_MEDIUM;
+   priv.flags = AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK;
    priv.usc_exec_base =
       (dev->adapter && dev->adapter->has_identity &&
        dev->adapter->identity.gpu_generation >= 15u)
-         ? AURORA_AGXW_42BIT_USC_EXEC_BASE
-         : AURORA_AGXW_VM_USER_START;
+         ? AGXW_42BIT_USC_EXEC_BASE
+         : AURORA_D3D12_PRE_G15_USC_EXEC_BASE;
 
    D3DDDICB_CREATECONTEXTVIRTUAL ccv;
    memset(&ccv, 0, sizeof(ccv));

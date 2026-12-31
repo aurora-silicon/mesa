@@ -31,75 +31,19 @@
 #include "agx_device_d3dkmt.h"
 #include "agx_d3dkmt_core.h"
 #include "agx_d3dkmt_bridge.h"
+#include "agxw_contract.h"
 
 #define AURORA_GPU_BRIDGE_API
 #include "aurora_gpu_bridge.h"
 #include "aurora_d3d12_ww_track.h"
 
-/* =========================================================================
- * Wire-compatible structs matching AppleAgxWddm KMD contract (agxw_contract.h)
- * ========================================================================= */
-#define AURORA_AGXW_IDENTITY_MAGIC  0x57584741u /* 'AGXW' */
-#define AURORA_AGXW_ALLOC_VERSION   1u
-#define AURORA_AGXW_RES_VERSION     1u
-
-#define AURORA_AGXW_ALLOC_WRITEBACK      (1u << 0)
-#define AURORA_AGXW_ALLOC_VM_PRIVATE     (1u << 1)
-#define AURORA_AGXW_ALLOC_SHAREABLE      (1u << 2)
-#define AURORA_AGXW_ALLOC_NO_CPU_MAP     (1u << 4)
-#define AURORA_AGXW_ALLOC_PRIMARY        (1u << 5)
-#define AURORA_AGXW_ALLOC_PITCH_ALIGN128 (1u << 6)
-#define AURORA_AGXW_ALLOC_DIRECT_SCANOUT   (1u << 9)
-#define AURORA_AGXW_ALLOC_LINEAR_TIGHT     (1u << 10)
-#define AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC (1u << 11)
-
-#define AURORA_AGXW_STD_DESC_TAG        UINT64_C(0xa7)
-#define AURORA_AGXW_STD_DESC_BUF_TAG    UINT64_C(0xa8)
-#define AURORA_AGXW_STD_DESC_DIM_MASK   UINT32_C(0x000fffff)
-
-struct aurora_d3d12_agxw_identity {
-   uint32_t magic;
-   uint32_t version;
-   uint32_t struct_size;
-   uint32_t chip_id;
-   uint32_t gpu_generation;
-   uint32_t gpu_variant;
-   uint32_t gpu_revision;
-   uint32_t contract_version;
-   uint64_t features;
-   uint32_t params_blob_size;
-   uint32_t submit_private_max_version;
-};
-
-struct aurora_agxw_context_private {
-   uint32_t version;
-   uint32_t struct_size;
-   uint32_t priority;
-   uint32_t flags;
-   uint64_t usc_exec_base;
-};
-
-#define AURORA_AGXW_CONTEXT_PRIVATE_VERSION    1u
-#define AURORA_AGXW_PRIORITY_MEDIUM            1u
-#define AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK  0x00000001u
-#define AURORA_AGXW_VM_USER_START              UINT64_C(0x0000000100000000)
-#define AURORA_AGXW_42BIT_USC_EXEC_BASE        UINT64_C(0x0000010000000000)
-
-struct aurora_d3d12_alloc_private {
-   uint32_t version;
-   uint32_t struct_size;
-   uint64_t size;
-   uint32_t flags;
-   uint32_t align_log2;
-   uint64_t reserved;
-};
-
-struct aurora_d3d12_resource_private {
-   uint32_t version;
-   uint32_t struct_size;
-   uint32_t allocation_count;
-   uint32_t reserved;
-};
+/* AppleAgxWddm KMD wire structs, flags, and constants come directly from
+ * agxw_contract.h (and its included agxw_agreement.h).
+ *
+ * Pre-G15 (39-bit) and unknown-identity D3D12 queue VA-interlock contexts keep
+ * the established 4 GiB USC base policy below; this is a local D3D12 policy
+ * constant and is intentionally distinct from AGXW_VM_USER_START (0x4000). */
+#define AURORA_D3D12_PRE_G15_USC_EXEC_BASE UINT64_C(0x0000000100000000)
 
 /* =========================================================================
  * Limits & Descriptor Encoding
@@ -365,7 +309,7 @@ struct aurora_d3d12_uav_clear_state {
 struct aurora_d3d12_adapter {
    D3D12DDI_HRTADAPTER rt_adapter;
    D3DDDI_ADAPTERCALLBACKS callbacks;
-   struct aurora_d3d12_agxw_identity identity;
+   struct agxw_adapter_identity identity;
    bool has_identity;
    struct agx_kmt_luid luid;
    bool has_luid;

@@ -638,7 +638,12 @@ hk_init_vm_status_mirror(struct hk_device *dev)
    }
 
    struct agx_bo *bo =
-      agx_bo_create(&dev->dev, 16384, 0, AGX_BO_WRITEBACK, "VM status mirror");
+      agx_bo_create(&dev->dev, 16384, 0,
+                    AGX_BO_WRITEBACK |
+                       (dev->dev.primary_write_contract
+                           ? AGX_BO_EXPLICIT_CPU_SYNC
+                           : 0),
+                    "VM status mirror");
    if (!bo)
       return;
 
@@ -648,6 +653,7 @@ hk_init_vm_status_mirror(struct hk_device *dev)
       return;
    }
    __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+   (void)agx_bo_sync_for_device(bo, 0, sizeof(*word));
 
    struct drm_asahi_vm_status_mirror mirror = {
       .vm_id = dev->dev.vm_id,
