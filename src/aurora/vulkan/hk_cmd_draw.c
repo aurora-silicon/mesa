@@ -22410,6 +22410,15 @@ struct hk_fs_mono_job {
    bool uniform_blend;
 };
 
+static inline bool
+hk_fs_key_needs_prolog(const struct hk_fast_link_key_fs *key)
+{
+   return key->prolog.statistics || key->prolog.run_zs_tests ||
+          key->prolog.cull_distance_size || key->prolog.line_stipple ||
+          key->prolog.discard_rects || key->prolog.viewport_cuts ||
+          key->prolog.api_sample_mask != 0xff;
+}
+
 static bool
 hk_fs_mono_job_cancelled(void *data)
 {
@@ -22459,9 +22468,22 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
          return;
    }
 
+   struct agx_shader_part *prolog = NULL;
+   if (hk_fs_key_needs_prolog(key)) {
+      prolog = hk_get_prolog_epilog(dev, (void *)&key->prolog,
+                                    sizeof(key->prolog), build_fs_prolog, false,
+                                    false, key->prolog.cf_base, 0,
+                                    key->prolog.nr_samples);
+      if (!prolog) {
+         free(mono->binary);
+         ralloc_free(mono);
+         return;
+      }
+   }
+
    simple_mtx_lock(&shader->linked.lock);
    struct hk_linked_shader *mono_linked =
-      hk_fs_mono_link(dev, shader, key, NULL, mono, job->uniform_blend, &host);
+      hk_fs_mono_link(dev, shader, key, prolog, mono, job->uniform_blend, &host);
    if (mono_linked)
       hk_shader_fast_link_replace_locked(shader, job->split, mono_linked);
    simple_mtx_unlock(&shader->linked.lock);
@@ -22538,15 +22560,6 @@ hk_fs_mono_drain(struct hk_device *dev, struct hk_shader *shader)
       util_queue_fence_destroy(&(*job)->fence);
    }
    util_dynarray_fini(&jobs);
-}
-
-static inline bool
-hk_fs_key_needs_prolog(const struct hk_fast_link_key_fs *key)
-{
-   return key->prolog.statistics || key->prolog.run_zs_tests ||
-          key->prolog.cull_distance_size || key->prolog.line_stipple ||
-          key->prolog.discard_rects || key->prolog.viewport_cuts ||
-          key->prolog.api_sample_mask != 0xff;
 }
 
 static struct hk_linked_shader *
@@ -22679,8 +22692,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
         key->epilog.blend_const_from_root)) {
       const bool defer = mono_compile != HK_FS_MONO_NOW &&
                          dev->fs_mono_queue_ok &&
-                         !shader->info.fs.m5_inline_sample_shading &&
-                         !key->epilog.blend_const_from_root;
+                         !shader->info.fs.m5_inline_sample_shading;
       struct hk_host_unif_prog host;
       struct agx_shader_part *mono =
          hk_fs_mono_part(dev, shader, key, g17p_tile_partitions, uniform_blend,

@@ -81,16 +81,17 @@ free_fake_bos(void)
 static struct agx_bo *
 alloc_fake_bo(struct agx_device *dev, size_t size, enum agx_bo_flags flags)
 {
-   CHECK(fake_bo_next < ARRAY_SIZE(fake_bos));
+   const unsigned idx = p_atomic_fetch_add(&fake_bo_next, 1);
+   CHECK(idx < ARRAY_SIZE(fake_bos));
    const size_t alloc_size = size ? ALIGN_POT(size, 4096) : 4096;
-   struct fake_bo_slot *slot = &fake_bos[fake_bo_next++];
+   struct fake_bo_slot *slot = &fake_bos[idx];
    memset(slot, 0, sizeof(*slot));
    slot->data = calloc(1, alloc_size);
    CHECK(slot->data);
    const uint64_t base =
       (flags & (AGX_BO_LOW_VA | AGX_BO_EXEC)) ? dev->shader_base
                                               : dev->shader_base + 0x20000000ull;
-   slot->va.addr = base + 0x100000ull + (uint64_t)fake_bo_next * 0x40000ull;
+   slot->va.addr = base + 0x100000ull + (uint64_t)(idx + 1) * 0x40000ull;
    slot->va.size_B = alloc_size;
    slot->bo.dev = dev;
    slot->bo.va = &slot->va;
@@ -1045,6 +1046,122 @@ test_classic_agx2_unaffected(enum agx_chip chip)
    free(f);
 }
 
+/* Case 7: Deferred background inline-blend compilation when
+ * blend_const_from_root is set (both with and without a fragment prolog).
+ * First lookup returns the split-epilog shader immediately and queues the
+ * inline-blend job; once the queue drains, the next lookup returns the
+ * monolithic replacement with bit-identical executable bytes (including prolog)
+ * to synchronous compilation. */
+static void
+test_root_blend_defer_mono(enum agx_chip chip, bool with_prolog)
+{
+   struct test_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   const unsigned rt_count = 6;
+   const unsigned samples = with_prolog ? 4 : 1;
+   const uint32_t all_samples = BITFIELD_MASK(samples);
+
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_simple_vs(), 0, NULL);
+   struct hk_api_shader *fs_sync_api = compile_stage(
+      &f->dev, MESA_SHADER_FRAGMENT,
+      build_mrt_fs("root_blend_defer_sync", rt_count, true, false), 0, NULL);
+   struct hk_api_shader *fs_defer_api = compile_stage(
+      &f->dev, MESA_SHADER_FRAGMENT,
+      build_mrt_fs("root_blend_defer_bg", rt_count, true, false), 0, NULL);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_sync_api, samples) ==
+         VK_SUCCESS);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_defer_api, samples) ==
+         VK_SUCCESS);
+
+   struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs_sync = hk_fs_variant(fs_sync_api, samples);
+   struct hk_shader *fs_defer = hk_fs_variant(fs_defer_api, samples);
+   CHECK(fs_sync && fs_defer && fs_defer->g17p_mono_nir != NULL);
+
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   rt->planes[0].emrt_pbe_valid = true;
+   rt->planes[0].emrt_read_heap_index = 1;
+
+   f->cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+   f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_sync_api;
+   setup_render_state(f, chip, rt, rt_count, samples, true, false, true,
+                      all_samples);
+   if (with_prolog) {
+      f->cmd.vk.dynamic_graphics_state.ms.sample_mask = 0x3;
+      f->cmd.vk.dynamic_graphics_state.dr.enable = true;
+      f->cmd.vk.dynamic_graphics_state.dr.rectangle_count = 1;
+   }
+
+   const unsigned saved_sync_push = fs_sync->b.info.push_count;
+   const unsigned saved_defer_push = fs_defer->b.info.push_count;
+   fs_sync->b.info.push_count = 508;
+   fs_defer->b.info.push_count = 508;
+
+   /* Reference: synchronous monolithic link (fs_mono_queue_ok == false). */
+   struct hk_fast_link_key_fs sync_key;
+   CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs_sync, hw_vs, &sync_key, true));
+   CHECK(sync_key.epilog.blend_const_from_root);
+   CHECK(!with_prolog || sync_key.prolog.discard_rects == 1);
+   struct hk_linked_shader *sync_mono =
+      hk_get_fast_linked(&f->dev, fs_sync, &sync_key);
+   CHECK(sync_mono != NULL && sync_mono->mono_job == NULL);
+   CHECK(sync_mono->g17p_blend_const_from_root &&
+         sync_mono->g17p_prolog_uses_root);
+   CHECK(sync_mono->b.bo != NULL && sync_mono->b.size > 0);
+
+   /* Deferred path with background fs_mono_queue enabled. */
+   f->dev.fs_mono_queue_ok = util_queue_init(
+      &f->dev.fs_mono_queue, "hk_fs_mono_test", 16, 1,
+      UTIL_QUEUE_INIT_RESIZE_IF_FULL, NULL);
+   CHECK(f->dev.fs_mono_queue_ok);
+
+   f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_defer_api;
+   struct hk_fast_link_key_fs defer_key;
+   CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs_defer, hw_vs, &defer_key, true));
+   CHECK(defer_key.epilog.blend_const_from_root);
+   CHECK(!with_prolog || defer_key.prolog.discard_rects == 1);
+
+   struct hk_linked_shader *first =
+      hk_get_fast_linked(&f->dev, fs_defer, &defer_key);
+   CHECK(first != NULL && first->mono_job != NULL);
+   CHECK(first->g17p_blend_const_from_root && first->g17p_prolog_uses_root);
+   f->cmd.state.gfx.linked[MESA_SHADER_FRAGMENT] = first;
+   verify_ioto_ranges(f, fs_defer, first, true, 8, true, false);
+   CHECK(hk_upload_usc_words(&f->cmd, fs_defer, first) != 0);
+
+   util_queue_finish(&f->dev.fs_mono_queue);
+
+   struct hk_linked_shader *second =
+      hk_get_fast_linked(&f->dev, fs_defer, &defer_key);
+   CHECK(second != NULL && second != first && second->mono_job == NULL);
+   CHECK(second->g17p_blend_const_from_root && second->g17p_prolog_uses_root);
+   CHECK(second->b.bo != NULL && second->b.size == sync_mono->b.size &&
+         second->b.entry_offset == sync_mono->b.entry_offset);
+   CHECK(memcmp((const uint8_t *)second->b.bo->_map + second->b.entry_offset,
+                (const uint8_t *)sync_mono->b.bo->_map +
+                   sync_mono->b.entry_offset,
+                sync_mono->b.size) == 0);
+   f->cmd.state.gfx.linked[MESA_SHADER_FRAGMENT] = second;
+   verify_ioto_ranges(f, fs_defer, second, true, 8, true, false);
+   CHECK(hk_upload_usc_words(&f->cmd, fs_defer, second) != 0);
+
+   util_queue_destroy(&f->dev.fs_mono_queue);
+   f->dev.fs_mono_queue_ok = false;
+
+   fs_sync->b.info.push_count = saved_sync_push;
+   fs_defer->b.info.push_count = saved_defer_push;
+   free(rt);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_sync_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_defer_api->vk, &f->dev.vk.alloc);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -1064,6 +1181,8 @@ main(void)
       test_sampler_saturated_blend_constants(chip, 1, false, false);
       test_sampler_saturated_blend_constants(chip, 1, false, true);
       test_sampler_saturated_blend_constants(chip, 6, true, false);
+      test_root_blend_defer_mono(chip, false);
+      test_root_blend_defer_mono(chip, true);
       fprintf(stderr, "chip %u: epilog uniform fallback checks OK\n", chip);
    }
 
