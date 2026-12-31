@@ -34,6 +34,7 @@
 #include "agx_chip.h"
 #include "agx_device.h"
 #include "agx_pack.h"
+#include "aurora/compiler/agx_nir_replay_format.h"
 #include "aurora/libagx/query.h"
 #include "drm-uapi/asahi_drm.h"
 #include "hk_buffer.h"
@@ -128,6 +129,7 @@ struct hk_frame_anatomy {
    /* HK_FRAME_ANATOMY_DUMP=<dir>: each sampled fragment program's binary is
     * written once to <dir>/fs-<hash>.bin. */
    const char *dump_dir;
+   bool dump_bin;
    uint32_t dumped[1024];
    unsigned nr_dumped;
 
@@ -522,6 +524,12 @@ hk_frame_anatomy_init(struct hk_device *dev)
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_DUMP", "HK_FRAME_ANATOMY_DUMP"));
    if (fa->dump_dir && !*fa->dump_dir)
       fa->dump_dir = NULL;
+   fa->dump_bin =
+      fa->dump_dir != NULL &&
+      debug_get_bool_option(
+         brl_frame_anatomy_env("BRL_FRAME_ANATOMY_DUMP_BIN",
+                               "HK_FRAME_ANATOMY_DUMP_BIN"),
+         false);
 
    const char *ts_var =
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_TS", "HK_FRAME_ANATOMY_TS");
@@ -854,6 +862,72 @@ hk_frame_anatomy_dump_nir(struct hk_device *dev, const struct hk_shader *shader,
    if (f) {
       nir_print_shader(nir, f);
       fclose(f);
+   }
+}
+
+bool
+hk_frame_anatomy_dump_bin_enabled(const struct hk_device *dev)
+{
+   return dev && dev->frame_anatomy && dev->frame_anatomy->dump_bin;
+}
+
+void
+hk_frame_anatomy_dump_nir_bin(struct hk_device *dev,
+                              const struct hk_shader *shader,
+                              const void *nir_bytes, size_t nir_size,
+                              const struct agx_shader_key *key, unsigned stage)
+{
+   struct hk_frame_anatomy *fa = dev->frame_anatomy;
+   if (!fa || !fa->dump_dir || !fa->dump_bin || !shader->code_size ||
+       !nir_bytes || !nir_size || !key)
+      return;
+
+   const char *prefix = stage == MESA_SHADER_FRAGMENT  ? "fs"
+                        : stage == MESA_SHADER_COMPUTE ? "cs"
+                        : stage == MESA_SHADER_MESH    ? "ms"
+                        : stage == MESA_SHADER_VERTEX  ? "vs"
+                                                       : NULL;
+   if (!prefix)
+      return;
+
+   const uint32_t hash = _mesa_hash_data(shader->code_ptr, shader->code_size);
+   char nir_path[512];
+   snprintf(nir_path, sizeof(nir_path), "%s/%s-%08x.nir.bin", fa->dump_dir,
+            prefix, hash);
+   if (access(nir_path, F_OK) != 0) {
+      FILE *f = fopen(nir_path, "wb");
+      if (f) {
+         fwrite(nir_bytes, 1, nir_size, f);
+         fclose(f);
+      }
+   }
+
+   char key_path[512];
+   snprintf(key_path, sizeof(key_path), "%s/%s-%08x.key.bin", fa->dump_dir,
+            prefix, hash);
+   if (access(key_path, F_OK) != 0) {
+      const struct agx2_stats *st = &shader->b.info.stats;
+      struct agx_nir_replay_key_file kf;
+      memset(&kf, 0, sizeof(kf));
+      kf.magic = AGX_NIR_REPLAY_KEY_MAGIC;
+      kf.version = AGX_NIR_REPLAY_KEY_VERSION;
+      kf.key_size = sizeof(struct agx_shader_key);
+      kf.stage = stage;
+      kf.base_hash = hash;
+      kf.base_instrs = st->instrs;
+      kf.base_gprs = st->gprs ? st->gprs : shader->b.info.nr_gprs;
+      kf.base_threads = st->threads;
+      kf.base_spills = st->spills + st->fills;
+      kf.base_scratch = MAX2(st->scratch, shader->b.info.scratch_size);
+      kf.key = *key;
+      kf.key.g17p_rodata_hint = NULL;
+      kf.key.fs_varyings_hint = NULL;
+
+      FILE *f = fopen(key_path, "wb");
+      if (f) {
+         fwrite(&kf, 1, sizeof(kf), f);
+         fclose(f);
+      }
    }
 }
 

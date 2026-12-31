@@ -99,9 +99,16 @@ void hk_frame_anatomy_note_grid(struct hk_cs *cs, const struct hk_shader *cs_sha
 /* HK_FRAME_ANATOMY_DUMP only: write the final NIR of a compiled fragment,
  * compute, vertex or mesh program to <dir>/{fs,cs,vs,ms}-<binary hash>.nir. */
 struct nir_shader;
+struct agx_shader_key;
 void hk_frame_anatomy_dump_nir(struct hk_device *dev,
                                const struct hk_shader *shader,
                                struct nir_shader *nir, unsigned stage);
+bool hk_frame_anatomy_dump_bin_enabled(const struct hk_device *dev);
+void hk_frame_anatomy_dump_nir_bin(struct hk_device *dev,
+                                   const struct hk_shader *shader,
+                                   const void *nir_bytes, size_t nir_size,
+                                   const struct agx_shader_key *key,
+                                   unsigned stage);
 
 /* Count one dispatch of precompiled internal program `program`. */
 struct agx_grid;

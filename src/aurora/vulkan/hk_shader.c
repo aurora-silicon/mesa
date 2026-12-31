@@ -22205,6 +22205,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    if (capture_g17p_preopt_mono)
       blob_init(&mono_blob);
 
+   const bool dump_nir_bin =
+      unlikely(dev->frame_anatomy && hk_frame_anatomy_dump_bin_enabled(dev));
+   struct blob dump_pre_blob = {0};
+   struct agx_shader_key dump_key = backend_key;
+   if (dump_nir_bin) {
+      blob_init(&dump_pre_blob);
+      nir_serialize(&dump_pre_blob, nir, false);
+   }
+
    /* G17P hardware vertex programs (API VS, GS raster and native TES
     * variants) run per-draw uniform work once in a native vertex constant
     * program (e.g. ProjMat * ModelViewMat). On M5 kernels that advertise
@@ -22256,12 +22265,14 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       cprog_key.agx3_cprog_reject_tex_state = true;
       if (g17p_compute_cprog)
          cprog_key.agx3_cprog_require_qualified = true;
+      const struct agx_shader_key cprog_key_pre = cprog_key;
       compiled = attempt &&
                  agx_compile_shader_nir(attempt, &cprog_key, &shader->b);
       const bool cprog_ok = hk_agx3_compute_cprog_supported(
          dev->dev.chip, agx_dev_native_compute_preamble(&dev->dev), sw_stage, &shader->info, &shader->b.info,
          max_cprog_spill_B);
       if (compiled && cprog_ok) {
+         dump_key = cprog_key_pre;
          ralloc_free(nir);
          nir = attempt;
       } else if (!compiled && shader->b.aborted) {
@@ -22313,7 +22324,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    /* Only a compile of the inline-blend program right after this one can use
     * the clone; a later one starts from the serialized NIR. */
    nir_shader *post_opt_mono = NULL;
-   if (!compiled && !shader->b.aborted)
+   if (!compiled && !shader->b.aborted) {
+      dump_key = backend_key;
       compiled = agx_compile_shader_nir_capture_ex(
          nir, &backend_key, &shader->b,
          capture_g17p_preopt_mono ? &mono_blob : NULL,
@@ -22321,6 +22333,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
           dev->fs_mono_at_creation)
             ? &post_opt_mono
             : NULL);
+   }
 
    if (capture_g17p_preopt_mono) {
       if (compiled && mono_blob.size && !mono_blob.out_of_memory) {
@@ -22342,6 +22355,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       simple_mtx_unlock(lock);
 
    if (!compiled) {
+      if (dump_nir_bin)
+         blob_finish(&dump_pre_blob);
       if (shader->b.aborted) {
          ralloc_free(nir);
          return VK_NOT_READY;
@@ -22405,8 +22420,14 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->code_ptr = shader->b.binary;
    shader->code_size = shader->b.info.binary_size;
 
-   if (unlikely(dev->frame_anatomy))
+   if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_dump_nir(dev, shader, nir, sw_stage);
+      if (dump_nir_bin && dump_pre_blob.size && !dump_pre_blob.out_of_memory)
+         hk_frame_anatomy_dump_nir_bin(dev, shader, dump_pre_blob.data,
+                                       dump_pre_blob.size, &dump_key, sw_stage);
+   }
+   if (dump_nir_bin)
+      blob_finish(&dump_pre_blob);
 
    if (sw_stage == MESA_SHADER_FRAGMENT)
       shader->info.fs.g17p_samples = MAX2(backend_key.fs.nr_samples, 1);
