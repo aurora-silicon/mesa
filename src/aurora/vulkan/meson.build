@@ -1983,7 +1983,7 @@ if with_tests
       '-Wl,--wrap=agx_compile_shader_nir',
       '-Wl,--wrap=agx_compile_shader_nir_capture_ex']), suite : ['asahi'])
   test('hk_reads_external_memory', executable('hk_reads_external_memory_test',
-    files('tests/test-hk-reads-external-memory.c'), hk_bvh_spv,
+    files('tests/test-hk-reads-external-memory.c'), hk_bvh_spv, hk_entrypoints[0],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],

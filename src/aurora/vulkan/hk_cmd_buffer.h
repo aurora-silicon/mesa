@@ -7034,6 +7034,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
    HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS = BITFIELD_BIT(15),
+   HK_CMD_SUBMIT_HAS_PHYS_WRITE      = BITFIELD_BIT(16),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -8214,6 +8215,9 @@ struct hk_cmd_buffer {
 
    /* Small private-buffer uploads pending a submit-time snapshot. */
    struct util_dynarray cover_copies;
+   /* True if any draw, dispatch, or ray launch in this command buffer executed
+    * a shader that may write through a physical GPU pointer. */
+   bool dispatched_physical_write;
 
    /* Recorded draw/dispatch sites emitted with a border-free / minLod-free
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
@@ -8441,6 +8445,7 @@ hk_cs_note_bda_access(struct hk_cmd_buffer *cmd, struct hk_cs *cs, bool writes)
       cs->bda_mem_barrier_gen = cmd->qcopy_xfer_mem_barrier_gen;
    if (writes) {
       cs->writes_bda = true;
+      cmd->dispatched_physical_write = true;
       if (cmd->qcopy_xfer_exec_barrier_gen > cs->bda_exec_barrier_gen)
          cs->bda_exec_barrier_gen = cmd->qcopy_xfer_exec_barrier_gen;
    }

@@ -1459,6 +1459,8 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
 {
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
+   if (unlikely(!p_atomic_read_relaxed(&memory->cover_bda)))
+      p_atomic_set(&memory->cover_bda, true);
    return hk_device_memory_addr(memory);
 }
 

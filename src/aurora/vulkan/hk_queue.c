@@ -22131,6 +22131,17 @@ hk_submit_aggregate_flags(const struct vk_queue_submit *submit,
       } else {
          all_valid = false;
          agg |= HK_CMD_SUBMIT_ALL_SLOW_MASK;
+         if (unlikely(cmd->dispatched_physical_write)) {
+            agg |= HK_CMD_SUBMIT_HAS_PHYS_WRITE;
+         } else if (cmd->control_streams.next) {
+            list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams,
+                                node) {
+               if (unlikely(cs->writes_bda)) {
+                  agg |= HK_CMD_SUBMIT_HAS_PHYS_WRITE;
+                  break;
+               }
+            }
+         }
       }
    }
 
@@ -22357,6 +22368,14 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                           submit->waits,
                                           &queue->cover_wait_points);
    }
+   const bool submit_has_phys_write =
+      (submit_flags & HK_CMD_SUBMIT_HAS_PHYS_WRITE) != 0;
+   if (unlikely(submit_has_phys_write)) {
+      __atomic_fetch_or(&dev->cover_physical_writes_causes,
+                        HK_COVER_PHYS_SHADER, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&dev->cover_phys_write_inflight, 1u, __ATOMIC_ACQ_REL);
+      __atomic_fetch_add(&dev->cover_phys_write_epoch, 1u, __ATOMIC_ACQ_REL);
+   }
    struct hk_cover_shadow *pending_copies = NULL;
    struct hk_cover_shadow *claimed_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
@@ -22397,6 +22416,17 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    const uint64_t cover_submit_point =
       result == VK_SUCCESS && queue->drm.timeline_value > prev_timeline
          ? queue->drm.timeline_value : 0;
+   if (unlikely(submit_has_phys_write)) {
+      if (result == VK_SUCCESS) {
+         if (cover_submit_point)
+            hk_atomic_max_u64(&queue->drm.cover_phys_write_point,
+                              cover_submit_point);
+         else
+            hk_cover_note_physical_write(dev, HK_COVER_PHYS_SHADER);
+         __atomic_fetch_add(&dev->cover_phys_write_epoch, 1u, __ATOMIC_ACQ_REL);
+      }
+      __atomic_fetch_sub(&dev->cover_phys_write_inflight, 1u, __ATOMIC_RELEASE);
+   }
    hk_cover_finish_copies(pending_copies, claimed_copies, result == VK_SUCCESS,
                           cover_submit_point);
    queue->cover_inputs_ready = false;

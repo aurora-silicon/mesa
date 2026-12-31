@@ -4655,6 +4655,13 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       CHECK(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bind) == VK_SUCCESS);
       CHECK(buffers[i].vk.device_address == va.addr + bind.memoryOffset);
    }
+   CHECK(!mem.cover_bda && !mem.cover_gpu_written && !mem.dedicated_buffer);
+   VkBufferDeviceAddressInfo bda_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = hk_buffer_to_handle(&buffers[0]),
+   };
+   CHECK(hk_GetBufferDeviceAddress(device, &bda_info) ==
+         buffers[0].vk.device_address);
    CHECK(mem.cover_bda && !mem.cover_gpu_written && !mem.dedicated_buffer);
    gfx->vb[0] = (struct hk_addr_range){buffers[0].vk.device_address, sizes[0]};
    const char *miss = NULL;

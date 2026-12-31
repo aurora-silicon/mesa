@@ -361,6 +361,11 @@ struct hk_queue {
       bool last_submit_ext_wait_tracked;
       bool last_submit_ext_wait_uncovered;
       uint64_t last_submit_ext_wait_point;
+
+      /* Latest timeline point of a submission that dispatched a
+       * physical-pointer-writing shader (HK_CMD_SUBMIT_HAS_PHYS_WRITE),
+       * cleared atomically to 0 once observed retired. */
+      uint64_t cover_phys_write_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */

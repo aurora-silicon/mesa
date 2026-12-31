@@ -25,6 +25,8 @@
 #include "aurora/vulkan/hk_descriptor_set_layout.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_device_memory.h"
+#include "aurora/vulkan/hk_draw_coverage.h"
+#include "hk_entrypoints.h"
 #include "aurora/vulkan/hk_instance.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
 #include "aurora/vulkan/hk_physical_device.h"
@@ -2006,15 +2008,15 @@ check_chip(enum agx_chip chip)
             f.dev->cover_physical_writes_causes = 0;
             const mesa_shader_stage stage = MESA_SHADER_FRAGMENT;
             hk_cmd_bind_shaders(&cmd.vk, 1, &stage, &vk_promoted);
-            CHECK(f.dev->cover_physical_writes == !expect_no_writes);
-            CHECK(f.dev->cover_physical_writes_causes ==
-                  (expect_no_writes ? 0u : HK_COVER_PHYS_SHADER));
+            /* Binding alone must not permanently poison cover_physical_writes;
+             * per-stage tracking records the write capability until dispatch. */
+            CHECK(!f.dev->cover_physical_writes);
+            CHECK(f.dev->cover_physical_writes_causes == 0u);
             CHECK(!!(cmd.state.gfx.physical_write_stages &
                      BITFIELD_BIT(MESA_SHADER_FRAGMENT)) == !expect_no_writes);
             CHECK(!!(cmd.state.gfx.physical_access_stages &
                      BITFIELD_BIT(MESA_SHADER_FRAGMENT)) == !expect_no_access);
-            f.dev->cover_physical_writes = false;
-            f.dev->cover_physical_writes_causes = 0;
+            CHECK(!cmd.dispatched_physical_write);
 
             hk_api_shader_destroy(&f.dev->vk, vk_promoted, &f.dev->vk.alloc);
             disk_cache_wait_for_idle(f.pdev->vk.disk_cache);
@@ -2643,6 +2645,273 @@ check_chip(enum agx_chip chip)
       }
 
       free(ssbo_layout);
+   }
+
+   /* 15. Lazy mem->cover_bda and execution-epoch physical-write tracking. */
+   {
+      struct hk_device *dev = f.dev;
+      VkDevice device = hk_device_to_handle(dev);
+      simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+      simple_mtx_init(&dev->linear_alias_lock, mtx_plain);
+      list_inithead(&dev->vk.queues);
+      dev->dev.ops.bo_mmap_independent = true;
+      f.pdev->mem_type_count = 1;
+      f.pdev->mem_types[0].propertyFlags =
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+      /* (a) Binding a SHADER_DEVICE_ADDRESS buffer leaves cover_bda false
+       * until vkGetBufferDeviceAddress / vkGetBufferOpaqueCaptureAddress /
+       * vkGetDeviceMemoryOpaqueCaptureAddress hands out an address. */
+      struct agx_va va1 = {.addr = UINT64_C(0x40000000), .size_B = 4096};
+      struct agx_bo bo1 = {.va = &va1, .size = 4096, .flags = AGX_BO_WRITEBACK};
+      struct hk_device_memory mem1 = {
+         .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY,
+         .vk.base.device = &dev->vk,
+         .vk.size = 4096,
+         .bo = &bo1,
+         .host_visible = true,
+      };
+      simple_mtx_init(&mem1.shader_reach.lock, mtx_plain);
+
+      struct hk_buffer buf1 = {
+         .vk.base.type = VK_OBJECT_TYPE_BUFFER,
+         .vk.base.device = &dev->vk,
+         .vk.size = 256,
+         .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      };
+      VkBindBufferMemoryInfo bind1 = {
+         .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+         .buffer = hk_buffer_to_handle(&buf1),
+         .memory = hk_device_memory_to_handle(&mem1),
+      };
+      CHECK(hk_BindBufferMemory2(device, 1, &bind1) == VK_SUCCESS);
+      CHECK(!mem1.cover_bda);
+
+      struct hk_cover_input in1 = {&mem1, 0, 64};
+      dev->cover_physical_writes = true;
+      CHECK(!hk_cover_input_miss(in1));
+
+      VkBufferDeviceAddressInfo bda1 = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = hk_buffer_to_handle(&buf1),
+      };
+      CHECK(hk_GetBufferDeviceAddress(device, &bda1) == va1.addr);
+      CHECK(mem1.cover_bda);
+      CHECK(!strcmp(hk_cover_input_miss(in1), "bda"));
+      dev->cover_physical_writes = false;
+      CHECK(!hk_cover_input_miss(in1));
+
+      /* (b) vkGetBufferOpaqueCaptureAddress lazily marks cover_bda. */
+      struct agx_va va2 = {.addr = UINT64_C(0x40010000), .size_B = 4096};
+      struct agx_bo bo2 = {.va = &va2, .size = 4096, .flags = AGX_BO_WRITEBACK};
+      struct hk_device_memory mem2 = {
+         .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY,
+         .vk.base.device = &dev->vk,
+         .vk.size = 4096,
+         .bo = &bo2,
+         .host_visible = true,
+      };
+      simple_mtx_init(&mem2.shader_reach.lock, mtx_plain);
+      struct hk_buffer buf2 = {
+         .vk.base.type = VK_OBJECT_TYPE_BUFFER,
+         .vk.base.device = &dev->vk,
+         .vk.size = 256,
+         .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      };
+      VkBindBufferMemoryInfo bind2 = {
+         .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+         .buffer = hk_buffer_to_handle(&buf2),
+         .memory = hk_device_memory_to_handle(&mem2),
+      };
+      CHECK(hk_BindBufferMemory2(device, 1, &bind2) == VK_SUCCESS);
+      CHECK(!mem2.cover_bda);
+      VkBufferDeviceAddressInfo bda2 = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = hk_buffer_to_handle(&buf2),
+      };
+      CHECK(hk_GetBufferOpaqueCaptureAddress(device, &bda2) == va2.addr);
+      CHECK(mem2.cover_bda);
+
+      /* (c) vkGetDeviceMemoryOpaqueCaptureAddress lazily marks cover_bda, and
+       * AS storage / pre-known capture addresses stay eager on bind. */
+      struct agx_va va3 = {.addr = UINT64_C(0x40020000), .size_B = 4096};
+      struct agx_bo bo3 = {.va = &va3, .size = 4096, .flags = AGX_BO_WRITEBACK};
+      struct hk_device_memory mem3 = {
+         .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY,
+         .vk.base.device = &dev->vk,
+         .vk.size = 4096,
+         .bo = &bo3,
+      };
+      simple_mtx_init(&mem3.shader_reach.lock, mtx_plain);
+      VkDeviceMemoryOpaqueCaptureAddressInfo mem_addr_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO,
+         .memory = hk_device_memory_to_handle(&mem3),
+      };
+      CHECK(!mem3.cover_bda);
+      CHECK(hk_GetDeviceMemoryOpaqueCaptureAddress(device, &mem_addr_info) ==
+            va3.addr);
+      CHECK(mem3.cover_bda);
+
+      struct agx_va va4 = {.addr = UINT64_C(0x40030000), .size_B = 4096};
+      struct agx_bo bo4 = {.va = &va4, .size = 4096, .flags = AGX_BO_WRITEBACK};
+      struct hk_device_memory mem4 = {
+         .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY,
+         .vk.base.device = &dev->vk,
+         .vk.size = 4096,
+         .bo = &bo4,
+      };
+      simple_mtx_init(&mem4.shader_reach.lock, mtx_plain);
+      struct hk_buffer buf4 = {
+         .vk.base.type = VK_OBJECT_TYPE_BUFFER,
+         .vk.base.device = &dev->vk,
+         .vk.size = 256,
+         .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+      };
+      VkBindBufferMemoryInfo bind4 = {
+         .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+         .buffer = hk_buffer_to_handle(&buf4),
+         .memory = hk_device_memory_to_handle(&mem4),
+      };
+      CHECK(hk_BindBufferMemory2(device, 1, &bind4) == VK_SUCCESS);
+      CHECK(mem4.cover_bda);
+
+      /* (d) Command-buffer dispatch flag & submit aggregation for
+       * HK_CMD_SUBMIT_HAS_PHYS_WRITE. */
+      struct hk_cmd_pool pool;
+      struct hk_cmd_buffer cmd;
+      init_minimal_cmd(&f, &pool, &cmd);
+      list_inithead(&cmd.control_streams);
+      struct hk_cs cs_clean = {.type = HK_CS_VDM, .stats = {.cmds = 1}};
+      list_addtail(&cs_clean.node, &cmd.control_streams);
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK((cmd.submit_flags & HK_CMD_SUBMIT_HAS_PHYS_WRITE) == 0);
+
+      hk_cs_note_bda_access(&cmd, &cs_clean, true);
+      CHECK(cmd.dispatched_physical_write && cs_clean.writes_bda);
+      hk_cmd_buffer_finalize_submit_flags(&cmd);
+      CHECK((cmd.submit_flags & HK_CMD_SUBMIT_HAS_PHYS_WRITE) != 0);
+
+      struct vk_command_buffer *cb_list[1] = {&cmd.vk};
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 1,
+         .command_buffers = cb_list,
+      };
+      struct vk_command_buffer *err_cb = NULL;
+      CHECK((hk_submit_aggregate_flags(&sub, &err_cb) &
+             HK_CMD_SUBMIT_HAS_PHYS_WRITE) != 0);
+      CHECK(err_cb == NULL);
+
+      /* Synthetic unfinalized CBs must also propagate HAS_PHYS_WRITE. */
+      cmd.submit_flags = 0;
+      CHECK((hk_submit_aggregate_flags(&sub, &err_cb) &
+             HK_CMD_SUBMIT_HAS_PHYS_WRITE) != 0);
+
+      /* (e) Execution-epoch retirement and stale-shadow rejection on cover_bda
+       * memory. */
+      struct hk_queue q = {0};
+      q.vk.base.type = VK_OBJECT_TYPE_QUEUE;
+      q.vk.base.device = &dev->vk;
+      q.drm.id = UINT32_MAX;
+      list_addtail(&q.vk.link, &dev->vk.queues);
+
+      dev->cover_physical_writes = false;
+      dev->cover_phys_write_epoch = 0;
+      dev->cover_phys_write_inflight = 0;
+      q.drm.signalled_value = 0;
+      q.drm.cover_phys_write_point = 0;
+
+      uint64_t epoch_out = 99;
+      CHECK(!hk_cover_phys_writes_active(dev, &epoch_out));
+      CHECK(epoch_out == 0);
+      CHECK(!hk_cover_input_miss(in1));
+
+      /* In-flight submit vetoes cover_bda. */
+      dev->cover_phys_write_inflight = 1;
+      dev->cover_phys_write_epoch = 1;
+      CHECK(hk_cover_phys_writes_active(dev, NULL));
+      CHECK(!strcmp(hk_cover_input_miss(in1), "bda"));
+
+      /* Submitted but unretired queue point still vetoes cover_bda. */
+      q.drm.cover_phys_write_point = 10;
+      dev->cover_phys_write_epoch = 2;
+      dev->cover_phys_write_inflight = 0;
+      q.drm.signalled_value = 9;
+      CHECK(hk_cover_phys_writes_active(dev, NULL));
+      CHECK(!strcmp(hk_cover_input_miss(in1), "bda"));
+
+      /* Once retired, host-visible cover_bda recovers and clears point. */
+      q.drm.signalled_value = 10;
+      CHECK(!hk_cover_phys_writes_active(dev, &epoch_out));
+      CHECK(epoch_out == 2);
+      CHECK(q.drm.cover_phys_write_point == 0);
+      CHECK(!hk_cover_input_miss(in1));
+
+      /* Private shadow epoch check: pre-write (epoch 0) and in-flight
+       * (UINT64_MAX) shadows stay rejected on cover_bda memory; a fresh shadow
+       * copied after retirement (epoch 2) is accepted. */
+      mem1.cover_private = true;
+      struct hk_cover_shadow *s_old = calloc(1, sizeof(*s_old) + 64);
+      CHECK(s_old != NULL);
+      s_old->dev = dev;
+      s_old->offset = 0;
+      s_old->size = 64;
+      s_old->refs = 1;
+      s_old->claimed = true;
+      s_old->ready = true;
+      s_old->finished = true;
+      s_old->phys_write_epoch = 0;
+      s_old->data[0] = 0x11;
+      mem1.cover_shadows = s_old;
+      s_old->index.prev_next = &mem1.cover_shadows;
+      s_old->index.node.interval = hk_va_bind_units(0, 64);
+      uinterval_tree_insert(&mem1.cover_shadow_tree, &s_old->index.node);
+
+      struct hk_cover_order order = {.queue = &q};
+      uint32_t avail = 0;
+      struct hk_cover_shadow *held = NULL;
+      const char *miss = NULL;
+      CHECK(!hk_cover_resolve_ref(in1, &avail, order, &miss, false, &held));
+      CHECK(!held);
+
+      s_old->phys_write_epoch = UINT64_MAX;
+      CHECK(!hk_cover_resolve_ref(in1, &avail, order, &miss, false, &held));
+      CHECK(!held);
+
+      s_old->phys_write_epoch = 2;
+      const uint8_t *resolved =
+         hk_cover_resolve_ref(in1, &avail, order, &miss, false, &held);
+      CHECK(resolved != NULL && avail == 64 && resolved[0] == 0x11 &&
+            held == s_old);
+      hk_cover_shadow_unref(held);
+
+      /* Permanent cover_physical_writes still vetoes even when epoch matches. */
+      dev->cover_physical_writes = true;
+      CHECK(!strcmp(hk_cover_input_miss(in1), "bda"));
+      CHECK(!hk_cover_resolve_ref(in1, &avail, order, &miss, false, &held));
+      CHECK(!held);
+      dev->cover_physical_writes = false;
+
+      /* Cleanup */
+      uinterval_tree_remove(&mem1.cover_shadow_tree, &s_old->index.node);
+      mem1.cover_shadows = NULL;
+      free(s_old);
+      list_del(&q.vk.link);
+      hk_sync_note_buffer_destroy(dev, &buf1);
+      hk_sync_note_buffer_destroy(dev, &buf2);
+      hk_sync_note_buffer_destroy(dev, &buf4);
+      rb_tree_remove(&dev->cover_inputs, &mem1.cover_node);
+      rb_tree_remove(&dev->cover_inputs, &mem2.cover_node);
+      rb_tree_remove(&dev->cover_inputs, &mem4.cover_node);
+      simple_mtx_destroy(&mem1.shader_reach.lock);
+      simple_mtx_destroy(&mem2.shader_reach.lock);
+      simple_mtx_destroy(&mem3.shader_reach.lock);
+      simple_mtx_destroy(&mem4.shader_reach.lock);
+      simple_mtx_destroy(&dev->linear_alias_lock);
+      simple_mtx_destroy(&dev->image_va_binds_lock);
    }
 
    fixture_fini(&f);

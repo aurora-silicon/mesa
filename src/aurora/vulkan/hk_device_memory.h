@@ -139,6 +139,7 @@ struct hk_cover_shadow {
    struct hk_queue *writer; /* Under shader_reach.lock. */
    uint64_t offset;
    uint64_t writer_point; /* Released before finished; 0 if unknown/untracked. */
+   uint64_t phys_write_epoch; /* dev->cover_phys_write_epoch when copied; UINT64_MAX if active. */
    uint32_t size, refs;
    bool claimed, ready, transient;
    bool finished; /* Atomic. True once the claiming submit returned VK_SUCCESS. */

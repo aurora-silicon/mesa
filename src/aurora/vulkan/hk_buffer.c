@@ -1084,10 +1084,16 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
    else if (!usage || (usage & ~allowed))
       hk_cover_note_range(mem, offset, buffer->vk.size, HK_COVER_WRITE_USAGE);
-   /* All commands that write an acceleration structure set
-    * cover_physical_writes, which only counts for memory with cover_bda. */
-   if (usage & (VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR))
+   /* Acceleration structures can be written via AS handles without querying
+    * buffer device addresses, and capture/replay buffers or allocations may
+    * have an address known ahead of time. Plain SHADER_DEVICE_ADDRESS buffers
+    * mark cover_bda lazily when an address is actually handed out. */
+   if ((usage & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) ||
+       buffer->opaque_capture_address ||
+       (buffer->vk.create_flags &
+        VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) ||
+       (mem->vk.alloc_flags &
+        VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
       p_atomic_set(&mem->cover_bda, true);
 
    simple_mtx_lock(&dev->image_va_binds_lock);
@@ -1377,6 +1383,10 @@ hk_GetBufferDeviceAddress(VkDevice device,
           &buffer->qcopy_dst_mem->qcopy_bda_queried))) {
       hk_device_memory_note_qcopy_bda_queried(dev, buffer->qcopy_dst_mem);
    }
+   if (buffer->bound_mem &&
+       unlikely(!p_atomic_read_relaxed(&buffer->bound_mem->cover_bda))) {
+      p_atomic_set(&buffer->bound_mem->cover_bda, true);
+   }
    return buffer->vk.device_address;
 }
 
@@ -1395,6 +1405,10 @@ hk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
    if (!buffer->vk.device_address)
       return 0;
 
+   if (buffer->bound_mem &&
+       unlikely(!p_atomic_read_relaxed(&buffer->bound_mem->cover_bda))) {
+      p_atomic_set(&buffer->bound_mem->cover_bda, true);
+   }
    return hk_buffer_address_rw(buffer, 0);
 }
 

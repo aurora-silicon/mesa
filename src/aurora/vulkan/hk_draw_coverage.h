@@ -13,6 +13,44 @@
 #include <float.h>
 #include <math.h>
 
+/* Returns true if any permanent physical-write veto is latched OR any
+ * physical-pointer-writing shader submission is currently being prepared or
+ * has not yet retired on any queue of `dev`. When returning false, writes the
+ * consistent current epoch to `*epoch_out` (if non-NULL). */
+static inline bool
+hk_cover_phys_writes_active(struct hk_device *dev, uint64_t *epoch_out)
+{
+   if (!dev)
+      return true;
+   if (p_atomic_read(&dev->cover_physical_writes))
+      return true;
+   const uint64_t epoch_before =
+      __atomic_load_n(&dev->cover_phys_write_epoch, __ATOMIC_ACQUIRE);
+   if (__atomic_load_n(&dev->cover_phys_write_inflight, __ATOMIC_ACQUIRE) != 0)
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *q = container_of(vk_q, struct hk_queue, vk);
+         uint64_t pt =
+            __atomic_load_n(&q->drm.cover_phys_write_point, __ATOMIC_ACQUIRE);
+         if (!pt)
+            continue;
+         if (!hk_queue_timeline_point_retired(dev, q, pt))
+            return true;
+         __atomic_compare_exchange_n(&q->drm.cover_phys_write_point, &pt, 0,
+                                     false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_RELAXED);
+      }
+   }
+   if (__atomic_load_n(&dev->cover_phys_write_inflight, __ATOMIC_ACQUIRE) != 0 ||
+       __atomic_load_n(&dev->cover_phys_write_epoch, __ATOMIC_ACQUIRE) !=
+          epoch_before)
+      return true;
+   if (epoch_out)
+      *epoch_out = epoch_before;
+   return false;
+}
+
 /* This reference is valid for the lifetime of a submitted draw, just like
  * its GPU address. Do not sample application bytes during recording. */
 static inline const char *
@@ -26,8 +64,8 @@ hk_cover_input_miss(struct hk_cover_input input)
        !p_atomic_read(&mem->cover_image_ranges))
       return "image_alias";
    if (p_atomic_read(&mem->cover_bda)) {
-      const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
-      if (!dev || p_atomic_read(&dev->cover_physical_writes))
+      struct hk_device *dev = (struct hk_device *)mem->vk.base.device;
+      if (!dev || hk_cover_phys_writes_active(dev, NULL))
          return unlikely(mem->cover_notes) ? "gpu_written(bda)" : "bda";
    }
    return NULL;
@@ -175,6 +213,14 @@ hk_cover_resolve_ref(struct hk_cover_input input, uint32_t *available,
       uint32_t ov_sz = 0, orig_sz = 0;
       enum hk_cover_retire_reason retire_reason = HK_COVER_RETIRE_UNKNOWN;
       unsigned bo_entries = 0, bo_quads = 0, bo_large = 0;
+      const bool check_bda_epoch = unlikely(p_atomic_read(&mem->cover_bda));
+      bool bda_epoch_valid = true;
+      uint64_t cur_phys_epoch = 0;
+      if (check_bda_epoch) {
+         struct hk_device *dev = (struct hk_device *)mem->vk.base.device;
+         bda_epoch_valid =
+            dev && !hk_cover_phys_writes_active(dev, &cur_phys_epoch);
+      }
       simple_mtx_lock(&mem->shader_reach.lock);
       /* A claim invalidates every older version of its range, so at most one
        * visible shadow holds the first byte, whatever the order. */
@@ -184,6 +230,9 @@ hk_cover_resolve_ref(struct hk_cover_input input, uint32_t *available,
          const uint64_t off = input.offset - s->offset;
          if (off < s->size && !s->invalid &&
              hk_cover_visible_scoped(s, order, copying)) {
+            if (unlikely(check_bda_epoch) &&
+                (!bda_epoch_valid || s->phys_write_epoch != cur_phys_epoch))
+               continue;
             *available = MIN2(input.size, s->size - off);
             p_atomic_inc(&s->refs);
             *shadow_out = s;
@@ -222,6 +271,10 @@ hk_cover_resolve_ref(struct hk_cover_input input, uint32_t *available,
                else if (s->rewritten && s->writer != order.queue &&
                         !hk_cover_shadow_writer_retired(s))
                   sub_reason = "unretired_cross_queue";
+               else if (unlikely(check_bda_epoch) &&
+                        (!bda_epoch_valid ||
+                         s->phys_write_epoch != cur_phys_epoch))
+                  sub_reason = "bda_phys_epoch";
                else
                   sub_reason =
                      hk_cover_invalid_sub_reason(s->invalid_cause, true);
@@ -1819,6 +1872,17 @@ hk_cover_prepare_copies_ordered(struct hk_cmd_buffer *cmd, unsigned cmd_index,
                                 HK_COVER_WRITE_COPY, note);
          continue;
       }
+      uint64_t phys_epoch = UINT64_MAX;
+      if (copy->dst.mem && copy->dst.mem->vk.base.device) {
+         struct hk_device *dev =
+            (struct hk_device *)copy->dst.mem->vk.base.device;
+         uint64_t e = 0;
+         if (!hk_cover_phys_writes_active(dev, &e))
+            phys_epoch = e;
+      } else {
+         phys_epoch = 0;
+      }
+      s->phys_write_epoch = phys_epoch;
       s->cmd_index = cmd_index;
       s->copy_index = index;
       p_atomic_inc(&s->refs);

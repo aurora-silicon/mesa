@@ -2146,6 +2146,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    p_atomic_set(&cmd->pack_gen, 0);
    cmd->has_fused_copy = false;
    cmd->submit_flags = 0;
+   cmd->dispatched_physical_write = false;
    cmd->submit_summary = (struct hk_cmd_submit_summary){0};
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
@@ -3283,6 +3284,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->qcopy_had_untracked_host_xfer = false;
    cmd->has_fused_copy = false;
    cmd->submit_flags = 0;
+   cmd->dispatched_physical_write = false;
    p_atomic_set(&cmd->pack_gen, 0);
    cmd->undef_contents.count = 0;
    /* A secondary command buffer is replayed into its primary, which then
@@ -3665,6 +3667,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
    list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
       summary.sq_count[hk_sync_sq(cs)]++;
       summary.heap_slots |= hk_sync_heap_slots(&cs->sync);
+      if (unlikely(cs->writes_bda))
+         flags |= HK_CMD_SUBMIT_HAS_PHYS_WRITE;
       if (unlikely(hk_cs_end_alias_count(cs) > 0))
          summary.has_ts_alias = true;
       if (cs->type == HK_CS_VDM) {
@@ -3772,6 +3776,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       flags |= HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT;
    if (cmd->has_rt_stack_replay)
       flags |= HK_CMD_SUBMIT_HAS_RT_REPLAY;
+   if (unlikely(cmd->dispatched_physical_write))
+      flags |= HK_CMD_SUBMIT_HAS_PHYS_WRITE;
 
    cmd->submit_summary = summary;
    cmd->submit_flags = flags;
@@ -6884,12 +6890,10 @@ hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       struct hk_api_shader *shader = shaders[i]
          ? container_of(shaders[i], struct hk_api_shader, vk)
          : NULL;
-      /* A write through a physical pointer may reach any addressable slab,
-       * even if its address was never queried through this particular buffer.
-       * Reads can't change the bytes that a coverage proof depends on. */
-      if (unlikely(shader && !shader->cover_no_physical_writes && !cmd->in_meta))
-         hk_cover_note_physical_write(hk_cmd_buffer_device(cmd),
-                                      HK_COVER_PHYS_SHADER);
+      /* Physical-pointer-writing shaders are tracked per-stage on bind and
+       * scoped to actual submitted draws/dispatches via
+       * HK_CMD_SUBMIT_HAS_PHYS_WRITE and execution-epoch retirement, rather
+       * than latching dev->cover_physical_writes permanently on bind. */
       if (stages[i] == MESA_SHADER_COMPUTE || stages[i] == MESA_SHADER_KERNEL)
          hk_cmd_bind_compute_shader(cmd, shader);
       else

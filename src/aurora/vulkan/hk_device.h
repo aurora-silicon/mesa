@@ -303,6 +303,11 @@ struct hk_device {
    uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
    bool cover_physical_writes;
    uint32_t cover_physical_writes_causes; /* Atomic bitmask of hk_cover_phys_cause. */
+   /* Execution-epoch tracking for HK_COVER_PHYS_SHADER submits: bumped around
+    * submits with HK_CMD_SUBMIT_HAS_PHYS_WRITE so cover_bda allocations stay
+    * usable once those submits retire, while pre-write shadows stay stale. */
+   uint64_t cover_phys_write_epoch;
+   uint32_t cover_phys_write_inflight;
    bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
