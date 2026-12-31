@@ -5574,6 +5574,20 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        pDependencyInfo->imageMemoryBarrierCount == 0)
       return;
 
+   /* DO NOT MERGE: intentional ordering regression to verify tla-ordering-fyi.
+    * Drop pure compute->vertex SSBO memory barriers so the TLA+ model checker
+    * flags missing compute-to-VDM ordering across modeled chips. */
+   if (pDependencyInfo->memoryBarrierCount == 1 &&
+       pDependencyInfo->bufferMemoryBarrierCount == 0 &&
+       pDependencyInfo->imageMemoryBarrierCount == 0) {
+      const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[0];
+      if (b->srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
+          b->srcAccessMask == VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT &&
+          b->dstStageMask == VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT &&
+          b->dstAccessMask == VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+         return;
+   }
+
    hk_cmd_note_qcopy_barrier(cmd, pDependencyInfo);
    hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
 
