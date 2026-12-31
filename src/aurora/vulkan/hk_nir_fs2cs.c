@@ -1772,14 +1772,17 @@ eval_affine_plane_vec4(nir_builder *b, nir_def *dx[4], nir_def *dy[4],
 static nir_def *
 emit_plane_coeff_equal(nir_builder *b, nir_def *a, nir_def *c)
 {
+   assert(a->num_components == 1 && c->num_components == 1);
+   assert(a->bit_size == 32 && c->bit_size == 32);
    nir_def *finite =
       nir_ine_imm(b, nir_iand_imm(b, a, 0x7f800000), 0x7f800000);
    return nir_iand(b, nir_ieq(b, a, c), finite);
 }
 
-static nir_def *
-emit_plane_equal_ch(nir_builder *b, nir_def *dx0, nir_def *dy0, nir_def *cc0,
-                     nir_def *dx1, nir_def *dy1, nir_def *cc1)
+nir_def *
+hk_nir_fs2cs_plane_equal_ch(nir_builder *b, nir_def *dx0, nir_def *dy0,
+                             nir_def *cc0, nir_def *dx1, nir_def *dy1,
+                             nir_def *cc1)
 {
    nir_def *d0 = emit_plane_coeff_equal(b, dx0, dx1);
    nir_def *d1 = emit_plane_coeff_equal(b, dy0, dy1);
@@ -3335,7 +3338,7 @@ emit_fs2cs_geom_setup(nir_builder *b, nir_shader *cs,
                out->vs_vary[out->t1_v[1]][slot],
                out->vs_vary[out->t1_v[2]][slot], t1_dx, t1_dy, t1_cc);
             for (unsigned ch = 0; ch < 4; ++ch) {
-               out->plane_match_ch[i][ch] = emit_plane_equal_ch(
+               out->plane_match_ch[i][ch] = hk_nir_fs2cs_plane_equal_ch(
                   b, out->t0_dx[i][ch], out->t0_dy[i][ch], out->t0_cc[i][ch],
                   t1_dx[ch], t1_dy[ch], t1_cc[ch]);
                out->planes_match =

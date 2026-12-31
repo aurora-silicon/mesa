@@ -187,6 +187,72 @@ find_first_top_if(nir_shader *cs)
    return NULL;
 }
 
+/* The generated NIR must compare every FP32 coefficient, not a host
+ * approximation of the predicate. A mismatch in any of dx, dy or cc must
+ * disable sharing the first triangle's plane with the second.
+ */
+static void
+check_plane_coefficients(void)
+{
+   const struct {
+      uint32_t a, b;
+      bool equal;
+   } cases[] = {
+      {0x00000000u, 0x00000000u, true},
+      {0x80000000u, 0x80000000u, true},
+      {0x00000000u, 0x80000000u, false},
+      {0x3f800000u, 0x3f800000u, true},
+      {0x3f800000u, 0x3f800001u, false}, /* one ULP */
+      {0x00000000u, 0x358637bdu, false}, /* 1e-6 */
+      {0x7f7fffffu, 0x7f7fffffu, true},
+      {0x00000001u, 0x00000001u, true},  /* subnormal */
+      {0x80000001u, 0x80000001u, true},
+      {0x00000001u, 0x00000002u, false},
+      {0x7f800000u, 0x7f800000u, false},
+      {0xff800000u, 0xff800000u, false},
+      {0x7fc00000u, 0x7fc00000u, false}, /* quiet NaN */
+      {0x7f800001u, 0x7f800001u, false}, /* signaling NaN */
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned coeff = 0; coeff < 3; ++coeff) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fs2cs plane equality");
+         nir_variable *result = nir_local_variable_create(
+            b.impl, glsl_uint_type(), "result");
+         nir_def *a[3], *c[3];
+         for (unsigned j = 0; j < 3; ++j) {
+            a[j] = nir_imm_intN_t(&b, j == coeff ? cases[i].a : 0, 32);
+            c[j] = nir_imm_intN_t(&b, j == coeff ? cases[i].b : 0, 32);
+         }
+
+         nir_def *equal = hk_nir_fs2cs_plane_equal_ch(
+            &b, a[0], a[1], a[2], c[0], c[1], c[2]);
+         nir_store_var(&b, result, nir_b2i32(&b, equal), 1);
+
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         NIR_PASS(_, b.shader, nir_opt_copy_prop);
+         nir_validate_shader(b.shader, "fs2cs plane equality");
+
+         unsigned stores = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_deref)
+                  continue;
+               CHECK(nir_src_is_const(intr->src[1]));
+               CHECK(nir_src_as_uint(intr->src[1]) == cases[i].equal);
+               stores++;
+            }
+         }
+         CHECK(stores == 1);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 static void
 check_vs_eligibility(void)
 {
@@ -8017,6 +8083,7 @@ main(void)
 
    glsl_type_singleton_init_or_ref();
 
+   check_plane_coefficients();
    check_vs_eligibility();
    check_fs_eligibility();
    check_build_1tri_affine_txl_and_unswizzle();
