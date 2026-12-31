@@ -4812,3 +4812,105 @@ TEST_F(HoistLoads, G18GMatmadDirectLocalStoreBlocksHoist)
    run_case(true, 3, 0, true, false);   /* 1/4 direct (25%, quantized-like) */
    run_case(false, 1, 1, true, false);  /* Non-G18G (M5 / AGX3C): unaffected */
 }
+
+/* On AGX3 ray-traversal compute shaders, agx_hoist_loads() enforces the active
+ * RT register budget in subpeak-only mode even when m5_hoist_ra_cap is 0 or
+ * equals the raw budget, widening the sub-peak ceiling to budget - 16 halves
+ * whenever any block exceeds budget - 8 halves. */
+TEST_F(HoistLoads, Agx3RtComputeHoistRespectsActiveRtBudgetSubpeakOnly)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &c : cases) {
+      for (unsigned cap_in : {0u, 104u}) {
+         SCOPED_TRACE(::testing::Message()
+                      << agx_chip_name(c.chip) << " cap_in=" << cap_in);
+         void *local = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = c.enc;
+         key.dev.chip = c.chip;
+
+         agx_builder *b = agx_test_builder(local);
+         b->shader->key = &key;
+         b->shader->out = rzalloc(local, agx_shader_info);
+         b->shader->out->uses_ray_traversal = true;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->m5_rt_register_budget = 104;
+         b->shader->m5_hoist_ra_cap = cap_in;
+
+         agx_block *peak_blk = agx_start_block(b->shader);
+         agx_block *mid_blk = agx_test_block(b->shader);
+         agx_block *subpeak_blk = agx_test_block(b->shader);
+         agx_block_add_successor(peak_blk, mid_blk);
+         agx_block_add_successor(mid_blk, subpeak_blk);
+
+         /* Peak block (~106h > 96h): triggers spilling 88h ceiling and skips
+          * hoisting so spill plateaus are not widened. */
+         agx_index x[52];
+         for (unsigned i = 0; i < 52; ++i)
+            x[i] = agx_mov_imm(b, 32, 100 + i);
+         agx_index acc = agx_fadd(b, x[0], x[1]);
+         for (unsigned i = 2; i < 52; ++i)
+            acc = agx_fadd(b, acc, x[i]);
+         agx_index v0 = load(b, agx_immediate(0), false);
+         agx_unit_test(b, acc);
+         agx_unit_test(b, v0);
+
+         /* Mid-pressure block (~92h, strictly between 88h and 96h): skipped
+          * once peak_blk widens the spilling RT ceiling to 104 - 16 = 88h. */
+         agx_builder mb =
+            agx_init_builder(b->shader, agx_after_block(mid_blk));
+         agx_index z[45];
+         for (unsigned i = 0; i < 45; ++i)
+            z[i] = agx_mov_imm(&mb, 32, 200 + i);
+         agx_index macc = agx_fadd(&mb, z[0], z[1]);
+         for (unsigned i = 2; i < 45; ++i)
+            macc = agx_fadd(&mb, macc, z[i]);
+         agx_index v1 = load(&mb, agx_immediate(4), false);
+         agx_unit_test(&mb, macc);
+         agx_unit_test(&mb, v1);
+
+         /* Sub-peak block (<= 8h <= 88h): still hoists cleanly to pos 0. */
+         agx_builder nb =
+            agx_init_builder(b->shader, agx_after_block(subpeak_blk));
+         agx_index y0 = agx_mov_imm(&nb, 32, 10);
+         agx_index y1 = agx_mov_imm(&nb, 32, 20);
+         agx_index t0 = agx_fadd(&nb, y0, y1);
+         agx_index t1 = agx_fadd(&nb, t0, y0);
+         agx_index t2 = agx_fadd(&nb, t1, y1);
+         agx_index v2 = load(&nb, agx_immediate(8), false);
+         agx_unit_test(&nb, t2);
+         agx_unit_test(&nb, v2);
+
+         auto find_load_pos = [](agx_block *blk) {
+            unsigned pos = ~0u, idx = 0;
+            agx_foreach_instr_in_block(blk, I) {
+               if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+                  pos = idx;
+                  break;
+               }
+               idx++;
+            }
+            return pos;
+         };
+
+         const unsigned orig_peak_pos = find_load_pos(peak_blk);
+         const unsigned orig_mid_pos = find_load_pos(mid_blk);
+
+         agx_validate(b->shader, "before agx3 rt compute hoist cap");
+         EXPECT_TRUE(agx_hoist_loads(b->shader));
+         agx_validate(b->shader, "after agx3 rt compute hoist cap");
+
+         EXPECT_EQ(find_load_pos(peak_blk), orig_peak_pos);
+         EXPECT_EQ(find_load_pos(mid_blk), orig_mid_pos);
+         EXPECT_EQ(find_load_pos(subpeak_blk), 0u);
+         ralloc_free(local);
+      }
+   }
+}

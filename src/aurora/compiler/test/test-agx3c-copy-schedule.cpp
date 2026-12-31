@@ -6823,3 +6823,277 @@ TEST(M5CopySchedule, MatmadLoopCapsLoadWindowToOperandPair)
       ralloc_free(s.mem);
    }
 }
+
+/* Ray-traversal compute shaders whose peak exceeds their active RT register
+ * budget keep over-budget blocks in pressure order while sub-peak blocks still
+ * batch device loads strictly within budget - 16 halves. */
+TEST(M5CopySchedule, RayTraversalRespectsActiveRtRegisterBudget)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.chip);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = t.enc;
+      s.key.dev.chip = t.chip;
+      s.b->shader->out->uses_ray_traversal = true;
+      s.b->shader->m5_rt_register_budget = 104;
+
+      agx_builder *b = s.b;
+      agx_block *heavy = s.body;
+      agx_block *light = agx_test_block(b->shader);
+      agx_block_add_successor(heavy, light);
+
+      /* Over-budget block: addr(4h) + 48 held(96h) + sum(2h) + val(2h) = 104h
+       * (> rt_budget_cap 96h -> spilling mode, rt_block_cap = 88h). */
+      b->cursor = agx_after_block(heavy);
+      agx_index addr = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index held[48];
+      for (unsigned i = 0; i < 48; ++i)
+         held[i] = agx_mov_imm(b, 32, 1000 + i);
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, val, addr, agx_immediate(i * 4), AGX_FORMAT_I32,
+                            1, 0, false);
+         sum = agx_iadd(b, sum, val, 0);
+      }
+      for (unsigned i = 0; i < 48; ++i)
+         sum = agx_iadd(b, sum, held[i], 0);
+      agx_unit_test(b, sum);
+
+      /* Sub-peak block: 8 scalar device loads (peak = 4h <= 88h). */
+      b->cursor = agx_after_block(light);
+      agx_index lsum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, val, agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(i * 4), AGX_FORMAT_I32, 1, 0, false);
+         lsum = agx_iadd(b, lsum, val, 0);
+      }
+      agx_unit_test(b, lsum);
+
+      agx_validate(b->shader, "before rt active budget");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "after rt active budget");
+
+      EXPECT_EQ(max_device_loads_in_flight(heavy), 1u);
+      EXPECT_EQ(block_peak_halves(b->shader, heavy), 104u);
+
+      const unsigned light_in_flight = max_device_loads_in_flight(light);
+      EXPECT_GE(light_in_flight, 2u);
+      EXPECT_LE(light_in_flight, 4u);
+      EXPECT_LE(block_peak_halves(b->shader, light), 88u);
+      ralloc_free(s.mem);
+   }
+}
+
+/* Explicit m5_rt_register_budget takes precedence on AGX3B ray-traversal
+ * compute just as in register allocation: a 106-half block batches loads under
+ * the default 192-half file budget, but stays in pressure order when capped to
+ * a 104-half RT register budget. */
+TEST(M5CopySchedule, RayTraversalEffectiveBudgetPrefersExplicitRtBudget)
+{
+   for (unsigned rt_budget : {0u, 104u}) {
+      SCOPED_TRACE(rt_budget);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      s.key.dev.chip = AGX_CHIP_G15S;
+      s.b->shader->out->uses_ray_traversal = true;
+      s.b->shader->m5_rt_register_budget = rt_budget;
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+      agx_index addr = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index held[49];
+      for (unsigned i = 0; i < 49; ++i)
+         held[i] = agx_mov_imm(b, 32, 2000 + i);
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, val, addr, agx_immediate(i * 4), AGX_FORMAT_I32,
+                            1, 0, false);
+         sum = agx_iadd(b, sum, val, 0);
+      }
+      for (unsigned i = 0; i < 49; ++i)
+         sum = agx_iadd(b, sum, held[i], 0);
+      agx_unit_test(b, sum);
+
+      agx_validate(b->shader, "before rt explicit budget");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "after rt explicit budget");
+
+      if (rt_budget == 0u) {
+         EXPECT_GT(max_device_loads_in_flight(s.body), 1u);
+      } else {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 1u);
+         EXPECT_EQ(block_peak_halves(b->shader, s.body), 106u);
+      }
+      ralloc_free(s.mem);
+   }
+}
+
+/* Even when a ray-traversal compute block fits inside its active RT register
+ * budget (non-spilling), the !dynamic fallback must enforce strict modeled RA
+ * demand against rt_budget_cap instead of hoisting loads uncapped. */
+TEST(M5CopySchedule, RayTraversalTightBudgetCapsNonSpillingBlocks)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+   s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   s.key.dev.chip = AGX_CHIP_G15S;
+   s.b->shader->out->uses_ray_traversal = true;
+   s.b->shader->m5_rt_register_budget = 128;
+
+   /* peak = 118h, modeled RA demand = 120h == rt_budget_cap (128 - 8). */
+   agx_builder *b = s.b;
+   b->cursor = agx_after_block(s.body);
+   agx_index addr = agx_preload(b, agx_register(2, AGX_SIZE_64));
+   agx_index held[55];
+   for (unsigned i = 0; i < 55; ++i)
+      held[i] = agx_mov_imm(b, 32, 3000 + i);
+   agx_index sum = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 8; ++i) {
+      agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, val, addr, agx_immediate(i * 4), AGX_FORMAT_I32, 1,
+                         0, false);
+      sum = agx_iadd(b, sum, val, 0);
+   }
+   for (unsigned i = 0; i < 55; ++i)
+      sum = agx_iadd(b, sum, held[i], 0);
+   agx_unit_test(b, sum);
+
+   agx_validate(b->shader, "before rt non-spilling cap");
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "after rt non-spilling cap");
+
+   EXPECT_EQ(max_device_loads_in_flight(s.body), 1u);
+   EXPECT_LE(block_peak_halves(b->shader, s.body), 120u);
+   ralloc_free(s.mem);
+}
+
+/* On spilling AGX3 ray-traversal compute blocks, agx_pressure_schedule()
+ * competes the pre-schedule instruction order in the aligned non-remat
+ * tournament so raw-SSA bottom-up scheduling cannot worsen non-remat peak. */
+TEST(M5CopySchedule, RayTraversalPressureSchedulePreservesLowerPeakPreOrder)
+{
+   auto block_aligned_nonremat_peak = [](agx_context *ctx, agx_block *block) {
+      agx_compute_liveness(ctx);
+      std::vector<uint8_t> size16(MAX2(ctx->alloc, 1u), 0);
+      agx_foreach_instr_global(ctx, I) {
+         const bool is_remat = I->op == AGX_OPCODE_MOV_IMM;
+         agx_foreach_ssa_dest(I, d) {
+            size16[I->dest[d].value] =
+               is_remat ? 0u
+                        : (uint8_t)util_next_power_of_two(
+                             agx_index_size_16(I->dest[d]));
+         }
+      }
+      std::vector<bool> live(MAX2(ctx->alloc, 1u), false);
+      unsigned live_after = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+         live[v] = true;
+         live_after += size16[v];
+      }
+      unsigned peak = live_after;
+      agx_foreach_instr_in_block_rev(block, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         unsigned killed = 0;
+         agx_foreach_ssa_src(I, s) {
+            bool dupe = false;
+            for (unsigned k = 0; k < s; ++k) {
+               if (agx_is_equiv(I->src[k], I->src[s])) {
+                  dupe = true;
+                  break;
+               }
+            }
+            if (!dupe && !live[I->src[s].value])
+               killed += size16[I->src[s].value];
+         }
+         unsigned read_dest = 0, unread_dest = 0;
+         agx_foreach_ssa_dest(I, d) {
+            unsigned v = I->dest[d].value;
+            if (live[v]) {
+               read_dest += size16[v];
+               live[v] = false;
+            } else {
+               unread_dest += size16[v];
+            }
+         }
+         peak = MAX2(peak, live_after + unread_dest + killed);
+         live_after = live_after - read_dest + killed;
+         agx_foreach_ssa_src(I, s)
+            live[I->src[s].value] = true;
+         peak = MAX2(peak, live_after);
+      }
+      return peak;
+   };
+
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.chip);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = t.enc;
+      s.key.dev.chip = t.chip;
+      s.b->shader->out->uses_ray_traversal = true;
+      s.b->shader->m5_rt_register_budget = 104;
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index nonremat[50];
+      for (unsigned i = 0; i < 50; ++i) {
+         nonremat[i] =
+            agx_fadd(b, base, agx_uniform(4 + i * 2, AGX_SIZE_32));
+      }
+      agx_index imms[8];
+      for (unsigned i = 0; i < 8; ++i)
+         imms[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+
+      agx_index vec3 = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *col = agx_collect_to(b, vec3, 3);
+      col->src[0] = nonremat[0];
+      col->src[1] = nonremat[1];
+      col->src[2] = nonremat[2];
+      agx_instr *sp = agx_split(b, 3, vec3);
+      for (unsigned c = 0; c < 3; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index acc = agx_fadd(b, sp->dest[0], sp->dest[1]);
+      acc = agx_fadd(b, acc, sp->dest[2]);
+      for (unsigned i = 3; i < 50; ++i)
+         acc = agx_fadd(b, acc, nonremat[i]);
+      for (unsigned i = 0; i < 8; ++i)
+         acc = agx_fadd(b, acc, imms[i]);
+      agx_unit_test(b, acc);
+
+      agx_validate(b->shader, "before rt pressure schedule pre_order");
+      const unsigned pre_remat = block_aligned_nonremat_peak(b->shader, s.body);
+      EXPECT_GT(pre_remat, 104u);
+
+      agx_pressure_schedule(b->shader);
+      agx_validate(b->shader, "after rt pressure schedule pre_order");
+
+      const unsigned post_remat =
+         block_aligned_nonremat_peak(b->shader, s.body);
+      EXPECT_LE(post_remat, pre_remat);
+      ralloc_free(s.mem);
+   }
+}
