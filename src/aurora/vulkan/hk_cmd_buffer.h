@@ -4406,6 +4406,12 @@ struct hk_cs {
     * cannot mask an unflushed sparse optimal image write when
     * dev->opt_img_alias_live > 0. */
    bool pending_opt_img_alias_flush;
+   /* Sticky per-stream flag set whenever this CDM stream records ANY image
+    * write (including concrete-bloom direct optimal images). Cleared only by a
+    * memory-scoped CDM flush or when a non-deferred alias site records
+    * HK_ALIAS_SITE_DIRECT_OPT_IMG, so pre-bind command buffers can be patched
+    * if a direct optimal image later overlaps a sparse optimal image. */
+   bool pending_direct_opt_img_alias_flush;
    /* AGX3 CDM: true while every unflushed transfer write in this CDM stream
     * came from a tracked global-store pure-buffer transfer
     * (xfer_global_store_recording && img_bloom_known && img_bloom == 0 &&
@@ -6292,6 +6298,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_opt_img_alias_flush =
          a->current != a->memory_flush_end &&
          (a->pending_opt_img_alias_flush || b->pending_opt_img_alias_flush);
+      a->pending_direct_opt_img_alias_flush =
+         a->current != a->memory_flush_end &&
+         (a->pending_direct_opt_img_alias_flush ||
+          b->pending_direct_opt_img_alias_flush);
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
@@ -6359,6 +6369,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_opt_img_alias_flush =
          a->current != a->memory_flush_end &&
          (a->pending_opt_img_alias_flush || b->pending_opt_img_alias_flush);
+      a->pending_direct_opt_img_alias_flush =
+         a->current != a->memory_flush_end &&
+         (a->pending_direct_opt_img_alias_flush ||
+          b->pending_direct_opt_img_alias_flush);
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
@@ -8155,11 +8169,15 @@ struct hk_cmd_buffer {
    uint32_t alias_patched;
    uint32_t ro_shadow_patched;
    uint32_t opt_img_alias_patched;
+   uint32_t direct_opt_img_alias_patched;
+   uint32_t direct_opt_img_alias_gen_at_begin;
    uint32_t alias_registered;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_RO_SHADOW site. */
    bool has_ro_shadow_sites;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_OPT_IMG site. */
    bool has_opt_img_alias_sites;
+   /* True if alias_sites holds at least one HK_ALIAS_SITE_DIRECT_OPT_IMG site. */
+   bool has_direct_opt_img_alias_sites;
    /* True if this command buffer deferred a pure-SSBO visibility flush across
     * an optimal image dispatch or buffer-only barrier assuming
     * dev->live_linear_image_buffer_aliases == 0. */
@@ -8334,6 +8352,11 @@ enum hk_alias_site_flag {
     * dev->opt_img_alias_live > 0 without forcing memory scope onto pure-SSBO
     * or non-sparse image barriers. */
    HK_ALIAS_SITE_OPT_IMG = BITFIELD_BIT(1),
+   /* Boundary following any CDM image write (including concrete-bloom direct
+    * optimal images). Patched when a new direct VK_IMAGE_TILING_OPTIMAL +
+    * sparse VK_IMAGE_TILING_OPTIMAL overlap begins after vkBeginCommandBuffer,
+    * without touching pure-SSBO / buffer-only command buffers. */
+   HK_ALIAS_SITE_DIRECT_OPT_IMG = BITFIELD_BIT(2),
 };
 
 struct hk_alias_site {
@@ -8559,9 +8582,12 @@ hk_cdm_note_image_write_bloom(struct hk_cmd_buffer *cmd,
                               struct hk_cs *cs,
                               bool writes_texel_buffers, uint64_t write_bloom)
 {
-   if (cs && (writes_texel_buffers || write_bloom == 0 ||
-              write_bloom == UINT64_MAX))
-      cs->pending_opt_img_alias_flush = true;
+   if (cs) {
+      cs->pending_direct_opt_img_alias_flush = true;
+      if (writes_texel_buffers || write_bloom == 0 ||
+          write_bloom == UINT64_MAX)
+         cs->pending_opt_img_alias_flush = true;
+   }
    if (cs != cmd->current_cs.cs)
       return;
    if (!cmd->state.cs.cdm_stream_has_images) {
@@ -8614,6 +8640,7 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cs->has_unflushed_xfer_image_write = true;
       cs->has_unflushed_xfer_buffer_only = false;
       cs->pending_opt_img_alias_flush = true;
+      cs->pending_direct_opt_img_alias_flush = true;
    } else if (!cmd->state.xfer_global_store_recording ||
               cs->has_unflushed_xfer_image_write ||
               cs->has_unflushed_tiled_upload ||
@@ -14177,6 +14204,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
       cs->pending_indirect_geom_flush = false;
       cs->pending_indirect_geom_word = NULL;
       cs->pending_opt_img_alias_flush = false;
+      cs->pending_direct_opt_img_alias_flush = false;
       cs->may_write_ro_shadow_buf = false;
    }
    if (cs == cmd->current_cs.cs) {

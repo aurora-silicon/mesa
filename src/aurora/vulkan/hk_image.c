@@ -3051,16 +3051,18 @@ hk_image_promote_alias_fd(struct hk_device *dev, const struct hk_image *image)
 }
 
 static bool
-hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
+hk_image_plane_bind(struct hk_device *dev, const struct hk_image *image,
+                    struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t memory_offset_B)
 {
+   const bool opt_img = image->vk.tiling == VK_IMAGE_TILING_OPTIMAL;
    if (plane->ax03.enabled) {
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
       plane->mem = mem;
-      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
-                                  plane->bo_offset_B,
-                                  hk_ax03_plane_size_B(plane));
+      hk_sparse_alias_bind_direct_ex(dev, &plane->sparse_direct_bind, mem,
+                                     plane->bo_offset_B,
+                                     hk_ax03_plane_size_B(plane), opt_img);
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -3107,8 +3109,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
-      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
-                                  bo_offset_B, plane->layout.size_B);
+      hk_sparse_alias_bind_direct_ex(dev, &plane->sparse_direct_bind, mem,
+                                     bo_offset_B, plane->layout.size_B,
+                                     opt_img);
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -3202,7 +3205,7 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
             pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
          bound_plane =
             hk_image_aspects_to_plane(image, plane_info->planeAspect);
-         if (!hk_image_plane_bind(dev, &image->planes[bound_plane], mem,
+         if (!hk_image_plane_bind(dev, image, &image->planes[bound_plane], mem,
                                   offset_B))
             return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                              "image plane %u exceeds bound memory",
@@ -3212,7 +3215,8 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
                                                     bound_plane);
       } else {
          for (unsigned plane = 0; plane < image->plane_count; plane++) {
-            if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
+            if (!hk_image_plane_bind(dev, image, &image->planes[plane], mem,
+                                     offset_B))
                return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                 "image plane %u exceeds bound memory", plane);
          }

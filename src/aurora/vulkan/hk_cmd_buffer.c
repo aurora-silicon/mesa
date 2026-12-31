@@ -366,6 +366,7 @@ hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd)
    p_atomic_set(&cmd->alias_patched, 1);
    p_atomic_set(&cmd->ro_shadow_patched, 1);
    p_atomic_set(&cmd->opt_img_alias_patched, 1);
+   p_atomic_set(&cmd->direct_opt_img_alias_patched, 1);
    if (p_atomic_read(&cmd->pack_gen))
       p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
 }
@@ -399,6 +400,43 @@ hk_cmd_buffer_patch_opt_img_alias_sites(struct hk_cmd_buffer *cmd)
       if (util_has_cache_ops())
          util_post_flush_fence();
    }
+   p_atomic_set(&cmd->opt_img_alias_patched, 1);
+   if (wrote && p_atomic_read(&cmd->pack_gen))
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+}
+
+/* Writes HK_ALIAS_SITE_DIRECT_OPT_IMG and HK_ALIAS_SITE_OPT_IMG patch sites
+ * when a new direct VK_IMAGE_TILING_OPTIMAL + sparse VK_IMAGE_TILING_OPTIMAL
+ * overlap begins after vkBeginCommandBuffer, leaving pure-SSBO and
+ * buffer-only barriers untouched. */
+static void
+hk_cmd_buffer_patch_direct_opt_img_alias_sites(struct hk_cmd_buffer *cmd)
+{
+   if (p_atomic_read(&cmd->alias_patched) ||
+       p_atomic_read(&cmd->direct_opt_img_alias_patched) ||
+       !(cmd->has_direct_opt_img_alias_sites || cmd->has_opt_img_alias_sites) ||
+       !cmd->alias_sites.size)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   bool wrote = false;
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
+      if (!(site->flags &
+            (HK_ALIAS_SITE_DIRECT_OPT_IMG | HK_ALIAS_SITE_OPT_IMG)))
+         continue;
+      __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
+      if (cached)
+         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
+      wrote = true;
+   }
+
+   if (wrote) {
+      __sync_synchronize();
+      if (util_has_cache_ops())
+         util_post_flush_fence();
+   }
+   p_atomic_set(&cmd->direct_opt_img_alias_patched, 1);
    p_atomic_set(&cmd->opt_img_alias_patched, 1);
    if (wrote && p_atomic_read(&cmd->pack_gen))
       p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
@@ -503,6 +541,11 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
       if (cmd->has_opt_img_alias_sites &&
           p_atomic_read(&dev->opt_img_alias_live) != 0)
          hk_cmd_buffer_patch_opt_img_alias_sites(cmd);
+      if ((cmd->has_direct_opt_img_alias_sites ||
+           cmd->has_opt_img_alias_sites) &&
+          __atomic_load_n(&dev->direct_opt_img_alias_gen, __ATOMIC_ACQUIRE) !=
+             cmd->direct_opt_img_alias_gen_at_begin)
+         hk_cmd_buffer_patch_direct_opt_img_alias_sites(cmd);
       list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
       p_atomic_set(&cmd->alias_registered, 1);
    }
@@ -530,8 +573,10 @@ hk_cmd_buffer_reset_alias_sites(struct hk_cmd_buffer *cmd)
    p_atomic_set(&cmd->alias_patched, 0);
    p_atomic_set(&cmd->ro_shadow_patched, 0);
    p_atomic_set(&cmd->opt_img_alias_patched, 0);
+   p_atomic_set(&cmd->direct_opt_img_alias_patched, 0);
    cmd->has_ro_shadow_sites = false;
    cmd->has_opt_img_alias_sites = false;
+   cmd->has_direct_opt_img_alias_sites = false;
    cmd->linear_img_deferred_ro_tex = false;
 }
 
@@ -647,6 +692,43 @@ hk_device_opt_img_alias_began(struct hk_device *dev)
    }
 }
 
+unsigned
+hk_device_patch_direct_opt_img_alias_sites(struct hk_device *dev,
+                                           uint32_t target_gen)
+{
+   unsigned patched = 0;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   if (!list_is_empty(&dev->host_alias.cmd_buffers)) {
+      u_rwlock_wrlock(&dev->host_alias.patch_lock);
+      list_for_each_entry(struct hk_cmd_buffer, cmd,
+                          &dev->host_alias.cmd_buffers, alias_link) {
+         if (!(cmd->has_direct_opt_img_alias_sites ||
+               cmd->has_opt_img_alias_sites) ||
+             p_atomic_read(&cmd->alias_patched) ||
+             p_atomic_read(&cmd->direct_opt_img_alias_patched) ||
+             cmd->direct_opt_img_alias_gen_at_begin == target_gen)
+            continue;
+         hk_cmd_buffer_patch_direct_opt_img_alias_sites(cmd);
+         patched++;
+      }
+      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+   }
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+   return patched;
+}
+
+void
+hk_device_direct_opt_img_alias_began(struct hk_device *dev, uint32_t gen)
+{
+   const unsigned patched =
+      hk_device_patch_direct_opt_img_alias_sites(dev, gen);
+   if (dev->host_alias.trace) {
+      fprintf(stderr,
+              "M5_HOST_ALIAS direct-opt-img-alias-began gen=%u patched=%u\n",
+              gen, patched);
+   }
+}
+
 void
 hk_device_alias_began(struct hk_device *dev, enum hk_alias_cause cause)
 {
@@ -750,6 +832,37 @@ hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
       struct hk_cmd_buffer *cmd = (void *)cmds[i];
       if (cmd->has_opt_img_alias_sites)
          hk_cmd_buffer_patch_opt_img_alias_sites(cmd);
+   }
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
+void
+hk_submit_patch_direct_opt_img_alias_sites(struct hk_device *dev,
+                                           struct vk_command_buffer *const *cmds,
+                                           unsigned count)
+{
+   const uint32_t cur_gen =
+      __atomic_load_n(&dev->direct_opt_img_alias_gen, __ATOMIC_ACQUIRE);
+   bool unpatched = false;
+   for (unsigned i = 0; i < count && !unpatched; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      unpatched = (cmd->has_direct_opt_img_alias_sites ||
+                   cmd->has_opt_img_alias_sites) &&
+                  cmd->alias_sites.size &&
+                  !p_atomic_read(&cmd->alias_patched) &&
+                  !p_atomic_read(&cmd->direct_opt_img_alias_patched) &&
+                  cmd->direct_opt_img_alias_gen_at_begin != cur_gen;
+   }
+   if (!unpatched)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = (void *)cmds[i];
+      if ((cmd->has_direct_opt_img_alias_sites ||
+           cmd->has_opt_img_alias_sites) &&
+          cmd->direct_opt_img_alias_gen_at_begin != cur_gen)
+         hk_cmd_buffer_patch_direct_opt_img_alias_sites(cmd);
    }
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
@@ -3278,6 +3391,8 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->has_stamp_redirects = false;
    cmd->qcopy_record_gen = __atomic_load_n(
       &hk_cmd_buffer_device(cmd)->qcopy_dst_bind_gen, __ATOMIC_ACQUIRE);
+   cmd->direct_opt_img_alias_gen_at_begin = __atomic_load_n(
+      &hk_cmd_buffer_device(cmd)->direct_opt_img_alias_gen, __ATOMIC_ACQUIRE);
    cmd->qcopy_xfer_mem_barrier_gen = 0;
    cmd->qcopy_xfer_exec_barrier_gen = 0;
    cmd->qcopy_had_untracked_host_xfer = false;
@@ -4902,10 +5017,14 @@ brl_discard_init_can_overlap_clear(struct hk_cmd_buffer *cmd,
                                    bool compressed_only)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool opt_img_aliased =
+      hk_cdm_opt_img_alias_active(dev) &&
+      ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       __atomic_load_n(&image->has_va_alias, __ATOMIC_ACQUIRE) != 0);
    const bool overlap =
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
       hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER) &&
-      !hk_cmd_alias_scope(cmd);
+      !hk_cmd_alias_scope(cmd) && !opt_img_aliased;
    if (!overlap) {
       hk_g17p_storage_batch_end(cmd, batch);
       return false;
@@ -6272,7 +6391,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          VK_FROM_HANDLE(hk_image, img,
                         pDependencyInfo->pImageMemoryBarriers[i].image);
          if (!img ||
-             (img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
+             (img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+             __atomic_load_n(&img->has_va_alias, __ATOMIC_ACQUIRE) != 0) {
             barrier_may_cover_sparse_img = true;
             break;
          }
@@ -19093,6 +19213,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          cs->pending_indirect_vdm_flush = false;
          cs->pending_robust_index_flush = false;
          cs->pending_opt_img_alias_flush = false;
+         cs->pending_direct_opt_img_alias_flush = false;
          cs->pre_gfx_needs_end_flush = false;
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       }

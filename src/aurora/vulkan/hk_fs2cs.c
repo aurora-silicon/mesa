@@ -4238,16 +4238,24 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       uint32_t emitted = 0;
       for (uint32_t d = 0; d < draw_count; ++d) {
          if (d > 0) {
-            if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
+            const bool opt_img_writes =
+               hk_cs_has_opt_img_alias_writes(cmd, open_cs);
+            const bool flush_mem =
+               alias_scope ||
+               (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+            if (hk_cdm_visibility_flush_needed(dev, open_cs, flush_mem)) {
                hk_ensure_cs_has_space(cmd, open_cs,
                                       agx2 ? AGX_CDM_BARRIER_LENGTH
                                            : AGX3_CDM_BARRIER_SIZE);
-               hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+               hk_cdm_visibility_flush(dev, open_cs, flush_mem);
             }
             open_cs->app_dispatch_end = NULL;
             open_cs->overlap_precomp_end = NULL;
-            if (!agx2 && !alias_scope)
-               hk_cdm_note_alias_site(cmd, open_cs);
+            if (!agx2 && !flush_mem)
+               hk_cdm_note_alias_site_flags(
+                  cmd, open_cs,
+                  (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0) |
+                     HK_ALIAS_SITE_DIRECT_OPT_IMG);
          }
          if (prep[d].state_captured)
             fs2cs_load_desc_snap(&gfx->descriptors, &md->draws[d].desc, false);
@@ -4296,6 +4304,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          const uint64_t rt_bloom = hk_image_att_bloom_cmd(cmd, iv->vk.image);
          color_att_bloom |= rt_bloom;
          open_cs->fs2cs_dirty_att_bloom |= rt_bloom;
+         open_cs->pending_direct_opt_img_alias_flush = true;
+         if (rt_bloom == UINT64_MAX)
+            open_cs->pending_opt_img_alias_flush = true;
       }
       /* The replacement CDM dispatch writes only the color attachments; keep
        * any read-only stencil footprint through hk_sync_replace_render_into_cs_ex()
@@ -4327,16 +4338,24 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       uint32_t emitted = 0;
       for (uint32_t d = 0; d < draw_count && dispatched; ++d) {
          if (d > 0) {
-            if (hk_cdm_visibility_flush_needed(dev, cdm_cs, alias_scope)) {
+            const bool opt_img_writes =
+               hk_cs_has_opt_img_alias_writes(cmd, cdm_cs);
+            const bool flush_mem =
+               alias_scope ||
+               (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+            if (hk_cdm_visibility_flush_needed(dev, cdm_cs, flush_mem)) {
                hk_ensure_cs_has_space(cmd, cdm_cs,
                                       agx2 ? AGX_CDM_BARRIER_LENGTH
                                            : AGX3_CDM_BARRIER_SIZE);
-               hk_cdm_visibility_flush(dev, cdm_cs, alias_scope);
+               hk_cdm_visibility_flush(dev, cdm_cs, flush_mem);
             }
             cdm_cs->app_dispatch_end = NULL;
             cdm_cs->overlap_precomp_end = NULL;
-            if (!agx2 && !alias_scope)
-               hk_cdm_note_alias_site(cmd, cdm_cs);
+            if (!agx2 && !flush_mem)
+               hk_cdm_note_alias_site_flags(
+                  cmd, cdm_cs,
+                  (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0) |
+                     HK_ALIAS_SITE_DIRECT_OPT_IMG);
          }
          if (prep[d].state_captured)
             fs2cs_load_desc_snap(&gfx->descriptors, &md->draws[d].desc, false);
@@ -4386,6 +4405,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          const uint64_t rt_bloom = hk_image_att_bloom_cmd(cmd, iv->vk.image);
          color_att_bloom |= rt_bloom;
          cdm_cs->fs2cs_dirty_att_bloom |= rt_bloom;
+         cdm_cs->pending_direct_opt_img_alias_flush = true;
+         if (rt_bloom == UINT64_MAX)
+            cdm_cs->pending_opt_img_alias_flush = true;
       }
       vdm_cs->sync.att_bloom = color_att_bloom;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);

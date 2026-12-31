@@ -11042,6 +11042,7 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
       cmd->current_cs.cs->pending_opt_img_alias_flush = true;
+      cmd->current_cs.cs->pending_direct_opt_img_alias_flush = true;
    }
 }
 
@@ -11384,6 +11385,7 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
       cmd->current_cs.cs->pending_opt_img_alias_flush = true;
+      cmd->current_cs.cs->pending_direct_opt_img_alias_flush = true;
    }
 
    if (pending.crossed_barrier) {
@@ -11606,6 +11608,7 @@ hk_note_tiled_xfer_write(struct hk_cmd_buffer *cmd)
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
       cmd->current_cs.cs->pending_opt_img_alias_flush = true;
+      cmd->current_cs.cs->pending_direct_opt_img_alias_flush = true;
    }
 }
 
@@ -16043,7 +16046,8 @@ hk_m5_r11_b2i_region_conflicts(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
        (hk_cdm_opt_img_alias_active(dev) &&
-        (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)))
+        ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+         __atomic_load_n(&image->has_va_alias, __ATOMIC_ACQUIRE) != 0)))
       return true;
 
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
@@ -16190,7 +16194,8 @@ hk_m5_r11_prepare_compressed_dst_rect(struct hk_cmd_buffer *cmd,
    const bool opt_img_sparse_overlap =
       src_dst_may_overlap ||
       (hk_cdm_opt_img_alias_active(dev) &&
-       (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT));
+       ((dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+        __atomic_load_n(&dst->has_va_alias, __ATOMIC_ACQUIRE) != 0));
    const enum agx_barrier final_barrier =
       hk_meta_r11_decompress_barrier(cmd, all_tiles_covered,
                                      opt_img_sparse_overlap);
@@ -16651,8 +16656,10 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
       const bool opt_img_sparse_conflict =
          hk_cdm_opt_img_alias_active(dev) &&
-         ((src->vk.create_flags | dst->vk.create_flags) &
-          VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
+         (((src->vk.create_flags | dst->vk.create_flags) &
+           VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0 ||
+          __atomic_load_n(&src->has_va_alias, __ATOMIC_ACQUIRE) != 0 ||
+          __atomic_load_n(&dst->has_va_alias, __ATOMIC_ACQUIRE) != 0);
       if (r > 0) {
          bool conflict = hk_cmd_alias_scope(cmd) ||
                          cmd->state.sparse_ro_xfer_write ||

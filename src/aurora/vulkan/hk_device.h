@@ -283,6 +283,13 @@ struct hk_device {
     * barriers off device-wide alias_live while scoping FLUSH_MEMORY and
     * HK_ALIAS_SITE_OPT_IMG patches to optimal-image-writing streams. */
    uint32_t opt_img_alias_live;
+   /* Monotonic counter incremented atomically whenever any BO page transitions
+    * into a direct VK_IMAGE_TILING_OPTIMAL + sparse VK_IMAGE_TILING_OPTIMAL
+    * overlap under host_alias.dynamic. Checked at vkEndCommandBuffer and
+    * vkQueueSubmit so pre-bind command buffers that wrote concrete-bloom direct
+    * optimal images patch their HK_ALIAS_SITE_DIRECT_OPT_IMG sites even when
+    * opt_img_alias_live was already non-zero. */
+   uint32_t direct_opt_img_alias_gen;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -1297,6 +1304,9 @@ void hk_device_ro_shadow_began(struct hk_device *dev);
  * leaving pure-SSBO / buffer compute streams untouched. */
 unsigned hk_device_patch_opt_img_alias_sites(struct hk_device *dev);
 void hk_device_opt_img_alias_began(struct hk_device *dev);
+unsigned hk_device_patch_direct_opt_img_alias_sites(struct hk_device *dev,
+                                                    uint32_t target_gen);
+void hk_device_direct_opt_img_alias_began(struct hk_device *dev, uint32_t gen);
 
 static inline bool
 hk_device_ro_shadow_add(struct hk_device *dev)
@@ -1466,6 +1476,8 @@ void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
 void hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
                                          struct vk_command_buffer *const *cmds,
                                          unsigned count);
+void hk_submit_patch_direct_opt_img_alias_sites(
+   struct hk_device *dev, struct vk_command_buffer *const *cmds, unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)

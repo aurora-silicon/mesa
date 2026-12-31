@@ -44,6 +44,7 @@ struct hk_sparse_direct_bind {
    uint32_t first_page;
    uint32_t page_count;
    bool counted_in_bo;
+   bool opt_img;
 };
 
 /* Device-wide exact tracker for single-VA sparse buffer and sparse image page
@@ -74,15 +75,27 @@ struct hk_sparse_alias {
 
    /* Sum of writable doubly-mapped BO pages involving at least one non-optimal
     * sparse binding (total >= 2 && rw >= 1 && non_opt >= 1), exact
-    * direct-vs-sparse overlapping pages (total >= 1 && direct >= 1), plus
+    * direct-vs-sparse overlapping pages involving a non-optimal resource
+    * (total >= 1 && direct >= 1 && (non_opt >= 1 || direct_non_opt >= 1)), plus
     * conservative whole-BO direct fallbacks mixing sparse and direct binds. */
    uint64_t alias_events;
-   /* Sum of writable doubly-mapped BO pages whose sparse bindings are all
-    * VK_IMAGE_TILING_OPTIMAL single-VA sparse images (total >= 2 && rw >= 1 &&
-    * non_opt == 0). Raises dev->opt_img_alias_live rather than dev->alias_live
-    * so pure-SSBO / buffer compute streams and non-sparse image barriers stay
-    * free of device-wide FLUSH_MEMORY. */
+   uint64_t rw_sparse_alias_events;
+   uint64_t direct_non_opt_alias_events;
+   uint64_t whole_bo_direct_alias_events;
+   /* Sum of writable doubly-mapped BO pages whose bindings are all
+    * VK_IMAGE_TILING_OPTIMAL images: either >= 2 single-VA sparse optimal
+    * images (total >= 2 && rw >= 1 && non_opt == 0) or direct optimal image(s)
+    * overlapping single-VA sparse optimal image(s) (total >= 1 && direct >= 1
+    * && non_opt == 0 && direct_non_opt == 0). Raises dev->opt_img_alias_live
+    * rather than dev->alias_live so pure-SSBO / buffer compute streams and
+    * non-aliased image barriers stay free of device-wide FLUSH_MEMORY. */
    uint64_t opt_img_alias_events;
+   /* Subset of opt_img_alias_events from direct VK_IMAGE_TILING_OPTIMAL images
+    * overlapping sparse VK_IMAGE_TILING_OPTIMAL images, plus a monotonic count
+    * of 0 -> 1 per-page transitions so every new direct-optimal overlap bumps
+    * dev->direct_opt_img_alias_gen and patches pre-bind image recordings. */
+   uint64_t direct_opt_img_alias_events;
+   uint64_t direct_opt_img_alias_began_count;
    /* Sum of strictly read-only doubly-mapped BO pages (total >= 2 && rw == 0)
     * created by read-only sampled sparse images (e.g. shared fallback/clear
     * tiles). Raises dev->sparse_ro_img_alias_live rather than dev->alias_live
@@ -151,6 +164,11 @@ bool hk_sparse_alias_collect_ro_binds(struct hk_device *dev,
                                       struct util_dynarray *ops,
                                       struct util_dynarray *refs);
 
+void hk_sparse_alias_bind_direct_ex(struct hk_device *dev,
+                                    struct hk_sparse_direct_bind *bind,
+                                    struct hk_device_memory *mem,
+                                    uint64_t offset_B, uint64_t size_B,
+                                    bool opt_img);
 void hk_sparse_alias_bind_direct(struct hk_device *dev,
                                  struct hk_sparse_direct_bind *bind,
                                  struct hk_device_memory *mem,
