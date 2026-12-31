@@ -493,6 +493,20 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A pass that decompresses a spilled colour flushes the metadata that wrote.
+  foreach chip : ['g17s', 'g17d']
+    test(
+      'hk-' + chip + '-spilled-metadata-flush',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_spilled_metadata_flush_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The tile-memory program of a fragment shader reads its PerVertexKHR inputs
   # like the normal program does.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',

@@ -12283,6 +12283,7 @@ hk_agx3_decompress_layout_level_rect(struct hk_cmd_buffer *cmd,
          width_tl, height_tl, tile_x_off, tile_y_off, rect_width_tl,
          rect_height_tl,
          full_rect && hk_compression_metadata_is_dense(width_tl, height_tl));
+      hk_cdm_note_metadata_write(cmd, barrier);
       return true;
    }
 
@@ -12341,6 +12342,7 @@ hk_agx3_decompress_layout_level_rect(struct hk_cmd_buffer *cmd,
          height_tl, tile_x_off, tile_y_off, rect_width_tl, rect_height_tl,
          ail_metadata_tile(layout).height_el, 0, 0,
          util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
+      hk_cdm_note_metadata_write(cmd, barrier);
       return true;
    }
 
@@ -12357,6 +12359,7 @@ hk_agx3_decompress_layout_level_rect(struct hk_cmd_buffer *cmd,
       width_tl, height_tl, tile_x_off, tile_y_off, tile.width_el,
       tile.height_el, ail_metadata_tile(layout).height_el, 0, pack_mode, 0,
       util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
+   hk_cdm_note_metadata_write(cmd, barrier);
    return true;
 }
 
@@ -12473,7 +12476,7 @@ hk_pre_gfx_note_weak_output(struct hk_cmd_buffer *cmd, enum agx_barrier barrier)
       cmd->current_cs.pre_gfx->pre_gfx_needs_end_flush = true;
 }
 
-static void
+void
 hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    if (!cs || cs->stats.cmds == 0)
@@ -13773,6 +13776,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                      align(layout->width_px, tile.width_el),
                      tile.width_el, tile.height_el,
                      util_logbase2(layout->sample_count_sa) - 1);
+                  hk_cdm_note_metadata_write(cmd, decomp_barrier);
                   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
                } else {
                   /* libagx_decompress unpacks AGX2 PBE descriptors and their

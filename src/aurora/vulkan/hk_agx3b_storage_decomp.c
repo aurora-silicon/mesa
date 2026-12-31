@@ -2645,22 +2645,16 @@ storage_target_cs(const struct hk_cmd_buffer *cmd, unsigned target)
                                    : cmd->current_cs.cs;
 }
 
-/* The strong flush an AGX_BARRIER_ALL launch ends in: plain strong
- * (0x60001560) on G15/G16/G17P/G18G, and memory-scoped FLUSH_MEMORY
- * (0x6000157c) on M5 (matching agx3_m5_native_compute_dispatch_append()
- * flags=5 and hk_cdm_cache_flush()) so raw global stores to compression
- * metadata and pixel bodies are visible to subsequent texture/PBE/EOT
- * compression-metadata consumers. */
+/* The plain strong flush an AGX_BARRIER_ALL launch ends in. */
 static void
 storage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool need_mem = agx_chip_g17_m5(dev->dev.chip);
-   if (!cs || !hk_cdm_visibility_flush_needed(dev, cs, need_mem))
+   if (!cs || !hk_cdm_visibility_flush_needed(dev, cs, false))
       return;
 
    hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-   hk_cdm_visibility_flush(dev, cs, need_mem);
+   hk_cdm_visibility_flush(dev, cs, false);
 }
 
 /* Launch one level. Launches that touch separate levels, layers or images run
