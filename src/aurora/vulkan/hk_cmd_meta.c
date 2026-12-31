@@ -10482,6 +10482,8 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
       cmd->current_cs.cs->pending_opt_img_alias_flush = true;
+      hk_cs_note_sparse_img_write(cmd, cmd->current_cs.cs,
+                                  HK_ALIAS_SITE_SPARSE_RW_DIRECT);
    }
 }
 
@@ -10824,6 +10826,8 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
       cmd->current_cs.cs->pending_opt_img_alias_flush = true;
+      hk_cs_note_sparse_img_write(cmd, cmd->current_cs.cs,
+                                  HK_ALIAS_SITE_SPARSE_RW_DIRECT);
    }
 
    if (pending.crossed_barrier) {
@@ -11069,6 +11073,8 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
       cmd->current_cs.cs->pending_opt_img_alias_flush = true;
+      hk_cs_note_sparse_img_write(cmd, cmd->current_cs.cs,
+                                  HK_ALIAS_SITE_SPARSE_RW_DIRECT);
    }
 }
 

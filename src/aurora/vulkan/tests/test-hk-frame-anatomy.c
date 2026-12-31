@@ -266,6 +266,30 @@ main(void)
                                    0);
    CHECK(strstr(buf, " strong_tails=7 bar_in=7 bar_ro=3 "
                      "bar_flush=alias:1,images:2,other:1") != NULL);
+   CHECK(strstr(buf, " alias_sites=") == NULL);
+
+   /* 5. The dependencies that may be given memory scope after the recording,
+    * and those that have it by now, sites of other streams left out. */
+   uint32_t words[4] = {0x60000160u, 0x6000157cu, 0x60000160u, 0x6000157cu};
+   struct hk_cs sites_cs = {0};
+   sites_cs.cmd = &cmd;
+   sites_cs.type = HK_CS_CDM;
+   sites_cs.start = words;
+   sites_cs.current = words + 3;
+   sites_cs.end = words + 4;
+   sites_cs.alias_sites = 3;
+   cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 0; i < 4; ++i) {
+      const struct hk_alias_site site = {
+         .word = &words[i],
+         .value = 0x6000157cu,
+      };
+      util_dynarray_append(&cmd.alias_sites, site);
+   }
+   hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 5, 0, 0, &sites_cs,
+                                   false, 0);
+   CHECK(strstr(buf, " alias_sites=3,mem:1") != NULL);
+   util_dynarray_fini(&cmd.alias_sites);
 
    printf("hk frame anatomy m5 rt tagging: ok\n");
    return 0;

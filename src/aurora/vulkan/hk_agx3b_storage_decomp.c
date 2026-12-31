@@ -2662,7 +2662,7 @@ emit_layout_level(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
    const bool overlap =
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
       hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER) &&
-      !hk_cmd_alias_scope(cmd);
+      !hk_cmd_alias_scope(cmd) && !hk_cdm_sparse_direct_active(dev);
    const bool first = batch->count == 0;
    const bool disjoint = hk_storage_batch_add(batch, &op);
 

@@ -1418,6 +1418,22 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
       HK_FA_FMT(" bar_flush=alias:%u,images:%u,other:%u",
                 cs->anatomy_bar_flush_alias, cs->anatomy_bar_flush_images,
                 cs->anatomy_bar_flush_other);
+   /* bar_flush= has what the recording chose. A patch site written since then
+    * (hk_cdm_note_alias_site()) shows only here: the sites of the stream, and
+    * how many of them have memory scope by now. Those of a stream in more than
+    * one chunk are not told apart from its command buffer's. */
+   const struct hk_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
+   if (cs->alias_sites && owner && !cs->stream_linked) {
+      uint32_t written = 0;
+      util_dynarray_foreach(&owner->alias_sites, const struct hk_alias_site,
+                            site) {
+         const uint8_t *word = (const uint8_t *)site->word;
+         written += word >= (const uint8_t *)cs->start &&
+                    word < (const uint8_t *)cs->current &&
+                    *site->word == site->value;
+      }
+      HK_FA_FMT(" alias_sites=%u,mem:%u", cs->alias_sites, written);
+   }
    /* Compute programs, as for fragment programs in render records. */
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *prog = cs->anatomy_fs[i].fs;

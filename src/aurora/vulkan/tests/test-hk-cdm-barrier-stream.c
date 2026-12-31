@@ -20813,6 +20813,454 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
 #undef G17D_INIT
 }
 
+static uint32_t
+alias_site_flags(const struct fixture *f, const uint32_t *word)
+{
+   uint32_t flags = 0;
+   bool found = false;
+   util_dynarray_foreach(&f->cmd.alias_sites, const struct hk_alias_site,
+                         site) {
+      if (site->word != word)
+         continue;
+      flags |= site->flags;
+      found = true;
+   }
+   assert(found);
+   return flags;
+}
+
+/* A launch and the dependency behind it, whose record it returns. */
+static uint32_t *
+record_launch_and_dependency(struct fixture *f)
+{
+   emit_native_launch(f);
+   uint32_t *word = (uint32_t *)f->cs.current - 1;
+   hk_cdm_note_alias_site(&f->cmd, &f->cs);
+   return word;
+}
+
+static void
+note_image_transfer(struct fixture *f, bool ro_only, bool buffer)
+{
+   f->cmd.sync.xfer_depth = 1;
+   f->cmd.sync.xfer_dst.img_bloom_known = buffer;
+   f->cmd.sync.xfer_dst.img_bloom = 0;
+   f->cmd.state.sparse_ro_xfer_write = ro_only;
+   f->cmd.state.xfer_global_store_recording = buffer;
+   hk_cs_note_xfer_write_flags(&f->cmd, &f->cs);
+   f->cmd.state.xfer_global_store_recording = false;
+   f->cmd.state.sparse_ro_xfer_write = false;
+   f->cmd.sync.xfer_dst.img_bloom_known = false;
+   f->cmd.sync.xfer_depth = 0;
+}
+
+static const struct {
+   enum agx_chip chip;
+   unsigned gen, clusters;
+} sparse_direct_chips[] = {
+   {AGX_CHIP_G16G, 16, 1},
+   {AGX_CHIP_G17P, 17, 1},
+   {AGX_CHIP_G17S, 17, 2},
+   {AGX_CHIP_G18G, 18, 1},
+};
+
+/* Dirty lines of an optimal sparse image and of a direct resource on the same
+ * page must reach memory in the order the two were written. That takes memory
+ * scope at the last dependency before a write that may target such an image
+ * and the first one after it, which may be the end of the stream, and nowhere
+ * else: a stream of buffer dispatches keeps every record it was given. */
+static void
+test_sparse_direct_sites_next_to_image_writes(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(sparse_direct_chips); ++c) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, sparse_direct_chips[c].chip,
+                              sparse_direct_chips[c].gen,
+                              sparse_direct_chips[c].clusters, 0);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      const uint32_t mem = f.dev.host_alias.flush_word;
+
+      /* Two buffer launches, a write to a sparse image, a buffer launch, a
+       * write to an image that is not sparse, a transfer to a sparse image
+       * that only transfers write, a buffer copy. */
+      uint32_t *w[8];
+      w[0] = record_launch_and_dependency(&f);
+      w[1] = record_launch_and_dependency(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_MAX);
+      assert(f.cs.pending_sparse_direct_flush);
+      w[2] = record_launch_and_dependency(&f);
+      assert(!f.cs.pending_sparse_direct_flush);
+      w[3] = record_launch_and_dependency(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_C(1) << 7);
+      w[4] = record_launch_and_dependency(&f);
+      w[5] = record_launch_and_dependency(&f);
+      note_image_transfer(&f, true, false);
+      w[6] = record_launch_and_dependency(&f);
+      note_image_transfer(&f, false, true);
+      w[7] = record_launch_and_dependency(&f);
+
+      assert(alias_site_flags(&f, w[0]) == 0);
+      assert(alias_site_flags(&f, w[1]) == HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      assert(alias_site_flags(&f, w[2]) == HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      assert(alias_site_flags(&f, w[3]) == 0);
+      assert(alias_site_flags(&f, w[4]) == 0);
+      assert(alias_site_flags(&f, w[5]) == HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+      assert(alias_site_flags(&f, w[7]) == 0);
+      assert(f.cs.sparse_direct_writes == HK_ALIAS_SITE_SPARSE_DIRECT);
+
+      /* The stream ends behind a write to a sparse image. */
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_MAX);
+      assert(alias_site_flags(&f, w[7]) == HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      emit_native_launch(&f);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      uint32_t *const end = (uint32_t *)f.cs.current - 1;
+      assert((alias_site_flags(&f, end) & HK_ALIAS_SITE_SPARSE_DIRECT) ==
+             HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      assert(!f.cs.pending_sparse_direct_flush);
+      assert(f.cmd.sparse_direct_sites == HK_ALIAS_SITE_SPARSE_DIRECT);
+
+      uint32_t was[ARRAY_SIZE(w)];
+      for (unsigned i = 0; i < ARRAY_SIZE(w); ++i) {
+         was[i] = *w[i];
+         assert(was[i] != mem);
+      }
+      assert(*end != mem);
+
+      /* Nothing to do while no page is shared. */
+      struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+      hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+      for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
+         assert(*w[i] == was[i]);
+      assert(*end != mem && !f.cmd.sparse_direct_patched);
+
+      /* Images that only transfers write: just the dependency ahead of the
+       * transfer, which flushes behind itself. */
+      p_atomic_set(&f.dev.sparse_ro_img_direct_live, 1);
+      hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+      for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
+         assert(*w[i] == (i == 5 ? mem : was[i]));
+      assert(*end != mem);
+      assert(f.cmd.sparse_direct_patched == HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+
+      /* One that shaders write comes later: the rest of the tagged ones. */
+      p_atomic_set(&f.dev.sparse_rw_img_direct_live, 1);
+      hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+      for (unsigned i = 0; i < ARRAY_SIZE(w); ++i) {
+         const bool tagged = alias_site_flags(&f, w[i]) != 0;
+         assert(*w[i] == (tagged ? mem : was[i]));
+      }
+      assert(*w[0] == was[0] && *w[3] == was[3] && *w[4] == was[4]);
+      assert(*end == mem);
+      assert(f.cmd.sparse_direct_patched == HK_ALIAS_SITE_SPARSE_DIRECT);
+      assert(!p_atomic_read(&f.cmd.alias_patched));
+
+      /* Aliasing that any resource may take part in still reaches them all. */
+      hk_submit_patch_alias_sites(&f.dev, cmds, 1);
+      for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
+         assert(*w[i] == mem);
+      alias_copy_fixture_fini(&f);
+   }
+}
+
+/* What the barriers of an application record: with a page of an optimal sparse
+ * image shared with a direct buffer, a stream of buffer dispatches keeps its
+ * weak records, before and after the patch, and a stream that writes the image
+ * gets memory scope at the two barriers next to the write. */
+static void
+test_sparse_direct_keeps_buffer_barriers_weak(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(sparse_direct_chips); ++c) {
+      if (sparse_direct_chips[c].chip == AGX_CHIP_G18G)
+         continue;
+      /* The page is shared before, or only after, the recording. */
+      for (unsigned late = 0; late < 2; ++late) {
+         struct fixture f;
+         alias_copy_fixture_init(&f, sparse_direct_chips[c].chip,
+                                 sparse_direct_chips[c].gen,
+                                 sparse_direct_chips[c].clusters, 0);
+         f.dev.host_alias.flush_word = memory_flush_record(&f);
+         const uint32_t mem = f.dev.host_alias.flush_word;
+         p_atomic_set(&f.dev.sparse_rw_img_direct_live, !late);
+         assert(!hk_cdm_alias_scope(&f.dev));
+         assert(!hk_cdm_opt_img_alias_active(&f.dev));
+
+         uint32_t *w[7];
+         for (unsigned i = 0; i < ARRAY_SIZE(w); ++i) {
+            const bool image = i == 3;
+            hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, image, false,
+                                             false, image ? UINT64_MAX : 0,
+                                             image ? UINT64_MAX : 0);
+            emit_native_launch(&f);
+            record_memory_barrier(&f, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                  VK_ACCESS_2_SHADER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                  VK_ACCESS_2_SHADER_READ_BIT |
+                                     VK_ACCESS_2_SHADER_WRITE_BIT);
+            w[i] = (uint32_t *)f.cs.current - 1;
+            assert(*w[i] != mem);
+            if (i < 3)
+               assert(*w[i] == WEAK_RECORD);
+         }
+         emit_native_launch(&f);
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+
+         p_atomic_set(&f.dev.sparse_rw_img_direct_live, 1);
+         struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+         hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+         for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
+            assert((*w[i] == mem) == (i == 2 || i == 3));
+         assert(*w[0] == WEAK_RECORD && *w[1] == WEAK_RECORD);
+         assert(count_records(&f, mem) == 2);
+         alias_copy_fixture_fini(&f);
+      }
+   }
+}
+
+/* A merge puts the launches of one stream behind the last dependency of
+ * another: it is then the last one before their image writes, and the first
+ * one of the second stream the next after the first stream's. */
+static void
+test_sparse_direct_sites_across_merges(void)
+{
+   for (unsigned writer = 0; writer < 3; ++writer) {
+      struct fixture f;
+      uint8_t buf_a[0x1000] = {0}, buf_b[0x1000] = {0};
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+      const uint32_t mem = f.dev.host_alias.flush_word;
+      list_inithead(&f.cmd.control_streams);
+      struct hk_cs *a = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+      struct hk_cs *b = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+
+      /* a: a dependency, and a launch behind it unless b is the writer. */
+      uint32_t *const a_dep = (uint32_t *)a->current - 1;
+      *a_dep = WEAK_RECORD;
+      a->weak_barrier_end = a->current;
+      hk_cdm_note_alias_site(&f.cmd, a);
+      if (writer == 1) {
+         hk_cs_note_sparse_img_write(&f.cmd, a, HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+         assert(alias_site_flags(&f, a_dep) == HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      }
+
+      /* b: a launch ahead of its first dependency. */
+      if (writer == 2)
+         hk_cs_note_sparse_img_write(&f.cmd, b, HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      uint32_t *b_dep = (uint32_t *)b->current - 1;
+      *b_dep = WEAK_RECORD;
+      b->weak_barrier_end = b->current;
+      hk_cdm_note_alias_site(&f.cmd, b);
+      assert(alias_site_flags(&f, b_dep) ==
+             (writer == 2 ? HK_ALIAS_SITE_SPARSE_RW_DIRECT : 0));
+      const uint32_t b_size = (uint8_t *)b->current - (uint8_t *)b->start;
+      const uint32_t b_flags = alias_site_flags(&f, b_dep);
+
+      uint8_t *const joint = a->current;
+      assert(hk_cs_merge_cdm(a, b));
+      b_dep = (uint32_t *)(joint + b_size) - 1;
+      assert((uint8_t *)b_dep + 4 <= (uint8_t *)a->current);
+      assert(alias_site_flags(&f, a_dep) ==
+             (writer ? HK_ALIAS_SITE_SPARSE_RW_DIRECT : 0));
+      assert(alias_site_flags(&f, b_dep) == b_flags);
+      assert(a->sparse_direct_writes ==
+             (writer ? HK_ALIAS_SITE_SPARSE_RW_DIRECT : 0));
+
+      /* A write of a that nothing followed in a waits for the next one. */
+      assert(a->pending_sparse_direct_flush == (writer == 1));
+
+      /* A write behind the merge finds b's dependency, not a's. */
+      hk_cs_note_sparse_img_write(&f.cmd, a, HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+      assert(alias_site_flags(&f, b_dep) ==
+             (b_flags | HK_ALIAS_SITE_SPARSE_RO_DIRECT));
+      assert(!(alias_site_flags(&f, a_dep) & HK_ALIAS_SITE_SPARSE_RO_DIRECT));
+
+      p_atomic_set(&f.dev.sparse_ro_img_direct_live, 1);
+      struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+      hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+      assert(*b_dep == mem && *a_dep == WEAK_RECORD);
+
+      list_del(&b->node);
+      hk_cs_destroy(b);
+      destroy_all_control_streams(&f.cmd);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* EndCommandBuffer puts a dependency of its own between two streams of
+    * which one waits for the other. It is next to the writes of both. */
+   for (unsigned writer = 0; writer < 3; ++writer) {
+      struct fixture f;
+      uint8_t buf_a[0x1000] = {0}, buf_b[0x1000] = {0};
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+      const uint32_t mem = f.dev.host_alias.flush_word;
+      list_inithead(&f.cmd.control_streams);
+      struct hk_cs *a = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+      struct hk_cs *b = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+      b->sync.dep[HK_SYNC_CDM].cut = a;
+      if (writer)
+         hk_cs_note_sparse_img_write(&f.cmd, writer == 1 ? a : b,
+                                     HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      hk_cmd_buffer_merge_control_streams(&f.cmd);
+      assert(list_length(&f.cmd.control_streams) == 1);
+      assert(util_dynarray_num_elements(&f.cmd.alias_sites,
+                                        struct hk_alias_site) == 1);
+      const struct hk_alias_site *site = util_dynarray_begin(&f.cmd.alias_sites);
+      assert((const uint8_t *)site->word >= buf_a &&
+             (const uint8_t *)site->word < buf_a + sizeof(buf_a));
+      assert(site->flags == (writer ? HK_ALIAS_SITE_SPARSE_RW_DIRECT : 0));
+      p_atomic_set(&f.dev.sparse_rw_img_direct_live, 1);
+      struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+      hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+      assert((*site->word == mem) == (writer != 0));
+      destroy_all_control_streams(&f.cmd);
+      alias_copy_fixture_fini(&f);
+   }
+}
+
+/* The newest dependency is found again after sites of another stream were
+ * dropped from the list, and all records that can end a trace count as one. */
+static void
+test_sparse_direct_sites_after_drop_and_trace(void)
+{
+   struct fixture f;
+   uint32_t other[4] = {0};
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(other); ++i)
+      hk_cdm_note_alias_site_word(&f.cmd, NULL, &other[i], 0);
+   uint32_t *first = record_launch_and_dependency(&f);
+   uint32_t *last = record_launch_and_dependency(&f);
+   hk_cmd_buffer_drop_alias_sites(&f.cmd, &other[1], &other[4]);
+   assert(f.cmd.alias_sites_dropped == 3);
+   assert(alias_site_flags(&f, last) == 0);
+   hk_cs_note_sparse_img_write(&f.cmd, &f.cs, HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+   assert(alias_site_flags(&f, last) == HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+   /* Sites near it may get the flag as well. Later ones are exact again. */
+   const uint32_t first_flags = alias_site_flags(&f, first);
+   uint32_t *next = record_launch_and_dependency(&f);
+   assert(alias_site_flags(&f, next) == HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+   uint32_t *quiet = record_launch_and_dependency(&f);
+   uint32_t *before = record_launch_and_dependency(&f);
+   hk_cs_note_sparse_img_write(&f.cmd, &f.cs, HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+   assert(alias_site_flags(&f, quiet) == 0);
+   assert(alias_site_flags(&f, before) == HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+   assert(alias_site_flags(&f, first) == first_flags);
+   /* With every site gone there is nothing to flag, and nothing to trip on. */
+   hk_cmd_buffer_drop_alias_sites(&f.cmd, NULL, (void *)UINTPTR_MAX);
+   assert(!f.cmd.alias_sites.size);
+   hk_cs_note_sparse_img_write(&f.cmd, &f.cs, HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+   alias_copy_fixture_fini(&f);
+
+   enum { K = 3 };
+   uint32_t templates[K * AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4];
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+   for (unsigned write_first = 0; write_first < 2; ++write_first) {
+      agx3_reset_cs_after_trace_link(&f, templates, K);
+      f.cs.last_alias_site = 0;
+      f.cs.pending_sparse_direct_flush = false;
+      if (write_first)
+         hk_cs_note_sparse_img_write(&f.cmd, &f.cs,
+                                     HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+      hk_cdm_note_alias_site(&f.cmd, &f.cs);
+      assert(f.cs.alias_sites == K + 1);
+      util_dynarray_foreach(&f.cmd.alias_sites, struct hk_alias_site, site)
+         assert(site->flags ==
+                (write_first ? HK_ALIAS_SITE_SPARSE_RW_DIRECT : 0));
+
+      /* A second dependency at the same place, with a write noted between. */
+      hk_cs_note_sparse_img_write(&f.cmd, &f.cs, HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+      hk_cdm_note_alias_site(&f.cmd, &f.cs);
+      assert(f.cs.alias_sites == K + 1);
+      util_dynarray_foreach(&f.cmd.alias_sites, struct hk_alias_site, site)
+         assert((site->flags & HK_ALIAS_SITE_SPARSE_DIRECT) ==
+                HK_ALIAS_SITE_SPARSE_DIRECT);
+      assert(!f.cs.pending_sparse_direct_flush);
+   }
+   alias_copy_fixture_fini(&f);
+}
+
+/* The end of a recording patches the tagged sites of a class that is already
+ * live and leaves the command buffer registered for whatever comes later. */
+static void
+test_sparse_direct_sites_at_end_of_recording(void)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G18G, 18, 4, 0);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      const uint32_t mem = f.dev.host_alias.flush_word;
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      u_rwlock_init(&f.dev.host_alias.patch_lock);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+      list_inithead(&f.cmd.alias_link);
+      list_inithead(&f.cmd.uploader.main.bos);
+      list_inithead(&f.cmd.uploader.usc.bos);
+      list_inithead(&f.cmd.uploader.root.bos);
+      list_inithead(&f.cmd.vdm_allocations);
+      f.cmd.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+      p_atomic_set(&f.dev.sparse_ro_img_direct_live, mode == 1);
+      p_atomic_set(&f.dev.sparse_rw_img_direct_live, mode == 2);
+
+      uint32_t *const plain = record_launch_and_dependency(&f);
+      uint32_t *const before = record_launch_and_dependency(&f);
+      hk_cdm_note_image_write_bloom(&f.cmd, &f.cs, false, UINT64_MAX);
+      emit_native_launch(&f);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+      uint32_t *const end = (uint32_t *)f.cs.current - 1;
+
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&f.cmd)) ==
+             VK_SUCCESS);
+      assert(*plain != mem);
+      assert((*before == mem) == (mode == 2));
+      assert((*end == mem) == (mode != 0));
+      assert(p_atomic_read(&f.cmd.alias_registered));
+
+      /* The page gets shared, or the image writable, while it is live. */
+      p_atomic_set(&f.dev.sparse_rw_img_direct_live, 1);
+      hk_device_sparse_direct_began(&f.dev);
+      assert(*plain != mem && *before == mem && *end == mem);
+      assert(hk_device_patch_sparse_direct_sites(&f.dev) == 0);
+      assert(p_atomic_read(&f.cmd.alias_registered));
+
+      list_del(&f.cmd.alias_link);
+      p_atomic_set(&f.cmd.alias_registered, 0);
+      list_del(&f.cs.node);
+      destroy_all_control_streams(&f.cmd);
+      u_rwlock_destroy(&f.dev.host_alias.patch_lock);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      alias_copy_fixture_fini(&f);
+   }
+}
+
+/* Stores of a render that a barrier in the pass covers may lie on a page that
+ * a sparse image and a direct resource share. */
+static void
+test_sparse_direct_render_stores(void)
+{
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+      p_atomic_set(&f.dev.sparse_ro_img_direct_live, mode == 1);
+      p_atomic_set(&f.dev.sparse_rw_img_direct_live, mode == 2);
+      f.cmd.sync.in_pass = true;
+      f.cmd.state.render_stores =
+         HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF;
+      hk_render_stores_barrier(&f.cmd, &dep);
+      assert(!!(f.cmd.state.render_stores & HK_RENDER_STORES_AVAILABLE) ==
+             (mode != 0));
+      alias_copy_fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -20917,6 +21365,12 @@ main(void)
    test_uab_set_isolation_and_coherent_xfer_barriers();
    test_g18g_pipeline_barrier_host_flush();
    test_g17d_safe_zero_write_and_stream_close_fast_paths();
+   test_sparse_direct_sites_next_to_image_writes();
+   test_sparse_direct_keeps_buffer_barriers_weak();
+   test_sparse_direct_sites_across_merges();
+   test_sparse_direct_sites_after_drop_and_trace();
+   test_sparse_direct_sites_at_end_of_recording();
+   test_sparse_direct_render_stores();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

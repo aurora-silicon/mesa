@@ -1235,7 +1235,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          if (memory_scope) {
             cs->pending_indirect_geom_flush = false;
             cs->pending_indirect_geom_word = NULL;
-            cs->pending_opt_img_alias_flush = false;
+            hk_cs_clear_sparse_img_pending(cs);
             cs->has_unflushed_sparse_xfer_dst = false;
             cs->may_write_ro_shadow_buf = false;
          }
@@ -1312,7 +1312,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          if (memory_scope) {
             cs->pending_indirect_geom_flush = false;
             cs->pending_indirect_geom_word = NULL;
-            cs->pending_opt_img_alias_flush = false;
+            hk_cs_clear_sparse_img_pending(cs);
             cs->has_unflushed_sparse_xfer_dst = false;
             cs->may_write_ro_shadow_buf = false;
          }
@@ -1373,7 +1373,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       if (memory_scope) {
          cs->pending_indirect_geom_flush = false;
          cs->pending_indirect_geom_word = NULL;
-         cs->pending_opt_img_alias_flush = false;
+         hk_cs_clear_sparse_img_pending(cs);
          cs->has_unflushed_sparse_xfer_dst = false;
          cs->may_write_ro_shadow_buf = false;
       }
@@ -1469,6 +1469,61 @@ hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
            (cmd->state.alias_host_wait || cmd->state.touches_alias_fd));
 }
 
+/* The flags a dependency noted in cs gets besides those its caller names: the
+ * first one after a write that may target an optimal sparse image keeps that
+ * write behind it (HK_ALIAS_SITE_SPARSE_DIRECT). */
+static uint32_t
+hk_cdm_alias_site_flags(const struct hk_cs *cs, uint32_t flags)
+{
+   return flags | (cs && cs->pending_sparse_direct_flush
+                      ? HK_ALIAS_SITE_SPARSE_RW_DIRECT
+                      : 0);
+}
+
+/* Accounts for a dependency of cs that `count` sites from index `first` of
+ * cmd->alias_sites, which already carry flags, stand for. */
+static void
+hk_cdm_alias_sites_noted(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         uint32_t first, uint32_t count, uint32_t flags)
+{
+   if (flags & HK_ALIAS_SITE_RO_SHADOW)
+      cmd->has_ro_shadow_sites = true;
+   if (flags & HK_ALIAS_SITE_OPT_IMG)
+      cmd->has_opt_img_alias_sites = true;
+   cmd->sparse_direct_sites |= flags & HK_ALIAS_SITE_SPARSE_DIRECT;
+   if (!cs)
+      return;
+
+   if (flags & HK_ALIAS_SITE_OPT_IMG)
+      cs->pending_opt_img_alias_flush = false;
+   if (flags & HK_ALIAS_SITE_SPARSE_RW_DIRECT)
+      cs->pending_sparse_direct_flush = false;
+   cs->last_alias_site = first + 1;
+   cs->last_alias_count = count;
+   cs->last_alias_dropped = cmd->alias_sites_dropped;
+}
+
+/* If the newest site is that of `word`, gives it flags and returns true. */
+static bool
+hk_cdm_reuse_top_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            const uint32_t *word, uint32_t flags)
+{
+   if (!cmd->alias_sites.size)
+      return false;
+
+   struct hk_alias_site *top =
+      util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
+   if (top->word != word)
+      return false;
+
+   top->flags |= flags;
+   hk_cdm_alias_sites_noted(
+      cmd, cs,
+      util_dynarray_num_elements(&cmd->alias_sites, struct hk_alias_site) - 1,
+      1, flags);
+   return true;
+}
+
 void
 hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             uint32_t *word, uint32_t flags)
@@ -1480,22 +1535,12 @@ hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        ((uintptr_t)word & (sizeof(*word) - 1)))
       return;
 
-   if (cmd->alias_sites.size) {
-      struct hk_alias_site *top =
-         util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
-      if (top->word == word) {
-         top->flags |= flags;
-         if (flags & HK_ALIAS_SITE_RO_SHADOW)
-            cmd->has_ro_shadow_sites = true;
-         if (flags & HK_ALIAS_SITE_OPT_IMG) {
-            cmd->has_opt_img_alias_sites = true;
-            if (cs)
-               cs->pending_opt_img_alias_flush = false;
-         }
-         return;
-      }
-   }
+   flags = hk_cdm_alias_site_flags(cs, flags);
+   if (hk_cdm_reuse_top_alias_site(cmd, cs, word, flags))
+      return;
 
+   const uint32_t first =
+      util_dynarray_num_elements(&cmd->alias_sites, struct hk_alias_site);
    struct hk_alias_site *site =
       util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, 1);
    if (site) {
@@ -1506,13 +1551,7 @@ hk_cdm_note_alias_site_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       };
       if (cs)
          cs->alias_sites++;
-      if (flags & HK_ALIAS_SITE_RO_SHADOW)
-         cmd->has_ro_shadow_sites = true;
-      if (flags & HK_ALIAS_SITE_OPT_IMG) {
-         cmd->has_opt_img_alias_sites = true;
-         if (cs)
-            cs->pending_opt_img_alias_flush = false;
-      }
+      hk_cdm_alias_sites_noted(cmd, cs, first, 1, flags);
    }
 }
 
@@ -1533,24 +1572,15 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (strong && cs->current == cs->memory_flush_end)
       return;
 
+   flags = hk_cdm_alias_site_flags(cs, flags);
+   const uint32_t first =
+      util_dynarray_num_elements(&cmd->alias_sites, struct hk_alias_site);
    uint32_t *word =
       (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
    if ((strong || cs->current == cs->weak_barrier_end) &&
        !((uintptr_t)word & (sizeof(*word) - 1))) {
-      if (cmd->alias_sites.size) {
-         struct hk_alias_site *top =
-            util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
-         if (top->word == word) {
-            top->flags |= flags;
-            if (flags & HK_ALIAS_SITE_RO_SHADOW)
-               cmd->has_ro_shadow_sites = true;
-            if (flags & HK_ALIAS_SITE_OPT_IMG) {
-               cmd->has_opt_img_alias_sites = true;
-               cs->pending_opt_img_alias_flush = false;
-            }
-            return;
-         }
-      }
+      if (hk_cdm_reuse_top_alias_site(cmd, cs, word, flags))
+         return;
 
       struct hk_alias_site *site =
          util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, 1);
@@ -1561,12 +1591,7 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .flags = flags,
          };
          cs->alias_sites++;
-         if (flags & HK_ALIAS_SITE_RO_SHADOW)
-            cmd->has_ro_shadow_sites = true;
-         if (flags & HK_ALIAS_SITE_OPT_IMG) {
-            cmd->has_opt_img_alias_sites = true;
-            cs->pending_opt_img_alias_flush = false;
-         }
+         hk_cdm_alias_sites_noted(cmd, cs, first, 1, flags);
          /* A following launch must not drop the record (application
           * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
@@ -1585,15 +1610,14 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (cs->current == cs->link_weak_end) {
       cs->rt_batch_end = NULL;
       cs->rt_batch_count = 0;
+      const uint32_t count = cs->link_template_count + 1;
       if (cs->current == cs->alias_pin) {
-         if (flags & (HK_ALIAS_SITE_RO_SHADOW | HK_ALIAS_SITE_OPT_IMG)) {
-            const uint32_t count = cs->link_template_count + 1;
-            const size_t total = util_dynarray_num_elements(
-               &cmd->alias_sites, struct hk_alias_site);
+         if (flags) {
             struct hk_alias_site *sites = cmd->alias_sites.data;
             const size_t stride =
                AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / sizeof(uint32_t);
-            for (size_t i = total > count ? total - count : 0; i < total; ++i) {
+            const uint32_t from = first > count ? first - count : 0;
+            for (uint32_t i = from; i < first; ++i) {
                if (sites[i].word == cs->link_tail ||
                    (sites[i].word >= cs->link_template_tails &&
                     sites[i].word <
@@ -1601,17 +1625,11 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           (size_t)cs->link_template_count * stride))
                   sites[i].flags |= flags;
             }
-            if (flags & HK_ALIAS_SITE_RO_SHADOW)
-               cmd->has_ro_shadow_sites = true;
-            if (flags & HK_ALIAS_SITE_OPT_IMG) {
-               cmd->has_opt_img_alias_sites = true;
-               cs->pending_opt_img_alias_flush = false;
-            }
+            hk_cdm_alias_sites_noted(cmd, cs, from, first - from, flags);
          }
          return;
       }
 
-      const uint32_t count = cs->link_template_count + 1;
       struct hk_alias_site *site =
          util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, count);
       if (site) {
@@ -1627,12 +1645,7 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             };
          }
          cs->alias_sites += count;
-         if (flags & HK_ALIAS_SITE_RO_SHADOW)
-            cmd->has_ro_shadow_sites = true;
-         if (flags & HK_ALIAS_SITE_OPT_IMG) {
-            cmd->has_opt_img_alias_sites = true;
-            cs->pending_opt_img_alias_flush = false;
-         }
+         hk_cdm_alias_sites_noted(cmd, cs, first, count, flags);
          cs->alias_pin = cs->current;
          return;
       }
@@ -1661,6 +1674,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * hk_cmd_buffer.h: standalone test binaries stub this function. */
    const bool flush_pending = cs->cdm_flush_pending;
    const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+   const bool sparse_direct_writes = cs->pending_sparse_direct_flush;
    bool barrier_pending = false;
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
@@ -1704,7 +1718,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pending_memory_read_flush = false;
    cs->pending_indirect_geom_flush = false;
    cs->pending_indirect_geom_word = NULL;
-   cs->pending_opt_img_alias_flush = false;
+   hk_cs_clear_sparse_img_pending(cs);
    cs->has_unflushed_xfer_write = false;
    cs->xfer_writes_flushed = true;
    cs->has_unflushed_tiled_upload = false;
@@ -1796,10 +1810,15 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (sparse_xfer_dst && cs->current == cs->memory_flush_end)
       cs->sparse_xfer_dst_end_flush = true;
 
+   /* A merge may put another stream behind this one, and its end is then a
+    * dependency like any other: next to a write of this stream here, next to
+    * one of the other stream in hk_cs_merge_sparse_direct(). */
    if (!alias_scope && !sparse_ro_xfer && !sparse_xfer_dst &&
        !opt_img_alias_end)
       hk_cdm_note_alias_site_flags(
-         cmd, cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
+         cmd, cs,
+         (sparse_direct_writes ? HK_ALIAS_SITE_SPARSE_RW_DIRECT : 0) |
+            (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
 }
 
 /* Emit the flush of an attachment dependency that hk_cdm_defer_att_barrier()
@@ -4726,7 +4745,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->pending_memory_read_flush = false;
       cs->pending_indirect_geom_flush = false;
       cs->pending_indirect_geom_word = NULL;
-      cs->pending_opt_img_alias_flush = false;
+      hk_cs_clear_sparse_img_pending(cs);
       cs->has_unflushed_xfer_write = false;
       cs->xfer_writes_flushed = true;
       cs->has_unflushed_tiled_upload = false;
@@ -4983,7 +5002,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
 
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
       if (flush_mem) {
-         cs->pending_opt_img_alias_flush = false;
+         hk_cs_clear_sparse_img_pending(cs);
          cs->has_unflushed_sparse_xfer_dst = false;
          cs->may_write_ro_shadow_buf = false;
          if (will_seal && sparse_xfer_dst)
@@ -4993,7 +5012,8 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
          if (!flush_mem && dev->host_alias.dynamic) {
             hk_cdm_note_alias_site_word(
                cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
-               (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
+               HK_ALIAS_SITE_SPARSE_DIRECT |
+                  (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
                   (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
          }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -6038,7 +6058,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
       if (flush_mem) {
-         cs->pending_opt_img_alias_flush = false;
+         hk_cs_clear_sparse_img_pending(cs);
          cs->has_unflushed_sparse_xfer_dst = false;
          cs->may_write_ro_shadow_buf = false;
          if (will_seal && sparse_xfer_dst)
@@ -6048,7 +6068,8 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (!flush_mem && dev->host_alias.dynamic) {
             hk_cdm_note_alias_site_word(
                cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
-               (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
+               HK_ALIAS_SITE_SPARSE_DIRECT |
+                  (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
                   (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
          }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -8353,7 +8374,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             internal || hk_agx3_shader_writes_texel_buffers_for_cdm(cmd, s));
       }
       if (flush_mem) {
-         cs->pending_opt_img_alias_flush = false;
+         hk_cs_clear_sparse_img_pending(cs);
          cs->has_unflushed_sparse_xfer_dst = false;
          cs->may_write_ro_shadow_buf = false;
          if (will_seal && sparse_xfer_dst)
@@ -8370,7 +8391,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (!flush_mem && dev->host_alias.dynamic && !rt_replay) {
             hk_cdm_note_alias_site_word(
                cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
-               (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
+               HK_ALIAS_SITE_SPARSE_DIRECT |
+                  (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
                   (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
          }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -8552,6 +8574,7 @@ hk_g18_materialize_rt_stack_launch(
    };
    const bool flush_mem =
       hk_cdm_alias_scope(dev) || hk_cdm_opt_img_alias_active(dev) ||
+      hk_cdm_sparse_direct_sites(dev) != 0 ||
       (dev->host_alias.dynamic &&
        p_atomic_read(&dev->ro_shadow_writable_live) != 0);
    if (!agx3_g17g_native_compute_dispatch_append_ex(
