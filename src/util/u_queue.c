@@ -55,51 +55,15 @@ static void
 util_queue_kill_threads_locked(struct util_queue *queue, unsigned keep_num_threads);
 
 #if defined(_WIN32)
-typedef BOOL(WINAPI *pfn_util_set_thread_information)(HANDLE, int, LPVOID,
-                                                      DWORD);
-
-static once_flag win32_sti_once = ONCE_FLAG_INIT;
-static pfn_util_set_thread_information win32_set_thread_information;
-
-static void
-util_win32_resolve_set_thread_information(void)
-{
-   HMODULE k32 = GetModuleHandleA("kernel32.dll");
-   if (k32) {
-      win32_set_thread_information =
-         (pfn_util_set_thread_information)(void *)GetProcAddress(
-            k32, "SetThreadInformation");
-   }
-}
-
 static void
 util_win32_set_minimum_priority(void)
 {
-   /* Use BELOW_NORMAL rather than LOWEST/IDLE so background shader/cache
-    * workers yield P-cores to foreground NORMAL render threads without
-    * risking priority-inversion starvation when workers hold shared locks. */
+   /* Use BELOW_NORMAL rather than LOWEST/IDLE or EcoQoS (ThreadPowerThrottling):
+    * background compiler/reopt/monolithic-FS workers yield P-cores cleanly to
+    * foreground NORMAL render threads without getting trapped on E-cores for
+    * 5-10x longer shader graduation after map loads or triggering priority
+    * inversion while holding shared shader/disk cache locks. */
    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-
-   /* Enable Windows EcoQoS (ThreadPowerThrottling = 3) so hybrid schedulers
-    * prefer efficiency cores for background compilation and cache I/O.
-    * Resolve SetThreadInformation dynamically for older MinGW/SDK headers. */
-   struct {
-      ULONG Version;
-      ULONG ControlMask;
-      ULONG StateMask;
-   } state = {
-      .Version = 1,       /* THREAD_POWER_THROTTLING_CURRENT_VERSION */
-      .ControlMask = 0x1, /* THREAD_POWER_THROTTLING_EXECUTION_SPEED */
-      .StateMask = 0x1,   /* THREAD_POWER_THROTTLING_EXECUTION_SPEED */
-   };
-   static_assert(sizeof(state) == 12, "THREAD_POWER_THROTTLING_STATE ABI");
-
-   call_once(&win32_sti_once, util_win32_resolve_set_thread_information);
-   if (win32_set_thread_information) {
-      /* ThreadPowerThrottling == 3 in THREAD_INFORMATION_CLASS. */
-      (void)win32_set_thread_information(GetCurrentThread(), 3, &state,
-                                         sizeof(state));
-   }
 }
 #endif
 

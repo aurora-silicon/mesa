@@ -2126,6 +2126,33 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_tess_stream_test = executable(
+    'asahi-tess-stream',
+    files('tests/test-agx-tess-stream.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g15s', 'g16g', 'g16s', 'g17p']
+    test(
+      'asahi-' + chip + '-tess-stream',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_tess_stream_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_g17g_unused_varyings_test = executable(
     'asahi-g17g-unused-varyings',
     files('tests/test-agx-g17g-unused-varyings.c'),

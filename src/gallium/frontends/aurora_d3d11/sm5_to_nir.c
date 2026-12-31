@@ -10,6 +10,7 @@
  */
 
 #include "sm5_to_nir.h"
+#include "aurora/compiler/agx_nir.h"
 #include "sm5_tokens.h"
 
 #include <stdio.h>
@@ -175,6 +176,9 @@ struct sm5_ctx {
    struct sm5_io_decl inputs[SM5_MAX_IO_REGS];
    struct sm5_io_decl outputs[SM5_MAX_IO_REGS];
    struct sm5_patch_decl patch_io[SM5_MAX_IO_REGS];
+   nir_variable *fs_primitive_id;
+   nir_variable *fs_layer;
+   nir_variable *fs_viewport;
    nir_variable *tess_outer_var;
    nir_variable *tess_inner_var;
    nir_variable *odepth_var;
@@ -478,6 +482,10 @@ sm5_varying_loc_for_sysval(enum sm5_sysval_name sv, uint32_t reg,
    case SM5_NAME_CLIP_DISTANCE:
    case SM5_NAME_CULL_DISTANCE:
       return VARYING_SLOT_CLIP_DIST0;
+   case SM5_NAME_PRIMITIVE_ID:
+      *comps_io = 1;
+      *is_int_io = true;
+      return VARYING_SLOT_PRIMITIVE_ID;
    case SM5_NAME_RENDER_TARGET_ARRAY_INDEX:
       *comps_io = 1;
       *is_int_io = true;
@@ -577,9 +585,7 @@ sm5_ensure_clip_maps(struct sm5_ctx *c)
             for (unsigned k = 0; k < 4; ++k) {
                if (!(m & (1u << k)))
                   continue;
-               enum sm5_sysval_name sv =
-                  d->comp_sysval[k] ? d->comp_sysval[k] : d->sysval;
-               if (sv == want && total < 8u) {
+               if (d->comp_sysval[k] == want && total < 8u) {
                   c->in_clip_map[total].reg = (uint8_t)r;
                   c->in_clip_map[total].comp = (uint8_t)k;
                   total++;
@@ -668,6 +674,61 @@ sm5_get_patch_shadow(struct sm5_ctx *c, uint32_t reg)
    return p->shadow;
 }
 
+/* Whether the hardware makes this input rather than an earlier stage. */
+static bool
+sm5_sysval_is_generated(enum sm5_sysval_name sv)
+{
+   return sv == SM5_NAME_VERTEX_ID || sv == SM5_NAME_INSTANCE_ID ||
+          sv == SM5_NAME_PRIMITIVE_ID || sv == SM5_NAME_IS_FRONT_FACE ||
+          sv == SM5_NAME_SAMPLE_INDEX;
+}
+
+/* A single DXBC register can contain ordinary varyings, scalar NIR inputs,
+ * generated values and components from the packed clip/cull arrays. Only the
+ * first group uses the original register's component numbers in NIR. */
+static uint8_t
+sm5_input_var_mask(const struct sm5_ctx *c, const struct sm5_io_decl *d)
+{
+   uint8_t mask = d->mask;
+   for (unsigned k = 0; k < 4; ++k) {
+      enum sm5_sysval_name sv = d->comp_sysval[k];
+      if (sm5_sysval_is_generated(sv) ||
+          (c->stage == MESA_SHADER_FRAGMENT &&
+           (sv == SM5_NAME_RENDER_TARGET_ARRAY_INDEX ||
+            sv == SM5_NAME_VIEWPORT_ARRAY_INDEX ||
+            sv == SM5_NAME_CLIP_DISTANCE || sv == SM5_NAME_CULL_DISTANCE)))
+         mask &= ~(1u << k);
+   }
+   return mask;
+}
+
+/* Where a register goes between two stages before the rasterizer. A layer or
+ * viewport index that is alone in the register can use its own slot, as can the
+ * primitive ID of a geometry shader. Beside anything else, the register is an
+ * ordinary varying: what a stage writes into it, the next one reads by the
+ * register's number. Between the control and the evaluation shader it always
+ * is, as nobody else looks at it there. */
+static int
+sm5_register_slot(const struct sm5_ctx *c, const struct sm5_io_decl *d,
+                  uint32_t reg, bool output, enum sm5_sysval_name sysval,
+                  unsigned *comps, bool *is_int)
+{
+   const bool in_patch = c->stage == (output ? MESA_SHADER_TESS_CTRL
+                                             : MESA_SHADER_TESS_EVAL);
+   unsigned slot_comps = *comps;
+   const int slot =
+      sm5_varying_loc_for_sysval(sysval, reg, &slot_comps, is_int);
+
+   /* The three above are the integers among the slots. */
+   if (*is_int && (d->mask != 0x1 || in_patch)) {
+      *is_int = false;
+      return VARYING_SLOT_VAR0 + (int)reg;
+   }
+
+   *comps = slot_comps;
+   return slot;
+}
+
 static nir_variable *
 sm5_get_input_var(struct sm5_ctx *c, uint32_t reg)
 {
@@ -679,11 +740,18 @@ sm5_get_input_var(struct sm5_ctx *c, uint32_t reg)
    if (d->var)
       return d->var;
 
-   uint8_t mask = d->mask ? d->mask : 0xfu;
-   unsigned comps = util_last_bit(mask);
-   if (comps == 0)
-      comps = 4;
+   uint8_t mask = sm5_input_var_mask(c, d);
+   unsigned comps = util_last_bit(mask ? mask : 0xfu);
    d->num_comps = (uint8_t)comps;
+
+   enum sm5_sysval_name sysval = d->sysval;
+   if (mask != d->mask) {
+      sysval = SM5_NAME_UNDEFINED;
+      u_foreach_bit(k, mask) {
+         if (d->comp_sysval[k])
+            sysval = d->comp_sysval[k];
+      }
+   }
 
    char name[24];
    snprintf(name, sizeof(name), "in_%u", reg);
@@ -695,20 +763,10 @@ sm5_get_input_var(struct sm5_ctx *c, uint32_t reg)
       type = glsl_uvec4_type();
       d->num_comps = 4;
    } else if (c->stage == MESA_SHADER_FRAGMENT) {
-      if (d->sysval == SM5_NAME_POSITION) {
+      if (sysval == SM5_NAME_POSITION) {
          loc = VARYING_SLOT_POS;
          type = glsl_vec4_type();
          d->num_comps = 4;
-      } else if (d->sysval == SM5_NAME_CLIP_DISTANCE) {
-         loc = VARYING_SLOT_CLIP_DIST0;
-      } else if (d->sysval == SM5_NAME_RENDER_TARGET_ARRAY_INDEX) {
-         loc = VARYING_SLOT_LAYER;
-         type = glsl_int_type();
-         d->num_comps = 1;
-      } else if (d->sysval == SM5_NAME_VIEWPORT_ARRAY_INDEX) {
-         loc = VARYING_SLOT_VIEWPORT;
-         type = glsl_int_type();
-         d->num_comps = 1;
       } else {
          loc = VARYING_SLOT_VAR0 + (int)reg;
       }
@@ -717,7 +775,7 @@ sm5_get_input_var(struct sm5_ctx *c, uint32_t reg)
               c->stage == MESA_SHADER_GEOMETRY) {
       bool is_int = false;
       unsigned c_ov = 4;
-      loc = sm5_varying_loc_for_sysval(d->sysval, reg, &c_ov, &is_int);
+      loc = sm5_register_slot(c, d, reg, false, sysval, &c_ov, &is_int);
       const struct glsl_type *elem_t =
          is_int ? glsl_int_type() : glsl_vec4_type();
       unsigned arr_len = (c->stage == MESA_SHADER_GEOMETRY)
@@ -765,7 +823,7 @@ sm5_get_output_var_tcs_cp(struct sm5_ctx *c, uint32_t reg)
       snprintf(vname, sizeof(vname), "cp_out_%u", reg);
       bool is_int = false;
       unsigned c_ov = 4;
-      int loc = sm5_varying_loc_for_sysval(d->sysval, reg, &c_ov, &is_int);
+      int loc = sm5_register_slot(c, d, reg, true, d->sysval, &c_ov, &is_int);
       unsigned cp_out = MAX2(c->hs_out_cp_count, 1u);
       const struct glsl_type *type =
          glsl_array_type(glsl_vec4_type(), cp_out, 0);
@@ -819,7 +877,7 @@ sm5_get_output_shadow(struct sm5_ctx *c, uint32_t reg)
       if (c->stage == MESA_SHADER_VERTEX ||
           c->stage == MESA_SHADER_TESS_EVAL ||
           c->stage == MESA_SHADER_GEOMETRY) {
-         loc = sm5_varying_loc_for_sysval(d->sysval, reg, &comps, &is_int);
+         loc = sm5_register_slot(c, d, reg, true, d->sysval, &comps, &is_int);
       } else if (c->stage == MESA_SHADER_FRAGMENT) {
          loc = FRAG_RESULT_DATA0 + (int)reg;
          comps = 4;
@@ -888,6 +946,35 @@ sm5_load_ds_patch_reg(struct sm5_ctx *c, uint32_t reg)
    return nir_vec(b, ch, 4);
 }
 
+/* A layer or viewport index or a primitive ID that shares its register goes to
+ * its own slot too, for the rasterizer and the pixel shader. */
+static void
+sm5_store_shared_sysvals(struct sm5_ctx *c, const struct sm5_io_decl *d,
+                         nir_def *value)
+{
+   for (unsigned k = 0; k < 4; ++k) {
+      unsigned comps = 0;
+      bool is_int = false;
+      const int slot =
+         sm5_varying_loc_for_sysval(d->comp_sysval[k], 0, &comps, &is_int);
+      if (!is_int || d->var->data.location == slot)
+         continue;
+
+      nir_variable *var =
+         nir_find_variable_with_location(c->nir, nir_var_shader_out, slot);
+      if (!var) {
+         var = nir_variable_create(
+            c->nir, nir_var_shader_out, glsl_int_type(),
+            gl_varying_slot_name_for_stage(slot, c->stage));
+         var->data.location = slot;
+         /* Not a register, see aurora_attach_so_info() */
+         var->data.driver_location = SM5_MAX_IO_REGS;
+         var->data.stream = d->stream;
+      }
+      nir_store_var(&c->b, var, nir_channel(&c->b, value, k), 0x1);
+   }
+}
+
 static void
 sm5_flush_normal_outputs(struct sm5_ctx *c)
 {
@@ -898,6 +985,7 @@ sm5_flush_normal_outputs(struct sm5_ctx *c)
          nir_store_var(b, c->outputs[r].var,
                        nir_trim_vector(b, v, c->outputs[r].num_comps),
                        BITFIELD_MASK(c->outputs[r].num_comps));
+         sm5_store_shared_sysvals(c, &c->outputs[r], v);
       }
    }
    unsigned total_cc = c->num_out_clip + c->num_out_cull;
@@ -1102,6 +1190,116 @@ sm5_apply_swizzle_and_mod(nir_builder *b, nir_def *raw,
 }
 
 static nir_def *
+sm5_load_flat_input(struct sm5_ctx *c, nir_variable **slot, int location,
+                    const char *name, unsigned reg)
+{
+   if (!*slot) {
+      *slot = nir_variable_create(c->nir, nir_var_shader_in, glsl_int_type(), name);
+      (*slot)->data.location = location;
+      (*slot)->data.driver_location = reg;
+      (*slot)->data.interpolation = INTERP_MODE_FLAT;
+   }
+   return nir_load_var(&c->b, *slot);
+}
+
+static nir_def *
+sm5_load_generated(struct sm5_ctx *c, enum sm5_sysval_name sv)
+{
+   nir_builder *b = &c->b;
+
+   switch (sv) {
+   case SM5_NAME_VERTEX_ID:
+      /* D3D SV_VertexID excludes StartVertexLocation (non-indexed) and
+       * BaseVertexLocation (indexed). NIR's load_vertex_id includes them;
+       * load_first_vertex is exactly that bias for both draw kinds. */
+      return nir_isub(b, nir_load_vertex_id(b), nir_load_first_vertex(b));
+   case SM5_NAME_INSTANCE_ID:
+      return nir_load_instance_id(b);
+   case SM5_NAME_PRIMITIVE_ID:
+      /* Fragment primitive IDs are flat inputs. The linker takes them from
+       * the last geometry stage or asks the rasterizer to generate them.
+       * load_primitive_id is for the earlier stages (e.g. patch IDs).
+       */
+      if (c->stage == MESA_SHADER_FRAGMENT)
+         return sm5_load_flat_input(c, &c->fs_primitive_id,
+                                    VARYING_SLOT_PRIMITIVE_ID, "primitive_id", 0);
+      return nir_load_primitive_id(b);
+   case SM5_NAME_IS_FRONT_FACE:
+      return nir_bcsel(b, nir_load_front_face(b, 1), nir_imm_int(b, -1),
+                       nir_imm_int(b, 0));
+   case SM5_NAME_SAMPLE_INDEX:
+      c->nir->info.fs.uses_sample_shading = true;
+      return nir_load_sample_id(b);
+   default:
+      UNREACHABLE("not a generated system value");
+   }
+}
+
+static nir_def *
+sm5_load_input_register(struct sm5_ctx *c, unsigned reg)
+{
+   nir_builder *b = &c->b;
+   const struct sm5_io_decl *d = &c->inputs[reg];
+   const uint8_t mask = sm5_input_var_mask(c, d);
+
+   if (c->stage == MESA_SHADER_FRAGMENT && d->sysval == SM5_NAME_POSITION) {
+      nir_def *fc = nir_load_frag_coord(b);
+      nir_def *off;
+      if (d->interp == SM5_INTERP_LINEAR_SAMPLE ||
+          d->interp == SM5_INTERP_LINEAR_NOPERSPECTIVE_SAMPLE) {
+         c->nir->info.fs.uses_sample_shading = true;
+         off = nir_load_sample_pos(b);
+      } else {
+         off = nir_imm_vec2(b, 0.5f, 0.5f);
+      }
+      nir_def *xy = nir_fadd(b, nir_trim_vector(b, fc, 2), off);
+      return nir_vec4(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                      nir_channel(b, fc, 2), nir_channel(b, fc, 3));
+   }
+
+   nir_def *varying = NULL;
+   if (mask || !d->mask) {
+      nir_variable *var = sm5_get_input_var(c, reg);
+      if (!var)
+         return nir_imm_ivec4(b, 0, 0, 0, 0);
+      varying = nir_load_var(b, var);
+      if (mask == d->mask)
+         return varying;
+   }
+
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *ch[4] = { zero, zero, zero, zero };
+   u_foreach_bit(k, mask)
+      ch[k] = nir_channel(b, varying, k);
+
+   u_foreach_bit(k, d->mask & ~mask) {
+      enum sm5_sysval_name sv = d->comp_sysval[k];
+      if (sv == SM5_NAME_RENDER_TARGET_ARRAY_INDEX)
+         ch[k] = sm5_load_flat_input(c, &c->fs_layer, VARYING_SLOT_LAYER,
+                                     "layer", reg);
+      else if (sv == SM5_NAME_VIEWPORT_ARRAY_INDEX)
+         ch[k] = sm5_load_flat_input(c, &c->fs_viewport, VARYING_SLOT_VIEWPORT,
+                                     "viewport", reg);
+      else if (sm5_sysval_is_generated(sv))
+         ch[k] = sm5_load_generated(c, sv);
+   }
+
+   if (c->stage == MESA_SHADER_FRAGMENT && sm5_io_has_clip_cull(d)) {
+      sm5_ensure_clip_maps(c);
+      nir_def *dist[2] = { NULL, NULL };
+      for (unsigned i = 0; i < c->num_in_clip + c->num_in_cull; ++i) {
+         if (c->in_clip_map[i].reg != reg)
+            continue;
+         unsigned slot = i / 4;
+         if (!dist[slot])
+            dist[slot] = nir_load_var(b, c->clip_dist_in_var[slot]);
+         ch[c->in_clip_map[i].comp] = nir_channel(b, dist[slot], i % 4);
+      }
+   }
+   return nir_vec(b, ch, 4);
+}
+
+static nir_def *
 sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
 {
    nir_builder *b = &c->b;
@@ -1225,15 +1423,7 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
          for (unsigned r = 0; r < SM5_MAX_IO_REGS; ++r) {
             if (!c->inputs[r].declared && !c->inputs[r].mask)
                continue;
-            enum sm5_sysval_name rsv = c->inputs[r].sysval;
-            if (rsv == SM5_NAME_VERTEX_ID || rsv == SM5_NAME_INSTANCE_ID ||
-                rsv == SM5_NAME_PRIMITIVE_ID || rsv == SM5_NAME_IS_FRONT_FACE ||
-                rsv == SM5_NAME_SAMPLE_INDEX)
-               continue;
-            nir_variable *var = sm5_get_input_var(c, r);
-            if (!var)
-               continue;
-            nir_def *val = sm5_pad_to_4(b, nir_load_var(b, var));
+            nir_def *val = sm5_pad_to_4(b, sm5_load_input_register(c, r));
             raw = nir_bcsel(b, nir_ieq_imm(b, ridx, (int32_t)r), val, raw);
          }
          break;
@@ -1243,63 +1433,7 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
          sm5_fail(c, "input register out of range");
          return nir_imm_ivec4(b, 0, 0, 0, 0);
       }
-      enum sm5_sysval_name sv = c->inputs[reg].sysval;
-      if (sv == SM5_NAME_VERTEX_ID) {
-         /* D3D SV_VertexID excludes StartVertexLocation (non-indexed) and
-          * BaseVertexLocation (indexed). NIR's load_vertex_id includes them;
-          * load_first_vertex is exactly that bias for both draw kinds. */
-         raw = nir_isub(b, nir_load_vertex_id(b), nir_load_first_vertex(b));
-      } else if (sv == SM5_NAME_INSTANCE_ID) {
-         raw = nir_load_instance_id(b);
-      } else if (sv == SM5_NAME_PRIMITIVE_ID) {
-         raw = nir_load_primitive_id(b);
-      } else if (sv == SM5_NAME_IS_FRONT_FACE) {
-         nir_def *ff = nir_load_front_face(b, 1);
-         raw = nir_bcsel(b, ff, nir_imm_int(b, -1), nir_imm_int(b, 0));
-      } else if (sv == SM5_NAME_SAMPLE_INDEX) {
-         c->nir->info.fs.uses_sample_shading = true;
-         raw = nir_load_sample_id(b);
-      } else if (c->stage == MESA_SHADER_FRAGMENT && sv == SM5_NAME_POSITION) {
-         nir_def *fc = nir_load_frag_coord(b);
-         enum sm5_interp_mode im = c->inputs[reg].interp;
-         nir_def *off;
-         if (im == SM5_INTERP_LINEAR_SAMPLE ||
-             im == SM5_INTERP_LINEAR_NOPERSPECTIVE_SAMPLE) {
-            c->nir->info.fs.uses_sample_shading = true;
-            off = nir_load_sample_pos(b);
-         } else {
-            off = nir_imm_vec2(b, 0.5f, 0.5f);
-         }
-         nir_def *xy = nir_fadd(b, nir_trim_vector(b, fc, 2), off);
-         raw = nir_vec4(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
-                        nir_channel(b, fc, 2), nir_channel(b, fc, 3));
-      } else if (c->stage == MESA_SHADER_FRAGMENT &&
-                 sm5_io_has_clip_cull(&c->inputs[reg])) {
-         sm5_ensure_clip_maps(c);
-         unsigned total_cc = c->num_in_clip + c->num_in_cull;
-         nir_def *v0 = c->clip_dist_in_var[0]
-                          ? sm5_pad_to_4(b, nir_load_var(b, c->clip_dist_in_var[0]))
-                          : nir_imm_vec4(b, 0, 0, 0, 0);
-         nir_def *v1 = c->clip_dist_in_var[1]
-                          ? sm5_pad_to_4(b, nir_load_var(b, c->clip_dist_in_var[1]))
-                          : nir_imm_vec4(b, 0, 0, 0, 0);
-         nir_def *ch[4] = {
-            nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
-            nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
-         };
-         for (unsigned i = 0; i < total_cc; ++i) {
-            if (c->in_clip_map[i].reg == reg) {
-               nir_def *src = (i < 4u) ? v0 : v1;
-               ch[c->in_clip_map[i].comp] = nir_channel(b, src, i & 3u);
-            }
-         }
-         raw = nir_vec(b, ch, 4);
-      } else {
-         nir_variable *var = sm5_get_input_var(c, reg);
-         if (!var)
-            return nir_imm_ivec4(b, 0, 0, 0, 0);
-         raw = nir_load_var(b, var);
-      }
+      raw = sm5_load_input_register(c, reg);
       break;
    }
    case SM5_OPERAND_INPUT_CONTROL_POINT: {
@@ -1398,7 +1532,7 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
                               : nir_imm_int(b, 0);
       break;
    case SM5_OPERAND_INPUT_PRIMITIVEID:
-      raw = nir_load_primitive_id(b);
+      raw = sm5_load_generated(c, SM5_NAME_PRIMITIVE_ID);
       break;
    case SM5_OPERAND_INPUT_COVERAGE_MASK:
       raw = nir_load_sample_mask_in(b);
@@ -3846,8 +3980,9 @@ sm5_translate_inst(struct sm5_ctx *c)
                      c->inputs[reg].comp_sysval[k] = sv;
                }
             }
-            if (op == SM5_OP_DCL_INPUT_PS || op == SM5_OP_DCL_INPUT_PS_SGV ||
-                op == SM5_OP_DCL_INPUT_PS_SIV) {
+            /* A generated component has no interpolation of its own. Its
+             * declaration can follow an interpolated varying in the same vN. */
+            if (op == SM5_OP_DCL_INPUT_PS || op == SM5_OP_DCL_INPUT_PS_SIV) {
                enum sm5_interp_mode im = sm5_decode_interp_mode(tok0);
                c->inputs[reg].interp = im;
                if (im == SM5_INTERP_LINEAR_SAMPLE ||
@@ -5384,6 +5519,11 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
    for (unsigned i = 0; i < num_in_sig; ++i) {
       uint32_t reg = in_sig[i].reg;
       if (reg < SM5_MAX_IO_REGS) {
+         /* Every set bit is used as a channel index during register assembly. */
+         if (in_sig[i].mask & ~0xfu) {
+            sm5_fail(c, "input signature component out of range");
+            goto fail;
+         }
          uint8_t m = in_sig[i].mask ? in_sig[i].mask : 0xfu;
          c->inputs[reg].mask |= m;
          if (in_sig[i].sysval) {
@@ -5506,6 +5646,16 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
       }
    }
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   /* Direct3D has no word for it, but applications draw a mesh again with
+    * another shader and test for the same depth: a pass for depth alone and
+    * then colour, or one more light. That needs the same bits from the same
+    * instructions, whatever else the shaders compute. */
+   nir_foreach_shader_out_variable(var, nir) {
+      if (stage != MESA_SHADER_FRAGMENT &&
+          var->data.location == VARYING_SLOT_POS)
+         var->data.invariant = true;
+   }
+   NIR_PASS(_, nir, agx_nir_contract_invariant);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_constant_folding);

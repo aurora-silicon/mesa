@@ -3268,7 +3268,7 @@ OpenAdapter12(D3D12DDIARG_OPENADAPTER *pOpenData)
       HRESULT hr = adapter->callbacks.pfnQueryAdapterInfoCb(
          adapter->rt_adapter.handle, &qai);
       if (SUCCEEDED(hr) &&
-          adapter->identity.magic == AURORA_AGXW_IDENTITY_MAGIC &&
+          adapter->identity.magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
           adapter->identity.version == AGXW_ADAPTER_IDENTITY_VERSION &&
           adapter->identity.struct_size == sizeof(adapter->identity)) {
          adapter->has_identity = true;

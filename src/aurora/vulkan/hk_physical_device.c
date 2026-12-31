@@ -1666,7 +1666,11 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxTaskPayloadSize = 16384,
       .maxTaskSharedMemorySize = 32768,
       .maxTaskPayloadAndSharedMemorySize = 32768,
+#ifdef _WIN32
       .maxMeshWorkGroupTotalCount = HK_MESH_LAUNCH_WGS,
+#else
+      .maxMeshWorkGroupTotalCount = 1u << 22,
+#endif
       .maxMeshWorkGroupCount = {65535, 65535, 65535},
       .maxMeshWorkGroupInvocations = mesh_threads,
       .maxMeshWorkGroupSize = {mesh_threads, mesh_threads, mesh_threads},

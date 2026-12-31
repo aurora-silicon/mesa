@@ -633,17 +633,26 @@ aurora_DxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
 }
 
 /* =========================================================================
- * Multiplane Overlay (MPO) — Single Direct-Scanout RGB Plane
+ * Multiplane Overlay (MPO)
+ *
+ * The desktop is the top layer. With a kernel driver that offers it, one video
+ * picture lies under it, read and scaled by the display instead of the GPU.
  * ========================================================================= */
+#define AURORA_MPO_PLANES 2u
+
 static HRESULT APIENTRY
 aurora_DxgiGetMultiplaneOverlayCaps(
    DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *args)
 {
    if (!args || args->VidPnSourceId != 0u)
       return E_INVALIDARG;
+   const struct aurora_device *dev =
+      (const struct aurora_device *)(uintptr_t)args->hDevice;
+   const UINT planes = aurora_video_plane_offered(dev) ? AURORA_MPO_PLANES : 1u;
    memset(&args->MultiplaneOverlayCaps, 0, sizeof(args->MultiplaneOverlayCaps));
-   args->MultiplaneOverlayCaps.MaxPlanes = 1u;
-   args->MultiplaneOverlayCaps.NumCapabilityGroups = 1u;
+   args->MultiplaneOverlayCaps.MaxPlanes = planes;
+   /* One group for the desktop, one for the video. */
+   args->MultiplaneOverlayCaps.NumCapabilityGroups = planes;
    return S_OK;
 }
 
@@ -651,16 +660,47 @@ static HRESULT APIENTRY
 aurora_DxgiGetMultiplaneOverlayGroupCaps(
    DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *args)
 {
-   if (!args || args->VidPnSourceId != 0u || args->GroupIndex != 0u)
+   if (!args || args->VidPnSourceId != 0u)
+      return E_INVALIDARG;
+   const struct aurora_device *dev =
+      (const struct aurora_device *)(uintptr_t)args->hDevice;
+   if (args->GroupIndex >= (aurora_video_plane_offered(dev) ? 2u : 1u))
       return E_INVALIDARG;
    memset(&args->MultiplaneOverlayGroupCaps, 0,
           sizeof(args->MultiplaneOverlayGroupCaps));
    args->MultiplaneOverlayGroupCaps.NumPlanes = 1u;
-   args->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
-   args->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 1.0f;
-   args->MultiplaneOverlayGroupCaps.OverlayCaps =
-      DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+   if (args->GroupIndex == 0u) {
+      args->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
+      args->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 1.0f;
+      args->MultiplaneOverlayGroupCaps.OverlayCaps =
+         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+   } else {
+      /* What the kernel driver answers for the same question. Both factors
+       * are the size on the screen divided by the size of the video. */
+      args->MultiplaneOverlayGroupCaps.MaxStretchFactor = 4.0f;
+      args->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 0.5f;
+      args->MultiplaneOverlayGroupCaps.OverlayCaps =
+         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV |
+         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_BILINEAR_FILTER;
+   }
    return S_OK;
+}
+
+/* The colours the display converts itself. Anything else, HDR included, is
+ * composed by the GPU. */
+static bool
+mpo_video_color_supported(D3DDDI_COLOR_SPACE_TYPE color)
+{
+   switch (color) {
+   case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601:
+   case D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601:
+   case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709:
+   case D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709:
+   case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P709:
+      return true;
+   default:
+      return false;
+   }
 }
 
 static HRESULT APIENTRY
@@ -669,6 +709,13 @@ aurora_DxgiCheckMpoColorSpaceSupport(
 {
    if (!args || args->VidPnSourceId != 0u)
       return E_INVALIDARG;
+   if (args->Format == DXGI_FORMAT_NV12 || args->Format == DXGI_FORMAT_P010) {
+      args->Supported =
+         aurora_video_plane_offered(
+            (const struct aurora_device *)(uintptr_t)args->hDevice) &&
+         mpo_video_color_supported(args->ColorSpace);
+      return S_OK;
+   }
    args->Supported =
       (args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
        args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
@@ -684,13 +731,58 @@ mpo_rect_matches(const RECT *r, const struct aurora_resource *res)
           r->right == (LONG)res->width && r->bottom == (LONG)res->height;
 }
 
+/* One layer of a present, whichever version of the call it came with. */
+struct mpo_layer {
+   UINT index;
+   bool enabled;
+   struct aurora_resource *res;
+   UINT subresource;
+   UINT flags;
+   DXGI_DDI_MODE_ROTATION rotation;
+   DXGI_DDI_MULTIPLANE_OVERLAY_BLEND blend;
+   const RECT *src, *dst, *clip;
+   bool rgb_color_ok, video_color_ok;
+};
+
+static bool
+mpo_layer_valid(const struct aurora_device *dev, const struct mpo_layer *l)
+{
+   const bool video_offered = aurora_video_plane_offered(dev);
+
+   if (l->index >= (video_offered ? AURORA_MPO_PLANES : 1u))
+      return false;
+   if (!l->enabled)
+      return true;
+   if (!l->res || !l->res->is_direct_scanout || l->res->hKMAllocation == 0u ||
+       l->subresource != 0u || l->flags != 0u ||
+       l->rotation != DXGI_DDI_MODE_ROTATION_IDENTITY)
+      return false;
+   /* The kernel driver has checked, and checks again, where a video goes. */
+   if (l->index != 0u)
+      return l->res->yuv_uv_prsrc && l->video_color_ok &&
+             l->blend == DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE;
+   /* Over a video the desktop is see-through where the video shows. */
+   return !l->res->yuv_uv_prsrc && l->rgb_color_ok &&
+          (l->blend == DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE ||
+           (video_offered &&
+            l->blend == DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_ALPHABLEND)) &&
+          mpo_rect_matches(l->src, l->res) &&
+          mpo_rect_matches(l->dst, l->res) && mpo_rect_matches(l->clip, l->res);
+}
+
 static HRESULT
-submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
-           UINT subresource, bool enabled, void *dxgi_ctx)
+submit_mpo(struct aurora_device *dev, const struct mpo_layer *layers,
+           UINT count, void *dxgi_ctx)
 {
    static volatile LONG mpo_log_count = 0;
    if (!dev)
       return E_INVALIDARG;
+   bool enabled = false;
+   for (UINT i = 0; i < count; ++i) {
+      if (!mpo_layer_valid(dev, &layers[i]))
+         return E_INVALIDARG;
+      enabled |= layers[i].enabled;
+   }
    if (!aurora_gate_present_real())
       return DXGI_ERROR_UNSUPPORTED;
 
@@ -706,11 +798,6 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
    uint64_t wait_val = 0u;
    bool need_cpu_wait = false;
    if (enabled) {
-      if (!res || !res->is_direct_scanout || res->hKMAllocation == 0u ||
-          subresource != 0u) {
-         InterlockedDecrement(&dev->present_in_flight);
-         return E_INVALIDARG;
-      }
       aurora_lock(dev);
       if (dev->pctx) {
          aurora_flush_locked(dev, NULL);
@@ -731,9 +818,15 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
    cb.pDXGIContext = dxgi_ctx;
    cb.hContext = dev->hKMContext;
    if (enabled) {
-      cb.AllocationInfoCount = 1u;
-      cb.AllocationInfo[0].PresentAllocation = res->hKMAllocation;
-      cb.AllocationInfo[0].SubResourceIndex = subresource;
+      /* An entry for each layer of the call, in its order: a layer that is
+       * turned off keeps its place, without an allocation. */
+      cb.AllocationInfoCount = count;
+      for (UINT i = 0; i < count; ++i) {
+         if (!layers[i].enabled)
+            continue;
+         cb.AllocationInfo[i].PresentAllocation = layers[i].res->hKMAllocation;
+         cb.AllocationInfo[i].SubResourceIndex = layers[i].subresource;
+      }
    }
 
    if (dev->locks_init)
@@ -767,13 +860,16 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
    aurora_perform_amortized_processing(dev);
    LONG n = InterlockedIncrement(&mpo_log_count);
    if (n <= 8 || FAILED(hr)) {
-      aurora_log("present(MPO) #%ld enabled=%u alloc=%u %ux%u direct=%u hr=0x%08lx",
-                 (long)n, enabled ? 1u : 0u,
-                 (enabled && res) ? (unsigned)res->hKMAllocation : 0u,
-                 (enabled && res) ? (unsigned)res->width : 0u,
-                 (enabled && res) ? (unsigned)res->height : 0u,
-                 (enabled && res && res->is_direct_scanout) ? 1u : 0u,
-                 (unsigned long)hr);
+      for (UINT i = 0; i < count; ++i) {
+         const struct aurora_resource *res =
+            layers[i].enabled ? layers[i].res : NULL;
+         aurora_log("present(MPO) #%ld layer=%u enabled=%u alloc=%u %ux%u fmt=%u hr=0x%08lx",
+                    (long)n, (unsigned)layers[i].index, res ? 1u : 0u,
+                    res ? (unsigned)res->hKMAllocation : 0u,
+                    res ? (unsigned)res->width : 0u,
+                    res ? (unsigned)res->height : 0u,
+                    res ? (unsigned)res->dxgi_format : 0u, (unsigned long)hr);
+      }
    }
    return hr;
 }
@@ -782,57 +878,63 @@ static HRESULT APIENTRY
 aurora_DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *args)
 {
    AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
-   if (!args || args->VidPnSourceId != 0u)
+   if (!args || args->VidPnSourceId != 0u ||
+       args->PresentPlaneCount > AURORA_MPO_PLANES ||
+       (args->PresentPlaneCount != 0u && !args->pPresentPlanes))
       return E_INVALIDARG;
-   struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
-   if (args->PresentPlaneCount == 0u)
-      return submit_mpo(dev, NULL, 0u, false, args->pDXGIContext);
-   if (args->PresentPlaneCount != 1u || !args->pPresentPlanes)
-      return E_INVALIDARG;
-   DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY *pl = &args->pPresentPlanes[0];
-   if (pl->LayerIndex != 0u)
-      return E_INVALIDARG;
-   if (!pl->Enabled)
-      return submit_mpo(dev, NULL, 0u, false, args->pDXGIContext);
-   struct aurora_resource *res =
-      (struct aurora_resource *)(uintptr_t)pl->hResource;
-   if (!res || pl->PlaneAttributes.Flags != 0u ||
-       pl->PlaneAttributes.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY ||
-       pl->PlaneAttributes.Blend != DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE ||
-       !mpo_rect_matches(&pl->PlaneAttributes.SrcRect, res) ||
-       !mpo_rect_matches(&pl->PlaneAttributes.DstRect, res) ||
-       !mpo_rect_matches(&pl->PlaneAttributes.ClipRect, res))
-      return E_INVALIDARG;
-   return submit_mpo(dev, res, pl->SubResourceIndex, true, args->pDXGIContext);
+   struct mpo_layer layers[AURORA_MPO_PLANES];
+   for (UINT i = 0; i < args->PresentPlaneCount; ++i) {
+      const DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY *pl = &args->pPresentPlanes[i];
+      const UINT ycbcr = pl->PlaneAttributes.YCbCrFlags;
+      layers[i] = (struct mpo_layer){
+         .index = pl->LayerIndex,
+         .enabled = pl->Enabled,
+         .res = (struct aurora_resource *)(uintptr_t)pl->hResource,
+         .subresource = pl->SubResourceIndex,
+         .flags = pl->PlaneAttributes.Flags,
+         .rotation = pl->PlaneAttributes.Rotation,
+         .blend = pl->PlaneAttributes.Blend,
+         .src = &pl->PlaneAttributes.SrcRect,
+         .dst = &pl->PlaneAttributes.DstRect,
+         .clip = &pl->PlaneAttributes.ClipRect,
+         .rgb_color_ok = true,
+         .video_color_ok =
+            (ycbcr & DXGI_DDI_MULTIPLANE_OVERLAY_YCbCr_FLAG_xvYCC) == 0u,
+      };
+   }
+   return submit_mpo((struct aurora_device *)(uintptr_t)args->hDevice, layers,
+                     args->PresentPlaneCount, args->pDXGIContext);
 }
 
 static HRESULT APIENTRY
 aurora_DxgiPresentMpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *args)
 {
    AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
-   if (!args || args->VidPnSourceId != 0u)
+   if (!args || args->VidPnSourceId != 0u ||
+       args->PresentPlaneCount > AURORA_MPO_PLANES ||
+       (args->PresentPlaneCount != 0u && !args->pPresentPlanes))
       return E_INVALIDARG;
-   struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
-   if (args->PresentPlaneCount == 0u)
-      return submit_mpo(dev, NULL, 0u, false, args->pDXGIContext);
-   if (args->PresentPlaneCount != 1u || !args->pPresentPlanes)
-      return E_INVALIDARG;
-   DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY1 *pl = &args->pPresentPlanes[0];
-   if (pl->LayerIndex != 0u)
-      return E_INVALIDARG;
-   if (!pl->Enabled)
-      return submit_mpo(dev, NULL, 0u, false, args->pDXGIContext);
-   struct aurora_resource *res =
-      (struct aurora_resource *)(uintptr_t)pl->hResource;
-   if (!res || pl->PlaneAttributes.Flags != 0u ||
-       pl->PlaneAttributes.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY ||
-       pl->PlaneAttributes.Blend != DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE ||
-       pl->PlaneAttributes.ColorSpace != D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
-       !mpo_rect_matches(&pl->PlaneAttributes.SrcRect, res) ||
-       !mpo_rect_matches(&pl->PlaneAttributes.DstRect, res) ||
-       !mpo_rect_matches(&pl->PlaneAttributes.ClipRect, res))
-      return E_INVALIDARG;
-   return submit_mpo(dev, res, pl->SubResourceIndex, true, args->pDXGIContext);
+   struct mpo_layer layers[AURORA_MPO_PLANES];
+   for (UINT i = 0; i < args->PresentPlaneCount; ++i) {
+      const DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY1 *pl = &args->pPresentPlanes[i];
+      const D3DDDI_COLOR_SPACE_TYPE color = pl->PlaneAttributes.ColorSpace;
+      layers[i] = (struct mpo_layer){
+         .index = pl->LayerIndex,
+         .enabled = pl->Enabled,
+         .res = (struct aurora_resource *)(uintptr_t)pl->hResource,
+         .subresource = pl->SubResourceIndex,
+         .flags = pl->PlaneAttributes.Flags,
+         .rotation = pl->PlaneAttributes.Rotation,
+         .blend = pl->PlaneAttributes.Blend,
+         .src = &pl->PlaneAttributes.SrcRect,
+         .dst = &pl->PlaneAttributes.DstRect,
+         .clip = &pl->PlaneAttributes.ClipRect,
+         .rgb_color_ok = color == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+         .video_color_ok = mpo_video_color_supported(color),
+      };
+   }
+   return submit_mpo((struct aurora_device *)(uintptr_t)args->hDevice, layers,
+                     args->PresentPlaneCount, args->pDXGIContext);
 }
 
 static HRESULT APIENTRY

@@ -246,6 +246,7 @@ struct agx_d3dkmt_allocation_record {
    /* True once freshly allocated OS-zeroed MmCached pages were cleaned+invalidated
     * to PoC in d3dkmt_create_allocation() prior to GPU VA bind / publication. */
    bool wb_initial_cleaned;
+   uint64_t size_bytes;
 };
 
 struct agx_d3dkmt_handle_pool {
@@ -387,12 +388,14 @@ int agx_d3dkmt_translate_binds(const struct agx_d3dkmt_bind *binds,
                                uint32_t out_capacity, uint32_t *out_count);
 
 /*
- * Rebuild the bind-time executable policy from agx_device::shader_base and
- * require the long-lived winsys copy to agree exactly.  The returned object
- * is a caller-local snapshot: translation never trusts mutable USC bounds
- * directly out of the winsys.
+ * Rebuild the bind-time executable policy from the independently derived
+ * USC window (shader_base, usc_size) and require the long-lived winsys copy
+ * to agree exactly.  The returned object is a caller-local snapshot:
+ * translation never trusts mutable USC bounds directly out of the winsys.
+ * usc_size is 4 GiB (AGX_D3DKMT_USC_SIZE) on most chips and 2 GiB on
+ * T8122 (base M3, G15G), where the kernel runtime reserves the upper half.
  */
-int agx_d3dkmt_bind_policy(uint64_t shader_base,
+int agx_d3dkmt_bind_policy(uint64_t shader_base, uint64_t usc_size,
                            const struct agx_d3dkmt_policy *runtime,
                            struct agx_d3dkmt_policy *out);
 
