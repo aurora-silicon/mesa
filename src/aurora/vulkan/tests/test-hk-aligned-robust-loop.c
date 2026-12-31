@@ -1525,7 +1525,7 @@ run_zp_large_indirect_sink_case(void)
    nir_builder_instr_insert(&b, &acc_phi->instr);
    nir_pop_loop(&b, loop);
 
-   nir_store_global(&b, acc_next, out_ptr, .align_mul = 4);
+   nir_store_global(&b, acc, out_ptr, .align_mul = 4);
    nir_validate_shader(b.shader, "before zp large indirect");
 
    /* Confirm g16_version_aligned_robust_loops skips this large indirect loop. */
@@ -1716,7 +1716,7 @@ run_zp_const_bound_in_place_case(void)
    nir_builder_instr_insert(&b, &acc_phi->instr);
    nir_pop_loop(&b, loop);
 
-   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+   nir_store_global(&b, acc, out_ptr, .align_mul = 4);
    nir_validate_shader(b.shader, "before zp const bound");
 
    bool changed = hk_nir_zero_page_robust_loops(
@@ -1832,7 +1832,7 @@ run_zp_nonpot_wrap_bailout_case(void)
    nir_builder_instr_insert(&b, &acc_phi->instr);
    nir_pop_loop(&b, loop);
 
-   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+   nir_store_global(&b, acc, out_ptr, .align_mul = 4);
    nir_validate_shader(b.shader, "before zp wrap bailout");
 
    bool changed = hk_nir_zero_page_robust_loops(
@@ -1976,7 +1976,7 @@ run_zp_align_clamping_case(void)
    nir_builder_instr_insert(&b, &acc_phi->instr);
    nir_pop_loop(&b, loop);
 
-   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+   nir_store_global(&b, acc, out_ptr, .align_mul = 4);
    bool changed = hk_nir_zero_page_robust_loops(
       b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, true);
@@ -2104,7 +2104,7 @@ run_zp_negative_case(const char *name, enum zp_neg_kind kind)
    nir_builder_instr_insert(&b, &acc_phi->instr);
    nir_pop_loop(&b, loop);
 
-   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+   nir_store_global(&b, acc, out_ptr, .align_mul = 4);
    nir_validate_shader(b.shader, "before zp negative");
 
    bool changed = hk_nir_zero_page_robust_loops(
