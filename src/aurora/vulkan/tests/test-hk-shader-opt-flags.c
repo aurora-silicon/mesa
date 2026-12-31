@@ -684,6 +684,92 @@ build_task_shader(bool read_draw_id, bool read_num_wg, uint32_t salt)
    return b.shader;
 }
 
+enum tcs_write_kind {
+   TCS_WRITE_NONE,
+   TCS_WRITE_SSBO,
+   TCS_WRITE_BDA,
+};
+
+/* Minimal TCS writing per-vertex position and tessellation levels, and
+ * optionally an SSBO or BDA global store. */
+static nir_shader *
+build_tcs_shader(enum agx_chip chip, enum tcs_write_kind kind, uint32_t salt)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TESS_CTRL, &agx_nir_options, "tcs %u_%u", (unsigned)kind,
+      salt);
+   b.shader->info.internal = false;
+   b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+   b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+   b.shader->info.tess.tcs_vertices_out = 3;
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in,
+      glsl_array_type(glsl_vec4_type(), 32, 0), "in_pos");
+   in_pos->data.location = VARYING_SLOT_POS;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out,
+      glsl_array_type(glsl_vec4_type(), 3, 0), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+
+   nir_def *inv = nir_load_invocation_id(&b);
+   nir_def *p = nir_load_deref(
+      &b, nir_build_deref_array(&b, nir_build_deref_var(&b, in_pos), inv));
+   nir_store_deref(
+      &b, nir_build_deref_array(&b, nir_build_deref_var(&b, out_pos), inv), p,
+      0xf);
+
+   static const struct {
+      gl_varying_slot slot;
+      unsigned count;
+   } levels[] = {
+      {VARYING_SLOT_TESS_LEVEL_OUTER, 4},
+      {VARYING_SLOT_TESS_LEVEL_INNER, 2},
+   };
+   for (unsigned l = 0; l < ARRAY_SIZE(levels); ++l) {
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         glsl_array_type(glsl_float_type(), levels[l].count, 0), NULL);
+      var->data.location = levels[l].slot;
+      var->data.patch = true;
+      var->data.compact = true;
+      for (unsigned i = 0; i < levels[l].count; ++i) {
+         nir_store_deref(
+            &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, var), i),
+            nir_imm_float(&b, 2.0f + (float)salt * 0.01f), 0x1);
+      }
+   }
+
+   if (kind == TCS_WRITE_SSBO) {
+      const nir_address_format ssbo_fmt = hk_buffer_addr_format(
+         vk_robustness_disabled.storage_buffers, false,
+         hk_ssbo_addr_has_map(chip), false);
+      const unsigned ssbo_comps = nir_address_format_num_components(ssbo_fmt);
+      const unsigned ssbo_bits = nir_address_format_bit_size(ssbo_fmt);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, ssbo_comps, ssbo_bits, nir_imm_int(&b, 0),
+         .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, ssbo_comps, ssbo_bits, idx,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *ssbo = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ssbo, glsl_array_type(glsl_float_type(), 0, 4),
+         4);
+      nir_store_deref(&b, nir_build_deref_array(&b, ssbo, inv),
+                      nir_imm_float(&b, 1.0f), 1);
+   } else if (kind == TCS_WRITE_BDA) {
+      nir_def *addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                             .base = 0, .range = 8);
+      nir_store_global(&b, nir_imm_int(&b, 1), addr, .write_mask = 1,
+                       .align_mul = 4);
+   }
+
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
 static bool
 has_emu_source(const struct hk_api_shader *obj)
 {
@@ -1169,6 +1255,47 @@ check_chip(enum agx_chip chip)
 
       hk_api_shader_destroy(&f.dev->vk, &plain_cs->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &cmat_cs->vk, &f.dev->vk.alloc);
+      free(layout);
+   }
+
+   /* 8. Tessellation control shaders: poly_nir_lower_tcs_with_options() lowers
+    *    outputs to internal global stores, which must not falsely mark pure
+    *    TCS shaders as writing external memory while real SSBO/BDA writes keep
+    *    writes_external_memory set across compile and binary round-trips. */
+   {
+      const VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+      struct hk_descriptor_set_layout *layout = make_layout(&f, 1, types);
+
+      struct hk_api_shader *pure_tcs = compile_stage_via_ops(
+         &f, MESA_SHADER_TESS_CTRL,
+         build_tcs_shader(chip, TCS_WRITE_NONE, 41),
+         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, NULL, layout);
+      CHECK(!pure_tcs->variants[0].info.writes_external_memory);
+      CHECK(!pure_tcs->any_variant_writes_external_memory);
+      CHECK(!pure_tcs->variants[0].info.writes_optimal_images_only);
+
+      struct hk_api_shader *pure_rt = round_trip(&f, pure_tcs);
+      CHECK(!pure_rt->variants[0].info.writes_external_memory);
+      CHECK(!pure_rt->any_variant_writes_external_memory);
+      hk_api_shader_destroy(&f.dev->vk, &pure_rt->vk, &f.dev->vk.alloc);
+      hk_api_shader_destroy(&f.dev->vk, &pure_tcs->vk, &f.dev->vk.alloc);
+
+      struct hk_api_shader *ssbo_tcs = compile_stage_via_ops(
+         &f, MESA_SHADER_TESS_CTRL,
+         build_tcs_shader(chip, TCS_WRITE_SSBO, 42),
+         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, NULL, layout);
+      CHECK(ssbo_tcs->variants[0].info.writes_external_memory);
+      CHECK(ssbo_tcs->any_variant_writes_external_memory);
+      hk_api_shader_destroy(&f.dev->vk, &ssbo_tcs->vk, &f.dev->vk.alloc);
+
+      struct hk_api_shader *bda_tcs = compile_stage_via_ops(
+         &f, MESA_SHADER_TESS_CTRL,
+         build_tcs_shader(chip, TCS_WRITE_BDA, 43),
+         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, NULL, layout);
+      CHECK(bda_tcs->variants[0].info.writes_external_memory);
+      CHECK(bda_tcs->any_variant_writes_external_memory);
+      hk_api_shader_destroy(&f.dev->vk, &bda_tcs->vk, &f.dev->vk.alloc);
+
       free(layout);
    }
 

@@ -30846,6 +30846,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    mesa_shader_stage sw_stage = nir->info.stage;
    const bool api_writes_external_memory =
       hk_shader_writes_external_memory(nir);
+   const bool api_writes_optimal_images_only =
+      sw_stage == MESA_SHADER_TESS_CTRL
+         ? hk_shader_writes_optimal_images_only(nir)
+         : false;
 
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       key = &key_tmp;
@@ -32151,6 +32155,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          ralloc_free(lr_nir);
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
+      }
+      if (sw_stage == MESA_SHADER_TESS_CTRL) {
+         /* poly_nir_lower_tcs_with_options() replaces TCS outputs with internal
+          * global stores into the tessellation output buffer; restore the
+          * API-level external-memory write facts gathered before lowering,
+          * matching mesh, task, and geometry stages. */
+         shader->info.writes_external_memory = api_writes_external_memory;
+         shader->info.writes_optimal_images_only =
+            api_writes_optimal_images_only;
       }
       if (sw_stage == MESA_SHADER_FRAGMENT)
          shader->info.fs.copy_1to1 = fs_copy;

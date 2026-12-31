@@ -764,6 +764,160 @@ test_barrier_layout_transition(enum agx_chip chip)
    }
 }
 
+/* Direct software tessellation in an ordered continuation: allowed only when
+ * Pass 1 wrote no external/aliased memory and Pass 2's active stages write no
+ * external memory, with pre_gfx spliced ahead of gfx and cycle-free waits. */
+static void
+test_ordered_tess_hazard(enum agx_chip chip)
+{
+   static const struct barrier nfs_bar[] = {{GFX, GFX}};
+   struct fixture *f =
+      fixture_create(chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+   record(f, nfs_bar, ARRAY_SIZE(nfs_bar), MEMORY);
+   CHECK(continues(f), "chip %u, ordered tess setup continues", chip);
+   CHECK(f->cs->m5_ordered, "chip %u, ordered tess setup m5_ordered", chip);
+   CHECK(f->cmd.current_cs.gfx == f->cs, "chip %u, open gfx stream", chip);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   f->cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+
+   static const mesa_shader_stage stages[4] = {
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
+      MESA_SHADER_FRAGMENT,
+   };
+   struct hk_api_shader *shaders[4] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      shaders[i] = calloc(1, hk_api_shader_size(stages[i], 0));
+      if (!shaders[i])
+         abort();
+      shaders[i]->vk.stage = stages[i];
+      shaders[i]->variant_flags_valid = true;
+      gfx->shaders[stages[i]] = shaders[i];
+   }
+
+   /* Positive: clean direct VS+TCS+TES+FS passes without splitting. */
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) == NULL,
+         "chip %u, pure direct tess allowed in ordered continuation", chip);
+
+   /* Splicing pre_gfx ahead of the reopened ordered stream wires gfx -> pre_gfx
+    * without introducing a pre_gfx -> gfx cycle. */
+   struct hk_cs *pre =
+      hk_cmd_buffer_get_cs_general(&f->cmd, &f->cmd.current_cs.pre_gfx, true);
+   CHECK(pre != NULL, "chip %u, pre_gfx created on ordered stream", chip);
+   if (pre) {
+      CHECK(pre->node.next == &f->cs->node,
+            "chip %u, pre_gfx spliced immediately before gfx", chip);
+      CHECK(pre->sync.seq == f->cs->sync.seq - 1,
+            "chip %u, pre_gfx seq precedes gfx", chip);
+      CHECK(f->cs->sync.dep[HK_SYNC_CDM].cut == pre,
+            "chip %u, gfx waits on pre_gfx", chip);
+      CHECK(pre->sync.dep[HK_SYNC_VDM].cut != f->cs,
+            "chip %u, pre_gfx does not wait on gfx", chip);
+   }
+
+   /* Negative: each active stage writing external memory (both cached and
+    * uncached variant flags) must split. */
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      shaders[i]->any_variant_writes_external_memory = true;
+      CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+            "chip %u, stage %u cached external write splits", chip, stages[i]);
+      shaders[i]->any_variant_writes_external_memory = false;
+
+      shaders[i]->variant_flags_valid = false;
+      shaders[i]->variants[0].info.writes_external_memory = true;
+      CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+            "chip %u, stage %u uncached external write splits", chip,
+            stages[i]);
+      shaders[i]->variants[0].info.writes_external_memory = false;
+      shaders[i]->variant_flags_valid = true;
+   }
+
+   /* Negative: shaders_write_memory and descriptor attachment split. */
+   gfx->shaders_write_memory = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, shaders_write_memory splits tess", chip);
+   gfx->shaders_write_memory = false;
+
+   f->cmd.state.m5_ordered_split = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, m5_ordered_split splits tess", chip);
+   f->cmd.state.m5_ordered_split = false;
+
+   /* Negative: Pass 1 wrote external or aliased memory, or had vtx_exec. */
+   f->cs->m5_shader_writes_memory = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, Pass 1 m5_shader_writes_memory splits tess", chip);
+   f->cs->m5_shader_writes_memory = false;
+
+   const uint16_t orig_kind = f->cs->sync.kind;
+   f->cs->sync.kind |= HK_SYNC_GFX_MEM;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, Pass 1 HK_SYNC_GFX_MEM splits tess", chip);
+   f->cs->sync.kind = orig_kind;
+
+   f->cs->sync.vtx_exec = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, Pass 1 vtx_exec splits tess", chip);
+   f->cs->sync.vtx_exec = false;
+
+   gfx->render.m5_attachments_reach_memory = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, m5_attachments_reach_memory splits tess", chip);
+   gfx->render.m5_attachments_reach_memory = false;
+
+   gfx->render.m5_attachments_alias_image = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, m5_attachments_alias_image splits tess", chip);
+   gfx->render.m5_attachments_alias_image = false;
+
+   /* Negative: deferred colors, conditional rendering, query writes, missing
+    * stream, or geometry/mesh stages still split. */
+   gfx->render.deferred_color_mask = 1;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, deferred_color_mask splits tess", chip);
+   gfx->render.deferred_color_mask = 0;
+
+   f->cmd.state.conditional.active = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, conditional rendering splits tess", chip);
+   f->cmd.state.conditional.active = false;
+
+   gfx->descriptors.root.draw.pipeline_stats_flags =
+      VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, pipeline stats query splits tess", chip);
+   gfx->descriptors.root.draw.pipeline_stats_flags = 0;
+
+   f->cmd.current_cs.gfx = NULL;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, missing open gfx stream splits tess", chip);
+   f->cmd.current_cs.gfx = f->cs;
+
+   struct hk_api_shader *gs = calloc(1, hk_api_shader_size(MESA_SHADER_GEOMETRY, 0));
+   if (!gs)
+      abort();
+   gs->vk.stage = MESA_SHADER_GEOMETRY;
+   gs->variant_flags_valid = true;
+   gfx->shaders[MESA_SHADER_GEOMETRY] = gs;
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) != NULL,
+         "chip %u, geometry shader still splits", chip);
+   gfx->shaders[MESA_SHADER_GEOMETRY] = NULL;
+   free(gs);
+
+   /* Back to clean state -> allowed again. */
+   CHECK(hk_m5_ordered_draw_hazard(&f->cmd) == NULL,
+         "chip %u, restored clean tess allowed", chip);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      gfx->shaders[stages[i]] = NULL;
+      free(shaders[i]);
+   }
+   fixture_destroy(f);
+}
+
 int
 main(void)
 {
@@ -786,6 +940,7 @@ main(void)
       test_attachment_read(chips[c]);
       test_across_instance(chips[c]);
       test_barrier_layout_transition(chips[c]);
+      test_ordered_tess_hazard(chips[c]);
    }
 
    printf("hk_pass_merge_order: %u checks, %u failed\n", checks, failures);

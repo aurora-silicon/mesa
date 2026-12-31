@@ -8386,29 +8386,53 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
    if (gfx->xfb_enabled)
       return "transform feedback";
 
-   /* Software and mesh stages run user programs in pre-graphics compute,
+   /* Geometry, task, and mesh stages run user programs in pre-graphics compute
     * ahead of the whole merged pass; adjacency is materialised there too. */
-   if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
+   if (gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
        gfx->shaders[MESA_SHADER_MESH])
       return "software or mesh stages";
    if (mesa_prim_has_adjacency(vk_topology_to_mesa(
           cmd->vk.dynamic_graphics_state.ia.primitive_topology)))
       return "adjacency";
 
+   /* Direct software tessellation (VS+TCS+TES in pre_gfx) runs ahead of the
+    * whole merged pass with clamp_dep_before() dropping gfx from pre_gfx waits
+    * to avoid a VDM<->CDM cycle. Allow it only when the open pass wrote no
+    * external or aliased memory and no deferred-color, conditional-render, or
+    * query-write state requires pre_gfx ordering after earlier draws. */
+   const bool has_tess = gfx->shaders[MESA_SHADER_TESS_CTRL] != NULL ||
+                         gfx->shaders[MESA_SHADER_TESS_EVAL] != NULL;
+   if (has_tess) {
+      const struct hk_cs *cs = cmd->current_cs.gfx;
+      if (!cs || cs->m5_shader_writes_memory ||
+          (cs->sync.kind & HK_SYNC_GFX_MEM) || cs->sync.vtx_exec ||
+          gfx->render.m5_attachments_reach_memory ||
+          gfx->render.m5_attachments_alias_image)
+         return "tessellation after memory write";
+      if (gfx->render.deferred_color_mask != 0)
+         return "deferred color tessellation";
+      if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                          cmd->conditional_meta))
+         return "conditional tessellation";
+      if (gfx->descriptors.root.draw.pipeline_stats_flags != 0 ||
+          hk_prims_generated_active(cmd))
+         return "tessellation query";
+   }
+
    if (gfx->shaders_write_memory)
       return "shader writes memory";
 
-   /* All non-VS/FS stages were excluded above. Also check VS/FS directly in
-    * case a unit-test fixture installed a shader without calling
+   /* All GS/task/mesh stages were excluded above. Also check VS/TCS/TES/FS
+    * directly in case a unit-test fixture installed a shader without calling
     * hk_cmd_bind_graphics_shader(). */
-   static const mesa_shader_stage vs_fs[2] = {
+   static const mesa_shader_stage active_stages[4] = {
       MESA_SHADER_VERTEX,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
       MESA_SHADER_FRAGMENT,
    };
-   for (unsigned i = 0; i < 2; ++i) {
-      struct hk_api_shader *api = gfx->shaders[vs_fs[i]];
+   for (unsigned i = 0; i < ARRAY_SIZE(active_stages); ++i) {
+      struct hk_api_shader *api = gfx->shaders[active_stages[i]];
       if (!api)
          continue;
       if (likely(api->variant_flags_valid)) {
@@ -35453,6 +35477,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (unlikely(cmd->current_cs.gfx && cmd->current_cs.gfx->m5_ordered) &&
        !cmd->in_meta) {
       const char *hazard = hk_m5_ordered_draw_hazard(cmd);
+      if (!hazard && agx_is_indirect(draw->b) &&
+          (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+           gfx->shaders[MESA_SHADER_TESS_EVAL]))
+         hazard = "indirect tessellation";
       if (hazard) {
          if (batch)
             hk_flush_robust_index_batch(cmd, batch);
@@ -47507,6 +47535,11 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
 
+   if (unlikely(cmd->current_cs.gfx && cmd->current_cs.gfx->m5_ordered) &&
+       (cmd->state.gfx.shaders[MESA_SHADER_TESS_CTRL] ||
+        cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL]))
+      hk_m5_pass_merge_end_ordered(cmd, "indirect tessellation");
+
    /* From the Vulkan 1.3.238 spec:
     *
     *    VUID-vkCmdDrawIndirect-drawCount-00476
@@ -47734,6 +47767,11 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
+
+   if (unlikely(cmd->current_cs.gfx && cmd->current_cs.gfx->m5_ordered) &&
+       (cmd->state.gfx.shaders[MESA_SHADER_TESS_CTRL] ||
+        cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL]))
+      hk_m5_pass_merge_end_ordered(cmd, "indirect tessellation");
 
    /* From the Vulkan 1.3.238 spec:
     *
