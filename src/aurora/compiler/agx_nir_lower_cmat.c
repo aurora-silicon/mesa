@@ -9,6 +9,7 @@
 #include "agx_nir.h"
 #include "agx3_matrix_core.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_deref.h"
 #include "compiler/nir/nir_range_analysis.h"
 #include "util/hash_table.h"
 #include "util/set.h"
@@ -824,6 +825,16 @@ k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_col_out)
                    k_relabel_candidate(matrix_desc(intr->src[2]), sizes))
                   return false;
                break;
+            case nir_intrinsic_cmat_convert: {
+               struct glsl_cmat_description dst_d = matrix_desc(intr->src[0]);
+               struct glsl_cmat_description src_d = matrix_desc(intr->src[1]);
+               if (dst_d.rows != 16 || dst_d.cols != 16 ||
+                   dst_d.scope != SCOPE_SUBGROUP ||
+                   src_d.rows != 16 || src_d.cols != 16 ||
+                   src_d.scope != SCOPE_SUBGROUP)
+                  return false;
+               break;
+            }
             case nir_intrinsic_cmat_construct:
             case nir_intrinsic_cmat_copy:
             case nir_intrinsic_cmat_length:
@@ -1099,6 +1110,20 @@ step_b_fwd_instr(nir_instr *instr, unsigned b_sizes,
          _mesa_set_add(bk_uses, intr);
       break;
    }
+   case nir_intrinsic_cmat_convert: {
+      nir_deref_instr *dst_d = nir_src_as_deref(intr->src[0]);
+      nir_deref_instr *src_d = nir_src_as_deref(intr->src[1]);
+      if (type_has_b_candidate(dst_d->type, b_sizes)) {
+         int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+         if (wd)
+            cur[vd] = CMAT_B_BK;
+         else
+            cur[vd] |= CMAT_B_BK;
+      }
+      if (bk_uses && type_has_b_candidate(src_d->type, b_sizes))
+         _mesa_set_add(bk_uses, intr);
+      break;
+   }
    case nir_intrinsic_load_deref: {
       if (!bk_uses)
          break;
@@ -1332,6 +1357,20 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
                   }
                   if (wd)
                      ncur[vd] = false;
+                  break;
+               }
+               case nir_intrinsic_cmat_convert: {
+                  nir_deref_instr *dst_d = nir_src_as_deref(intr->src[0]);
+                  nir_deref_instr *src_d = nir_src_as_deref(intr->src[1]);
+                  if (type_has_b_candidate(dst_d->type, b_sizes)) {
+                     int vd = cmat_b_src_var_id(intr->src[0], var_ids, &wd);
+                     if (wd)
+                        ncur[vd] = false;
+                  }
+                  if (type_has_b_candidate(src_d->type, b_sizes)) {
+                     int vs = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
+                     ncur[vs] = true;
+                  }
                   break;
                }
                case nir_intrinsic_cmat_construct:
@@ -2540,6 +2579,309 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
    return true;
 }
 
+
+static bool
+cmat_deref_is_shared_var(nir_deref_instr *deref, nir_variable **var_out)
+{
+   if (!deref || !nir_deref_mode_is(deref, nir_var_mem_shared))
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || var->data.mode != nir_var_mem_shared)
+      return false;
+   *var_out = var;
+   return true;
+}
+
+static bool
+cmat_instr_may_access_shared(const nir_instr *instr, const nir_variable *var,
+                             bool *may_read, bool *may_write)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_cmat_load: {
+      nir_deref_instr *p = nir_src_as_deref(intr->src[1]);
+      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
+         nir_variable *v = nir_deref_instr_get_variable(p);
+         if (!v || v == var)
+            *may_read = true;
+      }
+      return true;
+   }
+   case nir_intrinsic_cmat_store: {
+      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
+      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
+         nir_variable *v = nir_deref_instr_get_variable(p);
+         if (!v || v == var)
+            *may_write = true;
+      }
+      return true;
+   }
+   case nir_intrinsic_load_deref: {
+      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
+      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
+         nir_variable *v = nir_deref_instr_get_variable(p);
+         if (!v || v == var)
+            *may_read = true;
+      }
+      return true;
+   }
+   case nir_intrinsic_store_deref: {
+      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
+      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
+         nir_variable *v = nir_deref_instr_get_variable(p);
+         if (!v || v == var)
+            *may_write = true;
+      }
+      return true;
+   }
+   case nir_intrinsic_copy_deref: {
+      nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+      nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+      if (dst && nir_deref_mode_may_be(dst, nir_var_mem_shared)) {
+         nir_variable *v = nir_deref_instr_get_variable(dst);
+         if (!v || v == var)
+            *may_write = true;
+      }
+      if (src && nir_deref_mode_may_be(src, nir_var_mem_shared)) {
+         nir_variable *v = nir_deref_instr_get_variable(src);
+         if (!v || v == var)
+            *may_read = true;
+      }
+      return true;
+   }
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap: {
+      nir_deref_instr *p = nir_src_as_deref(intr->src[0]);
+      if (p && nir_deref_mode_may_be(p, nir_var_mem_shared)) {
+         nir_variable *v = nir_deref_instr_get_variable(p);
+         if (!v || v == var) {
+            *may_read = true;
+            *may_write = true;
+         }
+      }
+      return true;
+   }
+   case nir_intrinsic_load_shared:
+      *may_read = true;
+      return true;
+   case nir_intrinsic_store_shared:
+      *may_write = true;
+      return true;
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      *may_read = true;
+      *may_write = true;
+      return true;
+   case nir_intrinsic_barrier:
+      /* Any barrier with execution or memory scope wider than subgroup lets
+       * another subgroup observe or overwrite shared memory. */
+      if (nir_intrinsic_execution_scope(intr) > SCOPE_SUBGROUP ||
+          (nir_intrinsic_memory_scope(intr) > SCOPE_SUBGROUP &&
+           (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared))) {
+         *may_read = true;
+         *may_write = true;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+cmat_instr_may_write_var(const nir_instr *instr, const nir_variable *var)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_copy_deref:
+   case nir_intrinsic_cmat_construct:
+   case nir_intrinsic_cmat_load:
+   case nir_intrinsic_cmat_muladd:
+   case nir_intrinsic_cmat_unary_op:
+   case nir_intrinsic_cmat_binary_op:
+   case nir_intrinsic_cmat_scalar_op:
+   case nir_intrinsic_cmat_convert:
+   case nir_intrinsic_cmat_transpose:
+   case nir_intrinsic_cmat_bitcast:
+   case nir_intrinsic_cmat_insert:
+   case nir_intrinsic_cmat_copy: {
+      nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+      if (!dst)
+         return true;
+      nir_variable *v = nir_deref_instr_get_variable(dst);
+      return !v || v == var;
+   }
+   default:
+      return false;
+   }
+}
+
+/* Forward subgroup-local shared-memory cooperative-matrix roundtrips
+ * (cmat_store to shared -> optional subgroup barrier -> cmat_load from the
+ * same shared pointer, stride, and layout) into register-only cmat_convert.
+ *
+ * Shaders written for VK_KHR_cooperative_matrix without
+ * VK_NV_cooperative_matrix2 commonly bounce an accumulator tile through a
+ * per-subgroup shared scratch slot to change its use (e.g. Accumulator -> A)
+ * between consecutive GEMMs. Converting in registers via permute_matrix()
+ * eliminates the shared-memory load roundtrip (and allows dead stores to the
+ * overwritten scratch slot to be removed), cutting both LDS traffic and
+ * register-pressure-inducing barrier fences. */
+static bool
+forward_shared_cmat_roundtrips(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+            if (store->intrinsic != nir_intrinsic_cmat_store)
+               continue;
+            if (nir_intrinsic_access(store) & ACCESS_VOLATILE)
+               continue;
+
+            nir_deref_instr *store_ptr = nir_src_as_deref(store->src[0]);
+            nir_variable *shared_var = NULL;
+            if (!cmat_deref_is_shared_var(store_ptr, &shared_var))
+               continue;
+
+            nir_deref_instr *src_deref = nir_src_as_deref(store->src[1]);
+            if (!src_deref || !glsl_type_is_cmat(src_deref->type))
+               continue;
+            nir_variable *src_var = nir_deref_instr_get_variable(src_deref);
+            if (!src_var ||
+                !(src_var->data.mode & (nir_var_function_temp | nir_var_shader_temp)))
+               continue;
+
+            struct glsl_cmat_description src_desc =
+               *glsl_get_cmat_description(src_deref->type);
+            if (src_desc.scope != SCOPE_SUBGROUP ||
+                src_desc.rows != src_desc.cols ||
+                (src_desc.rows != 8 && src_desc.rows != 16))
+               continue;
+
+            nir_scalar store_stride = nir_scalar_resolved(store->src[2].ssa, 0);
+            enum glsl_matrix_layout store_layout =
+               nir_intrinsic_matrix_layout(store);
+
+            /* Snapshot src_var into a fresh temp if src_var is modified before
+             * a matching load, or forward directly when src_var is untouched. */
+            bool src_clobbered = false;
+            bool shared_read_other = false;
+            bool overwritten_before_read = false;
+
+            nir_instr *next = nir_instr_next(&store->instr);
+            while (next) {
+               nir_instr *cur = next;
+               next = nir_instr_next(cur);
+
+               if (cur->type == nir_instr_type_call) {
+                  shared_read_other = true;
+                  break;
+               }
+
+               if (cur->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *cand = nir_instr_as_intrinsic(cur);
+                  if (cand->intrinsic == nir_intrinsic_cmat_load &&
+                      !(nir_intrinsic_access(cand) & ACCESS_VOLATILE) &&
+                      !src_clobbered) {
+                     nir_deref_instr *load_ptr = nir_src_as_deref(cand->src[1]);
+                     nir_deref_instr *dst_deref = nir_src_as_deref(cand->src[0]);
+                     if (load_ptr && dst_deref &&
+                         glsl_type_is_cmat(dst_deref->type) &&
+                         (nir_compare_derefs(store_ptr, load_ptr) &
+                          nir_derefs_equal_bit) &&
+                         nir_intrinsic_matrix_layout(cand) == store_layout &&
+                         nir_scalar_equal(
+                            store_stride,
+                            nir_scalar_resolved(cand->src[2].ssa, 0))) {
+                        struct glsl_cmat_description dst_desc =
+                           *glsl_get_cmat_description(dst_deref->type);
+                        if (dst_desc.scope == src_desc.scope &&
+                            dst_desc.rows == src_desc.rows &&
+                            dst_desc.cols == src_desc.cols &&
+                            dst_desc.element_type == src_desc.element_type) {
+                           b.cursor = nir_before_instr(&cand->instr);
+                           if (dst_desc.use == src_desc.use) {
+                              nir_cmat_copy(&b, &dst_deref->def,
+                                            &src_deref->def);
+                           } else {
+                              nir_cmat_convert(&b, &dst_deref->def,
+                                               &src_deref->def,
+                                               .saturate = false,
+                                               .cmat_signed_mask = 0,
+                                               .fp_math_ctrl = nir_fp_fast_math);
+                           }
+                           nir_instr_remove(&cand->instr);
+                           impl_progress = true;
+                           nir_variable *dst_var =
+                              nir_deref_instr_get_variable(dst_deref);
+                           if (!dst_var || dst_var == src_var)
+                              src_clobbered = true;
+                           continue;
+                        }
+                     }
+                  }
+
+                  if (cand->intrinsic == nir_intrinsic_cmat_store &&
+                      !(nir_intrinsic_access(cand) & ACCESS_VOLATILE)) {
+                     nir_deref_instr *other_ptr = nir_src_as_deref(cand->src[0]);
+                     nir_deref_instr *other_src = nir_src_as_deref(cand->src[1]);
+                     if (!shared_read_other && other_ptr && other_src &&
+                         glsl_type_is_cmat(other_src->type) &&
+                         (nir_compare_derefs(store_ptr, other_ptr) &
+                          nir_derefs_equal_bit) &&
+                         nir_intrinsic_matrix_layout(cand) == store_layout &&
+                         nir_scalar_equal(
+                            store_stride,
+                            nir_scalar_resolved(cand->src[2].ssa, 0))) {
+                        struct glsl_cmat_description od =
+                           *glsl_get_cmat_description(other_src->type);
+                        if (od.scope == src_desc.scope &&
+                            od.rows == src_desc.rows &&
+                            od.cols == src_desc.cols &&
+                            glsl_base_type_bit_size(od.element_type) ==
+                               glsl_base_type_bit_size(src_desc.element_type)) {
+                           overwritten_before_read = true;
+                           break;
+                        }
+                     }
+                  }
+               }
+
+               bool may_read = false, may_write = false;
+               cmat_instr_may_access_shared(cur, shared_var, &may_read, &may_write);
+               if (may_read)
+                  shared_read_other = true;
+               if (may_write)
+                  break;
+               if (cmat_instr_may_write_var(cur, src_var))
+                  src_clobbered = true;
+            }
+
+            if (overwritten_before_read) {
+               nir_instr_remove(&store->instr);
+               impl_progress = true;
+            }
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
 /* gemm16: whether the hardware has the 16x16 GEMM; without it a 16x16 matrix
  * is four 8x8 tiles (tiled16).
  */
@@ -2549,6 +2891,7 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
+   forward_shared_cmat_roundtrips(nir);
    tiled16 = !gemm16;
    /* Every candidate if possible, else those of one element size: matrices of
     * the other size that need the usual layout do not hold these back. */

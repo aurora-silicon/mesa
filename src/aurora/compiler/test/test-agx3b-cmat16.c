@@ -1865,6 +1865,177 @@ check_wg_cmat_store_access(void)
    return ok;
 }
 
+static bool
+check_m5_shared_cmat_roundtrip(bool wg_barrier_between)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 shared cmat roundtrip");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const struct glsl_type *uvec4_arr =
+      glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 4), 128, 16);
+   nir_variable *s_e16 =
+      nir_variable_create(b.shader, nir_var_mem_shared, uvec4_arr, "s_e16");
+
+   nir_deref_instr *acc0 = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat16(GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_ACCUMULATOR),
+             "acc0"));
+   nir_deref_instr *acc1 = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat16(GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_ACCUMULATOR),
+             "acc1"));
+   nir_deref_instr *mat_a0 = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat16(GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A), "mat_a0"));
+   nir_deref_instr *mat_a1 = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat16(GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A), "mat_a1"));
+   nir_deref_instr *mat_b = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat16(GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B), "mat_b"));
+   nir_deref_instr *out0 = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR),
+             "out0"));
+   nir_deref_instr *out1 = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR),
+             "out1"));
+
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_cmat_load(&b, &acc0->def,
+                 &global_ptr(&b, addr, 0, GLSL_TYPE_FLOAT16)->def,
+                 nir_imm_int(&b, 16),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &acc1->def,
+                 &global_ptr(&b, addr, 512, GLSL_TYPE_FLOAT16)->def,
+                 nir_imm_int(&b, 16),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &mat_b->def,
+                 &global_ptr(&b, addr, 1024, GLSL_TYPE_FLOAT16)->def,
+                 nir_imm_int(&b, 16),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   nir_def *slot = nir_imul_imm(&b, nir_ushr_imm(&b, nir_load_local_invocation_index(&b), 5), 32);
+   nir_deref_instr *s_base = nir_build_deref_var(&b, s_e16);
+   nir_deref_instr *s_ptr0 = nir_build_deref_array(&b, s_base, slot);
+   nir_cmat_store(&b, &s_ptr0->def, &acc0->def, nir_imm_int(&b, 2),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_barrier(&b,
+               .execution_scope =
+                  wg_barrier_between ? SCOPE_WORKGROUP : SCOPE_SUBGROUP,
+               .memory_scope =
+                  wg_barrier_between ? SCOPE_WORKGROUP : SCOPE_SUBGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+   nir_deref_instr *s_ptr1 = nir_build_deref_array(&b, s_base, slot);
+   nir_cmat_load(&b, &mat_a0->def, &s_ptr1->def, nir_imm_int(&b, 2),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+               .memory_scope = SCOPE_SUBGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+
+   nir_deref_instr *s_ptr2 = nir_build_deref_array(&b, s_base, slot);
+   nir_cmat_store(&b, &s_ptr2->def, &acc1->def, nir_imm_int(&b, 2),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+               .memory_scope = SCOPE_SUBGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+   nir_deref_instr *s_ptr3 = nir_build_deref_array(&b, s_base, slot);
+   nir_cmat_load(&b, &mat_a1->def, &s_ptr3->def, nir_imm_int(&b, 2),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   nir_cmat_construct(&b, &out0->def, nir_imm_float(&b, 0.0f));
+   nir_cmat_construct(&b, &out1->def, nir_imm_float(&b, 0.0f));
+   nir_cmat_muladd(&b, &out0->def, &mat_a0->def, &mat_b->def, &out0->def);
+   nir_cmat_muladd(&b, &out1->def, &mat_a1->def, &mat_b->def, &out1->def);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 2048, GLSL_TYPE_FLOAT)->def,
+                  &out0->def, nir_imm_int(&b, 16),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 4096, GLSL_TYPE_FLOAT)->def,
+                  &out1->def, nir_imm_int(&b, 16),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   bool ok = agx_nir_lower_cmat(b.shader, true, false, true, false);
+   nir_validate_shader(b.shader, "after m5 shared cmat roundtrip");
+
+   unsigned shared_loads = 0, shared_stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_deref) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && nir_deref_mode_is(d, nir_var_mem_shared))
+               shared_loads++;
+         } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && nir_deref_mode_is(d, nir_var_mem_shared))
+               shared_stores++;
+         }
+      }
+   }
+
+   if (!wg_barrier_between) {
+      /* Both loads forwarded to register cmat_convert and first store dead. */
+      if (shared_loads != 0 || shared_stores != 2) {
+         fprintf(stderr,
+                 "m5 shared cmat roundtrip: got %u shared loads, %u stores "
+                 "(want 0 loads, 2 stores)\n",
+                 shared_loads, shared_stores);
+         ok = false;
+      }
+   } else {
+      /* First pair blocked by workgroup barrier; second pair still forwards. */
+      if (shared_loads == 0 || shared_stores != 4) {
+         fprintf(stderr,
+                 "m5 shared cmat wg-barrier guard: got %u shared loads, %u stores\n",
+                 shared_loads, shared_stores);
+         ok = false;
+      }
+   }
+
+   if (ok) {
+      NIR_PASS(_, b.shader, nir_lower_compute_system_values, NULL);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+               glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_global,
+               nir_address_format_64bit_global);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {0};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+      key.no_preamble = true;
+      struct agx_shader_part part = {0};
+      ok = agx_compile_shader_nir(b.shader, &key, &part) && part.binary;
+      if (ok) {
+         unsigned got = count_agx3c_mn(&part, AGX3_MN_fGeMM16x16x16);
+         unsigned fallback8 = count_agx3c_mn(&part, AGX3_MN_f32matmad8x8);
+         if (got != 2 || fallback8 != 0) {
+            fprintf(stderr,
+                    "m5 shared cmat roundtrip: got %u GEMM16 (want 2), %u matmad8\n",
+                    got, fallback8);
+            ok = false;
+         }
+      }
+      free(part.binary);
+   }
+
+   printf("%s m5 shared cmat roundtrip (wg_barrier=%d)\n",
+          ok ? "PASS" : "FAIL", wg_barrier_between);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1975,6 +2146,8 @@ main(void)
       ACCESS_SKIP_HELPERS | ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT,
       true, true);
    pass &= check_wg_cmat_store_access();
+   pass &= check_m5_shared_cmat_roundtrip(false);
+   pass &= check_m5_shared_cmat_roundtrip(true);
    glsl_type_singleton_decref();
    return pass ? 0 : 1;
 }
