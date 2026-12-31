@@ -4812,3 +4812,93 @@ TEST_F(HoistLoads, G18GMatmadDirectLocalStoreBlocksHoist)
    run_case(true, 3, 0, true, false);   /* 1/4 direct (25%, quantized-like) */
    run_case(false, 1, 1, true, false);  /* Non-G18G (M5 / AGX3C): unaffected */
 }
+
+
+TEST_F(HoistLoads, Agx3cVertexHighGprCliffTargetAndAcceptance)
+{
+   agx_shader_info base = {};
+   base.stats.instrs = base.stats.native = 4000;
+   base.device_loads = 40;
+   base.loop_device_loads = 12;
+   base.stats.texture_operations = 6;
+   base.stats.carriers = 14;
+   base.loop_carriers = 4;
+   base.loop_folded_waits = 2;
+   base.stats.cf_drains = 3;
+   base.stats.loop_cf_drains = 1;
+   base.stats.staging_copies = 10;
+
+   /* Above 184 halves, step across each 16-24 half tier even when textures,
+    * wait carriers, and CF drains are present. */
+   base.nr_gprs = 252;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 232u);
+   base.nr_gprs = 248;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 232u);
+   base.nr_gprs = 232;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 208u);
+   base.nr_gprs = 208;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 184u);
+
+   /* Once at or below 184 halves, the <= 184 clean-only rule still rejects
+    * shaders carrying textures/carriers/CF drains. */
+   base.nr_gprs = 184;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 0u);
+   base.nr_gprs = 144;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 0u);
+
+   /* Texture-only high-GPR vertex shaders (0 device loads) also qualify. */
+   agx_shader_info tex_only = base;
+   tex_only.nr_gprs = 208;
+   tex_only.device_loads = 0;
+   tex_only.loop_device_loads = 0;
+   EXPECT_EQ(agx3c_vertex_remat_target(&tex_only), 184u);
+
+   /* Spilling or scratch-using high-GPR baselines are rejected. */
+   base.nr_gprs = 208;
+   for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
+           [](agx_shader_info &i) { i.stats.spills++; },
+           [](agx_shader_info &i) { i.stats.fills++; },
+           [](agx_shader_info &i) { i.ra_spill_ops++; },
+           [](agx_shader_info &i) { i.ra_spill_bytes++; },
+           [](agx_shader_info &i) { i.scratch_size = 16; },
+        }) {
+      agx_shader_info spilling = base;
+      change(spilling);
+      EXPECT_EQ(agx3c_vertex_remat_target(&spilling), 0u);
+   }
+
+   /* Clean tier lift (208 -> 184) with <= 3% code growth and fewer device
+    * loads is accepted. */
+   agx_shader_info win = base;
+   win.nr_gprs = 184;
+   win.device_loads = 38;
+   win.stats.instrs = win.stats.native = 4120;
+   EXPECT_TRUE(agx3c_vertex_remat_better(&base, &win));
+
+   /* Any spill/scratch, load/texture/carrier/drain regression, or > 3% code
+    * growth must reject the high-GPR trial. */
+   for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
+           [](agx_shader_info &i) { i.nr_gprs = 192; },
+           [](agx_shader_info &i) { i.stats.spills++; },
+           [](agx_shader_info &i) { i.stats.fills++; },
+           [](agx_shader_info &i) { i.ra_spill_ops++; },
+           [](agx_shader_info &i) { i.ra_spill_bytes++; },
+           [](agx_shader_info &i) { i.scratch_size = 16; },
+           [](agx_shader_info &i) { i.device_loads = 41; },
+           [](agx_shader_info &i) { i.loop_device_loads++; },
+           [](agx_shader_info &i) { i.shared_loads++; },
+           [](agx_shader_info &i) { i.stats.texture_operations++; },
+           [](agx_shader_info &i) { i.stats.carriers++; },
+           [](agx_shader_info &i) { i.loop_carriers++; },
+           [](agx_shader_info &i) { i.loop_folded_waits++; },
+           [](agx_shader_info &i) { i.stats.cf_drains++; },
+           [](agx_shader_info &i) { i.stats.loop_cf_drains++; },
+           [](agx_shader_info &i) { i.stats.staging_copies++; },
+           [](agx_shader_info &i) { i.stats.instrs = 4121; },
+           [](agx_shader_info &i) { i.stats.native = 4121; },
+        }) {
+      agx_shader_info bad = win;
+      change(bad);
+      EXPECT_FALSE(agx3c_vertex_remat_better(&base, &bad));
+   }
+}
