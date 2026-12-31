@@ -1202,7 +1202,7 @@ reference_children(const struct tree *tree, uint32_t index, unsigned level,
 static bool
 reference_by_area(const struct tree_case *info)
 {
-   return !info->fast_build || info->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   return !info->fast_build || info->allow_update || info->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
 }
 
 static double
