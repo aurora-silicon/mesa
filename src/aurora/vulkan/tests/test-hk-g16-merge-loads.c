@@ -1484,6 +1484,173 @@ test_bounded_versions_multi_comp_dynamic_clusters(void)
    }
 }
 
+static void
+test_mixed_per_element_per_component_scalar_merge(void)
+{
+   /* Case 1: hk_nir_merge_buffer_words (soft-fault path) must unify alternating
+    * ACCESS_ROBUST_PER_COMPONENT and ACCESS_ROBUST_PER_ELEMENT scalar 32-bit
+    * reads from the same 64B-aligned record into dense vec4 loads rather than
+    * splitting them into interleaved overlapping 32x3 loads. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "m5_mixed_robust_scalar_merge");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *row = nir_ishl_imm(&b, idx, 6);
+
+      nir_def *l[8];
+      for (unsigned j = 0; j < 8; j++) {
+         nir_def *off = nir_iadd_imm(&b, row, 20u + j * 4u);
+         enum gl_access_qualifier acc =
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+            ((j & 1u) ? ACCESS_ROBUST_PER_ELEMENT : ACCESS_ROBUST_PER_COMPONENT);
+         l[j] = nir_load_global_bounded(&b, 1, 32, base, off, size,
+                                        .align_mul = 4, .access = acc);
+      }
+      nir_def *v0 = nir_vec4(&b, l[0], l[1], l[2], l[3]);
+      nir_def *v1 = nir_vec4(&b, l[4], l[5], l[6], l[7]);
+      store_at(&b, 0x200000000ull, nir_iadd(&b, v0, v1));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "m5_mixed_robust_scalar_merge");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 2);
+      CHECK(c.load_global_vec == 2);
+      CHECK(c.load_global_max_comps == 4);
+
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global) {
+               enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+               CHECK((acc & ACCESS_ROBUST_PER_COMPONENT) != 0);
+               CHECK((acc & ACCESS_ROBUST_PER_ELEMENT) == 0);
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: hk_nir_g16_merge_bounded_loads (guard-page path) must likewise
+    * merge alternating per-element and per-component scalar reads into one
+    * vec4 load with canonical ACCESS_ROBUST_PER_COMPONENT access. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g16_mixed_robust_scalar_merge");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_uadd_sat(&b, nir_ishl_imm(&b, idx, 4),
+                                nir_imm_int(&b, 16));
+
+      nir_def *l[4];
+      for (unsigned j = 0; j < 4; j++) {
+         nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4u)) : x;
+         enum gl_access_qualifier acc =
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+            ((j & 1u) ? ACCESS_ROBUST_PER_COMPONENT : ACCESS_ROBUST_PER_ELEMENT);
+         l[j] = nir_load_global_bounded(&b, 1, 32, base, off, size,
+                                        .align_mul = 4, .access = acc);
+      }
+      store_at(&b, 0x200000000ull, nir_vec4(&b, l[0], l[1], l[2], l[3]));
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_mixed_robust_scalar_merge");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_vec == 1);
+      CHECK(c.load_global_max_comps == 4);
+
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global) {
+               enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+               CHECK((acc & ACCESS_ROBUST_PER_COMPONENT) != 0);
+               CHECK((acc & ACCESS_ROBUST_PER_ELEMENT) == 0);
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3 (negative control): non-robust scalar loads must NEVER merge with
+    * robust scalar loads on either path (preserves null-only SSBO lowering). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "mixed_robust_nonrobust_split");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *row = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *l0 = nir_load_global_bounded(
+         &b, 1, 32, base, row, size, .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *l1 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, row, 4), size, .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, l0, l1));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      CHECK(!run_g16_merge(
+         b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT));
+      nir_validate_shader(b.shader, "mixed_robust_nonrobust_split");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global == 0);
+      CHECK(c.load_global_bounded == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 4: hk_nir_merge_buffer_words deduplicates identical-offset scalar
+    * loads differing only in PER_ELEMENT vs PER_COMPONENT robustness. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "m5_mixed_robust_scalar_dedup");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 6), 20);
+
+      nir_def *l0 = nir_load_global_bounded(
+         &b, 1, 32, base, off, size, .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      nir_def *l1 = nir_load_global_bounded(
+         &b, 1, 32, base, off, size, .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_COMPONENT);
+      store_at(&b, 0x200000000ull, nir_iadd(&b, l0, l1));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "m5_mixed_robust_scalar_dedup");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 1);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1506,5 +1673,6 @@ main(void)
    test_bounded_guard_page_cluster_per_component_robustness();
    test_bounded_guard_page_exact_partial_oob_semantics();
    test_bounded_versions_multi_comp_dynamic_clusters();
+   test_mixed_per_element_per_component_scalar_merge();
    return 0;
 }

@@ -2829,6 +2829,22 @@ struct m5_word_read {
    struct m5_bounded_offset offset;
 };
 
+static inline enum gl_access_qualifier
+m5_word_read_access_key(enum gl_access_qualifier acc)
+{
+   /* For scalar loads, per-element and per-component robustness have identical
+    * bounds semantics (a 1-component element is 1 component). Canonicalize
+    * both bits together so mixed SPV_NV_raw_access_chains / robustBufferAccess
+    * scalar reads from the same struct merge into dense vector loads instead of
+    * splitting into interleaved overlapping loads, while keeping non-robust
+    * loads strictly separate from robust loads. */
+   const enum gl_access_qualifier robust_bits =
+      ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT;
+   if (acc & robust_bits)
+      acc = (acc & ~ACCESS_ROBUST_PER_ELEMENT) | ACCESS_ROBUST_PER_COMPONENT;
+   return acc;
+}
+
 static int
 m5_word_read_cmp(const void *pa, const void *pb)
 {
@@ -2839,7 +2855,8 @@ m5_word_read_cmp(const void *pa, const void *pb)
    M5_CMP(x->def.bit_size, y->def.bit_size);
    M5_CMP(a->base->index, b->base->index);
    M5_CMP(a->bound ? a->bound->index + 1 : 0, b->bound ? b->bound->index + 1 : 0);
-   M5_CMP(nir_intrinsic_access(x), nir_intrinsic_access(y));
+   M5_CMP(m5_word_read_access_key(nir_intrinsic_access(x)),
+          m5_word_read_access_key(nir_intrinsic_access(y)));
    int tcmp = m5_bounded_offset_cmp_terms(&a->offset, &b->offset);
    if (tcmp)
       return tcmp;
@@ -2870,7 +2887,8 @@ m5_word_reads_same_record(const struct m5_word_read *a, const struct m5_word_rea
           a->load->def.bit_size == b->load->def.bit_size &&
           a->base == b->base &&
           a->bound == b->bound &&
-          nir_intrinsic_access(a->load) == nir_intrinsic_access(b->load) &&
+          m5_word_read_access_key(nir_intrinsic_access(a->load)) ==
+             m5_word_read_access_key(nir_intrinsic_access(b->load)) &&
           m5_bounded_offset_same_terms(&a->offset, &b->offset);
 }
 
@@ -3118,7 +3136,8 @@ m5_load_uniform_windows(struct m5_word_read *r, unsigned g, unsigned g_end,
             (nir_intrinsic_access(r[k].load) & ACCESS_UBO_GRANULE_64_AGX) != 0;
       }
       enum gl_access_qualifier load_access =
-         (nir_intrinsic_access(low) & ~ACCESS_UBO_GRANULE_64_AGX) |
+         (m5_word_read_access_key(nir_intrinsic_access(low)) &
+          ~ACCESS_UBO_GRANULE_64_AGX) |
          (all_ubo64 ? ACCESS_UBO_GRANULE_64_AGX : 0) |
          ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
       nir_builder b = nir_builder_at(nir_before_instr(&r[first].load->instr));
@@ -3961,9 +3980,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                }
 
                nir_intrinsic_instr *low = c->loads[k];
+               enum gl_access_qualifier raw_access =
+                  first_comps == 1 && cnt > 1
+                     ? m5_word_read_access_key(nir_intrinsic_access(low))
+                     : nir_intrinsic_access(low);
                enum gl_access_qualifier access =
-                  (nir_intrinsic_access(low) & ~ACCESS_CAN_SPECULATE) |
-                  ACCESS_IN_BOUNDS;
+                  (raw_access & ~ACCESS_CAN_SPECULATE) | ACCESS_IN_BOUNDS;
                if (c->grp_constant)
                   access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
                if (desc_always_valid &&
@@ -4035,9 +4057,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                }
 
                nir_intrinsic_instr *low = c->loads[k];
+               enum gl_access_qualifier raw_access =
+                  first_comps == 1 && cnt > 1
+                     ? m5_word_read_access_key(nir_intrinsic_access(low))
+                     : nir_intrinsic_access(low);
                enum gl_access_qualifier access =
-                  (nir_intrinsic_access(low) & ~ACCESS_CAN_SPECULATE) |
-                  ACCESS_IN_BOUNDS;
+                  (raw_access & ~ACCESS_CAN_SPECULATE) | ACCESS_IN_BOUNDS;
                if (c->grp_constant)
                   access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
@@ -4490,7 +4515,10 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   const unsigned align_mul = nir_intrinsic_align_mul(low);
                   const unsigned align_offset = nir_intrinsic_align_offset(low);
                   const unsigned align = nir_intrinsic_align(low);
-                  enum gl_access_qualifier access = nir_intrinsic_access(low);
+                  enum gl_access_qualifier access =
+                     count > 1
+                        ? m5_word_read_access_key(nir_intrinsic_access(low))
+                        : nir_intrinsic_access(low);
                   const bool constant =
                      low->intrinsic == nir_intrinsic_load_global_constant ||
                      low->intrinsic == nir_intrinsic_load_global_constant_offset ||
@@ -4622,7 +4650,8 @@ g16_bounded_read_cmp(const void *pa, const void *pb)
    G16_CMP(x->def.bit_size, y->def.bit_size);
    G16_CMP(a->base->index, b->base->index);
    G16_CMP(a->bound ? a->bound->index + 1 : 0, b->bound ? b->bound->index + 1 : 0);
-   G16_CMP(nir_intrinsic_access(x), nir_intrinsic_access(y));
+   G16_CMP(m5_word_read_access_key(nir_intrinsic_access(x)),
+           m5_word_read_access_key(nir_intrinsic_access(y)));
    int tcmp = m5_bounded_offset_cmp_terms(&a->offset, &b->offset);
    if (tcmp)
       return tcmp;
@@ -5330,7 +5359,8 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             const unsigned align_mul = nir_intrinsic_align_mul(low);
             const unsigned align_offset = nir_intrinsic_align_offset(low);
             const unsigned align = nir_intrinsic_align(low);
-            enum gl_access_qualifier access = nir_intrinsic_access(low);
+            enum gl_access_qualifier access =
+               m5_word_read_access_key(nir_intrinsic_access(low));
             const bool constant =
                low->intrinsic == nir_intrinsic_load_global_constant ||
                low->intrinsic == nir_intrinsic_load_global_constant_offset ||
