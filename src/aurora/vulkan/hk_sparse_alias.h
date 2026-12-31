@@ -51,7 +51,8 @@ struct hk_sparse_direct_bind {
  *
  * Lock order: buffer->ro_shadow_lock (if any) -> sparse_alias.lock.
  * sparse_alias.lock is never held across hk_device_alias_began(),
- * hk_device_opt_img_alias_began(), or dev->dev.ops.bo_bind().
+ * hk_device_opt_img_alias_began(), hk_device_sparse_direct_began(), or
+ * dev->dev.ops.bo_bind().
  */
 struct hk_sparse_alias {
    bool initialized;
@@ -73,10 +74,23 @@ struct hk_sparse_alias {
    uint64_t next_bo_epoch;
 
    /* Sum of writable doubly-mapped BO pages involving at least one non-optimal
-    * sparse binding (total >= 2 && rw >= 1 && non_opt >= 1), exact
-    * direct-vs-sparse overlapping pages (total >= 1 && direct >= 1), plus
-    * conservative whole-BO direct fallbacks mixing sparse and direct binds. */
+    * sparse binding (total >= 2 && rw >= 1 && non_opt >= 1), exact overlapping
+    * pages of a direct resource and a sparse buffer or linear sparse image
+    * (total >= 1 && direct >= 1 && non_opt >= 1), plus conservative whole-BO
+    * direct fallbacks mixing sparse and direct binds. */
    uint64_t alias_events;
+   /* The parts of alias_events that involve direct resources, for
+    * ASAHI_MESA_DEBUG=hktrace. */
+   uint64_t direct_buf_events;
+   uint32_t whole_bo_events;
+   /* Sums of BO pages shared by direct resources and nothing but optimal
+    * sparse images (total >= 1 && direct >= 1 && non_opt == 0), with and
+    * without a writable one (rw). They raise dev->sparse_rw_img_direct_live
+    * and dev->sparse_ro_img_direct_live rather than dev->alias_live: the
+    * contents are never consistent between the two, so only a write after a
+    * write needs memory scope. */
+   uint64_t rw_img_direct_events;
+   uint64_t ro_img_direct_events;
    /* Sum of writable doubly-mapped BO pages whose sparse bindings are all
     * VK_IMAGE_TILING_OPTIMAL single-VA sparse images (total >= 2 && rw >= 1 &&
     * non_opt == 0). Raises dev->opt_img_alias_live rather than dev->alias_live
@@ -95,7 +109,11 @@ struct hk_sparse_alias {
    bool sparse_alias_raised;
    bool sparse_opt_img_alias_raised;
    bool sparse_ro_alias_raised;
+   bool sparse_rw_img_direct_raised;
+   bool sparse_ro_img_direct_raised;
    bool sparse_overflow;
+   /* Line of hk_sparse_alias.c that first set sparse_overflow. */
+   uint32_t overflow_line;
 };
 
 void hk_sparse_alias_init(struct hk_sparse_alias *sa);
@@ -134,8 +152,9 @@ void hk_sparse_alias_bind_ops(struct hk_device *dev,
                               bool *deferred_drop);
 /* Promote a lazy-storage sparse image from sparse_ro_only == 1 to writable
  * (0) under sparse_alias.lock on first application STORAGE_IMAGE descriptor
- * write, upgrading any already-bound shared tiles to opt_img_alias_live or
- * alias_live and patching live command buffers before returning. */
+ * write, upgrading any already-bound shared tiles to opt_img_alias_live,
+ * sparse_rw_img_direct_live or alias_live and patching live command buffers
+ * before returning. */
 void hk_sparse_alias_promote_image_rw(struct hk_device *dev,
                                       struct hk_image *image);
 void hk_sparse_alias_commit_drop(struct hk_device *dev);

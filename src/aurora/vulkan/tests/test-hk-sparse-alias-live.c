@@ -202,6 +202,40 @@ register_patch_cmd_dual(struct hk_device *dev, struct hk_cmd_buffer *cmd,
    simple_mtx_unlock(&dev->host_alias.cmd_lock);
 }
 
+/* A dependency of its own, one before a transfer to a read-only sparse image
+ * and one before any other write that may target a sparse image. */
+static void
+register_patch_cmd_direct(struct hk_device *dev, struct hk_cmd_buffer *cmd,
+                          uint32_t *mid_word, uint32_t *ro_dir_word,
+                          uint32_t *rw_dir_word)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.device = &dev->vk;
+   cmd->alias_sites = UTIL_DYNARRAY_INIT;
+   const struct {
+      uint32_t *word;
+      uint32_t flags;
+   } sites[] = {
+      {mid_word, 0},
+      {ro_dir_word, HK_ALIAS_SITE_SPARSE_RO_DIRECT},
+      {rw_dir_word, HK_ALIAS_SITE_SPARSE_RW_DIRECT},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(sites); ++i) {
+      *sites[i].word = 0x60000160u;
+      struct hk_alias_site site = {
+         .word = sites[i].word,
+         .value = dev->host_alias.flush_word,
+         .flags = sites[i].flags,
+      };
+      util_dynarray_append(&cmd->alias_sites, site);
+      cmd->sparse_direct_sites |= sites[i].flags;
+   }
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
+   cmd->alias_registered = 1;
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+}
+
 static void
 cleanup_patch_cmd(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 {
@@ -603,9 +637,12 @@ test_failed_vm_bind_fails_safe(void)
       .bindCount = 1,
       .pBinds = &bind0,
    };
+   assert(dev->sparse_alias.overflow_line == 0);
    g_fail_next_bind = true;
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(dev->sparse_alias.sparse_overflow);
+   assert(dev->sparse_alias.overflow_line != 0);
    assert(hk_cdm_alias_scope(dev));
 
    hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
@@ -1663,34 +1700,48 @@ test_direct_page_range_exact_tracking_and_shared_bo(void)
                                2 * AIL_PAGESIZE);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
-   /* 4. Sub-page straddling direct bind overlapping page 2 (ro_img) escalates
-    *    alias_live 0 -> 1 and patches ordinary mid-stream CB barriers! */
+   /* 4. Sub-page straddling direct bind overlapping page 2 (ro_img) raises
+    *    sparse_ro_img_direct_live 0 -> 1, which patches the dependencies next
+    *    to transfers to read-only sparse images and no others. */
    struct hk_cmd_buffer cmd;
-   uint32_t mid_word = 0, ro_word = 0;
-   register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
+   uint32_t mid_word = 0, ro_word = 0, rw_word = 0;
+   register_patch_cmd_direct(dev, &cmd, &mid_word, &ro_word, &rw_word);
    struct hk_sparse_direct_bind dir_straddle = {0};
    hk_sparse_alias_bind_direct(dev, &dir_straddle, &heap_mem,
                                2 * AIL_PAGESIZE - 4, 8);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   assert(mid_word == dev->host_alias.flush_word);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 1);
+   assert(ro_word == dev->host_alias.flush_word);
+   assert(rw_word == 0x60000160u);
+   assert(mid_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
-   /* Destroying the overlapping direct bind drops alias_live 1 -> 0. */
+   /* Destroying the overlapping direct bind drops the count 1 -> 0. */
    hk_sparse_alias_unbind_direct(dev, &dir_straddle);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
 
-   /* 5. Sparse bind overlapping an existing direct image page (page 4) raises
-    *    alias_live 0 -> 1, and vkFreeMemory BEFORE vkDestroyImage cleanly
-    *    drops alias_live and makes subsequent unbind_direct a safe no-op. */
+   /* 5. A writable sparse image overlapping an existing direct image page
+    *    (page 4) raises sparse_rw_img_direct_live 0 -> 1, and vkFreeMemory
+    *    BEFORE vkDestroyImage cleanly drops it and makes subsequent
+    *    unbind_direct a safe no-op. */
    rw_bind.resourceOffset = 2 * AIL_PAGESIZE;
    rw_bind.size = AIL_PAGESIZE;
    rw_bind.memoryOffset = 4 * AIL_PAGESIZE;
    assert(hk_sparse_image_opaque_bind_memory(dev, &rw_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 0);
 
    hk_sparse_alias_memory_free(dev, &heap_mem);
    assert(p_atomic_read(&heap_mem.sparse_direct_bind_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(dev->sparse_alias.rw_img_direct_events == 0);
    /* Safe no-op after memory_free cleared bind->mem. */
    hk_sparse_alias_unbind_direct(dev, &dir_buf);
    hk_sparse_alias_unbind_direct(dev, &dir_img);
@@ -1745,20 +1796,24 @@ test_direct_page_range_exact_tracking_and_shared_bo(void)
    ro_info.bindCount = 2;
    ro_info.pBinds = smem_ov;
    assert(hk_sparse_image_opaque_bind_memory(dev, &ro_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(dev->sparse_alias.ro_img_direct_events == 2);
 
    /* Free smem1 (shared_bo still has refcnt=2): smem2's overlap on page 2 keeps
-    * alias_live == 1! */
+    * the count raised! */
    hk_sparse_alias_memory_free(dev, &smem1);
    shared_bo.refcnt = 1;
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(dev->sparse_alias.ro_img_direct_events == 1);
 
-   /* Unbind page 2 -> no more overlaps -> alias_live drops 1 -> 0. */
+   /* Unbind page 2 -> no more overlaps -> the count drops 1 -> 0. */
    smem_ov[1].memory = VK_NULL_HANDLE;
    ro_info.bindCount = 1;
    ro_info.pBinds = &smem_ov[1];
    assert(hk_sparse_image_opaque_bind_memory(dev, &ro_info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 0);
 
    hk_sparse_alias_unbind_direct(dev, &sdir2);
    hk_sparse_va_table_fini(dev, &ro_img.planes[0].sparse_va_table);
@@ -1786,8 +1841,11 @@ test_direct_page_range_exact_tracking_and_shared_bo(void)
    ro_info.pBinds = &ro_bind;
    assert(hk_sparse_image_opaque_bind_memory(dev, &ro_info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(dev->sparse_alias.whole_bo_events == 1);
+   assert(dev->sparse_alias.direct_buf_events == 0);
 
    hk_sparse_va_table_fini(dev, &ro_img.planes[0].sparse_va_table);
+   assert(dev->sparse_alias.whole_bo_events == 0);
    p_atomic_dec(&dev->sparse_alias.active_objects);
    hk_sparse_alias_memory_free(dev, &untracked_mem);
    assert(p_atomic_read(&dev->alias_live) == 0);
@@ -2106,14 +2164,20 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    assert(ro_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
-   /* 7. NEGATIVE: direct buffer binding onto page 0 of tile_mem MUST escalate
-    *    alias_live 0 -> 1; unbinding drops alias_live 1 -> 0 while keeping
-    *    sparse_ro_img_alias_live == 1. */
+   /* 7. A direct buffer binding onto page 0 of tile_mem, which only read-only
+    *    optimal sparse images use, raises sparse_ro_img_direct_live 0 -> 1 and
+    *    neither alias_live nor opt_img_alias_live; unbinding drops it again.
+    *    sparse_ro_img_alias_live stays 1 throughout. */
    struct hk_sparse_direct_bind dir_ov = {0};
    hk_sparse_alias_bind_direct(dev, &dir_ov, &tile_mem, 0, AIL_PAGESIZE);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
    hk_sparse_alias_unbind_direct(dev, &dir_ov);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 0);
    assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
 
    /* 8. Unbinding all remaining RO aliased tiles drops sparse_ro_img_alias_live
@@ -2708,9 +2772,11 @@ test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
     *      clears sparse_ro_only 1 -> 0, drops ro_shadow_live 1 -> 0, raises
     *      opt_img_alias_live 0 -> 1 while keeping alias_live == 0, and patches
     *      ONLY HK_ALIAS_SITE_OPT_IMG (leaving mid_word == 0x60000160u).
-    *    - Binding a sparse buffer or direct bind onto the shared page escalates
-    *      alias_live 0 -> 1 and patches mid_word; unbinding drops alias_live
-    *      1 -> 0 while holding/re-raising opt_img_alias_live == 1.
+    *    - Binding a sparse buffer onto the shared page escalates alias_live
+    *      0 -> 1 and patches mid_word; unbinding drops alias_live 1 -> 0 while
+    *      holding/re-raising opt_img_alias_live == 1.
+    *    - A direct bind onto the shared page raises sparse_rw_img_direct_live
+    *      instead.
     *    - Tearing down both images drops opt_img_alias_live 1 -> 0 cleanly. */
    struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
    struct hk_device *dev = make_test_device(&fill, &zero);
@@ -2844,13 +2910,17 @@ test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
 
-   /* Direct bind on page 0 escalates alias_live 0 -> 1; unbind drops back to
-    * alias_live == 0, opt_img_alias_live == 1. */
+   /* Direct bind on page 0 raises sparse_rw_img_direct_live 0 -> 1 on top of
+    * opt_img_alias_live; unbind drops it. alias_live stays 0. */
    struct hk_sparse_direct_bind db = {0};
    hk_sparse_alias_bind_direct(dev, &db, &tile_mem, 0, AIL_PAGESIZE);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
    hk_sparse_alias_unbind_direct(dev, &db);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
    assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
 
    /* Destroying lazy1 drops opt_img_alias_live 1 -> 0 (lazy2 only has 1 tile
@@ -3020,6 +3090,651 @@ test_ro_shadow_writable_usage_classification_and_isolation(void)
    destroy_test_device(dev);
 }
 
+/* A sparse image of `pages` tiles as the tracker sees it. */
+static void
+init_tracked_image(struct hk_device *dev, struct hk_image *img,
+                   struct agx_va *va, uint64_t addr, uint32_t pages,
+                   VkImageTiling tiling, bool ro_only, bool lazy)
+{
+   memset(img, 0, sizeof(*img));
+   *va = (struct agx_va){.addr = addr, .size_B = pages * AIL_PAGESIZE};
+   img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img->vk.base.device = &dev->vk;
+   img->vk.tiling = tiling;
+   img->vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                          VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                          VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   img->sparse_ro_only = ro_only;
+   img->sparse_lazy_storage_ro = lazy;
+   img->plane_count = 1;
+   img->planes[0].va = va;
+   img->planes[0].addr = addr;
+   img->planes[0].sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+}
+
+static void
+fini_tracked_image(struct hk_device *dev, struct hk_image *img)
+{
+   hk_sparse_va_table_fini(dev, &img->planes[0].sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+}
+
+/* Binds one tile, or unbinds it with mem == NULL. */
+static void
+bind_image_page(struct hk_device *dev, struct hk_image *img, uint32_t slot,
+                struct hk_device_memory *mem, uint32_t page)
+{
+   const VkSparseMemoryBind bind = {
+      .resourceOffset = (uint64_t)slot * AIL_PAGESIZE,
+      .size = AIL_PAGESIZE,
+      .memory = mem ? hk_device_memory_to_handle(mem) : VK_NULL_HANDLE,
+      .memoryOffset = mem ? (uint64_t)page * AIL_PAGESIZE : 0,
+   };
+   const VkSparseImageOpaqueMemoryBindInfo info = {
+      .image = hk_image_to_handle(img),
+      .bindCount = 1,
+      .pBinds = &bind,
+   };
+   assert(hk_sparse_image_opaque_bind_memory(dev, &info) == VK_SUCCESS);
+}
+
+static void
+init_tracked_buffer(struct hk_device *dev, struct hk_buffer *buf,
+                    struct agx_va *va, uint64_t addr, uint32_t pages)
+{
+   memset(buf, 0, sizeof(*buf));
+   *va = (struct agx_va){.addr = addr, .size_B = pages * AIL_PAGESIZE};
+   buf->vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   buf->vk.base.device = &dev->vk;
+   buf->vk.size = va->size_B;
+   buf->vk.device_address = addr;
+   buf->vk.create_flags =
+      VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+   buf->va = va;
+   buf->sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+}
+
+static void
+bind_buffer_page(struct hk_device *dev, struct hk_buffer *buf, uint32_t slot,
+                 struct hk_device_memory *mem, uint32_t page)
+{
+   const VkSparseMemoryBind bind = {
+      .resourceOffset = (uint64_t)slot * AIL_PAGESIZE,
+      .size = AIL_PAGESIZE,
+      .memory = mem ? hk_device_memory_to_handle(mem) : VK_NULL_HANDLE,
+      .memoryOffset = mem ? (uint64_t)page * AIL_PAGESIZE : 0,
+   };
+   const VkSparseBufferMemoryBindInfo info = {
+      .buffer = hk_buffer_to_handle(buf),
+      .bindCount = 1,
+      .pBinds = &bind,
+   };
+   assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+}
+
+/* A heap that a direct buffer covers from end to end, whose pages also back
+ * the tiles of optimal sparse images: the two never hold the same contents, so
+ * only the dependencies next to writes to those images need memory scope, and
+ * alias_live stays 0. A sparse buffer or a linear sparse image on such a page
+ * does share its contents and raises alias_live. */
+static void
+test_heap_buffer_under_optimal_sparse_images(void)
+{
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   struct agx_bo heap_bo = {
+      .handle = 100, .uapi_handle = 100, .size = 16 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory heap = {.bo = &heap_bo};
+   heap.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   struct hk_image ro, rw, lin;
+   struct hk_buffer sbuf;
+   struct agx_va ro_va, rw_va, lin_va, sbuf_va;
+   init_tracked_image(dev, &ro, &ro_va, UINT64_C(0x8000000000), 4,
+                      VK_IMAGE_TILING_OPTIMAL, true, false);
+   init_tracked_image(dev, &rw, &rw_va, UINT64_C(0x8100000000), 4,
+                      VK_IMAGE_TILING_OPTIMAL, false, false);
+   init_tracked_image(dev, &lin, &lin_va, UINT64_C(0x8200000000), 4,
+                      VK_IMAGE_TILING_LINEAR, false, false);
+   init_tracked_buffer(dev, &sbuf, &sbuf_va, UINT64_C(0x8300000000), 4);
+
+   struct hk_sparse_direct_bind heap_buf = {0};
+   hk_sparse_alias_bind_direct(dev, &heap_buf, &heap, 0, heap_bo.size);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(!hk_cdm_sparse_direct_active(dev));
+   assert(hk_cdm_sparse_direct_sites(dev) == 0);
+
+   struct hk_cmd_buffer cmd;
+   uint32_t mid = 0, ro_dir = 0, rw_dir = 0;
+   const uint32_t weak = 0x60000160u;
+   const uint32_t mem = dev->host_alias.flush_word;
+
+   /* 1. A tile of an image that only transfers write. */
+   register_patch_cmd_direct(dev, &cmd, &mid, &ro_dir, &rw_dir);
+   bind_image_page(dev, &ro, 0, &heap, 2);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 1);
+   assert(!hk_cdm_alias_scope(dev));
+   assert(hk_cdm_sparse_direct_active(dev));
+   assert(hk_cdm_sparse_direct_sites(dev) == HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+   assert(mid == weak && ro_dir == mem && rw_dir == weak);
+
+   /* 2. One of an image that shaders write: patches the rest of the tagged
+    *    sites of the same command buffer, and still no other one. */
+   bind_image_page(dev, &rw, 0, &heap, 4);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 2);
+   assert(hk_cdm_sparse_direct_sites(dev) == HK_ALIAS_SITE_SPARSE_DIRECT);
+   assert(mid == weak && ro_dir == mem && rw_dir == mem);
+   assert(!p_atomic_read(&cmd.alias_patched));
+
+   /* 3. A sparse buffer on the page of the read-only tile shares the contents
+    *    of the heap's buffer: everything is patched. Once it is gone the page
+    *    counts as before. */
+   bind_buffer_page(dev, &sbuf, 0, &heap, 2);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(hk_cdm_alias_scope(dev));
+   assert(dev->sparse_alias.ro_img_direct_events == 0);
+   assert(dev->sparse_alias.rw_img_direct_events == 1);
+   assert(dev->sparse_alias.direct_buf_events == 1);
+   assert(mid == mem);
+   cleanup_patch_cmd(dev, &cmd);
+
+   bind_buffer_page(dev, &sbuf, 0, NULL, 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   assert(dev->sparse_alias.direct_buf_events == 0);
+   assert(dev->sparse_alias.ro_img_direct_events == 1);
+
+   /* 4. So does a sparse buffer on a page of its own, and a linear image. */
+   bind_buffer_page(dev, &sbuf, 0, &heap, 9);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   bind_buffer_page(dev, &sbuf, 0, NULL, 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   bind_image_page(dev, &lin, 0, &heap, 10);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(dev->sparse_alias.rw_img_direct_events == 1);
+   bind_image_page(dev, &lin, 0, NULL, 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+
+   /* 5. Unmapping the tiles drops each count, and with the heap's buffer gone
+    *    there is nothing to count. */
+   bind_image_page(dev, &rw, 0, NULL, 0);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   hk_sparse_alias_unbind_direct(dev, &heap_buf);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(!hk_cdm_sparse_direct_active(dev));
+
+   /* 6. The same with the buffer bound after the tiles, and the last reference
+    *    to the memory going away before any of them. */
+   bind_image_page(dev, &rw, 1, &heap, 7);
+   assert(!hk_cdm_sparse_direct_active(dev));
+   hk_sparse_alias_bind_direct(dev, &heap_buf, &heap, 0, heap_bo.size);
+   assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   hk_sparse_alias_memory_free(dev, &heap);
+   assert(!hk_cdm_sparse_direct_active(dev));
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(dev->sparse_alias.rw_img_direct_events == 0);
+   assert(dev->sparse_alias.ro_img_direct_events == 0);
+   hk_sparse_alias_unbind_direct(dev, &heap_buf);
+
+   fini_tracked_image(dev, &ro);
+   fini_tracked_image(dev, &rw);
+   fini_tracked_image(dev, &lin);
+   hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   destroy_test_device(dev);
+}
+
+/* The counts stay up until every VM_BIND that takes a tile away has finished:
+ * until then the kernel may still have the mapping. */
+static void
+test_sparse_direct_unbind_waits_for_vm_bind(void)
+{
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   struct agx_bo heap_bo = {
+      .handle = 101, .uapi_handle = 101, .size = 8 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory heap = {.bo = &heap_bo};
+   heap.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   struct hk_image rw;
+   struct hk_buffer sbuf;
+   struct agx_va rw_va, sbuf_va;
+   init_tracked_image(dev, &rw, &rw_va, UINT64_C(0x8400000000), 4,
+                      VK_IMAGE_TILING_OPTIMAL, false, false);
+   init_tracked_buffer(dev, &sbuf, &sbuf_va, UINT64_C(0x8500000000), 4);
+
+   struct hk_sparse_direct_bind dir = {0};
+   hk_sparse_alias_bind_direct(dev, &dir, &heap, 0, 4 * AIL_PAGESIZE);
+   bind_image_page(dev, &rw, 0, &heap, 0);
+   bind_buffer_page(dev, &sbuf, 0, &heap, 5);
+   bind_buffer_page(dev, &sbuf, 1, &heap, 6);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+
+   /* Two unbinds of the buffer are under way when the direct resource and then
+    * the image go: the count waits for both. */
+   const VkSparseMemoryBind off[2] = {
+      {.resourceOffset = 0, .size = AIL_PAGESIZE},
+      {.resourceOffset = AIL_PAGESIZE, .size = AIL_PAGESIZE},
+   };
+   for (unsigned i = 0; i < 2; ++i) {
+      const VkSparseBufferMemoryBindInfo info = {
+         .buffer = hk_buffer_to_handle(&sbuf),
+         .bindCount = 1,
+         .pBinds = &off[i],
+      };
+      bool deferred = false;
+      hk_sparse_alias_bind_buffer(dev, &sbuf, &info, &deferred);
+      assert(deferred);
+   }
+   hk_sparse_alias_unbind_direct(dev, &dir);
+   assert(dev->sparse_alias.rw_img_direct_events == 0);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   hk_sparse_alias_commit_drop(dev);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+   assert(hk_cdm_sparse_direct_sites(dev) == HK_ALIAS_SITE_SPARSE_DIRECT);
+   hk_sparse_alias_commit_drop(dev);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+
+   /* Without tracked aliasing nothing is raised: every flush has memory scope
+    * by then. */
+   dev->host_alias.dynamic = false;
+   hk_sparse_alias_bind_direct(dev, &dir, &heap, 0, 4 * AIL_PAGESIZE);
+   assert(dev->sparse_alias.rw_img_direct_events == 1);
+   assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+   assert(!hk_cdm_sparse_direct_active(dev));
+   assert(hk_cdm_sparse_direct_sites(dev) == 0);
+   hk_sparse_alias_unbind_direct(dev, &dir);
+   dev->host_alias.dynamic = true;
+
+   fini_tracked_image(dev, &rw);
+   hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_sparse_alias_memory_free(dev, &heap);
+   destroy_test_device(dev);
+}
+
+struct promote_observer {
+   struct hk_device *dev;
+   struct hk_image *img;
+   pthread_barrier_t *start;
+};
+
+static void *
+promote_observer_fn(void *data)
+{
+   struct promote_observer *o = data;
+   pthread_barrier_wait(o->start);
+   while (__atomic_load_n(&o->img->sparse_ro_only, __ATOMIC_ACQUIRE))
+      ;
+   /* Whoever sees the image writable sees its pages counted as such. */
+   assert(p_atomic_read(&o->dev->sparse_rw_img_direct_live) == 1);
+   assert(hk_cdm_sparse_direct_sites(o->dev) == HK_ALIAS_SITE_SPARSE_DIRECT);
+   return NULL;
+}
+
+/* A storage-capable sparse image counts as read-only until its first storage
+ * descriptor. Promotion moves its pages to the writable class, patches what
+ * live command buffers left open, and never lets a thread see the image
+ * writable with the count still 0. */
+static void
+test_sparse_direct_lazy_storage_promotion(void)
+{
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   struct agx_bo heap_bo = {
+      .handle = 102, .uapi_handle = 102, .size = 8 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory heap = {.bo = &heap_bo};
+   heap.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   struct hk_sparse_direct_bind dir = {0};
+   hk_sparse_alias_bind_direct(dev, &dir, &heap, 0, heap_bo.size);
+
+   for (unsigned i = 0; i < 100; ++i) {
+      struct hk_image lazy;
+      struct agx_va va;
+      init_tracked_image(dev, &lazy, &va, UINT64_C(0x8600000000), 4,
+                         VK_IMAGE_TILING_OPTIMAL, true, true);
+      bind_image_page(dev, &lazy, 0, &heap, 1);
+      bind_image_page(dev, &lazy, 1, &heap, 3);
+      assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+      assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 0);
+      assert(dev->sparse_alias.ro_img_direct_events == 2);
+
+      struct hk_cmd_buffer cmd;
+      uint32_t mid = 0, ro_dir = 0, rw_dir = 0;
+      register_patch_cmd_direct(dev, &cmd, &mid, &ro_dir, &rw_dir);
+
+      pthread_barrier_t start;
+      assert(!pthread_barrier_init(&start, NULL, 2));
+      struct promote_observer o = {.dev = dev, .img = &lazy, .start = &start};
+      pthread_t th;
+      assert(!pthread_create(&th, NULL, promote_observer_fn, &o));
+      pthread_barrier_wait(&start);
+      hk_sparse_alias_promote_image_rw(dev, &lazy);
+      assert(!pthread_join(th, NULL));
+      pthread_barrier_destroy(&start);
+
+      assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 0);
+      assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+      assert(dev->sparse_alias.rw_img_direct_events == 2);
+      assert(dev->sparse_alias.ro_img_direct_events == 0);
+      assert(p_atomic_read(&dev->alias_live) == 0);
+      /* A transfer recorded while the image was read-only writes it too. */
+      assert(ro_dir == dev->host_alias.flush_word);
+      assert(rw_dir == dev->host_alias.flush_word);
+      assert(mid == 0x60000160u);
+      cleanup_patch_cmd(dev, &cmd);
+
+      fini_tracked_image(dev, &lazy);
+      assert(!hk_cdm_sparse_direct_active(dev));
+      assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   }
+
+   hk_sparse_alias_unbind_direct(dev, &dir);
+   hk_sparse_alias_memory_free(dev, &heap);
+   destroy_test_device(dev);
+}
+
+static uint32_t
+test_rand(uint32_t *state)
+{
+   uint32_t x = *state;
+   x ^= x << 13;
+   x ^= x >> 17;
+   x ^= x << 5;
+   return *state = x;
+}
+
+/* Random binds, unbinds and promotions against page counts worked out from
+ * scratch after every step. */
+static void
+test_sparse_direct_classes_match_model(void)
+{
+   enum { IMAGES = 5, OBJECTS = IMAGES + 1, SLOTS = 4, PAGES = 5, DIRECT = 3 };
+   static const struct {
+      VkImageTiling tiling;
+      bool ro, lazy;
+   } kinds[IMAGES] = {
+      {VK_IMAGE_TILING_OPTIMAL, true, true},
+      {VK_IMAGE_TILING_OPTIMAL, true, false},
+      {VK_IMAGE_TILING_OPTIMAL, false, false},
+      {VK_IMAGE_TILING_OPTIMAL, false, false},
+      {VK_IMAGE_TILING_LINEAR, false, false},
+   };
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   const struct hk_sparse_alias *sa = &dev->sparse_alias;
+   struct agx_bo heap_bo = {
+      .handle = 103, .uapi_handle = 103, .size = PAGES * AIL_PAGESIZE,
+   };
+   struct hk_device_memory heap = {.bo = &heap_bo};
+   heap.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   struct hk_image img[IMAGES];
+   struct agx_va va[OBJECTS];
+   for (unsigned i = 0; i < IMAGES; ++i)
+      init_tracked_image(dev, &img[i], &va[i],
+                         UINT64_C(0x9000000000) + ((uint64_t)i << 32), SLOTS,
+                         kinds[i].tiling, kinds[i].ro, kinds[i].lazy);
+   struct hk_buffer sbuf;
+   init_tracked_buffer(dev, &sbuf, &va[IMAGES], UINT64_C(0xa000000000), SLOTS);
+
+   struct hk_sparse_direct_bind dir[DIRECT] = {0};
+   int page_of[OBJECTS][SLOTS];
+   memset(page_of, 0xff, sizeof(page_of));
+   unsigned dir_first[DIRECT] = {0}, dir_count[DIRECT] = {0};
+   unsigned seen = 0;
+   uint32_t rng = 0x2545f491u;
+
+   for (unsigned step = 0; step < 50000; ++step) {
+      const uint32_t r = test_rand(&rng);
+      const unsigned obj = (r >> 8) % OBJECTS, slot = (r >> 12) % SLOTS;
+      const unsigned page = (r >> 16) % PAGES, d = (r >> 20) % DIRECT;
+      switch (r % 8) {
+      case 0:
+      case 1:
+      case 2:
+      case 3: {
+         /* Half of them take a tile away, so that counts reach 0 often. */
+         struct hk_device_memory *mem = r % 8 < 2 ? &heap : NULL;
+         if (obj < IMAGES)
+            bind_image_page(dev, &img[obj], slot, mem, page);
+         else
+            bind_buffer_page(dev, &sbuf, slot, mem, page);
+         page_of[obj][slot] = mem ? (int)page : -1;
+         break;
+      }
+      case 4:
+         if (!dir_count[d]) {
+            /* Unaligned at both ends. */
+            dir_first[d] = page;
+            dir_count[d] = 1 + (r >> 24) % (PAGES - page);
+            hk_sparse_alias_bind_direct(
+               dev, &dir[d], &heap, page * AIL_PAGESIZE + 256,
+               (uint64_t)dir_count[d] * AIL_PAGESIZE - 512);
+         }
+         break;
+      case 5:
+      case 6:
+         hk_sparse_alias_unbind_direct(dev, &dir[d]);
+         dir_count[d] = 0;
+         break;
+      case 7:
+         if (r & 0x100) {
+            hk_sparse_alias_promote_image_rw(dev, &img[0]);
+         } else {
+            fini_tracked_image(dev, &img[0]);
+            init_tracked_image(dev, &img[0], &va[0], UINT64_C(0x9000000000),
+                               SLOTS, kinds[0].tiling, true, true);
+            memset(page_of[0], 0xff, sizeof(page_of[0]));
+         }
+         break;
+      }
+
+      uint64_t alias = 0, opt = 0, ro_al = 0, buf_dir = 0, rw_dir = 0,
+               ro_dir = 0;
+      for (unsigned p = 0; p < PAGES; ++p) {
+         unsigned tot = 0, rw = 0, non_opt = 0, direct = 0;
+         for (unsigned o = 0; o < OBJECTS; ++o) {
+            for (unsigned s = 0; s < SLOTS; ++s) {
+               if (page_of[o][s] != (int)p)
+                  continue;
+               tot++;
+               rw += o >= IMAGES || !hk_image_is_sparse_ro_only(&img[o]);
+               non_opt +=
+                  o >= IMAGES || kinds[o].tiling != VK_IMAGE_TILING_OPTIMAL;
+            }
+         }
+         for (unsigned i = 0; i < DIRECT; ++i)
+            direct += dir_count[i] && p >= dir_first[i] &&
+                      p < dir_first[i] + dir_count[i];
+         alias += tot >= 2 && rw && non_opt;
+         opt += tot >= 2 && rw && !non_opt;
+         ro_al += tot >= 2 && !rw;
+         buf_dir += tot && direct && non_opt;
+         rw_dir += tot && direct && !non_opt && rw;
+         ro_dir += tot && direct && !non_opt && !rw;
+      }
+      assert(!sa->sparse_overflow);
+      assert(sa->alias_events == alias + buf_dir);
+      assert(sa->direct_buf_events == buf_dir);
+      assert(sa->opt_img_alias_events == opt);
+      assert(sa->ro_alias_events == ro_al);
+      assert(sa->rw_img_direct_events == rw_dir);
+      assert(sa->ro_img_direct_events == ro_dir);
+
+      /* Never down while a page needs it, and never up for longer than
+       * something that asks for at least as much. */
+      const uint32_t live = p_atomic_read(&dev->alias_live);
+      const uint32_t rw_live = p_atomic_read(&dev->sparse_rw_img_direct_live);
+      const uint32_t ro_live = p_atomic_read(&dev->sparse_ro_img_direct_live);
+      assert(live == (alias + buf_dir != 0));
+      assert(rw_live <= 1 && ro_live <= 1);
+      assert(!rw_dir || rw_live);
+      assert(!ro_dir || ro_live);
+      assert(!rw_live || rw_dir || live);
+      assert(!ro_live || ro_dir || rw_live || live);
+      assert(p_atomic_read(&dev->va_alias_resources) ==
+             live + rw_live + ro_live);
+      seen |= BITFIELD_BIT((alias != 0) | (buf_dir != 0) << 1 |
+                           (rw_dir != 0) << 2 | (ro_dir != 0) << 3);
+   }
+   /* The walk went through every mix of the four. */
+   assert(seen == 0xffff);
+
+   for (unsigned d = 0; d < DIRECT; ++d)
+      hk_sparse_alias_unbind_direct(dev, &dir[d]);
+   for (unsigned i = 0; i < IMAGES; ++i)
+      fini_tracked_image(dev, &img[i]);
+   hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(!hk_cdm_sparse_direct_active(dev));
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   hk_sparse_alias_memory_free(dev, &heap);
+   destroy_test_device(dev);
+}
+
+struct direct_worker {
+   struct hk_device *dev;
+   struct hk_device_memory *heap;
+   pthread_barrier_t *start;
+   uint32_t index;
+   bool lazy;
+};
+
+static void *
+direct_worker_fn(void *data)
+{
+   struct direct_worker *w = data;
+   struct hk_device *dev = w->dev;
+   const uint32_t page = w->index;
+   struct hk_sparse_direct_bind dir = {0};
+   struct agx_va va;
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_image *img = calloc(1, sizeof(*img));
+   assert(cmd && img);
+
+   pthread_barrier_wait(w->start);
+   for (unsigned i = 0; i < 400; ++i) {
+      uint32_t mid = 0, ro_dir = 0, rw_dir = 0;
+      init_tracked_image(dev, img, &va,
+                         UINT64_C(0xb000000000) + ((uint64_t)page << 32), 2,
+                         VK_IMAGE_TILING_OPTIMAL, w->lazy, w->lazy);
+
+      /* Registered command buffers are patched by whichever thread raises a
+       * count first; a submission checks for itself. */
+      const bool registered = i & 2;
+      register_patch_cmd_direct(dev, cmd, &mid, &ro_dir, &rw_dir);
+      if (!registered) {
+         simple_mtx_lock(&dev->host_alias.cmd_lock);
+         list_del(&cmd->alias_link);
+         cmd->alias_registered = 0;
+         simple_mtx_unlock(&dev->host_alias.cmd_lock);
+      }
+
+      if (i & 1) {
+         hk_sparse_alias_bind_direct(dev, &dir, w->heap, page * AIL_PAGESIZE,
+                                     AIL_PAGESIZE);
+         bind_image_page(dev, img, 0, w->heap, page);
+      } else {
+         bind_image_page(dev, img, 0, w->heap, page);
+         hk_sparse_alias_bind_direct(dev, &dir, w->heap, page * AIL_PAGESIZE,
+                                     AIL_PAGESIZE);
+      }
+      /* No other thread's unbind takes away what this overlap needs. */
+      if (w->lazy) {
+         assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
+         hk_sparse_alias_promote_image_rw(dev, img);
+      }
+      assert(p_atomic_read(&dev->sparse_rw_img_direct_live) == 1);
+      assert(p_atomic_read(&dev->alias_live) == 0);
+
+      struct vk_command_buffer *cmds[] = {&cmd->vk};
+      hk_submit_patch_sparse_direct_sites(dev, cmds, 1);
+      u_rwlock_rdlock(&dev->host_alias.patch_lock);
+      assert(ro_dir == dev->host_alias.flush_word);
+      assert(rw_dir == dev->host_alias.flush_word);
+      assert(mid == 0x60000160u);
+      u_rwlock_rdunlock(&dev->host_alias.patch_lock);
+      cleanup_patch_cmd(dev, cmd);
+
+      if (i & 4) {
+         hk_sparse_alias_unbind_direct(dev, &dir);
+         fini_tracked_image(dev, img);
+      } else {
+         bind_image_page(dev, img, 0, NULL, 0);
+         hk_sparse_alias_unbind_direct(dev, &dir);
+         fini_tracked_image(dev, img);
+      }
+   }
+   free(img);
+   free(cmd);
+   return NULL;
+}
+
+/* Threads that make and undo overlaps on one heap at the same time. */
+static void
+test_sparse_direct_concurrent_binds_and_submits(void)
+{
+   enum { WORKERS = 4 };
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   struct agx_bo heap_bo = {
+      .handle = 104, .uapi_handle = 104, .size = WORKERS * AIL_PAGESIZE,
+   };
+   struct hk_device_memory heap = {.bo = &heap_bo};
+   heap.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   pthread_barrier_t start;
+   assert(!pthread_barrier_init(&start, NULL, WORKERS));
+   struct direct_worker w[WORKERS];
+   pthread_t th[WORKERS];
+   for (unsigned i = 0; i < WORKERS; ++i) {
+      w[i] = (struct direct_worker){
+         .dev = dev, .heap = &heap, .start = &start, .index = i, .lazy = i & 1,
+      };
+      assert(!pthread_create(&th[i], NULL, direct_worker_fn, &w[i]));
+   }
+   for (unsigned i = 0; i < WORKERS; ++i)
+      assert(!pthread_join(th[i], NULL));
+   pthread_barrier_destroy(&start);
+
+   assert(!dev->sparse_alias.sparse_overflow);
+   assert(dev->sparse_alias.rw_img_direct_events == 0);
+   assert(dev->sparse_alias.ro_img_direct_events == 0);
+   assert(!hk_cdm_sparse_direct_active(dev));
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
+   hk_sparse_alias_memory_free(dev, &heap);
+   destroy_test_device(dev);
+}
+
 int
 main(void)
 {
@@ -3036,6 +3751,11 @@ main(void)
    test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow();
    test_lazy_storage_promotion_and_opt_img_alias_scoping();
    test_ro_shadow_writable_usage_classification_and_isolation();
+   test_heap_buffer_under_optimal_sparse_images();
+   test_sparse_direct_unbind_waits_for_vm_bind();
+   test_sparse_direct_lazy_storage_promotion();
+   test_sparse_direct_classes_match_model();
+   test_sparse_direct_concurrent_binds_and_submits();
    puts("PASS: hk_sparse_alias_live exact single-VA sparse alias tracking");
    return 0;
 }

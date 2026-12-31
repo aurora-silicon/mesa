@@ -366,6 +366,33 @@ hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd)
    p_atomic_set(&cmd->alias_patched, 1);
    p_atomic_set(&cmd->ro_shadow_patched, 1);
    p_atomic_set(&cmd->opt_img_alias_patched, 1);
+   p_atomic_set(&cmd->sparse_direct_patched, HK_ALIAS_SITE_SPARSE_DIRECT);
+   if (p_atomic_read(&cmd->pack_gen))
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+}
+
+/* Writes the patch sites that carry any of flags, as
+ * hk_cmd_buffer_patch_alias_sites() writes all of them. */
+static void
+hk_cmd_buffer_write_alias_sites(struct hk_cmd_buffer *cmd, uint32_t flags)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   bool wrote = false;
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
+      if (!(site->flags & flags))
+         continue;
+      __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
+      if (cached)
+         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
+      wrote = true;
+   }
+   if (!wrote)
+      return;
+
+   __sync_synchronize();
+   if (util_has_cache_ops())
+      util_post_flush_fence();
    if (p_atomic_read(&cmd->pack_gen))
       p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
 }
@@ -382,26 +409,8 @@ hk_cmd_buffer_patch_opt_img_alias_sites(struct hk_cmd_buffer *cmd)
        !cmd->has_opt_img_alias_sites || !cmd->alias_sites.size)
       return;
 
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
-   bool wrote = false;
-   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
-      if (!(site->flags & HK_ALIAS_SITE_OPT_IMG))
-         continue;
-      __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
-      if (cached)
-         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
-      wrote = true;
-   }
-
-   if (wrote) {
-      __sync_synchronize();
-      if (util_has_cache_ops())
-         util_post_flush_fence();
-   }
+   hk_cmd_buffer_write_alias_sites(cmd, HK_ALIAS_SITE_OPT_IMG);
    p_atomic_set(&cmd->opt_img_alias_patched, 1);
-   if (wrote && p_atomic_read(&cmd->pack_gen))
-      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
 }
 
 /* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (SetEvent2 and G18G CDM
@@ -415,26 +424,24 @@ hk_cmd_buffer_patch_ro_shadow_sites(struct hk_cmd_buffer *cmd)
        !cmd->has_ro_shadow_sites || !cmd->alias_sites.size)
       return;
 
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
-   bool wrote = false;
-   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
-      if (!(site->flags & HK_ALIAS_SITE_RO_SHADOW))
-         continue;
-      __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
-      if (cached)
-         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
-      wrote = true;
-   }
-
-   if (wrote) {
-      __sync_synchronize();
-      if (util_has_cache_ops())
-         util_post_flush_fence();
-   }
+   hk_cmd_buffer_write_alias_sites(cmd, HK_ALIAS_SITE_RO_SHADOW);
    p_atomic_set(&cmd->ro_shadow_patched, 1);
-   if (wrote && p_atomic_read(&cmd->pack_gen))
-      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+}
+
+/* Writes the HK_ALIAS_SITE_SPARSE_DIRECT patch sites that carry any of flags
+ * (hk_cdm_sparse_direct_sites()), leaving the dependencies away from writes to
+ * optimal sparse images untouched and keeping cmd registered, as above. */
+static void
+hk_cmd_buffer_patch_sparse_direct_sites(struct hk_cmd_buffer *cmd,
+                                        uint32_t flags)
+{
+   const uint32_t patched = p_atomic_read(&cmd->sparse_direct_patched);
+   if (p_atomic_read(&cmd->alias_patched) ||
+       !(cmd->sparse_direct_sites & flags & ~patched))
+      return;
+
+   hk_cmd_buffer_write_alias_sites(cmd, flags);
+   p_atomic_set(&cmd->sparse_direct_patched, patched | flags);
 }
 
 void
@@ -503,6 +510,8 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
       if (cmd->has_opt_img_alias_sites &&
           p_atomic_read(&dev->opt_img_alias_live) != 0)
          hk_cmd_buffer_patch_opt_img_alias_sites(cmd);
+      hk_cmd_buffer_patch_sparse_direct_sites(cmd,
+                                              hk_cdm_sparse_direct_sites(dev));
       list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
       p_atomic_set(&cmd->alias_registered, 1);
    }
@@ -530,8 +539,11 @@ hk_cmd_buffer_reset_alias_sites(struct hk_cmd_buffer *cmd)
    p_atomic_set(&cmd->alias_patched, 0);
    p_atomic_set(&cmd->ro_shadow_patched, 0);
    p_atomic_set(&cmd->opt_img_alias_patched, 0);
+   p_atomic_set(&cmd->sparse_direct_patched, 0);
    cmd->has_ro_shadow_sites = false;
    cmd->has_opt_img_alias_sites = false;
+   cmd->sparse_direct_sites = 0;
+   cmd->alias_sites_dropped = 0;
    cmd->linear_img_deferred_ro_tex = false;
 }
 
@@ -647,6 +659,41 @@ hk_device_opt_img_alias_began(struct hk_device *dev)
    }
 }
 
+unsigned
+hk_device_patch_sparse_direct_sites(struct hk_device *dev)
+{
+   unsigned patched = 0;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   const uint32_t flags = hk_cdm_sparse_direct_sites(dev);
+   if (flags && !list_is_empty(&dev->host_alias.cmd_buffers)) {
+      u_rwlock_wrlock(&dev->host_alias.patch_lock);
+      list_for_each_entry(struct hk_cmd_buffer, cmd,
+                          &dev->host_alias.cmd_buffers, alias_link) {
+         if (p_atomic_read(&cmd->alias_patched) ||
+             !(cmd->sparse_direct_sites & flags &
+               ~p_atomic_read(&cmd->sparse_direct_patched)))
+            continue;
+         hk_cmd_buffer_patch_sparse_direct_sites(cmd, flags);
+         patched++;
+      }
+      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+   }
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+   return patched;
+}
+
+void
+hk_device_sparse_direct_began(struct hk_device *dev)
+{
+   const unsigned patched = hk_device_patch_sparse_direct_sites(dev);
+   if (dev->host_alias.trace) {
+      fprintf(stderr,
+              "M5_HOST_ALIAS sparse-direct-began rw=%u ro=%u patched=%u\n",
+              p_atomic_read(&dev->sparse_rw_img_direct_live),
+              p_atomic_read(&dev->sparse_ro_img_direct_live), patched);
+   }
+}
+
 void
 hk_device_alias_began(struct hk_device *dev, enum hk_alias_cause cause)
 {
@@ -751,6 +798,29 @@ hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
       if (cmd->has_opt_img_alias_sites)
          hk_cmd_buffer_patch_opt_img_alias_sites(cmd);
    }
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
+void
+hk_submit_patch_sparse_direct_sites(struct hk_device *dev,
+                                    struct vk_command_buffer *const *cmds,
+                                    unsigned count)
+{
+   const uint32_t flags = hk_cdm_sparse_direct_sites(dev);
+   bool unpatched = false;
+   for (unsigned i = 0; i < count && !unpatched; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      unpatched = (cmd->sparse_direct_sites & flags &
+                   ~p_atomic_read(&cmd->sparse_direct_patched)) != 0 &&
+                  !p_atomic_read(&cmd->alias_patched);
+   }
+   if (!unpatched)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i)
+      hk_cmd_buffer_patch_sparse_direct_sites((struct hk_cmd_buffer *)cmds[i],
+                                              flags);
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
 
@@ -3792,6 +3862,11 @@ hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
    if (!dev->host_alias.dynamic)
       return false;
 
+   /* What a store of the render wrote through one resource must not replace
+    * what the other one gets later (hk_cdm_sparse_direct_sites()). */
+   if (hk_cdm_sparse_direct_active(dev))
+      return true;
+
    /* If no explicit write class was recorded (e.g. callers setting
     * HK_RENDER_STORES_PENDING directly), fail closed to both classes. */
    const uint8_t cls =
@@ -4105,7 +4180,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
                     cs->current != cs->memory_flush_end) {
             hk_cdm_note_alias_site_flags(
                cmd, cs,
-               cs->may_write_ro_shadow_buf ? HK_ALIAS_SITE_RO_SHADOW : 0);
+               HK_ALIAS_SITE_SPARSE_DIRECT |
+                  (cs->may_write_ro_shadow_buf ? HK_ALIAS_SITE_RO_SHADOW : 0));
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
@@ -18768,6 +18844,7 @@ hk_g18_emit_indirect_launch(
    const bool flush_mem =
       hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
       sparse_xfer_dst || hk_cdm_opt_img_alias_active(dev) ||
+      hk_cdm_sparse_direct_sites(dev) != 0 ||
       (dev->host_alias.dynamic &&
        p_atomic_read(&dev->ro_shadow_writable_live) != 0);
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -18827,7 +18904,7 @@ hk_g18_emit_indirect_launch(
       if (!flush_mem && dev->host_alias.dynamic) {
          hk_cdm_note_alias_site_word(
             cmd, NULL, (uint32_t *)((uint8_t *)tmpl_mem.cpu + 40),
-            HK_ALIAS_SITE_RO_SHADOW);
+            HK_ALIAS_SITE_SPARSE_DIRECT | HK_ALIAS_SITE_RO_SHADOW);
       }
    }
    const uint64_t noop_gpu =
@@ -19092,7 +19169,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          cs->pending_dgc_prep_flush = false;
          cs->pending_indirect_vdm_flush = false;
          cs->pending_robust_index_flush = false;
-         cs->pending_opt_img_alias_flush = false;
+         hk_cs_clear_sparse_img_pending(cs);
          cs->pre_gfx_needs_end_flush = false;
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       }
@@ -19109,7 +19186,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          if (!flush_mem && dev->host_alias.dynamic) {
             hk_cdm_note_alias_site_word(
                cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
-               (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
+               HK_ALIAS_SITE_SPARSE_DIRECT |
+                  (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
                   (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
          }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];

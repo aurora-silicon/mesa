@@ -19733,6 +19733,28 @@ test_buffer_barrier_overlap_and_va_deferral(void)
         r_sp->sync.dep_ta[HK_SYNC_CDM].cut == c_sp &&
         !r_sp->sync.resolved.ta_split);
 
+      /* (f2) A buffer that any other resource may share contents with at a
+       * second address is not deferred. One whose heap also backs tiles of
+       * optimal sparse images is: no vertex, index or indirect buffer has the
+       * contents of such an image. */
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         struct hk_cmd_buffer *cb_al = timestamp_cmd(AGX_CHIP_G17S, true);
+         struct hk_device *dev_al = hk_cmd_buffer_device(cb_al);
+         dev_al->host_alias.dynamic = true;
+         p_atomic_set(&dev_al->alias_live, mode == 0);
+         p_atomic_set(&dev_al->sparse_rw_img_direct_live, mode == 1);
+         p_atomic_set(&dev_al->sparse_ro_img_direct_live, mode == 2);
+         add(cb_al, true);
+         hk_sync_pipeline_barrier_info(cb_al, &dep_a, true);
+         T(mode ? "buffer of a heap with sparse image tiles is deferred"
+                : "buffer with a second address is not deferred",
+           cb_al->sync.def_buf_barrier_count == (mode ? 1 : 0));
+         dev_al->host_alias.dynamic = false;
+         p_atomic_set(&dev_al->alias_live, 0);
+         p_atomic_set(&dev_al->sparse_rw_img_direct_live, 0);
+         p_atomic_set(&dev_al->sparse_ro_img_direct_live, 0);
+      }
+
       /* (g) End-of-CB fold propagates deferred buffer barrier cross-CB. */
       struct hk_cmd_buffer *cb_f1 = timestamp_cmd(AGX_CHIP_G17P, true);
       add(cb_f1, true);

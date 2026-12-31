@@ -4406,6 +4406,15 @@ struct hk_cs {
     * cannot mask an unflushed sparse optimal image write when
     * dev->opt_img_alias_live > 0. */
    bool pending_opt_img_alias_flush;
+   /* As pending_opt_img_alias_flush, for the HK_ALIAS_SITE_SPARSE_RW_DIRECT
+    * patch sites: the next dependency of the stream is the first record that
+    * can keep the lines of such a write from reaching memory after a later
+    * write to a direct resource on the same page. Any noted site takes the
+    * flag and clears it, whichever memory its dependency names. */
+   bool pending_sparse_direct_flush;
+   /* HK_ALIAS_SITE_SPARSE_DIRECT flags of the writes this stream recorded that
+    * may target a VK_IMAGE_TILING_OPTIMAL sparse image. Sticky. */
+   uint8_t sparse_direct_writes;
    /* AGX3 CDM: true while every unflushed transfer write in this CDM stream
     * came from a tracked global-store pure-buffer transfer
     * (xfer_global_store_recording && img_bloom_known && img_bloom == 0 &&
@@ -4582,6 +4591,12 @@ struct hk_cs {
    /* Patch sites recorded in this stream (hk_cmd_buffer::alias_sites),
     * which a merge moves with its bytes. */
    uint32_t alias_sites;
+   /* The newest dependency among them: the one-based index of its first site,
+    * 0 for none, how many sites it has, and hk_cmd_buffer::alias_sites_dropped
+    * when it was noted (hk_cs_flag_last_alias_site()). */
+   uint32_t last_alias_site;
+   uint32_t last_alias_count;
+   uint32_t last_alias_dropped;
 
    /* One-based index in cmd->lazy_twin_sites. Indices survive array growth
     * and let a CDM merge visit just the sites in the source stream. */
@@ -5960,6 +5975,11 @@ static inline void hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd,
                                                   const void *from_end,
                                                   uint8_t *to, size_t skip);
 
+/* Before b's launches are appended to a: what a's last dependency orders ahead
+ * of them, and what a goes on with (hk_cs_note_sparse_img_write()). */
+static inline void hk_cs_merge_sparse_direct(struct hk_cs *a,
+                                             const struct hk_cs *b);
+
 /* As hk_cmd_buffer_move_alias_sites(), for the AGX2 sparse patch sites. */
 void hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd,
                                      const void *from, const void *from_end,
@@ -6190,6 +6210,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    hk_cs_invalidate_compute_pair(a);
    assert(!a->timestamp.end.handle);
    a->m5_matrix_ops |= b->m5_matrix_ops;
+   hk_cs_merge_sparse_direct(a, b);
 
    const size_t b_size = (uint8_t *)b_current - (uint8_t *)b->start;
    const size_t remaining = (uint8_t *)a->end - (uint8_t *)a->current;
@@ -6292,6 +6313,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_opt_img_alias_flush =
          a->current != a->memory_flush_end &&
          (a->pending_opt_img_alias_flush || b->pending_opt_img_alias_flush);
+      a->pending_sparse_direct_flush =
+         a->current != a->memory_flush_end &&
+         (a->pending_sparse_direct_flush || b->pending_sparse_direct_flush);
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
@@ -6359,6 +6383,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_opt_img_alias_flush =
          a->current != a->memory_flush_end &&
          (a->pending_opt_img_alias_flush || b->pending_opt_img_alias_flush);
+      a->pending_sparse_direct_flush =
+         a->current != a->memory_flush_end &&
+         (a->pending_sparse_direct_flush || b->pending_sparse_direct_flush);
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
@@ -8149,13 +8176,21 @@ struct hk_cmd_buffer {
     * import may alias (hk_cdm_alias_scope()). alias_patched (atomic) once
     * they are; ro_shadow_patched (atomic) once HK_ALIAS_SITE_RO_SHADOW sites
     * are written; opt_img_alias_patched (atomic) once HK_ALIAS_SITE_OPT_IMG
-    * sites are written; alias_registered (atomic) while alias_link is in
+    * sites are written; sparse_direct_patched (atomic) has the
+    * HK_ALIAS_SITE_SPARSE_DIRECT flags whose sites are written;
+    * alias_registered (atomic) while alias_link is in
     * hk_device::host_alias.cmd_buffers. */
    struct util_dynarray alias_sites;
    uint32_t alias_patched;
    uint32_t ro_shadow_patched;
    uint32_t opt_img_alias_patched;
+   uint32_t sparse_direct_patched;
    uint32_t alias_registered;
+   /* How many sites hk_cmd_buffer_drop_alias_sites() took out of alias_sites,
+    * which moved the ones behind them to lower indices. */
+   uint32_t alias_sites_dropped;
+   /* HK_ALIAS_SITE_SPARSE_DIRECT flags that sites of alias_sites carry. */
+   uint32_t sparse_direct_sites;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_RO_SHADOW site. */
    bool has_ro_shadow_sites;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_OPT_IMG site. */
@@ -8334,7 +8369,42 @@ enum hk_alias_site_flag {
     * dev->opt_img_alias_live > 0 without forcing memory scope onto pure-SSBO
     * or non-sparse image barriers. */
    HK_ALIAS_SITE_OPT_IMG = BITFIELD_BIT(1),
+   /* The last boundary before, and the first one after, a CDM write that may
+    * target a VK_IMAGE_TILING_OPTIMAL sparse image sharing pages with a direct
+    * resource, and on G18G, whose other boundaries between commands do not
+    * reach every address, the end of a command's stream. Such a boundary keeps
+    * the dirty lines of one resource from replacing what was written later
+    * through the other: every write ahead of the image write lies ahead of the
+    * last boundary before it, or the application left the two unordered, and
+    * the image write itself lies ahead of the first boundary after it. RO_DIRECT
+    * marks transfers to sparse_ro_only images, RW_DIRECT any other write.
+    * Patched while hk_cdm_sparse_direct_sites() asks for them; boundaries
+    * between buffer writes, or between writes to images that are not sparse,
+    * keep their record. */
+   HK_ALIAS_SITE_SPARSE_RO_DIRECT = BITFIELD_BIT(2),
+   HK_ALIAS_SITE_SPARSE_RW_DIRECT = BITFIELD_BIT(3),
+   HK_ALIAS_SITE_SPARSE_DIRECT =
+      HK_ALIAS_SITE_SPARSE_RO_DIRECT | HK_ALIAS_SITE_SPARSE_RW_DIRECT,
 };
+
+/* The HK_ALIAS_SITE_SPARSE_DIRECT patch sites that need memory scope while
+ * optimal sparse images share pages with direct resources
+ * (hk_device::sparse_rw_img_direct_live, sparse_ro_img_direct_live), 0 for
+ * none. */
+static inline uint32_t
+hk_cdm_sparse_direct_sites(const struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic || !hk_va_tagged_caches(dev->dev.chip))
+      return 0;
+
+   /* An image that shaders may write is written by transfers as well, also in
+    * command buffers recorded while it was still read-only. */
+   if (p_atomic_read(&dev->sparse_rw_img_direct_live))
+      return HK_ALIAS_SITE_SPARSE_DIRECT;
+   return p_atomic_read(&dev->sparse_ro_img_direct_live)
+             ? HK_ALIAS_SITE_SPARSE_RO_DIRECT
+             : 0;
+}
 
 struct hk_alias_site {
    uint32_t *word;
@@ -8381,6 +8451,67 @@ hk_cmd_buffer_drop_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
       sites[kept++] = sites[i];
    }
    cmd->alias_sites.size = kept * sizeof(*sites);
+   cmd->alias_sites_dropped += count - kept;
+}
+
+/* Adds flags to the sites of the newest dependency noted in cs. */
+static inline void
+hk_cs_flag_last_alias_site(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                           uint32_t flags)
+{
+   if (!cs->last_alias_site || !flags)
+      return;
+
+   /* Sites dropped since then moved it down by at most as many places. Cover
+    * all of those: a flag too many only strengthens a record. */
+   struct hk_alias_site *sites = cmd->alias_sites.data;
+   const uint32_t count =
+      util_dynarray_num_elements(&cmd->alias_sites, struct hk_alias_site);
+   const uint32_t first = cs->last_alias_site - 1;
+   const uint32_t moved = cmd->alias_sites_dropped - cs->last_alias_dropped;
+   const uint32_t end = MIN2(first + cs->last_alias_count, count);
+   for (uint32_t i = first - MIN2(first, moved); i < end; ++i)
+      sites[i].flags |= flags;
+   cmd->sparse_direct_sites |= flags & HK_ALIAS_SITE_SPARSE_DIRECT;
+}
+
+/* A launch of cs may write a VK_IMAGE_TILING_OPTIMAL sparse image, which may
+ * share pages with a direct resource: flags is HK_ALIAS_SITE_SPARSE_RO_DIRECT
+ * for a transfer to a sparse_ro_only image and HK_ALIAS_SITE_SPARSE_RW_DIRECT
+ * for any other write. Called no later than the next dependency is noted, so
+ * the newest one is still that ahead of the launch. */
+static inline void
+hk_cs_note_sparse_img_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            uint32_t flags)
+{
+   cs->pending_sparse_direct_flush = true;
+   cs->sparse_direct_writes |= flags;
+   hk_cs_flag_last_alias_site(cmd, cs, flags);
+}
+
+static inline void
+hk_cs_merge_sparse_direct(struct hk_cs *a, const struct hk_cs *b)
+{
+   /* Submit packing gives every site it copies memory scope. */
+   if (a->cmd != b->cmd)
+      return;
+
+   hk_cs_flag_last_alias_site(a->cmd, a, b->sparse_direct_writes);
+   a->sparse_direct_writes |= b->sparse_direct_writes;
+   if (b->last_alias_site) {
+      a->last_alias_site = b->last_alias_site;
+      a->last_alias_count = b->last_alias_count;
+      a->last_alias_dropped = b->last_alias_dropped;
+   }
+}
+
+/* A flush with memory scope was recorded: what the stream wrote before it is
+ * visible at every address. */
+static inline void
+hk_cs_clear_sparse_img_pending(struct hk_cs *cs)
+{
+   cs->pending_opt_img_alias_flush = false;
+   cs->pending_sparse_direct_flush = false;
 }
 
 /* A patch site: the stream word of an AGX2 barrier record emitted with the
@@ -8560,8 +8691,10 @@ hk_cdm_note_image_write_bloom(struct hk_cmd_buffer *cmd,
                               bool writes_texel_buffers, uint64_t write_bloom)
 {
    if (cs && (writes_texel_buffers || write_bloom == 0 ||
-              write_bloom == UINT64_MAX))
+              write_bloom == UINT64_MAX)) {
       cs->pending_opt_img_alias_flush = true;
+      hk_cs_note_sparse_img_write(cmd, cs, HK_ALIAS_SITE_SPARSE_RW_DIRECT);
+   }
    if (cs != cmd->current_cs.cs)
       return;
    if (!cmd->state.cs.cdm_stream_has_images) {
@@ -8600,7 +8733,7 @@ hk_cdm_meta_blocks_image_defer(const struct hk_cmd_buffer *cmd)
  * semantics when an earlier transfer in the same stream was not a tracked
  * pure-buffer global-store transfer. */
 static inline void
-hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+hk_cs_note_xfer_write_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    const bool had_unflushed_xfer = cs->has_unflushed_xfer_write;
    const bool xfer_img_write = !cmd->sync.xfer_dst.img_bloom_known ||
@@ -8610,6 +8743,10 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cmd->sync.xfer_dst.sparse_unmapped_dst &&
        !cmd->state.imm_write_recording)
       cs->has_unflushed_sparse_xfer_dst = true;
+   if (cmd->state.sparse_ro_xfer_write)
+      hk_cs_note_sparse_img_write(cmd, cs, HK_ALIAS_SITE_SPARSE_RO_DIRECT);
+   else if (xfer_img_write)
+      hk_cs_note_sparse_img_write(cmd, cs, HK_ALIAS_SITE_SPARSE_RW_DIRECT);
    if (xfer_img_write) {
       cs->has_unflushed_xfer_image_write = true;
       cs->has_unflushed_xfer_buffer_only = false;
@@ -14176,7 +14313,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
       cs->memory_flush_end = cs->current;
       cs->pending_indirect_geom_flush = false;
       cs->pending_indirect_geom_word = NULL;
-      cs->pending_opt_img_alias_flush = false;
+      hk_cs_clear_sparse_img_pending(cs);
       cs->may_write_ro_shadow_buf = false;
    }
    if (cs == cmd->current_cs.cs) {

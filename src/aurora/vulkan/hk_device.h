@@ -283,6 +283,23 @@ struct hk_device {
     * barriers off device-wide alias_live while scoping FLUSH_MEMORY and
     * HK_ALIAS_SITE_OPT_IMG patches to optimal-image-writing streams. */
    uint32_t opt_img_alias_live;
+   /* With host_alias.dynamic: whether a page bound to an
+    * VK_IMAGE_TILING_OPTIMAL single-VA sparse image is also bound to a direct
+    * (non-sparse) buffer or image. Atomic. The memory of a heap that a buffer
+    * covers from end to end and that also backs sparse image tiles is the
+    * common case. sparse_rw_img_direct_live counts pages some sparse image may
+    * write from a shader or as an attachment, sparse_ro_img_direct_live pages
+    * whose sparse images are all sparse_ro_only, which only transfers write.
+    *
+    * An optimal sparse image and a direct resource never interpret the memory
+    * consistently, so no read through one address may return what was written
+    * through the other: the first use after the other resource's write
+    * overwrites. All that is left to order is a write after a write, whose
+    * dirty lines must not reach memory last. The records next to a write that
+    * may target such an image do that (HK_ALIAS_SITE_SPARSE_DIRECT), and
+    * every other dependency stays without memory scope. */
+   uint32_t sparse_rw_img_direct_live;
+   uint32_t sparse_ro_img_direct_live;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -1149,13 +1166,26 @@ hk_cdm_alias_scope(const struct hk_device *dev)
 /* Whether live writable aliasing restricted to VK_IMAGE_TILING_OPTIMAL
  * single-VA sparse images is active on a VA-tagged cache chip. When true with
  * hk_cdm_alias_scope(dev) == false, no VkBuffer, linear image, or non-sparse
- * image can share a physical page at a second GPU VA; only streams that may
- * write optimal sparse images need memory-scoped flushes. */
+ * image can share a physical page at a second GPU VA with consistent contents
+ * (hk_cdm_sparse_direct_sites() covers a page that one merely overwrites);
+ * only streams that may write optimal sparse images need memory-scoped
+ * flushes. */
 static inline bool
 hk_cdm_opt_img_alias_active(const struct hk_device *dev)
 {
    return hk_va_tagged_caches(dev->dev.chip) && dev->host_alias.dynamic &&
           p_atomic_read(&dev->opt_img_alias_live) != 0;
+}
+
+/* Whether any optimal sparse image shares a page with a direct resource. For
+ * decisions about the order of writes that compare addresses, which no patch
+ * site revises. */
+static inline bool
+hk_cdm_sparse_direct_active(const struct hk_device *dev)
+{
+   return dev->host_alias.dynamic &&
+          (p_atomic_read(&dev->sparse_rw_img_direct_live) |
+           p_atomic_read(&dev->sparse_ro_img_direct_live)) != 0;
 }
 
 /* On AGX2 (M1/M2), CDM barrier records upgrade to the full word (0xfffff)
@@ -1297,6 +1327,13 @@ void hk_device_ro_shadow_began(struct hk_device *dev);
  * leaving pure-SSBO / buffer compute streams untouched. */
 unsigned hk_device_patch_opt_img_alias_sites(struct hk_device *dev);
 void hk_device_opt_img_alias_began(struct hk_device *dev);
+
+/* Writes only the HK_ALIAS_SITE_SPARSE_DIRECT patch sites that
+ * hk_cdm_sparse_direct_sites() asks for, of live executable command buffers,
+ * when an optimal sparse image begins to share a page with a direct
+ * resource. */
+unsigned hk_device_patch_sparse_direct_sites(struct hk_device *dev);
+void hk_device_sparse_direct_began(struct hk_device *dev);
 
 static inline bool
 hk_device_ro_shadow_add(struct hk_device *dev)
@@ -1464,6 +1501,9 @@ void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
                                      struct vk_command_buffer *const *cmds,
                                      unsigned count);
 void hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
+                                         struct vk_command_buffer *const *cmds,
+                                         unsigned count);
+void hk_submit_patch_sparse_direct_sites(struct hk_device *dev,
                                          struct vk_command_buffer *const *cmds,
                                          unsigned count);
 
