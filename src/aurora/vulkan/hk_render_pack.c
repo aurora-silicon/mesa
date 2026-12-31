@@ -490,8 +490,15 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
       return "elided attachments";
    if (a->area_x1 != b->area_x1 || a->area_y1 != b->area_y1)
       return "render area";
-   /* The render command sets the sample positions once. */
-   if (a->has_sample_locations != b->has_sample_locations ||
+   /* The render command sets the sample positions once. A kept clear-only
+    * first stream has no draws and carries neutral default sample positions
+    * without committing has_sample_locations; allow continuing into a drawn
+    * stream that uses those same default sample positions. */
+   const bool a_empty_clear =
+      a->stats.cmds == 0 && a->cr.process_empty_tiles &&
+      !a->has_sample_locations;
+   if ((!a_empty_clear &&
+        a->has_sample_locations != b->has_sample_locations) ||
        a->ppp_multisamplectl != b->ppp_multisamplectl)
       return "sample locations";
    if (resolving) {
@@ -503,12 +510,14 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
                                      &b->fragment_attachments)) {
       return "attachment set";
    }
-   /* When eot_changes is set or either stream carries alternate value-start
+   /* When eot_changes is set, either stream carries alternate value-start
     * background programs (which may raise tile_resources.primary_bytes /
-    * secondary_bytes on M5), hk_render_pack_add_ex() takes the maximum of
-    * primary_bytes and secondary_bytes across members; require only the fixed
-    * tilebuffer layout dimensions to match. */
-   if (eot_changes || a->cclear != NULL || b->cclear != NULL) {
+    * secondary_bytes on M5), or `a` is an empty clear-only head whose clear
+    * background shader has different register/secondary counts than `b`'s load
+    * shader, hk_render_pack_add_ex() takes the maximum of primary_bytes and
+    * secondary_bytes across members; require only the fixed tilebuffer layout
+    * dimensions to match. */
+   if (eot_changes || a->cclear != NULL || b->cclear != NULL || a_empty_clear) {
       if (a->tile_resources.stage != b->tile_resources.stage ||
           a->tile_resources.imageblock_bytes !=
              b->tile_resources.imageblock_bytes ||
@@ -1304,7 +1313,10 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
    if (cmd->sync.has_gpu_query_reset)
       return "query reset";
 
-   if (!cs->stats.cmds)
+   const bool empty_clear_first =
+      first && !pre && !post && cs->cr.process_empty_tiles &&
+      !cs->bg_clear_rect;
+   if (!cs->stats.cmds && !empty_clear_first)
       return "no draws";
    const bool pass_begins_ok =
       cs->g17p_pass_begins ||
@@ -1466,9 +1478,9 @@ hk_render_pack_member(const struct hk_cmd_buffer *cmd)
 static const char *
 hk_render_pack_vdm_stream_refusal(const struct hk_cmd_buffer *cmd,
                                   const struct hk_cs *cs, bool check_head,
-                                  bool check_tail)
+                                  bool check_tail, bool allow_empty_clear)
 {
-   if (!cs->stats.cmds)
+   if (!cs->stats.cmds && !allow_empty_clear)
       return "no draws";
    if (!cs->sync.kind)
       return "no sync kind";
@@ -1658,8 +1670,9 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
          if (!hk_render_pack_cut_has_kind(post->sync.dep_cdm_vdm_ta.cut))
             return "post in-buffer dependency";
       }
-      const char *why =
-         hk_render_pack_vdm_stream_refusal(cmd, cs, true, true);
+      const char *why = hk_render_pack_vdm_stream_refusal(
+         cmd, cs, true, true,
+         !post && cs->cr.process_empty_tiles && !cs->bg_clear_rect);
       if (why)
          return why;
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -1737,7 +1750,7 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
             return "pre in-buffer dependency";
       }
       const char *why =
-         hk_render_pack_vdm_stream_refusal(cmd, cs, true, true);
+         hk_render_pack_vdm_stream_refusal(cmd, cs, true, true, false);
       if (why)
          return why;
       if (cs->sync.dep[HK_SYNC_VDM].cut || cs->sync.dep_ta[HK_SYNC_VDM].cut)
@@ -2949,6 +2962,7 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->scratch.fs.preamble |= item->scratch.fs.preamble;
    if (cs->cr.dbias_is_int == U_TRISTATE_UNSET)
       cs->cr.dbias_is_int = item->cr.dbias_is_int;
+   cs->has_sample_locations |= item->has_sample_locations;
    cs->cr.process_empty_tiles |= item->cr.process_empty_tiles;
    cs->cr.split_empty_tiles |= item->cr.split_empty_tiles;
    cs->tile_resources.primary_bytes =

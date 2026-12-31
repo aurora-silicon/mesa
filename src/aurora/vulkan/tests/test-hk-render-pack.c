@@ -7134,6 +7134,86 @@ test_suffix_scoped_member_tail_sync(void)
    }
 }
 
+static void
+test_empty_clear_tail_pack(void)
+{
+   /* Whole-CB kept clear-only pass (draws == 0, process_empty_tiles == true):
+    * admitted as tail/first member of a cross-CB pack run, refused as
+    * head/continuation member, refused when !process_empty_tiles or
+    * bg_clear_rect is set. */
+   struct hk_cmd_buffer *a = split(10);
+   struct hk_cmd_buffer *b = split(20);
+   struct hk_cs *as = first_cs(a);
+   struct hk_cs *bs = first_cs(b);
+
+   as->stats.cmds = 0;
+   as->cr.process_empty_tiles = true;
+   as->has_sample_locations = false;
+   as->ppp_multisamplectl = bs->ppp_multisamplectl;
+   as->tile_resources.primary_bytes = 16;
+   bs->has_sample_locations = true;
+   bs->tile_resources.primary_bytes = 32;
+
+   T("empty clear tail: accepted as tail edge",
+     hk_render_pack_edge_refusal(a, true) == NULL);
+   T("empty clear tail: refused as head edge",
+     !strcmp(hk_render_pack_edge_refusal(a, false) ?: "", "no draws"));
+   T("empty clear tail: refused as non-first member",
+     !strcmp(hk_render_pack_member_refusal(a) ?: "", "no draws"));
+   T("empty clear tail: boundary packs with drawn continuation",
+     boundary(a, b) == NULL);
+
+   bs->ppp_multisamplectl ^= UINT64_C(0x1111);
+   T("empty clear tail: custom sample locations on B refuses",
+     !strcmp(boundary(a, b) ?: "", "sample locations"));
+   bs->ppp_multisamplectl = as->ppp_multisamplectl;
+
+   as->bg_clear_rect = true;
+   T("empty clear tail: bg_clear_rect refused as tail edge",
+     !strcmp(hk_render_pack_edge_refusal(a, true) ?: "", "no draws"));
+   as->bg_clear_rect = false;
+
+   as->cr.process_empty_tiles = false;
+   T("empty clear tail: !process_empty_tiles refused as tail edge",
+     !strcmp(hk_render_pack_edge_refusal(a, true) ?: "", "no draws"));
+   as->cr.process_empty_tiles = true;
+
+   /* Multi-stream CB ending with a kept clear-only VDM: accepted on tail edge
+    * and refused on head edge. */
+   struct hk_cmd_buffer *m = split(30);
+   struct hk_cs *c0 = add_stream(m, true);
+   list_del(&c0->node);
+   list_add(&c0->node, &m->control_streams);
+   c0->stats.cmds = 1;
+   c0->sync.kind = HK_SYNC_COMPUTE;
+   struct hk_cs *m_tail = list_last_entry(&m->control_streams, struct hk_cs, node);
+   m_tail->stats.cmds = 0;
+   m_tail->cr.process_empty_tiles = true;
+   m_tail->has_sample_locations = false;
+   T("empty clear tail: multi-stream tail VDM accepted on tail edge",
+     hk_render_pack_edge_refusal(m, true) == NULL);
+   T("empty clear tail: multi-stream tail VDM refused on head edge",
+     hk_render_pack_edge_refusal(m, false) != NULL);
+
+   /* Packet build propagates process_empty_tiles, has_sample_locations, draws,
+    * and max tile_resources.primary_bytes. */
+   struct hk_cmd_buffer *pkt = new_cmd();
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   util_dynarray_init(&pcs->render_resources, NULL);
+   struct hk_cmd_buffer *pair[2] = {a, b};
+   hk_render_pack_init(pkt, pcs, pair, 2);
+   uint16_t prec = 0;
+   T("empty clear tail: packet add succeeds and preserves state",
+     hk_render_pack_add(pkt, pcs, a, as, true, false, &prec) &&
+        hk_render_pack_add(pkt, pcs, b, bs, false, true, &prec) &&
+        pcs->stats.cmds == bs->stats.cmds &&
+        pcs->cr.process_empty_tiles &&
+        pcs->has_sample_locations &&
+        pcs->tile_resources.primary_bytes == 32);
+   util_dynarray_fini(&pcs->render_resources);
+   util_dynarray_fini(&pkt->sync_pass_records);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -7214,6 +7294,7 @@ main(int argc, char **argv)
       test_slice_remaps_fallback_pointers();
       test_packed_vtx_img_dims_narrowing();
       test_suffix_scoped_member_tail_sync();
+      test_empty_clear_tail_pack();
    }
 
    ralloc_free(test_context);

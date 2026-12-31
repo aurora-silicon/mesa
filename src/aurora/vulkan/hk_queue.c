@@ -18948,6 +18948,11 @@ hk_render_pack_table_plan_member(const struct hk_device *dev,
       return true;
 
    if (!*merge_io) {
+      if ((*base_cs_io)->stats.cmds == 0) {
+         *base_cs_io = bs;
+         *bytes_io = arr->size;
+         return true;
+      }
       const struct util_dynarray *longer = NULL;
       if (hk_render_pack_array_prefix(base_arr, arr, &longer)) {
          if (longer == arr) {
@@ -20098,7 +20103,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             item = list_first_entry(&source->control_streams, struct hk_cs, node);
          if (run->merge_scissor || run->merge_zbias) {
             uint16_t sc_off = 0, db_off = 0;
-            if (run->merge_scissor && item->scissor.size > 0) {
+            if (run->merge_scissor && item->stats.cmds > 0 &&
+                item->scissor.size > 0) {
                const struct util_dynarray *base = &run->scissor->scissor;
                const bool is_prefix =
                   item->scissor.size <= base->size &&
@@ -20110,7 +20116,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   run_sc_cur += item->scissor.size;
                }
             }
-            if (run->merge_zbias && item->depth_bias.size > 0) {
+            if (run->merge_zbias && item->stats.cmds > 0 &&
+                item->depth_bias.size > 0) {
                const struct util_dynarray *base = &run->zbias->depth_bias;
                const bool is_prefix =
                   item->depth_bias.size <= base->size &&

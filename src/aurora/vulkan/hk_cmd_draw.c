@@ -7269,16 +7269,20 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                                            samples,
                                            render->tilebuffer.sample_size_B);
 
-   /* The instance is one ordinary render stream with draws (or, for intra-CB
-    * pass merge, a kept clear-only render stream with process_empty_tiles),
-    * with no pre/post-graphics streams or heap use. A TOP_OF_PIPE start
-    * timestamp on the first instance stays at the vertex start of the merged
-    * intra-CB render stream (still refused for cross-CB render packing); an
-    * end timestamp stays on the merged stream and latches when the merged
-    * pass finishes, which still satisfies Vulkan's after-all-prior-commands
-    * rule. */
+   /* The instance is one ordinary render stream with draws (or a kept
+    * clear-only render stream with process_empty_tiles; cross-CB render
+    * packing also requires whole-target clears without auxiliary streams or
+    * heap use), with no pre/post-graphics streams or heap use for intra-CB
+    * continuation. A TOP_OF_PIPE start timestamp on the first instance stays
+    * at the vertex start of the merged intra-CB render stream (still refused
+    * for cross-CB render packing); an end timestamp stays on the merged stream
+    * and latches when the merged pass finishes, which still satisfies Vulkan's
+    * after-all-prior-commands rule. */
    const bool empty_clear_pass =
-      !allow_pregfx_heap && cs->stats.cmds == 0 && cs->cr.process_empty_tiles;
+      cs->stats.cmds == 0 && cs->cr.process_empty_tiles &&
+      (!allow_pregfx_heap ||
+       (!cs->bg_clear_rect && !cmd->current_cs.pre_gfx &&
+        !cmd->current_cs.post_gfx && !cmd->uses_heap));
    const char *why = !hk_pass_merge_supported(dev->dev.chip) ? "chip"
                      : cmd->in_meta                          ? "meta"
                      : (cs->stats.cmds == 0 && !empty_clear_pass)
@@ -7372,17 +7376,19 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd,
                           VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
                           VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access,
                           bool buffer, bool transition,
-                          const struct vk_image *image)
+                          const struct vk_image *image, bool undef_layout)
 {
    struct hk_pass_merge_candidate *m = &cmd->pass_merge;
    if (!m->valid)
       return;
 
    /* hk performs no work for a layout transition: of an image that is not an
-    * attachment of the candidate and cannot alias one, it only orders the
-    * image's accesses, as the barrier's scopes describe. A transition of an
-    * attachment, or an ownership transfer, changes what the continued
-    * instance would load. */
+    * attachment of the candidate and cannot alias one (or a non-UNDEFINED
+    * layout transition of a non-attachment sparse image on a single-sampled
+    * pass, which preserves memory and still marks external attachment
+    * availability), it only orders the image's accesses, as the barrier's
+    * scopes describe. A transition of an attachment, or an ownership transfer,
+    * changes what the continued instance would load. */
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    const bool orig_transition = transition;
    const bool external_image =
@@ -7393,7 +7399,12 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd,
       !hk_m5_image_is_attachment(&m->render, image) &&
       !hk_m5_image_aliases_attachment(&m->render, image);
    const bool unrelated_local_image = unrelated_image && !external_image;
-   if (transition && unrelated_image)
+   const bool sparse_non_undef_transition =
+      image && hk_pass_merge_layout_proof_supported(chip) &&
+      m->render.tilebuffer.nr_samples == 1 && !undef_layout &&
+      (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0 &&
+      !hk_m5_image_is_attachment(&m->render, image);
+   if (transition && (unrelated_image || sparse_non_undef_transition))
       transition = false;
    if (m->render.tilebuffer.nr_samples > 1 && transition) {
       m->valid = false;
@@ -7533,14 +7544,14 @@ hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
       hk_m5_pass_merge_classify(cmd, &before, "memory", b->srcStageMask,
                                 b->srcAccessMask, b->dstStageMask,
-                                b->dstAccessMask, false, false, NULL);
+                                b->dstAccessMask, false, false, NULL, false);
    }
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
       hk_m5_pass_merge_classify(
          cmd, &before, "buffer", b->srcStageMask, b->srcAccessMask,
          b->dstStageMask, b->dstAccessMask, true,
-         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex, NULL);
+         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex, NULL, false);
    }
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
@@ -7550,7 +7561,8 @@ hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
          b->dstStageMask, b->dstAccessMask, false,
          b->oldLayout != b->newLayout ||
             b->srcQueueFamilyIndex != b->dstQueueFamilyIndex,
-         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ? NULL : image);
+         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ? NULL : image,
+         b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
       hk_m5_pass_merge_note_image_layout(&cmd->pass_merge, b, image);
    }
 }
@@ -11336,10 +11348,14 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
       const bool transfer = b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
       const bool transition = b->oldLayout != b->newLayout || transfer;
       const bool alias_bit = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+      const bool sparse_bit =
+         (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
       const bool undef_alias = alias_bit && b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED;
+      const bool undef_sparse =
+         sparse_bit && b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED;
       const bool transparent =
          transition && !transfer && hk_pass_merge_layout_proof_supported(chip) &&
-         !(image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+         !undef_sparse &&
          (!undef_alias || !pass || !hk_render_pack_aliases_va(pass, image));
       const bool external_img =
          hk_image_va_unknown_or_external(container_of(image, struct hk_image, vk));
@@ -14537,13 +14553,16 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    susp->valid = false;
    const char *refusal = cs ? hk_m5_pass_merge_refusal(cmd, cs) : "no stream";
    bool continuable = !refusal;
+   const bool rpack_empty_clear =
+      cs && cs->stats.cmds == 0 && cs->cr.process_empty_tiles &&
+      !cs->bg_clear_rect && !had_aux_cs && !cmd->uses_heap;
    const char *rpack_refusal =
-      !cs                            ? "no stream"
-      : cmd->state.oq_pending_render ? "occlusion query"
-      : cs->stats.cmds == 0          ? "no draws"
-      : cs->timestamp.start.handle   ? "start timestamp"
-      : continuable                  ? NULL
-                                     : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
+      !cs                                           ? "no stream"
+      : cmd->state.oq_pending_render                ? "occlusion query"
+      : (cs->stats.cmds == 0 && !rpack_empty_clear) ? "no draws"
+      : cs->timestamp.start.handle                  ? "start timestamp"
+      : continuable                                 ? NULL
+                                                    : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
    const bool suspend_resumable =
       hk_pass_merge_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
       (render->flags & VK_RENDERING_SUSPENDING_BIT) && !cmd->in_meta && cs &&
@@ -15956,7 +15975,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       const bool rpack_cs_alive =
          cs_alive || hk_render_pack_tail_cs_alive(cmd, cs);
       const bool rpack_kept_deferred =
-         rpack_cs_alive && cs->stats.cmds > 0 &&
+         rpack_cs_alive &&
+         (cs->stats.cmds > 0 || (rpack_empty_clear && cs_owns_deferred)) &&
          hk_deferred_clears_all_kept_vdms(cmd);
       /* The render state is cleared by now; the candidate kept a copy. */
       hk_render_pack_end(cmd, rpack_cs_alive ? cs : NULL, &merge->render,
