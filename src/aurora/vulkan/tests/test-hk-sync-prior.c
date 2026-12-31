@@ -24037,7 +24037,11 @@ test_pure_buf_xfer_and_vdm_narrowing(void)
         submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_VDM] == 1);
    }
 
-   /* 6. Leg A negative: transitive CDM -> VDM -> XFER WAW chain preserved. */
+   /* 6. Leg A transitive CDM -> VDM -> XFER chain:
+    *    (a) When ALL_GRAPHICS->TRANSFER inherits CDM 1 directly into XFER's
+    *        prior[CDM], XFER may narrow past VDM 1 while retaining prior[CDM]=1.
+    *    (b) When CDM 1 -> VDM 1 is not covered by XFER's own CDM wait
+    *        (att->cdm_wait > cdm_covered), XFER MUST fail closed and keep VDM 1. */
    {
       struct hk_queue *q = new_queue(true);
       struct hk_cmd_buffer *cb0 = timestamp_cmd(AGX_CHIP_G17S, true);
@@ -24047,10 +24051,53 @@ test_pure_buf_xfer_and_vdm_narrowing(void)
       add_tracked_vdm(cb0, 0x2000, 0x2100, 0x2000, 0x2100); /* VDM 1 waits on CDM 1 */
       T("Leg A transitive setup resolves", submit(q, cb0));
 
-      /* XFER waits ONLY on GFX (VDM 1), NOT on COMPUTE (CDM 1): must keep VDM 1! */
       struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
       cb1->vk.base.device = &dev->vk;
       hk_sync_pipeline_barrier_info(cb1, &dep_gfx_to_xfer, true);
+      struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x5000, 0x5080, true);
+      T("Leg A transitive: inherited CDM wait allows narrowing past VDM while keeping CDM",
+        submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+        x->sync.resolved.prior[HK_SYNC_CDM] == 1);
+   }
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb0);
+      add(cb0, true); /* CDM 1 */
+      const VkMemoryBarrier2 mb_comp_to_vert = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep_comp_to_vert = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_comp_to_vert,
+      };
+      hk_sync_pipeline_barrier_info(cb0, &dep_comp_to_vert, true);
+      struct hk_cs *v = add_tracked_vdm(cb0, 0x2000, 0x2100, 0x2000, 0x2100);
+      hk_sync_vertex_vb(cb0, v);
+      T("Leg A uncovered-cdm setup resolves", submit(q, cb0));
+
+      /* XFER waits ONLY on COLOR_ATTACHMENT_OUTPUT (VDM 1), NOT COMPUTE (CDM 1):
+       * att->cdm_wait (1) > cdm_covered (0) must preserve VDM 1 wait! */
+      const VkMemoryBarrier2 mb_color_to_xfer = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      };
+      const VkDependencyInfo dep_color_to_xfer = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_color_to_xfer,
+      };
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb1->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb1, &dep_color_to_xfer, true);
       struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x5000, 0x5080, true);
       T("Leg A negative: uncovered att->cdm_wait preserves transitive CDM->VDM->XFER wait",
         submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_VDM] == 1);
