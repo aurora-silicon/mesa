@@ -12977,7 +12977,8 @@ vdm_att_ring_finalize_buf_reads(struct hk_sync_queue *q, uint64_t ordinal,
          !cs->query_access && !cs->query_access_untracked &&
          !cs->query_access_ranges.size && !cs->g17p_timestamp_query &&
          !cs->has_host_flush;
-      undo_save_vdm_att(q, idx);
+      /* Slot was already pushed and undo-saved by vdm_att_ring_add() in
+       * loop 1 of this same submission; do not double-log undo_save_vdm_att(). */
       slot->cdm_wait = cdm_wait;
       slot->read_buf_count = 0;
       slot->buf_reads_valid = valid;
@@ -13001,8 +13002,6 @@ hk_sync_pure_buf_xfer(const struct hk_cs *cs, uint16_t kind)
           !hk_cs_uses_rt(cs) &&
           !cs->sync.xfer_buf_write_unsafe &&
           cs->sync.xfer_buf_write_count > 0 &&
-          !cs->sync.reads_images &&
-          !cs->sync.writes_images &&
           cs->sync.xfer_img_bloom == 0 &&
           !cs->sync.brl_transition &&
           !cs->sync.heap_reset_only &&

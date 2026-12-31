@@ -670,7 +670,7 @@ struct hk_sync_va_range {
 
 #define HK_SYNC_XFER_BUF_WRITES 4u
 #define HK_SYNC_VDM_BUF_READS 8u
-#define HK_SYNC_VTX_BUF_READS 32u
+#define HK_SYNC_VTX_BUF_READS 16u
 
 static inline bool
 hk_sync_va_ranges_add_exact(struct hk_sync_va_range *arr, uint8_t *count_ptr,

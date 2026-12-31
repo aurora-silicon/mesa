@@ -131,7 +131,7 @@ hk_pool_cs_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
  * of the one before it. */
 static char *arena;
 static size_t arena_used;
-#define ARENA_SIZE (64u << 20)
+#define ARENA_SIZE (128u << 20)
 
 static void *
 test_alloc(size_t size)
