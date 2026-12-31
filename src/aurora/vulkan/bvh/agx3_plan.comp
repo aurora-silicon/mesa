@@ -195,7 +195,7 @@ children(uint index)
  * t0 and t1: set when they are two triangles of one geometry and opacity
  * sharing an edge, which then make up one native record. */
 uint
-pair_flags(uint t0, uint t1)
+pair_flags(uint index, uint t0, uint t1)
 {
    if (t0 >= args.leaf_bound || t1 >= args.leaf_bound)
       return 0u;
@@ -206,9 +206,11 @@ pair_flags(uint t0, uint t1)
    uint flags = DEREF(a).geometry_id_and_flags;
    if (flags != DEREF(b).geometry_id_and_flags)
       return 0u;
+   uint tri_a = DEREF(a).triangle_id;
+   uint tri_b = DEREF(b).triangle_id;
    /* Spatial pre-splitting emits multiple IR leaves for the same triangle.
     * Never pair two references to the same primitive into a single quad. */
-   if (DEREF(a).triangle_id == DEREF(b).triangle_id)
+   if (tri_a == tri_b)
       return 0u;
    vec3 va[3], vb[3];
    for (uint v = 0; v < 3; ++v)
@@ -216,8 +218,34 @@ pair_flags(uint t0, uint t1)
          va[v][c] = DEREF(a).coords[v][c];
          vb[v][c] = DEREF(b).coords[v][c];
       }
-   if (hk_agx3_shared_edge(va, vb) == ~0u)
-      return 0u;
+   uint edges;
+   if (args.pair_geometries != 0ul) {
+      /* Updateable structures may move any vertex on refit, so pair only
+       * triangles that share an opposite-wound edge by vertex index within
+       * an indexed geometry (indices are immutable across UPDATE_KHR). Also
+       * require the matched edge coordinates to agree at build time so an
+       * inactive zeroed triangle is not paired with an active neighbour. */
+      uint geom_idx = flags & ~VK_GEOMETRY_OPAQUE;
+      hk_agx3_pair_geometry pg =
+         DEREF(INDEX(hk_agx3_pair_geometry, args.pair_geometries, geom_idx));
+      if (pg.index_format == VK_INDEX_TYPE_NONE_KHR || pg.indices == 0ul)
+         return 0u;
+      triangle_indices ia = load_indices(pg.indices, pg.index_format, tri_a);
+      triangle_indices ib = load_indices(pg.indices, pg.index_format, tri_b);
+      edges = hk_agx3_shared_edge_indices(ia, ib);
+      if (edges == ~0u)
+         return 0u;
+      uint ea = edges & 3u, eb = edges >> 2;
+      if (!all(equal(va[ea], vb[(eb + 1u) % 3u])) ||
+          !all(equal(va[(ea + 1u) % 3u], vb[eb])))
+         return 0u;
+   } else {
+      edges = hk_agx3_shared_edge(va, vb);
+      if (edges == ~0u)
+         return 0u;
+   }
+   DEREF(REF(vk_ir_box_node)(
+      OFFSET(args.intermediate_bvh, source_offset(index)))).bvh_offset = edges;
    return HK_AGX3_PLAN_PAIR |
           ((flags & VK_GEOMETRY_OPAQUE) != 0 ? HK_AGX3_PLAN_PAIR_OPAQUE : 0u);
 }
@@ -752,7 +780,7 @@ initialize_fused(uint tid)
       uint pf = 0u;
       if (id >= args.leaf_bound && id - args.leaf_bound < internal_count) {
          uvec2 pair = children(id);
-         pf = pair_flags(link_index(pair[0]), link_index(pair[1]));
+         pf = pair_flags(id, link_index(pair[0]), link_index(pair[1]));
       }
       if (pf != 0u) {
          lc = 1u;
@@ -1258,7 +1286,7 @@ make_links(uint index)
       return uvec2(HK_AGX3_LINK_BAD);
    uint flags = 0u;
 #ifdef HK_AGX3_PLAN_PAIRS
-   flags = pair_flags(c0, c1);
+   flags = pair_flags(index, c0, c1);
    if (flags != 0u)
       leaves = 1u;
 #endif

@@ -30,6 +30,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 
+#define VK_BATCH_LEAVES 1
 #include "hk_build_interface.h"
 #include "agx3_node.h"
 
@@ -385,59 +386,144 @@ load_vertex_direct(uint64_t addr)
 }
 #endif
 
-void
-decode_refit_triangle(vk_bvh_geometry_data geom, uint primitive_id,
-                      out vec3 v0, out vec3 v1, out vec3 v2)
+#if !defined(HK_AGX3_REFIT_DIRECT_FAST_F32) && !defined(HK_AGX3_REFIT_DIRECT_FAST_F16)
+uint
+load_single_index(VOID_REF indices, uint32_t index_format, uint32_t idx)
 {
+   if (index_format == VK_INDEX_TYPE_UINT16)
+      return uint(DEREF(INDEX(uint16_t, indices, uint64_t(idx))));
+   if (index_format == VK_INDEX_TYPE_UINT32)
+      return DEREF(INDEX(uint32_t, indices, uint64_t(idx)));
+   if (index_format == VK_INDEX_TYPE_UINT8_EXT)
+      return uint(DEREF(INDEX(uint8_t, indices, uint64_t(idx))));
+   return idx;
+}
+#endif
+
+void
+decode_refit_child(vk_bvh_geometry_data geom, uint prim0_local,
+                   bool paired, uint prim1_local, uint ea, uint eb,
+                   out vec3 v0, out vec3 v1, out vec3 v2, out vec3 v3,
+                   out uint out_prim0, out uint out_prim1)
+{
+   vec3 a0, a1, a2, b3;
 #if defined(HK_AGX3_REFIT_DIRECT_FAST_F32) || defined(HK_AGX3_REFIT_DIRECT_FAST_F16)
-   uvec3 indices = primitive_id * 3u + uvec3(0u, 1u, 2u);
+   uvec3 indices = prim0_local * 3u + uvec3(0u, 1u, 2u);
+   uint idx3 = paired ? prim1_local * 3u + ((eb + 2u) % 3u) : 0u;
    if (geom.index_format == VK_INDEX_TYPE_UINT16) {
       indices = uvec3(DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.x))),
                       DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.y))),
                       DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.z))));
+      if (paired)
+         idx3 = uint(DEREF(INDEX(uint16_t, geom.indices, uint64_t(idx3))));
    } else if (geom.index_format == VK_INDEX_TYPE_UINT32) {
       indices = uvec3(DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.x))),
                       DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.y))),
                       DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.z))));
+      if (paired)
+         idx3 = DEREF(INDEX(uint32_t, geom.indices, uint64_t(idx3)));
    }
    /* vk_fill_geometry_data folds firstVertex and primitiveOffset into
     * the vertex and index addresses for both paths. */
-   v0 = load_vertex_direct(geom.data + uint64_t(indices.x) * uint64_t(geom.stride));
-   v1 = load_vertex_direct(geom.data + uint64_t(indices.y) * uint64_t(geom.stride));
-   v2 = load_vertex_direct(geom.data + uint64_t(indices.z) * uint64_t(geom.stride));
-   if (any(isnan(v0)) || any(isnan(v1)) || any(isnan(v2))) {
-      v0 = vec3(0.0);
-      v1 = vec3(0.0);
-      v2 = vec3(0.0);
-   }
+   a0 = load_vertex_direct(geom.data + uint64_t(indices.x) * uint64_t(geom.stride));
+   a1 = load_vertex_direct(geom.data + uint64_t(indices.y) * uint64_t(geom.stride));
+   a2 = load_vertex_direct(geom.data + uint64_t(indices.z) * uint64_t(geom.stride));
+   b3 = paired ? load_vertex_direct(geom.data + uint64_t(idx3) * uint64_t(geom.stride))
+               : a2;
 #else
-   triangle_vertices vertices =
-      load_vertices(geom.data,
-                    load_indices(geom.indices, geom.index_format, primitive_id),
-                    geom.vertex_format, geom.stride);
+   triangle_indices tri_idx =
+      load_indices(geom.indices, geom.index_format, prim0_local);
+   uint idx3 = paired
+      ? load_single_index(geom.indices, geom.index_format,
+                          prim1_local * 3u + ((eb + 2u) % 3u))
+      : 0u;
+   vec4 v_raw[4];
+   [[dont_unroll]]
+   for (uint pass = 0u; pass < (paired ? 2u : 1u); ++pass) {
+      triangle_indices cur = pass == 0u
+         ? tri_idx
+         : triangle_indices(uint32_t[3](idx3, idx3, idx3));
+      triangle_vertices verts =
+         load_vertices(geom.data, cur, geom.vertex_format, geom.stride);
+      if (pass == 0u) {
+         v_raw[0] = verts.vertex[0];
+         v_raw[1] = verts.vertex[1];
+         v_raw[2] = verts.vertex[2];
+         v_raw[3] = verts.vertex[2];
+      } else {
+         v_raw[3] = verts.vertex[0];
+      }
+   }
    if (geom.transform != 0ul) {
       mat4 transform = mat4(1.0);
       for (uint col = 0u; col < 4u; ++col)
          for (uint row = 0u; row < 3u; ++row)
             transform[col][row] = DEREF(INDEX(float, geom.transform, col + row * 4u));
-      for (uint i = 0u; i < 3u; ++i)
-         vertices.vertex[i] = transform * vertices.vertex[i];
+      for (uint i = 0u; i < 4u; ++i)
+         v_raw[i] = transform * v_raw[i];
    }
-   bool inactive = any(isnan(vertices.vertex[0])) ||
-                   any(isnan(vertices.vertex[1])) ||
-                   any(isnan(vertices.vertex[2]));
-   v0 = inactive ? vec3(0.0) : vertices.vertex[0].xyz;
-   v1 = inactive ? vec3(0.0) : vertices.vertex[1].xyz;
-   v2 = inactive ? vec3(0.0) : vertices.vertex[2].xyz;
+   a0 = v_raw[0].xyz;
+   a1 = v_raw[1].xyz;
+   a2 = v_raw[2].xyz;
+   b3 = v_raw[3].xyz;
 #endif
+
+   if (!paired) {
+      bool inactive = any(isnan(a0)) || any(isnan(a1)) || any(isnan(a2));
+      v0 = inactive ? vec3(0.0) : a0;
+      v1 = inactive ? vec3(0.0) : a1;
+      v2 = inactive ? vec3(0.0) : a2;
+      v3 = v2;
+      out_prim0 = prim0_local;
+      out_prim1 = prim0_local;
+   } else {
+      vec3 a[3] = vec3[3](a0, a1, a2);
+      vec3 q0 = a[(ea + 2u) % 3u];
+      vec3 q1 = a[ea];
+      vec3 q2 = a[(ea + 1u) % 3u];
+      bool shared_nan = any(isnan(q1)) || any(isnan(q2));
+      bool a_inactive = shared_nan || any(isnan(q0));
+      bool b_inactive = shared_nan || any(isnan(b3));
+      if (!a_inactive && !b_inactive) {
+         v0 = q0;
+         v1 = q1;
+         v2 = q2;
+         v3 = b3;
+         out_prim0 = prim0_local | (((ea + 2u) % 3u) << 30);
+         out_prim1 = prim1_local | (eb << 30);
+      } else if (!a_inactive) {
+         v0 = q0;
+         v1 = q1;
+         v2 = q2;
+         v3 = q2;
+         out_prim0 = prim0_local | (((ea + 2u) % 3u) << 30);
+         out_prim1 = out_prim0;
+      } else if (!b_inactive) {
+         v0 = q2;
+         v1 = q1;
+         v2 = b3;
+         v3 = b3;
+         out_prim0 = prim1_local | (eb << 30);
+         out_prim1 = out_prim0;
+      } else {
+         v0 = vec3(0.0);
+         v1 = vec3(0.0);
+         v2 = vec3(0.0);
+         v3 = vec3(0.0);
+         out_prim0 = prim0_local;
+         out_prim1 = prim0_local;
+      }
+   }
 }
 
 void
 load_triangle_direct(REF(vk_bvh_geometry_data) geometries, uint geometry_count,
-                     vk_bvh_geometry_data single_geom, uint prim_id,
-                     out vec3 v0, out vec3 v1, out vec3 v2,
-                     out uint geometry_id, out uint primitive_id,
-                     out uint tri_type)
+                     vk_bvh_geometry_data single_geom,
+                     uint prim0_id, bool paired, uint prim1_id,
+                     uint ea, uint eb,
+                     out vec3 v0, out vec3 v1, out vec3 v2, out vec3 v3,
+                     out uint geometry_id, out uint primitive0,
+                     out uint primitive1, out uint tri_type)
 {
    vk_bvh_geometry_data geom;
    if (geometry_count == 1u) {
@@ -446,15 +532,17 @@ load_triangle_direct(REF(vk_bvh_geometry_data) geometries, uint geometry_count,
       uint glo = 0u, ghi = geometry_count;
       while (glo + 1u < ghi) {
          uint gmid = (glo + ghi) >> 1;
-         if (DEREF(RO_INDEX(vk_bvh_geometry_data, geometries, gmid)).first_id <= prim_id)
+         if (DEREF(RO_INDEX(vk_bvh_geometry_data, geometries, gmid)).first_id <= prim0_id)
             glo = gmid;
          else
             ghi = gmid;
       }
       geom = DEREF(RO_INDEX(vk_bvh_geometry_data, geometries, glo));
    }
-   primitive_id = prim_id - geom.first_id;
-   decode_refit_triangle(geom, primitive_id, v0, v1, v2);
+   uint prim0_local = prim0_id - geom.first_id;
+   uint prim1_local = paired ? prim1_id - geom.first_id : prim0_local;
+   decode_refit_child(geom, prim0_local, paired, prim1_local, ea, eb,
+                      v0, v1, v2, v3, primitive0, primitive1);
    geometry_id = geom.geometry_id & ~VK_GEOMETRY_OPAQUE;
    tri_type = (geom.geometry_id & VK_GEOMETRY_OPAQUE) != 0u ? 8u : 16u;
 }
@@ -556,30 +644,55 @@ main()
 
       bool mine = live && lane < count;
       vec3 my_lo = vec3(INFINITY), my_hi = vec3(-INFINITY);
-      vec3 my_vertices[3];
-      uint my_primitive = 0u, my_geometry_id = 0u, my_type = 0u;
+      vec3 my_vertices[4];
+      uint my_primitive = 0u, my_primitive1 = 0u, my_geometry_id = 0u, my_type = 0u;
 
       if (mine) {
-         uint prim_id = DEREF(RO_INDEX(uint32_t, offsets, record.first + lane)) /
-                        SIZEOF(vk_ir_triangle_node);
-         if (prim_id >= leaf_bound || geometry_count == 0u) {
+         uint pair_mask = (record.kind_count >> 8) & 0xffu;
+         bool paired = ((pair_mask >> lane) & 1u) != 0u;
+         uint idx0 = record.first + lane +
+                     bitCount(pair_mask & ((1u << lane) - 1u));
+         bool in_range = idx0 + (paired ? 1u : 0u) < active_leaves &&
+                         geometry_count != 0u;
+         uint prim0_id = 0u, prim1_id = 0u, ea = 0u, eb = 0u;
+         if (in_range) {
+            uint raw0 = DEREF(RO_INDEX(uint32_t, offsets, idx0));
+            prim0_id = (raw0 & ~3u) / SIZEOF(vk_ir_triangle_node);
+            ea = raw0 & 3u;
+            if (paired) {
+               uint raw1 = DEREF(RO_INDEX(uint32_t, offsets, idx0 + 1u));
+               prim1_id = (raw1 & ~3u) / SIZEOF(vk_ir_triangle_node);
+               eb = raw1 & 3u;
+               if (prim1_id >= leaf_bound || ea >= 3u || eb >= 3u)
+                  in_range = false;
+            }
+            if (prim0_id >= leaf_bound)
+               in_range = false;
+         }
+         if (!in_range) {
             my_bad |= HK_AGX3_LEAF_RANGE;
             my_vertices[0] = vec3(0.0);
             my_vertices[1] = vec3(0.0);
             my_vertices[2] = vec3(0.0);
+            my_vertices[3] = vec3(0.0);
          } else {
-            load_triangle_direct(geometries, geometry_count, single_geom, prim_id,
-                                 my_vertices[0], my_vertices[1], my_vertices[2],
-                                 my_geometry_id, my_primitive, my_type);
-            for (uint v = 0u; v < 3u; ++v) {
+            load_triangle_direct(geometries, geometry_count, single_geom,
+                                 prim0_id, paired, prim1_id, ea, eb,
+                                 my_vertices[0], my_vertices[1],
+                                 my_vertices[2], my_vertices[3],
+                                 my_geometry_id, my_primitive,
+                                 my_primitive1, my_type);
+            for (uint v = 0u; v < 4u; ++v) {
                for (uint a = 0u; a < 3u; ++a) {
                   if (!finite(my_vertices[v][a]))
                      my_bad |= HK_AGX3_LEAF_NONFINITE;
                }
             }
          }
-         my_lo = min(my_vertices[0], min(my_vertices[1], my_vertices[2]));
-         my_hi = max(my_vertices[0], max(my_vertices[1], my_vertices[2]));
+         my_lo = min(min(my_vertices[0], my_vertices[1]),
+                     min(my_vertices[2], my_vertices[3]));
+         my_hi = max(max(my_vertices[0], my_vertices[1]),
+                     max(my_vertices[2], my_vertices[3]));
       }
 
       uint quad_bad = subgroupClusteredOr(my_bad, 4u);
@@ -631,10 +744,11 @@ main()
          uvec3 p0 = floatBitsToUint(my_vertices[0]);
          uvec3 p1 = floatBitsToUint(my_vertices[1]);
          uvec3 p2 = floatBitsToUint(my_vertices[2]);
+         uvec3 p3 = floatBitsToUint(my_vertices[3]);
          store128(geometry, uvec4(0x40u | my_type, p0.x, p1.x, p2.x));
-         store128(geometry + 16ul, uvec4(p2.x, p0.y, p1.y, p2.y));
-         store128(geometry + 32ul, uvec4(p2.y, p0.z, p1.z, p2.z));
-         store128(geometry + 48ul, uvec4(p2.z, my_geometry_id, my_primitive, my_primitive));
+         store128(geometry + 16ul, uvec4(p3.x, p0.y, p1.y, p2.y));
+         store128(geometry + 32ul, uvec4(p3.y, p0.z, p1.z, p2.z));
+         store128(geometry + 48ul, uvec4(p3.z, my_geometry_id, my_primitive, my_primitive1));
 
 #if !HK_AGX3_RECORDS_FIRST
          uint block = HK_AGX3_M5_QTB_BLOCK(lane);
@@ -651,10 +765,11 @@ main()
                store32(qtb + uint64_t(w) * 4ul, 0u);
          }
          vec3 inv_step_v = uintBitsToFloat(HK_AGX3_M5_QTB_INV_STEP_BITS(qexp));
+         uvec3 v3 = quantize_vertex(my_vertices[3], qbase, inv_step_v);
          uvec3 v2 = quantize_vertex(my_vertices[2], qbase, inv_step_v);
          uvec3 v1 = quantize_vertex(my_vertices[1], qbase, inv_step_v);
          uvec3 v0 = quantize_vertex(my_vertices[0], qbase, inv_step_v);
-         uvec3 packed = uvec3(HK_AGX3_M5_QTB_WORD0(v2, v2),
+         uvec3 packed = uvec3(HK_AGX3_M5_QTB_WORD0(v3, v2),
                               HK_AGX3_M5_QTB_WORD1(v2, v1),
                               HK_AGX3_M5_QTB_WORD2(v1, v0));
          store96(qtb + 16ul + uint64_t(in_block * 12u), packed);

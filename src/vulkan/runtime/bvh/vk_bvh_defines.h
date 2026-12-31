@@ -384,7 +384,7 @@ struct vk_presplit_state {
 
 #define SIZEOF(type) uint32_t(uint64_t(REF(type)(uint64_t(0)) + 1))
 
-#define OFFSET(ptr, offset) (uint64_t(ptr) + offset)
+#define OFFSET(ptr, offset) (uint64_t(ptr) + uint64_t(offset))
 
 #define INFINITY (1.0 / 0.0)
 #define NAN      (0.0 / 0.0)

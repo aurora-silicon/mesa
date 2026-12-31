@@ -1422,7 +1422,8 @@ struct retained {
 static uint32_t
 retained_level(const struct hk_agx3_retained_job *record)
 {
-   return record->kind_count >> 8;
+   return (((record->kind_count >> 4) & 15) == HK_AGX3_NODE_INNER)
+             ? (record->kind_count >> 8) : 0;
 }
 
 /* Keep the jobs of a plan as hk_agx3_refit_save_batch() does, in the room that
@@ -1486,10 +1487,15 @@ save_jobs(struct context *ctx, const struct tree *tree,
       saved->node[ids[job]] = n;
    }
 
+   const uint32_t *offsets =
+      (void *)(retained + HK_AGX3_RETAINED_OFFSETS(jobs));
+   const uint32_t *slots =
+      (void *)(retained + HK_AGX3_RETAINED_SLOTS(jobs, leaves));
    uint32_t inner_jobs = 0, deepest = 0, counts[HK_AGX3_REFIT_LEVELS] = {0};
    for (uint32_t id = 0; id < jobs; ++id) {
       const struct hk_agx3_retained_job *record = &records[id];
-      const bool inner = ((record->kind_count >> 4) & 15) == HK_AGX3_NODE_INNER;
+      const uint32_t kind = (record->kind_count >> 4) & 15;
+      const bool inner = kind == HK_AGX3_NODE_INNER;
       const uint32_t n = saved->node[id], level = retained_level(record);
       uint32_t parent = UINT32_MAX, above = 0, depth = 0;
       for (uint32_t p = tree->parent[n]; p != UINT32_MAX; p = tree->parent[p]) {
@@ -1499,7 +1505,8 @@ save_jobs(struct context *ctx, const struct tree *tree,
          if (!above++)
             parent = ids[out->nodes[p].job];
       }
-      assert(record->root_slot == out->jobs[out->nodes[n].job].root_slot);
+      const struct hk_agx3_leaf_job *src_job = &out->jobs[out->nodes[n].job];
+      assert(record->root_slot == src_job->root_slot);
       assert(inner == (id >= state->leaf_jobs));
       assert(record->parent == parent && record->position < jobs);
       assert(!placed[record->position]);
@@ -1513,8 +1520,36 @@ save_jobs(struct context *ctx, const struct tree *tree,
          assert(!inner || level > retained_level(up));
       }
       assert(level == (inner ? above : 0));
-      if (!inner)
+      if (!inner) {
+         if (kind == HK_AGX3_NODE_LEAF) {
+            const uint32_t count = record->kind_count & 15;
+            uint32_t expect_mask = 0;
+            uint32_t cursor = record->first;
+            for (uint32_t c = 0; c < count; ++c) {
+               const uint32_t raw = src_job->triangle_offsets[c];
+               if (raw & HK_AGX3_LEAF_PAIR_OFFSET) {
+                  expect_mask |= 1u << c;
+                  assert(cursor + 1u < leaves);
+                  const uint32_t r0 = offsets[cursor];
+                  const uint32_t r1 = offsets[cursor + 1u];
+                  assert((r0 & 3u) < 3u && (r1 & 3u) < 3u);
+                  const uint32_t l0 = (r0 & ~3u) / sizeof(struct vk_ir_triangle_node);
+                  const uint32_t l1 = (r1 & ~3u) / sizeof(struct vk_ir_triangle_node);
+                  assert(l0 < leaves && l1 < leaves && l0 != l1);
+                  assert(slots[l0] == cursor && slots[l1] == cursor + 1u);
+                  cursor += 2u;
+               } else {
+                  assert(cursor < leaves);
+                  assert(offsets[cursor] == raw);
+                  const uint32_t l0 = raw / sizeof(struct vk_ir_triangle_node);
+                  assert(l0 < leaves && slots[l0] == cursor);
+                  ++cursor;
+               }
+            }
+            assert(((record->kind_count >> 8) & 0xffu) == expect_mask);
+         }
          continue;
+      }
       assert(reference_by_area(&tree->info) || level == depth / 3);
       deepest = MAX2(deepest, level);
       if (level < HK_AGX3_REFIT_LEVELS)
@@ -1806,8 +1841,7 @@ test_reference(struct context *ctx)
    struct hk_agx3_plan_args args;
    struct update_coverage coverage = {0};
    for (uint32_t i = 0; i < n; ++i) {
-      /* Updatable builds do not pair triangles. */
-      const bool updates = cases[i].allow_update && !cases[i].pairs;
+      const bool updates = cases[i].allow_update;
       ctx->used = 0;
       make_tree(ctx, &tree, &cases[i], &out, &args);
       if (args.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES) {

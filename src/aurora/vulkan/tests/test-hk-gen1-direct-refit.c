@@ -45,11 +45,38 @@ static const uint32_t gen1_leaf_spv[] = {
 static const uint32_t gen1_leaf_rf_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_records_first.spv.h"
 };
+static const uint32_t gen1_leaf_pairs_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_pairs.spv.h"
+};
+static const uint32_t gen1_leaf_pairs_rf_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_pairs_records_first.spv.h"
+};
+static const uint32_t gen1_plan_fused_pairs_area_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_fused_pairs_area.spv.h"
+};
 static const uint32_t gen1_envelope_spv[] = {
 #include "bvh/hk_agx3_gen1_envelope.spv.h"
 };
 static const uint32_t gen1_refit_spv[] = {
 #include "bvh/hk_agx3_refit.spv.h"
+};
+static const uint32_t gen1_refit_leaf_spv[] = {
+#include "bvh/hk_agx3_refit_leaf.spv.h"
+};
+static const uint32_t gen1_refit_encode_spv[] = {
+#include "bvh/hk_agx3_refit_encode.spv.h"
+};
+static const uint32_t gen1_refit_encode_rf_spv[] = {
+#include "bvh/hk_agx3_refit_encode_records_first.spv.h"
+};
+static const uint32_t gen1_refit_encode_tri_spv[] = {
+#include "bvh/hk_agx3_refit_encode_triangles.spv.h"
+};
+static const uint32_t gen1_refit_encode_tri_rf_spv[] = {
+#include "bvh/hk_agx3_refit_encode_triangles_records_first.spv.h"
+};
+static const uint32_t gen1_refit_top_spv[] = {
+#include "bvh/hk_agx3_refit_top.spv.h"
 };
 static const uint32_t gen1_direct_grid_spv[] = {
 #include "bvh/hk_agx3_refit_direct_grid.spv.h"
@@ -91,8 +118,14 @@ struct context {
    VkDeviceMemory memory;
    VkPipelineLayout layout;
    VkPipeline leaf[2];
+   VkPipeline leaf_pairs[2];
+   VkPipeline plan_fused_pairs_area;
    VkPipeline envelope;
    VkPipeline refit;
+   VkPipeline refit_leaf;
+   VkPipeline refit_encode[2];
+   VkPipeline refit_encode_tri[2];
+   VkPipeline refit_top;
    VkPipeline direct_grid;
    VkPipeline direct[2][MODE_COUNT];
    VkPipeline tiny[2][MODE_COUNT];
@@ -329,8 +362,27 @@ init(struct context *ctx)
 
    ctx->leaf[0] = make_pipeline(ctx, gen1_leaf_spv, sizeof(gen1_leaf_spv));
    ctx->leaf[1] = make_pipeline(ctx, gen1_leaf_rf_spv, sizeof(gen1_leaf_rf_spv));
+   ctx->leaf_pairs[0] =
+      make_pipeline(ctx, gen1_leaf_pairs_spv, sizeof(gen1_leaf_pairs_spv));
+   ctx->leaf_pairs[1] =
+      make_pipeline(ctx, gen1_leaf_pairs_rf_spv, sizeof(gen1_leaf_pairs_rf_spv));
+   ctx->plan_fused_pairs_area =
+      make_pipeline(ctx, gen1_plan_fused_pairs_area_spv,
+                    sizeof(gen1_plan_fused_pairs_area_spv));
    ctx->envelope = make_pipeline(ctx, gen1_envelope_spv, sizeof(gen1_envelope_spv));
    ctx->refit = make_pipeline(ctx, gen1_refit_spv, sizeof(gen1_refit_spv));
+   ctx->refit_leaf =
+      make_pipeline(ctx, gen1_refit_leaf_spv, sizeof(gen1_refit_leaf_spv));
+   ctx->refit_encode[0] =
+      make_pipeline(ctx, gen1_refit_encode_spv, sizeof(gen1_refit_encode_spv));
+   ctx->refit_encode[1] =
+      make_pipeline(ctx, gen1_refit_encode_rf_spv, sizeof(gen1_refit_encode_rf_spv));
+   ctx->refit_encode_tri[0] =
+      make_pipeline(ctx, gen1_refit_encode_tri_spv, sizeof(gen1_refit_encode_tri_spv));
+   ctx->refit_encode_tri[1] =
+      make_pipeline(ctx, gen1_refit_encode_tri_rf_spv, sizeof(gen1_refit_encode_tri_rf_spv));
+   ctx->refit_top =
+      make_pipeline(ctx, gen1_refit_top_spv, sizeof(gen1_refit_top_spv));
    ctx->direct_grid =
       make_pipeline(ctx, gen1_direct_grid_spv, sizeof(gen1_direct_grid_spv));
    const struct {
@@ -364,13 +416,19 @@ finish(struct context *ctx)
 {
    for (unsigned rf = 0; rf < 2; ++rf) {
       vkDestroyPipeline(ctx->device, ctx->leaf[rf], NULL);
+      vkDestroyPipeline(ctx->device, ctx->leaf_pairs[rf], NULL);
+      vkDestroyPipeline(ctx->device, ctx->refit_encode[rf], NULL);
+      vkDestroyPipeline(ctx->device, ctx->refit_encode_tri[rf], NULL);
       for (unsigned m = 0; m < MODE_COUNT; ++m) {
          vkDestroyPipeline(ctx->device, ctx->direct[rf][m], NULL);
          vkDestroyPipeline(ctx->device, ctx->tiny[rf][m], NULL);
       }
    }
+   vkDestroyPipeline(ctx->device, ctx->plan_fused_pairs_area, NULL);
    vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
    vkDestroyPipeline(ctx->device, ctx->refit, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_leaf, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_top, NULL);
    vkDestroyPipeline(ctx->device, ctx->direct_grid, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
    vkUnmapMemory(ctx->device, ctx->memory);
@@ -1281,6 +1339,812 @@ test_invalid_metadata_and_bounds(struct context *ctx)
    puts("gen1_direct_refit invalid metadata+bounds ok");
 }
 
+static void
+write_pair_vertex(void *dst, bool half, uint32_t idx, float x, float y, float z)
+{
+   if (half) {
+      uint16_t *h = (uint16_t *)dst + idx * 4u;
+      h[0] = _mesa_float_to_half(x);
+      h[1] = _mesa_float_to_half(y);
+      h[2] = _mesa_float_to_half(z);
+      h[3] = _mesa_float_to_half(1.0f);
+   } else {
+      float *f = (float *)dst + idx * 4u;
+      f[0] = x;
+      f[1] = y;
+      f[2] = z;
+      f[3] = 1.0f;
+   }
+}
+
+static void
+read_pair_vertex(const void *src, bool half, uint32_t idx, const float *xform,
+                 float out[3])
+{
+   float p[3];
+   if (half) {
+      const uint16_t *h = (const uint16_t *)src + idx * 4u;
+      p[0] = _mesa_half_to_float(h[0]);
+      p[1] = _mesa_half_to_float(h[1]);
+      p[2] = _mesa_half_to_float(h[2]);
+   } else {
+      const float *f = (const float *)src + idx * 4u;
+      p[0] = f[0];
+      p[1] = f[1];
+      p[2] = f[2];
+   }
+   if (xform) {
+      out[0] = xform[0] * p[0] + xform[1] * p[1] + xform[2] * p[2] + xform[3];
+      out[1] = xform[4] * p[0] + xform[5] * p[1] + xform[6] * p[2] + xform[7];
+      out[2] = xform[8] * p[0] + xform[9] * p[1] + xform[10] * p[2] + xform[11];
+   } else {
+      out[0] = p[0];
+      out[1] = p[1];
+      out[2] = p[2];
+   }
+}
+
+static void
+verify_images_bit_exact(const uint8_t *img_a, uint64_t va_a,
+                        const struct libagx_gen1_as_metadata *meta_a,
+                        const uint8_t *img_b, uint64_t va_b,
+                        const struct libagx_gen1_as_metadata *meta_b,
+                        const char *tag)
+{
+   assert(meta_a->image_bytes == meta_b->image_bytes);
+   assert(meta_a->retained_offset == meta_b->retained_offset);
+   assert(meta_a->retained_bytes == meta_b->retained_bytes);
+   assert(meta_a->storage_bytes == meta_b->storage_bytes);
+   assert(meta_a->build_flags == meta_b->build_flags);
+   assert(meta_a->leaf_bound == meta_b->leaf_bound);
+   assert(meta_a->node_bound == meta_b->node_bound);
+   assert(meta_a->geometry_type == meta_b->geometry_type);
+   assert(meta_a->resource_id == meta_b->resource_id);
+   assert(meta_a->version == meta_b->version);
+   assert(meta_a->native_base == va_a);
+   assert(meta_b->native_base == va_b);
+
+   const uint64_t *a = (const uint64_t *)img_a;
+   const uint64_t *b = (const uint64_t *)img_b;
+   assert(meta_a->image_bytes % 8u == 0u);
+   for (uint64_t w = 0; w < meta_a->image_bytes / 8u; ++w) {
+      if (w == 18u) {
+         assert(a[w] == va_a && b[w] == va_b);
+         continue;
+      }
+      if (a[w] != b[w]) {
+         fprintf(stderr, "PAIRED MISMATCH [%s] byte=+%llu: a=0x%016llx b=0x%016llx\n",
+                 tag, (unsigned long long)(w * 8u),
+                 (unsigned long long)a[w], (unsigned long long)b[w]);
+         abort();
+      }
+   }
+}
+
+/* End-to-end paired-quad refit test on GEN1 (blocks-first and records-first):
+ *   - 32 triangles across 2 geometries:
+ *       geom 0 (UINT16 indexed, opaque, 24 tris):
+ *         - 9 indexed shared-edge quads covering all 9 (ea, eb) edge rotations,
+ *         - 1 split-seam pair with coincident build-time coords but distinct
+ *           vertex indices (must NOT be paired so diverging refits stay exact),
+ *         - 4 unpaired singletons;
+ *       geom 1 (VK_INDEX_TYPE_NONE_KHR, non-opaque, 8 tris):
+ *         - 4 coincident-coordinate pairs (must NOT be paired).
+ *   - Runs the real fused planner with pair_geometries, initial paired leaf
+ *     encode + retained save, then 4 refit phases (vertex deformation +
+ *     transform update + split-seam divergence, single-side & both-side NaN
+ *     deactivation, recovery, and null status).
+ *   - Verifies bit-exact parity across direct refit, placed-triangle refit
+ *     (agx3_refit_leaf + agx3_leaf REFIT_TRIANGLES + agx3_refit_top), IR refit
+ *     (agx3_leaf REFIT + agx3_refit_top), and full reference rebuilds. */
+static void
+test_paired_quad_refit(struct context *ctx, enum refit_mode mode,
+                       bool records_first)
+{
+   ctx->used = 0;
+   enum {
+      LEAVES = 32,
+      G0_PRIMS = 24,
+      G1_PRIMS = 8,
+      G0_VERTS = 9 * 4 + 6 + 4 * 3, /* 54 indexed vertices */
+      G1_VERTS = G1_PRIMS * 3,      /* 24 non-indexed vertices */
+      INTERNAL = LEAVES - 1,
+      QUAD_FLAGS = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+                   VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
+   };
+   const bool half = mode == MODE_F16;
+   const uint32_t slot_bias = 5;
+   const uint32_t resource_id = 23;
+
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init_no_qtb(LEAVES, records_first, &layout));
+   const uint32_t nodes = layout.node_bound;
+   const uint32_t root_offset = LEAVES * sizeof(struct vk_ir_triangle_node);
+   const uint32_t box_bytes = (nodes - LEAVES) * sizeof(struct vk_ir_box_node);
+   const uint64_t retained_offset = align64(layout.as_bytes, 8);
+   const uint64_t retained_bytes = HK_AGX3_RETAINED_BYTES((uint64_t)nodes, LEAVES);
+   const uint64_t total_bytes = retained_offset + retained_bytes;
+
+   uint8_t *img_direct = reserve(ctx, total_bytes, 64);
+   uint8_t *img_placed = reserve(ctx, total_bytes, 64);
+   uint8_t *img_ir = reserve(ctx, total_bytes, 64);
+   uint8_t *img_ref = reserve(ctx, total_bytes, 64);
+   struct libagx_gen1_as_metadata *meta_direct = reserve(ctx, sizeof(*meta_direct), 8);
+   struct libagx_gen1_as_metadata *meta_placed = reserve(ctx, sizeof(*meta_placed), 8);
+   struct libagx_gen1_as_metadata *meta_ir = reserve(ctx, sizeof(*meta_ir), 8);
+   struct libagx_gen1_as_metadata *meta_ref = reserve(ctx, sizeof(*meta_ref), 8);
+
+   uint8_t *ir = reserve(ctx, root_offset + box_bytes, 16);
+   struct vk_ir_header *header = reserve(ctx, sizeof(*header), 16);
+   struct hk_agx3_plan_node *plan_nodes = reserve(ctx, nodes * sizeof(*plan_nodes), 16);
+   struct hk_agx3_leaf_job *plan_jobs = reserve(ctx, nodes * sizeof(*plan_jobs), 16);
+   struct hk_agx3_plan_state *plan_state = reserve(ctx, sizeof(*plan_state), 16);
+   struct hk_agx3_envelope_job *env_job = reserve(ctx, sizeof(*env_job), 16);
+   struct vk_aabb *bounds = reserve(ctx, nodes * sizeof(*bounds), 16);
+   uint32_t *status = reserve(ctx, nodes * sizeof(uint32_t), 16);
+   uint32_t *env_status = reserve(ctx, sizeof(uint32_t), 16);
+   uint32_t *ref_env_status = reserve(ctx, sizeof(uint32_t), 16);
+   uint32_t *save_ids = reserve(ctx, nodes * sizeof(uint32_t), 4);
+   uint32_t *counters = reserve(ctx, nodes * sizeof(uint32_t), 4);
+   struct hk_agx3_refit_state *refit_state = reserve(ctx, sizeof(*refit_state), 16);
+   struct hk_agx3_refit_triangle *placed_tris =
+      reserve(ctx, LEAVES * sizeof(*placed_tris), 16);
+
+   void *verts0 = reserve(ctx, G0_VERTS * (half ? 8u : 16u), 16);
+   void *verts1 = reserve(ctx, G1_VERTS * (half ? 8u : 16u), 16);
+   uint16_t *idx0 = reserve(ctx, G0_PRIMS * 3u * sizeof(uint16_t), 4);
+   float *xform = reserve(ctx, 12 * sizeof(float), 16);
+
+   /* Build index buffer for geom 0: 9 quads (all 9 ea/eb rotations), 1 split-seam
+    * pair with distinct indices, 4 unpaired singletons. */
+   for (uint32_t q = 0; q < 9; ++q) {
+      const uint32_t ea = q / 3u, eb = q % 3u;
+      const uint16_t base = (uint16_t)(q * 4u);
+      uint16_t *ia = &idx0[(q * 2u) * 3u];
+      uint16_t *ib = &idx0[(q * 2u + 1u) * 3u];
+      ia[(ea + 2u) % 3u] = base + 0u;
+      ia[ea]             = base + 1u;
+      ia[(ea + 1u) % 3u] = base + 2u;
+      ib[eb]             = base + 2u;
+      ib[(eb + 1u) % 3u] = base + 1u;
+      ib[(eb + 2u) % 3u] = base + 3u;
+   }
+   for (uint32_t i = 0; i < 6; ++i)
+      idx0[18u * 3u + i] = (uint16_t)(36u + i);
+   for (uint32_t s = 0; s < 4; ++s) {
+      for (uint32_t v = 0; v < 3; ++v)
+         idx0[(20u + s) * 3u + v] = (uint16_t)(42u + s * 3u + v);
+   }
+
+   struct vk_bvh_geometry_data *geoms = reserve(ctx, 2 * sizeof(*geoms), 8);
+   geoms[0] = (struct vk_bvh_geometry_data){
+      .data = va(ctx, verts0),
+      .geometry_id = 0u | VK_GEOMETRY_OPAQUE,
+      .transform = mode == MODE_GENERIC ? va(ctx, xform) : 0,
+      .stride = half ? 8 : 16,
+      .indices = va(ctx, idx0),
+      .index_format = VK_INDEX_TYPE_UINT16,
+      .vertex_format = half ? VK_FORMAT_R16G16B16A16_SFLOAT
+                            : VK_FORMAT_R32G32B32A32_SFLOAT,
+      .first_id = 0,
+   };
+   geoms[1] = (struct vk_bvh_geometry_data){
+      .data = va(ctx, verts1),
+      .geometry_id = 1u,
+      .transform = 0,
+      .stride = half ? 8 : 16,
+      .indices = 0,
+      .index_format = VK_INDEX_TYPE_NONE_KHR,
+      .vertex_format = half ? VK_FORMAT_R16G16B16A16_SFLOAT
+                            : VK_FORMAT_R32G32B32A32_SFLOAT,
+      .first_id = G0_PRIMS,
+   };
+
+   struct hk_agx3_pair_geometry *pair_geoms =
+      reserve(ctx, 2 * sizeof(*pair_geoms), 8);
+   pair_geoms[0] = (struct hk_agx3_pair_geometry){
+      .indices = va(ctx, idx0),
+      .index_format = VK_INDEX_TYPE_UINT16,
+   };
+   pair_geoms[1] = (struct hk_agx3_pair_geometry){
+      .indices = 0,
+      .index_format = VK_INDEX_TYPE_NONE_KHR,
+   };
+
+   /* Populate vertices + IR for a given phase (0 = initial build, 1..4 = refits). */
+   for (uint32_t phase = 0; phase <= 4; ++phase) {
+      const float shift = (float)phase * 0.75f;
+      const float diverge = phase == 0 ? 0.0f : 0.375f * (float)phase;
+      xform[0] = 1.0f + 0.125f * (float)phase;
+      xform[1] = 0.0f;
+      xform[2] = 0.0f;
+      xform[3] = 0.5f * (float)phase;
+      xform[4] = 0.0f;
+      xform[5] = 1.0f;
+      xform[6] = 0.0f;
+      xform[7] = -0.25f * (float)phase;
+      xform[8] = 0.0f;
+      xform[9] = 0.0f;
+      xform[10] = 1.0f;
+      xform[11] = 0.25f * (float)phase;
+
+      /* 9 indexed quads (4 unique vertices each). */
+      for (uint32_t q = 0; q < 9; ++q) {
+         const float bx = (float)q * 4.0f + shift;
+         const float by = (float)(q % 3u) * 2.5f - shift * 0.5f;
+         const float bz = (float)(q / 3u) * 3.0f + shift * 0.25f;
+         float v[4][3] = {
+            { bx,        by,        bz        },
+            { bx + 1.0f, by + 0.25f, bz + 0.5f },
+            { bx + 0.5f, by + 1.5f, bz + 0.25f },
+            { bx + 1.75f, by + 1.25f, bz + 1.0f },
+         };
+         if (phase == 2) {
+            if (q == 0 || q == 5)
+               v[0][0] = NAN; /* A inactive, B active */
+            if (q == 1 || q == 7)
+               v[3][0] = NAN; /* A active, B inactive */
+            if (q == 2)
+               v[1][0] = NAN; /* shared edge NaN -> both inactive */
+            if (q == 4) {
+               v[0][0] = NAN; /* both outer vertices NaN -> both inactive */
+               v[3][0] = NAN;
+            }
+         }
+         for (uint32_t k = 0; k < 4; ++k)
+            write_pair_vertex(verts0, half, q * 4u + k, v[k][0], v[k][1], v[k][2]);
+      }
+
+      /* Split-seam pair (prims 18, 19): coincident at phase 0, diverging later. */
+      write_pair_vertex(verts0, half, 36, 40.0f + shift, 0.0f, 0.0f);
+      write_pair_vertex(verts0, half, 37, 41.0f + shift, 0.0f, 0.0f);
+      write_pair_vertex(verts0, half, 38, 40.5f + shift, 1.0f, 0.0f);
+      write_pair_vertex(verts0, half, 39, 40.5f + shift + diverge, 1.0f, 0.0f);
+      write_pair_vertex(verts0, half, 40, 41.0f + shift + diverge, 0.0f, 0.0f);
+      write_pair_vertex(verts0, half, 41, 41.5f + shift + diverge, 1.0f, 0.5f);
+
+      /* 4 unpaired singletons (prims 20..23). */
+      for (uint32_t s = 0; s < 4; ++s) {
+         const float bx = 50.0f + (float)s * 3.0f + shift;
+         const bool nan_s = phase == 2 && s == 0;
+         write_pair_vertex(verts0, half, 42 + s * 3u + 0u,
+                           nan_s ? NAN : bx, 0.0f, 0.0f);
+         write_pair_vertex(verts0, half, 42 + s * 3u + 1u, bx + 1.0f, 0.25f, 0.0f);
+         write_pair_vertex(verts0, half, 42 + s * 3u + 2u, bx + 0.25f, 1.0f, 0.5f);
+      }
+
+      /* Geom 1 (non-indexed): 4 coincident pairs at phase 0, diverging later. */
+      for (uint32_t p = 0; p < 4; ++p) {
+         const float bx = -20.0f - (float)p * 4.0f - shift;
+         const uint32_t base = p * 6u;
+         write_pair_vertex(verts1, half, base + 0u, bx,        0.0f, 0.0f);
+         write_pair_vertex(verts1, half, base + 1u, bx + 1.0f, 0.0f, 0.0f);
+         write_pair_vertex(verts1, half, base + 2u, bx + 0.5f, 1.0f, 0.0f);
+         write_pair_vertex(verts1, half, base + 3u, bx + 0.5f, 1.0f + diverge, 0.0f);
+         write_pair_vertex(verts1, half, base + 4u, bx + 1.0f, 0.0f + diverge, 0.0f);
+         write_pair_vertex(verts1, half, base + 5u, bx + 1.5f, 1.0f + diverge, 0.5f);
+      }
+
+      /* Rebuild IR leaves + balanced binary internal boxes (children preserved). */
+      struct vk_ir_triangle_node *ir_tris = (void *)ir;
+      for (uint32_t p = 0; p < LEAVES; ++p) {
+         const bool g1 = p >= G0_PRIMS;
+         const uint32_t local = g1 ? (p - G0_PRIMS) : p;
+         float coords[3][3];
+         bool inactive = false;
+         for (uint32_t v = 0; v < 3; ++v) {
+            const uint32_t vi = g1 ? (local * 3u + v) : idx0[local * 3u + v];
+            read_pair_vertex(g1 ? verts1 : verts0, half, vi,
+                             (!g1 && mode == MODE_GENERIC) ? xform : NULL,
+                             coords[v]);
+            if (isnan(coords[v][0]) || isnan(coords[v][1]) || isnan(coords[v][2]))
+               inactive = true;
+         }
+         if (inactive)
+            memset(coords, 0, sizeof(coords));
+         struct vk_ir_triangle_node *leaf = &ir_tris[p];
+         memset(leaf, 0, sizeof(*leaf));
+         float lo3[3], hi3[3];
+         for (unsigned a = 0; a < 3; ++a) {
+            lo3[a] = fminf(coords[0][a], fminf(coords[1][a], coords[2][a]));
+            hi3[a] = fmaxf(coords[0][a], fmaxf(coords[1][a], coords[2][a]));
+         }
+         memcpy(&leaf->base.aabb.min, lo3, sizeof(lo3));
+         memcpy(&leaf->base.aabb.max, hi3, sizeof(hi3));
+         for (unsigned v = 0; v < 3; ++v)
+            for (unsigned a = 0; a < 3; ++a)
+               leaf->coords[v][a] = coords[v][a];
+         leaf->triangle_id = local;
+         leaf->geometry_id_and_flags = g1 ? 1u : (0u | VK_GEOMETRY_OPAQUE);
+      }
+
+      /* Balanced binary tree over 32 leaves:
+       *   level 0: boxes 0..15 over leaves (0,1)..(30,31)
+       *   level 1: boxes 16..23 over boxes (0,1)..(14,15)
+       *   level 2: boxes 24..27 over boxes (16,17)..(22,23)
+       *   level 3: boxes 28..29 over boxes (24,25)..(26,27)
+       *   level 4: box 30 (root) over boxes (28,29). */
+      struct vk_ir_box_node *boxes = (void *)(ir + root_offset);
+      for (uint32_t b = 0; b < INTERNAL; ++b) {
+         uint32_t c0, c1;
+         if (b < 16u) {
+            c0 = (b * 2u) * sizeof(struct vk_ir_triangle_node) | vk_ir_node_triangle;
+            c1 = (b * 2u + 1u) * sizeof(struct vk_ir_triangle_node) | vk_ir_node_triangle;
+         } else {
+            const uint32_t base = (b - 16u) * 2u;
+            c0 = (root_offset + base * sizeof(struct vk_ir_box_node)) | vk_ir_node_internal;
+            c1 = (root_offset + (base + 1u) * sizeof(struct vk_ir_box_node)) | vk_ir_node_internal;
+         }
+         const struct vk_ir_node *n0 = (const void *)(ir + (c0 & ~3u));
+         const struct vk_ir_node *n1 = (const void *)(ir + (c1 & ~3u));
+         float lo[3], hi[3];
+         for (unsigned a = 0; a < 3; ++a) {
+            lo[a] = fminf(n0->aabb.min.x * (a == 0) + n0->aabb.min.y * (a == 1) + n0->aabb.min.z * (a == 2),
+                          n1->aabb.min.x * (a == 0) + n1->aabb.min.y * (a == 1) + n1->aabb.min.z * (a == 2));
+            hi[a] = fmaxf(n0->aabb.max.x * (a == 0) + n0->aabb.max.y * (a == 1) + n0->aabb.max.z * (a == 2),
+                          n1->aabb.max.x * (a == 0) + n1->aabb.max.y * (a == 1) + n1->aabb.max.z * (a == 2));
+         }
+         if (phase == 0) {
+            memset(&boxes[b], 0, sizeof(boxes[b]));
+            boxes[b].children[0] = c0;
+            boxes[b].children[1] = c1;
+            boxes[b].bvh_offset = VK_UNKNOWN_BVH_OFFSET;
+         }
+         boxes[b].base.aabb.min.x = lo[0];
+         boxes[b].base.aabb.min.y = lo[1];
+         boxes[b].base.aabb.min.z = lo[2];
+         boxes[b].base.aabb.max.x = hi[0];
+         boxes[b].base.aabb.max.y = hi[1];
+         boxes[b].base.aabb.max.z = hi[2];
+      }
+      header->active_leaf_count = LEAVES;
+      header->ir_internal_node_count = INTERNAL;
+
+      if (phase == 0) {
+         /* Initial build: run fused planner (pairs + area + pair_geometries),
+          * paired leaf encode, envelope, and retained save. */
+         const struct hk_agx3_plan_args pargs = {
+            .intermediate_bvh = va(ctx, ir),
+            .header = va(ctx, header),
+            .nodes = va(ctx, plan_nodes),
+            .jobs = va(ctx, plan_jobs),
+            .envelope = va(ctx, env_job),
+            .state = va(ctx, plan_state),
+            .output_bvh = va(ctx, img_direct),
+            .root_offset = root_offset,
+            .leaf_bound = LEAVES,
+            .node_bound = nodes,
+            .slot_bound = layout.slot_bound,
+            .phase = 0,
+            .resource_id = resource_id,
+            .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+            .build_flags = QUAD_FLAGS,
+            .metadata = va(ctx, meta_direct),
+            .retained_offset = retained_offset,
+            .pair_geometries = va(ctx, pair_geoms),
+            .keep_retained = 0,
+            .pairs = 1,
+            .homogeneous_opacity = 0,
+            .records_first = records_first ? 1u : 0u,
+         };
+         memset(img_direct + retained_offset, 0x5a, retained_bytes);
+         begin(ctx);
+         bind_push(ctx, ctx->plan_fused_pairs_area, &pargs, sizeof(pargs));
+         vkCmdDispatch(ctx->cmd, 1, 1, 1);
+         barrier(ctx);
+         submit(ctx);
+
+         assert(plan_state->error == 0u);
+         assert(plan_state->job_count > 0u);
+
+         /* Exactly the 9 indexed shared-edge quads must be paired; split-seam
+          * and non-indexed coincident pairs must stay unpaired. */
+         uint32_t paired_children = 0;
+         for (uint32_t j = 0; j < plan_state->job_count; ++j) {
+            if (plan_jobs[j].node_kind != HK_AGX3_NODE_LEAF)
+               continue;
+            for (uint32_t c = 0; c < plan_jobs[j].child_count; ++c) {
+               if (plan_jobs[j].triangle_offsets[c] & HK_AGX3_LEAF_PAIR_OFFSET)
+                  ++paired_children;
+            }
+         }
+         assert(paired_children == 9u);
+
+         begin(ctx);
+         const struct hk_agx3_leaf_args largs = {
+            .jobs = va(ctx, plan_jobs),
+            .status = va(ctx, status),
+            .job_count = plan_state->job_count,
+            .counts = va(ctx, plan_state),
+            .leaf_bound = LEAVES,
+            .slot_bias = slot_bias,
+         };
+         bind_push(ctx, ctx->leaf_pairs[records_first], &largs, sizeof(largs));
+         vkCmdDispatch(ctx->cmd,
+                       DIV_ROUND_UP(plan_state->job_count, HK_AGX3_NODE_JOBS_PER_GROUP),
+                       1, 1);
+         barrier(ctx);
+         const struct hk_agx3_envelope_args eargs = {
+            .jobs = va(ctx, env_job),
+            .status = va(ctx, env_status),
+            .job_count = 1,
+            .reserved = 2,
+            .metadata = va(ctx, meta_direct),
+            .ir_header = va(ctx, header),
+            .retained_offset = retained_offset,
+            .build_flags = QUAD_FLAGS,
+            .node_bound = nodes,
+            .keep_retained = 0,
+            .refit = 0,
+         };
+         bind_push(ctx, ctx->envelope, &eargs, sizeof(eargs));
+         vkCmdDispatch(ctx->cmd, 1, 1, 1);
+         barrier(ctx);
+
+         static const uint32_t phases[] = {
+            HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_NUMBER,
+            HK_AGX3_REFIT_COUNT_LEVELS, HK_AGX3_REFIT_LIST_LEVELS,
+         };
+         for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+            const struct hk_agx3_refit_args rargs = {
+               .retained = va(ctx, img_direct) + retained_offset,
+               .intermediate_bvh = va(ctx, ir),
+               .header = va(ctx, header),
+               .plan_nodes = va(ctx, plan_nodes),
+               .plan_jobs = va(ctx, plan_jobs),
+               .plan_state = va(ctx, plan_state),
+               .output_bvh = va(ctx, img_direct),
+               .root_offset = root_offset,
+               .leaf_bound = LEAVES,
+               .node_bound = nodes,
+               .phase = phases[p],
+               .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+               .status = va(ctx, save_ids),
+            };
+            bind_push(ctx, ctx->refit, &rargs, sizeof(rargs));
+            vkCmdDispatch(ctx->cmd,
+                          DIV_ROUND_UP(nodes, HK_AGX3_REFIT_GROUP_SIZE), 1, 1);
+            barrier(ctx);
+         }
+         submit(ctx);
+
+         assert(*env_status == HK_AGX3_LEAF_SUCCESS);
+         assert(plan_state->saved_offsets == LEAVES);
+         const struct hk_agx3_retained_state *saved =
+            (const void *)(img_direct + retained_offset);
+         assert(saved->active_leaves == LEAVES);
+         assert(saved->job_count == plan_state->job_count);
+         const struct hk_agx3_retained_job *recs =
+            (const void *)(img_direct + retained_offset +
+                           HK_AGX3_RETAINED_STATE_BYTES);
+         uint32_t mask_bits = 0;
+         for (uint32_t j = 0; j < saved->leaf_jobs; ++j)
+            mask_bits += __builtin_popcount((recs[j].kind_count >> 8) & 0xffu);
+         assert(mask_bits == 9u);
+
+         /* Copy initial image + metadata for the two non-direct refit arms. */
+         memcpy(img_placed, img_direct, total_bytes);
+         memcpy(img_ir, img_direct, total_bytes);
+         *meta_placed = *meta_direct;
+         meta_placed->native_base = va(ctx, img_placed);
+         *meta_ir = *meta_direct;
+         meta_ir->native_base = va(ctx, img_ir);
+         continue;
+      }
+
+      const uint32_t jobs = plan_state->job_count;
+      const struct hk_agx3_retained_state *saved =
+         (const void *)(img_direct + retained_offset);
+      const uint32_t leaf_jobs = saved->leaf_jobs;
+
+      /* 1. Direct refit (agx3_direct_refit.comp). */
+      struct hk_agx3_refit_direct_task *dtask = reserve(ctx, sizeof(*dtask), 8);
+      uint32_t *dends = reserve(ctx, sizeof(uint32_t), 8);
+      uint32_t *dgrid = reserve(ctx, HK_AGX3_REFIT_GRID_BYTES, 16);
+      memset(img_direct, 0xcc, retained_offset);
+      memset(status, 0xff, nodes * sizeof(uint32_t));
+      *env_status = UINT32_MAX;
+      *dtask = (struct hk_agx3_refit_direct_task){
+         .metadata = va(ctx, meta_direct),
+         .bounds = va(ctx, bounds),
+         .output_bvh = va(ctx, img_direct),
+         .status = phase == 4 ? 0 : va(ctx, status),
+         .envelope_status = va(ctx, env_status),
+         .geometries = va(ctx, geoms),
+         .geometry_count = 2,
+         .slot_bias = slot_bias,
+         .leaf_bound = LEAVES,
+         .node_bound = nodes,
+         .resource_id = resource_id,
+         .build_flags = QUAD_FLAGS,
+      };
+      const struct hk_agx3_refit_direct_grid_args dg_args = {
+         .tasks = va(ctx, dtask),
+         .group_ends = va(ctx, dends),
+         .grid = va(ctx, dgrid),
+         .count = 1,
+         .max_groups = REFIT_GROUP_LIMIT,
+         .grid_count = 1,
+      };
+      const struct hk_agx3_refit_direct_batch_args db_args = {
+         .tasks = va(ctx, dtask),
+         .group_ends = va(ctx, dends),
+         .count = 1,
+         .base_group = 0,
+      };
+      begin(ctx);
+      bind_push(ctx, ctx->direct_grid, &dg_args, sizeof(dg_args));
+      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+      barrier(ctx);
+      bind_push(ctx, ctx->direct[records_first][mode], &db_args, sizeof(db_args));
+      vkCmdDispatch(ctx->cmd,
+                    MAX2(1u, DIV_ROUND_UP(leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP)),
+                    1, 1);
+      submit(ctx);
+      assert(*env_status == HK_AGX3_LEAF_SUCCESS);
+      if (phase != 4) {
+         for (uint32_t j = 0; j < jobs; ++j)
+            assert(status[j] == HK_AGX3_LEAF_SUCCESS);
+      }
+      const uint32_t *arrivals =
+         (const uint32_t *)(img_direct + retained_offset +
+                            HK_AGX3_RETAINED_ARRIVALS(jobs, LEAVES));
+      for (uint32_t j = 0; j < jobs; ++j)
+         assert(arrivals[j] == 0u);
+
+      /* 2. Non-direct placed-triangle refit:
+       *    PREPARE -> agx3_refit_leaf (both geoms) -> agx3_leaf REFIT_TRIANGLES
+       *    -> agx3_refit_top. */
+      memset(img_placed, 0xcc, retained_offset);
+      memset(status, 0xff, nodes * sizeof(uint32_t));
+      *env_status = UINT32_MAX;
+      begin(ctx);
+      const struct hk_agx3_refit_args prep_placed = {
+         .retained = va(ctx, img_placed) + retained_offset,
+         .metadata = va(ctx, meta_placed),
+         .intermediate_bvh = va(ctx, ir),
+         .header = va(ctx, header),
+         .output_bvh = va(ctx, img_placed),
+         .refit = va(ctx, refit_state),
+         .counters = va(ctx, counters),
+         .bounds = va(ctx, bounds),
+         .leaf_bound = LEAVES,
+         .node_bound = nodes,
+         .phase = HK_AGX3_REFIT_PREPARE,
+         .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .resource_id = resource_id,
+      };
+      bind_push(ctx, ctx->refit, &prep_placed, sizeof(prep_placed));
+      vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(nodes, HK_AGX3_REFIT_GROUP_SIZE), 1, 1);
+      barrier(ctx);
+      for (unsigned g = 0; g < 2; ++g) {
+         const struct hk_agx3_refit_leaf_args rl_args = {
+            .metadata = va(ctx, meta_placed),
+            .triangles = va(ctx, placed_tris),
+            .geometry = geoms[g],
+            .primitive_count = g == 0 ? G0_PRIMS : G1_PRIMS,
+         };
+         bind_push(ctx, ctx->refit_leaf, &rl_args, sizeof(rl_args));
+         vkCmdDispatch(ctx->cmd, 1, 1, 1);
+      }
+      barrier(ctx);
+      const struct hk_agx3_refit_encode_args enc_placed = {
+         .refit = va(ctx, refit_state),
+         .intermediate_bvh = va(ctx, ir),
+         .output_bvh = va(ctx, img_placed),
+         .bounds = va(ctx, bounds),
+         .status = va(ctx, status),
+         .triangles = va(ctx, placed_tris),
+         .slot_bias = slot_bias,
+      };
+      bind_push(ctx, ctx->refit_encode_tri[records_first], &enc_placed,
+                sizeof(enc_placed));
+      vkCmdDispatch(ctx->cmd,
+                    MAX2(1u, DIV_ROUND_UP(leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP)),
+                    1, 1);
+      barrier(ctx);
+      const struct hk_agx3_refit_top_args top_placed = {
+         .refit = va(ctx, refit_state),
+         .counters = va(ctx, counters),
+         .bounds = va(ctx, bounds),
+         .output_bvh = va(ctx, img_placed),
+         .status = va(ctx, status),
+         .envelope_status = va(ctx, env_status),
+         .metadata = va(ctx, meta_placed),
+         .header = va(ctx, header),
+         .retained_offset = retained_offset,
+         .leaf_bound = LEAVES,
+         .node_bound = nodes,
+         .slot_bias = slot_bias,
+         .resource_id = resource_id,
+         .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .build_flags = QUAD_FLAGS,
+         .top_levels = HK_AGX3_REFIT_LEVELS,
+         .flags = HK_AGX3_REFIT_TOP_KEEP_RETAINED | HK_AGX3_REFIT_TOP_NO_LEAVES,
+      };
+      bind_push(ctx, ctx->refit_top, &top_placed, sizeof(top_placed));
+      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+      submit(ctx);
+      assert(*env_status == HK_AGX3_LEAF_SUCCESS);
+      verify_images_bit_exact(img_direct, va(ctx, img_direct), meta_direct,
+                              img_placed, va(ctx, img_placed), meta_placed,
+                              "direct vs placed");
+
+      /* 3. Non-direct IR-leaf refit (triangles == 0, indirect fallback path):
+       *    PREPARE -> agx3_leaf REFIT (reading IR leaves) -> agx3_refit_top. */
+      memset(img_ir, 0xcc, retained_offset);
+      memset(status, 0xff, nodes * sizeof(uint32_t));
+      *env_status = UINT32_MAX;
+      begin(ctx);
+      const struct hk_agx3_refit_args prep_ir = {
+         .retained = va(ctx, img_ir) + retained_offset,
+         .metadata = va(ctx, meta_ir),
+         .intermediate_bvh = va(ctx, ir),
+         .header = va(ctx, header),
+         .output_bvh = va(ctx, img_ir),
+         .refit = va(ctx, refit_state),
+         .counters = va(ctx, counters),
+         .bounds = va(ctx, bounds),
+         .leaf_bound = LEAVES,
+         .node_bound = nodes,
+         .phase = HK_AGX3_REFIT_PREPARE,
+         .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .resource_id = resource_id,
+      };
+      bind_push(ctx, ctx->refit, &prep_ir, sizeof(prep_ir));
+      vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(nodes, HK_AGX3_REFIT_GROUP_SIZE), 1, 1);
+      barrier(ctx);
+      const struct hk_agx3_refit_encode_args enc_ir = {
+         .refit = va(ctx, refit_state),
+         .intermediate_bvh = va(ctx, ir),
+         .output_bvh = va(ctx, img_ir),
+         .bounds = va(ctx, bounds),
+         .status = va(ctx, status),
+         .triangles = 0,
+         .slot_bias = slot_bias,
+      };
+      bind_push(ctx, ctx->refit_encode[records_first], &enc_ir, sizeof(enc_ir));
+      vkCmdDispatch(ctx->cmd,
+                    MAX2(1u, DIV_ROUND_UP(leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP)),
+                    1, 1);
+      barrier(ctx);
+      const struct hk_agx3_refit_top_args top_ir = {
+         .refit = va(ctx, refit_state),
+         .counters = va(ctx, counters),
+         .bounds = va(ctx, bounds),
+         .output_bvh = va(ctx, img_ir),
+         .status = va(ctx, status),
+         .envelope_status = va(ctx, env_status),
+         .metadata = va(ctx, meta_ir),
+         .header = va(ctx, header),
+         .retained_offset = retained_offset,
+         .leaf_bound = LEAVES,
+         .node_bound = nodes,
+         .slot_bias = slot_bias,
+         .resource_id = resource_id,
+         .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .build_flags = QUAD_FLAGS,
+         .top_levels = HK_AGX3_REFIT_LEVELS,
+         .flags = HK_AGX3_REFIT_TOP_KEEP_RETAINED,
+      };
+      bind_push(ctx, ctx->refit_top, &top_ir, sizeof(top_ir));
+      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+      submit(ctx);
+      assert(*env_status == HK_AGX3_LEAF_SUCCESS);
+      verify_images_bit_exact(img_direct, va(ctx, img_direct), meta_direct,
+                              img_ir, va(ctx, img_ir), meta_ir,
+                              "direct vs ir");
+
+      /* 4. On all-active phases, compare against a fresh paired full build! */
+      if (phase != 2) {
+         for (uint32_t j = 0; j < jobs; ++j)
+            plan_jobs[j].output_bvh = va(ctx, img_ref);
+         env_job->output_bvh = va(ctx, img_ref);
+         memset(img_ref, 0, retained_offset);
+         memset(status, 0xff, nodes * sizeof(uint32_t));
+         *ref_env_status = UINT32_MAX;
+         begin(ctx);
+         const struct hk_agx3_leaf_args ref_largs = {
+            .jobs = va(ctx, plan_jobs),
+            .status = va(ctx, status),
+            .job_count = jobs,
+            .counts = va(ctx, plan_state),
+            .leaf_bound = LEAVES,
+            .slot_bias = slot_bias,
+         };
+         bind_push(ctx, ctx->leaf_pairs[records_first], &ref_largs,
+                   sizeof(ref_largs));
+         vkCmdDispatch(ctx->cmd,
+                       DIV_ROUND_UP(jobs, HK_AGX3_NODE_JOBS_PER_GROUP), 1, 1);
+         barrier(ctx);
+         const struct hk_agx3_envelope_args ref_eargs = {
+            .jobs = va(ctx, env_job),
+            .status = va(ctx, ref_env_status),
+            .job_count = 1,
+            .reserved = 2,
+            .metadata = va(ctx, meta_ref),
+            .ir_header = va(ctx, header),
+            .retained_offset = retained_offset,
+            .build_flags = QUAD_FLAGS,
+            .node_bound = nodes,
+            .keep_retained = 0,
+            .refit = 0,
+         };
+         bind_push(ctx, ctx->envelope, &ref_eargs, sizeof(ref_eargs));
+         vkCmdDispatch(ctx->cmd, 1, 1, 1);
+         submit(ctx);
+         assert(*ref_env_status == HK_AGX3_LEAF_SUCCESS);
+         verify_images_bit_exact(img_direct, va(ctx, img_direct), meta_direct,
+                                 img_ref, va(ctx, img_ref), meta_ref,
+                                 "direct vs fresh full paired build");
+         for (uint32_t j = 0; j < jobs; ++j)
+            plan_jobs[j].output_bvh = va(ctx, img_direct);
+         env_job->output_bvh = va(ctx, img_direct);
+      } else {
+         /* Phase 2: explicitly inspect emitted 64B records for half-inactive
+          * and both-inactive quads to verify exact primitive IDs, rotations,
+          * and repeated-v2 degenerate half-quads. */
+         const struct hk_agx3_retained_job *recs =
+            (const void *)(img_direct + retained_offset +
+                           HK_AGX3_RETAINED_STATE_BYTES);
+         const uint32_t *offs =
+            (const void *)(img_direct + retained_offset +
+                           HK_AGX3_RETAINED_OFFSETS(jobs));
+         unsigned checked_quads = 0;
+         for (uint32_t j = 0; j < leaf_jobs; ++j) {
+            const uint32_t cnt = recs[j].kind_count & 15u;
+            const uint32_t pmask = (recs[j].kind_count >> 8) & 0xffu;
+            const uint32_t blocks =
+               records_first ? 0u : HK_AGX3_M5_QTB_BLOCK_COUNT(cnt);
+            uint32_t cursor = recs[j].first;
+            for (uint32_t lane = 0; lane < cnt; ++lane) {
+               if (!((pmask >> lane) & 1u)) {
+                  ++cursor;
+                  continue;
+               }
+               const uint32_t r0 = offs[cursor];
+               const uint32_t r1 = offs[cursor + 1u];
+               cursor += 2u;
+               const uint32_t ea = r0 & 3u, eb = r1 & 3u;
+               const uint32_t p0 = (r0 & ~3u) / sizeof(struct vk_ir_triangle_node);
+               const uint32_t p1 = (r1 & ~3u) / sizeof(struct vk_ir_triangle_node);
+               const uint32_t q = p0 / 2u;
+               assert(p0 == q * 2u && p1 == q * 2u + 1u);
+               const uint32_t slot =
+                  recs[j].child_slot +
+                  (records_first
+                      ? HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(0u, lane)
+                      : HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, lane));
+               const uint32_t *rec = (const uint32_t *)(img_direct + slot * 64u);
+               const uint32_t prim0 = rec[14], prim1 = rec[15];
+               if (q == 0 || q == 5) {
+                  /* A inactive, B active: stored as unpaired B with rot eb. */
+                  assert(prim0 == (p1 | (eb << 30)) && prim1 == prim0);
+                  assert(rec[3] == rec[4] && rec[7] == rec[8] && rec[11] == rec[12]);
+               } else if (q == 1 || q == 7) {
+                  /* A active, B inactive: stored as unpaired A with rot (ea+2)%3. */
+                  assert(prim0 == (p0 | (((ea + 2u) % 3u) << 30)) && prim1 == prim0);
+                  assert(rec[3] == rec[4] && rec[7] == rec[8] && rec[11] == rec[12]);
+               } else if (q == 2 || q == 4) {
+                  /* Both inactive: zeroed record. */
+                  assert(prim0 == p0 && prim1 == p0);
+                  for (unsigned w = 1; w <= 12; ++w)
+                     assert(rec[w] == 0u);
+               } else {
+                  /* Both active: full paired quad. */
+                  assert(prim0 == (p0 | (((ea + 2u) % 3u) << 30)));
+                  assert(prim1 == (p1 | (eb << 30)));
+               }
+               ++checked_quads;
+            }
+         }
+         assert(checked_quads == 9u);
+      }
+   }
+   printf("gen1_paired_quad_refit ok: records_first=%u mode=%u\n",
+          records_first, mode);
+}
+
 int
 main(void)
 {
@@ -1294,6 +2158,7 @@ main(void)
       for (enum refit_mode mode = MODE_GENERIC; mode < MODE_COUNT; ++mode) {
          test_single_tiny_no_grid(&ctx, mode, rf != 0);
          test_mixed_size_batch(&ctx, mode, rf != 0);
+         test_paired_quad_refit(&ctx, mode, rf != 0);
       }
       test_refused_and_recovery(&ctx, rf != 0);
    }

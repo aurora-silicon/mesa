@@ -876,6 +876,48 @@ check_agx3b_updateable_hploc_config(void)
 }
 
 static void
+check_gen1_plan_pairs_policy(void)
+{
+   static_assert(sizeof(struct hk_agx3_plan_args) == 128,
+                 "GEN1 planner push constant ABI");
+   static_assert(sizeof(struct hk_agx3_pair_geometry) == 16,
+                 "GEN1 pair geometry descriptor size");
+
+   const VkBuildAccelerationStructureFlagsKHR upd =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR cmp =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR fast_build =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR fast_trace =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+
+   /* Non-triangle geometries never pair. */
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_AABBS_KHR, 0, true, false));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_AABBS_KHR, upd, true, false));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_INSTANCES_KHR, 0, true, false));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_INSTANCES_KHR, upd, true, false));
+
+   /* Static triangle builds pair unless PREFER_FAST_BUILD is set. */
+   assert(hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, 0, false, false));
+   assert(hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, cmp, false, false));
+   assert(hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, fast_trace, false, true));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, fast_build, true, false));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, fast_build | cmp, true, false));
+
+   /* Updateable triangle builds pair when non-indirect and indexed, even with
+    * PREFER_FAST_BUILD, and stay unpaired for non-indexed or indirect builds. */
+   assert(hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd, true, false));
+   assert(hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd | fast_build, true, false));
+   assert(hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd | fast_trace, true, false));
+   assert(hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd | cmp | fast_build, true, false));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd, false, false));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd | fast_build, false, false));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd, true, true));
+   assert(!hk_gen1_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR, upd | fast_build, true, true));
+}
+
+static void
 check_m5_retained_arrivals(void)
 {
    const uint32_t leaves[] = {1, 2, 3, 1024, 1025, 65536};
@@ -1172,6 +1214,65 @@ struct compiled {
    uint32_t hash;
 };
 
+static void
+check_global_va_def(nir_def *def, unsigned depth)
+{
+   if (!def || depth > 8)
+      return;
+   nir_instr *parent = nir_def_instr(def);
+   if (parent->type != nir_instr_type_alu)
+      return;
+   nir_alu_instr *alu = nir_instr_as_alu(parent);
+   if (alu->op == nir_op_iadd) {
+      /* Follow constant field offsets (e.g. box.children[0]) without treating
+       * a masked non-constant byte offset as the base pointer itself. */
+      if (nir_src_is_const(alu->src[1].src))
+         check_global_va_def(alu->src[0].src.ssa, depth + 1);
+      else if (nir_src_is_const(alu->src[0].src))
+         check_global_va_def(alu->src[1].src.ssa, depth + 1);
+      return;
+   }
+   if (alu->op == nir_op_iand && def->bit_size == 64) {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (nir_src_is_const(alu->src[s].src)) {
+            const uint64_t mask = nir_src_as_uint(alu->src[s].src);
+            /* Masking a 64-bit global VA with a constant whose upper 32 bits
+             * are zero truncates every Vulkan VA >= 4 GiB (e.g. unparenthesized
+             * OFFSET(ptr, raw & ~3u)). */
+            assert((mask >> 32) != 0);
+         }
+      }
+      return;
+   }
+   if (alu->op == nir_op_pack_64_2x32_split) {
+      assert(!(nir_src_is_const(alu->src[1].src) &&
+               nir_src_as_uint(alu->src[1].src) == 0));
+      return;
+   }
+}
+
+static bool
+check_no_truncated_global_va_intr(nir_builder *b, nir_intrinsic_instr *intr,
+                                  void *data)
+{
+   nir_def *addr = NULL;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+      addr = intr->src[0].ssa;
+      break;
+   case nir_intrinsic_store_global:
+      addr = intr->src[1].ssa;
+      break;
+   default:
+      return false;
+   }
+   check_global_va_def(addr, 0);
+   return false;
+}
+
 /* Compile a build shader offline. */
 static struct compiled
 compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
@@ -1237,6 +1338,8 @@ compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
                          nir_address_format_32bit_offset);
    nir_lower_explicit_io(nir, nir_var_mem_global,
                          nir_address_format_64bit_global);
+   nir_shader_intrinsics_pass(nir, check_no_truncated_global_va_intr,
+                              nir_metadata_all, NULL);
    nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
                                     m5_shared_var_info);
    nir_lower_explicit_io(nir, nir_var_mem_shared,
@@ -2118,6 +2221,8 @@ check_triangle_presplit_thin_axis_coverage(void)
                          nir_address_format_32bit_offset);
    nir_lower_explicit_io(nir, nir_var_mem_global,
                          nir_address_format_64bit_global);
+   nir_shader_intrinsics_pass(nir, check_no_truncated_global_va_intr,
+                              nir_metadata_all, NULL);
    nir_lower_global_vars_to_local(nir);
    nir_lower_var_copies(nir);
    nir_lower_vars_to_ssa(nir);
@@ -2399,6 +2504,18 @@ check_gen1_direct_refit_compile(void)
                        leaf->node_pairs.size_B, NULL);
       assert(node_c.scratch_size == 0 && node_c.spill_ops == 0);
       assert(pairs_c.scratch_size == 0 && pairs_c.spill_ops == 0);
+
+      /* Also compile the retained-refit save/number and leaf-refit shaders so
+       * check_no_truncated_global_va_intr() guards every OFFSET() address. */
+      size_t refit_B;
+      const uint32_t *refit_code = hk_gen1_agx3_refit_spirv(&refit_B);
+      (void)compile_spirv(chips[c], "hk-agx3-refit", refit_code, refit_B, NULL);
+      (void)compile_spirv(chips[c], leaf->refit_encode.name,
+                          leaf->refit_encode.code, leaf->refit_encode.size_B,
+                          NULL);
+      (void)compile_spirv(chips[c], leaf->refit_encode_triangles.name,
+                          leaf->refit_encode_triangles.code,
+                          leaf->refit_encode_triangles.size_B, NULL);
    }
    glsl_type_singleton_decref();
 }
@@ -2904,6 +3021,7 @@ main(void)
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
+   check_gen1_plan_pairs_policy();
    check_triangle_presplit_config();
    check_triangle_presplit_thin_axis_coverage();
    check_bvh_prewarm_override_and_specs();

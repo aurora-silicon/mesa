@@ -205,6 +205,46 @@ save(uint id)
    uint first;
    if (job.node_kind == HK_AGX3_NODE_INNER) {
       first = atomicAdd(DEREF(cursors).saved_positions, count);
+   } else if (job.node_kind == HK_AGX3_NODE_LEAF) {
+      /* Each paired child expands into two consecutive entries in offsets:
+       * (off0 | ea, off1 | eb), where off0/off1 are 4-byte aligned IR leaf
+       * offsets and ea/eb in 0..2 record the shared-edge indices. Total
+       * entries across all leaf jobs remain exactly active_leaves. */
+      uint entries = count;
+      for (uint c = 0; c < count; ++c)
+         if ((job.triangle_offsets[c] & HK_AGX3_LEAF_PAIR_OFFSET) != 0u)
+            ++entries;
+      first = atomicAdd(DEREF(cursors).saved_offsets, entries);
+      uint cursor = first;
+      for (uint c = 0; c < count; ++c) {
+         uint raw = job.triangle_offsets[c];
+         if ((raw & HK_AGX3_LEAF_PAIR_OFFSET) != 0u) {
+            REF(vk_ir_box_node) box = REF(vk_ir_box_node)(
+               OFFSET(args.intermediate_bvh, (raw & ~3u)));
+            uint off0 = ir_id_to_offset(DEREF(box).children[0]);
+            uint off1 = ir_id_to_offset(DEREF(box).children[1]);
+            uint edges = DEREF(box).bvh_offset;
+            if ((edges & 3u) >= 3u || (edges >> 2) >= 3u) {
+               REF(vk_ir_triangle_node) ta =
+                  REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, off0));
+               REF(vk_ir_triangle_node) tb =
+                  REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, off1));
+               vec3 a[3], b[3];
+               for (uint v = 0; v < 3; ++v)
+                  for (uint k = 0; k < 3; ++k) {
+                     a[v][k] = DEREF(ta).coords[v][k];
+                     b[v][k] = DEREF(tb).coords[v][k];
+                  }
+               edges = hk_agx3_shared_edge(a, b);
+               if (edges == ~0u)
+                  edges = 0u;
+            }
+            DEREF(INDEX(uint32_t, offsets, cursor++)) = off0 | (edges & 3u);
+            DEREF(INDEX(uint32_t, offsets, cursor++)) = off1 | ((edges >> 2) & 3u);
+         } else {
+            DEREF(INDEX(uint32_t, offsets, cursor++)) = raw;
+         }
+      }
    } else {
       first = atomicAdd(DEREF(cursors).saved_offsets, count);
       for (uint c = 0; c < count; ++c)
@@ -232,23 +272,40 @@ number(uint id)
       : atomicAdd(DEREF(state).leaf_jobs, 1u);
    uint64_t records = args.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
    REF(hk_agx3_retained_job) record = INDEX(hk_agx3_retained_job, records, retained);
+   uint pair_mask = 0u;
+   if (job.node_kind == HK_AGX3_NODE_LEAF) {
+      uint leaves = DEREF(state).active_leaves;
+      uint64_t slots = args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, leaves));
+      uint cursor = first;
+      for (uint c = 0; c < min(job.child_count, 8u); ++c) {
+         uint raw = job.triangle_offsets[c];
+         if ((raw & HK_AGX3_LEAF_PAIR_OFFSET) != 0u) {
+            pair_mask |= 1u << c;
+            REF(vk_ir_box_node) box = REF(vk_ir_box_node)(
+               OFFSET(args.intermediate_bvh, (raw & ~3u)));
+            uint leaf0 = ir_id_to_offset(DEREF(box).children[0]) / leaf_size();
+            uint leaf1 = ir_id_to_offset(DEREF(box).children[1]) / leaf_size();
+            if (leaf0 < leaves)
+               DEREF(INDEX(uint32_t, slots, leaf0)) = cursor;
+            if (leaf1 < leaves)
+               DEREF(INDEX(uint32_t, slots, leaf1)) = cursor + 1u;
+            cursor += 2u;
+         } else {
+            uint leaf = raw / leaf_size();
+            if (leaf < leaves)
+               DEREF(INDEX(uint32_t, slots, leaf)) = cursor;
+            ++cursor;
+         }
+      }
+   }
    DEREF(record).root_slot = job.root_slot;
    DEREF(record).child_slot = job.child_slot;
-   DEREF(record).kind_count = job.child_count | (job.node_kind << 4);
+   DEREF(record).kind_count = job.child_count | (job.node_kind << 4) | (pair_mask << 8);
    DEREF(record).first = first;
    if (job.root_slot == 0u) {
       DEREF(record).parent = 0xffffffffu;
       DEREF(record).position = jobs - 1u;
       DEREF(state).root_job = retained;
-   }
-   if (job.node_kind == HK_AGX3_NODE_LEAF) {
-      uint leaves = DEREF(state).active_leaves;
-      uint64_t slots = args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, leaves));
-      for (uint c = 0; c < min(job.child_count, 8u); ++c) {
-         uint leaf = job.triangle_offsets[c] / leaf_size();
-         if (leaf < leaves)
-            DEREF(INDEX(uint32_t, slots, leaf)) = first + c;
-      }
    }
    DEREF(INDEX(uint32_t, args.status, id)) = retained;
 }

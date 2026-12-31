@@ -92,5 +92,5 @@ main()
    uint64_t triangle = uint64_t(INDEX(hk_agx3_refit_triangle, args.triangles, slot));
    store128(triangle, uvec4(v[0], v[1].x));
    store128(triangle + 16ul, uvec4(v[1].yz, v[2].xy));
-   store128(triangle + 32ul, uvec4(v[2].z, geom.geometry_id, id, 0u));
+   store128(triangle + 32ul, uvec4(v[2].z, geom.geometry_id, id, inactive ? 1u : 0u));
 }

@@ -1580,11 +1580,14 @@ hk_agx3_plan_stage(const struct hk_agx3_plan_args *args)
    return (fused ? by_area ? 4 : 2 : 0) + (args->pairs ? 1 : 0);
 }
 
+static_assert(sizeof(struct hk_agx3_plan_args) == 128, "native planner push ABI");
+
 struct hk_agx3_build_item {
    struct hk_agx3_plan_args plan;
    VkDeviceAddress node_status;
    VkDeviceAddress envelope_status;
    uint32_t slot_bias;
+   uint32_t state_index;
 };
 
 static VkResult
@@ -2618,8 +2621,6 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                         state->build_info->dstAccelerationStructure);
          if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
             continue;
-         const bool allow_update =
-            (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 
          struct hk_agx3_as_layout native;
          if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
@@ -2696,14 +2697,14 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                .geometry_type = geom_type,
                .retained_offset = hk_agx3_retained_offset(dev, state),
                .build_flags = state->build_info->flags,
-               /* An update re-encodes the retained jobs, which refit one
-                * triangle per record, so only triangle structures that cannot
-                * be updated pair triangles; and not those preferring a fast
-                * build, where finding pairs costs more than it saves. */
-               .pairs = !allow_update &&
-                        geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-                        !(state->build_info->flags &
-                          VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR),
+               /* Static triangle builds pair by build-time coordinates unless
+                * PREFER_FAST_BUILD is set; updateable triangle builds pair by
+                * immutable vertex indices (populated below outside the lock). */
+               .pairs = hk_gen1_plan_use_pairs(geom_type,
+                                               state->build_info->flags,
+                                               false,
+                                               state->indirect_addr != 0)
+                           ? 1u : 0u,
                .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
                .records_first = dev->gen1_records_first ? 1u : 0u,
                .metadata = metadata,
@@ -2711,6 +2712,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             .node_status = 0,
             .envelope_status = encode + native.envelope_status,
             .slot_bias = slot_bias,
+            .state_index = i,
          };
       }
       if (dev->gen1_as_lock_ready)
@@ -2720,6 +2722,95 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             free(items);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
+      }
+
+      /* Enable index-identity quad pairing for updateable triangle BLASes
+       * that have at least one non-empty indexed geometry (indices are
+       * immutable across UPDATE_KHR so shared edges stay exact on refit). */
+      uint32_t total_pair_geoms = 0;
+      for (uint32_t k = 0; k < item_count; ++k) {
+         const struct vk_acceleration_structure_build_state *state =
+            &states[items[k].state_index];
+         const VkAccelerationStructureBuildGeometryInfoKHR *info =
+            state->build_info;
+         if (!(info->flags &
+               VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
+            continue;
+         if (items[k].plan.geometry_type != VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
+             state->indirect_addr || !info->geometryCount)
+            continue;
+         bool has_indexed = false;
+         for (uint32_t g = 0; g < info->geometryCount; ++g) {
+            const VkAccelerationStructureGeometryKHR *geom =
+               info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
+            const VkAccelerationStructureBuildRangeInfoKHR *range =
+               &state->build_range_infos[g];
+            if (geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+                range->primitiveCount > 0 &&
+                geom->geometry.triangles.indexType != VK_INDEX_TYPE_NONE_KHR &&
+                geom->geometry.triangles.indexData.deviceAddress != 0) {
+               has_indexed = true;
+               break;
+            }
+         }
+         if (hk_gen1_plan_use_pairs(items[k].plan.geometry_type, info->flags,
+                                    has_indexed, state->indirect_addr != 0) &&
+             info->geometryCount <=
+                UINT32_MAX / sizeof(struct hk_agx3_pair_geometry) -
+                   total_pair_geoms) {
+            items[k].plan.pairs = 1u;
+            total_pair_geoms += info->geometryCount;
+         }
+      }
+      if (total_pair_geoms > 0) {
+         struct agx_ptr pg_upload = hk_pool_alloc(
+            cmd, total_pair_geoms * sizeof(struct hk_agx3_pair_geometry), 8);
+         if (!pg_upload.cpu) {
+            if (items != stack_items)
+               free(items);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         struct hk_agx3_pair_geometry *pg_cpu = pg_upload.cpu;
+         uint32_t pg_cursor = 0;
+         for (uint32_t k = 0; k < item_count; ++k) {
+            const struct vk_acceleration_structure_build_state *state =
+               &states[items[k].state_index];
+            const VkAccelerationStructureBuildGeometryInfoKHR *info =
+               state->build_info;
+            if (!items[k].plan.pairs ||
+                !(info->flags &
+                  VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
+               continue;
+            items[k].plan.pair_geometries =
+               pg_upload.gpu +
+               (uint64_t)pg_cursor * sizeof(struct hk_agx3_pair_geometry);
+            for (uint32_t g = 0; g < info->geometryCount; ++g) {
+               const VkAccelerationStructureGeometryKHR *geom =
+                  info->pGeometries ? &info->pGeometries[g]
+                                    : info->ppGeometries[g];
+               const VkAccelerationStructureBuildRangeInfoKHR *range =
+                  &state->build_range_infos[g];
+               if (geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+                   range->primitiveCount > 0 &&
+                   geom->geometry.triangles.indexType !=
+                      VK_INDEX_TYPE_NONE_KHR &&
+                   geom->geometry.triangles.indexData.deviceAddress != 0) {
+                  pg_cpu[pg_cursor + g] = (struct hk_agx3_pair_geometry){
+                     .indices =
+                        geom->geometry.triangles.indexData.deviceAddress +
+                        range->primitiveOffset,
+                     .index_format = geom->geometry.triangles.indexType,
+                  };
+               } else {
+                  pg_cpu[pg_cursor + g] = (struct hk_agx3_pair_geometry){
+                     .indices = 0,
+                     .index_format = VK_INDEX_TYPE_NONE_KHR,
+                  };
+               }
+            }
+            pg_cursor += info->geometryCount;
+         }
       }
 
       if (item_count > 0) {

@@ -116,7 +116,8 @@ struct hk_agx3_retained_state {
 struct hk_agx3_retained_job {
    uint32_t root_slot;
    uint32_t child_slot;
-   uint32_t kind_count; /* child count | node kind << 4 | inner level << 8 */
+   /* child count | node kind << 4 | (inner level or leaf pair_mask) << 8 */
+   uint32_t kind_count;
    /* A leaf job's first child offset; an inner job's first position. */
    uint32_t first;
    uint32_t parent; /* 0xffffffff for the root */
@@ -637,7 +638,7 @@ struct hk_agx3_refit_triangle {
    float coords[3][3];
    uint32_t geometry_id_and_flags;
    uint32_t triangle_id;
-   uint32_t padding;
+   uint32_t inactive;
 };
 
 #ifdef VULKAN
@@ -979,6 +980,19 @@ TYPE(hk_agx3_plan_forest, 4);
 TYPE(hk_agx3_plan_state, 4);
 #endif
 
+/* Per-geometry index buffer descriptors for index-identity triangle pairing
+ * on updateable builds (see hk_agx3_plan_args.pair_geometries). Indexed by
+ * geometry_id_and_flags & ~VK_GEOMETRY_OPAQUE. */
+struct hk_agx3_pair_geometry {
+   VOID_REF indices;
+   uint32_t index_format;
+   uint32_t pad;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_pair_geometry, 8);
+#endif
+
 struct hk_agx3_plan_args {
    VOID_REF intermediate_bvh;
    REF(vk_ir_header) header;
@@ -994,12 +1008,13 @@ struct hk_agx3_plan_args {
    uint32_t phase;
    uint32_t resource_id;
    uint32_t geometry_type;
-   /* GEN1: phases 0..3 were replaced by a restored plan (an update): phase
-    * 4 rebuilds the jobs from the records in nodes. Unused on M5. */
-   uint32_t plan_restored;
+   uint32_t build_flags;
    VOID_REF metadata;
    uint64_t retained_offset;
-   uint32_t build_flags;
+   /* Nonzero on updateable builds: hk_agx3_pair_geometry array indexed by
+    * geometry index so pairing checks immutable vertex index identity rather
+    * than build-time coordinates alone. Zero on static builds. */
+   VOID_REF pair_geometries;
    uint32_t keep_retained;
    /* Nonzero to encode sibling triangle leaves that share an edge as one
     * native record (see hk_agx3_shared_edge); triangle geometry only. */
@@ -1011,7 +1026,6 @@ struct hk_agx3_plan_args {
    /* Nonzero when GEN1 triangle leaves omit QTB blocks (G15 records-first
     * layout, hk_agx3_gen1_records_first()), allocating only `count` slots. */
    uint32_t records_first;
-   uint32_t pad;
 };
 
 #ifdef VULKAN
@@ -1096,6 +1110,20 @@ hk_agx3_shared_edge(vec3 a[3], vec3 b[3])
       for (uint eb = 0; eb < 3; ++eb)
          if (all(equal(a[ea], b[(eb + 1u) % 3u])) &&
              all(equal(a[(ea + 1u) % 3u], b[eb])))
+            return ea | (eb << 2);
+   return ~0u;
+}
+
+/* Same shared-edge check by vertex index identity within one indexed geometry.
+ * Indices are immutable across VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+ * so index-matched pairs keep their shared edge across every refit. */
+uint
+hk_agx3_shared_edge_indices(triangle_indices a, triangle_indices b)
+{
+   for (uint ea = 0; ea < 3; ++ea)
+      for (uint eb = 0; eb < 3; ++eb)
+         if (a.index[ea] == b.index[(eb + 1u) % 3u] &&
+             a.index[(ea + 1u) % 3u] == b.index[eb])
             return ea | (eb << 2);
    return ~0u;
 }

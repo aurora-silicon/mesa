@@ -46,10 +46,12 @@
 #endif
 
 #define JOBS HK_AGX3_NODE_JOBS_PER_GROUP
-/* Built twice: HK_AGX3_LEAF_PAIRS encodes jobs whose children may be
- * triangle pairs (see hk_agx3_plan_args.pairs) and keeps four vertices per
- * child; the other build serves every other job with three. */
-#ifdef HK_AGX3_LEAF_PAIRS
+/* Built with four vertices per child when triangle pairing is enabled
+ * (HK_AGX3_LEAF_PAIRS for initial builds, or HK_AGX3_REFIT for updates whose
+ * retained leaf jobs may carry paired quads); unpaired initial builds keep
+ * three. */
+#if defined(HK_AGX3_LEAF_PAIRS) || defined(HK_AGX3_REFIT)
+#define HK_AGX3_HAS_PAIRS 1
 #define VERTICES 4u
 #else
 #define VERTICES 3u
@@ -99,7 +101,7 @@ fit_qtb(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
  * Store the pair (a, b) sharing edge ea of a and edge eb of b (see
  * hk_agx3_shared_edge): rotate a so its shared edge becomes v1-v2, then b
  * is (v2, v1, v3) rotated to start at its own vertex eb. */
-#ifdef HK_AGX3_LEAF_PAIRS
+#ifdef HK_AGX3_HAS_PAIRS
 void
 arrange_pair(inout vec3 p[4], inout uint prim0, out uint prim1, vec3 b[3],
              uint edges, uint b_id)
@@ -112,6 +114,39 @@ arrange_pair(inout vec3 p[4], inout uint prim0, out uint prim1, vec3 b[3],
    p[3] = b[(eb + 2u) % 3u];
    prim0 |= ((ea + 2u) % 3u) << 30;
    prim1 = b_id | (eb << 30);
+}
+#endif
+
+#ifdef HK_AGX3_REFIT
+void
+arrange_refit_pair(inout vec3 p[4], inout uint prim0, out uint prim1,
+                   vec3 b[3], uint ea, uint eb, uint b_id,
+                   bool a_inactive, bool b_inactive)
+{
+   if (!a_inactive && !b_inactive) {
+      arrange_pair(p, prim0, prim1, b, ea | (eb << 2), b_id);
+   } else if (!a_inactive) {
+      vec3 a[3] = vec3[3](p[0], p[1], p[2]);
+      p[0] = a[(ea + 2u) % 3u];
+      p[1] = a[ea];
+      p[2] = a[(ea + 1u) % 3u];
+      p[3] = p[2];
+      prim0 |= ((ea + 2u) % 3u) << 30;
+      prim1 = prim0;
+   } else if (!b_inactive) {
+      p[0] = b[eb];
+      p[1] = b[(eb + 1u) % 3u];
+      p[2] = b[(eb + 2u) % 3u];
+      p[3] = p[2];
+      prim0 = b_id | (eb << 30);
+      prim1 = prim0;
+   } else {
+      p[0] = vec3(0.0);
+      p[1] = vec3(0.0);
+      p[2] = vec3(0.0);
+      p[3] = vec3(0.0);
+      prim1 = prim0;
+   }
 }
 #endif
 
@@ -356,15 +391,22 @@ main()
    uint my_primitive = 0, my_primitive1 = 0, my_geometry_id = 0, my_type = 0;
    uint my_bad = 0;
    VOID_REF child_ir = 0ul;
-#if !defined(HK_AGX3_REFIT)
+#if defined(HK_AGX3_REFIT)
+   uint pair_mask = 0u, idx0 = 0u, raw0 = 0u;
+   bool paired = false;
+#else
    uint raw_off = 0u;
    VOID_REF inter_bvh = 0ul;
 #endif
    if (mine) {
 #if defined(HK_AGX3_REFIT)
-      uint child_off = args.triangles == 0ul
-         ? DEREF(INDEX(uint32_t, offsets, record.first + lane)) : 0u;
-      child_ir = OFFSET(args.intermediate_bvh, child_off);
+      pair_mask = leaf ? ((record.kind_count >> 8) & 0xffu) : 0u;
+      paired = ((pair_mask >> lane) & 1u) != 0u;
+      idx0 = record.first + lane +
+             bitCount(pair_mask & ((1u << lane) - 1u));
+      raw0 = (!lane_leaf || args.triangles == 0ul || paired)
+         ? DEREF(INDEX(uint32_t, offsets, idx0)) : 0u;
+      child_ir = OFFSET(args.intermediate_bvh, (raw0 & ~3u));
 #else
       raw_off = DEREF(job).triangle_offsets[lane];
       uint child_off = raw_off;
@@ -394,27 +436,90 @@ main()
          if (top_level)
             agx3_as_widen_box(my_lo, my_hi);
       } else {
-#ifndef HK_AGX3_LEAF_PAIRS
-         vec3 tri[3];
-         uint geometry_flags;
 #if defined(HK_AGX3_REFIT)
+         vec3 p[4];
+         uint geometry_flags;
+         bool a_inactive = false, b_inactive = false;
+         vec3 b[3];
+         uint b_id = 0u, ea = 0u, eb = 0u;
          if (args.triangles != 0ul) {
             REF(hk_agx3_refit_triangle) src =
-               INDEX(hk_agx3_refit_triangle, args.triangles, record.first + lane);
+               INDEX(hk_agx3_refit_triangle, args.triangles, idx0);
             geometry_flags = DEREF(src).geometry_id_and_flags;
             my_primitive = DEREF(src).triangle_id;
+            a_inactive = DEREF(src).inactive != 0u;
             for (uint v = 0; v < 3; ++v)
                for (uint a = 0; a < 3; ++a)
-                  tri[v][a] = DEREF(src).coords[v][a];
+                  p[v][a] = DEREF(src).coords[v][a];
+            if (paired) {
+               uint raw1 = DEREF(INDEX(uint32_t, offsets, idx0 + 1u));
+               ea = raw0 & 3u;
+               eb = raw1 & 3u;
+               REF(hk_agx3_refit_triangle) second =
+                  INDEX(hk_agx3_refit_triangle, args.triangles, idx0 + 1u);
+               b_id = DEREF(second).triangle_id;
+               b_inactive = DEREF(second).inactive != 0u;
+               for (uint v = 0; v < 3; ++v)
+                  for (uint a = 0; a < 3; ++a)
+                     b[v][a] = DEREF(second).coords[v][a];
+            }
          } else {
             REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(child_ir);
             geometry_flags = DEREF(src).geometry_id_and_flags;
             my_primitive = DEREF(src).triangle_id;
             for (uint v = 0; v < 3; ++v)
                for (uint a = 0; a < 3; ++a)
-                  tri[v][a] = DEREF(src).coords[v][a];
+                  p[v][a] = DEREF(src).coords[v][a];
+            if (paired) {
+               uint raw1 = DEREF(INDEX(uint32_t, offsets, idx0 + 1u));
+               ea = raw0 & 3u;
+               eb = raw1 & 3u;
+               REF(vk_ir_triangle_node) second = REF(vk_ir_triangle_node)(
+                  OFFSET(args.intermediate_bvh, (raw1 & ~3u)));
+               b_id = DEREF(second).triangle_id;
+               for (uint v = 0; v < 3; ++v)
+                  for (uint a = 0; a < 3; ++a)
+                     b[v][a] = DEREF(second).coords[v][a];
+               if (ea < 3u && eb < 3u) {
+                  bool edge_match = all(equal(p[ea], b[(eb + 1u) % 3u])) &&
+                                    all(equal(p[(ea + 1u) % 3u], b[eb]));
+                  bool a_zero = all(equal(p[0], vec3(0.0))) &&
+                                all(equal(p[1], vec3(0.0))) &&
+                                all(equal(p[2], vec3(0.0)));
+                  bool b_zero = all(equal(b[0], vec3(0.0))) &&
+                                all(equal(b[1], vec3(0.0))) &&
+                                all(equal(b[2], vec3(0.0)));
+                  a_inactive = (!edge_match && a_zero) || (a_zero && b_zero);
+                  b_inactive = (!edge_match && b_zero) || (a_zero && b_zero);
+               }
+            }
          }
-#else
+         p[3] = p[2];
+         my_primitive1 = my_primitive;
+         if (paired) {
+            if (ea >= 3u || eb >= 3u)
+               my_bad |= HK_AGX3_LEAF_RANGE;
+            else
+               arrange_refit_pair(p, my_primitive, my_primitive1, b, ea, eb,
+                                  b_id, a_inactive, b_inactive);
+         }
+         my_geometry_id = geometry_flags & ~VK_GEOMETRY_OPAQUE;
+         /* The Gen1 triangle record is the same for types 8 and 16;
+          * type 8 marks the geometry opaque. */
+         my_type = (geometry_flags & VK_GEOMETRY_OPAQUE) != 0 ? 8u : 16u;
+         for (uint v = 0; v < 4; ++v) {
+            for (uint a = 0; a < 3; ++a)
+               if (!finite(p[v][a]))
+                  my_bad |= HK_AGX3_LEAF_NONFINITE;
+            my_vertices[v] = p[v];
+         }
+         my_lo = min(min(my_vertices[0], my_vertices[1]),
+                     min(my_vertices[2], my_vertices[3]));
+         my_hi = max(max(my_vertices[0], my_vertices[1]),
+                     max(my_vertices[2], my_vertices[3]));
+#elif !defined(HK_AGX3_LEAF_PAIRS)
+         vec3 tri[3];
+         uint geometry_flags;
          {
             REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(child_ir);
             geometry_flags = DEREF(src).geometry_id_and_flags;
@@ -425,7 +530,6 @@ main()
             my_lo = DEREF(src).base.aabb.min;
             my_hi = DEREF(src).base.aabb.max;
          }
-#endif
          my_geometry_id = geometry_flags & ~VK_GEOMETRY_OPAQUE;
          /* The Gen1 triangle record is the same for types 8 and 16;
           * type 8 marks the geometry opaque. */
@@ -436,28 +540,25 @@ main()
                   my_bad |= HK_AGX3_LEAF_NONFINITE;
             my_vertices[v] = tri[v];
          }
-#ifdef HK_AGX3_REFIT
-         my_lo = min(min(my_vertices[0], my_vertices[1]), my_vertices[2]);
-         my_hi = max(max(my_vertices[0], my_vertices[1]), my_vertices[2]);
-#else
          for (uint a = 0; a < 3; ++a) {
             if (!finite(my_lo[a]) || !finite(my_hi[a]))
                my_bad |= HK_AGX3_LEAF_NONFINITE;
             if (my_lo[a] > my_hi[a])
                my_bad |= HK_AGX3_LEAF_RANGE;
          }
-#endif
 #else
          /* A pair names the internal node over its two triangles. */
          bool paired = (raw_off & HK_AGX3_LEAF_PAIR_OFFSET) != 0u;
          REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(child_ir);
          REF(vk_ir_triangle_node) second = src;
+         uint edges = ~0u;
          if (paired) {
             REF(vk_ir_box_node) box = REF(vk_ir_box_node)(child_ir);
             src = REF(vk_ir_triangle_node)(OFFSET(inter_bvh,
                ir_id_to_offset(DEREF(box).children[0])));
             second = REF(vk_ir_triangle_node)(OFFSET(inter_bvh,
                ir_id_to_offset(DEREF(box).children[1])));
+            edges = DEREF(box).bvh_offset;
          }
          uint geometry_flags = DEREF(src).geometry_id_and_flags;
          my_geometry_id = geometry_flags & ~VK_GEOMETRY_OPAQUE;
@@ -475,7 +576,8 @@ main()
             for (uint v = 0; v < 3; ++v)
                for (uint k = 0; k < 3; ++k)
                   b[v][k] = DEREF(second).coords[v][k];
-            uint edges = hk_agx3_shared_edge(a, b);
+            if ((edges & 3u) >= 3u || (edges >> 2) >= 3u)
+               edges = hk_agx3_shared_edge(a, b);
             if (edges == ~0u)
                my_bad |= HK_AGX3_LEAF_RANGE;
             else
@@ -670,7 +772,7 @@ main()
       uvec3 p1 = floatBitsToUint(my_vertices[1]);
       uvec3 p2 = floatBitsToUint(my_vertices[2]);
       uvec3 p3 = floatBitsToUint(my_vertices[VERTICES - 1u]);
-#ifdef HK_AGX3_LEAF_PAIRS
+#ifdef HK_AGX3_HAS_PAIRS
       uint second = my_primitive1;
 #else
       uint second = my_primitive;
@@ -703,7 +805,7 @@ main()
       uvec3 v2 = quantize_vertex(my_vertices[2], qbase, inv_step);
       uvec3 v1 = quantize_vertex(my_vertices[1], qbase, inv_step);
       uvec3 v0 = quantize_vertex(my_vertices[0], qbase, inv_step);
-#ifdef HK_AGX3_LEAF_PAIRS
+#ifdef HK_AGX3_HAS_PAIRS
       uvec3 v3 = quantize_vertex(my_vertices[3], qbase, inv_step);
 #else
       uvec3 v3 = v2;
