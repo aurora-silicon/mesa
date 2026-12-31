@@ -775,7 +775,13 @@ class WideWave : public SharedPingpong {
          if (i >= 32)
             bit = nir_ilt(&b, nir_imul_imm(&b, key, i), sum);
 
-         store(nir_ballot(&b, 1, 32, bit), slot);
+         /* Compute the ballot with the whole subgroup, but publish it from
+          * one invocation. Non-atomic same-address stores by all lanes would
+          * make this a racy correctness fixture even if the values agree. */
+         nir_def *ballot = nir_ballot(&b, 1, 32, bit);
+         nir_push_if(&b, nir_elect(&b, 1));
+         store(ballot, slot);
+         nir_pop_if(&b, NULL);
          barrier();
          nir_def *mask = load(2, wave_at);
          barrier();
@@ -855,34 +861,43 @@ TEST_F(WideWave, Compile)
          EXPECT_GE(before.barriers, exchanges ? 2 * exchanges : 1);
          EXPECT_EQ(before.shared, 20u);
 
-         /* The counter and its barrier are gone, and every exchange has one
-          * barrier, plus one for the last.
-          */
-         EXPECT_LE(after.barriers, exchanges ? exchanges + 1 : 0);
-         EXPECT_EQ(after.shared, exchanges > 1 ? 32u : exchanges ? 16u : 0u);
-         EXPECT_LT(after.instrs, before.instrs);
+         /* Keep the dynamic ticket and its shared word. Without proof of
+          * the ticket addresses and their lifetime, the exchanges cannot
+          * rely on the static subgroup ordering to remove barriers. The
+          * final barrier may still disappear during ordinary compilation. */
+         EXPECT_GE(after.barriers, exchanges ? 2 * exchanges : 1);
+         EXPECT_EQ(after.shared, 20u);
       }
    }
 }
 
-/* With the counter gone, all lanes of a subgroup are known to load from the same
- * address.
- */
-TEST_F(WideWave, LoadsAreConvergent)
+/* The dynamic ticket is not the physical subgroup ID. Without a proof
+ * of the ticket's alignment and address range, do not invent convergent
+ * shared loads or remove the exchanges' synchronization. */
+TEST_F(WideWave, RetainsDynamicTicketAndBarriers)
 {
    build(4);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G17S);
    EXPECT_EQ(divergent_loads(), 4u);
+   const unsigned atomics = count(nir_intrinsic_shared_atomic);
+   const unsigned barriers = count(nir_intrinsic_barrier);
+   ASSERT_EQ(atomics, 1u);
+   ASSERT_GE(barriers, 8u);
+   ASSERT_EQ(b.shader->info.shared_size, 20u);
 
    const nir_opt_uub_options options = {};
-   EXPECT_TRUE(agx_nir_opt_wave_id_prologue(b.shader));
-   EXPECT_TRUE(nir_opt_uub(b.shader, &options));
+   EXPECT_FALSE(agx_nir_opt_wave_id_prologue(b.shader));
+   nir_opt_uub(b.shader, &options);
    nir_opt_algebraic(b.shader);
    nir_opt_constant_folding(b.shader);
    nir_opt_copy_prop(b.shader);
    nir_opt_dce(b.shader);
-   nir_validate_shader(b.shader, "convergent");
-   EXPECT_EQ(divergent_loads(), 0u);
+   EXPECT_FALSE(agx_nir_opt_shared_pingpong(b.shader));
+   nir_validate_shader(b.shader, "dynamic ticket retained");
+   EXPECT_EQ(count(nir_intrinsic_shared_atomic), atomics);
+   EXPECT_EQ(count(nir_intrinsic_barrier), barriers);
+   EXPECT_EQ(b.shader->info.shared_size, 20u);
+   EXPECT_EQ(divergent_loads(), 4u);
 }
 
 } // namespace
