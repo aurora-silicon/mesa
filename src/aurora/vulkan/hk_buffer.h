@@ -58,6 +58,9 @@ struct hk_buffer {
    /** Whether va_bind_node is in the backing memory's buffer tree. */
    bool va_bind_tracked;
 
+   /** True once hk_sync_note_buffer_va_bind() has run for this buffer. */
+   bool va_bind_checked;
+
    struct hk_device_memory *alias_fd_mem;
 
    /** Reserved VA for sparse buffers, NULL otherwise. */
@@ -151,9 +154,10 @@ hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause 
 /* Buffer usages whose GPU accesses on a HOST_VISIBLE | HOST_COHERENT slab are
  * tracked either per-VA-range (transfers) or via bind/BDA hazard detection so
  * readback suballocators (e.g. TRANSFER_DST | TRANSFER_SRC | STORAGE_BUFFER |
- * SHADER_DEVICE_ADDRESS) stay eligible for host_qcopy until an actual GPU
- * conflict demotes the backing VkDeviceMemory. Descriptor-buffer, AS storage,
- * SBT, preprocess, and unknown usages are excluded statically. */
+ * SHADER_DEVICE_ADDRESS | SHADER_BINDING_TABLE) stay eligible for host_qcopy
+ * until an actual GPU conflict demotes the backing VkDeviceMemory.
+ * Descriptor-buffer, AS storage, preprocess, and unknown usages are excluded
+ * statically. */
 #define HK_QCOPY_ALLOWED_USAGE                                                \
    (VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | \
     VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |                             \
@@ -167,7 +171,8 @@ hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause 
     VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |                         \
     VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |                     \
     VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |             \
-    VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
+    VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |  \
+    VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR)
 
 static inline bool
 hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
