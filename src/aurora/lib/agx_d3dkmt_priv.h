@@ -254,9 +254,12 @@ struct agx_d3dkmt_winsys {
       uint64_t length;
       uint32_t handle;
       bool private_wb;
+      bool kmd_explicit_sync;
    } *cached_mappable_wb;
    uint32_t cached_mappable_wb_count;
    uint32_t cached_mappable_wb_cap;
+   bool cached_ambient_wb_has_kmd_explicit;
+   bool cached_ambient_wc_has_kmd_explicit;
    struct agxw_submit_read_range *cached_mappable_wc;
    uint32_t cached_mappable_wc_count;
    uint32_t cached_mappable_wc_cap;

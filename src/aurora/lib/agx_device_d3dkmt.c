@@ -210,6 +210,7 @@ struct agx_d3dkmt_winsys_ext {
    uint32_t deferred_head;
    uint32_t deferred_count;
    uint32_t deferred_count_atomic;
+   uint64_t deferred_bytes;
 };
 
 static_assert(offsetof(struct agx_d3dkmt_winsys_ext, base) == 0,
@@ -1354,6 +1355,10 @@ d3dkmt_deferred_reap(struct agx_d3dkmt_winsys *ws, bool drain_all)
          if (ws->va_fence == 0 ||
              (ws->va_fence_cpu != NULL && done >= head->va_fence)) {
             batch[n++] = head->record;
+            if (ext->deferred_bytes >= head->record.size_bytes)
+               ext->deferred_bytes -= head->record.size_bytes;
+            else
+               ext->deferred_bytes = 0;
             ext->deferred_head =
                (ext->deferred_head + 1u) % AGX_D3DKMT_DEFERRED_DESTROY_CAP;
             ext->deferred_count--;
@@ -1394,7 +1399,13 @@ d3dkmt_deferred_reap(struct agx_d3dkmt_winsys *ws, bool drain_all)
                uint32_t dn = 0;
                simple_mtx_lock(&ext->deferred_destroy_lock);
                while (ext->deferred_count > 0 && dn < ARRAY_SIZE(batch)) {
-                  batch[dn++] = ext->deferred_destroys[ext->deferred_head].record;
+                  const struct agx_d3dkmt_allocation_record *rec =
+                     &ext->deferred_destroys[ext->deferred_head].record;
+                  batch[dn++] = *rec;
+                  if (ext->deferred_bytes >= rec->size_bytes)
+                     ext->deferred_bytes -= rec->size_bytes;
+                  else
+                     ext->deferred_bytes = 0;
                   ext->deferred_head = (ext->deferred_head + 1u) %
                                        AGX_D3DKMT_DEFERRED_DESTROY_CAP;
                   ext->deferred_count--;
@@ -1494,7 +1505,24 @@ d3dkmt_destroy_record_ex(struct agx_d3dkmt_winsys *ws,
     * reclaim ring if ws->pending_va_fence has not yet retired, guaranteeing
     * zero synchronous ws->va_fence stalls on transient resource destruction
     * while preserving Rule A before DestroyAllocation2. */
-   for (unsigned attempt = 0; attempt < 2; ++attempt) {
+   /* Cap total deferred-destroy bytes (32 MiB on <= 20 GiB Macs, 128 MiB on
+    * larger systems) so 128 large destroyed buffers/textures cannot stay pinned
+    * in KMD UmaLive/ShdBnd and starve the OS working set. */
+   static uint64_t cached_deferred_cap = 0;
+   uint64_t deferred_byte_cap =
+      __atomic_load_n(&cached_deferred_cap, __ATOMIC_ACQUIRE);
+   if (unlikely(deferred_byte_cap == 0)) {
+      uint64_t total_ram_B = 0;
+      deferred_byte_cap =
+         (os_get_total_physical_memory(&total_ram_B) &&
+          total_ram_B <= (20ull << 30))
+            ? (32ull * 1024ull * 1024ull)
+            : (128ull * 1024ull * 1024ull);
+      __atomic_store_n(&cached_deferred_cap, deferred_byte_cap,
+                       __ATOMIC_RELEASE);
+   }
+
+   for (unsigned attempt = 0; attempt < 4; ++attempt) {
       uint64_t wait_head_fence = 0;
 
       simple_mtx_lock(&ext->deferred_destroy_lock);
@@ -1507,7 +1535,10 @@ d3dkmt_destroy_record_ex(struct agx_d3dkmt_winsys *ws,
          d3dkmt_destroy_allocation_now(ws, record);
          return;
       }
-      if (ext->deferred_count < AGX_D3DKMT_DEFERRED_DESTROY_CAP) {
+      if (ext->deferred_count < AGX_D3DKMT_DEFERRED_DESTROY_CAP &&
+          (ext->deferred_count == 0 ||
+           (record->size_bytes <= deferred_byte_cap &&
+            ext->deferred_bytes <= deferred_byte_cap - record->size_bytes))) {
          const uint32_t tail = (ext->deferred_head + ext->deferred_count) %
                                AGX_D3DKMT_DEFERRED_DESTROY_CAP;
          ext->deferred_destroys[tail] = (struct agx_d3dkmt_deferred_destroy){
@@ -1515,6 +1546,7 @@ d3dkmt_destroy_record_ex(struct agx_d3dkmt_winsys *ws,
             .va_fence = need_fence,
          };
          ext->deferred_count++;
+         ext->deferred_bytes += record->size_bytes;
          __atomic_store_n(&ext->deferred_count_atomic, ext->deferred_count,
                           __ATOMIC_RELEASE);
          simple_mtx_unlock(&ext->deferred_destroy_lock);
@@ -1523,7 +1555,8 @@ d3dkmt_destroy_record_ex(struct agx_d3dkmt_winsys *ws,
       wait_head_fence = ext->deferred_destroys[ext->deferred_head].va_fence;
       simple_mtx_unlock(&ext->deferred_destroy_lock);
 
-      /* Ring full: wait only for the oldest entry's fence and reap a batch. */
+      /* Ring full or byte cap exceeded: wait for the oldest entry's fence and
+       * reap retired entries immediately. */
       if (d3dkmt_wait_fence_for(ws, AGX_PERF_WAIT_VA_UNMAP, ws->va_fence,
                                 ws->va_fence_cpu, wait_head_fence,
                                 AGX_D3DKMT_INFINITE) != 0)
@@ -1731,6 +1764,7 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
       .cpu_mapping_forbidden = (priv.flags & AGXW_ALLOC_NO_CPU_MAP) != 0,
       .write_watch = want_ww,
       .wb_initial_cleaned = false,
+      .size_bytes = size,
    };
 
    bool expected_resource =
@@ -2339,6 +2373,8 @@ agx_d3dkmt_bo_import_external(
    struct agx_bo *bo =
       d3dkmt_adopt_allocation(dev, size, AIL_PAGESIZE, flags, &record, NULL);
    if (bo != NULL) {
+      bo->d3dkmt_kmd_explicit_sync =
+         (kmd.flags & AGXW_ALLOC_EXPLICIT_CPU_SYNC) != 0;
       bo->label = label;
       p_atomic_set(&bo->refcnt, 1);
       __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
@@ -2397,6 +2433,8 @@ agx_d3dkmt_bo_import_local_known(struct agx_device *dev,
               (unsigned)allocation, errno);
    }
    if (bo != NULL) {
+      bo->d3dkmt_kmd_explicit_sync =
+         (kmd_flags & AGXW_ALLOC_EXPLICIT_CPU_SYNC) != 0;
       bo->label = label;
       p_atomic_set(&bo->refcnt, 1);
       __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
@@ -2474,6 +2512,8 @@ agx_d3dkmt_bo_import_local(struct agx_device *dev,
               (unsigned)allocation, errno);
    }
    if (bo != NULL) {
+      bo->d3dkmt_kmd_explicit_sync =
+         (kmd.flags & AGXW_ALLOC_EXPLICIT_CPU_SYNC) != 0;
       bo->label = label;
       p_atomic_set(&bo->refcnt, 1);
       __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
@@ -2738,6 +2778,17 @@ d3dkmt_uop_touches_fixed_alias(const struct agx_device *dev,
    return false;
 }
 
+static uint64_t
+d3dkmt_expected_usc_size(const struct agx_device *dev)
+{
+   if (dev->chip == AGX_CHIP_G15G) {
+      if (dev->shader_base >= AGX_T8122_RUNTIME_WINDOW_HIGH)
+         return 0;
+      return AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base;
+   }
+   return AGX_D3DKMT_USC_SIZE;
+}
+
 static int
 d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                uint32_t count)
@@ -2794,8 +2845,8 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       };
    }
 
-   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy, &bind_policy) !=
-       AGX_D3DKMT_OK) {
+   if (agx_d3dkmt_bind_policy(dev->shader_base, d3dkmt_expected_usc_size(dev),
+                              &ws->policy, &bind_policy) != AGX_D3DKMT_OK) {
       d3dkmt_gpuva_guard_report("policy", dev, ws, binds, count, NULL, 0);
       errno = EIO;
       goto out;
@@ -2887,8 +2938,8 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    }
 
    struct agx_d3dkmt_policy submit_policy;
-   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy,
-                              &submit_policy) != AGX_D3DKMT_OK ||
+   if (agx_d3dkmt_bind_policy(dev->shader_base, d3dkmt_expected_usc_size(dev),
+                              &ws->policy, &submit_policy) != AGX_D3DKMT_OK ||
        agx_d3dkmt_validate_translated_binds(
           binds, count, &submit_policy, uops, nops) != AGX_D3DKMT_OK) {
       simple_mtx_unlock(&ext->va_op_lock);
@@ -4131,7 +4182,8 @@ d3dkmt_cached_range_push(struct agxw_submit_read_range **vec, uint32_t *count,
 static bool
 d3dkmt_cached_wb_push(struct agx_d3dkmt_cached_wb **vec, uint32_t *count,
                       uint32_t *cap, uint64_t addr, uint64_t size,
-                      uint32_t handle, bool private_wb)
+                      uint32_t handle, bool private_wb,
+                      bool kmd_explicit_sync)
 {
    if (*count == *cap) {
       uint32_t next_cap = *cap ? (*cap * 2u) : 64u;
@@ -4142,8 +4194,8 @@ d3dkmt_cached_wb_push(struct agx_d3dkmt_cached_wb **vec, uint32_t *count,
       *vec = p;
       *cap = next_cap;
    }
-   (*vec)[(*count)++] =
-      (struct agx_d3dkmt_cached_wb){addr, size, handle, private_wb};
+   (*vec)[(*count)++] = (struct agx_d3dkmt_cached_wb){
+      addr, size, handle, private_wb, kmd_explicit_sync};
    return true;
 }
 
@@ -4174,6 +4226,8 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
    ws->cached_shader_readable_primary_count = 0;
    ws->cached_mappable_wb_count = 0;
    ws->cached_mappable_wc_count = 0;
+   ws->cached_ambient_wb_has_kmd_explicit = false;
+   ws->cached_ambient_wc_has_kmd_explicit = false;
    ws->cached_writable_cpu_count = 0;
    ws->cached_ambient_valid = false;
    ws->cached_ambient_count = 0;
@@ -4228,14 +4282,20 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
          if ((bo->flags & AGX_BO_WRITEBACK) != 0) {
             const bool private_wb =
                (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0;
+            const bool kmd_exp = bo->d3dkmt_kmd_explicit_sync;
+            if (kmd_exp)
+               ws->cached_ambient_wb_has_kmd_explicit = true;
             if (!d3dkmt_cached_wb_push(&ws->cached_mappable_wb,
                                        &ws->cached_mappable_wb_count,
                                        &ws->cached_mappable_wb_cap,
-                                       addr, size, handle, private_wb)) {
+                                       addr, size, handle, private_wb,
+                                       kmd_exp)) {
                ws->bo_cache_valid = false;
                return false;
             }
          } else {
+            if (bo->d3dkmt_kmd_explicit_sync)
+               ws->cached_ambient_wc_has_kmd_explicit = true;
             if (!d3dkmt_cached_range_push(&ws->cached_mappable_wc,
                                           &ws->cached_mappable_wc_count,
                                           &ws->cached_mappable_wc_cap,
@@ -4394,6 +4454,7 @@ agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
    uint64_t dirty_va = 0;
    uint64_t dirty_sz = 0;
    bool dirty_wb = false;
+   bool dirty_explicit = false;
    bool changed = false;
 
    simple_mtx_lock(&dev->bo_map_lock);
@@ -4445,6 +4506,8 @@ agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
          dirty_va = bo->va->addr;
          dirty_sz = bo->size;
          dirty_wb = (next_flags & AGX_BO_WRITEBACK) != 0;
+         dirty_explicit = (next_flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0 ||
+                          bo->d3dkmt_kmd_explicit_sync;
          if (dirty_wb)
             __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
       }
@@ -4455,7 +4518,7 @@ agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
 
    if (dirty_sz > 0)
       d3dkmt_mark_va_cpu_written(dev, dirty_va, dirty_sz, dirty_va,
-                                 dirty_va + dirty_sz, false, dirty_wb);
+                                 dirty_va + dirty_sz, dirty_explicit, dirty_wb);
 }
 
 void
@@ -5936,6 +5999,7 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
          simple_mtx_lock(&dev->bo_map_lock);
          uint32_t dropped_wb = 0;
          uint32_t dropped_wc = 0;
+         bool dropped_kmd_explicit = false;
          uint64_t wc_total_pages = 0;
          uint32_t wc_total_count = 0;
          if (d3dkmt_ensure_bo_cache_locked(dev, ws)) {
@@ -5978,6 +6042,8 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                }
                if (short_circuit_wb) {
                   overflow_wb = true;
+                  if (ws->cached_ambient_wb_has_kmd_explicit)
+                     dropped_kmd_explicit = true;
                   dropped_wb = active_wb > 0u ? active_wb
                                               : ws->cached_mappable_wb_count;
                   if (ws->wb_track_cap > 0u && wb_syncs != NULL &&
@@ -6045,6 +6111,8 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                          * so ranges[] stays compact for ambient WC BOs and let
                          * KMD handle the WB sweep in one pass. */
                         overflow_wb = true;
+                        if (ws->cached_ambient_wb_has_kmd_explicit)
+                           dropped_kmd_explicit = true;
                         dropped_wb++;
                         if (saved_count > 0u) {
                            memcpy(ranges, saved_ranges,
@@ -6109,6 +6177,8 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      named++;
                   } else {
                      dropped_wb++;
+                     if (ws->cached_mappable_wb[i].kmd_explicit_sync)
+                        dropped_kmd_explicit = true;
                      struct agx_bo *bo = agx_lookup_bo(dev, handle);
                      if (p_atomic_read(&bo->refcnt) > 0) {
                         if (!d3dkmt_bo_ptr_reserve(&amb_pinned,
@@ -6159,7 +6229,11 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                    * need no EL1 DC CVAC (ordered by dsb sy before submit).
                    * Ambient WB BOs were already appended above (with dropped
                    * direct-WB BOs pinned for unlocked D3DKMTInvalidateCache);
-                   * skip packing redundant ambient WC entries every submit. */
+                   * skip packing redundant ambient WC entries every submit.
+                   * Fail closed for KMD-explicit WC BOs skipped here even when
+                   * cached_ambient_dropped_wc == 0. */
+                  if (ws->cached_ambient_wc_has_kmd_explicit)
+                     overflow_explicit = true;
                } else if (count == 0u) {
                   if (ws->cached_ambient_count > 0u) {
                      memcpy(ranges, ws->cached_ambient_ranges,
@@ -6332,8 +6406,12 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
             }
          } else {
             for (int pass = 0; pass < 2; pass++) {
-               if (pass == 0 && kmd_wb_overflow && overflow_wb)
+               if (pass == 0 && kmd_wb_overflow && overflow_wb) {
+                  /* Fallback loop (OOM in bo_cache): skipped ambient WB BOs
+                   * may include KMD-explicit BOs, so fail closed. */
+                  overflow_explicit = true;
                   continue;
+               }
                for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
                   struct agx_bo *bo = agx_lookup_bo(dev, handle);
                   if (p_atomic_read(&bo->refcnt) <= 0 || bo->va == NULL ||
@@ -6377,8 +6455,13 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      named++;
                   } else if (is_wb) {
                      dropped_wb++;
+                     if (bo->d3dkmt_kmd_explicit_sync)
+                        dropped_kmd_explicit = true;
                      if (kmd_wb_overflow) {
+                        /* Fallback loop (OOM in bo_cache): later unvisited WB
+                         * BOs may be KMD-explicit, so fail closed. */
                         overflow_wb = true;
+                        dropped_kmd_explicit = true;
                         if (wb_tracked && wb_syncs != NULL &&
                             wb_sync_count != NULL &&
                             *wb_sync_count < wb_sync_cap) {
@@ -6414,10 +6497,14 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      }
                   } else {
                      dropped_wc++;
+                     if (bo->d3dkmt_kmd_explicit_sync)
+                        dropped_kmd_explicit = true;
                   }
                }
             }
          }
+         if (dropped_wc > 0 && ws->cached_ambient_wc_has_kmd_explicit)
+            dropped_kmd_explicit = true;
          simple_mtx_unlock(&dev->bo_map_lock);
 
          if (!kmd_wb_overflow && (dropped_wb > 0u || amb_alloc_failed)) {
@@ -6456,6 +6543,8 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                overflow_wb = true;
             if (dropped_wc > 0)
                overflow_wc = true;
+            if (dropped_kmd_explicit)
+               overflow_explicit = true;
             fallback_reason |= (1u << 5);
             static bool logged_drop = false;
             if (!logged_drop) {
@@ -8829,8 +8918,8 @@ d3dkmt_proc_boot_holder_promote_entry(
       return false;
 
    struct agx_d3dkmt_policy bind_policy;
-   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy, &bind_policy) !=
-       AGX_D3DKMT_OK)
+   if (agx_d3dkmt_bind_policy(dev->shader_base, d3dkmt_expected_usc_size(dev),
+                              &ws->policy, &bind_policy) != AGX_D3DKMT_OK)
       return false;
 
    struct agx_d3dkmt_fns raw_fns;
@@ -9205,9 +9294,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
       struct agx_d3dkmt_vm_plan plan;
       const bool native_agx3 = agx_chip_native_agx3(dev->chip);
       const bool is_g15g = (dev->chip == AGX_CHIP_G15G);
-      const uint64_t usc_size = is_g15g
-         ? (AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base)
-         : AGX_M5_SHADER_SIZE;
+      const uint64_t usc_size = d3dkmt_expected_usc_size(dev);
       const int plan_rc = native_agx3
          ? agx_d3dkmt_plan_native_agx3_vm_ex(&ws->policy.layout,
                                              dev->params.vm_start,
@@ -9247,6 +9334,17 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
       memcpy(ranges + guard_count, plan.ranges,
              plan.count * sizeof(ranges[0]));
       n = guard_count + plan.count;
+      if (agx_chip_has_native_render_context(dev->chip)) {
+         /* The low mapping of the render context's slots */
+         if (n >= ARRAY_SIZE(ranges)) {
+            errno = EINVAL;
+            return -1;
+         }
+         ranges[n].base = AGX_G17P_RENDER_CONTEXT_LOW_START;
+         ranges[n].size =
+            AGX_G17P_RENDER_CONTEXT_SIZE - AGX_G17P_RENDER_CONTEXT_LOW_START;
+         n++;
+      }
    } else {
       uint64_t base = dev->params.vm_start;
       uint64_t end = vm->kernel_start;
@@ -9295,9 +9393,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
     * window is knowable.
     */
    ws->policy.usc_base = dev->shader_base;
-   ws->policy.usc_size = (dev->chip == AGX_CHIP_G15G)
-      ? (AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base)
-      : AGX_D3DKMT_USC_SIZE;
+   ws->policy.usc_size = d3dkmt_expected_usc_size(dev);
 
    /* UpdateGpuVirtualAddress is defined against a real rendering context and
     * its monitored fence. Establish that interlock after the VA reservations

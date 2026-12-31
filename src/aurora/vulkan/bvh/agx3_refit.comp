@@ -358,16 +358,73 @@ prepare(uint id, uint stride)
 {
    uint64_t source = args.retained;
    uint leaf_bound = args.leaf_bound;
+   bool meta_ok = source != 0ul;
    if (args.metadata != 0ul) {
       libagx_gen1_as_metadata live = DEREF(REF(libagx_gen1_as_metadata)(args.metadata));
-      source = live.native_base + live.retained_offset;
-      /* What follows the nodes of a structure updated in place has the room
-       * its own bound gave it. */
-      if (args.copy == 0u)
-         leaf_bound = live.leaf_bound;
+      if (live.version != LIBAGX_GEN1_AS_METADATA_VERSION ||
+          live.retained_bytes == 0ul || live.native_base == 0ul) {
+         meta_ok = false;
+      } else {
+         source = live.native_base + live.retained_offset;
+         meta_ok = source != 0ul;
+         /* What follows the nodes of a structure updated in place has the room
+          * its own bound gave it. */
+         if (args.copy == 0u)
+            leaf_bound = live.leaf_bound;
+      }
    }
-   hk_agx3_retained_state saved = DEREF(REF(hk_agx3_retained_state)(source));
-   uint jobs = saved.job_count;
+   hk_agx3_retained_state saved;
+   saved.job_count = 0u;
+   saved.active_leaves = 0u;
+   saved.end_slot = 0u;
+   saved.depth = 0u;
+   saved.deepest_level = 0u;
+   saved.leaf_jobs = 0u;
+   saved.inner_jobs = 0u;
+   uint jobs = 0u;
+   if (meta_ok) {
+      saved = DEREF(REF(hk_agx3_retained_state)(source));
+      jobs = saved.job_count;
+   }
+   if (!meta_ok || jobs > args.node_bound || saved.active_leaves > leaf_bound) {
+      if (id != 0u)
+         return;
+      hk_agx3_refit_state refit;
+      refit.dispatch[0] = 0u;
+      refit.dispatch[1] = 1u;
+      refit.dispatch[2] = 1u;
+      refit.job_count = 0u;
+      refit.retained = 0ul;
+      refit.end_slot = 0u;
+      refit.leaf_bound = leaf_bound;
+      DEREF(REF(hk_agx3_refit_state)(args.refit)) = refit;
+      if (args.grids != 0ul) {
+         store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_ENCODE * HK_AGX3_REFIT_GRID_BYTES),
+                    0u, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+         store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_PROPAGATE * HK_AGX3_REFIT_GRID_BYTES),
+                    0u, HK_AGX3_REFIT_GROUP_SIZE);
+         for (uint l = 0u; l < HK_AGX3_REFIT_LEVELS; ++l) {
+            store_grid(args.grids +
+                          uint64_t((HK_AGX3_REFIT_GRID_LEVEL + l) * HK_AGX3_REFIT_GRID_BYTES),
+                       0u, HK_AGX3_REFIT_GROUP_SIZE);
+         }
+      }
+      if (args.envelope != 0ul) {
+         hk_agx3_envelope_job job;
+         job.bounds = REF(vk_ir_node)(args.bounds);
+         job.output_bvh = args.output_bvh;
+         job.end_slot = 0u;
+         job.primitive_count = 0u;
+         job.node_count = 0u;
+         job.depth = 0u;
+         job.opaque_build_word = HK_AGX3_PLAN_EMPTY;
+         job.resource_id = args.resource_id;
+         job.geometry_type = args.geometry_type;
+         job.leaf_bound = leaf_bound;
+         DEREF(REF(hk_agx3_envelope_job)(args.envelope)) = job;
+      }
+      return;
+   }
    if (args.copy != 0u) {
       /* An update into another structure keeps it updatable: copy the state,
        * the records and every child offset the leaf jobs may use. */
@@ -700,6 +757,8 @@ image_bounds()
    if (metadata == 0ul || (TOP_ARG(flags) & HK_AGX3_REFIT_TOP_KEEP_RETAINED) == 0u)
       return uvec2(TOP_ARG(leaf_bound), TOP_ARG(node_bound));
    libagx_gen1_as_metadata live = DEREF(REF(libagx_gen1_as_metadata)(metadata));
+   if (live.version != LIBAGX_GEN1_AS_METADATA_VERSION)
+      return uvec2(TOP_ARG(leaf_bound), TOP_ARG(node_bound));
    return uvec2(live.leaf_bound, live.node_bound);
 }
 
@@ -720,8 +779,10 @@ publish_refit_metadata(uint jobs, uint active_leaves, uvec2 image_bound,
    if ((flags & HK_AGX3_REFIT_TOP_KEEP_RETAINED) != 0u) {
       libagx_gen1_as_metadata previous =
          DEREF(REF(libagx_gen1_as_metadata)(metadata));
-      live.retained_offset = previous.retained_offset;
-      live.retained_bytes = previous.retained_bytes;
+      if (previous.version == LIBAGX_GEN1_AS_METADATA_VERSION) {
+         live.retained_offset = previous.retained_offset;
+         live.retained_bytes = previous.retained_bytes;
+      }
    } else if ((build_flags & 1u) != 0u) { /* Vulkan ALLOW_UPDATE */
       live.retained_offset = TOP_ARG(retained_offset);
       live.retained_bytes =
@@ -793,6 +854,13 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
       for (uint i = 0u; i < 48u; ++i)
          store32(output_bvh + uint64_t(i) * 4ul,
                  i >= 20u && i < 26u ? 0x7fc00000u : 0u);
+      /* Write an inverted-box 1-child node at slot 0 instead of all zeros so
+       * any stale traversal referencing an emptied BLAS misses immediately. */
+      store32(output_bvh + 0ul, 0x000001a0u);
+      store32(output_bvh + 4ul, 0xfffff800u);
+      store32(output_bvh + 32ul, 0x0101u);
+      store32(output_bvh + 48ul, 3u);
+      store32(output_bvh + 56ul, 0x1f01u);
       store_word64(output_bvh + 144ul, output_bvh);
       store32(output_bvh + 176ul, resource_id != 0u ? resource_id : 1u);
       publish_refit_metadata(jobs, saved.active_leaves, image_bound, 192ul, output_bvh);
@@ -877,6 +945,8 @@ void
 propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
               uint64_t bounds, uint64_t output_bvh, uint slot_bias)
 {
+   if (jobs > TOP_ARG(node_bound))
+      return;
    uint64_t records = retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
    uint64_t counters = TOP_ARG(counters);
    for (uint i = tid; i < jobs; i += HK_AGX3_REFIT_TOP_GROUP_SIZE)
@@ -978,7 +1048,8 @@ main()
       if (meta_ptr != 0ul) {
          libagx_gen1_as_metadata live =
             DEREF(REF(libagx_gen1_as_metadata)(meta_ptr));
-         if (live.retained_bytes != 0ul)
+         if (live.version == LIBAGX_GEN1_AS_METADATA_VERSION &&
+             live.retained_bytes != 0ul && live.native_base != 0ul)
             retained = live.native_base + live.retained_offset;
       }
    }
@@ -989,6 +1060,11 @@ main()
       leaf_jobs = saved.leaf_jobs;
       inner_jobs = saved.inner_jobs;
       active_leaves = saved.active_leaves;
+      if (jobs > TOP_ARG(node_bound)) {
+         jobs = 0u;
+         retained = 0ul;
+         active_leaves = 0u;
+      }
    }
 
    if (jobs != 0u && top_levels != 0u) {

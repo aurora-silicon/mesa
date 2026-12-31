@@ -47,6 +47,26 @@ is_direct_scanout_candidate(const D3D11DDIARG_CREATERESOURCE *args,
           args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
 }
 
+/* Can the panel read this video picture itself, as a layer under the desktop?
+ * Only a flip-model buffer is ever shown that way, and only a kernel driver
+ * that says so takes one. */
+static bool
+is_video_plane_candidate(const struct aurora_device *dev,
+                         const D3D11DDIARG_CREATERESOURCE *args)
+{
+   const DXGI_DDI_PRIMARY_DESC *p = args->pPrimaryDesc;
+
+   return p && aurora_video_plane_offered(dev) &&
+          (p->Flags & DXGI_DDI_PRIMARY_INDIRECT) == 0u &&
+          p->VidPnSourceId != D3DDDI_ID_UNINITIALIZED &&
+          args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+          args->MipLevels == 1u && args->ArraySize == 1u &&
+          args->SampleDesc.Count <= 1u && args->pInitialDataUP == NULL &&
+          args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+          (args->Format == DXGI_FORMAT_NV12 ||
+           args->Format == DXGI_FORMAT_P010);
+}
+
 static HRESULT
 allocate_runtime_surface(struct aurora_device *dev,
                          D3D10DDI_HRTRESOURCE hRTResource,
@@ -898,6 +918,9 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u ||
          (pArgs->MiscFlags & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE) != 0u;
 
+      if (pArgs->pPrimaryDesc)
+         pArgs->pPrimaryDesc->DriverFlags = DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+
       /* Allocate GPU backing via thread-safe pipe_screen / WDDM callbacks
        * outside dev->lock so background creation never blocks immediate draws. */
       if ((yuv_shared || yuv_presentable) &&
@@ -914,18 +937,38 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          uint32_t alloc_flags =
             AURORA_AGXW_ALLOC_SHAREABLE | AURORA_AGXW_ALLOC_PITCH_ALIGN128;
          uint64_t std_desc = 0u;
+         bool scanout = is_video_plane_candidate(dev, pArgs);
          if (d3d_fmt != 0u &&
              aurora_agxw_standard_desc_pack(w, h, d3d_fmt, &std_desc) == 0) {
             D3DKMT_HANDLE km_res = 0u, km_alloc = 0u;
-            HRESULT hr = allocate_runtime_surface(
-               dev, hRTResource, alloc_size, alloc_flags, std_desc,
-               false, 0u, &km_res, &km_alloc);
+            HRESULT hr = E_FAIL;
+            if (scanout) {
+               const uint32_t scanout_flags =
+                  alloc_flags | AURORA_AGXW_ALLOC_PRIMARY |
+                  AURORA_AGXW_ALLOC_DIRECT_SCANOUT | AURORA_AGXW_ALLOC_NO_CPU_MAP;
+               hr = allocate_runtime_surface(
+                  dev, hRTResource, alloc_size, scanout_flags, std_desc, true,
+                  pArgs->pPrimaryDesc->VidPnSourceId, &km_res, &km_alloc);
+               /* The memory the panel can read is bounded. A picture that does
+                * not fit is still a good picture: the GPU composes it. */
+               scanout = SUCCEEDED(hr) && km_alloc != 0u;
+               if (scanout)
+                  alloc_flags = scanout_flags;
+               else
+                  aurora_log("CreateResource: YUV %ux%u fmt=%u not for scanout, hr=0x%08lx",
+                             (unsigned)w, (unsigned)h, (unsigned)pArgs->Format,
+                             (unsigned long)hr);
+            }
+            if (!scanout)
+               hr = allocate_runtime_surface(
+                  dev, hRTResource, alloc_size, alloc_flags, std_desc,
+                  false, 0u, &km_res, &km_alloc);
             if (SUCCEEDED(hr) && km_alloc != 0u) {
                y_templ.bind |= PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
                uv_templ.bind |= PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
                r->prsrc = agx_resource_from_d3dkmt_allocation_known(
                   dev->screen, &y_templ, km_alloc, (size_t)alloc_size,
-                  shared_pitch, true, false, alloc_flags);
+                  shared_pitch, true, scanout, alloc_flags);
                if (r->prsrc) {
                   r->yuv_uv_prsrc = agx_resource_create_plane_alias(
                      dev->screen, r->prsrc, &uv_templ, shared_pitch, y_bytes);
@@ -947,9 +990,13 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                r->alloc_size = alloc_size;
                r->row_pitch = shared_pitch;
                r->is_shared = true;
+               r->is_primary = scanout;
+               r->is_direct_scanout = scanout;
                r->owns_km_resource = true;
-               aurora_log("CreateResource: SHARED-YUV %ux%u fmt=%u alloc=%u pitch=%u size=%llu",
-                          (unsigned)w, (unsigned)h, (unsigned)pArgs->Format,
+               if (scanout)
+                  pArgs->pPrimaryDesc->DriverFlags = 0u;
+               aurora_log("CreateResource: %s %ux%u fmt=%u alloc=%u pitch=%u size=%llu",
+                          scanout ? "DIRECT-YUV" : "SHARED-YUV", (unsigned)w, (unsigned)h, (unsigned)pArgs->Format,
                           (unsigned)km_alloc, (unsigned)shared_pitch,
                           (unsigned long long)alloc_size);
             } else {
@@ -1249,9 +1296,10 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
       uv_templ.height0 = uv_h;
 
       /* Pipe-screen D3DKMT import is thread-safe; runs outside dev->lock. */
+      const bool scanout = (priv->flags & AURORA_AGXW_ALLOC_DIRECT_SCANOUT) != 0u;
       r->prsrc = agx_resource_from_d3dkmt_allocation_known(
          dev->screen, &y_templ, oi->hAllocation, (size_t)priv->size,
-         shared_pitch, true, false, priv->flags);
+         shared_pitch, true, scanout, priv->flags);
       if (r->prsrc) {
          r->yuv_uv_prsrc = agx_resource_create_plane_alias(
             dev->screen, r->prsrc, &uv_templ, shared_pitch, y_bytes);
@@ -1286,6 +1334,8 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
       r->yuv_slice_pitch = cpu_pitch * (height + uv_h);
       r->yuv_gpu_dirty = true;
       r->is_shared = true;
+      r->is_primary = scanout;
+      r->is_direct_scanout = scanout;
       /* WDDM D3D10/11 contract: OpenResource receives a per-device kernel
        * resource handle bound to hRTResource; DestroyResource MUST call
        * pfnDeallocateCb(hResource = hRTResource) to close this process's

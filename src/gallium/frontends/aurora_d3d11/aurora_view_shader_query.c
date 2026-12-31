@@ -3358,6 +3358,18 @@ aurora_so_sysval_to_varying(uint32_t sysval, unsigned reg, bool *is_int_out)
    }
 }
 
+/* The components of an output register that its signature names */
+static uint32_t
+aurora_so_register_mask(const struct aurora_shader *sh, unsigned reg)
+{
+   uint32_t mask = 0;
+   for (unsigned i = 0; i < sh->so_num_out_sig; ++i) {
+      if (sh->so_out_sig[i].reg == reg)
+         mask |= sh->so_out_sig[i].mask;
+   }
+   return mask & 0xfu;
+}
+
 void *
 aurora_get_so_passthrough_gs_cso_locked(struct aurora_device *dev,
                                         struct aurora_shader *sh,
@@ -3415,14 +3427,23 @@ aurora_get_so_passthrough_gs_cso_locked(struct aurora_device *dev,
       else if (dev->vs)
          sig_src = dev->vs;
    }
-   bool reg_present[32] = {false};
-   uint32_t reg_sysval[32] = {0};
+   bool reg_present[AURORA_SO_PT_SLOTS] = {false};
+   uint32_t reg_sysval[AURORA_SO_PT_SLOTS] = {0};
    for (unsigned i = 0; i < sig_src->so_num_out_sig; ++i) {
       uint32_t r = sig_src->so_out_sig[i].reg;
       if (r < 32u) {
+         const uint32_t sv = sig_src->so_out_sig[i].sysval;
          reg_present[r] = true;
-         if (sig_src->so_out_sig[i].sysval)
-            reg_sysval[r] = sig_src->so_out_sig[i].sysval;
+         unsigned slot = r;
+         if (aurora_so_register_mask(sig_src, r) != 0x1) {
+            if (sv == SM5_NAME_RENDER_TARGET_ARRAY_INDEX)
+               slot = AURORA_SO_PT_LAYER;
+            else if (sv == SM5_NAME_VIEWPORT_ARRAY_INDEX)
+               slot = AURORA_SO_PT_VIEWPORT;
+         }
+         reg_present[slot] = true;
+         if (sv)
+            reg_sysval[slot] = sv;
       }
    }
    for (UINT i = 0; i < sh->so_num_decls; ++i) {
@@ -3430,7 +3451,7 @@ aurora_get_so_passthrough_gs_cso_locked(struct aurora_device *dev,
       if (r < 32u)
          reg_present[r] = true;
    }
-   uint32_t present_mask = 0u;
+   uint32_t present_mask = 0u; /* of the registers; the rest has a sysval */
    for (unsigned r = 0; r < 32u; ++r) {
       if (reg_present[r])
          present_mask |= 1u << r;
@@ -3464,10 +3485,10 @@ aurora_get_so_passthrough_gs_cso_locked(struct aurora_device *dev,
    nir->info.gs.invocations = 1;
    nir->info.gs.active_stream_mask = 1;
 
-   nir_variable *in_vars[32] = {NULL};
-   nir_variable *out_vars[32] = {NULL};
-   unsigned reg_comps[32] = {0};
-   for (unsigned r = 0; r < 32u; ++r) {
+   nir_variable *in_vars[AURORA_SO_PT_SLOTS] = {NULL};
+   nir_variable *out_vars[AURORA_SO_PT_SLOTS] = {NULL};
+   unsigned reg_comps[AURORA_SO_PT_SLOTS] = {0};
+   for (unsigned r = 0; r < AURORA_SO_PT_SLOTS; ++r) {
       if (!reg_present[r])
          continue;
       bool is_int = false;
@@ -3494,7 +3515,7 @@ aurora_get_so_passthrough_gs_cso_locked(struct aurora_device *dev,
    }
 
    for (unsigned v = 0; v < nverts; ++v) {
-      for (unsigned r = 0; r < 32u; ++r) {
+      for (unsigned r = 0; r < AURORA_SO_PT_SLOTS; ++r) {
          if (!in_vars[r] || !out_vars[r])
             continue;
          nir_deref_instr *id = nir_build_deref_array_imm(

@@ -1541,8 +1541,11 @@ run_update(struct context *ctx, const struct retained *saved,
    struct libagx_gen1_as_metadata *metadata =
       alloc_arena(ctx, sizeof(*metadata), 8, &metadata_gpu);
    *metadata = (struct libagx_gen1_as_metadata){
-      .native_base = saved->gpu, .leaf_bound = plan->leaf_bound,
+      .native_base = saved->gpu,
+      .retained_bytes = HK_AGX3_RETAINED_BYTES(jobs, state->active_leaves),
+      .leaf_bound = plan->leaf_bound,
       .node_bound = plan->node_bound,
+      .version = LIBAGX_GEN1_AS_METADATA_VERSION,
    };
    memset(counters, 0xa5, jobs * sizeof(*counters));
    memset(bounds, 0xff, jobs * sizeof(*bounds)); /* NaN */
@@ -2284,7 +2287,7 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, struct vk_aabb box,
    const struct hk_agx3_refit_top_args refit_args = {
       .refit = refit_gpu, .bounds = box_gpu, .output_bvh = image_gpu,
       .envelope_status = status_gpu, .header = header_gpu, .leaf_bound = LEAVES,
-      .resource_id = 9, .geometry_type = type,
+      .node_bound = JOBS, .resource_id = 9, .geometry_type = type,
       .flags = HK_AGX3_REFIT_TOP_NO_LEAVES,
    };
    for (unsigned pass = 0; pass < 2; ++pass) {

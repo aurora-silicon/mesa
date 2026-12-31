@@ -16697,6 +16697,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    const struct agx_cf_binding *color = NULL;
    bool cf_flat = false, cf_interp = false, cf_persp = false, cf_linear = false;
    unsigned point_coords = 0;
+   /* A primitive ID without a matching vertex export comes from the
+    * rasterizer. It consumes a coefficient, but no user UVS component.
+    * A geometry shader can instead supply a regular flat varying. */
+   const bool raster_id = dev->chip == AGX_CHIP_G17G &&
+      !batch->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID];
+   unsigned id_bindings = 0;
    if (cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 16) {
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          if (cf->bindings[i].slot == VARYING_SLOT_POS)
@@ -16704,6 +16710,14 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          if (agx_slot_is_point_coord(cf->bindings[i].slot,
                                      sprite_coord_enable)) {
             ++point_coords;
+            continue;
+         }
+         if (raster_id && cf->bindings[i].slot == VARYING_SLOT_PRIMITIVE_ID) {
+            const struct agx_cf_binding *id = &cf->bindings[i];
+            if (id_bindings || id->offset || id->count != 1 ||
+                id->smooth || id->perspective)
+               return NULL;
+            ++id_bindings;
             continue;
          }
          if (cf->bindings[i].smooth) {
@@ -16721,7 +16735,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear)) {
          color = &cf->bindings[cf->nr_bindings - 1];
          while (color > cf->bindings &&
-                agx_slot_is_point_coord(color->slot, sprite_coord_enable))
+                (agx_slot_is_point_coord(color->slot, sprite_coord_enable) ||
+                 (id_bindings && color->slot == VARYING_SLOT_PRIMITIVE_ID)))
             --color;
       }
    }
@@ -16750,6 +16765,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          const struct agx_cf_binding *b = &cf->bindings[i];
          coefficient_count += b->count;
+         if (id_bindings && b->slot == VARYING_SLOT_PRIMITIVE_ID)
+            continue;
          if (b->slot == VARYING_SLOT_POS) {
             /* W for perspective-correct varyings, Z (and W) when the
              * fragment reads gl_FragCoord.z (fragment_reads_z). */
@@ -16803,12 +16820,16 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * position and flags the coefficient read in OUTPUT_SELECT
     * (gpu/g17g-witness/ppp/state-plain, position_coefficients). */
    bool position_only = vs && cf && cf->nr_bindings >= 1 &&
-      cf->nr_bindings <= 2 + point_coords &&
+      cf->nr_bindings <= 2 + point_coords + id_bindings &&
       ((vs->uvs.user_size == 0 &&
         vs->uvs.size == 4 + psiz + clip_dist_words) || vertex_color_output);
    unsigned position_components = 0;
    for (unsigned i = 0; position_only && i < cf->nr_bindings; ++i) {
       const struct agx_cf_binding *b = &cf->bindings[i];
+      if (id_bindings && b->slot == VARYING_SLOT_PRIMITIVE_ID) {
+         position_components += b->count;
+         continue;
+      }
       /* gl_PointCoord is a coefficient the rasterizer generates (the
        * linker's point-coord source), so it reads no vertex export either.
        * It is undefined in other primitives, but they are still drawn. */
@@ -16949,7 +16970,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    batch->varyings = 0;
    const unsigned interpolation_shift =
       !color ? 0 : color->perspective ? 0 : color->smooth ? 16 : 8;
-   general_varyings = position_only;
+   batch->generate_primitive_id = false;
+   general_varyings = position_only || id_bindings;
    if (cf->nr_bindings) {
       const size_t size = AGX_CF_BINDING_HEADER_LENGTH +
                           cf->nr_bindings * AGX_CF_BINDING_LENGTH;
@@ -16990,7 +17012,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          general_varyings = true;
       const bool counts_ok =
          general_varyings ? counts_32_sum_ok : single_mode_counts;
-      if (batch->generate_primitive_id ||
+      if (batch->generate_primitive_id != (id_bindings != 0) ||
           batch->linked_varyings.counts_16.opaque[0] != 0 || !counts_ok) {
          static bool reported;
          if (!reported) {
@@ -17079,6 +17101,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          .template_info = {
             .pipeline = vertex_program,
             .raw_vs_output_count_0 = vs->uvs.size,
+            .raw_vs_output_count_1_extra = batch->generate_primitive_id,
+            .raw_vs_output_flag_6 = batch->generate_primitive_id,
             .raw_active_context_selector = UINT32_MAX,
          },
       };
@@ -17128,6 +17152,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
             ctx->fs->so && ctx->fs->so->info.writes_memory),
          .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
          .general_varyings = general_varyings,
+         .needs_primitive_id = batch->generate_primitive_id,
          .varying_counts_32 = counts_32,
          .cf_register_count = cf->nr_cf,
          .uvs_words = vs->uvs.size,
@@ -19285,19 +19310,24 @@ agx_ensure_cmdbuf_has_space(struct agx_batch *batch, struct agx_encoder *enc,
    enc->end = enc->current + size;
 }
 
-/* M5 submits each dispatch from where it was recorded, so the compute stream of
- * a batch cannot be continued in another buffer. A draw that launches kernels
- * goes in a new batch if this one has little room left. */
+/* Whether to start a new batch for a draw that launches kernels, because the
+ * compute stream has little room left. M5 submits each dispatch from where it
+ * was recorded, so its stream cannot be continued in another buffer, and the
+ * tessellation of the other chips does not try. Its kernels take less than
+ * 1 KiB for a draw. */
 static bool
-agx_m5_compute_stream_full(const struct agx_batch *batch)
+agx_compute_stream_full(const struct agx_batch *batch)
 {
-   return agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) &&
-          batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
+   const size_t room =
+      agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) ? 0x10000
+                                                                 : 0x1000;
+
+   return batch->cdm.bo && (size_t)(batch->cdm.end - batch->cdm.current) < room;
 }
 
-/* Whether a kernel counts the input assembly statistics of this draw. It runs
- * before tessellation is lowered, so it counts the patches and not what comes
- * out of them. The draw of the CPU stages' output is not the application's:
+/* Whether to count the input assembly statistics of this draw. This is before
+ * tessellation is lowered, so it counts the patches and not what comes out of
+ * them. The draw of the CPU stages' output is not the application's:
  * agx_swtnl_draw() counts that one. A draw that M5 repeats for each attachment
  * counts once. */
 static bool
@@ -19313,6 +19343,42 @@ agx_draw_needs_ia_update(const struct agx_context *ctx)
              ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]) &&
             !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
             !ctx->stage[MESA_SHADER_GEOMETRY].shader));
+}
+
+/* Whether only the GPU knows the input assembly statistics of this draw */
+static bool
+agx_ia_update_needs_kernel(const struct pipe_draw_info *info,
+                           const struct pipe_draw_indirect_info *indirect)
+{
+   return indirect || (info->primitive_restart && info->index_size);
+}
+
+/* Counts what agx_ia_update() counts, for a draw that needs no kernel. A kernel
+ * per draw would put a compute pass in front of nearly every render pass of an
+ * application that keeps a statistics query open. */
+static void
+agx_ia_update_cpu(struct agx_context *ctx, const struct pipe_draw_info *info,
+                  const struct pipe_draw_start_count_bias *draw)
+{
+   struct agx_query **stats = ctx->pipeline_statistics;
+   const uint64_t instances = info->instance_count;
+   const uint64_t vertices = draw->count * instances;
+   const uint64_t prims =
+      (info->mode == MESA_PRIM_PATCHES
+          ? draw->count / MAX2(ctx->patch_vertices, 1)
+          : u_decomposed_prims_for_vertices(info->mode, draw->count)) *
+      instances;
+
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_IA_VERTICES], vertices);
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_VS_INVOCATIONS], vertices);
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_IA_PRIMITIVES], prims);
+
+   /* With a geometry/tessellation shader, see agx_ia_update() */
+   if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader) {
+      agx_query_count_cpu(stats[PIPE_STAT_QUERY_C_PRIMITIVES], prims);
+      agx_query_count_cpu(stats[PIPE_STAT_QUERY_C_INVOCATIONS], prims);
+   }
 }
 
 static void
@@ -19376,9 +19442,14 @@ agx_ia_update_without_draw(struct agx_context *ctx,
                            const struct pipe_draw_info *info,
                            const struct pipe_draw_start_count_bias *draw)
 {
+   if (!agx_ia_update_needs_kernel(info, NULL)) {
+      agx_ia_update_cpu(ctx, info, draw);
+      return;
+   }
+
    struct agx_batch *batch = agx_get_batch(ctx);
-   if (unlikely(batch && agx_m5_compute_stream_full(batch))) {
-      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+   if (unlikely(batch && agx_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "Compute stream full");
       batch = agx_get_batch(ctx);
    }
    if (unlikely(!batch))
@@ -20372,14 +20443,16 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       return;
 
    const bool m5 = agx_chip_g17_m5(dev->chip);
-   if (agx_m5_compute_stream_full(batch)) {
-      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+   if (agx_compute_stream_full(batch)) {
+      agx_flush_batch_for_reason(ctx, batch, "Compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
-      /* Still a render of its own (agx_draw_vbo()). */
-      batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
-      batch->g17g_small_budget = true;
+      if (m5) {
+         /* Still a render of its own (agx_draw_vbo()). */
+         batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
+         batch->g17g_small_budget = true;
+      }
    }
 
    agx_batch_init_state(batch);
@@ -24359,9 +24432,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    /* Before anything of this draw is in the batch */
-   const bool needs_ia_update = agx_draw_needs_ia_update(ctx);
-   if (unlikely(needs_ia_update && agx_m5_compute_stream_full(batch))) {
-      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+   const bool count_ia = agx_draw_needs_ia_update(ctx);
+   const bool needs_ia_update =
+      count_ia && agx_ia_update_needs_kernel(info, indirect);
+   if (unlikely(needs_ia_update && agx_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "Compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
@@ -24397,6 +24472,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ib =
          agx_index_buffer_ptr(batch, info, indirect ? NULL : draws, &ib_extent);
    }
+
+   if (count_ia && !needs_ia_update)
+      agx_ia_update_cpu(ctx, info, draws);
 
    if (needs_ia_update) {
       uint64_t ptr;
