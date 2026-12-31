@@ -34923,6 +34923,70 @@ agx_spill_saving_wait_slack(const struct agx_shader_info *base,
           agx_effective_scratch_B(cand) < agx_effective_scratch_B(base);
 }
 
+static unsigned agx_trial_carriers(const struct agx_shader_info *info);
+static unsigned agx_trial_loop_carriers(const struct agx_shader_info *info);
+
+/* Whether @cand needs no stack at all where @base still does. */
+static bool
+agx_trial_clears_spills(const struct agx_shader_info *base,
+                        const struct agx_shader_info *cand)
+{
+   return (agx_spill_ops(&base->stats) || agx_effective_scratch_B(base)) &&
+          !agx_spill_ops(&cand->stats) && !agx_effective_scratch_B(cand);
+}
+
+/*
+ * Whether to drop the last spills of an AGX3C vertex shader for more work of
+ * other kinds. A single stack access already costs a vertex stack, which keeps
+ * the vertex work of a pass from overlapping fragment work, so clearing all of
+ * them is worth far more than the accesses. Removing only some buys nothing.
+ *
+ * The price has to stay straight-line: no extra loads or waits in loops.
+ */
+bool
+agx3c_vertex_spill_clear_better(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs ||
+       !agx_trial_clears_spills(base, cand))
+      return false;
+
+   if (agx_occupancy_for_register_count(cand->nr_gprs).max_threads <
+          agx_occupancy_for_register_count(base->nr_gprs).max_threads ||
+       cand->loop_device_loads > base->loop_device_loads ||
+       cand->shared_loads > base->shared_loads ||
+       cand->stats.texture_operations > base->stats.texture_operations ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
+       agx_trial_loop_carriers(cand) > agx_trial_loop_carriers(base))
+      return false;
+
+   /* The register allocator reloads read-only values instead of spilling them,
+    * so a program without a stack usually loads more. */
+   const unsigned added_loads = cand->device_loads > base->device_loads
+                                   ? cand->device_loads - base->device_loads
+                                   : 0u;
+   const unsigned wait_slack =
+      MAX2(agx_spill_saving_wait_slack(base, cand), added_loads / 8u);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+
+   return added_loads <= (base->device_loads + 1u) / 2u &&
+          agx_trial_carriers(cand) + cand->stats.cf_drains <=
+             agx_trial_carriers(base) + base->stats.cf_drains + wait_slack &&
+          agx_pre_dead_copy_native(cand) <=
+             base_native + MAX2(8u, base_native / 32u) + added_loads;
+}
+
+/* Of two candidates that both clear the spills, prefer the one that loads less
+ * from memory, then the shorter one. */
+bool
+agx3c_vertex_spill_clear_prefer(const struct agx_shader_info *a,
+                                const struct agx_shader_info *b)
+{
+   if (a->device_loads != b->device_loads)
+      return a->device_loads < b->device_loads;
+   return a->stats.native < b->stats.native;
+}
+
 static bool
 agx_sampled_sched_better_with_slack(const struct agx_shader_info *base,
                                     const struct agx_shader_info *cand,
@@ -37575,16 +37639,18 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          }
       }
    }
-   /* On spilling AGX3 fragment and compute shaders (bounded by
-    * AGX_MAX_TRIAL_INSTRS via can_retry) with active load hoisting, try
-    * per-block RA-demand-capped load hoisting so non-peak blocks keep full
+   /* On spilling AGX3 fragment and compute shaders and AGX3C vertex shaders
+    * (bounded by AGX_MAX_TRIAL_INSTRS via can_retry) with active load hoisting,
+    * try per-block RA-demand-capped load hoisting so non-peak blocks keep full
     * 64-instruction hoisting while spilling peak blocks stop raising pressure.
     * Keep strictly when spill operations drop without losing hoisting or
-    * regressing occupancy, scratch, memory loads, or scoreboard costs. */
+    * regressing occupancy, scratch, memory loads, or scoreboard costs. A vertex
+    * shader has to lose its whole stack instead, and may pay for that. */
    bool fs_spill_ra_hoist_rescued = false;
    if (hoist_window == AGX_HOIST_WINDOW && can_retry && agx3_main &&
        hoist_max_dist > 0 &&
-       (nir->info.stage == MESA_SHADER_FRAGMENT ||
+       ((m5_main && m5_vertex) ||
+        nir->info.stage == MESA_SHADER_FRAGMENT ||
         nir->info.stage == MESA_SHADER_COMPUTE) &&
        agx_spill_ops(&out->stats) > 0) {
       static const unsigned spill_ra_caps[] = {
@@ -37609,25 +37675,39 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         struct agx_compile_attempt candidate = {0};
          struct agx_pack_gate gate = agx_tier_or_spill_gate(out);
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW,
-            cap, 0, 0, 0, &trial_max_dist, NULL, &snap, &gate);
-         if (ok && agx3c_fs_spill_ra_hoist_better(out, &info, trial_max_dist)) {
+            cap, 0, 0, 0, &trial_max_dist,
+            nir->info.stage == MESA_SHADER_VERTEX ? &candidate : NULL, &snap,
+            &gate);
+         if (ok &&
+             (m5_vertex
+                 ? agx3c_vertex_spill_clear_better(out, &info)
+                 : agx3c_fs_spill_ra_hoist_better(out, &info,
+                                                  trial_max_dist))) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
             *out = info;
             if (nir->info.stage == MESA_SHADER_FRAGMENT)
                fs_spill_ra_hoist_rescued = true;
+            if (nir->info.stage == MESA_SHADER_VERTEX) {
+               if (winner.vs.count)
+                  ralloc_free(winner.vs.events);
+               winner = candidate;
+            }
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
          } else {
+            if (ok && candidate.vs.count)
+               ralloc_free(candidate.vs.events);
             agx_drop_trial(&trial, refusal);
          }
       }
@@ -37663,7 +37743,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
          m5_fs_hoist_min_threads;
    const bool retry_unhoist_spill =
-      try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
+      try_unhoisted && can_retry &&
+      (agx3b_main || g18g_main || (m5_main && m5_vertex)) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((try_unhoisted && !compiled) || check_compute_hoist ||
        check_m5_fs_hoist || check_agx3b_cliff_hoist || retry_unhoist_spill) {
@@ -37758,11 +37839,19 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                 (info.device_loads <= out->device_loads &&
                  info.shared_loads <= out->shared_loads));
          } else {
+            /* Load hoisting hides more latency than a few stack accesses cost,
+             * so an AGX3C vertex shader gives it up only to lose its stack. */
+            const unsigned carrier_slack =
+               m5_main && m5_vertex ? agx_spill_saving_wait_slack(out, &info)
+                                    : 0u;
             take_unhoist =
+               (!(m5_main && m5_vertex) ||
+                agx3c_vertex_spill_clear_better(out, &info)) &&
                agx_m5_sampled_sched_better(out, &info) &&
                (!m5_fragment ||
                 info.stats.texture_operations == out->stats.texture_operations) &&
-               agx_trial_carriers(&info) <= agx_trial_carriers(out);
+               agx_trial_carriers(&info) <=
+                  agx_trial_carriers(out) + carrier_slack;
          }
       }
       if (take_unhoist) {
@@ -39257,6 +39346,19 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       unsigned pending_sampled_cap = selected_sampled_cap;
       bool pending_clear_hoist = false;
       unsigned pending_hoist_dist = 0;
+      bool has_spill_clear = false;
+      struct {
+         struct util_dynarray binary;
+         struct agx_shader_key key;
+         struct agx_shader_info info;
+         unsigned offset;
+         enum agx_m5_sample_sched_mode sched_mode;
+         unsigned sampled_cap;
+         unsigned hoist_dist;
+         bool shifted;
+         bool split_remat;
+         bool unhoisted;
+      } spill_clear = {0};
       for (unsigned i = 0; i < ARRAY_SIZE(trials); ++i) {
          const unsigned target = trials[i].cap;
          const bool split_remat = trials[i].split_remat;
@@ -39529,6 +39631,36 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
               (trials[i].pressure_first || trials[i].unhoist)) ||
             agx3b_compute_occ_preserves_sample_overlap(out, &info);
 
+         /* Every trial that takes the last spills out of an AGX3C vertex shader
+          * competes for the fewest loads, including those that pass the usual
+          * checks below, so do not stop at the first one. */
+         if (m5_main && m5_vertex && target == 0 && ok &&
+             agx3c_vertex_spill_clear_better(out, &info)) {
+            if (!has_spill_clear ||
+                agx3c_vertex_spill_clear_prefer(&info, &spill_clear.info)) {
+               if (has_spill_clear)
+                  util_dynarray_fini(&spill_clear.binary);
+               has_spill_clear = true;
+               spill_clear.binary = trial;
+               spill_clear.key = trial_key;
+               spill_clear.info = info;
+               spill_clear.offset = offset;
+               spill_clear.shifted = shifted;
+               spill_clear.sched_mode = trial_sched_mode;
+               spill_clear.sampled_cap = trial_sampled_cap;
+               spill_clear.split_remat = split_remat;
+               spill_clear.unhoisted = !trial_hoist_window;
+               spill_clear.hoist_dist = trial_hoist_dist;
+            } else {
+               agx_drop_trial(&trial, refusal);
+            }
+            continue;
+         }
+         if (has_spill_clear) {
+            agx_drop_trial(&trial, refusal);
+            continue;
+         }
+
          const bool accepted =
             ok && fits && ssbo_loads_ok && vertex_remat_ok &&
             agx3b_sample_overlap_ok &&
@@ -39628,7 +39760,27 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          agx_drop_trial(&trial, refusal);
       }
 
-      if (has_pending_split_pair) {
+      if (has_spill_clear) {
+         util_dynarray_fini(binary);
+         *binary = spill_clear.binary;
+         *key = spill_clear.key;
+         *out = spill_clear.info;
+         *offset_out = spill_clear.offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = spill_clear.shifted;
+         selected_sched_mode = spill_clear.sched_mode;
+         selected_remat_cap = 0;
+         selected_split_remat = spill_clear.split_remat;
+         selected_sampled_cap = spill_clear.sampled_cap;
+         if (spill_clear.unhoisted) {
+            hoist_window = 0;
+            selected_hoist_ra_cap = 0;
+            hoist_max_dist = 0;
+         } else {
+            hoist_max_dist = spill_clear.hoist_dist;
+         }
+         lifted_tier = true;
+      } else if (has_pending_split_pair) {
          util_dynarray_fini(binary);
          *binary = pending_binary;
          *key = pending_key;

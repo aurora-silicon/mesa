@@ -1150,4 +1150,118 @@ TEST_F(VtxLoopConstSplit, GrowingNeverBlocksSmallerCone)
    EXPECT_EQ(nir_def_instr(x)->block, s.entry);
 }
 
+/* A vertex shader that reads `nr_vecs` vec4 buffer elements up front, adds the
+ * same scalar to each component, and needs all of them only inside a branch,
+ * where each step combines three of them. Every fifth one is also read after
+ * the branch. Held across the entry block they do not fit in the register
+ * file; loaded next to their use they do. */
+static nir_shader *
+build_front_loaded_branchy_vs(unsigned nr_vecs, unsigned nr_outputs)
+{
+   assert(nr_outputs <= 6 && nr_vecs >= nr_outputs * 5);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "front-loaded-branchy-vs");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(0);
+
+   nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *first = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *cond =
+      nir_ugt_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6), 1);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *bias =
+      nir_fmul_imm(&b, nir_u2f32(&b, nir_iand_imm(&b, vid, 7)), 0.01);
+   nir_def *index = nir_iadd(
+      &b, first, nir_imul_imm(&b, nir_iand_imm(&b, vid, 255), 256));
+
+   std::vector<nir_def *> a(nr_vecs);
+   for (unsigned i = 0; i < nr_vecs; ++i)
+      a[i] = nir_fadd(&b, mk_vec4_load(&b, buf, nir_iadd_imm(&b, index, i * 4)),
+                      nir_replicate(&b, bias, 4));
+
+   nir_variable *acc_var[6];
+   for (unsigned o = 0; o < nr_outputs; ++o) {
+      acc_var[o] = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+      nir_store_var(&b, acc_var[o], nir_imm_vec4(&b, 0, 0, 0, 0), 0xf);
+   }
+
+   nir_push_if(&b, cond);
+   {
+      nir_def *eighth = nir_imm_float(&b, 0.125f);
+      nir_def *small = nir_imm_float(&b, 0.01f);
+      std::vector<nir_def *> t(nr_vecs);
+      for (unsigned i = 0; i < nr_vecs; ++i)
+         t[i] = nir_ffma(&b, a[i], a[(i + 7) % nr_vecs],
+                         nir_fmul(&b, a[(i + 13) % nr_vecs], eighth));
+      for (unsigned o = 0; o < nr_outputs; ++o) {
+         nir_def *s = t[o * 5];
+         for (unsigned i = o * 5 + 1; i < MIN2(nr_vecs, o * 5 + 5); ++i)
+            s = nir_ffma(&b, s, t[i], small);
+         nir_store_var(&b, acc_var[o], s, 0xf);
+      }
+   }
+   nir_pop_if(&b, NULL);
+
+   for (unsigned o = 0; o < nr_outputs; ++o) {
+      nir_def *v = nir_ffma(&b, a[o * 5], nir_imm_float(&b, 0.01f),
+                            nir_load_var(&b, acc_var[o]));
+      for (unsigned ch = 0; ch < 4; ++ch)
+         nir_store_uvs_agx(&b, nir_channel(&b, v, ch),
+                           nir_imm_intN_t(&b, o * 4 + ch, 16));
+   }
+   return b.shader;
+}
+
+static void
+compile_front_loaded_vs(enum agx_chip chip, unsigned nr_vecs,
+                        unsigned nr_outputs, struct agx_shader_info *info)
+{
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, chip);
+   key.dev.soft_fault = true;
+   key.has_scratch = true;
+   key.no_preamble = true;
+   key.promote_constants = true;
+   key.reserved_preamble = 16;
+   key.g17p_native_uniforms = false;
+
+   nir_shader *nir = build_front_loaded_branchy_vs(nr_vecs, nr_outputs);
+   agx_preprocess_nir_g17p(nir);
+   nir->options = agx_get_nir_options(key.dev.encoding, nir->info.stage);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir_postopt(nir, &key, &part));
+   *info = part.info;
+   free(part.binary);
+   ralloc_free(nir);
+}
+
+/* Two sizes that only just miss the register file: they have to end up without
+ * a stack, and with every vector read once rather than reloaded. */
+TEST_F(VtxLoopConstSplit, FrontLoadedVsLosesItsStack)
+{
+   static const struct {
+      unsigned nr_vecs, nr_outputs;
+   } sizes[] = {{33, 5}, {36, 6}};
+
+   for (const auto &size : sizes) {
+      SCOPED_TRACE(size.nr_vecs);
+      struct agx_shader_info info = {};
+      compile_front_loaded_vs(AGX_CHIP_G17S, size.nr_vecs, size.nr_outputs,
+                              &info);
+
+      EXPECT_GT(info.nr_gprs, 208u);
+      EXPECT_EQ(info.stats.spills, 0u);
+      EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_EQ(info.stats.scratch, 0u);
+      EXPECT_EQ(info.scratch_size, 0u);
+      EXPECT_EQ(info.stats.cf_drains, 0u);
+      EXPECT_LE(info.device_loads, size.nr_vecs);
+   }
+}
+
 } /* namespace */

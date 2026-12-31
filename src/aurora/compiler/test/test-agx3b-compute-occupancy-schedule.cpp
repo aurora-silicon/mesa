@@ -2778,6 +2778,118 @@ TEST_F(Agx3bComputeOccupancySchedule, SpillSavingsPayForStraightLineDrains)
    EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
 }
 
+/* An AGX3C vertex shader pays for losing its whole stack, and only for that. */
+TEST_F(Agx3bComputeOccupancySchedule, VertexSpillClearPaysOnlyForNoStack)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 248;
+   base.stats.instrs = 784;
+   base.stats.native = 792;
+   base.stats.spills = base.stats.fills = 6;
+   base.scratch_size = 24;
+   base.device_loads = 68;
+   base.folded_waits = 1;
+
+   struct agx_shader_info clear = base;
+   clear.stats.instrs = 800;
+   clear.stats.native = 808;
+   clear.stats.spills = clear.stats.fills = 0;
+   clear.scratch_size = 0;
+   clear.device_loads = 74;
+   EXPECT_TRUE(agx3c_vertex_spill_clear_better(&base, &clear));
+
+   /* A single access, or an empty frame, still allocates a stack. */
+   struct agx_shader_info cand = clear;
+   cand.stats.fills = 1;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand = clear;
+   cand.scratch_size = 4;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+
+   /* Nothing to win when the base has no stack. */
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&clear, &clear));
+   cand = clear;
+   cand.device_loads = 60;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&clear, &cand));
+
+   /* No occupancy loss. */
+   struct agx_shader_info wide = base;
+   wide.nr_gprs = 184;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&wide, &clear));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, VertexSpillClearCostIsBounded)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 248;
+   base.stats.instrs = base.stats.native = 800;
+   base.stats.spills = base.stats.fills = 6;
+   base.scratch_size = 24;
+   base.device_loads = 60;
+   base.loop_device_loads = 4;
+   base.shared_loads = 2;
+   base.stats.texture_operations = 2;
+
+   struct agx_shader_info clear = base;
+   clear.stats.spills = clear.stats.fills = 0;
+   clear.scratch_size = 0;
+   ASSERT_TRUE(agx3c_vertex_spill_clear_better(&base, &clear));
+
+   /* Up to half as many loads again. */
+   struct agx_shader_info cand = clear;
+   cand.device_loads = 90;
+   EXPECT_TRUE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand.device_loads = 91;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+
+   /* One wait for every four accesses saved, as a carrier or a drain. */
+   cand = clear;
+   cand.stats.carriers = 2;
+   cand.stats.cf_drains = 1;
+   EXPECT_TRUE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand.folded_waits = 1;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+
+   cand = clear;
+   cand.stats.native = 800 + 25;
+   EXPECT_TRUE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand.stats.native = 800 + 26;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+
+   /* Nothing may move into a loop, and nothing but buffer loads may grow. */
+   cand = clear;
+   cand.loop_device_loads = 5;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand = clear;
+   cand.stats.cf_drains = cand.stats.loop_cf_drains = 1;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand = clear;
+   cand.stats.carriers = cand.loop_carriers = 1;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand = clear;
+   cand.shared_loads = 3;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+   cand = clear;
+   cand.stats.texture_operations = 3;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_better(&base, &cand));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, VertexSpillClearPrefersFewerLoads)
+{
+   struct agx_shader_info a = {}, b = {};
+   a.device_loads = 45;
+   a.stats.native = 830;
+   b.device_loads = 74;
+   b.stats.native = 760;
+   EXPECT_TRUE(agx3c_vertex_spill_clear_prefer(&a, &b));
+   EXPECT_FALSE(agx3c_vertex_spill_clear_prefer(&b, &a));
+
+   b.device_loads = 45;
+   EXPECT_FALSE(agx3c_vertex_spill_clear_prefer(&a, &b));
+   EXPECT_TRUE(agx3c_vertex_spill_clear_prefer(&b, &a));
+   EXPECT_FALSE(agx3c_vertex_spill_clear_prefer(&a, &a));
+}
+
 TEST_F(Agx3bComputeOccupancySchedule, SpillSavingWaitSlack)
 {
    struct agx_shader_info base = {};

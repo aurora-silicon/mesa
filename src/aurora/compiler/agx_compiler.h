@@ -2168,6 +2168,10 @@ bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
 bool agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
                                     const struct agx_shader_info *cand,
                                     unsigned trial_max_dist);
+bool agx3c_vertex_spill_clear_better(const struct agx_shader_info *base,
+                                     const struct agx_shader_info *cand);
+bool agx3c_vertex_spill_clear_prefer(const struct agx_shader_info *a,
+                                     const struct agx_shader_info *b);
 bool agx3c_frag_sink_rescued_tie_better(const struct agx_shader_info *base,
                                         const struct agx_shader_info *cand);
 bool agx_fs_occ_trial_better(const struct agx_shader_info *base,
