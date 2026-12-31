@@ -2037,9 +2037,19 @@ is_safe_remat_only_repeat_alu(const struct spill_ctx *ctx, unsigned node)
     * evictable ALU source is safe when `node` is only reloaded in this block or
     * the source is defined in this block, and we pin the source on eviction. */
    unsigned non_remat = 0;
+   unsigned non_remat_seen[2] = {~0u, ~0u};
    agx_foreach_ssa_src(I, s) {
       unsigned sv = I->src[s].value;
       if (ctx->remat[sv])
+         continue;
+      bool dup = false;
+      for (unsigned i = 0; i < non_remat; ++i) {
+         if (non_remat_seen[i] == sv) {
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
          continue;
       if (!keep_in_registers(ctx, sv))
          return false;
@@ -2052,7 +2062,9 @@ is_safe_remat_only_repeat_alu(const struct spill_ctx *ctx, unsigned node)
              (!ctx->def_blk || ctx->def_blk[sv] != ctx->block->index))
             return false;
       }
-      non_remat++;
+      if (non_remat == ARRAY_SIZE(non_remat_seen))
+         return false;
+      non_remat_seen[non_remat++] = sv;
    }
    return non_remat > 0 && non_remat <= 2;
 }
@@ -2090,30 +2102,42 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
        is_remat_alu_tree(ctx, node))
       return true;
 
+   const bool live_ssa_device_load =
+      is_load && I->op == AGX_OPCODE_DEVICE_LOAD && !ctx->remat_only &&
+      I->memory_can_reorder && !I->coherent && !I->memory_is_packed &&
+      !ctx->shader->uniforms_written;
    if (is_load) {
       int16_t offset;
       const bool load_ok =
          I->op == AGX_OPCODE_DEVICE_LOAD
-            ? (I->memory_can_reorder && !ctx->shader->uniforms_written)
+            ? (I->memory_can_reorder && !I->coherent &&
+               !ctx->shader->uniforms_written)
             : ((I->src[0].type != AGX_INDEX_UNIFORM ||
                 !ctx->shader->uniforms_written) &&
                !(ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, node)));
-      if (!ctx->allow_repeat_load_evict ||
-          (in_loop && node_dist < AGX_SPILL_LOOP_EXIT_PENALTY) ||
-          !load_ok || I->memory_is_packed ||
+      /* Allow a single live-SSA-base readonly/reorderable DEVICE_LOAD to
+       * repeat inside a spilling loop across a long live range (>= 256 cycles),
+       * matching plan_repeat_dag()'s eff_max_loads = 1 invariant. */
+      const bool loop_load_ok =
+         !in_loop || node_dist >= AGX_SPILL_LOOP_EXIT_PENALTY ||
+         (live_ssa_device_load && node_dist >= 256u);
+      if (!ctx->allow_repeat_load_evict || !loop_load_ok || !load_ok ||
+          I->memory_is_packed ||
           !remat_load_offset(ctx->shader, I, ctx->repeat_comp[node], &offset))
          return false;
    }
 
    /* Prefer evicting a repeatable pure ALU or reorderable load over spilling a
     * non-repeatable value when every non-remat SSA source is either itself
-    * remat-derived (for ALU) or a single live register in W with a closer next
-    * use so reload_by_repeat can recompute it without scratch. */
+    * remat-derived (for ALU) or a live register in W with a closer next use so
+    * reload_by_repeat can recompute it without scratch. */
    unsigned non_remat_srcs = 0;
    unsigned remat_alu_srcs = 0;
    unsigned repeated_alu_srcs = 0;
    unsigned remat_srcs = 0;
    unsigned remat_seen[2] = {~0u, ~0u};
+   unsigned non_remat_seen[AGX_MAX_NORMAL_SOURCES];
+   unsigned n_non_remat_seen = 0;
    agx_foreach_ssa_src(I, s) {
       unsigned v = I->src[s].value;
       if (ctx->remat[v]) {
@@ -2124,6 +2148,18 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
          }
          continue;
       }
+      bool seen = false;
+      for (unsigned i = 0; i < n_non_remat_seen; ++i) {
+         if (non_remat_seen[i] == v) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+      if (n_non_remat_seen == ARRAY_SIZE(non_remat_seen))
+         return false;
+      non_remat_seen[n_non_remat_seen++] = v;
       if (!is_load && is_remat_only_alu(ctx, v)) {
          remat_alu_srcs++;
          continue;
@@ -2242,8 +2278,12 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
       non_remat_srcs++;
    }
 
-   if (is_load && non_remat_srcs > 0)
-      return false;
+   if (is_load) {
+      if (non_remat_srcs == 0)
+         return remat_srcs <= 2;
+      return live_ssa_device_load && node_dist >= 256u &&
+             non_remat_srcs == 1 && remat_srcs <= 2;
+   }
 
    /* can_reload_by_repeat supports at most one repeated ALU operand; a binary
     * ALU op may combine two live register sources when both stay live through

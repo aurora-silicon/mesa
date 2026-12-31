@@ -34321,6 +34321,7 @@ agx_try_rt_straight_spill_ladder(
       if (attempt.ra_file_alignment > 0 && ra_file_align == 0)
          ra_file_align = attempt.ra_file_alignment;
 
+      enum agx_m5_sample_sched_mode trial_sched_mode = sched_mode;
       bool accepted =
          ok && agx_rt_straight_spill_worthwhile_for_budget(out, &info, budget);
       if (!accepted && ok && include_tight_tiers &&
@@ -34334,15 +34335,138 @@ agx_try_rt_straight_spill_ladder(
          offset = 0;
          shifted = false;
          trial_hoist_dist = 0;
+         trial_sched_mode = AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
          ok = agx_begin_trial(&trial, binary, prefix, refusal) &&
               agx_compile_function_nir_ex(
                  nir, impl, &trial_key, &trial, &info, &offset, 0,
                  trial_sampled_cap, budget, opt_select_shifted_half, &shifted,
-                 0, true, AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, hoist_window,
+                 0, true, trial_sched_mode, hoist_window,
                  trial_hoist_ra_cap, 0, 0, 0, &trial_hoist_dist, NULL, NULL,
                  NULL);
          accepted =
             ok && agx_rt_straight_spill_worthwhile_for_budget(out, &info, budget);
+      }
+
+      /* NIR_PRESSURE_* ran at the wider budget before dropping to a tight RT
+       * budget (104/112 halves). When the tight-budget trial spills heavily,
+       * try bounded LCA and loop sinking at the tight budget and keep the
+       * candidate only if it passes the straight-spill gate and strictly cuts
+       * spills/scratch without regressing register budget or loop drains. */
+      if (ok && include_tight_tiers &&
+          budget < AGX_M5_RT_STRAIGHT_SPILL_BUDGET &&
+          info.ra_spill_ops > 16u && !agx_compile_should_abort()) {
+         nir_shader *cur_nir = nir;
+         nir_shader *owned_nir = NULL;
+         for (unsigned si = 0; si < 2u; ++si) {
+            if (agx_compile_should_abort())
+               break;
+            if (accepted && info.ra_spill_ops == 0 &&
+                info.ra_spill_bytes == 0 && agx_spill_ops(&info.stats) == 0)
+               break;
+            if (si == 0u) {
+               if (nir_shader_get_entrypoint(cur_nir)->num_blocks < 3)
+                  continue;
+            } else {
+               if (!agx_nir_has_loop(cur_nir))
+                  continue;
+            }
+
+            nir_shader *cand_nir = nir_shader_clone(NULL, cur_nir);
+            if (!cand_nir)
+               continue;
+            cand_nir->options = cur_nir->options;
+
+            bool changed = false;
+            if (si == 0u) {
+               changed = agx_nir_opt_sink_to_lca_split(
+                  cand_nir, initial_key->dev.encoding, true, false);
+            } else {
+               changed = agx_nir_opt_sink_past_loops_ex(
+                  cand_nir, initial_key->dev.encoding, true);
+               if (changed)
+                  nir_opt_dce(cand_nir);
+            }
+            if (!changed) {
+               ralloc_free(cand_nir);
+               continue;
+            }
+
+            nir_function_impl *cand_impl = nir_shader_get_entrypoint(cand_nir);
+            struct util_dynarray cand_trial = {0};
+            char cand_refusal[AGX_REFUSAL_SIZE];
+            struct agx_shader_info cand_info = *initial_out;
+            struct agx_shader_key cand_key = *initial_key;
+            unsigned cand_offset = 0;
+            bool cand_shifted = false;
+            unsigned cand_hoist_dist = 0;
+            bool cand_ok =
+               agx_begin_trial(&cand_trial, binary, prefix, cand_refusal) &&
+               agx_compile_function_nir_ex(
+                  cand_nir, cand_impl, &cand_key, &cand_trial, &cand_info,
+                  &cand_offset, 0, trial_sampled_cap, budget,
+                  opt_select_shifted_half, &cand_shifted, 0, true,
+                  trial_sched_mode, hoist_window, trial_hoist_ra_cap, 0, 0, 0,
+                  &cand_hoist_dist, NULL, NULL, NULL);
+
+            bool cand_better =
+               cand_ok &&
+               agx_rt_straight_spill_worthwhile_for_budget(out, &cand_info,
+                                                           budget);
+            if (cand_better && accepted) {
+               const unsigned cur_gprs = agx_info_gprs(&info);
+               const unsigned cand_gprs = agx_info_gprs(&cand_info);
+               const unsigned cur_threads =
+                  agx_occupancy_for_register_count(cur_gprs).max_threads;
+               const unsigned cand_threads =
+                  cand_gprs
+                     ? agx_occupancy_for_register_count(cand_gprs).max_threads
+                     : 0u;
+               const unsigned cur_spills = agx_spill_ops(&info.stats);
+               const unsigned cand_spills = agx_spill_ops(&cand_info.stats);
+               const unsigned cur_scratch =
+                  MAX2(info.stats.scratch, info.scratch_size);
+               const unsigned cand_scratch =
+                  MAX2(cand_info.stats.scratch, cand_info.scratch_size);
+               const bool strictly_fewer_spills =
+                  cand_info.ra_spill_ops < info.ra_spill_ops ||
+                  cand_info.ra_spill_bytes < info.ra_spill_bytes ||
+                  cand_spills < cur_spills || cand_scratch < cur_scratch;
+               cand_better =
+                  strictly_fewer_spills &&
+                  cand_gprs > 0 && cand_gprs <= MAX2(budget, cur_gprs) &&
+                  cand_threads >= cur_threads &&
+                  cand_info.ra_spill_ops <= info.ra_spill_ops &&
+                  cand_info.ra_spill_bytes <= info.ra_spill_bytes &&
+                  cand_spills <= cur_spills &&
+                  cand_scratch <= cur_scratch &&
+                  cand_info.innermost_loop_ra_spill_ops <=
+                     info.innermost_loop_ra_spill_ops &&
+                  cand_info.loop_ra_spill_ops <= info.loop_ra_spill_ops &&
+                  cand_info.stats.loop_cf_drains <= info.stats.loop_cf_drains &&
+                  cand_info.stats.texture_operations <=
+                     info.stats.texture_operations &&
+                  cand_info.shared_loads <= info.shared_loads &&
+                  cand_info.loop_sample_overlaps >= info.loop_sample_overlaps;
+            }
+
+            if (cand_better) {
+               util_dynarray_fini(&trial);
+               trial = cand_trial;
+               info = cand_info;
+               trial_key = cand_key;
+               offset = cand_offset;
+               shifted = cand_shifted;
+               trial_hoist_dist = cand_hoist_dist;
+               accepted = true;
+               ralloc_free(owned_nir);
+               owned_nir = cand_nir;
+               cur_nir = cand_nir;
+            } else {
+               agx_drop_trial(&cand_trial, cand_refusal);
+               ralloc_free(cand_nir);
+            }
+         }
+         ralloc_free(owned_nir);
       }
 
       if (accepted) {
