@@ -786,22 +786,21 @@ TEST_F(VtxLoopConstSplit, SpillingLoopingVsConstSplitBeforeLoadSink)
 
 TEST_F(VtxLoopConstSplit, SinksMultiUseVec4LoadWithScalarizedConsumersIntoIf)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
-                                                  "vec4_lca_cone_sink");
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "vec4_lca_cone_sink");
    nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
    nir_def *lid = nir_load_local_invocation_index(&b);
    nir_def *cond = nir_ine_imm(&b, lid, 0);
 
    /* Keep entry-block peak pressure >= 96 halves across 16 live vec4 values so
-    * agx_nir_opt_sink_to_lca_split() activates. */
+    * agx_nir_opt_sink_to_lca_split() activates. These loads cannot be
+    * reordered, or the pass would repeat them on both sides of the `if`. */
    nir_def *live_vals[16];
    for (unsigned i = 0; i < 16; ++i) {
-      live_vals[i] = nir_load_agx(
-         &b, 4, 32, base, nir_iadd_imm(&b, lid, i * 16),
-         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
-                                              ACCESS_CAN_REORDER |
-                                              ACCESS_CAN_SPECULATE),
-         .format = PIPE_FORMAT_R32_UINT);
+      live_vals[i] = nir_load_agx(&b, 4, 32, base,
+                                  nir_iadd_imm(&b, lid, i * 16),
+                                  .access = ACCESS_NON_WRITEABLE,
+                                  .format = PIPE_FORMAT_R32_UINT);
    }
 
    /* Candidate 1: vec4 load_agx feeding 4 scalar fadd ops all used only inside
@@ -864,6 +863,291 @@ TEST_F(VtxLoopConstSplit, SinksMultiUseVec4LoadWithScalarizedConsumersIntoIf)
    EXPECT_EQ(count_cf_intrinsics(&nif->cf_node, nir_intrinsic_load_agx), 1u);
 
    ralloc_free(b.shader);
+}
+
+static const enum gl_access_qualifier sink_ro =
+   (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                              ACCESS_CAN_SPECULATE);
+
+static nir_def *
+mk_vec4_load(nir_builder *b, nir_def *base, nir_def *index,
+             enum gl_access_qualifier access = sink_ro)
+{
+   return nir_load_agx(b, 4, 32, base, index, .access = access,
+                       .format = PIPE_FORMAT_R32_UINT);
+}
+
+/* A compute shader whose entry block holds 16 vec4 values that are also read
+ * after the tested `if`, so the block is hot enough to sink from. Their loads
+ * cannot be reordered, so they stay whatever the pass does. */
+struct SinkConeShader {
+   nir_builder b;
+   nir_def *base, *lid, *live[16];
+   nir_block *entry;
+
+   SinkConeShader(const char *name)
+   {
+      b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                         "%s", name);
+      base = nir_load_preamble(&b, 1, 64, .base = 0);
+      lid = nir_load_local_invocation_index(&b);
+      entry = nir_cursor_current_block(b.cursor);
+      for (unsigned i = 0; i < 16; ++i)
+         live[i] = mk_vec4_load(&b, base, nir_iadd_imm(&b, lid, i * 4),
+                                ACCESS_NON_WRITEABLE);
+   }
+   ~SinkConeShader() { ralloc_free(b.shader); }
+
+   void store(nir_def *v, unsigned at)
+   {
+      nir_store_agx(&b, v, base, nir_imm_int(&b, at),
+                    .format = PIPE_FORMAT_R32_UINT);
+   }
+
+   void finish(nir_def *acc)
+   {
+      for (unsigned i = 0; i < 16; ++i)
+         acc = nir_fadd(&b, acc, nir_channel(&b, live[i], i & 3));
+      store(acc, 4);
+   }
+
+   bool sink()
+   {
+      nir_validate_shader(b.shader, "before cone sink");
+      const bool progress = agx_nir_opt_sink_to_lca_split(
+         b.shader, AGX_ISA_ENCODING_AGX3C, /*sink_loads=*/true,
+         /*split_loop_consts=*/false);
+      nir_validate_shader(b.shader, "after cone sink");
+      return progress;
+   }
+};
+
+/* Robust buffer access: one bound check per component, all against the same
+ * remainder, and optionally more ALU on top of each check. */
+static void
+mk_checked_components(nir_builder *b, nir_def *load, nir_def *index,
+                      nir_def *rem, unsigned extra_levels, nir_def *out[4])
+{
+   for (unsigned c = 0; c < 4; ++c) {
+      out[c] = nir_bounds_agx(b, nir_channel(b, load, c),
+                              nir_iadd_imm(b, index, c), rem);
+      for (unsigned l = 0; l < extra_levels; ++l)
+         out[c] = nir_fadd_imm(b, out[c], 1.0f + c + 4 * l);
+   }
+}
+
+static nir_def *
+sum4(nir_builder *b, nir_def *const v[4])
+{
+   return nir_fadd(b, nir_fadd(b, v[0], v[1]), nir_fadd(b, v[2], v[3]));
+}
+
+/* load_agx -> 4x bounds_agx, with and without ALU after the check, read only
+ * in a nested `if`: the load, its checks and the shared remainder all move. */
+TEST_F(VtxLoopConstSplit, SinksCheckedVec4LoadIntoDeeperIf)
+{
+   for (unsigned levels = 0; levels <= 2; ++levels) {
+      SCOPED_TRACE(levels);
+      SinkConeShader s("checked_vec4_deeper_if");
+      nir_builder *b = &s.b;
+
+      nir_def *index = nir_iadd_imm(b, s.lid, 512);
+      nir_def *size = nir_load_preamble(b, 1, 32, .base = 8);
+      nir_def *rem = nir_usub_sat(b, size, s.lid);
+      nir_def *checked[4];
+      mk_checked_components(b, mk_vec4_load(b, s.base, index), index, rem,
+                            levels, checked);
+
+      nir_if *outer = nir_push_if(b, nir_ine_imm(b, s.lid, 0));
+      s.store(nir_channel(b, s.live[0], 0), 0);
+      nir_if *inner = nir_push_if(b, nir_ine_imm(b, s.lid, 7));
+      s.store(sum4(b, checked), 1);
+      nir_pop_if(b, inner);
+      nir_pop_if(b, outer);
+      s.finish(nir_channel(b, s.live[3], 1));
+
+      ASSERT_TRUE(s.sink());
+      nir_block *target = nir_if_first_then_block(inner);
+      EXPECT_EQ(count_block_intrinsics(s.entry, nir_intrinsic_load_agx), 16u);
+      EXPECT_EQ(count_block_intrinsics(target, nir_intrinsic_load_agx), 1u);
+      EXPECT_EQ(count_block_alu(s.entry, nir_op_bounds_agx), 0u);
+      EXPECT_EQ(count_block_alu(target, nir_op_bounds_agx), 4u);
+      EXPECT_EQ(count_block_alu(s.entry, nir_op_usub_sat), 0u);
+      EXPECT_EQ(count_block_alu(target, nir_op_usub_sat), 1u);
+   }
+}
+
+/* Many checked loads share one remainder, so no single cone may take it along.
+ * Every load still sinks, and the remainder follows the last one. */
+TEST_F(VtxLoopConstSplit, SinksManyCheckedVec4LoadsWithSharedRemainder)
+{
+   SinkConeShader s("many_checked_vec4");
+   nir_builder *b = &s.b;
+
+   nir_def *size = nir_load_preamble(b, 1, 32, .base = 8);
+   nir_def *rem = nir_usub_sat(b, size, s.lid);
+   nir_def *checked[24][4];
+   for (unsigned i = 0; i < 24; ++i) {
+      nir_def *index = nir_iadd_imm(b, s.lid, 512 + i * 4);
+      mk_checked_components(b, mk_vec4_load(b, s.base, index), index, rem, 0,
+                            checked[i]);
+   }
+
+   nir_if *nif = nir_push_if(b, nir_ine_imm(b, s.lid, 0));
+   nir_def *acc = nir_imm_float(b, 0.0f);
+   for (unsigned i = 0; i < 24; ++i)
+      acc = nir_fadd(b, acc, sum4(b, checked[i]));
+   s.store(acc, 0);
+   nir_pop_if(b, nif);
+   s.finish(nir_channel(b, s.live[3], 1));
+
+   ASSERT_TRUE(s.sink());
+   nir_block *target = nir_if_first_then_block(nif);
+   EXPECT_EQ(count_block_intrinsics(s.entry, nir_intrinsic_load_agx), 16u);
+   EXPECT_EQ(count_block_intrinsics(target, nir_intrinsic_load_agx), 24u);
+   EXPECT_EQ(count_block_alu(target, nir_op_bounds_agx), 96u);
+   EXPECT_EQ(count_block_alu(s.entry, nir_op_usub_sat), 0u);
+}
+
+/* Everything that must keep the whole load in the entry block. */
+TEST_F(VtxLoopConstSplit, KeepsSharedVec4LoadWhenOneReaderMustStay)
+{
+   enum {
+      USED_AFTER_IF,
+      USED_AS_CONDITION,
+      USED_BY_ENTRY_STORE,
+      USED_IN_OTHER_ARM,
+      NOT_REORDERABLE,
+      USED_BY_ENTRY_DIVISION,
+      NR_CASES,
+   };
+
+   for (unsigned kase = 0; kase < NR_CASES; ++kase) {
+      SCOPED_TRACE(kase);
+      SinkConeShader s("shared_vec4_stays");
+      nir_builder *b = &s.b;
+
+      nir_def *index = nir_iadd_imm(b, s.lid, 512);
+      nir_def *rem =
+         nir_usub_sat(b, nir_load_preamble(b, 1, 32, .base = 8), s.lid);
+      nir_def *load = mk_vec4_load(
+         b, s.base, index,
+         kase == NOT_REORDERABLE
+            ? (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE)
+            : sink_ro);
+      nir_def *checked[4];
+      mk_checked_components(b, load, index, rem, 1, checked);
+
+      if (kase == USED_BY_ENTRY_DIVISION)
+         checked[3] = nir_frcp(b, checked[3]);
+      if (kase == USED_BY_ENTRY_STORE || kase == NOT_REORDERABLE)
+         s.store(kase == NOT_REORDERABLE ? s.lid : checked[3], 2);
+
+      nir_def *cond = kase == USED_AS_CONDITION
+                         ? nir_flt_imm(b, checked[3], 0.5)
+                         : nir_ine_imm(b, s.lid, 0);
+      nir_if *nif = nir_push_if(b, cond);
+      nir_def *acc =
+         nir_fadd(b, nir_fadd(b, checked[0], checked[1]), checked[2]);
+      if (kase == NOT_REORDERABLE || kase == USED_BY_ENTRY_DIVISION)
+         acc = nir_fadd(b, acc, checked[3]);
+      s.store(acc, 0);
+      if (kase == USED_IN_OTHER_ARM) {
+         nir_push_else(b, nif);
+         s.store(checked[3], 0);
+      }
+      nir_pop_if(b, nif);
+      s.finish(kase == USED_AFTER_IF ? checked[3]
+                                     : nir_channel(b, s.live[3], 1));
+
+      s.sink();
+      EXPECT_EQ(count_block_intrinsics(s.entry, nir_intrinsic_load_agx), 17u);
+      EXPECT_EQ(count_cf_intrinsics(&nif->cf_node, nir_intrinsic_load_agx), 0u);
+   }
+}
+
+/* Readers inside a loop: moving the load there would repeat it. */
+TEST_F(VtxLoopConstSplit, KeepsSharedVec4LoadOutsideLoop)
+{
+   SinkConeShader s("shared_vec4_loop");
+   nir_builder *b = &s.b;
+
+   nir_def *index = nir_iadd_imm(b, s.lid, 512);
+   nir_def *rem =
+      nir_usub_sat(b, nir_load_preamble(b, 1, 32, .base = 8), s.lid);
+   nir_def *checked[4];
+   mk_checked_components(b, mk_vec4_load(b, s.base, index), index, rem, 1,
+                         checked);
+
+   nir_loop *loop = nir_push_loop(b);
+   nir_def *sum = sum4(b, checked);
+   s.store(sum, 0);
+   nir_break_if(b, nir_flt_imm(b, sum, 0.5));
+   nir_pop_loop(b, loop);
+   s.finish(nir_channel(b, s.live[3], 1));
+
+   s.sink();
+   EXPECT_EQ(count_block_intrinsics(s.entry, nir_intrinsic_load_agx), 17u);
+   EXPECT_EQ(count_cf_intrinsics(&loop->cf_node, nir_intrinsic_load_agx), 0u);
+   EXPECT_EQ(count_cf_alu(&loop->cf_node, nir_op_bounds_agx), 0u);
+}
+
+/* A load with more readers than a cone can hold stays, and giving up on it
+ * leaves nothing half moved: an unrelated load still sinks. */
+TEST_F(VtxLoopConstSplit, OversizedSharedLoadConeIsLeftAlone)
+{
+   SinkConeShader s("oversized_cone");
+   nir_builder *b = &s.b;
+
+   nir_def *wide = mk_vec4_load(b, s.base, nir_iadd_imm(b, s.lid, 512));
+   nir_def *readers[32];
+   for (unsigned i = 0; i < 32; ++i)
+      readers[i] = nir_fadd_imm(b, nir_channel(b, wide, i & 3), 1.0 + i);
+   nir_def *other = mk_vec4_load(b, s.base, nir_iadd_imm(b, s.lid, 528));
+   nir_def *other_readers[4];
+   for (unsigned c = 0; c < 4; ++c)
+      other_readers[c] = nir_fadd_imm(b, nir_channel(b, other, c), 40.0 + c);
+
+   nir_if *nif = nir_push_if(b, nir_ine_imm(b, s.lid, 0));
+   nir_def *acc = sum4(b, other_readers);
+   for (unsigned i = 0; i < 32; ++i)
+      acc = nir_fadd(b, acc, readers[i]);
+   s.store(acc, 0);
+   nir_pop_if(b, nif);
+   s.finish(nir_channel(b, s.live[3], 1));
+
+   ASSERT_TRUE(s.sink());
+   EXPECT_EQ(nir_def_instr(wide)->block, s.entry);
+   EXPECT_EQ(nir_def_instr(other)->block, nir_if_first_then_block(nif));
+}
+
+/* Sinking both readers of a scalar and keeping the scalar saves registers.
+ * Taking the scalar along would hold its 64-bit address instead and save
+ * nothing, so growing the cone must not replace the smaller one. */
+TEST_F(VtxLoopConstSplit, GrowingNeverBlocksSmallerCone)
+{
+   SinkConeShader s("grow_keeps_small_cone");
+   nir_builder *b = &s.b;
+
+   nir_def *ptr = nir_load_agx(
+      b, 1, 64, s.base, nir_iadd_imm(b, s.lid, 512),
+      .access = ACCESS_CAN_SPECULATE, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *x = nir_load_agx(b, 1, 32, ptr, nir_imm_int(b, 3),
+                             .access = sink_ro,
+                             .format = PIPE_FORMAT_R32_UINT);
+   nir_def *p = nir_fadd_imm(b, x, 1.0);
+   nir_def *q = nir_fmul_imm(b, x, 3.0);
+
+   nir_if *nif = nir_push_if(b, nir_ine_imm(b, s.lid, 0));
+   s.store(nir_fadd(b, p, q), 0);
+   nir_pop_if(b, nif);
+   s.finish(nir_channel(b, s.live[3], 1));
+
+   ASSERT_TRUE(s.sink());
+   nir_block *target = nir_if_first_then_block(nif);
+   EXPECT_EQ(nir_def_instr(p)->block, target);
+   EXPECT_EQ(nir_def_instr(q)->block, target);
+   EXPECT_EQ(nir_def_instr(x)->block, s.entry);
 }
 
 } /* namespace */
