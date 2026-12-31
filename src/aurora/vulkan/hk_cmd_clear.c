@@ -218,15 +218,6 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
              (image->g17p_storage_decomp &&
               hk_g17p_storage_should_write_uncompressed(
                  cmd, image, level, 1, base_array_layer, layer_count)));
-         if (!compressed_only && mutable_demoted &&
-             ail_is_level_logically_compressed(layout, level) &&
-             ((p_atomic_read(&image->mutable_needs_decompress) != 0 &&
-               !hk_mutable_cmd_already_decompressed(cmd, image)) ||
-              p_atomic_read(&image->mutable_had_comp_storage_view) != 0)) {
-            struct hk_storage_batch batch = {0};
-            hk_mutable_emit_image(cmd, &batch, image, true);
-            hk_g17p_storage_batch_end(cmd, &batch);
-         }
          if (ail_is_level_logically_compressed(layout, level) &&
              !skip_fast_clear) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
@@ -287,6 +278,11 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                }
             }
             hk_cdm_note_metadata_write(cmd, barrier);
+            hk_mutable_cmd_note_write(cmd,
+                                      (barrier & AGX_PREGFX)
+                                         ? cmd->current_cs.pre_gfx
+                                         : cmd->current_cs.cs,
+                                      image);
             if (image->g17p_storage_decomp) {
                hk_g17p_storage_cmd_mark_dirty_ex(cmd, image, level, 1,
                                                  base_array_layer, layer_count,
@@ -867,10 +863,12 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
       cmd->state.sparse_ro_xfer_write = true;
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
+   const bool demote_locked = hk_mutable_op_begin(cmd, image, NULL);
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
                                 hk_image_att_bloom_cmd(cmd, &image->vk));
    hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, NULL);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }

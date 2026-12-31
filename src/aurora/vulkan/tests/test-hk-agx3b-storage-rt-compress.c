@@ -9044,7 +9044,8 @@ test_mutable_lazy_compression(void)
       assert(!hk_image_mutable_is_demoted(img_alias));
       assert(!hk_image_mutable_is_demoted(img_other));
       assert(p_atomic_read(&img_main->mutable_had_comp_sampled_view) == 1);
-      assert(p_atomic_read(&img_main->mutable_had_comp_storage_view) == 1);
+      /* No descriptor holds the compressed PBE of the view yet. */
+      assert(p_atomic_read(&img_main->mutable_comp_storage_desc) == 0);
       assert(p_atomic_read(&dev_st->mutable_demoted_count) == 0);
 
       /* Non-demoted ALIAS_BIT / STORAGE_BIT image must reset compression
@@ -9080,6 +9081,9 @@ test_mutable_lazy_compression(void)
          hk_g17p_storage_cmd_fini(&pre_cmd.g17p_storage);
       }
 
+      /* A command buffer wrote the image compressed. */
+      p_atomic_set(&img_main->mutable_comp_used, 1);
+
       /* Incompatible bitcast view (RG32_UINT): demotes main + same-shape
        * ALIAS sibling, leaves different-format sibling compressed. */
       VkImageView v_incompat = VK_NULL_HANDLE;
@@ -9110,10 +9114,9 @@ test_mutable_lazy_compression(void)
       assert(iv->planes[0].storage_heap_index != 0 ||
              iv->planes[0].sampled_heap_index != 0);
 
-      /* Barrier classification on a freshly started CB:
-       *  - non-UNDEFINED transition with mutable_needs_decompress -> DECOMPRESS
-       *  - UNDEFINED transition with mutable_had_comp_sampled_view -> RESET
-       *  - global memory barrier with mutable_needs_decompress -> global flush */
+      /* Barriers of a demoted image: only the transition from UNDEFINED, which
+       * keeps no tiles, writes anything. The submission decompresses the rest
+       * (test-hk-mutable-compression.c). */
       struct hk_cmd_buffer cmd = {0};
       cmd.vk.base.device = &m.dev->vk;
       hk_g17p_storage_cmd_init(&cmd.g17p_storage);
@@ -9133,7 +9136,7 @@ test_mutable_lazy_compression(void)
       bool acquire = false;
       assert(hk_mutable_classify_barrier(&cmd, img_main, &bar_keep, 0,
                                          &acquire) ==
-             HK_G17P_STORAGE_BAR_DECOMPRESS);
+             HK_G17P_STORAGE_BAR_NONE);
 
       VkImageMemoryBarrier2 bar_undef = bar_keep;
       bar_undef.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9141,27 +9144,6 @@ test_mutable_lazy_compression(void)
       assert(hk_mutable_classify_barrier(&cmd, img_main, &bar_undef, 0,
                                          &acquire) ==
              HK_G17P_STORAGE_BAR_RESET);
-
-      VkMemoryBarrier2 mb = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
-      };
-      VkDependencyInfo dep = {
-         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-         .memoryBarrierCount = 1,
-         .pMemoryBarriers = &mb,
-      };
-      assert(hk_mutable_dep_needs_global_flush(&cmd, &dep));
-
-      /* Once marked decompressed in this CB, repeat barriers elide the op. */
-      hk_mutable_cmd_mark_decompressed(&cmd, img_main);
-      assert(hk_mutable_cmd_already_decompressed(&cmd, img_main));
-      assert(hk_mutable_classify_barrier(&cmd, img_main, &bar_keep, 0,
-                                         &acquire) ==
-             HK_G17P_STORAGE_BAR_NONE);
 
       hk_g17p_storage_dev_forget_memory(m.dev, &pool_mem);
       img_main->planes[0].mem = NULL;
@@ -9226,6 +9208,78 @@ test_mutable_lazy_compression(void)
    }
 }
 
+/* A pass does not continue in a stream that wrote its target compressed before
+ * the target was demoted: the submission decompresses behind the stream. */
+static void
+test_pass_merge_demoted_target(enum agx_chip chip)
+{
+   struct mock_device m;
+   mock_device_init(&m, chip);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+   VkImage img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   assert(img->mutable_demotable && !img->g17p_storage_decomp);
+
+   struct hk_image_view iview = {0};
+   vk_object_base_init(&m.dev->vk, &iview.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   iview.vk.image = &img->vk;
+   iview.vk.level_count = 1;
+   iview.vk.layer_count = 1;
+
+   uint8_t cs_buf[256] = {0};
+   struct hk_cs cs = {
+      .type = HK_CS_VDM,
+      .current = cs_buf,
+      .end = cs_buf + sizeof(cs_buf),
+      .uploaded_scissor = 1,
+      .uploaded_zbias = 1,
+      .sync = {.seq = 2, .kind = HK_SYNC_GFX},
+   };
+
+   struct hk_cmd_buffer cmd = {0};
+   vk_object_base_init(&m.dev->vk, &cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd.used_gfx = true;
+   cmd.sync.next_seq = 3;
+   list_inithead(&cmd.control_streams);
+   list_addtail(&cs.node, &cmd.control_streams);
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+   hk_mutable_cmd_note_begin(&cmd);
+
+   const VkRenderingAttachmentInfo next_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&iview),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo next_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.offset = {0, 0}, .extent = {256, 256}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &next_att,
+   };
+
+   for (unsigned demoted = 0; demoted < 2; ++demoted) {
+      hk_mutable_cmd_note_write(&cmd, &cs, img);
+      if (demoted)
+         hk_mutable_demote_image(m.dev, img);
+      setup_g17p_merge_candidate(&cmd, &cs, &iview, false, false);
+      assert(hk_m5_pass_merge_begin_ex(&cmd, &next_rp, false) == !demoted);
+      assert(cmd.current_cs.gfx == (demoted ? NULL : &cs));
+   }
+
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   hk_DestroyImage(device, img_h, NULL);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -9277,5 +9331,8 @@ main(void)
    test_per_mip_uncomp_barrier_elision_and_races();
    test_exact_buf_alias_and_per_mip_contrasting_workloads();
    test_mutable_lazy_compression();
+   test_pass_merge_demoted_target(AGX_CHIP_G15S);
+   test_pass_merge_demoted_target(AGX_CHIP_G17P);
+   test_pass_merge_demoted_target(AGX_CHIP_G17S);
    return 0;
 }

@@ -1139,6 +1139,33 @@ hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
 }
 
 bool
+hk_image_view_demoted_storage(const struct hk_image_view *view,
+                              struct hk_storage_pbe *out)
+{
+   struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+
+   /* In this order: mutable_demote_locked() marks the image demoted first and
+    * looks for compressed descriptors after that, so one of the two sides sees
+    * the other. */
+   if (!__atomic_load_n(&image->mutable_demoted, __ATOMIC_SEQ_CST)) {
+      if (!__atomic_load_n(&image->mutable_comp_storage_desc, __ATOMIC_RELAXED))
+         __atomic_store_n(&image->mutable_comp_storage_desc, 1u,
+                          __ATOMIC_SEQ_CST);
+      if (likely(!__atomic_load_n(&image->mutable_demoted, __ATOMIC_SEQ_CST)))
+         return false;
+   }
+
+   struct hk_device *dev =
+      container_of(view->vk.base.device, struct hk_device, vk);
+   memset(out, 0, sizeof(*out));
+   ASSERTED const bool ok =
+      pack_pbe(dev, (struct hk_image_view *)view, 0, HK_DESC_USAGE_STORAGE,
+               &out->pbe, &out->atomic_sw, out->window, true);
+   assert(ok && "the compressed form packed");
+   return true;
+}
+
+bool
 hk_image_view_pack_fs2cs_pbe_ex(struct hk_device *dev,
                                 const struct hk_image_view *view,
                                 bool force_uncompressed,
@@ -1414,9 +1441,10 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
 
    vk_image_view_init(&dev->vk, &view->vk, pCreateInfo);
 
-   if (image->mutable_lazy_uncomp &&
-       !(view->vk.create_flags &
-         VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA)) {
+   const bool can_demote =
+      image->mutable_demotable &&
+      !(view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+   if (can_demote) {
       hk_mutable_note_image_view(dev, image, view->vk.view_format,
                                  view->vk.usage);
    }
@@ -1621,6 +1649,9 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       }
 
       if (need_storage) {
+         view->planes[p].storage_compressed =
+            can_demote && !hk_image_mutable_is_demoted(image) &&
+            hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
          view->planes[p].storage_pbe_valid = pack_pbe(
             dev, view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].storage,
             &view->planes[p].storage_atomic_sw,

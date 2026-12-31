@@ -18203,9 +18203,11 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
+   const bool demote_locked = hk_mutable_op_begin(cmd, src, dst);
    hk_xfer_begin_image_with_src(cmd, pBlitImageInfo->dstImage, pBlitImageInfo->srcImage);
    hk_xfer_blitimage2(commandBuffer, pBlitImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }
@@ -18227,8 +18229,11 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    hk_zclear_write_image(cmd, dst);
    hk_undef_contents_note_write(cmd, dst);
 
-   if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
+   const bool demote_locked = hk_mutable_op_begin(cmd, src, dst);
+   if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo)) {
+      hk_mutable_op_end(cmd, demote_locked, NULL);
       return;
+   }
 
    const bool sparse_ro_dst = hk_image_is_sparse_ro_only(dst);
    const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
@@ -18240,6 +18245,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    hk_xfer_begin_image_with_src(cmd, pResolveImageInfo->dstImage, pResolveImageInfo->srcImage);
    hk_xfer_resolveimage2(commandBuffer, pResolveImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }
@@ -19121,10 +19127,12 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
    if (unlikely(sparse_ro_dst))
       cmd->state.sparse_ro_xfer_write = true;
+   const bool demote_locked = hk_mutable_op_begin(cmd, dst_image, NULL);
    hk_xfer_begin_image(cmd, pCopyBufferToImageInfo->dstImage);
    cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    hk_xfer_copybuffertoimage2(commandBuffer, pCopyBufferToImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst_image);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
    if (qcap.active && pCopyBufferToImageInfo->regionCount > 0) {
@@ -19172,10 +19180,12 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
+   const bool demote_locked = hk_mutable_op_begin(cmd, src_image, NULL);
    hk_xfer_begin_buffer(cmd, pCopyImageToBufferInfo->dstBuffer, 0, UINT64_MAX);
    cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom_cmd(cmd, &src_image->vk);
    hk_xfer_copyimagetobuffer2(commandBuffer, pCopyImageToBufferInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, NULL);
    if (qcap.active && pCopyImageToBufferInfo->regionCount > 0) {
       if (img2buf_track) {
          for (uint32_t r = 0; r < pCopyImageToBufferInfo->regionCount; ++r) {
@@ -19216,8 +19226,11 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    hk_zclear_write_image(cmd, dst);
    hk_undef_contents_note_write(cmd, dst);
 
-   if (hk_try_fold_image_copy(cmd, pCopyImageInfo))
+   const bool demote_locked = hk_mutable_op_begin(cmd, src, dst);
+   if (hk_try_fold_image_copy(cmd, pCopyImageInfo)) {
+      hk_mutable_op_end(cmd, demote_locked, NULL);
       return;
+   }
 
    const bool sparse_ro_dst = hk_image_is_sparse_ro_only(dst);
    const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
@@ -19229,6 +19242,7 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    hk_xfer_begin_image_with_src(cmd, pCopyImageInfo->dstImage, pCopyImageInfo->srcImage);
    hk_xfer_copyimage2(commandBuffer, pCopyImageInfo);
    hk_sync_xfer_end(cmd);
+   hk_mutable_op_end(cmd, demote_locked, dst);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
 }

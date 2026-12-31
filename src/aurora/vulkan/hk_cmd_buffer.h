@@ -11775,6 +11775,27 @@ hk_cs_recycle_for_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_cs_recycle(pool, cs);
 }
 
+/* Whether an image was demoted since the last hk_mutable_cmd_sync_gen(). */
+static inline bool
+hk_mutable_cmd_gen_is_stale(struct hk_cmd_buffer *cmd)
+{
+   return cmd->g17p_storage.mutable_seen_gen !=
+          p_atomic_read(&hk_cmd_buffer_device(cmd)
+                            ->g17p_storage_decomp.mutable_demote_gen);
+}
+
+/* Call before recording what may read an image through a view made since the
+ * last call, that is, before application work. */
+static inline void
+hk_mutable_cmd_sync_gen(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(hk_mutable_cmd_gen_is_stale(cmd))) {
+      hk_mutable_cmd_gen_changed(
+         cmd, p_atomic_read(&hk_cmd_buffer_device(cmd)
+                                ->g17p_storage_decomp.mutable_demote_gen));
+   }
+}
+
 void hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                                   VkCommandBufferResetFlags flags,
                                   bool already_reaped);
@@ -12262,7 +12283,8 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
        * storage+RT attachments dirty immediately so a subsequent storage-image
        * draw in the same API render pass decompresses them in pre_gfx. */
       if (!final_end && cmd->sync.in_pass &&
-          dev->g17p_storage_decomp.enabled)
+          (dev->g17p_storage_decomp.enabled ||
+           dev->g17p_storage_decomp.mutable_enabled))
          hk_g17p_storage_mark_render_dirty(cmd, &cmd->state.gfx.render, true);
    }
 

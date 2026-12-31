@@ -2687,6 +2687,14 @@ if with_tests and ld_args_gc_sections.length() > 0
       link_args : [hk_test_ld_args, hk_wrap_test_link_args,
         '-Wl,--wrap=hk_dispatch_precomp']), suite : ['asahi'])
   test(
+    'hk_mutable_compression', executable('hk_mutable_compression_test',
+      files('tests/test-hk-mutable-compression.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_dispatch_precomp']), suite : ['asahi'])
+  test(
     'hk_agx3b_storage_rt_compress', executable('hk_agx3b_storage_rt_compress_test',
       files('tests/test-hk-agx3b-storage-rt-compress.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

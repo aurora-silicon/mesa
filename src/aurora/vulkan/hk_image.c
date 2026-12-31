@@ -2290,6 +2290,20 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
          implicit_plane_cursor_B = MAX2(implicit_plane_cursor_B, plane_end_B);
    }
 
+   /* A compressed alias of a lazily demoted image has to demote with it. */
+   image->mutable_demotable =
+      image->mutable_lazy_uncomp ||
+      (dev->g17p_storage_decomp.mutable_enabled &&
+       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+       image->plane_count == 1 && image->planes[0].layout.compressed &&
+       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+       image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+       image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+       !vk_format_is_depth_or_stencil(image->vk.format) &&
+       !image->vk.external_handle_types && !image->swapchain_memory);
+
    image->undefined_reads_zero =
       image->zero_vram &&
       (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
@@ -2466,7 +2480,7 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
       p_atomic_dec(&dev->live_untracked_non2d_images);
    }
 
-   if (image->g17p_storage_decomp || image->mutable_lazy_uncomp ||
+   if (image->g17p_storage_decomp || image->mutable_demotable ||
        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0 ||
        p_atomic_read(&image->mutable_mem_bind_count) != 0)
       hk_g17p_storage_dev_forget_image(dev, image);
@@ -3269,7 +3283,7 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
       }
 
       if (dev->g17p_storage_decomp.mutable_enabled &&
-          image->mutable_lazy_uncomp) {
+          image->mutable_demotable) {
          const struct hk_image_plane *p = &image->planes[0];
          if (p->mem == mem && p->layout.size_B) {
             hk_mutable_note_image_bind(dev, mem, image, p->bo_offset_B,

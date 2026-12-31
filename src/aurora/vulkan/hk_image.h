@@ -250,22 +250,29 @@ struct hk_image {
     * (AGX3, optimal 2D 1-mip 1-layer 1x color image created with
     * VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and no VkImageFormatList). Starts
     * compressed and permanently demotes to uncompressed on the first
-    * incompatible VkImageView on this image or an overlapping same-(format,
-    * width, height) ALIAS_BIT sibling. */
+    * incompatible VkImageView on this image or on an ALIAS_BIT sibling that
+    * shares its memory and interprets it the same way. */
    bool mutable_lazy_uncomp;
+   /* mutable_lazy_uncomp, or a compressed ALIAS_BIT image of the same shape
+    * that can share memory with such an image. It has a format list or no
+    * MUTABLE_FORMAT_BIT, so no view of its own demotes it, but the demotion of
+    * a sibling does. Constant once the image exists. */
+   bool mutable_demotable;
    /* Atomic 0/1: permanently demoted to uncompressed. */
    uint32_t mutable_demoted;
-   /* Atomic 0/1: compressed tiles/metadata may still exist and must be
-    * decompressed in place via libagx_agx3_decompress(). */
+   /* Atomic 0/1, written with dev->g17p_storage_decomp.lock held: submitted
+    * work may have left compressed tiles in a demoted image. The next submit
+    * decompresses them first. */
    uint32_t mutable_needs_decompress;
-   /* Atomic 0/1: a compatible compressed SAMPLED/INPUT/attachment view was
-    * created before demotion, so metadata tiles must stay at tile_uncompressed
-    * even across UNDEFINED layout transitions (reset_only = true). */
+   /* Atomic 0/1: recorded work named the image or wrote it compressed. */
+   uint32_t mutable_comp_used;
+   /* Atomic 0/1: a compressed SAMPLED/INPUT/attachment view exists or existed,
+    * so the metadata must say tile_uncompressed after the demotion, also across
+    * a transition from UNDEFINED. */
    uint32_t mutable_had_comp_sampled_view;
-   /* Atomic 0/1: a compatible compressed Gen10 STORAGE view was created before
-    * demotion; subsequent barriers/submits with shader writes re-decompress
-    * (libagx_agx3_decompress early-exits already-uncompressed tiles). */
-   uint32_t mutable_had_comp_storage_view;
+   /* Atomic 0/1: an application descriptor holds a compressed storage PBE of
+    * the image (Gen10). A shader can compress tiles through it at any time. */
+   uint32_t mutable_comp_storage_desc;
    /* Atomic count of live entries for this image in dev->g17p_storage_decomp.mutable_mem_binds. */
    uint32_t mutable_mem_bind_count;
 
@@ -334,7 +341,7 @@ hk_image_is_sparse_ro_only(const struct hk_image *image)
 static inline bool
 hk_image_mutable_is_demoted(const struct hk_image *image)
 {
-   return image && image->mutable_lazy_uncomp &&
+   return image && image->mutable_demotable &&
           __atomic_load_n(&image->mutable_demoted, __ATOMIC_ACQUIRE) != 0;
 }
 

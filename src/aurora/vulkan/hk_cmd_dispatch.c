@@ -10814,7 +10814,11 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          cmd->state.deferred_clear_compute_bloom_uab_base = UINT64_MAX;
       }
    }
-   if (!cmd->in_meta && hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled) {
+   const struct hk_g17p_storage_dev_state *storage =
+      &hk_cmd_buffer_device(cmd)->g17p_storage_decomp;
+   if (app && storage->mutable_enabled)
+      hk_mutable_cmd_sync_gen(cmd);
+   if (!cmd->in_meta && storage->enabled) {
       if (unlikely(s->info.writes_external_memory))
          cmd->g17p_storage.writes_buffer_mem = true;
       if (unlikely(hk_shader_uses_storage_images(s) ||
@@ -10832,6 +10836,10 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    dispatch_grid_shader_impl(cmd, s, grid, in_threads);
    if (app)
       cmd->zclear.shader_depth--;
+   if (app && storage->mutable_storage_pbe && cmd->current_cs.cs &&
+       unlikely(hk_shader_uses_storage_images(s) ||
+                s->b.info.uses_ray_traversal))
+      hk_mutable_cmd_note_write(cmd, cmd->current_cs.cs, NULL);
    cmd->state.deferred_clear_compute_retain = saved_dc_retain;
    cmd->state.deferred_clear_compute_bloom_valid = saved_dc_bloom_valid;
    cmd->state.deferred_clear_compute_bloom = saved_dc_bloom;
@@ -12353,6 +12361,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                                        ->g17p_storage_decomp.storage_view_gen,
                                    __ATOMIC_ACQUIRE) !=
                       cmd->g17p_storage.checked_view_gen))) ||
+                hk_mutable_cmd_gen_is_stale(cmd) ||
                 cmd->tiled_upload_pending.count ||
                 cmd->as_build_pending.infos.size != 0 ||
                 cmd->state.conditional.active ||
@@ -12652,6 +12661,9 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       if (unlikely(fast->writes_external_memory))
          cmd->g17p_storage.writes_buffer_mem = true;
    }
+   if (unlikely(fast->uses_storage_images) &&
+       hk_cmd_buffer_device(cmd)->g17p_storage_decomp.mutable_storage_pbe)
+      hk_mutable_cmd_note_write(cmd, cs, NULL);
    cs->uses_global_atomics |= fast->uses_global_atomics;
    if (hk_cmd_buffer_device(cmd)->dev.compute_placement) {
       const struct agx_shader_info *info = &fast->s->b.info;

@@ -5641,6 +5641,7 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
       }
    }
 
+   hk_mutable_cmd_move_cs(&cmd->g17p_storage, c, a);
    list_del(&c->node);
    if (ops && ops->recycle_cs)
       ops->recycle_cs(cmd, c);

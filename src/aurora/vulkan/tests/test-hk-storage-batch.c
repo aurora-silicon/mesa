@@ -515,6 +515,56 @@ check_transition_flush(enum agx_chip chip)
    hk_g17p_storage_decomp_device_finish(&f.dev);
 }
 
+/* The same for mutable images that can share their memory with others, which
+ * reset the metadata on every chip while they are compressed. */
+static void
+check_mutable_transition_flush(enum agx_chip chip)
+{
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   hk_g17p_storage_decomp_device_init(&f.dev, chip);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   wrapped_open_cs = &f.cs;
+
+   struct hk_image images[2];
+   VkImageMemoryBarrier2 bars[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(images); ++i) {
+      init_storage_image(&images[i], UINT64_C(0x1000000000) + i * 0x1000000, 1);
+      images[i].vk.create_flags =
+         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
+      images[i].g17p_storage_decomp = false;
+      images[i].mutable_lazy_uncomp = true;
+      images[i].mutable_demotable = true;
+      bars[i] = (VkImageMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&images[i]),
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+   }
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = ARRAY_SIZE(bars),
+      .pImageMemoryBarriers = bars,
+   };
+
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&f.cmd, &dep, 0, &dst_kinds));
+   brl_discard_init_record(&f.cmd, &dep, dst_kinds);
+   wrapped_open_cs = NULL;
+
+   /* One flush behind both launches. */
+   check_metadata_tail(&f, 2);
+   assert(f.stream[0] == LAUNCH_RECORD && f.stream[1] == LAUNCH_RECORD);
+   assert((uint32_t *)f.cs.current == &f.stream[3]);
+
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+   hk_g17p_storage_decomp_device_finish(&f.dev);
+}
+
 /* The decompressions before a storage dispatch and before a storage draw. */
 static void
 check_dirty_flush(enum agx_chip chip, bool gfx)
@@ -793,6 +843,7 @@ test_metadata_flush_scope(void)
    for (unsigned i = 0; i < ARRAY_SIZE(metadata_chips); ++i) {
       const enum agx_chip chip = metadata_chips[i];
       check_transition_flush(chip);
+      check_mutable_transition_flush(chip);
       check_dirty_flush(chip, false);
       check_dirty_flush(chip, true);
       check_prep_flush(chip);

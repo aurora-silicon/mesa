@@ -3636,6 +3636,13 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          const struct hk_image *image =
             container_of(iview->vk.image, struct hk_image, vk);
          const struct ail_layout *layout = &image->planes[0].layout;
+         /* The pass stores compressed, but the image was demoted since it
+          * began: the PBE below would not match that. */
+         if (unlikely(hk_image_mutable_is_demoted(image) &&
+                      !render->color_att[i].g17p_uncompressed_eot)) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+            goto out;
+         }
          const bool force_uncomp = hk_fs2cs_pbe_force_uncompressed(
             dev->dev.chip, layout, iview->vk.base_mip_level,
             render->color_att[i].g17p_uncompressed_eot);
