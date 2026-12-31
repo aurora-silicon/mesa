@@ -14148,6 +14148,16 @@ agx_nir_has_top_level_loop(const nir_function_impl *impl)
    return false;
 }
 
+static bool
+agx_nir_has_top_level_if(const nir_function_impl *impl)
+{
+   foreach_list_typed(const nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if)
+         return true;
+   }
+   return false;
+}
+
 bool
 agx_nir_has_loop(const nir_shader *nir)
 {
@@ -37573,23 +37583,32 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             ? AGX_MAX_CLEAN_FS_TRIAL_INSTRS
             : AGX_MAX_TRIAL_INSTRS;
 
-      /* Values that wait in registers for a loop to end take threads from it.
-       * Compute them again after the loop if that lifts the thread count by at
+      /* Values that wait in registers across a loop or high-pressure if take
+       * threads from it. Compute them again after the region (or sink them
+       * into a disjoint if/else arm) if that lifts the thread count by at
        * least an eighth without spilling or repeating much. */
       nir_shader *agx2_remat_nir = NULL;
       const unsigned agx2_loop_threads =
          agx_occupancy_for_register_count(MAX2(out->nr_gprs, 1u)).max_threads;
+      const bool agx2_has_top_loop = agx_nir_has_top_level_loop(impl);
+      const bool agx2_has_top_if = agx_nir_has_top_level_if(impl);
       if (r && agx2_occ_remat && agx2_loop_threads < agx2_max_threads &&
           agx_spill_ops(&out->stats) == 0 &&
           agx_effective_scratch_B(out) == 0 &&
           out->stats.instrs <= agx2_max_trial_instrs &&
-          agx_nir_has_top_level_loop(impl) && !agx_compile_should_abort()) {
+          (agx2_has_top_loop || agx2_has_top_if) &&
+          !agx_compile_should_abort()) {
          agx2_remat_nir = nir_shader_clone(NULL, nir);
          agx2_remat_nir->options = nir->options;
 
-         /* A repeated read is worth 3 halves, a trial 16 */
+         /* A repeated read is worth 3 halves; loops require 16, ifs 10. */
          bool taken = false;
-         if (agx_nir_opt_remat_past_loops(agx2_remat_nir, 3, 16)) {
+         bool remat_progress = false;
+         if (agx2_has_top_loop)
+            remat_progress = agx_nir_opt_remat_past_loops(agx2_remat_nir, 3, 16);
+         if (!remat_progress && agx2_has_top_if)
+            remat_progress = agx_nir_opt_remat_past_ifs(agx2_remat_nir, 3, 10);
+         if (remat_progress) {
             nir_opt_dce(agx2_remat_nir);
             nir_opt_dead_cf(agx2_remat_nir);
             nir_opt_dce(agx2_remat_nir);

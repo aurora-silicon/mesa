@@ -27,6 +27,7 @@
 #include "agx_nir.h"
 
 #define INF 100000
+#define MAX_ANCESTORS 8
 
 struct edge {
    uint32_t to;
@@ -39,14 +40,26 @@ struct use {
    nir_def *def;
 };
 
+struct remat_spec {
+   nir_block *pre, *dom_block;
+   unsigned want_first, want_last;
+   unsigned scan_end;
+   unsigned anc_depth;
+   nir_if *anc_ifs[MAX_ANCESTORS];
+   struct exec_list *anc_lists[MAX_ANCESTORS + 1];
+   unsigned excl_first[MAX_ANCESTORS];
+   unsigned excl_last[MAX_ANCESTORS];
+   bool narrowed_exec;
+   bool check_shader_info_writes;
+};
+
 struct remat {
-   nir_block *pre, *after;
-   unsigned first, last; /* blocks of the loops and of what is between them */
+   struct remat_spec spec;
    bool memory_writes, kills;
 
-   uint8_t *held;    /* by index: the loops read it */
-   uint8_t *want;    /* read after the loops */
-   uint8_t *inside;  /* the loops need it, maybe through other values */
+   uint8_t *held;    /* by index: the busy region or non-rewritten tail needs it */
+   uint8_t *want;    /* read in the target rewrite region */
+   uint8_t *inside;  /* needed before or inside the busy region */
    uint8_t *need;    /* to be computed again */
    uint8_t *s_side;
    nir_def **copy;
@@ -54,6 +67,30 @@ struct remat {
    uint32_t *head;
    struct util_dynarray edges;
 };
+
+static bool
+is_excluded(const struct remat *r, unsigned idx)
+{
+   for (unsigned k = 0; k < r->spec.anc_depth; ++k) {
+      if (idx >= r->spec.excl_first[k] && idx <= r->spec.excl_last[k])
+         return true;
+   }
+   return false;
+}
+
+static bool
+in_ancestor_list(const struct remat *r, nir_function_impl *impl,
+                 nir_block *block)
+{
+   nir_cf_node *parent = block->cf_node.parent;
+   if (parent == &impl->cf_node)
+      return true;
+   for (unsigned k = 0; k < r->spec.anc_depth; ++k) {
+      if (parent == &r->spec.anc_ifs[k]->cf_node)
+         return true;
+   }
+   return false;
+}
 
 static void
 add_edge(struct remat *r, unsigned a, unsigned b, int cap)
@@ -162,8 +199,10 @@ static void
 scan_side_effects(struct remat *r, nir_function_impl *impl)
 {
    nir_foreach_block(block, impl) {
-      if (block->index > r->last)
+      if (block->index > r->spec.scan_end)
          break;
+      if (is_excluded(r, block->index))
+         continue;
 
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_jump) {
@@ -268,15 +307,15 @@ max_flow(struct remat *r, void *ctx, unsigned n, unsigned s, unsigned t,
    return false;
 }
 
-static unsigned
-use_block_index(nir_src *use)
+static nir_block *
+use_block(nir_src *use)
 {
    if (nir_src_is_if(use))
-      return nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node))->index;
+      return nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node));
    nir_instr *ui = nir_src_use_instr(use);
    if (ui->type == nir_instr_type_phi)
-      return list_entry(use, nir_phi_src, src)->pred->index;
-   return ui->block->index;
+      return list_entry(use, nir_phi_src, src)->pred;
+   return ui->block;
 }
 
 struct need_work {
@@ -332,13 +371,17 @@ mapped(const struct remat *r, nir_def *def)
 }
 
 static void
-copy_cf_list(struct remat *r, nir_builder *b, struct exec_list *list)
+copy_cf_list_until(struct remat *r, nir_builder *b, struct exec_list *list,
+                   nir_cf_node *stop)
 {
    nir_if *copied = NULL;
 
    foreach_list_typed(nir_cf_node, node, node, list) {
-      if (node->type == nir_cf_node_loop)
+      if (node == stop && node->type != nir_cf_node_block)
          break;
+
+      if (node->type == nir_cf_node_loop)
+         continue;
 
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
@@ -350,9 +393,9 @@ copy_cf_list(struct remat *r, nir_builder *b, struct exec_list *list)
          if (any) {
             nir_if *c = nir_push_if(b, mapped(r, nif->condition.ssa));
             c->control = nif->control;
-            copy_cf_list(r, b, &nif->then_list);
+            copy_cf_list_until(r, b, &nif->then_list, NULL);
             nir_push_else(b, c);
-            copy_cf_list(r, b, &nif->else_list);
+            copy_cf_list_until(r, b, &nif->else_list, NULL);
             nir_pop_if(b, c);
          }
          continue;
@@ -378,37 +421,33 @@ copy_cf_list(struct remat *r, nir_builder *b, struct exec_list *list)
          }
       }
 
-      if (nir_cf_node_as_block(node) == r->pre)
+      if (node == stop)
          break;
    }
 }
 
 static bool
-run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
+remat_region(nir_function_impl *impl, const struct remat_spec *spec,
+             unsigned load_cost, unsigned min_gain)
 {
-   nir_loop *first = NULL, *last = NULL;
-   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-      if (node->type == nir_cf_node_loop) {
-         last = nir_cf_node_as_loop(node);
-         first = first ? first : last;
-      }
-   }
-   if (!first)
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
+   if (nir_block_is_unreachable(spec->pre) ||
+       nir_block_is_unreachable(spec->dom_block) ||
+       !nir_block_dominates(spec->pre, spec->dom_block))
       return false;
 
-   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
    nir_index_ssa_defs(impl);
 
    struct remat r = {
-      .pre = nir_cf_node_as_block(nir_cf_node_prev(&first->cf_node)),
-      .after = nir_cf_node_as_block(nir_cf_node_next(&last->cf_node)),
+      .spec = *spec,
       .edges = UTIL_DYNARRAY_INIT,
    };
-   r.first = r.pre->index + 1;
-   r.last = r.after->index - 1;
    const nir_shader *nir = impl->function->shader;
-   r.memory_writes = nir->info.writes_memory;
-   r.kills = nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_discard;
+   r.memory_writes = spec->check_shader_info_writes && nir->info.writes_memory;
+   r.kills = spec->narrowed_exec ||
+             (spec->check_shader_info_writes &&
+              nir->info.stage == MESA_SHADER_FRAGMENT &&
+              nir->info.fs.uses_discard);
    scan_side_effects(&r, impl);
 
    const unsigned defs = impl->ssa_alloc, s = 2 * defs, t = s + 1, n = t + 1;
@@ -431,7 +470,7 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
    unsigned now = 0;
 
    nir_foreach_block_reverse(block, impl) {
-      if (block->index >= r.first)
+      if (block->index > r.spec.pre->index || is_excluded(&r, block->index))
          continue;
 
       nir_foreach_instr_reverse(instr, block) {
@@ -441,13 +480,17 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
 
          const unsigned i = def->index;
          nir_foreach_use_including_if(use, def) {
-            const unsigned b = use_block_index(use);
-            if (b > r.last) {
+            nir_block *ub = use_block(use);
+            const unsigned b = ub->index;
+            if (b >= r.spec.want_first && b <= r.spec.want_last &&
+                nir_block_dominates(r.spec.dom_block, ub)) {
                r.want[i] = true;
                struct use u = {use, def};
                util_dynarray_append(&uses, u);
-            } else if (b >= r.first) {
+            } else if (b > r.spec.pre->index) {
                r.held[i] = r.inside[i] = true;
+            } else if (is_excluded(&r, b)) {
+               r.inside[i] = true;
             } else if (nir_src_is_if(use)) {
                /* Conservative: assume that something in the if stays */
                r.inside[i] = true;
@@ -457,12 +500,13 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
             }
          }
 
-         /* copy_cf_list() reaches an if only through the phis after it. What an
-          * arm hands over in another way, because the other arm returns, stays. */
-         const bool dominates = nir_block_dominates(block, r.pre);
-         const bool in_if = block->cf_node.parent->type != nir_cf_node_function;
+         /* copy_cf_list_until() reaches a closed if only through the phis after
+          * it. What an arm hands over in another way, because the other arm
+          * returns, stays. */
+         const bool dominates = nir_block_dominates(block, r.spec.pre);
+         const bool in_closed_cf = !in_ancestor_list(&r, impl, block);
          const enum kind kind =
-            dominates && in_if ? KIND_FIXED : classify(&r, instr);
+            dominates && in_closed_cf ? KIND_FIXED : classify(&r, instr);
          if (r.want[i] && !r.held[i] && kind != KIND_FREE)
             now += halves(def);
 
@@ -493,8 +537,13 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
          mark_need(&w, u->def);
       util_dynarray_fini(&w.stack);
 
-      nir_builder b = nir_builder_at(nir_after_phis(r.after));
-      copy_cf_list(&r, &b, &impl->body);
+      nir_builder b = nir_builder_at(nir_after_phis(r.spec.dom_block));
+      for (unsigned lvl = 0; lvl <= r.spec.anc_depth; ++lvl) {
+         nir_cf_node *stop = lvl < r.spec.anc_depth
+                                ? &r.spec.anc_ifs[lvl]->cf_node
+                                : &r.spec.pre->cf_node;
+         copy_cf_list_until(&r, &b, r.spec.anc_lists[lvl], stop);
+      }
 
       util_dynarray_foreach(&uses, struct use, u) {
          if (r.copy[u->def->index])
@@ -508,6 +557,172 @@ run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
    return progress;
 }
 
+static bool
+run_impl(nir_function_impl *impl, unsigned load_cost, unsigned min_gain)
+{
+   nir_loop *first = NULL, *last = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_loop) {
+         last = nir_cf_node_as_loop(node);
+         first = first ? first : last;
+      }
+   }
+   if (!first)
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
+
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&first->cf_node));
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&last->cf_node));
+   struct remat_spec spec = {
+      .pre = pre,
+      .dom_block = after,
+      .want_first = after->index,
+      .want_last = impl->num_blocks - 1,
+      .scan_end = after->index - 1,
+      .anc_depth = 0,
+      .narrowed_exec = false,
+      .check_shader_info_writes = true,
+   };
+   spec.anc_lists[0] = &impl->body;
+   return remat_region(impl, &spec, load_cost, min_gain);
+}
+
+static bool
+is_free_for_pressure(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type == nir_instr_type_intrinsic) {
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_pixel_coord:
+      case nir_intrinsic_load_global_invocation_id:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_coefficients_agx:
+         return true;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+block_if_chain(nir_block *block, nir_if *chain[MAX_ANCESTORS],
+               bool is_then[MAX_ANCESTORS], unsigned *depth_out)
+{
+   nir_if *rev_if[MAX_ANCESTORS];
+   bool rev_then[MAX_ANCESTORS];
+   unsigned depth = 0;
+
+   nir_cf_node *node = &block->cf_node;
+   while (node->parent && node->parent->type != nir_cf_node_function) {
+      nir_cf_node *parent = node->parent;
+      if (parent->type != nir_cf_node_if || depth >= MAX_ANCESTORS)
+         return false;
+
+      nir_if *nif = nir_cf_node_as_if(parent);
+      bool in_then = block->index >= nir_if_first_then_block(nif)->index &&
+                     block->index <= nir_if_last_then_block(nif)->index;
+      rev_if[depth] = nif;
+      rev_then[depth] = in_then;
+      depth++;
+      node = parent;
+   }
+
+   if (depth == 0)
+      return false;
+
+   for (unsigned i = 0; i < depth; ++i) {
+      chain[i] = rev_if[depth - 1 - i];
+      is_then[i] = rev_then[depth - 1 - i];
+   }
+   *depth_out = depth;
+   return true;
+}
+
+static bool
+find_peak_if_chain(nir_function_impl *impl, nir_if *chain[MAX_ANCESTORS],
+                   bool is_then[MAX_ANCESTORS], unsigned *depth_out)
+{
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
+
+   void *ctx = ralloc_context(NULL);
+   int *diff = rzalloc_array(ctx, int, impl->num_blocks + 1);
+   if (!diff) {
+      ralloc_free(ctx);
+      return false;
+   }
+
+   nir_foreach_block(block, impl) {
+      if (nir_block_is_unreachable(block))
+         continue;
+
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def || is_free_for_pressure(instr))
+            continue;
+
+         const unsigned def_b = block->index;
+         unsigned max_u = def_b;
+         nir_foreach_use_including_if(use, def) {
+            const unsigned ub = use_block(use)->index;
+            if (ub > max_u)
+               max_u = ub;
+         }
+
+         const int h = (int)halves(def);
+         diff[def_b] += h;
+         diff[max_u + 1] -= h;
+      }
+   }
+
+   int cur = 0, best = -1;
+   nir_block *peak = NULL;
+   nir_if *cand_chain[MAX_ANCESTORS];
+   bool cand_then[MAX_ANCESTORS];
+   unsigned cand_depth = 0;
+
+   nir_foreach_block(block, impl) {
+      cur += diff[block->index];
+      if (nir_block_is_unreachable(block))
+         continue;
+      if (cur > best &&
+          block_if_chain(block, cand_chain, cand_then, &cand_depth)) {
+         best = cur;
+         peak = block;
+      }
+   }
+
+   ralloc_free(ctx);
+   return peak && block_if_chain(peak, chain, is_then, depth_out);
+}
+
+static void
+fill_ancestors(struct remat_spec *spec, nir_function_impl *impl,
+               nir_if *const chain[MAX_ANCESTORS],
+               const bool is_then[MAX_ANCESTORS], unsigned anc_depth)
+{
+   spec->anc_depth = anc_depth;
+   spec->anc_lists[0] = &impl->body;
+   for (unsigned k = 0; k < anc_depth; ++k) {
+      spec->anc_ifs[k] = chain[k];
+      if (is_then[k]) {
+         spec->anc_lists[k + 1] = &chain[k]->then_list;
+         spec->excl_first[k] = UINT32_MAX;
+         spec->excl_last[k] = 0;
+      } else {
+         spec->anc_lists[k + 1] = &chain[k]->else_list;
+         spec->excl_first[k] = nir_if_first_then_block(chain[k])->index;
+         spec->excl_last[k] = nir_if_last_then_block(chain[k])->index;
+      }
+   }
+}
+
 bool
 agx_nir_opt_remat_past_loops(nir_shader *nir, unsigned load_cost, unsigned min_gain)
 {
@@ -517,5 +732,104 @@ agx_nir_opt_remat_past_loops(nir_shader *nir, unsigned load_cost, unsigned min_g
          continue;
       progress |= nir_progress(run_impl(impl, load_cost, min_gain), impl, nir_metadata_none);
    }
+   return progress;
+}
+
+bool
+agx_nir_opt_remat_past_ifs(nir_shader *nir, unsigned load_cost, unsigned min_gain)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      if (impl->function->is_preamble)
+         continue;
+
+      bool impl_progress = false;
+      for (unsigned round = 0; round < 4; ++round) {
+         nir_if *chain[MAX_ANCESTORS];
+         bool is_then[MAX_ANCESTORS];
+         unsigned depth = 0;
+         if (!find_peak_if_chain(impl, chain, is_then, &depth))
+            break;
+
+         bool round_progress = false;
+
+         /* Rematerialize post-if values across enclosing ifs, outermost to
+          * innermost. */
+         for (unsigned d = 0; d < depth && !round_progress; ++d) {
+            nir_if *nif = chain[d];
+            nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+            nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+            unsigned want_last =
+               d == 0
+                  ? impl->num_blocks - 1
+                  : (is_then[d - 1]
+                        ? nir_if_last_then_block(chain[d - 1])->index
+                        : nir_if_last_else_block(chain[d - 1])->index);
+
+            struct remat_spec spec = {
+               .pre = pre,
+               .dom_block = after,
+               .want_first = after->index,
+               .want_last = want_last,
+               .scan_end = after->index - 1,
+               .anc_depth = d,
+               .narrowed_exec = d > 0,
+               .check_shader_info_writes = false,
+            };
+            fill_ancestors(&spec, impl, chain, is_then, d);
+            round_progress = remat_region(impl, &spec, load_cost, min_gain);
+         }
+
+         /* Sink/clone values used only in the opposite arm of an enclosing
+          * two-armed if, innermost to outermost. */
+         for (int d = (int)depth - 1; d >= 0 && !round_progress; --d) {
+            nir_if *nif = chain[d];
+            if (nir_cf_list_is_empty_block(&nif->then_list) ||
+                nir_cf_list_is_empty_block(&nif->else_list))
+               continue;
+
+            nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+            nir_block *dom_block;
+            unsigned want_first, want_last;
+            if (is_then[d]) {
+               dom_block = nir_if_first_else_block(nif);
+               want_first = dom_block->index;
+               want_last = nir_if_last_else_block(nif)->index;
+            } else {
+               dom_block = nir_if_first_then_block(nif);
+               want_first = dom_block->index;
+               want_last = nir_if_last_then_block(nif)->index;
+            }
+
+            struct remat_spec spec = {
+               .pre = pre,
+               .dom_block = dom_block,
+               .want_first = want_first,
+               .want_last = want_last,
+               .scan_end = pre->index,
+               .anc_depth = (unsigned)d,
+               .narrowed_exec = true,
+               .check_shader_info_writes = false,
+            };
+            fill_ancestors(&spec, impl, chain, is_then, (unsigned)d);
+            round_progress = remat_region(impl, &spec, load_cost, min_gain);
+         }
+
+         if (!round_progress)
+            break;
+
+         impl_progress = true;
+         nir_progress(true, impl, nir_metadata_none);
+         nir_opt_dce(nir);
+         nir_opt_dead_cf(nir);
+         nir_opt_dce(nir);
+      }
+
+      if (!impl_progress)
+         nir_no_progress(impl);
+      progress |= impl_progress;
+   }
+
    return progress;
 }
