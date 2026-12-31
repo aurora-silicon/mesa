@@ -2680,6 +2680,12 @@ bool hk_nir_g16_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
 
+bool hk_nir_zero_page_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust, bool soft_fault);
+
+bool hk_nir_sink_clamped_global_loads(nir_shader *nir);
+
 bool hk_nir_layout_has_descriptors(
    const nir_shader *nir, uint32_t set_layout_count,
    struct vk_descriptor_set_layout *const *set_layouts);

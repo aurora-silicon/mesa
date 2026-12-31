@@ -66,7 +66,11 @@
 #define COARSE_DYN_MAX_DIV_LIVE_OUTS_UNI_LOOP  12u
 #define COARSE_DYN_MAX_DIV_LIVE_OUTS_UNI_FLAT  8u
 #define COARSE_DYN_MAX_DIV_LIVE_OUTS_DIV_LOOP  8u
-#define COARSE_DYN_MAX_UNI_LIVE_OUTS_LOOP      64u
+/* In-loop convergent values occupy regular GPRs on AGX (only loop-invariant
+ * values live in the uniform preamble), so cap uniform loop join phis at the
+ * same 12-dword ceiling as divergent live-outs to avoid 22-31 phi register
+ * explosions that crush occupancy and block downstream sinking. */
+#define COARSE_DYN_MAX_UNI_LIVE_OUTS_LOOP      12u
 #define COARSE_DYN_MAX_UNI_LIVE_OUTS_FLAT      10u
 
 #define COARSE_DYN_UNIFORM_LOOP_MAX_INS 384u

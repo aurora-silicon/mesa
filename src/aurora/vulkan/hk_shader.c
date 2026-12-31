@@ -9334,6 +9334,1267 @@ hk_nir_g16_version_aligned_robust_loops(
    return g16_version_aligned_robust_loops(nir, ssbo_robust, ubo_robust, false);
 }
 
+static nir_loop *
+zp_block_enclosing_loop(nir_block *block)
+{
+   for (nir_cf_node *n = block ? block->cf_node.parent : NULL; n;
+        n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+static bool
+zp_loop_is_pure_for_bailout(nir_loop *loop)
+{
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_alu:
+         case nir_instr_type_deref:
+         case nir_instr_type_load_const:
+         case nir_instr_type_phi:
+         case nir_instr_type_undef:
+            break;
+         case nir_instr_type_jump: {
+            nir_jump_type jt = nir_instr_as_jump(instr)->type;
+            if (jt != nir_jump_break && jt != nir_jump_continue)
+               return false;
+            break;
+         }
+         case nir_instr_type_tex:
+            if (nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
+               return false;
+            break;
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_CAN_ELIMINATE))
+               return false;
+            if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) ||
+                nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP))
+               return false;
+            if (nir_intrinsic_is_ray_query(intr->intrinsic))
+               return false;
+            if (nir_intrinsic_has_access(intr) &&
+                (nir_intrinsic_access(intr) &
+                 (ACCESS_COHERENT | ACCESS_VOLATILE)))
+               return false;
+            break;
+         }
+         default:
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+/* Collect top-level additive offset terms without distributing an inner
+ * multiply across a sum index (e.g. (light_idx + base_idx) * 112 + field),
+ * so indirect struct indices built from a runtime offset stay intact. */
+static bool
+zp_collect_top_add_terms(nir_shader *shader, struct hash_table *ranges,
+                         nir_scalar s, unsigned depth,
+                         struct g16_scaled_term *terms, unsigned *count,
+                         uint64_t *const_sum, bool *saw_uadd_sat,
+                         bool *const_wrapped)
+{
+   if (nir_scalar_is_const(s)) {
+      uint64_t v = (uint32_t)nir_scalar_as_uint(s);
+      if (*const_sum > UINT32_MAX - v)
+         *const_wrapped = true;
+      *const_sum = (uint32_t)(*const_sum + v);
+      return true;
+   }
+   if (depth && (is_op(s, nir_op_iadd) || is_op(s, nir_op_uadd_sat))) {
+      if (is_op(s, nir_op_uadd_sat))
+         *saw_uadd_sat = true;
+      return zp_collect_top_add_terms(shader, ranges,
+                                      nir_scalar_chase_alu_src(s, 0), depth - 1,
+                                      terms, count, const_sum, saw_uadd_sat,
+                                      const_wrapped) &&
+             zp_collect_top_add_terms(shader, ranges,
+                                      nir_scalar_chase_alu_src(s, 1), depth - 1,
+                                      terms, count, const_sum, saw_uadd_sat,
+                                      const_wrapped);
+   }
+   if (depth && is_op(s, nir_op_ior) && s.def->bit_size == 32) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      for (unsigned side = 0; side < 2; side++) {
+         nir_scalar sh = side == 0 ? s0 : s1;
+         nir_scalar other = side == 0 ? s1 : s0;
+         if (is_op(sh, nir_op_ishl) && sh.def->bit_size == 32) {
+            nir_scalar k = nir_scalar_chase_alu_src(sh, 1);
+            if (nir_scalar_is_const(k)) {
+               unsigned bits = nir_scalar_as_uint(k) & 31;
+               if (bits >= 1 && bits <= 16 &&
+                   g16_u32_upper_bound(shader, ranges, other, 4) <
+                      (UINT64_C(1) << bits)) {
+                  return zp_collect_top_add_terms(shader, ranges, sh, depth - 1,
+                                                  terms, count, const_sum,
+                                                  saw_uadd_sat,
+                                                  const_wrapped) &&
+                         zp_collect_top_add_terms(shader, ranges, other,
+                                                  depth - 1, terms, count,
+                                                  const_sum, saw_uadd_sat,
+                                                  const_wrapped);
+               }
+            }
+         }
+      }
+   }
+   if (s.def->bit_size == 32 &&
+       (is_op(s, nir_op_amul) || is_op(s, nir_op_imul) ||
+        is_op(s, nir_op_ishl))) {
+      nir_scalar base = {0};
+      uint64_t mul = 0;
+      bool is_amul = false;
+      if (is_op(s, nir_op_ishl)) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
+            unsigned k = nir_scalar_as_uint(s1) & 31;
+            if (k >= 1 && k <= 16) {
+               base = s0;
+               mul = UINT64_C(1) << k;
+            }
+         }
+      } else {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
+            base = s0;
+            mul = nir_scalar_as_uint(s1);
+         } else if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1)) {
+            base = s1;
+            mul = nir_scalar_as_uint(s0);
+         }
+         is_amul = is_op(s, nir_op_amul);
+      }
+      if (mul > 0 && mul <= AGX_ZERO_PAGE_SIZE) {
+         if (*count >= 6)
+            return false;
+         terms[(*count)++] = (struct g16_scaled_term){
+            .base = base,
+            .scale = (uint32_t)mul,
+            .orig_def = s.def->num_components == 1 ? s.def : NULL,
+            .is_amul = is_amul,
+         };
+         return true;
+      }
+   }
+   if (*count >= 6)
+      return false;
+   terms[(*count)++] = (struct g16_scaled_term){
+      .base = s,
+      .scale = 1,
+      .orig_def = s.def->num_components == 1 ? s.def : NULL,
+      .is_amul = false,
+   };
+   return true;
+}
+
+struct zp_struct_load {
+   struct g16_struct_load sl;
+   bool needs_wrap_check;
+};
+
+static bool
+zp_pick_struct_term(nir_shader *shader, struct hash_table *ranges,
+                    nir_loop *loop, const struct set *loop_blocks,
+                    const struct g16_scaled_term *terms, unsigned count,
+                    uint64_t const_sum, unsigned load_size, int *best_out,
+                    uint32_t *stride_out, bool *needs_wrap_out)
+{
+   int best = -1;
+   uint32_t best_stride = 0;
+   bool best_wrap = false;
+
+   for (unsigned i = 0; i < count; i++) {
+      uint32_t stride = terms[i].scale;
+      if (stride < 16 || stride > AGX_ZERO_PAGE_SIZE || stride <= best_stride)
+         continue;
+      if (terms[i].base.def->bit_size != 32)
+         continue;
+
+      bool needs_wrap = false;
+      if (!util_is_power_of_two_nonzero(stride)) {
+         uint64_t ib_ub = g16_u32_upper_bound(shader, ranges, terms[i].base, 6);
+         if (ib_ub > (UINT32_MAX - (stride - 1)) / stride) {
+            nir_block *ib_blk = nir_def_block(terms[i].base.def);
+            if (_mesa_set_search(loop_blocks, ib_blk) &&
+                zp_block_enclosing_loop(ib_blk) != loop)
+               continue;
+            needs_wrap = true;
+         }
+      }
+
+      uint64_t local_ub = const_sum;
+      bool fits = local_ub + load_size <= stride &&
+                  local_ub + load_size <= AGX_ZERO_PAGE_SIZE;
+      for (unsigned j = 0; j < count && fits; j++) {
+         if (j == i)
+            continue;
+         uint64_t ub = g16_u32_upper_bound(shader, ranges, terms[j].base, 6);
+         if (ub > stride / terms[j].scale) {
+            fits = false;
+            break;
+         }
+         ub *= terms[j].scale;
+         if (ub > stride || local_ub > stride - ub ||
+             local_ub + ub + load_size > stride ||
+             local_ub + ub + load_size > AGX_ZERO_PAGE_SIZE)
+            fits = false;
+         else
+            local_ub += ub;
+      }
+      if (fits) {
+         best = (int)i;
+         best_stride = stride;
+         best_wrap = needs_wrap;
+      }
+   }
+
+   if (best < 0)
+      return false;
+   *best_out = best;
+   *stride_out = best_stride;
+   *needs_wrap_out = best_wrap;
+   return true;
+}
+
+static bool
+zp_extract_struct_load(nir_shader *shader, struct hash_table *ranges,
+                       nir_loop *loop, const struct set *loop_blocks,
+                       nir_block *before_loop, nir_intrinsic_instr *intr,
+                       struct zp_struct_load *out)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_bounded &&
+       intr->intrinsic != nir_intrinsic_load_global_constant_bounded)
+      return false;
+
+   if (nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE))
+      return false;
+
+   nir_def *offset = intr->src[1].ssa;
+   nir_def *bound = intr->src[2].ssa;
+   if (offset->bit_size != 32 || offset->num_components != 1)
+      return false;
+
+   struct g16_bound_key bkey;
+   if (!g16_parse_invariant_bound(bound, loop_blocks, before_loop, &bkey))
+      return false;
+
+   const unsigned load_size = intr->num_components * (intr->def.bit_size / 8);
+   if (load_size == 0 || load_size > 16 || load_size > AGX_ZERO_PAGE_SIZE)
+      return false;
+
+   struct g16_scaled_term terms[6];
+   unsigned count = 0;
+   uint64_t const_sum = 0;
+   bool saw_uadd_sat = false;
+   bool const_wrapped = false;
+   int best = -1;
+   uint32_t best_stride = 0;
+   bool needs_wrap = false;
+
+   if (zp_collect_top_add_terms(shader, ranges, nir_scalar_resolved(offset, 0),
+                                6, terms, &count, &const_sum, &saw_uadd_sat,
+                                &const_wrapped) &&
+       count > 0 && !(saw_uadd_sat && const_wrapped)) {
+      zp_pick_struct_term(shader, ranges, loop, loop_blocks, terms, count,
+                          const_sum, load_size, &best, &best_stride,
+                          &needs_wrap);
+   }
+
+   if (best < 0) {
+      count = 0;
+      const_sum = 0;
+      saw_uadd_sat = false;
+      const_wrapped = false;
+      if (!g16_collect_add_terms(shader, ranges, nir_scalar_resolved(offset, 0),
+                                 1, 6, terms, &count, &const_sum, &saw_uadd_sat,
+                                 &const_wrapped) ||
+          count == 0 || (saw_uadd_sat && const_wrapped))
+         return false;
+      if (!zp_pick_struct_term(shader, ranges, loop, loop_blocks, terms, count,
+                               const_sum, load_size, &best, &best_stride,
+                               &needs_wrap))
+         return false;
+   }
+
+   nir_def *base = intr->src[0].ssa;
+   nir_def *key_def =
+      terms[best].orig_def ? terms[best].orig_def : terms[best].base.def;
+   nir_block *base_blk = nir_def_block(base);
+   nir_block *key_blk = nir_def_block(key_def);
+   nir_block *anchor_blk = intr->instr.block;
+   nir_def *anchor_def = NULL;
+   if (base_blk == key_blk && _mesa_set_search(loop_blocks, key_blk)) {
+      anchor_blk = key_blk;
+      anchor_def = nir_def_instr(base)->index > nir_def_instr(key_def)->index
+                      ? base
+                      : key_def;
+   } else if (_mesa_set_search(loop_blocks, key_blk) &&
+              nir_block_dominates(base_blk, key_blk)) {
+      anchor_blk = key_blk;
+      anchor_def = key_def;
+   } else if (_mesa_set_search(loop_blocks, base_blk) &&
+              nir_block_dominates(key_blk, base_blk)) {
+      anchor_blk = base_blk;
+      anchor_def = base;
+   }
+
+   out->sl = (struct g16_struct_load){
+      .intr = intr,
+      .block = intr->instr.block,
+      .anchor_block = anchor_blk,
+      .anchor_def = anchor_def,
+      .base = base,
+      .bound = bkey,
+      .ib = terms[best].base,
+      .amul_def = terms[best].orig_def,
+      .stride = best_stride,
+      .local_const = (uint32_t)const_sum,
+      .instr_index = intr->instr.index,
+      .is_amul = terms[best].is_amul,
+   };
+   for (unsigned j = 0; j < count; j++) {
+      if ((int)j == best)
+         continue;
+      out->sl.local_terms[out->sl.num_local_terms++] = terms[j];
+   }
+   out->needs_wrap_check = needs_wrap;
+   return true;
+}
+
+static int
+zp_struct_load_cmp(const void *pa, const void *pb)
+{
+   const struct zp_struct_load *a = pa, *b = pb;
+   return g16_struct_load_cmp(&a->sl, &b->sl);
+}
+
+/* Compute sound (align_mul, align_offset) valid on both the in-bounds path
+ * (base + ib * stride + local_off) and the OOB zero-page path
+ * (AGX_ZERO_PAGE_ADDRESS + local_off). */
+static void
+zp_compute_zero_page_align(const struct g16_struct_load *sl,
+                           unsigned *align_mul_out,
+                           unsigned *align_offset_out)
+{
+   const unsigned orig_mul = MAX2(nir_intrinsic_align_mul(sl->intr), 1u);
+   const unsigned orig_off = nir_intrinsic_align_offset(sl->intr) % orig_mul;
+   unsigned m = MIN2(orig_mul, 1u << (ffs(sl->stride) - 1));
+   m = MIN2(m, AGX_ZERO_PAGE_SIZE);
+   for (unsigned t = 0; t < sl->num_local_terms; t++) {
+      unsigned ts = sl->local_terms[t].scale;
+      unsigned t_align = ts ? (1u << (ffs(ts) - 1)) : 1u;
+      m = MIN2(m, t_align);
+   }
+   const uint32_t diff = (orig_off - sl->local_const) & (m - 1u);
+   if (diff)
+      m = 1u << (ffs(diff) - 1);
+   *align_mul_out = m;
+   *align_offset_out = orig_off % m;
+}
+
+struct zp_bailout_key {
+   nir_scalar ib;
+   uint32_t max_safe_ib;
+};
+
+static void
+zp_rewrite_loop_groups(struct util_dynarray *loads,
+                       const struct g16_align_req *reqs)
+{
+   struct util_dynarray replacements;
+   util_dynarray_init(&replacements, NULL);
+
+   unsigned fn = util_dynarray_num_elements(loads, struct zp_struct_load);
+   if (fn >= 2) {
+      struct zp_struct_load *arr = loads->data;
+      qsort(arr, fn, sizeof(*arr), zp_struct_load_cmp);
+      for (unsigned g = 0; g < fn;) {
+         unsigned g_end = g + 1;
+         while (g_end < fn &&
+                arr[g_end].sl.anchor_block == arr[g].sl.anchor_block &&
+                arr[g_end].sl.anchor_def == arr[g].sl.anchor_def &&
+                arr[g_end].sl.base == arr[g].sl.base &&
+                arr[g_end].sl.req_idx == arr[g].sl.req_idx &&
+                arr[g_end].sl.ib.def == arr[g].sl.ib.def &&
+                arr[g_end].sl.ib.comp == arr[g].sl.ib.comp)
+            g_end++;
+
+         if (g_end - g >= 2) {
+            nir_builder fb;
+            if (arr[g].sl.anchor_def) {
+               nir_instr *ai = nir_def_instr(arr[g].sl.anchor_def);
+               fb = ai->type == nir_instr_type_phi
+                       ? nir_builder_at(nir_after_phis(arr[g].sl.anchor_block))
+                       : nir_builder_at(nir_after_instr(ai));
+            } else {
+               nir_intrinsic_instr *first = arr[g].sl.intr;
+               for (unsigned i = g + 1; i < g_end; i++) {
+                  if (arr[i].sl.instr_index < first->instr.index)
+                     first = arr[i].sl.intr;
+               }
+               fb = nir_builder_at(nir_before_instr(&first->instr));
+            }
+
+            nir_def *ib_val = nir_mov_scalar(&fb, arr[g].sl.ib);
+            const uint32_t stride = arr[g].sl.stride;
+            nir_def *stride_val = arr[g].sl.amul_def;
+            if (!stride_val) {
+               stride_val = util_is_power_of_two_nonzero(stride)
+                               ? nir_ishl_imm(&fb, ib_val, ffs(stride) - 1)
+                               : nir_imul_imm(&fb, ib_val, stride);
+            }
+            const struct g16_align_req *req = &reqs[arr[g].sl.req_idx];
+            const bool proved_in_bounds =
+               req->max_end > 0 && req->max_end <= UINT32_MAX;
+            nir_def *vbase, *vblock;
+            if (proved_in_bounds) {
+               vbase = arr[g].sl.base;
+               vblock = stride_val;
+            } else {
+               /* For non-POT strides, bound == n_blocks * stride and
+                * ib <= (UINT32_MAX - (stride - 1)) / stride are guaranteed,
+                * so ib < n_blocks is bit-exact and independent of imul. */
+               nir_def *valid =
+                  req->n_blocks ? nir_ult(&fb, ib_val, req->n_blocks)
+                                : nir_ult(&fb, stride_val, req->bound_val);
+               vbase = nir_bcsel(&fb, valid, arr[g].sl.base,
+                                 nir_imm_int64(&fb, AGX_ZERO_PAGE_ADDRESS));
+               if (arr[g].sl.is_amul && stride <= 16 &&
+                   util_is_power_of_two_nonzero(stride)) {
+                  nir_def *vib =
+                     nir_bcsel(&fb, valid, ib_val, nir_imm_int(&fb, 0));
+                  vblock = nir_amul_imm(&fb, vib, stride);
+               } else {
+                  vblock =
+                     nir_bcsel(&fb, valid, stride_val, nir_imm_int(&fb, 0));
+               }
+            }
+
+            for (unsigned i = g; i < g_end; i++) {
+               nir_intrinsic_instr *intr = arr[i].sl.intr;
+               nir_builder lb = nir_builder_at(nir_before_instr(&intr->instr));
+               nir_def *off = vblock;
+               for (unsigned t = 0; t < arr[i].sl.num_local_terms; t++) {
+                  nir_def *tv =
+                     nir_mov_scalar(&lb, arr[i].sl.local_terms[t].base);
+                  uint32_t ts = arr[i].sl.local_terms[t].scale;
+                  if (ts > 1) {
+                     tv = util_is_power_of_two_nonzero(ts)
+                             ? nir_ishl_imm(&lb, tv, ffs(ts) - 1)
+                             : nir_imul_imm(&lb, tv, ts);
+                  }
+                  off = nir_iadd(&lb, off, tv);
+                  nir_instr_as_alu(nir_def_instr(off))->no_unsigned_wrap = true;
+               }
+               if (arr[i].sl.local_const) {
+                  off = nir_iadd_imm(&lb, off, arr[i].sl.local_const);
+                  nir_instr_as_alu(nir_def_instr(off))->no_unsigned_wrap = true;
+               }
+
+               enum gl_access_qualifier access = nir_intrinsic_access(intr);
+               if (proved_in_bounds)
+                  access |= ACCESS_IN_BOUNDS;
+               const bool is_const =
+                  intr->intrinsic == nir_intrinsic_load_global_constant_bounded;
+               if (is_const)
+                  access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+
+               unsigned align_mul, align_offset;
+               if (proved_in_bounds) {
+                  align_mul = nir_intrinsic_align_mul(intr);
+                  align_offset = nir_intrinsic_align_offset(intr);
+               } else {
+                  zp_compute_zero_page_align(&arr[i].sl, &align_mul,
+                                             &align_offset);
+               }
+               nir_def *addr = nir_iadd(&lb, vbase, nir_u2u64(&lb, off));
+               nir_def *val = g16_emit_global_load(
+                  &lb, is_const, intr->def.num_components, intr->def.bit_size,
+                  addr, align_mul, align_offset, access);
+               struct g16_load_replacement rep = {
+                  .orig = intr,
+                  .val = val,
+               };
+               util_dynarray_append(&replacements, rep);
+            }
+         }
+         g = g_end;
+      }
+   }
+
+   util_dynarray_foreach(&replacements, struct g16_load_replacement, rep) {
+      nir_def_replace(&rep->orig->def, rep->val);
+   }
+   util_dynarray_fini(&replacements);
+}
+
+/*
+ * Zero-page robust loop clamping for read-only structured-buffer loops that
+ * g16_version_aligned_robust_loops() skipped (such as large tiled-lighting
+ * compute loops with indirect indices and non-power-of-two struct strides).
+ *
+ * - When every descriptor bound is statically proved aligned and non-wrapping,
+ *   clamps (vbase, vblock) onto AGX_ZERO_PAGE_ADDRESS in-place with zero loop
+ *   duplication.
+ * - When descriptor bounds are dynamic, versions on uniform bound % stride == 0
+ *   and, for unbounded non-POT indices in pure restartable loops, emits a
+ *   never-taken wrap bailout (ib > (UINT32_MAX - (stride - 1)) / stride) that
+ *   resumes the unmodified slow loop from the current header phis, preserving
+ *   bit-exact robustBufferAccess2 semantics for every input without creating
+ *   per-field join phis.
+ */
+bool
+hk_nir_zero_page_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust, bool soft_fault)
+{
+   (void)soft_fault;
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+   if (ssbo_robust == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+       ubo_robust == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   struct util_dynarray loops;
+   util_dynarray_init(&loops, NULL);
+   g16_collect_loops_postorder(&impl->body, &loops);
+   if (util_dynarray_num_elements(&loops, nir_loop *) == 0) {
+      util_dynarray_fini(&loops);
+      return false;
+   }
+
+   bool progress = false;
+   unsigned total_cloned_instrs = 0;
+   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   struct set *skip_loops = _mesa_pointer_set_create(NULL);
+   struct util_dynarray loads;
+   util_dynarray_init(&loads, NULL);
+   struct util_dynarray escaping;
+   util_dynarray_init(&escaping, NULL);
+
+   bool analysed = false;
+   util_dynarray_foreach(&loops, nir_loop *, loop_ptr) {
+      nir_loop *loop = *loop_ptr;
+      if (_mesa_set_search(skip_loops, loop) ||
+          nir_loop_has_continue_construct(loop))
+         continue;
+
+      _mesa_hash_table_clear(ranges, NULL);
+      if (!analysed) {
+         nir_index_ssa_defs(impl);
+         nir_index_instrs(impl);
+         nir_index_blocks(impl);
+      }
+      nir_metadata_require(impl, nir_metadata_dominance);
+      if (!analysed) {
+         nir_divergence_analysis_impl(
+            impl, nir->options->divergence_analysis_options |
+                     nir_divergence_across_subgroups);
+         analysed = true;
+      }
+
+      nir_block *before_loop =
+         nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+      nir_cf_node *next_node = nir_cf_node_next(&loop->cf_node);
+      nir_block *after_loop =
+         next_node && next_node->type == nir_cf_node_block
+            ? nir_cf_node_as_block(next_node)
+            : NULL;
+
+      struct set *loop_blocks = _mesa_pointer_set_create(NULL);
+      unsigned instr_count = 0;
+      bool has_nonlocal_jump = false;
+      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+         _mesa_set_add(loop_blocks, block);
+         nir_foreach_instr(instr, block) {
+            instr_count++;
+            if (instr->type == nir_instr_type_jump) {
+               nir_jump_type jt = nir_instr_as_jump(instr)->type;
+               if (jt == nir_jump_return || jt == nir_jump_halt)
+                  has_nonlocal_jump = true;
+            }
+         }
+      }
+
+      const unsigned max_loop_instrs = 4000;
+      const unsigned max_total_cloned = 6000;
+      if (instr_count == 0 || instr_count > max_loop_instrs ||
+          has_nonlocal_jump || !after_loop ||
+          after_loop->predecessors.size == 0) {
+         _mesa_set_destroy(loop_blocks, NULL);
+         continue;
+      }
+
+      nir_instr *after_first = nir_block_first_instr(after_loop);
+      if (after_first && after_first->type == nir_instr_type_phi) {
+         _mesa_set_destroy(loop_blocks, NULL);
+         continue;
+      }
+
+      util_dynarray_clear(&loads);
+      struct g16_align_req reqs[4];
+      unsigned num_reqs = 0;
+      bool too_many_reqs = false;
+      bool any_in_loop_wrap = false;
+      bool any_pre_loop_wrap = false;
+
+      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            struct zp_struct_load zsl;
+            if (!zp_extract_struct_load(nir, ranges, loop, loop_blocks,
+                                        before_loop, intr, &zsl))
+               continue;
+
+            int ridx = -1;
+            for (unsigned r = 0; r < num_reqs; r++) {
+               if (reqs[r].stride == zsl.sl.stride &&
+                   g16_bound_keys_equal(&reqs[r].bound, &zsl.sl.bound)) {
+                  ridx = (int)r;
+                  break;
+               }
+            }
+            if (ridx < 0) {
+               if (num_reqs == ARRAY_SIZE(reqs)) {
+                  too_many_reqs = true;
+                  break;
+               }
+               ridx = (int)num_reqs++;
+               reqs[ridx] = (struct g16_align_req){
+                  .bound = zsl.sl.bound,
+                  .stride = zsl.sl.stride,
+                  .max_end = 0,
+                  .n_blocks = NULL,
+               };
+            }
+            uint64_t ib_ub = g16_u32_upper_bound(nir, ranges, zsl.sl.ib, 6);
+            if (ib_ub < UINT32_MAX / zsl.sl.stride) {
+               uint64_t end = (ib_ub + 1) * zsl.sl.stride;
+               if (reqs[ridx].max_end < end)
+                  reqs[ridx].max_end = end;
+            } else {
+               reqs[ridx].max_end = UINT64_MAX;
+            }
+            zsl.sl.req_idx = (unsigned)ridx;
+            if (zsl.needs_wrap_check) {
+               if (_mesa_set_search(loop_blocks, nir_def_block(zsl.sl.ib.def)))
+                  any_in_loop_wrap = true;
+               else
+                  any_pre_loop_wrap = true;
+            }
+            util_dynarray_append(&loads, zsl);
+         }
+         if (too_many_reqs)
+            break;
+      }
+
+      unsigned n = util_dynarray_num_elements(&loads, struct zp_struct_load);
+      unsigned saved_checks = 0;
+      if (!too_many_reqs && n >= 4 && num_reqs > 0) {
+         struct zp_struct_load *arr = loads.data;
+         qsort(arr, n, sizeof(*arr), zp_struct_load_cmp);
+         for (unsigned g = 0; g < n;) {
+            unsigned g_end = g + 1;
+            while (g_end < n &&
+                   arr[g_end].sl.anchor_block == arr[g].sl.anchor_block &&
+                   arr[g_end].sl.anchor_def == arr[g].sl.anchor_def &&
+                   arr[g_end].sl.base == arr[g].sl.base &&
+                   arr[g_end].sl.req_idx == arr[g].sl.req_idx &&
+                   arr[g_end].sl.ib.def == arr[g].sl.ib.def &&
+                   arr[g_end].sl.ib.comp == arr[g].sl.ib.comp)
+               g_end++;
+            if (g_end - g >= 2)
+               saved_checks += (g_end - g) - 1;
+            g = g_end;
+         }
+      }
+
+      if (too_many_reqs || saved_checks < 4) {
+         _mesa_set_destroy(loop_blocks, NULL);
+         continue;
+      }
+
+      /* Determine whether every alignment/wrap condition is statically known. */
+      bool all_static_aligned = !any_in_loop_wrap && !any_pre_loop_wrap;
+      bool any_static_misaligned = false;
+      for (unsigned r = 0; r < num_reqs; r++) {
+         if (!reqs[r].bound.is_desc && !reqs[r].bound.is_hoisted_load) {
+            nir_scalar bs = nir_scalar_resolved(reqs[r].bound.outside_def,
+                                                reqs[r].bound.outside_comp);
+            if (nir_scalar_is_const(bs)) {
+               uint32_t bv = (uint32_t)nir_scalar_as_uint(bs);
+               const bool in_b = reqs[r].max_end > 0 &&
+                                 reqs[r].max_end <= UINT32_MAX &&
+                                 bv >= (uint32_t)reqs[r].max_end;
+               const bool aligned = (bv % reqs[r].stride) == 0;
+               if (!in_b && !aligned) {
+                  any_static_misaligned = true;
+                  break;
+               }
+               if (!in_b)
+                  reqs[r].max_end = 0;
+               continue;
+            }
+         }
+         all_static_aligned = false;
+      }
+
+      if (any_static_misaligned) {
+         _mesa_set_destroy(loop_blocks, NULL);
+         continue;
+      }
+
+      /* Mode 1: Pure zero-duplication in-place zero-page pointer clamp. */
+      if (all_static_aligned) {
+         analysed = false;
+         nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+         for (unsigned r = 0; r < num_reqs; r++) {
+            reqs[r].bound_val = nir_channel(&b, reqs[r].bound.outside_def,
+                                            reqs[r].bound.outside_comp);
+            if (!(reqs[r].max_end > 0 && reqs[r].max_end <= UINT32_MAX) &&
+                !util_is_power_of_two_nonzero(reqs[r].stride)) {
+               reqs[r].n_blocks =
+                  nir_udiv_imm(&b, reqs[r].bound_val, reqs[r].stride);
+            }
+         }
+         zp_rewrite_loop_groups(&loads, reqs);
+         _mesa_set_destroy(loop_blocks, NULL);
+         progress = true;
+         continue;
+      }
+
+      /* Mode 2 requires cloning the loop for unaligned/wrapping fallbacks. */
+      if (total_cloned_instrs + instr_count > max_total_cloned) {
+         _mesa_set_destroy(loop_blocks, NULL);
+         continue;
+      }
+
+      /* In-loop wrap bailout is only sound for pure restartable loops whose
+       * header phis each have a unique preheader incoming value. */
+      nir_block *header = nir_loop_first_block(loop);
+      struct util_dynarray hdr_phis;
+      struct util_dynarray hdr_inits;
+      util_dynarray_init(&hdr_phis, NULL);
+      util_dynarray_init(&hdr_inits, NULL);
+      if (any_in_loop_wrap) {
+         bool bailout_ok = zp_loop_is_pure_for_bailout(loop);
+         if (bailout_ok) {
+            nir_foreach_phi(phi, header) {
+               nir_def *init_val = NULL;
+               unsigned pre_cnt = 0;
+               nir_foreach_phi_src(psrc, phi) {
+                  if (psrc->pred == before_loop) {
+                     init_val = psrc->src.ssa;
+                     pre_cnt++;
+                  }
+               }
+               if (pre_cnt != 1 || !init_val) {
+                  bailout_ok = false;
+                  break;
+               }
+               util_dynarray_append(&hdr_phis, phi);
+               util_dynarray_append(&hdr_inits, init_val);
+            }
+         }
+         if (!bailout_ok) {
+            util_dynarray_fini(&hdr_phis);
+            util_dynarray_fini(&hdr_inits);
+            _mesa_set_destroy(loop_blocks, NULL);
+            continue;
+         }
+      }
+
+      util_dynarray_clear(&escaping);
+      struct g16_escape_collect ec = {
+         .loop_blocks = loop_blocks,
+         .defs = &escaping,
+      };
+      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+         nir_foreach_instr(instr, block)
+            nir_foreach_def(instr, g16_collect_escaping_def_cb, &ec);
+      }
+      const bool has_escaping =
+         util_dynarray_num_elements(&escaping, nir_def *) > 0;
+
+      /* Emit uniform alignment (and loop-invariant wrap) checks before loop. */
+      analysed = false;
+      nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+      nir_def *all_aligned = NULL;
+      for (unsigned r = 0; r < num_reqs; r++) {
+         nir_def *bound_val;
+         if (reqs[r].bound.is_hoisted_load) {
+            nir_def *vec = nir_load_global_constant_offset(
+               &b, reqs[r].bound.num_comps, reqs[r].bound.bit_size,
+               reqs[r].bound.load_base, reqs[r].bound.load_off,
+               .align_mul = reqs[r].bound.align_mul,
+               .align_offset = reqs[r].bound.align_offset,
+               .access = reqs[r].bound.access);
+            bound_val = nir_channel(&b, vec, reqs[r].bound.comp);
+         } else if (!reqs[r].bound.is_desc) {
+            bound_val = nir_channel(&b, reqs[r].bound.outside_def,
+                                    reqs[r].bound.outside_comp);
+         } else {
+            nir_def *ds =
+               nir_load_descriptor_set_agx(&b, reqs[r].bound.desc_set);
+            nir_def *vec = nir_load_global_constant_offset(
+               &b, reqs[r].bound.num_comps, reqs[r].bound.bit_size, ds,
+               nir_imm_int(&b, reqs[r].bound.desc_offset),
+               .align_mul = reqs[r].bound.align_mul,
+               .align_offset = reqs[r].bound.align_offset,
+               .access = reqs[r].bound.access);
+            bound_val = nir_channel(&b, vec, reqs[r].bound.comp);
+         }
+         reqs[r].bound_val = bound_val;
+         if (reqs[r].max_end > 0 && reqs[r].max_end <= UINT32_MAX) {
+            reqs[r].n_blocks = NULL;
+            nir_def *in_bounds =
+               nir_uge_imm(&b, bound_val, (uint32_t)reqs[r].max_end);
+            all_aligned =
+               all_aligned ? nir_iand(&b, all_aligned, in_bounds) : in_bounds;
+         } else if (util_is_power_of_two_nonzero(reqs[r].stride)) {
+            reqs[r].n_blocks = NULL;
+            nir_def *aligned = nir_ieq_imm(
+               &b, nir_iand_imm(&b, bound_val, reqs[r].stride - 1), 0);
+            all_aligned =
+               all_aligned ? nir_iand(&b, all_aligned, aligned) : aligned;
+         } else {
+            reqs[r].n_blocks = nir_udiv_imm(&b, bound_val, reqs[r].stride);
+            nir_def *aligned =
+               nir_ieq(&b, nir_imul_imm(&b, reqs[r].n_blocks, reqs[r].stride),
+                       bound_val);
+            all_aligned =
+               all_aligned ? nir_iand(&b, all_aligned, aligned) : aligned;
+         }
+      }
+
+      if (any_pre_loop_wrap) {
+         struct util_dynarray pre_wraps;
+         util_dynarray_init(&pre_wraps, NULL);
+         util_dynarray_foreach(&loads, struct zp_struct_load, zsl) {
+            if (!zsl->needs_wrap_check ||
+                _mesa_set_search(loop_blocks, nir_def_block(zsl->sl.ib.def)))
+               continue;
+            uint32_t max_safe =
+               (UINT32_MAX - (zsl->sl.stride - 1)) / zsl->sl.stride;
+            bool found = false;
+            util_dynarray_foreach(&pre_wraps, struct zp_bailout_key, bk) {
+               if (nir_scalar_equal(bk->ib, zsl->sl.ib)) {
+                  bk->max_safe_ib = MIN2(bk->max_safe_ib, max_safe);
+                  found = true;
+                  break;
+               }
+            }
+            if (!found) {
+               struct zp_bailout_key bk = {
+                  .ib = zsl->sl.ib,
+                  .max_safe_ib = max_safe,
+               };
+               util_dynarray_append(&pre_wraps, bk);
+            }
+         }
+         util_dynarray_foreach(&pre_wraps, struct zp_bailout_key, bk) {
+            nir_def *ok =
+               nir_ule_imm(&b, nir_mov_scalar(&b, bk->ib), bk->max_safe_ib);
+            all_aligned = all_aligned ? nir_iand(&b, all_aligned, ok) : ok;
+         }
+         util_dynarray_fini(&pre_wraps);
+      }
+
+      for (nir_cf_node *p = loop->cf_node.parent; p; p = p->parent) {
+         if (p->type == nir_cf_node_loop)
+            _mesa_set_add(skip_loops, nir_cf_node_as_loop(p));
+      }
+
+      nir_def *imm_true = any_in_loop_wrap ? nir_imm_true(&b) : NULL;
+      nir_def *imm_false = any_in_loop_wrap ? nir_imm_false(&b) : NULL;
+      unsigned num_hdr =
+         util_dynarray_num_elements(&hdr_phis, nir_phi_instr *);
+      unsigned num_esc = util_dynarray_num_elements(&escaping, nir_def *);
+
+      struct util_dynarray undef_hdrs, undef_escs;
+      util_dynarray_init(&undef_hdrs, NULL);
+      util_dynarray_init(&undef_escs, NULL);
+      if (any_in_loop_wrap) {
+         nir_phi_instr **hp = hdr_phis.data;
+         for (unsigned j = 0; j < num_hdr; j++) {
+            nir_def *u = nir_undef(&b, hp[j]->def.num_components,
+                                   hp[j]->def.bit_size);
+            util_dynarray_append(&undef_hdrs, u);
+         }
+         nir_def **ep = escaping.data;
+         for (unsigned i = 0; i < num_esc; i++) {
+            nir_def *u =
+               nir_undef(&b, ep[i]->num_components, ep[i]->bit_size);
+            util_dynarray_append(&undef_escs, u);
+         }
+      }
+
+      nir_cf_list loop_cf;
+      b.cursor = nir_cf_extract(&loop_cf, nir_before_cf_node(&loop->cf_node),
+                                nir_after_cf_node(&loop->cf_node));
+
+      struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+      nir_loop *fast_loop = NULL;
+      struct set *allowed_cloned_loads = _mesa_pointer_set_create(NULL);
+
+      if (!any_in_loop_wrap) {
+         nir_if *nif = nir_push_if(&b, all_aligned);
+         nir_cf_list_clone_and_reinsert(
+            &loop_cf, &nif->cf_node, nir_after_cf_list(&nif->then_list), remap);
+         nir_push_else(&b, nif);
+         nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
+         nir_pop_if(&b, nif);
+
+         if (has_escaping)
+            g16_insert_loop_escape_phis(nir, nif, loop_blocks, &escaping,
+                                        remap);
+
+         foreach_list_typed(nir_cf_node, cn, node, &nif->then_list) {
+            if (cn->type == nir_cf_node_loop) {
+               fast_loop = nir_cf_node_as_loop(cn);
+               break;
+            }
+         }
+      } else {
+         nir_if *fast_if = nir_push_if(&b, all_aligned);
+         nir_cf_list_clone_and_reinsert(
+            &loop_cf, &fast_if->cf_node,
+            nir_after_cf_list(&fast_if->then_list), remap);
+
+         foreach_list_typed(nir_cf_node, cn, node, &fast_if->then_list) {
+            if (cn->type == nir_cf_node_loop) {
+               fast_loop = nir_cf_node_as_loop(cn);
+               break;
+            }
+         }
+         assert(fast_loop != NULL);
+
+         /* Deduplicate in-loop wrap bailouts in fast_loop by cloned ib def. */
+         struct util_dynarray bailouts;
+         util_dynarray_init(&bailouts, NULL);
+         util_dynarray_foreach(&loads, struct zp_struct_load, zsl) {
+            if (!zsl->needs_wrap_check ||
+                !_mesa_set_search(loop_blocks, nir_def_block(zsl->sl.ib.def)))
+               continue;
+            struct hash_entry *he =
+               _mesa_hash_table_search(remap, zsl->sl.ib.def);
+            assert(he != NULL);
+            nir_scalar fast_ib = {
+               .def = (nir_def *)he->data,
+               .comp = zsl->sl.ib.comp,
+            };
+            uint32_t max_safe =
+               (UINT32_MAX - (zsl->sl.stride - 1)) / zsl->sl.stride;
+            bool found = false;
+            util_dynarray_foreach(&bailouts, struct zp_bailout_key, bk) {
+               if (nir_scalar_equal(bk->ib, fast_ib)) {
+                  bk->max_safe_ib = MIN2(bk->max_safe_ib, max_safe);
+                  found = true;
+                  break;
+               }
+            }
+            if (!found) {
+               struct zp_bailout_key bk = {
+                  .ib = fast_ib,
+                  .max_safe_ib = max_safe,
+               };
+               util_dynarray_append(&bailouts, bk);
+            }
+         }
+
+         struct set *bail_breaks = _mesa_pointer_set_create(NULL);
+         util_dynarray_foreach(&bailouts, struct zp_bailout_key, bk) {
+            nir_instr *ibi = nir_def_instr(bk->ib.def);
+            nir_builder bb =
+               ibi->type == nir_instr_type_phi
+                  ? nir_builder_at(nir_after_phis(ibi->block))
+                  : nir_builder_at(nir_after_instr(ibi));
+            nir_def *ib_val = nir_mov_scalar(&bb, bk->ib);
+            nir_if *bif =
+               nir_push_if(&bb, nir_ugt_imm(&bb, ib_val, bk->max_safe_ib));
+            nir_block *bail_blk = nir_cursor_current_block(bb.cursor);
+            nir_jump(&bb, nir_jump_break);
+            nir_pop_if(&bb, bif);
+            _mesa_set_add(bail_breaks, bail_blk);
+         }
+         util_dynarray_fini(&bailouts);
+
+         /* Insert exit phis in after_fast combining normal and bailout exits. */
+         nir_block *after_fast =
+            nir_cf_node_as_block(nir_cf_node_next(&fast_loop->cf_node));
+
+         nir_phi_instr *fast_bailed_phi = nir_phi_instr_create(nir);
+         nir_def_init(&fast_bailed_phi->instr, &fast_bailed_phi->def, 1, 1);
+         util_dynarray_foreach(&after_fast->predecessors, nir_block *, pp) {
+            nir_block *pred = *pp;
+            nir_phi_instr_add_src(
+               fast_bailed_phi, pred,
+               _mesa_set_search(bail_breaks, pred) ? imm_true : imm_false);
+         }
+         nir_instr_insert_before_block(after_fast, &fast_bailed_phi->instr);
+
+         struct util_dynarray fast_saved_hs, fast_esc_phis;
+         util_dynarray_init(&fast_saved_hs, NULL);
+         util_dynarray_init(&fast_esc_phis, NULL);
+
+         nir_phi_instr **hp = hdr_phis.data;
+         nir_def **uh = undef_hdrs.data;
+         for (unsigned j = 0; j < num_hdr; j++) {
+            struct hash_entry *he =
+               _mesa_hash_table_search(remap, &hp[j]->def);
+            assert(he != NULL);
+            nir_def *fast_h = he->data;
+            nir_phi_instr *sphi = nir_phi_instr_create(nir);
+            nir_def_init(&sphi->instr, &sphi->def, fast_h->num_components,
+                         fast_h->bit_size);
+            util_dynarray_foreach(&after_fast->predecessors, nir_block *, pp) {
+               nir_block *pred = *pp;
+               nir_phi_instr_add_src(
+                  sphi, pred,
+                  _mesa_set_search(bail_breaks, pred) ? fast_h : uh[j]);
+            }
+            nir_instr_insert_before_block(after_fast, &sphi->instr);
+            util_dynarray_append(&fast_saved_hs, &sphi->def);
+         }
+
+         nir_def **ep = escaping.data;
+         nir_def **ue = undef_escs.data;
+         for (unsigned i = 0; i < num_esc; i++) {
+            struct hash_entry *he = _mesa_hash_table_search(remap, ep[i]);
+            assert(he != NULL);
+            nir_def *fast_e = he->data;
+            nir_phi_instr *ephi = nir_phi_instr_create(nir);
+            nir_def_init(&ephi->instr, &ephi->def, fast_e->num_components,
+                         fast_e->bit_size);
+            util_dynarray_foreach(&after_fast->predecessors, nir_block *, pp) {
+               nir_block *pred = *pp;
+               nir_phi_instr_add_src(
+                  ephi, pred,
+                  _mesa_set_search(bail_breaks, pred) ? ue[i] : fast_e);
+            }
+            nir_instr_insert_before_block(after_fast, &ephi->instr);
+            util_dynarray_append(&fast_esc_phis, &ephi->def);
+         }
+         _mesa_set_destroy(bail_breaks, NULL);
+
+         nir_pop_if(&b, fast_if);
+
+         nir_def *need_slow =
+            nir_if_phi(&b, &fast_bailed_phi->def, imm_true);
+
+         struct util_dynarray slow_inits, fast_outs;
+         util_dynarray_init(&slow_inits, NULL);
+         util_dynarray_init(&fast_outs, NULL);
+
+         nir_def **fsh = fast_saved_hs.data;
+         nir_def **hi = hdr_inits.data;
+         for (unsigned j = 0; j < num_hdr; j++) {
+            nir_def *si = nir_if_phi(&b, fsh[j], hi[j]);
+            util_dynarray_append(&slow_inits, si);
+         }
+         nir_def **fep = fast_esc_phis.data;
+         for (unsigned i = 0; i < num_esc; i++) {
+            nir_def *fo = nir_if_phi(&b, fep[i], ue[i]);
+            util_dynarray_append(&fast_outs, fo);
+         }
+         util_dynarray_fini(&fast_saved_hs);
+         util_dynarray_fini(&fast_esc_phis);
+
+         nir_if *slow_if = nir_push_if(&b, need_slow);
+         nir_cf_reinsert(&loop_cf, nir_after_cf_list(&slow_if->then_list));
+
+         nir_block *slow_preheader = nir_loop_predecessor_block(loop);
+         nir_def **si_arr = slow_inits.data;
+         for (unsigned j = 0; j < num_hdr; j++) {
+            nir_foreach_phi_src(psrc, hp[j]) {
+               if (psrc->pred == slow_preheader) {
+                  nir_src_rewrite(&psrc->src, si_arr[j]);
+                  break;
+               }
+            }
+         }
+         nir_pop_if(&b, slow_if);
+
+         nir_def **fo_arr = fast_outs.data;
+         for (unsigned i = 0; i < num_esc; i++) {
+            nir_def *orig = ep[i];
+            nir_def *merged = nir_if_phi(&b, orig, fo_arr[i]);
+            nir_foreach_use_including_if_safe(use, orig) {
+               if (!nir_src_is_if(use) &&
+                   nir_src_use_instr(use) == nir_def_instr(merged))
+                  continue;
+               nir_block *use_block = nir_src_is_if(use)
+                  ? nir_cf_node_as_block(
+                       nir_cf_node_prev(&nir_src_use_if(use)->cf_node))
+                  : nir_src_use_instr(use)->block;
+               if (!_mesa_set_search(loop_blocks, use_block))
+                  nir_src_rewrite(use, merged);
+            }
+         }
+         util_dynarray_fini(&slow_inits);
+         util_dynarray_fini(&fast_outs);
+      }
+
+      util_dynarray_fini(&undef_hdrs);
+      util_dynarray_fini(&undef_escs);
+      util_dynarray_fini(&hdr_phis);
+      util_dynarray_fini(&hdr_inits);
+
+      util_dynarray_foreach(&loads, struct zp_struct_load, zsl) {
+         struct hash_entry *he =
+            _mesa_hash_table_search(remap, &zsl->sl.intr->def);
+         if (he)
+            _mesa_set_add(allowed_cloned_loads, nir_def_instr((nir_def *)he->data));
+      }
+      _mesa_hash_table_destroy(remap, NULL);
+      _mesa_set_destroy(loop_blocks, NULL);
+      total_cloned_instrs += instr_count;
+
+      assert(fast_loop != NULL);
+      nir_index_ssa_defs(impl);
+      _mesa_hash_table_clear(ranges, NULL);
+      nir_index_instrs(impl);
+      nir_index_blocks(impl);
+      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_divergence_analysis_impl(
+         impl, nir->options->divergence_analysis_options |
+                  nir_divergence_across_subgroups);
+      nir_block *before_fast =
+         nir_cf_node_as_block(nir_cf_node_prev(&fast_loop->cf_node));
+
+      struct set *fast_blocks = _mesa_pointer_set_create(NULL);
+      nir_foreach_block_in_cf_node(block, &fast_loop->cf_node)
+         _mesa_set_add(fast_blocks, block);
+
+      util_dynarray_clear(&loads);
+      nir_foreach_block_in_cf_node(block, &fast_loop->cf_node) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                !_mesa_set_search(allowed_cloned_loads, instr))
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            struct zp_struct_load zsl;
+            if (!zp_extract_struct_load(nir, ranges, fast_loop, fast_blocks,
+                                        before_fast, intr, &zsl))
+               continue;
+            int ridx = -1;
+            for (unsigned r = 0; r < num_reqs; r++) {
+               if (reqs[r].stride == zsl.sl.stride &&
+                   g16_bound_keys_equal(&reqs[r].bound, &zsl.sl.bound)) {
+                  ridx = (int)r;
+                  break;
+               }
+            }
+            if (ridx < 0)
+               continue;
+            zsl.sl.req_idx = (unsigned)ridx;
+            util_dynarray_append(&loads, zsl);
+         }
+      }
+      _mesa_set_destroy(allowed_cloned_loads, NULL);
+
+      zp_rewrite_loop_groups(&loads, reqs);
+      _mesa_set_destroy(fast_blocks, NULL);
+      progress = true;
+   }
+
+   util_dynarray_fini(&escaping);
+   util_dynarray_fini(&loads);
+   util_dynarray_fini(&loops);
+   _mesa_set_destroy(skip_loops, NULL);
+   _mesa_hash_table_destroy(ranges, NULL);
+   return nir_progress(progress, impl, nir_metadata_none);
+}
+
+static bool
+hk_sink_single_use_addr_def(nir_def *def, nir_instr *before_instr,
+                            struct set *visited)
+{
+   if (!def || _mesa_set_search(visited, def))
+      return false;
+   _mesa_set_add(visited, def);
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu ||
+       instr->block == before_instr->block)
+      return false;
+
+   if (!list_is_singular(&def->uses))
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_iadd:
+   case nir_op_u2u64:
+   case nir_op_ishl:
+   case nir_op_imul:
+   case nir_op_amul:
+   case nir_op_mov:
+      break;
+   default:
+      return false;
+   }
+
+   if (!nir_block_dominates(instr->block, before_instr->block))
+      return false;
+   if (zp_block_enclosing_loop(instr->block) !=
+       zp_block_enclosing_loop(before_instr->block))
+      return false;
+
+   nir_instr_move(nir_before_instr(before_instr), instr);
+
+   unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+   for (unsigned i = 0; i < nsrc; i++)
+      hk_sink_single_use_addr_def(alu->src[i].src.ssa, instr, visited);
+
+   return true;
+}
+
+bool
+hk_nir_sink_clamped_global_loads(nir_shader *nir)
+{
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_opt_sink,
+            nir_move_load_global | nir_move_load_ubo);
+   if (!progress)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_dominance);
+
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   bool addr_moved = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global &&
+             intr->intrinsic != nir_intrinsic_load_global_constant)
+            continue;
+         _mesa_set_clear(visited, NULL);
+         addr_moved |=
+            hk_sink_single_use_addr_def(intr->src[0].ssa, instr, visited);
+      }
+   }
+   _mesa_set_destroy(visited, NULL);
+   if (addr_moved)
+      nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
 
 static nir_def *
 bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
@@ -14933,8 +16194,13 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
          bool versioned = false;
          NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
                   rs->storage_buffers, rs->uniform_buffers, true);
-         if (versioned)
+         bool zp_clamped = false;
+         NIR_PASS(zp_clamped, nir, hk_nir_zero_page_robust_loops,
+                  rs->storage_buffers, rs->uniform_buffers, true);
+         if (versioned || zp_clamped)
             NIR_PASS(_, nir, nir_opt_cse);
+         if (zp_clamped)
+            NIR_PASS(_, nir, hk_nir_sink_clamped_global_loads);
          if (rs->storage_buffers !=
              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
             NIR_PASS(_, nir, hk_nir_merge_bounded_scalar_stores);
@@ -14944,26 +16210,37 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
          bool versioned = false;
          NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
                   rs->storage_buffers, rs->uniform_buffers, true);
-         if (versioned)
+         bool zp_clamped = false;
+         NIR_PASS(zp_clamped, nir, hk_nir_zero_page_robust_loops,
+                  rs->storage_buffers, rs->uniform_buffers, true);
+         if (versioned || zp_clamped)
             NIR_PASS(_, nir, nir_opt_cse);
+         if (zp_clamped)
+            NIR_PASS(_, nir, hk_nir_sink_clamped_global_loads);
          bool merged_stores = false;
          if (rs->storage_buffers !=
              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
             NIR_PASS(merged_stores, nir, hk_nir_merge_bounded_scalar_stores);
          }
-         if ((versioned || merged_stores) && m5_has_mergeable_buffer_words(nir))
+         if ((versioned || zp_clamped || merged_stores) &&
+             m5_has_mergeable_buffer_words(nir))
             NIR_PASS(_, nir, hk_nir_merge_buffer_words);
       } else if (!global_loads.soft_fault) {
          /* Reads of one descriptor share its base and size only after CSE. */
          if (!global_loads.fold_field)
             NIR_PASS(_, nir, nir_opt_cse);
+         bool versioned = false;
          if (isa_enc == AGX_ISA_ENCODING_AGX3B) {
-            bool versioned = false;
             NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
                      rs->storage_buffers, rs->uniform_buffers, false);
-            if (versioned)
-               NIR_PASS(_, nir, nir_opt_cse);
          }
+         bool zp_clamped = false;
+         NIR_PASS(zp_clamped, nir, hk_nir_zero_page_robust_loops,
+                  rs->storage_buffers, rs->uniform_buffers, false);
+         if (versioned || zp_clamped)
+            NIR_PASS(_, nir, nir_opt_cse);
+         if (zp_clamped)
+            NIR_PASS(_, nir, hk_nir_sink_clamped_global_loads);
          if (rs->storage_buffers !=
              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
             NIR_PASS(_, nir, hk_nir_merge_bounded_scalar_stores);

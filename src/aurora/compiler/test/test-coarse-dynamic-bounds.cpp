@@ -2169,4 +2169,83 @@ TEST_F(CoarseDynamicBounds, NeverClonesNestedLoopInSpan)
    ralloc_free(b.shader);
 }
 
+TEST_F(CoarseDynamicBounds, CapsUniformLoopJoinPhis)
+{
+   /* In-loop convergent values occupy regular GPRs on AGX. A uniform loop
+    * cluster whose live-out join phis exceed COARSE_DYN_MAX_UNI_LIVE_OUTS_LOOP
+    * (12 dwords = 3 vec4s) must be rejected so we do not explode register
+    * pressure and block downstream branch sinking, while <= 12 dwords still
+    * versions cleanly. */
+   auto run = [](unsigned num_vec4s) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cap uni loop phis");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+      nir_def *count = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *lim = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 15));
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, pre, zero);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_builder_instr_insert(&b, &acc_phi->instr);
+
+      nir_def *x = nir_imul_imm(&b, &iv_phi->def, 176);
+      nir_def *vals[4][4];
+      for (unsigned i = 0; i < num_vec4s; i++) {
+         nir_def *off = nir_iadd_imm(&b, x, (i + 1) * 16);
+         nir_def *v = emit_load_agx(&b, buf_ptr, off, 4);
+         nir_def *c = nir_ult(&b, off, lim);
+         for (unsigned comp = 0; comp < 4; comp++)
+            vals[i][comp] = nir_bcsel(&b, c, nir_channel(&b, v, comp), zero);
+      }
+
+      /* Consume all 4 * num_vec4s scalar bcsels AFTER the span inside a
+       * divergent branch so every component is live-out across the span. */
+      nir_if *br = nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0));
+      nir_def *s = &acc_phi->def;
+      for (unsigned i = 0; i < num_vec4s; i++) {
+         for (unsigned comp = 0; comp < 4; comp++)
+            s = nir_iadd(&b, s, vals[i][comp]);
+      }
+      nir_pop_if(&b, br);
+      nir_def *acc_next = nir_if_phi(&b, s, &acc_phi->def);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_iv, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(iv_phi, latch, next_iv);
+      add_latch_phi_src(acc_phi, latch, acc_next);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, acc_next, out_ptr, .write_mask = 1);
+      nir_validate_shader(b.shader, "before cap uni loop phis");
+      bool changed = agx_nir_opt_coarse_dynamic_bounds(b.shader, true);
+      nir_validate_shader(b.shader, "after cap uni loop phis");
+      ralloc_free(b.shader);
+      return changed;
+   };
+
+   EXPECT_TRUE(run(3));  /* 12 con 32 live-outs <= 12: accepted */
+   EXPECT_FALSE(run(4)); /* 16 con 32 live-outs > 12: rejected */
+}
+
 } // namespace
