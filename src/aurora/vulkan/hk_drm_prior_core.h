@@ -373,6 +373,39 @@ struct hk_drm_tiling_prefix_state {
    bool stage_prefixes;
 };
 
+/* On kernels without ordered partial renders, a potentially overflowing
+ * render must carry the whole render prefix on TA as well.  Update the
+ * effective prefix and its wire representation before cover optimization. */
+static inline bool
+hk_drm_require_whole_ta_for_partial_render(
+   bool partial_ordered, uint64_t whole, uint64_t *vertex,
+   uint16_t whole_barrier, uint64_t whole_prior,
+   uint64_t cur_ord, uint64_t cover, uint64_t cover_at,
+   bool ta_cover_valid, bool ta_waits_prev,
+   struct hk_drm_tiling_prefix_state *st)
+{
+   if (partial_ordered || !whole)
+      return false;
+
+   /* A valid earlier tiling kick may already cover the whole fragment
+    * dependency, not just the vertex subset.  Require its causal anchor
+    * and the same prefix-chain proof as the normal cover optimization. */
+   const bool whole_covered = ta_cover_valid && cover_at > cover &&
+      cover_at < cur_ord &&
+      hk_drm_g17p_tiling_covered(whole, whole, cover, cover_at, ta_waits_prev);
+   if (whole_covered ||
+       (*vertex >= whole &&
+        (*vertex > whole ||
+         !(st->render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS))))
+      return false;
+
+   *vertex = whole;
+   st->ta_vdm_barrier = whole_barrier;
+   st->ta_vdm_prior = whole_prior;
+   st->render_flags &= ~DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+   return true;
+}
+
 /* Resolve AGX3 (native Classic/HAL200 and HAL300/HAL400) tiling render prefix
  * elision via *ta_cover / *ta_cover_at, *ta_waited, and compute-mediated cover
  * (ta_cdm_cover / ta_cdm_cover_at), updating cover and waited state in place.

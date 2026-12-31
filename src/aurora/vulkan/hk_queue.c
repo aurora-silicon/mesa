@@ -12845,7 +12845,7 @@ check_ts_aliases:
                const uint64_t whole = hk_drm_render_prefix(
                   base, sync->barrier[HK_SYNC_VDM],
                   sync->prior[HK_SYNC_VDM]);
-               const uint64_t vertex = hk_drm_render_prefix(
+               uint64_t vertex = hk_drm_render_prefix(
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
                const uint64_t ta_cdm = hk_drm_render_prefix(
@@ -12859,12 +12859,23 @@ check_ts_aliases:
                   .m5_staged_v2 = m5_staged_v2,
                   .stage_prefixes = stage_prefixes,
                };
+               /* Limit the conservative wait to the collapsed-prefix
+                * Aurora queue path, not exact multi-pair admission. */
+               const bool whole_ta = dev->dev.aurora_v2 &&
+                  queue->sync.ta_waits_previous &&
+                  hk_drm_require_whole_ta_for_partial_render(
+                     partial_ordered, whole, &vertex, header.vdm_barrier,
+                     command_prior[HK_SYNC_VDM], cur_ord,
+                     queue->sync.ta_cover, queue->sync.ta_cover_at,
+                     non_hal300_staged_cap || queue->sync.ta_waits_previous,
+                     queue->sync.ta_waits_previous, &tst);
                if (hk_drm_agx3_resolve_tiling_prefix(
                       dev->dev.params.features,
                       non_hal300_staged_cap, sync->ta_split,
                       cdm_stage_split, partial_ordered,
                       queue->sync.load_hazard_frag,
-                      queue->sync.ta_waits_previous, cs->m5_vertex_tps,
+                      queue->sync.ta_waits_previous,
+                      cs->m5_vertex_tps || whole_ta,
                       cur_ord, whole, vertex, ta_cdm,
                       queue->sync.ta_cdm_cover, queue->sync.ta_cdm_cover_at,
                       &tst, &queue->sync.ta_cover, &queue->sync.ta_cover_at,
