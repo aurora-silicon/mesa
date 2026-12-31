@@ -5943,8 +5943,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    bool all_layout_imgs_clean = true;
    bool all_bar_imgs_safe_clean = true;
    const VkPipelineStageFlags2 img_disjoint_forbidden_stages =
-      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT |
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
    const VkAccessFlags2 img_disjoint_forbidden_dst_access =
+      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+      VK_ACCESS_2_MEMORY_READ_BIT |
       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |

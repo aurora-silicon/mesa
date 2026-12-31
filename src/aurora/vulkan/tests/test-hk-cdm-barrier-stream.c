@@ -21072,7 +21072,7 @@ test_cdm_disjoint_image_barrier_fast_paths(void)
          f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
       }
       record_dependency(&f, &ib, 1);
-      assert(f.cs.stats.flushes == (neg == 10 ? 2 : 1));
+      assert(f.cs.stats.flushes == 1);
       if (neg == 10)
          assert(f.cs.current == f.cs.memory_flush_end);
       p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
