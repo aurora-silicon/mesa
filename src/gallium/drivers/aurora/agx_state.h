@@ -754,26 +754,32 @@ struct agx_barrier_state {
    uint64_t global_shader_epoch, global_memory_epoch;
 };
 
-/* The buffers accessed by the compute dispatches since the last CDM barrier,
- * followed by those of the dispatch being recorded. Dispatches with more
- * accesses than fit are ordered by a barrier.
+/* The buffers accessed by the compute dispatches since the last CDM barrier and
+ * by the dispatch being recorded, each buffer once. A dispatch whose accesses
+ * do not fit is ordered by barriers on both sides.
  */
 #define AGX_MAX_CDM_ACCESSES 64
+
+#define AGX_CDM_READ  BITFIELD_BIT(0)
+#define AGX_CDM_WRITE BITFIELD_BIT(1)
 
 struct agx_cdm_accesses {
    struct {
       const struct agx_bo *bo;
-      bool written;
+
+      /* AGX_CDM_* of the previous dispatches, and of the one being recorded */
+      uint8_t previous;
+      uint8_t current;
    } list[AGX_MAX_CDM_ACCESSES];
-   unsigned nr_previous;
    unsigned nr;
 
-   /* The dispatch being recorded depends on a previous one, or might. */
+   /* The dispatch being recorded depends on a previous one. */
    bool conflict;
 
-   /* The list is incomplete. */
-   bool overflow;
+   /* The list does not tell all that the dispatch being recorded accesses. */
+   bool incomplete;
 };
+
 struct agx_batch {
    struct agx_context *ctx;
    /* Screen-wide unique sequence assigned on batch init (never 0). */
