@@ -2228,8 +2228,8 @@ TEST_F(CoarseDynamicBounds, WholeBodyVersioningCollapsesLiveOutPhisAcrossTexAndI
    nir_def *s[8][4];
    for (unsigned i = 0; i < 8; i++) {
       nir_def *off = i == 0 ? x : nir_iadd_imm(&b, x, i * 16);
-      nir_def *v = emit_load_agx(&b, buf_ptr, off, 4);
       nir_def *c = nir_ult(&b, off, lim15);
+      nir_def *v = emit_load_agx(&b, buf_ptr, off, 4);
       for (unsigned k = 0; k < 4; k++)
          s[i][k] = nir_bcsel(&b, c, nir_channel(&b, v, k), zero);
    }
