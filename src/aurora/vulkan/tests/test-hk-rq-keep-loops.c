@@ -346,6 +346,137 @@ check_non_rq_loop_unrolled(struct hk_physical_device *pdev)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_intrinsic(const nir_shader *nir, nir_intrinsic_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static void
+check_swizzle_rq_compute_wg_2d(void)
+{
+   /* 1. Positive: 2D (16x8x1) compute shader with ray query reading both
+    *    load_workgroup_id and load_global_invocation_id is swizzled. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "rq_2d_swizzle");
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *rq =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "rq");
+      rq->data.ray_query = true;
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *wg = nir_load_workgroup_id(&b);
+      nir_store_var(&b, acc,
+                    nir_iadd(&b, nir_channel(&b, gid, 0),
+                             nir_channel(&b, wg, 1)),
+                    0x1);
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x100000000ull), .align_mul = 8);
+      emit_rq_step(&b, &nir_build_deref_var(&b, rq)->def, as, acc);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       nir_imm_int64(&b, 0x200000000ull), .write_mask = 0x1,
+                       .align_mul = 4);
+
+      CHECK(hk_nir_swizzle_rq_compute_wg_2d(b.shader));
+      nir_validate_shader(b.shader, "after hk_nir_swizzle_rq_compute_wg_2d");
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_load_num_workgroups) == 1);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_load_workgroup_id) == 1);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_load_global_invocation_id) == 0);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_load_local_invocation_id) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: non-ray-query 2D streaming compute shader is untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "non_rq_2d_noswizzle");
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_store_global(&b, nir_channel(&b, gid, 0),
+                       nir_imm_int64(&b, 0x200000000ull), .write_mask = 0x1,
+                       .align_mul = 4);
+
+      CHECK(!hk_nir_swizzle_rq_compute_wg_2d(b.shader));
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_load_num_workgroups) == 0);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_load_global_invocation_id) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative: 1D (32x1x1) ray-query compute shader is untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "rq_1d_noswizzle");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *rq =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "rq");
+      rq->data.ray_query = true;
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0),
+                    0x1);
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x100000000ull), .align_mul = 8);
+      emit_rq_step(&b, &nir_build_deref_var(&b, rq)->def, as, acc);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       nir_imm_int64(&b, 0x200000000ull), .write_mask = 0x1,
+                       .align_mul = 4);
+
+      CHECK(!hk_nir_swizzle_rq_compute_wg_2d(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Exhaustive bijection check of the strip4x8 formula across tail grids. */
+   const uint32_t grids_x[] = { 1, 4, 15, 16, 17, 31, 32, 40, 80 };
+   const uint32_t grids_y[] = { 1, 4, 7, 8, 9, 15, 16, 45, 90 };
+   for (unsigned ix = 0; ix < ARRAY_SIZE(grids_x); ix++) {
+      for (unsigned iy = 0; iy < ARRAY_SIZE(grids_y); iy++) {
+         const uint32_t nx = grids_x[ix], ny = grids_y[iy];
+         bool *seen = calloc((size_t)nx * ny, sizeof(bool));
+         CHECK(seen != NULL);
+         const uint32_t full_x = nx & ~15u;
+         const uint32_t full_y = ny & ~7u;
+         for (uint32_t wy = 0; wy < ny; wy++) {
+            for (uint32_t wx = 0; wx < nx; wx++) {
+               uint32_t sx = wx, sy = wy;
+               if (wx < full_x && wy < full_y) {
+                  const uint32_t strip_x = wx & ~15u;
+                  const uint32_t band_y = wy & ~7u;
+                  const uint32_t idx = ((wy & 7u) << 4u) | (wx & 15u);
+                  sx = strip_x | ((idx >> 3u) & 0xcu) | (idx & 3u);
+                  sy = band_y | ((idx >> 2u) & 7u);
+               }
+               CHECK(sx < nx && sy < ny);
+               CHECK(!seen[(size_t)sy * nx + sx]);
+               seen[(size_t)sy * nx + sx] = true;
+            }
+         }
+         free(seen);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -367,6 +498,8 @@ main(void)
       check_nested_outer_kept_after_inner_unroll(&pdev);
       check_non_rq_loop_unrolled(&pdev);
    }
+
+   check_swizzle_rq_compute_wg_2d();
 
    glsl_type_singleton_decref();
    printf("PASS\n");

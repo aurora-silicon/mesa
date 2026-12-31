@@ -705,6 +705,125 @@ hk_nir_has_ray_query(nir_shader *nir)
    return false;
 }
 
+/* Apple GPUs dispatch 2D compute workgroups in 16-workgroup-wide vertical
+ * macro-strips (x = 0..15 across all y, then x = 16..31 across all y). For
+ * 2D ray-query compute megakernels, permuting each full 16x8 strip band in
+ * place into four 4x8 macro-tiles improves BVH and surface cache locality
+ * without fighting hardware strip order or introducing integer divisions.
+ *
+ * Non-ray-query 2D streaming compute shaders (e.g. G-buffer stencils and
+ * denoisers) prefer native linear row order and are left untouched. */
+bool
+hk_nir_swizzle_rq_compute_wg_2d(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.internal ||
+       nir->info.workgroup_size_variable)
+      return false;
+
+   const uint16_t *size = nir->info.workgroup_size;
+   if (size[2] != 1 || size[0] < 4 || size[1] < 4)
+      return false;
+
+   if (nir->info.ray_queries == 0 || !hk_nir_has_ray_query(nir))
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   bool reads_wg_or_gid = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_load_workgroup_id ||
+             op == nir_intrinsic_load_global_invocation_id) {
+            reads_wg_or_gid = true;
+            break;
+         }
+      }
+      if (reads_wg_or_gid)
+         break;
+   }
+
+   if (!reads_wg_or_gid) {
+      nir_foreach_function_impl(other, nir)
+         nir_no_progress(other);
+      return false;
+   }
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *orig_wg = nir_load_workgroup_id(&b);
+   nir_instr *orig_wg_instr = nir_def_instr(orig_wg);
+   nir_def *orig_grid = nir_load_num_workgroups(&b);
+
+   nir_def *wg_x = nir_channel(&b, orig_wg, 0);
+   nir_def *wg_y = nir_channel(&b, orig_wg, 1);
+   nir_def *wg_z = nir_channel(&b, orig_wg, 2);
+
+   /* Keep strip_x = wg_x & ~15u and band_y = wg_y & ~7u fixed; leave right
+    * and bottom tail strips as identity. Since strip_x and full_x are both
+    * multiples of 16, wg_x < full_x <=> strip_x + 16 <= grid_x without
+    * 32-bit overflow (likewise for y with 8). */
+   nir_def *full_x = nir_iand_imm(&b, nir_channel(&b, orig_grid, 0), ~15u);
+   nir_def *full_y = nir_iand_imm(&b, nir_channel(&b, orig_grid, 1), ~7u);
+   nir_def *in_full =
+      nir_iand(&b, nir_ult(&b, wg_x, full_x), nir_ult(&b, wg_y, full_y));
+
+   nir_def *strip_x = nir_iand_imm(&b, wg_x, ~15u);
+   nir_def *band_y = nir_iand_imm(&b, wg_y, ~7u);
+   nir_def *idx =
+      nir_ior(&b, nir_ishl_imm(&b, nir_iand_imm(&b, wg_y, 7u), 4u),
+              nir_iand_imm(&b, wg_x, 15u));
+
+   nir_def *sw_x = nir_ior(
+      &b, strip_x,
+      nir_ior(&b, nir_iand_imm(&b, nir_ushr_imm(&b, idx, 3u), 0xcu),
+              nir_iand_imm(&b, idx, 3u)));
+   nir_def *sw_y =
+      nir_ior(&b, band_y, nir_iand_imm(&b, nir_ushr_imm(&b, idx, 2u), 7u));
+
+   nir_def *new_wg_x = nir_bcsel(&b, in_full, sw_x, wg_x);
+   nir_def *new_wg_y = nir_bcsel(&b, in_full, sw_y, wg_y);
+   nir_def *new_wg = nir_vec3(&b, new_wg_x, new_wg_y, wg_z);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic || instr == orig_wg_instr)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+            b.cursor = nir_before_instr(instr);
+            nir_def *rep = nir_u2uN(
+               &b, nir_trim_vector(&b, new_wg, intr->def.num_components),
+               intr->def.bit_size);
+            nir_def_replace(&intr->def, rep);
+         } else if (intr->intrinsic == nir_intrinsic_load_global_invocation_id) {
+            b.cursor = nir_before_instr(instr);
+            nir_def *lid = nir_load_local_invocation_id(&b);
+            nir_def *gx = nir_iadd(&b, nir_imul_imm(&b, new_wg_x, size[0]),
+                                   nir_channel(&b, lid, 0));
+            nir_def *gy = nir_iadd(&b, nir_imul_imm(&b, new_wg_y, size[1]),
+                                   nir_channel(&b, lid, 1));
+            nir_def *gid = nir_vec3(&b, gx, gy, wg_z);
+            nir_def *rep = nir_u2uN(
+               &b, nir_trim_vector(&b, gid, intr->def.num_components),
+               intr->def.bit_size);
+            nir_def_replace(&intr->def, rep);
+         }
+      }
+   }
+
+   nir_foreach_function_impl(other, nir) {
+      if (other == impl)
+         nir_progress(true, other, nir_metadata_control_flow);
+      else
+         nir_no_progress(other);
+   }
+   return true;
+}
+
 static bool
 hk_nir_has_m5_ray_traversal(nir_shader *nir)
 {
@@ -16202,6 +16321,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (nir->info.stage == MESA_SHADER_COMPUTE && pack_loop_bound &&
        !pack_loop_bound->valid && !nir->info.internal)
       hk_nir_compute_pack_loop_bound(nir, NULL, 0, pack_loop_bound);
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.ray_queries > 0)
+      NIR_PASS(_, nir, hk_nir_swizzle_rq_compute_wg_2d);
 
    bool lowered_desc = false;
    NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_ex, rs,

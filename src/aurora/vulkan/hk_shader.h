@@ -2701,6 +2701,7 @@ void hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev,
                                 nir_shader *nir);
 
 bool hk_nir_lower_shader_clock(nir_shader *nir);
+bool hk_nir_swizzle_rq_compute_wg_2d(nir_shader *nir);
 
 void hk_api_shader_destroy(struct vk_device *vk_dev,
                            struct vk_shader *vk_shader,
