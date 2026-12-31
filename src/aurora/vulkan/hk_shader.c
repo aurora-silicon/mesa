@@ -135,7 +135,10 @@
 #define HK_NIR_TB_SSBO_WRITE_SETS_SHIFT 75 /* HK_MAX_SETS (16) bits: 75..90 */
 #define HK_NIR_TB_SSBO_READ_B0_RECORDED  91
 #define HK_NIR_TB_SSBO_WRITE_B0_RECORDED 92
-static_assert(HK_NIR_TB_SSBO_WRITE_B0_RECORDED < 128,
+#define HK_NIR_TB_IMG_DATA_READ_RECORDED 93
+#define HK_NIR_TB_STORAGE_IMG_WRITE_ONLY 94
+#define HK_NIR_TB_IMG_SAMPLED_READ_SET_SHIFT 95 /* HK_MAX_SETS (16) bits: 95..110 */
+static_assert(HK_NIR_TB_IMG_SAMPLED_READ_SET_SHIFT + HK_MAX_SETS <= 128,
               "nir->info.texture_buffers bitset overflow");
 
 /* Bit layout in nir->info.textures_used_by_txf preserved across texture
@@ -15458,14 +15461,16 @@ static struct hk_nir_buf_sets hk_shader_buf_sets_masks(const nir_shader *nir);
 
 struct hk_nir_image_access {
    uint16_t read_sets, write_sets;
+   uint16_t sampled_read_sets;
    uint8_t read_dims, write_dims;
    bool reads_texel_buffers, writes_texel_buffers;
    bool writes_images, reads_storage;
+   bool storage_write_only;
 };
 
 static struct hk_nir_image_access hk_shader_image_access(const nir_shader *nir);
 
-static void
+void
 hk_nir_record_img_dims(nir_shader *nir)
 {
    static_assert(HK_MAX_SETS <= 16,
@@ -15474,8 +15479,10 @@ hk_nir_record_img_dims(nir_shader *nir)
       !BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED);
    const bool need_dims =
       !BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED);
+   const bool need_data_read =
+      !BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DATA_READ_RECORDED);
    struct hk_nir_image_access img;
-   if (need_sets || need_dims)
+   if (need_sets || need_dims || need_data_read)
       img = hk_shader_image_access(nir);
 
    if (need_sets) {
@@ -15496,6 +15503,24 @@ hk_nir_record_img_dims(nir_shader *nir)
                          HK_NIR_TB_IMG_WRITE_SET_SHIFT + s);
       }
       BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED);
+   }
+   if (need_data_read) {
+      if (img.storage_write_only)
+         BITSET_SET(nir->info.texture_buffers,
+                    HK_NIR_TB_STORAGE_IMG_WRITE_ONLY);
+      else
+         BITSET_CLEAR(nir->info.texture_buffers,
+                      HK_NIR_TB_STORAGE_IMG_WRITE_ONLY);
+      const uint16_t ssets = img.sampled_read_sets;
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (ssets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_IMG_SAMPLED_READ_SET_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_IMG_SAMPLED_READ_SET_SHIFT + s);
+      }
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_IMG_DATA_READ_RECORDED);
    }
    if (!BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_BUF_SETS_RECORDED)) {
       const struct hk_nir_buf_sets buf = hk_shader_buf_sets_masks(nir);
@@ -19581,6 +19606,27 @@ hk_nir_image_intr_set_mask(const nir_intrinsic_instr *intr)
    }
 }
 
+static bool
+hk_nir_intrinsic_is_image_store_only(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) & ACCESS_ATOMIC))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_store_block_agx:
+   case nir_intrinsic_image_deref_store_block_agx:
+   case nir_intrinsic_bindless_image_store_block_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* Read dimensions and descriptor sets before lowering obscures them. Keep
  * testing for texel buffers and stores in the current NIR as well: some
  * intrinsics appear only after lowering. A store counts as an access too.
@@ -19596,8 +19642,9 @@ hk_shader_image_access(const nir_shader *nir)
          BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF);
    if (lowered) {
       img.read_dims = img.write_dims = HK_IMG_DIM_ALL;
-      img.read_sets = img.write_sets = all_sets;
+      img.read_sets = img.write_sets = img.sampled_read_sets = all_sets;
       img.writes_texel_buffers = img.writes_images = img.reads_storage = true;
+      img.storage_write_only = false;
       /* Only a texel-buffer read can still change the result. */
       if (!nir || img.reads_texel_buffers)
          return img;
@@ -19608,6 +19655,10 @@ hk_shader_image_access(const nir_shader *nir)
       lowered || BITSET_TEST(tb, HK_NIR_TB_IMG_DIMS_RECORDED);
    const bool sets_recorded =
       lowered || BITSET_TEST(tb, HK_NIR_TB_IMG_SETS_RECORDED);
+   const bool data_read_recorded =
+      lowered || BITSET_TEST(tb, HK_NIR_TB_IMG_DATA_READ_RECORDED);
+   if (!lowered)
+      img.storage_write_only = true;
    if (!lowered && dims_recorded) {
       img.read_dims = BITSET_EXTRACT(tb, HK_NIR_TB_READS_DIM_SHIFT, 3);
       img.write_dims = BITSET_EXTRACT(tb, HK_NIR_TB_WRITES_DIM_SHIFT, 3);
@@ -19616,15 +19667,27 @@ hk_shader_image_access(const nir_shader *nir)
       img.read_sets = BITSET_EXTRACT(tb, HK_NIR_TB_IMG_READ_SET_SHIFT, HK_MAX_SETS);
       img.write_sets = BITSET_EXTRACT(tb, HK_NIR_TB_IMG_WRITE_SET_SHIFT, HK_MAX_SETS);
    }
+   if (!lowered && data_read_recorded) {
+      img.storage_write_only =
+         BITSET_TEST(tb, HK_NIR_TB_STORAGE_IMG_WRITE_ONLY);
+      img.sampled_read_sets = BITSET_EXTRACT(
+         tb, HK_NIR_TB_IMG_SAMPLED_READ_SET_SHIFT, HK_MAX_SETS);
+   }
 
    img.writes_texel_buffers |= BITSET_TEST(tb, HK_NIR_TB_WRITES_TEXEL_BUF);
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_call && !sets_recorded) {
+            if (instr->type == nir_instr_type_call) {
                const nir_function *callee = nir_instr_as_call(instr)->callee;
-               if (!callee || !callee->impl)
-                  img.read_sets = img.write_sets = all_sets;
+               if (!callee || !callee->impl) {
+                  if (!sets_recorded)
+                     img.read_sets = img.write_sets = all_sets;
+                  if (!data_read_recorded) {
+                     img.sampled_read_sets = all_sets;
+                     img.storage_write_only = false;
+                  }
+               }
             } else if (instr->type == nir_instr_type_tex) {
                const nir_tex_instr *tex = nir_instr_as_tex(instr);
                if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
@@ -19637,6 +19700,8 @@ hk_shader_image_access(const nir_shader *nir)
                      img.read_dims |= hk_glsl_sampler_dim_mask(tex->sampler_dim);
                   if (!sets_recorded && img.read_sets != all_sets)
                      img.read_sets |= hk_nir_tex_img_set_mask(tex);
+                  if (!data_read_recorded && img.sampled_read_sets != all_sets)
+                     img.sampled_read_sets |= hk_nir_tex_img_set_mask(tex);
                }
             } else if (instr->type == nir_instr_type_intrinsic) {
                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -19645,7 +19710,10 @@ hk_shader_image_access(const nir_shader *nir)
 
                const char *name = nir_intrinsic_infos[intr->intrinsic].name;
                const bool write = !strstr(name, "_load");
+               const bool is_texel_buf = hk_nir_intrinsic_is_texel_buffer(intr);
                img.writes_images |= write;
+               if (!is_texel_buf && !hk_nir_intrinsic_is_image_store_only(intr))
+                  img.storage_write_only = false;
                if (!nir_intrinsic_has_image_dim(intr)) {
                   img.reads_storage = true;
                } else {
@@ -19660,7 +19728,7 @@ hk_shader_image_access(const nir_shader *nir)
                   if (write)
                      img.write_dims |= dims;
                }
-               if (hk_nir_intrinsic_is_texel_buffer(intr)) {
+               if (is_texel_buf) {
                   img.reads_texel_buffers = true;
                   img.writes_texel_buffers |= write;
                } else if (!sets_recorded) {
@@ -19718,6 +19786,25 @@ hk_shader_img_write_sets_mask(const nir_shader *nir)
       return BITSET_EXTRACT(nir->info.texture_buffers,
                             HK_NIR_TB_IMG_WRITE_SET_SHIFT, HK_MAX_SETS);
    return hk_shader_image_access(nir).write_sets;
+}
+
+uint16_t
+hk_shader_img_sampled_read_sets_mask(const nir_shader *nir)
+{
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return BITFIELD_MASK(HK_MAX_SETS);
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DATA_READ_RECORDED))
+      return BITSET_EXTRACT(nir->info.texture_buffers,
+                            HK_NIR_TB_IMG_SAMPLED_READ_SET_SHIFT, HK_MAX_SETS);
+   return hk_shader_image_access(nir).sampled_read_sets;
+}
+
+bool
+hk_shader_storage_images_write_only(const nir_shader *nir)
+{
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return false;
+   return hk_shader_image_access(nir).storage_write_only;
 }
 
 bool
@@ -21093,6 +21180,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const uint8_t writes_img_dims = img.write_dims;
    const uint16_t img_read_sets_mask = img.read_sets;
    const uint16_t img_write_sets_mask = img.write_sets;
+   const uint16_t img_sampled_read_sets_mask = img.sampled_read_sets;
    const struct hk_nir_buf_sets buf_sets = hk_shader_buf_sets_masks(nir);
    const uint16_t buf_sets_mask =
       buf_sets.ubo_sets | buf_sets.ssbo_read_sets | buf_sets.ssbo_write_sets;
@@ -21103,6 +21191,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool writes_optimal_images_only =
       hk_writes_optimal_images_only(nir, &img);
    const bool reads_storage_images = img.reads_storage;
+   const bool storage_images_write_only = img.storage_write_only;
    /* Facts recorded before lowering obscures them. */
    if (sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
        !nir->info.internal && dev->dev.compute_placement)
@@ -22426,6 +22515,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.writes_img_dims = writes_img_dims;
    shader->info.img_read_sets_mask = img_read_sets_mask;
    shader->info.img_write_sets_mask = img_write_sets_mask;
+   shader->info.img_sampled_read_sets_mask = img_sampled_read_sets_mask;
    shader->info.buf_sets_mask = buf_sets_mask;
    shader->info.ubo_sets_mask = buf_sets.ubo_sets;
    shader->info.ssbo_read_sets_mask = buf_sets.ssbo_read_sets;
@@ -22436,6 +22526,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       buf_sets.ssbo_write_set0_bindings;
    shader->info.buf_sets_valid = true;
    shader->info.reads_storage_images = reads_storage_images;
+   shader->info.storage_images_write_only = storage_images_write_only;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
    shader->b.info.outputs = outputs;
@@ -22948,6 +23039,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.writes_img_dims = meta->writes_img_dims;
    s->info.img_read_sets_mask = meta->img_read_sets_mask;
    s->info.img_write_sets_mask = meta->img_write_sets_mask;
+   s->info.img_sampled_read_sets_mask = meta->img_sampled_read_sets_mask;
    s->info.buf_sets_mask = meta->buf_sets_mask;
    s->info.ubo_sets_mask = meta->ubo_sets_mask;
    s->info.ssbo_read_sets_mask = meta->ssbo_read_sets_mask;
@@ -22956,6 +23048,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.ssbo_write_set0_bindings_mask = meta->ssbo_write_set0_bindings_mask;
    s->info.buf_sets_valid = meta->buf_sets_valid;
    s->info.reads_storage_images = meta->reads_storage_images;
+   s->info.storage_images_write_only = meta->storage_images_write_only;
    s->info.set_count = meta->set_count;
    s->info.agx3_uses_root = meta->agx3_uses_root;
    s->info.agx3_root_reads = meta->agx3_root_reads;
@@ -23653,6 +23746,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_img_dims = img.write_dims;
    meta.img_read_sets_mask = img.read_sets;
    meta.img_write_sets_mask = img.write_sets;
+   meta.img_sampled_read_sets_mask = img.sampled_read_sets;
    const struct hk_nir_buf_sets lr_buf_sets = hk_shader_buf_sets_masks(nir);
    meta.buf_sets_mask = lr_buf_sets.ubo_sets | lr_buf_sets.ssbo_read_sets |
                         lr_buf_sets.ssbo_write_sets;
@@ -23667,6 +23761,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_texel_buffers = img.writes_texel_buffers;
    meta.writes_images = img.writes_images;
    meta.reads_storage_images = img.reads_storage;
+   meta.storage_images_write_only = img.storage_write_only;
    meta.may_kill = hk_fs_may_kill(nir);
 
    /* As in hk_compile_nir_impl(): the draw prepares one source for both

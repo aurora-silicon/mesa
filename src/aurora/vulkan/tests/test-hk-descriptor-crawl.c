@@ -227,6 +227,84 @@ check_reads_images_texel_buffers(void)
       CHECK(!hk_shader_reads_texel_buffers(b.shader));
       ralloc_free(b.shader);
    }
+
+   /* 6. Write-only storage image analysis (storage_images_write_only and
+    * img_sampled_read_sets_mask). */
+   {
+      /* Pure write-only image_deref_store -> storage_images_write_only == true,
+       * img_sampled_read_sets_mask == 0. */
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs-wo-store");
+      nir_variable *img = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "img0");
+      img->data.descriptor_set = 0;
+      nir_deref_instr *deref = nir_build_deref_var(&b, img);
+      nir_image_deref_store(&b, &deref->def, nir_imm_ivec4(&b, 0, 0, 0, 0),
+                            nir_imm_int(&b, 0),
+                            nir_imm_vec4(&b, 1.0f, 0.0f, 0.0f, 1.0f),
+                            nir_imm_int(&b, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                            .src_type = nir_type_float32);
+      CHECK(hk_shader_writes_images(b.shader));
+      CHECK(hk_shader_storage_images_write_only(b.shader));
+      CHECK(hk_shader_img_sampled_read_sets_mask(b.shader) == 0);
+      CHECK(hk_shader_img_write_sets_mask(b.shader) == BITFIELD_BIT(0));
+
+      /* Add a sampled texture read in set 1 -> still storage_images_write_only,
+       * sampled read sets == BIT(1). */
+      nir_variable *tex_var = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
+         "tex1");
+      tex_var->data.descriptor_set = 1;
+      nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex_var);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                        &tex_deref->def);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_ivec2(&b, 0, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      CHECK(hk_shader_storage_images_write_only(b.shader));
+      CHECK(hk_shader_img_sampled_read_sets_mask(b.shader) == BITFIELD_BIT(1));
+
+      /* Record pre-lowering bits, then insert a post-lowering atomic ->
+       * MUST fail closed (storage_images_write_only == false). */
+      hk_nir_record_img_dims(b.shader);
+      CHECK(hk_shader_storage_images_write_only(b.shader));
+      CHECK(hk_shader_img_sampled_read_sets_mask(b.shader) == BITFIELD_BIT(1));
+      nir_bindless_image_atomic(
+         &b, 32, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32_UINT,
+         .atomic_op = nir_atomic_op_iadd);
+      CHECK(!hk_shader_storage_images_write_only(b.shader));
+
+      b.shader->info.use_lowered_image_to_global = true;
+      CHECK(!hk_shader_storage_images_write_only(b.shader));
+      CHECK(hk_shader_img_sampled_read_sets_mask(b.shader) ==
+            BITFIELD_MASK(HK_MAX_SETS));
+      ralloc_free(b.shader);
+   }
+
+   /* 7. Atomic image store (ACCESS_ATOMIC) MUST fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs-atomic-store");
+      nir_bindless_image_store(
+         &b, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_ivec4(&b, 1, 0, 0, 0), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32_UINT,
+         .src_type = nir_type_uint32, .access = ACCESS_ATOMIC);
+      CHECK(!hk_shader_storage_images_write_only(b.shader));
+      ralloc_free(b.shader);
+   }
 }
 
 int

@@ -5506,6 +5506,56 @@ hk_image_cdm_bloom(const struct hk_image *image, uint64_t *bloom_out)
    return true;
 }
 
+/* Subset of @avail_img_bloom for which @dep establishes compute/RT storage
+ * image WAW visibility (SHADER_WRITE, SHADER_STORAGE_WRITE, or MEMORY_WRITE
+ * in a compute/RT/ALL_COMMANDS destination scope) or an image layout
+ * transition. Pure read-visibility barriers (e.g. SHADER_READ |
+ * INDIRECT_COMMAND_READ | TRANSFER_WRITE | DS_WRITE without compute shader
+ * write access) return 0 so subsequent write-only storage-image launches can
+ * stay behind the weak ordering record while readers still materialize the
+ * flush from pending_img_flush_bloom. */
+static uint64_t
+hk_dependency_compute_img_waw_bloom(const VkDependencyInfo *dep,
+                                    uint64_t avail_img_bloom)
+{
+   if (!avail_img_bloom)
+      return 0;
+
+   const VkPipelineStageFlags2 waw_dst_stages =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 waw_dst_access =
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if ((b->dstStageMask & waw_dst_stages) &&
+          (b->dstAccessMask & waw_dst_access))
+         return avail_img_bloom;
+   }
+
+   uint64_t waw_bloom = 0;
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      const bool layout_change = b->oldLayout != b->newLayout;
+      const bool compute_waw =
+         (b->dstStageMask & waw_dst_stages) != 0 &&
+         (b->dstAccessMask & waw_dst_access) != 0;
+      if (!layout_change && !compute_waw)
+         continue;
+      VK_FROM_HANDLE(hk_image, img, b->image);
+      uint64_t img_bloom = UINT64_MAX;
+      const bool img_safe = hk_image_cdm_bloom(img, &img_bloom);
+      if (!img_safe)
+         return avail_img_bloom;
+      waw_bloom |= avail_img_bloom & img_bloom;
+   }
+   return waw_bloom;
+}
+
 /* Whether @info consists solely of optimal-image barriers transitioning or
  * publishing attachment writes to read-only graphics shader stages (no
  * memory/buffer barriers, no UNDEFINED/PREINITIALIZED layouts, no attachment
@@ -6262,9 +6312,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    bool barrier_may_cover_sparse_img =
       chains_cdm || chains_fetch || pDependencyInfo->memoryBarrierCount > 0 ||
       (cs &&
-       ((cs->pending_image_write_flush &&
-         (cs->pending_img_flush_bloom == 0 ||
-          cs->pending_img_flush_bloom == UINT64_MAX)) ||
+       (hk_cs_pending_img_flush_is_wide(cs) ||
         cs->pending_xfer_visibility_flush || cs->pending_att_flush ||
         cs->pending_gfx_visibility_flush));
    if (!barrier_may_cover_sparse_img) {
@@ -6330,8 +6378,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_xfer_requires_global_store = true;
          cs->pending_xfer_one_address |= xfer_alias;
          if (cmd->state.cs.cdm_stream_has_images) {
-            cs->pending_image_write_flush = true;
-            cs->pending_img_flush_bloom |= dirty_img_bloom;
+            hk_cs_arm_pending_img_flush(cs, dirty_img_bloom, dirty_img_bloom);
             if (dev->host_alias.dynamic)
                cmd->linear_img_deferred_ro_tex = true;
          }
@@ -6385,8 +6432,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                      : (has_mem_bar ? dirty_img_bloom
                                     : (dirty_img_bloom & bar_imgs_bloom));
                if (flush_bloom != 0) {
-                  cs->pending_image_write_flush = true;
-                  cs->pending_img_flush_bloom |= flush_bloom;
+                  const uint64_t waw_bloom =
+                     cs->unflushed_avail
+                        ? UINT64_MAX
+                        : hk_dependency_compute_img_waw_bloom(pDependencyInfo,
+                                                              flush_bloom);
+                  hk_cs_arm_pending_img_flush(cs, flush_bloom, waw_bloom);
                }
             }
             if (hk_dependency_covers_indirect_read(pDependencyInfo))
@@ -6400,10 +6451,17 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
           * non-sparse image barrier) and this barrier covers it, keep
           * pending_image_write_flush armed so pure-SSBO dispatches stay weak
           * while any image reader or stream close emits FLUSH_MEMORY. */
-         if (stream_opt_img_alias) {
-            cs->pending_image_write_flush = true;
-            cs->pending_img_flush_bloom = UINT64_MAX;
-         }
+         if (stream_opt_img_alias)
+            hk_cs_arm_pending_img_flush(cs, UINT64_MAX, UINT64_MAX);
+      }
+      /* A chained barrier (e.g. SHADER_WRITE -> SHADER_READ followed by
+       * SHADER_READ -> SHADER_WRITE or an image layout transition) can take
+       * no_cache_flush / reads_only while pending_image_write_flush is already
+       * armed; promote WAW visibility onto pending_img_waw_flush_bloom. */
+      if (cs->pending_image_write_flush) {
+         const uint64_t avail_bloom = hk_cs_pending_img_read_bloom(cs);
+         cs->pending_img_waw_flush_bloom |=
+            hk_dependency_compute_img_waw_bloom(pDependencyInfo, avail_bloom);
       }
       if (pure_ssbo_weak &&
           (buffer_only_with_images || defer_optimal_image_writes ||
@@ -6548,8 +6606,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                   : (has_mem_bar ? dirty_img_bloom
                                  : (dirty_img_bloom & bar_imgs_bloom));
             if (flush_bloom != 0) {
-               cs->pending_image_write_flush = true;
-               cs->pending_img_flush_bloom |= flush_bloom;
+               const uint64_t waw_bloom =
+                  cs->unflushed_avail
+                     ? UINT64_MAX
+                     : hk_dependency_compute_img_waw_bloom(pDependencyInfo,
+                                                           flush_bloom);
+               hk_cs_arm_pending_img_flush(cs, flush_bloom, waw_bloom);
             }
             if (dev->host_alias.dynamic)
                cmd->linear_img_deferred_ro_tex = true;
@@ -6673,11 +6735,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             !cs->pending_gfx_visibility_flush ||
             cs->pending_gfx_vis_images_only;
          cs->pending_gfx_visibility_flush = true;
-         if (cs->pending_image_write_flush &&
-             cs->pending_img_flush_bloom == 0)
-            cs->pending_img_flush_bloom = UINT64_MAX;
-         cs->pending_image_write_flush = true;
-         cs->pending_img_flush_bloom |= dirty_overlap;
+         hk_cs_arm_pending_img_flush(cs, dirty_overlap, dirty_overlap);
       } else {
          hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
       }
@@ -6745,6 +6803,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             cs->pending_indirect_arg_flush = true;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
             cs->pending_memory_read_flush = true;
+      }
+      if (cs->pending_image_write_flush) {
+         const uint64_t avail_bloom = hk_cs_pending_img_read_bloom(cs);
+         cs->pending_img_waw_flush_bloom |=
+            hk_dependency_compute_img_waw_bloom(pDependencyInfo, avail_bloom);
       }
       if (pDependencyInfo->imageMemoryBarrierCount > 0 &&
           dev->host_alias.dynamic)

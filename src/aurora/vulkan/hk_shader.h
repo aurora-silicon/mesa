@@ -447,11 +447,22 @@ struct hk_shader_info {
     * is treated conservatively as BITFIELD_MASK(HK_MAX_SETS). */
    uint16_t img_read_sets_mask;
    uint16_t img_write_sets_mask;
+   /* Bitmask of descriptor sets (bits 0..HK_MAX_SETS-1) accessed for non-buffer
+    * VkImage sampled/texelFetch reads (nir_tex_instr excluding queries and
+    * GLSL_SAMPLER_DIM_BUF). Zero when the shader performs no sampled image data
+    * reads (valid when storage_images_write_only is true). */
+   uint16_t img_sampled_read_sets_mask;
 
    /* The shader reads or accesses a storage image descriptor (imageLoad /
     * imageStore / imageAtomic / memory-lowered coherent image op, excluding
     * sampled textures, input attachments, and pure size/sample queries). */
    bool reads_storage_images;
+
+   /* Positive proof that this shader performs zero non-buffer storage-image
+    * data reads, atomics, or texel-address ops (every non-buffer storage-image
+    * op, if any, is a non-atomic store). False is conservative and causes
+    * callers to treat all accessed image sets as read+write. */
+   bool storage_images_write_only;
 
    /* The bounded G17P graphics/compute path lowers one Gen9 combined
     * image/sampler to native texture/sampler state 0. Command recording joins
@@ -560,6 +571,7 @@ struct hk_local_read_shader_meta {
    uint8_t writes_img_dims;
    uint16_t img_read_sets_mask;
    uint16_t img_write_sets_mask;
+   uint16_t img_sampled_read_sets_mask;
    uint16_t buf_sets_mask;
    uint16_t ubo_sets_mask;
    uint16_t ssbo_read_sets_mask;
@@ -568,6 +580,7 @@ struct hk_local_read_shader_meta {
    uint64_t ssbo_write_set0_bindings_mask;
    bool buf_sets_valid;
    bool reads_storage_images;
+   bool storage_images_write_only;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
    bool agx3_txf_texture_valid;
@@ -2869,10 +2882,13 @@ VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                bool cache_candidate);
 
 bool hk_shader_reads_images(const nir_shader *nir);
+void hk_nir_record_img_dims(nir_shader *nir);
 uint8_t hk_shader_reads_img_dims(const nir_shader *nir);
 uint8_t hk_shader_writes_img_dims(const nir_shader *nir);
 uint16_t hk_shader_img_read_sets_mask(const nir_shader *nir);
 uint16_t hk_shader_img_write_sets_mask(const nir_shader *nir);
+uint16_t hk_shader_img_sampled_read_sets_mask(const nir_shader *nir);
+bool hk_shader_storage_images_write_only(const nir_shader *nir);
 uint16_t hk_shader_reads_buf_sets_mask(const nir_shader *nir);
 uint16_t hk_shader_reads_ubo_sets_mask(const nir_shader *nir);
 uint16_t hk_shader_reads_ssbo_sets_mask(const nir_shader *nir);

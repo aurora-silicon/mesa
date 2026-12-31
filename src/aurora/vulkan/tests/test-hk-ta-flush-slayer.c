@@ -1037,6 +1037,334 @@ test_hoist_cdm_before_vdm_rewrites_dep_ta(void)
    printf("PASS test_hoist_cdm_before_vdm_rewrites_dep_ta\n");
 }
 
+/* =========================================================================
+ * Write-only storage image WAW barrier elision & mixed sampled/storage set
+ * separation (NFS Heat Batch2 DXVK barrier shape)
+ * ========================================================================= */
+static void
+test_writeonly_storage_img_waw_barrier_elision(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 17);
+   f.dev.host_alias.dynamic = true;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   struct hk_image img_a, img_b;
+   init_opt_image(&f.dev, &img_a, 0x10000000ULL, 0, true, 0);
+   init_opt_image(&f.dev, &img_b, 0x20000000ULL, 0, true, 0);
+   const uint64_t bloom_a = hk_sync_image_bloom(img_a.planes[0].addr);
+   const uint64_t bloom_b = hk_sync_image_bloom(img_b.planes[0].addr);
+   assert(bloom_a && bloom_b && (bloom_a & bloom_b) == 0);
+
+   struct hk_descriptor_set_layout layout0;
+   memset(&layout0, 0, sizeof(layout0));
+   struct hk_descriptor_set set0;
+   memset(&set0, 0, sizeof(set0));
+   set0.layout = &layout0;
+   set0.cs_img_bloom = bloom_a | bloom_b;
+   set0.cs_sampled_img_bloom = bloom_b;
+   set0.cs_storage_img_bloom = bloom_a;
+
+   /* Pure write-only storage image shader (simulating promoted PBE descriptor
+    * with texture_state_count == 1 and zero sampled texture reads). */
+   struct hk_shader wo_shader;
+   memset(&wo_shader, 0, sizeof(wo_shader));
+   wo_shader.info.stage = MESA_SHADER_COMPUTE;
+   wo_shader.info.writes_images = true;
+   wo_shader.info.reads_images = true;
+   wo_shader.info.reads_storage_images = true;
+   wo_shader.info.storage_images_write_only = true;
+   wo_shader.info.img_read_sets_mask = BITFIELD_BIT(0);
+   wo_shader.info.img_write_sets_mask = BITFIELD_BIT(0);
+   wo_shader.info.img_sampled_read_sets_mask = 0;
+   wo_shader.b.info.texture_state_count = 1;
+
+   /* Mixed set-0 tiled-lighting shader: samples G-buffer B in set 0 and writes
+    * lighting storage image A in the same set 0 (zero storage image loads). */
+   struct hk_shader wo_mixed_shader = wo_shader;
+   wo_mixed_shader.info.img_sampled_read_sets_mask = BITFIELD_BIT(0);
+
+   /* RMW / atomic / imageLoad shader (storage_images_write_only == false). */
+   struct hk_shader rmw_shader = wo_shader;
+   rmw_shader.info.storage_images_write_only = false;
+
+   /* Post-process reader sampling image A in set 0. */
+   struct hk_shader reader_shader;
+   memset(&reader_shader, 0, sizeof(reader_shader));
+   reader_shader.info.stage = MESA_SHADER_COMPUTE;
+   reader_shader.info.reads_images = true;
+   reader_shader.info.storage_images_write_only = true;
+   reader_shader.info.img_read_sets_mask = BITFIELD_BIT(0);
+   reader_shader.info.img_sampled_read_sets_mask = BITFIELD_BIT(0);
+
+   /* Exact DXVK NFS Heat Batch2 global memory barrier: includes
+    * TRANSFORM_FEEDBACK_BIT_EXT (0x1000000), TRANSFER_WRITE, DS_WRITE,
+    * SHADER_READ, and INDIRECT_COMMAND_READ, with ZERO compute write access
+    * (no SHADER_WRITE / SHADER_STORAGE_WRITE / MEMORY_WRITE). */
+   const VkMemoryBarrier2 dxvk_read_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+   const VkDependencyInfo dep_dxvk_read = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &dxvk_read_bar,
+   };
+
+   /* Positive 1: writeonly -> DXVK read+indirect barrier -> writeonly (pure
+    * and mixed set-0 sampled B + storage A) emits ZERO strong flushes while
+    * preserving indirect-arg ordering and flushing on the later A reader. */
+   reset_open_cdm_weak(&f, false);
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set0;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = bloom_a;
+
+   hk_CmdPipelineBarrier2(cb, &dep_dxvk_read);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.pending_indirect_arg_flush);
+   assert(f.cs.pending_image_write_flush);
+   assert(f.cs.pending_img_flush_bloom == bloom_a);
+   assert(f.cs.pending_img_waw_flush_bloom == 0);
+
+   uint64_t rbloom = 0, wbloom = 0;
+   hk_cs_compute_image_rw_blooms(&f.cmd, &wo_shader, NULL, true, true, &rbloom,
+                                 &wbloom);
+   assert(rbloom == 0 && wbloom == bloom_a);
+   assert(!hk_cs_pending_img_flush_overlaps(&f.cs, rbloom, wbloom));
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                    rbloom, wbloom);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_image_write_flush);
+   assert(f.cs.pending_img_flush_bloom == bloom_a);
+   assert(f.cs.pending_img_waw_flush_bloom == 0);
+   assert(f.cs.pending_indirect_arg_flush);
+
+   /* Mixed set-0 tiled-lighting shader reading sampled G-buffer B and writing
+    * storage image A stays disjoint from pending_img_flush_bloom (A). */
+   hk_cs_compute_image_rw_blooms(&f.cmd, &wo_mixed_shader, NULL, true, true,
+                                 &rbloom, &wbloom);
+   assert(rbloom == bloom_b && wbloom == bloom_a);
+   assert(!hk_cs_pending_img_flush_overlaps(&f.cs, rbloom, wbloom));
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                    rbloom, wbloom);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_image_write_flush);
+
+   /* Subsequent image reader sampling A MUST materialize the strong flush. */
+   struct hk_descriptor_set set_read_a = set0;
+   set_read_a.cs_sampled_img_bloom = bloom_a | bloom_b;
+   f.cmd.state.cs.descriptors.sets[0] = &set_read_a;
+   hk_cs_compute_image_rw_blooms(&f.cmd, &reader_shader, NULL, false, true,
+                                 &rbloom, &wbloom);
+   assert((rbloom & bloom_a) == bloom_a && wbloom == 0);
+   assert(hk_cs_pending_img_flush_overlaps(&f.cs, rbloom, 0));
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false, false,
+                                    rbloom, 0);
+   assert(f.cs.stats.flushes == 1);
+   assert(!f.cs.pending_image_write_flush);
+   assert(f.cs.pending_img_flush_bloom == 0);
+   assert(f.cs.pending_img_waw_flush_bloom == 0);
+   f.cmd.state.cs.descriptors.sets[0] = &set0;
+
+   /* Negative 1: barrier WITH compute write access (SHADER_WRITE,
+    * SHADER_STORAGE_WRITE, or MEMORY_WRITE) MUST arm pending_img_waw_flush_bloom
+    * and flush on the next writeonly dispatch to A. */
+   const VkAccessFlags2 waw_accesses[] = {
+      VK_ACCESS_2_SHADER_WRITE_BIT,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(waw_accesses); ++i) {
+      reset_open_cdm_weak(&f, false);
+      f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.sets[0] = &set0;
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+      f.cmd.state.cs.cdm_dirty_img_bloom = bloom_a;
+
+      VkMemoryBarrier2 waw_mb = dxvk_read_bar;
+      waw_mb.dstAccessMask |= waw_accesses[i];
+      const VkDependencyInfo dep_waw = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &waw_mb,
+      };
+      hk_CmdPipelineBarrier2(cb, &dep_waw);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_image_write_flush);
+      assert(f.cs.pending_img_flush_bloom == bloom_a);
+      assert(f.cs.pending_img_waw_flush_bloom == bloom_a);
+
+      hk_cs_compute_image_rw_blooms(&f.cmd, &wo_shader, NULL, true, true,
+                                    &rbloom, &wbloom);
+      assert(rbloom == 0 && wbloom == bloom_a);
+      assert(hk_cs_pending_img_flush_overlaps(&f.cs, rbloom, wbloom));
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                       rbloom, wbloom);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_image_write_flush);
+      assert(f.cs.pending_img_waw_flush_bloom == 0);
+   }
+
+   /* Negative 2: RMW / atomic / imageLoad dispatch (storage_images_write_only
+    * == false) MUST flush immediately even after a read-only barrier. */
+   reset_open_cdm_weak(&f, false);
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set0;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = bloom_a;
+   hk_CmdPipelineBarrier2(cb, &dep_dxvk_read);
+   assert(f.cs.stats.flushes == 0 && f.cs.pending_img_waw_flush_bloom == 0);
+
+   hk_cs_compute_image_rw_blooms(&f.cmd, &rmw_shader, NULL, true, true, &rbloom,
+                                 &wbloom);
+   assert((rbloom & bloom_a) == bloom_a && wbloom == bloom_a);
+   assert(hk_cs_pending_img_flush_overlaps(&f.cs, rbloom, wbloom));
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                    rbloom, wbloom);
+   assert(f.cs.stats.flushes == 1);
+
+   /* Negative 3a: untracked / unsafe storage image (write_bloom == UINT64_MAX)
+    * fails closed and flushes even with pending_img_waw_flush_bloom == 0. */
+   reset_open_cdm_weak(&f, false);
+   struct hk_descriptor_set set_unsafe = set0;
+   set_unsafe.cs_storage_img_unsafe = true;
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set_unsafe;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = bloom_a;
+   hk_CmdPipelineBarrier2(cb, &dep_dxvk_read);
+   assert(f.cs.stats.flushes == 0 && f.cs.pending_img_waw_flush_bloom == 0);
+   hk_cs_compute_image_rw_blooms(&f.cmd, &wo_shader, NULL, true, true, &rbloom,
+                                 &wbloom);
+   assert(rbloom == 0 && wbloom == UINT64_MAX);
+   assert(hk_cs_pending_img_flush_overlaps(&f.cs, rbloom, wbloom));
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                    rbloom, wbloom);
+   assert(f.cs.stats.flushes == 1);
+
+   /* Negative 3b: wide pending_img_flush_bloom (UINT64_MAX from earlier
+    * untracked write) fails closed even on tracked writeonly dispatch. */
+   reset_open_cdm_weak(&f, false);
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set0;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = UINT64_MAX;
+   hk_CmdPipelineBarrier2(cb, &dep_dxvk_read);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_img_flush_bloom == UINT64_MAX);
+   assert(f.cs.pending_img_waw_flush_bloom == 0);
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false, 0,
+                                    bloom_a);
+   assert(f.cs.stats.flushes == 1);
+
+   /* Negative 4: chained WAR -> WAW (SHADER_WRITE -> SHADER_READ followed by
+    * SHADER_READ -> SHADER_WRITE taking reads_only) MUST promote
+    * pending_img_waw_flush_bloom and flush on the next writeonly dispatch. */
+   reset_open_cdm_weak(&f, false);
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set0;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = bloom_a;
+   hk_CmdPipelineBarrier2(cb, &dep_dxvk_read);
+   assert(f.cs.stats.flushes == 0 && f.cs.pending_img_waw_flush_bloom == 0);
+
+   const VkMemoryBarrier2 war_to_waw_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+   };
+   const VkDependencyInfo dep_war_to_waw = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &war_to_waw_mb,
+   };
+   hk_CmdPipelineBarrier2(cb, &dep_war_to_waw);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_img_waw_flush_bloom == bloom_a);
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false, 0,
+                                    bloom_a);
+   assert(f.cs.stats.flushes == 1);
+
+   /* Negative 5: image layout transition on dirty image A MUST arm
+    * pending_img_waw_flush_bloom even without SHADER_WRITE in dstAccess. */
+   reset_open_cdm_weak(&f, false);
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set0;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = bloom_a;
+   VkImageMemoryBarrier2 layout_bar = make_img_bar(
+      &img_a, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+   const VkDependencyInfo dep_layout = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &layout_bar,
+   };
+   hk_CmdPipelineBarrier2(cb, &dep_layout);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_img_waw_flush_bloom == bloom_a);
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false, 0,
+                                    bloom_a);
+   assert(f.cs.stats.flushes == 1);
+
+   /* Negative 6: stream close MUST flush deferred pending_image_write_flush. */
+   reset_open_cdm_weak(&f, false);
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = bloom_a;
+   hk_CmdPipelineBarrier2(cb, &dep_dxvk_read);
+   assert(f.cs.stats.flushes == 0 && f.cs.pending_image_write_flush);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.stats.flushes == 1);
+   assert(!f.cs.pending_image_write_flush);
+   assert(f.cs.pending_img_flush_bloom == 0);
+   assert(f.cs.pending_img_waw_flush_bloom == 0);
+
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+   printf("PASS test_writeonly_storage_img_waw_barrier_elision\n");
+}
+
 int
 main(void)
 {
@@ -1045,6 +1373,7 @@ main(void)
    test_fix3b_3c_fs2cs_att_bloom_and_g15_indirect_exempt();
    test_fix4a_4b_fs2cs_cdm_barrier_deferral();
    test_hoist_cdm_before_vdm_rewrites_dep_ta();
+   test_writeonly_storage_img_waw_barrier_elision();
    printf("ALL hk_ta_flush_slayer tests PASSED\n");
    return 0;
 }

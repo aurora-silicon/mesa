@@ -4342,10 +4342,19 @@ struct hk_cs {
     * ANY image-reading or image-writing launch materializes this flush. */
    bool pending_image_write_flush;
    /* AGX3 CDM: bloom of dirty optimal images covered by pending_image_write_flush
-    * (0 when pending_image_write_flush is false; treated as UINT64_MAX if
-    * pending_image_write_flush is set manually with 0 bloom). Subsequent
-    * compute launches accessing only disjoint images keep the flush deferred. */
+    * for subsequent image reads (0 when pending_image_write_flush is false;
+    * treated as UINT64_MAX when pending_image_write_flush is set manually with
+    * both pending_img_flush_bloom and pending_img_waw_flush_bloom == 0).
+    * Subsequent compute launches accessing only disjoint images keep the flush
+    * deferred. */
    uint64_t pending_img_flush_bloom;
+   /* AGX3 CDM: subset of pending_img_flush_bloom for which an intervening
+    * barrier also established compute/RT storage-image WAW visibility
+    * (SHADER_WRITE / SHADER_STORAGE_WRITE / MEMORY_WRITE in dstAccessMask) or
+    * an image layout transition. Write-only storage-image launches only flush
+    * when their write_bloom overlaps pending_img_waw_flush_bloom (or when
+    * either bloom is wide/UINT64_MAX). */
+   uint64_t pending_img_waw_flush_bloom;
    /* AGX3 CDM: sticky deferred visibility obligation from a compute ->
     * strictly graphics-only barrier (dst_kinds has no compute, transfer, or
     * indirect/predicated compute stages). Kept out of the open stream while
@@ -5497,6 +5506,77 @@ struct hk_cs {
    struct util_dynarray dbias_scissor_sites;
 };
 
+static inline void
+hk_cs_clear_pending_img_flush(struct hk_cs *cs)
+{
+   cs->pending_image_write_flush = false;
+   cs->pending_img_flush_bloom = 0;
+   cs->pending_img_waw_flush_bloom = 0;
+}
+
+static inline void
+hk_cs_arm_pending_img_flush(struct hk_cs *cs, uint64_t read_bloom,
+                            uint64_t waw_bloom)
+{
+   if (cs->pending_image_write_flush &&
+       cs->pending_img_flush_bloom == 0 &&
+       cs->pending_img_waw_flush_bloom == 0) {
+      cs->pending_img_flush_bloom = UINT64_MAX;
+      cs->pending_img_waw_flush_bloom = UINT64_MAX;
+   }
+   cs->pending_image_write_flush = true;
+   cs->pending_img_flush_bloom |= read_bloom;
+   cs->pending_img_waw_flush_bloom |= waw_bloom;
+}
+
+static inline bool
+hk_cs_pending_img_flush_is_wide(const struct hk_cs *cs)
+{
+   if (!cs->pending_image_write_flush)
+      return false;
+   return (cs->pending_img_flush_bloom == 0 &&
+           cs->pending_img_waw_flush_bloom == 0) ||
+          cs->pending_img_flush_bloom == UINT64_MAX ||
+          cs->pending_img_waw_flush_bloom == UINT64_MAX;
+}
+
+static inline uint64_t
+hk_cs_pending_img_read_bloom(const struct hk_cs *cs)
+{
+   if (!cs->pending_image_write_flush)
+      return 0;
+   if (cs->pending_img_flush_bloom == 0 &&
+       cs->pending_img_waw_flush_bloom == 0)
+      return UINT64_MAX;
+   return cs->pending_img_flush_bloom;
+}
+
+static inline uint64_t
+hk_cs_pending_img_waw_bloom(const struct hk_cs *cs)
+{
+   if (!cs->pending_image_write_flush)
+      return 0;
+   if (cs->pending_img_flush_bloom == 0 &&
+       cs->pending_img_waw_flush_bloom == 0)
+      return UINT64_MAX;
+   return cs->pending_img_waw_flush_bloom;
+}
+
+static inline bool
+hk_cs_pending_img_flush_overlaps(const struct hk_cs *cs, uint64_t read_bloom,
+                                 uint64_t write_bloom)
+{
+   if (!cs->pending_image_write_flush)
+      return false;
+   if (read_bloom == 0 && write_bloom == 0)
+      return false;
+   if (read_bloom == UINT64_MAX || write_bloom == UINT64_MAX ||
+       hk_cs_pending_img_flush_is_wide(cs))
+      return true;
+   return ((cs->pending_img_flush_bloom & read_bloom) != 0) ||
+          ((cs->pending_img_waw_flush_bloom & write_bloom) != 0);
+}
+
 /* One vkCmdCopyQueryPoolResults of timestamp queries, with the table its
  * launch reads (libagx_copy_single_query()). Submission may drop a
  * timestamp-only command whose value another command's end timestamp already
@@ -6278,8 +6358,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
-      a->pending_image_write_flush = false;
-      a->pending_img_flush_bloom = 0;
+      hk_cs_clear_pending_img_flush(a);
       a->pending_gfx_visibility_flush = false;
       a->pending_gfx_vis_images_only = false;
       a->pending_gfx_visibility_alias = false;
@@ -6345,8 +6424,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
-      a->pending_image_write_flush = false;
-      a->pending_img_flush_bloom = 0;
+      hk_cs_clear_pending_img_flush(a);
       a->pending_gfx_visibility_flush = false;
       a->pending_gfx_vis_images_only = false;
       a->pending_gfx_visibility_alias = false;
@@ -8630,16 +8708,15 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
  * UAB compute image layouts, unsafe/aliasing images, or empty bloom when the
  * shader reports image accesses/writes. */
 static inline void
-hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
-                           const struct hk_shader *s,
-                           const struct hk_linked_shader *linked,
-                           bool writes_images, bool accesses_images,
-                           uint64_t *access_bloom_out,
-                           uint64_t *write_bloom_out)
+hk_cs_compute_image_rw_blooms(const struct hk_cmd_buffer *cmd,
+                              const struct hk_shader *s,
+                              const struct hk_linked_shader *linked,
+                              bool writes_images, bool accesses_images,
+                              uint64_t *read_bloom_out,
+                              uint64_t *write_bloom_out)
 {
-   (void)linked;
    if (!accesses_images && !writes_images) {
-      *access_bloom_out = 0;
+      *read_bloom_out = 0;
       *write_bloom_out = 0;
       return;
    }
@@ -8648,23 +8725,37 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
        desc->buffer_active != 0) {
-      *access_bloom_out = UINT64_MAX;
+      *read_bloom_out = accesses_images ? UINT64_MAX : 0;
       *write_bloom_out = writes_images ? UINT64_MAX : 0;
       return;
    }
 
+   const bool storage_wo = s->info.storage_images_write_only;
    const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   /* When storage_images_write_only is true, the shader performs zero
+    * storage-image data reads/atomics; any non-buffer image data reads come
+    * strictly from sampled textures in img_sampled_read_sets_mask. Do not test
+    * texture_state_count here because PBE descriptor promotion on pure
+    * writeonly storage-image shaders also uses texture state registers. */
+   const bool backend_reads_sampled =
+      s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+      s->b.info.uses_txf || (linked && linked->b.uses_txf);
    const uint32_t read_sets =
-      accesses_images
-         ? (s->info.img_read_sets_mask ? (uint32_t)s->info.img_read_sets_mask
-                                       : all_sets)
-         : 0;
+      !accesses_images
+         ? 0
+      : storage_wo
+         ? (s->info.img_sampled_read_sets_mask
+               ? (uint32_t)s->info.img_sampled_read_sets_mask
+               : (backend_reads_sampled ? all_sets : 0))
+         : (s->info.img_read_sets_mask
+               ? (uint32_t)s->info.img_read_sets_mask
+               : all_sets);
    const uint32_t write_sets =
       writes_images
          ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
                                         : all_sets)
          : 0;
-   uint64_t access_bloom = 0;
+   uint64_t read_bloom = 0;
    uint64_t write_bloom = 0;
    const struct hk_device *dev =
       hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
@@ -8673,7 +8764,7 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
    u_foreach_bit(idx, active_sets) {
       const uint32_t bit = BITFIELD_BIT(idx);
       const bool want_read =
-         (read_sets & bit) != 0 && access_bloom != UINT64_MAX;
+         (read_sets & bit) != 0 && read_bloom != UINT64_MAX;
       const bool want_write =
          (write_sets & bit) != 0 && write_bloom != UINT64_MAX;
       if (!want_read && !want_write)
@@ -8682,7 +8773,7 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
          const struct hk_push_descriptor_set *push = desc->push[idx];
          if (!push) {
             if (want_read)
-               access_bloom = UINT64_MAX;
+               read_bloom = UINT64_MAX;
             if (want_write)
                write_bloom = UINT64_MAX;
             continue;
@@ -8694,7 +8785,7 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
                    __atomic_load_n(&dev->image_va_alias_gen,
                                    __ATOMIC_ACQUIRE)) {
                if (want_read)
-                  access_bloom = UINT64_MAX;
+                  read_bloom = UINT64_MAX;
                if (want_write)
                   write_bloom = UINT64_MAX;
                continue;
@@ -8703,10 +8794,13 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
                                          alias_state - 1);
          }
          if (want_read) {
-            if (push->cs_img_unsafe)
-               access_bloom = UINT64_MAX;
+            const bool read_unsafe =
+               storage_wo ? push->cs_sampled_img_unsafe : push->cs_img_unsafe;
+            if (read_unsafe)
+               read_bloom = UINT64_MAX;
             else
-               access_bloom |= push->cs_img_bloom;
+               read_bloom |= storage_wo ? push->cs_sampled_img_bloom
+                                        : push->cs_img_bloom;
          }
          if (want_write) {
             if (push->cs_storage_img_unsafe)
@@ -8718,7 +8812,7 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
          const struct hk_descriptor_set *set = desc->sets[idx];
          if (!set || !set->layout || set->layout->has_uab_cs_images) {
             if (want_read)
-               access_bloom = UINT64_MAX;
+               read_bloom = UINT64_MAX;
             if (want_write)
                write_bloom = UINT64_MAX;
             continue;
@@ -8731,7 +8825,7 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
                    __atomic_load_n(&dev->image_va_alias_gen,
                                    __ATOMIC_ACQUIRE)) {
                if (want_read)
-                  access_bloom = UINT64_MAX;
+                  read_bloom = UINT64_MAX;
                if (want_write)
                   write_bloom = UINT64_MAX;
                continue;
@@ -8740,11 +8834,19 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
                                          alias_state - 1);
          }
          if (want_read) {
-            if (__atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
-               access_bloom = UINT64_MAX;
+            const bool read_unsafe =
+               storage_wo
+                  ? __atomic_load_n(&set->cs_sampled_img_unsafe,
+                                    __ATOMIC_RELAXED)
+                  : __atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED);
+            if (read_unsafe)
+               read_bloom = UINT64_MAX;
             else
-               access_bloom |=
-                  __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
+               read_bloom |=
+                  storage_wo
+                     ? __atomic_load_n(&set->cs_sampled_img_bloom,
+                                       __ATOMIC_RELAXED)
+                     : __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
          }
          if (want_write) {
             if (__atomic_load_n(&set->cs_storage_img_unsafe, __ATOMIC_RELAXED))
@@ -8758,12 +8860,25 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
 
    if (writes_images && write_bloom == 0)
       write_bloom = UINT64_MAX;
-   if (accesses_images && access_bloom == 0)
-      access_bloom = UINT64_MAX;
-   /* Include write_bloom in access_bloom so WAW on a dirty image flushes too. */
-   access_bloom |= write_bloom;
+   if (read_sets != 0 && read_bloom == 0)
+      read_bloom = UINT64_MAX;
 
-   *access_bloom_out = access_bloom;
+   *read_bloom_out = read_bloom;
+   *write_bloom_out = write_bloom;
+}
+
+static inline void
+hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
+                           const struct hk_shader *s,
+                           const struct hk_linked_shader *linked,
+                           bool writes_images, bool accesses_images,
+                           uint64_t *access_bloom_out,
+                           uint64_t *write_bloom_out)
+{
+   uint64_t read_bloom = 0, write_bloom = 0;
+   hk_cs_compute_image_rw_blooms(cmd, s, linked, writes_images, accesses_images,
+                                 &read_bloom, &write_bloom);
+   *access_bloom_out = read_bloom | write_bloom;
    *write_bloom_out = write_bloom;
 }
 
@@ -8971,7 +9086,7 @@ void hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd,
                                       struct hk_cs *cs, bool needs_flush,
                                       bool writes_images,
                                       bool writes_texel_buffers,
-                                      bool one_address, uint64_t access_bloom,
+                                      bool one_address, uint64_t read_bloom,
                                       uint64_t write_bloom);
 void hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                    bool needs_flush, bool writes_images,

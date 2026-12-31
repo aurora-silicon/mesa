@@ -908,8 +908,10 @@ hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
    }
 
    const uint64_t eff_pending_bloom =
-      open_cs->pending_img_flush_bloom ? open_cs->pending_img_flush_bloom
-                                       : UINT64_MAX;
+      hk_cs_pending_img_flush_is_wide(open_cs)
+         ? UINT64_MAX
+         : (hk_cs_pending_img_read_bloom(open_cs) |
+            hk_cs_pending_img_waw_bloom(open_cs));
    const uint64_t pass_access_bloom =
       read_bloom | (write_bloom ? write_bloom : UINT64_MAX);
    const bool pending_bloom_overlaps =
@@ -950,8 +952,7 @@ hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
       open_cs->pending_gfx_visibility_flush = false;
       open_cs->pending_gfx_vis_images_only = false;
       open_cs->pending_gfx_visibility_alias = false;
-      open_cs->pending_image_write_flush = false;
-      open_cs->pending_img_flush_bloom = 0;
+      hk_cs_clear_pending_img_flush(open_cs);
       return false;
    }
 

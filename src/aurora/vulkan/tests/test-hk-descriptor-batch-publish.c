@@ -5000,10 +5000,13 @@ test_cs_image_bloom_tracking(void)
       .pImageInfo = &img0_info,
    };
    hk_UpdateDescriptorSets(dev, 1, &w_frag, 0, NULL);
-   assert(set_a.cs_img_bloom == 0 && set_a.cs_storage_img_bloom == 0);
-   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+   assert(set_a.cs_img_bloom == 0 && set_a.cs_sampled_img_bloom == 0 &&
+          set_a.cs_storage_img_bloom == 0);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_sampled_img_unsafe &&
+          !set_a.cs_storage_img_unsafe);
 
-   /* 2. Compute sampled image sets cs_img_bloom only (not storage bloom). */
+   /* 2. Compute sampled image sets cs_img_bloom and cs_sampled_img_bloom only
+    *    (not storage bloom). */
    const VkWriteDescriptorSet w_cs_samp = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = hk_descriptor_set_to_handle(&set_a),
@@ -5014,10 +5017,13 @@ test_cs_image_bloom_tracking(void)
    };
    hk_UpdateDescriptorSets(dev, 1, &w_cs_samp, 0, NULL);
    assert(set_a.cs_img_bloom == bloom0);
+   assert(set_a.cs_sampled_img_bloom == bloom0);
    assert(set_a.cs_storage_img_bloom == 0);
-   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_sampled_img_unsafe &&
+          !set_a.cs_storage_img_unsafe);
 
-   /* 3. Compute storage image sets both cs_img_bloom and cs_storage_img_bloom. */
+   /* 3. Compute storage image sets cs_img_bloom and cs_storage_img_bloom
+    *    (leaving cs_sampled_img_bloom isolated to sampled textures). */
    const VkWriteDescriptorSet w_cs_stor = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = hk_descriptor_set_to_handle(&set_a),
@@ -5028,8 +5034,10 @@ test_cs_image_bloom_tracking(void)
    };
    hk_UpdateDescriptorSets(dev, 1, &w_cs_stor, 0, NULL);
    assert(set_a.cs_img_bloom == (bloom0 | bloom1));
+   assert(set_a.cs_sampled_img_bloom == bloom0);
    assert(set_a.cs_storage_img_bloom == bloom1);
-   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_sampled_img_unsafe &&
+          !set_a.cs_storage_img_unsafe);
 
    /* 4. hk_CopyDescriptorSets propagates blooms cleanly across compute bindings,
     *    and fails closed when copying from a non-compute or UAB source. */
@@ -5053,8 +5061,10 @@ test_cs_image_bloom_tracking(void)
    };
    hk_UpdateDescriptorSets(dev, 0, NULL, 2, copy_ok);
    assert(set_b.cs_img_bloom == (bloom0 | bloom1));
+   assert(set_b.cs_sampled_img_bloom == bloom0);
    assert(set_b.cs_storage_img_bloom == bloom1);
-   assert(!set_b.cs_img_unsafe && !set_b.cs_storage_img_unsafe);
+   assert(!set_b.cs_img_unsafe && !set_b.cs_sampled_img_unsafe &&
+          !set_b.cs_storage_img_unsafe);
 
    /* Copy from graphics-only binding to compute binding fails closed. */
    const VkCopyDescriptorSet copy_bad_stage = {
@@ -5066,7 +5076,7 @@ test_cs_image_bloom_tracking(void)
       .descriptorCount = 1,
    };
    hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy_bad_stage);
-   assert(set_b.cs_img_unsafe);
+   assert(set_b.cs_img_unsafe && set_b.cs_sampled_img_unsafe);
    assert(!set_b.cs_storage_img_unsafe);
 
    /* Copy from UAB layout to non-UAB storage binding fails closed on both. */
@@ -5118,7 +5128,8 @@ test_cs_image_bloom_tracking(void)
       .pTexelBufferView = &bv,
    };
    hk_UpdateDescriptorSets(dev, 1, &w_utb, 0, NULL);
-   assert(tb_set.cs_img_unsafe && !tb_set.cs_storage_img_unsafe);
+   assert(tb_set.cs_img_unsafe && !tb_set.cs_sampled_img_unsafe &&
+          !tb_set.cs_storage_img_unsafe);
 
    const VkWriteDescriptorSet w_stb = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
