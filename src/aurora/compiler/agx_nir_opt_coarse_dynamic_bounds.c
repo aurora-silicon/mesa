@@ -62,12 +62,25 @@
 #define COARSE_DYN_PREAMBLE_SLOTS       512u
 #define COARSE_DYN_MAX_ROUNDS           16u
 #define COARSE_DYN_MAX_VERSIONS         32u
-#define COARSE_DYN_MAX_TOTAL_CLONED     2048u
+#define COARSE_DYN_MAX_TOTAL_CLONED            2560u
 #define COARSE_DYN_MAX_DIV_LIVE_OUTS_UNI_LOOP  12u
 #define COARSE_DYN_MAX_DIV_LIVE_OUTS_UNI_FLAT  8u
 #define COARSE_DYN_MAX_DIV_LIVE_OUTS_DIV_LOOP  8u
 #define COARSE_DYN_MAX_UNI_LIVE_OUTS_LOOP      64u
 #define COARSE_DYN_MAX_UNI_LIVE_OUTS_FLAT      10u
+
+/* Whole-body coarse versioning thresholds: when a uniform in-loop coarse
+ * guard's tight span leaks many live-out scalars across the loop shading body
+ * (e.g. tiled-lighting / reflection loops unpacking 20..60 uniform light
+ * record fields), extending the guarded span across the consumer body
+ * collapses those live-outs down to only the loop-carried accumulators. */
+#define COARSE_DYN_WHOLE_BODY_UNI_THRESHOLD    12u
+#define COARSE_DYN_WHOLE_BODY_MIXED_UNI_MIN    8u
+#define COARSE_DYN_WHOLE_BODY_MIXED_TOTAL_MIN  16u
+#define COARSE_DYN_WHOLE_BODY_MAX_INS          1792u
+#define COARSE_DYN_WHOLE_BODY_MAX_TEX          8u
+#define COARSE_DYN_WHOLE_BODY_MAX_SIBLINGS     32u
+#define COARSE_DYN_WHOLE_BODY_TIGHT_UNI_CAP    128u
 
 #define COARSE_DYN_UNIFORM_LOOP_MAX_INS 384u
 #define COARSE_DYN_UNIFORM_FLAT_MAX_INS 256u
@@ -126,6 +139,7 @@ struct span_candidate {
    bool rep_needs_remat;
    bool cond_uniform;
    bool in_loop;
+   bool whole_body;
 
    nir_cf_node *parent_cf;
    nir_cf_node *first_node;
@@ -756,8 +770,8 @@ lift_to_parent(nir_cf_node *node, nir_cf_node *parent)
 
 static bool
 instr_safe_for_clone(nir_instr *instr, bool cond_uniform,
-                     nir_cf_node *span_parent, nir_cf_node *first_node,
-                     nir_cf_node *last_node)
+                     bool allow_whole_body_ops, nir_cf_node *span_parent,
+                     nir_cf_node *first_node, nir_cf_node *last_node)
 {
    switch (instr->type) {
    case nir_instr_type_alu:
@@ -789,12 +803,13 @@ instr_safe_for_clone(nir_instr *instr, bool cond_uniform,
    }
 
    case nir_instr_type_tex:
-      /* Never clone texture instructions into versioned fast/slow diamonds:
-       * duplicating samples bloats code size and live-across-tex register
-       * pressure, and under divergent guards would break implicit-LOD quad
-       * derivatives. Per-block fallback can still version buffer clusters on
-       * either side of a texture op. */
-      return false;
+      /* Never clone texture instructions into tight versioned fast/slow
+       * diamonds: duplicating samples bloats code size and live-across-tex
+       * register pressure, and under divergent guards would break
+       * implicit-LOD quad derivatives. Whole-body coarse versioning under a
+       * uniform guard may clone a bounded number of texture ops when doing so
+       * collapses loop-body live-out register pressure. */
+      return allow_whole_body_ops && cond_uniform;
 
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -844,9 +859,10 @@ instr_safe_for_clone(nir_instr *instr, bool cond_uniform,
          return cond_uniform;
 
       default:
-         if (!cond_uniform) {
-            /* Under a divergent guard, require pure read-only/reorderable
-             * intrinsics (no stores, atomics, or side-effecting ops). */
+         if (!cond_uniform || allow_whole_body_ops) {
+            /* Under a divergent guard or when extending into a whole-body
+             * consumer region, require pure read-only/reorderable intrinsics
+             * (no stores, atomics, or side-effecting ops). */
             if (!nir_intrinsic_can_reorder(intr))
                return false;
             if (nir_intrinsic_has_access(intr) &&
@@ -1027,7 +1043,8 @@ pull_start_back(nir_block *entry_block, nir_instr *first_check,
          nir_instr_as_alu(cur)->op == nir_op_usub_sat &&
          def_used_outside_span_tail(nir_instr_def(cur), cand, cur->index);
       if (shared_usub ||
-          !instr_safe_for_clone(cur, cond_uniform, entry_block->cf_node.parent,
+          !instr_safe_for_clone(cur, cond_uniform, false,
+                                entry_block->cf_node.parent,
                                 &entry_block->cf_node, &entry_block->cf_node)) {
          best = nir_instr_next(cur);
       }
@@ -1234,6 +1251,33 @@ span_contains_loop_cf(const nir_cf_node *node)
 }
 
 static bool
+span_contains_slow_if_cf(const nir_cf_node *node, const struct set *slow_ifs)
+{
+   if (!slow_ifs)
+      return false;
+   if (node->type == nir_cf_node_if) {
+      const nir_if *nif = nir_cf_node_as_if((nir_cf_node *)node);
+      if (_mesa_set_search(slow_ifs, nif))
+         return true;
+      foreach_list_typed(nir_cf_node, c, node, &nif->then_list) {
+         if (span_contains_slow_if_cf(c, slow_ifs))
+            return true;
+      }
+      foreach_list_typed(nir_cf_node, c, node, &nif->else_list) {
+         if (span_contains_slow_if_cf(c, slow_ifs))
+            return true;
+      }
+   } else if (node->type == nir_cf_node_loop) {
+      const nir_loop *loop = nir_cf_node_as_loop((nir_cf_node *)node);
+      foreach_list_typed(nir_cf_node, c, node, &loop->body) {
+         if (span_contains_slow_if_cf(c, slow_ifs))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 span_contains_non_implied_coarse_guard_cf(nir_cf_node *node, nir_scalar x,
                                           nir_scalar size_canon,
                                           uint32_t max_need_m1,
@@ -1365,6 +1409,408 @@ in_else_of_matching_guard(const nir_cf_node *node, nir_scalar x,
          return true;
    }
    return false;
+}
+
+static bool
+is_verified_coarse_guard_if(const nir_if *nif, const struct preamble_map *pmap,
+                            const struct set *slow_ifs)
+{
+   if (slow_ifs && _mesa_set_search(slow_ifs, nif))
+      return true;
+   if (exec_list_is_empty(&nif->else_list) ||
+       nif->condition.ssa->num_components != 1)
+      return false;
+
+   nir_scalar cond =
+      peel_preamble_bool_cond(nir_get_scalar(nif->condition.ssa, 0), pmap);
+   if (!nir_scalar_is_alu(cond))
+      return false;
+   nir_op op = nir_scalar_alu_op(cond);
+   if (op != nir_op_ult && op != nir_op_uge && op != nir_op_iand)
+      return false;
+
+   foreach_list_typed(nir_cf_node, n, node, &nif->else_list) {
+      nir_foreach_block_in_cf_node(blk, n) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            struct dyn_check chk;
+            if (match_check_alu(nir_instr_as_alu(instr), pmap, &chk) &&
+                guard_cond_matches_size(nir_get_scalar(nif->condition.ssa, 0),
+                                        chk.x, chk.size_canon, pmap, 0))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+measure_span_live_outs(const struct span_candidate *cand,
+                       unsigned *div_live_outs_out,
+                       unsigned *uni_live_outs_out)
+{
+   nir_block *exit_block = cand->merge_block
+                              ? cand->merge_block
+                              : nir_cf_node_as_block(cand->last_node);
+   unsigned div_lo = 0;
+   unsigned uni_lo = 0;
+
+   for (nir_cf_node *cur = cand->first_node;; cur = nir_cf_node_next(cur)) {
+      nir_foreach_block_in_cf_node(blk, cur) {
+         nir_foreach_instr(instr, blk) {
+            if (!instr_in_span(instr, cand))
+               continue;
+
+            nir_def *def = nir_instr_def(instr);
+            if (!def || instr->type == nir_instr_type_load_const ||
+                instr->type == nir_instr_type_undef ||
+                is_general_load_preamble(def))
+               continue;
+
+            bool is_live_out = false;
+            nir_foreach_use_including_if(src, def) {
+               if (src_outside_span(src, cand)) {
+                  is_live_out = true;
+                  break;
+               }
+            }
+            if (!is_live_out)
+               continue;
+
+            /* Never leak 64-bit address/pointer phis across a coarse bounds
+             * guard. */
+            if (def->bit_size == 64 && instr->type == nir_instr_type_alu &&
+                (nir_instr_as_alu(instr)->op == nir_op_pack_64_2x32_split ||
+                 nir_instr_as_alu(instr)->op == nir_op_bcsel))
+               return false;
+
+            unsigned weight =
+               DIV_ROUND_UP(def->bit_size, 32u) * def->num_components;
+            if (!cand->cond_uniform ||
+                nir_def_is_divergent_at_use_block(def, exit_block)) {
+               div_lo += weight;
+            } else {
+               uni_lo += weight;
+            }
+         }
+      }
+      if (cur == cand->last_node)
+         break;
+   }
+
+   if (cand->merge_block) {
+      nir_foreach_phi(phi, cand->merge_block) {
+         nir_foreach_use_including_if(src, &phi->def) {
+            if (src_outside_span(src, cand)) {
+               unsigned weight =
+                  DIV_ROUND_UP(phi->def.bit_size, 32u) *
+                  phi->def.num_components;
+               if (phi->def.divergent || !cand->cond_uniform)
+                  div_lo += weight;
+               else
+                  uni_lo += weight;
+               break;
+            }
+         }
+      }
+   }
+
+   *div_live_outs_out = div_lo;
+   *uni_live_outs_out = uni_lo;
+   return true;
+}
+
+struct dep_check_state {
+   const struct span_candidate *prefix;
+   const struct set *dep_defs;
+   bool depends;
+};
+
+static bool
+check_src_depends_cb(nir_src *src, void *state_ptr)
+{
+   struct dep_check_state *st = state_ptr;
+   nir_def *def = src->ssa;
+   nir_instr *di = nir_def_instr(def);
+   if (di->type == nir_instr_type_load_const ||
+       di->type == nir_instr_type_undef || is_general_load_preamble(def))
+      return true;
+   if (instr_in_span(di, st->prefix) || _mesa_set_search(st->dep_defs, def)) {
+      st->depends = true;
+      return false;
+   }
+   return true;
+}
+
+static bool
+instr_depends_on_span_prefix(nir_instr *instr,
+                             const struct span_candidate *prefix,
+                             const struct set *dep_defs)
+{
+   struct dep_check_state st = {
+      .prefix = prefix,
+      .dep_defs = dep_defs,
+      .depends = false,
+   };
+   nir_foreach_src(instr, check_src_depends_cb, &st);
+   return st.depends;
+}
+
+struct whole_body_best {
+   bool found;
+   nir_cf_node *last_node;
+   nir_instr *end_instr;
+   nir_block *merge_block;
+   unsigned span_instrs;
+   unsigned div_live_outs;
+   unsigned uni_live_outs;
+};
+
+static void
+eval_whole_body_cut(const struct span_candidate *base,
+                    nir_cf_node *cand_last_node, nir_instr *cand_end_instr,
+                    nir_block *cand_merge_block, unsigned cand_span_instrs,
+                    unsigned orig_div_lo, unsigned orig_uni_lo,
+                    unsigned max_div_live_outs, struct whole_body_best *best)
+{
+   struct span_candidate probe = *base;
+   probe.last_node = cand_last_node;
+   probe.end_instr = cand_end_instr;
+   probe.merge_block = cand_merge_block;
+
+   unsigned ext_div_lo = 0, ext_uni_lo = 0;
+   if (!measure_span_live_outs(&probe, &ext_div_lo, &ext_uni_lo))
+      return;
+
+   const unsigned orig_tot_lo = orig_div_lo + orig_uni_lo;
+   const unsigned ext_tot_lo = ext_div_lo + ext_uni_lo;
+
+   if (ext_div_lo > max_div_live_outs ||
+       ext_uni_lo > COARSE_DYN_WHOLE_BODY_UNI_THRESHOLD)
+      return;
+   if (ext_tot_lo * 2u > orig_tot_lo || orig_tot_lo < ext_tot_lo + 10u)
+      return;
+   if (orig_div_lo <= max_div_live_outs && ext_uni_lo + 8u > orig_uni_lo)
+      return;
+
+   if (!best->found ||
+       ext_tot_lo < best->div_live_outs + best->uni_live_outs ||
+       (ext_tot_lo == best->div_live_outs + best->uni_live_outs &&
+        (ext_uni_lo < best->uni_live_outs ||
+         (ext_uni_lo == best->uni_live_outs &&
+          cand_span_instrs < best->span_instrs)))) {
+      best->found = true;
+      best->last_node = cand_last_node;
+      best->end_instr = cand_end_instr;
+      best->merge_block = cand_merge_block;
+      best->span_instrs = cand_span_instrs;
+      best->div_live_outs = ext_div_lo;
+      best->uni_live_outs = ext_uni_lo;
+   }
+}
+
+/* When a uniform in-loop coarse guard's tight span leaks many uniform or mixed
+ * live-outs across the loop shading body (e.g. tiled lighting loops unpacking
+ * 20..60 light-record fields before an attenuation branch and accumulation),
+ * extend `cand->last_node` across the pure/read-only consumer body so
+ * live-outs collapse down to only the loop-carried accumulators. */
+static bool
+try_extend_whole_body_span(struct span_candidate *cand,
+                           const struct set *slow_ifs,
+                           unsigned orig_span_instrs, unsigned orig_div_lo,
+                           unsigned orig_uni_lo, unsigned max_div_live_outs,
+                           void *mem_ctx, unsigned *span_instrs_out,
+                           unsigned *div_lo_out, unsigned *uni_lo_out)
+{
+   assert(cand->cond_uniform && cand->in_loop);
+
+   unsigned ext_span_instrs = orig_span_instrs;
+   unsigned ext_tex_ops = 0;
+   struct whole_body_best best = {0};
+
+   /* First, if the tight span ended mid-block, validate and scan the tail of
+    * that block (which enters the span if we extend further or cut later in
+    * the same block). */
+   bool can_continue = true;
+   if (cand->last_node->type == nir_cf_node_block) {
+      struct span_candidate prefix = *cand;
+      struct set *dep_defs = _mesa_pointer_set_create(mem_ctx);
+      nir_instr *last_dep_instr = NULL;
+      unsigned last_dep_span_instrs = ext_span_instrs;
+
+      for (nir_instr *instr = nir_instr_next(cand->end_instr); instr;
+           instr = nir_instr_next(instr)) {
+         if (!instr_safe_for_clone(instr, true, true, cand->parent_cf,
+                                   cand->first_node, cand->last_node)) {
+            can_continue = false;
+            break;
+         }
+         if (instr->type == nir_instr_type_tex &&
+             ++ext_tex_ops > COARSE_DYN_WHOLE_BODY_MAX_TEX) {
+            can_continue = false;
+            break;
+         }
+         if (instr->type != nir_instr_type_load_const &&
+             instr->type != nir_instr_type_undef) {
+            if (++ext_span_instrs > COARSE_DYN_WHOLE_BODY_MAX_INS) {
+               can_continue = false;
+               break;
+            }
+         }
+         if (instr_depends_on_span_prefix(instr, &prefix, dep_defs)) {
+            last_dep_instr = instr;
+            last_dep_span_instrs = ext_span_instrs;
+            nir_def *d = nir_instr_def(instr);
+            if (d)
+               _mesa_set_add(dep_defs, d);
+         }
+      }
+
+      if (last_dep_instr) {
+         eval_whole_body_cut(cand, cand->last_node, last_dep_instr, NULL,
+                             last_dep_span_instrs, orig_div_lo, orig_uni_lo,
+                             max_div_live_outs, &best);
+      }
+   } else if (cand->merge_block) {
+      nir_foreach_phi(phi, cand->merge_block) {
+         if (++ext_span_instrs > COARSE_DYN_WHOLE_BODY_MAX_INS) {
+            can_continue = false;
+            break;
+         }
+      }
+   }
+
+   /* Walk subsequent sibling CF nodes in `cand->parent_cf`'s CF list. */
+   unsigned siblings_visited = 0;
+   for (nir_cf_node *cur =
+           can_continue ? nir_cf_node_next(cand->last_node) : NULL;
+        cur && siblings_visited < COARSE_DYN_WHOLE_BODY_MAX_SIBLINGS;
+        cur = nir_cf_node_next(cur), siblings_visited++) {
+      if (cur->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(cur);
+         if (nir_block_is_unreachable(blk))
+            break;
+
+         nir_cf_node *prev = nir_cf_node_prev(cur);
+         if (!prev || prev->type == nir_cf_node_block)
+            break;
+
+         struct span_candidate prefix = *cand;
+         prefix.last_node = prev;
+         prefix.end_instr = NULL;
+         prefix.merge_block = blk;
+
+         struct set *dep_defs = _mesa_pointer_set_create(mem_ctx);
+         nir_instr *last_dep_instr = NULL;
+         unsigned last_dep_span_instrs = ext_span_instrs;
+         bool blk_safe = true;
+
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_phi)
+               continue;
+            if (!instr_safe_for_clone(instr, true, true, cand->parent_cf,
+                                      cand->first_node, cur)) {
+               blk_safe = false;
+               break;
+            }
+            if (instr->type == nir_instr_type_tex &&
+                ++ext_tex_ops > COARSE_DYN_WHOLE_BODY_MAX_TEX) {
+               blk_safe = false;
+               break;
+            }
+            if (instr->type != nir_instr_type_load_const &&
+                instr->type != nir_instr_type_undef) {
+               if (++ext_span_instrs > COARSE_DYN_WHOLE_BODY_MAX_INS) {
+                  blk_safe = false;
+                  break;
+               }
+            }
+            if (instr_depends_on_span_prefix(instr, &prefix, dep_defs)) {
+               last_dep_instr = instr;
+               last_dep_span_instrs = ext_span_instrs;
+               nir_def *d = nir_instr_def(instr);
+               if (d)
+                  _mesa_set_add(dep_defs, d);
+            }
+         }
+
+         if (last_dep_instr) {
+            eval_whole_body_cut(cand, cur, last_dep_instr, NULL,
+                                last_dep_span_instrs, orig_div_lo, orig_uni_lo,
+                                max_div_live_outs, &best);
+         }
+         if (!blk_safe)
+            break;
+      } else if (cur->type == nir_cf_node_if ||
+                 cur->type == nir_cf_node_loop) {
+         /* Never wrap a second coarse-dynamic-bounds guard around an already
+          * emitted coarse guard (prevents 2x -> 4x blowup). */
+         if (span_contains_slow_if_cf(cur, slow_ifs))
+            break;
+
+         nir_cf_node *next = nir_cf_node_next(cur);
+         if (!next || next->type != nir_cf_node_block)
+            break;
+         nir_block *next_blk = nir_cf_node_as_block(next);
+         if (nir_block_is_unreachable(next_blk))
+            break;
+
+         bool cf_safe = true;
+         nir_foreach_block_in_cf_node(blk, cur) {
+            nir_foreach_instr(instr, blk) {
+               if (!instr_safe_for_clone(instr, true, true, cand->parent_cf,
+                                         cand->first_node, cur)) {
+                  cf_safe = false;
+                  break;
+               }
+               if (instr->type == nir_instr_type_tex &&
+                   ++ext_tex_ops > COARSE_DYN_WHOLE_BODY_MAX_TEX) {
+                  cf_safe = false;
+                  break;
+               }
+               if (instr->type != nir_instr_type_load_const &&
+                   instr->type != nir_instr_type_undef) {
+                  if (++ext_span_instrs > COARSE_DYN_WHOLE_BODY_MAX_INS) {
+                     cf_safe = false;
+                     break;
+                  }
+               }
+            }
+            if (!cf_safe)
+               break;
+         }
+         if (!cf_safe)
+            break;
+
+         nir_foreach_phi(phi, next_blk) {
+            if (++ext_span_instrs > COARSE_DYN_WHOLE_BODY_MAX_INS) {
+               cf_safe = false;
+               break;
+            }
+         }
+         if (!cf_safe)
+            break;
+
+         eval_whole_body_cut(cand, cur, NULL, next_blk, ext_span_instrs,
+                             orig_div_lo, orig_uni_lo, max_div_live_outs,
+                             &best);
+      } else {
+         break;
+      }
+   }
+
+   if (!best.found)
+      return false;
+
+   cand->last_node = best.last_node;
+   cand->end_instr = best.end_instr;
+   cand->merge_block = best.merge_block;
+   cand->whole_body = true;
+   *span_instrs_out = best.span_instrs;
+   *div_lo_out = best.div_live_outs;
+   *uni_lo_out = best.uni_live_outs;
+   return true;
 }
 
 static bool
@@ -1668,6 +2114,11 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
    const unsigned max_uni_live_outs =
       in_loop ? COARSE_DYN_MAX_UNI_LIVE_OUTS_LOOP
               : COARSE_DYN_MAX_UNI_LIVE_OUTS_FLAT;
+   const unsigned tight_div_cap =
+      (cond_uniform && in_loop) ? 32u : max_div_live_outs;
+   const unsigned tight_uni_cap =
+      (cond_uniform && in_loop) ? COARSE_DYN_WHOLE_BODY_TIGHT_UNI_CAP
+                                : max_uni_live_outs;
 
    nir_block *exit_block =
       merge_block ? merge_block : nir_cf_node_as_block(last_node);
@@ -1682,7 +2133,7 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
             if (!instr_in_span(instr, out))
                continue;
 
-            if (!instr_safe_for_clone(instr, cond_uniform, parent_cf,
+            if (!instr_safe_for_clone(instr, cond_uniform, false, parent_cf,
                                       first_node, last_node))
                return false;
 
@@ -1723,11 +2174,11 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
                   if (!cond_uniform ||
                       nir_def_is_divergent_at_use_block(def, exit_block)) {
                      div_live_outs += weight;
-                     if (div_live_outs > max_div_live_outs)
+                     if (div_live_outs > tight_div_cap)
                         return false;
                   } else {
                      uni_live_outs += weight;
-                     if (uni_live_outs > max_uni_live_outs)
+                     if (uni_live_outs > tight_uni_cap)
                         return false;
                   }
                }
@@ -1807,11 +2258,11 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
                   phi->def.num_components;
                if (phi->def.divergent || !cond_uniform) {
                   div_live_outs += weight;
-                  if (div_live_outs > max_div_live_outs)
+                  if (div_live_outs > tight_div_cap)
                      return false;
                } else {
                   uni_live_outs += weight;
-                  if (uni_live_outs > max_uni_live_outs)
+                  if (uni_live_outs > tight_uni_cap)
                      return false;
                }
                break;
@@ -1907,6 +2358,22 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
    if (saved_ops < min_saved || saved_ops * density_div < span_instrs)
       return false;
 
+   const bool want_whole_body =
+      cond_uniform && in_loop &&
+      (uni_live_outs > COARSE_DYN_WHOLE_BODY_UNI_THRESHOLD ||
+       div_live_outs > max_div_live_outs ||
+       (uni_live_outs >= COARSE_DYN_WHOLE_BODY_MIXED_UNI_MIN &&
+        uni_live_outs + div_live_outs >=
+           COARSE_DYN_WHOLE_BODY_MIXED_TOTAL_MIN));
+   if (want_whole_body) {
+      try_extend_whole_body_span(out, slow_ifs, span_instrs, div_live_outs,
+                                 uni_live_outs, max_div_live_outs, mem_ctx,
+                                 &span_instrs, &div_live_outs, &uni_live_outs);
+   }
+
+   if (div_live_outs > max_div_live_outs || uni_live_outs > max_uni_live_outs)
+      return false;
+
    out->span_instrs = span_instrs;
    out->saved_ops = saved_ops;
    out->live_outs = div_live_outs + uni_live_outs;
@@ -1916,11 +2383,11 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
    for (nir_cf_node *cur = first_node;; cur = nir_cf_node_next(cur)) {
       nir_foreach_block_in_cf_node(blk, cur)
          util_dynarray_append(&out->touched_blocks, blk);
-      if (cur == last_node)
+      if (cur == out->last_node)
          break;
    }
-   if (merge_block)
-      util_dynarray_append(&out->touched_blocks, merge_block);
+   if (out->merge_block)
+      util_dynarray_append(&out->touched_blocks, out->merge_block);
    if (first_node->type != nir_cf_node_block)
       util_dynarray_append(&out->touched_blocks, entry_block);
    if (has_x)
@@ -1986,7 +2453,7 @@ collect_checks_cf_list(struct exec_list *cf_list, const struct preamble_map *pma
          }
          collect_checks_cf_list(&nif->then_list, pmap, slow_ifs, group_set,
                                 group_order, mem_ctx);
-         if (!_mesa_set_search(slow_ifs, nif)) {
+         if (!is_verified_coarse_guard_if(nif, pmap, slow_ifs)) {
             collect_checks_cf_list(&nif->else_list, pmap, slow_ifs, group_set,
                                    group_order, mem_ctx);
          }
@@ -2008,6 +2475,15 @@ static int
 candidate_cmp(const void *pa, const void *pb)
 {
    const struct span_candidate *a = pa, *b = pb;
+   /* Apply whole-body spans before tight spans, and outermost (larger)
+    * whole-body spans before inner ones so an enclosing guard versions the
+    * whole loop body first and any inner guard runs only in its fast arm in
+    * the next round (never re-versioning the cold slow arm). */
+   if (a->whole_body != b->whole_body)
+      return a->whole_body ? -1 : 1;
+   if (a->whole_body && a->span_instrs != b->span_instrs)
+      return a->span_instrs > b->span_instrs ? -1 : 1;
+
    /* Prefer in-loop uniform candidates and higher saved_ops. */
    unsigned sa = a->saved_ops * (a->in_loop ? 4u : 1u) * (a->cond_uniform ? 2u : 1u);
    unsigned sb = b->saved_ops * (b->in_loop ? 4u : 1u) * (b->cond_uniform ? 2u : 1u);
