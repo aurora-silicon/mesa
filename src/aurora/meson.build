@@ -956,6 +956,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A read that waits for a query loses the device only if no unfinished work is
+  # left, however long that work takes.
+  # The shim's g18g rejects every submission.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-query-timeout',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_query_timeout_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A parked submission that needs a decompression pass is submitted from
   # vkSignalSemaphore without waiting for itself.
   foreach chip : ['g15g', 'g16g', 'g17p']

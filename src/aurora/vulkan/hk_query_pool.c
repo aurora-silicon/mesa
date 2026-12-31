@@ -2305,6 +2305,8 @@ hk_query_is_available(struct hk_device *dev, struct hk_query_pool *pool,
    }
 }
 
+/* A read that waits for a query gives up after this long without any
+ * unfinished work that could still write it. */
 #define HK_QUERY_TIMEOUT 2000000000ull
 
 /* Change the latest submission of a query. Readers must not pair the queue of
@@ -3924,17 +3926,23 @@ hk_queues_idle(struct hk_device *dev)
  * lose the device (vkGetQueryPoolResults, VK_QUERY_RESULT_WAIT_BIT); losing
  * it here would turn the survivable victim into a device loss. So once
  * every queue is idle with the device intact, report the query unavailable
- * instead of waiting for the timeout. */
+ * instead of waiting for the timeout.
+ *
+ * Work may take longer than the timeout, or wait that long for a semaphore, so
+ * the timeout only runs while hk_queues_idle(). That also counts timestamps
+ * which the host still has to write after the GPU has finished. If work never
+ * ends because the GPU hangs, the device status ends the wait. */
 static VkResult
 hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
                             uint32_t query, bool *never)
 {
    const uint64_t start_ns = os_time_get_nano();
-   const uint64_t abs_timeout_ns = os_time_get_absolute_timeout(HK_QUERY_TIMEOUT);
-   const uint64_t spin_deadline_ns = MIN2(start_ns + 20000ull, abs_timeout_ns);
+   const uint64_t spin_deadline_ns = start_ns + 20000ull;
+   uint64_t abs_timeout_ns = start_ns + HK_QUERY_TIMEOUT;
    const bool victims = agx_chip_hal300_path(dev->dev.chip);
+   const uint64_t idle_check_ns = victims ? 500000 : 100000000;
    uint64_t sleep_ns = 10000; /* 10 us initial backoff, capped at 250 us */
-   uint64_t next_idle_check_ns = 0;
+   uint64_t next_idle_check_ns = victims ? 0 : start_ns + idle_check_ns;
 
    *never = false;
 
@@ -3968,13 +3976,13 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
          return status;
 
       const uint64_t now_ns = os_time_get_nano();
-      if (now_ns >= abs_timeout_ns)
-         break;
 
-      /* Rate-limit M5 recovery-victim idle probes so waiting does not hammer
+      /* Rate-limit the idle probes so waiting does not hammer
        * vk_queue->submit.mutex and drmSyncobjQuery in a tight loop. */
-      if (victims && now_ns >= next_idle_check_ns) {
-         if (hk_queues_idle(dev)) {
+      if (now_ns >= next_idle_check_ns || now_ns >= abs_timeout_ns) {
+         if (!hk_queues_idle(dev)) {
+            abs_timeout_ns = now_ns + HK_QUERY_TIMEOUT;
+         } else if (victims) {
             /* The last producer may have retired after the check above. */
             if (hk_query_is_available(dev, pool, query))
                return VK_SUCCESS;
@@ -3988,8 +3996,10 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
             *never = true;
             return VK_SUCCESS;
          }
-         next_idle_check_ns = now_ns + 500000; /* 500 us */
+         next_idle_check_ns = now_ns + idle_check_ns;
       }
+      if (now_ns >= abs_timeout_ns)
+         break;
 
       const uint64_t rem_ns = abs_timeout_ns - now_ns;
       const uint64_t delay_ns = MIN2(sleep_ns, rem_ns);
