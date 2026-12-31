@@ -3460,7 +3460,7 @@ agx_epilog_tile_partitions(const struct agx_fs_epilog_key *epilog,
 }
 
 /* Keep a fragment main's NIR and backend key as its backend compile takes
- * them, for agx_compile_inline_blend_fs(). Without memory the main simply
+ * them, for agx_compile_inline_blend_part(). Without memory the main simply
  * keeps blending in its split epilog. */
 static void
 agx_keep_inline_blend_nir(struct agx_compiled_shader *compiled,
@@ -3483,7 +3483,7 @@ agx_keep_inline_blend_nir(struct agx_compiled_shader *compiled,
 /* The M5 (AGX3C/HAL300) inline blend contract, as Borealis's
  * (hk_uniform_colour(), hk_uniform_blend_part()): a fragment main with no
  * resources, memory side effects, discards or depth/stencil/sample-mask
- * exports. agx_compile_inline_blend_fs() additionally requires its colour
+ * exports. agx_compile_inline_blend_part() additionally requires its colour
  * exports to be uniform, so the blend's source terms move to the program's
  * constant program and run once per draw instead of once per pixel. */
 static bool
@@ -3709,7 +3709,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
    }
 
    /* A native AGX3 fragment main that a colour epilog follows may later be
-    * compiled together with it (agx_compile_inline_blend_fs()), so keep it as
+    * compiled together with it (agx_compile_inline_blend_part()), so keep it as
     * the backend takes it. On M5 only an untextured main without side effects
     * can qualify (agx_m5_uniform_blend_main()). A main that runs per sample or
     * reads the tile itself always keeps its split epilog. */
@@ -7426,37 +7426,96 @@ out:
    return ok;
 }
 
-/* The program that blends inline, from the disk cache or a new one, or NULL. */
-static struct agx_compiled_shader *
-agx_compile_inline_blend_fs(struct agx_context *ctx,
-                            const struct agx_fast_link_key *key,
-                            uint16_t *blend_constant_base)
+struct agx_inline_blend_job {
+   struct util_queue_fence ready;
+   struct agx_screen *screen;
+   const struct agx_compiled_shader *main;
+   struct agx_fs_epilog_key epilog;
+
+   /* What came of it, once ready is signalled */
+   struct agx_shader_part part;
+};
+
+static void
+agx_inline_blend_job_run(void *data, UNUSED void *gdata,
+                         UNUSED int thread_index)
+{
+   struct agx_inline_blend_job *job = data;
+
+   agx_compile_inline_blend_part(&job->screen->dev, job->main, &job->epilog,
+                                 &job->part);
+   agx_disk_cache_store_inline_blend(job->screen->disk_cache, job->main,
+                                     &job->epilog, &job->part);
+}
+
+/* Ends a compile that nobody waits for any more, before its main goes. */
+static void
+agx_inline_blend_job_free(struct agx_inline_blend_job *job)
+{
+   util_queue_drop_job(&job->screen->inline_blend_queue, &job->ready);
+   util_queue_fence_destroy(&job->ready);
+   free(job->part.binary);
+   FREE(job);
+}
+
+/* The program that blends inline, from the disk cache or a new one, in *part,
+ * empty if there is none. If it has to be compiled, that happens on another
+ * thread where possible: then the job is returned, and the split link draws
+ * until it is done. */
+static struct agx_inline_blend_job *
+agx_get_inline_blend_part(struct agx_context *ctx,
+                          const struct agx_fast_link_key *key,
+                          struct agx_shader_part *part)
 {
    struct agx_screen *screen = agx_screen(ctx->base.screen);
-   struct agx_device *dev = &screen->dev;
    const struct agx_compiled_shader *main = key->main;
    const struct agx_fs_epilog_key *ekey = &key->epilog.fs;
 
-   if (!agx_may_blend_inline(dev, main, ekey, key->nr_samples_shaded))
+   memset(part, 0, sizeof(*part));
+   if (!agx_may_blend_inline(&screen->dev, main, ekey, key->nr_samples_shaded))
       return NULL;
 
    struct disk_cache *cache = screen->disk_cache;
-   struct agx_shader_part part;
-   if (!agx_disk_cache_retrieve_inline_blend(cache, main, ekey, &part)) {
-      agx_compile_inline_blend_part(dev, main, ekey, &part);
-      agx_disk_cache_store_inline_blend(cache, main, ekey, &part);
+   if (agx_disk_cache_retrieve_inline_blend(cache, main, ekey, part))
+      return NULL;
+
+   if (util_queue_is_initialized(&screen->inline_blend_queue) &&
+       !agx_shader_compile_sync(screen, &ctx->base, false)) {
+      struct agx_inline_blend_job *job = CALLOC_STRUCT(agx_inline_blend_job);
+      if (job) {
+         util_queue_fence_init(&job->ready);
+         job->screen = screen;
+         job->main = main;
+         job->epilog = *ekey;
+         util_queue_add_job(&screen->inline_blend_queue, job, &job->ready,
+                            agx_inline_blend_job_run, NULL, 0);
+         return job;
+      }
    }
 
-   if (!part.info.binary_size)
+   agx_compile_inline_blend_part(&screen->dev, main, ekey, part);
+   agx_disk_cache_store_inline_blend(cache, main, ekey, part);
+   return NULL;
+}
+
+/* Make a program of the part, which it takes, or return NULL. */
+static struct agx_compiled_shader *
+agx_create_inline_blend_fs(struct agx_device *dev,
+                           const struct agx_compiled_shader *main,
+                           const struct agx_fs_epilog_key *ekey,
+                           struct agx_shader_part *part,
+                           uint16_t *blend_constant_base)
+{
+   if (!part->info.binary_size)
       return NULL;
 
    struct agx_compiled_shader *fs = CALLOC_STRUCT(agx_compiled_shader);
    if (!fs) {
-      free(part.binary);
+      free(part->binary);
       return NULL;
    }
 
-   fs->b = part;
+   fs->b = *part;
    fs->so = main->so;
    fs->stage = main->stage;
    fs->g17p_texture_resources = main->g17p_texture_resources;
@@ -7497,26 +7556,13 @@ fail:
    return NULL;
 }
 
+/* Link a program from its parts, with the part that blends inline if there is
+ * one (which this takes). */
 static struct agx_linked_shader *
-asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
-                struct agx_fast_link_key *key)
+agx_link_program(struct agx_context *ctx, struct agx_uncompiled_shader *so,
+                 struct agx_fast_link_key *key,
+                 struct agx_shader_part *inline_blend)
 {
-   /* Try the cache */
-   struct hash_entry *ent = _mesa_hash_table_search(so->linked_shaders, key);
-   if (ent)
-      return ent->data;
-
-   /* Never link on top of a refused main program: agx_fast_link() would
-    * happily concatenate an empty binary and produce a linked shader that
-    * runs no API code at all. Refusing here keeps ctx->linked.* NULL, which
-    * the draw path already treats as "this draw cannot be issued".
-    */
-   if (key->main && key->main->upload_failed && !p_atomic_read(&key->main->bo))
-      agx_upload_compiled_shader(agx_device(ctx->base.screen), key->main);
-
-   if (!agx_program_usable(key->main))
-      return NULL;
-
    struct agx_compiled_shader *prolog = NULL, *epilog = NULL;
    struct agx_compiled_shader *inline_fs = NULL;
    uint16_t blend_constant_base = key->epilog.fs.blend_constant_base;
@@ -7532,7 +7578,10 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
 
       /* Blend inline where the main and the epilog admit it, else link the
        * split epilog. */
-      inline_fs = agx_compile_inline_blend_fs(ctx, key, &blend_constant_base);
+      inline_fs = agx_create_inline_blend_fs(agx_device(ctx->base.screen),
+                                             key->main, &key->epilog.fs,
+                                             inline_blend,
+                                             &blend_constant_base);
 
       /* A multisampled G17G epilog stores through the coverage register as
        * G17P's does: Apple's 4x fragment reads SR39 and names it in LSTCOL
@@ -7620,6 +7669,77 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
             launched->agx3_preamble_staging_halfs * 2u;
       }
    }
+
+   return linked;
+}
+
+/* If the program that blends inline is ready, link it and let it take over. */
+static struct agx_linked_shader *
+agx_take_inline_blend(struct agx_context *ctx, struct agx_uncompiled_shader *so,
+                      struct agx_fast_link_key *key, struct hash_entry *ent)
+{
+   struct agx_linked_shader *split = ent->data;
+   struct agx_inline_blend_job *job = split->inline_blend_job;
+
+   if (!util_queue_fence_is_signalled(&job->ready))
+      return split;
+
+   struct agx_shader_part part = job->part;
+   memset(&job->part, 0, sizeof(job->part));
+   split->inline_blend_job = NULL;
+   agx_inline_blend_job_free(job);
+
+   if (!part.info.binary_size)
+      return split;
+
+   struct agx_linked_shader *linked = agx_link_program(ctx, so, key, &part);
+   if (!linked)
+      return split;
+
+   /* Batches hold what they draw with, but ctx->linked may still name it. */
+   linked->split = split;
+   ent->data = linked;
+   return linked;
+}
+
+static struct agx_linked_shader *
+asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
+                struct agx_fast_link_key *key)
+{
+   /* Try the cache */
+   struct hash_entry *ent = _mesa_hash_table_search(so->linked_shaders, key);
+   if (ent) {
+      struct agx_linked_shader *linked = ent->data;
+      return likely(!linked->inline_blend_job)
+                ? linked
+                : agx_take_inline_blend(ctx, so, key, ent);
+   }
+
+   /* Never link on top of a refused main program: agx_fast_link() would
+    * happily concatenate an empty binary and produce a linked shader that
+    * runs no API code at all. Refusing here keeps ctx->linked.* NULL, which
+    * the draw path already treats as "this draw cannot be issued".
+    */
+   if (key->main && key->main->upload_failed && !p_atomic_read(&key->main->bo))
+      agx_upload_compiled_shader(agx_device(ctx->base.screen), key->main);
+
+   if (!agx_program_usable(key->main))
+      return NULL;
+
+   struct agx_shader_part inline_blend = {0};
+   struct agx_inline_blend_job *job = NULL;
+   if (so->type == MESA_SHADER_FRAGMENT)
+      job = agx_get_inline_blend_part(ctx, key, &inline_blend);
+
+   struct agx_linked_shader *linked =
+      agx_link_program(ctx, so, key, &inline_blend);
+   if (!linked) {
+      if (job)
+         agx_inline_blend_job_free(job);
+      return NULL;
+   }
+
+   linked->inline_blend_job = job;
 
    /* Cache the fast linked program */
    union asahi_shader_key *cloned_key =
@@ -8092,7 +8212,7 @@ agx_g17p_fragment_blend_constant_base(enum agx_chip chip,
 
 /* The compiled shader whose uniform layout and constant program launch the
  * bound fragment program: an inline-blend program's own
- * (agx_compile_inline_blend_fs()), otherwise the API shader's. Everything
+ * (agx_compile_inline_blend_part()), otherwise the API shader's. Everything
  * else about the fragment the draw takes from ctx->fs. */
 static struct agx_compiled_shader *
 agx_fs_launch_shader(const struct agx_context *ctx)
@@ -8719,6 +8839,16 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
    so->precompile.nir = NULL;
    util_queue_fence_destroy(&so->ready);
 
+   /* These compile the variants' code. */
+   if (so->linked_shaders) {
+      hash_table_foreach(so->linked_shaders, ent) {
+         struct agx_linked_shader *link = ent->data;
+         if (link->inline_blend_job)
+            agx_inline_blend_job_free(link->inline_blend_job);
+         link->inline_blend_job = NULL;
+      }
+   }
+
    hash_table_foreach(so->variants, ent) {
       agx_delete_compiled_shader(dev, ent->data);
    }
@@ -8728,6 +8858,8 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
    if (so->linked_shaders) {
       hash_table_foreach(so->linked_shaders, ent) {
          struct agx_linked_shader *link = ent->data;
+         if (link->split)
+            agx_bo_unreference(dev, link->split->bo);
          agx_bo_unreference(dev, link->bo);
          if (link->inline_blend_fs)
             agx_delete_compiled_shader(dev, link->inline_blend_fs);
@@ -11737,7 +11869,7 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
       AGX3_PROGRAM_REFUSE("unlinked shader");
 
    /* Only an inline-blend program carries a constant program here
-    * (agx_compile_inline_blend_fs()). As on G17P, it stays in that program's
+    * (agx_compile_inline_blend_part()). As on G17P, it stays in that program's
     * own upload, which the draw keeps resident (agx_update_fs()); linking
     * relocated the main part only. */
    const struct agx_shader_info *pi = &cs->b.info;

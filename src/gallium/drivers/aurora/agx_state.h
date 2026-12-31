@@ -385,7 +385,7 @@ struct agx_compiled_shader {
 
    /* A native AGX3 fragment main's NIR (serialized) and backend key exactly
     * as its backend compile took them, so that a link can compile the main
-    * and its colour epilog as one program (agx_compile_inline_blend_fs()).
+    * and its colour epilog as one program (agx_compile_inline_blend_part()).
     * NULL when the main cannot blend inline. */
    void *inline_blend_nir;
    size_t inline_blend_nir_size;
@@ -1936,6 +1936,10 @@ struct agx_screen {
 #endif
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
+
+   /* For the programs that blend inline: a draw can do without them for a
+    * while, so they never keep a shader waiting that it needs. */
+   struct util_queue inline_blend_queue;
 
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;

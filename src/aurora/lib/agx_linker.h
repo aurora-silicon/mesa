@@ -43,6 +43,13 @@ struct agx_linked_shader {
     * API shader's. */
    struct agx_compiled_shader *inline_blend_fs;
 
+   /* Gallium-owned: the compile of that program, while it runs or waits on a
+    * thread of its own and the split link draws. */
+   struct agx_inline_blend_job *inline_blend_job;
+
+   /* Gallium-owned: the split link that this one took over from. */
+   struct agx_linked_shader *split;
+
    /* Exact executable byte count. BO allocations are page-rounded, so the
     * BO size is not a safe disassembler bound. */
    size_t size;

@@ -27,7 +27,7 @@ void agx_disk_cache_name(struct disk_cache *cache,
                          struct agx_compiled_shader *binary);
 
 /* The program that a fragment main and its colour epilog make together
- * (agx_compile_inline_blend_fs()). The part is empty if they cannot. */
+ * (agx_compile_inline_blend_part()). The part is empty if they cannot. */
 void agx_disk_cache_store_inline_blend(struct disk_cache *cache,
                                        const struct agx_compiled_shader *main,
                                        const struct agx_fs_epilog_key *epilog,

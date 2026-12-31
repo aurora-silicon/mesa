@@ -8,13 +8,17 @@
  *
  *  - the disk cache keeps the program, one for each blend state, and a second
  *    life of the shader compiles nothing;
- *  - a cached program is the same, byte for byte.
+ *  - a cached program is the same, byte for byte;
+ *  - a draw does not wait for a compile: the split link draws until the
+ *    program is there, and then the program takes over;
+ *  - the shader can go while its program is being compiled.
  */
 
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
@@ -39,7 +43,7 @@ static struct {
    uint8_t key[64];
    signed long key_size, size;
    void *data;
-} store[64];
+} store[256];
 static unsigned stored, writes, misses;
 static simple_mtx_t store_lock = SIMPLE_MTX_INITIALIZER;
 
@@ -112,7 +116,7 @@ create_vs(void)
 
 /* A colour that depends on a constant buffer and on the pixel. */
 static void *
-create_fs(void)
+create_fs(float scale)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "blend programs FS");
@@ -123,7 +127,7 @@ create_fs(void)
    nir_def *zero = nir_imm_int(&b, 0);
    nir_def *k = nir_load_ubo(&b, 4, 32, zero, zero, .align_mul = 16,
                              .range = 16);
-   nir_def *at = nir_fmul_imm(&b, nir_load_frag_coord(&b), 1.0 / 128.0);
+   nir_def *at = nir_fmul_imm(&b, nir_load_frag_coord(&b), scale);
    nir_store_output(&b, nir_fmul(&b, k, at), zero, .write_mask = 0xf,
                     .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
@@ -148,15 +152,26 @@ draw(void)
    return agx_context(pctx)->linked.fs;
 }
 
-/* All that is on its way to the cache has arrived. */
+/* All compiles are done, and all that is on its way to the cache is there. */
 static void
 settle(void)
 {
    util_queue_finish(&agx_screen(screen)->shader_compiler_queue);
+   if (util_queue_is_initialized(&agx_screen(screen)->inline_blend_queue))
+      util_queue_finish(&agx_screen(screen)->inline_blend_queue);
    disk_cache_wait_for_idle(agx_screen(screen)->disk_cache);
 }
 
 static void *vs, *blend[2];
+
+/* The driver looks for a finished program where it looks at the state. */
+static struct agx_linked_shader *
+draw_again(void *state)
+{
+   pctx->bind_blend_state(pctx, blend[state == blend[0]]);
+   pctx->bind_blend_state(pctx, state);
+   return draw();
+}
 
 static void
 set_up(void)
@@ -226,15 +241,16 @@ test_cache(void)
       size_t size;
    } first[2];
 
-   void *fs = create_fs();
+   void *fs = create_fs(1.0f / 128.0f);
    CHECK(fs);
    pctx->bind_fs_state(pctx, fs);
    for (unsigned i = 0; i < 2; ++i) {
       settle();
       const unsigned before = writes;
       pctx->bind_blend_state(pctx, blend[i]);
-      const struct agx_linked_shader *linked = draw();
+      draw();
       settle();
+      const struct agx_linked_shader *linked = draw_again(blend[i]);
       CHECK(linked->inline_blend_fs);
       CHECK(writes - before == 1);
       const struct agx_shader_part *b = &linked->inline_blend_fs->b;
@@ -248,7 +264,7 @@ test_cache(void)
    /* The same shader once more, as in the program's next run. */
    pctx->bind_fs_state(pctx, NULL);
    pctx->delete_fs_state(pctx, fs);
-   fs = create_fs();
+   fs = create_fs(1.0f / 128.0f);
    pctx->bind_fs_state(pctx, fs);
    settle();
    const unsigned before = writes;
@@ -256,6 +272,10 @@ test_cache(void)
    for (unsigned i = 0; i < 2; ++i) {
       pctx->bind_blend_state(pctx, blend[i]);
       const struct agx_linked_shader *linked = draw();
+      if (!kept) {
+         settle();
+         linked = draw_again(blend[i]);
+      }
       CHECK(linked->inline_blend_fs);
       const struct agx_shader_part *b = &linked->inline_blend_fs->b;
       CHECK(b->info.binary_size == first[i].size);
@@ -266,6 +286,38 @@ test_cache(void)
    CHECK(misses == 0 && writes == before);
    pctx->bind_fs_state(pctx, NULL);
    pctx->delete_fs_state(pctx, fs);
+}
+
+static void
+test_threads(void)
+{
+   void *fs = create_fs(1.0f / 64.0f);
+   pctx->bind_fs_state(pctx, fs);
+   settle();
+
+   pctx->bind_blend_state(pctx, blend[1]);
+   const struct agx_linked_shader *split = draw();
+   CHECK(split->inline_blend_job && !split->inline_blend_fs);
+
+   settle();
+   const struct agx_linked_shader *linked = draw_again(blend[1]);
+   CHECK(linked != split && linked->split == split);
+   CHECK(linked->inline_blend_fs && !linked->inline_blend_job);
+   CHECK(!split->inline_blend_job);
+   CHECK(draw_again(blend[1]) == linked);
+
+   /* Gone at every stage of a compile */
+   for (unsigned i = 0; i < 40; ++i) {
+      void *next = create_fs(1.0f + i);
+      pctx->bind_fs_state(pctx, next);
+      CHECK(draw());
+      if (i % 4 == 3)
+         usleep(i * 50);
+      pctx->bind_fs_state(pctx, fs);
+      pctx->delete_fs_state(pctx, next);
+   }
+   CHECK(draw_again(blend[1]) == linked);
+   settle();
 }
 
 int
@@ -296,6 +348,7 @@ main(int argc, char **argv)
    set_up();
 
    test_cache();
+   test_threads();
 
    printf("blend programs: PASS\n");
    return 0;

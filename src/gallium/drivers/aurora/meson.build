@@ -944,6 +944,8 @@ if with_tests and with_tools.contains('drm-shim')
           'ASAHI_SHIM_CHIP=' + chip,
           'ASAHI_MESA_DEBUG=perf',
           'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+          # The first draw already has the program that blends inline.
+          'AURORA_OFF=blend-threads',
         ],
         suite : ['asahi'],
       )
@@ -1876,7 +1878,8 @@ if with_tests and with_tools.contains('drm-shim')
     'asahi-g15g-compute-preamble-spill',
     prog_python,
     args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g15_compute_preamble_test],
-    env : ['ASAHI_SHIM_CHIP=g15g', 'ASAHI_SHIM_G15G_TI_SPILL_LAUNCH=1', 'MESA_SHADER_CACHE_DISABLE=true'],
+    env : ['ASAHI_SHIM_CHIP=g15g', 'ASAHI_SHIM_G15G_TI_SPILL_LAUNCH=1', 'MESA_SHADER_CACHE_DISABLE=true',
+           'AURORA_OFF=blend-threads'],
     suite : ['asahi'],
   )
 
