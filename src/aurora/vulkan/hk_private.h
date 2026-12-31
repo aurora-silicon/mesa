@@ -276,6 +276,17 @@ hk_dev_has_variable_sample_locations(const struct agx_device *dev)
            (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0);
 }
 
+/* M5 renders with up to eight samples per pixel. A Windows kernel driver that
+ * does not report DRM_ASAHI_FEATURE_M5_MSAA_8X refuses such a pass, and the
+ * picture is lost; every Linux kernel for M5 accepts it. */
+static inline bool
+hk_dev_has_msaa_8x(const struct agx_device *dev)
+{
+   return agx_chip_g17_m5(dev->chip) &&
+          (!dev->is_d3dkmt ||
+           (dev->params.features & DRM_ASAHI_FEATURE_M5_MSAA_8X) != 0);
+}
+
 /* G18G layered 2x/4x MSAA 48-byte (96 KiB tile) renders require kernel
  * admission support (DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B); older G18G
  * kernels only admit 8- and 16-byte layered MSAA tiles, where a layout like
