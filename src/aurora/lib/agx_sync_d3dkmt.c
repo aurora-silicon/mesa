@@ -985,6 +985,12 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
+   if (__atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE)) {
+      errno = EIO;
+      ret = -1;
+      goto out;
+   }
+
    struct agx_kmt_waitsyncfromcpu wait = {
       .hDevice = ws->device,
       .ObjectCount = num_handles,

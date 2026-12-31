@@ -56,6 +56,7 @@ struct aurora_sm5_info {
    mesa_shader_stage stage;
    uint32_t srv_raw_or_struct_mask; /* bit t = 1 if t# (0..31) is raw/structured SRV */
    uint32_t srv_stride[AURORA_MAX_SRV_SLOTS];
+   uint8_t srv_dim[AURORA_MAX_SRV_SLOTS]; /* enum sm5_resource_dim (0 = undeclared) */
    uint64_t uav_raw_or_struct_mask; /* bit u = 1 if u# is raw/structured UAV */
    uint64_t uav_typed_mask;         /* bit u = 1 if u# is typed UAV */
    uint64_t uav_counter_mask;       /* bit u = 1 if u# uses alloc/consume counter */
