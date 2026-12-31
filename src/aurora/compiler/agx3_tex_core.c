@@ -235,15 +235,14 @@ agx3_tex_encode_fetch(enum agx_isa_encoding enc,
          ov[n++] = (struct agx3_field_kv)KV(62 + i, 1);
 
    /*
-    * Immediate operands are ep3; register and uniform operands are ep4. Only
-    * AGX3b uses these encoding points for the non-immediate kinds too.
-    * AGX3c uses its own bounded ep0/1/2 forms below. f120 deposits
-    * instruction bit 142, past the 112-bit ep3 form, so a sparse read is
-    * always ep4.
+    * Immediate operands are ep3; register and uniform operands are ep4 on
+    * AGX3b. AGX3c uses its own bounded ep0/1/2/3 forms below, where f10
+    * (AGX3_TEX_W16 vs AGX3_TEX_W32) is orthogonal to operand kind across all
+    * encoding points. f120 deposits instruction bit 142, past the 112-bit ep3
+    * form, so a sparse read is always ep4 on AGX3b / ep3 on AGX3c.
     */
    if (enc == AGX_ISA_ENCODING_AGX3C && !immediate_operands &&
-       (d->width != AGX3_TEX_W32 ||
-        sk != AGX3_TEX_OPERAND_IMMEDIATE || d->sampler_value > 1 ||
+       (sk != AGX3_TEX_OPERAND_IMMEDIATE || d->sampler_value > 1 ||
         d->texture_kill))
       return false;
    const int ep = enc == AGX_ISA_ENCODING_AGX3B
@@ -348,8 +347,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
    const bool g18g_binding = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       !(d->three_d && (d->array || d->cube || d->shadow)) &&
       (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) &&
-      (d->shadow ? d->mask == 1 : d->cube ? d->mask == 15
-                                          : (d->mask == 1 || d->mask == 15)) &&
+      (d->shadow ? d->mask == 1 : mask_witnessed(d->mask)) &&
       (!d->offset || (!d->cube && !d->offset_register && !d->offset_staged)) &&
       !d->query_lod && !d->min_lod && !d->sparse &&
       d->gather == AGX3_TEX_GATHER_NONE &&
@@ -366,7 +364,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
    const bool g18g_cube_vector = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       d->cube && !d->three_d && !d->array && !d->shadow &&
       (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) &&
-      d->mask == 15 && (d->coord == 0 || d->coord == 4) &&
+      mask_witnessed(d->mask) && (d->coord == 0 || d->coord == 4) &&
       !d->offset && !d->offset_register && !d->offset_staged &&
       !d->query_lod && !d->min_lod && !d->sparse &&
       d->gather == AGX3_TEX_GATHER_NONE &&
@@ -1063,8 +1061,7 @@ agx3_tex_stage_copy_hints_encode(enum agx_isa_encoding enc, bool wide_source,
 
    const unsigned slots = agx_encoding_is_g17_class(enc) ? 8 : 6;
    const uint16_t waits = enc == AGX_ISA_ENCODING_AGX3C ? 0xff : 0x3f;
-   if (slot < 1 || slot > slots || (wait_mask & ~waits) ||
-       !one_or_zero(wait_mask))
+   if (slot < 1 || slot > slots || (wait_mask & ~waits))
       return false;
 
    struct agx3_field_kv base[8];
@@ -1078,14 +1075,14 @@ agx3_tex_stage_copy_hints_encode(enum agx_isa_encoding enc, bool wide_source,
       base[nb++] = (struct agx3_field_kv)KV(29, 35);
    }
 
-   struct agx3_field_kv ov[12];
+   struct agx3_field_kv ov[16];
    unsigned n = 0;
    ov[n++] = (struct agx3_field_kv)KV(5, dest);
    ov[n++] = (struct agx3_field_kv)KV(16, src);
    ov[n++] = (struct agx3_field_kv)KV(25, src_cache);
    ov[n++] = (struct agx3_field_kv)KV(27, src_discard);
    ov[n++] = (struct agx3_field_kv)KV(12, slot);
-   for (unsigned i = 0; i < 8; ++i)
+   for (unsigned i = 0; i < slots; ++i)
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 

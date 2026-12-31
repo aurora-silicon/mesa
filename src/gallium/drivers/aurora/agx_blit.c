@@ -1075,6 +1075,8 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
 
    struct agx_context *ctx = agx_context(pipe);
+   agx_resource_mark_bound(agx_resource(info->src.resource));
+   agx_resource_mark_bound(agx_resource(info->dst.resource));
    agx_finish_late_resolve(ctx);
 
    /* G17P does not have a grounded fragment ABI for exporting stencil. That
@@ -1328,6 +1330,8 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
        !agx_pipe_format_valid(info->dst.format))
       return;
 
+   agx_resource_mark_bound(agx_resource(info->src.resource));
+   agx_resource_mark_bound(agx_resource(info->dst.resource));
    struct agx_context *ctx = agx_context(pipe);
    agx_finish_late_resolve(ctx);
 
@@ -1532,10 +1536,10 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
                                   &src_addr))
       return;
 
-   struct agx_batch *batch = agx_get_compute_batch(agx_context(pctx));
+   struct agx_batch *batch =
+      agx_get_compute_batch_with_cdm_space(agx_context(pctx), 3);
    if (unlikely(!batch))
       return;
-   agx_batch_init_state(batch);
 
    agx_batch_reads(batch, agx_resource(src));
    agx_batch_writes_range(batch, agx_resource(dst), dst_offset, size);
@@ -1580,16 +1584,23 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
    if (!pctx || !pctx->screen || !dst || !src || !src_box)
       return;
 
+   agx_resource_mark_bound(agx_resource(dst));
+   agx_resource_mark_bound(agx_resource(src));
    agx_finish_late_resolve(agx_context(pctx));
 
+   const bool m5_gpu_buf_copy =
+      dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
+      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UINT4) &&
+      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UCHAR);
+
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
-       util_res_sample_count(src) <= 1) {
-      /* M5 copies buffers and single-sample images through transfer maps,
-       * which synchronize with the GPU. The kernels that copy buffers on the
-       * other chips are refused there (agx_launch_precomp). Maps cannot copy a
-       * multisampled image: its map is a resolved image with one sample per
-       * pixel, so all samples of a pixel would come out equal. The blit below
-       * copies each sample. */
+       !m5_gpu_buf_copy && util_res_sample_count(src) <= 1) {
+      /* M5 copies single-sample images through transfer maps, which
+       * synchronize with the GPU. Buffer copies run on the GPU via
+       * libagx_copy_{uint4,uchar} when precompiled kernels are available.
+       * Maps cannot copy a multisampled image: its map is a resolved image
+       * with one sample per pixel, so all samples of a pixel would come out
+       * equal. The blit below copies each sample. */
       util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
                                 src_level, src_box);
       return;
@@ -2995,6 +3006,7 @@ agx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
        (prsc->target != PIPE_TEXTURE_3D && last_layer >= prsc->array_size))
       return false;
 
+   agx_resource_mark_bound(agx_resource(prsc));
    agx_finish_late_resolve(agx_context(pctx));
 
    const enum agx_chip chip = agx_device(pctx->screen)->chip;
@@ -3811,6 +3823,7 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
    const bool to_image = dst->target != PIPE_BUFFER;
    struct pipe_resource *img = to_image ? dst : src;
    struct pipe_resource *buf = to_image ? src : dst;
+   agx_resource_mark_bound(agx_resource(img));
    if (level > img->last_level || !agx_pipe_format_valid(img->format))
       return;
 
