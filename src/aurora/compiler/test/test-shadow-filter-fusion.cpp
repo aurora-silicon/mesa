@@ -244,6 +244,7 @@ TEST_F(ShadowFilterFusion, OneMinusTexelKeepsHoistedReference)
 
          nir_shader *s = build(7, [&](nir_builder *b, nir_def *const *in) {
             nir_def *ref = nir_ffma(b, in[0], in[1], in[2]);
+            nir_def *zero = nir_imm_float(b, 0.0f);
             pre_block = nir_cursor_current_block(b->cursor);
 
             nir_loop *loop = nir_push_loop(b);
@@ -256,7 +257,7 @@ TEST_F(ShadowFilterFusion, OneMinusTexelKeepsHoistedReference)
 
             nir_phi_instr *acc_phi = nir_phi_instr_create(b->shader);
             nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
-            nir_phi_instr_add_src(acc_phi, pre_block, nir_imm_float(b, 0.0f));
+            nir_phi_instr_add_src(acc_phi, pre_block, zero);
             nir_def *acc = &acc_phi->def;
 
             nir_def *d = nir_fmul(b, iv, in[5]);
@@ -302,6 +303,7 @@ TEST_F(ShadowFilterFusion, OneMinusNestedChainKeepsHoistedReference)
 
       nir_shader *s = build(8, [&](nir_builder *b, nir_def *const *in) {
          nir_def *outer = nir_ffma(b, in[0], in[1], in[2]);
+         nir_def *zero = nir_imm_float(b, 0.0f);
          pre_block = nir_cursor_current_block(b->cursor);
 
          nir_loop *loop = nir_push_loop(b);
@@ -314,7 +316,7 @@ TEST_F(ShadowFilterFusion, OneMinusNestedChainKeepsHoistedReference)
 
          nir_phi_instr *acc_phi = nir_phi_instr_create(b->shader);
          nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
-         nir_phi_instr_add_src(acc_phi, pre_block, nir_imm_float(b, 0.0f));
+         nir_phi_instr_add_src(acc_phi, pre_block, zero);
          nir_def *acc = &acc_phi->def;
 
          nir_def *inner = nir_ffma(b, iv, in[4], outer);
@@ -354,6 +356,7 @@ TEST_F(ShadowFilterFusion, OneMinusNestedChainKeepsHoistedReference)
       nir_shader *s = build(6, [&](nir_builder *b, nir_def *const *in) {
          nir_def *outer = nir_ffma(b, in[0], in[1], in[2]);
          nir_def *neg_outer = nir_fneg(b, outer);
+         nir_def *zero = nir_imm_float(b, 0.0f);
          pre_block = nir_cursor_current_block(b->cursor);
 
          nir_loop *loop = nir_push_loop(b);
@@ -366,7 +369,7 @@ TEST_F(ShadowFilterFusion, OneMinusNestedChainKeepsHoistedReference)
 
          nir_phi_instr *acc_phi = nir_phi_instr_create(b->shader);
          nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
-         nir_phi_instr_add_src(acc_phi, pre_block, nir_imm_float(b, 0.0f));
+         nir_phi_instr_add_src(acc_phi, pre_block, zero);
          nir_def *acc = &acc_phi->def;
 
          nir_def *one_minus_outer =
