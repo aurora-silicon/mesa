@@ -2052,7 +2052,7 @@ check_m5_shared_cmat_roundtrip_case(enum m5_roundtrip_case tc,
                                     const char *name)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, name);
+      MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
    b.shader->info.cs.has_cooperative_matrix = true;
    b.shader->info.workgroup_size[0] = 128;
    b.shader->info.workgroup_size[1] = 1;
