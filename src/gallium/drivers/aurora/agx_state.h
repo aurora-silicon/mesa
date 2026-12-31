@@ -391,6 +391,11 @@ struct agx_compiled_shader {
    size_t inline_blend_nir_size;
    struct agx_shader_key inline_blend_key;
 
+   /* This variant's key in the disk cache, if there is a cache: what names it
+    * in the keys of the programs that are made from it. */
+   cache_key disk_key;
+   bool has_disk_key;
+
    /* Auxiliary programs, or NULL if not used */
    struct agx_compiled_shader *gs_count, *pre_gs;
    struct agx_compiled_shader *gs_copy;

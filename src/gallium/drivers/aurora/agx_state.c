@@ -4835,6 +4835,9 @@ agx_get_shader_variant(struct agx_screen *screen,
          agx_disk_cache_store(screen->disk_cache, so, key, compiled);
    }
 
+   if (compiled->inline_blend_nir)
+      agx_disk_cache_name(screen->disk_cache, so, key, compiled);
+
    /* key may be destroyed after we return, so clone it before using it as a
     * hash table key. The clone is logically owned by the hash table.
     */
@@ -7306,6 +7309,38 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
           (agx_chip_g17_m5(chip) || agx3_fragment_pixel_protocol_proven(part));
 }
 
+/* Whether a fragment main can blend inline with this epilog
+ * (agx_compile_inline_blend_part()), as far as that shows without compiling. */
+static bool
+agx_may_blend_inline(struct agx_device *dev,
+                     const struct agx_compiled_shader *main,
+                     const struct agx_fs_epilog_key *ekey,
+                     unsigned nr_samples_shaded)
+{
+   /* Borealis's admission: no sample shading, spilled render targets or
+    * external sample loop, and a main compiled for the epilog's sample count.
+    * A main that leaves a ray query's colour write wait to its epilog keeps
+    * the split link, which rewrites that wait (agx_fast_link()), and so does
+    * one with memory side effects, whose order against the tile accesses the
+    * split link fixes. Inline blending pays for its compile through the
+    * constant program, so chips without a native one keep the split link.
+    * M5 forms one for this program only (Borealis's uniform blend,
+    * hk_g17p_inline_epilog_part()): single-sample, uniform colour.
+    */
+   const bool m5 = agx_chip_g17_m5(dev->chip);
+   return ((agx_chip_native_agx3(dev->chip) &&
+            agx_dev_native_graphics_preamble(dev)) ||
+           (m5 && MAX2(ekey->nr_samples, 1) == 1)) &&
+          main->inline_blend_nir &&
+          !main->failed && !main->g17g_samples_unrolled &&
+          !(main->so && main->so->info.writes_memory) &&
+          !nr_samples_shaded && !ekey->link.sample_shading &&
+          !ekey->native_spills && !ekey->link.rt_spill_base &&
+          MAX2(ekey->nr_samples, 1) ==
+             MAX2(main->inline_blend_key.fs.nr_samples, 1) &&
+          !main->b.info.agx3_colour_link.rt_query_write_acquired;
+}
+
 /*
  * Inline blending on native AGX3. The split link runs the API fragment main
  * and then its colour epilog, and hands the colours over in registers: the
@@ -7320,47 +7355,23 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
  * the split link would build appended (agx_nir_inline_fs_epilog()), under the
  * main's own backend key. The program launches with its own uniform layout
  * and constant program (agx_fs_launch_shader()) and with *blend_constant_base
- * placed after them. Return NULL, which keeps the split link, for any shape
- * this does not admit or that does not compile.
+ * placed after them. Return false and an empty part, which keeps the split
+ * link, for any shape that this does not admit or that does not compile.
  */
-static struct agx_compiled_shader *
-agx_compile_inline_blend_fs(struct agx_context *ctx,
-                            const struct agx_fast_link_key *key,
-                            uint16_t *blend_constant_base)
+static bool
+agx_compile_inline_blend_part(struct agx_device *dev,
+                              const struct agx_compiled_shader *main,
+                              const struct agx_fs_epilog_key *ekey,
+                              struct agx_shader_part *part)
 {
-   struct agx_device *dev = agx_device(ctx->base.screen);
-   const struct agx_compiled_shader *main = key->main;
-   const struct agx_fs_epilog_key *ekey = &key->epilog.fs;
-
-   /* Borealis's admission: no sample shading, spilled render targets or
-    * external sample loop, and a main compiled for the epilog's sample count.
-    * A main that leaves a ray query's colour write wait to its epilog keeps
-    * the split link, which rewrites that wait (agx_fast_link()), and so does
-    * one with memory side effects, whose order against the tile accesses the
-    * split link fixes. Inline blending pays for its compile through the
-    * constant program, so chips without a native one keep the split link.
-    * M5 forms one for this program only (Borealis's uniform blend,
-    * hk_g17p_inline_epilog_part()): single-sample, uniform colour.
-    */
    const bool m5 = agx_chip_g17_m5(dev->chip);
-   if (!((agx_chip_native_agx3(dev->chip) &&
-          agx_dev_native_graphics_preamble(dev)) ||
-         (m5 && MAX2(ekey->nr_samples, 1) == 1)) ||
-       !main->inline_blend_nir ||
-       main->failed || main->g17g_samples_unrolled ||
-       (main->so && main->so->info.writes_memory) ||
-       key->nr_samples_shaded || ekey->link.sample_shading ||
-       ekey->native_spills || ekey->link.rt_spill_base ||
-       MAX2(ekey->nr_samples, 1) !=
-          MAX2(main->inline_blend_key.fs.nr_samples, 1) ||
-       main->b.info.agx3_colour_link.rt_query_write_acquired)
-      return NULL;
+   bool ok = false;
 
+   memset(part, 0, sizeof(*part));
    void *mem = ralloc_context(NULL);
    if (!mem)
-      return NULL;
+      return false;
 
-   struct agx_compiled_shader *fs = NULL;
    struct blob_reader reader;
    blob_reader_init(&reader, main->inline_blend_nir,
                     main->inline_blend_nir_size);
@@ -7403,15 +7414,49 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
       bkey.m5_uniform_blend = true;
    }
 
-   fs = CALLOC_STRUCT(agx_compiled_shader);
-   if (!fs)
-      goto out;
+   ok = agx_compile_shader_nir(nir, &bkey, part) && part->info.binary_size &&
+        agx_inline_blend_fs_launchable(dev->chip, main, part);
+   if (!ok) {
+      free(part->binary);
+      memset(part, 0, sizeof(*part));
+   }
 
-   if (!agx_compile_shader_nir(nir, &bkey, &fs->b) ||
-       !fs->b.info.binary_size ||
-       !agx_inline_blend_fs_launchable(dev->chip, main, &fs->b))
-      goto fail;
+out:
+   ralloc_free(mem);
+   return ok;
+}
 
+/* The program that blends inline, from the disk cache or a new one, or NULL. */
+static struct agx_compiled_shader *
+agx_compile_inline_blend_fs(struct agx_context *ctx,
+                            const struct agx_fast_link_key *key,
+                            uint16_t *blend_constant_base)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
+   const struct agx_compiled_shader *main = key->main;
+   const struct agx_fs_epilog_key *ekey = &key->epilog.fs;
+
+   if (!agx_may_blend_inline(dev, main, ekey, key->nr_samples_shaded))
+      return NULL;
+
+   struct disk_cache *cache = screen->disk_cache;
+   struct agx_shader_part part;
+   if (!agx_disk_cache_retrieve_inline_blend(cache, main, ekey, &part)) {
+      agx_compile_inline_blend_part(dev, main, ekey, &part);
+      agx_disk_cache_store_inline_blend(cache, main, ekey, &part);
+   }
+
+   if (!part.info.binary_size)
+      return NULL;
+
+   struct agx_compiled_shader *fs = CALLOC_STRUCT(agx_compiled_shader);
+   if (!fs) {
+      free(part.binary);
+      return NULL;
+   }
+
+   fs->b = part;
    fs->so = main->so;
    fs->stage = main->stage;
    fs->g17p_texture_resources = main->g17p_texture_resources;
@@ -7445,14 +7490,11 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
 
    memcpy(fs_map, fs->b.binary, fs->b.info.binary_size);
    (void)agx_bo_sync_for_device(fs->bo, 0, fs->b.info.binary_size);
-   goto out;
+   return fs;
 
 fail:
    agx_delete_compiled_shader(dev, fs);
-   fs = NULL;
-out:
-   ralloc_free(mem);
-   return fs;
+   return NULL;
 }
 
 static struct agx_linked_shader *

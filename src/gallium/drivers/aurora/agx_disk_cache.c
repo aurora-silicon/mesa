@@ -349,6 +349,108 @@ fail:
    return NULL;
 }
 
+#ifdef ENABLE_SHADER_CACHE
+static bool
+agx_disk_cache_inline_blend_key(struct disk_cache *cache,
+                                const struct agx_compiled_shader *main,
+                                const struct agx_fs_epilog_key *epilog,
+                                cache_key key)
+{
+   if (!cache || !main->has_disk_key)
+      return false;
+
+   static const char kind[] = "inline blend";
+   uint8_t data[sizeof(kind) + sizeof(cache_key) + sizeof(*epilog)];
+   memcpy(data, kind, sizeof(kind));
+   memcpy(data + sizeof(kind), main->disk_key, sizeof(cache_key));
+   memcpy(data + sizeof(kind) + sizeof(cache_key), epilog, sizeof(*epilog));
+   disk_cache_compute_key(cache, data, sizeof(data), key);
+   return true;
+}
+#endif
+
+void
+agx_disk_cache_store_inline_blend(struct disk_cache *cache,
+                                  const struct agx_compiled_shader *main,
+                                  const struct agx_fs_epilog_key *epilog,
+                                  const struct agx_shader_part *part)
+{
+#ifdef ENABLE_SHADER_CACHE
+   cache_key key;
+   if (!agx_disk_cache_inline_blend_key(cache, main, epilog, key))
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+   blob_write_bytes(&blob, &part->info, sizeof(part->info));
+   blob_write_bytes(&blob, part->binary, part->info.binary_size);
+   if (!blob.out_of_memory)
+      disk_cache_put(cache, key, blob.data, blob.size, NULL);
+   blob_finish(&blob);
+#endif
+}
+
+bool
+agx_disk_cache_retrieve_inline_blend(struct disk_cache *cache,
+                                     const struct agx_compiled_shader *main,
+                                     const struct agx_fs_epilog_key *epilog,
+                                     struct agx_shader_part *part)
+{
+   memset(part, 0, sizeof(*part));
+#ifdef ENABLE_SHADER_CACHE
+   cache_key key;
+   if (!agx_disk_cache_inline_blend_key(cache, main, epilog, key))
+      return false;
+
+   size_t size;
+   void *buffer = disk_cache_get(cache, key, &size);
+   if (!buffer)
+      return false;
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, buffer, size);
+   blob_copy_bytes(&blob, &part->info, sizeof(part->info));
+
+   /* As read_shader() checks a variant. */
+   const size_t binary_size = part->info.binary_size;
+   const struct agx_compiled_shader check = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .b.info = part->info,
+   };
+   bool ok = !blob.overrun && binary_size == (size_t)(blob.end - blob.current) &&
+             shader_info_valid(&check);
+   if (ok && binary_size) {
+      part->binary = malloc(binary_size);
+      if (part->binary)
+         blob_copy_bytes(&blob, part->binary, binary_size);
+      else
+         ok = false;
+   }
+   if (!ok)
+      memset(part, 0, sizeof(*part));
+
+   free(buffer);
+   return ok;
+#else
+   return false;
+#endif
+}
+
+void
+agx_disk_cache_name(struct disk_cache *cache,
+                    const struct agx_uncompiled_shader *uncompiled,
+                    const union asahi_shader_key *key,
+                    struct agx_compiled_shader *binary)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (!cache || binary->failed)
+      return;
+
+   agx_disk_cache_compute_key(cache, uncompiled, key, binary->disk_key);
+   binary->has_disk_key = true;
+#endif
+}
+
 /**
  * Store the given compiled shader in the disk cache.
  *
