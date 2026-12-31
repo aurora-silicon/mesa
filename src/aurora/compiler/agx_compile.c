@@ -18063,9 +18063,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * to 40 non-constant instructions run 8 iterations per test (Metal's
     * compiler unrolls such loops by 8 when the source asks for it, as
     * Geekbench's Hamming distance does; SPIR-V carries no such hint), up to
-    * 80 run 4, up to 160 run 2. agx_compile_shader_nir compiles again with 4
-    * if 8 costs occupancy (AGX2/AGX3C) or Dynamic Caching register pressure
-    * (AGX3B). */
+    * 80 run 4, up to 160 run 2. AGX3 compute ranks the first backend
+    * results for limits 8, 4 and 1 before trying alternate schedules. */
    if (has_loops && runtime_loop_opts && m5_unroll_factor >= 2) {
       /* Hoist loop-invariant transcendental (SFU) and speculatable constant-
        * load chains from direct loop bodies before unrolling so body-size
@@ -25629,6 +25628,8 @@ struct agx_pack_gate {
    unsigned cur_fills;
    unsigned cur_scratch;
    unsigned max_gprs;
+   /* Return whether the schedule passes the gate, without packing a binary. */
+   bool probe_only;
    bool require_zero_spills;
    bool require_no_more_spills;
    bool require_no_more_total_spills;
@@ -26304,6 +26305,8 @@ agx_nir_ensure_scalarized(nir_shader *nir)
    nir_divergence_analysis(nir);
 }
 
+static _Thread_local struct agx_outer_retry_counts *agx_outer_retry_counts_tls;
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -26329,6 +26332,9 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                             struct agx_pre_ilp_snapshot *snap,
                             struct agx_pack_gate *pack_gate)
 {
+   if (agx_outer_retry_counts_tls && impl->function->is_entrypoint)
+      agx_outer_retry_counts_tls->main_attempts++;
+
    if (pack_gate) {
       pack_gate->rejected = false;
       pack_gate->rejected_gprs = 0;
@@ -27594,6 +27600,12 @@ after_schedule:
       binary->size = initial_binary_size;
       ralloc_free(ctx);
       return false;
+   }
+
+   if (pack_gate && pack_gate->probe_only) {
+      binary->size = initial_binary_size;
+      ralloc_free(ctx);
+      return true;
    }
 
    /* Upload constants before the binary instead after to reduce the chance they
@@ -35140,16 +35152,97 @@ agx_rt_budget_hopeless(const struct agx_shader_info *info)
           info->ra_spill_ops >= AGX_RT_HOPELESS_SPILL_OPS;
 }
 
-static bool
-agx_compile_function_with_rt_budget_retries(
-   nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
-   struct util_dynarray *binary, struct agx_shader_info *out,
-   unsigned *offset_out, bool opt_select_shifted_half,
-   bool *did_select_shifted_half, unsigned hoist_window,
-   unsigned *hoist_max_dist_out, bool retry_rt_budgets, unsigned budget,
-   unsigned *selected_budget_out, struct agx_compile_attempt *attempt,
-   struct agx_pre_ilp_snapshot *snap)
+/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
+ * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
+ * shaders with returned atomics remain eligible for occupancy retries. */
+static unsigned
+agx_effective_scratch_B(const struct agx_shader_info *info)
 {
+   return MAX2(info->stats.scratch, info->scratch_size);
+}
+
+/* A runtime loop can have several unroll limits. Keep the first main
+ * program and its schedule cache together until we know which one to finish.
+ * The preamble and the unmodified inputs to the main program belong to the
+ * caller, just as for an ordinary backend retry. */
+struct agx_first_pass {
+   struct agx_pre_ilp_snapshot snap;
+   struct agx_compile_attempt attempt;
+   struct agx_shader_info info;
+   struct agx_shader_key key;
+   struct util_dynarray binary;
+   nir_shader *hoisted;
+   unsigned offset;
+   unsigned hoist_max_dist;
+   bool shifted;
+   bool compiled;
+   bool ready;
+};
+
+static bool
+agx_take_first_pass(struct agx_first_pass *first, struct agx_shader_key *key,
+                    struct util_dynarray *binary, struct agx_shader_info *out,
+                    unsigned *offset_out, bool *did_select_shifted_half)
+{
+   util_dynarray_fini(binary);
+   *binary = first->binary;
+   first->binary = UTIL_DYNARRAY_INIT;
+   *key = first->key;
+   *out = first->info;
+   *offset_out = first->offset;
+   if (did_select_shifted_half)
+      *did_select_shifted_half = first->shifted;
+   return first->compiled;
+}
+
+static bool
+agx_orig_beats_hoist_before_loops(const struct agx_shader_info *hoisted,
+                                  const struct agx_shader_info *orig)
+{
+   if (!orig->nr_gprs)
+      return false;
+
+   const unsigned hoisted_threads =
+      agx_occupancy_for_register_count(hoisted->nr_gprs).max_threads;
+   const unsigned orig_threads =
+      agx_occupancy_for_register_count(orig->nr_gprs).max_threads;
+   const unsigned hoisted_spills = agx_spill_ops(&hoisted->stats);
+   const unsigned orig_spills = agx_spill_ops(&orig->stats);
+   const unsigned hoisted_scratch = agx_effective_scratch_B(hoisted);
+   const unsigned orig_scratch = agx_effective_scratch_B(orig);
+   const bool orig_spilling = orig_spills != 0 || orig_scratch != 0;
+
+   if (!orig_spilling)
+      return orig_threads >= hoisted_threads;
+   if (orig_threads > hoisted_threads && orig_spills <= hoisted_spills &&
+       orig_scratch <= hoisted_scratch)
+      return true;
+   if (orig_threads < hoisted_threads)
+      return false;
+   if (orig_spills < hoisted_spills && orig_scratch <= hoisted_scratch)
+      return true;
+   if (orig_scratch < hoisted_scratch && orig_spills <= hoisted_spills)
+      return true;
+   return orig_spills == hoisted_spills &&
+          orig_scratch == hoisted_scratch &&
+          orig->stats.cf_drains < hoisted->stats.cf_drains &&
+          orig->stats.loop_cf_drains <= hoisted->stats.loop_cf_drains;
+}
+
+static bool
+agx_compile_initial_variant(
+   nir_shader **nir_inout, nir_function_impl **impl_inout, nir_shader *hoisted,
+   struct agx_shader_key *key, struct util_dynarray *binary,
+   struct agx_shader_info *out, unsigned *offset_out,
+   bool opt_select_shifted_half, bool *did_select_shifted_half,
+   unsigned hoist_window, unsigned *hoist_max_dist_out,
+   bool retry_rt_budgets, unsigned budget,
+   unsigned *selected_budget_out, struct agx_compile_attempt *attempt,
+   struct agx_pre_ilp_snapshot *snap, struct agx_first_pass *first)
+{
+   nir_shader *nir = hoisted ? hoisted : *nir_inout;
+   nir_function_impl *impl =
+      hoisted ? nir_shader_get_entrypoint(hoisted) : *impl_inout;
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const unsigned prefix = binary->size;
@@ -35166,16 +35259,112 @@ agx_compile_function_with_rt_budget_retries(
       if (tiers[i] > budget && tiers[i] <= max_regs)
          top_tier = tiers[i];
    }
-   if (retry_rt_budgets && top_tier &&
-       agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS)) {
-      const bool initial_shifted =
-         did_select_shifted_half ? *did_select_shifted_half : false;
-      const bool ok = agx_compile_function_nir_ex(
+
+   const bool probe_top = retry_rt_budgets && top_tier &&
+                          agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS);
+   const unsigned first_budget = probe_top ? top_tier : budget;
+   const bool initial_shifted =
+      did_select_shifted_half ? *did_select_shifted_half : false;
+   bool compiled;
+   if (first && first->ready) {
+      compiled = agx_take_first_pass(first, key, binary, out, offset_out,
+                                     did_select_shifted_half);
+      *attempt = first->attempt;
+      *snap = first->snap;
+      first->snap.ctx = NULL;
+      *hoist_max_dist_out = first->hoist_max_dist;
+   } else {
+      compiled = agx_compile_function_nir_ex(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
-         top_tier, opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
+         first_budget, opt_select_shifted_half, did_select_shifted_half, 0,
+         false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
          hoist_max_dist_out, attempt, snap, NULL);
-      if (ok && agx_rt_budget_hopeless(out) &&
+
+      /* Rank unroll limits before probing either the no-load-hoist schedule
+       * or the original loop. Resume here only for the winning limit. */
+      if (first)
+         return compiled;
+   }
+
+   bool try_original =
+      hoisted && (!compiled ||
+                  (out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+                   (agx_spill_ops(&out->stats) || agx_effective_scratch_B(out))));
+
+   /* Moving loads earlier can cause spills even when moving the post-loop
+    * reduction before the loop saves registers. If the same schedule fits
+    * without load hoisting, keep the loop hoist and let the usual retries
+    * choose the load window. The probe reuses the schedule and needs no
+    * binary of its own. */
+   if (try_original && compiled &&
+       agx_needs_unhoisted_trial(hoist_window, compiled, *hoist_max_dist_out) &&
+       !agx_compile_should_abort()) {
+      struct util_dynarray trial = {0};
+      char refusal[AGX_REFUSAL_SIZE];
+      if (agx_begin_trial(&trial, binary, prefix, refusal)) {
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         struct agx_pack_gate gate = {
+            .probe_only = true,
+            .require_zero_spills = true,
+         };
+         unsigned offset = 0;
+         try_original = !agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, first_budget, opt_select_shifted_half,
+            NULL, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0,
+            NULL, NULL, snap, &gate);
+         agx_drop_trial(&trial, refusal);
+      }
+   }
+
+   /* Compare at the same initial budget. Only the winner gets the remaining
+    * retries, with its own cached schedules even if both allocations failed. */
+   if (try_original && !agx_compile_should_abort()) {
+      struct util_dynarray trial = {0};
+      char refusal[AGX_REFUSAL_SIZE];
+      if (agx_begin_trial(&trial, binary, prefix, refusal)) {
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         struct agx_pre_ilp_snapshot trial_snap = {.keep_schedules = true};
+         struct agx_compile_attempt retry;
+         unsigned offset = 0, dist = 0;
+         bool shifted = initial_shifted;
+         bool ok = agx_compile_function_nir_ex(
+            *nir_inout, *impl_inout, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, first_budget, opt_select_shifted_half,
+            &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
+            0, 0, 0, 0, &dist, &retry, &trial_snap, NULL);
+         if (!compiled ||
+             (ok && agx_orig_beats_hoist_before_loops(out, &info))) {
+            util_dynarray_fini(binary);
+            ralloc_free(snap->ctx);
+            nir = *nir_inout;
+            impl = *impl_inout;
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            *hoist_max_dist_out = dist;
+            *attempt = retry;
+            *snap = trial_snap;
+            compiled = ok;
+         } else {
+            ralloc_free(trial_snap.ctx);
+            agx_drop_trial(&trial, refusal);
+         }
+      }
+   }
+   *nir_inout = nir;
+   *impl_inout = impl;
+
+   if (agx_compile_was_aborted())
+      return false;
+
+   if (probe_top) {
+      if (compiled && agx_rt_budget_hopeless(out) &&
           (attempt->ra_file_alignment == 0 ||
            top_tier % attempt->ra_file_alignment == 0)) {
          if (selected_budget_out)
@@ -35187,13 +35376,13 @@ agx_compile_function_with_rt_budget_retries(
       *key = initial_key;
       if (did_select_shifted_half)
          *did_select_shifted_half = initial_shifted;
+      compiled = agx_compile_function_nir_ex(
+         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+         budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
+         hoist_max_dist_out, attempt, snap, NULL);
    }
 
-   bool compiled = agx_compile_function_nir_ex(
-      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
-      budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0, hoist_max_dist_out,
-      attempt, snap, NULL);
    unsigned ra_file_align = attempt->ra_file_alignment;
    unsigned selected_budget = budget;
 
@@ -35250,15 +35439,6 @@ agx_compile_function_with_rt_budget_retries(
    if (selected_budget_out)
       *selected_budget_out = selected_budget;
    return compiled;
-}
-
-/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
- * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
- * shaders with returned atomics remain eligible for occupancy retries. */
-static unsigned
-agx_effective_scratch_B(const struct agx_shader_info *info)
-{
-   return MAX2(info->stats.scratch, info->scratch_size);
 }
 
 bool
@@ -37314,47 +37494,14 @@ agx2_occupancy_remat_better(const struct agx_shader_info *base,
 #define AGX_MAX_CLEAN_FS_TRIAL_INSTRS 24576
 
 static bool
-agx_orig_beats_hoist_before_loops(const struct agx_shader_info *hoisted,
-                                  const struct agx_shader_info *orig)
-{
-   if (!orig->nr_gprs)
-      return false;
-
-   const unsigned hoisted_threads =
-      agx_occupancy_for_register_count(hoisted->nr_gprs).max_threads;
-   const unsigned orig_threads =
-      agx_occupancy_for_register_count(orig->nr_gprs).max_threads;
-   const unsigned hoisted_spills = agx_spill_ops(&hoisted->stats);
-   const unsigned orig_spills = agx_spill_ops(&orig->stats);
-   const unsigned hoisted_scratch = agx_effective_scratch_B(hoisted);
-   const unsigned orig_scratch = agx_effective_scratch_B(orig);
-   const bool orig_spilling = orig_spills != 0 || orig_scratch != 0;
-
-   if (!orig_spilling)
-      return orig_threads >= hoisted_threads;
-   if (orig_threads > hoisted_threads && orig_spills <= hoisted_spills &&
-       orig_scratch <= hoisted_scratch)
-      return true;
-   if (orig_threads < hoisted_threads)
-      return false;
-   if (orig_spills < hoisted_spills && orig_scratch <= hoisted_scratch)
-      return true;
-   if (orig_scratch < hoisted_scratch && orig_spills <= hoisted_spills)
-      return true;
-   return orig_spills == hoisted_spills &&
-          orig_scratch == hoisted_scratch &&
-          orig->stats.cf_drains < hoisted->stats.cf_drains &&
-          orig->stats.loop_cf_drains <= hoisted->stats.loop_cf_drains;
-}
-
-static bool
 agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                           struct agx_shader_key *key,
                           struct util_dynarray *binary,
                           struct agx_shader_info *out, unsigned *offset_out,
                           bool opt_select_shifted_half,
                           bool *did_select_shifted_half,
-                          bool aggressive_frag_sink)
+                          bool aggressive_frag_sink, nir_shader *hoisted,
+                          struct agx_first_pass *first)
 {
    const bool m5_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
@@ -37417,6 +37564,10 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    }
 
    if (!retry_remat && !m5_hoist && !retry_rt_budgets) {
+      if (first && first->ready)
+         return agx_take_first_pass(first, key, binary, out, offset_out,
+                                    did_select_shifted_half);
+
       const bool agx2_main =
          key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
          impl->function->is_entrypoint && !impl->function->is_preamble &&
@@ -37731,10 +37882,16 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    unsigned hoist_max_dist = 0;
    unsigned selected_budget = rt_budget;
    struct agx_compile_attempt winner = {0};
-   bool compiled = agx_compile_function_with_rt_budget_retries(
-      nir, impl, key, binary, out, offset_out, opt_select_shifted_half,
+   bool compiled = agx_compile_initial_variant(
+      &nir, &impl, hoisted, key, binary, out, offset_out, opt_select_shifted_half,
       did_select_shifted_half, hoist_window, &hoist_max_dist, retry_rt_budgets,
-      rt_budget, &selected_budget, &winner, &snap);
+      rt_budget, &selected_budget, &winner, &snap, first);
+   if (first && !first->ready) {
+      first->attempt = winner;
+      first->snap = snap;
+      first->hoist_max_dist = hoist_max_dist;
+      return compiled;
+   }
    if (agx_compile_should_abort()) {
       if (winner.vs.count)
          ralloc_free(winner.vs.events);
@@ -41813,113 +41970,59 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    return true;
 }
 
+static nir_shader *
+agx_hoist_before_loops(nir_shader *nir, nir_function_impl *impl,
+                       const struct agx_shader_key *key)
+{
+   const bool try_hoist_loops =
+      agx_isa_is_agx3(key->dev.encoding) && !key->is_helper &&
+      !impl->function->is_preamble && impl->function->is_entrypoint &&
+      !key->fast_compile &&
+      (nir->info.stage == MESA_SHADER_FRAGMENT ||
+       nir->info.stage == MESA_SHADER_COMPUTE) &&
+      !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
+      agx_nir_has_hoist_before_loops_candidate(nir);
+
+   if (!try_hoist_loops)
+      return NULL;
+
+   nir_shader *hoisted = nir_shader_clone(NULL, nir);
+   if (!hoisted)
+      return NULL;
+
+   hoisted->options = nir->options;
+   unsigned saved_halves = 0;
+   const bool changed = agx_nir_opt_hoist_before_loops_ex(
+      hoisted, key->dev.encoding, &saved_halves);
+   if (!changed || saved_halves < 8u) {
+      ralloc_free(hoisted);
+      return NULL;
+   }
+
+   nir_opt_dce(hoisted);
+   nir_divergence_analysis(hoisted);
+   return hoisted;
+}
+
 static bool
 agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      struct agx_shader_key *key, struct util_dynarray *binary,
                      struct agx_shader_info *out, unsigned *offset_out,
                      bool opt_select_shifted_half,
                      bool *did_select_shifted_half,
-                     bool aggressive_frag_sink)
+                     bool aggressive_frag_sink, struct agx_first_pass *first)
 {
-   const bool agx3_main =
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      !impl->function->is_preamble && !key->is_helper;
-   const bool try_hoist_loops =
-      agx3_main && impl->function->is_entrypoint && !key->fast_compile &&
-      (nir->info.stage == MESA_SHADER_FRAGMENT ||
-       nir->info.stage == MESA_SHADER_COMPUTE) &&
-      !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
-      agx_nir_has_hoist_before_loops_candidate(nir);
-
-   if (!try_hoist_loops) {
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-
-   nir_shader *hoist_loops_nir = nir_shader_clone(NULL, nir);
-   if (!hoist_loops_nir) {
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-   hoist_loops_nir->options = nir->options;
-   unsigned saved_halves = 0;
-   const bool changed = agx_nir_opt_hoist_before_loops_ex(
-      hoist_loops_nir, key->dev.encoding, &saved_halves);
-   if (!changed || saved_halves < 8u) {
-      ralloc_free(hoist_loops_nir);
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-
-   nir_opt_dce(hoist_loops_nir);
-   nir_divergence_analysis(hoist_loops_nir);
-   nir_function_impl *hoist_impl = nir_shader_get_entrypoint(hoist_loops_nir);
-
-   const struct agx_shader_info initial_out = *out;
-   const struct agx_shader_key initial_key = *key;
-   const unsigned prefix = binary->size;
-   const bool initial_shifted =
-      did_select_shifted_half ? *did_select_shifted_half : false;
-
+   nir_shader *hoisted = (first && first->ready)
+                            ? first->hoisted
+                            : agx_hoist_before_loops(nir, impl, key);
    bool compiled = agx_compile_function_core(
-      hoist_loops_nir, hoist_impl, key, binary, out, offset_out,
-      opt_select_shifted_half, did_select_shifted_half, aggressive_frag_sink);
-   ralloc_free(hoist_loops_nir);
-
-   if (!compiled) {
-      if (agx_compile_should_abort())
-         return false;
-      binary->size = prefix;
-      *key = initial_key;
-      *out = initial_out;
-      if (did_select_shifted_half)
-         *did_select_shifted_half = initial_shifted;
-      return agx_compile_function_core(nir, impl, key, binary, out, offset_out,
-                                       opt_select_shifted_half,
-                                       did_select_shifted_half,
-                                       aggressive_frag_sink);
-   }
-
-   /* Hoist-first compiles the lower-pressure NIR once, cutting compile time on
-    * shaders that converge without spilling. Verify against the unhoisted NIR
-    * only when the hoisted compile still spills, so hoisting never worsens
-    * spill or scratch pressure. */
-   const bool cand_spilling =
-      agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0;
-   if (!cand_spilling || agx_compile_should_abort() ||
-       out->stats.instrs > AGX_MAX_TRIAL_INSTRS)
-      return true;
-
-   struct util_dynarray trial = {0};
-   char refusal[AGX_REFUSAL_SIZE];
-   if (agx_begin_trial(&trial, binary, prefix, refusal)) {
-      struct agx_shader_info info = initial_out;
-      struct agx_shader_key trial_key = initial_key;
-      unsigned offset = 0;
-      bool shifted = initial_shifted;
-      bool ok = agx_compile_function_core(
-         nir, impl, &trial_key, &trial, &info, &offset,
-         opt_select_shifted_half, &shifted, aggressive_frag_sink);
-      if (ok && agx_orig_beats_hoist_before_loops(out, &info)) {
-         util_dynarray_fini(binary);
-         *binary = trial;
-         *key = trial_key;
-         *out = info;
-         *offset_out = offset;
-         if (did_select_shifted_half)
-            *did_select_shifted_half = shifted;
-      } else {
-         agx_drop_trial(&trial, refusal);
-      }
-   }
-   return !agx_compile_should_abort();
+      nir, impl, key, binary, out, offset_out, opt_select_shifted_half,
+      did_select_shifted_half, aggressive_frag_sink, hoisted, first);
+   if (first)
+      first->hoisted = hoisted;
+   else
+      ralloc_free(hoisted);
+   return compiled;
 }
 
 struct agx_pre_unroll_state {
@@ -42315,12 +42418,43 @@ struct agx_pre_preamble_snapshot {
    bool valid;
 };
 
+struct agx_hoistable_preamble {
+   bool candidate;
+   uint16_t in_base_half;
+   uint16_t in_size_halfs;
+   uint16_t out_start_half;
+   uint16_t out_size_halfs;
+};
+
+struct agx_nir_retries {
+   struct agx_pre_preamble_snapshot pre;
+   bool compare_coarse;
+   bool preamble_exceeded_480;
+   bool have_input;
+   blake3_hash input;
+};
+
+struct agx_unroll_candidate {
+   unsigned limit;
+   nir_shader *nir;
+   nir_shader *post_opt;
+   struct blob blob;
+   bool shifted;
+   struct agx_shader_key key;
+   struct agx_shader_part part;
+   struct agx_nir_retries retries;
+   struct util_dynarray preamble;
+   unsigned preamble_offset;
+   struct agx_first_pass main;
+};
+
 static bool agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                                 struct agx_shader_part *out,
                                 bool post_opt_progress, bool uses_scs,
                                 bool opt_select_shifted_half,
                                 bool *cprog_rejected,
-                                bool *preamble_exceeded_480);
+                                bool *preamble_exceeded_480,
+                                struct agx_unroll_candidate *candidate);
 
 /* On AGX3 compute/vertex shaders, expanding the general preamble uniform cap
  * from 480 to 504 halves can lift occupancy or reduce spills, but on already-
@@ -42447,8 +42581,6 @@ agx_hash_backend_input(nir_shader *nir, const struct agx_shader_key *key,
    return ok;
 }
 
-static _Thread_local struct agx_outer_retry_counts *agx_outer_retry_counts_tls;
-
 void
 agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts)
 {
@@ -42484,24 +42616,26 @@ agx_supports_uniform_atomics(const struct agx_shader_key *key,
 }
 
 static bool
-agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
-                            struct agx_shader_part *out,
-                            struct blob *pre_preamble_blob,
-                            nir_shader **post_opt_nir_out,
-                            bool pre_preamble_optimized,
-                            bool post_opt_skip,
-                            bool epilog_has_alu,
-                            bool preamble_newly_enabled,
-                            unsigned m5_unroll_factor,
-                            unsigned *m5_unroll_widest,
-                            bool opt_select_shifted_half,
-                            bool shifted_index,
-                            bool *shifted_index_fired,
-                            const struct agx_pre_unroll_state *pre_unroll,
-                            bool *cprog_rejected,
-                            bool allow_coarse_ubo,
-                            const uint8_t *known_input, bool *same_input,
-                            const struct agx_pre_preamble_snapshot *pre_preamble_snap_in)
+agx_start_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                     struct agx_shader_part *out,
+                     struct blob *pre_preamble_blob,
+                     nir_shader **post_opt_nir_out,
+                     bool pre_preamble_optimized,
+                     bool post_opt_skip,
+                     bool epilog_has_alu,
+                     bool preamble_newly_enabled,
+                     unsigned m5_unroll_factor,
+                     unsigned *m5_unroll_widest,
+                     bool opt_select_shifted_half,
+                     bool shifted_index,
+                     bool *shifted_index_fired,
+                     const struct agx_pre_unroll_state *pre_unroll,
+                     bool *cprog_rejected,
+                     bool allow_coarse_ubo,
+                     const uint8_t *known_input, bool *same_input,
+                     const struct agx_pre_preamble_snapshot *pre_preamble_snap_in,
+                     struct agx_nir_retries *retries,
+                     struct agx_unroll_candidate *candidate)
 {
    const bool pre_unroll_ok = pre_unroll && pre_unroll->valid;
    const bool resume_pre_preamble =
@@ -42528,7 +42662,6 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       !resume_pre_preamble && !post_opt_skip &&
       (maybe_coarse_rollback || maybe_preamble_480_rollback);
    struct agx_pre_preamble_snapshot owned_pre_snap = {0};
-   const struct agx_shader_key saved_key = *key;
 
    /* The native constant-program decision is per compile
     * (agx_shader_key::g17p_native_uniforms, read through ctx); the global
@@ -42754,7 +42887,74 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
                                  opt_select_shifted_half, cprog_rejected,
                                  maybe_preamble_480_rollback
                                     ? &preamble_exceeded_480
-                                    : NULL);
+                                    : NULL, candidate);
+   retries->pre = owned_pre_snap;
+   retries->compare_coarse = compare_coarse;
+   retries->preamble_exceeded_480 =
+      maybe_preamble_480_rollback && preamble_exceeded_480;
+   retries->have_input = have_input;
+   if (have_input)
+      memcpy(retries->input, input, sizeof(input));
+   return ok;
+}
+
+static bool
+agx_emit_backend(nir_shader *nir, struct agx_shader_key *key,
+                 struct agx_shader_part *out, bool opt_select_shifted_half,
+                 bool aggressive_frag_sink,
+                 struct agx_hoistable_preamble hoistable_preamble,
+                 struct util_dynarray preamble_binary,
+                 unsigned preamble_bin_offset, bool have_compiled_preamble,
+                 struct agx_first_pass *main_pass);
+
+static bool
+agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
+                            struct agx_shader_part *out,
+                            struct blob *pre_preamble_blob,
+                            nir_shader **post_opt_nir_out,
+                            bool pre_preamble_optimized,
+                            bool post_opt_skip,
+                            bool epilog_has_alu,
+                            bool preamble_newly_enabled,
+                            unsigned m5_unroll_factor,
+                            unsigned *m5_unroll_widest,
+                            bool opt_select_shifted_half,
+                            bool shifted_index,
+                            bool *shifted_index_fired,
+                            const struct agx_pre_unroll_state *pre_unroll,
+                            bool *cprog_rejected,
+                            bool allow_coarse_ubo,
+                            const uint8_t *known_input, bool *same_input,
+                            const struct agx_pre_preamble_snapshot *pre_preamble_snap_in,
+                            struct agx_unroll_candidate *candidate)
+{
+   const struct agx_shader_key saved_key = *key;
+   const nir_shader_compiler_options *original_options = nir->options;
+   struct agx_nir_retries retries = {0};
+   bool ok;
+   if (candidate) {
+      /* Only the winner reaches the main program's retry matrix and the
+       * whole-shader rollbacks below. */
+      retries = candidate->retries;
+      candidate->retries.pre.nir = NULL;
+      *key = candidate->key;
+      *out = candidate->part;
+      ok = agx_emit_backend(nir, key, out, opt_select_shifted_half, false,
+                            (struct agx_hoistable_preamble){0},
+                            candidate->preamble, candidate->preamble_offset,
+                            out->info.has_preamble, &candidate->main);
+      candidate->preamble = UTIL_DYNARRAY_INIT;
+   } else {
+      ok = agx_start_shader_nir(
+         nir, key, out, pre_preamble_blob, post_opt_nir_out,
+         pre_preamble_optimized, post_opt_skip, epilog_has_alu,
+         preamble_newly_enabled, m5_unroll_factor, m5_unroll_widest,
+         opt_select_shifted_half, shifted_index, shifted_index_fired, pre_unroll,
+         cprog_rejected, allow_coarse_ubo, known_input, same_input,
+         pre_preamble_snap_in, &retries, NULL);
+   }
+   const struct agx_pre_preamble_snapshot *active_pre_snap =
+      retries.pre.valid ? &retries.pre : pre_preamble_snap_in;
 
    /* When coarse UBO bounds whole-body splitting fired on a large shader
     * (> 1024 instructions), verify it did not regress occupancy, scratch size,
@@ -42765,7 +42965,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
     * COARSE_UBO_MAX_OVERFLOW_MAIN_INSTRS (6144 NIR ops), and this rollback
     * guards against whole-body code duplication. */
    bool rolled_back_coarse = false;
-   if (compare_coarse && !agx_compile_should_abort()) {
+   if (retries.compare_coarse && !agx_compile_should_abort()) {
       nir_shader *coarse_nir = nir_shader_clone(NULL, active_pre_snap->nir);
       if (coarse_nir) {
          coarse_nir->options = original_options;
@@ -42781,7 +42981,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
             preamble_newly_enabled, m5_unroll_factor, NULL,
             opt_select_shifted_half, shifted_index, NULL, pre_unroll,
             cprog_rejected ? &base_cprog_rejected : NULL, false, NULL, NULL,
-            active_pre_snap);
+            active_pre_snap, NULL);
 
          const bool coarse_cprog_bad =
             cprog_rejected && *cprog_rejected && !base_cprog_rejected;
@@ -42822,8 +43022,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
     * NIR preamble formation never exceeded 480 halves (the backend input is
     * provably identical), and otherwise resume from the pre_preamble snapshot
     * so pre-preamble NIR optimization is not repeated. */
-   if (!rolled_back_coarse && maybe_preamble_480_rollback &&
-       preamble_exceeded_480 && active_pre_snap && active_pre_snap->valid &&
+   if (!rolled_back_coarse && retries.preamble_exceeded_480 &&
+       active_pre_snap && active_pre_snap->valid &&
        ok && !agx_compile_should_abort() &&
        (!cprog_rejected || !*cprog_rejected) &&
        out->info.stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
@@ -42849,7 +43049,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
             preamble_newly_enabled, m5_unroll_factor, NULL,
             opt_select_shifted_half, shifted_index, NULL, pre_unroll,
             cprog_rejected ? &base_cprog_rejected : NULL, allow_coarse_ubo,
-            have_input ? input : NULL, &same_input, active_pre_snap);
+            retries.have_input ? retries.input : NULL, &same_input,
+            active_pre_snap, NULL);
 
          if (!same_input && base_ok && !base_cprog_rejected &&
              agx_agx3c_preamble_480_should_rollback(&base_out.info,
@@ -42874,7 +43075,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   ralloc_free(owned_pre_snap.nir);
+   ralloc_free(retries.pre.nir);
    if (agx_compile_was_aborted()) {
       if (ok)
          free(out->binary);
@@ -42911,7 +43112,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       pre_preamble_optimized, post_opt_skip, epilog_has_alu,
       preamble_newly_enabled, m5_unroll_factor, m5_unroll_widest,
       opt_select_shifted_half, shifted_index, shifted_index_fired, pre_unroll,
-      cprog_rejected, !key->fast_compile, NULL, NULL, NULL);
+      cprog_rejected, !key->fast_compile, NULL, NULL, NULL, NULL);
 }
 
 static bool
@@ -42919,7 +43120,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                          struct agx_shader_part *out, bool post_opt_progress,
                          bool uses_scs, bool opt_select_shifted_half,
                          bool *cprog_rejected, bool aggressive_frag_sink,
-                         bool *preamble_exceeded_480)
+                         bool *preamble_exceeded_480,
+                         struct agx_unroll_candidate *candidate)
 {
    if (agx_compile_should_abort()) {
       memset(out, 0, sizeof(*out));
@@ -42927,7 +43129,6 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       return false;
    }
 
-   struct util_dynarray binary = UTIL_DYNARRAY_INIT;
    struct agx_shader_info *info = &out->info;
    const mesa_shader_stage stage = nir->info.stage;
    const bool form_preamble = !key->secondary && !key->no_preamble;
@@ -44009,13 +44210,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    info->uses_resource_info_query = nir->info.uses_resource_info_query;
    info->uses_ray_traversal = nir->info.ray_queries != 0 || uses_scs;
 
-   struct {
-      bool candidate;
-      uint16_t in_base_half;
-      uint16_t in_size_halfs;
-      uint16_t out_start_half;
-      uint16_t out_size_halfs;
-   } hoistable_preamble = {0};
+   struct agx_hoistable_preamble hoistable_preamble = {0};
 
    if (nir->info.stage == MESA_SHADER_VERTEX &&
        agx_isa_is_agx3(key->dev.encoding) && !key->no_preamble &&
@@ -44146,7 +44341,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       bool compiled = agx_compile_function(
          nir, preamble_fn->impl, key, &preamble_binary, &out->info,
          &preamble_bin_offset, opt_select_shifted_half, &folded_shifted_half,
-         false);
+         false, NULL);
 
       if (!compiled && folded_shifted_half && !agx_compile_should_abort()) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
@@ -44157,12 +44352,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          preamble_binary.size = 0;
          compiled = agx_compile_function(
             nir, preamble_fn->impl, key, &preamble_binary, &out->info,
-            &preamble_bin_offset, false, NULL, false);
+            &preamble_bin_offset, false, NULL, false, NULL);
       }
 
       if (!compiled || agx_compile_should_abort()) {
          util_dynarray_fini(&preamble_binary);
-         util_dynarray_fini(&binary);
          memset(out, 0, sizeof(*out));
          out->aborted = agx_compile_should_abort();
          return false;
@@ -44177,7 +44371,6 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          agx_set_refusal(NULL, "constant program failed launch preflight",
                          __LINE__);
          util_dynarray_fini(&preamble_binary);
-         util_dynarray_fini(&binary);
          memset(out, 0, sizeof(*out));
          if (cprog_rejected)
             *cprog_rejected = true;
@@ -44187,6 +44380,30 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       have_compiled_preamble = true;
    }
 
+   if (candidate) {
+      candidate->preamble = preamble_binary;
+      candidate->preamble_offset = preamble_bin_offset;
+   }
+
+   return agx_emit_backend(nir, key, out, opt_select_shifted_half,
+                           aggressive_frag_sink, hoistable_preamble,
+                           preamble_binary, preamble_bin_offset,
+                           have_compiled_preamble,
+                           candidate ? &candidate->main : NULL);
+}
+
+static bool
+agx_emit_backend(nir_shader *nir, struct agx_shader_key *key,
+                 struct agx_shader_part *out, bool opt_select_shifted_half,
+                 bool aggressive_frag_sink,
+                 struct agx_hoistable_preamble hoistable_preamble,
+                 struct util_dynarray preamble_binary,
+                 unsigned preamble_bin_offset, bool have_compiled_preamble,
+                 struct agx_first_pass *main_pass)
+{
+   struct util_dynarray binary = UTIL_DYNARRAY_INIT;
+   struct agx_shader_info *info = &out->info;
+   const unsigned preamble_bin_size = preamble_binary.size - preamble_bin_offset;
    nir_foreach_function_with_impl(func, impl, nir) {
       if (func->is_preamble && have_compiled_preamble) {
          unsigned dest = agx_pad_binary(&binary, AGX_CODE_ALIGN);
@@ -44203,6 +44420,21 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          continue;
       }
 
+      /* A standalone preamble may still need compiling after main. Only
+       * the entry point may save or consume the ranked first pass. */
+      struct agx_first_pass *first = func->is_entrypoint ? main_pass : NULL;
+      if (first && !first->ready) {
+         first->info = *info;
+         first->key = *key;
+         first->binary = binary;
+         first->compiled = agx_compile_function(
+            nir, impl, &first->key, &first->binary, &first->info,
+            &first->offset, opt_select_shifted_half, &first->shifted, false,
+            first);
+         first->ready = true;
+         return first->compiled;
+      }
+
       unsigned offset;
       const struct agx_shader_info saved_info = out->info;
       const struct agx_shader_key saved_key = *key;
@@ -44212,7 +44444,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                                            &out->info, &offset,
                                            opt_select_shifted_half,
                                            &folded_shifted_half,
-                                           aggressive_frag_sink);
+                                           aggressive_frag_sink, first);
 
       /* Outside AGX3B the shifted-half fold commits without a speculative pack
        * check. If a packer refuses the folded function, retry without the fold
@@ -44226,7 +44458,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          binary.size = saved_size;
          compiled = agx_compile_function(nir, impl, key, &binary,
                                          &out->info, &offset, false, NULL,
-                                         aggressive_frag_sink);
+                                         aggressive_frag_sink, NULL);
       }
 
       /* On main AGX3 fragments (AGX3B and AGX3C), try hoisting identical
@@ -44257,7 +44489,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                                     nir_shader_get_entrypoint(diamond_nir),
                                     &trial_key, &trial_binary, &trial_info,
                                     &trial_offset, opt_select_shifted_half,
-                                    &trial_shifted, aggressive_frag_sink);
+                                    &trial_shifted, aggressive_frag_sink, NULL);
             if (trial_ok &&
                 agx_m5_diamond_share_better(&out->info, &trial_info)) {
                util_dynarray_fini(&binary);
@@ -44432,7 +44664,8 @@ static bool
 agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                     struct agx_shader_part *out, bool post_opt_progress,
                     bool uses_scs, bool opt_select_shifted_half,
-                    bool *cprog_rejected, bool *preamble_exceeded_480)
+                    bool *cprog_rejected, bool *preamble_exceeded_480,
+                    struct agx_unroll_candidate *candidate)
 {
    /* Run normal baseline compile first so non-spilling fragment shaders and
     * all other stages are completely untouched. If an AGX3 fragment shader
@@ -44456,7 +44689,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    bool ok = agx_compile_backend_once(nir, key, out, post_opt_progress,
                                       uses_scs, opt_select_shifted_half,
                                       cprog_rejected, false,
-                                      preamble_exceeded_480);
+                                      preamble_exceeded_480, candidate);
    const bool rescued_by_ra_hoist = out->info.fs_spill_ra_hoist_rescued;
    if (retry_nir && ok && !agx_compile_should_abort() &&
        (!cprog_rejected || !*cprog_rejected) &&
@@ -44466,7 +44699,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
       struct agx_shader_key retry_key = saved_key;
       const bool retry_ok = agx_compile_backend_once(
          retry_nir, &retry_key, &retry_out, post_opt_progress, uses_scs,
-         opt_select_shifted_half, NULL, true, preamble_exceeded_480);
+         opt_select_shifted_half, NULL, true, preamble_exceeded_480, NULL);
       if (retry_ok) {
          if (agx_frag_sink_retry_better(&out->info, &retry_out.info) ||
              (rescued_by_ra_hoist &&
@@ -44498,9 +44731,9 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
 }
 
 /* Optional whole-shader unroll and shifted-index retries repeat the entire NIR
- * and backend pipeline. Past AGX_MAX_TRIAL_INSTRS, keep a valid first compile
- * instead of multiplying multi-second compile times; a refused first compile
- * still retries so narrower unroll factors can rescue it.
+ * and backend pipeline. Keep a valid first compile past AGX_MAX_TRIAL_INSTRS
+ * but allow narrower factors to rescue a refusal. AGX3 compute compares
+ * first attempts separately, before this limit on full retries.
  *
  * Note: info->stats.instrs is the post-Compile-1 (post-unroll) main-program
  * instruction count, so a shader just under the threshold can cross
@@ -44549,8 +44782,7 @@ agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
    return false;
 }
 
-/* On AGX3C, retry with compact (factor = 1) unrolling when wider runtime loop
- * unrolling spilled registers (or failed). Accept the compact compile when it
+/* On AGX3C, accept the compact (factor = 1) compile when it
  * strictly reduces RA spill cost without regressing occupancy, strictly
  * improves occupancy without introducing new spills, or wins the tie-breaker
  * when spills and occupancy match. */
@@ -44583,11 +44815,161 @@ agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
    return agx_unroll_tie_prefers_narrower(base, cand);
 }
 
-/* M5 unrolls short run-time-counted loops by up to 8 (see agx_optimize_nir).
- * More iterations per test never pays for fewer resident threads: when the
- * wider unroll leaves the shader below the occupancy of a register-light
- * program, compile it again unrolled by at most 4. pre_preamble_blob then
- * holds the NIR of the compile that is kept. */
+/* Rank in descending limit order. Keep the wider loop on a tie. */
+static bool
+agx_prefer_unroll(const struct agx_shader_key *key, unsigned limit,
+                  const struct agx_shader_info *base,
+                  const struct agx_shader_info *cand)
+{
+   if (!base)
+      return true;
+
+   const bool agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   if (limit == 4) {
+      const unsigned first =
+         agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+      const unsigned narrow =
+         agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+      if (narrow != first)
+         return narrow > first;
+      if (!agx3b || base->nr_gprs <= AGX3B_NUM_REGS / 2)
+         return false;
+   } else if (!agx3b) {
+      return agx_agx3c_compact_unroll_preferred(base, cand);
+   }
+
+   return cand->nr_gprs < base->nr_gprs ||
+          (cand->nr_gprs == base->nr_gprs &&
+           agx_unroll_tie_prefers_narrower(base, cand));
+}
+
+static void
+agx_drop_unroll_candidate(struct agx_unroll_candidate *c, nir_shader *original)
+{
+   if (c->nir != original)
+      ralloc_free(c->nir);
+   ralloc_free(c->post_opt);
+   blob_finish(&c->blob);
+   ralloc_free(c->retries.pre.nir);
+   util_dynarray_fini(&c->preamble);
+   ralloc_free(c->main.snap.ctx);
+   ralloc_free(c->main.hoisted);
+   util_dynarray_fini(&c->main.binary);
+}
+
+/* On AGX3 compute, compare the first main program at each limit before
+ * spending the retry budget. In particular, a spill-free program can still
+ * gain a resident thread group at limit 1. Keep at most two sets of IR live. */
+static bool
+agx_rank_compute_unroll(nir_shader *nir, const nir_shader *clone_src,
+                        const struct agx_pre_unroll_state *pre,
+                        struct agx_shader_key *key, struct agx_shader_part *out,
+                        struct blob *pre_preamble_blob,
+                        nir_shader **post_opt_nir_out,
+                        bool opt_select_shifted_half, unsigned *chosen_limit,
+                        bool *shifted_index_fired, bool *cprog_rejected)
+{
+   if (post_opt_nir_out)
+      *post_opt_nir_out = NULL;
+   memset(out, 0, sizeof(*out));
+
+   static const unsigned limits[] = {8, 4, 1};
+   struct agx_unroll_candidate *trials = malloc(2 * sizeof(*trials));
+   if (!trials)
+      return false;
+
+   struct agx_unroll_candidate *best = NULL;
+   char refusal[AGX_REFUSAL_SIZE];
+   unsigned widest = 0;
+   bool ok = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(limits); ++i) {
+      struct agx_unroll_candidate *c = best == trials ? trials + 1 : trials;
+      memset(c, 0, sizeof(*c));
+      c->limit = limits[i];
+      c->key = *key;
+      c->nir = i ? nir_shader_clone(NULL, clone_src) : nir;
+      if (!c->nir)
+         goto done;
+      blob_init(&c->blob);
+      if (agx_outer_retry_counts_tls) {
+         agx_outer_retry_counts_tls->unroll_factor4 += c->limit == 4;
+         agx_outer_retry_counts_tls->unroll_compact += c->limit == 1;
+      }
+
+      bool rejected = false;
+      const bool compiled = agx_start_shader_nir(
+         c->nir, &c->key, &c->part, pre_preamble_blob ? &c->blob : NULL,
+         post_opt_nir_out ? &c->post_opt : NULL, false, false, false, false,
+         c->limit, i ? NULL : &widest, opt_select_shifted_half, true,
+         &c->shifted, pre, &rejected, true, NULL, NULL, NULL, &c->retries, c);
+      if (agx_compile_should_abort()) {
+         agx_drop_unroll_candidate(c, nir);
+         goto done;
+      }
+
+      /* If all first attempts fail, prefer a main program we can retry
+       * over a candidate rejected during preamble compilation. */
+      const struct agx_shader_info *base =
+         best && best->main.compiled ? &best->main.info : NULL;
+      if (!best || (!best->main.ready && c->main.ready) ||
+          (compiled && agx_prefer_unroll(key, c->limit, base, &c->main.info))) {
+         if (best)
+            agx_drop_unroll_candidate(best, nir);
+         best = c;
+         *cprog_rejected = rejected;
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      } else {
+         agx_drop_unroll_candidate(c, nir);
+      }
+      /* None of the loop passes unrolled anything. */
+      if (!widest)
+         break;
+   }
+
+   /* A later, losing trial may have overwritten the refusal. */
+   char *buf = agx_refusal_buffer(false);
+   if (buf)
+      memcpy(buf, refusal, strlen(refusal) + 1);
+   if (!best->main.ready)
+      goto done;
+
+   if (agx_outer_retry_counts_tls) {
+      agx_outer_retry_counts_tls->unroll_winner = best->limit;
+      agx_outer_retry_counts_tls->attempts_before_retries =
+         agx_outer_retry_counts_tls->main_attempts;
+   }
+   *chosen_limit = best->limit;
+   *shifted_index_fired = best->shifted;
+   if (pre_preamble_blob && best->blob.size)
+      blob_write_bytes(pre_preamble_blob, best->blob.data, best->blob.size);
+   if (post_opt_nir_out) {
+      *post_opt_nir_out = best->post_opt;
+      best->post_opt = NULL;
+   }
+   ok = agx_compile_shader_nir_core(
+      best->nir, key, out, NULL, post_opt_nir_out, false, false, false, false,
+      best->limit, NULL, opt_select_shifted_half, true, NULL, pre,
+      cprog_rejected, true, NULL, NULL, NULL, best);
+   if (ok && best->nir != nir) {
+      nir_shader_replace(nir, best->nir);
+      best->nir = NULL;
+   }
+
+done:
+   if (best)
+      agx_drop_unroll_candidate(best, nir);
+   free(trials);
+   if (!ok) {
+      if (post_opt_nir_out) {
+         ralloc_free(*post_opt_nir_out);
+         *post_opt_nir_out = NULL;
+      }
+      memset(out, 0, sizeof(*out));
+      out->aborted = agx_compile_should_abort();
+   }
+   return ok;
+}
+
 static bool
 agx_compile_shader_nir_unroll_choice(nir_shader *nir,
                                      const nir_shader *pre_unroll_clone,
@@ -44682,16 +45064,8 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
             post_opt_nir_out ? &narrow_post_opt : NULL, false, false, false,
             false, 4, NULL, opt_select_shifted_half, shifted_index,
             shifted_index_fired ? &narrow_shifted : NULL, pre, NULL);
-      const unsigned narrow_occ =
-         narrow_ok
-            ? agx_occupancy_for_register_count(narrow.info.nr_gprs).max_threads
-            : 0;
-      if (narrow_ok &&
-          (narrow_occ > first ||
-           (agx3b_over_half && narrow_occ >= first &&
-            (!ok || narrow.info.nr_gprs < out->info.nr_gprs ||
-             (narrow.info.nr_gprs == out->info.nr_gprs &&
-              agx_unroll_tie_prefers_narrower(&out->info, &narrow.info)))))) {
+      if (narrow_ok && agx_prefer_unroll(key, 4, ok ? &out->info : NULL,
+                                         &narrow.info)) {
          if (ok)
             free(out->binary);
          *out = narrow;
@@ -44750,15 +45124,8 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
          post_opt_nir_out ? &compact_post_opt : NULL, false, false, false,
          false, 1, NULL, opt_select_shifted_half, shifted_index,
          shifted_index_fired ? &compact_shifted : NULL, pre, NULL);
-      const bool accept_compact =
-         compact_ok &&
-         (try_compact_agx3b
-             ? (!ok || compact.info.nr_gprs < out->info.nr_gprs ||
-                (compact.info.nr_gprs == out->info.nr_gprs &&
-                 agx_unroll_tie_prefers_narrower(&out->info, &compact.info)))
-             : (!ok ||
-                agx_agx3c_compact_unroll_preferred(&out->info, &compact.info)));
-      if (accept_compact) {
+      if (compact_ok && agx_prefer_unroll(key, 1, ok ? &out->info : NULL,
+                                          &compact.info)) {
          if (ok)
             free(out->binary);
          *out = compact;
@@ -44837,9 +45204,16 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
    const size_t blob_start = pre_preamble_blob ? pre_preamble_blob->size : 0;
    bool fired = false;
    bool cprog_rejected = false;
-   ok = agx_compile_shader_nir_unroll_choice(
-      nir, clone, &pre, key, out, pre_preamble_blob, post_opt_nir_out,
-      opt_select_shifted_half, true, &fired, &cprog_rejected);
+   unsigned chosen_limit = 0;
+   if (nir->info.stage == MESA_SHADER_COMPUTE && !key->is_helper) {
+      ok = agx_rank_compute_unroll(
+         nir, clone, &pre, key, out, pre_preamble_blob, post_opt_nir_out,
+         opt_select_shifted_half, &chosen_limit, &fired, &cprog_rejected);
+   } else {
+      ok = agx_compile_shader_nir_unroll_choice(
+         nir, clone, &pre, key, out, pre_preamble_blob, post_opt_nir_out,
+         opt_select_shifted_half, true, &fired, &cprog_rejected);
+   }
    const unsigned full = agx_occupancy_for_register_count(0).max_threads;
    const unsigned first =
       ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
@@ -44854,10 +45228,18 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
       blob_init(&plain_blob);
       nir_shader *plain_post_opt = NULL;
       *key = saved_key;
-      const bool plain_ok = agx_compile_shader_nir_unroll_choice(
-         clone, NULL, &pre, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
-         post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half,
-         false, NULL, NULL);
+      /* A shifted-index retry must not reopen the compute unroll choice. */
+      const bool plain_ok = chosen_limit
+         ? agx_compile_shader_nir_internal(
+              clone, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
+              post_opt_nir_out ? &plain_post_opt : NULL, false, false, false,
+              false, chosen_limit, NULL, opt_select_shifted_half, false, NULL,
+              &pre, NULL)
+         : agx_compile_shader_nir_unroll_choice(
+              clone, NULL, &pre, key, &plain,
+              pre_preamble_blob ? &plain_blob : NULL,
+              post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half,
+              false, NULL, NULL);
       const unsigned plain_occ =
          plain_ok
             ? agx_occupancy_for_register_count(plain.info.nr_gprs).max_threads

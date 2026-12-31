@@ -448,6 +448,18 @@ check_compiles_both_agx3(nir_shader *proto)
          ralloc_free(post_opt);
       }
       CHECK(part.info.binary_size > 0);
+      CHECK(part.info.main_size > 0);
+      /* The vector-swizzled fixture has a standalone preamble after main.
+       * Resuming the selected main must leave both programs intact. */
+      nir_foreach_function_impl(impl, proto) {
+         if (impl->function->is_preamble) {
+            CHECK(part.info.has_preamble);
+            CHECK(part.info.preamble_size > 0);
+            CHECK(part.info.preamble_offset >= part.info.main_size);
+            CHECK(part.info.preamble_offset + part.info.preamble_size <=
+                  part.info.binary_size);
+         }
+      }
       CHECK(part.info.scratch_size == 0);
       const unsigned max_gprs =
          key.dev.encoding == AGX_ISA_ENCODING_AGX2 ? 192 : 104;
