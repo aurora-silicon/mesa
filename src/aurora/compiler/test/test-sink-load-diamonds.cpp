@@ -589,3 +589,84 @@ TEST_F(SinkLoadDiamonds, OneArmChainRejectsMidBlockLiveTempPeak)
    EXPECT_EQ(count_if_nodes(b.shader), 8u);
    ralloc_free(b.shader);
 }
+
+TEST_F(SinkLoadDiamonds, FastCompileSkipsPartBButKeepsPartA)
+{
+   /* Part B one-arm load-or-zero chain is skipped when defer_late is false. */
+   nir_shader *sb = build_part_b_shader(false, false);
+   ASSERT_EQ(count_agx_loads(sb), 12u);
+   ASSERT_EQ(count_if_nodes(sb), 4u);
+
+   nir_divergence_analysis(sb);
+   EXPECT_FALSE(agx_nir_opt_sink_load_diamonds_ex(sb, false));
+   EXPECT_EQ(count_agx_loads(sb), 12u);
+   EXPECT_EQ(count_if_nodes(sb), 4u);
+   nir_validate_shader(sb, "part_b_skipped_fast_compile");
+   ralloc_free(sb);
+
+   /* Part A parallel two-arm diamond merge still runs when defer_late is false. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "part_a_kept_fast_compile");
+   nir_def *cond = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 0));
+   nir_def *baseA = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *offA = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *baseB = nir_load_preamble(&b, 1, 64, .base = 12);
+   nir_def *offB = nir_load_preamble(&b, 1, 32, .base = 16);
+   const enum gl_access_qualifier ro =
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE |
+                                 ACCESS_IN_BOUNDS);
+
+   nir_def *a_vals[8], *b_vals[8];
+   nir_if *nif = nir_push_if(&b, cond);
+   {
+      nir_def *a0 = mk_load(&b, 4, baseA, offA,
+                            2u | (80u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                            true, false, ro);
+      nir_def *a1 = mk_load(&b, 4, baseA, offA,
+                            2u | (96u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                            true, false, ro);
+      for (unsigned i = 0; i < 4; i++) {
+         a_vals[i] = nir_channel(&b, a0, i);
+         a_vals[4 + i] = nir_channel(&b, a1, i);
+      }
+   }
+   nir_push_else(&b, nif);
+   {
+      nir_def *b0 = mk_load(&b, 4, baseB, offB,
+                            AGX_NIR_MEMORY_INDEX_BYTES |
+                               (0u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                            false, false, ro);
+      nir_def *b1 = mk_load(&b, 4, baseB, offB,
+                            AGX_NIR_MEMORY_INDEX_BYTES |
+                               (16u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                            false, false, ro);
+      for (unsigned i = 0; i < 4; i++) {
+         b_vals[i] = nir_channel(&b, b0, i);
+         b_vals[4 + i] = nir_channel(&b, b1, i);
+      }
+   }
+   nir_pop_if(&b, nif);
+
+   nir_def *phis[8];
+   for (unsigned i = 0; i < 8; i++)
+      phis[i] = nir_if_phi(&b, a_vals[i], b_vals[i]);
+
+   nir_def *sum = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 8; i++)
+      sum = nir_fadd(&b, sum, phis[i]);
+   nir_store_output(&b, sum, nir_imm_int(&b, 0));
+
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   ASSERT_EQ(count_phis_in_block(merge), 8u);
+   ASSERT_EQ(count_agx_loads(b.shader), 4u);
+
+   nir_divergence_analysis(b.shader);
+   ASSERT_TRUE(agx_nir_opt_sink_load_diamonds_ex(b.shader, false));
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "part_a_kept_fast_compile");
+
+   EXPECT_EQ(count_phis_in_block(merge), 1u);
+   EXPECT_EQ(count_agx_loads(b.shader), 2u);
+   ralloc_free(b.shader);
+}
