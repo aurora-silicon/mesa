@@ -13763,6 +13763,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                      align(layout->width_px, tile.width_el),
                      tile.width_el, tile.height_el,
                      util_logbase2(layout->sample_count_sa) - 1);
+                  hk_cdm_note_metadata_write(cmd, decomp_barrier);
                   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
                } else {
                   /* libagx_decompress unpacks AGX2 PBE descriptors and their
