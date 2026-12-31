@@ -313,7 +313,7 @@ struct hk_device {
    uint64_t image_va_alias_gen;
 
    /* Monotonic non-zero allocation ID counter for hk_descriptor_set::alloc_id
-    * so submit-time UAB compute image resolution detects freed or reset/reused
+    * so submit-time deferred UAB resolution detects freed or reset/reused
     * descriptor sets even when pool recycling reuses the struct address. */
    uint64_t next_desc_set_alloc_id;
 
