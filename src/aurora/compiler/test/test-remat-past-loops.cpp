@@ -571,3 +571,46 @@ TEST_F(RematPastLoops, EscapingOuterLoopUsePreserved)
    nir_validate_shader(b.shader, "after dce");
    EXPECT_TRUE(progress);
 }
+
+/* Inside an enclosing loop, a divergent break or continue targeting the outer
+ * loop deactivates individual quad lanes before the inner loop's post-loop
+ * block, so fragment quad derivatives must not be rematerialized past the
+ * inner loop. */
+TEST_F(RematPastLoops, NestedLoopBreakKeepsDerivatives)
+{
+   ralloc_free(b.shader);
+   init(MESA_SHADER_FRAGMENT);
+
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_variable *oi =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "oi");
+   nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+   nir_store_var(&b, oi, nir_imm_int(&b, 0), 1);
+
+   nir_loop *outer = nir_push_loop(&b);
+   {
+      nir_def *n = nir_load_var(&b, oi);
+      nir_break_if(&b, nir_uge_imm(&b, n, 4));
+      nir_def *root = nir_fadd(&b, id, nir_u2f32(&b, n));
+      nir_def *v[VALUES], *early = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < VALUES; ++i) {
+         v[i] = nir_ddx(&b, nir_fadd_imm(&b, root, i));
+         early = nir_fadd(&b, early, v[i]);
+      }
+      nir_break_if(&b, nir_flt_imm(&b, early, -10.0f));
+
+      nir_def *inner = loop(nir_fadd(&b, root, early));
+      for (unsigned i = 0; i < VALUES; ++i)
+         inner = nir_fmul(&b, inner, v[i]);
+      nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), inner), 1);
+      nir_store_var(&b, oi, nir_iadd_imm(&b, n, 1), 1);
+   }
+   nir_pop_loop(&b, outer);
+   finish(nir_load_var(&b, acc));
+
+   bool progress = agx_nir_opt_remat_past_loops(b.shader, 3, 8);
+   nir_validate_shader(b.shader, "after");
+   EXPECT_FALSE(progress);
+   EXPECT_EQ(count(nir_intrinsic_ddx), (unsigned)VALUES);
+}

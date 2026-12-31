@@ -38175,7 +38175,9 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                 !agx_nir_has_pack_disjoint_phi_candidate(nir))
                continue;
          } else if (pi == NIR_PRESSURE_REMAT_PAST_LOOPS) {
-            if (!agx_nir_has_loop(nir))
+            if (!agx_nir_has_loop(nir) ||
+                (is_spilling && m5_fragment && !agx3b_main &&
+                 !aggressive_frag_sink))
                continue;
          } else if (pi == NIR_PRESSURE_SINK_LCA_CONST_SPLIT) {
             if (!is_spilling || impl->num_blocks < 3 ||

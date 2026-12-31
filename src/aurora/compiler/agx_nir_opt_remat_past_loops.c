@@ -579,6 +579,8 @@ run_cf_list_single(nir_function_impl *impl, struct exec_list *cf_list,
    const unsigned kill_end =
       outermost_loop ? MAX2(r.last, nir_loop_last_block(outermost_loop)->index)
                      : r.last;
+   if (outermost_loop)
+      r.kills = true;
    scan_side_effects(&r, impl, r.cf_first, r.last, kill_end);
 
    void *ctx = ralloc_context(NULL);
