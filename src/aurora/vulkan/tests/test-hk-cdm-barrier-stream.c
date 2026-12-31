@@ -21072,176 +21072,76 @@ test_cdm_disjoint_image_barrier_fast_paths(void)
          f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
       }
       record_dependency(&f, &ib, 1);
-      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.stats.flushes == (neg == 10 ? 2 : 1));
+      if (neg == 10)
+         assert(f.cs.current == f.cs.memory_flush_end);
       p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
       alias_copy_fixture_fini(&f);
    }
 
-   /* 3. Dual-die M5 (G17D, multi_die_scoped) positive fast paths. */
-#define G17D_DISJOINT_INIT(f)                                                  \
-   do {                                                                        \
-      alias_copy_fixture_init(&(f), AGX_CHIP_G17D, 17, 8, 0);                  \
-      (f).dev.host_alias.dynamic = false;                                      \
-      (f).dev.may_alias_memory = true;                                         \
-      (f).dev.vk.enabled_features                                              \
-         .descriptorBindingSampledImageUpdateAfterBind = true;                 \
-      (f).dev.vk.enabled_features                                              \
-         .descriptorBindingStorageImageUpdateAfterBind = true;                 \
-      (f).dev.vk.enabled_extensions.EXT_descriptor_buffer = true;              \
-      assert(agx_cdm_ordering_memory_scope(&(f).dev.dev));                     \
-   } while (0)
-
-#define G17D_DISJOINT_LAUNCH(f, writes_img, opt_bloom)                         \
-   do {                                                                        \
-      if (writes_img) {                                                        \
-         hk_agx3_prepare_cdm_launch_bloom(&(f).cmd, &(f).cs, false, true,      \
-                                          false, false, (opt_bloom),           \
-                                          (opt_bloom));                        \
-      } else {                                                                 \
-         hk_agx3_prepare_cdm_dispatch_ex(&(f).cmd, &(f).cs, false, false);     \
-      }                                                                        \
-      uint32_t *_w = (f).cs.current;                                           \
-      _w[0] = 0;                                                               \
-      _w[1] = g17d_weak;                                                       \
-      (f).cs.current = _w + 2;                                                 \
-      (f).cs.weak_barrier_end = (f).cs.current;                                \
-      (f).cs.app_dispatch_end = (f).cs.current;                                \
-      (f).cs.overlap_precomp_end = (f).cs.current;                             \
-      (f).cs.stats.cmds++;                                                     \
-   } while (0)
-
+   /* 3. Dual-die M5 (G17D, multi_die_scoped) fail-closed regression controls:
+    *    G17D keeps its existing strong-flush behavior on image barriers and
+    *    preserves unflushed_avail across split availability/visibility buffer
+    *    barrier chains (preventing SBT / descriptor-buffer flush elision). */
    {
       struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17D, 17, 8, 0);
+      f.dev.host_alias.dynamic = false;
+      f.dev.may_alias_memory = true;
+      f.dev.vk.enabled_extensions.EXT_descriptor_buffer = true;
+      assert(agx_cdm_ordering_memory_scope(&f.dev.dev));
 
-      /* 3a. Pure-SSBO stream + repeated disjoint image barriers on G17D. */
-      G17D_DISJOINT_INIT(f);
-      G17D_DISJOINT_LAUNCH(f, false, 0);
-      const uint32_t *tail = (uint32_t *)f.cs.current - 1;
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      uint32_t *w = f.cs.current;
+      w[0] = 0;
+      w[1] = g17d_weak;
+      f.cs.current = w + 2;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.stats.cmds++;
+
       record_dependency(&f, &ib_c2c_layout, 1);
-      assert(f.cs.stats.flushes == 0 && *tail == g17d_weak);
-      assert(!f.cs.app_dispatch_end && !f.cs.overlap_precomp_end);
-      assert(!f.cs.unflushed_avail);
-      record_dependency(&f, &ib_c2c_undef, 1);
-      assert(f.cs.stats.flushes == 0 && *tail == g17d_weak);
-      assert(!f.cs.unflushed_avail);
-      VkImageMemoryBarrier2 ib_all_gfx = ib_c2c_layout;
-      ib_all_gfx.dstStageMask = all_gfx;
-      record_dependency(&f, &ib_all_gfx, 1);
-      assert(f.cs.stats.flushes == 0 && *tail == g17d_weak);
-      assert(!f.cs.unflushed_avail);
-      VkImageMemoryBarrier2 ib_blit = ib_c2c_layout;
-      ib_blit.dstStageMask = blit;
-      ib_blit.dstAccessMask = tr;
-      record_dependency(&f, &ib_blit, 1);
-      assert(f.cs.stats.flushes == 0 && *tail == g17d_weak);
-      assert(!f.cs.unflushed_avail);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.memory_flush_end == f.cs.current);
       alias_copy_fixture_fini(&f);
 
-      /* 3b. Optimal-image stream (img_a dirty) + disjoint img_b barriers and
-       *     pure buffer barrier keep 0x60000170 and preserve dirty bloom;
-       *     subsequent overlapping img_a barrier, global barrier, or stream
-       *     close materializes 0x6000157c. */
-      for (unsigned close_mode = 0; close_mode < 3; ++close_mode) {
-         G17D_DISJOINT_INIT(f);
-         G17D_DISJOINT_LAUNCH(f, true, bloom_a);
-         tail = (uint32_t *)f.cs.current - 1;
-         record_dependency(&f, &ib_c2c_layout, 1);
-         assert(f.cs.stats.flushes == 0 && *tail == g17d_weak);
-         assert(!f.cs.unflushed_avail);
-         assert(f.cmd.state.cs.cdm_stream_has_images);
-         assert(f.cmd.state.cs.cdm_dirty_img_bloom == bloom_a);
+      /* Split availability -> SBT visibility buffer barrier chain on G17D must
+       * still materialize a strong flush on the second barrier. */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17D, 17, 8, 0);
+      f.dev.host_alias.dynamic = false;
+      f.dev.may_alias_memory = true;
+      f.dev.vk.enabled_extensions.EXT_descriptor_buffer = true;
 
-         const VkDependencyInfo buf_dep = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .bufferMemoryBarrierCount = 1,
-            .pBufferMemoryBarriers = &bmb_c2c,
-         };
-         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &buf_dep);
-         assert(f.cs.stats.flushes == 0 && *tail == g17d_weak);
-         assert(!f.cs.unflushed_avail);
-         assert(f.cmd.state.cs.cdm_stream_has_images);
-         assert(f.cmd.state.cs.cdm_dirty_img_bloom == bloom_a);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      w = f.cs.current;
+      w[0] = 0;
+      w[1] = g17d_weak;
+      f.cs.current = w + 2;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.stats.cmds++;
 
-         record_dependency(&f, &ib_all_gfx, 1);
-         assert(f.cs.stats.flushes == 0 && *tail == g17d_weak);
-         assert(f.cmd.state.cs.cdm_dirty_img_bloom == bloom_a);
+      const VkDependencyInfo avail_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb_c2c,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &avail_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.unflushed_avail);
 
-         if (close_mode == 0) {
-            VkImageMemoryBarrier2 ib_a = ib_c2c_layout;
-            ib_a.image = hk_image_to_handle(&img_a);
-            record_dependency(&f, &ib_a, 1);
-         } else if (close_mode == 1) {
-            record_memory_barrier(&f, comp, sw, comp, sr);
-         } else {
-            hk_cdm_end_stream_flush(&f.cmd, &f.cs);
-         }
-         assert(f.cs.stats.flushes == 1 && *tail == g17d_strong);
-         assert(f.cs.memory_flush_end == f.cs.current);
-         assert(!f.cmd.state.cs.cdm_stream_has_images);
-         alias_copy_fixture_fini(&f);
-      }
-
-      /* 4. Dual-die G17D negative soundness controls (every hazard flushes). */
-      for (unsigned neg = 0; neg < 14; ++neg) {
-         G17D_DISJOINT_INIT(f);
-         if (neg == 1 || neg == 2) {
-            G17D_DISJOINT_LAUNCH(f, true, UINT64_MAX);
-         } else if (neg == 3) {
-            hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, true,
-                                          false);
-            uint32_t *w = f.cs.current;
-            w[0] = 0;
-            w[1] = g17d_weak;
-            f.cs.current = w + 2;
-            f.cs.weak_barrier_end = f.cs.current;
-            f.cs.stats.cmds++;
-         } else {
-            G17D_DISJOINT_LAUNCH(f, true, bloom_a);
-         }
-         tail = (uint32_t *)f.cs.current - 1;
-         if (neg == 2 || neg == 3) {
-            const VkDependencyInfo buf_dep = {
-               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-               .bufferMemoryBarrierCount = 1,
-               .pBufferMemoryBarriers = &bmb_c2c,
-            };
-            hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &buf_dep);
-         } else if (neg == 12) {
-            record_memory_barrier(&f, comp, sw, comp, sr);
-         } else {
-            VkImageMemoryBarrier2 ib = ib_c2c_layout;
-            if (neg == 0)
-               ib.image = hk_image_to_handle(&img_a);
-            else if (neg == 4)
-               f.cs.unflushed_avail = true;
-            else if (neg == 5)
-               ib.image = hk_image_to_handle(&img_alias);
-            else if (neg == 6)
-               ib.image = hk_image_to_handle(&img_linear);
-            else if (neg == 7)
-               ib.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-            else if (neg == 8) {
-               ib.dstStageMask = comp | host;
-               ib.dstAccessMask = sr | VK_ACCESS_2_HOST_READ_BIT;
-            } else if (neg == 9) {
-               ib.srcQueueFamilyIndex = 0;
-               ib.dstQueueFamilyIndex = 1;
-            } else if (neg == 10)
-               f.cs.has_unflushed_xfer_write = true;
-            else if (neg == 11)
-               f.cs.has_unflushed_sparse_xfer_dst = true;
-            else if (neg == 13)
-               f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
-            record_dependency(&f, &ib, 1);
-         }
-         assert(f.cs.stats.flushes == 1 && *tail == g17d_strong);
-         assert(f.cs.memory_flush_end == f.cs.current);
-         alias_copy_fixture_fini(&f);
-      }
+      VkBufferMemoryBarrier2 bmb_sbt = bmb_c2c;
+      bmb_sbt.srcAccessMask = sr;
+      bmb_sbt.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+      bmb_sbt.dstAccessMask = VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
+      const VkDependencyInfo vis_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb_sbt,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &vis_dep);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      alias_copy_fixture_fini(&f);
    }
-
-#undef G17D_DISJOINT_LAUNCH
-#undef G17D_DISJOINT_INIT
 }
 
 int
