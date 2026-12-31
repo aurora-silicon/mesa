@@ -1532,6 +1532,10 @@ read_as_triangle(const struct gen1_as *as, uint32_t p, float coords[3][3],
    const uint32_t n = second ? as->n1 : as->n0;
    const bool reversed = g->index_format != VK_INDEX_TYPE_NONE_KHR;
 
+   *out_geom_id = g->geometry_id & ~VK_GEOMETRY_OPAQUE;
+   *out_prim_id = local;
+   *out_opaque = (g->geometry_id & VK_GEOMETRY_OPAQUE) != 0u;
+
    for (uint32_t v = 0; v < 3; ++v) {
       const uint32_t idx =
          reversed ? (n * 3u - 1u - (local * 3u + v)) : (local * 3u + v);
@@ -1558,9 +1562,6 @@ read_as_triangle(const struct gen1_as *as, uint32_t p, float coords[3][3],
       if (isnan(coords[v][0]) || isnan(coords[v][1]) || isnan(coords[v][2]))
          return false;
    }
-   *out_geom_id = g->geometry_id & ~VK_GEOMETRY_OPAQUE;
-   *out_prim_id = local;
-   *out_opaque = (g->geometry_id & VK_GEOMETRY_OPAQUE) != 0u;
    return true;
 }
 
@@ -1628,8 +1629,9 @@ write_ray_scene_vertices(struct gen1_as *as, uint32_t phase)
             inactive = true;
       } else if (phase == 2u) {
          /* Reactivate all triangles and relocate/tilt into a third disjoint
-          * volume ([-50,-11] x [50,89]). */
-         slot = (p * 7u + 3u) % as->active;
+          * volume ([-50,-11] x [50,89]). Use a multiplier coprime to all test
+          * sizes (9, 64, 384, 385) so every triangle occupies a unique slot. */
+         slot = (p * 13u + 3u) % as->active;
          sx = -50.0f;
          sy = 50.0f;
          sz = 4.0f;
