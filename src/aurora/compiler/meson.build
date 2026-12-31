@@ -1040,6 +1040,7 @@ if with_tests
          'test/test-shrink-memory-loads.cpp',
          'test/test-agx3c-byte-to-float.cpp',
          'test/test-agx3b-byte-unpack.cpp',
+         'test/test-agx3-half-integer.cpp',
          'test/test-fold-narrowed-half.cpp',
          'test/test-fold-pixel-coord.cpp',
          'test/test-frag-shading-rate.cpp',
