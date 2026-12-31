@@ -1,6 +1,11 @@
 # Copyright © Microsoft Corporation
 # SPDX-License-Identifier: MIT
 
+gallium_wgl_name = get_option('gallium-wgl-dll-name')
+if not (with_gallium_zink or with_gallium_d3d12 or with_gallium_llvmpipe or with_gallium_softpipe)
+  error('Windows WGL OpenGL (@0@) requires at least one WGL-capable Gallium driver (zink, d3d12, llvmpipe, or softpipe). Include zink in -Dgallium-drivers (e.g. -Dgallium-drivers=aurora,zink) or pass -Dopengl=false.'.format(gallium_wgl_name))
+endif
+
 gallium_wgl_link_args = []
 
 wgl_def = custom_target(
@@ -10,7 +15,6 @@ wgl_def = custom_target(
   command : gen_vs_module_defs_normal_command,
 )
 
-gallium_wgl_name = get_option('gallium-wgl-dll-name')
 libgallium_wgl = shared_library(
   gallium_wgl_name,
   ['wgl.c'],

@@ -64,6 +64,11 @@
 #include "zink/zink_public.h"
 #endif
 
+#if !defined(GALLIUM_LLVMPIPE) && !defined(GALLIUM_D3D12) && \
+    !defined(GALLIUM_ZINK) && !defined(GALLIUM_SOFTPIPE)
+#error "libgallium_wgl requires at least one WGL-capable Gallium driver (zink, d3d12, llvmpipe, or softpipe)"
+#endif
+
 #ifdef GALLIUM_LLVMPIPE
 static bool use_llvmpipe = false;
 #endif
