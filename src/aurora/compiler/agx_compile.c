@@ -14015,16 +14015,6 @@ agx_cf_list_has_loop(const struct exec_list *list)
    return false;
 }
 
-static bool
-agx_nir_has_top_level_loop(const nir_function_impl *impl)
-{
-   foreach_list_typed(const nir_cf_node, node, node, &impl->body) {
-      if (node->type == nir_cf_node_loop)
-         return true;
-   }
-   return false;
-}
-
 bool
 agx_nir_has_loop(const nir_shader *nir)
 {
@@ -37237,7 +37227,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
           agx_spill_ops(&out->stats) == 0 &&
           agx_effective_scratch_B(out) == 0 &&
           out->stats.instrs <= agx2_max_trial_instrs &&
-          agx_nir_has_top_level_loop(impl) && !agx_compile_should_abort()) {
+          agx_nir_has_loop(nir) && !agx_compile_should_abort()) {
          agx2_remat_nir = nir_shader_clone(NULL, nir);
          agx2_remat_nir->options = nir->options;
 
@@ -37277,7 +37267,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                        out->stats.texture_operations + 2u +
                           out->stats.texture_operations / 8u &&
                     info.device_loads <=
-                       out->device_loads + 2u + out->device_loads / 8u &&
+                       out->device_loads + 2u + out->device_loads / 4u &&
                     info.shared_loads <= out->shared_loads;
             if (taken) {
                util_dynarray_fini(binary);
@@ -38105,6 +38095,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    enum {
       NIR_PRESSURE_PHI_LOADS = 0,
       NIR_PRESSURE_PACK_DISJOINT_PHIS,
+      NIR_PRESSURE_REMAT_PAST_LOOPS,
       NIR_PRESSURE_SINK_LCA_CONST_SPLIT,
       NIR_PRESSURE_SINK_LCA,
       NIR_PRESSURE_HOIST_FANIN,
@@ -38116,6 +38107,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    };
    nir_shader *phi_loads_nir = NULL;
    nir_shader *pack_phis_nir = NULL;
+   nir_shader *remat_loops_nir = NULL;
    nir_shader *lca_const_split_nir = NULL;
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
@@ -38132,9 +38124,10 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    bool fanout_loop_alu_rejected = false;
    if (agx3_main && impl->function->is_entrypoint) {
       nir_shader **owned[NIR_PRESSURE_COUNT] = {
-         &phi_loads_nir,      &pack_phis_nir,         &lca_const_split_nir,
-         &lca_nir,            &hoist_nir,             &sink_fanout_if_nir,
-         &sink_loop_nir,      &sink_fanout_loop_nir,  &sink_fanout_loop_const_nir,
+         &phi_loads_nir,      &pack_phis_nir,        &remat_loops_nir,
+         &lca_const_split_nir, &lca_nir,             &hoist_nir,
+         &sink_fanout_if_nir, &sink_loop_nir,        &sink_fanout_loop_nir,
+         &sink_fanout_loop_const_nir,
       };
 
       for (unsigned pi = 0; pi < NIR_PRESSURE_COUNT; ++pi) {
@@ -38181,6 +38174,9 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             if (impl->num_blocks < 5 ||
                 !agx_nir_has_pack_disjoint_phi_candidate(nir))
                continue;
+         } else if (pi == NIR_PRESSURE_REMAT_PAST_LOOPS) {
+            if (!agx_nir_has_loop(nir))
+               continue;
          } else if (pi == NIR_PRESSURE_SINK_LCA_CONST_SPLIT) {
             if (!is_spilling || impl->num_blocks < 3 ||
                 nir->info.stage != MESA_SHADER_VERTEX ||
@@ -38200,7 +38196,10 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                continue;
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
                     pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
-            if (!is_spilling || !agx_nir_has_loop(nir))
+            if ((!is_spilling &&
+                 (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST ||
+                  out->nr_gprs < 160u)) ||
+                !agx_nir_has_loop(nir))
                continue;
          } else {
             /* Spilling AGX3C fragments with loops already have the outer
@@ -38232,6 +38231,17 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             changed = agx_nir_opt_pack_disjoint_phis(cand_nir);
             if (changed)
                nir_opt_dce(cand_nir);
+         } else if (pi == NIR_PRESSURE_REMAT_PAST_LOOPS) {
+            changed = agx_nir_opt_remat_past_loops(cand_nir, 3, 8);
+            if (changed) {
+               nir_opt_dce(cand_nir);
+               nir_opt_dead_cf(cand_nir);
+               nir_opt_dce(cand_nir);
+               agx_nir_opt_sink_to_lca_split(cand_nir, key->dev.encoding, false,
+                                             false);
+               nir_opt_dce(cand_nir);
+               nir_divergence_analysis(cand_nir);
+            }
          } else if (pi == NIR_PRESSURE_SINK_LCA_CONST_SPLIT) {
             /* On spilling looping vertex shaders, try splitting loop-crossing
              * constant loads first without general load sinking/cloning so
@@ -38703,10 +38713,16 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          }
 
          bool take = false;
+         const bool remat_loops_pass = pi == NIR_PRESSURE_REMAT_PAST_LOOPS;
+         const unsigned max_tex_ops =
+            remat_loops_pass
+               ? out->stats.texture_operations + 2u +
+                    out->stats.texture_operations / 8u
+               : out->stats.texture_operations;
          if (ok &&
-             (!m5_fragment ||
+             (!m5_fragment || remat_loops_pass ||
               info.stats.texture_operations == out->stats.texture_operations) &&
-             info.stats.texture_operations <= out->stats.texture_operations) {
+             info.stats.texture_operations <= max_tex_ops) {
             unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
                const bool structural_spill_pass =
@@ -38737,6 +38753,11 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                      agx_weighted_waits(out) + (base_spills - cand_spills) / 8u;
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
+               const unsigned cand_threads =
+                  info.nr_gprs
+                     ? agx_occupancy_for_register_count(info.nr_gprs)
+                          .max_threads
+                     : 0u;
                bool fanout_loop_ok = true;
                if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
                    pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
@@ -38746,11 +38767,6 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                         : 0u;
                   const unsigned saved_spills =
                      base_spills > cand_spills ? base_spills - cand_spills : 0u;
-                  const unsigned cand_threads =
-                     info.nr_gprs
-                        ? agx_occupancy_for_register_count(info.nr_gprs)
-                             .max_threads
-                        : 0u;
                   const bool loads_ok =
                      info.shared_loads <= out->shared_loads &&
                      (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS
@@ -38767,18 +38783,28 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                      agx_trial_loop_carriers(&info) <=
                         agx_trial_loop_carriers(out);
                }
+               const bool remat_loops_ok =
+                  !remat_loops_pass ||
+                  (info.shared_loads <= out->shared_loads &&
+                   info.device_loads <=
+                      out->device_loads + 2u + out->device_loads / 4u);
+               const bool remat_loops_clean_win =
+                  remat_loops_pass && remat_loops_ok && cand_clean &&
+                  cand_threads >= cur_threads &&
+                  info.stats.instrs <= out->stats.instrs + out->stats.instrs / 8u;
                take =
-                  (pi != NIR_PRESSURE_SINK_LCA_CONST_SPLIT || cand_clean) &&
-                  fanout_loop_ok &&
-                  ((spill_better &&
-                    (weighted_waits_ok ||
-                     agx_trial_carriers(&info) <=
-                        agx_trial_carriers(out) + carrier_slack) &&
-                    (pi != NIR_PRESSURE_SINK_LOOPS ||
-                     agx_frag_sink_retry_better(out, &info))) ||
-                   (pi != NIR_PRESSURE_SINK_FANOUT_LOOPS &&
-                    pi != NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST &&
-                    agx_same_spills_but_shorter(out, &info)));
+                  remat_loops_clean_win ||
+                  ((pi != NIR_PRESSURE_SINK_LCA_CONST_SPLIT || cand_clean) &&
+                   fanout_loop_ok && remat_loops_ok &&
+                   ((spill_better &&
+                     (weighted_waits_ok ||
+                      agx_trial_carriers(&info) <=
+                         agx_trial_carriers(out) + carrier_slack) &&
+                     (pi != NIR_PRESSURE_SINK_LOOPS ||
+                      agx_frag_sink_retry_better(out, &info))) ||
+                    (pi != NIR_PRESSURE_SINK_FANOUT_LOOPS &&
+                     pi != NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST &&
+                     agx_same_spills_but_shorter(out, &info))));
             } else {
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
@@ -38795,6 +38821,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                            out->loop_sample_overlaps &&
                         info.nonloop_mem_overlaps >= out->nonloop_mem_overlaps)
                      : ((agx3b_main &&
+                         pi != NIR_PRESSURE_SINK_FANOUT_LOOPS &&
                          !(m5_compute && !out->uses_ray_traversal &&
                            out->stats.texture_operations == 0)) ||
                         (info.device_loads <= out->device_loads &&
@@ -38823,10 +38850,37 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                    info.loop_mem_overlaps >= out->loop_mem_overlaps &&
                    info.nonloop_mem_overlaps * 2u >=
                       out->nonloop_mem_overlaps);
-               if (cand_clean && (loads_ok || split_loads_ok) &&
-                   vtx_sink_ok &&
-                   info.stats.cf_drains <= out->stats.cf_drains &&
-                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
+               if (remat_loops_pass) {
+                  const unsigned max_remat_loads =
+                     out->device_loads +
+                     (cand_threads * 4u >= cur_threads * 5u ? 4u : 2u) +
+                     out->device_loads / 4u;
+                  if (cand_clean && info.shared_loads <= out->shared_loads) {
+                     if (cand_threads * 8u >= cur_threads * 9u &&
+                         info.stats.instrs <=
+                            out->stats.instrs + out->stats.instrs / 8u &&
+                         info.device_loads <= max_remat_loads) {
+                        take = true;
+                     } else if (info.nr_gprs < out->nr_gprs &&
+                                info.device_loads <= out->device_loads &&
+                                info.stats.texture_operations <=
+                                   out->stats.texture_operations &&
+                                info.stats.cf_drains <= out->stats.cf_drains &&
+                                info.stats.loop_cf_drains <=
+                                   out->stats.loop_cf_drains &&
+                                agx_pre_dead_copy_instrs(&info) <=
+                                   base_instrs + air_slack &&
+                                agx_pre_dead_copy_native(&info) <=
+                                   base_native + native_slack &&
+                                info.stats.carriers <=
+                                   out->stats.carriers + carrier_slack) {
+                        take = true;
+                     }
+                  }
+               } else if (cand_clean && (loads_ok || split_loads_ok) &&
+                          vtx_sink_ok &&
+                          info.stats.cf_drains <= out->stats.cf_drains &&
+                          info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
                   if (cand_threads > cur_threads &&
                       agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
                       agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
@@ -41459,6 +41513,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
    ralloc_free(lca_const_split_nir);
+   ralloc_free(remat_loops_nir);
    ralloc_free(pack_phis_nir);
    ralloc_free(phi_loads_nir);
    if (agx_compile_should_abort())

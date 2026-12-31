@@ -7221,7 +7221,7 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
    for (unsigned bi = hdr_idx; bi <= last_idx; ++bi)
       loop_peak = MAX2(loop_peak, block_peaks[bi]);
 
-   const unsigned min_peak = file_limit >= 256u ? 184u : 144u;
+   const unsigned min_peak = 144u;
    if (loop_peak < min_peak)
       return false;
 
