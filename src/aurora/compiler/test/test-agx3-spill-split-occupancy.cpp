@@ -946,7 +946,8 @@ TEST(Agx3SpillSplitOccupancy, FragmentAndVertexJoinRepeatedPackedHalves)
 static void
 compile_spilling_loop_fragment(agx_chip chip, unsigned num_post,
                                unsigned num_loop_loads,
-                               agx_shader_info *info_out)
+                               agx_shader_info *info_out,
+                               bool fast_compile = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options,
@@ -1027,6 +1028,7 @@ compile_spilling_loop_fragment(agx_chip chip, unsigned num_post,
    key.no_preamble = true;
    key.reserved_preamble = 12;
    key.has_scratch = true;
+   key.fast_compile = fast_compile;
 
    agx_shader_part part = {};
    const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
@@ -1046,6 +1048,21 @@ TEST(Agx3SpillSplitOccupancy, EndToEndSpillingLoopFragment)
                       << "chip=" << chip << " npost=" << npost);
          agx_shader_info info = {};
          compile_spilling_loop_fragment(chip, npost, 14, &info);
+         EXPECT_GT(info.stats.instrs, 0u);
+         EXPECT_GT(info.stats.native, 0u);
+         EXPECT_GT(info.nr_gprs, 0u);
+      }
+   }
+}
+
+TEST(Agx3SpillSplitOccupancy, FastCompileSpillingLoopFragment)
+{
+   for (agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      for (unsigned npost : {16u, 24u}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " npost=" << npost);
+         agx_shader_info info = {};
+         compile_spilling_loop_fragment(chip, npost, 14, &info, true);
          EXPECT_GT(info.stats.instrs, 0u);
          EXPECT_GT(info.stats.native, 0u);
          EXPECT_GT(info.nr_gprs, 0u);

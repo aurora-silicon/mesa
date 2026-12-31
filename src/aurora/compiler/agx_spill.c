@@ -6812,30 +6812,39 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    agx_foreach_block(ctx, block)
       has_loop |= block->loop_header;
 
+   /* Skip speculative per-loop-header dry-runs under Tier-0 fast_compile so
+    * looped spilling shaders compile in linear time; Tier-1 background reopt
+    * retains the full dry-run refinement (bounded to prevent quadratic blowup
+    * on deeply nested loop trees). */
+   const bool fast_compile = ctx->key && ctx->key->fast_compile;
+   const bool use_hdr_dry_runs = !remat_only && has_loop && !fast_compile;
+   enum { MAX_HDR_DRY_RUN_BLOCKS = 4096 };
+   unsigned hdr_dry_run_blocks = 0;
+
    BITSET_WORD *hdr_keep =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *be_surv =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *be_all_surv =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *be_pred_w =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_phis =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_orig_keep =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_orig_surv =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_cand_promote =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_dry_evicted =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_pruned_orig =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_phi_doomed =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    uint16_t *hdr_dry_gpr_hits =
-      (!remat_only && has_loop) ? rzalloc_array(memctx, uint16_t, n) : NULL;
+      use_hdr_dry_runs ? rzalloc_array(memctx, uint16_t, n) : NULL;
 
    /* Per-block unique non-PHI SSA use lists and global/per-loop use-block
     * fanout counts. Used by eviction and entry-set heuristics to keep values
@@ -7137,7 +7146,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
           * iteration's backedge even if they are only used conditionally or
           * evicted again before reuse.
           */
-         if (has_backedge) {
+         const unsigned loop_blocks = last - block->index + 1u;
+         if (has_backedge &&
+             hdr_dry_run_blocks + loop_blocks <= MAX_HDR_DRY_RUN_BLOCKS) {
+            hdr_dry_run_blocks += loop_blocks;
             memset(hdr_dry_evicted, 0, BITSET_BYTES(n));
             memset(hdr_dry_gpr_hits, 0, n * sizeof(*hdr_dry_gpr_hits));
 
@@ -7335,7 +7347,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                sb2->nS_exit = 0;
             }
 
-            if (has_promote_cand) {
+            if (has_promote_cand &&
+                hdr_dry_run_blocks + loop_blocks <= MAX_HDR_DRY_RUN_BLOCKS) {
+               hdr_dry_run_blocks += loop_blocks;
                memcpy(hdr_orig_keep, hdr_keep, BITSET_BYTES(n));
                for (unsigned w = 0; w < nwords; ++w)
                   hdr_keep[w] = hdr_orig_keep[w] | hdr_cand_promote[w];
