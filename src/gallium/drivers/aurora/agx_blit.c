@@ -1669,6 +1669,16 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
    info.dst.format = agx_snorm_copy_format(info.dst.format);
    info.src.format = agx_snorm_copy_format(info.src.format);
 
+   /* A copy keeps the bits, so it does not matter that only one side is sRGB.
+    * Otherwise the copy ends up on the CPU, which waits for all the GPU has to
+    * do before it can write to a texture in use. */
+   if (info.dst.format != info.src.format &&
+       util_format_linear(info.dst.format) ==
+          util_format_linear(info.src.format)) {
+      info.dst.format = util_format_linear(info.dst.format);
+      info.src.format = info.dst.format;
+   }
+
    /* Nor do float formats: sampling and rendering canonicalize NaNs (and
     * may flush denormals). Copy their bits through a same-layout UINT view. */
    if (info.dst.format == info.src.format) {
