@@ -111,28 +111,385 @@ test_dead_tail_fences(void)
 }
 
 static void
+emit_pbe_store(nir_builder *b, enum glsl_sampler_dim dim, uint32_t tag)
+{
+   nir_bindless_image_store(
+      b, nir_imm_int64(b, 0), nir_imm_ivec4(b, tag, 0, 0, 0), nir_imm_int(b, 0),
+      nir_imm_ivec4(b, tag + 1, tag + 2, tag + 3, tag + 4), nir_imm_int(b, 0),
+      .image_dim = dim, .format = PIPE_FORMAT_R32G32B32A32_UINT,
+      .src_type = nir_type_uint32);
+}
+
+static void
+emit_image_load(nir_builder *b)
+{
+   nir_def *val = nir_bindless_image_load(
+      b, 4, 32, nir_imm_int64(b, 0), nir_imm_ivec4(b, 0, 0, 0, 0),
+      nir_imm_int(b, 0), nir_imm_int(b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+      .format = PIPE_FORMAT_R32G32B32A32_UINT, .dest_type = nir_type_uint32);
+   nir_store_global(b, val, nir_imm_int64(b, 0x8000), .align_mul = 16,
+                    .write_mask = 0xf);
+}
+
+static void
 test_pbe_before_global_atomic_kept(void)
 {
    static const nir_shader_compiler_options options = {0};
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
-                                                  "pbe-before-atomic");
-   nir_bindless_image_store(&b, nir_imm_int64(&b, 0),
-                            nir_imm_ivec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
-                            nir_imm_ivec4(&b, 1, 2, 3, 4), nir_imm_int(&b, 0),
-                            .image_dim = GLSL_SAMPLER_DIM_2D,
-                            .format = PIPE_FORMAT_R32G32B32A32_UINT,
-                            .src_type = nir_type_uint32);
-   nir_fence_pbe_to_tex_agx(&b);
-   nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x4000), nir_imm_int(&b, 1),
-                     .atomic_op = nir_atomic_op_iadd);
-   nir_fence_mem_to_tex_agx(&b);
 
-   CHECK(run_pass(b.shader));
-   nir_validate_shader(b.shader, "after pbe-before-atomic");
-   /* pbe-to-tex must stay before global_atomic; trailing mem-to-tex drops. */
-   CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
-   CHECK(count_fences(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 0);
-   ralloc_free(b.shader);
+   /* With lowered image-to-global ops (e.g. image atomic / memory-path image),
+    * fence_pbe_to_tex_agx before global_atomic must stay; trailing mem-to-tex
+    * drops. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &options,
+                                                     "pbe-before-img-atomic");
+      b.shader->info.use_lowered_image_to_global = true;
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x4000), nir_imm_int(&b, 1),
+                        .atomic_op = nir_atomic_op_iadd);
+      nir_fence_mem_to_tex_agx(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after pbe-before-img-atomic");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Without memory-path image ops or texel-buffer writes, a plain SSBO/global
+    * atomic cannot alias a 2D PBE image store, so both trailing fences drop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &options,
+                                                     "pbe-before-ssbo-atomic");
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x4000), nir_imm_int(&b, 1),
+                        .atomic_op = nir_atomic_op_iadd);
+      nir_fence_mem_to_tex_agx(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after pbe-before-ssbo-atomic");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 0);
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_constant_loads_do_not_keep_pbe_fence(void)
+{
+   static const nir_shader_compiler_options options = {0};
+
+   /* Immutable UBO/descriptor/constant loads can never alias PBE stores, even
+    * when the shader also has memory-path image ops. */
+   for (unsigned with_tex = 0; with_tex < 2; with_tex++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &options, "const-loads");
+      b.shader->info.use_lowered_image_to_global = true;
+
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0x4000),
+                               .align_mul = 4);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_global_constant_bounded(&b, 1, 32, nir_imm_int64(&b, 0x4000),
+                                       nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                                       .align_mul = 4);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 2);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_global_constant_offset(&b, 1, 32, nir_imm_int64(&b, 0x4000),
+                                      nir_imm_int(&b, 0), .align_mul = 4);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 3);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_constant_agx(&b, 1, 32, nir_imm_int64(&b, 0x4000),
+                            nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+      if (with_tex)
+         emit_tex_read(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after const-loads");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) ==
+            with_tex);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_consecutive_pbe_stores_coalesced(void)
+{
+   static const nir_shader_compiler_options options = {0};
+
+   /* Trailing consecutive PBE stores with no consumer drop all fences. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &options,
+                                                     "consecutive-pbe-tail");
+      for (unsigned i = 0; i < 4; ++i) {
+         emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, i);
+         nir_fence_pbe_to_tex_agx(&b);
+      }
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after consecutive-pbe-tail");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Consecutive PBE stores followed by image_load coalesce to one fence
+    * immediately before the read (after the last store). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "consecutive-pbe-before-load");
+      for (unsigned i = 0; i < 4; ++i) {
+         emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, i);
+         nir_fence_pbe_to_tex_agx(&b);
+      }
+      emit_image_load(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after consecutive-pbe-before-load");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+
+      /* Verify the surviving fence follows all 4 stores and precedes the load. */
+      unsigned stores_before_fence = 0;
+      bool saw_fence = false;
+      bool load_after_fence = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op =
+               nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_bindless_image_store && !saw_fence)
+               stores_before_fence++;
+            else if (op == nir_intrinsic_fence_pbe_to_tex_agx)
+               saw_fence = true;
+            else if (op == nir_intrinsic_bindless_image_load && saw_fence)
+               load_after_fence = true;
+         }
+      }
+      CHECK(stores_before_fence == 4);
+      CHECK(load_after_fence);
+      ralloc_free(b.shader);
+   }
+
+   /* Store -> fence -> image_load -> store -> fence keeps only the fence
+    * before image_load and drops the trailing fence. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &options,
+                                                     "pbe-load-pbe-tail");
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_image_load(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after pbe-load-pbe-tail");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Consecutive PBE stores before a barrier coalesce to one fence before the
+    * barrier. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "consecutive-pbe-barrier");
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_image);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after consecutive-pbe-barrier");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* CFG branch cases:
+    * 1) if (c) { store; F1; } store; F2; tex; -> F1 dropped, F2 kept.
+    * 2) store; F1; if (c) { store; F2; } tex; -> both F1 and F2 kept (false
+    *    arm bypasses F2).
+    * 3) store; F1; if (c) { store; F2; } else { store; F3; } tex; -> F1
+    *    dropped, F2 and F3 kept. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "if-then-then-uncond-fence");
+      nir_def *c = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      nir_push_if(&b, c);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_pop_if(&b, NULL);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_tex_read(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after if-then-then-uncond-fence");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "uncond-then-if-only-fence");
+      nir_def *c = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_push_if(&b, c);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_pop_if(&b, NULL);
+      emit_tex_read(&b);
+
+      CHECK(!run_pass(b.shader));
+      nir_validate_shader(b.shader, "after uncond-then-if-only-fence");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 2);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "uncond-then-if-else-fences");
+      nir_def *c = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_push_if(&b, c);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_push_else(&b, NULL);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 2);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_pop_if(&b, NULL);
+      emit_tex_read(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after uncond-then-if-else-fences");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* Loop back-edge: two PBE stores after header tex read coalesce to one
+    * fence before the back-edge; a break between the two stores before a
+    * post-loop tex read must keep both fences; a consumerless loop drops all
+    * fences. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "loop-pbe-backedge");
+      nir_def *cond = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      nir_loop *loop = nir_push_loop(&b);
+      emit_tex_read(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_break_if(&b, cond);
+      nir_pop_loop(&b, loop);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after loop-pbe-backedge");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Loop early-break with a post-loop tex read and NO header consumer:
+    * F2 on the back-edge is always followed by F1 on the next iteration before
+    * the break can reach the post-loop tex read, so F2 drops and F1 stays. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "loop-early-break-coalesces");
+      nir_def *cond = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      nir_loop *loop = nir_push_loop(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_break_if(&b, cond);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_pop_loop(&b, loop);
+      emit_tex_read(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after loop-early-break-coalesces");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Loop early-break with BOTH a header tex read and a post-loop tex read:
+    * F1 feeds the post-loop tex read on break, and F2 feeds the header tex
+    * read on the back-edge, so BOTH fences must stay. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "loop-early-break-keeps-both");
+      nir_def *cond = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      nir_loop *loop = nir_push_loop(&b);
+      emit_tex_read(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_break_if(&b, cond);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_pop_loop(&b, loop);
+      emit_tex_read(&b);
+
+      CHECK(!run_pass(b.shader));
+      nir_validate_shader(b.shader, "after loop-early-break-keeps-both");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 2);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "loop-pbe-no-consumer");
+      nir_def *cond = nir_ine_imm(
+         &b,
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                .range = 4),
+         0);
+      nir_loop *loop = nir_push_loop(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_break_if(&b, cond);
+      nir_pop_loop(&b, loop);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after loop-pbe-no-consumer");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
 }
 
 static void
@@ -255,10 +612,46 @@ test_interlock_callee_and_global_consumers(void)
       ralloc_free(b.shader);
    }
 
-   /* Bounded global loads and SSBO loads keep fence_pbe_to_tex_agx alive. */
+   /* Plain 2D-image shaders without memory-path image ops or texel-buffer
+    * writes do not keep fence_pbe_to_tex_agx alive for non-aliasing SSBO or
+    * global buffer accesses. */
    {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &options, "bounded-load");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "plain-global-ssbo-no-alias");
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x4000), .align_mul = 4);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_global_bounded(&b, 1, 32, nir_imm_int64(&b, 0x4000),
+                              nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                              .align_mul = 4);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_store_global(&b, nir_imm_int(&b, 7), nir_imm_int64(&b, 0x4000),
+                       .align_mul = 4, .write_mask = 0x1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                    .align_mul = 4);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_store_ssbo(&b, nir_imm_int(&b, 9), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0), .align_mul = 4, .write_mask = 0x1);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                      nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+      nir_fence_pbe_to_tex_agx(&b);
+
+      CHECK(run_pass(b.shader));
+      nir_validate_shader(b.shader, "after plain-global-ssbo-no-alias");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Memory-path image shaders (use_lowered_image_to_global) must keep
+    * fence_pbe_to_tex_agx alive before bounded global loads and SSBO loads. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "bounded-load-memory-path");
+      b.shader->info.use_lowered_image_to_global = true;
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_2D, 0);
       nir_fence_pbe_to_tex_agx(&b);
       nir_load_global_bounded(&b, 1, 32, nir_imm_int64(&b, 0x4000),
                               nir_imm_int(&b, 0), nir_imm_int(&b, 16),
@@ -269,36 +662,31 @@ test_interlock_callee_and_global_consumers(void)
       nir_fence_pbe_to_tex_agx(&b);
 
       CHECK(run_pass(b.shader));
-      nir_validate_shader(b.shader, "after bounded-load");
+      nir_validate_shader(b.shader, "after bounded-load-memory-path");
       CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 2);
       ralloc_free(b.shader);
    }
 
-   /* Consecutive PBE stores must keep the intervening fence_pbe_to_tex_agx
-    * alive (separate completion slots on AGX3B/AGX3C) while dropping the
-    * trailing fence after the final store. */
+   /* Storage texel buffer writers (GLSL_SAMPLER_DIM_BUF) can alias raw
+    * global/SSBO accesses on the backing VkBuffer, so they must keep
+    * fence_pbe_to_tex_agx alive before bounded global loads and SSBO loads
+    * even when use_lowered_image_to_global is false. */
    {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &options, "consecutive-pbe");
-      nir_def *coord = nir_imm_ivec4(&b, 0, 0, 0, 0);
-      nir_def *val1 = nir_imm_ivec4(&b, 1, 2, 3, 4);
-      nir_def *val2 = nir_imm_ivec4(&b, 5, 6, 7, 8);
-      nir_bindless_image_store(&b, nir_imm_int(&b, 0), coord, nir_imm_int(&b, 0),
-                               val1, nir_imm_int(&b, 0),
-                               .image_dim = GLSL_SAMPLER_DIM_2D,
-                               .format = PIPE_FORMAT_R32G32B32A32_UINT,
-                               .src_type = nir_type_uint32);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "bounded-load-texel-buf");
+      emit_pbe_store(&b, GLSL_SAMPLER_DIM_BUF, 0);
       nir_fence_pbe_to_tex_agx(&b);
-      nir_bindless_image_store(&b, nir_imm_int(&b, 0), coord, nir_imm_int(&b, 0),
-                               val2, nir_imm_int(&b, 0),
-                               .image_dim = GLSL_SAMPLER_DIM_2D,
-                               .format = PIPE_FORMAT_R32G32B32A32_UINT,
-                               .src_type = nir_type_uint32);
+      nir_load_global_bounded(&b, 1, 32, nir_imm_int64(&b, 0x4000),
+                              nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                              .align_mul = 4);
+      nir_fence_pbe_to_tex_agx(&b);
+      nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                    .align_mul = 4);
       nir_fence_pbe_to_tex_agx(&b);
 
       CHECK(run_pass(b.shader));
-      nir_validate_shader(b.shader, "after consecutive-pbe");
-      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 1);
+      nir_validate_shader(b.shader, "after bounded-load-texel-buf");
+      CHECK(count_fences(b.shader, nir_intrinsic_fence_pbe_to_tex_agx) == 2);
       ralloc_free(b.shader);
    }
 }
@@ -345,10 +733,12 @@ test_tail_fences_follow_stream_flush(void)
       set_device(cases[i].chip, cases[i].clusters);
       CHECK(hk_cdm_flush_orders_image_writes(&dev) == drops);
 
-      /* Read-write image: sampled, then written by an atomic or a PBE store.
-       * The first fence has a later consumer, the last ones have none. */
+      /* Read-write image: sampled, then written by a PBE store and a lowered
+       * image atomic. The first fence has a later consumer, the last ones have
+       * none. */
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &options, "stream-flush-compute");
+      b.shader->info.use_lowered_image_to_global = true;
       emit_tex_read(&b);
       nir_bindless_image_store(
          &b, nir_imm_int64(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
@@ -399,6 +789,8 @@ main(void)
    set_device(AGX_CHIP_G17P, 1);
    test_dead_tail_fences();
    test_pbe_before_global_atomic_kept();
+   test_constant_loads_do_not_keep_pbe_fence();
+   test_consecutive_pbe_stores_coalesced();
    test_live_consumers_and_barrier();
    test_interlock_callee_and_global_consumers();
    glsl_type_singleton_decref();
