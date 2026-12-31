@@ -65,6 +65,35 @@ class PackDisjointPhis : public testing::Test {
       return count;
    }
 
+   unsigned count_op(nir_block *block, nir_op op)
+   {
+      unsigned count = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == op)
+            ++count;
+      }
+      return count;
+   }
+
+   nir_phi_instr *create_header_phi(nir_block *preheader, nir_def *init_val)
+   {
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, init_val->bit_size);
+      nir_phi_instr_add_src(phi, preheader, init_val);
+      return phi;
+   }
+
+   void finish_header_phi(nir_phi_instr *phi, nir_block *header,
+                          nir_block *latch, nir_def *latch_val)
+   {
+      nir_phi_instr_add_src(phi, latch, latch_val);
+      nir_cursor saved = b.cursor;
+      b.cursor = nir_before_block(header);
+      nir_builder_instr_insert(&b, &phi->instr);
+      b.cursor = saved;
+   }
+
    bool run()
    {
       nir_divergence_analysis(b.shader);
@@ -329,6 +358,294 @@ TEST_F(PackDisjointPhis, RespectsSavingsAndDenseGuards)
       nir_validate_shader(local.shader, "before guard");
       EXPECT_FALSE(agx_nir_opt_pack_disjoint_phis(local.shader));
       nir_validate_shader(local.shader, "after guard");
+      ralloc_free(local.shader);
+   }
+}
+
+/* A loop-carried conditional-update reservoir (two nested keep-old merges plus
+ * a post-loop default-masked exit merge) carries packed union slots and a
+ * zero-initialized 16-bit tag through the loop header, update merges, and exit
+ * merge without unpacking at the update edge. */
+TEST_F(PackDisjointPhis, PacksLoopCarriedReservoirWithExitMerge)
+{
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *c_upd =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+   nir_def *c_brk =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 20), 0);
+
+   nir_if *outer_if = nir_push_if(&b, c0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader =
+      nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+
+   std::vector<nir_phi_instr *> hdr_phis;
+   for (unsigned i = 0; i < 8; ++i)
+      hdr_phis.push_back(create_header_phi(preheader, zero));
+
+   nir_def *a[4], *e[4];
+   nir_if *cand_if = nir_push_if(&b, c1);
+   for (unsigned i = 0; i < 4; ++i)
+      a[i] = make_val(10 + i);
+   nir_push_else(&b, cand_if);
+   for (unsigned i = 0; i < 4; ++i)
+      e[i] = make_val(20 + i);
+   nir_pop_if(&b, cand_if);
+
+   nir_block *root = nir_cursor_current_block(b.cursor);
+   std::vector<nir_def *> root_phis;
+   for (unsigned i = 0; i < 4; ++i)
+      root_phis.push_back(nir_if_phi(&b, a[i], zero));
+   for (unsigned i = 0; i < 4; ++i)
+      root_phis.push_back(nir_if_phi(&b, zero, e[i]));
+
+   /* Keep an in-loop use of two candidate fields outside root. */
+   nir_push_if(&b, c2);
+   store(root_phis[0]);
+   store(root_phis[4]);
+   nir_pop_if(&b, NULL);
+
+   nir_if *upd_outer = nir_push_if(&b, c2);
+   nir_if *upd_inner = nir_push_if(&b, c_upd);
+   nir_block *upd_arm = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, upd_inner);
+   nir_pop_if(&b, upd_inner);
+
+   nir_block *m1_blk = nir_cursor_current_block(b.cursor);
+   std::vector<nir_def *> m1_phis;
+   for (unsigned i = 0; i < 8; ++i)
+      m1_phis.push_back(nir_if_phi(&b, root_phis[i], &hdr_phis[i]->def));
+
+   nir_push_else(&b, upd_outer);
+   nir_pop_if(&b, upd_outer);
+
+   nir_block *m2_blk = nir_cursor_current_block(b.cursor);
+   std::vector<nir_def *> m2_phis;
+   for (unsigned i = 0; i < 8; ++i)
+      m2_phis.push_back(nir_if_phi(&b, m1_phis[i], &hdr_phis[i]->def));
+
+   nir_push_if(&b, c_brk);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   for (unsigned i = 0; i < 8; ++i)
+      finish_header_phi(hdr_phis[i], header, latch, m2_phis[i]);
+
+   nir_pop_loop(&b, loop);
+   nir_push_else(&b, outer_if);
+   nir_pop_if(&b, outer_if);
+
+   nir_block *exit_blk = nir_cursor_current_block(b.cursor);
+   std::vector<nir_def *> exit_phis;
+   for (unsigned i = 0; i < 8; ++i)
+      exit_phis.push_back(nir_if_phi(&b, m2_phis[i], zero));
+
+   nir_push_if(&b, c1);
+   nir_block *post_use_blk = nir_cursor_current_block(b.cursor);
+   for (nir_def *p : exit_phis)
+      store(p);
+   nir_pop_if(&b, NULL);
+
+   ASSERT_TRUE(run());
+   EXPECT_EQ(count_phis(root, 32), 4u);
+   EXPECT_EQ(count_phis(root, 16), 1u);
+   EXPECT_EQ(count_phis(header, 32), 4u);
+   EXPECT_EQ(count_phis(header, 16), 1u);
+   EXPECT_EQ(count_phis(m1_blk, 32), 4u);
+   EXPECT_EQ(count_phis(m1_blk, 16), 1u);
+   EXPECT_EQ(count_phis(m2_blk, 32), 4u);
+   EXPECT_EQ(count_phis(m2_blk, 16), 1u);
+   EXPECT_EQ(count_phis(exit_blk, 32), 4u);
+   EXPECT_EQ(count_phis(exit_blk, 16), 1u);
+   EXPECT_EQ(count_op(upd_arm, nir_op_bcsel), 0u);
+   EXPECT_LE(count_tag_cmps(post_use_blk), 2u);
+   EXPECT_FALSE(agx_nir_opt_pack_disjoint_phis(b.shader));
+}
+
+/* Direct post-loop uses (no exit merge) with a 3-leaf merge tree must use
+ * `(tag & active_mask) != 0` instead of `tag != inactive_mask` when unpacking
+ * a multi-leaf mask from a zero-initialized reservoir tag. */
+TEST_F(PackDisjointPhis, PacksLoopReservoirWithoutExitMergeAndSafeZeroTag)
+{
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *c_upd =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+   nir_def *c_brk =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 20), 0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader =
+      nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+
+   std::vector<nir_phi_instr *> hdr_phis;
+   for (unsigned i = 0; i < 8; ++i)
+      hdr_phis.push_back(create_header_phi(preheader, zero));
+
+   nir_def *a[4], *m[4], *z[4];
+   nir_if *outer = nir_push_if(&b, c0);
+   for (unsigned i = 0; i < 4; ++i)
+      a[i] = make_val(10 + i);
+   nir_push_else(&b, outer);
+   nir_if *inner = nir_push_if(&b, c1);
+   for (unsigned i = 0; i < 4; ++i)
+      m[i] = make_val(20 + i);
+   nir_push_else(&b, inner);
+   for (unsigned i = 0; i < 4; ++i)
+      z[i] = make_val(30 + i);
+   nir_pop_if(&b, inner);
+
+   std::vector<nir_def *> inner_mz;
+   for (unsigned i = 0; i < 4; ++i)
+      inner_mz.push_back(nir_if_phi(&b, m[i], z[i]));
+   nir_pop_if(&b, outer);
+
+   nir_block *root = nir_cursor_current_block(b.cursor);
+   std::vector<nir_def *> root_phis;
+   for (unsigned i = 0; i < 4; ++i)
+      root_phis.push_back(nir_if_phi(&b, a[i], zero));
+   for (unsigned i = 0; i < 4; ++i)
+      root_phis.push_back(nir_if_phi(&b, zero, inner_mz[i]));
+
+   nir_if *upd = nir_push_if(&b, c_upd);
+   nir_push_else(&b, upd);
+   nir_pop_if(&b, upd);
+
+   nir_block *m1_blk = nir_cursor_current_block(b.cursor);
+   std::vector<nir_def *> m1_phis;
+   for (unsigned i = 0; i < 8; ++i)
+      m1_phis.push_back(nir_if_phi(&b, root_phis[i], &hdr_phis[i]->def));
+
+   nir_push_if(&b, c_brk);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   for (unsigned i = 0; i < 8; ++i)
+      finish_header_phi(hdr_phis[i], header, latch, m1_phis[i]);
+
+   nir_pop_loop(&b, loop);
+
+   nir_block *post_use_blk = nir_cursor_current_block(b.cursor);
+   for (nir_def *p : m1_phis)
+      store(p);
+
+   ASSERT_TRUE(run());
+   EXPECT_EQ(count_phis(root, 32), 4u);
+   EXPECT_EQ(count_phis(root, 16), 1u);
+   EXPECT_EQ(count_phis(header, 32), 4u);
+   EXPECT_EQ(count_phis(header, 16), 1u);
+   EXPECT_EQ(count_phis(m1_blk, 32), 4u);
+   EXPECT_EQ(count_phis(m1_blk, 16), 1u);
+   /* Multi-leaf mask (leaves {1,2}) must mask with iand since tag can be 0. */
+   EXPECT_EQ(count_op(post_use_blk, nir_op_iand), 1u);
+}
+
+/* Reservoir packing must not fire when loop-header PHIs are read directly
+ * inside the loop body or initialized to a non-default preheader value. */
+TEST_F(PackDisjointPhis, SkipsUnsafeReservoirs)
+{
+   enum Case { InLoopHeaderRead, NonDefaultPreheader };
+   for (Case cs : {InLoopHeaderRead, NonDefaultPreheader}) {
+      SCOPED_TRACE(cs);
+      nir_builder local = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "reservoir guards");
+      nir_def *p = nir_load_preamble(&local, 1, 64, .base = 0);
+      nir_def *cond0 =
+         nir_ine_imm(&local, nir_load_preamble(&local, 1, 32, .base = 4), 0);
+      nir_def *cond_upd =
+         nir_ine_imm(&local, nir_load_preamble(&local, 1, 32, .base = 8), 0);
+      nir_def *cond_brk =
+         nir_ine_imm(&local, nir_load_preamble(&local, 1, 32, .base = 12), 0);
+      nir_def *id =
+         nir_channel(&local, nir_load_global_invocation_id(&local, 32), 0);
+      nir_def *zero = nir_imm_int(&local, 0);
+      nir_def *init_val =
+         cs == NonDefaultPreheader ? nir_imm_int(&local, 7) : zero;
+      unsigned off = 0;
+
+      nir_loop *loop = nir_push_loop(&local);
+      nir_block *preheader =
+         nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+
+      std::vector<nir_phi_instr *> hdr_phis;
+      for (unsigned i = 0; i < 8; ++i) {
+         nir_phi_instr *hp = nir_phi_instr_create(local.shader);
+         nir_def_init(&hp->instr, &hp->def, 1, 32);
+         nir_phi_instr_add_src(hp, preheader, init_val);
+         hdr_phis.push_back(hp);
+      }
+
+      if (cs == InLoopHeaderRead) {
+         for (nir_phi_instr *hp : hdr_phis) {
+            nir_store_global(&local, &hp->def,
+                             nir_iadd_imm(&local, p, 4 * off++),
+                             .align_mul = 4);
+         }
+      }
+
+      nir_def *a[4], *e[4];
+      nir_if *cand_if = nir_push_if(&local, cond0);
+      for (unsigned i = 0; i < 4; ++i)
+         a[i] = nir_iadd_imm(&local, id, 10 + i);
+      nir_push_else(&local, cand_if);
+      for (unsigned i = 0; i < 4; ++i)
+         e[i] = nir_iadd_imm(&local, id, 20 + i);
+      nir_pop_if(&local, cand_if);
+
+      nir_block *root = nir_cursor_current_block(local.cursor);
+      std::vector<nir_def *> root_phis;
+      for (unsigned i = 0; i < 4; ++i)
+         root_phis.push_back(nir_if_phi(&local, a[i], zero));
+      for (unsigned i = 0; i < 4; ++i)
+         root_phis.push_back(nir_if_phi(&local, zero, e[i]));
+
+      nir_if *upd = nir_push_if(&local, cond_upd);
+      nir_push_else(&local, upd);
+      nir_pop_if(&local, upd);
+
+      nir_block *m1_blk = nir_cursor_current_block(local.cursor);
+      std::vector<nir_def *> m1_phis;
+      for (unsigned i = 0; i < 8; ++i)
+         m1_phis.push_back(nir_if_phi(&local, root_phis[i], &hdr_phis[i]->def));
+
+      nir_push_if(&local, cond_brk);
+      nir_jump(&local, nir_jump_break);
+      nir_pop_if(&local, NULL);
+
+      nir_block *header = nir_loop_first_block(loop);
+      nir_block *latch = nir_cursor_current_block(local.cursor);
+      for (unsigned i = 0; i < 8; ++i) {
+         nir_phi_instr_add_src(hdr_phis[i], latch, m1_phis[i]);
+         nir_cursor saved = local.cursor;
+         local.cursor = nir_before_block(header);
+         nir_builder_instr_insert(&local, &hdr_phis[i]->instr);
+         local.cursor = saved;
+      }
+      nir_pop_loop(&local, loop);
+
+      for (nir_def *v : m1_phis) {
+         nir_store_global(&local, v, nir_iadd_imm(&local, p, 4 * off++),
+                          .align_mul = 4);
+      }
+
+      nir_divergence_analysis(local.shader);
+      nir_validate_shader(local.shader, "before reservoir guard");
+      ASSERT_TRUE(agx_nir_opt_pack_disjoint_phis(local.shader));
+      nir_validate_shader(local.shader, "after reservoir guard");
+      nir_opt_dce(local.shader);
+      nir_validate_shader(local.shader, "after reservoir guard dce");
+
+      /* Root still packs (4 slots + 1 tag), but header and update stay raw. */
+      EXPECT_EQ(count_phis(root, 32), 4u);
+      EXPECT_EQ(count_phis(root, 16), 1u);
+      EXPECT_EQ(count_phis(header, 32), 8u);
+      EXPECT_EQ(count_phis(header, 16), 0u);
+      EXPECT_EQ(count_phis(m1_blk, 32), 8u);
+      EXPECT_EQ(count_phis(m1_blk, 16), 0u);
       ralloc_free(local.shader);
    }
 }

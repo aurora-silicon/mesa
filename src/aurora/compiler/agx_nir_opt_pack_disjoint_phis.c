@@ -23,6 +23,12 @@
  *      masks into shared union slot PHI trees (discarding singleton bins).
  *   4. Unpack each packed PHI at its use blocks via `bcsel(active, slot, def)`,
  *      sharing the tag predicate per (use block, active mask).
+ *   5. When the merge sits inside a loop and packed members flow into a
+ *      loop-carried conditional-update reservoir (initialized to each member's
+ *      default on loop entry, never read directly in the loop body outside the
+ *      update merge chain, and optionally merged with the default on loop
+ *      exit), carry the packed union slots and a zero-initialized 16-bit tag
+ *      through the loop and exit merge, unpacking lazily at post-loop uses.
  */
 
 #include <stdlib.h>
@@ -38,6 +44,8 @@
 #define MIN_SAVED_HALVES 6
 #define MAX_UNPACK_BLOCKS_SINGLE_LEAF 12
 #define MAX_UNPACK_BLOCKS_MULTI_LEAF 8
+#define MAX_RESERVOIR_DEPTH 4
+#define MIN_RESERVOIR_SAVED_HALVES 4
 
 struct tree_node {
    nir_block *block;
@@ -55,6 +63,27 @@ struct merge_tree {
    unsigned num_leaves;
 };
 
+struct res_chain_step {
+   nir_block *block;
+   nir_if *nif;
+   nir_block *pred[2];
+   unsigned keep_side;
+};
+
+struct res_signature {
+   nir_loop *loop;
+   nir_block *header;
+   nir_block *preheader;
+   nir_block *latch;
+   unsigned depth;
+   struct res_chain_step steps[MAX_RESERVOIR_DEPTH];
+   bool has_exit_merge;
+   nir_block *exit_block;
+   nir_if *exit_nif;
+   nir_block *exit_pred[2];
+   unsigned exit_val_side;
+};
+
 struct phi_cand {
    nir_phi_instr *phi;
    nir_def *node_val[MAX_TREE_NODES];
@@ -65,6 +94,12 @@ struct phi_cand {
    unsigned bit_size;
    unsigned num_unpack_blocks;
    int bin_idx;
+   bool has_res;
+   bool res_packed;
+   struct res_signature res_sig;
+   nir_phi_instr *res_loop_phi;
+   nir_phi_instr *res_step_phi[MAX_RESERVOIR_DEPTH];
+   nir_phi_instr *res_exit_phi;
 };
 
 struct pack_bin {
@@ -74,6 +109,8 @@ struct pack_bin {
    struct phi_cand **members;
    unsigned cap;
    nir_def *slot_def;
+   unsigned res_count;
+   nir_def *res_slot_def;
 };
 
 struct unpack_task {
@@ -521,14 +558,14 @@ emit_bin_slot_tree(nir_builder *b, const struct merge_tree *t,
 
 static nir_def *
 emit_mask_cond(nir_builder *b, nir_def *tag, uint16_t active_mask,
-               uint16_t full_mask)
+               uint16_t full_mask, bool tag_can_be_zero)
 {
    const uint16_t inactive_mask = full_mask & (uint16_t)~active_mask;
    nir_def *cond;
    if (util_bitcount(active_mask) == 1) {
       cond = nir_ieq_imm(b, tag, active_mask);
       cond->divergent = tag->divergent;
-   } else if (util_bitcount(inactive_mask) == 1) {
+   } else if (!tag_can_be_zero && util_bitcount(inactive_mask) == 1) {
       cond = nir_ine_imm(b, tag, inactive_mask);
       cond->divergent = tag->divergent;
    } else {
@@ -538,6 +575,571 @@ emit_mask_cond(nir_builder *b, nir_def *tag, uint16_t active_mask,
       cond->divergent = tag->divergent;
    }
    return cond;
+}
+
+static nir_loop *
+find_enclosing_loop(nir_block *block)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+static bool
+block_in_loop(const nir_block *block, const nir_loop *loop)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+static bool
+def_is_default_or_undef(const nir_def *def, uint64_t default_val)
+{
+   if (def_is_undef(def))
+      return true;
+   uint64_t cval = 0;
+   return def_const_u64(def, &cval) && cval == default_val;
+}
+
+static bool
+res_signatures_equal(const struct res_signature *a,
+                     const struct res_signature *b)
+{
+   if (a->loop != b->loop || a->header != b->header ||
+       a->preheader != b->preheader || a->latch != b->latch ||
+       a->depth != b->depth || a->has_exit_merge != b->has_exit_merge)
+      return false;
+
+   for (unsigned k = 0; k < a->depth; ++k) {
+      if (a->steps[k].block != b->steps[k].block ||
+          a->steps[k].keep_side != b->steps[k].keep_side ||
+          a->steps[k].pred[0] != b->steps[k].pred[0] ||
+          a->steps[k].pred[1] != b->steps[k].pred[1])
+         return false;
+   }
+
+   if (a->has_exit_merge) {
+      if (a->exit_block != b->exit_block ||
+          a->exit_val_side != b->exit_val_side ||
+          a->exit_pred[0] != b->exit_pred[0] ||
+          a->exit_pred[1] != b->exit_pred[1])
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+check_valid_unpack_blocks(nir_def *def, nir_block *dom_block,
+                          const nir_phi_instr *skip_phi,
+                          bool require_outside_loop, const nir_loop *loop,
+                          unsigned max_blocks, unsigned *num_blocks_out)
+{
+   nir_block *seen_blocks[MAX_UNPACK_BLOCKS_SINGLE_LEAF];
+   unsigned num_seen = 0;
+
+   nir_foreach_use_including_if(use, def) {
+      if (skip_phi && !nir_src_is_if(use) &&
+          nir_src_use_instr(use) == &skip_phi->instr)
+         continue;
+
+      nir_block *ub = effective_use_block(use);
+      if (!ub || nir_block_is_unreachable(ub) ||
+          !nir_block_dominates(dom_block, ub))
+         return false;
+      if (require_outside_loop && block_in_loop(ub, loop))
+         return false;
+
+      bool found = false;
+      for (unsigned i = 0; i < num_seen; ++i) {
+         if (seen_blocks[i] == ub) {
+            found = true;
+            break;
+         }
+      }
+      if (!found) {
+         if (num_seen >= max_blocks)
+            return false;
+         seen_blocks[num_seen++] = ub;
+      }
+   }
+
+   *num_blocks_out = num_seen;
+   return true;
+}
+
+static bool
+match_reservoir_candidate(nir_block *root, nir_loop *loop, nir_block *header,
+                          nir_block *preheader, nir_block *latch,
+                          struct phi_cand *c)
+{
+   const unsigned max_unpack = c->active_popcount == 1
+                                  ? MAX_UNPACK_BLOCKS_SINGLE_LEAF
+                                  : MAX_UNPACK_BLOCKS_MULTI_LEAF;
+
+   nir_foreach_use_including_if(use, &c->phi->def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->type != nir_instr_type_phi)
+         continue;
+
+      nir_phi_instr *m1 = nir_instr_as_phi(ui);
+      nir_block *m1_blk = m1->instr.block;
+      if (m1_blk == header || m1_blk == root ||
+          find_enclosing_loop(m1_blk) != loop ||
+          nir_block_is_unreachable(m1_blk) || !scalar_packable_phi(m1) ||
+          m1->def.bit_size != c->bit_size)
+         continue;
+
+      nir_if *nif1;
+      nir_block *preds1[2];
+      if (!block_is_merge_if(m1_blk, &nif1, preds1))
+         continue;
+
+      nir_phi_src *ps0 = nir_phi_get_src_from_block(m1, preds1[0]);
+      nir_phi_src *ps1 = nir_phi_get_src_from_block(m1, preds1[1]);
+      if (!ps0 || !ps1)
+         continue;
+
+      unsigned keep_side;
+      nir_def *other;
+      if (ps0->src.ssa == &c->phi->def && ps1->src.ssa != &c->phi->def) {
+         keep_side = 1;
+         other = ps1->src.ssa;
+      } else if (ps1->src.ssa == &c->phi->def && ps0->src.ssa != &c->phi->def) {
+         keep_side = 0;
+         other = ps0->src.ssa;
+      } else {
+         continue;
+      }
+
+      nir_instr *oi = nir_def_instr(other);
+      if (oi->type != nir_instr_type_phi || oi->block != header)
+         continue;
+
+      nir_phi_instr *lphi = nir_instr_as_phi(oi);
+      if (lphi->def.num_components != 1 || lphi->def.bit_size != c->bit_size)
+         continue;
+
+      nir_phi_src *pre_src = nir_phi_get_src_from_block(lphi, preheader);
+      nir_phi_src *latch_src = nir_phi_get_src_from_block(lphi, latch);
+      if (!pre_src || !latch_src ||
+          !def_is_default_or_undef(pre_src->src.ssa, c->default_val))
+         continue;
+
+      struct res_signature sig = {
+         .loop = loop,
+         .header = header,
+         .preheader = preheader,
+         .latch = latch,
+         .depth = 1,
+      };
+      sig.steps[0] = (struct res_chain_step){
+         .block = m1_blk,
+         .nif = nif1,
+         .pred = {preds1[0], preds1[1]},
+         .keep_side = keep_side,
+      };
+
+      nir_phi_instr *step_phis[MAX_RESERVOIR_DEPTH] = {m1};
+      nir_phi_instr *cur = m1;
+      bool chain_ok = true;
+
+      while (&cur->def != latch_src->src.ssa) {
+         if (sig.depth >= MAX_RESERVOIR_DEPTH) {
+            chain_ok = false;
+            break;
+         }
+
+         nir_src *only_use = NULL;
+         unsigned num_uses = 0;
+         nir_foreach_use_including_if(cu, &cur->def) {
+            only_use = cu;
+            num_uses++;
+         }
+         if (num_uses != 1 || nir_src_is_if(only_use)) {
+            chain_ok = false;
+            break;
+         }
+
+         nir_instr *ni = nir_src_use_instr(only_use);
+         if (ni->type != nir_instr_type_phi) {
+            chain_ok = false;
+            break;
+         }
+
+         nir_phi_instr *next = nir_instr_as_phi(ni);
+         nir_block *nb = next->instr.block;
+         if (nb == header || nb == root || find_enclosing_loop(nb) != loop ||
+             nir_block_is_unreachable(nb) || next->def.num_components != 1 ||
+             next->def.bit_size != c->bit_size) {
+            chain_ok = false;
+            break;
+         }
+
+         bool dup_blk = false;
+         for (unsigned k = 0; k < sig.depth; ++k) {
+            if (sig.steps[k].block == nb) {
+               dup_blk = true;
+               break;
+            }
+         }
+         if (dup_blk) {
+            chain_ok = false;
+            break;
+         }
+
+         nir_if *nnif;
+         nir_block *npreds[2];
+         if (!block_is_merge_if(nb, &nnif, npreds)) {
+            chain_ok = false;
+            break;
+         }
+
+         nir_phi_src *nps0 = nir_phi_get_src_from_block(next, npreds[0]);
+         nir_phi_src *nps1 = nir_phi_get_src_from_block(next, npreds[1]);
+         if (!nps0 || !nps1) {
+            chain_ok = false;
+            break;
+         }
+
+         unsigned nkeep;
+         if (nps0->src.ssa == &cur->def && nps1->src.ssa == &lphi->def) {
+            nkeep = 1;
+         } else if (nps1->src.ssa == &cur->def &&
+                    nps0->src.ssa == &lphi->def) {
+            nkeep = 0;
+         } else {
+            chain_ok = false;
+            break;
+         }
+
+         step_phis[sig.depth] = next;
+         sig.steps[sig.depth] = (struct res_chain_step){
+            .block = nb,
+            .nif = nnif,
+            .pred = {npreds[0], npreds[1]},
+            .keep_side = nkeep,
+         };
+         sig.depth++;
+         cur = next;
+      }
+
+      if (!chain_ok)
+         continue;
+
+      /* Verify the loop-header reservoir PHI is never read outside the
+       * conditional-update keep-old edges. */
+      bool lphi_uses_ok = true;
+      nir_foreach_use_including_if(lu, &lphi->def) {
+         if (nir_src_is_if(lu)) {
+            lphi_uses_ok = false;
+            break;
+         }
+         nir_instr *lui = nir_src_use_instr(lu);
+         bool in_chain = false;
+         for (unsigned k = 0; k < sig.depth; ++k) {
+            if (lui == &step_phis[k]->instr) {
+               in_chain = true;
+               break;
+            }
+         }
+         if (!in_chain) {
+            lphi_uses_ok = false;
+            break;
+         }
+      }
+      if (!lphi_uses_ok)
+         continue;
+
+      /* Inspect the final update PHI's uses: backedge to lphi plus either a
+       * single post-loop default-masked exit merge or direct post-loop uses. */
+      unsigned u_total = 0;
+      unsigned latch_uses = 0;
+      nir_src *other_use = NULL;
+      nir_foreach_use_including_if(uu, &cur->def) {
+         u_total++;
+         if (!nir_src_is_if(uu) && nir_src_use_instr(uu) == &lphi->instr)
+            latch_uses++;
+         else
+            other_use = uu;
+      }
+      if (latch_uses != 1 || u_total < 2)
+         continue;
+
+      nir_phi_instr *ephi = NULL;
+      if (u_total == 2 && other_use && !nir_src_is_if(other_use) &&
+          nir_src_use_instr(other_use)->type == nir_instr_type_phi) {
+         nir_phi_instr *cand_e = nir_instr_as_phi(nir_src_use_instr(other_use));
+         nir_block *eb = cand_e->instr.block;
+         nir_if *enif;
+         nir_block *epreds[2];
+         if (!block_in_loop(eb, loop) && !nir_block_is_unreachable(eb) &&
+             block_is_merge_if(eb, &enif, epreds) &&
+             cand_e->def.num_components == 1 &&
+             cand_e->def.bit_size == c->bit_size) {
+            nir_phi_src *es0 = nir_phi_get_src_from_block(cand_e, epreds[0]);
+            nir_phi_src *es1 = nir_phi_get_src_from_block(cand_e, epreds[1]);
+            if (es0 && es1) {
+               int eval_side = -1;
+               if (es0->src.ssa == &cur->def &&
+                   def_is_default_or_undef(es1->src.ssa, c->default_val))
+                  eval_side = 0;
+               else if (es1->src.ssa == &cur->def &&
+                        def_is_default_or_undef(es0->src.ssa, c->default_val))
+                  eval_side = 1;
+
+               unsigned num_exit_unpack = 0;
+               if (eval_side >= 0 &&
+                   nir_block_dominates(cur->instr.block, epreds[eval_side]) &&
+                   check_valid_unpack_blocks(&cand_e->def, eb, NULL, false,
+                                             loop, max_unpack,
+                                             &num_exit_unpack) &&
+                   num_exit_unpack > 0) {
+                  sig.has_exit_merge = true;
+                  sig.exit_block = eb;
+                  sig.exit_nif = enif;
+                  sig.exit_pred[0] = epreds[0];
+                  sig.exit_pred[1] = epreds[1];
+                  sig.exit_val_side = (unsigned)eval_side;
+                  ephi = cand_e;
+               }
+            }
+         }
+      }
+
+      if (!sig.has_exit_merge) {
+         unsigned num_direct_unpack = 0;
+         if (!check_valid_unpack_blocks(&cur->def, cur->instr.block, lphi, true,
+                                        loop, max_unpack, &num_direct_unpack) ||
+             num_direct_unpack == 0)
+            continue;
+      }
+
+      c->has_res = true;
+      c->res_sig = sig;
+      c->res_loop_phi = lphi;
+      for (unsigned k = 0; k < sig.depth; ++k)
+         c->res_step_phi[k] = step_phis[k];
+      c->res_exit_phi = ephi;
+      return true;
+   }
+
+   return false;
+}
+
+static nir_def *
+emit_reservoir_phi_chain(nir_builder *b, const struct res_signature *sig,
+                         nir_def *upd_root_val, nir_def *zero_val,
+                         unsigned bit_size, bool loop_div)
+{
+   assert(sig->depth >= 1 && sig->depth <= MAX_RESERVOIR_DEPTH);
+
+   /* Create the header PHI first so update steps can reference its def, then
+    * insert it after adding the latch source so nir_instr_insert registers
+    * both incoming edges in each source's use list. */
+   nir_phi_instr *hdr_phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&hdr_phi->instr, &hdr_phi->def, 1, bit_size);
+   hdr_phi->def.divergent = loop_div;
+   nir_phi_instr_add_src(hdr_phi, sig->preheader, zero_val);
+
+   nir_def *upd_val = upd_root_val;
+   nir_phi_instr *last_step = NULL;
+
+   for (unsigned k = 0; k < sig->depth; ++k) {
+      const struct res_chain_step *st = &sig->steps[k];
+      nir_phi_instr *sphi = nir_phi_instr_create(b->shader);
+      nir_phi_instr_add_src(sphi, st->pred[st->keep_side], &hdr_phi->def);
+      nir_phi_instr_add_src(sphi, st->pred[1u - st->keep_side], upd_val);
+      nir_def_init(&sphi->instr, &sphi->def, 1, bit_size);
+      sphi->def.divergent =
+         loop_div || st->nif->condition.ssa->divergent || upd_val->divergent;
+      b->cursor = nir_before_block(st->block);
+      nir_builder_instr_insert(b, &sphi->instr);
+      upd_val = &sphi->def;
+      last_step = sphi;
+   }
+
+   nir_phi_instr_add_src(hdr_phi, sig->latch, &last_step->def);
+   b->cursor = nir_before_block(sig->header);
+   nir_builder_instr_insert(b, &hdr_phi->instr);
+
+   if (!sig->has_exit_merge)
+      return &last_step->def;
+
+   nir_phi_instr *ephi = nir_phi_instr_create(b->shader);
+   nir_phi_instr_add_src(ephi, sig->exit_pred[sig->exit_val_side],
+                         &last_step->def);
+   nir_phi_instr_add_src(ephi, sig->exit_pred[1u - sig->exit_val_side],
+                         zero_val);
+   nir_def_init(&ephi->instr, &ephi->def, 1, bit_size);
+   ephi->def.divergent =
+      sig->exit_nif->condition.ssa->divergent || last_step->def.divergent;
+   b->cursor = nir_before_block(sig->exit_block);
+   nir_builder_instr_insert(b, &ephi->instr);
+   return &ephi->def;
+}
+
+static void
+collect_and_emit_unpacks(nir_builder *b, struct pack_bin *bins,
+                         unsigned num_bins, nir_def *tag_def,
+                         uint16_t full_mask, bool tag_can_be_zero,
+                         bool post_loop, const struct res_signature *res_sig)
+{
+   /* Collect all (packed candidate, use block) unpack tasks and sort by
+    * (block->index, earliest_idx) so the first task seen for a given
+    * (block, active_mask) always dominates every later task in that block. */
+   struct util_dynarray tasks = UTIL_DYNARRAY_INIT;
+   for (unsigned bi = 0; bi < num_bins; ++bi) {
+      if (bins[bi].count < 2)
+         continue;
+      if (post_loop && bins[bi].res_count < 2)
+         continue;
+      for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
+         struct phi_cand *c = bins[bi].members[mi];
+         if (post_loop && !c->res_packed)
+            continue;
+
+         nir_def *orig_def;
+         const nir_instr *skip_instr = NULL;
+         if (!post_loop) {
+            orig_def = &c->phi->def;
+            if (c->res_packed)
+               skip_instr = &c->res_step_phi[0]->instr;
+         } else if (res_sig->has_exit_merge) {
+            orig_def = &c->res_exit_phi->def;
+         } else {
+            orig_def = &c->res_step_phi[res_sig->depth - 1]->def;
+            skip_instr = &c->res_loop_phi->instr;
+         }
+
+         struct unpack_task local[MAX_UNPACK_BLOCKS_SINGLE_LEAF];
+         unsigned num_local = 0;
+
+         nir_foreach_use_including_if(use, orig_def) {
+            if (skip_instr && !nir_src_is_if(use) &&
+                nir_src_use_instr(use) == skip_instr)
+               continue;
+
+            nir_block *ub = effective_use_block(use);
+            nir_instr *ui =
+               (!nir_src_is_if(use) &&
+                nir_src_use_instr(use)->type != nir_instr_type_phi)
+                  ? nir_src_use_instr(use)
+                  : NULL;
+            unsigned uidx = ui ? ui->index : UINT32_MAX;
+
+            unsigned li = 0;
+            for (; li < num_local; ++li) {
+               if (local[li].block == ub) {
+                  if (uidx < local[li].earliest_idx) {
+                     local[li].earliest = ui;
+                     local[li].earliest_idx = uidx;
+                  }
+                  break;
+               }
+            }
+            if (li == num_local) {
+               assert(num_local < ARRAY_SIZE(local));
+               local[num_local++] = (struct unpack_task){
+                  .cand = c,
+                  .block = ub,
+                  .earliest = ui,
+                  .earliest_idx = uidx,
+               };
+            }
+         }
+
+         for (unsigned li = 0; li < num_local; ++li)
+            util_dynarray_append(&tasks, local[li]);
+      }
+   }
+
+   const unsigned num_tasks =
+      util_dynarray_num_elements(&tasks, struct unpack_task);
+   if (num_tasks == 0) {
+      util_dynarray_fini(&tasks);
+      return;
+   }
+
+   struct unpack_task *task_arr = util_dynarray_begin(&tasks);
+   if (num_tasks > 1)
+      qsort(task_arr, num_tasks, sizeof(*task_arr), compare_unpack_tasks);
+
+   for (unsigned ti = 0; ti < num_tasks;) {
+      nir_block *ub = task_arr[ti].block;
+      unsigned end = ti + 1;
+      while (end < num_tasks && task_arr[end].block == ub)
+         end++;
+
+      /* Cache predicates per active_mask within block `ub`. */
+      uint16_t cached_masks[64];
+      nir_def *cached_conds[64];
+      unsigned num_cached = 0;
+
+      for (unsigned k = ti; k < end; ++k) {
+         struct unpack_task *tk = &task_arr[k];
+         struct phi_cand *c = tk->cand;
+         struct pack_bin *bin = &bins[c->bin_idx];
+
+         b->cursor = tk->earliest ? nir_before_instr(tk->earliest)
+                                  : nir_after_block_before_jump(ub);
+
+         nir_def *cond = NULL;
+         for (unsigned ci = 0; ci < num_cached; ++ci) {
+            if (cached_masks[ci] == c->active_mask) {
+               cond = cached_conds[ci];
+               break;
+            }
+         }
+         if (!cond) {
+            cond = emit_mask_cond(b, tag_def, c->active_mask, full_mask,
+                                  tag_can_be_zero);
+            if (num_cached < ARRAY_SIZE(cached_masks)) {
+               cached_masks[num_cached] = c->active_mask;
+               cached_conds[num_cached] = cond;
+               num_cached++;
+            }
+         }
+
+         nir_def *slot_def = post_loop ? bin->res_slot_def : bin->slot_def;
+         nir_def *def_imm = nir_imm_intN_t(b, c->default_val, c->bit_size);
+         def_imm->divergent = false;
+         nir_def *unpacked = nir_bcsel(b, cond, slot_def, def_imm);
+         unpacked->divergent = cond->divergent || slot_def->divergent;
+
+         nir_def *orig_def;
+         const nir_instr *skip_instr = NULL;
+         if (!post_loop) {
+            orig_def = &c->phi->def;
+            if (c->res_packed)
+               skip_instr = &c->res_step_phi[0]->instr;
+         } else if (res_sig->has_exit_merge) {
+            orig_def = &c->res_exit_phi->def;
+         } else {
+            orig_def = &c->res_step_phi[res_sig->depth - 1]->def;
+            skip_instr = &c->res_loop_phi->instr;
+         }
+
+         nir_foreach_use_including_if_safe(use, orig_def) {
+            if (skip_instr && !nir_src_is_if(use) &&
+                nir_src_use_instr(use) == skip_instr)
+               continue;
+            if (effective_use_block(use) == ub)
+               nir_src_rewrite(use, unpacked);
+         }
+      }
+
+      ti = end;
+   }
+
+   util_dynarray_fini(&tasks);
 }
 
 static bool
@@ -666,113 +1268,176 @@ pack_merge_block(nir_builder *b, nir_block *root, BITSET_WORD *consumed,
 
    nir_def *tag_def = emit_tag_tree(b, &t, 0, leaf_imms);
 
-   /* Collect all (packed candidate, use block) unpack tasks and sort by
-    * (block->index, earliest_idx) so the first task seen for a given
-    * (block, active_mask) always dominates every later task in that block. */
-   struct util_dynarray tasks = UTIL_DYNARRAY_INIT;
-   for (unsigned bi = 0; bi < num_bins; ++bi) {
-      if (bins[bi].count < 2)
-         continue;
-      for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
-         struct phi_cand *c = bins[bi].members[mi];
-         struct unpack_task local[MAX_UNPACK_BLOCKS_SINGLE_LEAF];
-         unsigned num_local = 0;
-
-         nir_foreach_use_including_if(use, &c->phi->def) {
-            nir_block *ub = effective_use_block(use);
-            nir_instr *ui =
-               (!nir_src_is_if(use) &&
-                nir_src_use_instr(use)->type != nir_instr_type_phi)
-                  ? nir_src_use_instr(use)
-                  : NULL;
-            unsigned uidx = ui ? ui->index : UINT32_MAX;
-
-            unsigned li = 0;
-            for (; li < num_local; ++li) {
-               if (local[li].block == ub) {
-                  if (uidx < local[li].earliest_idx) {
-                     local[li].earliest = ui;
-                     local[li].earliest_idx = uidx;
+   /* Detect a loop-carried conditional-update reservoir fed by the packed
+    * merge PHIs so the loop header, update merges, and optional exit merge
+    * carry packed union slots + 16-bit tag instead of unpacking at the update
+    * edge. */
+   bool has_reservoir = false;
+   struct res_signature best_sig = {0};
+   nir_loop *enc_loop = find_enclosing_loop(root);
+   if (enc_loop && !nir_loop_has_continue_construct(enc_loop)) {
+      nir_block *hdr = nir_loop_first_block(enc_loop);
+      if (hdr && !nir_block_is_unreachable(hdr) &&
+          util_dynarray_num_elements(&hdr->predecessors, nir_block *) == 2) {
+         nir_block **hpreds = util_dynarray_begin(&hdr->predecessors);
+         const bool p0_in = block_in_loop(hpreds[0], enc_loop);
+         const bool p1_in = block_in_loop(hpreds[1], enc_loop);
+         if (p0_in != p1_in) {
+            nir_block *prehdr = p0_in ? hpreds[1] : hpreds[0];
+            nir_block *latch = p0_in ? hpreds[0] : hpreds[1];
+            if (!nir_block_is_unreachable(prehdr) &&
+                !nir_block_is_unreachable(latch) &&
+                nir_block_dominates(prehdr, hdr) &&
+                nir_block_dominates(hdr, root)) {
+               unsigned num_res_cands = 0;
+               for (unsigned bi = 0; bi < num_bins; ++bi) {
+                  if (bins[bi].count < 2)
+                     continue;
+                  for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
+                     if (match_reservoir_candidate(root, enc_loop, hdr, prehdr,
+                                                   latch, bins[bi].members[mi]))
+                        num_res_cands++;
                   }
-                  break;
+               }
+
+               if (num_res_cands >= 4) {
+                  unsigned best_saved = 0;
+                  for (unsigned bi = 0; bi < num_bins; ++bi) {
+                     if (bins[bi].count < 2)
+                        continue;
+                     for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
+                        struct phi_cand *seed = bins[bi].members[mi];
+                        if (!seed->has_res)
+                           continue;
+
+                        unsigned res_orig_h = 0;
+                        unsigned res_slot_h = 0;
+                        for (unsigned b2 = 0; b2 < num_bins; ++b2) {
+                           if (bins[b2].count < 2)
+                              continue;
+                           unsigned matched_in_bin = 0;
+                           for (unsigned m2 = 0; m2 < bins[b2].count; ++m2) {
+                              struct phi_cand *c2 = bins[b2].members[m2];
+                              if (c2->has_res &&
+                                  res_signatures_equal(&seed->res_sig,
+                                                       &c2->res_sig))
+                                 matched_in_bin++;
+                           }
+                           if (matched_in_bin >= 2) {
+                              const unsigned h = bins[b2].bit_size / 16u;
+                              res_orig_h += matched_in_bin * h;
+                              res_slot_h += h;
+                           }
+                        }
+
+                        if (res_orig_h > res_slot_h + tag_halves) {
+                           unsigned saved =
+                              res_orig_h - res_slot_h - tag_halves;
+                           if (saved > best_saved) {
+                              best_saved = saved;
+                              best_sig = seed->res_sig;
+                           }
+                        }
+                     }
+                  }
+
+                  if (best_saved >= MIN_RESERVOIR_SAVED_HALVES) {
+                     has_reservoir = true;
+                     for (unsigned bi = 0; bi < num_bins; ++bi) {
+                        if (bins[bi].count < 2)
+                           continue;
+                        unsigned matched_in_bin = 0;
+                        for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
+                           struct phi_cand *c = bins[bi].members[mi];
+                           if (c->has_res &&
+                               res_signatures_equal(&best_sig, &c->res_sig))
+                              matched_in_bin++;
+                        }
+                        if (matched_in_bin >= 2) {
+                           bins[bi].res_count = matched_in_bin;
+                           for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
+                              struct phi_cand *c = bins[bi].members[mi];
+                              if (c->has_res &&
+                                  res_signatures_equal(&best_sig, &c->res_sig))
+                                 c->res_packed = true;
+                           }
+                        }
+                     }
+                  }
                }
             }
-            if (li == num_local) {
-               assert(num_local < ARRAY_SIZE(local));
-               local[num_local++] = (struct unpack_task){
-                  .cand = c,
-                  .block = ub,
-                  .earliest = ui,
-                  .earliest_idx = uidx,
-               };
-            }
          }
-
-         for (unsigned li = 0; li < num_local; ++li)
-            util_dynarray_append(&tasks, local[li]);
       }
    }
 
-   const unsigned num_tasks =
-      util_dynarray_num_elements(&tasks, struct unpack_task);
-   struct unpack_task *task_arr = util_dynarray_begin(&tasks);
-   qsort(task_arr, num_tasks, sizeof(*task_arr), compare_unpack_tasks);
+   nir_def *post_tag_def = NULL;
+   if (has_reservoir) {
+      /* Materialize zero initializers in the entry block so they dominate both
+       * the loop preheader and any post-loop exit merge bypass predecessor. */
+      b->cursor = nir_before_block(nir_start_block(b->impl));
+      nir_def *res_tag_zero = nir_imm_intN_t(b, 0, 16);
+      res_tag_zero->divergent = false;
 
-   const uint16_t full_mask = (uint16_t)((1u << t.num_leaves) - 1u);
-
-   for (unsigned ti = 0; ti < num_tasks;) {
-      nir_block *ub = task_arr[ti].block;
-      unsigned end = ti + 1;
-      while (end < num_tasks && task_arr[end].block == ub)
-         end++;
-
-      /* Cache predicates per active_mask within block `ub`. */
-      uint16_t cached_masks[64];
-      nir_def *cached_conds[64];
-      unsigned num_cached = 0;
-
-      for (unsigned k = ti; k < end; ++k) {
-         struct unpack_task *tk = &task_arr[k];
-         struct phi_cand *c = tk->cand;
-         struct pack_bin *bin = &bins[c->bin_idx];
-
-         b->cursor = tk->earliest ? nir_before_instr(tk->earliest)
-                                  : nir_after_block_before_jump(ub);
-
-         nir_def *cond = NULL;
-         for (unsigned ci = 0; ci < num_cached; ++ci) {
-            if (cached_masks[ci] == c->active_mask) {
-               cond = cached_conds[ci];
-               break;
-            }
-         }
-         if (!cond) {
-            cond = emit_mask_cond(b, tag_def, c->active_mask, full_mask);
-            if (num_cached < ARRAY_SIZE(cached_masks)) {
-               cached_masks[num_cached] = c->active_mask;
-               cached_conds[num_cached] = cond;
-               num_cached++;
-            }
-         }
-
-         nir_def *def_imm = nir_imm_intN_t(b, c->default_val, c->bit_size);
-         def_imm->divergent = false;
-         nir_def *unpacked = nir_bcsel(b, cond, bin->slot_def, def_imm);
-         unpacked->divergent = cond->divergent || bin->slot_def->divergent;
-
-         nir_foreach_use_including_if_safe(use, &c->phi->def) {
-            if (effective_use_block(use) == ub)
-               nir_src_rewrite(use, unpacked);
+      bool tag_loop_div = tag_def->divergent;
+      for (unsigned k = 0; k < best_sig.depth; ++k)
+         tag_loop_div |= best_sig.steps[k].nif->condition.ssa->divergent;
+      for (unsigned bi = 0; bi < num_bins; ++bi) {
+         if (bins[bi].res_count < 2)
+            continue;
+         for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
+            if (bins[bi].members[mi]->res_packed)
+               tag_loop_div |= bins[bi].members[mi]->res_loop_phi->def.divergent;
          }
       }
 
-      ti = end;
+      post_tag_def = emit_reservoir_phi_chain(b, &best_sig, tag_def,
+                                              res_tag_zero, 16, tag_loop_div);
+
+      nir_def *res_zero_for_bits[3] = {NULL, NULL, NULL}; /* 16, 32, 64 */
+      for (unsigned bi = 0; bi < num_bins; ++bi) {
+         if (bins[bi].res_count < 2)
+            continue;
+         unsigned zidx =
+            bins[bi].bit_size == 16 ? 0 : bins[bi].bit_size == 32 ? 1 : 2;
+         if (!res_zero_for_bits[zidx]) {
+            b->cursor = nir_before_block(nir_start_block(b->impl));
+            res_zero_for_bits[zidx] = nir_imm_intN_t(b, 0, bins[bi].bit_size);
+            res_zero_for_bits[zidx]->divergent = false;
+         }
+
+         bool slot_loop_div = bins[bi].slot_def->divergent;
+         for (unsigned k = 0; k < best_sig.depth; ++k)
+            slot_loop_div |= best_sig.steps[k].nif->condition.ssa->divergent;
+         for (unsigned mi = 0; mi < bins[bi].count; ++mi) {
+            if (bins[bi].members[mi]->res_packed)
+               slot_loop_div |=
+                  bins[bi].members[mi]->res_loop_phi->def.divergent;
+         }
+
+         bins[bi].res_slot_def = emit_reservoir_phi_chain(
+            b, &best_sig, bins[bi].slot_def, res_zero_for_bits[zidx],
+            bins[bi].bit_size, slot_loop_div);
+      }
+   }
+
+   const uint16_t full_mask = (uint16_t)((1u << t.num_leaves) - 1u);
+
+   collect_and_emit_unpacks(b, bins, num_bins, tag_def, full_mask, false, false,
+                            NULL);
+
+   if (has_reservoir) {
+      nir_index_instrs(b->impl);
+      collect_and_emit_unpacks(b, bins, num_bins, post_tag_def, full_mask, true,
+                               true, &best_sig);
+      for (unsigned k = 0; k < best_sig.depth; ++k)
+         BITSET_SET(consumed, best_sig.steps[k].block->index);
+      if (best_sig.has_exit_merge)
+         BITSET_SET(consumed, best_sig.exit_block->index);
    }
 
    for (unsigned ni = 0; ni < t.num_nodes; ++ni)
       BITSET_SET(consumed, t.nodes[ni].block->index);
 
-   util_dynarray_fini(&tasks);
    util_dynarray_fini(&cand_storage);
    ralloc_free(mem_ctx);
    return true;
