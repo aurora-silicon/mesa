@@ -4381,6 +4381,115 @@ instr_blocks_tex_sink(const nir_instr *instr)
 }
 
 static bool
+sink_load_shared_is_safe(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_shared)
+      return false;
+   const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+   return !(acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+}
+
+/*
+ * Return true if `instr` may write shared memory, perform a shared atomic,
+ * act as a control/memory barrier, or otherwise synchronize/alias with
+ * `nir_intrinsic_load_shared`. Known non-shared device/image/output/scratch
+ * stores and atomics (without volatile semantics) cannot alias threadgroup
+ * shared memory on AGX and therefore do not block sinking a plain
+ * `load_shared`.
+ */
+static bool
+instr_blocks_shared_sink(const nir_instr *instr)
+{
+   if (!instr_blocks_tex_sink(instr))
+      return false;
+   if (instr->type != nir_instr_type_intrinsic)
+      return true;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_store_local_pixel_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_store_block_agx:
+   case nir_intrinsic_bindless_image_store_block_agx:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_agx:
+   case nir_intrinsic_global_atomic_swap_agx:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+         return true;
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool
+cf_node_contains_block(const nir_cf_node *anc, const nir_block *b)
+{
+   for (const nir_cf_node *n = &b->cf_node; n; n = n->parent) {
+      if (n == anc)
+         return true;
+   }
+   return false;
+}
+
+/*
+ * Check that no block strictly between `blk` and `target` -- nor any sibling
+ * arm of an `if` entered between `blk` and `target` -- contains a shared-memory
+ * write, shared atomic, or barrier (`instr_blocks_shared_sink`). Checking
+ * sibling arms of entered `if`s prevents reordering a pre-branch `load_shared`
+ * past a sibling branch's `store_shared` under arbitrary SIMT branch order.
+ */
+static bool
+shared_sink_range_safe(nir_block *blk, nir_block *target,
+                       const unsigned *shared_se_prefix)
+{
+   if (target->index <= blk->index)
+      return false;
+   if (shared_se_prefix[target->index] != shared_se_prefix[blk->index + 1])
+      return false;
+
+   unsigned end_idx = target->index;
+   for (nir_cf_node *n = target->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_if) {
+         if (cf_node_contains_block(n, blk))
+            break;
+         nir_cf_node *after = nir_cf_node_next(n);
+         if (after && after->type == nir_cf_node_block) {
+            unsigned after_idx = nir_cf_node_as_block(after)->index;
+            if (after_idx > end_idx)
+               end_idx = after_idx;
+         }
+      } else if (n->type == nir_cf_node_loop) {
+         break;
+      }
+   }
+
+   if (end_idx > target->index &&
+       shared_se_prefix[end_idx] != shared_se_prefix[target->index + 1])
+      return false;
+
+   return true;
+}
+
+static bool
 is_zero_reg_remat_leaf(const nir_instr *instr, bool aggressive)
 {
    if (instr->type == nir_instr_type_load_const ||
@@ -6330,7 +6439,8 @@ sink_fanout_across_single_if(nir_shader *shader, nir_function_impl *impl,
             has_loop = cf_list_has_loop(&inner->then_list) ||
                        cf_list_has_loop(&inner->else_list);
          }
-         if (has_loop && cf_node_peak_from_blocks(n, block_peaks) >= 104u) {
+         if ((has_loop || n->type == nir_cf_node_if) &&
+             cf_node_peak_from_blocks(n, block_peaks) >= 104u) {
             hot_node = n;
             break;
          }
@@ -6956,6 +7066,566 @@ opt_complementary_ffma_impl(nir_function_impl *impl)
    return progress;
 }
 
+#define MAX_LOOPFREE_REMOTE_BLKS 4u
+#define MAX_LOOPFREE_CONE        12u
+#define MAX_LOOPFREE_ROOTS       128u
+
+static bool
+loopfree_fanout_alu_ok(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.num_components > 4 || alu->def.bit_size > 32)
+      return false;
+   return is_cheap_live_remat_alu(alu) || alu->op == nir_op_imadshl_agx;
+}
+
+static bool
+loopfree_alu_is_free_mod(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return alu->op == nir_op_fneg || alu->op == nir_op_fabs ||
+          alu->op == nir_op_mov;
+}
+
+struct loopfree_cone_ctx {
+   nir_block *blk;
+   nir_block *const *blocks;
+   const unsigned *block_peaks;
+   const BITSET_WORD *selected_roots;
+   const struct licm_estimate *est;
+   nir_def *root_def;
+   unsigned max_late_idx;
+   nir_instr *instrs[MAX_LOOPFREE_CONE];
+   unsigned count;
+   bool ok;
+};
+
+static bool
+loopfree_cone_src_cb(nir_src *src, void *data)
+{
+   struct loopfree_cone_ctx *c = data;
+   if (!c->ok)
+      return false;
+
+   nir_def *sd = src->ssa;
+   nir_instr *prod = nir_def_instr(sd);
+   if (prod->type == nir_instr_type_load_const ||
+       prod->type == nir_instr_type_undef ||
+       is_zero_reg_remat_leaf(prod, false))
+      return true;
+
+   for (unsigned i = 0; i < c->count; ++i) {
+      if (c->instrs[i] == prod)
+         return true;
+   }
+
+   if (sd->index >= c->est->ssa_alloc) {
+      c->ok = false;
+      return false;
+   }
+   if (c->est->halves[sd->index] == 0)
+      return true;
+
+   /* If `sd` is not already being rematerialized out of `blk` and is already
+    * live across every hot intervening block spanned by `root_def`, we can
+    * reference `sd` directly with zero added register pressure. */
+   if (!BITSET_TEST(c->selected_roots, sd->index)) {
+      bool live_all_hot = true;
+      for (unsigned k = c->blk->index + 1; k < c->max_late_idx; ++k) {
+         if (c->block_peaks[k] >= 104u &&
+             u_sparse_bitset_test(&c->blocks[k]->live_in, c->root_def->index) &&
+             !u_sparse_bitset_test(&c->blocks[k]->live_in, sd->index)) {
+            live_all_hot = false;
+            break;
+         }
+      }
+      if (live_all_hot)
+         return true;
+   }
+
+   if (prod->block == c->blk && loopfree_fanout_alu_ok(prod)) {
+      if (c->count >= MAX_LOOPFREE_CONE) {
+         c->ok = false;
+         return false;
+      }
+      c->instrs[c->count++] = prod;
+      nir_foreach_src(prod, loopfree_cone_src_cb, c);
+      return c->ok;
+   }
+
+   c->ok = false;
+   return false;
+}
+
+struct loopfree_root_cand {
+   nir_instr *instr;
+   nir_def *def;
+   nir_block *late_blks[MAX_LOOPFREE_REMOTE_BLKS];
+   unsigned nr_late;
+   nir_instr *cone[MAX_LOOPFREE_CONE];
+   unsigned cone_count;
+};
+
+struct loopfree_clone_rw_ctx {
+   nir_def **clone_map;
+   unsigned ssa_alloc;
+};
+
+static bool
+loopfree_clone_rw_cb(nir_src *src, void *data)
+{
+   struct loopfree_clone_rw_ctx *rw = data;
+   unsigned idx = src->ssa->index;
+   if (idx < rw->ssa_alloc && rw->clone_map[idx])
+      nir_src_rewrite(src, rw->clone_map[idx]);
+   return true;
+}
+
+struct loopfree_src_find_ctx {
+   const nir_def *target;
+   bool found;
+};
+
+static bool
+loopfree_src_find_cb(nir_src *src, void *data)
+{
+   struct loopfree_src_find_ctx *f = data;
+   if (src->ssa == f->target) {
+      f->found = true;
+      return false;
+   }
+   return true;
+}
+
+struct loopfree_pos_prop_ctx {
+   const int *instr_to_m;
+   unsigned *earliest_pos;
+   unsigned cur_pos;
+   unsigned ssa_alloc;
+};
+
+static bool
+loopfree_pos_prop_cb(nir_src *src, void *data)
+{
+   struct loopfree_pos_prop_ctx *p = data;
+   unsigned idx = src->ssa->index;
+   if (idx < p->ssa_alloc && p->instr_to_m[idx] >= 0) {
+      unsigned j = (unsigned)p->instr_to_m[idx];
+      if (p->cur_pos < p->earliest_pos[j])
+         p->earliest_pos[j] = p->cur_pos;
+   }
+   return true;
+}
+
+/*
+ * Rematerialize cheap pure-ALU cones (and safe, non-volatile/non-coherent
+ * `load_shared`s whose intervening blocks have zero shared writes/atomics or
+ * barriers) across high-pressure blocks in loop-free shaders.
+ *
+ * Strictly skips textures, image loads, device/global loads, SFU/division, and
+ * any cone that would extend the live range of a non-live register across the
+ * hot region. Processes one defining block per call (walking back-to-front) so
+ * the caller refreshes exact liveness and per-block peaks between blocks.
+ */
+static bool
+remat_loopfree_fanout_one_block(nir_shader *shader, nir_function_impl *impl,
+                                const struct licm_estimate *est,
+                                const unsigned *block_peaks,
+                                BITSET_WORD *done_blocks,
+                                unsigned *total_clones,
+                                unsigned max_total_clones, void *mem_ctx)
+{
+   if (*total_clones >= max_total_clones)
+      return false;
+
+   unsigned max_peak = 0;
+   nir_block **blocks = rzalloc_array(mem_ctx, nir_block *, impl->num_blocks);
+   unsigned *block_last_shared_se =
+      ralloc_array(mem_ctx, unsigned, impl->num_blocks);
+   unsigned *shared_se_prefix =
+      rzalloc_array(mem_ctx, unsigned, impl->num_blocks + 1);
+
+   nir_foreach_block(block, impl) {
+      blocks[block->index] = block;
+      if (block_peaks[block->index] > max_peak)
+         max_peak = block_peaks[block->index];
+      block_last_shared_se[block->index] = UINT32_MAX;
+      bool has_shared_se = false;
+      nir_foreach_instr(instr, block) {
+         if (instr_blocks_shared_sink(instr)) {
+            has_shared_se = true;
+            block_last_shared_se[block->index] = instr->index;
+         }
+      }
+      shared_se_prefix[block->index + 1] =
+         shared_se_prefix[block->index] + (has_shared_se ? 1u : 0u);
+   }
+
+   if (max_peak < 112u)
+      return false;
+
+   BITSET_WORD *blk_live_out = BITSET_RZALLOC(mem_ctx, est->ssa_alloc);
+   BITSET_WORD *selected_roots = BITSET_RZALLOC(mem_ctx, est->ssa_alloc);
+
+   for (unsigned bi = impl->num_blocks; bi-- > 0;) {
+      if (BITSET_TEST(done_blocks, bi))
+         continue;
+      nir_block *blk = blocks[bi];
+      if (!blk || nir_block_is_unreachable(blk) ||
+          exec_list_is_empty(&blk->instr_list)) {
+         BITSET_SET(done_blocks, bi);
+         continue;
+      }
+
+      memset(blk_live_out, 0, BITSET_BYTES(est->ssa_alloc));
+      U_SPARSE_BITSET_FOREACH_SET(&blk->live_out, lv) {
+         if (lv < est->ssa_alloc)
+            BITSET_SET(blk_live_out, lv);
+      }
+      for (unsigned si = 0; si < 2; ++si) {
+         nir_block *succ = blk->successors[si];
+         if (!succ)
+            continue;
+         nir_foreach_phi(phi, succ) {
+            nir_foreach_phi_src(psrc, phi) {
+               if (psrc->pred == blk && psrc->src.ssa->index < est->ssa_alloc)
+                  BITSET_SET(blk_live_out, psrc->src.ssa->index);
+            }
+         }
+      }
+
+      memset(selected_roots, 0, BITSET_BYTES(est->ssa_alloc));
+      struct loopfree_root_cand *roots =
+         rzalloc_array(mem_ctx, struct loopfree_root_cand, MAX_LOOPFREE_ROOTS);
+      unsigned nr_roots = 0;
+      unsigned est_added_clones = 0;
+
+      /* Forward scan inside `blk` (producers before consumers) so any consumer
+       * whose producer was already selected pulls that producer's cone into
+       * its own cone rather than keeping the original producer live. */
+      nir_foreach_instr(instr, blk) {
+         if (nr_roots >= MAX_LOOPFREE_ROOTS)
+            break;
+         nir_def *def = nir_instr_def(instr);
+         if (!def || def->index >= est->ssa_alloc ||
+             est->halves[def->index] == 0 ||
+             !BITSET_TEST(blk_live_out, def->index))
+            continue;
+
+         const bool is_alu = loopfree_fanout_alu_ok(instr);
+         const bool is_shared =
+            !is_alu && sink_load_shared_is_safe(instr) &&
+            est->halves[def->index] >= 4u &&
+            (block_last_shared_se[blk->index] == UINT32_MAX ||
+             instr->index > block_last_shared_se[blk->index]);
+         if (!is_alu && !is_shared)
+            continue;
+
+         nir_block *late_blks[MAX_LOOPFREE_REMOTE_BLKS];
+         unsigned nr_late = 0;
+         unsigned max_late_idx = 0;
+         bool uses_ok = true;
+
+         nir_foreach_use_including_if(use, def) {
+            nir_block *ub = src_use_block_for_dom(use);
+            if (!ub || nir_block_is_unreachable(ub) ||
+                !nir_block_dominates(blk, ub)) {
+               uses_ok = false;
+               break;
+            }
+            if (ub == blk || ub->index <= blk->index)
+               continue;
+
+            bool spans_hot = false;
+            for (unsigned k = blk->index + 1; k < ub->index; ++k) {
+               if (block_peaks[k] >= 104u &&
+                   u_sparse_bitset_test(&blocks[k]->live_in, def->index)) {
+                  spans_hot = true;
+                  break;
+               }
+            }
+            if (!spans_hot)
+               continue;
+
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use)->type == nir_instr_type_phi) {
+               uses_ok = false;
+               break;
+            }
+            if (is_shared && !shared_sink_range_safe(blk, ub, shared_se_prefix)) {
+               uses_ok = false;
+               break;
+            }
+
+            unsigned ri = 0;
+            for (; ri < nr_late && late_blks[ri] != ub; ++ri)
+               ;
+            if (ri == nr_late) {
+               if (nr_late >= MAX_LOOPFREE_REMOTE_BLKS) {
+                  uses_ok = false;
+                  break;
+               }
+               late_blks[nr_late++] = ub;
+               if (ub->index > max_late_idx)
+                  max_late_idx = ub->index;
+            }
+         }
+         if (!uses_ok || nr_late == 0 || max_late_idx <= blk->index)
+            continue;
+
+         struct loopfree_cone_ctx cctx = {
+            .blk = blk,
+            .blocks = blocks,
+            .block_peaks = block_peaks,
+            .selected_roots = selected_roots,
+            .est = est,
+            .root_def = def,
+            .max_late_idx = max_late_idx,
+            .count = 1,
+            .ok = true,
+         };
+         cctx.instrs[0] = instr;
+         nir_foreach_src(instr, loopfree_cone_src_cb, &cctx);
+         if (!cctx.ok)
+            continue;
+
+         unsigned nonfree_ops = 0;
+         for (unsigned ci = 0; ci < cctx.count; ++ci) {
+            if (!loopfree_alu_is_free_mod(cctx.instrs[ci]))
+               nonfree_ops++;
+         }
+         if (nonfree_ops * nr_late > 24u ||
+             *total_clones + est_added_clones + nonfree_ops * nr_late >
+                max_total_clones)
+            continue;
+
+         roots[nr_roots].instr = instr;
+         roots[nr_roots].def = def;
+         roots[nr_roots].nr_late = nr_late;
+         for (unsigned r = 0; r < nr_late; ++r)
+            roots[nr_roots].late_blks[r] = late_blks[r];
+         roots[nr_roots].cone_count = cctx.count;
+         for (unsigned ci = 0; ci < cctx.count; ++ci)
+            roots[nr_roots].cone[ci] = cctx.instrs[ci];
+         nr_roots++;
+         est_added_clones += nonfree_ops * nr_late;
+         BITSET_SET(selected_roots, def->index);
+      }
+
+      BITSET_SET(done_blocks, bi);
+      if (nr_roots == 0)
+         continue;
+
+      /* Collect unique target blocks across all selected roots of `blk`. */
+      struct util_dynarray target_blks = UTIL_DYNARRAY_INIT;
+      for (unsigned ri = 0; ri < nr_roots; ++ri) {
+         for (unsigned li = 0; li < roots[ri].nr_late; ++li) {
+            nir_block *ub = roots[ri].late_blks[li];
+            bool seen = false;
+            util_dynarray_foreach(&target_blks, nir_block *, tp) {
+               if (*tp == ub) {
+                  seen = true;
+                  break;
+               }
+            }
+            if (!seen)
+               util_dynarray_append(&target_blks, ub);
+         }
+      }
+
+      nir_def **clone_map = rzalloc_array(mem_ctx, nir_def *, est->ssa_alloc);
+      int *instr_to_m = ralloc_array(mem_ctx, int, est->ssa_alloc);
+      for (unsigned i = 0; i < est->ssa_alloc; ++i)
+         instr_to_m[i] = -1;
+      BITSET_WORD *cloned_from_blk = BITSET_RZALLOC(mem_ctx, est->ssa_alloc);
+
+      util_dynarray_foreach(&target_blks, nir_block *, tp) {
+         nir_block *ub = *tp;
+
+         /* Deduplicated union of cone ops needed in `ub`. */
+         struct util_dynarray m_instrs = UTIL_DYNARRAY_INIT;
+         for (unsigned ri = 0; ri < nr_roots; ++ri) {
+            bool uses_ub = false;
+            for (unsigned li = 0; li < roots[ri].nr_late; ++li) {
+               if (roots[ri].late_blks[li] == ub) {
+                  uses_ub = true;
+                  break;
+               }
+            }
+            if (!uses_ub)
+               continue;
+            for (unsigned ci = 0; ci < roots[ri].cone_count; ++ci) {
+               nir_instr *ci_instr = roots[ri].cone[ci];
+               nir_def *cd = nir_instr_def(ci_instr);
+               if (cd && cd->index < est->ssa_alloc &&
+                   instr_to_m[cd->index] < 0) {
+                  instr_to_m[cd->index] =
+                     (int)util_dynarray_num_elements(&m_instrs, nir_instr *);
+                  util_dynarray_append(&m_instrs, ci_instr);
+                  BITSET_SET(cloned_from_blk, cd->index);
+               }
+            }
+         }
+
+         unsigned nr_m = util_dynarray_num_elements(&m_instrs, nir_instr *);
+         nir_instr **m_arr = util_dynarray_begin(&m_instrs);
+
+         /* Sort `m_arr` in forward original `blk` order (producers first). */
+         for (unsigned i = 1; i < nr_m; ++i) {
+            nir_instr *key = m_arr[i];
+            unsigned j = i;
+            while (j > 0 && m_arr[j - 1]->index > key->index) {
+               m_arr[j] = m_arr[j - 1];
+               j--;
+            }
+            m_arr[j] = key;
+         }
+         for (unsigned i = 0; i < nr_m; ++i) {
+            nir_def *md = nir_instr_def(m_arr[i]);
+            instr_to_m[md->index] = (int)i;
+         }
+
+         /* Snapshot non-phi instruction ordinals in `ub` and first shared
+          * side-effect blocker in `ub`. */
+         struct util_dynarray ub_instrs = UTIL_DYNARRAY_INIT;
+         unsigned first_shared_se_pos = UINT32_MAX;
+         nir_foreach_instr(u, ub) {
+            if (u->type == nir_instr_type_phi)
+               continue;
+            unsigned pos = util_dynarray_num_elements(&ub_instrs, nir_instr *);
+            if (first_shared_se_pos == UINT32_MAX &&
+                instr_blocks_shared_sink(u))
+               first_shared_se_pos = pos;
+            util_dynarray_append(&ub_instrs, u);
+         }
+         unsigned nr_ub = util_dynarray_num_elements(&ub_instrs, nir_instr *);
+         nir_instr **ub_arr = util_dynarray_begin(&ub_instrs);
+         if (first_shared_se_pos == UINT32_MAX)
+            first_shared_se_pos = nr_ub;
+
+         unsigned *earliest_pos = ralloc_array(mem_ctx, unsigned, nr_m);
+         for (unsigned i = 0; i < nr_m; ++i)
+            earliest_pos[i] = nr_ub;
+
+         for (unsigned ri = 0; ri < nr_roots; ++ri) {
+            bool uses_ub = false;
+            for (unsigned li = 0; li < roots[ri].nr_late; ++li) {
+               if (roots[ri].late_blks[li] == ub) {
+                  uses_ub = true;
+                  break;
+               }
+            }
+            if (!uses_ub)
+               continue;
+            int mi = instr_to_m[roots[ri].def->index];
+            if (mi < 0)
+               continue;
+            for (unsigned pos = 0; pos < nr_ub; ++pos) {
+               struct loopfree_src_find_ctx fc = {
+                  .target = roots[ri].def,
+                  .found = false,
+               };
+               nir_foreach_src(ub_arr[pos], loopfree_src_find_cb, &fc);
+               if (fc.found) {
+                  if (pos < earliest_pos[mi])
+                     earliest_pos[mi] = pos;
+                  break;
+               }
+            }
+         }
+
+         for (unsigned i = 0; i < nr_m; ++i) {
+            if (sink_load_shared_is_safe(m_arr[i]) &&
+                first_shared_se_pos < earliest_pos[i])
+               earliest_pos[i] = first_shared_se_pos;
+         }
+
+         /* Backward-propagate earliest insertion positions so every producer in
+          * `m_arr` is placed strictly before every consumer in `m_arr`. */
+         for (unsigned i = nr_m; i-- > 0;) {
+            struct loopfree_pos_prop_ctx pctx = {
+               .instr_to_m = instr_to_m,
+               .earliest_pos = earliest_pos,
+               .cur_pos = earliest_pos[i],
+               .ssa_alloc = est->ssa_alloc,
+            };
+            nir_foreach_src(m_arr[i], loopfree_pos_prop_cb, &pctx);
+         }
+
+         /* Emit deduplicated clones in forward `blk` order. */
+         for (unsigned i = 0; i < nr_m; ++i) {
+            nir_cursor cur = earliest_pos[i] < nr_ub
+                                ? nir_before_instr(ub_arr[earliest_pos[i]])
+                                : nir_after_block_before_jump(ub);
+            nir_instr *clone = nir_instr_clone(shader, m_arr[i]);
+            nir_instr_insert(cur, clone);
+            struct loopfree_clone_rw_ctx rw = {
+               .clone_map = clone_map,
+               .ssa_alloc = est->ssa_alloc,
+            };
+            nir_foreach_src(clone, loopfree_clone_rw_cb, &rw);
+            clone_map[nir_instr_def(m_arr[i])->index] = nir_instr_def(clone);
+            if (!loopfree_alu_is_free_mod(m_arr[i]))
+               (*total_clones)++;
+         }
+
+         /* Rewrite pre-existing uses in `ub` for every root targeting `ub`. */
+         for (unsigned ri = 0; ri < nr_roots; ++ri) {
+            bool uses_ub = false;
+            for (unsigned li = 0; li < roots[ri].nr_late; ++li) {
+               if (roots[ri].late_blks[li] == ub) {
+                  uses_ub = true;
+                  break;
+               }
+            }
+            if (!uses_ub)
+               continue;
+            nir_def *orig = roots[ri].def;
+            nir_def *repl = clone_map[orig->index];
+            if (!repl)
+               continue;
+            nir_foreach_use_including_if_safe(use, orig) {
+               if (nir_src_is_if(use)) {
+                  if (nir_src_get_block(use) == ub)
+                     nir_src_rewrite(use, repl);
+                  continue;
+               }
+               nir_instr *ui = nir_src_use_instr(use);
+               if (ui->type != nir_instr_type_phi && ui->block == ub)
+                  nir_src_rewrite(use, repl);
+            }
+         }
+
+         for (unsigned i = 0; i < nr_m; ++i) {
+            unsigned idx = nir_instr_def(m_arr[i])->index;
+            clone_map[idx] = NULL;
+            instr_to_m[idx] = -1;
+         }
+
+         util_dynarray_fini(&ub_instrs);
+         util_dynarray_fini(&m_instrs);
+      }
+
+      util_dynarray_fini(&target_blks);
+
+      /* Remove any cloned instructions in `blk` that now have zero uses. */
+      nir_foreach_instr_reverse_safe(instr, blk) {
+         nir_def *d = nir_instr_def(instr);
+         if (d && d->index < est->ssa_alloc &&
+             BITSET_TEST(cloned_from_blk, d->index) && nir_def_is_unused(d))
+            nir_instr_remove(instr);
+      }
+
+      return true;
+   }
+
+   return false;
+}
+
 bool
 agx_nir_opt_sink_fanout_across_ifs(nir_shader *shader,
                                    enum agx_isa_encoding encoding)
@@ -6963,12 +7633,12 @@ agx_nir_opt_sink_fanout_across_ifs(nir_shader *shader,
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble || exec_list_is_singular(&impl->body) ||
-          !cf_list_has_loop(&impl->body)) {
+      if (impl->function->is_preamble || exec_list_is_singular(&impl->body)) {
          nir_no_progress(impl);
          continue;
       }
 
+      const bool has_loop = cf_list_has_loop(&impl->body);
       bool impl_progress = opt_complementary_ffma_impl(impl);
       if (impl_progress)
          nir_progress(true, impl, nir_metadata_control_flow);
@@ -7018,6 +7688,74 @@ agx_nir_opt_sink_fanout_across_ifs(nir_shader *shader,
 
          impl_progress = true;
          nir_progress(true, impl, nir_metadata_control_flow);
+      }
+
+      if (!has_loop) {
+         nir_metadata_require(impl, nir_metadata_block_index);
+         void *done_ctx = ralloc_context(NULL);
+         BITSET_WORD *done_blocks = BITSET_RZALLOC(done_ctx, impl->num_blocks);
+         unsigned total_nonphi = 0;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_phi)
+                  total_nonphi++;
+            }
+         }
+         const unsigned max_total_clones = MAX2(64u, total_nonphi / 12u);
+         unsigned total_clones = 0;
+
+         for (unsigned iter = 0; iter < 16u; ++iter) {
+            nir_index_instrs(impl);
+            nir_metadata_require(impl, nir_metadata_block_index |
+                                          nir_metadata_dominance |
+                                          nir_metadata_live_defs);
+
+            void *mem_ctx = ralloc_context(NULL);
+            BITSET_DECLARE(stack_live, 4096);
+            BITSET_WORD *est_live =
+               impl->ssa_alloc <= 4096
+                  ? stack_live
+                  : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
+            struct licm_estimate est = {
+               .encoding = encoding,
+               .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+               .mem_ctx = mem_ctx,
+               .live = est_live,
+               .ssa_alloc = impl->ssa_alloc,
+            };
+            unsigned file_limit =
+               encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
+            scan_shader_ra_props(&est, impl, &file_limit);
+
+            unsigned *block_peaks =
+               rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+            struct util_dynarray tmp_instrs = UTIL_DYNARRAY_INIT;
+            nir_foreach_block(block, impl) {
+               util_dynarray_clear(&tmp_instrs);
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_phi)
+                     util_dynarray_append(&tmp_instrs, instr);
+               }
+               block_peaks[block->index] = block_peak_instrs(
+                  &est, block, &block->live_out, NULL,
+                  util_dynarray_begin(&tmp_instrs),
+                  util_dynarray_num_elements(&tmp_instrs, nir_instr *));
+            }
+            util_dynarray_fini(&tmp_instrs);
+
+            bool changed = remat_loopfree_fanout_one_block(
+               shader, impl, &est, block_peaks, done_blocks, &total_clones,
+               max_total_clones, mem_ctx);
+            ralloc_free(mem_ctx);
+
+            if (!changed)
+               break;
+
+            impl_progress = true;
+            nir_progress(true, impl, nir_metadata_control_flow);
+         }
+
+         ralloc_free(done_ctx);
       }
 
       if (!impl_progress)
@@ -9520,13 +10258,23 @@ loop_is_same_or_enclosing(nir_loop *src_loop, nir_loop *target_loop)
 static bool
 sink_lca_instr_ok(const nir_instr *instr, nir_block *blk, nir_block *lca,
                   nir_loop *const *block_loop, const unsigned *block_last_se,
-                  const unsigned *side_effect_prefix, bool sink_loads,
+                  const unsigned *side_effect_prefix,
+                  const unsigned *block_last_shared_se,
+                  const unsigned *shared_se_prefix, bool sink_loads,
                   bool allow_div_const)
 {
    if (sink_lca_eligible(instr, sink_loads) ||
        (allow_div_const && is_speculatable_const_load(instr)))
       return loop_is_same_or_enclosing(block_loop[blk->index],
                                        block_loop[lca->index]);
+   if (sink_load_shared_is_safe(instr)) {
+      if (block_loop[lca->index] != block_loop[blk->index])
+         return false;
+      if (block_last_shared_se[blk->index] != UINT32_MAX &&
+          instr->index <= block_last_shared_se[blk->index])
+         return false;
+      return shared_sink_range_safe(blk, lca, shared_se_prefix);
+   }
    if (!sink_tex_is_safe_readonly(instr))
       return false;
    /* Keep explicit-LOD read-only txf/txl sinking strictly in the exact same
@@ -9581,6 +10329,8 @@ struct sink_lca_cone {
    nir_loop *const *block_loop;
    const unsigned *block_last_se;
    const unsigned *side_effect_prefix;
+   const unsigned *block_last_shared_se;
+   const unsigned *shared_se_prefix;
    const BITSET_WORD *blk_live_out;
    const struct licm_estimate *est;
    bool sink_loads;
@@ -9651,6 +10401,7 @@ collect_lca_cone_src(nir_src *src, void *data)
    if (prod->block == c->src_block &&
        sink_lca_instr_ok(prod, c->src_block, c->target_lca, c->block_loop,
                          c->block_last_se, c->side_effect_prefix,
+                         c->block_last_shared_se, c->shared_se_prefix,
                          c->sink_loads, c->allow_div_const) &&
        lca_all_uses_in_cone_or_dom(def, c)) {
       if (c->count >= SINK_LCA_MAX_CONE) {
@@ -10043,19 +10794,31 @@ sink_split_hot_readonly_loads(nir_shader *shader,
       }
 
       unsigned *block_peaks = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+      unsigned *block_last_shared_se =
+         ralloc_array(mem_ctx, unsigned, impl->num_blocks);
+      unsigned *shared_se_prefix =
+         rzalloc_array(mem_ctx, unsigned, impl->num_blocks + 1);
       nir_block **blocks = rzalloc_array(mem_ctx, nir_block *, impl->num_blocks);
       struct util_dynarray tmp_instrs = UTIL_DYNARRAY_INIT;
       nir_foreach_block(block, impl) {
          blocks[block->index] = block;
+         block_last_shared_se[block->index] = UINT32_MAX;
+         bool has_shared_se = false;
          util_dynarray_clear(&tmp_instrs);
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_phi)
                util_dynarray_append(&tmp_instrs, instr);
+            if (instr_blocks_shared_sink(instr)) {
+               has_shared_se = true;
+               block_last_shared_se[block->index] = instr->index;
+            }
          }
          block_peaks[block->index] = block_peak_instrs(
             &est, block, &block->live_out, NULL,
             util_dynarray_begin(&tmp_instrs),
             util_dynarray_num_elements(&tmp_instrs, nir_instr *));
+         shared_se_prefix[block->index + 1] =
+            shared_se_prefix[block->index] + (has_shared_se ? 1u : 0u);
       }
       util_dynarray_fini(&tmp_instrs);
 
@@ -10088,9 +10851,14 @@ sink_split_hot_readonly_loads(nir_shader *shader,
          const unsigned last_blk_idx = last_in_blk ? last_in_blk->index : 0u;
 
          nir_foreach_instr_reverse_safe(instr, blk) {
+            const bool is_shared_load =
+               !loop_const_only && sink_load_shared_is_safe(instr) &&
+               (block_last_shared_se[blk->index] == UINT32_MAX ||
+                instr->index > block_last_shared_se[blk->index]);
             const bool is_load =
-               loop_const_only ? is_uniform_const_load(instr)
-                               : is_split_remat_readonly_load(instr);
+               is_shared_load ||
+               (loop_const_only ? is_uniform_const_load(instr)
+                                : is_split_remat_readonly_load(instr));
             bool is_zero_mov = false;
             bool is_pack64 = false;
             if (!is_load && split_loop_consts &&
@@ -10230,8 +10998,12 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                nir_block *ub = src_use_block_for_dom(use);
                if (!ub || nir_block_is_unreachable(ub) ||
                    !nir_block_dominates(blk, ub) ||
-                   !loop_is_same_or_enclosing(block_loop[blk->index],
-                                              block_loop[ub->index])) {
+                   (is_shared_load
+                       ? (block_loop[ub->index] != block_loop[blk->index] ||
+                          (ub != blk &&
+                           !shared_sink_range_safe(blk, ub, shared_se_prefix)))
+                       : !loop_is_same_or_enclosing(block_loop[blk->index],
+                                                    block_loop[ub->index]))) {
                   uses_ok = false;
                   break;
                }
@@ -10365,9 +11137,13 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                }
 
                nir_instr *first_in_ub = NULL;
+               nir_instr *first_shared_se_in_ub = NULL;
                nir_foreach_instr(u, ub) {
                   if (u->type == nir_instr_type_phi)
                      continue;
+                  if (is_shared_load && !first_shared_se_in_ub &&
+                      instr_blocks_shared_sink(u))
+                     first_shared_se_in_ub = u;
                   m.found = false;
                   nir_foreach_src(u, split_remat_src_matches_cb, &m);
                   if (m.found) {
@@ -10375,8 +11151,11 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                      break;
                   }
                }
-               nir_cursor cur = first_in_ub ? nir_before_instr(first_in_ub)
-                                            : nir_after_block_before_jump(ub);
+               nir_instr *anchor = first_in_ub;
+               if (is_shared_load && first_shared_se_in_ub)
+                  anchor = first_shared_se_in_ub;
+               nir_cursor cur = anchor ? nir_before_instr(anchor)
+                                       : nir_after_block_before_jump(ub);
                if (is_pack64) {
                   nir_def *orig_defs[SPLIT_PACK64_MAX_CONE];
                   nir_def *clone_defs[SPLIT_PACK64_MAX_CONE];
@@ -10549,13 +11328,19 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
             ralloc_array(mem_ctx, unsigned, impl->num_blocks);
          unsigned *side_effect_prefix =
             rzalloc_array(mem_ctx, unsigned, impl->num_blocks + 1);
+         unsigned *block_last_shared_se =
+            ralloc_array(mem_ctx, unsigned, impl->num_blocks);
+         unsigned *shared_se_prefix =
+            rzalloc_array(mem_ctx, unsigned, impl->num_blocks + 1);
          nir_block **blocks =
             rzalloc_array(mem_ctx, nir_block *, impl->num_blocks);
          struct util_dynarray tmp_instrs = UTIL_DYNARRAY_INIT;
          nir_foreach_block(block, impl) {
             blocks[block->index] = block;
             block_last_se[block->index] = UINT32_MAX;
+            block_last_shared_se[block->index] = UINT32_MAX;
             bool has_se = false;
+            bool has_shared_se = false;
             util_dynarray_clear(&tmp_instrs);
             nir_foreach_instr(instr, block) {
                if (instr->type != nir_instr_type_phi)
@@ -10564,6 +11349,10 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                   has_se = true;
                   block_last_se[block->index] = instr->index;
                }
+               if (instr_blocks_shared_sink(instr)) {
+                  has_shared_se = true;
+                  block_last_shared_se[block->index] = instr->index;
+               }
             }
             block_peaks[block->index] = block_peak_instrs(
                &est, block, &block->live_out, NULL,
@@ -10571,6 +11360,8 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                util_dynarray_num_elements(&tmp_instrs, nir_instr *));
             side_effect_prefix[block->index + 1] =
                side_effect_prefix[block->index] + (has_se ? 1u : 0u);
+            shared_se_prefix[block->index + 1] =
+               shared_se_prefix[block->index] + (has_shared_se ? 1u : 0u);
          }
          util_dynarray_fini(&tmp_instrs);
 
@@ -10617,12 +11408,17 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                   const bool ok_pure = sink_lca_eligible(instr, iter_sink_loads);
                   const bool ok_div_const = !ok_pure && split_loop_consts &&
                                             is_speculatable_const_load(instr);
-                  const bool ok_tex =
+                  const bool ok_shared =
                      !ok_pure && !ok_div_const &&
+                     sink_load_shared_is_safe(instr) &&
+                     (block_last_shared_se[blk->index] == UINT32_MAX ||
+                      instr->index > block_last_shared_se[blk->index]);
+                  const bool ok_tex =
+                     !ok_pure && !ok_div_const && !ok_shared &&
                      sink_tex_is_safe_readonly(instr) &&
                      (block_last_se[blk->index] == UINT32_MAX ||
                       instr->index > block_last_se[blk->index]);
-                  if (!ok_pure && !ok_div_const && !ok_tex)
+                  if (!ok_pure && !ok_div_const && !ok_shared && !ok_tex)
                      continue;
 
                   nir_block *lca = NULL;
@@ -10667,6 +11463,7 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                      split_loop_consts && spans_loop;
                   if (!sink_lca_instr_ok(instr, blk, lca, block_loop,
                                          block_last_se, side_effect_prefix,
+                                         block_last_shared_se, shared_se_prefix,
                                          iter_sink_loads, allow_div_const))
                      continue;
 
@@ -10678,6 +11475,8 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                      .block_loop = block_loop,
                      .block_last_se = block_last_se,
                      .side_effect_prefix = side_effect_prefix,
+                     .block_last_shared_se = block_last_shared_se,
+                     .shared_se_prefix = shared_se_prefix,
                      .blk_live_out = blk_live_out,
                      .est = &est,
                      .sink_loads = iter_sink_loads,
@@ -10721,7 +11520,9 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                         if (li->block == blk &&
                             sink_lca_instr_ok(li, blk, lca, block_loop,
                                               block_last_se, side_effect_prefix,
-                                              iter_sink_loads, allow_div_const))
+                                              block_last_shared_se,
+                                              shared_se_prefix, iter_sink_loads,
+                                              allow_div_const))
                            has_sinkable_leaf_in_blk = true;
                      }
                   }

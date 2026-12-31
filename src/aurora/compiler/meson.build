@@ -1064,6 +1064,7 @@ if with_tests
          'test/test-opt-licm.cpp',
          'test/test-licm-cutset.cpp',
          'test/test-remat-past-loops.cpp',
+         'test/test-sink-loopfree-alu-shared.cpp',
          'test/test-vtx-loop-const-split.cpp',
          'test/test-ra-split-phi.cpp',
          'test/test-ra-split-pack.cpp',

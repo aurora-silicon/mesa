@@ -1325,7 +1325,10 @@ TEST(RematHighPressureChains, ReadonlyLocalLoadElseBlockFromNir)
 
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
       ASSERT_NE(part.binary, nullptr);
-      EXPECT_GT(part.info.remat_readonly_local_loads, 0u)
+      /* Either AGX-IR readonly local_load remat or NIR fanout-if shared-load
+       * re-issue splits the vec4 load_shared into the else-arm cleanly. */
+      EXPECT_TRUE(part.info.remat_readonly_local_loads > 0u ||
+                  (part.info.shared_loads >= 2u && part.info.nr_gprs <= 104u))
          << "chip=" << (unsigned)chip << " nr_gprs=" << part.info.nr_gprs
          << " shared_loads=" << part.info.shared_loads;
 

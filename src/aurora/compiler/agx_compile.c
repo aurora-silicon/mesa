@@ -38537,7 +38537,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                 out->nr_gprs < 152)
                continue;
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_IFS) {
-            if (impl->num_blocks < 5 || !agx_nir_has_loop(nir))
+            if (impl->num_blocks < 5)
                continue;
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
                     pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
@@ -39064,10 +39064,33 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
+               const bool cand_clean =
+                  !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
+               bool fanout_if_ok = true;
+               unsigned fanout_extra_air = 0u;
+               unsigned fanout_extra_native = 0u;
+               if (pi == NIR_PRESSURE_SINK_FANOUT_IFS &&
+                   !agx_nir_has_loop(cand_nir)) {
+                  const bool burst_ok =
+                     info.loop_sample_overlaps >= out->loop_sample_overlaps &&
+                     info.nonloop_sample_overlaps * 10u >=
+                        out->nonloop_sample_overlaps * 9u;
+                  fanout_if_ok =
+                     burst_ok && info.device_loads <= out->device_loads &&
+                     info.shared_loads <= out->shared_loads + 4u;
+                  if (fanout_if_ok && cand_clean) {
+                     const unsigned base_i = agx_pre_dead_copy_instrs(out);
+                     const unsigned base_n = agx_pre_dead_copy_native(out);
+                     fanout_extra_air = base_i / 24u;
+                     fanout_extra_native = base_n / 24u;
+                  }
+               }
                const bool spill_better =
                   structural_spill_pass
                      ? agx_nir_pressure_spill_better(out, &info)
-                     : agx_m5_sampled_sched_better(out, &info);
+                     : agx_sampled_sched_better_with_slack(
+                          out, &info, true, fanout_extra_air,
+                          fanout_extra_native);
                /* agx_nir_pressure_spill_better() already enforces a
                 * loop-weighted wait budget for >= 16-op stack reductions;
                 * do not reject those behind the zero-loop-carrier gate. */
@@ -39076,8 +39099,6 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   cand_spills + 16u <= base_spills &&
                   agx_weighted_waits(&info) <=
                      agx_weighted_waits(out) + (base_spills - cand_spills) / 8u;
-               const bool cand_clean =
-                  !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
                bool fanout_loop_ok = true;
                if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
                    pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
@@ -39110,7 +39131,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                }
                take =
                   (pi != NIR_PRESSURE_SINK_LCA_CONST_SPLIT || cand_clean) &&
-                  fanout_loop_ok &&
+                  fanout_if_ok && fanout_loop_ok &&
                   ((spill_better &&
                     (weighted_waits_ok ||
                      agx_trial_carriers(&info) <=
@@ -39141,15 +39162,38 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                         (info.device_loads <= out->device_loads &&
                          info.shared_loads <= out->shared_loads));
                const bool split_loads_ok =
-                  pi == NIR_PRESSURE_SINK_LCA && split_loop_consts &&
-                  info.device_loads <= out->device_loads + 24u &&
-                  info.shared_loads <= out->shared_loads &&
-                  info.loop_mem_overlaps >= out->loop_mem_overlaps &&
-                  info.loop_sample_overlaps >= out->loop_sample_overlaps;
+                  (pi == NIR_PRESSURE_SINK_LCA && split_loop_consts &&
+                   info.device_loads <= out->device_loads + 24u &&
+                   info.shared_loads <= out->shared_loads &&
+                   info.loop_mem_overlaps >= out->loop_mem_overlaps &&
+                   info.loop_sample_overlaps >= out->loop_sample_overlaps) ||
+                  (pi == NIR_PRESSURE_SINK_FANOUT_IFS &&
+                   cand_threads > cur_threads &&
+                   info.device_loads <= out->device_loads &&
+                   info.shared_loads <= out->shared_loads + 4u);
+               const bool fanout_burst_ok =
+                  !(pi == NIR_PRESSURE_SINK_FANOUT_IFS &&
+                    !agx_nir_has_loop(cand_nir)) ||
+                  (info.loop_sample_overlaps >= out->loop_sample_overlaps &&
+                   info.nonloop_sample_overlaps * 10u >=
+                      out->nonloop_sample_overlaps * 9u);
                const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
                const unsigned base_native = agx_pre_dead_copy_native(out);
-               const unsigned air_slack = MAX2(8u, base_instrs / 32);
-               const unsigned native_slack = MAX2(8u, base_native / 32);
+               unsigned air_slack = MAX2(8u, base_instrs / 32);
+               unsigned native_slack = MAX2(8u, base_native / 32);
+               if (pi == NIR_PRESSURE_SINK_FANOUT_IFS &&
+                   cand_threads > cur_threads && cur_threads > 0 &&
+                   info.device_loads <= out->device_loads && fanout_burst_ok) {
+                  const unsigned occ_air =
+                     (uint64_t)base_instrs * (cand_threads - cur_threads) /
+                     ((uint64_t)cur_threads * 3u);
+                  const unsigned occ_native =
+                     (uint64_t)base_native * (cand_threads - cur_threads) /
+                     ((uint64_t)cur_threads * 3u);
+                  air_slack = MAX2(air_slack, MIN2(occ_air, base_instrs / 12u));
+                  native_slack =
+                     MAX2(native_slack, MIN2(occ_native, base_native / 12u));
+               }
                /* Waits count as native instructions. A program that is shorter
                 * even with them may add one per four instructions it saves. */
                if (pi == NIR_PRESSURE_PHI_LOADS && agx3b_main &&
@@ -39165,7 +39209,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                    info.nonloop_mem_overlaps * 2u >=
                       out->nonloop_mem_overlaps);
                if (cand_clean && (loads_ok || split_loads_ok) &&
-                   vtx_sink_ok &&
+                   fanout_burst_ok && vtx_sink_ok &&
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
                   if (cand_threads > cur_threads &&
