@@ -2048,12 +2048,49 @@ hk_cover_program_valid(const struct hk_position_program *p, unsigned components)
        (p->loads[0] & p->loads[1]) ||
        ((p->loads[0] | p->loads[1]) >> p->words))
       return false;
+   const uint64_t all_loads = p->loads[0] | p->loads[1];
    for (unsigned i = 0; i < p->count; ++i) {
       struct hk_position_instr op = p->ops[i];
-      if (!hk_cover_register(p, op.a, i, components) ||
-          !hk_cover_register(p, op.b, i, components) ||
-          !hk_cover_register(p, op.c, i, components))
+      switch (op.op) {
+      case HK_POS_NEG:
+      case HK_POS_ABS:
+      case HK_POS_SAT:
+      case HK_POS_RCP:
+         if (!hk_cover_register(p, op.a, i, components))
+            return false;
+         break;
+      case HK_POS_ADD:
+      case HK_POS_SUB:
+      case HK_POS_MUL:
+      case HK_POS_MIN:
+      case HK_POS_MAX:
+      case HK_POS_DIV:
+         if (!hk_cover_register(p, op.a, i, components) ||
+             !hk_cover_register(p, op.b, i, components))
+            return false;
+         break;
+      case HK_POS_FMA:
+         if (!hk_cover_register(p, op.a, i, components) ||
+             !hk_cover_register(p, op.b, i, components) ||
+             !hk_cover_register(p, op.c, i, components))
+            return false;
+         break;
+      case HK_POS_VERTEX_ID:
+         if (op.a > 1 || op.b != 0 || op.c != 0)
+            return false;
+         break;
+      case HK_POS_VERTEX_LUT: {
+         if (op.b > 1 || op.c < 1 || op.c > 6 ||
+             (unsigned)op.a + op.c > p->words)
+            return false;
+         const uint64_t lut_mask = BITFIELD64_RANGE(op.a, op.c);
+         if (all_loads & lut_mask)
+            return false;
+         break;
+      }
+      default:
          return false;
+      }
    }
    for (unsigned i = 0; i < 4; ++i) {
       if (!hk_cover_register(p, p->output[i], p->count, components))
@@ -2071,63 +2108,86 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyn->vi;
+   const bool has_vb = p->components != 0;
    if (agx_is_indirect(draw.b) || draw.b.count[1] != 1 ||
-       draw.restart || p->components < 2 || p->components > 4 ||
+       (has_vb ? (p->components < 2 || p->components > 4) : !p->uses_vertex_id) ||
        !hk_cover_program_valid(&p->program, p->components) ||
        draw.b.count[0] != (shape == HK_VS_COVER_TRI3 ? 3 :
-                           shape == HK_VS_COVER_QUAD6_LIST ? 6 : 4) ||
-       !vi || p->attrib >= 32 || !(vi->attributes_valid & BITFIELD_BIT(p->attrib)))
+                           shape == HK_VS_COVER_QUAD6_LIST ? 6 : 4))
       return "vertex";
-
-   struct vk_vertex_attribute_state a = vi->attributes[p->attrib];
-   if (a.binding >= AGX_MAX_VBUFS || !(vi->bindings_valid & BITFIELD_BIT(a.binding)) ||
-       vi->bindings[a.binding].input_rate != VK_VERTEX_INPUT_RATE_VERTEX)
-      return "vertex";
-   unsigned n, elem = 4;
-   switch (a.format) {
-   case VK_FORMAT_R32G32_SFLOAT: n = 2; break;
-   case VK_FORMAT_R32G32B32_SFLOAT: n = 3; break;
-   case VK_FORMAT_R32G32B32A32_SFLOAT: n = 4; break;
-   case VK_FORMAT_R16G16_SFLOAT: n = 2; elem = 2; break;
-   case VK_FORMAT_R16G16B16A16_SFLOAT:
-   case VK_FORMAT_R16G16B16A16_SNORM: n = 4; elem = 2; break;
-   default: return "attr_fmt";
-   }
-   uint32_t stride = dyn->vi_binding_strides[a.binding];
-   struct hk_addr_range vb = gfx->vb[a.binding];
-   if (((vb.addr | a.offset | stride) & (elem - 1)) ||
-       a.offset > stride || stride - a.offset < elem * n || a.offset >= vb.range)
-      return "vertex";
+   if (p->requires_zero_first_instance && draw.start_instance)
+      return "first_instance";
 
    struct hk_cover_draw d = {
-      .shape = shape, .required = required, .stride = stride, .offset = a.offset,
-      .format = a.format, .width = elem * n, .components = MIN2(n, p->components),
+      .shape = shape, .required = required,
       .first_instance = draw.start_instance, .program = p->program,
       .negative_one_to_one = dyn->vp.depth_clip_negative_one_to_one,
       .depth_clip_disabled = !vk_rasterization_state_depth_clip_enable(&dyn->rs),
+      .uses_vertex_id = p->uses_vertex_id,
       .copy_count = util_dynarray_num_elements(&cmd->cover_copies, struct hk_cover_copy),
       .count = draw.b.count[0], .first = draw.start,
    };
-   uint64_t v_sub_lo = 0, v_sub_sz = 0;
-   if (!draw.indexed) {
-      const uint64_t lo = (uint64_t)d.offset + (uint64_t)d.first * d.stride;
-      const uint64_t span = (uint64_t)(d.count - 1) * d.stride + d.width;
-      if (lo <= vb.range && span <= vb.range - lo && span <= INT32_MAX) {
-         v_sub_lo = lo;
-         v_sub_sz = span;
-      }
-   }
-   const char *miss = hk_cover_bind_ex(dev, &d.vertex, vb,
-                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                       vb.addr, v_sub_lo, v_sub_sz,
-                                       draw.indexed);
-   if (miss)
-      goto done;
-   if (draw.indexed) {
-      if (dyn->ia.primitive_restart_enable ||
-          (draw.index_size != AGX_INDEX_SIZE_U16 &&
-           draw.index_size != AGX_INDEX_SIZE_U32))
+
+   const char *miss = NULL;
+   if (has_vb) {
+      if (!vi || p->attrib >= 32 ||
+          !(vi->attributes_valid & BITFIELD_BIT(p->attrib)))
          return "vertex";
+
+      struct vk_vertex_attribute_state a = vi->attributes[p->attrib];
+      if (a.binding >= AGX_MAX_VBUFS ||
+          !(vi->bindings_valid & BITFIELD_BIT(a.binding)) ||
+          vi->bindings[a.binding].input_rate != VK_VERTEX_INPUT_RATE_VERTEX)
+         return "vertex";
+      unsigned n, elem = 4;
+      switch (a.format) {
+      case VK_FORMAT_R32G32_SFLOAT: n = 2; break;
+      case VK_FORMAT_R32G32B32_SFLOAT: n = 3; break;
+      case VK_FORMAT_R32G32B32A32_SFLOAT: n = 4; break;
+      case VK_FORMAT_R16G16_SFLOAT:
+      case VK_FORMAT_R16G16_SNORM:
+      case VK_FORMAT_R16G16_UNORM: n = 2; elem = 2; break;
+      case VK_FORMAT_R16G16B16A16_SFLOAT:
+      case VK_FORMAT_R16G16B16A16_SNORM:
+      case VK_FORMAT_R16G16B16A16_UNORM: n = 4; elem = 2; break;
+      case VK_FORMAT_R8G8_UNORM: n = 2; elem = 1; break;
+      case VK_FORMAT_R8G8B8A8_UNORM: n = 4; elem = 1; break;
+      default: return "attr_fmt";
+      }
+      uint32_t stride = dyn->vi_binding_strides[a.binding];
+      struct hk_addr_range vb = gfx->vb[a.binding];
+      if (((vb.addr | a.offset | stride) & (elem - 1)) ||
+          a.offset > stride || stride - a.offset < elem * n || a.offset >= vb.range)
+         return "vertex";
+
+      d.stride = stride;
+      d.offset = a.offset;
+      d.format = a.format;
+      d.width = elem * n;
+      d.components = MIN2(n, p->components);
+
+      uint64_t v_sub_lo = 0, v_sub_sz = 0;
+      if (!draw.indexed) {
+         const uint64_t lo = (uint64_t)d.offset + (uint64_t)d.first * d.stride;
+         const uint64_t span = (uint64_t)(d.count - 1) * d.stride + d.width;
+         if (lo <= vb.range && span <= vb.range - lo && span <= INT32_MAX) {
+            v_sub_lo = lo;
+            v_sub_sz = span;
+         }
+      }
+      miss = hk_cover_bind_ex(dev, &d.vertex, vb,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              vb.addr, v_sub_lo, v_sub_sz,
+                              draw.indexed);
+      if (miss)
+         goto done;
+   }
+   if (draw.indexed) {
+      if (draw.index_size != AGX_INDEX_SIZE_U8 &&
+          draw.index_size != AGX_INDEX_SIZE_U16 &&
+          draw.index_size != AGX_INDEX_SIZE_U32)
+         return "vertex";
+      d.primitive_restart = draw.restart || dyn->ia.primitive_restart_enable;
       d.index_size = agx_index_size_to_B(draw.index_size);
       d.bias = (int32_t)draw.index_bias;
       const uint64_t ib_lo = (uint64_t)d.first * d.index_size;
@@ -2199,8 +2259,31 @@ hk_cover_depth_only(const struct hk_position_program *p, unsigned i)
       return false;
    for (unsigned j = i + 1; j < p->count; ++j) {
       const struct hk_position_instr op = p->ops[j];
-      if (op.a == reg || op.b == reg || op.c == reg)
-         return false;
+      switch (op.op) {
+      case HK_POS_VERTEX_ID:
+      case HK_POS_VERTEX_LUT:
+         break;
+      case HK_POS_NEG:
+      case HK_POS_ABS:
+      case HK_POS_SAT:
+      case HK_POS_RCP:
+         if (op.a == reg)
+            return false;
+         break;
+      case HK_POS_ADD:
+      case HK_POS_SUB:
+      case HK_POS_MUL:
+      case HK_POS_MIN:
+      case HK_POS_MAX:
+      case HK_POS_DIV:
+         if (op.a == reg || op.b == reg)
+            return false;
+         break;
+      default:
+         if (op.a == reg || op.b == reg || op.c == reg)
+            return false;
+         break;
+      }
    }
    return true;
 }
@@ -2209,8 +2292,9 @@ hk_cover_depth_only(const struct hk_position_program *p, unsigned i)
  * long sums. For just two nonzero terms we can instead check both possible
  * contractions explicitly. Never infer coverage from a tolerance. */
 static inline const char *
-hk_cover_transform(float dst[4], float *reg, const struct hk_cover_draw *d,
-                   unsigned *instruction)
+hk_cover_transform_vid(float dst[4], float *reg, const struct hk_cover_draw *d,
+                       int64_t full_vid, int64_t zero_vid,
+                       unsigned *instruction)
 {
    const struct hk_position_program *p = &d->program;
    float z_min = 0, z_max = 0;
@@ -2218,9 +2302,20 @@ hk_cover_transform(float dst[4], float *reg, const struct hk_cover_draw *d,
    for (unsigned i = 0; i < p->count; ++i) {
       *instruction = i;
       const struct hk_position_instr op = p->ops[i];
-      const float a = reg[op.a], b = reg[op.b], c = reg[op.c];
       double value;
       struct hk_cover_sum sum = {0};
+      if (op.op == HK_POS_VERTEX_ID) {
+         const int64_t vid = op.a ? zero_vid : full_vid;
+         if (vid < 0 || vid > (1 << 24))
+            return "vid_range";
+         value = (double)vid;
+      } else if (op.op == HK_POS_VERTEX_LUT) {
+         const int64_t vid = op.b ? zero_vid : full_vid;
+         if (vid < 0 || vid >= op.c)
+            return "vid_range";
+         value = (double)reg[4 + op.a + (unsigned)vid];
+      } else {
+      const float a = reg[op.a], b = reg[op.b], c = reg[op.c];
       switch (op.op) {
       case HK_POS_NEG:
          value = -a;
@@ -2312,6 +2407,7 @@ hk_cover_transform(float dst[4], float *reg, const struct hk_cover_draw *d,
       }
       default: return "opcode";
       }
+      }
       if (fabs(value) > FLT_MAX || (double)(float)value != value ||
           !hk_cover_float((float)value))
          return "result_range";
@@ -2334,6 +2430,13 @@ hk_cover_transform(float dst[4], float *reg, const struct hk_cover_draw *d,
 }
 
 static inline const char *
+hk_cover_transform(float dst[4], float *reg, const struct hk_cover_draw *d,
+                   unsigned *instruction)
+{
+   return hk_cover_transform_vid(dst, reg, d, 0, 0, instruction);
+}
+
+static inline const char *
 hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order order)
 {
    order.copy_count = d->copy_count;
@@ -2349,6 +2452,7 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
    }
 
    int64_t indices[6];
+   int64_t zero_indices[6];
    if (d->index_size) {
       if (!d->index.mem) {
          miss = "unmapped";
@@ -2375,51 +2479,64 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
          miss = "bounds";
          goto out;
       }
+      const uint32_t restart_val =
+         d->index_size == 1 ? 0xffu
+         : d->index_size == 2 ? 0xffffu
+         : 0xffffffffu;
       for (unsigned i = 0; i < d->count; ++i) {
          uint32_t raw = 0;
          memcpy(&raw, ib + (size_t)i * d->index_size, d->index_size);
+         if (d->primitive_restart && raw == restart_val) {
+            miss = "restart";
+            goto out;
+         }
          indices[i] = (int64_t)raw + d->bias;
+         zero_indices[i] = (int64_t)raw;
       }
    } else {
-      for (unsigned i = 0; i < d->count; ++i)
+      for (unsigned i = 0; i < d->count; ++i) {
          indices[i] = (int64_t)d->first + i;
+         zero_indices[i] = (int64_t)i;
+      }
    }
 
    /* Narrow the vertex lookup to the exact byte span read by this draw so a
     * small shadow copied into a sub-allocated slice of a shared vertex buffer
     * (firstVertex > 0, attrib offset > 0, or non-zero index/vertexOffset)
     * resolves cleanly without underflowing input.offset - s->offset. */
-   uint64_t v_min = UINT64_MAX, v_max = 0;
-   uint64_t v_off[6];
-   for (unsigned i = 0; i < d->count; ++i) {
-      if (indices[i] < 0 || indices[i] > INT32_MAX) {
-         miss = "bounds";
-         goto out;
-      }
-      const uint64_t off = (uint64_t)d->offset + (uint64_t)indices[i] * d->stride;
-      if (off > d->vertex.size || d->width > d->vertex.size - off) {
-         miss = "bounds";
-         goto out;
-      }
-      v_off[i] = off;
-      v_min = MIN2(v_min, off);
-      v_max = MAX2(v_max, off + d->width);
-   }
-   struct hk_cover_input vb_in = d->vertex;
+   uint64_t v_off[6] = {0};
    uint64_t vb_base_off = 0;
-   if (v_min < v_max && v_max - v_min <= INT32_MAX) {
-      vb_in = (struct hk_cover_input){
-         d->vertex.mem, d->vertex.offset + v_min, (uint32_t)(v_max - v_min),
-      };
-      vb_base_off = v_min;
-   }
-   miss = hk_cover_input_miss(vb_in);
-   if (miss)
-      goto out;
-   vb = hk_cover_map(vb_in, &vb_size, order, &vb_shadow);
-   if (!vb) {
-      miss = d->vertex.mem->cover_private ? "no_static_copy" : "unmapped";
-      goto out;
+   if (d->components != 0) {
+      uint64_t v_min = UINT64_MAX, v_max = 0;
+      for (unsigned i = 0; i < d->count; ++i) {
+         if (indices[i] < 0 || indices[i] > INT32_MAX) {
+            miss = "bounds";
+            goto out;
+         }
+         const uint64_t off = (uint64_t)d->offset + (uint64_t)indices[i] * d->stride;
+         if (off > d->vertex.size || d->width > d->vertex.size - off) {
+            miss = "bounds";
+            goto out;
+         }
+         v_off[i] = off;
+         v_min = MIN2(v_min, off);
+         v_max = MAX2(v_max, off + d->width);
+      }
+      struct hk_cover_input vb_in = d->vertex;
+      if (v_min < v_max && v_max - v_min <= INT32_MAX) {
+         vb_in = (struct hk_cover_input){
+            d->vertex.mem, d->vertex.offset + v_min, (uint32_t)(v_max - v_min),
+         };
+         vb_base_off = v_min;
+      }
+      miss = hk_cover_input_miss(vb_in);
+      if (miss)
+         goto out;
+      vb = hk_cover_map(vb_in, &vb_size, order, &vb_shadow);
+      if (!vb) {
+         miss = d->vertex.mem->cover_private ? "no_static_copy" : "unmapped";
+         goto out;
+      }
    }
 
    /* Fetch each referenced word once, even across shared subexpressions. */
@@ -2471,52 +2588,78 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
 
    float pos[6][4];
    for (unsigned i = 0; i < d->count; ++i) {
-      const uint64_t off = v_off[i] - vb_base_off;
-      if (off > vb_size || d->width > vb_size - off) {
-         miss = "bounds";
-         goto out;
-      }
-
       /* Vulkan fills absent Z/W with 0/1, including vec4 shader inputs
-       * backed by two-component formats. Only admit exact SNORM endpoints. */
+       * backed by two-component formats. Only admit exact SNORM/UNORM endpoints. */
+      reg[0] = 0;
+      reg[1] = 0;
       reg[2] = 0;
       reg[3] = 1;
-      if (d->format == VK_FORMAT_R16G16_SFLOAT ||
-          d->format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-          d->format == VK_FORMAT_R16G16B16A16_SNORM) {
-         for (unsigned j = 0; j < d->components; ++j) {
-            uint16_t bits;
-            memcpy(&bits, vb + off + 2 * j, 2);
-            if (d->format == VK_FORMAT_R16G16B16A16_SNORM) {
-               int16_t v = bits;
-               if (v && v > -32767 && v < 32767) {
-                  miss = "attr_snorm";
-                  goto out;
-               }
-               reg[j] = v < 0 ? -1 : v > 0;
-            } else {
-               if ((bits & 0x7fff) && (bits & 0x7fff) < 0x400) {
-                  miss = "attr_denorm";
-                  goto out;
-               }
-               reg[j] = _mesa_half_to_float(bits);
-            }
-         }
-      } else {
-         memcpy(reg, vb + off, 4 * d->components);
-      }
-      for (unsigned j = 0; j < d->components; ++j) {
-         if (!hk_cover_float(reg[j])) {
-            if (order.detail)
-               snprintf(order.detail->text, sizeof(order.detail->text),
-                        "non_finite_or_denorm v=%u channel=%u bits=%08x",
-                        i, j, fui(reg[j]));
-            miss = "transform";
+      if (d->components != 0) {
+         const uint64_t off = v_off[i] - vb_base_off;
+         if (off > vb_size || d->width > vb_size - off) {
+            miss = "bounds";
             goto out;
+         }
+
+         if (d->format == VK_FORMAT_R16G16_SFLOAT ||
+             d->format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+             d->format == VK_FORMAT_R16G16_SNORM ||
+             d->format == VK_FORMAT_R16G16B16A16_SNORM ||
+             d->format == VK_FORMAT_R16G16_UNORM ||
+             d->format == VK_FORMAT_R16G16B16A16_UNORM) {
+            for (unsigned j = 0; j < d->components; ++j) {
+               uint16_t bits;
+               memcpy(&bits, vb + off + 2 * j, 2);
+               if (d->format == VK_FORMAT_R16G16_SNORM ||
+                   d->format == VK_FORMAT_R16G16B16A16_SNORM) {
+                  int16_t v = bits;
+                  if (v && v > -32767 && v < 32767) {
+                     miss = "attr_snorm";
+                     goto out;
+                  }
+                  reg[j] = v < 0 ? -1.0f : (v > 0 ? 1.0f : 0.0f);
+               } else if (d->format == VK_FORMAT_R16G16_UNORM ||
+                          d->format == VK_FORMAT_R16G16B16A16_UNORM) {
+                  if (bits != 0 && bits != 65535) {
+                     miss = "attr_unorm";
+                     goto out;
+                  }
+                  reg[j] = bits ? 1.0f : 0.0f;
+               } else {
+                  if ((bits & 0x7fff) && (bits & 0x7fff) < 0x400) {
+                     miss = "attr_denorm";
+                     goto out;
+                  }
+                  reg[j] = _mesa_half_to_float(bits);
+               }
+            }
+         } else if (d->format == VK_FORMAT_R8G8_UNORM ||
+                    d->format == VK_FORMAT_R8G8B8A8_UNORM) {
+            for (unsigned j = 0; j < d->components; ++j) {
+               uint8_t bits = vb[off + j];
+               if (bits != 0 && bits != 255) {
+                  miss = "attr_unorm";
+                  goto out;
+               }
+               reg[j] = bits ? 1.0f : 0.0f;
+            }
+         } else {
+            memcpy(reg, vb + off, 4 * d->components);
+         }
+         for (unsigned j = 0; j < d->components; ++j) {
+            if (!hk_cover_float(reg[j])) {
+               if (order.detail)
+                  snprintf(order.detail->text, sizeof(order.detail->text),
+                           "non_finite_or_denorm v=%u channel=%u bits=%08x",
+                           i, j, fui(reg[j]));
+               miss = "transform";
+               goto out;
+            }
          }
       }
       unsigned instruction = 0;
-      miss = hk_cover_transform(pos[i], reg, d, &instruction);
+      miss = hk_cover_transform_vid(pos[i], reg, d, indices[i], zero_indices[i],
+                                    &instruction);
       if (miss) {
          if (order.detail) {
             if (!strcmp(miss, "w<=0")) {
@@ -2525,9 +2668,15 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
                         pos[i][0], pos[i][1], pos[i][2], pos[i][3]);
             } else {
                struct hk_position_instr op = p->ops[instruction];
-               snprintf(order.detail->text, sizeof(order.detail->text),
-                        "%s v=%u op=%u:%u a=%.9g b=%.9g c=%.9g", miss, i,
-                        instruction, op.op, reg[op.a], reg[op.b], reg[op.c]);
+               if (op.op == HK_POS_VERTEX_ID || op.op == HK_POS_VERTEX_LUT) {
+                  snprintf(order.detail->text, sizeof(order.detail->text),
+                           "%s v=%u op=%u:%u vid=%" PRId64 "/%" PRId64, miss, i,
+                           instruction, op.op, indices[i], zero_indices[i]);
+               } else {
+                  snprintf(order.detail->text, sizeof(order.detail->text),
+                           "%s v=%u op=%u:%u a=%.9g b=%.9g c=%.9g", miss, i,
+                           instruction, op.op, reg[op.a], reg[op.b], reg[op.c]);
+               }
             }
          }
          miss = "transform";

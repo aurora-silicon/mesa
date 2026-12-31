@@ -2873,6 +2873,7 @@ struct hk_graphics_state {
     * and cover_no_physical_writes). */
    uint32_t physical_access_stages;
    uint32_t physical_write_stages;
+   uint32_t physical_pc_write_stages;
 
    /* Stages bound to a shader with un-emulated image-view minLod candidate
     * classes that has an emulating twin to switch to once a matching view
@@ -4039,6 +4040,7 @@ struct hk_cover_draw {
    uint32_t first, stride, offset, copy_count, first_instance;
    VkFormat format;
    bool negative_one_to_one, depth_clip_disabled;
+   bool primitive_restart, uses_vertex_id;
    int32_t bias;
    uint8_t shape, required, count, index_size, width, components;
    uint8_t mask;
@@ -8331,6 +8333,30 @@ hk_cs_note_bda_access(struct hk_cmd_buffer *cmd, struct hk_cs *cs, bool writes)
       cs->writes_bda = true;
       if (cmd->qcopy_xfer_exec_barrier_gen > cs->bda_exec_barrier_gen)
          cs->bda_exec_barrier_gen = cmd->qcopy_xfer_exec_barrier_gen;
+   }
+}
+
+void hk_cover_note_shader_pc_writes_slow(
+   struct hk_cmd_buffer *cmd, const struct hk_api_shader *shader,
+   const struct hk_descriptor_state *desc);
+
+static inline void
+hk_cover_note_shader_pc_writes(struct hk_cmd_buffer *cmd,
+                               const struct hk_api_shader *shader,
+                               const struct hk_descriptor_state *desc)
+{
+   if (unlikely(shader && shader->cover_phys_pc_count && !cmd->in_meta))
+      hk_cover_note_shader_pc_writes_slow(cmd, shader, desc);
+}
+
+static inline void
+hk_cover_note_gfx_pc_writes(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->state.gfx.physical_pc_write_stages && !cmd->in_meta)) {
+      u_foreach_bit(stage, cmd->state.gfx.physical_pc_write_stages) {
+         hk_cover_note_shader_pc_writes_slow(cmd, cmd->state.gfx.shaders[stage],
+                                             &cmd->state.gfx.descriptors);
+      }
    }
 }
 

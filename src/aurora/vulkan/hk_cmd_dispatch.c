@@ -11389,8 +11389,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          cmd->state.anatomy_as_mode);
    }
    cs->stats.calls++;
-   if (unlikely(!cmd->in_meta && (!api || !api->no_physical_access)))
+   if (unlikely(!cmd->in_meta && (!api || !api->no_physical_access))) {
       hk_cs_note_bda_access(cmd, cs, !api || !api->cover_no_physical_writes);
+      hk_cover_note_shader_pc_writes(cmd, api, desc);
+   }
    if (cmd->in_meta)
       cs->render_pack_compute_internal = true;
 
@@ -12810,6 +12812,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       hk_cs_note_bda_access(cmd, cs,
                             !fast->api_shader ||
                                !fast->api_shader->cover_no_physical_writes);
+      hk_cover_note_shader_pc_writes(cmd, fast->api_shader,
+                                     &cmd->state.cs.descriptors);
    }
    if (unlikely(hk_compute_launch_may_write_ro_shadow_buf(cmd, fast->s,
                                                           fast->api_shader)))

@@ -6272,7 +6272,10 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    const uint8_t cover_mask = vs->info.vs.covers_clip_mask;
-   const bool buffered = vs->info.vs.position.components != 0;
+   const bool has_pos_prog = hk_vs_position_valid(&vs->info.vs.position);
+   const bool buffered =
+      has_pos_prog && (vs->info.vs.position.components != 0 || draw.indexed ||
+                       !(cover_mask & HK_VS_COVER_SHAPES_MASK));
    if (!buffered) {
       if (!(cover_mask & HK_VS_COVER_SHAPES_MASK)) {
          if (unlikely(dev->cover_notes))
@@ -19349,6 +19352,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.physical_write_stages |= stage_bit;
    else
       cmd->state.gfx.physical_write_stages &= ~stage_bit;
+   if (shader && !shader->cover_no_physical_writes &&
+       shader->cover_phys_pc_count > 0)
+      cmd->state.gfx.physical_pc_write_stages |= stage_bit;
+   else
+      cmd->state.gfx.physical_pc_write_stages &= ~stage_bit;
 
    if (likely(!src_shader || src_shader->fast_bind_only)) {
       cmd->state.gfx.border_free_stages &= ~stage_bit;
@@ -40987,8 +40995,10 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_sync_vertex_vb_ranges(cmd, cs, indexed);
    }
    hk_note_pass_merge_buf_reads_fast(cmd, cs, indexed, draws);
-   if (unlikely(cmd->state.gfx.physical_access_stages))
+   if (unlikely(cmd->state.gfx.physical_access_stages)) {
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    if (unlikely(fast->arm_state != HK_AGX3_ARM_USED))
       fast->arm_state = HK_AGX3_ARM_USED;
    /* hk_agx3_arm_direct_draw_fast() refuses attachmentless passes, and an
@@ -41623,6 +41633,7 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
          hk_cs_note_bda_access(cmd, cs,
                                cmd->state.gfx.physical_write_stages != 0);
+         hk_cover_note_gfx_pc_writes(cmd);
       }
       hk_upload_stat(cmd, draws, 1);
 
@@ -42081,8 +42092,10 @@ hk_record_mesh_launch_continuation(
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
    cs->stats.calls++;
    hk_sync_note_draw_fs(cmd, cs);
-   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    hk_note_attachmentless_draws(cmd, cs, 1);
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
@@ -42192,8 +42205,10 @@ hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
          gfx->mesh.launch = 0;
          hk_cs_invalidate_vdm_vertex_state(cs);
          cs->stats.calls += tail_count;
-         if (unlikely(!cmd->in_meta && gfx->physical_access_stages))
+         if (unlikely(!cmd->in_meta && gfx->physical_access_stages)) {
             hk_cs_note_bda_access(cmd, cs, gfx->physical_write_stages != 0);
+            hk_cover_note_gfx_pc_writes(cmd);
+         }
          hk_note_attachmentless_draws(cmd, cs, tail_count);
          cs->stats.cmds += tail_count;
          cs->pass_merge_buf_tracked_cmds += tail_count;
@@ -42268,8 +42283,10 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
          cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
-   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    hk_upload_stat(cmd, draws, 1);
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
@@ -43021,8 +43038,10 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
          cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
-   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    hk_upload_stat(cmd, draws, 1);
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images_ex(cmd, cs, true);
@@ -43262,8 +43281,10 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
          cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
-   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    hk_upload_stat(cmd, draws, 1);
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
@@ -43357,16 +43378,19 @@ hk_try_defer_fs2cs(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                    uint32_t instance_count, uint32_t first,
                    int32_t vertex_offset, uint32_t first_instance)
 {
-   return unlikely(!HK_TEST_INDIRECTS &&
-                   instance_count >= 1 && instance_count <= HK_FS2CS_MAX_TRIS &&
-                   count >= 3 && count <= HK_FS2CS_MAX_TRIS * 3u + 2u &&
-                   cmd->current_cs.gfx &&
-                   cmd->current_cs.gfx->stats.cmds == 0 &&
-                   !hk_dual_store_should_defer_fs2cs(cmd) &&
-                   hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
-                   hk_fs2cs_try_defer_draw(cmd, indexed, count, instance_count,
-                                           first, vertex_offset,
-                                           first_instance));
+   const bool deferred =
+      unlikely(!HK_TEST_INDIRECTS &&
+               instance_count >= 1 && instance_count <= HK_FS2CS_MAX_TRIS &&
+               count >= 3 && count <= HK_FS2CS_MAX_TRIS * 3u + 2u &&
+               cmd->current_cs.gfx &&
+               cmd->current_cs.gfx->stats.cmds == 0 &&
+               !hk_dual_store_should_defer_fs2cs(cmd) &&
+               hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
+               hk_fs2cs_try_defer_draw(cmd, indexed, count, instance_count,
+                                       first, vertex_offset, first_instance));
+   if (deferred)
+      hk_cover_note_gfx_pc_writes(cmd);
+   return deferred;
 }
 
 static ATTRIBUTE_NOINLINE void
@@ -44183,8 +44207,10 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       return;
 
    cs->stats.calls++;
-   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    hk_upload_stat(cmd, draws, 1);
    if (batch) {
       /* A HAL300 Index List carries no restart value: the kernel writes it
@@ -45678,8 +45704,10 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    hk_g17p_note_stream_draw(cmd, cs, first_draw);
 
    cs->stats.calls++;
-   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;
@@ -48218,8 +48246,10 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    hk_g17p_note_stream_draw(cmd, cs, first_draw);
 
    cs->stats.calls++;
-   if (unlikely(has_vb || (!cmd->in_meta && gfx->physical_access_stages)))
+   if (unlikely(has_vb || (!cmd->in_meta && gfx->physical_access_stages))) {
       hk_cs_note_bda_access(cmd, cs, gfx->physical_write_stages != 0);
+      hk_cover_note_gfx_pc_writes(cmd);
+   }
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;

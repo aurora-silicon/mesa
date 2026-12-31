@@ -144,6 +144,8 @@ enum hk_vs_cover_z_mask {
 enum hk_position_op {
    HK_POS_NEG, HK_POS_ABS, HK_POS_SAT, HK_POS_ADD, HK_POS_SUB, HK_POS_MUL,
    HK_POS_FMA, HK_POS_MIN, HK_POS_MAX, HK_POS_DIV, HK_POS_RCP,
+   HK_POS_VERTEX_ID,  /* a: 0 = full VertexIndex, 1 = zero-based VertexID */
+   HK_POS_VERTEX_LUT, /* a: base const word, b: 0=full / 1=zero-based, c: len 1..6 */
 };
 
 struct hk_position_instr {
@@ -169,9 +171,17 @@ struct hk_position_ubo {
 struct hk_vs_position {
    struct hk_position_program program;
    struct hk_position_ubo ubos[HK_POS_UBOS];
-   uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
+   uint8_t components; /* 0 if procedural/unknown, otherwise 2..4 consecutive floats */
    uint8_t attrib;
+   bool uses_vertex_id;
+   bool requires_zero_first_instance;
 };
+
+static inline bool
+hk_vs_position_valid(const struct hk_vs_position *p)
+{
+   return p && (p->components != 0 || p->uses_vertex_id);
+}
 
 enum hk_vs_position_miss {
    HK_POS_UNKNOWN, HK_POS_OUTPUTS, HK_POS_SIDE_EFFECT, HK_POS_NO_INPUT,
@@ -1080,6 +1090,15 @@ hk_lazy_twin_ref_unref(struct hk_lazy_twin_ref *ref)
    }
 }
 
+#define HK_COVER_PHYS_PC_MAX 4
+
+struct hk_cover_phys_access {
+   bool no_writes;
+   bool no_access;
+   uint8_t pc_count;
+   uint16_t pc_offsets[HK_COVER_PHYS_PC_MAX];
+};
+
 struct hk_api_shader {
    struct vk_shader vk;
 
@@ -1122,6 +1141,14 @@ struct hk_api_shader {
    /* Nothing in the shader reads or writes through a physical pointer. Same
     * provenance and conservative false default as cover_no_physical_writes. */
    bool no_physical_access;
+   /* When !cover_no_physical_writes, if every physical write in the shader is
+    * provably rooted at a 64-bit push-constant pointer at one of these 4-byte-
+    * aligned byte offsets plus a strictly non-negative offset, bind time does
+    * not latch dev->cover_physical_writes; dispatch/draw time notes only the
+    * addressed slab tail(s) via hk_cover_address_write_tail() (failing closed
+    * if the push constant is unwritten, zero, unmapped, or modified by DGC). */
+   uint8_t cover_phys_pc_count;
+   uint16_t cover_phys_pc_offsets[HK_COVER_PHYS_PC_MAX];
 
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late
@@ -2879,6 +2906,8 @@ struct vk_descriptor_set_layout;
 struct agx_gen1_ray_query_layout;
 bool hk_shader_writes_images(const nir_shader *nir);
 bool hk_nir_cover_no_physical_writes(nir_shader *nir);
+void hk_nir_analyze_physical_access(nir_shader *nir,
+                                    struct hk_cover_phys_access *out);
 
 struct agx_gen1_ray_query_layout
 hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir);

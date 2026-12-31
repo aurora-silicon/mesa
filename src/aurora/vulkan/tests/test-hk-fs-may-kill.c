@@ -4770,35 +4770,118 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       CHECK(hk_cover_evaluate(&d) == NULL);
       d.bias = -2;
       CHECK(hk_cover_evaluate(&d) != NULL);
+      /* primitiveRestartEnable with no restart index in the draw's indices
+       * must succeed; an actual 0xFFFF/0xFFFFFFFF restart index must reject. */
       list.restart = true;
-      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
+      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) == NULL);
+      CHECK(hk_cover_evaluate(&d) == NULL);
+      if (i == 0) {
+         uint16_t bad16[] = {0, 1, 2, 0xffffu, 3, 2, 4};
+         memcpy(slab.indices, bad16, sizeof(bad16));
+      } else {
+         uint32_t bad32[] = {0, 1, 2, 0xffffffffu, 3, 2, 4};
+         memcpy(slab.indices, bad32, sizeof(bad32));
+      }
+      const char *restart_miss = hk_cover_evaluate(&d);
+      CHECK(restart_miss != NULL && !strcmp(restart_miss, "restart"));
+      memcpy(slab.indices, i ? (void *)i32 : (void *)i16,
+             i ? sizeof(i32) : sizeof(i16));
       list.restart = false;
       list.start++;
       CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
+   }
+   /* Indexed TRIANGLE_STRIP with primitiveRestartEnable=true: valid indices
+    * pass, 0xFFFF restart rejects. */
+   {
+      uint16_t strip16[] = {0, 1, 2, 3};
+      memcpy(slab.indices, strip16, sizeof(strip16));
+      dyn->ia.primitive_restart_enable = true;
+      struct agx_draw istrip = agx_draw_indexed(
+         4, 1, 0, 0, 0, buffers[1].vk.device_address, sizeof(strip16),
+         AGX_INDEX_SIZE_U16, true);
+      CHECK(hk_cover_record(cmd, &d, &p, istrip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
+      CHECK(hk_cover_evaluate(&d) == NULL);
+      strip16[2] = 0xffffu;
+      memcpy(slab.indices, strip16, sizeof(strip16));
+      const char *miss = hk_cover_evaluate(&d);
+      CHECK(miss != NULL && !strcmp(miss, "restart"));
+      dyn->ia.primitive_restart_enable = false;
    }
    gfx->vb[0].range++;
    CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    gfx->vb[0].range--;
    const VkFormat formats[] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
-                               VK_FORMAT_R16G16B16A16_SNORM};
+                               VK_FORMAT_R16G16B16A16_SNORM,
+                               VK_FORMAT_R16G16_SNORM};
    for (unsigned k = 0; k < ARRAY_SIZE(formats); ++k) {
       vi.attributes[0].format = formats[k];
-      dyn->vi_binding_strides[0] = k ? 8 : 4;
+      dyn->vi_binding_strides[0] = (k == 1 || k == 2) ? 8 : 4;
       for (unsigned i = 0; i < 4; ++i) {
          uint8_t *out = (uint8_t *)vertices + i * dyn->vi_binding_strides[0];
          uint16_t xy[] = {i & 1 ? 0x3c00 : 0xbc00, i & 2 ? 0x3c00 : 0xbc00};
          int16_t sn[] = {i & 1 ? 32767 : -32768, i & 2 ? 32767 : -32767, 0, 32767};
-         if (!k)
+         if (k == 0)
             memcpy(out, xy, 4);
          else if (k == 1)
             memcpy(out, clip_quad[i], 8);
-         else
+         else if (k == 2)
             memcpy(out, sn, 8);
+         else
+            memcpy(out, sn, 4);
       }
       CHECK(!hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
       CHECK(!hk_cover_evaluate(&d));
+      if (k == 3) {
+         int16_t mid = 16384;
+         memcpy(vertices, &mid, sizeof(mid));
+         const char *sn_miss = hk_cover_evaluate(&d);
+         CHECK(sn_miss != NULL && !strcmp(sn_miss, "attr_snorm"));
+      }
       memset(vertices, 0, 2 * (k == 1 ? 2 : 1));
       CHECK(hk_cover_evaluate(&d));
+   }
+   /* UNORM [0,1]^2 quad transformed by matrix (scale=2, bias=-1) -> [-1,1]^2. */
+   {
+      float saved_mat[16];
+      memcpy(saved_mat, mat, sizeof(saved_mat));
+      memset(mat, 0, sizeof(saved_mat));
+      mat[0] = 2.0f;
+      mat[5] = 2.0f;
+      mat[10] = 1.0f;
+      mat[12] = -1.0f;
+      mat[13] = -1.0f;
+      mat[15] = 1.0f;
+      const VkFormat unorm_fmts[] = {
+         VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16B16A16_UNORM,
+         VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+      };
+      const uint32_t unorm_strides[] = {4, 8, 2, 4};
+      for (unsigned k = 0; k < ARRAY_SIZE(unorm_fmts); ++k) {
+         vi.attributes[0].format = unorm_fmts[k];
+         dyn->vi_binding_strides[0] = unorm_strides[k];
+         for (unsigned i = 0; i < 4; ++i) {
+            uint8_t *out = (uint8_t *)vertices + i * unorm_strides[k];
+            if (k < 2) {
+               uint16_t u16[4] = {i & 1 ? 65535 : 0, i & 2 ? 65535 : 0, 0, 65535};
+               memcpy(out, u16, unorm_strides[k]);
+            } else {
+               uint8_t u8[4] = {i & 1 ? 255 : 0, i & 2 ? 255 : 0, 0, 255};
+               memcpy(out, u8, unorm_strides[k]);
+            }
+         }
+         CHECK(!hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+         CHECK(!hk_cover_evaluate(&d));
+         if (k < 2) {
+            uint16_t mid = 32768;
+            memcpy(vertices, &mid, sizeof(mid));
+         } else {
+            uint8_t mid = 128;
+            memcpy(vertices, &mid, sizeof(mid));
+         }
+         const char *umiss = hk_cover_evaluate(&d);
+         CHECK(umiss != NULL && !strcmp(umiss, "attr_unorm"));
+      }
+      memcpy(mat, saved_mat, sizeof(saved_mat));
    }
    memcpy(vertices, clip_quad, sizeof(clip_quad));
    dyn->vi_binding_strides[0] = 16;
@@ -8451,11 +8534,323 @@ check_salvage_viable_prefilter(void)
    free(s2);
 }
 
+static void
+check_cover_quad_sv_vertex_id(void)
+{
+   /* Build an SV_VertexID + UBO fullscreen quad VS:
+    *   pos.x = ((vid & 1) ? 1.0 : -1.0) * ubo.scale.x + ubo.bias.x
+    *   pos.y = ((vid & 2) ? 1.0 : -1.0) * ubo.scale.y + ubo.bias.y
+    *   pos.z = 0.0, pos.w = 1.0
+    */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "sv_vertex_id_ubo_quad");
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *bx = nir_ine_imm(&b, nir_iand_imm(&b, vid, 1), 0);
+   nir_def *by = nir_ine_imm(&b, nir_iand_imm(&b, vid, 2), 0);
+   nir_def *px = nir_bcsel(&b, bx, nir_imm_float(&b, 1.0f),
+                           nir_imm_float(&b, -1.0f));
+   nir_def *py = nir_bcsel(&b, by, nir_imm_float(&b, 1.0f),
+                           nir_imm_float(&b, -1.0f));
+
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 4, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_uniform_buffer,
+      .resource_type = nir_resource_type_uniform_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_deref_instr *ubo_deref = nir_build_deref_cast(
+      &b, addr, nir_var_mem_ubo, glsl_vec4_type(), 0);
+   nir_def *ubo = nir_load_deref(&b, ubo_deref);
+   nir_def *ox = nir_fadd(&b, nir_fmul(&b, px, nir_channel(&b, ubo, 0)),
+                          nir_channel(&b, ubo, 2));
+   nir_def *oy = nir_fadd(&b, nir_fmul(&b, py, nir_channel(&b, ubo, 1)),
+                          nir_channel(&b, ubo, 3));
+   nir_store_output(&b,
+                    nir_vec4(&b, ox, oy, nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 1.0f)),
+                    nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1},
+                    .src_type = nir_type_float32);
+
+   struct hk_vs_position p = hk_vs_match_position(b.shader);
+   CHECK(hk_vs_position_valid(&p));
+   CHECK(p.components == 0 && p.uses_vertex_id);
+   CHECK(p.program.loads[0] != 0 && p.ubos[0].set == 0 && p.ubos[0].binding == 0);
+   ralloc_free(b.shader);
+
+   /* Evaluate non-indexed strip and indexed 6-vertex quad with restart enabled. */
+   struct {
+      float ubo[4];
+      uint16_t idx[6];
+   } slab = {
+      .ubo = {1.0f, 1.0f, 0.0f, 0.0f},
+      .idx = {0, 1, 2, 2, 1, 3},
+   };
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(dev && cmd);
+   simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+   rb_tree_init(&dev->cover_inputs);
+   dev->dev.ops.bo_mmap_independent = true;
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.dynamic_graphics_state.rs.depth_clip_enable =
+      VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
+
+   struct agx_va va = {.addr = 0x20000};
+   struct agx_bo bo = {.va = &va, .size = sizeof(slab), .handle = 1,
+                       .flags = AGX_BO_WRITEBACK};
+   struct hk_device_memory mem = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY, .vk.base.device = &dev->vk,
+      .vk.size = sizeof(slab), .cover_size = sizeof(slab),
+      .bo = &bo, .map = &slab, .copy_map = &slab, .cover_mapped = true,
+   };
+   rb_tree_insert(&dev->cover_inputs, &mem.cover_node, hk_cover_input_order);
+
+   struct hk_descriptor_set_layout *set_layout =
+      calloc(1, sizeof(*set_layout) + sizeof(set_layout->binding[0]));
+   CHECK(set_layout);
+   set_layout->binding_count = 1;
+   set_layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .array_size = 1,
+      .stride = sizeof(struct hk_buffer_address),
+      .offset = 0,
+   };
+   struct hk_buffer_address ubo_desc = {
+      .base_addr = va.addr, .size = sizeof(slab.ubo),
+   };
+   struct hk_descriptor_set set = {
+      .layout = set_layout, .mapped_ptr = &ubo_desc, .size = sizeof(ubo_desc),
+   };
+   cmd->state.gfx.descriptors.sets[0] = &set;
+
+   struct hk_cover_draw d = {0};
+   struct agx_draw strip = agx_draw_direct(4, 1, 0, 0);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
+   CHECK(hk_cover_evaluate(&d) == NULL);
+
+   /* Shrinking UBO scale below 1.0 must fail coverage. */
+   slab.ubo[0] = 0.5f;
+   CHECK(hk_cover_evaluate(&d) != NULL);
+   slab.ubo[0] = 1.0f;
+
+   /* Indexed DrawIndexed(6) with primitiveRestartEnable=true. */
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable = true;
+   struct agx_draw list = agx_draw_indexed(
+      6, 1, 0, 0, 0, va.addr + offsetof(__typeof__(slab), idx),
+      sizeof(slab.idx), AGX_INDEX_SIZE_U16, true);
+   CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) == NULL);
+   CHECK(hk_cover_evaluate(&d) == NULL);
+
+   /* Actual restart index inside the 6 indices must fail with "restart". */
+   slab.idx[4] = 0xffffu;
+   const char *rmiss = hk_cover_evaluate(&d);
+   CHECK(rmiss != NULL && !strcmp(rmiss, "restart"));
+
+   rb_tree_remove(&dev->cover_inputs, &mem.cover_node);
+   simple_mtx_destroy(&dev->image_va_binds_lock);
+   free(set_layout);
+   free(cmd);
+   free(dev);
+}
+
+static void
+check_cover_pc_bda_tracking(void)
+{
+   /* 1. dxvk_mipgen-style: PushConstant struct member 0 (uint64 ptr) ->
+    *    deref_cast(global) -> struct{uint counters[]} -> array[i2i64(wg_id.z)]
+    *    -> deref_atomic(iadd). Must be tracked at push-constant offset 0. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "dxvk_mipgen_pc_bda");
+      struct glsl_struct_field pc_field = {
+         .type = glsl_uint64_t_type(), .name = "ctr", .offset = 0,
+      };
+      const struct glsl_type *pc_type =
+         glsl_struct_type(&pc_field, 1, "PushArgs", false);
+      nir_variable *pc_var =
+         nir_variable_create(b.shader, nir_var_mem_push_const, pc_type, "pc");
+      nir_deref_instr *pc_d =
+         nir_build_deref_struct(&b, nir_build_deref_var(&b, pc_var), 0);
+      nir_def *ptr = nir_load_deref(&b, pc_d);
+
+      const struct glsl_type *arr_type =
+         glsl_array_type(glsl_uint_type(), 0, 4);
+      struct glsl_struct_field buf_field = {
+         .type = arr_type, .name = "counters", .offset = 0,
+      };
+      const struct glsl_type *buf_type =
+         glsl_struct_type(&buf_field, 1, "SpdCounters", false);
+      nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+         &b, ptr, nir_var_mem_global, buf_type, 0, 4, 0);
+      nir_deref_instr *arr = nir_build_deref_struct(&b, base, 0);
+      nir_def *layer = nir_i2i64(&b, nir_channel(&b, nir_load_workgroup_id(&b), 2));
+      nir_deref_instr *elem = nir_build_deref_array(&b, arr, layer);
+      nir_deref_atomic(&b, 32, &elem->def, nir_imm_int(&b, 1),
+                       .atomic_op = nir_atomic_op_iadd);
+
+      struct hk_cover_phys_access access = {0};
+      hk_nir_analyze_physical_access(b.shader, &access);
+      CHECK(!access.no_writes && !access.no_access);
+      CHECK(access.pc_count == 1 && access.pc_offsets[0] == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative offset from push-constant pointer must fail closed (pc_count == 0). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "pc_bda_neg_off");
+      nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 8);
+      nir_def *bad = nir_iadd_imm(&b, ptr, -4);
+      nir_store_global(&b, nir_imm_int(&b, 1), bad, .align_mul = 4);
+      struct hk_cover_phys_access access = {0};
+      hk_nir_analyze_physical_access(b.shader, &access);
+      CHECK(!access.no_writes && access.pc_count == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. SSBO-loaded pointer must fail closed (pc_count == 0). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ssbo_bda_ptr");
+      nir_def *ptr = nir_load_ssbo(&b, 1, 64, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 0), .align_mul = 8);
+      nir_store_global(&b, nir_imm_int(&b, 1), ptr, .align_mul = 4);
+      struct hk_cover_phys_access access = {0};
+      hk_nir_analyze_physical_access(b.shader, &access);
+      CHECK(!access.no_writes && access.pc_count == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Arbitrary signed i32 index sign-extended with i2i64 must fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "pc_bda_signed_idx");
+      nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 8);
+      nir_def *raw_idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                                .base = 16, .range = 4);
+      nir_def *off = nir_ishl_imm(&b, nir_i2i64(&b, raw_idx), 2);
+      nir_store_global(&b, nir_imm_int(&b, 1), nir_iadd(&b, ptr, off),
+                       .align_mul = 4);
+      struct hk_cover_phys_access access = {0};
+      hk_nir_analyze_physical_access(b.shader, &access);
+      CHECK(!access.no_writes && access.pc_count == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Runtime per-slab tail tracking + fail-closed cases. */
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(dev && cmd);
+   simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+   rb_tree_init(&dev->cover_inputs);
+   dev->dev.ops.bo_mmap_independent = true;
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+
+   uint8_t backing_a[8192] = {0};
+   uint8_t backing_b[8192] = {0};
+   struct agx_va va_a = {.addr = 0x100000};
+   struct agx_va va_b = {.addr = 0x200000};
+   struct agx_bo bo_a = {.va = &va_a, .size = sizeof(backing_a), .handle = 1,
+                         .flags = AGX_BO_WRITEBACK};
+   struct agx_bo bo_b = {.va = &va_b, .size = sizeof(backing_b), .handle = 2,
+                         .flags = AGX_BO_WRITEBACK};
+   struct hk_device_memory mem_a = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY, .vk.base.device = &dev->vk,
+      .vk.size = sizeof(backing_a), .cover_size = sizeof(backing_a),
+      .bo = &bo_a, .map = backing_a, .copy_map = backing_a,
+      .cover_mapped = true, .cover_bda = true,
+   };
+   struct hk_device_memory mem_b = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY, .vk.base.device = &dev->vk,
+      .vk.size = sizeof(backing_b), .cover_size = sizeof(backing_b),
+      .bo = &bo_b, .map = backing_b, .copy_map = backing_b,
+      .cover_mapped = true, .cover_bda = true,
+   };
+   simple_mtx_init(&mem_a.shader_reach.lock, mtx_plain);
+   simple_mtx_init(&mem_b.shader_reach.lock, mtx_plain);
+   rb_tree_insert(&dev->cover_inputs, &mem_a.cover_node, hk_cover_input_order);
+   rb_tree_insert(&dev->cover_inputs, &mem_b.cover_node, hk_cover_input_order);
+
+   struct hk_api_shader pc_cs = {
+      .vk.stage = MESA_SHADER_COMPUTE,
+      .cover_no_physical_writes = false,
+      .no_physical_access = false,
+      .cover_phys_pc_count = 1,
+      .cover_phys_pc_offsets = {0},
+   };
+
+   /* Positive: push-constant BDA write to slab A at +4096 leaves slab B and
+    * [0, 4096) of slab A clean, while blocking [4096, 8192) of slab A. */
+   const uint64_t target_a = va_a.addr + 4096;
+   memcpy(cmd->state.cs.descriptors.root.push, &target_a, sizeof(target_a));
+   cmd->state.cs.descriptors.push_written_dwords = 0x3u;
+   hk_cover_note_shader_pc_writes(cmd, &pc_cs, &cmd->state.cs.descriptors);
+   CHECK(!dev->cover_physical_writes);
+   CHECK(!dev->cover_physical_writes_causes);
+   CHECK(hk_cover_input_miss((struct hk_cover_input){&mem_b, 0, 256}) == NULL);
+   CHECK(hk_cover_input_miss((struct hk_cover_input){&mem_a, 0, 256}) == NULL);
+   CHECK(hk_cover_input_miss((struct hk_cover_input){&mem_a, 4096, 256}) != NULL);
+   CHECK(hk_cover_input_miss((struct hk_cover_input){&mem_a, 5120, 256}) != NULL);
+
+   /* Negative: unset push constants must latch global cover_physical_writes. */
+   cmd->state.cs.descriptors.push_written_dwords = 0;
+   hk_cover_note_shader_pc_writes(cmd, &pc_cs, &cmd->state.cs.descriptors);
+   CHECK(dev->cover_physical_writes);
+   CHECK(dev->cover_physical_writes_causes == HK_COVER_PHYS_SHADER);
+   dev->cover_physical_writes = false;
+   dev->cover_physical_writes_causes = 0;
+
+   /* Negative: zero address must fail closed. */
+   uint64_t zero_va = 0;
+   memcpy(cmd->state.cs.descriptors.root.push, &zero_va, sizeof(zero_va));
+   cmd->state.cs.descriptors.push_written_dwords = 0x3u;
+   hk_cover_note_shader_pc_writes(cmd, &pc_cs, &cmd->state.cs.descriptors);
+   CHECK(dev->cover_physical_writes);
+   dev->cover_physical_writes = false;
+   dev->cover_physical_writes_causes = 0;
+
+   /* Negative: unmapped VA must fail closed. */
+   uint64_t unmapped_va = 0xdead000000ULL;
+   memcpy(cmd->state.cs.descriptors.root.push, &unmapped_va, sizeof(unmapped_va));
+   cmd->state.cs.descriptors.push_written_dwords = 0x3u;
+   hk_cover_note_shader_pc_writes(cmd, &pc_cs, &cmd->state.cs.descriptors);
+   CHECK(dev->cover_physical_writes);
+   dev->cover_physical_writes = false;
+   dev->cover_physical_writes_causes = 0;
+
+   /* Negative: DGC active must fail closed even with valid push constants. */
+   memcpy(cmd->state.cs.descriptors.root.push, &target_a, sizeof(target_a));
+   cmd->state.cs.descriptors.push_written_dwords = 0x3u;
+   cmd->state.generated.active = true;
+   hk_cover_note_shader_pc_writes(cmd, &pc_cs, &cmd->state.cs.descriptors);
+   CHECK(dev->cover_physical_writes);
+
+   rb_tree_remove(&dev->cover_inputs, &mem_a.cover_node);
+   rb_tree_remove(&dev->cover_inputs, &mem_b.cover_node);
+   util_dynarray_fini(&mem_a.cover_writes);
+   util_dynarray_fini(&mem_b.cover_writes);
+   simple_mtx_destroy(&mem_a.shader_reach.lock);
+   simple_mtx_destroy(&mem_b.shader_reach.lock);
+   simple_mtx_destroy(&dev->image_va_binds_lock);
+   free(cmd);
+   free(dev);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_salvage_viable_prefilter();
+   check_cover_quad_sv_vertex_id();
+   check_cover_pc_bda_tracking();
    check_abs_product();
    check_position_control_flow();
    check_subrect_depth_helpers();

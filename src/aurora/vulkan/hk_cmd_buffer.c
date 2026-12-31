@@ -6877,6 +6877,42 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    hk_undef_contents_note_barrier(cmd, pDependencyInfo);
 }
 
+void
+hk_cover_note_shader_pc_writes_slow(struct hk_cmd_buffer *cmd,
+                                    const struct hk_api_shader *shader,
+                                    const struct hk_descriptor_state *desc)
+{
+   if (!shader || !shader->cover_phys_pc_count || cmd->in_meta)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (p_atomic_read(&dev->cover_physical_writes) && !dev->cover_notes)
+      return;
+   if (unlikely(!desc || cmd->state.generated.active)) {
+      hk_cover_note_physical_write(dev, HK_COVER_PHYS_SHADER);
+      return;
+   }
+
+   for (unsigned i = 0; i < shader->cover_phys_pc_count; i++) {
+      const uint16_t off = shader->cover_phys_pc_offsets[i];
+      const uint32_t dw = off >> 2;
+      if (unlikely((off & 3u) != 0 ||
+                   off > HK_MAX_PUSH_SIZE - sizeof(uint64_t) ||
+                   dw + 1 >= 64 ||
+                   ((desc->push_written_dwords >> dw) & 3u) != 3u)) {
+         hk_cover_note_physical_write(dev, HK_COVER_PHYS_SHADER);
+         return;
+      }
+      uint64_t addr = 0;
+      memcpy(&addr, desc->root.push + off, sizeof(addr));
+      if (unlikely(!addr)) {
+         hk_cover_note_physical_write(dev, HK_COVER_PHYS_SHADER);
+         return;
+      }
+      hk_cover_address_write_tail(dev, addr, HK_COVER_PHYS_SHADER);
+   }
+}
+
 __attribute__((hot)) void
 hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
                     const mesa_shader_stage *stages,
@@ -6890,8 +6926,12 @@ hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
          : NULL;
       /* A write through a physical pointer may reach any addressable slab,
        * even if its address was never queried through this particular buffer.
-       * Reads can't change the bytes that a coverage proof depends on. */
-      if (unlikely(shader && !shader->cover_no_physical_writes && !cmd->in_meta))
+       * Reads can't change the bytes that a coverage proof depends on.
+       * When every physical write is provably rooted at push-constant base
+       * pointer(s) with non-negative offsets, defer per-slab tail tracking to
+       * dispatch/draw time (hk_cover_note_shader_pc_writes). */
+      if (unlikely(shader && !shader->cover_no_physical_writes &&
+                   !shader->cover_phys_pc_count && !cmd->in_meta))
          hk_cover_note_physical_write(hk_cmd_buffer_device(cmd),
                                       HK_COVER_PHYS_SHADER);
       if (stages[i] == MESA_SHADER_COMPUTE || stages[i] == MESA_SHADER_KERNEL)

@@ -1998,6 +1998,9 @@ check_chip(enum agx_chip chip)
             CHECK(promoted->min_lod_emulating);
             CHECK(promoted->cover_no_physical_writes == expect_no_writes);
             CHECK(promoted->no_physical_access == expect_no_access);
+            CHECK(promoted->cover_phys_pc_count == (expect_no_writes ? 0u : 1u));
+            if (!expect_no_writes)
+               CHECK(promoted->cover_phys_pc_offsets[0] == 8u);
 
             struct hk_cmd_pool pool;
             struct hk_cmd_buffer cmd;
@@ -2006,13 +2009,21 @@ check_chip(enum agx_chip chip)
             f.dev->cover_physical_writes_causes = 0;
             const mesa_shader_stage stage = MESA_SHADER_FRAGMENT;
             hk_cmd_bind_shaders(&cmd.vk, 1, &stage, &vk_promoted);
-            CHECK(f.dev->cover_physical_writes == !expect_no_writes);
-            CHECK(f.dev->cover_physical_writes_causes ==
-                  (expect_no_writes ? 0u : HK_COVER_PHYS_SHADER));
+            /* Push-constant-rooted physical writes defer to draw/dispatch time
+             * instead of poisoning cover_physical_writes globally on bind. */
+            CHECK(!f.dev->cover_physical_writes);
+            CHECK(f.dev->cover_physical_writes_causes == 0u);
             CHECK(!!(cmd.state.gfx.physical_write_stages &
+                     BITFIELD_BIT(MESA_SHADER_FRAGMENT)) == !expect_no_writes);
+            CHECK(!!(cmd.state.gfx.physical_pc_write_stages &
                      BITFIELD_BIT(MESA_SHADER_FRAGMENT)) == !expect_no_writes);
             CHECK(!!(cmd.state.gfx.physical_access_stages &
                      BITFIELD_BIT(MESA_SHADER_FRAGMENT)) == !expect_no_access);
+            /* Unwritten push constants at draw time fail closed to global. */
+            hk_cover_note_gfx_pc_writes(&cmd);
+            CHECK(f.dev->cover_physical_writes == !expect_no_writes);
+            CHECK(f.dev->cover_physical_writes_causes ==
+                  (expect_no_writes ? 0u : HK_COVER_PHYS_SHADER));
             f.dev->cover_physical_writes = false;
             f.dev->cover_physical_writes_causes = 0;
 
