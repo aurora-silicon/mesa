@@ -15352,19 +15352,503 @@ hk_nir_pre_lower_vectorize(nir_shader *nir, nir_variable_mode modes,
    return nir_opt_load_store_vectorize(nir, &opts);
 }
 
-enum tex_fence_live_mask {
-   TEX_FENCE_LIVE_MEM_TO_TEX = 1u << 0,
-   TEX_FENCE_LIVE_PBE_TO_TEX = 1u << 1,
-   TEX_FENCE_LIVE_BOTH = TEX_FENCE_LIVE_MEM_TO_TEX | TEX_FENCE_LIVE_PBE_TO_TEX,
+#define PBE_FENCE_MAX_SLOTS 63u
+#define PBE_FENCE_MASK_ANY  (UINT64_C(1) << PBE_FENCE_MAX_SLOTS)
+#define PBE_FENCE_MASK_ALL  UINT64_MAX
+
+struct pbe_fence_slot {
+   unsigned set;
+   uint32_t pbe_off;
 };
 
-static uint8_t
-instr_tex_fence_consumers(const nir_instr *instr)
+struct pbe_fence_ctx {
+   struct pbe_fence_slot slots[PBE_FENCE_MAX_SLOTS];
+   unsigned num_slots;
+   struct hk_storage_image_descriptor_layout native;
+   bool has_global_image_ops;
+};
+
+struct pbe_block_summary {
+   uint64_t store_gen;
+   uint64_t cons_gen;
+   uint64_t store_after_last;
+   uint64_t cons_before_first;
+   unsigned fence_count;
+};
+
+static bool
+parse_bindless_image_handle(nir_def *def, unsigned *set_out,
+                            bool *has_const_off_out, uint32_t *off_out)
+{
+   nir_scalar sc = nir_scalar_chase_movs(nir_get_scalar(def, 0));
+   if (sc.comp != 0)
+      return false;
+
+   nir_instr *def_instr = nir_def_instr(sc.def);
+   if (def_instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(def_instr);
+   if (intr->intrinsic != nir_intrinsic_bindless_image_agx)
+      return false;
+
+   *set_out = nir_intrinsic_desc_set(intr);
+   nir_scalar off_sc =
+      nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 0));
+   if (nir_scalar_is_const(off_sc) && off_sc.def->bit_size <= 32) {
+      *has_const_off_out = true;
+      *off_out = (uint32_t)nir_scalar_as_uint(off_sc);
+   } else {
+      *has_const_off_out = false;
+      *off_out = 0;
+   }
+   return true;
+}
+
+static void
+pbe_fence_register_store_slot(struct pbe_fence_ctx *ctx,
+                              const nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_bindless_image_store &&
+       intr->intrinsic != nir_intrinsic_bindless_image_store_block_agx)
+      return;
+
+   if (!nir_intrinsic_has_access(intr) ||
+       !(nir_intrinsic_access(intr) & ACCESS_RESTRICT) ||
+       (nir_intrinsic_has_image_dim(intr) &&
+        nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF))
+      return;
+
+   unsigned set;
+   bool has_const_off;
+   uint32_t off;
+   if (!parse_bindless_image_handle(intr->src[0].ssa, &set, &has_const_off,
+                                    &off) ||
+       !has_const_off)
+      return;
+
+   for (unsigned i = 0; i < ctx->num_slots; ++i) {
+      if (ctx->slots[i].set == set && ctx->slots[i].pbe_off == off)
+         return;
+   }
+   if (ctx->num_slots >= PBE_FENCE_MAX_SLOTS)
+      return;
+
+   const unsigned id = ctx->num_slots++;
+   ctx->slots[id] = (struct pbe_fence_slot){
+      .set = set,
+      .pbe_off = off,
+   };
+}
+
+static uint64_t
+pbe_fence_set_mask(const struct pbe_fence_ctx *ctx, unsigned set)
+{
+   uint64_t mask = PBE_FENCE_MASK_ANY;
+   for (unsigned i = 0; i < ctx->num_slots; ++i) {
+      if (ctx->slots[i].set == set)
+         mask |= UINT64_C(1) << i;
+   }
+   return mask;
+}
+
+static uint64_t
+pbe_fence_matching_slots(const struct pbe_fence_ctx *ctx, unsigned set,
+                         uint32_t off, bool is_store)
+{
+   uint64_t mask = PBE_FENCE_MASK_ANY;
+   const bool has_pbe_delta =
+      !is_store && ctx->native.pbe > ctx->native.texture;
+   const uint32_t pbe_delta =
+      has_pbe_delta ? (uint32_t)(ctx->native.pbe - ctx->native.texture) : 0;
+
+   for (unsigned i = 0; i < ctx->num_slots; ++i) {
+      if (ctx->slots[i].set != set)
+         continue;
+      const uint32_t pbe_off = ctx->slots[i].pbe_off;
+      if (pbe_off == off ||
+          (has_pbe_delta && pbe_off >= ctx->native.pbe &&
+           pbe_off - pbe_delta == off))
+         mask |= UINT64_C(1) << i;
+   }
+   return mask;
+}
+
+static uint64_t
+pbe_fence_store_mask(const struct pbe_fence_ctx *ctx, const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return 0;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_store_block_agx:
+   case nir_intrinsic_image_deref_store_block_agx:
+      return PBE_FENCE_MASK_ANY;
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_store_block_agx: {
+      if (!nir_intrinsic_has_access(intr) ||
+          !(nir_intrinsic_access(intr) & ACCESS_RESTRICT) ||
+          (nir_intrinsic_has_image_dim(intr) &&
+           nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF))
+         return PBE_FENCE_MASK_ANY;
+
+      unsigned set;
+      bool has_const_off;
+      uint32_t off;
+      if (!parse_bindless_image_handle(intr->src[0].ssa, &set, &has_const_off,
+                                       &off) ||
+          !has_const_off)
+         return PBE_FENCE_MASK_ANY;
+
+      for (unsigned i = 0; i < ctx->num_slots; ++i) {
+         if (ctx->slots[i].set == set && ctx->slots[i].pbe_off == off)
+            return UINT64_C(1) << i;
+      }
+      return PBE_FENCE_MASK_ANY;
+   }
+   default:
+      return 0;
+   }
+}
+
+static uint64_t
+pbe_fence_consumers(const struct pbe_fence_ctx *ctx, const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_call:
+      return PBE_FENCE_MASK_ALL;
+   case nir_instr_type_tex: {
+      const nir_tex_instr *tex = nir_instr_as_tex(instr);
+      /* Only txf / txf_ms can be lowered from a storage image load. Sampled
+       * image ops (tex/txl/txd/txb/tg4) and metadata queries (txs) read a
+       * distinct sampled-image resource that cannot alias an ACCESS_RESTRICT
+       * storage image. */
+      if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
+         return PBE_FENCE_MASK_ANY;
+      if (nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+         return PBE_FENCE_MASK_ANY;
+
+      const int handle_idx =
+         nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+      if (handle_idx < 0)
+         return PBE_FENCE_MASK_ALL;
+
+      unsigned set;
+      bool has_const_off;
+      uint32_t off;
+      if (!parse_bindless_image_handle(tex->src[handle_idx].src.ssa, &set,
+                                       &has_const_off, &off))
+         return PBE_FENCE_MASK_ALL;
+
+      return has_const_off
+                ? pbe_fence_matching_slots(ctx, set, off, false)
+                : pbe_fence_set_mask(ctx, set);
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_barrier: {
+         const nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+         if (modes & nir_var_image)
+            return PBE_FENCE_MASK_ALL;
+         if (ctx->has_global_image_ops &&
+             (modes & (nir_var_mem_global | nir_var_mem_ssbo)))
+            return PBE_FENCE_MASK_ALL;
+         return PBE_FENCE_MASK_ANY;
+      }
+      case nir_intrinsic_begin_invocation_interlock:
+      case nir_intrinsic_end_invocation_interlock:
+      case nir_intrinsic_image_load:
+      case nir_intrinsic_image_sparse_load:
+      case nir_intrinsic_image_samples_identical:
+      case nir_intrinsic_image_deref_load:
+      case nir_intrinsic_image_deref_sparse_load:
+      case nir_intrinsic_image_deref_samples_identical:
+      case nir_intrinsic_image_atomic:
+      case nir_intrinsic_image_atomic_swap:
+      case nir_intrinsic_image_deref_atomic:
+      case nir_intrinsic_image_deref_atomic_swap:
+      case nir_intrinsic_bindless_image_atomic:
+      case nir_intrinsic_bindless_image_atomic_swap:
+      case nir_intrinsic_image_store:
+      case nir_intrinsic_image_deref_store:
+      case nir_intrinsic_image_store_block_agx:
+      case nir_intrinsic_image_deref_store_block_agx:
+         return PBE_FENCE_MASK_ALL;
+      case nir_intrinsic_bindless_image_load:
+      case nir_intrinsic_bindless_image_sparse_load:
+      case nir_intrinsic_bindless_image_samples_identical: {
+         unsigned set;
+         bool has_const_off;
+         uint32_t off;
+         if (!parse_bindless_image_handle(intr->src[0].ssa, &set,
+                                          &has_const_off, &off))
+            return PBE_FENCE_MASK_ALL;
+         return has_const_off
+                   ? pbe_fence_matching_slots(ctx, set, off, false)
+                   : pbe_fence_set_mask(ctx, set);
+      }
+      /* A subsequent PBE store to the same image (or any potentially aliasing
+       * image) may execute on a different completion slot on AGX3B/AGX3C, so
+       * keep the intervening fence alive; disjoint ACCESS_RESTRICT descriptors
+       * cannot alias. */
+      case nir_intrinsic_bindless_image_store:
+      case nir_intrinsic_bindless_image_store_block_agx: {
+         unsigned set;
+         bool has_const_off;
+         uint32_t off;
+         if (!parse_bindless_image_handle(intr->src[0].ssa, &set,
+                                          &has_const_off, &off))
+            return PBE_FENCE_MASK_ALL;
+         return has_const_off
+                   ? pbe_fence_matching_slots(ctx, set, off, true)
+                   : pbe_fence_set_mask(ctx, set);
+      }
+      /* Deferred ray queries lower later to global traversal loads / HW launch. */
+      case nir_intrinsic_rq_initialize:
+      case nir_intrinsic_rq_proceed:
+      case nir_intrinsic_rq_terminate:
+      case nir_intrinsic_rq_confirm_intersection:
+      case nir_intrinsic_rq_generate_intersection:
+      case nir_intrinsic_rq_load:
+         return ctx->has_global_image_ops ? PBE_FENCE_MASK_ALL
+                                          : PBE_FENCE_MASK_ANY;
+      /* Lowered image atomics, raw texel buffers, and memory-path image
+       * loads/stores access image memory via global ops and must observe prior
+       * PBE writes. When no image op in this shader was lowered to global
+       * memory, global/SSBO ops can only alias non-ACCESS_RESTRICT images. */
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_global_bounded:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_global_constant_bounded:
+      case nir_intrinsic_load_global_constant_offset:
+      case nir_intrinsic_load_global_predicated_agx:
+      case nir_intrinsic_store_global:
+      case nir_intrinsic_global_atomic:
+      case nir_intrinsic_global_atomic_swap:
+      case nir_intrinsic_load_agx:
+      case nir_intrinsic_load_constant_agx:
+      case nir_intrinsic_store_agx:
+      case nir_intrinsic_global_atomic_agx:
+      case nir_intrinsic_global_atomic_swap_agx:
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_store_ssbo:
+      case nir_intrinsic_ssbo_atomic:
+      case nir_intrinsic_ssbo_atomic_swap:
+         return ctx->has_global_image_ops ? PBE_FENCE_MASK_ALL
+                                          : PBE_FENCE_MASK_ANY;
+      case nir_intrinsic_load_deref:
+      case nir_intrinsic_store_deref:
+      case nir_intrinsic_deref_atomic:
+      case nir_intrinsic_deref_atomic_swap: {
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (!deref ||
+             !nir_deref_mode_may_be(deref,
+                                    nir_var_mem_ssbo | nir_var_mem_global))
+            return 0;
+         return ctx->has_global_image_ops ? PBE_FENCE_MASK_ALL
+                                          : PBE_FENCE_MASK_ANY;
+      }
+      default:
+         return 0;
+      }
+   }
+   default:
+      return 0;
+   }
+}
+
+static void
+summarize_pbe_block(const struct pbe_fence_ctx *ctx, nir_block *block,
+                    struct pbe_block_summary *s)
+{
+   s->store_gen = 0;
+   s->cons_gen = 0;
+   s->store_after_last = 0;
+   s->cons_before_first = 0;
+   s->fence_count = 0;
+
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_fence_pbe_to_tex_agx) {
+         s->fence_count++;
+         s->store_after_last = 0;
+         continue;
+      }
+      const uint64_t st = pbe_fence_store_mask(ctx, instr);
+      const uint64_t co = pbe_fence_consumers(ctx, instr);
+      s->store_gen |= st;
+      s->cons_gen |= co;
+      if (s->fence_count == 0)
+         s->cons_before_first |= co;
+      else
+         s->store_after_last |= st;
+   }
+}
+
+static bool
+opt_dead_pbe_fences_impl(nir_function_impl *impl,
+                         const struct pbe_fence_ctx *ctx)
+{
+   const unsigned nblocks = impl->num_blocks;
+   struct pbe_block_summary *sum = calloc(nblocks, sizeof(*sum));
+   uint64_t *pend_in = calloc(nblocks, sizeof(*pend_in));
+   uint64_t *pend_out = calloc(nblocks, sizeof(*pend_out));
+   uint64_t *lnf_in = calloc(nblocks, sizeof(*lnf_in));
+   uint64_t *lnf_out = calloc(nblocks, sizeof(*lnf_out));
+   if (!sum || !pend_in || !pend_out || !lnf_in || !lnf_out) {
+      free(sum);
+      free(pend_in);
+      free(pend_out);
+      free(lnf_in);
+      free(lnf_out);
+      return false;
+   }
+
+   unsigned max_fences_in_block = 0;
+   nir_foreach_block(block, impl) {
+      summarize_pbe_block(ctx, block, &sum[block->index]);
+      max_fences_in_block =
+         MAX2(max_fences_in_block, sum[block->index].fence_count);
+   }
+
+   uint64_t *lnf_after =
+      max_fences_in_block ? calloc(max_fences_in_block, sizeof(*lnf_after))
+                          : NULL;
+   if (max_fences_in_block && !lnf_after) {
+      free(sum);
+      free(pend_in);
+      free(pend_out);
+      free(lnf_in);
+      free(lnf_out);
+      return false;
+   }
+
+   bool impl_progress = false;
+   bool removed;
+   do {
+      removed = false;
+
+      memset(pend_in, 0, nblocks * sizeof(*pend_in));
+      memset(pend_out, 0, nblocks * sizeof(*pend_out));
+      bool changed;
+      do {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            const unsigned bi = block->index;
+            const struct pbe_block_summary *s = &sum[bi];
+            const uint64_t out = s->fence_count ? s->store_after_last
+                                                : (pend_in[bi] | s->store_gen);
+            if (out != pend_out[bi]) {
+               pend_out[bi] = out;
+               changed = true;
+            }
+            for (unsigned si = 0; si < 2; ++si) {
+               nir_block *succ = block->successors[si];
+               if (succ && succ != impl->end_block) {
+                  const uint64_t next_in = pend_in[succ->index] | out;
+                  if (next_in != pend_in[succ->index]) {
+                     pend_in[succ->index] = next_in;
+                     changed = true;
+                  }
+               }
+            }
+         }
+      } while (changed);
+
+      memset(lnf_in, 0, nblocks * sizeof(*lnf_in));
+      memset(lnf_out, 0, nblocks * sizeof(*lnf_out));
+      do {
+         changed = false;
+         nir_foreach_block_reverse(block, impl) {
+            const unsigned bi = block->index;
+            const struct pbe_block_summary *s = &sum[bi];
+            uint64_t out = 0;
+            for (unsigned si = 0; si < 2; ++si) {
+               nir_block *succ = block->successors[si];
+               if (succ && succ != impl->end_block)
+                  out |= lnf_in[succ->index];
+            }
+            const uint64_t in =
+               s->fence_count ? s->cons_before_first : (out | s->cons_gen);
+            if (out != lnf_out[bi] || in != lnf_in[bi]) {
+               lnf_out[bi] = out;
+               lnf_in[bi] = in;
+               changed = true;
+            }
+         }
+      } while (changed);
+
+      /* Remove at most one fence per dataflow solve so two fences can never
+       * mutually rely on each other's kill effect. A fence F is redundant iff
+       * no unfenced PBE store slot reaching F can reach a conflicting consumer
+       * after F without first passing another surviving fence_pbe_to_tex_agx. */
+      nir_foreach_block(block, impl) {
+         const unsigned bi = block->index;
+         struct pbe_block_summary *s = &sum[bi];
+         if (s->fence_count == 0)
+            continue;
+
+         unsigned k = s->fence_count;
+         uint64_t lnf = lnf_out[bi];
+         nir_foreach_instr_reverse(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_fence_pbe_to_tex_agx) {
+               lnf_after[--k] = lnf;
+               lnf = 0;
+            } else {
+               lnf |= pbe_fence_consumers(ctx, instr);
+            }
+         }
+         assert(k == 0);
+
+         uint64_t pending = pend_in[bi];
+         k = 0;
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_fence_pbe_to_tex_agx) {
+               const uint64_t eff_pending =
+                  pending ? pending : PBE_FENCE_MASK_ANY;
+               if ((eff_pending & lnf_after[k]) == 0) {
+                  nir_instr_remove(instr);
+                  summarize_pbe_block(ctx, block, s);
+                  removed = true;
+                  impl_progress = true;
+                  break;
+               }
+               pending = 0;
+               k++;
+            } else {
+               pending |= pbe_fence_store_mask(ctx, instr);
+            }
+         }
+         if (removed)
+            break;
+      }
+   } while (removed);
+
+   free(lnf_after);
+   free(sum);
+   free(pend_in);
+   free(pend_out);
+   free(lnf_in);
+   free(lnf_out);
+   return impl_progress;
+}
+
+static bool
+instr_mem_to_tex_fence_consumer(const nir_instr *instr)
 {
    switch (instr->type) {
    case nir_instr_type_tex:
    case nir_instr_type_call:
-      return TEX_FENCE_LIVE_BOTH;
+      return true;
    case nir_instr_type_intrinsic: {
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       switch (intr->intrinsic) {
@@ -15386,9 +15870,6 @@ instr_tex_fence_consumers(const nir_instr *instr)
       case nir_intrinsic_image_deref_atomic_swap:
       case nir_intrinsic_bindless_image_atomic:
       case nir_intrinsic_bindless_image_atomic_swap:
-      /* A subsequent PBE store can alias a prior lowered image atomic,
-       * memory-path image store, or earlier PBE store (which may run on
-       * another completion slot on AGX3B/AGX3C), so keep both fences alive. */
       case nir_intrinsic_image_store:
       case nir_intrinsic_image_deref_store:
       case nir_intrinsic_bindless_image_store:
@@ -15402,52 +15883,23 @@ instr_tex_fence_consumers(const nir_instr *instr)
       case nir_intrinsic_rq_confirm_intersection:
       case nir_intrinsic_rq_generate_intersection:
       case nir_intrinsic_rq_load:
-         return TEX_FENCE_LIVE_BOTH;
-      /* Lowered image atomics and memory-path image loads/stores access image
-       * memory via global ops and must observe prior PBE writes. */
-      case nir_intrinsic_load_global:
-      case nir_intrinsic_load_global_bounded:
-      case nir_intrinsic_load_global_constant:
-      case nir_intrinsic_load_global_constant_bounded:
-      case nir_intrinsic_load_global_constant_offset:
-      case nir_intrinsic_load_global_predicated_agx:
-      case nir_intrinsic_store_global:
-      case nir_intrinsic_global_atomic:
-      case nir_intrinsic_global_atomic_swap:
-      case nir_intrinsic_load_agx:
-      case nir_intrinsic_load_constant_agx:
-      case nir_intrinsic_store_agx:
-      case nir_intrinsic_global_atomic_agx:
-      case nir_intrinsic_global_atomic_swap_agx:
-      case nir_intrinsic_load_ssbo:
-      case nir_intrinsic_store_ssbo:
-      case nir_intrinsic_ssbo_atomic:
-      case nir_intrinsic_ssbo_atomic_swap:
-         return TEX_FENCE_LIVE_PBE_TO_TEX;
-      case nir_intrinsic_load_deref:
-      case nir_intrinsic_store_deref:
-      case nir_intrinsic_deref_atomic:
-      case nir_intrinsic_deref_atomic_swap:
-         return nir_deref_mode_may_be(
-                   nir_src_as_deref(intr->src[0]),
-                   nir_var_mem_ssbo | nir_var_mem_global)
-                   ? TEX_FENCE_LIVE_PBE_TO_TEX
-                   : 0;
+         return true;
       default:
-         return 0;
+         return false;
       }
    }
    default:
-      return 0;
+      return false;
    }
 }
 
 /* Drop invocation-local memory/PBE-to-texture fences that cannot reach any
- * subsequent texture-path read, conflicting image/global op, barrier, or call.
+ * subsequent conflicting texture-path read, image/global op, barrier, or call
+ * before another fence.
  *
- * Those are the fences a shader ends with. Where the command stream is not
- * known to make its image writes visible to the next dispatch or render pass,
- * they are the only ordering those writes get, so every fence stays. */
+ * Where the command stream is not known to make its image writes visible to
+ * the next dispatch or render pass, they are the only ordering those writes
+ * get, so every fence stays. */
 bool
 hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
 {
@@ -15461,6 +15913,14 @@ hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
        nir->info.fs.sample_interlock_ordered ||
        nir->info.fs.sample_interlock_unordered);
 
+   const struct hk_storage_image_descriptor_layout native =
+      hk_storage_image_descriptor_layout(
+         agx_chip_descriptor_generation(dev->dev.chip));
+   const bool has_global_image_ops =
+      nir->info.use_lowered_image_to_global ||
+      BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_WRITES_TEXEL_BUF) ||
+      BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF);
+
    bool progress = false;
 
    nir_foreach_function_impl(impl, nir) {
@@ -15473,92 +15933,101 @@ hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
          continue;
       }
 
-      bool has_fence = false;
+      bool has_mem_fence = false;
+      bool has_pbe_fence = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-            if (op == nir_intrinsic_fence_mem_to_tex_agx ||
-                op == nir_intrinsic_fence_pbe_to_tex_agx) {
-               has_fence = true;
-               break;
-            }
+            if (op == nir_intrinsic_fence_mem_to_tex_agx)
+               has_mem_fence = true;
+            else if (op == nir_intrinsic_fence_pbe_to_tex_agx)
+               has_pbe_fence = true;
          }
-         if (has_fence)
+         if (has_mem_fence && has_pbe_fence)
             break;
       }
-      if (!has_fence) {
+      if (!has_mem_fence && !has_pbe_fence) {
          nir_no_progress(impl);
          continue;
       }
 
       nir_metadata_require(impl, nir_metadata_block_index);
-      const unsigned nblocks = impl->num_blocks;
-      uint8_t *live_in = calloc(nblocks, sizeof(*live_in));
-      uint8_t *live_out = calloc(nblocks, sizeof(*live_out));
-      uint8_t *block_gen = calloc(nblocks, sizeof(*block_gen));
-      if (!live_in || !live_out || !block_gen) {
+      bool impl_progress = false;
+
+      if (has_mem_fence) {
+         const unsigned nblocks = impl->num_blocks;
+         uint8_t *live_in = calloc(nblocks, sizeof(*live_in));
+         uint8_t *live_out = calloc(nblocks, sizeof(*live_out));
+         uint8_t *block_gen = calloc(nblocks, sizeof(*block_gen));
+         if (live_in && live_out && block_gen) {
+            nir_foreach_block(block, impl) {
+               uint8_t gen = 0;
+               nir_foreach_instr(instr, block) {
+                  if (instr_mem_to_tex_fence_consumer(instr)) {
+                     gen = 1;
+                     break;
+                  }
+               }
+               block_gen[block->index] = gen;
+            }
+
+            bool changed;
+            do {
+               changed = false;
+               nir_foreach_block_reverse(block, impl) {
+                  uint8_t out = 0;
+                  for (unsigned s = 0; s < 2; ++s) {
+                     nir_block *succ = block->successors[s];
+                     if (succ && succ != impl->end_block)
+                        out |= live_in[succ->index];
+                  }
+                  const uint8_t in = out | block_gen[block->index];
+                  if (out != live_out[block->index] ||
+                      in != live_in[block->index]) {
+                     live_out[block->index] = out;
+                     live_in[block->index] = in;
+                     changed = true;
+                  }
+               }
+            } while (changed);
+
+            nir_foreach_block(block, impl) {
+               uint8_t live = live_out[block->index];
+               nir_foreach_instr_reverse_safe(instr, block) {
+                  if (instr_mem_to_tex_fence_consumer(instr))
+                     live = 1;
+                  if (instr->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(instr)->intrinsic ==
+                         nir_intrinsic_fence_mem_to_tex_agx &&
+                      !live) {
+                     nir_instr_remove(instr);
+                     impl_progress = true;
+                  }
+               }
+            }
+         }
          free(live_in);
          free(live_out);
          free(block_gen);
-         nir_no_progress(impl);
-         continue;
       }
 
-      nir_foreach_block(block, impl) {
-         uint8_t gen = 0;
-         nir_foreach_instr(instr, block) {
-            gen |= instr_tex_fence_consumers(instr);
-            if (gen == TEX_FENCE_LIVE_BOTH)
-               break;
+      if (has_pbe_fence) {
+         struct pbe_fence_ctx ctx = {
+            .native = native,
+            .has_global_image_ops = has_global_image_ops,
+         };
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic)
+                  pbe_fence_register_store_slot(&ctx,
+                                                nir_instr_as_intrinsic(instr));
+            }
          }
-         block_gen[block->index] = gen;
+         impl_progress |= opt_dead_pbe_fences_impl(impl, &ctx);
       }
 
-      bool changed;
-      do {
-         changed = false;
-         nir_foreach_block_reverse(block, impl) {
-            uint8_t out = 0;
-            for (unsigned s = 0; s < 2; ++s) {
-               nir_block *succ = block->successors[s];
-               if (succ && succ != impl->end_block)
-                  out |= live_in[succ->index];
-            }
-            const uint8_t in = out | block_gen[block->index];
-            if (out != live_out[block->index] || in != live_in[block->index]) {
-               live_out[block->index] = out;
-               live_in[block->index] = in;
-               changed = true;
-            }
-         }
-      } while (changed);
-
-      bool impl_progress = false;
-      nir_foreach_block(block, impl) {
-         uint8_t live = live_out[block->index];
-         nir_foreach_instr_reverse_safe(instr, block) {
-            live |= instr_tex_fence_consumers(instr);
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            const nir_intrinsic_op op =
-               nir_instr_as_intrinsic(instr)->intrinsic;
-            if (op == nir_intrinsic_fence_mem_to_tex_agx &&
-                !(live & TEX_FENCE_LIVE_MEM_TO_TEX)) {
-               nir_instr_remove(instr);
-               impl_progress = true;
-            } else if (op == nir_intrinsic_fence_pbe_to_tex_agx &&
-                       !(live & TEX_FENCE_LIVE_PBE_TO_TEX)) {
-               nir_instr_remove(instr);
-               impl_progress = true;
-            }
-         }
-      }
-
-      free(live_in);
-      free(live_out);
-      free(block_gen);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
 
