@@ -96,8 +96,13 @@ agx_bo_cache_max_size(const struct agx_device *dev)
        dev->total_ram_B > 0) {
       if (dev->total_ram_B <= 8ull * 1024 * 1024 * 1024)
          return AGX_BO_CACHE_MAX_SIZE_8G;
+#ifdef _WIN32
+      if (dev->total_ram_B <= 20ull * 1024 * 1024 * 1024)
+         return AGX_BO_CACHE_MAX_SIZE_16G;
+#else
       if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024)
          return AGX_BO_CACHE_MAX_SIZE_16G;
+#endif
    }
 #ifdef _WIN32
    /* On >= 32 GiB Windows UMA systems (> 24 GiB usable after firmware carveout),

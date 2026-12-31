@@ -866,6 +866,10 @@ agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va, bool with_ro)
  * corresponding ranges a second time so hardware-side direct-context reads
  * see the same low aperture as Metal.  The resource sizes and gaps are
  * trace-observed; do not turn this into one broad low mapping.
+ *
+ * Windows maps GPU memory in units of 64 KiB and refuses these ranges (see
+ * d3dkmt_bo_bind()).  There the 64-KiB pages that the slots touch are mapped,
+ * which are one range; the gaps show the zeroed gaps of the BO.
  */
 static const struct {
    uint64_t offset;
@@ -883,11 +887,14 @@ static void
 agx_g17p_unbind_render_context_low_slots(struct agx_device *dev,
                                          unsigned count)
 {
+   /* On Windows agx_bridge_vma_bootstrap_unbind_all() releases the mapping. */
+#ifndef _WIN32
    for (unsigned i = 0; i < count; ++i) {
       const uint64_t slot = agx_g17p_render_context_low_slots[i].offset;
       const uint64_t size = agx_g17p_render_context_low_slots[i].size;
       agx_bo_bind(dev, NULL, slot, size, 0, DRM_ASAHI_BIND_UNBIND);
    }
+#endif
 }
 
 static bool
@@ -896,6 +903,16 @@ agx_g17p_bind_render_context_low_slots(struct agx_device *dev,
 {
    const uint32_t flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
 
+#ifdef _WIN32
+   if (agx_bridge_vma_bootstrap_bind(
+          dev, context, AGX_G17P_RENDER_CONTEXT_LOW_START,
+          AGX_G17P_RENDER_CONTEXT_SIZE - AGX_G17P_RENDER_CONTEXT_LOW_START,
+          AGX_G17P_RENDER_CONTEXT_LOW_START, flags,
+          "G17P render context low slots")) {
+      fprintf(stderr, "Failed to bind G17P render-context low slots\n");
+      return false;
+   }
+#else
    for (unsigned i = 0;
         i < ARRAY_SIZE(agx_g17p_render_context_low_slots); ++i) {
       const uint64_t slot = agx_g17p_render_context_low_slots[i].offset;
@@ -909,6 +926,7 @@ agx_g17p_bind_render_context_low_slots(struct agx_device *dev,
          return false;
       }
    }
+#endif
 
    return true;
 }

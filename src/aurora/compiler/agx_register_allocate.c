@@ -7073,6 +7073,8 @@ agx_ra(agx_context *ctx)
 
    ctx->ra_abort = NULL;
    free(dest_read);
+   if (ctx->ra_failed)
+      goto cleanup;
 
    ctx->max_reg = reg_count ? (reg_count - 1) : 0;
    assert(ctx->spill_base_B == ctx->scratch_size_B);

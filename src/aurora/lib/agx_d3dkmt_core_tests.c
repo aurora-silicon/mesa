@@ -508,7 +508,8 @@ test_production_bind_policy_guard(void)
 
    runtime.usc_base = AGX_D3DKMT_USC_MIN_BASE;
    runtime.usc_size = AGX_D3DKMT_USC_SIZE;
-   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, &runtime, &immutable),
+   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, AGX_D3DKMT_USC_SIZE,
+                                   &runtime, &immutable),
             AGX_D3DKMT_OK);
    CHECK_EQ(immutable.usc_base, AGX_D3DKMT_USC_MIN_BASE);
    CHECK_EQ(immutable.usc_size, AGX_D3DKMT_USC_SIZE);
@@ -545,11 +546,28 @@ test_production_bind_policy_guard(void)
     * fixed zero page, even if its base and size are internally consistent. */
    struct agx_d3dkmt_policy corrupt = runtime;
    corrupt.usc_base = UINT64_C(0x100000000);
-   CHECK_EQ(agx_d3dkmt_bind_policy(corrupt.usc_base, &corrupt, &immutable),
+   CHECK_EQ(agx_d3dkmt_bind_policy(corrupt.usc_base, AGX_D3DKMT_USC_SIZE,
+                                   &corrupt, &immutable),
             AGX_D3DKMT_ERR_INVAL);
-   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, &corrupt, &immutable),
+   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, AGX_D3DKMT_USC_SIZE,
+                                   &corrupt, &immutable),
             AGX_D3DKMT_ERR_INVAL);
    CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base + AGXW_PAGE_SIZE,
+                                   AGX_D3DKMT_USC_SIZE, &runtime, &immutable),
+            AGX_D3DKMT_ERR_INVAL);
+
+   /* Invalid or mismatched USC window sizes must fail closed. */
+   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, 0, &runtime, &immutable),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base,
+                                   AGX_D3DKMT_USC_SIZE +
+                                      AGX_D3DKMT_RESERVATION_GRANULARITY,
+                                   &runtime, &immutable),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, AGXW_PAGE_SIZE,
+                                   &runtime, &immutable),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, AGX_D3DKMT_USC_SIZE / 2,
                                    &runtime, &immutable),
             AGX_D3DKMT_ERR_INVAL);
 
@@ -561,7 +579,8 @@ test_production_bind_policy_guard(void)
       .range = AGX_D3DKMT_RESERVATION_GRANULARITY,
       .addr = runtime.usc_base,
    };
-   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, &runtime, &immutable),
+   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, AGX_D3DKMT_USC_SIZE,
+                                   &runtime, &immutable),
             AGX_D3DKMT_OK);
    CHECK_EQ(agx_d3dkmt_translate_binds(&usc, 1, &immutable, &op, 1, &n),
             AGX_D3DKMT_OK);
@@ -570,6 +589,73 @@ test_production_bind_policy_guard(void)
    CHECK(!(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_WRITE));
    CHECK_EQ(agx_d3dkmt_validate_translated_binds(
                &usc, 1, &immutable, &op, 1),
+            AGX_D3DKMT_OK);
+
+   /* Base M3 (T8122, G15G) uses a 2 GiB USC window at [2^40, 2^40 + 2 GiB)
+    * because the kernel runtime reserves the upper half.  Verify both policy
+    * validation and boundary classification for the 2 GiB window. */
+   const uint64_t t8122_usc_base = UINT64_C(0x10000000000);
+   const uint64_t t8122_usc_size = UINT64_C(0x80000000);
+   struct agx_d3dkmt_policy t8122 = agx_d3dkmt_policy_default();
+   CHECK_EQ(agxw_va_layout_from_params_ex(15u, 'G', UINT64_C(0x100000000),
+                                          UINT64_C(0x11000000000),
+                                          UINT64_C(0x40000000), &t8122.layout),
+            0);
+   t8122.usc_base = t8122_usc_base;
+   t8122.usc_size = t8122_usc_size;
+
+   /* Mismatch against 4 GiB must fail, while matching 2 GiB succeeds. */
+   CHECK_EQ(agx_d3dkmt_bind_policy(t8122_usc_base, AGX_D3DKMT_USC_SIZE,
+                                   &t8122, &immutable),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_bind_policy(t8122_usc_base, t8122_usc_size,
+                                   &t8122, &immutable),
+            AGX_D3DKMT_OK);
+   CHECK_EQ(immutable.usc_base, t8122_usc_base);
+   CHECK_EQ(immutable.usc_size, t8122_usc_size);
+
+   /* Zero-page bind succeeds under the 2 GiB policy as non-executable. */
+   CHECK_EQ(agx_d3dkmt_translate_binds(&zero, 1, &immutable, &op, 1, &n),
+            AGX_D3DKMT_OK);
+   CHECK_EQ(op.MapProtect.DriverProtection, 0);
+   CHECK_EQ(op.MapProtect.Protection.Value, 0);
+   CHECK_EQ(agx_d3dkmt_validate_translated_binds(
+               &zero, 1, &immutable, &op, 1),
+            AGX_D3DKMT_OK);
+
+   /* Last page inside the 2 GiB USC window gets RX + AGXW_VAPROT_USC. */
+   struct agx_d3dkmt_bind t8122_last_usc = {
+      .flags = AGX_D3DKMT_BIND_READ | AGX_D3DKMT_BIND_WRITE,
+      .kmt_handle = 9,
+      .range = AGX_D3DKMT_RESERVATION_GRANULARITY,
+      .addr = t8122_usc_base + t8122_usc_size -
+              AGX_D3DKMT_RESERVATION_GRANULARITY,
+   };
+   CHECK_EQ(agx_d3dkmt_translate_binds(&t8122_last_usc, 1, &immutable,
+                                       &op, 1, &n),
+            AGX_D3DKMT_OK);
+   CHECK(op.MapProtect.DriverProtection & AGXW_VAPROT_USC);
+   CHECK(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_EXECUTE);
+   CHECK(!(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_WRITE));
+   CHECK_EQ(agx_d3dkmt_validate_translated_binds(
+               &t8122_last_usc, 1, &immutable, &op, 1),
+            AGX_D3DKMT_OK);
+
+   /* First page past the 2 GiB boundary is outside the USC window. */
+   struct agx_d3dkmt_bind t8122_past_usc = {
+      .flags = AGX_D3DKMT_BIND_READ | AGX_D3DKMT_BIND_WRITE,
+      .kmt_handle = 10,
+      .range = AGX_D3DKMT_RESERVATION_GRANULARITY,
+      .addr = t8122_usc_base + t8122_usc_size,
+   };
+   CHECK_EQ(agx_d3dkmt_translate_binds(&t8122_past_usc, 1, &immutable,
+                                       &op, 1, &n),
+            AGX_D3DKMT_OK);
+   CHECK(!(op.MapProtect.DriverProtection & AGXW_VAPROT_USC));
+   CHECK(!(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_EXECUTE));
+   CHECK(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_WRITE);
+   CHECK_EQ(agx_d3dkmt_validate_translated_binds(
+               &t8122_past_usc, 1, &immutable, &op, 1),
             AGX_D3DKMT_OK);
 }
 

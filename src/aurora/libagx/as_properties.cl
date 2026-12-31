@@ -387,6 +387,13 @@ libagx_gen1_as_empty(global uint64_t *image, global uint64_t *metadata,
    global uint32_t *header = (global uint32_t *)image;
    for (uint32_t i = 0; i < LIBAGX_GEN1_AS_EMPTY_BYTES / 4; ++i)
       header[i] = i >= 20 && i < 26 ? 0x7fc00000u : 0;
+   /* Write an inverted-box 1-child node at slot 0 instead of all zeros so
+    * any stale traversal referencing an emptied BLAS misses immediately. */
+   header[0] = 0x000001a0u;
+   header[1] = 0xfffff800u;
+   header[8] = 0x0101u;
+   header[12] = 3u;
+   header[14] = 0x1f01u;
    image[LIBAGX_GEN1_AS_BASE_WORD] = (uint64_t)image;
    image[LIBAGX_GEN1_AS_ID_WORD] = resource_id;
    struct libagx_gen1_as_metadata live = {

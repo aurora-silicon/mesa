@@ -35,6 +35,7 @@ _Static_assert(offsetof(D3D11DDI_CORELAYER_DEVICECALLBACKS, pfnPerformAmortizedP
 
 static INIT_ONCE g_gate_once = INIT_ONCE_STATIC_INIT;
 static bool g_gate_key_open = false;
+static bool g_native_command_lists = false;
 static bool g_sw_umd = false;
 static bool g_sw_test = false;
 static bool g_sw_all = false;
@@ -190,6 +191,13 @@ static BOOL CALLBACK
 gate_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
    (void)once; (void)param; (void)ctx;
+   /* Capture once per process so GetCaps and CreateDevice always agree.
+    * Keep runtime emulation for the desktop while validating native replay. */
+   WCHAR value[2];
+   g_native_command_lists =
+      GetEnvironmentVariableW(L"AURORA_D3D11_NATIVE_COMMAND_LISTS", value,
+                              ARRAY_SIZE(value)) == 1 && value[0] == L'1';
+
    HKEY key = open_active_display_class_key();
    if (key == NULL)
       return TRUE;
@@ -922,6 +930,9 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
 static void
 fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
 {
+   gate_ensure_loaded();
+   const bool native_lists = has_build2 && g_native_command_lists;
+
    p->pfnDefaultConstantBufferUpdateSubresourceUP = aurora_ResourceUpdateSubresourceUP;
    p->pfnVsSetConstantBuffers                     = aurora_VsSetConstantBuffers10;
    p->pfnPsSetShaderResources                     = aurora_PsSetShaderResources;
@@ -1031,7 +1042,10 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
 
    p->pfnDrawIndexedInstancedIndirect             = aurora_DrawIndexedInstancedIndirect;
    p->pfnDrawInstancedIndirect                    = aurora_DrawInstancedIndirect;
-   p->pfnCommandListExecute                       = aurora_CommandListExecute;
+   /* Only expose command-list callbacks on Build-2+ tables matching
+    * D3D11DDICAPS_COMMANDLISTS_BUILD_2; pre-Build-2 D3D11.0 callers keep
+    * optional slots NULL and never write past pfnCopyStructureCount. */
+   p->pfnCommandListExecute                       = native_lists ? aurora_CommandListExecute : NULL;
    p->pfnHsSetShaderResources                     = aurora_HsSetShaderResources;
    p->pfnHsSetShader                              = aurora_HsSetShader;
    p->pfnHsSetSamplers                            = aurora_HsSetSamplers;
@@ -1042,14 +1056,14 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
    p->pfnDsSetConstantBuffers                     = aurora_DsSetConstantBuffers10;
    p->pfnCreateHullShader                         = (PFND3D11DDI_CREATEHULLSHADER)aurora_CreateHullShader;
    p->pfnCreateDomainShader                       = (PFND3D11DDI_CREATEDOMAINSHADER)aurora_CreateDomainShader;
-   p->pfnCheckDeferredContextHandleSizes          = aurora_CheckDeferredContextHandleSizes;
-   p->pfnCalcDeferredContextHandleSize            = aurora_CalcDeferredContextHandleSize;
-   p->pfnCalcPrivateDeferredContextSize           = aurora_CalcPrivateDeferredContextSize;
-   p->pfnCreateDeferredContext                    = aurora_CreateDeferredContext;
-   p->pfnAbandonCommandList                       = aurora_IcAbandonCommandList;
-   p->pfnCalcPrivateCommandListSize               = aurora_CalcPrivateCommandListSize;
-   p->pfnCreateCommandList                        = aurora_CreateCommandList;
-   p->pfnDestroyCommandList                       = aurora_DestroyCommandList;
+   p->pfnCheckDeferredContextHandleSizes          = native_lists ? aurora_CheckDeferredContextHandleSizes : NULL;
+   p->pfnCalcDeferredContextHandleSize            = native_lists ? aurora_CalcDeferredContextHandleSize : NULL;
+   p->pfnCalcPrivateDeferredContextSize           = native_lists ? aurora_CalcPrivateDeferredContextSize : NULL;
+   p->pfnCreateDeferredContext                    = native_lists ? aurora_CreateDeferredContext : NULL;
+   p->pfnAbandonCommandList                       = native_lists ? aurora_IcAbandonCommandList : NULL;
+   p->pfnCalcPrivateCommandListSize               = native_lists ? aurora_CalcPrivateCommandListSize : NULL;
+   p->pfnCreateCommandList                        = native_lists ? aurora_CreateCommandList : NULL;
+   p->pfnDestroyCommandList                       = native_lists ? aurora_DestroyCommandList : NULL;
    p->pfnCalcPrivateTessellationShaderSize        = (PFND3D11DDI_CALCPRIVATETESSELLATIONSHADERSIZE)aurora_CalcPrivateTessShaderSize;
    p->pfnPsSetShaderWithIfaces                    = aurora_PsSetShaderWithIfaces;
    p->pfnVsSetShaderWithIfaces                    = aurora_VsSetShaderWithIfaces;
@@ -1072,11 +1086,13 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
    p->pfnDispatchIndirect                         = aurora_DispatchIndirect;
    p->pfnSetResourceMinLOD                        = aurora_SetResourceMinLOD;
    p->pfnCopyStructureCount                       = aurora_CopyStructureCount;
+   /* Pre-build-2 tables end before the four recycle slots.
+    * Per WDK (d3d10umddi.h), pfnRecycleCommandList is DC-only. */
    if (has_build2) {
-      p->pfnRecycleCommandList                    = aurora_RecycleCommandList;
-      p->pfnRecycleCreateCommandList              = aurora_RecycleCreateCommandList;
-      p->pfnRecycleCreateDeferredContext          = aurora_RecycleCreateDeferredContext;
-      p->pfnRecycleDestroyCommandList             = aurora_RecycleDestroyCommandList;
+      p->pfnRecycleCommandList                    = NULL;
+      p->pfnRecycleCreateCommandList              = native_lists ? aurora_RecycleCreateCommandList : NULL;
+      p->pfnRecycleCreateDeferredContext          = native_lists ? aurora_RecycleCreateDeferredContext : NULL;
+      p->pfnRecycleDestroyCommandList             = native_lists ? aurora_RecycleDestroyCommandList : NULL;
    }
 }
 
@@ -1451,8 +1467,10 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
    case D3D11DDICAPS_THREADING: {
       if (pArgs->DataSize >= sizeof(D3D11DDI_THREADING_CAPS)) {
          D3D11DDI_THREADING_CAPS *c = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
-         c->Caps = D3D11DDICAPS_FREETHREADED |
-                   D3D11DDICAPS_COMMANDLISTS_BUILD_2;
+         gate_ensure_loaded();
+         c->Caps = D3D11DDICAPS_FREETHREADED;
+         if (g_native_command_lists)
+            c->Caps |= D3D11DDICAPS_COMMANDLISTS_BUILD_2;
       }
       break;
    }

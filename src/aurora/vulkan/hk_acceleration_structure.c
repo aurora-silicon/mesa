@@ -559,8 +559,10 @@ hk_gen1_as_empty_bo(struct hk_device *dev)
 {
    if (dev->gen1_as_empty_bo)
       return dev->gen1_as_empty_bo;
+   const enum agx_bo_flags sync_flag =
+      dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
    struct agx_bo *bo = agx_bo_create(&dev->dev, HK_GEN1_AS_WINDOW_PAGE,
-                                     HK_GEN1_AS_WINDOW_PAGE, 0,
+                                     HK_GEN1_AS_WINDOW_PAGE, sync_flag,
                                      "Gen1 AS empty sentinel");
    if (!bo)
       return NULL;
@@ -585,8 +587,10 @@ hk_gen1_as_window_roots(struct hk_device *dev)
    if (dev->gen1_as_window_roots)
       return dev->gen1_as_window_roots;
    const uint64_t bytes = HK_GEN1_AS_WINDOW_BASES * HK_GEN1_AS_WINDOW_PAGE;
+   const enum agx_bo_flags sync_flag =
+      dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
    struct agx_bo *bo = agx_bo_create(&dev->dev, bytes, HK_GEN1_AS_WINDOW_PAGE,
-                                     0, "Gen1 AS window roots");
+                                     sync_flag, "Gen1 AS window roots");
    if (!bo)
       return NULL;
    uint8_t *map = agx_bo_map(bo);
@@ -625,9 +629,11 @@ hk_gen1_as_window_create(struct hk_device *dev)
       return UINT32_MAX;
    struct agx_va *va = agx_va_alloc(&dev->dev, HK_GEN1_AS_WINDOW_BYTES,
                                     HK_GEN1_AS_WINDOW_ALIGN, AGX_VA_LOW, 0);
+   const enum agx_bo_flags sync_flag =
+      dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
    struct agx_bo *trampolines = va ?
       agx_bo_create(&dev->dev, HK_GEN1_AS_WINDOW_TRAMPOLINE_BYTES, HK_GEN1_AS_WINDOW_ALIGN,
-                    0, "Gen1 AS window trampolines") : NULL;
+                    sync_flag, "Gen1 AS window trampolines") : NULL;
    const uint64_t roots_bytes = HK_GEN1_AS_WINDOW_BASES * HK_GEN1_AS_WINDOW_PAGE;
    if (!trampolines ||
        agx_bo_bind(&dev->dev, roots, va->addr, roots_bytes, 0,
@@ -5372,7 +5378,8 @@ hk_host_as_bo(struct hk_host_as_run *run, uint64_t size, bool cpu_mapped,
               const char *name)
 {
    const enum agx_bo_flags flags =
-      (cpu_mapped && util_has_cache_ops()) ? AGX_BO_WRITEBACK : 0;
+      ((cpu_mapped && util_has_cache_ops()) ? AGX_BO_WRITEBACK : 0) |
+      ((!cpu_mapped && run->dev->dev.is_d3dkmt) ? AGX_BO_NO_CPU_MAP : 0);
    struct agx_bo *bo = agx_bo_create(&run->dev->dev, MAX2(size, 16), 0, flags,
                                      name);
    if (bo)

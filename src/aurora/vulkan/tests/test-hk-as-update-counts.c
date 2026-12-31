@@ -792,6 +792,11 @@ gen1_empty(struct context *ctx, const struct input *in, const struct as *as)
    uint32_t image[48] = {0};
    for (unsigned i = 20; i < 26; ++i)
       image[i] = 0x7fc00000u;
+   image[0] = 0x000001a0u;
+   image[1] = 0xfffff800u;
+   image[8] = 0x0101u;
+   image[12] = 3u;
+   image[14] = 0x1f01u;
    const uint64_t base = va(ctx, as->image);
    memcpy(&image[36], &base, sizeof(base));
    image[44] = RESOURCE_ID;

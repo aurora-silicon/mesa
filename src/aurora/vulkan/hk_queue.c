@@ -7158,7 +7158,11 @@ hk_queue_ensure_ts_carrier_launch(struct hk_device *dev, struct hk_queue *queue)
 
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, AIL_PAGESIZE, AGX_IOTO_PROGRAM_ALIGNMENT,
-                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Timestamp carrier");
+                    AGX_BO_EXEC | AGX_BO_LOW_VA |
+                       (dev->dev.primary_write_contract
+                           ? AGX_BO_EXPLICIT_CPU_SYNC
+                           : 0),
+                    "Timestamp carrier");
    if (!bo)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -7289,7 +7293,8 @@ hk_queue_ensure_ts_carrier_launch(struct hk_device *dev, struct hk_queue *queue)
    if (!packed ||
        !hk_queue_flush_stream_write(dev->dev.chip, map,
                                     HK_TS_CARRIER_LAUNCH_IOTO_OFF, dispatch,
-                                    sizeof(dispatch))) {
+                                    sizeof(dispatch)) ||
+       agx_bo_sync_for_device(bo, 0, bo->size)) {
       agx_bo_unreference(&dev->dev, bo);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -7640,7 +7645,9 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
    const size_t stream_total =
       ALIGN_POT((size_t)count * stream_stride, AIL_PAGESIZE);
    const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
-   const uint32_t cpu_flags = cached ? AGX_BO_WRITEBACK : 0;
+   const uint32_t cpu_flags =
+      (cached ? AGX_BO_WRITEBACK : 0) |
+      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
 
    out->stream_addrs = calloc(count, sizeof(*out->stream_addrs));
    out->stream_lens = calloc(count, sizeof(*out->stream_lens));
@@ -7711,6 +7718,14 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
       util_post_flush_fence();
       hk_desc_clear_unfence_flush();
    }
+#ifdef _WIN32
+   if (dev->dev.primary_write_contract) {
+      (void)agx_bo_sync_for_device(out->bos[1], 0, (size_t)count * root_stride);
+      (void)agx_bo_sync_for_device(out->bos[2], 0, (size_t)count * ioto_stride);
+      (void)agx_bo_sync_for_device(out->bos[3], 0,
+                                   (size_t)count * stream_stride);
+   }
+#endif
 
    out->count = count;
    return VK_SUCCESS;
@@ -18085,7 +18100,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (table_total_bytes > 0) {
          const enum agx_bo_flags table_flags =
             (agx_chip_native_agx3(dev->dev.chip) ? AGX_BO_LOW_VA : 0) |
-            (table_cached ? AGX_BO_WRITEBACK : 0);
+            (table_cached ? AGX_BO_WRITEBACK : 0) |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
          table_bo = agx_bo_create(&dev->dev, ALIGN_POT(table_total_bytes, 4096u),
                                   0, table_flags, "Render pack scissor/dbias");
 
@@ -18771,6 +18787,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       assert(table_bo_off == table_total_bytes);
       if (table_cached)
          util_flush_inval_range_no_fence(table_map, table_total_bytes);
+#ifdef _WIN32
+      if (dev->dev.primary_write_contract)
+         agx_bo_sync_for_device(table_bo, 0, table_total_bytes);
+#endif
       queue->rpack.table_bo = table_bo;
    }
 
