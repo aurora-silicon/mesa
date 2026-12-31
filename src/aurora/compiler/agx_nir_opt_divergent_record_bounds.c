@@ -472,12 +472,32 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
          }
       } else {
          /* Already-folded load_agx(ptr, root) + existing_off: require rem to
-          * check directly against root with imm_end covering existing_off. */
-         if (rem_off != off || max_imm_end <= (uint32_t)existing_off)
+          * check against root directly or against root + rem_delta (when
+          * agx_nir_share_bounds() factored a non-zero struct base offset
+          * rem_delta <= existing_off into usub_sat(size, root + rem_delta)).
+          * Cover both rem_delta + max_imm_end (so every bounds_agx passes
+          * without 32-bit wrap in root + rem_delta) and the full unspeculated
+          * load extent [existing_off, existing_off + 4 * num_components). */
+         nir_def *rem_root = rem_off;
+         uint32_t rem_delta = 0;
+         if (rem_off != off)
+            decompose_add_delta(rem_off, &rem_root, &rem_delta);
+         if (rem_root != off || rem_delta > (uint32_t)existing_off)
             return false;
+
+         const uint64_t end64 = (uint64_t)rem_delta + max_imm_end;
+         if (end64 <= (uint32_t)existing_off)
+            return false;
+
+         const uint64_t load_end64 =
+            (uint64_t)existing_off + load->def.num_components * 4u;
+         const uint64_t need64 = MAX2(end64, load_end64);
+         if (need64 > DIV_REC_MAX_SPAN_BYTES)
+            return false;
+
          root = off;
          delta = 0;
-         need_span = max_imm_end;
+         need_span = (uint32_t)need64;
       }
    }
 
