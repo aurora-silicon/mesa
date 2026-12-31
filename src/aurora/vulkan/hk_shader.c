@@ -31896,6 +31896,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                api_reads_global_memory ||
                shader->info.writes_external_memory ||
                shader->info.agx3_gen1_fragment_rq;
+         } else if (sw_stage == MESA_SHADER_TESS_EVAL) {
+            /* poly_nir_lower_tes() lowers TES inputs into driver-private
+             * global loads from the tessellation buffer; restore the
+             * API-level global-memory read fact gathered before lowering. */
+            shader->info.reads_global_memory =
+               api_reads_global_memory ||
+               shader->info.writes_external_memory ||
+               shader->info.agx3_gen1_fragment_rq;
          }
          shader->info.vs.covers_clip_square =
             (vs_cover.mask & HK_VS_COVER_SHAPES_MASK) != 0;
@@ -32287,6 +32295,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                                       static_set_mask, shader);
             lr_nir = NULL;
          }
+      } else if (sw_stage == MESA_SHADER_TESS_CTRL) {
+         /* poly_nir_lower_tcs_with_options() replaces TCS outputs and patch
+          * metadata writes with internal global stores into the driver-private
+          * tessellation buffer; restore the API-level external-memory write
+          * and global-memory read facts gathered before lowering, matching
+          * mesh, task, and geometry stages. */
+         shader->info.writes_external_memory = api_writes_external_memory;
+         shader->info.reads_global_memory =
+            api_reads_global_memory ||
+            shader->info.writes_external_memory ||
+            shader->info.agx3_gen1_fragment_rq;
       } else if (sw_stage == MESA_SHADER_COMPUTE &&
                  has_tier1_key && !loaded_tier1 && !obj->is_tier0) {
          hk_tier1_variant_store(dev, shader, tier1_key);
@@ -32859,11 +32878,16 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          ? obj->sample_source->api_reads_ubo
       : have_base_reads ? base->info.reads_ubo
                         : true;
+   const bool have_base_global_reads =
+      base != NULL && (obj->vk.stage == MESA_SHADER_VERTEX ||
+                       obj->vk.stage == MESA_SHADER_FRAGMENT ||
+                       obj->vk.stage == MESA_SHADER_TESS_CTRL ||
+                       obj->vk.stage == MESA_SHADER_TESS_EVAL);
    const bool twin_reads_global_memory =
       obj->vk.stage == MESA_SHADER_FRAGMENT && obj->sample_source
          ? obj->sample_source->api_reads_global_memory
-      : have_base_reads ? base->info.reads_global_memory
-                        : true;
+      : have_base_global_reads ? base->info.reads_global_memory
+                               : true;
    const bool have_base_mesh =
       base != NULL && (obj->vk.stage == MESA_SHADER_MESH ||
                        obj->vk.stage == MESA_SHADER_TASK);
@@ -35252,7 +35276,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
 
       if (nir->info.stage == MESA_SHADER_VERTEX ||
-          nir->info.stage == MESA_SHADER_FRAGMENT) {
+          nir->info.stage == MESA_SHADER_FRAGMENT ||
+          nir->info.stage == MESA_SHADER_TESS_CTRL ||
+          nir->info.stage == MESA_SHADER_TESS_EVAL) {
          if (nir->info.stage == MESA_SHADER_VERTEX &&
              (agx_chip_agx3_path(dev->dev.chip) ||
               agx_chip_is_agx2(dev->dev.chip)))

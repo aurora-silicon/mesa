@@ -9317,6 +9317,55 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
          into->sync.cdm_img_access_cmds += from->sync.cdm_img_access_cmds;
          into->sync.cdm_img_access_bloom |= from->sync.cdm_img_access_bloom;
       }
+      if (into->sync.xfer_buf_write_unsafe ||
+          from->sync.xfer_buf_write_unsafe ||
+          into->sync.xfer_buf_write_count == 0 ||
+          from->sync.xfer_buf_write_count == 0) {
+         into->sync.xfer_buf_write_unsafe = true;
+         into->sync.xfer_buf_write_only = false;
+      } else {
+         for (uint8_t i = 0; i < from->sync.xfer_buf_write_count; ++i) {
+            if (!hk_sync_va_ranges_add_exact(
+                   into->sync.xfer_buf_writes,
+                   &into->sync.xfer_buf_write_count, HK_SYNC_XFER_BUF_WRITES,
+                   from->sync.xfer_buf_writes[i].lo,
+                   from->sync.xfer_buf_writes[i].hi)) {
+               into->sync.xfer_buf_write_unsafe = true;
+               into->sync.xfer_buf_write_only = false;
+               break;
+            }
+         }
+         if (!into->sync.xfer_buf_write_unsafe)
+            into->sync.xfer_buf_write_only &= from->sync.xfer_buf_write_only;
+      }
+   } else {
+      if (into->sync.vtx_buf_reads_unsafe || from->sync.vtx_buf_reads_unsafe ||
+          into->sync.vtx_buf_tracked_cmds != into->stats.cmds ||
+          from->sync.vtx_buf_tracked_cmds != from->stats.cmds) {
+         into->sync.vtx_buf_reads_unsafe = true;
+      } else {
+         for (uint8_t i = 0; i < from->sync.vtx_buf_read_count; ++i) {
+            hk_sync_va_ranges_add_coarsen(
+               into->sync.vtx_buf_reads, &into->sync.vtx_buf_read_count,
+               HK_SYNC_VTX_BUF_READS, from->sync.vtx_buf_reads[i].lo,
+               from->sync.vtx_buf_reads[i].hi);
+         }
+         into->sync.vtx_buf_tracked_cmds += from->sync.vtx_buf_tracked_cmds;
+      }
+      if (into->sync.all_buf_reads_unsafe || from->sync.all_buf_reads_unsafe ||
+          into->sync.all_buf_tracked_cmds != into->stats.cmds ||
+          from->sync.all_buf_tracked_cmds != from->stats.cmds) {
+         into->sync.all_buf_reads_unsafe = true;
+      } else {
+         for (uint8_t i = 0; i < from->sync.all_buf_read_count; ++i) {
+            hk_sync_va_ranges_add_coarsen(
+               into->sync.all_buf_reads, &into->sync.all_buf_read_count,
+               HK_SYNC_VDM_BUF_READS, from->sync.all_buf_reads[i].lo,
+               from->sync.all_buf_reads[i].hi);
+         }
+         into->sync.all_buf_tracked_cmds += from->sync.all_buf_tracked_cmds;
+      }
+      into->sync_buf_memo_valid = false;
    }
    if (!from->sync.atts_exact ||
        !hk_sync_att_list_union(&into->sync.written_atts,
@@ -12893,6 +12942,90 @@ vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal,
       MIN2(q->recent_vdm_att_count + 1, HK_SYNC_RECENT_VDM_ATT);
 }
 
+static void
+vdm_att_ring_finalize_buf_reads(struct hk_sync_queue *q, uint64_t ordinal,
+                                const struct hk_cs *cs, uint16_t kind,
+                                const struct hk_sync_resolved *r,
+                                bool alias_stale)
+{
+   if (ordinal <= q->recent_vdm_att_evicted)
+      return;
+   const uint32_t n = MIN2(q->recent_vdm_att_count, HK_SYNC_RECENT_VDM_ATT);
+   for (uint32_t i = 1; i <= n; ++i) {
+      const uint32_t idx =
+         (q->recent_vdm_att_next + HK_SYNC_RECENT_VDM_ATT - i) %
+         HK_SYNC_RECENT_VDM_ATT;
+      struct hk_sync_vdm_att *slot = &q->recent_vdm_att[idx];
+      if (slot->ordinal != ordinal)
+         continue;
+      const uint64_t cdm_wait = MAX2(
+         sync_resolved_abs_dep(q->submitted[HK_SYNC_CDM],
+                               r->barrier[HK_SYNC_CDM], r->prior[HK_SYNC_CDM]),
+         sync_resolved_abs_dep(q->submitted[HK_SYNC_CDM],
+                               r->barrier_ta[HK_SYNC_CDM],
+                               r->prior_ta[HK_SYNC_CDM]));
+      const bool valid =
+         !slot->writes_memory && !(kind & HK_SYNC_GFX_MEM) && !alias_stale &&
+         !cs->sync.all_buf_reads_unsafe && cs->stats.cmds > 0 &&
+         cs->sync.all_buf_tracked_cmds == cs->stats.cmds &&
+         !cs->has_conditional_render && !cs->sync.brl_transition &&
+         !cs->oq_pending_count && !cs->oq_stamps.size &&
+         !cs->oq_stamp[0].handle && !cs->oq_stamp[1].handle &&
+         !cs->oq_stamp[2].handle && !cs->oq_stamp[3].handle &&
+         !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
+         !cs->timestamp.vtx_end.handle && hk_cs_end_alias_count(cs) == 0 &&
+         !cs->query_access && !cs->query_access_untracked &&
+         !cs->query_access_ranges.size && !cs->g17p_timestamp_query &&
+         !cs->has_host_flush;
+      undo_save_vdm_att(q, idx);
+      slot->cdm_wait = cdm_wait;
+      slot->read_buf_count = 0;
+      slot->buf_reads_valid = valid;
+      if (valid && cs->sync.all_buf_read_count > 0) {
+         const uint8_t cnt =
+            MIN2(cs->sync.all_buf_read_count, HK_SYNC_VDM_BUF_READS);
+         memcpy(slot->read_bufs, cs->sync.all_buf_reads,
+                cnt * sizeof(slot->read_bufs[0]));
+         slot->read_buf_count = cnt;
+      }
+      break;
+   }
+}
+
+bool
+hk_sync_pure_buf_xfer(const struct hk_cs *cs, uint16_t kind)
+{
+   return cs && cs->type == HK_CS_CDM &&
+          (kind & HK_SYNC_XFER) != 0 &&
+          (kind & ~(HK_SYNC_XFER | HK_SYNC_GFX_MEM | HK_SYNC_XFER_MEM)) == 0 &&
+          !hk_cs_uses_rt(cs) &&
+          !cs->sync.xfer_buf_write_unsafe &&
+          cs->sync.xfer_buf_write_count > 0 &&
+          !cs->sync.reads_images &&
+          !cs->sync.writes_images &&
+          cs->sync.xfer_img_bloom == 0 &&
+          !cs->sync.brl_transition &&
+          !cs->sync.heap_reset_only &&
+          !hk_sync_heap_slots(&cs->sync) &&
+          !cs->imm_writes.size &&
+          !cs->pending_indirect.size &&
+          !cs->query_access &&
+          !cs->query_access_untracked &&
+          !cs->query_access_ranges.size &&
+          !cs->imm_write_query_ranges.size &&
+          !cs->imm_write_query_untracked &&
+          !cs->g17p_timestamp_query &&
+          !cs->has_host_flush &&
+          !cs->query_reset_pending &&
+          !cs->host_qcopies.size &&
+          !cs->oq_pending_count &&
+          !cs->oq_stamps.size &&
+          !cs->timestamp.start.handle &&
+          !cs->timestamp.end.handle &&
+          !cs->timestamp.vtx_end.handle &&
+          hk_cs_end_alias_count(cs) == 0;
+}
+
 bool
 hk_sync_pure_image_compute(const struct hk_cs *cs, uint16_t kind)
 {
@@ -12930,7 +13063,9 @@ hk_sync_pure_image_compute(const struct hk_cs *cs, uint16_t kind)
 static void
 cdm_ring_push(struct hk_sync_queue *q, uint64_t ordinal, uint64_t vdm_wait,
               uint8_t write_img_dims, uint64_t write_img_bloom,
-              uint64_t write_img_alias_gen, bool pure_opt_img)
+              uint64_t write_img_alias_gen, bool pure_opt_img,
+              const struct hk_sync_va_range *xfer_buf_writes,
+              uint8_t xfer_buf_write_count, bool pure_buf_xfer)
 {
    struct hk_sync_cdm_rec *slot = &q->recent_cdm[q->recent_cdm_next];
    if (q->recent_cdm_count >= HK_SYNC_RECENT_CDM)
@@ -12943,16 +13078,26 @@ cdm_ring_push(struct hk_sync_queue *q, uint64_t ordinal, uint64_t vdm_wait,
    slot->write_img_bloom = write_img_bloom;
    slot->write_img_alias_gen = write_img_alias_gen;
    slot->pure_opt_img = pure_opt_img;
+   slot->pure_buf_xfer = pure_buf_xfer;
+   if (pure_buf_xfer && xfer_buf_writes && xfer_buf_write_count) {
+      const uint8_t cnt = MIN2(xfer_buf_write_count, HK_SYNC_XFER_BUF_WRITES);
+      memcpy(slot->xfer_buf_writes, xfer_buf_writes,
+             cnt * sizeof(slot->xfer_buf_writes[0]));
+      slot->xfer_buf_write_count = cnt;
+   }
    q->recent_cdm_next = (q->recent_cdm_next + 1) % HK_SYNC_RECENT_CDM;
    q->recent_cdm_count = MIN2(q->recent_cdm_count + 1, HK_SYNC_RECENT_CDM);
 }
 
 static void
 cdm_ring_add(struct hk_sync_queue *q, uint64_t ordinal, const struct hk_cs *cs,
-             uint16_t kind, const struct hk_sync_resolved *r, bool alias_stale,
+             uint16_t kind, const struct hk_sync_resolved *r,
+             bool alias_img_stale, bool alias_mem_stale,
              uint64_t cur_alias_gen)
 {
-   const bool pure = !alias_stale && hk_sync_pure_image_compute(cs, kind);
+   const bool pure = !alias_img_stale && hk_sync_pure_image_compute(cs, kind);
+   const bool pure_buf =
+      !alias_img_stale && !alias_mem_stale && hk_sync_pure_buf_xfer(cs, kind);
    const uint64_t vdm_wait = MAX2(
       sync_resolved_abs_dep(q->submitted[HK_SYNC_VDM], r->barrier[HK_SYNC_VDM],
                             r->prior[HK_SYNC_VDM]),
@@ -12964,13 +13109,15 @@ cdm_ring_add(struct hk_sync_queue *q, uint64_t ordinal, const struct hk_cs *cs,
          ? cs->sync.cdm_write_img_bloom
          : UINT64_MAX;
    cdm_ring_push(q, ordinal, vdm_wait, pure ? cs->sync.cdm_write_img_dims : 0,
-                 write_bloom, cur_alias_gen, pure);
+                 write_bloom, cur_alias_gen, pure,
+                 pure_buf ? cs->sync.xfer_buf_writes : NULL,
+                 pure_buf ? cs->sync.xfer_buf_write_count : 0, pure_buf);
 }
 
 static void
 cdm_ring_add_opaque(struct hk_sync_queue *q, uint64_t ordinal)
 {
-   cdm_ring_push(q, ordinal, 0, 0, UINT64_MAX, 0, false);
+   cdm_ring_push(q, ordinal, 0, 0, UINT64_MAX, 0, false, NULL, 0, false);
 }
 
 static void
@@ -12979,12 +13126,14 @@ cdm_ring_poison_ord(struct hk_sync_queue *q, uint64_t ord)
    const uint32_t n = MIN2(q->recent_cdm_count, HK_SYNC_RECENT_CDM);
    for (uint32_t i = 0; i < n; ++i) {
       if (q->recent_cdm[i].ordinal == ord) {
-         if (q->recent_cdm[i].pure_opt_img) {
+         if (q->recent_cdm[i].pure_opt_img || q->recent_cdm[i].pure_buf_xfer) {
             undo_save_cdm(q, i);
             q->recent_cdm[i].pure_opt_img = false;
             q->recent_cdm[i].write_img_dims = 0;
             q->recent_cdm[i].write_img_bloom = UINT64_MAX;
             q->recent_cdm[i].write_img_alias_gen = 0;
+            q->recent_cdm[i].pure_buf_xfer = false;
+            q->recent_cdm[i].xfer_buf_write_count = 0;
          }
          break;
       }
@@ -13015,6 +13164,8 @@ sync_remap_recent_cdm(struct hk_sync_queue *q, uint64_t base_cdm,
          e->write_img_dims = 0;
          e->write_img_bloom = UINT64_MAX;
          e->write_img_alias_gen = 0;
+         e->pure_buf_xfer = false;
+         e->xfer_buf_write_count = 0;
       } else {
          const uint64_t mapped = base_cdm + map[off].index;
          const uint64_t new_vdm = MAX2(e->vdm_wait, map[off - 1].vdm);
@@ -13030,6 +13181,25 @@ sync_remap_recent_cdm(struct hk_sync_queue *q, uint64_t base_cdm,
       if (off <= max_old_cdm) {
          const uint32_t mapped = map[off].index;
          q->recent_cdm_evicted = mapped > 0 ? base_cdm + mapped : map[off].prior;
+      }
+   }
+   const uint32_t vdm_ring_count = q->recent_vdm_att_count;
+   const uint32_t vdm_ring_start =
+      (q->recent_vdm_att_next + HK_SYNC_RECENT_VDM_ATT - vdm_ring_count) %
+      HK_SYNC_RECENT_VDM_ATT;
+   for (uint32_t k = 0; k < vdm_ring_count; ++k) {
+      const uint32_t slot = (vdm_ring_start + k) % HK_SYNC_RECENT_VDM_ATT;
+      struct hk_sync_vdm_att *e = &q->recent_vdm_att[slot];
+      if (e->cdm_wait <= base_cdm)
+         continue;
+      const uint64_t off = e->cdm_wait - base_cdm;
+      if (off > max_old_cdm)
+         continue;
+      const uint64_t mapped =
+         map[off].index > 0 ? base_cdm + map[off].index : map[off].prior;
+      if (mapped != e->cdm_wait) {
+         undo_save_vdm_att(q, slot);
+         e->cdm_wait = mapped;
       }
    }
 }
@@ -13705,10 +13875,16 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
          sync_finish_resolved_chain_and_prune(queue, chain, &seen_first,
                                               covered, first_sq, cs, r);
 
+         if (queue->sync.exact_prior && cs->type == HK_CS_VDM)
+            vdm_att_ring_finalize_buf_reads(
+               &queue->sync, queue->sync.submitted[HK_SYNC_VDM] + r->index, cs,
+               kind, r, alias_att_bloom_stale || alias_mem_stale);
+
          if (queue->sync.exact_prior && cs->type == HK_CS_CDM)
             cdm_ring_add(&queue->sync,
                          queue->sync.submitted[HK_SYNC_CDM] + r->index, cs,
-                         kind, r, alias_att_bloom_stale, cur_alias_gen);
+                         kind, r, alias_att_bloom_stale, alias_mem_stale,
+                         cur_alias_gen);
 
          if (out) {
             if (!simultaneous)
@@ -14253,6 +14429,17 @@ hk_sync_strip_fused_copy_vdms(
             } else {
                p->atts_exact = false;
             }
+            p->cdm_wait = MAX2(p->cdm_wait, e->cdm_wait);
+            if (p->buf_reads_valid && e->buf_reads_valid && !p->writes_memory) {
+               for (uint8_t j = 0; j < e->read_buf_count; ++j) {
+                  hk_sync_va_ranges_add_coarsen(
+                     p->read_bufs, &p->read_buf_count, HK_SYNC_VDM_BUF_READS,
+                     e->read_bufs[j].lo, e->read_bufs[j].hi);
+               }
+            } else {
+               p->buf_reads_valid = false;
+               p->read_buf_count = 0;
+            }
             undo_save_vdm_att(q, slot);
             e->ordinal = 0;
          } else {
@@ -14559,6 +14746,9 @@ hk_sync_strip_dead_clear_vdms(
             e->read_img_bloom = 0;
             e->has_fs = false;
             e->ta_demote_safe = false;
+            e->buf_reads_valid = false;
+            e->read_buf_count = 0;
+            e->cdm_wait = 0;
          } else {
             const uint64_t mapped = base_vdm + vdm_map[off].index;
             if (e->ordinal != mapped) {

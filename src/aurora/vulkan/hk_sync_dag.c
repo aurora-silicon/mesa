@@ -444,9 +444,10 @@ compute_at(const struct hk_sync_dag *d, uint64_t ord)
    return NULL;
 }
 
-/* A suffix of pure storage-image producers may be invisible to TA. Check
- * the dependencies they carry too, including a possible WAR with a render
- * that only read data. Never apply this to general compute or queries. */
+/* A suffix of pure storage-image or pure buffer-transfer CDM producers may be
+ * invisible to TA. Check the dependencies they carry too, including a possible
+ * WAR with a render that only read data. Never apply this to general compute
+ * or queries. */
 static uint64_t
 ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
                   uint64_t c, uint64_t v)
@@ -456,12 +457,17 @@ ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
    const bool use_dim = !d->type_alias && hk_sync_stream_dim_ok(s);
    const bool use_bloom =
       !d->stale_images && !s->vtx_img_unsafe && s->vtx_img_bloom != 0;
+   const bool img_ok = !s->vtx_images || use_dim || use_bloom;
+   const bool vtx_buf_ok =
+      !s->vtx_buf_reads_unsafe &&
+      s->vtx_buf_tracked_cmds == cs->stats.cmds &&
+      !cs->has_conditional_render;
    if (!q->exact_prior || s->brl_transition || s->vtx_exec ||
        cs->gen1_native_vertex_rq ||
        cs->timestamp.start.handle || cs->timestamp.vtx_end.handle ||
        cs->query_access || cs->g17p_timestamp_query || d->linear_alias ||
        d->stale_images || d->stale_memory ||
-       (s->vtx_images && !use_dim && !use_bloom))
+       (!img_ok && !vtx_buf_ok))
       return c;
 
    const uint64_t floor =
@@ -469,23 +475,37 @@ ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
    uint64_t covered = MAX2(v, q->retired_ord[HK_SYNC_VDM]);
    while (c > floor) {
       const struct hk_sync_cdm_rec *e = compute_at(d, c);
-      if (!e || !e->pure_opt_img || !e->write_img_dims)
+      if (!e)
          break;
-      uint8_t dims = e->write_img_dims;
-      if (d->compat_3d && (dims & (HK_IMG_DIM_2D | HK_IMG_DIM_3D)))
-         dims |= HK_IMG_DIM_2D | HK_IMG_DIM_3D;
-      const uint64_t rec_write_bloom =
-         (e->write_img_alias_gen == d->cur_alias_gen &&
-          e->write_img_bloom != 0)
-            ? e->write_img_bloom
-            : UINT64_MAX;
-      if (s->vtx_images) {
-         const bool skip_dim = use_dim && !(s->vtx_img_dims & dims);
-         const bool skip_bloom =
-            use_bloom && rec_write_bloom != UINT64_MAX &&
-            !(rec_write_bloom & s->vtx_img_bloom);
-         if (!skip_dim && !skip_bloom)
+      if (e->pure_opt_img && e->write_img_dims) {
+         if (!img_ok)
             break;
+         uint8_t dims = e->write_img_dims;
+         if (d->compat_3d && (dims & (HK_IMG_DIM_2D | HK_IMG_DIM_3D)))
+            dims |= HK_IMG_DIM_2D | HK_IMG_DIM_3D;
+         const uint64_t rec_write_bloom =
+            (e->write_img_alias_gen == d->cur_alias_gen &&
+             e->write_img_bloom != 0)
+               ? e->write_img_bloom
+               : UINT64_MAX;
+         if (s->vtx_images) {
+            const bool skip_dim = use_dim && !(s->vtx_img_dims & dims);
+            const bool skip_bloom =
+               use_bloom && rec_write_bloom != UINT64_MAX &&
+               !(rec_write_bloom & s->vtx_img_bloom);
+            if (!skip_dim && !skip_bloom)
+               break;
+         }
+      } else if (e->pure_buf_xfer && e->xfer_buf_write_count > 0) {
+         if (!vtx_buf_ok)
+            break;
+         if (hk_sync_va_ranges_overlap(e->xfer_buf_writes,
+                                       e->xfer_buf_write_count,
+                                       s->vtx_buf_reads,
+                                       s->vtx_buf_read_count))
+            break;
+      } else {
+         break;
       }
       for (uint64_t r = e->vdm_wait; r > covered; --r) {
          const struct hk_sync_vdm_att *att = render_at(q, r);
@@ -496,6 +516,74 @@ ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
       --c;
    }
    return c;
+}
+
+/* A write-only pure-buffer transfer (vkCmdUpdateBuffer / vkCmdFillBuffer)
+ * reads no application GPU memory and writes only exact non-sparse,
+ * non-image-aliasing VA ranges. It can skip a suffix of prior non-memory-
+ * writing renders whose buffer reads are provably disjoint from its written
+ * VA ranges and whose CDM dependencies are already covered by this transfer's
+ * own CDM wait (preserving transitive CDM -> VDM -> XFER WAW chains). */
+static uint64_t
+cdm_xfer_narrow_vdm(const struct hk_sync_dag *d, const struct hk_cs *cs,
+                    uint16_t kind, uint64_t v, uint64_t c)
+{
+   const struct hk_sync_queue *q = d->q;
+   const struct hk_sync_stream *s = &cs->sync;
+   if (!q->exact_prior || q->serialize || d->stale_images || d->stale_memory ||
+       d->linear_alias || s->brl_transition || !s->xfer_buf_write_only ||
+       !hk_sync_pure_buf_xfer(cs, kind))
+      return v;
+
+   const uint64_t floor =
+      MAX2(q->wait_floor[HK_SYNC_VDM], q->retired_ord[HK_SYNC_VDM]);
+   const uint64_t cdm_covered = MAX2(c, q->retired_ord[HK_SYNC_CDM]);
+   while (v > floor) {
+      const struct hk_sync_vdm_att *att = render_at(q, v);
+      if (!att || !att->buf_reads_valid || att->writes_memory)
+         break;
+      if (att->cdm_wait > cdm_covered)
+         break;
+      if (hk_sync_va_ranges_overlap(s->xfer_buf_writes,
+                                    s->xfer_buf_write_count,
+                                    att->read_bufs, att->read_buf_count))
+         break;
+      --v;
+   }
+   return v;
+}
+
+/* When a render's TA wait inherited a prior render through an intermediate
+ * barrier chain (for example ALL_GRAPHICS -> TRANSFER -> VERTEX_SHADER after
+ * cdm_xfer_narrow_vdm() decoupled the transfer from that render), narrow the
+ * TA render wait past a suffix of non-memory-writing renders whose attachments
+ * are excluded from TA and whose CDM dependencies are already covered by TA's
+ * own CDM wait. */
+static uint64_t
+ta_narrow_render(const struct hk_sync_dag *d, const struct hk_cs *cs,
+                 uint64_t v, uint64_t c)
+{
+   const struct hk_sync_queue *q = d->q;
+   const struct hk_sync_stream *s = &cs->sync;
+   if (!q->exact_prior || q->serialize || s->brl_transition || s->vtx_exec ||
+       cs->gen1_native_vertex_rq ||
+       cs->timestamp.start.handle || cs->timestamp.vtx_end.handle ||
+       cs->query_access || cs->g17p_timestamp_query || d->linear_alias ||
+       d->stale_images || d->stale_memory)
+      return v;
+
+   const uint64_t floor =
+      MAX2(q->wait_floor[HK_SYNC_VDM], q->retired_ord[HK_SYNC_VDM]);
+   const uint64_t cdm_covered = MAX2(c, q->retired_ord[HK_SYNC_CDM]);
+   while (v > floor) {
+      const struct hk_sync_vdm_att *att = render_at(q, v);
+      if (!att || !att->buf_reads_valid || !ta_excludes_render(d, s, att))
+         break;
+      if (att->cdm_wait > cdm_covered)
+         break;
+      --v;
+   }
+   return v;
 }
 
 /* Repair references invalidated by stream folding or an alias generation
@@ -655,9 +743,17 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
          ta[sq] = full[sq];
       }
    }
-   if (!compute)
+   if (!compute) {
       ta[HK_SYNC_CDM] =
          ta_compute_images(d, cs, ta[HK_SYNC_CDM], ta[HK_SYNC_VDM]);
+      ta[HK_SYNC_VDM] =
+         ta_narrow_render(d, cs, ta[HK_SYNC_VDM], ta[HK_SYNC_CDM]);
+   } else if (full[HK_SYNC_VDM] == ta[HK_SYNC_VDM]) {
+      const uint64_t narrowed = cdm_xfer_narrow_vdm(
+         d, cs, kind, full[HK_SYNC_VDM], full[HK_SYNC_CDM]);
+      full[HK_SYNC_VDM] = narrowed;
+      ta[HK_SYNC_VDM] = narrowed;
+   }
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       uint64_t both = s->vtx_indirect ? d->indirect[sq] : 0;
@@ -680,7 +776,10 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
       const uint64_t ord = d->base[HK_SYNC_CDM] + r->index;
       const bool pure =
          !d->stale_images && hk_sync_pure_image_compute(cs, kind);
-      d->local_cdm[ord % HK_SYNC_RECENT_CDM] = (struct hk_sync_cdm_rec){
+      const bool pure_buf =
+         !d->stale_images && !d->stale_memory &&
+         hk_sync_pure_buf_xfer(cs, kind);
+      struct hk_sync_cdm_rec rec = {
          .ordinal = ord,
          .vdm_wait = MAX2(full[HK_SYNC_VDM], ta[HK_SYNC_VDM]),
          .write_img_bloom =
@@ -689,7 +788,16 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
          .write_img_alias_gen = d->cur_alias_gen,
          .write_img_dims = pure ? s->cdm_write_img_dims : 0,
          .pure_opt_img = pure,
+         .pure_buf_xfer = pure_buf,
       };
+      if (pure_buf) {
+         const uint8_t cnt =
+            MIN2(s->xfer_buf_write_count, HK_SYNC_XFER_BUF_WRITES);
+         memcpy(rec.xfer_buf_writes, s->xfer_buf_writes,
+                cnt * sizeof(rec.xfer_buf_writes[0]));
+         rec.xfer_buf_write_count = cnt;
+      }
+      d->local_cdm[ord % HK_SYNC_RECENT_CDM] = rec;
    }
 }
 

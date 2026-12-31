@@ -2608,6 +2608,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.atts_exact = atts_exact;
    cs->sync.written_atts = written_atts;
    cs->sync.excl_atts = excl_atts;
+   cs->sync.vtx_buf_reads_unsafe = true;
+   cs->sync.all_buf_reads_unsafe = true;
 
    /* Summed or joined over the members by hk_render_pack_add(). */
    memset(&cs->stats, 0, sizeof(cs->stats));

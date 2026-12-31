@@ -594,6 +594,56 @@ build_bounded_loop_cs(enum agx_chip chip, bool sample_2d, bool make_tier0,
    return b.shader;
 }
 
+static nir_shader *
+build_tcs_shader(enum agx_chip chip, bool write_ssbo, uint32_t salt)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TESS_CTRL, &agx_nir_options, "tcs %u", salt);
+   b.shader->info.internal = false;
+   b.shader->info.tess.tcs_vertices_out = 3;
+   b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+
+   nir_variable *outer = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_array_type(glsl_float_type(), 4, 0),
+      "gl_TessLevelOuter");
+   outer->data.location = VARYING_SLOT_TESS_LEVEL_OUTER;
+   outer->data.patch = 1;
+
+   nir_variable *inner = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_array_type(glsl_float_type(), 2, 0),
+      "gl_TessLevelInner");
+   inner->data.location = VARYING_SLOT_TESS_LEVEL_INNER;
+   inner->data.patch = 1;
+
+   nir_def *lvl = nir_imm_float(&b, 1.0f + (float)salt * 0.01f);
+   for (unsigned i = 0; i < 4; ++i)
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, outer), i), lvl, 1);
+   for (unsigned i = 0; i < 2; ++i)
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, inner), i), lvl, 1);
+
+   if (write_ssbo) {
+      const nir_address_format ssbo_fmt = hk_buffer_addr_format(
+         vk_robustness_disabled.storage_buffers, false,
+         hk_ssbo_addr_has_map(chip), false);
+      const unsigned ssbo_comps = nir_address_format_num_components(ssbo_fmt);
+      const unsigned ssbo_bits = nir_address_format_bit_size(ssbo_fmt);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, ssbo_comps, ssbo_bits, nir_imm_int(&b, 0),
+         .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, ssbo_comps, ssbo_bits, idx,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *ssbo = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ssbo, glsl_array_type(glsl_float_type(), 0, 4),
+         4);
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, ssbo, 0), lvl, 1);
+   }
+
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
 /* Minimal MESH shader sampling a 2D image and optionally reading draw_id and/or
  * num_workgroups. */
 static nir_shader *
@@ -1169,6 +1219,35 @@ check_chip(enum agx_chip chip)
 
       hk_api_shader_destroy(&f.dev->vk, &plain_cs->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &cmat_cs->vk, &f.dev->vk.alloc);
+      free(layout);
+   }
+
+   /* 8. Tessellation control shaders restore API-level writes_external_memory
+    *    and reads_global_memory after poly_nir_lower_tcs_with_options()
+    *    lowers TCS outputs into internal global stores. */
+   {
+      const VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+      struct hk_descriptor_set_layout *layout = make_layout(&f, 1, types);
+
+      struct hk_api_shader *plain_tcs = compile_stage_via_ops(
+         &f, MESA_SHADER_TESS_CTRL, build_tcs_shader(chip, false, 41),
+         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, NULL, layout);
+      CHECK(!plain_tcs->variants[0].info.writes_external_memory);
+      CHECK(!plain_tcs->variants[0].info.reads_global_memory);
+      CHECK(plain_tcs->variant_flags_valid);
+      CHECK(!plain_tcs->any_variant_writes_external_memory);
+      CHECK(!plain_tcs->any_variant_buf_reads_unsafe);
+
+      struct hk_api_shader *ssbo_tcs = compile_stage_via_ops(
+         &f, MESA_SHADER_TESS_CTRL, build_tcs_shader(chip, true, 42),
+         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, NULL, layout);
+      CHECK(ssbo_tcs->variants[0].info.writes_external_memory);
+      CHECK(ssbo_tcs->variant_flags_valid);
+      CHECK(ssbo_tcs->any_variant_writes_external_memory);
+      CHECK(ssbo_tcs->any_variant_buf_reads_unsafe);
+
+      hk_api_shader_destroy(&f.dev->vk, &ssbo_tcs->vk, &f.dev->vk.alloc);
+      hk_api_shader_destroy(&f.dev->vk, &plain_tcs->vk, &f.dev->vk.alloc);
       free(layout);
    }
 

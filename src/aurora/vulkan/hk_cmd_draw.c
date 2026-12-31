@@ -41242,11 +41242,516 @@ hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+static inline bool
+hk_sync_buf_add_range(struct hk_sync_va_range *arr, uint8_t *count_ptr,
+                      uint8_t cap, uint64_t addr, uint64_t size)
+{
+   if (!size || addr == AGX_ZERO_PAGE_ADDRESS)
+      return true;
+   uint64_t hi;
+   if (!addr || __builtin_add_overflow(addr, size, &hi))
+      return false;
+   hk_sync_va_ranges_add_coarsen(arr, count_ptr, cap, addr, hi);
+   return true;
+}
+
+static void
+hk_note_sync_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            bool indexed)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *tcs_api = gfx->shaders[MESA_SHADER_TESS_CTRL];
+   struct hk_api_shader *tes_api = gfx->shaders[MESA_SHADER_TESS_EVAL];
+   struct hk_api_shader *fs_api =
+      gfx->fbl_fs ? gfx->fbl_fs
+      : (gfx->mesh_fs ? gfx->mesh_fs : gfx->shaders[MESA_SHADER_FRAGMENT]);
+
+   if (tcs_api || tes_api)
+      cs->sync.vtx_buf_reads_unsafe = true;
+
+   const bool track_vtx = !cs->sync.vtx_buf_reads_unsafe;
+   const bool track_all = !cs->sync.all_buf_reads_unsafe;
+   if (!track_vtx && !track_all)
+      return;
+
+   const bool memo = cs->sync_buf_memo_valid;
+   const bool need_vs = !memo || cs->sync_buf_memo_vs != vs_api;
+   const bool need_tcs = !memo || cs->sync_buf_memo_tcs != tcs_api;
+   const bool need_tes = !memo || cs->sync_buf_memo_tes != tes_api;
+   const bool need_fs = !memo || cs->sync_buf_memo_fs != fs_api;
+   const bool need_vb =
+      !memo || cs->sync_buf_memo_vb_gen != gfx->vertex_buffer_generation;
+   const bool need_ib =
+      indexed &&
+      (!memo || !cs->sync_buf_memo_indexed ||
+       cs->sync_buf_memo_ib_addr != gfx->index.buffer.addr ||
+       cs->sync_buf_memo_ib_range != gfx->index.buffer.range);
+   const bool need_desc =
+      !memo || cs->sync_buf_memo_desc_gen != desc->non_push_generation;
+   const bool need_static_desc =
+      !memo ||
+      cs->sync_buf_memo_non_dynbuf_gen != desc->non_dynbuf_generation ||
+      cs->sync_buf_memo_dynbuf_valid_mask != desc->dynbuf_valid_mask;
+
+   if (need_vs &&
+       hk_pass_merge_shader_buf_reads_unsafe(vs_api, hk_bound_hw_vs(gfx))) {
+      cs->sync.vtx_buf_reads_unsafe = true;
+      cs->sync.all_buf_reads_unsafe = true;
+      return;
+   }
+   if (track_all &&
+       ((need_tcs && hk_pass_merge_shader_buf_reads_unsafe(tcs_api, NULL)) ||
+        (need_tes && hk_pass_merge_shader_buf_reads_unsafe(tes_api, NULL)) ||
+        (need_fs &&
+         hk_pass_merge_shader_buf_reads_unsafe(fs_api, hk_bound_fs(cmd))))) {
+      cs->sync.all_buf_reads_unsafe = true;
+      if (cs->sync.vtx_buf_reads_unsafe)
+         return;
+   }
+
+   if (desc->push_active || desc->buffer_active) {
+      cs->sync.vtx_buf_reads_unsafe = true;
+      cs->sync.all_buf_reads_unsafe = true;
+      return;
+   }
+
+   if (need_vb) {
+      u_foreach_bit(i, gfx->bound_vb_mask) {
+         if (!cs->sync.vtx_buf_reads_unsafe &&
+             !hk_sync_buf_add_range(cs->sync.vtx_buf_reads,
+                                    &cs->sync.vtx_buf_read_count,
+                                    HK_SYNC_VTX_BUF_READS, gfx->vb[i].addr,
+                                    gfx->vb[i].range))
+            cs->sync.vtx_buf_reads_unsafe = true;
+         if (!cs->sync.all_buf_reads_unsafe &&
+             !hk_sync_buf_add_range(cs->sync.all_buf_reads,
+                                    &cs->sync.all_buf_read_count,
+                                    HK_SYNC_VDM_BUF_READS, gfx->vb[i].addr,
+                                    gfx->vb[i].range))
+            cs->sync.all_buf_reads_unsafe = true;
+      }
+   }
+
+   if (need_ib) {
+      if (!cs->sync.vtx_buf_reads_unsafe &&
+          !hk_sync_buf_add_range(cs->sync.vtx_buf_reads,
+                                 &cs->sync.vtx_buf_read_count,
+                                 HK_SYNC_VTX_BUF_READS, gfx->index.buffer.addr,
+                                 gfx->index.buffer.range))
+         cs->sync.vtx_buf_reads_unsafe = true;
+      if (!cs->sync.all_buf_reads_unsafe &&
+          !hk_sync_buf_add_range(cs->sync.all_buf_reads,
+                                 &cs->sync.all_buf_read_count,
+                                 HK_SYNC_VDM_BUF_READS, gfx->index.buffer.addr,
+                                 gfx->index.buffer.range))
+         cs->sync.all_buf_reads_unsafe = true;
+   }
+
+   if (cs->sync.vtx_buf_reads_unsafe && cs->sync.all_buf_reads_unsafe)
+      return;
+
+   if (need_desc) {
+      if (!need_static_desc) {
+         const uint64_t vtx_mask = cs->sync_buf_memo_vtx_dynbuf_mask;
+         const uint64_t all_mask = cs->sync_buf_memo_all_dynbuf_mask;
+         const uint64_t scan_mask =
+            (!cs->sync.vtx_buf_reads_unsafe ? vtx_mask : 0) |
+            (!cs->sync.all_buf_reads_unsafe ? all_mask : 0);
+         u_foreach_bit64(slot, scan_mask) {
+            const bool is_vtx = (vtx_mask & BITFIELD64_BIT(slot)) != 0;
+            const bool is_all = (all_mask & BITFIELD64_BIT(slot)) != 0;
+            if (slot >= desc->dynamic_buffer_end) {
+               if (is_vtx)
+                  cs->sync.vtx_buf_reads_unsafe = true;
+               if (is_all)
+                  cs->sync.all_buf_reads_unsafe = true;
+               continue;
+            }
+            const struct hk_buffer_address *addr =
+               &desc->root.dynamic_buffers[slot];
+            if (addr->sparse_map_page) {
+               if (is_vtx)
+                  cs->sync.vtx_buf_reads_unsafe = true;
+               if (is_all)
+                  cs->sync.all_buf_reads_unsafe = true;
+               continue;
+            }
+            const uint64_t size =
+               MAX2((uint64_t)addr->size,
+                    desc->root.dynamic_buffer_sizes[slot]);
+            if (is_vtx && !cs->sync.vtx_buf_reads_unsafe &&
+                !hk_sync_buf_add_range(cs->sync.vtx_buf_reads,
+                                       &cs->sync.vtx_buf_read_count,
+                                       HK_SYNC_VTX_BUF_READS, addr->base_addr,
+                                       size))
+               cs->sync.vtx_buf_reads_unsafe = true;
+            if (is_all && !cs->sync.all_buf_reads_unsafe &&
+                !hk_sync_buf_add_range(cs->sync.all_buf_reads,
+                                       &cs->sync.all_buf_read_count,
+                                       HK_SYNC_VDM_BUF_READS, addr->base_addr,
+                                       size))
+               cs->sync.all_buf_reads_unsafe = true;
+         }
+      } else {
+         uint64_t vtx_dynbuf_mask = 0;
+         uint64_t all_dynbuf_mask = 0;
+         unsigned budget = HK_XFER_MAX_DESCRIPTORS;
+         u_foreach_bit(s, desc->bound_sets_mask) {
+            const struct hk_descriptor_set *set = desc->sets[s];
+            if (!set || !set->layout) {
+               cs->sync.vtx_buf_reads_unsafe = true;
+               cs->sync.all_buf_reads_unsafe = true;
+               return;
+            }
+            const struct hk_descriptor_set_layout *layout = set->layout;
+            if (!hk_descriptor_generation_is_agx3(layout->descriptor_generation) &&
+                !hk_descriptor_generation_is_agx2(layout->descriptor_generation)) {
+               cs->sync.vtx_buf_reads_unsafe = true;
+               cs->sync.all_buf_reads_unsafe = true;
+               return;
+            }
+            for (unsigned b = 0; b < layout->binding_count; ++b) {
+               const struct hk_descriptor_set_binding_layout *bl =
+                  &layout->binding[b];
+               if (!(bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS))
+                  continue;
+               const bool for_vtx =
+                  !cs->sync.vtx_buf_reads_unsafe &&
+                  (bl->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) != 0;
+               const bool for_all = !cs->sync.all_buf_reads_unsafe;
+               if (!for_vtx && !for_all)
+                  break;
+
+               switch (bl->type) {
+               case VK_DESCRIPTOR_TYPE_SAMPLER:
+               case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+               case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+               case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+               case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+               case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+                  continue;
+
+               case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+               case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+                  if ((bl->flags &
+                       (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                        VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) ||
+                      !set->mapped_ptr || bl->array_size > budget) {
+                     if (for_vtx)
+                        cs->sync.vtx_buf_reads_unsafe = true;
+                     if (for_all)
+                        cs->sync.all_buf_reads_unsafe = true;
+                     continue;
+                  }
+                  budget -= bl->array_size;
+                  if (!bl->array_size)
+                     continue;
+                  const bool is_ssbo_64 =
+                     bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                     bl->stride >= sizeof(struct hk_storage_buffer_address);
+                  const size_t elem_sz =
+                     is_ssbo_64 ? sizeof(struct hk_storage_buffer_address)
+                                : sizeof(struct hk_buffer_address);
+                  if (bl->stride < elem_sz || bl->offset > set->size ||
+                      (uint64_t)(bl->array_size - 1) * bl->stride + elem_sz >
+                         set->size - bl->offset) {
+                     if (for_vtx)
+                        cs->sync.vtx_buf_reads_unsafe = true;
+                     if (for_all)
+                        cs->sync.all_buf_reads_unsafe = true;
+                     continue;
+                  }
+                  const uint8_t *base =
+                     (const uint8_t *)set->mapped_ptr + bl->offset;
+                  for (uint32_t e = 0; e < bl->array_size; ++e) {
+                     const uint8_t *d = base + (size_t)e * bl->stride;
+                     uint64_t base_addr, size;
+                     bool sparse = false;
+                     if (is_ssbo_64) {
+                        struct hk_storage_buffer_address saddr;
+                        memcpy(&saddr, d, sizeof(saddr));
+                        sparse = saddr.base.sparse_map_page != 0;
+                        base_addr = saddr.base.base_addr;
+                        size = MAX2((uint64_t)saddr.base.size, saddr.size64);
+                     } else {
+                        struct hk_buffer_address addr;
+                        memcpy(&addr, d, sizeof(addr));
+                        sparse = addr.sparse_map_page != 0;
+                        base_addr = addr.base_addr;
+                        size = addr.size;
+                     }
+                     if (sparse) {
+                        if (for_vtx)
+                           cs->sync.vtx_buf_reads_unsafe = true;
+                        if (for_all)
+                           cs->sync.all_buf_reads_unsafe = true;
+                        continue;
+                     }
+                     if (for_vtx && !cs->sync.vtx_buf_reads_unsafe &&
+                         !hk_sync_buf_add_range(cs->sync.vtx_buf_reads,
+                                                &cs->sync.vtx_buf_read_count,
+                                                HK_SYNC_VTX_BUF_READS,
+                                                base_addr, size))
+                        cs->sync.vtx_buf_reads_unsafe = true;
+                     if (for_all && !cs->sync.all_buf_reads_unsafe &&
+                         !hk_sync_buf_add_range(cs->sync.all_buf_reads,
+                                                &cs->sync.all_buf_read_count,
+                                                HK_SYNC_VDM_BUF_READS,
+                                                base_addr, size))
+                        cs->sync.all_buf_reads_unsafe = true;
+                  }
+                  break;
+               }
+
+               case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+               case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
+                  if ((bl->flags &
+                       (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                        VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) ||
+                      !(desc->dynbuf_valid_mask & BITFIELD_BIT(s)) ||
+                      bl->array_size > budget) {
+                     if (for_vtx)
+                        cs->sync.vtx_buf_reads_unsafe = true;
+                     if (for_all)
+                        cs->sync.all_buf_reads_unsafe = true;
+                     continue;
+                  }
+                  budget -= bl->array_size;
+                  const unsigned dyn_start =
+                     desc->root.set_dynamic_buffer_start[s];
+                  for (uint32_t e = 0; e < bl->array_size; ++e) {
+                     const unsigned rel = bl->dynamic_buffer_index + e;
+                     const unsigned slot = dyn_start + rel;
+                     if (slot >= HK_MAX_DYNAMIC_BUFFERS ||
+                         slot >= desc->dynamic_buffer_end) {
+                        if (for_vtx)
+                           cs->sync.vtx_buf_reads_unsafe = true;
+                        if (for_all)
+                           cs->sync.all_buf_reads_unsafe = true;
+                        continue;
+                     }
+                     if (for_vtx)
+                        vtx_dynbuf_mask |= BITFIELD64_BIT(slot);
+                     if (for_all)
+                        all_dynbuf_mask |= BITFIELD64_BIT(slot);
+                     const struct hk_buffer_address *addr =
+                        &desc->root.dynamic_buffers[slot];
+                     if (addr->sparse_map_page) {
+                        if (for_vtx)
+                           cs->sync.vtx_buf_reads_unsafe = true;
+                        if (for_all)
+                           cs->sync.all_buf_reads_unsafe = true;
+                        continue;
+                     }
+                     const uint64_t size =
+                        MAX2((uint64_t)addr->size,
+                             desc->root.dynamic_buffer_sizes[slot]);
+                     if (for_vtx && !cs->sync.vtx_buf_reads_unsafe &&
+                         !hk_sync_buf_add_range(cs->sync.vtx_buf_reads,
+                                                &cs->sync.vtx_buf_read_count,
+                                                HK_SYNC_VTX_BUF_READS,
+                                                addr->base_addr, size))
+                        cs->sync.vtx_buf_reads_unsafe = true;
+                     if (for_all && !cs->sync.all_buf_reads_unsafe &&
+                         !hk_sync_buf_add_range(cs->sync.all_buf_reads,
+                                                &cs->sync.all_buf_read_count,
+                                                HK_SYNC_VDM_BUF_READS,
+                                                addr->base_addr, size))
+                        cs->sync.all_buf_reads_unsafe = true;
+                  }
+                  break;
+               }
+
+               default:
+                  if (for_vtx)
+                     cs->sync.vtx_buf_reads_unsafe = true;
+                  if (for_all)
+                     cs->sync.all_buf_reads_unsafe = true;
+                  break;
+               }
+            }
+            if (cs->sync.vtx_buf_reads_unsafe && cs->sync.all_buf_reads_unsafe)
+               return;
+         }
+         cs->sync_buf_memo_non_dynbuf_gen = desc->non_dynbuf_generation;
+         cs->sync_buf_memo_dynbuf_valid_mask = desc->dynbuf_valid_mask;
+         cs->sync_buf_memo_vtx_dynbuf_mask = vtx_dynbuf_mask;
+         cs->sync_buf_memo_all_dynbuf_mask = all_dynbuf_mask;
+      }
+   }
+
+   if (cs->sync.vtx_buf_reads_unsafe && cs->sync.all_buf_reads_unsafe)
+      return;
+
+   cs->sync_buf_memo_valid = true;
+   if (need_desc)
+      cs->sync_buf_memo_desc_gen = desc->non_push_generation;
+   if (need_vb)
+      cs->sync_buf_memo_vb_gen = gfx->vertex_buffer_generation;
+   if (need_vs)
+      cs->sync_buf_memo_vs = vs_api;
+   if (need_tcs)
+      cs->sync_buf_memo_tcs = tcs_api;
+   if (need_tes)
+      cs->sync_buf_memo_tes = tes_api;
+   if (need_fs)
+      cs->sync_buf_memo_fs = fs_api;
+   if (need_ib) {
+      cs->sync_buf_memo_indexed = true;
+      cs->sync_buf_memo_ib_addr = gfx->index.buffer.addr;
+      cs->sync_buf_memo_ib_range = gfx->index.buffer.range;
+   } else if (!memo) {
+      cs->sync_buf_memo_indexed = false;
+   }
+}
+
+static ALWAYS_INLINE void
+hk_note_sync_buf_reads(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       bool indexed, uint64_t extra_lo, uint64_t extra_hi,
+                       uint32_t draws)
+{
+   cs->sync.vtx_buf_tracked_cmds += draws;
+   cs->sync.all_buf_tracked_cmds += draws;
+   if (unlikely(cmd->in_begin_rendering_clear))
+      return;
+   if (unlikely(cs->sync.vtx_buf_reads_unsafe && cs->sync.all_buf_reads_unsafe))
+      return;
+   if (unlikely(cmd->in_meta || extra_lo > extra_hi)) {
+      cs->sync.vtx_buf_reads_unsafe = true;
+      cs->sync.all_buf_reads_unsafe = true;
+      return;
+   }
+   if (unlikely(extra_lo < extra_hi)) {
+      if (!cs->sync.vtx_buf_reads_unsafe)
+         hk_sync_va_ranges_add_coarsen(cs->sync.vtx_buf_reads,
+                                       &cs->sync.vtx_buf_read_count,
+                                       HK_SYNC_VTX_BUF_READS, extra_lo,
+                                       extra_hi);
+      if (!cs->sync.all_buf_reads_unsafe)
+         hk_sync_va_ranges_add_coarsen(cs->sync.all_buf_reads,
+                                       &cs->sync.all_buf_read_count,
+                                       HK_SYNC_VDM_BUF_READS, extra_lo,
+                                       extra_hi);
+   }
+
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   if (unlikely(desc->push_active || desc->buffer_active ||
+                gfx->shaders[MESA_SHADER_GEOMETRY] ||
+                gfx->shaders[MESA_SHADER_TASK] ||
+                gfx->shaders[MESA_SHADER_MESH] || gfx->xfb_enabled ||
+                cmd->state.conditional.active ||
+                hk_cmd_late_lazy_vs_api(cmd) != NULL)) {
+      cs->sync.vtx_buf_reads_unsafe = true;
+      cs->sync.all_buf_reads_unsafe = true;
+      return;
+   }
+
+   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_api_shader *tcs_api = gfx->shaders[MESA_SHADER_TESS_CTRL];
+   const struct hk_api_shader *tes_api = gfx->shaders[MESA_SHADER_TESS_EVAL];
+   const struct hk_api_shader *fs_api =
+      unlikely(gfx->fbl_fs != NULL || gfx->mesh_fs != NULL)
+         ? (gfx->fbl_fs ? gfx->fbl_fs : gfx->mesh_fs)
+         : gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (unlikely(tcs_api || tes_api))
+      cs->sync.vtx_buf_reads_unsafe = true;
+   if (unlikely(cs->sync.vtx_buf_reads_unsafe && cs->sync.all_buf_reads_unsafe))
+      return;
+   if (likely(cs->sync_buf_memo_valid &&
+              cs->sync_buf_memo_desc_gen == desc->non_push_generation &&
+              cs->sync_buf_memo_vb_gen == gfx->vertex_buffer_generation &&
+              cs->sync_buf_memo_vs == vs_api &&
+              cs->sync_buf_memo_tcs == tcs_api &&
+              cs->sync_buf_memo_tes == tes_api &&
+              cs->sync_buf_memo_fs == fs_api &&
+              (!indexed ||
+               (cs->sync_buf_memo_indexed &&
+                cs->sync_buf_memo_ib_addr == gfx->index.buffer.addr &&
+                cs->sync_buf_memo_ib_range == gfx->index.buffer.range))))
+      return;
+
+   hk_note_sync_buf_reads_slow(cmd, cs, indexed);
+}
+
+static ALWAYS_INLINE void
+hk_note_sync_buf_reads_fast_body(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                 bool indexed)
+{
+   if (unlikely(cmd->in_begin_rendering_clear ||
+                (cs->sync.vtx_buf_reads_unsafe &&
+                 cs->sync.all_buf_reads_unsafe)))
+      return;
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   if (unlikely(desc->push_active || desc->buffer_active)) {
+      cs->sync.vtx_buf_reads_unsafe = true;
+      cs->sync.all_buf_reads_unsafe = true;
+      return;
+   }
+   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_api_shader *fs_api =
+      unlikely(gfx->fbl_fs != NULL || gfx->mesh_fs != NULL)
+         ? (gfx->fbl_fs ? gfx->fbl_fs : gfx->mesh_fs)
+         : gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (likely(cs->sync_buf_memo_valid &&
+              cs->sync_buf_memo_desc_gen == desc->non_push_generation &&
+              cs->sync_buf_memo_vb_gen == gfx->vertex_buffer_generation &&
+              cs->sync_buf_memo_vs == vs_api &&
+              cs->sync_buf_memo_tcs == NULL &&
+              cs->sync_buf_memo_tes == NULL &&
+              cs->sync_buf_memo_fs == fs_api &&
+              (!indexed ||
+               (cs->sync_buf_memo_indexed &&
+                cs->sync_buf_memo_ib_addr == gfx->index.buffer.addr &&
+                cs->sync_buf_memo_ib_range == gfx->index.buffer.range))))
+      return;
+
+   hk_note_sync_buf_reads_slow(cmd, cs, indexed);
+}
+
+static ALWAYS_INLINE bool
+hk_note_sync_buf_reads_needs_slow(const struct hk_cmd_buffer *cmd,
+                                  const struct hk_cs *cs, bool indexed)
+{
+   if (unlikely(cmd->in_begin_rendering_clear ||
+                (cs->sync.vtx_buf_reads_unsafe &&
+                 cs->sync.all_buf_reads_unsafe)))
+      return false;
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   if (unlikely(desc->push_active || desc->buffer_active))
+      return true;
+   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_api_shader *fs_api =
+      unlikely(gfx->fbl_fs != NULL || gfx->mesh_fs != NULL)
+         ? (gfx->fbl_fs ? gfx->fbl_fs : gfx->mesh_fs)
+         : gfx->shaders[MESA_SHADER_FRAGMENT];
+   return unlikely(!(
+      cs->sync_buf_memo_valid &&
+      cs->sync_buf_memo_desc_gen == desc->non_push_generation &&
+      cs->sync_buf_memo_vb_gen == gfx->vertex_buffer_generation &&
+      cs->sync_buf_memo_vs == vs_api &&
+      cs->sync_buf_memo_tcs == NULL &&
+      cs->sync_buf_memo_tes == NULL &&
+      cs->sync_buf_memo_fs == fs_api &&
+      (!indexed ||
+       (cs->sync_buf_memo_indexed &&
+        cs->sync_buf_memo_ib_addr == gfx->index.buffer.addr &&
+        cs->sync_buf_memo_ib_range == gfx->index.buffer.range))));
+}
+
 static ALWAYS_INLINE void
 hk_note_pass_merge_buf_reads(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              bool indexed, uint64_t extra_lo,
                              uint64_t extra_hi, uint32_t draws)
 {
+   hk_note_sync_buf_reads(cmd, cs, indexed, extra_lo, extra_hi, draws);
    cs->pass_merge_buf_tracked_cmds += draws;
    if (unlikely(cmd->in_begin_rendering_clear))
       return;
@@ -41302,6 +41807,9 @@ static ALWAYS_INLINE void
 hk_note_pass_merge_buf_reads_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool indexed, uint32_t draws)
 {
+   cs->sync.vtx_buf_tracked_cmds += draws;
+   cs->sync.all_buf_tracked_cmds += draws;
+   hk_note_sync_buf_reads_fast_body(cmd, cs, indexed);
    cs->pass_merge_buf_tracked_cmds += draws;
    if (unlikely(cmd->in_begin_rendering_clear ||
                 cs->pass_merge_buf_reads_unsafe))
@@ -41382,6 +41890,7 @@ hk_agx3_fast_direct_draw_finish_tail_slow(struct hk_cmd_buffer *cmd,
       if (indexed || !hw_vs || hw_vs->info.vs.attribs_read != 0)
          hk_sync_vertex_vb_ranges(cmd, cs, indexed);
    }
+   hk_note_sync_buf_reads_fast_body(cmd, cs, indexed);
    if (likely(!cmd->in_begin_rendering_clear &&
               !cs->pass_merge_buf_reads_unsafe)) {
       const struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -41430,6 +41939,8 @@ hk_agx3_fast_direct_draw_finish_leaf(struct hk_cmd_buffer *cmd,
    cs->stats.calls += 1;
    cs->stats.cmds += 1;
    cs->pass_merge_buf_tracked_cmds += 1;
+   cs->sync.vtx_buf_tracked_cmds += 1;
+   cs->sync.all_buf_tracked_cmds += 1;
    if (unlikely(fast->arm_state != HK_AGX3_ARM_USED))
       fast->arm_state = HK_AGX3_ARM_USED;
    hk_upload_stat(cmd, draws, 1);
@@ -41438,6 +41949,7 @@ hk_agx3_fast_direct_draw_finish_leaf(struct hk_cmd_buffer *cmd,
                 !cs->sync.has_fs ||
                 hk_sync_vtx_vb_ranges_need_check(cmd, cs, indexed) ||
                 hk_note_pass_merge_buf_reads_needs_slow(cmd, cs, indexed) ||
+                hk_note_sync_buf_reads_needs_slow(cmd, cs, indexed) ||
                 cmd->state.gfx.physical_access_stages != 0)) {
       hk_agx3_fast_direct_draw_finish_tail_slow(cmd, cs, count0, count1,
                                                 indexed);
@@ -42560,6 +43072,8 @@ hk_record_mesh_launch_continuation(
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;
+   cs->sync.vtx_buf_reads_unsafe = true;
+   cs->sync.all_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    return true;
@@ -42671,6 +43185,8 @@ hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
          cs->stats.cmds += tail_count;
          cs->pass_merge_buf_tracked_cmds += tail_count;
          cs->pass_merge_buf_reads_unsafe = true;
+         cs->sync.vtx_buf_reads_unsafe = true;
+         cs->sync.all_buf_reads_unsafe = true;
          if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
             hk_m5_superset_clear(cmd);
          return true;
@@ -42750,6 +43266,8 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;
+   cs->sync.vtx_buf_reads_unsafe = true;
+   cs->sync.all_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -43502,6 +44020,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;
+   cs->sync.vtx_buf_reads_unsafe = true;
+   cs->sync.all_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -43743,6 +44263,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;
+   cs->sync.vtx_buf_reads_unsafe = true;
+   cs->sync.all_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -47290,6 +47812,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;
+   cs->sync.vtx_buf_reads_unsafe = true;
+   cs->sync.all_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    hk_upload_stat(cmd, draws, max_draw_count);
@@ -48453,6 +48977,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          cs->stats.cmds += remaining;
          cs->pass_merge_buf_tracked_cmds += remaining;
          cs->pass_merge_buf_reads_unsafe = true;
+         cs->sync.vtx_buf_reads_unsafe = true;
+         cs->sync.all_buf_reads_unsafe = true;
          hk_m5_superset_note_draw(cmd, cs);
 
          const size_t reserve = AGX_VDM_STREAM_LINK_LENGTH + HK_CS_SPACE_PADDING;
@@ -49830,6 +50356,8 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    cs->stats.cmds++;
    cs->pass_merge_buf_tracked_cmds++;
    cs->pass_merge_buf_reads_unsafe = true;
+   cs->sync.vtx_buf_reads_unsafe = true;
+   cs->sync.all_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    hk_upload_stat(cmd, draws, count);

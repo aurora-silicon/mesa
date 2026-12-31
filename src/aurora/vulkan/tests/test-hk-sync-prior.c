@@ -23792,6 +23792,301 @@ test_uab_set_mask_and_cdm_write_bloom_ta(void)
    }
 }
 
+static struct hk_cs *
+add_pure_buf_xfer_cdm(struct hk_cmd_buffer *c, uint64_t lo, uint64_t hi,
+                      bool write_only)
+{
+   c->sync.xfer_depth = 1;
+   struct hk_cs *s = add(c, true);
+   c->sync.xfer_depth = 0;
+   s->stats.cmds = 1;
+   s->stats.calls = 1;
+   s->sync.xfer_buf_writes[0] = (struct hk_sync_va_range){ .lo = lo, .hi = hi };
+   s->sync.xfer_buf_write_count = 1;
+   s->sync.xfer_buf_write_unsafe = false;
+   s->sync.xfer_buf_write_only = write_only;
+   s->sync.xfer_img_bloom = 0;
+   return s;
+}
+
+static struct hk_cs *
+add_tracked_vdm(struct hk_cmd_buffer *c, uint64_t vtx_lo, uint64_t vtx_hi,
+                uint64_t all_lo, uint64_t all_hi)
+{
+   struct hk_cs *r = add_pass_dims(c, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+   r->stats.cmds = 1;
+   r->stats.calls = 1;
+   r->sync.vtx_buf_tracked_cmds = 1;
+   r->sync.all_buf_tracked_cmds = 1;
+   if (vtx_lo < vtx_hi) {
+      hk_sync_va_ranges_add_coarsen(r->sync.vtx_buf_reads,
+                                    &r->sync.vtx_buf_read_count,
+                                    HK_SYNC_VTX_BUF_READS, vtx_lo, vtx_hi);
+   }
+   if (all_lo < all_hi) {
+      hk_sync_va_ranges_add_coarsen(r->sync.all_buf_reads,
+                                    &r->sync.all_buf_read_count,
+                                    HK_SYNC_VDM_BUF_READS, all_lo, all_hi);
+   }
+   return r;
+}
+
+static void
+test_pure_buf_xfer_and_vdm_narrowing(void)
+{
+   /* 1. VA range helpers: exact, overflow, coarsening soundness, overlap. */
+   {
+      struct hk_sync_va_range exact[HK_SYNC_XFER_BUF_WRITES];
+      uint8_t n = 0;
+      T("va exact add 4 disjoint ranges",
+        hk_sync_va_ranges_add_exact(exact, &n, HK_SYNC_XFER_BUF_WRITES, 0x4000, 0x4100) &&
+        hk_sync_va_ranges_add_exact(exact, &n, HK_SYNC_XFER_BUF_WRITES, 0x1000, 0x1100) &&
+        hk_sync_va_ranges_add_exact(exact, &n, HK_SYNC_XFER_BUF_WRITES, 0x3000, 0x3100) &&
+        hk_sync_va_ranges_add_exact(exact, &n, HK_SYNC_XFER_BUF_WRITES, 0x2000, 0x2100) &&
+        n == 4 && exact[0].lo == 0x1000 && exact[3].hi == 0x4100);
+      T("va exact 5th disjoint range overflows",
+        !hk_sync_va_ranges_add_exact(exact, &n, HK_SYNC_XFER_BUF_WRITES, 0x5000, 0x5100));
+      T("va exact merging adjacent range succeeds at cap",
+        hk_sync_va_ranges_add_exact(exact, &n, HK_SYNC_XFER_BUF_WRITES, 0x2100, 0x3000) &&
+        n == 3 && exact[1].lo == 0x2000 && exact[1].hi == 0x3100);
+
+      struct hk_sync_va_range coarse[4];
+      uint8_t cn = 0;
+      const uint64_t pts[6][2] = {
+         {0x1000, 0x1010}, {0x1020, 0x1030}, {0x3000, 0x3010},
+         {0x5000, 0x5010}, {0x7000, 0x7010}, {0x3020, 0x3030},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(pts); ++i)
+         hk_sync_va_ranges_add_coarsen(coarse, &cn, 4, pts[i][0], pts[i][1]);
+      bool all_covered = cn == 4;
+      for (unsigned i = 0; i < ARRAY_SIZE(pts); ++i) {
+         struct hk_sync_va_range q = { .lo = pts[i][0], .hi = pts[i][1] };
+         all_covered &= hk_sync_va_ranges_overlap(coarse, cn, &q, 1);
+      }
+      struct hk_sync_va_range far = { .lo = 0x9000, .hi = 0x9080 };
+      T("va coarsen covers all inserted ranges while staying disjoint from far VA",
+        all_covered && !hk_sync_va_ranges_overlap(coarse, cn, &far, 1));
+   }
+
+   const VkMemoryBarrier2 mb_xfer_to_gfx = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                       VK_ACCESS_2_UNIFORM_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo dep_xfer_to_gfx = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_xfer_to_gfx,
+   };
+
+   const VkMemoryBarrier2 mb_gfx_to_xfer = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+   const VkDependencyInfo dep_gfx_to_xfer = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_gfx_to_xfer,
+   };
+
+   /* 2. Leg B (ta_compute_images): disjoint pure_buf_xfer skipped at TA, kept at FRAG. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb1);
+      add_pure_buf_xfer_cdm(cb1, 0x1000, 0x1080, true);
+      T("Leg B: pure_buf_xfer submit resolves", submit(q, cb1));
+
+      /* Positive: disjoint vtx_buf_reads -> TA skips CDM, FRAG waits on CDM. */
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb2->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb2, &dep_xfer_to_gfx, true);
+      struct hk_cs *r = add_tracked_vdm(cb2, 0x2000, 0x2100, 0x2000, 0x2100);
+      r->sync.vtx_vb = true;
+      r->sync.vtx_ubo = true;
+      T("Leg B positive: disjoint pure_buf_xfer skipped in TA while FRAG keeps wait",
+        submit(q, cb2) && r->sync.resolved.ta_split &&
+        r->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        r->sync.resolved.prior[HK_SYNC_CDM] == 1);
+
+      /* Negative: overlapping vtx_buf_reads -> TA keeps wait on CDM. */
+      struct hk_cmd_buffer *cb_ov = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb_ov->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb_ov, &dep_xfer_to_gfx, true);
+      struct hk_cs *r_ov = add_tracked_vdm(cb_ov, 0x1040, 0x1200, 0x1040, 0x1200);
+      r_ov->sync.vtx_vb = true;
+      T("Leg B negative: overlapping vtx_buf_reads keeps TA wait",
+        submit(q, cb_ov) && r_ov->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Negative: vtx_buf_reads_unsafe fails closed. */
+      struct hk_cmd_buffer *cb_u = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb_u->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb_u, &dep_xfer_to_gfx, true);
+      struct hk_cs *r_u = add_tracked_vdm(cb_u, 0x2000, 0x2100, 0x2000, 0x2100);
+      r_u->sync.vtx_vb = true;
+      r_u->sync.vtx_buf_reads_unsafe = true;
+      T("Leg B negative: vtx_buf_reads_unsafe keeps TA wait",
+        submit(q, cb_u) && r_u->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Negative: untracked draw count mismatch fails closed. */
+      struct hk_cmd_buffer *cb_m = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb_m->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb_m, &dep_xfer_to_gfx, true);
+      struct hk_cs *r_m = add_tracked_vdm(cb_m, 0x2000, 0x2100, 0x2000, 0x2100);
+      r_m->sync.vtx_vb = true;
+      r_m->stats.cmds = 2;
+      T("Leg B negative: untracked draw count keeps TA wait",
+        submit(q, cb_m) && r_m->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* 3. Leg B negative: image transfer (xfer_img_bloom != 0) or unsafe xfer fails closed. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb1);
+      struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x1000, 0x1080, true);
+      x->sync.xfer_img_bloom = UINT64_C(1) << 5;
+      T("Leg B image-xfer submit resolves", submit(q, cb1));
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb2->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb2, &dep_xfer_to_gfx, true);
+      struct hk_cs *r = add_tracked_vdm(cb2, 0x2000, 0x2100, 0x2000, 0x2100);
+      r->sync.vtx_vb = true;
+      T("Leg B negative: xfer_img_bloom != 0 keeps TA wait",
+        submit(q, cb2) && r->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* 4. Leg A (cdm_xfer_narrow_vdm): write-only pure_buf_xfer skips disjoint VDM. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb0);
+      add_tracked_vdm(cb0, 0x2000, 0x2100, 0x2000, 0x2100);
+      T("Leg A: producer VDM resolves", submit(q, cb0));
+
+      /* Positive: write-only pure_buf_xfer to disjoint VA drops VDM wait. */
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb1->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb1, &dep_gfx_to_xfer, true);
+      struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x5000, 0x5080, true);
+      T("Leg A positive: write-only pure_buf_xfer skips disjoint prior VDM",
+        submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_VDM] == 0);
+
+      /* Negative: overlapping WAR range keeps VDM wait. */
+      struct hk_cmd_buffer *cb_ov = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb_ov->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb_ov, &dep_gfx_to_xfer, true);
+      struct hk_cs *x_ov = add_pure_buf_xfer_cdm(cb_ov, 0x2040, 0x2080, true);
+      T("Leg A negative: overlapping WAR range keeps prior VDM wait",
+        submit(q, cb_ov) && x_ov->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      /* Negative: non-write-only transfer (copy) keeps VDM wait. */
+      struct hk_cmd_buffer *cb_cp = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb_cp->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb_cp, &dep_gfx_to_xfer, true);
+      struct hk_cs *x_cp = add_pure_buf_xfer_cdm(cb_cp, 0x5000, 0x5080, false);
+      T("Leg A negative: non-write-only transfer keeps prior VDM wait",
+        submit(q, cb_cp) && x_cp->sync.resolved.prior[HK_SYNC_VDM] == 1);
+   }
+
+   /* 5. Leg A negative: prior VDM with writes_memory=true fails closed. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb0);
+      struct hk_cs *v = add_tracked_vdm(cb0, 0x2000, 0x2100, 0x2000, 0x2100);
+      v->sync.kind |= HK_SYNC_GFX_MEM;
+      T("Leg A mem-writer VDM resolves", submit(q, cb0));
+
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb1->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb1, &dep_gfx_to_xfer, true);
+      struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x5000, 0x5080, true);
+      T("Leg A negative: writes_memory prior VDM keeps wait",
+        submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_VDM] == 1);
+   }
+
+   /* 6. Leg A negative: transitive CDM -> VDM -> XFER WAW chain preserved. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb0);
+      add(cb0, true); /* CDM 1 */
+      hk_sync_barrier(cb0, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      add_tracked_vdm(cb0, 0x2000, 0x2100, 0x2000, 0x2100); /* VDM 1 waits on CDM 1 */
+      T("Leg A transitive setup resolves", submit(q, cb0));
+
+      /* XFER waits ONLY on GFX (VDM 1), NOT on COMPUTE (CDM 1): must keep VDM 1! */
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb1->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb1, &dep_gfx_to_xfer, true);
+      struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x5000, 0x5080, true);
+      T("Leg A negative: uncovered att->cdm_wait preserves transitive CDM->VDM->XFER wait",
+        submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_VDM] == 1);
+   }
+
+   /* 7. End-to-end NFS Heat s=93434 -> s=93435 multi-CB pattern:
+    *    Submit 1: pre_gfx CDM 1 -> tess VDM 1 (non-mem-writer, disjoint bufs).
+    *    Submit 2: CB1 write-only UpdateBuffer CDM 2 (waits on CDM 1 + VDM 1) ->
+    *              CB2 G-Buffer VDM 2 (reads CDM 2's buffer in VS).
+    *    CDM 2 narrows past VDM 1 (retaining CDM 1), unblocking VDM 2's TA! */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *s1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(s1);
+      add(s1, true); /* pre_gfx CDM 1 */
+      hk_sync_barrier(s1, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      add_tracked_vdm(s1, 0x2000, 0x2100, 0x2000, 0x2100); /* VDM 1 */
+      T("End-to-end Submit 1 resolves", submit(q, s1));
+
+      const VkMemoryBarrier2 mb_all_to_xfer = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+                          VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      };
+      const VkDependencyInfo dep_all_to_xfer = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_all_to_xfer,
+      };
+
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb1->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb1, &dep_all_to_xfer, true);
+      struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x5000, 0x5080, true);
+
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb2->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(cb2, &dep_xfer_to_gfx, true);
+      struct hk_cs *gb = add_tracked_vdm(cb2, 0x5000, 0x5080, 0x5000, 0x5080);
+      gb->sync.vtx_vb = true;
+      gb->sync.vtx_ubo = true;
+
+      struct hk_cmd_buffer *cbs[2] = { cb1, cb2 };
+      T("End-to-end Submit 2 resolves",
+        hk_sync_resolve_submit(q, cbs, 2, false, false, 0, NULL));
+      T("End-to-end: UpdateBuffer skips VDM 1 (keeps CDM 1) so G-Buffer TA skips VDM 1",
+        x->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+        x->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        gb->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+        gb->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+   }
+}
+
 int
 main(void)
 {
@@ -25890,6 +26185,7 @@ main(void)
    run_test(test_general_cdm_ro_and_att_vdm_narrowing);
    run_test(test_compute_ta_barriers);
    run_test(test_uab_set_mask_and_cdm_write_bloom_ta);
+   run_test(test_pure_buf_xfer_and_vdm_narrowing);
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

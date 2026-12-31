@@ -699,13 +699,16 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
        * common helper obtains its CDM stream so writes stay ordered in place. */
       struct hk_cs *saved = cmd->current_cs.cs;
       bool pinned = cmd->sync.pin_cs;
+      const bool saved_draining = cmd->state.imm_write_draining;
       cmd->current_cs.cs = cs;
       cmd->sync.pin_cs = true;
+      cmd->state.imm_write_draining = true;
       if (ordered && count > 1) {
          libagx_write_u32s_ordered(cmd, agx_1d(1), base_barrier, params, count);
       } else {
          libagx_write_u32s(cmd, agx_1d(count), base_barrier, params);
       }
+      cmd->state.imm_write_draining = saved_draining;
       cmd->state.xfer_global_store_recording = was_global_store;
       cmd->state.sparse_xfer_dst_recording = was_sparse_dst;
       if (heaps_only)

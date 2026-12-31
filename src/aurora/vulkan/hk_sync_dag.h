@@ -52,6 +52,7 @@ uint64_t hk_sync_carried_cdm_img_bloom(const struct hk_cmd_buffer *cmd);
 struct hk_cs *hk_sync_latest_before(struct hk_cmd_buffer *cmd, unsigned sq,
                                     const struct hk_cs *cs);
 bool hk_sync_pure_image_compute(const struct hk_cs *cs, uint16_t kind);
+bool hk_sync_pure_buf_xfer(const struct hk_cs *cs, uint16_t kind);
 
 void hk_sync_dag_reduce(struct hk_sync_queue *q,
                         const uint64_t base[HK_SYNC_NUM_SQ],

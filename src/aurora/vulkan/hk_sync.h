@@ -655,7 +655,139 @@ struct hk_sync_xfer_dst {
    bool device_address;
    bool img_bloom_known;
    bool sparse_unmapped_dst;
+   /* Pure non-sparse, non-image-aliasing VkBuffer destination (set only by
+    * hk_xfer_begin_buffer() on an outermost transfer). */
+   bool buf_only;
+   /* Write-only buffer transfer (vkCmdUpdateBuffer / vkCmdFillBuffer): reads
+    * no application GPU memory. Cleared on any nested transfer. */
+   bool write_only;
 };
+
+struct hk_sync_va_range {
+   uint64_t lo, hi;
+};
+
+#define HK_SYNC_XFER_BUF_WRITES 4u
+#define HK_SYNC_VDM_BUF_READS 8u
+#define HK_SYNC_VTX_BUF_READS 32u
+
+static inline bool
+hk_sync_va_ranges_add_exact(struct hk_sync_va_range *arr, uint8_t *count_ptr,
+                            uint8_t cap, uint64_t lo, uint64_t hi)
+{
+   if (lo >= hi)
+      return true;
+   uint8_t count = *count_ptr;
+   unsigned lo_i = 0, hi_i = count;
+   while (lo_i < hi_i) {
+      const unsigned mid = (lo_i + hi_i) >> 1;
+      if (arr[mid].hi < lo)
+         lo_i = mid + 1;
+      else
+         hi_i = mid;
+   }
+   if (lo_i < count && arr[lo_i].lo <= lo && hi <= arr[lo_i].hi)
+      return true;
+   if (lo_i == count || hi < arr[lo_i].lo) {
+      if (count >= cap)
+         return false;
+      if (lo_i < count) {
+         memmove(&arr[lo_i + 1], &arr[lo_i],
+                 (count - lo_i) * sizeof(arr[0]));
+      }
+      arr[lo_i] = (struct hk_sync_va_range){ .lo = lo, .hi = hi };
+      *count_ptr = (uint8_t)(count + 1);
+      return true;
+   }
+   unsigned end = lo_i + 1;
+   while (end < count && arr[end].lo <= hi)
+      end++;
+   arr[lo_i].lo = MIN2(lo, arr[lo_i].lo);
+   arr[lo_i].hi = MAX2(hi, arr[end - 1].hi);
+   if (end > lo_i + 1) {
+      const unsigned tail = count - end;
+      if (tail) {
+         memmove(&arr[lo_i + 1], &arr[end], tail * sizeof(arr[0]));
+      }
+      *count_ptr = (uint8_t)(lo_i + 1 + tail);
+   }
+   return true;
+}
+
+static inline void
+hk_sync_va_ranges_add_coarsen(struct hk_sync_va_range *arr, uint8_t *count_ptr,
+                              uint8_t cap, uint64_t lo, uint64_t hi)
+{
+   assert(cap >= 2);
+   if (lo >= hi)
+      return;
+   if (hk_sync_va_ranges_add_exact(arr, count_ptr, cap, lo, hi))
+      return;
+
+   /* Sound over-approximation: insert [lo, hi) into the sorted cap-element
+    * array by merging the adjacent pair with the smallest gap. */
+   const uint8_t count = *count_ptr;
+   assert(count == cap);
+   unsigned lo_i = 0, hi_i = count;
+   while (lo_i < hi_i) {
+      const unsigned mid = (lo_i + hi_i) >> 1;
+      if (arr[mid].hi < lo)
+         lo_i = mid + 1;
+      else
+         hi_i = mid;
+   }
+
+   unsigned best = 0;
+   uint64_t best_gap = UINT64_MAX;
+   for (unsigned k = 0; k < count; ++k) {
+      const uint64_t left_hi =
+         k < lo_i ? arr[k].hi : (k == lo_i ? hi : arr[k - 1].hi);
+      const uint64_t right_lo =
+         (k + 1) < lo_i ? arr[k + 1].lo
+                        : ((k + 1) == lo_i ? lo : arr[k].lo);
+      const uint64_t gap = right_lo - left_hi;
+      if (gap < best_gap) {
+         best_gap = gap;
+         best = k;
+      }
+   }
+
+   if (best + 1 == lo_i) {
+      arr[lo_i - 1].hi = hi;
+   } else if (best == lo_i) {
+      arr[lo_i].lo = lo;
+   } else if (best < lo_i) {
+      arr[best].hi = arr[best + 1].hi;
+      if (lo_i > best + 2) {
+         memmove(&arr[best + 1], &arr[best + 2],
+                 (lo_i - (best + 2)) * sizeof(arr[0]));
+      }
+      arr[lo_i - 1] = (struct hk_sync_va_range){ .lo = lo, .hi = hi };
+   } else {
+      arr[best].lo = arr[best - 1].lo;
+      if (best - 1 > lo_i) {
+         memmove(&arr[lo_i + 1], &arr[lo_i],
+                 (best - 1 - lo_i) * sizeof(arr[0]));
+      }
+      arr[lo_i] = (struct hk_sync_va_range){ .lo = lo, .hi = hi };
+   }
+}
+
+static inline bool
+hk_sync_va_ranges_overlap(const struct hk_sync_va_range *a, uint8_t na,
+                          const struct hk_sync_va_range *b, uint8_t nb)
+{
+   unsigned i = 0, j = 0;
+   while (i < na && j < nb) {
+      if (a[i].hi <= b[j].lo)
+         ++i;
+      else if (b[j].hi <= a[i].lo)
+         ++j;
+      else
+         return true;
+   }
+   return false;
+}
 
 #define HK_SYNC_RECENT_VDM_ATT 64
 
@@ -826,6 +958,16 @@ struct hk_sync_vdm_att {
     * alone: no fragment shader, no external memory writes, exact attachments,
     * no queries/timestamps/aliases/transitions. */
    bool ta_demote_safe;
+   /* Highest CDM ordinal this render depended on, finalized in submission
+    * loop 2 after tile hazards so write-only buffer transfers preserve
+    * transitive CDM -> VDM -> XFER WAW chains. */
+   uint64_t cdm_wait;
+   /* Sound over-approximation of GPU VA buffer ranges read by all graphics
+    * stages of this render (valid only once finalized in submission loop 2
+    * for non-memory-writing renders without queries/timestamps/aliases). */
+   struct hk_sync_va_range read_bufs[HK_SYNC_VDM_BUF_READS];
+   uint8_t read_buf_count;
+   bool buf_reads_valid;
    struct hk_sync_att_list written_atts;
 };
 
@@ -843,12 +985,20 @@ struct hk_sync_cdm_rec {
     * if image_va_alias_gen advances before a later VDM submit checks this
     * record, write_img_bloom is treated conservatively as UINT64_MAX. */
    uint64_t write_img_alias_gen;
+   /* Exact GPU VA ranges written by a pure non-sparse, non-image-aliasing
+    * buffer transfer CDM stream when pure_buf_xfer is true. */
+   struct hk_sync_va_range xfer_buf_writes[HK_SYNC_XFER_BUF_WRITES];
+   uint8_t xfer_buf_write_count;
    /* Bitmask of enum hk_img_dim_bits written when pure_opt_img is true. */
    uint8_t write_img_dims;
    /* True only when every launch in the CDM stream was positively proven to
     * write exclusively non-buffer VkImages via writes_optimal_images_only,
     * with no queries, timestamps, transitions, heap resets, or host flushes. */
    bool pure_opt_img;
+   /* True only when every launch in the CDM stream was a tracked pure-buffer
+    * transfer with exact VA ranges in xfer_buf_writes[] and no image writes,
+    * queries, timestamps, transitions, heap resets, or host flushes. */
+   bool pure_buf_xfer;
 };
 
 /* The resolved fields of one occurrence of a stream in a submission. */
@@ -973,6 +1123,28 @@ struct hk_sync_stream {
    uint64_t cdm_write_img_bloom;
    uint8_t cdm_write_img_dims;
    bool cdm_pure_opt_img_poisoned;
+   /* Pure buffer-only transfer CDM tracking: when !xfer_buf_write_unsafe and
+    * xfer_buf_write_count > 0, every launch in this CDM stream wrote only
+    * non-sparse, non-image-aliasing VkBuffers inside xfer_buf_writes[].
+    * xfer_buf_write_only is true only if every recorded transfer was a
+    * write-only update/fill (reading no application GPU memory). */
+   struct hk_sync_va_range xfer_buf_writes[HK_SYNC_XFER_BUF_WRITES];
+   uint8_t xfer_buf_write_count;
+   bool xfer_buf_write_unsafe;
+   bool xfer_buf_write_only;
+   /* Sound buffer VA read sets on VDM streams:
+    * - vtx_buf_reads: pre-rasterization (VB/IB/indirect/VS descriptors) for
+    *   skipping disjoint pure_buf_xfer CDM producers at TA stage.
+    * - all_buf_reads: all graphics stages (including TCS/TES/FS) for allowing
+    *   later write-only pure_buf_xfer CDM streams to skip disjoint prior VDMs. */
+   struct hk_sync_va_range vtx_buf_reads[HK_SYNC_VTX_BUF_READS];
+   struct hk_sync_va_range all_buf_reads[HK_SYNC_VDM_BUF_READS];
+   uint32_t vtx_buf_tracked_cmds;
+   uint32_t all_buf_tracked_cmds;
+   uint8_t vtx_buf_read_count;
+   uint8_t all_buf_read_count;
+   bool vtx_buf_reads_unsafe;
+   bool all_buf_reads_unsafe;
    /* Exact CDM image access bloom tracking (reads + writes): when
     * cdm_img_access_cmds == cs->stats.cmds, every launch in this CDM stream
     * recorded its accessed-image bloom in cdm_img_access_bloom; otherwise

@@ -18878,6 +18878,8 @@ hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
       hk_sync_xfer_begin_dst_bloom(cmd, base + lo_B,
                                    base + MIN2(hi_B, buffer->vk.size),
                                    device_address, img_bloom);
+      if (cmd->sync.xfer_depth == 1 && !buffer->va && img_bloom == 0)
+         cmd->sync.xfer_dst.buf_only = true;
    }
    cmd->sync.xfer_dst.sparse_unmapped_dst |=
       hk_buffer_sparse_unmapped_dst(dev, buffer);
@@ -19963,6 +19965,8 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    const struct hk_qcopy_dst_capture qcap =
       hk_qcopy_dst_capture_begin(cmd, fill_track || fill_write);
    hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + fill_range);
+   if (cmd->sync.xfer_depth == 1)
+      cmd->sync.xfer_dst.write_only = true;
    hk_xfer_fillbuffer(commandBuffer, dstBuffer, dstOffset, dstRange, data);
    hk_sync_xfer_end(cmd);
    if (qcap.active) {
@@ -20029,7 +20033,9 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       hk_qcopy_dst_capture_begin(cmd, upd_track || upd_write);
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
-   hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + dstRange);
+   hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + range);
+   if (cmd->sync.xfer_depth == 1)
+      cmd->sync.xfer_dst.write_only = true;
    hk_xfer_updatebuffer(commandBuffer, dstBuffer, dstOffset, dstRange, pData);
    hk_sync_xfer_end(cmd);
    if (qcap.active) {

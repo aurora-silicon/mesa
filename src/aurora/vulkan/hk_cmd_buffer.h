@@ -5386,6 +5386,22 @@ struct hk_cs {
    const struct hk_api_shader *pass_merge_buf_memo_vs;
    const struct hk_api_shader *pass_merge_buf_memo_fs;
 
+   /* Memoization for hk_sync_stream::vtx_buf_reads / all_buf_reads. */
+   bool sync_buf_memo_valid;
+   bool sync_buf_memo_indexed;
+   uint16_t sync_buf_memo_dynbuf_valid_mask;
+   uint64_t sync_buf_memo_desc_gen;
+   uint64_t sync_buf_memo_non_dynbuf_gen;
+   uint64_t sync_buf_memo_vtx_dynbuf_mask;
+   uint64_t sync_buf_memo_all_dynbuf_mask;
+   uint64_t sync_buf_memo_vb_gen;
+   uint64_t sync_buf_memo_ib_addr;
+   uint64_t sync_buf_memo_ib_range;
+   const struct hk_api_shader *sync_buf_memo_vs;
+   const struct hk_api_shader *sync_buf_memo_tcs;
+   const struct hk_api_shader *sync_buf_memo_tes;
+   const struct hk_api_shader *sync_buf_memo_fs;
+
    /* ---- Section 3: guarded tail payloads, never bulk-zeroed on create ---- */
    /* Fields of the M5 HAL300 graphics core this stream last emitted, and the
     * records they packed to. Guarded by m5_ppp_emitted_valid above. */
@@ -7586,6 +7602,9 @@ struct hk_cmd_buffer {
       /* Suppress consumption of pending resets while recording another reset. */
       bool query_reset_recording;
       bool imm_write_recording;
+      /* Draining previously recorded cs->imm_writes in hk_dispatch_imm_writes()
+       * so pinned stream acquisition does not poison pure_buf_xfer tracking. */
+      bool imm_write_draining;
       /* Adding to the pre-graphics stream's pending robust-index repairs. */
       bool robust_index_recording;
       /* Active while recording a draw or indirect helper whose pre-graphics
@@ -9662,10 +9681,13 @@ hk_sync_xfer_begin(struct hk_cmd_buffer *cmd)
 {
    /* An outermost transfer without a known destination may write anything
     * (hk_sync_note_xfer_write()). */
-   if (cmd->sync.xfer_depth++ == 0)
+   if (cmd->sync.xfer_depth++ == 0) {
       cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){ .img_bloom = UINT64_MAX };
-   else
+   } else {
       cmd->sync.xfer_dst.img_bloom = UINT64_MAX;
+      cmd->sync.xfer_dst.buf_only = false;
+      cmd->sync.xfer_dst.write_only = false;
+   }
 }
 
 static inline void
@@ -9699,6 +9721,8 @@ hk_sync_xfer_begin_dst_bloom(struct hk_cmd_buffer *cmd, uint64_t lo,
       }
       dst->img_bloom = dst->img_bloom_known ? (dst->img_bloom | img_bloom)
                                             : UINT64_MAX;
+      dst->buf_only = false;
+      dst->write_only = false;
    }
 }
 
@@ -11102,12 +11126,34 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
     * xfer_img_bloom on every chip so TRANSFER image barriers never drop
     * matching M5/AGX3 CDM transfers. */
    if (compute && unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass) {
+      const struct hk_sync_xfer_dst *dst = &cmd->sync.xfer_dst;
       (*ptr)->sync.xfer_img_bloom |=
-         cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
-                                            : UINT64_MAX;
+         dst->img_bloom_known ? dst->img_bloom : UINT64_MAX;
       hk_cs_note_xfer_write_flags(cmd, *ptr);
+      if (ptr == &cmd->current_cs.cs && dst->buf_only && dst->valid &&
+          dst->lo < dst->hi && dst->img_bloom_known && dst->img_bloom == 0 &&
+          !(*ptr)->sync.xfer_buf_write_unsafe) {
+         const bool first = (*ptr)->sync.xfer_buf_write_count == 0;
+         if (!hk_sync_va_ranges_add_exact((*ptr)->sync.xfer_buf_writes,
+                                          &(*ptr)->sync.xfer_buf_write_count,
+                                          HK_SYNC_XFER_BUF_WRITES, dst->lo,
+                                          dst->hi)) {
+            (*ptr)->sync.xfer_buf_write_unsafe = true;
+            (*ptr)->sync.xfer_buf_write_only = false;
+         } else {
+            (*ptr)->sync.xfer_buf_write_only =
+               first ? dst->write_only
+                     : ((*ptr)->sync.xfer_buf_write_only && dst->write_only);
+         }
+      } else {
+         (*ptr)->sync.xfer_buf_write_unsafe = true;
+         (*ptr)->sync.xfer_buf_write_only = false;
+      }
       if (agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
          hk_sync_note_xfer_write(cmd, *ptr);
+   } else if (compute && !cmd->state.imm_write_draining) {
+      (*ptr)->sync.xfer_buf_write_unsafe = true;
+      (*ptr)->sync.xfer_buf_write_only = false;
    }
    return *ptr;
 }
