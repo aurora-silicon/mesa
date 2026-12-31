@@ -365,9 +365,11 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const bool gpu_only = hk_cmd_slab_is_gpu_only(class);
    const uint64_t max_size =
-      class == HK_CMD_SLAB_IOTO_GPU
+      (dev->dev.is_d3dkmt && class == HK_CMD_SLAB_IOTO_GPU)
          ? HK_CMD_IOTO_GPU_SLAB_MAX_SIZE
-         : (gpu_only ? HK_CMD_GPU_SLAB_MAX_SIZE : HK_CMD_BO_SIZE);
+         : (gpu_only ? (dev->dev.is_d3dkmt ? HK_CMD_GPU_SLAB_MAX_SIZE
+                                           : HK_CMD_SLAB_MAX_SIZE)
+                     : HK_CMD_BO_SIZE);
    if (!size || size > max_size || !alignment || !ptr || !allocation)
       return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
@@ -393,9 +395,10 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
 
    if (!owner) {
       const uint64_t slab_max =
-         class == HK_CMD_SLAB_IOTO_GPU
+         (dev->dev.is_d3dkmt && class == HK_CMD_SLAB_IOTO_GPU)
             ? HK_CMD_IOTO_GPU_SLAB_MAX_SIZE
-            : (gpu_only ? HK_CMD_GPU_SLAB_MAX_SIZE : HK_CMD_SLAB_MAX_SIZE);
+            : ((dev->dev.is_d3dkmt && gpu_only) ? HK_CMD_GPU_SLAB_MAX_SIZE
+                                                : HK_CMD_SLAB_MAX_SIZE);
       if (size > slab_max) {
          simple_mtx_unlock(&dev->vdm.lock);
          return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -717,33 +720,25 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
     * do not destroy/UNMAP and recreate/MAP slabs every frame (which forces
     * synchronous D3DKMTUpdateGpuVirtualAddress + va_fence waits on WDDM). */
    if (!--slab->spans) {
-      const bool gpu_only = hk_cmd_slab_is_gpu_only(slab->class);
 #ifdef _WIN32
-      /* Scale idle slab retention with unified RAM so 8 GiB Macs stay bounded
-       * while 16-24 GiB Macs keep 2x 128 MiB IOTO slabs (256 MiB) and >= 32 GiB
-       * Macs (> 24 GiB usable after firmware carveout) keep 3x 128 MiB slabs
-       * (384 MiB) resident across frames in flight without per-frame destroy/
-       * UNMAP + recreate/MAP thrash. */
+      const bool gpu_only = hk_cmd_slab_is_gpu_only(slab->class);
+      /* Scale idle slab retention with unified RAM so <= 20 GiB Macs (8/16/18 GiB
+       * systems, e.g. 16.87 GiB OS-visible on 18 GB J514s) keep Dec 26's bounded
+       * 128 MiB / 8 MiB cap and never spill Local Seg 2 into Aperture shadows,
+       * while 24 GiB Macs keep 256 MiB / 16 MiB and >= 32 GiB Macs (> 24 GiB
+       * usable after firmware carveout) keep 384 MiB / 32 MiB. */
       uint64_t idle_budget;
       if (dev->dev.total_ram_B > 0 &&
-          dev->dev.total_ram_B <= 8ull * 1024ull * 1024ull * 1024ull) {
+          dev->dev.total_ram_B <= 20ull * 1024ull * 1024ull * 1024ull) {
          idle_budget = gpu_only ? (128ull * 1024ull * 1024ull)
                                 : (8ull * 1024ull * 1024ull);
-      } else if (dev->dev.total_ram_B > 0 &&
-                 dev->dev.total_ram_B <= 16ull * 1024ull * 1024ull * 1024ull) {
-         idle_budget = gpu_only ? (256ull * 1024ull * 1024ull)
-                                : (16ull * 1024ull * 1024ull);
       } else if (dev->dev.total_ram_B > 24ull * 1024ull * 1024ull * 1024ull) {
          idle_budget = gpu_only ? (384ull * 1024ull * 1024ull)
                                 : (32ull * 1024ull * 1024ull);
       } else {
          idle_budget = gpu_only ? (256ull * 1024ull * 1024ull)
-                                : (32ull * 1024ull * 1024ull);
+                                : (16ull * 1024ull * 1024ull);
       }
-#else
-      const uint64_t idle_budget =
-         gpu_only ? (256ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull);
-#endif
       uint64_t idle_bytes = 0;
       unsigned idle_count = 0;
       list_for_each_entry(struct hk_vdm_slab, it,
@@ -760,6 +755,18 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
          list_del(&slab->link);
          list_addtail(&slab->link, &dev->vdm.slabs[slab->class]);
       }
+#else
+      /* An idle slab is kept only if it is the sole one with room, so that a
+       * recording that frees its last span and starts again does not rebuild
+       * it, and a burst of one-shot recordings gives its memory back. */
+      if (!list_is_singular(&dev->vdm.slabs[slab->class])) {
+         list_del(&slab->link);
+         to_destroy = slab;
+      } else {
+         list_del(&slab->link);
+         list_addtail(&slab->link, &dev->vdm.slabs[slab->class]);
+      }
+#endif
    }
    simple_mtx_unlock(&dev->vdm.lock);
    if (to_destroy)

@@ -1535,8 +1535,11 @@ aurora_d3d12_shader_cache_init(struct aurora_d3d12_device *dev)
    _mesa_blake3_final(&id_ctx, id);
    char id_hex[BLAKE3_HEX_LEN];
    _mesa_blake3_format(id_hex, id);
-   dev->dxil_disk_cache = disk_cache_create_with_default_size(
-      "AuroraD3D12_DXIL", id_hex, dev->dxil_caps_hash, UINT64_C(1) << 30);
+   /* Isolate DXIL->SPIR-V disk cache in its own directory so its 1 GiB cap
+    * never shares shard files with or evicts Honeykrisp's 4 GiB AuroraShaderCache. */
+   dev->dxil_disk_cache = disk_cache_create_custom(
+      "AuroraD3D12_DXIL", id_hex, dev->dxil_caps_hash,
+      "AuroraD3D12DxilCache", 1u << 30);
 #endif
 }
 
@@ -1589,8 +1592,29 @@ shader_cache_lookup(struct aurora_d3d12_device *dev, const uint8_t key[32])
    if (!dev || !dev->shader_cache_ht)
       return NULL;
    struct aurora_d3d12_cached_stage *found = NULL;
-   AcquireSRWLockExclusive(&dev->shader_cache_lock);
+   /* Fast shared-lock lookup when cache is below half capacity or entry is
+    * already LRU head, allowing parallel PSO compile threads to hit without
+    * serializing on exclusive lock for LRU pointer churn. */
+   AcquireSRWLockShared(&dev->shader_cache_lock);
    struct hash_entry *he = _mesa_hash_table_search(dev->shader_cache_ht, key);
+   if (he) {
+      found = (struct aurora_d3d12_cached_stage *)he->data;
+      if (dev->shader_cache_lru_head == found ||
+          (dev->shader_cache_bytes < (AURORA_SHADER_CACHE_MAX_BYTES >> 1) &&
+           dev->shader_cache_entries < (AURORA_SHADER_CACHE_MAX_ENTRIES >> 1))) {
+         cached_stage_ref(found);
+         ReleaseSRWLockShared(&dev->shader_cache_lock);
+         return found;
+      }
+      found = NULL;
+   } else {
+      ReleaseSRWLockShared(&dev->shader_cache_lock);
+      return NULL;
+   }
+   ReleaseSRWLockShared(&dev->shader_cache_lock);
+
+   AcquireSRWLockExclusive(&dev->shader_cache_lock);
+   he = _mesa_hash_table_search(dev->shader_cache_ht, key);
    if (he) {
       found = (struct aurora_d3d12_cached_stage *)he->data;
       cached_stage_ref(found);
@@ -4024,6 +4048,13 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
                      if (dev->vkt->CreatePipelineCache(dev->vk_device, &ci,
                                                        NULL, &pso_pc) == VK_SUCCESS &&
                          pso_pc) {
+                        if (InterlockedCompareExchange(
+                               &dev->implicit_cache_disabled, 0, 0) != 0) {
+                           struct vk_pipeline_cache *vk_pc =
+                              vk_pipeline_cache_from_handle(pso_pc);
+                           if (vk_pc)
+                              vk_pc->skip_disk_cache = true;
+                        }
                         AcquireSRWLockShared(&dev->pipeline_cache_lock);
                         if (dev->pipeline_cache) {
                            dev->vkt->MergePipelineCaches(dev->vk_device,
@@ -4040,18 +4071,26 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
          }
       }
 
-      /* On a CachedPSO / runtime cache miss, create a compact per-PSO
-       * VkPipelineCache so StoreValueCb exports ONLY this PSO's objects
-       * (O(1) size, never serializing the whole device pipeline_cache). */
+      /* Do NOT allocate an empty per-PSO VkPipelineCache on a normal miss:
+       * passing an empty pso_pc to CreateGraphicsPipelines/CreateComputePipelines
+       * bypasses in-RAM dev->pipeline_cache for shared VS/PS stages across PSOs
+       * and forces redundant GetPipelineCacheData + MergePipelineCaches +
+       * 3rd disk-cache writes while Honeykrisp's own dev->pipeline_cache and
+       * 4 GiB vk.disk_cache + dxil_disk_cache already persist across launches.
+       * When the app disables the implicit disk caches via
+       * ImplicitShaderCacheControl, however, keep the private per-PSO cache on
+       * a miss so pfnShaderCacheStoreValueCb still persists compiled blobs. */
       if (!rt_cache_hit && rt_cache_store_allowed &&
-          dev->shader_cache_cbs.pfnShaderCacheStoreValueCb) {
+          InterlockedCompareExchange(&dev->implicit_cache_disabled, 0, 0) != 0 &&
+          dev->shader_cache_cbs.pfnShaderCacheStoreValueCb != NULL) {
          VkPipelineCacheCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
          };
-         if (dev->vkt->CreatePipelineCache(dev->vk_device, &ci, NULL, &pso_pc) == VK_SUCCESS &&
-             pso_pc &&
-             InterlockedCompareExchange(&dev->implicit_cache_disabled, 0, 0) != 0) {
-            struct vk_pipeline_cache *vk_pc = vk_pipeline_cache_from_handle(pso_pc);
+         if (dev->vkt->CreatePipelineCache(dev->vk_device, &ci, NULL, &pso_pc) ==
+                VK_SUCCESS &&
+             pso_pc) {
+            struct vk_pipeline_cache *vk_pc =
+               vk_pipeline_cache_from_handle(pso_pc);
             if (vk_pc)
                vk_pc->skip_disk_cache = true;
          }
@@ -4207,22 +4246,10 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
          goto out;
       }
 
-      /* Pre-warm the primary DSV format at CreatePipelineState time when a
-       * depth/stencil-enabled PSO omitted DSVFormat (DXGI_FORMAT_UNKNOWN),
-       * avoiding a draw-time pipeline compile hitch on first draw while still
-       * preserving exact lazy fallback for other DSV formats (e.g. D16). */
-      if (pso->needs_dynamic_dsv_variant && pso->ds) {
-         VkFormat common_ds = pso->ds->desc.StencilEnable
-                                 ? VK_FORMAT_D32_SFLOAT_S8_UINT
-                                 : VK_FORMAT_D32_SFLOAT;
-         VkPipeline prewarm = compile_graphics_vk_pipeline(
-            dev, pso, common_ds, pso->view_mask, -1, pso_pc);
-         if (prewarm) {
-            if (!pso_store_dsv_variant_locked(pso, common_ds, pso->view_mask,
-                                              -1, prewarm))
-               dev->vkt->DestroyPipeline(dev->vk_device, prewarm, NULL);
-         }
-      }
+      /* Defer DSV-format variant compilation for DXGI_FORMAT_UNKNOWN depth/
+       * stencil PSOs to first draw instead of compiling a speculative second
+       * pipeline synchronously inside CreatePipelineState(), avoiding doubled
+       * PSO compile time and memory pressure during bulk map-load storms. */
    }
 
 out_store_cache:

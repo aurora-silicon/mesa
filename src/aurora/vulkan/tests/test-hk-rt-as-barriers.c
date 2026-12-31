@@ -49,6 +49,7 @@ __wrap_agx_bo_create(struct agx_device *d, size_t size, unsigned align,
 {
    struct agx_bo *bo = calloc(1, sizeof(*bo));
    assert(bo);
+   bo->dev = d;
    bo->size = size;
    bo->flags = flags;
    bo->_map = calloc(1, size);

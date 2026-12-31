@@ -412,25 +412,28 @@ agx_d3dkmt_translate_binds(const struct agx_d3dkmt_bind *binds, uint32_t count,
 }
 
 int
-agx_d3dkmt_bind_policy(uint64_t shader_base,
+agx_d3dkmt_bind_policy(uint64_t shader_base, uint64_t usc_size,
                        const struct agx_d3dkmt_policy *runtime,
                        struct agx_d3dkmt_policy *out)
 {
    if (runtime == NULL || out == NULL ||
        shader_base < AGX_D3DKMT_USC_MIN_BASE ||
        (shader_base & (AGX_D3DKMT_USC_ALIGNMENT - 1)) != 0 ||
-       shader_base > UINT64_MAX - AGX_D3DKMT_USC_SIZE ||
+       usc_size == 0 || usc_size > AGX_D3DKMT_USC_SIZE ||
+       (usc_size & (AGX_D3DKMT_RESERVATION_GRANULARITY - 1)) != 0 ||
+       shader_base > UINT64_MAX - usc_size ||
        !agxw_va_layout_range_is_user(&runtime->layout, shader_base,
-                                     AGX_D3DKMT_USC_SIZE) ||
+                                     usc_size) ||
        runtime->usc_base != shader_base ||
-       runtime->usc_size != AGX_D3DKMT_USC_SIZE)
+       runtime->usc_size != usc_size)
       return AGX_D3DKMT_ERR_INVAL;
 
    *out = *runtime;
-   /* Deliberately source the executable bounds from the independently stored
-    * agx_device field, even after proving the winsys copy agrees. */
+   /* Deliberately source the executable bounds from the caller's
+    * independently derived agx_device parameters, even after proving the
+    * winsys copy agrees. */
    out->usc_base = shader_base;
-   out->usc_size = AGX_D3DKMT_USC_SIZE;
+   out->usc_size = usc_size;
    return AGX_D3DKMT_OK;
 }
 

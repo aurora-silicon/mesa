@@ -448,7 +448,9 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
       const size_t bo_size = align64(size, AIL_PAGESIZE);
       struct agx_bo *bo = agx_bo_create(
          &dev->dev, bo_size, HK_MIN_UBO_ALIGNMENT,
-         AGX_BO_READONLY | AGX_BO_WRITEBACK, "Embedded immutable samplers");
+         AGX_BO_READONLY | AGX_BO_WRITEBACK |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Embedded immutable samplers");
       if (!bo)
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       void *map = agx_bo_map(bo);

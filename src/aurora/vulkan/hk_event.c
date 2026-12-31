@@ -891,6 +891,16 @@ hk_event_count_reset(struct hk_cmd_buffer *cmd, const struct hk_event *event,
 }
 
 static void
+hk_event_queue_write(struct hk_cmd_buffer *cmd, const struct agx_bo *bo,
+                     uint64_t address, uint32_t value)
+{
+   hk_primary_private_begin(
+      cmd, hk_primary_private_proof(bo, address, sizeof(value)));
+   hk_queue_write(cmd, address, value, false);
+   hk_primary_private_end(cmd);
+}
+
+static void
 hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
                uint16_t src_kinds, bool set)
 {
@@ -952,18 +962,19 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
              * observes a cleared lower word while upper timestamp bits remain. */
             struct hk_cs *noted = NULL;
             if (!set) {
-               hk_queue_write_bo(cmd, event->bo, event->addr + sizeof(uint32_t), 0, false);
+               hk_event_queue_write(cmd, event->bo,
+                                    event->addr + sizeof(uint32_t), 0);
                noted = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
                hk_event_note_stream(cmd, noted, src_kinds, event);
                hk_event_cs_behind(cmd, noted);
             }
-            hk_queue_write_bo(cmd, event->bo, event->addr, value, false);
+            hk_event_queue_write(cmd, event->bo, event->addr, value);
             dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
             if (dst != noted)
                hk_event_note_stream(cmd, dst, src_kinds, event);
          }
       } else {
-         hk_queue_write_bo(cmd, event->bo, event->addr, value, false);
+         hk_event_queue_write(cmd, event->bo, event->addr, value);
          dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
          hk_event_note_stream(cmd, dst, src_kinds, event);
       }

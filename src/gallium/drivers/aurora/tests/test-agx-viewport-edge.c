@@ -79,11 +79,16 @@ hal300_scissor(struct agx_batch *batch, const uint8_t *start, struct rect *rect)
    for (; cur + AGX_VDM_STATE_UPDATE_LENGTH <= end; cur += 4) {
       uint32_t word;
       memcpy(&word, cur, sizeof(word));
-      if (word == AGX_VDM_STATE_UPDATE_HEADER)
+      if (word == AGX_VDM_STATE_UPDATE_HEADER) {
+         cur += AGX_VDM_STATE_UPDATE_LENGTH;
          break;
+      }
    }
-   for (cur += AGX_VDM_STATE_UPDATE_LENGTH;
-        cur + AGX_VDM_PPP_STATE_CORE_LENGTH <= end;
+   /* The viewport/scissor-only fast path emits the PPP state-core records
+    * directly without a preceding VDM state-update header. */
+   if (cur + AGX_VDM_STATE_UPDATE_LENGTH > end)
+      cur = start;
+   for (; cur + AGX_VDM_PPP_STATE_CORE_LENGTH <= end;
         cur += AGX_VDM_PPP_STATE_CORE_LENGTH) {
       uint64_t address;
       uint32_t words;
@@ -128,7 +133,10 @@ draw(enum mesa_prim mode, struct rect *rect)
 
    if (agx_chip_hal300_path(chip))
       return hal300_scissor(batch, start, rect);
-   if (batch->scissor.size == scissors)
+   /* HAL200 deduplicates consecutive identical scissor records against the
+    * trailing entry and binds that trailing index for the draw. */
+   if (batch->scissor.size == scissors &&
+       (!agx_chip_native_agx3(chip) || batch->scissor.size < AGX_SCISSOR_LENGTH))
       return false;
 
    agx_unpack(stderr,

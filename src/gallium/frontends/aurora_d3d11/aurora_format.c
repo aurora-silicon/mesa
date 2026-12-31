@@ -729,6 +729,9 @@ aurora_CheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format,
    }
 
    UINT caps = compute_format_support(dev->screen, Format);
+   if ((Format == DXGI_FORMAT_NV12 || Format == DXGI_FORMAT_P010) &&
+       aurora_video_plane_offered(dev))
+      caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
    if (idx < ARRAY_SIZE(dev->fmt_caps_cache)) {
       dev->fmt_caps_cache[idx] = caps;
       InterlockedExchange(&dev->fmt_caps_valid[idx], 1);
