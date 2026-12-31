@@ -1404,8 +1404,8 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    /* Wire DXGI 1.0..1.5 callbacks + capture pfnPresentCb / pfnPresentMpoCb. */
    aurora_install_dxgi_funcs(dev, pArgs);
 
-   /* Pre-open \\.\AppleAvd while still pre-sandbox (e.g. Chromium/Edge GPU
-    * process creates its D3D11 device before lowering its LPAC token). */
+   /* A browser's GPU process can't open the decoder any more once it has given
+    * up the rights it started with. */
    aurora_video_preopen_avd();
 
    aurora_log("CreateDevice: SUCCESS native Gallium Asahi screen=%p pctx=%p (no DXVK/Vulkan)",
