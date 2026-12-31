@@ -24064,43 +24064,45 @@ test_pure_buf_xfer_and_vdm_narrowing(void)
       struct hk_cmd_buffer *cb0 = timestamp_cmd(AGX_CHIP_G17S, true);
       struct hk_device *dev = hk_cmd_buffer_device(cb0);
       add(cb0, true); /* CDM 1 */
-      const VkMemoryBarrier2 mb_comp_to_vert = {
+      const VkMemoryBarrier2 mb_comp_to_frag = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
          .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
          .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
          .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
       };
-      const VkDependencyInfo dep_comp_to_vert = {
+      const VkDependencyInfo dep_comp_to_frag = {
          .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
          .memoryBarrierCount = 1,
-         .pMemoryBarriers = &mb_comp_to_vert,
+         .pMemoryBarriers = &mb_comp_to_frag,
       };
-      hk_sync_pipeline_barrier_info(cb0, &dep_comp_to_vert, true);
+      hk_sync_pipeline_barrier_info(cb0, &dep_comp_to_frag, true);
       struct hk_cs *v = add_tracked_vdm(cb0, 0x2000, 0x2100, 0x2000, 0x2100);
       hk_sync_vertex_vb(cb0, v);
       T("Leg A uncovered-cdm setup resolves", submit(q, cb0));
 
-      /* XFER waits ONLY on COLOR_ATTACHMENT_OUTPUT (VDM 1), NOT COMPUTE (CDM 1):
+      /* XFER waits on VERTEX_SHADER (VDM 1) without chaining FRAGMENT_SHADER's
+       * CDM 1 wait (compute_ta_barriers=false keeps full[VDM]=1, full[CDM]=0):
        * att->cdm_wait (1) > cdm_covered (0) must preserve VDM 1 wait! */
-      const VkMemoryBarrier2 mb_color_to_xfer = {
+      const VkMemoryBarrier2 mb_vert_to_xfer = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
          .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
          .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
       };
-      const VkDependencyInfo dep_color_to_xfer = {
+      const VkDependencyInfo dep_vert_to_xfer = {
          .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
          .memoryBarrierCount = 1,
-         .pMemoryBarriers = &mb_color_to_xfer,
+         .pMemoryBarriers = &mb_vert_to_xfer,
       };
       struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17S, true);
       cb1->vk.base.device = &dev->vk;
-      hk_sync_pipeline_barrier_info(cb1, &dep_color_to_xfer, true);
+      hk_sync_pipeline_barrier_info(cb1, &dep_vert_to_xfer, true);
       struct hk_cs *x = add_pure_buf_xfer_cdm(cb1, 0x5000, 0x5080, true);
       T("Leg A negative: uncovered att->cdm_wait preserves transitive CDM->VDM->XFER wait",
-        submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_VDM] == 1);
+        submit(q, cb1) && x->sync.resolved.prior[HK_SYNC_CDM] == 0 &&
+        x->sync.resolved.prior[HK_SYNC_VDM] == 1);
    }
 
    /* 7. End-to-end NFS Heat s=93434 -> s=93435 multi-CB pattern:
