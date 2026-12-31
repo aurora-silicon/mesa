@@ -1472,6 +1472,72 @@ TEST_F(HoistLoads, Agx3cVertexTrialRequiresCleanOccupancyLift)
    }
 }
 
+TEST_F(HoistLoads, Agx3cVertexHighGprCliffTargetAndAcceptance)
+{
+   agx_shader_info base = {};
+   base.stats.instrs = base.stats.native = 200;
+   base.device_loads = 12;
+   base.loop_device_loads = 4;
+   base.stats.texture_operations = 2;
+   base.stats.carriers = 3;
+   base.loop_carriers = 1;
+   base.stats.cf_drains = 2;
+   base.stats.loop_cf_drains = 1;
+
+   base.nr_gprs = 208;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 184u);
+   base.nr_gprs = 232;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 208u);
+   base.nr_gprs = 248;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 232u);
+   base.nr_gprs = 252;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 232u);
+
+   base.nr_gprs = 208;
+   agx_shader_info win = base;
+   win.nr_gprs = 184;
+   win.stats.instrs = win.stats.native = 206;
+   EXPECT_TRUE(agx3c_vertex_remat_better(&base, &win));
+   EXPECT_FALSE(agx3c_vertex_remat_better(&base, &base));
+
+   /* Spilling or scratch baselines are rejected even above 184 halves. */
+   for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
+           [](agx_shader_info &i) { i.stats.spills++; },
+           [](agx_shader_info &i) { i.stats.fills++; },
+           [](agx_shader_info &i) { i.ra_spill_ops++; },
+           [](agx_shader_info &i) { i.ra_spill_bytes++; },
+           [](agx_shader_info &i) { i.scratch_size = 16; },
+        }) {
+      agx_shader_info dirty = base;
+      change(dirty);
+      EXPECT_EQ(agx3c_vertex_remat_target(&dirty), 0u);
+      dirty.nr_gprs = win.nr_gprs;
+      EXPECT_FALSE(agx3c_vertex_remat_better(&base, &dirty));
+   }
+
+   /* Any regression in spills, loads, texture ops, drains, carriers, or code
+    * size rejects the high-GPR trial. */
+   for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
+           [](agx_shader_info &i) { i.stats.spills++; },
+           [](agx_shader_info &i) { i.scratch_size = 16; },
+           [](agx_shader_info &i) { i.device_loads++; },
+           [](agx_shader_info &i) { i.loop_device_loads++; },
+           [](agx_shader_info &i) { i.shared_loads++; },
+           [](agx_shader_info &i) { i.stats.texture_operations++; },
+           [](agx_shader_info &i) { i.stats.carriers++; },
+           [](agx_shader_info &i) { i.loop_carriers++; },
+           [](agx_shader_info &i) { i.stats.cf_drains++; },
+           [](agx_shader_info &i) { i.stats.loop_cf_drains++; },
+           [](agx_shader_info &i) { i.stats.staging_copies++; },
+           [](agx_shader_info &i) { i.stats.instrs++; },
+           [](agx_shader_info &i) { i.stats.native++; },
+        }) {
+      agx_shader_info trial = win;
+      change(trial);
+      EXPECT_FALSE(agx3c_vertex_remat_better(&base, &trial));
+   }
+}
+
 TEST_F(HoistLoads, Agx3cVertexTrialPreservesEveryOutstandingLoad)
 {
    agx_vs_event events[] = {
