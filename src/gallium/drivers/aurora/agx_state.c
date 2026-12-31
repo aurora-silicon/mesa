@@ -25527,10 +25527,15 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          };
       }
 
+      const bool may_overlap = agx_batch_overlap_dispatch(
+         batch, stage == MESA_SHADER_COMPUTE && agx_batch_is_compute(batch) &&
+                   grid.mode == AGX_CDM_MODE_DIRECT &&
+                   !ctx->compute_blitter.active);
       if (!agx_g17p_append_compute(batch, cs, &cs->b.info, cs->b.binary, cs->bo,
                                    linked, grid, wg, ranges, range_count,
                                    variable_shared_mem))
          agx_rejected_unless_oom(batch, "compute Ioto dispatch");
+      batch->cdm_overlap_end = may_overlap ? batch->cdm.current : NULL;
       return;
    }
 
