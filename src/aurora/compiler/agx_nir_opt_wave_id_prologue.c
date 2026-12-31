@@ -24,8 +24,12 @@
  *       base = atomicAdd(counter, gl_SubgroupSize);
  *    base = subgroupBroadcastFirst(base);
  *
- * Any order of the atomics is a valid one, so each subgroup may just as well
- * get the base it would get if they ran in order of subgroup_id:
+ * With exactly one subgroup the old value is always zero. For multiple
+ * subgroups, the ticket order can be constrained by causally related accesses
+ * to other memory, even when nothing else touches the counter. Never replace
+ * that dynamic order with subgroup_id.
+ *
+ * For the single subgroup use:
  *
  *    uint base = gl_SubgroupID * gl_SubgroupSize;
  *
@@ -245,14 +249,15 @@ match_init(struct wave_id *w, nir_function_impl *impl)
              (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
             return false;
 
-         /* At least one invocation has to get there. */
+         /* Exactly one invocation must initialize the non-atomic word. */
          const uint32_t *cond;
-         bool is_then, executed = false;
+         bool is_then;
+         unsigned executed = 0;
          if (!get_execution(w->eval, block, &cond, &is_then))
             return false;
          for (unsigned i = 0; i < invocations; ++i)
-            executed |= is_executed(cond, is_then, i);
-         if (!executed)
+            executed += is_executed(cond, is_then, i);
+         if (executed != 1)
             return false;
 
          w->init = intr;
@@ -409,6 +414,11 @@ agx_nir_opt_wave_id_prologue(nir_shader *shader)
             w.eval = agx_workgroup_eval_create(shader);
             if (!w.eval)
                return false;
+
+            /* Do not invent a multi-subgroup ticket ordering. */
+            if (agx_workgroup_eval_invocations(w.eval) != AGX_WG_LANES)
+               goto out;
+
             util_dynarray_init(&w.reads, w.eval);
          }
 

@@ -12,8 +12,8 @@ extern "C" {
 }
 
 /* agx_nir_opt_wave_id_prologue() replaces a shared counter that numbers the
- * subgroups of a workgroup by subgroup_id. The default shader below is
- * accepted, and every refusal changes one thing about it.
+ * a single subgroup by subgroup_id. The default shader below is accepted,
+ * and every refusal changes one thing about it.
  */
 
 namespace {
@@ -47,7 +47,7 @@ enum read_form {
 };
 
 struct prologue {
-   unsigned wg[3] = {256, 1, 1};
+   unsigned wg[3] = {32, 1, 1};
    bool wg_variable = false, internal = false, quads = false;
    unsigned subgroup_size = 32;
 
@@ -354,7 +354,7 @@ class WaveIdPrologue : public testing::Test {
 TEST_F(WaveIdPrologue, If)
 {
    /* The counter's barrier goes, the scratch's stays. */
-   expect_opt(prologue(), 1, 256);
+   expect_opt(prologue(), 1, 128);
    EXPECT_EQ(count(nir_intrinsic_store_shared), 1u);
    EXPECT_EQ(count(nir_intrinsic_load_shared), 1u);
 }
@@ -373,14 +373,14 @@ TEST_F(WaveIdPrologue, Select)
 {
    prologue p;
    p.atomic = ATOMIC_SELECT;
-   expect_opt(p, 1, 256);
+   expect_opt(p, 1, 128);
 }
 
 TEST_F(WaveIdPrologue, ReadFirst)
 {
    prologue p;
    p.read = READ_FIRST;
-   expect_opt(p, 1, 256);
+   expect_opt(p, 1, 128);
 }
 
 TEST_F(WaveIdPrologue, OtherLane)
@@ -388,35 +388,49 @@ TEST_F(WaveIdPrologue, OtherLane)
    prologue p;
    p.lane = p.read_lane = 7;
    p.read = READ_LANE;
-   expect_opt(p, 1, 256);
+   expect_opt(p, 1, 128);
 }
 
 TEST_F(WaveIdPrologue, SeveralReads)
 {
    prologue p;
    p.num_reads = 3;
-   expect_opt(p, 1, 256);
+   expect_opt(p, 1, 128);
 }
 
 TEST_F(WaveIdPrologue, InitGuards)
 {
-   const enum init_guard guards[] = {INIT_ALWAYS, INIT_FIRST_LANES, INIT_ELSE};
+   const enum init_guard guards[] = {INIT_FIRST_LANES, INIT_ELSE};
    for (enum init_guard guard : guards) {
       SCOPED_TRACE(guard);
       prologue p;
       p.init_guard = guard;
-      expect_opt(p, 1, 256);
+      expect_opt(p, 1, 128);
       ralloc_free(b.shader);
       b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
                                          "wave id");
    }
 }
 
+TEST_F(WaveIdPrologue, RefuseRacingInitializers)
+{
+   prologue p;
+   p.init_guard = INIT_ALWAYS;
+   expect_refused(p);
+}
+
+TEST_F(WaveIdPrologue, RefuseMultipleSubgroups)
+{
+   prologue p;
+   p.wg[0] = 64;
+   expect_refused(p);
+}
+
 TEST_F(WaveIdPrologue, CounterInBase)
 {
    prologue p;
    p.counter_base = 500;
-   expect_opt(p, 1, 256);
+   expect_opt(p, 1, 128);
 }
 
 TEST_F(WaveIdPrologue, OneSubgroup)
@@ -427,15 +441,12 @@ TEST_F(WaveIdPrologue, OneSubgroup)
    expect_opt(p, 1, 128);
 }
 
-/* The whole wide lane index addresses the scratch. Only with subgroup_id in
- * place is there a bound that keeps it away from the counter.
- */
+/* The whole lane index addresses scratch; the single subgroup has a known base. */
 TEST_F(WaveIdPrologue, ScratchBoundedByInduction)
 {
    prologue p;
-   p.wg[0] = 128;
    p.scratch_mask = ~0u;
-   expect_opt(p, 1, 512);
+   expect_opt(p, 1, 128);
 }
 
 /* The counter is in front of the scratch, so the shared memory stays. */
@@ -445,7 +456,7 @@ TEST_F(WaveIdPrologue, CounterNotAtEnd)
    p.counter = 0;
    p.scratch_base = 16;
    p.shared_size = 272;
-   expect_opt(p, 1, 272);
+   expect_opt(p, 1, 144);
 }
 
 TEST_F(WaveIdPrologue, UnknownScratchIndex)
@@ -470,27 +481,28 @@ TEST_F(WaveIdPrologue, BarrierStays)
 {
    prologue p;
    p.scratch_before_barrier = true;
-   expect_opt(p, 2, 256);
+   expect_opt(p, 2, 128);
 }
 
 TEST_F(WaveIdPrologue, BarrierStaysForGlobalStore)
 {
    prologue p;
    p.global_store_before_barrier = true;
-   expect_opt(p, 2, 256);
+   expect_opt(p, 2, 128);
 }
 
 TEST_F(WaveIdPrologue, BarrierStaysForOtherModes)
 {
    prologue p;
    p.modes = (nir_variable_mode)(nir_var_mem_shared | nir_var_mem_global);
-   expect_opt(p, 2, 256);
+   expect_opt(p, 2, 128);
 }
 
 TEST_F(WaveIdPrologue, RefuseScratchHitsCounter)
 {
-   /* flat * 4 reaches 1020. */
+   /* flat * 4 reaches the counter at byte 124. */
    prologue p;
+   p.counter = 124;
    p.scratch_mask = ~0u;
    expect_refused(p);
 }
@@ -554,7 +566,8 @@ TEST_F(WaveIdPrologue, RefuseInternal)
 TEST_F(WaveIdPrologue, RefuseQuadDerivatives)
 {
    prologue p;
-   p.wg[0] = p.wg[1] = 16;
+   p.wg[0] = 8;
+   p.wg[1] = 4;
    p.quads = true;
    expect_refused(p);
 }
@@ -709,6 +722,70 @@ TEST_F(WaveIdPrologue, RefuseMissingBroadcast)
    expect_refused(p);
 }
 
+/* S1 publishes a disjoint flag after obtaining its ticket. S0 observes
+ * the flag before obtaining its ticket. The flag is also exported, so an
+ * execution in which S0 observes 1 must give S1 ticket 0 and S0 ticket 32.
+ * This spin-free litmus does not depend on subgroup forward progress.
+ */
+TEST_F(WaveIdPrologue, RefuseCrossSubgroupTicketOrdering)
+{
+   prologue p;
+   p.wg[0] = 64;
+   p.shared_size = 8;
+   p.counter = 4;
+   p.scratch_mask = 0;
+
+   shader_info *info = &b.shader->info;
+   info->workgroup_size[0] = 64;
+   info->workgroup_size[1] = info->workgroup_size[2] = 1;
+   info->min_subgroup_size = info->max_subgroup_size = 32;
+   info->shared_size = 8;
+   out = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *sg = nir_load_subgroup_id(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
+   store_shared(zero, zero);
+   store_shared(zero, nir_imm_int(&b, p.counter));
+   nir_pop_if(&b, NULL);
+   emit_barrier(p);
+
+   /* All S0 lanes sample the flag with an atomic; each sampled value is
+    * observable in its own output. Acquire/release are memory-only fences,
+    * never an execution barrier in divergent control flow.
+    */
+   nir_push_if(&b, nir_ieq_imm(&b, sg, 0));
+   nir_def *observed = nir_shared_atomic(
+      &b, 32, zero, zero, .atomic_op = nir_atomic_op_iadd);
+   nir_barrier(&b, .execution_scope = SCOPE_NONE,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQUIRE,
+               .memory_modes = nir_var_mem_shared);
+   nir_pop_if(&b, NULL);
+   observed = nir_if_phi(&b, observed, zero);
+
+   /* The same static lane-zero atomic and broadcast for both subgroups. */
+   base = emit_base(p);
+
+   nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, sg, 1), lane_is(0)));
+   nir_barrier(&b, .execution_scope = SCOPE_NONE,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_RELEASE,
+               .memory_modes = nir_var_mem_shared);
+   nir_shared_atomic(&b, 32, zero, nir_imm_int(&b, 1),
+                     .atomic_op = nir_atomic_op_iadd);
+   nir_pop_if(&b, NULL);
+
+   store_global(base, 0);
+   store_global(observed, 1);
+   nir_validate_shader(b.shader, "ordered ticket observations");
+   const unsigned atomics = count(nir_intrinsic_shared_atomic);
+   ASSERT_EQ(atomics, 3u);
+   EXPECT_FALSE(agx_nir_opt_wave_id_prologue(b.shader));
+   nir_validate_shader(b.shader, "must retain dynamic ticket");
+   EXPECT_EQ(count(nir_intrinsic_shared_atomic), atomics);
+}
+
 /* The broadcasts look different once a target has lowered them, which is what
  * the compiler runs the pass on.
  */
@@ -733,7 +810,7 @@ TEST_F(WaveIdPrologue, LoweredSubgroups)
             EXPECT_TRUE(agx_nir_opt_wave_id_prologue(b.shader));
             nir_validate_shader(b.shader, "wave id");
             EXPECT_EQ(count(nir_intrinsic_shared_atomic), 0u);
-            EXPECT_EQ(b.shader->info.shared_size, 256u);
+            EXPECT_EQ(b.shader->info.shared_size, 128u);
 
             ralloc_free(b.shader);
             b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
