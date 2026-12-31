@@ -802,6 +802,9 @@ struct hk_agx3_leaf_args {
 #define HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS  (1u << 1)
 /* The jobs are those of a structure of instances (agx3_as_margin.h). */
 #define HK_M5_LEAF_FLAG_TOP_LEVEL             (1u << 2)
+/* GEN1 IR triangle leaves include a trailing vk_ir_triangle_node_quad
+ * populated by pre-H-PLOC triangle pairing. */
+#define HK_AGX3_LEAF_FLAG_QUAD_IR             (1u << 3)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
@@ -973,6 +976,9 @@ TYPE(hk_agx3_plan_forest, 4);
 TYPE(hk_agx3_plan_state, 4);
 #endif
 
+#define HK_AGX3_PLAN_PAIRS_SIBLING 1u
+#define HK_AGX3_PLAN_PAIRS_QUAD_IR 2u
+
 struct hk_agx3_plan_args {
    VOID_REF intermediate_bvh;
    REF(vk_ir_header) header;
@@ -995,8 +1001,10 @@ struct hk_agx3_plan_args {
    uint64_t retained_offset;
    uint32_t build_flags;
    uint32_t keep_retained;
-   /* Nonzero to encode sibling triangle leaves that share an edge as one
-    * native record (see hk_agx3_shared_edge); triangle geometry only. */
+   /* Bitmask controlling triangle pairing (triangle geometry only):
+    * HK_AGX3_PLAN_PAIRS_SIBLING pairs binary siblings sharing an edge during
+    * planning; HK_AGX3_PLAN_PAIRS_QUAD_IR indicates IR triangle leaves carry
+    * a trailing vk_ir_triangle_node_quad from pre-H-PLOC pairing. */
    uint32_t pairs;
    /* Nonzero when all triangle geometries in the build share the same
     * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting the planner skip per-triangle

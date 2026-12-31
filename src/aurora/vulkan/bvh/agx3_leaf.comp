@@ -481,6 +481,24 @@ main()
             else
                arrange_pair(p, my_primitive, my_primitive1, b, edges,
                             DEREF(second).triangle_id);
+         } else if ((args.flags & HK_AGX3_LEAF_FLAG_QUAD_IR) != 0u) {
+            vk_ir_triangle_node_quad quad =
+               DEREF(vk_ir_triangle_node_get_quad_ref(src));
+            if (quad.triangle_id != VK_QUAD_TRIANGLE_ID_UNUSED) {
+               uint edges = quad.triangle_id >> 28;
+               uint ea = edges & 3u, eb = edges >> 2;
+               if (ea >= 3u || eb >= 3u) {
+                  my_bad |= HK_AGX3_LEAF_RANGE;
+               } else {
+                  vec3 a[3] = vec3[3](p[0], p[1], p[2]);
+                  p[0] = a[(ea + 2u) % 3u];
+                  p[1] = a[ea];
+                  p[2] = a[(ea + 1u) % 3u];
+                  p[3] = vec3(quad.coords[0], quad.coords[1], quad.coords[2]);
+                  my_primitive |= ((ea + 2u) % 3u) << 30;
+                  my_primitive1 = (quad.triangle_id & 0x0fffffffu) | (eb << 30);
+               }
+            }
          }
          for (uint v = 0; v < 4; ++v) {
             for (uint a = 0; a < 3; ++a)

@@ -112,6 +112,10 @@ static const uint32_t agx3_gen1_leaf_morton_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_morton.spv.h"
 };
 
+static const uint32_t agx3_pair_triangles_spv[] = {
+#include "bvh/hk_agx3_pair_triangles.spv.h"
+};
+
 static const uint32_t agx3_plan_spv[] = {
 #include "bvh/hk_agx3_gen1_plan.spv.h"
 };
@@ -1946,6 +1950,9 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                   .jobs = args->jobs, .status = items[i].node_status,
                   .job_count = args->node_bound, .slot_bias = items[i].slot_bias,
                   .counts = args->state, .leaf_bound = args->leaf_bound,
+                  .flags = (args->pairs & HK_AGX3_PLAN_PAIRS_QUAD_IR)
+                              ? HK_AGX3_LEAF_FLAG_QUAD_IR
+                              : 0u,
                };
                vk_common_CmdPushConstants(command_buffer, layout[stage],
                                           VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -2596,7 +2603,12 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                .pairs = !allow_update &&
                         geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
                         !(state->build_info->flags &
-                          VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR),
+                          VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)
+                           ? (HK_AGX3_PLAN_PAIRS_SIBLING |
+                              (state->config.late_pair_compression
+                                  ? HK_AGX3_PLAN_PAIRS_QUAD_IR
+                                  : 0u))
+                           : 0u,
                .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
                .records_first = dev->gen1_records_first ? 1u : 0u,
                .metadata = metadata,
@@ -3941,6 +3953,33 @@ out:
    return result;
 }
 
+static bool
+hk_agx3b_can_pair_triangles(
+   const VkAccelerationStructureBuildGeometryInfoKHR *build_info,
+   uint32_t orig_leaf_count)
+{
+   if (build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+      return false;
+   if (orig_leaf_count <= 4)
+      return false;
+   if (build_info->flags &
+       (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+      return false;
+   if (build_info->geometryCount == 0 ||
+       vk_get_as_geometry_type(build_info) != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return false;
+
+   for (uint32_t i = 0; i < build_info->geometryCount; ++i) {
+      const VkAccelerationStructureGeometryKHR *geom =
+         build_info->pGeometries ? &build_info->pGeometries[i]
+                                 : build_info->ppGeometries[i];
+      if (geom->geometryType != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+         return false;
+   }
+   return true;
+}
+
 void
 hk_agx3b_native_build_config(VkDevice device,
                              struct vk_acceleration_structure_build_state *state)
@@ -3990,6 +4029,13 @@ hk_agx3b_native_build_config(VkDevice device,
       dev->g17p_native_as &&
       vk_as_can_presplit_triangles(state->build_info,
                                    state->orig_leaf_node_count);
+   /* Pair adjacent Morton-sorted triangles sharing an opposite-winding edge
+    * into single IR quad leaves before H-PLOC so H-PLOC builds a tighter,
+    * shallower tree over native two-triangle records. */
+   state->config.late_pair_compression =
+      dev->g17p_native_as &&
+      hk_agx3b_can_pair_triangles(state->build_info,
+                                  state->orig_leaf_node_count);
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* agx3_envelope.comp refuses infinite bounds. */
@@ -4268,6 +4314,8 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .dense_indirect_leaves = true,
    .leaf_morton_spirv_override = agx3_gen1_leaf_morton_spv,
    .leaf_morton_spirv_override_size = sizeof(agx3_gen1_leaf_morton_spv),
+   .pair_triangles_spirv_override = agx3_pair_triangles_spv,
+   .pair_triangles_spirv_override_size = sizeof(agx3_pair_triangles_spv),
    .prewarm_wait = hk_bvh_prewarm_wait_common,
 };
 
@@ -6117,9 +6165,15 @@ hk_bvh_prewarm_collect_specs(struct hk_device *dev,
    ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF, VK_BUILD_FLAG_ALWAYS_ACTIVE,
                   agx3_gen1_range_batch_build_leaf_spv,
                   sizeof(struct hk_leaf_range_batch_consts), false);
+   ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF_TRIANGLES, VK_BUILD_FLAG_HAS_QUADS,
+                  agx3_gen1_range_batch_build_leaf_triangles_spv,
+                  sizeof(struct hk_leaf_range_batch_consts), false);
    ADD_COMMON(VK_META_OBJECT_KEY_LEAF_MORTON, 0);
    ADD_COMMON(VK_META_OBJECT_KEY_LEAF_MORTON, VK_BUILD_FLAG_ALWAYS_ACTIVE);
+   ADD_COMMON(VK_META_OBJECT_KEY_LEAF_MORTON, VK_BUILD_FLAG_HAS_QUADS);
    ADD_COMMON(VK_META_OBJECT_KEY_MORTON, 0);
+   ADD_COMMON(VK_META_OBJECT_KEY_PAIR_TRIANGLES, 0);
+   ADD_COMMON(VK_META_OBJECT_KEY_ID_PREFIX_SCAN, 0);
    ADD_COMMON(VK_META_OBJECT_KEY_HPLOC, 0);
    if (dev->accel_struct_args.hploc_shuffle_max_leaves)
       ADD_COMMON(VK_META_OBJECT_KEY_HPLOC_SHUFFLE, 0);
