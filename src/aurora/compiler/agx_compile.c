@@ -43608,8 +43608,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    bool opt_divergent_records = false;
-   if (is_agx3 && !key->is_helper && !nir->info.internal &&
-       !mesa_shader_stage_is_compute(stage)) {
+   if (is_agx3 && !key->is_helper && !nir->info.internal) {
       NIR_PASS(opt_divergent_records, nir,
                agx_nir_opt_divergent_record_bounds, true);
       if (opt_divergent_records) {

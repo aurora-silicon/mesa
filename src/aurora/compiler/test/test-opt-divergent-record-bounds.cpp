@@ -29,6 +29,7 @@ static const enum gl_access_qualifier kRobustReadAccess =
 
 struct stats {
    unsigned bounds_agx;
+   unsigned bounds_lt_agx;
    unsigned usub_sat;
    unsigned umax;
    unsigned folded_loads;
@@ -53,6 +54,8 @@ count_cf(struct exec_list *cf_list, struct stats *s)
                nir_alu_instr *alu = nir_instr_as_alu(instr);
                if (alu->op == nir_op_bounds_agx)
                   s->bounds_agx++;
+               else if (alu->op == nir_op_bounds_lt_agx)
+                  s->bounds_lt_agx++;
                else if (alu->op == nir_op_usub_sat)
                   s->usub_sat++;
                else if (alu->op == nir_op_umax)
@@ -791,6 +794,255 @@ TEST_F(DivergentRecordBounds, EndToEndCompileAcrossGenerations)
       free(part.binary);
       ralloc_free(b.shader);
    }
+}
+
+/* Compute megakernel vec3 vertex loads using bounds_lt_agx (+8, +4, +0) hoist
+ * a single guard and fold +4/+8 into AGX3 memory_byte_offset. */
+TEST_F(DivergentRecordBounds, ComputeVec3BoundsLtHoistsAndFoldsOffsets)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cs_vec3_bounds_lt");
+   b.shader->info.internal = false;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+
+   nir_def *root = nir_iand_imm(&b, nir_imul_imm(&b, nir_channel(&b, gid, 0), 12),
+                                0xfffffffcu);
+   nir_def *off8 = nir_iadd_imm(&b, root, 8);
+   nir_def *ld8 = nir_load_agx(&b, 1, 32, ptr, off8,
+                               .access = kRobustReadAccess,
+                               .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .sign_extend = 0);
+   nir_def *lim = nir_usub_sat(&b, size, nir_imm_int(&b, 3));
+   nir_def *v2 = nir_bounds_lt_agx(&b, ld8, off8, lim);
+
+   nir_def *ld0 = nir_load_agx(&b, 1, 32, ptr, root,
+                               .access = kRobustReadAccess,
+                               .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .sign_extend = 0);
+   nir_def *v0 = nir_bounds_lt_agx(&b, ld0, root, lim);
+
+   nir_def *off4 = nir_iadd_imm(&b, root, 4);
+   nir_def *ld4 = nir_load_agx(&b, 1, 32, ptr, off4,
+                               .access = kRobustReadAccess,
+                               .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .sign_extend = 0);
+   nir_def *v1 = nir_bounds_lt_agx(&b, ld4, off4, lim);
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, v0, v1), v2);
+   nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+
+   run_pass_and_cleanup(b.shader, true);
+
+   nir_if *nif = find_guard_if(b.shader);
+   ASSERT_NE(nif, nullptr);
+
+   struct stats fast = {}, slow = {};
+   count_cf(&nif->then_list, &fast);
+   count_cf(&nif->else_list, &slow);
+   EXPECT_EQ(fast.bounds_lt_agx, 0u);
+   EXPECT_EQ(fast.usub_sat, 0u);
+   EXPECT_EQ(fast.folded_loads, 2u);
+   EXPECT_EQ(fast.unfolded_loads, 1u);
+   EXPECT_EQ(fast.can_speculate_loads, 0u);
+   EXPECT_EQ(slow.bounds_lt_agx, 3u);
+
+   ralloc_free(b.shader);
+}
+
+/* Compute megakernel surface-matrix (bounds_agx with shared rem) interleaved
+ * with dynamic-descriptor vertex loads (bounds_lt_agx):
+ *  - shared rem stays before the guard (not pulled into start_idx);
+ *  - load_constant_agx + pack_64_2x32_split descriptor hoists before start_idx;
+ *  - compound iand(ult, ult) guard eliminates all 18 bounds checks on fast path. */
+TEST_F(DivergentRecordBounds, ComputeCompoundSurfaceAndVertexHoistsDescriptor)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cs_compound_surface_vertex");
+   b.shader->info.internal = false;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *surf_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *surf_size = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *desc_tbl = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 12);
+
+   nir_def *surf_off = nir_imul_imm(&b, nir_channel(&b, gid, 0), 256);
+   nir_def *shared_rem = nir_usub_sat(&b, surf_size, surf_off);
+
+   /* Early header read separated by >14 pure ALU ops so it stays in its own
+    * phase and produces the vertex descriptor index and vertex offsets. */
+   nir_def *hdr_ld = nir_load_agx(
+      &b, 1, 32, surf_ptr, surf_off, .access = kRobustReadAccess,
+      .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                    (0x10u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *hdr =
+      nir_bounds_agx(&b, hdr_ld, nir_imm_int(&b, 0x14), shared_rem);
+
+   nir_def *pad = nir_u2f32(&b, nir_channel(&b, gid, 1));
+   for (unsigned i = 0; i < 24; i++)
+      pad = nir_fadd_imm(&b, pad, 1.0f);
+
+   nir_def *vidx0 = nir_iadd(&b, hdr, nir_channel(&b, gid, 0));
+   nir_def *vidx1 = nir_iadd(&b, hdr, nir_channel(&b, gid, 1));
+
+   /* Matrix row 0 (bounds_agx with shared_rem). */
+   nir_def *r0 = nir_load_agx(
+      &b, 4, 32, surf_ptr, surf_off, .access = kRobustReadAccess,
+      .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                    (0x90u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *m0[4];
+   for (unsigned c = 0; c < 4; c++)
+      m0[c] = nir_bounds_agx(&b, nir_channel(&b, r0, c),
+                             nir_imm_int(&b, 0x94 + 4 * c), shared_rem);
+
+   /* Interleaved dynamic vertex-buffer descriptor load + pack_64. */
+   nir_def *desc_off = nir_ishl_imm(&b, hdr, 5);
+   nir_def *vdesc = nir_load_constant_agx(
+      &b, 4, 32, desc_tbl, desc_off, .access = ACCESS_CAN_SPECULATE,
+      .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *vptr = nir_pack_64_2x32_split(&b, nir_channel(&b, vdesc, 0),
+                                          nir_channel(&b, vdesc, 1));
+   nir_def *vsize = nir_channel(&b, vdesc, 2);
+   nir_def *vlim = nir_usub_sat(&b, vsize, nir_imm_int(&b, 3));
+
+   nir_def *vroot0 = nir_iand_imm(&b, vidx0, 0xfffffffcu);
+   nir_def *v0_off8 = nir_iadd_imm(&b, vroot0, 8);
+   nir_def *v0_z = nir_bounds_lt_agx(
+      &b,
+      nir_load_agx(&b, 1, 32, vptr, v0_off8, .access = kRobustReadAccess,
+                   .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                   .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0),
+      v0_off8, vlim);
+
+   /* Matrix rows 1 and 2 interleaved between vertex 0 loads. */
+   nir_def *r1 = nir_load_agx(
+      &b, 4, 32, surf_ptr, surf_off, .access = kRobustReadAccess,
+      .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                    (0xa0u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *m1[4];
+   for (unsigned c = 0; c < 4; c++)
+      m1[c] = nir_bounds_agx(&b, nir_channel(&b, r1, c),
+                             nir_imm_int(&b, 0xa4 + 4 * c), shared_rem);
+
+   nir_def *r2 = nir_load_agx(
+      &b, 4, 32, surf_ptr, surf_off, .access = kRobustReadAccess,
+      .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                    (0x80u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *m2[4];
+   for (unsigned c = 0; c < 4; c++)
+      m2[c] = nir_bounds_agx(&b, nir_channel(&b, r2, c),
+                             nir_imm_int(&b, 0x84 + 4 * c), shared_rem);
+
+   nir_def *v0_off4 = nir_iadd_imm(&b, vroot0, 4);
+   nir_def *v0_y = nir_bounds_lt_agx(
+      &b,
+      nir_load_agx(&b, 1, 32, vptr, v0_off4, .access = kRobustReadAccess,
+                   .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                   .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0),
+      v0_off4, vlim);
+   nir_def *v0_x = nir_bounds_lt_agx(
+      &b,
+      nir_load_agx(&b, 1, 32, vptr, vroot0, .access = kRobustReadAccess,
+                   .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                   .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0),
+      vroot0, vlim);
+
+   nir_def *vroot1 = nir_iand_imm(&b, vidx1, 0xfffffffcu);
+   nir_def *v1_off8 = nir_iadd_imm(&b, vroot1, 8);
+   nir_def *v1_z = nir_bounds_lt_agx(
+      &b,
+      nir_load_agx(&b, 1, 32, vptr, v1_off8, .access = kRobustReadAccess,
+                   .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                   .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0),
+      v1_off8, vlim);
+   nir_def *v1_off4 = nir_iadd_imm(&b, vroot1, 4);
+   nir_def *v1_y = nir_bounds_lt_agx(
+      &b,
+      nir_load_agx(&b, 1, 32, vptr, v1_off4, .access = kRobustReadAccess,
+                   .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                   .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0),
+      v1_off4, vlim);
+   nir_def *v1_x = nir_bounds_lt_agx(
+      &b,
+      nir_load_agx(&b, 1, 32, vptr, vroot1, .access = kRobustReadAccess,
+                   .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+                   .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0),
+      vroot1, vlim);
+
+   nir_def *px = nir_fadd(&b, v0_x, v1_x);
+   nir_def *py = nir_fadd(&b, v0_y, v1_y);
+   nir_def *pz = nir_fadd(&b, v0_z, v1_z);
+   nir_def *tx = nir_fadd(&b, nir_ffma(&b, m0[0], px, nir_ffma(&b, m0[1], py, nir_fmul(&b, m0[2], pz))), m0[3]);
+   nir_def *ty = nir_fadd(&b, nir_ffma(&b, m1[0], px, nir_ffma(&b, m1[1], py, nir_fmul(&b, m1[2], pz))), m1[3]);
+   nir_def *tz = nir_fadd(&b, nir_ffma(&b, m2[0], px, nir_ffma(&b, m2[1], py, nir_fmul(&b, m2[2], pz))), m2[3]);
+
+   nir_store_global(&b, nir_fadd(&b, nir_fadd(&b, tx, ty), nir_fadd(&b, tz, pad)),
+                    out_ptr, .write_mask = 1, .align_mul = 4);
+
+   run_pass_and_cleanup(b.shader, true);
+
+   nir_if *nif = nullptr;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *cand = nir_cf_node_as_if(node);
+         nir_alu_instr *alu = nir_def_as_alu_or_null(cand->condition.ssa);
+         if (alu && alu->op == nir_op_iand) {
+            nif = cand;
+            break;
+         }
+      }
+   }
+   ASSERT_NE(nif, nullptr);
+
+   struct stats fast = {}, slow = {};
+   count_cf(&nif->then_list, &fast);
+   count_cf(&nif->else_list, &slow);
+   EXPECT_EQ(fast.bounds_agx, 0u);
+   EXPECT_EQ(fast.bounds_lt_agx, 0u);
+   EXPECT_EQ(fast.folded_loads, 7u);
+   EXPECT_EQ(fast.unfolded_loads, 2u);
+   EXPECT_EQ(slow.bounds_agx, 12u);
+   EXPECT_EQ(slow.bounds_lt_agx, 6u);
+
+   ralloc_free(b.shader);
+}
+
+/* agx_nir_share_bounds() safely enables saturating-end sharing even when
+ * size_below_u32_max == false if `size` is provably < UINT32_MAX (e.g.
+ * usub_sat(buf_size, k) with k > 0). */
+TEST_F(DivergentRecordBounds, ShareBoundsSaturatingEndWhenSizeProvablySubMax)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "share_bounds_provably_sub_max");
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *raw_size = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *size = nir_usub_sat(&b, raw_size, nir_imm_int(&b, 4));
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *raw = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+
+   nir_def *end0 = nir_uadd_sat(&b, gid, nir_imm_int(&b, 4));
+   nir_def *end1 = nir_uadd_sat(&b, gid, nir_imm_int(&b, 8));
+   nir_def *v0 = nir_bounds_agx(&b, raw, end0, size);
+   nir_def *v1 = nir_bounds_agx(&b, raw, end1, size);
+   nir_store_global(&b, nir_iadd(&b, v0, v1), nir_iadd_imm(&b, addr, 16),
+                    .write_mask = 1, .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_share_bounds(b.shader, false));
+   nir_validate_shader(b.shader, "share_bounds_sub_max");
+   ralloc_free(b.shader);
 }
 
 } /* namespace */

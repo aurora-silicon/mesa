@@ -60,6 +60,12 @@
 
 #define DIV_REC_MAX_RECORDS_DEFAULT     8u
 #define DIV_REC_MIN_BOUNDS              12u
+#define DIV_REC_COMPUTE_MIN_BOUNDS      4u
+#define DIV_REC_COMPUTE_MIN_LT_BOUNDS   3u
+#define DIV_REC_COMPUTE_MIN_LT_DELTAS   2u
+#define DIV_REC_COMPUTE_GAP_BOUNDS      18u
+#define DIV_REC_COMPUTE_GAP_LT          40u
+#define DIV_REC_MAX_GROUPS              2u
 #define DIV_REC_MAX_SPAN_BYTES          32768u
 #define DIV_REC_MAX_LIVE_OUT_SCALARS    16u
 #define DIV_REC_MAX_SLICE_INSTRS        512u
@@ -67,7 +73,9 @@
 #define DIV_REC_MAX_HOIST_DEPTH         12u
 #define DIV_REC_MAX_HOIST_INSTRS        64u
 #define DIV_REC_MAX_CLONED_TOTAL        2048u
+#define DIV_REC_MAX_CLONED_MEGAKERNEL   8192u
 #define DIV_REC_MAX_TRANSFORMS          16u
+#define DIV_REC_MAX_TRANSFORMS_MEGA     160u
 
 struct rec_bounds {
    nir_alu_instr *alu;
@@ -85,8 +93,9 @@ struct rec_load {
    uint32_t need_span;    /* required bytes from root */
    unsigned purity_epoch;
    unsigned load_idx;
-   unsigned start_idx;    /* min(load_idx, rem_idx, delta_add_idx) in epoch */
+   unsigned start_idx;    /* min(load_idx, delta_add_idx) in epoch */
    unsigned last_bounds_idx;
+   bool is_lt;            /* true for bounds_lt_agx, false for bounds_agx */
    struct rec_bounds bounds[8];
    unsigned num_bounds;
 };
@@ -100,6 +109,7 @@ struct dyn_record {
    unsigned last_idx;
    uint32_t span;
    unsigned num_bounds;
+   bool is_lt;
    struct util_dynarray loads; /* struct rec_load * */
 };
 
@@ -202,6 +212,7 @@ is_hoistable_addr_alu_op(nir_op op)
    case nir_op_i2i16:
    case nir_op_unpack_32_2x16_split_x:
    case nir_op_unpack_32_2x16_split_y:
+   case nir_op_pack_64_2x32_split:
    case nir_op_bitfield_select:
    case nir_op_ieq:
    case nir_op_ine:
@@ -249,29 +260,67 @@ decompose_add_delta(nir_def *off, nir_def **root_out, uint32_t *delta_out)
 }
 
 static bool
-record_bounds_use(nir_alu_instr *c, const nir_src *use, nir_alu_instr **rem_io,
-                  struct rec_bounds *bounds, unsigned max_bounds,
-                  unsigned *num_bounds_io, uint32_t *max_imm_end_io,
-                  unsigned *last_bounds_idx_io)
+record_bounds_use(nir_alu_instr *c, const nir_src *use, nir_def *load_off,
+                  int16_t existing_off, nir_alu_instr **rem_io,
+                  bool *is_lt_io, struct rec_bounds *bounds,
+                  unsigned max_bounds, unsigned *num_bounds_io,
+                  uint32_t *max_imm_end_io, unsigned *last_bounds_idx_io)
 {
-   if (c->op != nir_op_bounds_agx || c->def.bit_size != 32 ||
-       c->def.num_components != 1 || use != &c->src[0].src ||
-       !nir_src_is_const(c->src[1].src))
+   if (c->def.bit_size != 32 || c->def.num_components != 1 ||
+       use != &c->src[0].src)
       return false;
 
-   const uint32_t imm = nir_alu_src_as_uint(c->src[1]);
-   if (imm == 0 || imm > 255u)
-      return false;
+   uint32_t imm = 0;
+   nir_alu_instr *cur_rem = NULL;
+   bool op_is_lt = false;
 
-   nir_scalar rem_sc = nir_scalar_chase_movs(
-      nir_scalar_resolved(c->src[2].src.ssa, c->src[2].swizzle[0]));
-   if (rem_sc.comp != 0 || !nir_scalar_is_alu(rem_sc))
-      return false;
+   if (c->op == nir_op_bounds_agx) {
+      if (*num_bounds_io > 0 && *is_lt_io)
+         return false;
+      if (!nir_src_is_const(c->src[1].src))
+         return false;
+      imm = nir_alu_src_as_uint(c->src[1]);
+      if (imm == 0 || imm > 255u)
+         return false;
 
-   nir_alu_instr *cur_rem = nir_def_as_alu(rem_sc.def);
-   if (cur_rem->op != nir_op_usub_sat || cur_rem->def.bit_size != 32 ||
-       cur_rem->def.num_components != 1)
+      nir_scalar rem_sc = nir_scalar_chase_movs(
+         nir_scalar_resolved(c->src[2].src.ssa, c->src[2].swizzle[0]));
+      if (rem_sc.comp != 0 || !nir_scalar_is_alu(rem_sc))
+         return false;
+
+      cur_rem = nir_def_as_alu(rem_sc.def);
+      if (cur_rem->op != nir_op_usub_sat || cur_rem->def.bit_size != 32 ||
+          cur_rem->def.num_components != 1)
+         return false;
+      op_is_lt = false;
+   } else if (c->op == nir_op_bounds_lt_agx) {
+      if (existing_off != 0 || (*num_bounds_io > 0 && !*is_lt_io))
+         return false;
+
+      nir_scalar lt_off = nir_scalar_chase_movs(
+         nir_scalar_resolved(c->src[1].src.ssa, c->src[1].swizzle[0]));
+      if (lt_off.comp != 0 || lt_off.def != load_off)
+         return false;
+
+      nir_scalar rem_sc = nir_scalar_chase_movs(
+         nir_scalar_resolved(c->src[2].src.ssa, c->src[2].swizzle[0]));
+      if (rem_sc.comp != 0 || !nir_scalar_is_alu(rem_sc))
+         return false;
+
+      cur_rem = nir_def_as_alu(rem_sc.def);
+      if (cur_rem->op != nir_op_usub_sat || cur_rem->def.bit_size != 32 ||
+          cur_rem->def.num_components != 1 ||
+          !nir_src_is_const(cur_rem->src[1].src))
+         return false;
+
+      const uint32_t k = nir_alu_src_as_uint(cur_rem->src[1]);
+      if (k >= DIV_REC_MAX_SPAN_BYTES)
+         return false;
+      imm = k + 1u;
+      op_is_lt = true;
+   } else {
       return false;
+   }
 
    if (!*rem_io)
       *rem_io = cur_rem;
@@ -281,6 +330,7 @@ record_bounds_use(nir_alu_instr *c, const nir_src *use, nir_alu_instr **rem_io,
    if (*num_bounds_io >= max_bounds)
       return false;
 
+   *is_lt_io = op_is_lt;
    bounds[(*num_bounds_io)++] = (struct rec_bounds){
       .alu = c,
       .imm_end = imm,
@@ -334,6 +384,7 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
    const unsigned load_epoch = epoch_by_idx[load_idx];
 
    nir_alu_instr *rem = NULL;
+   bool is_lt = false;
    unsigned num_bounds = 0;
    uint32_t max_imm_end = 0;
    unsigned last_bounds_idx = load_idx;
@@ -349,9 +400,10 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
          return false;
 
       nir_alu_instr *c = nir_instr_as_alu(ui);
-      if (c->op == nir_op_bounds_agx) {
-         if (!record_bounds_use(c, use, &rem, bounds, ARRAY_SIZE(bounds),
-                                &num_bounds, &max_imm_end, &last_bounds_idx))
+      if (c->op == nir_op_bounds_agx || c->op == nir_op_bounds_lt_agx) {
+         if (!record_bounds_use(c, use, off, existing_off, &rem, &is_lt, bounds,
+                                ARRAY_SIZE(bounds), &num_bounds, &max_imm_end,
+                                &last_bounds_idx))
             return false;
       } else if (c->op == nir_op_mov && c->def.num_components == 1 &&
                  c->def.bit_size == 32) {
@@ -364,7 +416,8 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
             if (mui->block != block || mui->type != nir_instr_type_alu ||
                 epoch_by_idx[mui->index] != load_epoch)
                return false;
-            if (!record_bounds_use(nir_instr_as_alu(mui), muse, &rem, bounds,
+            if (!record_bounds_use(nir_instr_as_alu(mui), muse, off,
+                                   existing_off, &rem, &is_lt, bounds,
                                    ARRAY_SIZE(bounds), &num_bounds,
                                    &max_imm_end, &last_bounds_idx))
                return false;
@@ -384,36 +437,48 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
    if (size_sc.def->bit_size != 32)
       return false;
 
-   nir_scalar rem_off_sc = nir_scalar_chase_movs(
-      nir_scalar_resolved(rem->src[1].src.ssa, rem->src[1].swizzle[0]));
-   if (rem_off_sc.comp != 0 || rem_off_sc.def->bit_size != 32 ||
-       rem_off_sc.def->num_components != 1)
-      return false;
-   nir_def *rem_off = rem_off_sc.def;
-
    nir_def *root = off;
    uint32_t delta = 0;
    uint32_t need_span = 0;
 
-   if (existing_off == 0) {
+   if (is_lt) {
+      /* bounds_lt_agx(load, off, usub_sat(size, k)) with off = root + delta:
+       * under ult(root, usub_sat(size, span - 1)) with span >= delta + k + 1,
+       * size >= delta + k + 1 > k and root + delta < size - k = usub_sat(size, k)
+       * without 32-bit wrap. */
       decompose_add_delta(off, &root, &delta);
-      if (rem_off == off) {
-         /* Unfolded: rem = usub_sat(size, root + delta). */
-         need_span = delta + max_imm_end;
-      } else if (delta > 0 && rem_off == root) {
-         /* Already-folded bounds check: rem = usub_sat(size, root). */
-         need_span = MAX2(max_imm_end, delta + 1u);
-      } else {
+      const uint64_t span64 = (uint64_t)delta + max_imm_end;
+      if (span64 == 0 || span64 > DIV_REC_MAX_SPAN_BYTES)
          return false;
-      }
+      need_span = (uint32_t)span64;
    } else {
-      /* Already-folded load_agx(ptr, root) + existing_off: require rem to
-       * check directly against root with imm_end covering existing_off. */
-      if (rem_off != off || max_imm_end <= (uint32_t)existing_off)
+      nir_scalar rem_off_sc = nir_scalar_chase_movs(
+         nir_scalar_resolved(rem->src[1].src.ssa, rem->src[1].swizzle[0]));
+      if (rem_off_sc.comp != 0 || rem_off_sc.def->bit_size != 32 ||
+          rem_off_sc.def->num_components != 1)
          return false;
-      root = off;
-      delta = 0;
-      need_span = max_imm_end;
+      nir_def *rem_off = rem_off_sc.def;
+
+      if (existing_off == 0) {
+         decompose_add_delta(off, &root, &delta);
+         if (rem_off == off) {
+            /* Unfolded: rem = usub_sat(size, root + delta). */
+            need_span = delta + max_imm_end;
+         } else if (delta > 0 && rem_off == root) {
+            /* Already-folded bounds check: rem = usub_sat(size, root). */
+            need_span = MAX2(max_imm_end, delta + 1u);
+         } else {
+            return false;
+         }
+      } else {
+         /* Already-folded load_agx(ptr, root) + existing_off: require rem to
+          * check directly against root with imm_end covering existing_off. */
+         if (rem_off != off || max_imm_end <= (uint32_t)existing_off)
+            return false;
+         root = off;
+         delta = 0;
+         need_span = max_imm_end;
+      }
    }
 
    if (need_span == 0 || need_span > DIV_REC_MAX_SPAN_BYTES)
@@ -424,9 +489,9 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
    if (!root->divergent)
       return false;
 
+   /* Do not pull a shared `rem` usub_sat into start_idx here; evaluate_cluster
+    * pulls it in only when every use of `rem` lies inside the cluster. */
    unsigned start_idx = load_idx;
-   if (rem->instr.block == block && epoch_by_idx[rem->instr.index] == load_epoch)
-      start_idx = MIN2(start_idx, rem->instr.index);
    if (delta > 0) {
       nir_instr *add_instr = nir_def_instr(off);
       if (add_instr->block == block &&
@@ -447,6 +512,7 @@ match_rec_load(nir_intrinsic_instr *load, nir_block *block,
       .load_idx = load_idx,
       .start_idx = start_idx,
       .last_bounds_idx = last_bounds_idx,
+      .is_lt = is_lt,
       .num_bounds = num_bounds,
    };
    memcpy(out->bounds, bounds, sizeof(bounds[0]) * num_bounds);
@@ -471,8 +537,8 @@ instr_idx_cmp(const void *pa, const void *pb)
    return a->index < b->index ? -1 : (a->index > b->index ? 1 : 0);
 }
 
-/* Recursively collect pure integer address instructions in `block` with
- * index >= `start_idx` needed to materialize `def` before `start_idx`. */
+/* Recursively collect pure integer address / descriptor instructions in `block`
+ * with index >= `start_idx` needed to materialize `def` before `start_idx`. */
 static bool
 collect_hoist_tree(nir_def *def, nir_block *block, unsigned start_idx,
                    const struct set *forbidden, struct set *hoist_set,
@@ -507,6 +573,20 @@ collect_hoist_tree(nir_def *def, nir_block *block, unsigned start_idx,
                                  forbidden, hoist_set, hoist_list, depth + 1))
             return false;
       }
+   } else if (I->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(I);
+      if (intr->intrinsic != nir_intrinsic_load_constant_agx &&
+          intr->intrinsic != nir_intrinsic_load_global_constant)
+         return false;
+      const unsigned acc = nir_intrinsic_access(intr);
+      if (!(acc & ACCESS_CAN_SPECULATE) || (acc & ACCESS_VOLATILE))
+         return false;
+      const unsigned nsrc = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+      for (unsigned i = 0; i < nsrc; i++) {
+         if (!collect_hoist_tree(intr->src[i].ssa, block, start_idx, forbidden,
+                                 hoist_set, hoist_list, depth + 1))
+            return false;
+      }
    } else {
       return false;
    }
@@ -514,35 +594,6 @@ collect_hoist_tree(nir_def *def, nir_block *block, unsigned start_idx,
    _mesa_set_add(hoist_set, I);
    util_dynarray_append(hoist_list, I);
    return true;
-}
-
-/* Check whether `def` already dominates `start_idx` in `block`, or is a
- * rematerializable `load_preamble` / `load_const` in `block` that can be
- * hoisted before `start_idx`. */
-static bool
-ensure_value_before_start(nir_def *def, nir_block *block, unsigned start_idx,
-                          const struct set *forbidden, struct set *hoist_set,
-                          struct util_dynarray *hoist_list)
-{
-   nir_instr *I = nir_def_instr(def);
-   if (I->block != block)
-      return nir_block_dominates(I->block, block);
-   if (I->index < start_idx)
-      return true;
-   if (_mesa_set_search(hoist_set, I))
-      return true;
-   if (_mesa_set_search(forbidden, I))
-      return false;
-   if (I->type == nir_instr_type_load_const ||
-       is_general_load_preamble_instr(I)) {
-      if (util_dynarray_num_elements(hoist_list, nir_instr *) >=
-          DIV_REC_MAX_HOIST_INSTRS)
-         return false;
-      _mesa_set_add(hoist_set, I);
-      util_dynarray_append(hoist_list, I);
-      return true;
-   }
-   return false;
 }
 
 static bool
@@ -610,20 +661,50 @@ count_live_out_scalars(nir_instr **block_instrs, nir_block *block,
    return live;
 }
 
-struct cluster_plan {
-   nir_block *block;
+struct cluster_group {
    nir_def *ptr;
    nir_scalar size_sc;
    uint32_t span;
+   struct util_dynarray records; /* struct dyn_record * */
+};
+
+struct cluster_plan {
+   nir_block *block;
+   unsigned num_groups;
+   struct cluster_group groups[DIV_REC_MAX_GROUPS];
    unsigned start_idx;
    unsigned end_idx;
    unsigned live_outs;
    unsigned num_bounds;
    unsigned slice_instrs;
-   struct util_dynarray records;    /* struct dyn_record * */
    struct util_dynarray hoist_list; /* nir_instr * */
    struct set *hoist_set;
 };
+
+static bool
+cond_checks_size(nir_scalar cond, nir_scalar size_sc, unsigned depth)
+{
+   if (depth > 4 || !nir_scalar_is_alu(cond))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_iand) {
+      return cond_checks_size(nir_scalar_chase_alu_src(cond, 0), size_sc,
+                              depth + 1) ||
+             cond_checks_size(nir_scalar_chase_alu_src(cond, 1), size_sc,
+                              depth + 1);
+   }
+   if (op != nir_op_ult)
+      return false;
+
+   nir_scalar rhs = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   if (nir_scalar_equal(rhs, size_sc))
+      return true;
+   return nir_scalar_is_alu(rhs) &&
+          nir_scalar_alu_op(rhs) == nir_op_usub_sat &&
+          nir_scalar_equal(
+             nir_scalar_chase_movs(nir_scalar_chase_alu_src(rhs, 0)), size_sc);
+}
 
 static bool
 block_in_bounds_guard_else(nir_block *block, nir_scalar size_sc)
@@ -643,57 +724,116 @@ block_in_bounds_guard_else(nir_block *block, nir_scalar size_sc)
          continue;
 
       nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
-      if (!nir_scalar_is_alu(cond) || nir_scalar_alu_op(cond) != nir_op_ult)
-         continue;
-      nir_scalar rhs = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
-      if (nir_scalar_equal(rhs, size_sc))
-         return true;
-      if (nir_scalar_is_alu(rhs) &&
-          nir_scalar_alu_op(rhs) == nir_op_usub_sat &&
-          nir_scalar_equal(
-             nir_scalar_chase_movs(nir_scalar_chase_alu_src(rhs, 0)), size_sc))
+      if (cond_checks_size(cond, size_sc, 0))
          return true;
    }
    return false;
 }
 
 static bool
-evaluate_cluster(nir_block *block, nir_instr **block_instrs,
-                 unsigned num_instrs, const unsigned *epoch_by_idx,
-                 struct dyn_record **recs, unsigned num_recs,
-                 unsigned cloned_budget, void *mem_ctx,
-                 struct cluster_plan *plan)
+evaluate_cluster_groups(nir_block *block, nir_instr **block_instrs,
+                        unsigned num_instrs, const unsigned *epoch_by_idx,
+                        struct dyn_record **const group_recs[DIV_REC_MAX_GROUPS],
+                        const unsigned group_num_recs[DIV_REC_MAX_GROUPS],
+                        unsigned num_groups, bool is_compute,
+                        unsigned cloned_budget, void *mem_ctx,
+                        struct cluster_plan *plan)
 {
-   if (num_recs == 0)
+   if (num_groups == 0 || num_groups > DIV_REC_MAX_GROUPS)
       return false;
 
-   unsigned start_idx = recs[0]->first_idx;
-   unsigned min_end_idx = recs[0]->last_idx;
+   unsigned start_idx = num_instrs;
+   unsigned min_end_idx = 0;
    unsigned total_bounds = 0;
-   const uint32_t span = recs[0]->span;
-   const unsigned epoch = recs[0]->purity_epoch;
+   unsigned total_loads = 0;
+   unsigned total_lt_bounds = 0;
+   unsigned total_foldable_deltas = 0;
+   unsigned total_recs = 0;
+   const unsigned epoch = group_recs[0][0]->purity_epoch;
 
-   for (unsigned i = 0; i < num_recs; i++) {
-      if (recs[i]->span != span || recs[i]->purity_epoch != epoch)
+   for (unsigned gi = 0; gi < num_groups; gi++) {
+      const unsigned n = group_num_recs[gi];
+      if (n == 0)
          return false;
-      start_idx = MIN2(start_idx, recs[i]->first_idx);
-      min_end_idx = MAX2(min_end_idx, recs[i]->last_idx);
-      total_bounds += recs[i]->num_bounds;
+      struct dyn_record **recs = group_recs[gi];
+      const uint32_t span = recs[0]->span;
+
+      /* Do not re-version the fallback slow path of an enclosing bounds guard
+       * checking the same buffer size. */
+      if (block_in_bounds_guard_else(block, recs[0]->size_sc))
+         return false;
+
+      for (unsigned i = 0; i < n; i++) {
+         if (recs[i]->span != span || recs[i]->purity_epoch != epoch)
+            return false;
+         start_idx = MIN2(start_idx, recs[i]->first_idx);
+         min_end_idx = MAX2(min_end_idx, recs[i]->last_idx);
+         total_bounds += recs[i]->num_bounds;
+         total_recs++;
+         util_dynarray_foreach(&recs[i]->loads, struct rec_load *, lp) {
+            const struct rec_load *rl = *lp;
+            total_loads++;
+            if (rl->is_lt) {
+               total_lt_bounds += rl->num_bounds;
+               if (rl->delta > 0)
+                  total_foldable_deltas++;
+            }
+         }
+      }
    }
 
-   if (total_bounds < DIV_REC_MIN_BOUNDS)
-      return false;
+   if (!is_compute) {
+      if (total_bounds < DIV_REC_MIN_BOUNDS)
+         return false;
+      /* Reject if there is only a single record with a single load (no offset
+       * folding or multi-row sharing). */
+      if (total_recs == 1 && total_loads < 2)
+         return false;
+   } else {
+      const bool ok_general =
+         total_bounds >= DIV_REC_COMPUTE_MIN_BOUNDS && total_loads >= 2;
+      const bool ok_lt_vec =
+         total_lt_bounds >= DIV_REC_COMPUTE_MIN_LT_BOUNDS &&
+         total_foldable_deltas >= DIV_REC_COMPUTE_MIN_LT_DELTAS;
+      if (!ok_general && !ok_lt_vec)
+         return false;
+   }
 
-   /* Do not re-version the fallback slow path of an enclosing bounds guard
-    * checking the same buffer size. */
-   if (block_in_bounds_guard_else(block, recs[0]->size_sc))
-      return false;
-
-   /* Reject if there is only a single record with a single load (no offset
-    * folding or multi-row sharing). */
-   if (num_recs == 1 &&
-       util_dynarray_num_elements(&recs[0]->loads, struct rec_load *) < 2)
-      return false;
+   /* Pull a `rem` usub_sat before start_idx into the slice ONLY when every use
+    * of `rem` belongs to this cluster's matched bounds (so fast-path DCE drops
+    * private remainders while shared block-wide remainders stay hoisted). */
+   struct set *matched_bounds = _mesa_pointer_set_create(mem_ctx);
+   for (unsigned gi = 0; gi < num_groups; gi++) {
+      for (unsigned i = 0; i < group_num_recs[gi]; i++) {
+         util_dynarray_foreach(&group_recs[gi][i]->loads, struct rec_load *, lp) {
+            const struct rec_load *rl = *lp;
+            for (unsigned b = 0; b < rl->num_bounds; b++)
+               _mesa_set_add(matched_bounds, &rl->bounds[b].alu->instr);
+         }
+      }
+   }
+   for (unsigned gi = 0; gi < num_groups; gi++) {
+      for (unsigned i = 0; i < group_num_recs[gi]; i++) {
+         util_dynarray_foreach(&group_recs[gi][i]->loads, struct rec_load *, lp) {
+            const struct rec_load *rl = *lp;
+            nir_alu_instr *rem = rl->rem;
+            if (rem->instr.block != block ||
+                epoch_by_idx[rem->instr.index] != epoch ||
+                rem->instr.index >= start_idx)
+               continue;
+            bool private_rem = true;
+            nir_foreach_use_including_if(u, &rem->def) {
+               if (nir_src_is_if(u) ||
+                   !_mesa_set_search(matched_bounds, nir_src_use_instr(u))) {
+                  private_rem = false;
+                  break;
+               }
+            }
+            if (private_rem)
+               start_idx = MIN2(start_idx, rem->instr.index);
+         }
+      }
+   }
 
    /* Verify every instruction in [start_idx .. min_end_idx] is in the same
     * pure epoch (meaning is_pure_between_records() held for all of them). */
@@ -702,17 +842,19 @@ evaluate_cluster(nir_block *block, nir_instr **block_instrs,
          return false;
    }
 
-   /* Forbidden set: never hoist matched loads, rem usub_sats, bounds_agx,
+   /* Forbidden set: never hoist matched loads, rem usub_sats, bounds ops,
     * or start_instr itself. */
    struct set *forbidden = _mesa_pointer_set_create(mem_ctx);
    _mesa_set_add(forbidden, block_instrs[start_idx]);
-   for (unsigned i = 0; i < num_recs; i++) {
-      util_dynarray_foreach(&recs[i]->loads, struct rec_load *, lp) {
-         struct rec_load *rl = *lp;
-         _mesa_set_add(forbidden, &rl->load->instr);
-         _mesa_set_add(forbidden, &rl->rem->instr);
-         for (unsigned b = 0; b < rl->num_bounds; b++)
-            _mesa_set_add(forbidden, &rl->bounds[b].alu->instr);
+   for (unsigned gi = 0; gi < num_groups; gi++) {
+      for (unsigned i = 0; i < group_num_recs[gi]; i++) {
+         util_dynarray_foreach(&group_recs[gi][i]->loads, struct rec_load *, lp) {
+            struct rec_load *rl = *lp;
+            _mesa_set_add(forbidden, &rl->load->instr);
+            _mesa_set_add(forbidden, &rl->rem->instr);
+            for (unsigned b = 0; b < rl->num_bounds; b++)
+               _mesa_set_add(forbidden, &rl->bounds[b].alu->instr);
+         }
       }
    }
 
@@ -720,16 +862,19 @@ evaluate_cluster(nir_block *block, nir_instr **block_instrs,
    struct util_dynarray hoist_list;
    util_dynarray_init(&hoist_list, mem_ctx);
 
-   if (!ensure_value_before_start(recs[0]->ptr, block, start_idx, forbidden,
-                                  hoist_set, &hoist_list) ||
-       !ensure_value_before_start(recs[0]->size_sc.def, block, start_idx,
-                                  forbidden, hoist_set, &hoist_list))
-      return false;
-
-   for (unsigned i = 0; i < num_recs; i++) {
-      if (!collect_hoist_tree(recs[i]->root, block, start_idx, forbidden,
+   for (unsigned gi = 0; gi < num_groups; gi++) {
+      struct dyn_record **recs = group_recs[gi];
+      if (!collect_hoist_tree(recs[0]->ptr, block, start_idx, forbidden,
+                              hoist_set, &hoist_list, 0) ||
+          !collect_hoist_tree(recs[0]->size_sc.def, block, start_idx, forbidden,
                               hoist_set, &hoist_list, 0))
          return false;
+
+      for (unsigned i = 0; i < group_num_recs[gi]; i++) {
+         if (!collect_hoist_tree(recs[i]->root, block, start_idx, forbidden,
+                                 hoist_set, &hoist_list, 0))
+            return false;
+      }
    }
 
    /* Walk forward from min_end_idx across pure ALU instructions to find the
@@ -774,26 +919,48 @@ evaluate_cluster(nir_block *block, nir_instr **block_instrs,
       return false;
 
    plan->block = block;
-   plan->ptr = recs[0]->ptr;
-   plan->size_sc = recs[0]->size_sc;
-   plan->span = span;
+   plan->num_groups = num_groups;
+   for (unsigned gi = 0; gi < num_groups; gi++) {
+      struct dyn_record **recs = group_recs[gi];
+      plan->groups[gi].ptr = recs[0]->ptr;
+      plan->groups[gi].size_sc = recs[0]->size_sc;
+      plan->groups[gi].span = recs[0]->span;
+      util_dynarray_init(&plan->groups[gi].records, mem_ctx);
+      for (unsigned i = 0; i < group_num_recs[gi]; i++)
+         util_dynarray_append(&plan->groups[gi].records, recs[i]);
+   }
    plan->start_idx = start_idx;
    plan->end_idx = best_end;
    plan->live_outs = best_live;
    plan->num_bounds = total_bounds;
    plan->slice_instrs = best_slice_instrs;
-   util_dynarray_init(&plan->records, mem_ctx);
-   for (unsigned i = 0; i < num_recs; i++)
-      util_dynarray_append(&plan->records, recs[i]);
    plan->hoist_list = hoist_list;
    plan->hoist_set = hoist_set;
    return true;
 }
 
+struct record_bucket {
+   unsigned purity_epoch;
+   unsigned first_idx;
+   unsigned last_idx;
+   struct util_dynarray recs; /* struct dyn_record * */
+};
+
+static bool
+plan_is_better(const struct cluster_plan *cand, const struct cluster_plan *best,
+               bool has_best)
+{
+   if (!has_best)
+      return true;
+   if (cand->num_bounds != best->num_bounds)
+      return cand->num_bounds > best->num_bounds;
+   return cand->live_outs < best->live_outs;
+}
+
 static bool
 find_best_cluster_in_block(nir_block *block, unsigned max_records,
-                           unsigned cloned_budget, void *mem_ctx,
-                           struct cluster_plan *best_plan)
+                           bool is_compute, unsigned cloned_budget,
+                           void *mem_ctx, struct cluster_plan *best_plan)
 {
    unsigned num_instrs = 0;
    nir_foreach_instr(instr, block)
@@ -820,7 +987,10 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
    }
 
    /* Collect all matching bounded dynamic loads and group them into records
-    * keyed by (purity_epoch, ptr, size_sc, root). */
+    * keyed by (purity_epoch, ptr, size_sc, root). On compute megakernels,
+    * split distant same-root phases so an early header load that produces
+    * downstream buffer indices does not block hoisting a later matrix/vertex
+    * cluster. */
    struct util_dynarray records;
    util_dynarray_init(&records, mem_ctx);
 
@@ -836,15 +1006,21 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
       struct rec_load *stored = ralloc(mem_ctx, struct rec_load);
       *stored = rl;
 
+      const unsigned max_gap =
+         rl.is_lt ? DIV_REC_COMPUTE_GAP_LT : DIV_REC_COMPUTE_GAP_BOUNDS;
       struct dyn_record *rec = NULL;
       util_dynarray_foreach(&records, struct dyn_record *, rp) {
          struct dyn_record *cand = *rp;
          if (cand->purity_epoch == rl.purity_epoch &&
              cand->ptr == rl.ptr &&
              nir_scalar_equal(cand->size_sc, rl.size_sc) &&
-             cand->root == rl.root) {
+             cand->root == rl.root &&
+             cand->is_lt == rl.is_lt) {
+            if (is_compute &&
+                (rl.start_idx > cand->last_idx + max_gap ||
+                 cand->first_idx > rl.last_bounds_idx + max_gap))
+               continue;
             rec = cand;
-            break;
          }
       }
       if (!rec) {
@@ -855,6 +1031,7 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
          rec->purity_epoch = rl.purity_epoch;
          rec->first_idx = rl.start_idx;
          rec->last_idx = rl.last_bounds_idx;
+         rec->is_lt = rl.is_lt;
          util_dynarray_init(&rec->loads, mem_ctx);
          util_dynarray_append(&records, rec);
       }
@@ -874,8 +1051,9 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
    struct dyn_record **sorted = records.data;
 
    /* Partition records into buckets sharing (purity_epoch, ptr, size_sc, span)
-    * and pick the earliest high-value cluster in the block. */
-   bool found_best = false;
+    * and pick the highest-value cluster in the block. */
+   struct util_dynarray buckets;
+   util_dynarray_init(&buckets, mem_ctx);
    bool *visited = rzalloc_array(mem_ctx, bool, total_recs);
 
    for (unsigned i = 0; i < total_recs; i++) {
@@ -883,8 +1061,12 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
          continue;
 
       struct dyn_record *base_r = sorted[i];
-      struct util_dynarray bucket;
-      util_dynarray_init(&bucket, mem_ctx);
+      struct record_bucket *bkt = rzalloc(mem_ctx, struct record_bucket);
+      bkt->purity_epoch = base_r->purity_epoch;
+      bkt->first_idx = base_r->first_idx;
+      bkt->last_idx = base_r->last_idx;
+      util_dynarray_init(&bkt->recs, mem_ctx);
+
       for (unsigned j = i; j < total_recs; j++) {
          if (visited[j])
             continue;
@@ -894,13 +1076,23 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
              nir_scalar_equal(rj->size_sc, base_r->size_sc) &&
              rj->span == base_r->span) {
             visited[j] = true;
-            util_dynarray_append(&bucket, rj);
+            bkt->first_idx = MIN2(bkt->first_idx, rj->first_idx);
+            bkt->last_idx = MAX2(bkt->last_idx, rj->last_idx);
+            util_dynarray_append(&bkt->recs, rj);
          }
       }
+      util_dynarray_append(&buckets, bkt);
+   }
 
+   bool found_best = false;
+   const unsigned num_buckets =
+      util_dynarray_num_elements(&buckets, struct record_bucket *);
+   struct record_bucket **bkts = buckets.data;
+
+   for (unsigned bi = 0; bi < num_buckets; bi++) {
       const unsigned bn =
-         util_dynarray_num_elements(&bucket, struct dyn_record *);
-      struct dyn_record **brecs = bucket.data;
+         util_dynarray_num_elements(&bkts[bi]->recs, struct dyn_record *);
+      struct dyn_record **brecs = bkts[bi]->recs.data;
 
       /* Greedily grow the longest valid cluster starting at brecs[0] up to
        * max_records (fallback to shorter prefix if a later record's root is
@@ -909,13 +1101,14 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
       for (unsigned start = 0; start < bn; start++) {
          const unsigned limit_k = MIN2(max_records, bn - start);
          for (unsigned k = limit_k; k >= 1; k--) {
+            struct dyn_record **g_recs[DIV_REC_MAX_GROUPS] = {&brecs[start], NULL};
+            const unsigned g_num[DIV_REC_MAX_GROUPS] = {k, 0};
             struct cluster_plan cand;
-            if (evaluate_cluster(block, block_instrs, num_instrs, epoch_by_idx,
-                                 &brecs[start], k, cloned_budget, mem_ctx,
-                                 &cand)) {
-               if (!found_best || cand.num_bounds > best_plan->num_bounds ||
-                   (cand.num_bounds == best_plan->num_bounds &&
-                    cand.live_outs < best_plan->live_outs)) {
+            if (evaluate_cluster_groups(block, block_instrs, num_instrs,
+                                        epoch_by_idx, g_recs, g_num, 1,
+                                        is_compute, cloned_budget, mem_ctx,
+                                        &cand)) {
+               if (plan_is_better(&cand, best_plan, found_best)) {
                   *best_plan = cand;
                   found_best = true;
                }
@@ -925,6 +1118,39 @@ find_best_cluster_in_block(nir_block *block, unsigned max_records,
          }
          if (bucket_found)
             break;
+      }
+   }
+
+   /* On compute shaders, also evaluate compound 2-group guards for overlapping
+    * buckets in the same purity epoch (e.g. interleaved surface-matrix and
+    * vertex-position loads sharing one transform block). */
+   if (is_compute) {
+      for (unsigned a = 0; a < num_buckets; a++) {
+         const unsigned na =
+            util_dynarray_num_elements(&bkts[a]->recs, struct dyn_record *);
+         const unsigned ka = MIN2(max_records, na);
+         for (unsigned b = a + 1; b < num_buckets; b++) {
+            if (bkts[a]->purity_epoch != bkts[b]->purity_epoch)
+               continue;
+            if (bkts[a]->last_idx < bkts[b]->first_idx ||
+                bkts[b]->last_idx < bkts[a]->first_idx)
+               continue;
+            const unsigned nb =
+               util_dynarray_num_elements(&bkts[b]->recs, struct dyn_record *);
+            const unsigned kb = MIN2(max_records, nb);
+            struct dyn_record **g_recs[DIV_REC_MAX_GROUPS] = {
+               bkts[a]->recs.data, bkts[b]->recs.data
+            };
+            const unsigned g_num[DIV_REC_MAX_GROUPS] = {ka, kb};
+            struct cluster_plan cand;
+            if (evaluate_cluster_groups(block, block_instrs, num_instrs,
+                                        epoch_by_idx, g_recs, g_num, 2, true,
+                                        cloned_budget, mem_ctx, &cand) &&
+                plan_is_better(&cand, best_plan, found_best)) {
+               *best_plan = cand;
+               found_best = true;
+            }
+         }
       }
    }
 
@@ -948,8 +1174,8 @@ apply_cluster_plan(nir_shader *nir, const struct cluster_plan *plan,
    }
    assert(start_instr && end_instr);
 
-   /* Move hoisted address trees before start_instr in original block order
-    * (guaranteed valid topological order). */
+   /* Move hoisted address/descriptor trees before start_instr in original
+    * block order (guaranteed valid topological order). */
    const unsigned num_hoist =
       util_dynarray_num_elements(&plan->hoist_list, nir_instr *);
    if (num_hoist > 0) {
@@ -966,25 +1192,30 @@ apply_cluster_plan(nir_shader *nir, const struct cluster_plan *plan,
 
    nir_builder b = nir_builder_at(insert_cur);
 
-   /* Emit the single coalesced guard:
-    *   limit    = usub_sat(size, span - 1)
-    *   max_root = umax(root_0, ..., root_{K-1})
-    *   all_ok   = ult(max_root, limit)
+   /* Emit the coalesced guard across all groups:
+    *   limit_g    = usub_sat(size_g, span_g - 1)
+    *   max_root_g = umax(root_{g,0}, ..., root_{g,K-1})
+    *   all_ok     = &_{g} ult(max_root_g, limit_g)
     */
-   nir_def *size_val = nir_mov_scalar(&b, plan->size_sc);
-   nir_def *limit =
-      plan->span > 1 ? nir_usub_sat(&b, size_val, nir_imm_int(&b, plan->span - 1))
+   nir_def *all_ok = NULL;
+   for (unsigned gi = 0; gi < plan->num_groups; gi++) {
+      const struct cluster_group *g = &plan->groups[gi];
+      nir_def *size_val = nir_mov_scalar(&b, g->size_sc);
+      nir_def *limit =
+         g->span > 1 ? nir_usub_sat(&b, size_val, nir_imm_int(&b, g->span - 1))
                      : size_val;
 
-   const unsigned num_recs =
-      util_dynarray_num_elements(&plan->records, struct dyn_record *);
-   struct dyn_record **recs = plan->records.data;
+      const unsigned num_recs =
+         util_dynarray_num_elements(&g->records, struct dyn_record *);
+      struct dyn_record **recs = g->records.data;
 
-   nir_def *max_root = recs[0]->root;
-   for (unsigned i = 1; i < num_recs; i++)
-      max_root = nir_umax(&b, max_root, recs[i]->root);
+      nir_def *max_root = recs[0]->root;
+      for (unsigned i = 1; i < num_recs; i++)
+         max_root = nir_umax(&b, max_root, recs[i]->root);
 
-   nir_def *all_ok = nir_ult(&b, max_root, limit);
+      nir_def *group_ok = nir_ult(&b, max_root, limit);
+      all_ok = all_ok ? nir_iand(&b, all_ok, group_ok) : group_ok;
+   }
 
    nir_if *nif = nir_push_if(&b, all_ok);
    nir_pop_if(&b, nif);
@@ -1002,8 +1233,8 @@ apply_cluster_plan(nir_shader *nir, const struct cluster_plan *plan,
    nir_block *after_if = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
 
    /* Wire live-out SSA values through join phis BEFORE replacing fast-path
-    * bounds_agx defs, so nir_def_replace() automatically updates phi inputs
-    * that directly reference a replaced bounds_agx. */
+    * bounds defs, so nir_def_replace() automatically updates phi inputs that
+    * directly reference a replaced bounds_agx / bounds_lt_agx. */
    nir_foreach_instr(instr, else_blk) {
       nir_def *orig_def = nir_instr_def(instr);
       if (!orig_def)
@@ -1052,39 +1283,49 @@ apply_cluster_plan(nir_shader *nir, const struct cluster_plan *plan,
 
    /* Fast path: fold constant byte deltas into AGX3 memory_byte_offset, strip
     * ACCESS_CAN_SPECULATE / ACCESS_ROBUST_PER_COMPONENT on matched loads, and
-    * eliminate every matched bounds_agx check. */
-   for (unsigned i = 0; i < num_recs; i++) {
-      struct dyn_record *rec = recs[i];
-      util_dynarray_foreach(&rec->loads, struct rec_load *, lp) {
-         struct rec_load *rl = *lp;
-         struct hash_entry *le =
-            _mesa_hash_table_search(remap, &rl->load->def);
-         assert(le && le->data);
-         nir_intrinsic_instr *fast_load =
-            nir_instr_as_intrinsic(nir_def_instr((nir_def *)le->data));
+    * eliminate every matched bounds_agx / bounds_lt_agx check. */
+   for (unsigned gi = 0; gi < plan->num_groups; gi++) {
+      const struct cluster_group *g = &plan->groups[gi];
+      const unsigned num_recs =
+         util_dynarray_num_elements(&g->records, struct dyn_record *);
+      struct dyn_record **recs = g->records.data;
+      for (unsigned i = 0; i < num_recs; i++) {
+         struct dyn_record *rec = recs[i];
+         util_dynarray_foreach(&rec->loads, struct rec_load *, lp) {
+            struct rec_load *rl = *lp;
+            struct hash_entry *le =
+               _mesa_hash_table_search(remap, &rl->load->def);
+            assert(le && le->data);
+            nir_intrinsic_instr *fast_load =
+               nir_instr_as_intrinsic(nir_def_instr((nir_def *)le->data));
 
-         nir_intrinsic_set_access(
-            fast_load, nir_intrinsic_access(fast_load) &
-                          ~(ACCESS_CAN_SPECULATE | ACCESS_ROBUST_PER_COMPONENT));
+            nir_intrinsic_set_access(
+               fast_load,
+               nir_intrinsic_access(fast_load) &
+                  ~(ACCESS_CAN_SPECULATE | ACCESS_ROBUST_PER_COMPONENT));
 
-         if (fold_byte_offsets && rl->delta > 0) {
-            const int32_t new_off = (int32_t)rl->existing_off + (int32_t)rl->delta;
-            assert(new_off >= 0 && new_off <= INT16_MAX);
-            const uint32_t base =
-               (nir_intrinsic_base(fast_load) & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) |
-               ((uint32_t)(uint16_t)new_off << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
-            nir_intrinsic_set_base(fast_load, base);
-            nir_src_rewrite(&fast_load->src[1], rec->root);
-         }
+            if (fold_byte_offsets && rl->delta > 0) {
+               const int32_t new_off =
+                  (int32_t)rl->existing_off + (int32_t)rl->delta;
+               assert(new_off >= 0 && new_off <= INT16_MAX);
+               const uint32_t base =
+                  (nir_intrinsic_base(fast_load) &
+                   ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) |
+                  ((uint32_t)(uint16_t)new_off
+                   << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+               nir_intrinsic_set_base(fast_load, base);
+               nir_src_rewrite(&fast_load->src[1], rec->root);
+            }
 
-         for (unsigned bi = 0; bi < rl->num_bounds; bi++) {
-            struct hash_entry *be =
-               _mesa_hash_table_search(remap, &rl->bounds[bi].alu->def);
-            assert(be && be->data);
-            nir_alu_instr *fast_bounds = nir_def_as_alu((nir_def *)be->data);
-            b.cursor = nir_before_instr(&fast_bounds->instr);
-            nir_def *raw = nir_ssa_for_alu_src(&b, fast_bounds, 0);
-            nir_def_replace(&fast_bounds->def, raw);
+            for (unsigned bi = 0; bi < rl->num_bounds; bi++) {
+               struct hash_entry *be =
+                  _mesa_hash_table_search(remap, &rl->bounds[bi].alu->def);
+               assert(be && be->data);
+               nir_alu_instr *fast_bounds = nir_def_as_alu((nir_def *)be->data);
+               b.cursor = nir_before_instr(&fast_bounds->instr);
+               nir_def *raw = nir_ssa_for_alu_src(&b, fast_bounds, 0);
+               nir_def_replace(&fast_bounds->def, raw);
+            }
          }
       }
    }
@@ -1134,13 +1375,33 @@ agx_nir_opt_divergent_record_bounds_ex(nir_shader *nir, bool fold_byte_offsets,
    if (max_records == 0)
       max_records = DIV_REC_MAX_RECORDS_DEFAULT;
 
+   const bool is_compute = nir->info.stage == MESA_SHADER_COMPUTE;
+   unsigned shader_instrs = 0;
+   if (is_compute) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            (void)instr;
+            shader_instrs++;
+         }
+      }
+   }
+
+   const unsigned max_cloned =
+      is_compute ? MAX2(DIV_REC_MAX_CLONED_TOTAL,
+                        MIN2(DIV_REC_MAX_CLONED_MEGAKERNEL, shader_instrs / 8u))
+                 : DIV_REC_MAX_CLONED_TOTAL;
+   const unsigned max_transforms =
+      (is_compute && shader_instrs > 8192u) ? DIV_REC_MAX_TRANSFORMS_MEGA
+                                            : DIV_REC_MAX_TRANSFORMS;
+
    void *pass_ctx = ralloc_context(NULL);
    struct set *processed_ifs = _mesa_pointer_set_create(pass_ctx);
+   struct set *exhausted_blocks = _mesa_pointer_set_create(pass_ctx);
    unsigned cloned_total = 0;
    bool progress = false;
 
-   for (unsigned round = 0; round < DIV_REC_MAX_TRANSFORMS; round++) {
-      if (cloned_total >= DIV_REC_MAX_CLONED_TOTAL)
+   for (unsigned round = 0; round < max_transforms; round++) {
+      if (cloned_total >= max_cloned)
          break;
 
       nir_metadata_require(impl, nir_metadata_dominance);
@@ -1152,10 +1413,12 @@ agx_nir_opt_divergent_record_bounds_ex(nir_shader *nir, bool fold_byte_offsets,
 
       bool transformed = false;
       util_dynarray_foreach(&blocks, nir_block *, bp) {
-         struct cluster_plan plan = {};
-         if (find_best_cluster_in_block(
-                *bp, max_records, DIV_REC_MAX_CLONED_TOTAL - cloned_total,
-                round_ctx, &plan)) {
+         if (_mesa_set_search(exhausted_blocks, *bp))
+            continue;
+         struct cluster_plan plan = {0};
+         if (find_best_cluster_in_block(*bp, max_records, is_compute,
+                                        max_cloned - cloned_total, round_ctx,
+                                        &plan)) {
             apply_cluster_plan(nir, &plan, fold_byte_offsets, processed_ifs,
                                round_ctx);
             cloned_total += plan.slice_instrs;
@@ -1163,6 +1426,7 @@ agx_nir_opt_divergent_record_bounds_ex(nir_shader *nir, bool fold_byte_offsets,
             transformed = true;
             break;
          }
+         _mesa_set_add(exhausted_blocks, *bp);
       }
 
       ralloc_free(round_ctx);
