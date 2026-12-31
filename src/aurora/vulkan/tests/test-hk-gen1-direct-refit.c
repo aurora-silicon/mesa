@@ -18,6 +18,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,6 +28,7 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
+#include "libagx/gen1_as.h"
 #include "libagx/gen1_as_metadata.h"
 #include "util/half_float.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
@@ -72,6 +74,15 @@ static const uint32_t gen1_direct_rf_f32_spv[] = {
 static const uint32_t gen1_direct_rf_f16_spv[] = {
 #include "bvh/hk_agx3_direct_refit_records_first_f16.spv.h"
 };
+static const uint32_t gen1_plan_spv[] = {
+#include "bvh/hk_agx3_gen1_plan.spv.h"
+};
+static const uint32_t gen1_plan_collapse_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_collapse.spv.h"
+};
+static const uint32_t gen1_plan_fused_area_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_fused_area.spv.h"
+};
 
 enum refit_mode { MODE_GENERIC, MODE_F32, MODE_F16, MODE_COUNT };
 enum {
@@ -96,6 +107,9 @@ struct context {
    VkPipeline direct_grid;
    VkPipeline direct[2][MODE_COUNT];
    VkPipeline tiny[2][MODE_COUNT];
+   VkPipeline plan;
+   VkPipeline plan_collapse;
+   VkPipeline plan_fused_area;
    uint8_t *map;
    uint64_t address;
    size_t used;
@@ -187,6 +201,7 @@ select_device(struct context *ctx, uint32_t *family)
           !f11.storageBuffer16BitAccess || !f12.storageBuffer8BitAccess ||
           !f12.shaderFloat16 || !f12.shaderInt8 || !f12.bufferDeviceAddress ||
           !f12.scalarBlockLayout || !f12.vulkanMemoryModel ||
+          !f12.vulkanMemoryModelDeviceScope ||
           !f12.vulkanMemoryModelAvailabilityVisibilityChains)
          continue;
 
@@ -245,6 +260,7 @@ init(struct context *ctx)
       .scalarBlockLayout = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
       .vulkanMemoryModel = VK_TRUE,
+      .vulkanMemoryModelDeviceScope = VK_TRUE,
       .vulkanMemoryModelAvailabilityVisibilityChains = VK_TRUE,
    };
    VkPhysicalDeviceVulkan11Features f11 = {
@@ -356,6 +372,11 @@ init(struct context *ctx)
             ctx, variants[rf][m].spv, variants[rf][m].size, true);
       }
    }
+   ctx->plan = make_pipeline(ctx, gen1_plan_spv, sizeof(gen1_plan_spv));
+   ctx->plan_collapse =
+      make_pipeline(ctx, gen1_plan_collapse_spv, sizeof(gen1_plan_collapse_spv));
+   ctx->plan_fused_area = make_pipeline(ctx, gen1_plan_fused_area_spv,
+                                        sizeof(gen1_plan_fused_area_spv));
    return true;
 }
 
@@ -369,6 +390,9 @@ finish(struct context *ctx)
          vkDestroyPipeline(ctx->device, ctx->tiny[rf][m], NULL);
       }
    }
+   vkDestroyPipeline(ctx->device, ctx->plan, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_collapse, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_fused_area, NULL);
    vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
    vkDestroyPipeline(ctx->device, ctx->refit, NULL);
    vkDestroyPipeline(ctx->device, ctx->direct_grid, NULL);
@@ -1281,6 +1305,996 @@ test_invalid_metadata_and_bounds(struct context *ctx)
    puts("gen1_direct_refit invalid metadata+bounds ok");
 }
 
+struct ray_query_hit {
+   bool hit;
+   bool opaque;
+   uint32_t geom_id;
+   uint32_t prim_id;
+   float t;
+};
+
+static bool
+ray_intersect_aabb(const float orig[3], const float dir[3], float tmin,
+                   float tmax, const struct vk_aabb *box)
+{
+   const float bmin[3] = { box->min.x, box->min.y, box->min.z };
+   const float bmax[3] = { box->max.x, box->max.y, box->max.z };
+   float lo = tmin;
+   float hi = tmax;
+   for (unsigned a = 0; a < 3; ++a) {
+      if (isnan(bmin[a]) || isnan(bmax[a]))
+         return false;
+      if (dir[a] == 0.0f) {
+         if (orig[a] < bmin[a] || orig[a] > bmax[a])
+            return false;
+         continue;
+      }
+      const float inv = 1.0f / dir[a];
+      float t0 = (bmin[a] - orig[a]) * inv;
+      float t1 = (bmax[a] - orig[a]) * inv;
+      if (t0 > t1) {
+         const float tmp = t0;
+         t0 = t1;
+         t1 = tmp;
+      }
+      if (t0 > lo)
+         lo = t0;
+      if (t1 < hi)
+         hi = t1;
+      if (lo > hi)
+         return false;
+   }
+   return lo <= hi;
+}
+
+static bool
+ray_intersect_triangle(const float orig[3], const float dir[3], float tmin,
+                       float tmax, const float v0[3], const float v1[3],
+                       const float v2[3], float *out_t)
+{
+   const float e1[3] = { v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2] };
+   const float e2[3] = { v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2] };
+   const float pvec[3] = {
+      dir[1] * e2[2] - dir[2] * e2[1],
+      dir[2] * e2[0] - dir[0] * e2[2],
+      dir[0] * e2[1] - dir[1] * e2[0],
+   };
+   const float det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
+   if (fabsf(det) < 1e-12f || isnan(det))
+      return false;
+   const float inv_det = 1.0f / det;
+   const float tvec[3] = { orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2] };
+   const float u =
+      (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
+   if (u < 0.0f || u > 1.0f || isnan(u))
+      return false;
+   const float qvec[3] = {
+      tvec[1] * e1[2] - tvec[2] * e1[1],
+      tvec[2] * e1[0] - tvec[0] * e1[2],
+      tvec[0] * e1[1] - tvec[1] * e1[0],
+   };
+   const float v =
+      (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
+   if (v < 0.0f || u + v > 1.0f || isnan(v))
+      return false;
+   const float t =
+      (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * inv_det;
+   if (t < tmin || t >= tmax || isnan(t))
+      return false;
+   *out_t = t;
+   return true;
+}
+
+static void
+decode_gen1_box(const uint64_t words[8], uint32_t lane, struct vk_aabb *out_box)
+{
+   const uint32_t w0 = (uint32_t)words[0];
+   const uint32_t w4 = (uint32_t)words[4];
+   float base[3];
+   uint32_t exp[3];
+   for (unsigned a = 0; a < 3; ++a) {
+      const uint32_t bits = ((uint32_t)words[1 + a] & 0xffffu) << 16;
+      memcpy(&base[a], &bits, sizeof(float));
+   }
+   exp[0] = (w0 >> 8) & 0xffu;
+   exp[1] = (w4 >> 8) & 0xffu;
+   exp[2] = w4 & 0xffu;
+
+   const uint32_t lo_w = (uint32_t)words[lane];
+   const uint32_t hi_w = (uint32_t)(words[lane] >> 32);
+   const uint32_t lq[3] = {
+      (hi_w >> 25) & 127u,
+      (hi_w >> 18) & 127u,
+      (hi_w >> 11) & 127u,
+   };
+   const uint32_t hq[3] = {
+      (hi_w >> 4) & 127u,
+      ((lo_w >> 29) & 7u) | ((hi_w & 15u) << 3),
+      (lo_w >> 22) & 127u,
+   };
+   float mins[3], maxs[3];
+   for (unsigned a = 0; a < 3; ++a) {
+      float step;
+      const uint32_t sbits = exp[a] << 23;
+      memcpy(&step, &sbits, sizeof(float));
+      mins[a] = base[a] + (float)lq[a] * step;
+      maxs[a] = base[a] + (float)hq[a] * step;
+   }
+   out_box->min.x = mins[0];
+   out_box->min.y = mins[1];
+   out_box->min.z = mins[2];
+   out_box->max.x = maxs[0];
+   out_box->max.y = maxs[1];
+   out_box->max.z = maxs[2];
+}
+
+static struct ray_query_hit
+trace_gen1_bvh8(const uint8_t *bvh, uint32_t slot_count, uint32_t slot_bias,
+                bool records_first, const float orig[3], const float dir[3],
+                float tmin, float tmax)
+{
+   struct ray_query_hit best = { .hit = false, .t = tmax };
+   const uint32_t *hdr = (const uint32_t *)bvh;
+   if (hdr[160 / 4] == 0u)
+      return best;
+
+   struct vk_aabb root_box;
+   memcpy(&root_box.min.x, &hdr[80 / 4 + 0], sizeof(float));
+   memcpy(&root_box.min.y, &hdr[80 / 4 + 1], sizeof(float));
+   memcpy(&root_box.min.z, &hdr[80 / 4 + 2], sizeof(float));
+   memcpy(&root_box.max.x, &hdr[80 / 4 + 3], sizeof(float));
+   memcpy(&root_box.max.y, &hdr[80 / 4 + 4], sizeof(float));
+   memcpy(&root_box.max.z, &hdr[80 / 4 + 5], sizeof(float));
+   if (!ray_intersect_aabb(orig, dir, tmin, best.t, &root_box))
+      return best;
+
+   uint32_t stack[128];
+   uint32_t sp = 0;
+   stack[sp++] = 0u;
+
+   while (sp > 0u) {
+      const uint32_t slot = stack[--sp];
+      assert(slot < slot_count);
+      uint64_t words[8];
+      memcpy(words, bvh + (size_t)slot * 64u, 64u);
+
+      const uint32_t w0 = (uint32_t)words[0];
+      const uint32_t w7 = (uint32_t)words[7];
+      assert(libagx_gen1_as_is_node(w0));
+      const uint32_t ctrl = w7 & 0x3fu;
+      const uint32_t child_slot_raw =
+         (((uint32_t)words[5] & 0xffffu) << 16) | ((uint32_t)words[6] & 0xffffu);
+      assert(child_slot_raw >= slot_bias);
+      const uint32_t child_slot = child_slot_raw - slot_bias;
+
+      uint32_t inner = 0, leaves = 0;
+      if (ctrl == 0x00u) {
+         inner = 8u;
+      } else if (ctrl == 0x3fu) {
+         leaves = 8u;
+      } else {
+         inner = ctrl & 7u;
+         leaves = (ctrl >> 3) & 7u;
+      }
+      assert(!(inner > 0u && leaves > 0u));
+      const uint32_t total = inner + leaves;
+      assert(total >= 1u && total <= 8u);
+      assert(child_slot >= 3u && child_slot + total <= slot_count);
+
+      for (uint32_t lane = 0; lane < total; ++lane) {
+         struct vk_aabb box;
+         decode_gen1_box(words, lane, &box);
+         if (!ray_intersect_aabb(orig, dir, tmin, best.t, &box))
+            continue;
+         if (lane < inner) {
+            assert(sp < ARRAY_SIZE(stack));
+            stack[sp++] = child_slot + lane;
+         } else {
+            const uint32_t blocks = records_first ? 0u : (leaves + 3u) / 4u;
+            const uint32_t rec_slot = child_slot + blocks + (lane - inner);
+            assert(rec_slot < slot_count);
+            uint32_t rec[16];
+            memcpy(rec, bvh + (size_t)rec_slot * 64u, 64u);
+            assert(!libagx_gen1_as_is_node(rec[0]));
+            float v0[3], v1[3], v2[3];
+            memcpy(&v0[0], &rec[1], sizeof(float));
+            memcpy(&v1[0], &rec[2], sizeof(float));
+            memcpy(&v2[0], &rec[3], sizeof(float));
+            memcpy(&v0[1], &rec[5], sizeof(float));
+            memcpy(&v1[1], &rec[6], sizeof(float));
+            memcpy(&v2[1], &rec[7], sizeof(float));
+            memcpy(&v0[2], &rec[9], sizeof(float));
+            memcpy(&v1[2], &rec[10], sizeof(float));
+            memcpy(&v2[2], &rec[11], sizeof(float));
+            float t;
+            if (ray_intersect_triangle(orig, dir, tmin, best.t, v0, v1, v2, &t)) {
+               best.hit = true;
+               best.opaque = (rec[0] & 0x1fu) == 8u;
+               best.geom_id = rec[13];
+               best.prim_id = rec[14];
+               best.t = t;
+            }
+         }
+      }
+   }
+   return best;
+}
+
+static bool
+read_as_triangle(const struct gen1_as *as, uint32_t p, float coords[3][3],
+                 uint32_t *out_geom_id, uint32_t *out_prim_id, bool *out_opaque)
+{
+   const bool second = as->geometry_count > 1u && p >= as->n0;
+   const struct vk_bvh_geometry_data *g = &as->geoms[second ? 1 : 0];
+   const uint32_t local = p - g->first_id;
+   const bool half = second ? as->half1 : as->half0;
+   const void *vbuf = second ? as->vertices1 : as->vertices0;
+   const uint32_t n = second ? as->n1 : as->n0;
+   const bool reversed = g->index_format != VK_INDEX_TYPE_NONE_KHR;
+
+   for (uint32_t v = 0; v < 3; ++v) {
+      const uint32_t idx =
+         reversed ? (n * 3u - 1u - (local * 3u + v)) : (local * 3u + v);
+      float p4[4];
+      if (half) {
+         const uint16_t *h = (const uint16_t *)vbuf + idx * 4u;
+         for (unsigned a = 0; a < 4; ++a)
+            p4[a] = _mesa_half_to_float(h[a]);
+      } else {
+         const float *f = (const float *)vbuf + idx * 4u;
+         for (unsigned a = 0; a < 4; ++a)
+            p4[a] = f[a];
+      }
+      if (g->transform) {
+         const float *m = as->transform;
+         coords[v][0] = m[0] * p4[0] + m[1] * p4[1] + m[2] * p4[2] + m[3];
+         coords[v][1] = m[4] * p4[0] + m[5] * p4[1] + m[6] * p4[2] + m[7];
+         coords[v][2] = m[8] * p4[0] + m[9] * p4[1] + m[10] * p4[2] + m[11];
+      } else {
+         coords[v][0] = p4[0];
+         coords[v][1] = p4[1];
+         coords[v][2] = p4[2];
+      }
+      if (isnan(coords[v][0]) || isnan(coords[v][1]) || isnan(coords[v][2]))
+         return false;
+   }
+   *out_geom_id = g->geometry_id & ~VK_GEOMETRY_OPAQUE;
+   *out_prim_id = local;
+   *out_opaque = (g->geometry_id & VK_GEOMETRY_OPAQUE) != 0u;
+   return true;
+}
+
+static struct ray_query_hit
+trace_soup(const struct gen1_as *as, const float orig[3], const float dir[3],
+           float tmin, float tmax)
+{
+   struct ray_query_hit best = { .hit = false, .t = tmax };
+   for (uint32_t p = 0; p < as->active; ++p) {
+      float coords[3][3];
+      uint32_t geom_id = 0, prim_id = 0;
+      bool opaque = false;
+      if (!read_as_triangle(as, p, coords, &geom_id, &prim_id, &opaque))
+         continue;
+      float t;
+      if (ray_intersect_triangle(orig, dir, tmin, best.t,
+                                 coords[0], coords[1], coords[2], &t)) {
+         best.hit = true;
+         best.opaque = opaque;
+         best.geom_id = geom_id;
+         best.prim_id = prim_id;
+         best.t = t;
+      }
+   }
+   return best;
+}
+
+static void
+assert_ray_hit_equal(const struct ray_query_hit *got,
+                     const struct ray_query_hit *want)
+{
+   assert(got->hit == want->hit);
+   if (want->hit) {
+      assert(got->opaque == want->opaque);
+      assert(got->geom_id == want->geom_id);
+      assert(got->prim_id == want->prim_id);
+      assert(fabsf(got->t - want->t) <= 1e-5f * fmaxf(1.0f, want->t));
+   }
+}
+
+static void
+write_ray_scene_vertices(struct gen1_as *as, uint32_t phase)
+{
+   for (uint32_t p = 0; p < as->active; ++p) {
+      const bool second = as->geometry_count > 1u && p >= as->n0;
+      const struct vk_bvh_geometry_data *g = &as->geoms[second ? 1 : 0];
+      const uint32_t local = p - g->first_id;
+      const bool half = second ? as->half1 : as->half0;
+      void *vbuf = second ? as->vertices1 : as->vertices0;
+      const uint32_t n = second ? as->n1 : as->n0;
+      const bool reversed = g->index_format != VK_INDEX_TYPE_NONE_KHR;
+
+      uint32_t slot = p;
+      float sx = 0.0f, sy = 0.0f, sz = 0.0f, tilt = 0.0f;
+      bool inactive = false;
+      if (phase == 1u) {
+         /* Reverse spatial order across clusters, vacate initial volume
+          * completely ([50,89] x [-50,-11]), introduce front/back occlusion on
+          * every 5th slot, and NaN-deactivate every 9th triangle. */
+         slot = as->active - 1u - p;
+         sx = 50.0f;
+         sy = -50.0f;
+         sz = 2.0f;
+         if ((p % 9u) == 4u)
+            inactive = true;
+      } else if (phase == 2u) {
+         /* Reactivate all triangles and relocate/tilt into a third disjoint
+          * volume ([-50,-11] x [50,89]). */
+         slot = (p * 7u + 3u) % as->active;
+         sx = -50.0f;
+         sy = 50.0f;
+         sz = 4.0f;
+         tilt = 0.25f;
+      }
+
+      uint32_t placed = slot;
+      float z_bias = 0.0f;
+      if (phase == 1u && (slot % 5u) == 0u && slot + 1u < as->active) {
+         placed = slot + 1u;
+         z_bias = -0.75f;
+      }
+      const float cx = sx + (float)(placed % 20u) * 2.0f;
+      const float cy = sy + (float)(placed / 20u) * 2.0f;
+      const float cz = sz + 1.0f + (float)(placed % 7u) * 0.5f + z_bias;
+      float tri[3][3] = {
+         { cx, cy, cz },
+         { cx + 1.0f, cy, cz },
+         { cx, cy + 1.0f, cz + tilt },
+      };
+      if (inactive)
+         tri[0][0] = NAN;
+
+      for (uint32_t v = 0; v < 3; ++v) {
+         const uint32_t idx =
+            reversed ? (n * 3u - 1u - (local * 3u + v)) : (local * 3u + v);
+         if (half) {
+            uint16_t *h = (uint16_t *)vbuf + idx * 4u;
+            h[0] = _mesa_float_to_half(tri[v][0]);
+            h[1] = _mesa_float_to_half(tri[v][1]);
+            h[2] = _mesa_float_to_half(tri[v][2]);
+            h[3] = _mesa_float_to_half(1.0f);
+         } else {
+            float *f = (float *)vbuf + idx * 4u;
+            f[0] = tri[v][0];
+            f[1] = tri[v][1];
+            f[2] = tri[v][2];
+            f[3] = 1.0f;
+         }
+      }
+   }
+}
+
+struct ir_pair {
+   uint32_t c[2];
+};
+
+struct ray_point {
+   float p[3];
+};
+
+static uint32_t
+build_balanced_ir_postorder(struct ir_pair *children, uint32_t *internal_count,
+                            uint32_t leaves, uint32_t first, uint32_t count)
+{
+   if (count == 1u)
+      return first;
+   const uint32_t split = count / 2u;
+   const uint32_t a = build_balanced_ir_postorder(children, internal_count,
+                                                  leaves, first, split);
+   const uint32_t b = build_balanced_ir_postorder(
+      children, internal_count, leaves, first + split, count - split);
+   const uint32_t id = (*internal_count)++;
+   children[id].c[0] = a;
+   children[id].c[1] = b;
+   return leaves + id;
+}
+
+static void
+populate_binary_ir_from_geoms(const struct gen1_as *as,
+                              const struct ir_pair *children,
+                              uint32_t internal_count)
+{
+   struct vk_ir_triangle_node *leaves = (void *)as->ir;
+   for (uint32_t p = 0; p < as->active; ++p) {
+      float coords[3][3];
+      uint32_t geom_id = 0, prim_id = 0;
+      bool opaque = false;
+      const bool active_tri =
+         read_as_triangle(as, p, coords, &geom_id, &prim_id, &opaque);
+      if (!active_tri)
+         memset(coords, 0, sizeof(coords));
+
+      struct vk_ir_triangle_node *leaf = &leaves[p];
+      memset(leaf, 0, sizeof(*leaf));
+      float lo3[3], hi3[3];
+      for (unsigned a = 0; a < 3; ++a) {
+         lo3[a] = fminf(coords[0][a], fminf(coords[1][a], coords[2][a]));
+         hi3[a] = fmaxf(coords[0][a], fmaxf(coords[1][a], coords[2][a]));
+      }
+      memcpy(&leaf->base.aabb.min, lo3, sizeof(lo3));
+      memcpy(&leaf->base.aabb.max, hi3, sizeof(hi3));
+      for (unsigned v = 0; v < 3; ++v)
+         for (unsigned a = 0; a < 3; ++a)
+            leaf->coords[v][a] = coords[v][a];
+      leaf->triangle_id = prim_id;
+      leaf->geometry_id_and_flags = geom_id | (opaque ? VK_GEOMETRY_OPAQUE : 0u);
+   }
+
+   for (uint32_t i = 0; i < internal_count; ++i) {
+      const uint32_t off =
+         as->root_offset + i * (uint32_t)sizeof(struct vk_ir_box_node);
+      struct vk_ir_box_node *box = (void *)(as->ir + off);
+      memset(box, 0, sizeof(*box));
+      float lo[3] = { INFINITY, INFINITY, INFINITY };
+      float hi[3] = { -INFINITY, -INFINITY, -INFINITY };
+      for (unsigned c = 0; c < 2; ++c) {
+         const uint32_t ch = children[i].c[c];
+         const uint32_t coff =
+            ch < as->active
+               ? ch * (uint32_t)sizeof(struct vk_ir_triangle_node)
+               : as->root_offset +
+                    (ch - as->active) * (uint32_t)sizeof(struct vk_ir_box_node);
+         box->children[c] =
+            coff | (ch < as->active ? vk_ir_node_triangle : vk_ir_node_internal);
+         const struct vk_ir_node *cn = (const void *)(as->ir + coff);
+         float clo[3], chi[3];
+         memcpy(clo, &cn->aabb.min, sizeof(clo));
+         memcpy(chi, &cn->aabb.max, sizeof(chi));
+         for (unsigned a = 0; a < 3; ++a) {
+            lo[a] = fminf(lo[a], clo[a]);
+            hi[a] = fmaxf(hi[a], chi[a]);
+         }
+      }
+      memcpy(&box->base.aabb.min, lo, sizeof(lo));
+      memcpy(&box->base.aabb.max, hi, sizeof(hi));
+      box->bvh_offset = VK_UNKNOWN_BVH_OFFSET;
+      box->flags = 0xa5a5a5a5u;
+   }
+}
+
+static void
+run_g15s_sah_plan(struct context *ctx, const struct hk_agx3_plan_args *args)
+{
+   assert(HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type));
+   begin(ctx);
+   if (args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES) {
+      struct hk_agx3_plan_args push = *args;
+      push.phase = 0u;
+      bind_push(ctx, ctx->plan_fused_area, &push, sizeof(push));
+      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   } else {
+      static const uint32_t phases[] = {
+         0u, 1u, HK_AGX3_PLAN_COLLAPSE, 2u, 3u, 4u,
+      };
+      for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+         const uint32_t phase = phases[p];
+         const uint32_t threads =
+            phase == 4u ? 1u
+            : (phase == 1u || phase == 2u || phase == HK_AGX3_PLAN_COLLAPSE)
+               ? (args->node_bound > args->leaf_bound
+                     ? args->node_bound - args->leaf_bound : 1u)
+               : args->node_bound;
+         struct hk_agx3_plan_args push = *args;
+         push.phase = phase;
+         bind_push(ctx,
+                   phase == HK_AGX3_PLAN_COLLAPSE ? ctx->plan_collapse : ctx->plan,
+                   &push, sizeof(push));
+         vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(threads, 64u), 1, 1);
+         if (phase != 4u)
+            barrier(ctx);
+      }
+   }
+   submit(ctx);
+}
+
+static void
+run_planned_reference_encode(struct context *ctx, struct gen1_as *as,
+                             const struct ir_pair *children,
+                             uint32_t internal_count,
+                             VkBuildAccelerationStructureFlagsKHR build_flags)
+{
+   populate_binary_ir_from_geoms(as, children, internal_count);
+   for (uint32_t j = 0; j < as->jobs; ++j)
+      as->plan_jobs[j].output_bvh = va(ctx, as->ref_image);
+   as->env_job->output_bvh = va(ctx, as->ref_image);
+   memset(as->ref_image, 0, as->retained_offset);
+   memset(as->ref_status, 0xff, MAX2(as->nodes, 1u) * sizeof(uint32_t));
+   *as->ref_env_status = UINT32_MAX;
+
+   begin(ctx);
+   const struct hk_agx3_leaf_args leaf_args = {
+      .jobs = va(ctx, as->plan_jobs),
+      .status = va(ctx, as->ref_status),
+      .job_count = as->jobs,
+      .counts = va(ctx, as->plan_state),
+      .leaf_bound = as->capacity,
+      .slot_bias = as->slot_bias,
+   };
+   bind_push(ctx, ctx->leaf[1], &leaf_args, sizeof(leaf_args));
+   vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(as->jobs, HK_AGX3_NODE_JOBS_PER_GROUP),
+                 1, 1);
+   barrier(ctx);
+
+   const struct hk_agx3_envelope_args env_args = {
+      .jobs = va(ctx, as->env_job),
+      .status = va(ctx, as->ref_env_status),
+      .job_count = 1,
+      .reserved = 2,
+      .metadata = va(ctx, as->ref_meta),
+      .ir_header = va(ctx, as->header),
+      .retained_offset = as->retained_offset,
+      .build_flags = build_flags,
+      .node_bound = as->nodes,
+      .keep_retained = 0,
+      .refit = 0,
+   };
+   bind_push(ctx, ctx->envelope, &env_args, sizeof(env_args));
+   vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   submit(ctx);
+
+   for (uint32_t j = 0; j < as->jobs; ++j)
+      as->plan_jobs[j].output_bvh = va(ctx, as->image);
+   as->env_job->output_bvh = va(ctx, as->image);
+}
+
+static void
+run_planned_direct_refit(struct context *ctx, struct gen1_as *as,
+                         enum refit_mode mode,
+                         VkBuildAccelerationStructureFlagsKHR build_flags,
+                         uint32_t expected_leaf_jobs)
+{
+   struct hk_agx3_refit_direct_task *task = reserve(ctx, sizeof(*task), 8);
+   uint32_t *group_ends = reserve(ctx, sizeof(uint32_t), 8);
+   memset(as->status, 0xff, MAX2(as->nodes, 1u) * sizeof(uint32_t));
+   *as->env_status = UINT32_MAX;
+   memset(as->image, 0xcc, as->retained_offset);
+   *task = (struct hk_agx3_refit_direct_task){
+      .metadata = va(ctx, as->meta),
+      .bounds = va(ctx, as->bounds),
+      .output_bvh = va(ctx, as->image),
+      .status = va(ctx, as->status),
+      .envelope_status = va(ctx, as->env_status),
+      .geometries = va(ctx, as->geoms),
+      .geometry_count = as->geometry_count,
+      .slot_bias = as->slot_bias,
+      .leaf_bound = as->capacity,
+      .node_bound = as->nodes,
+      .resource_id = as->resource_id,
+      .build_flags = build_flags,
+   };
+
+   const uint64_t worst_groups =
+      MAX2(1u, DIV_ROUND_UP(as->capacity, HK_AGX3_NODE_JOBS_PER_GROUP));
+   const uint32_t grid_count =
+      (uint32_t)DIV_ROUND_UP(worst_groups, (uint64_t)REFIT_GROUP_LIMIT);
+   uint32_t *grids = reserve(ctx, grid_count * HK_AGX3_REFIT_GRID_BYTES, 16);
+   const struct hk_agx3_refit_direct_grid_args grid_args = {
+      .tasks = va(ctx, task),
+      .group_ends = va(ctx, group_ends),
+      .grid = va(ctx, grids),
+      .count = 1u,
+      .max_groups = REFIT_GROUP_LIMIT,
+      .grid_count = grid_count,
+   };
+   begin(ctx);
+   bind_push(ctx, ctx->direct_grid, &grid_args, sizeof(grid_args));
+   vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   submit(ctx);
+
+   assert(task->source.job_count == as->jobs);
+   assert(task->source.active_leaves == as->active);
+   assert(task->source.leaf_jobs == expected_leaf_jobs);
+   const uint32_t total_groups =
+      MAX2(1u, DIV_ROUND_UP(expected_leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP));
+   assert(group_ends[0] == total_groups);
+
+   begin(ctx);
+   for (uint32_t s = 0; s < grid_count; ++s) {
+      const uint32_t start = s * REFIT_GROUP_LIMIT;
+      const uint32_t groups =
+         total_groups > start ? MIN2(total_groups - start, REFIT_GROUP_LIMIT) : 0u;
+      if (groups) {
+         const struct hk_agx3_refit_direct_batch_args push = {
+            .tasks = va(ctx, task),
+            .group_ends = va(ctx, group_ends),
+            .count = 1u,
+            .base_group = start,
+         };
+         bind_push(ctx, ctx->direct[1][mode], &push, sizeof(push));
+         vkCmdDispatch(ctx->cmd, groups, 1, 1);
+      }
+   }
+   submit(ctx);
+}
+
+static void
+verify_ray_equivalence(const struct gen1_as *as, uint32_t slot_count,
+                       const struct ray_point *prev_centroids,
+                       uint32_t prev_count, struct ray_point *out_centroids,
+                       uint32_t *out_count, uint32_t *out_hits)
+{
+   const float z_dir[3] = { 0.0f, 0.0f, 1.0f };
+   uint32_t hits = 0;
+   uint32_t active_seen = 0;
+
+   /* 1) Every active triangle centroid ray must match soup oracle bit-exact. */
+   for (uint32_t p = 0; p < as->active; ++p) {
+      float coords[3][3];
+      uint32_t geom_id = 0, prim_id = 0;
+      bool opaque = false;
+      if (!read_as_triangle(as, p, coords, &geom_id, &prim_id, &opaque))
+         continue;
+      const float cx = (coords[0][0] + coords[1][0] + coords[2][0]) / 3.0f;
+      const float cy = (coords[0][1] + coords[1][1] + coords[2][1]) / 3.0f;
+      const float cz = (coords[0][2] + coords[1][2] + coords[2][2]) / 3.0f;
+      if (out_centroids) {
+         out_centroids[active_seen].p[0] = cx;
+         out_centroids[active_seen].p[1] = cy;
+         out_centroids[active_seen].p[2] = cz;
+      }
+      active_seen++;
+
+      const float orig[3] = { cx, cy, -100.0f };
+      const struct ray_query_hit want = trace_soup(as, orig, z_dir, 0.0f, 500.0f);
+      const struct ray_query_hit got =
+         trace_gen1_bvh8(as->image, slot_count, as->slot_bias, true,
+                         orig, z_dir, 0.0f, 500.0f);
+      assert(want.hit);
+      assert_ray_hit_equal(&got, &want);
+      hits++;
+
+      /* Oblique ray hitting the same centroid from an angle. */
+      if ((p & 3u) == 0u) {
+         const float odir[3] = { 0.125f, -0.0625f, 1.0f };
+         const float dist = cz + 50.0f;
+         const float oorig[3] = { cx - odir[0] * dist, cy - odir[1] * dist, -50.0f };
+         const struct ray_query_hit owant =
+            trace_soup(as, oorig, odir, 0.0f, 500.0f);
+         const struct ray_query_hit ogot =
+            trace_gen1_bvh8(as->image, slot_count, as->slot_bias, true,
+                            oorig, odir, 0.0f, 500.0f);
+         assert(owant.hit);
+         assert_ray_hit_equal(&ogot, &owant);
+      }
+   }
+   if (out_count)
+      *out_count = active_seen;
+
+   /* 2) Rays aimed at pre-mutation centroids must match mutated soup (vacated
+    * positions miss!). */
+   for (uint32_t i = 0; i < prev_count; ++i) {
+      const float orig[3] = { prev_centroids[i].p[0], prev_centroids[i].p[1], -100.0f };
+      const struct ray_query_hit want = trace_soup(as, orig, z_dir, 0.0f, 500.0f);
+      const struct ray_query_hit got =
+         trace_gen1_bvh8(as->image, slot_count, as->slot_bias, true,
+                         orig, z_dir, 0.0f, 500.0f);
+      assert(!want.hit);
+      assert_ray_hit_equal(&got, &want);
+   }
+
+   /* 3) Explicit far-outside miss rays. */
+   const float miss_origins[2][3] = {
+      { 500.0f, 500.0f, -100.0f },
+      { -500.0f, -500.0f, -100.0f },
+   };
+   for (unsigned m = 0; m < 2; ++m) {
+      const struct ray_query_hit want =
+         trace_soup(as, miss_origins[m], z_dir, 0.0f, 500.0f);
+      const struct ray_query_hit got =
+         trace_gen1_bvh8(as->image, slot_count, as->slot_bias, true,
+                         miss_origins[m], z_dir, 0.0f, 500.0f);
+      assert(!want.hit && !got.hit);
+   }
+
+   if (out_hits)
+      *out_hits = hits;
+}
+
+/* End-to-end G15S geometry-mutation + direct-refit ray-query equivalence test:
+ * plans real G15S (records_first=1) ALLOW_UPDATE | PREFER_FAST_BUILD BLASes
+ * with the production SAH planner (both fused <=384 and multi-phase 385),
+ * encodes and saves retained refit state, mutates vertex positions across two
+ * back-to-back direct refits (spatial swap, occlusion stacking, NaN
+ * deactivation and reactivation), and verifies bit-exact BVH8 parity and exact
+ * ray-query closest-hit equivalence against a brute-force triangle-soup oracle. */
+static void
+test_g15s_geometry_mutation_ray_query_equiv(struct context *ctx)
+{
+   static const uint32_t sizes[] = { 9, 64, 384, 385 };
+   const VkBuildAccelerationStructureFlagsKHR flag_arms[2] = {
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+         VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
+   };
+
+   for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+      const uint32_t active = sizes[s];
+      struct ir_pair *children = calloc(active, sizeof(*children));
+      struct ray_point *prev_centroids = calloc(active, sizeof(*prev_centroids));
+      struct ray_point *cur_centroids = calloc(active, sizeof(*cur_centroids));
+      assert(children && prev_centroids && cur_centroids);
+
+      uint32_t internal_count = 0;
+      const uint32_t root = build_balanced_ir_postorder(
+         children, &internal_count, active, 0u, active);
+      assert(internal_count == active - 1u && root == 2u * active - 2u);
+
+      uint32_t baseline_jobs = 0, baseline_slots = 0, baseline_depth = 0;
+      for (unsigned fa = 0; fa < 2; ++fa) {
+         const VkBuildAccelerationStructureFlagsKHR build_flags = flag_arms[fa];
+         for (enum refit_mode mode = MODE_GENERIC; mode < MODE_COUNT; ++mode) {
+            /* Test all 3 vertex-fetch modes on ALLOW_UPDATE|PREFER_FAST_BUILD;
+             * run MODE_F32 baseline on ALLOW_UPDATE for exact plan parity. */
+            if (fa == 0 && mode != MODE_F32)
+               continue;
+
+            ctx->used = 0;
+            struct hk_agx3_as_layout noqtb_layout;
+            assert(hk_gen1_as_layout_init_no_qtb(active, true, &noqtb_layout));
+
+            struct gen1_as as;
+            memset(&as, 0, sizeof(as));
+            as.active = active;
+            as.capacity = active;
+            as.slot_bias = 5u;
+            as.resource_id = 19u;
+            as.nodes = noqtb_layout.node_bound;
+            as.root_offset = active * (uint32_t)sizeof(struct vk_ir_triangle_node);
+            as.retained_offset = align64(noqtb_layout.as_bytes, 8);
+            const uint64_t retained_bytes =
+               HK_AGX3_RETAINED_BYTES((uint64_t)as.nodes, (uint64_t)active);
+            as.total_bytes = as.retained_offset + retained_bytes;
+
+            const uint32_t box_bytes =
+               internal_count * (uint32_t)sizeof(struct vk_ir_box_node);
+            as.image = reserve(ctx, as.total_bytes, 64);
+            as.ref_image = reserve(ctx, as.total_bytes, 64);
+            as.meta = reserve(ctx, sizeof(*as.meta), 8);
+            as.ref_meta = reserve(ctx, sizeof(*as.ref_meta), 8);
+            as.ir = reserve(ctx, as.root_offset + box_bytes, 16);
+            as.header = reserve(ctx, sizeof(*as.header), 16);
+            as.plan_nodes =
+               reserve(ctx, as.nodes * sizeof(*as.plan_nodes), 16);
+            as.plan_jobs = reserve(ctx, as.nodes * sizeof(*as.plan_jobs), 16);
+            as.plan_state = reserve(ctx, 64u, 16);
+            as.env_job = reserve(ctx, sizeof(*as.env_job), 16);
+            as.bounds = reserve(ctx, as.nodes * sizeof(*as.bounds), 16);
+            as.status = reserve(ctx, as.nodes * sizeof(uint32_t), 16);
+            as.env_status = reserve(ctx, sizeof(uint32_t), 16);
+            as.ref_status = reserve(ctx, as.nodes * sizeof(uint32_t), 16);
+            as.ref_env_status = reserve(ctx, sizeof(uint32_t), 16);
+
+            as.geoms = reserve(ctx, 2 * sizeof(*as.geoms), 8);
+            as.transform = reserve(ctx, 12 * sizeof(float), 16);
+            as.transform[0] = 1.0f;
+            as.transform[5] = 1.0f;
+            as.transform[10] = 1.0f;
+            as.transform[3] = 0.25f;
+            as.transform[7] = -0.125f;
+            as.transform[11] = 0.5f;
+
+            as.geometry_count = 2u;
+            as.n0 = active / 2u;
+            as.n1 = active - as.n0;
+            as.half0 = mode == MODE_F16;
+            as.half1 = mode == MODE_F16;
+            as.vertices0 =
+               reserve(ctx, as.n0 * (as.half0 ? 24u : 48u), 16);
+            as.vertices1 =
+               reserve(ctx, as.n1 * (as.half1 ? 24u : 48u), 16);
+
+            uint16_t *indices0 = reserve(ctx, as.n0 * 3u * sizeof(uint16_t), 4);
+            uint32_t *indices1 = reserve(ctx, as.n1 * 3u * sizeof(uint32_t), 4);
+            for (uint32_t v = 0; v < as.n0 * 3u; ++v)
+               indices0[v] = (uint16_t)(as.n0 * 3u - 1u - v);
+            for (uint32_t v = 0; v < as.n1 * 3u; ++v)
+               indices1[v] = as.n1 * 3u - 1u - v;
+
+            as.geoms[0] = (struct vk_bvh_geometry_data){
+               .data = va(ctx, as.vertices0),
+               .geometry_id = VK_GEOMETRY_OPAQUE,
+               .transform = mode == MODE_GENERIC ? va(ctx, as.transform) : 0,
+               .stride = as.half0 ? 8 : 16,
+               .indices = mode == MODE_GENERIC ? va(ctx, indices0) : 0,
+               .index_format = mode == MODE_GENERIC ? VK_INDEX_TYPE_UINT16
+                                                    : VK_INDEX_TYPE_NONE_KHR,
+               .vertex_format = as.half0 ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                         : VK_FORMAT_R32G32B32A32_SFLOAT,
+               .first_id = 0,
+            };
+            as.geoms[1] = (struct vk_bvh_geometry_data){
+               .data = va(ctx, as.vertices1),
+               .geometry_id = 3u,
+               .transform = 0,
+               .stride = as.half1 ? 8 : 16,
+               .indices = va(ctx, indices1),
+               .index_format = VK_INDEX_TYPE_UINT32,
+               .vertex_format = as.half1 ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                         : VK_FORMAT_R32G32B32A32_SFLOAT,
+               .first_id = as.n0,
+            };
+
+            /* Phase 0: initial vertices + real production G15S SAH planner. */
+            write_ray_scene_vertices(&as, 0u);
+            populate_binary_ir_from_geoms(&as, children, internal_count);
+            as.header->active_leaf_count = active;
+            as.header->ir_internal_node_count = internal_count;
+
+            const struct hk_agx3_plan_args plan_args = {
+               .intermediate_bvh = va(ctx, as.ir),
+               .header = va(ctx, as.header),
+               .nodes = va(ctx, as.plan_nodes),
+               .jobs = va(ctx, as.plan_jobs),
+               .envelope = va(ctx, as.env_job),
+               .state = va(ctx, as.plan_state),
+               .output_bvh = va(ctx, as.image),
+               .root_offset = as.root_offset,
+               .leaf_bound = active,
+               .node_bound = as.nodes,
+               .slot_bound = noqtb_layout.slot_bound,
+               .resource_id = as.resource_id,
+               .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+               .retained_offset = as.retained_offset,
+               .build_flags = build_flags,
+               .pairs = 0u,
+               .homogeneous_opacity = 0u,
+               .records_first = 1u,
+               .metadata = va(ctx, as.meta),
+            };
+            run_g15s_sah_plan(ctx, &plan_args);
+            assert(as.plan_state->error == 0u);
+            as.jobs = as.plan_state->job_count;
+            as.next_slot = as.plan_state->next_slot;
+            as.depth = as.plan_state->depth;
+            assert(as.jobs > 0u && as.next_slot <= noqtb_layout.slot_bound);
+
+            uint32_t expected_leaf_jobs = 0;
+            for (uint32_t j = 0; j < as.jobs; ++j) {
+               assert(as.plan_jobs[j].node_kind != HK_AGX3_NODE_MIXED);
+               if (as.plan_jobs[j].node_kind == HK_AGX3_NODE_LEAF)
+                  expected_leaf_jobs++;
+            }
+            assert(expected_leaf_jobs > 0u);
+
+            if (fa == 0) {
+               baseline_jobs = as.jobs;
+               baseline_slots = as.next_slot;
+               baseline_depth = as.depth;
+            } else if (mode == MODE_F32) {
+               /* ALLOW_UPDATE | PREFER_FAST_BUILD matches ALLOW_UPDATE plan. */
+               assert(as.jobs == baseline_jobs);
+               assert(as.next_slot == baseline_slots);
+               assert(as.depth == baseline_depth);
+            }
+
+            /* Initial G15S encode + envelope + retained save. */
+            uint32_t *save_ids = reserve(ctx, as.nodes * sizeof(uint32_t), 4);
+            memset(as.image + as.retained_offset, 0x5a, retained_bytes);
+            memset(as.status, 0xff, as.nodes * sizeof(uint32_t));
+            *as.env_status = UINT32_MAX;
+
+            begin(ctx);
+            const struct hk_agx3_leaf_args leaf_args = {
+               .jobs = va(ctx, as.plan_jobs),
+               .status = va(ctx, as.status),
+               .job_count = as.jobs,
+               .counts = va(ctx, as.plan_state),
+               .leaf_bound = as.capacity,
+               .slot_bias = as.slot_bias,
+            };
+            bind_push(ctx, ctx->leaf[1], &leaf_args, sizeof(leaf_args));
+            vkCmdDispatch(
+               ctx->cmd, DIV_ROUND_UP(as.jobs, HK_AGX3_NODE_JOBS_PER_GROUP),
+               1, 1);
+            barrier(ctx);
+
+            const struct hk_agx3_envelope_args env_args = {
+               .jobs = va(ctx, as.env_job),
+               .status = va(ctx, as.env_status),
+               .job_count = 1,
+               .reserved = 2,
+               .metadata = va(ctx, as.meta),
+               .ir_header = va(ctx, as.header),
+               .retained_offset = as.retained_offset,
+               .build_flags = build_flags,
+               .node_bound = as.nodes,
+               .keep_retained = 0,
+               .refit = 0,
+            };
+            bind_push(ctx, ctx->envelope, &env_args, sizeof(env_args));
+            vkCmdDispatch(ctx->cmd, 1, 1, 1);
+            barrier(ctx);
+
+            static const uint32_t save_phases[] = {
+               HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_NUMBER,
+               HK_AGX3_REFIT_COUNT_LEVELS, HK_AGX3_REFIT_LIST_LEVELS,
+            };
+            for (unsigned p = 0; p < ARRAY_SIZE(save_phases); ++p) {
+               const struct hk_agx3_refit_args rargs = {
+                  .retained = va(ctx, as.image) + as.retained_offset,
+                  .intermediate_bvh = va(ctx, as.ir),
+                  .header = va(ctx, as.header),
+                  .plan_nodes = va(ctx, as.plan_nodes),
+                  .plan_jobs = va(ctx, as.plan_jobs),
+                  .plan_state = va(ctx, as.plan_state),
+                  .output_bvh = va(ctx, as.image),
+                  .root_offset = as.root_offset,
+                  .leaf_bound = active,
+                  .node_bound = as.nodes,
+                  .phase = save_phases[p],
+                  .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                  .status = va(ctx, save_ids),
+               };
+               bind_push(ctx, ctx->refit, &rargs, sizeof(rargs));
+               vkCmdDispatch(
+                  ctx->cmd, DIV_ROUND_UP(as.nodes, HK_AGX3_REFIT_GROUP_SIZE),
+                  1, 1);
+               barrier(ctx);
+            }
+            submit(ctx);
+
+            assert(*as.env_status == HK_AGX3_LEAF_SUCCESS);
+            for (uint32_t j = 0; j < as.jobs; ++j)
+               assert(as.status[j] == HK_AGX3_LEAF_SUCCESS);
+            verify_arrivals_zero(&as);
+
+            /* Phase 0 ray-query equivalence. */
+            uint32_t prev_count = 0, hits0 = 0;
+            verify_ray_equivalence(&as, as.next_slot, NULL, 0u,
+                                   prev_centroids, &prev_count, &hits0);
+            assert(prev_count == active && hits0 == active);
+
+            /* Phase 1: mutate vertices (spatial swap + occlusion + NaN
+             * deactivation), run direct refit, verify BVH parity + exact
+             * ray-query equivalence. */
+            write_ray_scene_vertices(&as, 1u);
+            run_planned_reference_encode(ctx, &as, children, internal_count,
+                                         build_flags);
+            run_planned_direct_refit(ctx, &as, mode, build_flags,
+                                     expected_leaf_jobs);
+            verify_arrivals_zero(&as);
+            verify_image_matches_ref(ctx, &as);
+
+            uint32_t cur_count = 0, hits1 = 0;
+            verify_ray_equivalence(&as, as.next_slot, prev_centroids,
+                                   prev_count, cur_centroids, &cur_count,
+                                   &hits1);
+            assert(cur_count < active && hits1 == cur_count);
+
+            /* Phase 2: back-to-back mutation reactivating all NaN triangles
+             * into a third spatial volume, direct refit again, verify exact
+             * ray-query equivalence. */
+            write_ray_scene_vertices(&as, 2u);
+            run_planned_reference_encode(ctx, &as, children, internal_count,
+                                         build_flags);
+            run_planned_direct_refit(ctx, &as, mode, build_flags,
+                                     expected_leaf_jobs);
+            verify_arrivals_zero(&as);
+            verify_image_matches_ref(ctx, &as);
+
+            uint32_t final_count = 0, hits2 = 0;
+            verify_ray_equivalence(&as, as.next_slot, cur_centroids, cur_count,
+                                   NULL, &final_count, &hits2);
+            assert(final_count == active && hits2 == active);
+         }
+      }
+
+      free(children);
+      free(prev_centroids);
+      free(cur_centroids);
+   }
+   puts("gen1_direct_refit G15S geometry-mutation ray-query equivalence ok");
+}
+
 int
 main(void)
 {
@@ -1300,6 +2314,7 @@ main(void)
 
    test_multi_chunk_batch(&ctx);
    test_invalid_metadata_and_bounds(&ctx);
+   test_g15s_geometry_mutation_ray_query_equiv(&ctx);
    finish(&ctx);
    puts("PASS hk_gen1_direct_refit");
    return 0;

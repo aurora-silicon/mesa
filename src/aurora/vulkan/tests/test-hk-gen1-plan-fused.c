@@ -938,7 +938,7 @@ struct tree_case {
    VkGeometryTypeKHR geometry_type;
    enum tree_shape shape;
    enum tree_bounds bounds;
-   bool pairs, allow_update, fast_build, mixed_opacity;
+   bool pairs, allow_update, fast_build, mixed_opacity, records_first;
 };
 
 struct tree {
@@ -1112,8 +1112,10 @@ make_tree(struct context *ctx, struct tree *tree, const struct tree_case *info,
    hdr->active_leaf_count = leaves;
    hdr->ir_internal_node_count = tree->internal_count;
 
+   const bool no_qtb = info->records_first &&
+                       info->geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR;
    struct hk_agx3_as_layout layout;
-   assert(hk_gen1_as_layout_init(leaves, &layout));
+   assert(hk_gen1_as_layout_init_no_qtb(leaves, no_qtb, &layout));
    tree->slot_bound = layout.slot_bound;
    *args = (struct hk_agx3_plan_args){
       .intermediate_bvh = ir_gpu,
@@ -1129,6 +1131,7 @@ make_tree(struct context *ctx, struct tree *tree, const struct tree_case *info,
          (info->fast_build ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR : 0),
       .pairs = info->pairs ? 1u : 0u,
       .homogeneous_opacity = info->mixed_opacity ? 0u : 1u,
+      .records_first = info->records_first ? 1u : 0u,
    };
    alloc_plan_output(ctx, &layout, leaves, info->geometry_type, out, args);
 }
@@ -1202,7 +1205,8 @@ reference_children(const struct tree *tree, uint32_t index, unsigned level,
 static bool
 reference_by_area(const struct tree_case *info)
 {
-   return !info->fast_build || info->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   return !info->fast_build || info->allow_update ||
+          info->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
 }
 
 static double
@@ -1308,7 +1312,9 @@ check_job(struct reference_walk *walk, uint32_t index, uint32_t slot,
               ? HK_AGX3_NODE_INSTANCES
            : tree->info.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
               ? HK_AGX3_NODE_AABBS : HK_AGX3_NODE_LEAF));
-   const uint32_t slots = job_slots(job);
+   const uint32_t slots =
+      (tree->info.records_first && job->node_kind == HK_AGX3_NODE_LEAF)
+         ? job->child_count : job_slots(job);
    assert(job->child_slot >= 3 && slots <= tree->slot_bound &&
           job->child_slot <= tree->slot_bound - slots);
    for (uint32_t s = 0; s < slots; ++s) {
@@ -3515,6 +3521,236 @@ test_records_first_mixed_bvh8(struct context *ctx)
           (unsigned long long)total_skew_mixed_nodes);
 }
 
+/* Verify G15S (records_first) ALLOW_UPDATE | PREFER_FAST_BUILD planning and
+ * retained-refit parity across fused (9, 384), multi-phase (385), and deep
+ * chain (700) trees, plus PREFER_FAST_BUILD-only controls and GPU BVH8
+ * materialization when subgroups >= 8. */
+static void
+test_g15s_allow_update_plan_and_refit(struct context *ctx)
+{
+   static const uint32_t retained_sizes[] = { 9, 384, 385, 700 };
+   static const enum tree_shape shapes[] = {
+      SHAPE_BALANCED, SHAPE_RANDOM, SHAPE_CHAIN,
+   };
+   struct update_coverage cov_upd = {0};
+   struct update_coverage cov_upd_fb = {0};
+   uint32_t fast_build_diverged = 0;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(retained_sizes); ++s) {
+      const uint32_t leaves = retained_sizes[s];
+      struct hk_agx3_as_layout qtb_layout, noqtb_layout;
+      assert(hk_gen1_as_layout_init(leaves, &qtb_layout));
+      assert(hk_gen1_as_layout_init_no_qtb(leaves, true, &noqtb_layout));
+      assert(noqtb_layout.slot_bound < qtb_layout.slot_bound);
+
+      for (unsigned sh = 0; sh < ARRAY_SIZE(shapes); ++sh) {
+         const struct tree_case c_upd = {
+            .leaves = leaves,
+            .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+            .shape = shapes[sh],
+            .allow_update = true,
+            .fast_build = false,
+            .mixed_opacity = (sh == 1),
+            .records_first = true,
+         };
+         struct tree_case c_upd_fb = c_upd;
+         c_upd_fb.fast_build = true;
+         struct tree_case c_fb = c_upd;
+         c_fb.allow_update = false;
+         c_fb.fast_build = true;
+
+         const bool has_fused =
+            noqtb_layout.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+         assert(has_fused == (leaves <= 384u));
+
+         /* 1) ALLOW_UPDATE without PREFER_FAST_BUILD (baseline SAH area). */
+         ctx->used = 0;
+         struct tree t_upd;
+         struct plan_output o_upd;
+         struct hk_agx3_plan_args a_upd;
+         make_tree(ctx, &t_upd, &c_upd, &o_upd, &a_upd);
+         assert(HK_AGX3B_PLAN_BY_AREA(a_upd.build_flags, a_upd.geometry_type));
+         if (has_fused) {
+            run_plan(ctx, true, false, &a_upd);
+            check_plan(&t_upd, &o_upd, a_upd.node_bound, true);
+            check_updates(ctx, &t_upd, &o_upd, &a_upd, &cov_upd);
+            memset(o_upd.nodes, 0xcc, a_upd.node_bound * sizeof(*o_upd.nodes));
+            memset(o_upd.jobs, 0xdd, a_upd.node_bound * sizeof(*o_upd.jobs));
+            memset(o_upd.output_bvh, 0xee, o_upd.output_bvh_bytes);
+         }
+         run_plan(ctx, false, false, &a_upd);
+         check_plan(&t_upd, &o_upd, a_upd.node_bound, true);
+         check_updates(ctx, &t_upd, &o_upd, &a_upd, &cov_upd);
+         const uint32_t upd_jobs = o_upd.state->job_count;
+         const uint32_t upd_slots = o_upd.state->next_slot;
+         const uint32_t upd_depth = o_upd.state->depth;
+         assert(upd_slots <= noqtb_layout.slot_bound);
+         free_tree(&t_upd);
+
+         /* 2) ALLOW_UPDATE | PREFER_FAST_BUILD: must match SAH area plan and
+          * pure no-QTB retained refit layout identically. */
+         ctx->used = 0;
+         struct tree t_upd_fb;
+         struct plan_output o_upd_fb;
+         struct hk_agx3_plan_args a_upd_fb;
+         make_tree(ctx, &t_upd_fb, &c_upd_fb, &o_upd_fb, &a_upd_fb);
+         assert(HK_AGX3B_PLAN_BY_AREA(a_upd_fb.build_flags,
+                                      a_upd_fb.geometry_type));
+         if (has_fused) {
+            run_plan(ctx, true, false, &a_upd_fb);
+            check_plan(&t_upd_fb, &o_upd_fb, a_upd_fb.node_bound, true);
+            assert(o_upd_fb.state->job_count == upd_jobs);
+            assert(o_upd_fb.state->next_slot == upd_slots);
+            assert(o_upd_fb.state->depth == upd_depth);
+            check_updates(ctx, &t_upd_fb, &o_upd_fb, &a_upd_fb, &cov_upd_fb);
+            memset(o_upd_fb.nodes, 0xcc,
+                   a_upd_fb.node_bound * sizeof(*o_upd_fb.nodes));
+            memset(o_upd_fb.jobs, 0xdd,
+                   a_upd_fb.node_bound * sizeof(*o_upd_fb.jobs));
+            memset(o_upd_fb.output_bvh, 0xee, o_upd_fb.output_bvh_bytes);
+         }
+         run_plan(ctx, false, false, &a_upd_fb);
+         check_plan(&t_upd_fb, &o_upd_fb, a_upd_fb.node_bound, true);
+         assert(o_upd_fb.state->job_count == upd_jobs);
+         assert(o_upd_fb.state->next_slot == upd_slots);
+         assert(o_upd_fb.state->depth == upd_depth);
+         check_updates(ctx, &t_upd_fb, &o_upd_fb, &a_upd_fb, &cov_upd_fb);
+         free_tree(&t_upd_fb);
+
+         /* 3) PREFER_FAST_BUILD control (without ALLOW_UPDATE): fixed-depth
+          * 3-level binary collapse, zero mixed nodes (plan_by_area() == false). */
+         ctx->used = 0;
+         struct tree t_fb;
+         struct plan_output o_fb;
+         struct hk_agx3_plan_args a_fb;
+         make_tree(ctx, &t_fb, &c_fb, &o_fb, &a_fb);
+         assert(!HK_AGX3B_PLAN_BY_AREA(a_fb.build_flags, a_fb.geometry_type));
+         if (has_fused) {
+            run_plan(ctx, true, false, &a_fb);
+            check_plan(&t_fb, &o_fb, a_fb.node_bound, false);
+            memset(o_fb.nodes, 0xcc, a_fb.node_bound * sizeof(*o_fb.nodes));
+            memset(o_fb.jobs, 0xdd, a_fb.node_bound * sizeof(*o_fb.jobs));
+            memset(o_fb.output_bvh, 0xee, o_fb.output_bvh_bytes);
+         }
+         run_plan(ctx, false, false, &a_fb);
+         check_plan(&t_fb, &o_fb, a_fb.node_bound, true);
+         if (o_fb.state->job_count != upd_jobs ||
+             o_fb.state->depth != upd_depth)
+            fast_build_diverged++;
+         free_tree(&t_fb);
+      }
+   }
+
+   assert(cov_upd.uneven && cov_upd_fb.uneven);
+   assert(cov_upd.deepest == cov_upd_fb.deepest &&
+          cov_upd_fb.deepest > 64 + HK_AGX3_REFIT_LEVELS);
+   assert(fast_build_diverged > 0);
+
+   /* Materialize real G15S records-first BVH8 trees for ALLOW_UPDATE |
+    * PREFER_FAST_BUILD (both fused and multi-phase) when subgroups >= 8 and
+    * verify zero mixed nodes, zero QTB slots, and full triangle coverage. */
+   if (can_update(ctx)) {
+      static const uint32_t mat_sizes[] = { 9, 64, 384, 385 };
+      for (unsigned s = 0; s < ARRAY_SIZE(mat_sizes); ++s) {
+         const uint32_t leaf_count = mat_sizes[s];
+         for (unsigned skewed = 0; skewed < 2; ++skewed) {
+            if (skewed && leaf_count > 128u)
+               continue;
+            ctx->used = 0;
+            struct hk_agx3_as_layout noqtb_layout;
+            assert(hk_gen1_as_layout_init_no_qtb(leaf_count, true, &noqtb_layout));
+
+            const size_t ir_bytes =
+               (size_t)leaf_count * sizeof(struct vk_ir_triangle_node) +
+               (size_t)(leaf_count + 1u) * sizeof(struct vk_ir_box_node) + 256u;
+            uint64_t ir_gpu, hdr_gpu;
+            uint8_t *ir = alloc_arena(ctx, ir_bytes, 64, &ir_gpu);
+            struct vk_ir_header *hdr =
+               alloc_arena(ctx, sizeof(*hdr), 64, &hdr_gpu);
+            memset(ir, 0, ir_bytes);
+            memset(hdr, 0, sizeof(*hdr));
+
+            uint32_t root_off = 0;
+            const uint32_t internal_count =
+               skewed ? build_skewed_ir(ir, leaf_count, true, &root_off)
+                      : build_binary_ir(ir, leaf_count,
+                                        VK_GEOMETRY_TYPE_TRIANGLES_KHR, true,
+                                        false, &root_off);
+            hdr->active_leaf_count = leaf_count;
+            hdr->ir_internal_node_count = internal_count;
+
+            struct hk_agx3_plan_args plan_args = {
+               .intermediate_bvh = ir_gpu,
+               .header = hdr_gpu,
+               .root_offset = root_off,
+               .leaf_bound = leaf_count,
+               .node_bound = noqtb_layout.node_bound,
+               .slot_bound = noqtb_layout.slot_bound,
+               .resource_id = 7,
+               .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+               .build_flags =
+                  VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+                  VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
+               .pairs = 0u,
+               .homogeneous_opacity = 0u,
+               .records_first = 1u,
+            };
+            struct plan_output out;
+            alloc_plan_output(ctx, &noqtb_layout, leaf_count,
+                              VK_GEOMETRY_TYPE_TRIANGLES_KHR, &out, &plan_args);
+            const bool fused =
+               noqtb_layout.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+            run_plan(ctx, fused, false, &plan_args);
+            assert(out.state->error == 0);
+            const uint32_t jn = out.state->job_count;
+            assert(jn > 0 && out.state->next_slot <= noqtb_layout.slot_bound);
+            for (uint32_t j = 0; j < jn; ++j)
+               assert(out.jobs[j].node_kind != HK_AGX3_NODE_MIXED);
+
+            uint64_t status_gpu;
+            uint32_t *status =
+               alloc_arena(ctx, (size_t)jn * sizeof(uint32_t), 4, &status_gpu);
+            memset(status, 0xff, (size_t)jn * sizeof(uint32_t));
+            const struct hk_agx3_leaf_args largs = {
+               .jobs = plan_args.jobs,
+               .status = status_gpu,
+               .job_count = jn,
+               .slot_bias = 0u,
+               .counts = plan_args.state,
+            };
+            run_leaf_encoder(ctx, ctx->leaf_rf, &largs, jn);
+            for (uint32_t j = 0; j < jn; ++j)
+               assert(status[j] == 0u);
+
+            bool *tri_seen = calloc(leaf_count, sizeof(bool));
+            assert(tri_seen);
+            uint32_t tri_count = 0;
+            struct walk_state ws = {
+               .bvh = out.output_bvh,
+               .ir = ir,
+               .slot_count = out.state->next_slot,
+               .slot_bias = 0u,
+               .leaf_count = leaf_count,
+               .paired = false,
+               .tri_seen = tri_seen,
+               .tri_count = &tri_count,
+            };
+            walk_gen1_bvh(&ws, 0u, 0u);
+            assert(tri_count == leaf_count);
+            assert(ws.mixed_nodes == 0u);
+            assert(ws.pure_leaf_nodes + ws.pure_inner_nodes == jn);
+            for (uint32_t i = 0; i < leaf_count; ++i)
+               assert(tri_seen[i]);
+            free(tri_seen);
+         }
+      }
+   }
+
+   printf("G15S ALLOW_UPDATE|PREFER_FAST_BUILD plan+retained refit ok "
+          "(subgroupSize=%u, deepest=%u, fast_build_diverged=%u)\n",
+          ctx->subgroup_size, cov_upd_fb.deepest + 1, fast_build_diverged);
+}
+
 int
 main(void)
 {
@@ -3542,6 +3778,7 @@ main(void)
              false);
    test_records_first_no_qtb(&ctx);
    test_records_first_mixed_bvh8(&ctx);
+   test_g15s_allow_update_plan_and_refit(&ctx);
    test_reference(&ctx);
    test_forests(&ctx);
    test_unfused_instance_pointers(&ctx);

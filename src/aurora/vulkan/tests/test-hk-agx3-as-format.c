@@ -778,7 +778,19 @@ check_agx3b_updateable_hploc_config(void)
         upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | fast_build, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | cmp | fast_build, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | fast_build | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
         upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
@@ -866,6 +878,265 @@ check_agx3b_updateable_hploc_config(void)
       assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
       assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1
                                   : 1u << (agx3b_sort_passes_probe - 2) < sort_workgroups);
+   }
+}
+
+static VkDeviceSize
+probe_g15s_as_size(VkDevice _device,
+                   const struct vk_acceleration_structure_build_state *state)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   agx3b_build_config_probe = state->config;
+   const bool instances =
+      state->build_info->geometryCount > 0 &&
+      state->build_info->pGeometries[0].geometryType ==
+         VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const bool no_qtb = dev->gen1_records_first && !instances;
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init_no_qtb(state->leaf_node_count, no_qtb, &layout));
+   const VkDeviceSize base =
+      layout.as_bytes + (instances ? (uint64_t)state->leaf_node_count * 80 : 0);
+   if (state->build_info->flags &
+       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) {
+      const VkDeviceSize retained_offset = ALIGN_POT(base, UINT64_C(8));
+      return retained_offset +
+             HK_AGX3_RETAINED_BYTES((uint64_t)layout.node_bound,
+                                    (uint64_t)state->leaf_node_count);
+   }
+   return base;
+}
+
+static VkDeviceSize
+probe_g15s_encode_scratch_size(
+   VkDevice _device,
+   const struct vk_acceleration_structure_build_state *state)
+{
+   agx3b_sort_workgroups_probe = state->morton_sort_dispatch_size;
+   agx3b_sort_passes_probe = state->morton_sort_passes;
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(state->leaf_node_count, &layout));
+   return layout.encode_bytes + ALIGN_POT(sizeof(struct vk_ir_header), 8) -
+          sizeof(struct vk_ir_header);
+}
+
+static const struct vk_acceleration_structure_build_ops probe_g15s_build_ops = {
+   .get_build_config = hk_agx3b_native_build_config,
+   .get_as_size = probe_g15s_as_size,
+   .get_encode_scratch_size = probe_g15s_encode_scratch_size,
+   .get_update_scratch_size = probe_agx3b_update_scratch_size,
+};
+
+static VkAccelerationStructureBuildSizesInfoKHR
+run_g15s_build_sizes_probe(struct hk_device *dev,
+                           VkBuildAccelerationStructureModeKHR mode,
+                           VkBuildAccelerationStructureFlagsKHR flags,
+                           uint32_t leaves)
+{
+   const VkAccelerationStructureGeometryKHR geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+   };
+   const VkAccelerationStructureBuildGeometryInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+      .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      .flags = flags,
+      .mode = mode,
+      .geometryCount = 1,
+      .pGeometries = &geom,
+   };
+   VkAccelerationStructureBuildSizesInfoKHR sizes = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+   };
+   memset(&agx3b_build_config_probe, 0, sizeof(agx3b_build_config_probe));
+   vk_get_as_build_sizes(hk_device_to_handle(dev),
+                         VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                         &info, &leaves, &sizes, &dev->accel_struct_args);
+   return sizes;
+}
+
+static void
+check_g15s_updateable_hploc_and_retained_layout(void)
+{
+   assert(hk_agx3_as_format_for_chip(AGX_CHIP_G15S) == HK_AGX3_AS_FORMAT_GEN1);
+   assert(hk_agx3_gen1_records_first(AGX_CHIP_G15S));
+
+   struct hk_device dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_g15s_build_ops,
+      .dev.chip = AGX_CHIP_G15S,
+      .g17p_native_as = true,
+      .gen1_records_first = hk_agx3_gen1_records_first(AGX_CHIP_G15S),
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 4,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .hploc_short_search_tlas = true,
+         .has_update = true,
+      },
+   };
+
+   const VkBuildAccelerationStructureFlagsKHR upd =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR cmp =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR fast_build =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+
+   /* Boundary control: <= 4 leaves stays LBVH even with ALLOW_UPDATE. */
+   run_g15s_build_sizes_probe(
+      &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, upd, 4);
+   assert(agx3b_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH);
+   assert(agx3b_build_config_probe.updateable);
+   run_g15s_build_sizes_probe(
+      &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, upd | fast_build, 4);
+   assert(agx3b_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH);
+   assert(agx3b_build_config_probe.updateable);
+
+   /* G15S size matrix covering tiny (>4), fused boundary (384 vs 385), H-PLOC
+    * shuffle boundary (4096 vs 4097), and large multi-sort trees (8193). */
+   static const uint32_t matrix[] = { 5, 64, 384, 385, 4096, 4097, 8193 };
+   for (unsigned i = 0; i < ARRAY_SIZE(matrix); ++i) {
+      const uint32_t leaves = matrix[i];
+      struct hk_agx3_as_layout qtb, no_qtb;
+      assert(hk_gen1_as_layout_init(leaves, &qtb));
+      assert(hk_gen1_as_layout_init_no_qtb(leaves, true, &no_qtb));
+      assert(no_qtb.node_bound == 2u * leaves - 1u);
+      assert((no_qtb.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES) ==
+             (leaves <= 384u));
+      assert(no_qtb.slot_bound == 3u * leaves + 1u);
+      assert(no_qtb.slot_bound < qtb.slot_bound);
+      assert(no_qtb.as_bytes < qtb.as_bytes);
+      assert(no_qtb.encode_bytes == qtb.encode_bytes);
+
+      /* ALLOW_UPDATE without PREFER_FAST_BUILD -> H-PLOC + plan by area. */
+      const VkAccelerationStructureBuildSizesInfoKHR s_upd =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, upd, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_HPLOC);
+      assert(agx3b_build_config_probe.updateable);
+      assert(agx3b_build_config_probe.hploc_merge_credit);
+      assert(!agx3b_build_config_probe.triangle_presplit);
+      assert(HK_AGX3B_PLAN_BY_AREA(upd, VK_GEOMETRY_TYPE_TRIANGLES_KHR));
+
+      /* ALLOW_UPDATE with PREFER_FAST_BUILD -> H-PLOC + plan by area +
+       * identical AS/scratch sizing. */
+      const VkAccelerationStructureBuildSizesInfoKHR s_upd_fb =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            upd | fast_build, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_HPLOC);
+      assert(agx3b_build_config_probe.updateable);
+      assert(agx3b_build_config_probe.hploc_merge_credit);
+      assert(!agx3b_build_config_probe.triangle_presplit);
+      assert(HK_AGX3B_PLAN_BY_AREA(upd | fast_build,
+                                   VK_GEOMETRY_TYPE_TRIANGLES_KHR));
+      assert(s_upd_fb.accelerationStructureSize == s_upd.accelerationStructureSize);
+      assert(s_upd_fb.buildScratchSize == s_upd.buildScratchSize);
+      assert(s_upd_fb.updateScratchSize == s_upd.updateScratchSize);
+
+      /* ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_BUILD -> H-PLOC. */
+      const VkAccelerationStructureBuildSizesInfoKHR s_upd_cmp_fb =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            upd | cmp | fast_build, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_HPLOC);
+      assert(agx3b_build_config_probe.updateable);
+      assert(s_upd_cmp_fb.accelerationStructureSize ==
+             s_upd.accelerationStructureSize);
+
+      /* Control: PREFER_FAST_BUILD without ALLOW_UPDATE stays LBVH + fixed
+       * depth collapse and omits the retained-refit tail. */
+      const VkAccelerationStructureBuildSizesInfoKHR s_fb =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            fast_build, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_LBVH);
+      assert(!agx3b_build_config_probe.updateable);
+      assert(!agx3b_build_config_probe.hploc_merge_credit);
+      assert(!HK_AGX3B_PLAN_BY_AREA(fast_build, VK_GEOMETRY_TYPE_TRIANGLES_KHR));
+      assert(s_fb.accelerationStructureSize == no_qtb.as_bytes);
+      assert(s_fb.accelerationStructureSize < s_upd.accelerationStructureSize);
+
+      /* MODE_UPDATE stays UPDATE regardless of PREFER_FAST_BUILD. */
+      for (unsigned fb = 0; fb < 2; ++fb) {
+         const VkBuildAccelerationStructureFlagsKHR uflags =
+            upd | (fb ? fast_build : 0);
+         const VkAccelerationStructureBuildSizesInfoKHR s_refit =
+            run_g15s_build_sizes_probe(
+               &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+               uflags, leaves);
+         assert(agx3b_build_config_probe.internal_type ==
+                VK_INTERNAL_BUILD_TYPE_UPDATE);
+         assert(agx3b_build_config_probe.updateable);
+         assert(!agx3b_build_config_probe.hploc_merge_credit);
+         assert(s_refit.accelerationStructureSize ==
+                s_upd.accelerationStructureSize);
+         assert(s_upd.updateScratchSize >= s_refit.buildScratchSize +
+                (uint64_t)no_qtb.node_bound * 16u);
+      }
+   }
+
+   /* Retained-refit layout and scratch sizing across fused, multi-phase, and
+    * deep-chain sizes with PREFER_FAST_BUILD controls. */
+   static const uint32_t retained_sizes[] = { 9, 384, 385, 700 };
+   for (unsigned i = 0; i < ARRAY_SIZE(retained_sizes); ++i) {
+      const uint32_t leaves = retained_sizes[i];
+      struct hk_agx3_as_layout qtb, no_qtb;
+      assert(hk_gen1_as_layout_init(leaves, &qtb));
+      assert(hk_gen1_as_layout_init_no_qtb(leaves, true, &no_qtb));
+
+      const uint64_t retained_offset = ALIGN_POT(no_qtb.as_bytes, UINT64_C(8));
+      const uint64_t retained_bytes =
+         HK_AGX3_RETAINED_BYTES((uint64_t)no_qtb.node_bound, (uint64_t)leaves);
+      const uint64_t arrivals_off =
+         HK_AGX3_RETAINED_ARRIVALS((uint64_t)no_qtb.node_bound, (uint64_t)leaves);
+      assert(arrivals_off + (uint64_t)no_qtb.node_bound * 4u == retained_bytes);
+
+      const VkAccelerationStructureBuildSizesInfoKHR s_upd =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, upd, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_HPLOC);
+      const VkAccelerationStructureBuildSizesInfoKHR s_upd_fb =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            upd | fast_build, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_HPLOC);
+      const VkAccelerationStructureBuildSizesInfoKHR s_fb =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            fast_build, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_LBVH);
+      const VkAccelerationStructureBuildSizesInfoKHR s_refit_fb =
+         run_g15s_build_sizes_probe(
+            &dev, VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+            upd | fast_build, leaves);
+      assert(agx3b_build_config_probe.internal_type ==
+             VK_INTERNAL_BUILD_TYPE_UPDATE);
+
+      assert(s_upd.accelerationStructureSize == retained_offset + retained_bytes);
+      assert(s_upd_fb.accelerationStructureSize ==
+             s_upd.accelerationStructureSize);
+      assert(s_refit_fb.accelerationStructureSize ==
+             s_upd.accelerationStructureSize);
+      assert(s_fb.accelerationStructureSize == no_qtb.as_bytes);
+      assert(s_upd.accelerationStructureSize <
+             ALIGN_POT(qtb.as_bytes, UINT64_C(8)) + retained_bytes);
+      assert(s_upd.buildScratchSize == s_upd_fb.buildScratchSize);
+      assert(s_upd.buildScratchSize >= no_qtb.encode_bytes);
+      assert(s_upd.updateScratchSize == s_upd_fb.updateScratchSize);
+      assert(s_upd.updateScratchSize ==
+             s_upd.buildScratchSize + (uint64_t)no_qtb.node_bound * 16u);
+      assert(s_upd_fb.updateScratchSize == s_refit_fb.updateScratchSize);
    }
 }
 
@@ -1123,7 +1394,8 @@ check_m5_plan_schedule(void)
       }
    }
 
-   /* AGX3B keeps its separate TLAS area-plan policy. */
+   /* AGX3B plans by area for TLASes, ALLOW_UPDATE structures, and builds
+    * without PREFER_FAST_BUILD. */
    for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
       const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const VkBuildAccelerationStructureFlagsKHR all_flags[] = {
@@ -1131,7 +1403,8 @@ check_m5_plan_schedule(void)
       };
       for (unsigned f = 0; f < ARRAY_SIZE(all_flags); ++f) {
          assert(HK_AGX3B_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
-                (tlas || !(all_flags[f] & fast_build)));
+                (tlas || (all_flags[f] & upd) != 0 ||
+                 !(all_flags[f] & fast_build)));
       }
    }
 }
@@ -2896,6 +3169,7 @@ main(void)
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
+   check_g15s_updateable_hploc_and_retained_layout();
    check_triangle_presplit_config();
    check_triangle_presplit_thin_axis_coverage();
    check_bvh_prewarm_override_and_specs();

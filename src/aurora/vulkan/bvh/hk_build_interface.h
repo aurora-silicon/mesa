@@ -921,12 +921,15 @@ struct hk_agx3_plan_node {
 #define HK_AGX3_PLAN_BY_AREA(build_flags)                                       \
    (((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u)
 
-/* On AGX3B, builds that allow updates plan by area as well: the level of a
- * retained job counts the jobs above it (see hk_agx3_retained_state), not
- * binary levels. Top level builds still do under PREFER_FAST_BUILD: all rays
- * traverse the TLAS and it has far fewer nodes than bottom level builds. */
+/* On AGX3B, builds that allow updates plan by area as well even when
+ * PREFER_FAST_BUILD is set: the level of a retained job counts the jobs above
+ * it (see hk_agx3_retained_state), not binary levels, and multi-frame refit
+ * structures amortize the one-time initial plan over every traced frame. Top
+ * level builds still plan by area under PREFER_FAST_BUILD: all rays traverse
+ * the TLAS and it has far fewer nodes than bottom level builds. */
 #define HK_AGX3B_PLAN_BY_AREA(build_flags, geometry_type)                       \
    ((geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR ||                        \
+    ((build_flags) & HK_AGX3_PLAN_BUILD_ALLOW_UPDATE) != 0u ||                  \
     ((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u)
 
 /* The phase of a plan by area between phases 1 and 2, over the internal
