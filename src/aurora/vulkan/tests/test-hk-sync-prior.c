@@ -22196,6 +22196,68 @@ test_agx2_aurora_v2_overlap(void)
                     c->flagged));
    }
 
+   /* The direct form has the whole compute prefix already; staged forms
+    * can split it.  Exercise both guards and the real resolver, including
+    * force=false controls and independent barrier/ordinal wire fields. */
+   for (unsigned order_mask = 0; order_mask < 4; order_mask++) {
+      for (unsigned small = 0; small < 2; small++) {
+         for (unsigned staged = 0; staged < 2; staged++) {
+            for (unsigned wire = 0; wire < 2; wire++) {
+               for (unsigned render = 0; render < 2; render++) {
+                  for (unsigned compute = 0; compute < 2; compute++) {
+                     bool render_ordered = order_mask & 1;
+                     bool compute_ordered = order_mask & 2;
+                     bool partial = render_ordered || small;
+                     bool partial_cdm = compute_ordered || small;
+                     uint64_t whole = render ? 2 : 0, vertex = 0;
+                     uint64_t whole_cdm = compute ? 3 : 0;
+                     uint64_t ta_cdm = staged ? 0 : whole_cdm;
+                     uint16_t vbar = whole && !wire ? whole :
+                        DRM_ASAHI_BARRIER_NONE;
+                     uint64_t vprior = wire ? whole : 0;
+                     uint16_t cbar = whole_cdm && !wire ? whole_cdm :
+                        DRM_ASAHI_BARRIER_NONE;
+                     uint64_t cprior = wire ? whole_cdm : 0;
+                     uint16_t ta_cbar = staged ? DRM_ASAHI_BARRIER_NONE : cbar;
+                     uint64_t ta_cprior = staged ? 0 : cprior;
+                     struct hk_drm_tiling_prefix_state pst = {
+                        .render_flags = whole && !staged ?
+                           DRM_ASAHI_RENDER_FRAGMENT_BARRIERS : 0,
+                        .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+                        .g17p_staged = staged,
+                     };
+                     uint64_t cover = 0, cover_at = 0, waited = 0;
+                     bool force_cdm = staged && hk_drm_require_whole_compute_ta(
+                        partial_cdm, whole_cdm, &ta_cdm, cbar, cprior,
+                        &ta_cbar, &ta_cprior);
+                     bool force_vdm = hk_drm_require_whole_ta_for_partial_render(
+                        partial, whole, &vertex, vbar, vprior, 5, cover,
+                        cover_at, true, true, &pst);
+                     T("unordered staged partial render promotes compute as needed",
+                        force_cdm == (!partial_cdm && staged && compute) &&
+                        force_vdm == (!partial && render));
+                     hk_drm_agx3_resolve_tiling_prefix(
+                        feats, true, true, staged, partial, render_ordered, true,
+                        force_vdm, 5, whole, vertex, ta_cdm, 0, 0, &pst,
+                        &cover, &cover_at, &waited);
+                     T("partial render resolved form preserves actual stage prefixes",
+                        pst.g17p_staged == (bool)staged &&
+                        !!(pst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) ==
+                           (!!render && !staged && !force_vdm) &&
+                        pst.ta_vdm_barrier ==
+                           (force_vdm ? vbar : DRM_ASAHI_BARRIER_NONE) &&
+                        pst.ta_vdm_prior == (force_vdm ? vprior : 0) &&
+                        ta_cbar == (staged && !force_cdm ?
+                           DRM_ASAHI_BARRIER_NONE : cbar) &&
+                        ta_cprior == (staged && !force_cdm ? 0 : cprior) &&
+                        ta_cdm == (staged && !force_cdm ? 0 : whole_cdm));
+                  }
+               }
+            }
+         }
+      }
+   }
+
    /* Classic 27.2 (G15/G16) sets RETIRED_RENDER_STAMPS alongside
     * ORDERED_PARTIAL_RENDERS: partial VDM TA prefix (ta=v1, bar=v2, no CDM
     * split) must upgrade to g17p_staged while preserving FRAGMENT_BARRIERS

@@ -406,6 +406,24 @@ hk_drm_require_whole_ta_for_partial_render(
    return true;
 }
 
+/* Without ordered partial renders, a weaker compute prefix can leave
+ * partial fragment work free to run before its compute dependency.  Update
+ * the effective ordinal and its wire fields together. */
+static inline bool
+hk_drm_require_whole_compute_ta(bool partial_ordered, uint64_t whole,
+                               uint64_t *ta, uint16_t whole_barrier,
+                               uint64_t whole_prior, uint16_t *ta_barrier,
+                               uint64_t *ta_prior)
+{
+   if (partial_ordered || *ta >= whole)
+      return false;
+
+   *ta = whole;
+   *ta_barrier = whole_barrier;
+   *ta_prior = whole_prior;
+   return true;
+}
+
 /* Resolve AGX3 (native Classic/HAL200 and HAL300/HAL400) tiling render prefix
  * elision via *ta_cover / *ta_cover_at, *ta_waited, and compute-mediated cover
  * (ta_cdm_cover / ta_cdm_cover_at), updating cover and waited state in place.
