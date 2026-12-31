@@ -2169,4 +2169,307 @@ TEST_F(CoarseDynamicBounds, NeverClonesNestedLoopInSpan)
    ralloc_free(b.shader);
 }
 
+TEST_F(CoarseDynamicBounds, SinksCulledBranchLoadsReusingSinglePredicate)
+{
+   /* Uniform loop with 6 robust load_agx (21 scalars total): 2 scalars are
+    * used before a light-cull branch `if (cull)`, while the other 19 scalars
+    * (4x vec4 + 1x vec3) are consumed only inside an inner loop within
+    * `if (cull)`. The pass must hoist one `all_ok` predicate, keep only the
+    * early load in the outer diamond (2 join PHIs), and sink the 5 culled-only
+    * loads into a compact `if (all_ok)` diamond in the `if (cull)` preheader
+    * (never into the nested inner loop). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink culled branch loads");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+   nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+   nir_def *count = nir_load_preamble(&b, 1, 32, .base = 16);
+   nir_def *inner_cnt = nir_load_preamble(&b, 1, 32, .base = 18);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+
+   nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+   nir_phi_instr_add_src(iv_phi, pre, zero);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+
+   nir_def *x = nir_imul_imm(&b, &iv_phi->def, 0xc0);
+   nir_def *lim7 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 7));
+   nir_def *lim11 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 11));
+   nir_def *lim15 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 15));
+
+   /* Early vec2 at +0x00 (used before cull_if). */
+   nir_def *v0 = emit_load_agx(&b, buf_ptr, x, 2);
+   nir_def *c0 = nir_ult(&b, x, lim7);
+   nir_def *s0x = nir_bcsel(&b, c0, nir_channel(&b, v0, 0), zero);
+   nir_def *s0y = nir_bcsel(&b, c0, nir_channel(&b, v0, 1), zero);
+
+   /* 4x vec4 shadow matrix at +0x10..+0x40 (without ACCESS_NON_WRITEABLE to
+    * also cover DX12/vkd3d-proton BDA SRV loads) + 1x vec3 UV bias at +0x50,
+    * all consumed strictly inside cull_if's nested loop. */
+   nir_def *culled_scalars[19];
+   unsigned sc = 0;
+   for (unsigned row = 0; row < 4; row++) {
+      nir_def *off = nir_iadd_imm(&b, x, 0x10 + row * 0x10);
+      nir_def *v = nir_load_agx(
+         &b, 4, 32, buf_ptr, off,
+         .access = (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                              ACCESS_ROBUST_PER_ELEMENT),
+         .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+         .sign_extend = 0);
+      nir_def *c = nir_ult(&b, off, lim15);
+      for (unsigned comp = 0; comp < 4; comp++)
+         culled_scalars[sc++] =
+            nir_bcsel(&b, c, nir_channel(&b, v, comp), zero);
+   }
+
+   nir_def *off50 = nir_iadd_imm(&b, x, 0x50);
+   nir_def *v5 = emit_load_agx(&b, buf_ptr, off50, 3);
+   nir_def *c5 = nir_ult(&b, off50, lim11);
+   for (unsigned comp = 0; comp < 3; comp++)
+      culled_scalars[sc++] = nir_bcsel(&b, c5, nir_channel(&b, v5, comp), zero);
+   ASSERT_EQ(sc, 19u);
+
+   nir_def *early_sum = nir_iadd(&b, s0x, s0y);
+   nir_def *cull_cond = nir_ine(&b, early_sum, tid);
+   nir_if *cull_if = nir_push_if(&b, cull_cond);
+   {
+      nir_block *inner_pre = nir_cursor_current_block(b.cursor);
+      nir_loop *inner_loop = nir_push_loop(&b);
+
+      nir_phi_instr *j_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&j_phi->instr, &j_phi->def, 1, 32);
+      nir_phi_instr_add_src(j_phi, inner_pre, zero);
+      nir_builder_instr_insert(&b, &j_phi->instr);
+
+      nir_phi_instr *in_acc = nir_phi_instr_create(b.shader);
+      nir_def_init(&in_acc->instr, &in_acc->def, 1, 32);
+      nir_phi_instr_add_src(in_acc, inner_pre, &acc_phi->def);
+      nir_builder_instr_insert(&b, &in_acc->instr);
+
+      nir_def *s = nir_iadd(&b, &in_acc->def, &j_phi->def);
+      for (unsigned k = 0; k < 19; k++)
+         s = nir_iadd(&b, s, culled_scalars[k]);
+
+      nir_def *next_j = nir_iadd_imm(&b, &j_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_j, inner_cnt));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *inner_latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(j_phi, inner_latch, next_j);
+      add_latch_phi_src(in_acc, inner_latch, s);
+      nir_pop_loop(&b, inner_loop);
+
+      /* Second use in a distinct block after inner_loop exercises
+       * nir_dominance_lca() across multi-use join PHIs. */
+      nir_def *then_res = nir_iadd(&b, s, culled_scalars[0]);
+      nir_pop_if(&b, cull_if);
+      nir_def *merged_acc = nir_if_phi(&b, then_res, &acc_phi->def);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_iv, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(iv_phi, latch, next_iv);
+      add_latch_phi_src(acc_phi, latch, merged_acc);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, merged_acc, out_ptr, .write_mask = 1);
+   }
+
+   nir_validate_shader(b.shader, "before sink culled");
+   ASSERT_TRUE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+   nir_validate_shader(b.shader, "after sink culled");
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "after sink culled dce");
+
+   /* Outer coarse guard keeps only the 1 early load (2 join PHIs). */
+   nir_if *outer_guard = find_if_in_cf_list(&loop->body, nir_op_ult);
+   ASSERT_NE(outer_guard, nullptr);
+   /* Max need is 0x50 + 11 = 0x5b (92 bytes). */
+   EXPECT_EQ(extract_guard_sub_imm(outer_guard), 0x5bu);
+
+   nir_block *outer_after =
+      nir_cf_node_as_block(nir_cf_node_next(&outer_guard->cf_node));
+   unsigned outer_phis = 0;
+   nir_foreach_phi(phi, outer_after)
+      outer_phis++;
+   EXPECT_EQ(outer_phis, 2u);
+
+   struct check_counts outer_fast = {}, outer_slow = {};
+   count_in_cf_list(&outer_guard->then_list, &outer_fast);
+   count_in_cf_list(&outer_guard->else_list, &outer_slow);
+   EXPECT_EQ(outer_fast.folded_loads + outer_fast.unfolded_loads, 1u);
+   EXPECT_EQ(outer_fast.ult, 0u);
+   EXPECT_EQ(outer_fast.bcsel_zero, 0u);
+   EXPECT_EQ(outer_fast.can_speculate_loads, 0u);
+   EXPECT_EQ(outer_slow.ult, 1u);
+   EXPECT_EQ(outer_slow.bcsel_zero, 2u);
+
+   /* Inside cull_if->then_list (before inner_loop), a compact `if (all_ok)`
+    * diamond reuses the exact same 1-bit predicate SSA def for the 5 sunk
+    * loads (zero extra bounds comparisons!). */
+   nir_if *sunk_guard = find_if_in_cf_list(&cull_if->then_list, nir_op_ult);
+   ASSERT_NE(sunk_guard, nullptr);
+   EXPECT_EQ(sunk_guard->condition.ssa, outer_guard->condition.ssa);
+
+   struct check_counts sunk_fast = {}, sunk_slow = {};
+   count_in_cf_list(&sunk_guard->then_list, &sunk_fast);
+   count_in_cf_list(&sunk_guard->else_list, &sunk_slow);
+   EXPECT_EQ(sunk_fast.folded_loads, 5u);
+   EXPECT_EQ(sunk_fast.unfolded_loads, 0u);
+   EXPECT_EQ(sunk_fast.ult, 0u);
+   EXPECT_EQ(sunk_fast.bcsel_zero, 0u);
+   EXPECT_EQ(sunk_fast.can_speculate_loads, 0u);
+   EXPECT_EQ(sunk_slow.ult, 5u);
+   EXPECT_EQ(sunk_slow.bcsel_zero, 19u);
+
+   /* The nested inner loop itself must contain ZERO loads (clamped to
+    * cull_if's preheader). */
+   nir_loop *nested_loop = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &cull_if->then_list) {
+      if (n->type == nir_cf_node_loop) {
+         nested_loop = nir_cf_node_as_loop(n);
+         break;
+      }
+   }
+   ASSERT_NE(nested_loop, nullptr);
+   struct check_counts inner_counts = {};
+   count_in_cf_list(&nested_loop->body, &inner_counts);
+   EXPECT_EQ(inner_counts.folded_loads + inner_counts.unfolded_loads, 0u);
+
+   /* Idempotent: second run must not re-version either slow path. */
+   EXPECT_FALSE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+   ralloc_free(b.shader);
+}
+
+TEST_F(CoarseDynamicBounds, DoesNotSinkLoadsPastInterveningStoreOrBarrier)
+{
+   for (int kind = 0; kind < 2; kind++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         kind == 0 ? "blocked by store" : "blocked by barrier");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+      nir_def *count = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *tid =
+         nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, pre, zero);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_builder_instr_insert(&b, &acc_phi->instr);
+
+      nir_def *x = nir_imul_imm(&b, &iv_phi->def, 0x60);
+      nir_def *lim7 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 7));
+      nir_def *lim15 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 15));
+
+      nir_def *v0 = emit_load_agx(&b, buf_ptr, x, 2);
+      nir_def *c0 = nir_ult(&b, x, lim7);
+      nir_def *s0x = nir_bcsel(&b, c0, nir_channel(&b, v0, 0), zero);
+      nir_def *s0y = nir_bcsel(&b, c0, nir_channel(&b, v0, 1), zero);
+
+      nir_def *late[16];
+      unsigned sc = 0;
+      for (unsigned row = 0; row < 4; row++) {
+         nir_def *off = nir_iadd_imm(&b, x, 0x10 + row * 0x10);
+         nir_def *v = nir_load_agx(
+            &b, 4, 32, buf_ptr, off,
+            .access = (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                                 ACCESS_ROBUST_PER_ELEMENT),
+            .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+            .sign_extend = 0);
+         nir_def *c = nir_ult(&b, off, lim15);
+         for (unsigned comp = 0; comp < 4; comp++)
+            late[sc++] = nir_bcsel(&b, c, nir_channel(&b, v, comp), zero);
+      }
+
+      /* Intervening global store or memory barrier before cull_if must block
+       * sinking the loads across it. */
+      if (kind == 0) {
+         nir_store_global(&b, s0x, buf_ptr, .write_mask = 1);
+      } else {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_ssbo);
+      }
+
+      nir_if *cull_if =
+         nir_push_if(&b, nir_ine(&b, nir_iadd(&b, s0x, s0y), tid));
+      nir_def *then_sum = &acc_phi->def;
+      for (unsigned k = 0; k < 16; k++)
+         then_sum = nir_iadd(&b, then_sum, late[k]);
+      nir_pop_if(&b, cull_if);
+      nir_def *merged_acc = nir_if_phi(&b, then_sum, &acc_phi->def);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_iv, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(iv_phi, latch, next_iv);
+      add_latch_phi_src(acc_phi, latch, merged_acc);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, merged_acc, out_ptr, .write_mask = 1);
+
+      nir_validate_shader(b.shader, "before blocked sink");
+      ASSERT_TRUE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+      nir_validate_shader(b.shader, "after blocked sink");
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "after blocked sink dce");
+
+      /* All 5 loads must stay in the outer guard before the store/barrier,
+       * with ZERO loads sunk into cull_if->then_list. */
+      struct check_counts cull_counts = {};
+      count_in_cf_list(&cull_if->then_list, &cull_counts);
+      EXPECT_EQ(cull_counts.folded_loads + cull_counts.unfolded_loads, 0u);
+      EXPECT_EQ(find_if_in_cf_list(&cull_if->then_list, nir_op_ult), nullptr);
+
+      nir_if *outer_guard = find_if_in_cf_list(&loop->body, nir_op_ult);
+      ASSERT_NE(outer_guard, nullptr);
+      struct check_counts outer_fast = {};
+      count_in_cf_list(&outer_guard->then_list, &outer_fast);
+      EXPECT_EQ(outer_fast.folded_loads + outer_fast.unfolded_loads, 5u);
+
+      EXPECT_FALSE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

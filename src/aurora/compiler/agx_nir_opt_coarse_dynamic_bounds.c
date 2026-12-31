@@ -2158,7 +2158,7 @@ collapse_implied_fast_path_guards(struct exec_list *cf_list, nir_scalar x,
    }
 }
 
-static void
+static nir_if *
 apply_span_candidate(nir_shader *nir, nir_function_impl *impl,
                      const struct span_candidate *cand, bool fold_byte_offsets,
                      const struct preamble_map *pmap, struct set *slow_ifs,
@@ -2326,6 +2326,771 @@ apply_span_candidate(nir_shader *nir, nir_function_impl *impl,
    if (fold_byte_offsets && cand->group->x.def)
       fold_fast_path_byte_offsets(&b, nif, cand->group->x,
                                   cand->max_need_minus_1);
+
+   return nif;
+}
+
+#define COARSE_DYN_MAX_SINK_CF_DEPTH 32
+
+static unsigned
+if_nesting_depth(const nir_block *blk)
+{
+   unsigned d = 0;
+   for (const nir_cf_node *n = blk->cf_node.parent; n != NULL; n = n->parent) {
+      if (n->type == nir_cf_node_if)
+         d++;
+   }
+   return d;
+}
+
+static bool
+use_is_cross_lane_or_deriv(const nir_src *use)
+{
+   if (nir_src_is_if(use))
+      return false;
+
+   const nir_instr *user = nir_src_use_instr(use);
+   if (user->type == nir_instr_type_tex)
+      return nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(user));
+
+   if (user->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(user);
+      if (nir_intrinsic_has_semantic(
+             intr, NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP) ||
+          intr->intrinsic == nir_intrinsic_quad_ballot_agx)
+         return true;
+
+      switch (intr->intrinsic) {
+      case nir_intrinsic_ddx:
+      case nir_intrinsic_ddx_fine:
+      case nir_intrinsic_ddx_coarse:
+      case nir_intrinsic_ddy:
+      case nir_intrinsic_ddy_fine:
+      case nir_intrinsic_ddy_coarse:
+         return true;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+static bool
+instr_may_interfere_global(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call)
+      return true;
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return true;
+
+   if (nir_intrinsic_infos[intr->intrinsic].flags &
+       NIR_INTRINSIC_CAN_ELIMINATE)
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch:
+      return false;
+
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (!deref)
+         return true;
+      if (nir_deref_mode_must_be(deref, nir_var_shader_out |
+                                           nir_var_mem_shared |
+                                           nir_var_function_temp))
+         return false;
+      return true;
+   }
+
+   default:
+      /* Global/SSBO/image/AGX stores, barriers, atomics, discards, demotes,
+       * sample_mask_agx, tilebuffer/depth ops, and unknown intrinsics. */
+      return true;
+   }
+}
+
+static bool
+cf_node_may_interfere_global(nir_cf_node *node)
+{
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         if (instr_may_interfere_global(instr))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+path_is_safe_for_global_load(nir_block *from, nir_block *to,
+                             bool forbid_divergent_if)
+{
+   if (to == from)
+      return true;
+   if (nir_block_is_unreachable(to))
+      return false;
+
+   nir_cf_node *parent = from->cf_node.parent;
+   nir_cf_node *chain[COARSE_DYN_MAX_SINK_CF_DEPTH];
+   unsigned depth = 0;
+
+   for (nir_cf_node *node = &to->cf_node; node != parent; node = node->parent) {
+      if (!node || depth == COARSE_DYN_MAX_SINK_CF_DEPTH)
+         return false;
+      if (depth > 0) {
+         if (node->type != nir_cf_node_if)
+            return false;
+         if (forbid_divergent_if &&
+             nir_cf_node_as_if(node)->condition.ssa->divergent)
+            return false;
+      }
+      chain[depth++] = node;
+   }
+
+   if (depth == 0)
+      return false;
+
+   nir_foreach_instr(instr, from) {
+      if (instr->type != nir_instr_type_phi &&
+          instr_may_interfere_global(instr))
+         return false;
+   }
+
+   nir_cf_node *outer = chain[depth - 1];
+   bool reached = false;
+   for (nir_cf_node *s = nir_cf_node_next(&from->cf_node); s != NULL;
+        s = nir_cf_node_next(s)) {
+      if (s == outer) {
+         reached = true;
+         break;
+      }
+      if (cf_node_may_interfere_global(s))
+         return false;
+   }
+   if (!reached)
+      return false;
+
+   for (unsigned d = depth - 1; d-- > 0;) {
+      for (nir_cf_node *s = nir_cf_node_prev(chain[d]); s != NULL;
+           s = nir_cf_node_prev(s)) {
+         if (cf_node_may_interfere_global(s))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+is_sinkable_agx_load(const nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_load_agx &&
+       intr->intrinsic != nir_intrinsic_load_constant_agx)
+      return false;
+
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+      return false;
+
+   return true;
+}
+
+static bool
+instr_is_pure_sinkable_alu(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_alu ||
+       instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (is_general_load_preamble(&intr->def))
+         return true;
+   }
+
+   return false;
+}
+
+struct coarse_slice_ctx {
+   nir_block *arm_blk;
+   struct set *visited;
+   struct util_dynarray *loads;
+   const struct set *pinned_loads;
+   bool ok;
+};
+
+static bool
+collect_arm_slice_visit(nir_instr *instr, struct coarse_slice_ctx *ctx);
+
+static bool
+collect_arm_slice_src_cb(nir_src *src, void *state)
+{
+   struct coarse_slice_ctx *ctx = state;
+   nir_instr *def_instr = nir_def_instr(src->ssa);
+   if (def_instr->block != ctx->arm_blk)
+      return true;
+   return collect_arm_slice_visit(def_instr, ctx);
+}
+
+static bool
+collect_arm_slice_visit(nir_instr *instr, struct coarse_slice_ctx *ctx)
+{
+   if (instr->block != ctx->arm_blk)
+      return true;
+
+   bool found = false;
+   _mesa_set_search_or_add(ctx->visited, instr, &found);
+   if (found)
+      return true;
+
+   if (instr->type == nir_instr_type_intrinsic &&
+       is_sinkable_agx_load(nir_instr_as_intrinsic(instr))) {
+      if (ctx->loads)
+         util_dynarray_append(ctx->loads, instr);
+      if (ctx->pinned_loads && _mesa_set_search(ctx->pinned_loads, instr))
+         ctx->ok = false;
+   } else if (!instr_is_pure_sinkable_alu(instr)) {
+      ctx->ok = false;
+   }
+
+   nir_foreach_src(instr, collect_arm_slice_src_cb, ctx);
+   return true;
+}
+
+struct pin_loads_ctx {
+   nir_block *arm_blk;
+   struct set *visited;
+   struct set *pinned_loads;
+};
+
+static bool
+pin_arm_loads_visit(nir_instr *instr, struct pin_loads_ctx *ctx);
+
+static bool
+pin_arm_loads_src_cb(nir_src *src, void *state)
+{
+   struct pin_loads_ctx *ctx = state;
+   nir_instr *def_instr = nir_def_instr(src->ssa);
+   if (def_instr->block != ctx->arm_blk)
+      return true;
+   return pin_arm_loads_visit(def_instr, ctx);
+}
+
+static bool
+pin_arm_loads_visit(nir_instr *instr, struct pin_loads_ctx *ctx)
+{
+   if (instr->block != ctx->arm_blk)
+      return true;
+
+   bool found = false;
+   _mesa_set_search_or_add(ctx->visited, instr, &found);
+   if (found)
+      return true;
+
+   if (instr->type == nir_instr_type_intrinsic &&
+       is_sinkable_agx_load(nir_instr_as_intrinsic(instr)))
+      _mesa_set_add(ctx->pinned_loads, instr);
+
+   nir_foreach_src(instr, pin_arm_loads_src_cb, ctx);
+   return true;
+}
+
+static void
+find_coarse_phi_sink_target(nir_phi_instr *phi, nir_block *after_if,
+                            nir_block **target_out, bool *forbid_div_out)
+{
+   bool forbid_div = false;
+   nir_block *lca = NULL;
+   bool reachable = true;
+
+   nir_foreach_use_including_if(use, &phi->def) {
+      nir_block *use_blk = nir_src_get_block(use);
+      if (!use_blk || nir_block_is_unreachable(use_blk)) {
+         reachable = false;
+         break;
+      }
+      if (use_is_cross_lane_or_deriv(use))
+         forbid_div = true;
+      lca = lca ? nir_dominance_lca(lca, use_blk) : use_blk;
+   }
+
+   if (!reachable || !lca || !nir_block_dominates(after_if, lca))
+      lca = after_if;
+
+   nir_loop *base_loop = enclosing_loop(&after_if->cf_node);
+   while (lca && lca != after_if &&
+          enclosing_loop(&lca->cf_node) != base_loop)
+      lca = lca->imm_dom;
+   if (!lca || !nir_block_dominates(after_if, lca))
+      lca = after_if;
+
+   while (lca != after_if &&
+          !path_is_safe_for_global_load(after_if, lca, forbid_div)) {
+      lca = lca->imm_dom;
+      if (!lca || !nir_block_dominates(after_if, lca)) {
+         lca = after_if;
+         break;
+      }
+   }
+
+   *target_out = lca;
+   *forbid_div_out = forbid_div;
+}
+
+static unsigned
+uf_find(unsigned *parent, unsigned x)
+{
+   while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+   }
+   return x;
+}
+
+static void
+uf_union(unsigned *parent, unsigned a, unsigned b)
+{
+   unsigned ra = uf_find(parent, a);
+   unsigned rb = uf_find(parent, b);
+   if (ra != rb)
+      parent[rb] = ra;
+}
+
+struct sink_phi_info {
+   nir_phi_instr *phi;
+   nir_def *fast_def;
+   nir_def *slow_def;
+   nir_block *target;
+   bool forbid_div;
+   bool sinkable;
+   struct util_dynarray loads;
+};
+
+struct sink_target_group {
+   nir_block *target;
+   struct util_dynarray phi_indices;
+   unsigned slots;
+   bool skip;
+};
+
+static void
+prune_dead_arm_instrs(nir_block *blk)
+{
+   nir_foreach_instr_reverse_safe(instr, blk) {
+      nir_def *def = nir_instr_def(instr);
+      if (!def || !nir_def_is_unused(def))
+         continue;
+      if (instr_is_pure_sinkable_alu(instr) ||
+          (instr->type == nir_instr_type_intrinsic &&
+           is_sinkable_agx_load(nir_instr_as_intrinsic(instr)))) {
+         nir_instr_remove(instr);
+      }
+   }
+}
+
+/*
+ * Sink guarded loads from a single-block coarse-bounds diamond into strictly
+ * dominated downstream blocks (such as a light-cull branch), reusing the
+ * single already-computed 1-bit `all_ok` guard predicate.
+ *
+ * When a top-of-loop coarse guard bundles many buffer loads whose results are
+ * only consumed inside a downstream branch, pinning those values as join PHIs
+ * across the intervening control flow inflates live registers and executes
+ * loads on culled iterations. Moving each connected load group into a small
+ * `if (all_ok)` diamond at its safe use-dominator block shrinks the live range
+ * to the 1-bit `all_ok` predicate with zero extra bounds checks, zero
+ * duplicated memory loads, and bit-exact robustBufferAccess2 fallback.
+ */
+static bool
+sink_coarse_guard_loads(nir_shader *nir, nir_if *nif, struct set *slow_ifs,
+                        void *mem_ctx)
+{
+   nir_block *then_blk = nir_if_first_then_block(nif);
+   nir_block *else_blk = nir_if_first_else_block(nif);
+   if (then_blk != nir_if_last_then_block(nif) ||
+       else_blk != nir_if_last_else_block(nif))
+      return false;
+   if (nir_block_ends_in_jump(then_blk) || nir_block_ends_in_jump(else_blk))
+      return false;
+
+   nir_cf_node *next_cf = nir_cf_node_next(&nif->cf_node);
+   if (!next_cf || next_cf->type != nir_cf_node_block)
+      return false;
+   nir_block *after_if = nir_cf_node_as_block(next_cf);
+   if (nir_block_is_unreachable(after_if))
+      return false;
+
+   nir_def *cond = nif->condition.ssa;
+   if (!cond || !nir_block_dominates(nir_def_block(cond), after_if))
+      return false;
+
+   void *local_ctx = ralloc_context(mem_ctx);
+   struct set *pinned_loads = _mesa_pointer_set_create(local_ctx);
+   bool has_non_pure_arm_instr = false;
+
+   /* Bail if either arm contains any global-memory-interfering op, and pin
+    * loads reachable from non-pure side-effecting ops (e.g. store_shared) so
+    * they are never duplicated. */
+   nir_block *arms[2] = {then_blk, else_blk};
+   for (unsigned a = 0; a < 2; a++) {
+      struct set *pin_vis = _mesa_pointer_set_create(local_ctx);
+      nir_foreach_instr(instr, arms[a]) {
+         if (instr_may_interfere_global(instr)) {
+            ralloc_free(local_ctx);
+            return false;
+         }
+         bool pure_or_load =
+            instr_is_pure_sinkable_alu(instr) ||
+            (instr->type == nir_instr_type_intrinsic &&
+             is_sinkable_agx_load(nir_instr_as_intrinsic(instr)));
+         if (!pure_or_load) {
+            has_non_pure_arm_instr = true;
+            struct pin_loads_ctx pctx = {
+               .arm_blk = arms[a],
+               .visited = pin_vis,
+               .pinned_loads = pinned_loads,
+            };
+            pin_arm_loads_visit(instr, &pctx);
+         }
+      }
+   }
+
+   /* Drop dead join PHIs first so they cannot keep sunk loads alive. */
+   unsigned nphis = 0;
+   nir_foreach_phi_safe(phi, after_if) {
+      if (nir_def_is_unused(&phi->def))
+         nir_instr_remove(&phi->instr);
+      else
+         nphis++;
+   }
+   if (nphis == 0) {
+      ralloc_free(local_ctx);
+      return false;
+   }
+
+   struct sink_phi_info *infos =
+      rzalloc_array(local_ctx, struct sink_phi_info, nphis);
+   unsigned idx = 0;
+   nir_foreach_phi(phi, after_if) {
+      nir_def *fast_def = NULL;
+      nir_def *slow_def = NULL;
+      nir_foreach_phi_src(ps, phi) {
+         if (ps->pred == then_blk)
+            fast_def = ps->src.ssa;
+         else if (ps->pred == else_blk)
+            slow_def = ps->src.ssa;
+      }
+      if (!fast_def || !slow_def) {
+         ralloc_free(local_ctx);
+         return false;
+      }
+
+      infos[idx].phi = phi;
+      infos[idx].fast_def = fast_def;
+      infos[idx].slow_def = slow_def;
+      util_dynarray_init(&infos[idx].loads, local_ctx);
+      find_coarse_phi_sink_target(phi, after_if, &infos[idx].target,
+                                  &infos[idx].forbid_div);
+
+      struct set *fvis = _mesa_pointer_set_create(local_ctx);
+      struct coarse_slice_ctx fctx = {
+         .arm_blk = then_blk,
+         .visited = fvis,
+         .loads = &infos[idx].loads,
+         .pinned_loads = pinned_loads,
+         .ok = true,
+      };
+      if (nir_def_block(fast_def) == then_blk)
+         collect_arm_slice_visit(nir_def_instr(fast_def), &fctx);
+
+      struct set *svis = _mesa_pointer_set_create(local_ctx);
+      struct coarse_slice_ctx sctx = {
+         .arm_blk = else_blk,
+         .visited = svis,
+         .loads = &infos[idx].loads,
+         .pinned_loads = pinned_loads,
+         .ok = true,
+      };
+      if (nir_def_block(slow_def) == else_blk)
+         collect_arm_slice_visit(nir_def_instr(slow_def), &sctx);
+
+      infos[idx].sinkable =
+         fctx.ok && sctx.ok &&
+         util_dynarray_num_elements(&infos[idx].loads, nir_instr *) > 0;
+      if (!infos[idx].sinkable)
+         infos[idx].target = after_if;
+      idx++;
+   }
+
+   /* Merge PHIs sharing any load_agx/load_constant_agx into connected
+    * components so no memory load is ever duplicated across blocks. */
+   unsigned *uf_parent = ralloc_array(local_ctx, unsigned, nphis);
+   for (unsigned i = 0; i < nphis; i++)
+      uf_parent[i] = i;
+
+   struct hash_table *load_owner = _mesa_pointer_hash_table_create(local_ctx);
+   for (unsigned i = 0; i < nphis; i++) {
+      util_dynarray_foreach(&infos[i].loads, nir_instr *, ldp) {
+         struct hash_entry *e = _mesa_hash_table_search(load_owner, *ldp);
+         if (!e) {
+            _mesa_hash_table_insert(load_owner, *ldp,
+                                    (void *)(uintptr_t)(i + 1u));
+         } else {
+            unsigned other = (unsigned)((uintptr_t)e->data - 1u);
+            uf_union(uf_parent, i, other);
+         }
+      }
+   }
+
+   nir_loop *base_loop = enclosing_loop(&after_if->cf_node);
+   bool *comp_done = rzalloc_array(local_ctx, bool, nphis);
+   for (unsigned i = 0; i < nphis; i++) {
+      unsigned root = uf_find(uf_parent, i);
+      if (comp_done[root])
+         continue;
+      comp_done[root] = true;
+
+      bool comp_sinkable = true;
+      bool comp_forbid_div = false;
+      nir_block *comp_target = NULL;
+      for (unsigned j = 0; j < nphis; j++) {
+         if (uf_find(uf_parent, j) != root)
+            continue;
+         comp_sinkable &= infos[j].sinkable;
+         comp_forbid_div |= infos[j].forbid_div;
+         if (!infos[j].target || infos[j].target == after_if) {
+            comp_target = after_if;
+         } else if (comp_target != after_if) {
+            comp_target = comp_target
+                             ? nir_dominance_lca(comp_target, infos[j].target)
+                             : infos[j].target;
+         }
+      }
+
+      if (!comp_sinkable || !comp_target || comp_target == after_if ||
+          !nir_block_dominates(after_if, comp_target)) {
+         comp_target = after_if;
+      } else {
+         while (comp_target && comp_target != after_if &&
+                enclosing_loop(&comp_target->cf_node) != base_loop)
+            comp_target = comp_target->imm_dom;
+         if (!comp_target || !nir_block_dominates(after_if, comp_target))
+            comp_target = after_if;
+         while (comp_target != after_if &&
+                !path_is_safe_for_global_load(after_if, comp_target,
+                                               comp_forbid_div)) {
+            comp_target = comp_target->imm_dom;
+            if (!comp_target || !nir_block_dominates(after_if, comp_target)) {
+               comp_target = after_if;
+               break;
+            }
+         }
+      }
+
+      for (unsigned j = 0; j < nphis; j++) {
+         if (uf_find(uf_parent, j) == root)
+            infos[j].target = comp_target;
+      }
+   }
+
+   /* Group sinkable PHIs by their final target block. */
+   struct util_dynarray groups;
+   util_dynarray_init(&groups, local_ctx);
+   struct hash_table *target_to_group =
+      _mesa_pointer_hash_table_create(local_ctx);
+   unsigned staying_phis = 0;
+
+   for (unsigned i = 0; i < nphis; i++) {
+      if (infos[i].target == after_if) {
+         staying_phis++;
+         continue;
+      }
+
+      struct hash_entry *e =
+         _mesa_hash_table_search(target_to_group, infos[i].target);
+      struct sink_target_group *grp;
+      if (!e) {
+         grp = rzalloc(local_ctx, struct sink_target_group);
+         grp->target = infos[i].target;
+         util_dynarray_init(&grp->phi_indices, local_ctx);
+         _mesa_hash_table_insert(target_to_group, grp->target, grp);
+         util_dynarray_append(&groups, grp);
+      } else {
+         grp = e->data;
+      }
+
+      util_dynarray_append(&grp->phi_indices, i);
+      grp->slots += DIV_ROUND_UP(infos[i].phi->def.bit_size, 32u) *
+                    infos[i].phi->def.num_components;
+   }
+
+   unsigned ngroups =
+      util_dynarray_num_elements(&groups, struct sink_target_group *);
+   if (ngroups == 0) {
+      ralloc_free(local_ctx);
+      return false;
+   }
+
+   const unsigned base_if_depth = if_nesting_depth(after_if);
+   const bool all_phis_sunk = (staying_phis == 0 && !has_non_pure_arm_instr);
+   unsigned active_groups = 0;
+
+   util_dynarray_foreach(&groups, struct sink_target_group *, gp) {
+      struct sink_target_group *grp = *gp;
+      bool is_cond = if_nesting_depth(grp->target) > base_if_depth;
+      if (!all_phis_sunk && !is_cond && grp->slots < 4u) {
+         grp->skip = true;
+         continue;
+      }
+      active_groups++;
+   }
+
+   if (active_groups == 0) {
+      ralloc_free(local_ctx);
+      return false;
+   }
+
+   /* Emit a compact `if (cond)` diamond in each target block reusing the
+    * single hoisted 1-bit `cond` predicate. */
+   util_dynarray_foreach(&groups, struct sink_target_group *, gp) {
+      struct sink_target_group *grp = *gp;
+      if (grp->skip)
+         continue;
+
+      struct set *users_in_target = _mesa_pointer_set_create(local_ctx);
+      struct set *need_fast = _mesa_pointer_set_create(local_ctx);
+      struct set *need_slow = _mesa_pointer_set_create(local_ctx);
+
+      util_dynarray_foreach(&grp->phi_indices, unsigned, ip) {
+         struct sink_phi_info *info = &infos[*ip];
+         nir_foreach_use(u, &info->phi->def) {
+            nir_instr *ui = nir_src_use_instr(u);
+            if (ui->block == grp->target && ui->type != nir_instr_type_phi)
+               _mesa_set_add(users_in_target, ui);
+         }
+
+         struct coarse_slice_ctx fctx = {
+            .arm_blk = then_blk,
+            .visited = need_fast,
+            .loads = NULL,
+            .pinned_loads = NULL,
+            .ok = true,
+         };
+         if (nir_def_block(info->fast_def) == then_blk)
+            collect_arm_slice_visit(nir_def_instr(info->fast_def), &fctx);
+
+         struct coarse_slice_ctx sctx = {
+            .arm_blk = else_blk,
+            .visited = need_slow,
+            .loads = NULL,
+            .pinned_loads = NULL,
+            .ok = true,
+         };
+         if (nir_def_block(info->slow_def) == else_blk)
+            collect_arm_slice_visit(nir_def_instr(info->slow_def), &sctx);
+      }
+
+      nir_instr *stop_instr = NULL;
+      nir_foreach_instr(instr, grp->target) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         if (instr->type == nir_instr_type_jump ||
+             instr_may_interfere_global(instr) ||
+             _mesa_set_search(users_in_target, instr)) {
+            stop_instr = instr;
+            break;
+         }
+      }
+
+      nir_cursor insert_cur = stop_instr
+                                 ? nir_before_instr(stop_instr)
+                                 : nir_after_block_before_jump(grp->target);
+      nir_builder b = nir_builder_at(insert_cur);
+      nir_if *sunk_if = nir_push_if(&b, cond);
+      nir_pop_if(&b, sunk_if);
+      _mesa_set_add(slow_ifs, sunk_if);
+
+      nir_block *sunk_then = nir_if_first_then_block(sunk_if);
+      nir_block *sunk_else = nir_if_first_else_block(sunk_if);
+      nir_block *sunk_after =
+         nir_cf_node_as_block(nir_cf_node_next(&sunk_if->cf_node));
+
+      struct hash_table *remap_fast =
+         _mesa_pointer_hash_table_create(local_ctx);
+      nir_foreach_instr(instr, then_blk) {
+         if (!_mesa_set_search(need_fast, instr))
+            continue;
+         nir_instr *cloned = nir_instr_clone_deep(nir, instr, remap_fast);
+         nir_instr_insert(nir_after_block(sunk_then), cloned);
+      }
+
+      struct hash_table *remap_slow =
+         _mesa_pointer_hash_table_create(local_ctx);
+      nir_foreach_instr(instr, else_blk) {
+         if (!_mesa_set_search(need_slow, instr))
+            continue;
+         nir_instr *cloned = nir_instr_clone_deep(nir, instr, remap_slow);
+         nir_instr_insert(nir_after_block(sunk_else), cloned);
+      }
+
+      util_dynarray_foreach(&grp->phi_indices, unsigned, ip) {
+         struct sink_phi_info *info = &infos[*ip];
+
+         nir_def *new_fast = info->fast_def;
+         struct hash_entry *fe =
+            _mesa_hash_table_search(remap_fast, info->fast_def);
+         if (fe && fe->data)
+            new_fast = fe->data;
+
+         nir_def *new_slow = info->slow_def;
+         struct hash_entry *se =
+            _mesa_hash_table_search(remap_slow, info->slow_def);
+         if (se && se->data)
+            new_slow = se->data;
+
+         nir_phi_instr *new_phi = nir_phi_instr_create(nir);
+         nir_def_init(&new_phi->instr, &new_phi->def,
+                      info->phi->def.num_components, info->phi->def.bit_size);
+         nir_phi_instr_add_src(new_phi, sunk_then, new_fast);
+         nir_phi_instr_add_src(new_phi, sunk_else, new_slow);
+         nir_instr_insert(nir_before_block(sunk_after), &new_phi->instr);
+
+         nir_def_replace(&info->phi->def, &new_phi->def);
+      }
+   }
+
+   /* Prune instructions in the original diamond that became dead after
+    * sinking, and drop the outer diamond if it is now completely empty. */
+   prune_dead_arm_instrs(then_blk);
+   prune_dead_arm_instrs(else_blk);
+
+   if (exec_list_is_empty(&then_blk->instr_list) &&
+       exec_list_is_empty(&else_blk->instr_list)) {
+      nir_instr *first_after = nir_block_first_instr(after_if);
+      if (!first_after || first_after->type != nir_instr_type_phi) {
+         _mesa_set_remove_key(slow_ifs, nif);
+         nir_cf_node_remove(&nif->cf_node);
+      }
+   }
+
+   ralloc_free(local_ctx);
+   return true;
 }
 
 bool
@@ -2434,6 +3199,8 @@ agx_nir_opt_coarse_dynamic_bounds(nir_shader *nir, bool fold_byte_offsets)
 
       struct set *mutated_blocks = _mesa_pointer_set_create(round_ctx);
       struct set *read_blocks = _mesa_pointer_set_create(round_ctx);
+      struct util_dynarray created_ifs;
+      util_dynarray_init(&created_ifs, round_ctx);
       bool round_progress = false;
 
       util_dynarray_foreach(&cands, struct span_candidate, cp) {
@@ -2444,19 +3211,31 @@ agx_nir_opt_coarse_dynamic_bounds(nir_shader *nir, bool fold_byte_offsets)
             continue;
 
          mark_span_blocks(cp, mutated_blocks, read_blocks);
-         apply_span_candidate(nir, impl, cp, fold_byte_offsets, &pmap, slow_ifs,
-                              round_ctx);
+         nir_if *nif = apply_span_candidate(nir, impl, cp, fold_byte_offsets,
+                                            &pmap, slow_ifs, round_ctx);
+         util_dynarray_append(&created_ifs, nif);
          total_versions++;
          total_cloned += cp->span_instrs;
          round_progress = true;
          any_progress = true;
       }
 
+      if (round_progress) {
+         nir_progress(true, impl, nir_metadata_none);
+         util_dynarray_foreach(&created_ifs, nir_if *, nip) {
+            nir_metadata_require(impl, nir_metadata_dominance |
+                                       nir_metadata_dominance_lca);
+            nir_divergence_options opts =
+               nir->options ? nir->options->divergence_analysis_options : 0;
+            nir_divergence_analysis_impl(impl, opts);
+            if (sink_coarse_guard_loads(nir, *nip, slow_ifs, round_ctx))
+               nir_progress(true, impl, nir_metadata_none);
+         }
+      }
+
       ralloc_free(round_ctx);
       if (!round_progress)
          break;
-
-      nir_progress(true, impl, nir_metadata_none);
    }
 
    ralloc_free(top_ctx);
