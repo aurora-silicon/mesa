@@ -4546,6 +4546,12 @@ struct hk_cs {
     * subsequent pure-compute barriers and stream close stop treating the
     * stream as holding unflushed FS2CS writes. */
    bool fs2cs_flushed;
+   /* True after a strong visibility flush drained all prior AS-build writes
+    * in this CDM stream; cleared whenever new AS-build work is recorded into
+    * the stream. Keeps cs->as_build intact for cross-stream queue/packing/BDA
+    * invariants while letting subsequent non-AS barriers and indirect launches
+    * stop treating the stream as holding unflushed AS-build writes. */
+   bool as_build_flushed;
    /* What those dispatches read since then. */
    struct hk_fs2cs_reads fs2cs_reads;
 
@@ -6209,6 +6215,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->fs2cs_flushed =
             ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
             b->fs2cs_flushed;
+      if (a->current == a->strong_flush_end)
+         a->as_build_flushed = true;
+      else if (b->as_build)
+         a->as_build_flushed =
+            (a->as_build ? a->as_build_flushed : true) &&
+            b->as_build_flushed;
       a->has_unflushed_xfer_write = false;
       a->xfer_writes_flushed = false;
       a->has_unflushed_tiled_upload = false;
@@ -6276,6 +6288,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->fs2cs_flushed =
             ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
             b->fs2cs_flushed;
+      if (a->current == a->strong_flush_end)
+         a->as_build_flushed = true;
+      else if (b->as_build)
+         a->as_build_flushed =
+            (a->as_build ? a->as_build_flushed : true) &&
+            b->as_build_flushed;
       a->has_unflushed_xfer_write = false;
       a->xfer_writes_flushed = false;
       a->has_unflushed_tiled_upload = false;
@@ -10984,8 +11002,10 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       hk_flush_query_resets(cmd, *ptr);
       cmd->state.pre_gfx_overlap_class = saved_overlap_class;
    }
-   if (compute && cmd->state.as_build_recording)
+   if (compute && cmd->state.as_build_recording) {
       (*ptr)->as_build = true;
+      (*ptr)->as_build_flushed = false;
+   }
    if (compute && ptr == &cmd->current_cs.pre_gfx &&
        cmd->state.pre_gfx_reads_ro_shadow)
       (*ptr)->reads_ro_shadow = true;
@@ -12333,6 +12353,16 @@ hk_cs_has_unflushed_fs2cs(const struct hk_device *dev, const struct hk_cs *cs)
 {
    return cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
           (cs->sync.kind & HK_SYNC_GFX) && !cs->fs2cs_flushed;
+}
+
+static inline bool
+hk_cs_has_unflushed_as_build(const struct hk_cmd_buffer *cmd,
+                             const struct hk_cs *cs)
+{
+   return (cmd && cmd->state.as_build_recording) ||
+          (cs && cs->as_build && !cs->as_build_flushed) ||
+          (cmd && cs && cs == cmd->current_cs.cs &&
+           cmd->state.cs.cdm_stream_has_as_build);
 }
 
 static inline void
@@ -13854,6 +13884,12 @@ hk_g18_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    if (unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass)
       hk_cs_note_xfer_write_flags(cmd, cs);
+   if (unlikely(cmd->state.as_build_recording)) {
+      cs->as_build = true;
+      cs->as_build_flushed = false;
+      if (cs == cmd->current_cs.cs)
+         cmd->state.cs.cdm_stream_has_as_build = true;
+   }
 }
 
 void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
@@ -14071,6 +14107,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
       cs->pending_opt_img_alias_flush = false;
       cs->may_write_ro_shadow_buf = false;
    }
+   cs->as_build_flushed = true;
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
