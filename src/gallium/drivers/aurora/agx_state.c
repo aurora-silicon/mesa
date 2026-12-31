@@ -7439,7 +7439,11 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    if (!fs->bo)
       goto fail;
 
-   memcpy(agx_bo_map(fs->bo), fs->b.binary, fs->b.info.binary_size);
+   void *fs_map = agx_bo_map(fs->bo);
+   if (!fs_map)
+      goto fail;
+
+   memcpy(fs_map, fs->b.binary, fs->b.info.binary_size);
    (void)agx_bo_sync_for_device(fs->bo, 0, fs->b.info.binary_size);
    goto out;
 
@@ -8082,10 +8086,13 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
        !(cb->buffer->flags & PIPE_RESOURCE_FLAG_DRV_PRIV))
       return;
 
-   /* Upload memory is always CPU-mapped */
+   /* Upload memory is always CPU-mapped unless the device is lost. */
    struct agx_resource *rsrc = agx_resource(cb->buffer);
-   const uint8_t *map = (const uint8_t *)agx_bo_map(rsrc->bo) +
-                        rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
+   const uint8_t *base_map = agx_bo_map(rsrc->bo);
+   if (!base_map)
+      return;
+   const uint8_t *map =
+      base_map + rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
    uint32_t values[MAX_INLINABLE_UNIFORMS];
    for (unsigned i = 0; i < n; ++i) {
       unsigned offset_B = so->info.inlinable_uniform_dw_offsets[i] * 4;
@@ -9822,6 +9829,12 @@ agx_sampler_heap_add(struct agx_device *dev, struct agx_sampler_heap *heap,
    /* Precondition: there is room in the heap */
    assert(heap->count < AGX_SAMPLER_HEAP_SIZE);
    struct agx_sampler_packed *samplers = agx_bo_map(heap->bo);
+   if (!samplers) {
+      agx_bo_unreference(dev, heap->bo);
+      heap->bo = NULL;
+      heap->count = 0;
+      return 0;
+   }
    memcpy(samplers + heap->count, sampler, sizeof(*sampler));
 
    return heap->count++;
@@ -11878,12 +11891,15 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
       },
    };
    if (fs_cprog) {
+      const uint8_t *cs_map = agx_bo_map(cs->bo);
+      if (!cs_map)
+         AGX3_PROGRAM_REFUSE("unmapped fragment constant program BO");
       /* An absolute branch keeps the program's template independent of
        * where each draw's copy lands (agx_m5_graphics_program_cached()). */
       desc.scratch_size =
          MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size);
       desc.constant_program = (struct agx_ioto_constant_program){
-         .code = (const uint8_t *)agx_bo_map(cs->bo) + pi->preamble_offset,
+         .code = cs_map + pi->preamble_offset,
          .code_size = pi->preamble_size,
          .code_va = cs->bo->va->addr + pi->preamble_offset,
          .absolute_branch = true,
@@ -19176,8 +19192,13 @@ agx_index_buffer_direct_ptr(struct agx_batch *batch,
       if (agx_chip_native_agx3(agx_device(batch->ctx->base.screen)->chip) &&
           ((base + offset) & 3)) {
          struct agx_resource *rsrc = agx_resource(info->index.resource);
-         const uint8_t *cpu = (const uint8_t *)agx_bo_map(rsrc->bo) +
-                              rsrc->layout.level_offsets_B[0];
+         const uint8_t *base_cpu = agx_bo_map(rsrc->bo);
+         if (!base_cpu) {
+            batch->pool.failed = true;
+            *extent = 0;
+            return 0;
+         }
+         const uint8_t *cpu = base_cpu + rsrc->layout.level_offsets_B[0];
 
          *extent = ALIGN_POT(max_extent, 4);
          return agx_pool_upload_aligned(&batch->pool, cpu + offset,

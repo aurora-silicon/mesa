@@ -1818,11 +1818,18 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
       return false;
 
    if (needs_copy) {
+      void *new_map = agx_bo_map(new_);
+      const void *old_map = agx_bo_map(old);
+      if (!new_map || !old_map) {
+         agx_bo_unreference(dev, new_);
+         return false;
+      }
+
       perf_debug_ctx(ctx, "Shadowing %zu bytes on the CPU (%s)", size,
                      (old->flags & AGX_BO_WRITEBACK) ? "cached" : "uncached");
       agx_resource_debug(rsrc, "Shadowed: ");
 
-      memcpy(agx_bo_map(new_), agx_bo_map(old), size);
+      memcpy(new_map, old_map, size);
 #ifdef _WIN32
       agx_bo_mark_cpu_written(new_, 0, size);
 #endif
@@ -5870,7 +5877,12 @@ agx_screen_init_common(struct agx_screen *agx_screen)
       if (!bo)
          return NULL;
 
-      agx_pack_txf_sampler((struct agx_sampler_packed *)agx_bo_map(bo));
+      struct agx_sampler_packed *txf_map = agx_bo_map(bo);
+      if (!txf_map) {
+         agx_bo_unreference(&agx_screen->dev, bo);
+         return NULL;
+      }
+      agx_pack_txf_sampler(txf_map);
 #ifdef _WIN32
       agx_bo_mark_cpu_written(bo, 0, bo->size);
 #endif
