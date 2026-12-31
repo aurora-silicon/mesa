@@ -7183,13 +7183,18 @@ agx_nir_opt_redundant_tex_fences(nir_shader *s)
       if (!dirty_in || !dirty_out) {
          free(dirty_in);
          free(dirty_out);
+         nir_no_progress(impl);
          continue;
       }
 
-      /* Non-entrypoint callees may be invoked with dirty writes from the
-       * caller; fail closed at function entry. */
-      if (!impl->function->is_entrypoint)
-         dirty_in[nir_start_block(impl)->index] = AGX_TEX_FENCE_DIRTY_ALL;
+      /* Fail closed at function entry: a callee may be invoked with dirty
+       * writes from its caller, and synthetic / standalone shaders can place
+       * an explicit fence_mem_to_tex_agx or fence_pbe_to_tex_agx without a
+       * preceding NIR store. Keeping the first fence along any path from entry
+       * still collapses all redundant back-to-back fences (e.g. after
+       * nir_opt_if_merge merges lower_buffer_image_raw() fallback branches)
+       * while never deleting a standalone fence at entry. */
+      dirty_in[nir_start_block(impl)->index] = AGX_TEX_FENCE_DIRTY_ALL;
 
       bool changed;
       do {
@@ -7218,7 +7223,7 @@ agx_nir_opt_redundant_tex_fences(nir_shader *s)
             }
             for (unsigned i = 0; i < 2; ++i) {
                nir_block *succ = block->successors[i];
-               if (!succ)
+               if (!succ || succ == impl->end_block)
                   continue;
                const uint8_t next = dirty_in[succ->index] | dirty;
                if (next != dirty_in[succ->index]) {

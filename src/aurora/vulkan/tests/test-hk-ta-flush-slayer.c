@@ -1159,8 +1159,10 @@ test_fs2cs_opt_img_mem_barrier_deferral(void)
    hk_CmdPipelineBarrier2(cb, &dep_dxvk);
    assert(f.cs.stats.flushes == 1);
 
-   /* 3b. Live linear image/buffer alias MUST flush. */
+   /* 3b. Live linear image/buffer alias MUST flush (both dynamic and static
+    *     linear-image alias tracking modes). */
    reset_open_cdm_weak(&f, true);
+   f.dev.host_alias.dynamic = true;
    f.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;
    f.cmd.state.cs.cdm_stream_has_images = true;
    f.cmd.state.cs.cdm_stream_optimal_images_only = true;
@@ -1169,6 +1171,17 @@ test_fs2cs_opt_img_mem_barrier_deferral(void)
    hk_CmdPipelineBarrier2(cb, &dep_dxvk);
    assert(f.cs.stats.flushes == 1);
    p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
+   f.dev.host_alias.dynamic = false;
+
+   reset_open_cdm_weak(&f, true);
+   f.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_dirty_img_bloom = blooms[0];
+   p_atomic_set(&f.dev.had_linear_shader_image, 1);
+   hk_CmdPipelineBarrier2(cb, &dep_dxvk);
+   assert(f.cs.stats.flushes == 1);
+   p_atomic_set(&f.dev.had_linear_shader_image, 0);
 
    /* 3c. DESCRIPTOR_BUFFER_READ_BIT_EXT MUST flush. */
    reset_open_cdm_weak(&f, true);

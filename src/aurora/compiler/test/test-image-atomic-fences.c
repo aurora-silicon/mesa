@@ -302,12 +302,13 @@ test_redundant_tex_fences_loop_backedge_preserved(void)
 }
 
 static void
-test_redundant_tex_fences_barrier_and_clean_entry(void)
+test_redundant_tex_fences_barrier_and_fail_closed_entry(void)
 {
-   /* At clean entrypoint entry with no prior writes, an initial fence_mem is
-    * redundant, while a fence_mem immediately after a workgroup barrier must
-    * be preserved (fail-closed for other invocations' writes). */
+   /* Function entry starts fail-closed so an initial standalone fence is
+    * preserved, a back-to-back duplicate with no intervening write is removed,
+    * and a fence immediately after a workgroup barrier is preserved. */
    nir_builder b = begin("redundant tex fences barrier");
+   nir_fence_mem_to_tex_agx(&b);
    nir_fence_mem_to_tex_agx(&b);
    nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
                .memory_scope = SCOPE_WORKGROUP,
@@ -318,7 +319,7 @@ test_redundant_tex_fences_barrier_and_clean_entry(void)
 
    CHECK(agx_nir_opt_redundant_tex_fences(b.shader));
    nir_validate_shader(b.shader, "after barrier");
-   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 2);
    ralloc_free(b.shader);
 }
 
@@ -353,7 +354,7 @@ main(void)
    test_redundant_tex_fences_merged_if();
    test_redundant_tex_fences_pbe_does_not_dirty_mem();
    test_redundant_tex_fences_loop_backedge_preserved();
-   test_redundant_tex_fences_barrier_and_clean_entry();
+   test_redundant_tex_fences_barrier_and_fail_closed_entry();
    test_redundant_tex_fences_callee_fail_closed();
    glsl_type_singleton_decref();
    if (failures) {
