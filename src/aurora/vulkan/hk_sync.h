@@ -47,6 +47,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "util/macros.h"
 #include <string.h>
 
 #include "vulkan/vulkan_core.h"
