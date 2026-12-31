@@ -2685,11 +2685,13 @@ emit_layout_level(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
    };
 
    /* The batch compares addresses, which tells nothing about memory that may
-    * be mapped at a second one. */
+    * be mapped at a second one. Read-only and render/transfer-only optimal
+    * sparse images (sparse_ro_img_direct_live) have no CDM storage writers and
+    * cannot participate in storage-decomp batches. */
    const bool overlap =
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
       hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER) &&
-      !hk_cmd_alias_scope(cmd) && !hk_cdm_sparse_direct_active(dev);
+      !hk_cmd_alias_scope(cmd) && !hk_cdm_sparse_rw_direct_active(dev);
    const bool first = batch->count == 0;
    const bool disjoint = hk_storage_batch_add(batch, &op);
 

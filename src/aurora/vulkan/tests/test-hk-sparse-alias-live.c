@@ -2635,10 +2635,14 @@ static void
 test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
 {
    /* 1. Usage classification for single-VA sparse images:
-    *    - TRANSFER_SRC|DST|SAMPLED|STORAGE with OPTIMAL tiling gets
-    *      sparse_lazy_storage_ro = true and starts with sparse_ro_only == 1.
-    *    - COLOR_ATTACHMENT, DEPTH_STENCIL_ATTACHMENT, HOST_TRANSFER,
-    *      LINEAR tiling, and capture/replay images do NOT. */
+    *    - OPTIMAL single-VA sparse images with TRANSFER_SRC|DST|SAMPLED plus
+    *      VDM attachment usages (COLOR_ATTACHMENT, DEPTH_STENCIL_ATTACHMENT,
+    *      INPUT_ATTACHMENT, TRANSIENT_ATTACHMENT, ATTACHMENT_FEEDBACK_LOOP)
+    *      start CDM-storage-clean (sparse_ro_only == 1, not lazy).
+    *    - Adding STORAGE_BIT sets sparse_lazy_storage_ro = true and starts
+    *      with sparse_ro_only == 1 until first STORAGE_IMAGE promotion.
+    *    - HOST_TRANSFER, LINEAR attachment usages, and capture/replay images
+    *      do NOT stay sparse_ro_only. */
    {
       struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
       struct hk_instance instance = {0};
@@ -2681,6 +2685,7 @@ test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
       dev->host_alias.flush_word = 0x6000157cu;
       simple_mtx_init(&dev->host_alias.lock, mtx_plain);
       simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
+      simple_mtx_init(&dev->linear_alias_lock, mtx_plain);
       list_inithead(&dev->host_alias.cmd_buffers);
       u_rwlock_init(&dev->host_alias.patch_lock);
       hk_sparse_alias_init(&dev->sparse_alias);
@@ -2696,40 +2701,84 @@ test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
          VkFormat format;
          VkImageTiling tiling;
          VkImageUsageFlags usage;
+         VkImageUsageFlags stencil_usage;
          bool expect_ro;
          bool expect_lazy;
       } cases[] = {
          {sparse_flags, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-          true, true},
+          0, true, true},
          {sparse_flags, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
-          VK_IMAGE_USAGE_STORAGE_BIT, true, true},
+          VK_IMAGE_USAGE_STORAGE_BIT, 0, true, true},
          /* Pure RO sparse image: sparse_ro_only == 1, NOT lazy (never promotes). */
          {sparse_flags, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
              VK_IMAGE_USAGE_SAMPLED_BIT,
-          true, false},
-         /* Attachment or host-transfer usage cannot be lazy-RO. */
+          0, true, false},
+         /* OPTIMAL single-VA sparse RT/DS without STORAGE_BIT: CDM-storage-clean
+          * (sparse_ro_only == 1, NOT lazy). */
+         {sparse_flags, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+          0, true, false},
+         {sparse_flags, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_SAMPLED_BIT |
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+             VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+          0, true, false},
+         /* OPTIMAL single-VA sparse RT/DS with STORAGE_BIT: starts
+          * CDM-storage-clean (sparse_ro_only == 1) and lazily promotes on
+          * first STORAGE_IMAGE descriptor. */
          {sparse_flags, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-          false, false},
+          0, true, true},
+         {sparse_flags, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+          0, true, true},
+         {sparse_flags, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_SAMPLED_BIT |
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+          true, true},
+         /* LINEAR sparse attachment usage stays writable (cannot opt into
+          * OPTIMAL attachment CDM-storage-clean tracking). */
+         {sparse_flags, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_LINEAR,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+          0, false, false},
+         {sparse_flags, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_LINEAR,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+          0, false, false},
+         /* Host-transfer usage cannot be sparse_ro_only or lazy-RO. */
          {sparse_flags, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
              VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
-          false, false},
-         /* Capture/replay disables single-VA sparse -> not lazy-RO. */
+          0, false, false},
+         /* Capture/replay disables single-VA sparse -> not lazy-RO or att-RO. */
          {sparse_flags |
              VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT,
           VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-          false, false},
+          0, false, false},
+         {sparse_flags |
+             VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT,
+          VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+          0, false, false},
       };
 
       for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         VkImageStencilUsageCreateInfo stencil_ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+            .stencilUsage = cases[i].stencil_usage,
+         };
          VkImageCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = cases[i].stencil_usage ? &stencil_ci : NULL,
             .flags = cases[i].flags,
             .imageType = VK_IMAGE_TYPE_2D,
             .format = cases[i].format,
@@ -2753,6 +2802,7 @@ test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
 
       hk_sparse_alias_fini(&dev->sparse_alias);
       u_rwlock_destroy(&dev->host_alias.patch_lock);
+      simple_mtx_destroy(&dev->linear_alias_lock);
       simple_mtx_destroy(&dev->host_alias.cmd_lock);
       simple_mtx_destroy(&dev->host_alias.lock);
       util_vma_heap_finish(&dev->dev.replay_heap);
@@ -3223,6 +3273,7 @@ test_heap_buffer_under_optimal_sparse_images(void)
    assert(p_atomic_read(&dev->va_alias_resources) == 1);
    assert(!hk_cdm_alias_scope(dev));
    assert(hk_cdm_sparse_direct_active(dev));
+   assert(!hk_cdm_sparse_rw_direct_active(dev));
    assert(hk_cdm_sparse_direct_sites(dev) == HK_ALIAS_SITE_SPARSE_RO_DIRECT);
    assert(mid == weak && ro_dir == mem && rw_dir == weak);
 
@@ -3233,6 +3284,7 @@ test_heap_buffer_under_optimal_sparse_images(void)
    assert(p_atomic_read(&dev->sparse_ro_img_direct_live) == 1);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 2);
+   assert(hk_cdm_sparse_rw_direct_active(dev));
    assert(hk_cdm_sparse_direct_sites(dev) == HK_ALIAS_SITE_SPARSE_DIRECT);
    assert(mid == weak && ro_dir == mem && rw_dir == mem);
    assert(!p_atomic_read(&cmd.alias_patched));
