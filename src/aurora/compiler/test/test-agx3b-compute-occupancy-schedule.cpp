@@ -4179,3 +4179,68 @@ TEST_F(Agx3bComputeOccupancySchedule,
    run_case(CASE_SINGLE_LOAD, false);
    run_case(CASE_NON_G18G, false);
 }
+
+TEST_F(Agx3bComputeOccupancySchedule,
+       ComputeOccHoistRetryGateRejectsFoldedWaitsAndOverlapCollapse)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 120;
+   base.stats.instrs = 600;
+   base.stats.native = 640;
+   base.stats.texture_operations = 12;
+   base.stats.carriers = 6;
+   base.folded_waits = 2;
+   base.loop_carriers = 2;
+   base.loop_folded_waits = 1;
+   base.has_dense_sample_block = true;
+   base.loop_sample_overlaps = 4;
+   base.nonloop_sample_overlaps = 6;
+   base.nonloop_sample_issue_dist = 8;
+   base.pure_load_stream_overlaps = 4;
+   base.nonloop_mem_overlaps = 5;
+   base.loop_mem_overlaps = 3;
+
+   struct agx_shader_info clean = base;
+   clean.nr_gprs = 112;
+   EXPECT_TRUE(agx3b_compute_occ_hoist_trial_better(&base, &clean, 0));
+   EXPECT_TRUE(agx3b_compute_occ_hoist_trial_better(&base, &clean, 112));
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &clean, 104));
+
+   /* Lower raw carriers cannot hide an increase in folded_waits. */
+   struct agx_shader_info folded_reg = clean;
+   folded_reg.stats.carriers = 5;
+   folded_reg.folded_waits = 4;
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &folded_reg, 0));
+
+   /* Loop carrier + loop folded wait regression must be rejected. */
+   struct agx_shader_info loop_car_reg = clean;
+   loop_car_reg.loop_folded_waits = 2;
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &loop_car_reg, 0));
+
+   /* Sample overlap and issue-distance regressions must be rejected. */
+   struct agx_shader_info nl_sample_reg = clean;
+   nl_sample_reg.nonloop_sample_overlaps = 5;
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &nl_sample_reg, 0));
+
+   struct agx_shader_info loop_sample_reg = clean;
+   loop_sample_reg.loop_sample_overlaps = 3;
+   EXPECT_FALSE(
+      agx3b_compute_occ_hoist_trial_better(&base, &loop_sample_reg, 0));
+
+   struct agx_shader_info dist_reg = clean;
+   dist_reg.nonloop_sample_issue_dist = 7;
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &dist_reg, 0));
+
+   /* Pure-load stream and memory overlap regressions must be rejected. */
+   struct agx_shader_info pure_load_reg = clean;
+   pure_load_reg.pure_load_stream_overlaps = 3;
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &pure_load_reg, 0));
+
+   struct agx_shader_info nl_mem_reg = clean;
+   nl_mem_reg.nonloop_mem_overlaps = 4;
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &nl_mem_reg, 0));
+
+   struct agx_shader_info loop_mem_reg = clean;
+   loop_mem_reg.loop_mem_overlaps = 2;
+   EXPECT_FALSE(agx3b_compute_occ_hoist_trial_better(&base, &loop_mem_reg, 0));
+}

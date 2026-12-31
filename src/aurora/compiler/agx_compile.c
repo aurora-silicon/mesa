@@ -26963,6 +26963,7 @@ after_schedule:
        !agx_should_dump(nir, AGX_DBG_SHADERS) &&
        !agx_pack_gate_allows_post_ra(pack_gate, ctx, out)) {
       pack_gate->rejected = true;
+      pack_gate->rejected_gprs = ctx->max_reg + 1;
       if (hoist_max_dist_out)
          *hoist_max_dist_out = ctx->m5_hoist_max_dist;
       binary->size = initial_binary_size;
@@ -36021,6 +36022,48 @@ agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
    return true;
 }
 
+bool
+agx3b_compute_occ_hoist_trial_better(const struct agx_shader_info *base,
+                                     const struct agx_shader_info *cand,
+                                     unsigned trial_remat_cap)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned trial_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32u);
+   const unsigned native_slack = MAX2(8u, base_native / 32u);
+   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
+
+   return trial_threads > cur_threads &&
+          (!trial_remat_cap || cand->nr_gprs <= trial_remat_cap) &&
+          agx_spill_ops(&cand->stats) == 0 &&
+          agx_effective_scratch_B(cand) == 0 &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads &&
+          cand->stats.texture_operations == base->stats.texture_operations &&
+          agx_trial_carriers(cand) <= agx_trial_carriers(base) &&
+          agx_trial_loop_carriers(cand) <= agx_trial_loop_carriers(base) &&
+          cand->stats.cf_drains <= base->stats.cf_drains &&
+          cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
+          agx3b_compute_occ_preserves_sample_overlap(base, cand) &&
+          cand->loop_sample_overlaps >= base->loop_sample_overlaps &&
+          cand->nonloop_sample_overlaps >= base->nonloop_sample_overlaps &&
+          cand->nonloop_sample_issue_dist >= base->nonloop_sample_issue_dist &&
+          cand->pure_load_stream_overlaps >= base->pure_load_stream_overlaps &&
+          cand->nonloop_mem_overlaps >= base->nonloop_mem_overlaps &&
+          cand->loop_mem_overlaps >= base->loop_mem_overlaps &&
+          agx_pre_dead_copy_instrs(cand) <= base_instrs + air_slack &&
+          agx_pre_dead_copy_native(cand) <= base_native + native_slack &&
+          cand->stats.staging_copies <=
+             base->stats.staging_copies + staging_slack;
+}
+
 /* A loop body repeats the cost of the lost overlap on every iteration. Keep the
  * lower tier there, so that the unroll choice still sees the better loop.
  * Outside loops, also keep non-loop overlap on steps that stay above 104
@@ -39153,7 +39196,9 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
     * monotonically, and agx_tier_lift_gate() aborts non-lifting or spilling
     * trials before packing. */
    if (hoist_window == AGX_HOIST_WINDOW && hoist_max_dist > 0 &&
-       agx3b_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+       agx3b_main && impl->function->is_entrypoint &&
+       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
+       nir->info.stage == MESA_SHADER_COMPUTE &&
        agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
        out->nr_gprs > 104u && out->nr_gprs <= 184u &&
        out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
@@ -39167,8 +39212,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          {AGX_HOIST_WINDOW / 4, false, false, false},
          {AGX_HOIST_WINDOW / 8, false, false, false},
          {AGX_HOIST_WINDOW / 16, false, false, false},
-         {AGX_HOIST_WINDOW, true, false, true},
-         {AGX_HOIST_WINDOW, true, true, true},
+         {0, true, false, true},
+         {0, true, true, true},
          {AGX_HOIST_WINDOW / 16, true, true, false},
       };
       unsigned cs_max_threads = max_threads;
@@ -39176,12 +39221,15 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          const unsigned wg_threads =
             nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
             nir->info.workgroup_size[2];
-         const unsigned shared_B = ALIGN_POT(nir->info.shared_size, 16);
+         const unsigned shared_B =
+            MAX2(256u, ALIGN_POT(nir->info.shared_size, 64u));
          if (wg_threads && shared_B) {
             const unsigned max_wg = MAX2(1u, 32768u / shared_B);
             cs_max_threads = MIN2(cs_max_threads, max_wg * wg_threads);
          }
       }
+      unsigned eff_max_dist = hoist_max_dist;
+      bool any_window_cut_gprs = false;
       for (unsigned ci = 0; ci < ARRAY_SIZE(agx3b_cs_occ_trials); ++ci) {
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
@@ -39194,9 +39242,15 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             break;
          const bool use_remat = agx3b_cs_occ_trials[ci].use_next_remat;
          const bool cap_next = agx3b_cs_occ_trials[ci].cap_next_tier;
+         /* If narrowing the hoist window all the way down to 4 did not reduce
+          * peak registers by even one half-GPR, hoisting is not driving peak
+          * pressure (e.g., ALU- or loop-state-bound kernels) and the main
+          * remat loop already ran at full hoist_window; skip remat retries. */
+         if (use_remat && !any_window_cut_gprs)
+            break;
          const unsigned w =
             cap_next ? hoist_window : agx3b_cs_occ_trials[ci].w;
-         if (!cap_next && hoist_max_dist <= w)
+         if (!cap_next && eff_max_dist <= w)
             continue;
          const unsigned cap = cap_next ? next : 0;
          const unsigned trial_remat_cap = use_remat ? next : 0;
@@ -39219,32 +39273,16 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             &shifted, trial_remat_cap, trial_split_remat,
             AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0, &trial_max_dist,
             NULL, &snap, &gate);
-         bool take_trial = false;
-         if (ok && trial_max_dist > 0) {
-            const unsigned trial_threads =
-               agx_occupancy_for_register_count(info.nr_gprs).max_threads;
-            const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
-            const unsigned base_native = agx_pre_dead_copy_native(out);
-            const unsigned air_slack = MAX2(8u, base_instrs / 32);
-            const unsigned native_slack = MAX2(8u, base_native / 32);
-            const unsigned staging_slack =
-               MAX2(8u, out->stats.staging_copies / 8);
-            take_trial =
-               trial_threads > cur_threads &&
-               (!trial_remat_cap || info.nr_gprs <= trial_remat_cap) &&
-               agx_spill_ops(&info.stats) == 0 &&
-               agx_effective_scratch_B(&info) == 0 &&
-               info.device_loads <= out->device_loads &&
-               info.shared_loads <= out->shared_loads &&
-               info.stats.texture_operations == out->stats.texture_operations &&
-               info.stats.carriers <= out->stats.carriers &&
-               info.stats.cf_drains <= out->stats.cf_drains &&
-               info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-               agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
-               agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
-               info.stats.staging_copies <=
-                  out->stats.staging_copies + staging_slack;
+         if (!cap_next && !use_remat) {
+            if (trial_max_dist > 0)
+               eff_max_dist = MIN2(eff_max_dist, trial_max_dist);
+            const unsigned seen_gprs = ok ? info.nr_gprs : gate.rejected_gprs;
+            if (seen_gprs > 0 && seen_gprs < out->nr_gprs)
+               any_window_cut_gprs = true;
          }
+         const bool take_trial =
+            ok && trial_max_dist > 0 &&
+            agx3b_compute_occ_hoist_trial_better(out, &info, trial_remat_cap);
          if (take_trial) {
             util_dynarray_fini(binary);
             *binary = trial;
@@ -39256,6 +39294,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             hoist_window = w;
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
+            eff_max_dist = trial_max_dist;
             selected_remat_cap = trial_remat_cap;
             selected_split_remat = trial_split_remat;
             selected_sched_mode = AGX_M5_SAMPLE_SCHED_DEFAULT;
