@@ -248,11 +248,11 @@ run(unsigned mode)
                       : mode == 2  ? VK_ERROR_UNKNOWN
                                    : VK_SUCCESS));
    CHECK(p_atomic_read(&binds) == (!lose_on_wait && mode != 2));
-   /* Only a bind that reached VM_BIND aliases the allocation here.
-    * Even a different page can no longer rely on VA-only clear tracking.
-    */
-   CHECK(hk_device_memory_writes_are_recorded(&memory, 0x4000, 0x8000, false) ==
+   /* Only a bind that reached VM_BIND aliases the bound range here; a disjoint
+    * page on the same allocation remains clear-trackable. */
+   CHECK(hk_device_memory_writes_are_recorded(&memory, 0, 0x4000, false) ==
          !p_atomic_read(&binds));
+   CHECK(hk_device_memory_writes_are_recorded(&memory, 0x4000, 0x8000, false));
    simple_mtx_destroy(&memory.shader_reach.lock);
    vk_sync_finish(dev, &sync);
    vk_object_base_finish(&memory.vk.base);

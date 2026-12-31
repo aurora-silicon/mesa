@@ -4382,19 +4382,22 @@ hk_add_bind(struct hk_bind_builder *b, struct hk_device_memory *mem,
 }
 
 static inline void
-hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
-                         bool is_image)
+hk_sparse_note_mem_alias_range(struct hk_device *dev,
+                               struct hk_device_memory *mem, bool is_image,
+                               uint8_t img_dim, uint64_t offset, uint64_t size)
 {
    if (!mem)
       return;
    if (mem->alias_fd)
       hk_device_memory_promote_alias_fd(dev, mem);
    hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
-   hk_sync_note_memory_va_alias_all_ex(dev, mem, !is_image);
+   hk_sync_note_sparse_va_bind(dev, mem, offset, size, is_image, img_dim);
 
    /* Clear tracking needs the second-address veto even without host query
-    * copies. Mark the allocation before VM_BIND, including on partial failure.
+    * copies. Record the bounded sparse range BEFORE marking has_sparse_binding
+    * and before VM_BIND, including on partial failure.
     */
+   hk_device_memory_note_sparse_range(mem, offset, size);
    if (!dev->host_qcopy_enabled) {
       p_atomic_set(&mem->has_sparse_binding, true);
       return;
@@ -4461,7 +4464,9 @@ hk_sparse_batch_add_buffer(struct hk_sparse_batch *batch,
 
       if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
          cur_mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
-         hk_sparse_note_mem_alias(device, cur_mem, false);
+         hk_sparse_note_mem_alias_range(device, cur_mem, false, 0,
+                                        bind->pBinds[i].memoryOffset,
+                                        bind->pBinds[i].size);
          hk_device_memory_note_sparse_buffer_bind(device, cur_mem);
       }
 
@@ -4511,7 +4516,9 @@ hk_sparse_batch_add_image_opaque(
          struct hk_device_memory *mem = NULL;
          if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
             mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
-            hk_sparse_note_mem_alias(device, mem, true);
+            hk_sparse_note_mem_alias_range(
+               device, mem, true, hk_image_type_dim_bit(image->vk.image_type),
+               bind->pBinds[i].memoryOffset, bind->pBinds[i].size);
          }
 
          VkDeviceSize resourceOffset = bind->pBinds[i].resourceOffset;
@@ -4636,11 +4643,6 @@ hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *mem = NULL;
-      if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
-         mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
-         hk_sparse_note_mem_alias(device, mem, true);
-      }
-
       uint64_t mem_offset = bind->pBinds[i].memoryOffset;
       const uint32_t layer = bind->pBinds[i].subresource.arrayLayer;
       const uint32_t level = bind->pBinds[i].subresource.mipLevel;
@@ -4668,6 +4670,28 @@ hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
       struct ail_tile std_size_el = tilesize_el;
       std_size_el.width_el *= 2;
       std_size_el.height_el *= 2;
+
+      if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
+         mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
+         const uint64_t extent_w_stl =
+            DIV_ROUND_UP(bind_extent.width, std_size_el.width_el);
+         const uint64_t extent_y_stl =
+            DIV_ROUND_UP(bind_extent.height, std_size_el.height_el);
+         uint64_t std_tiles = 0, bind_size_B = 0;
+         if (!__builtin_mul_overflow(extent_w_stl, extent_y_stl, &std_tiles) &&
+             !__builtin_mul_overflow(std_tiles, (uint64_t)bind_extent.depth,
+                                     &std_tiles) &&
+             !__builtin_mul_overflow(std_tiles, UINT64_C(4) * AIL_PAGESIZE,
+                                     &bind_size_B)) {
+            hk_sparse_note_mem_alias_range(
+               device, mem, true, hk_image_type_dim_bit(image->vk.image_type),
+               mem_offset, bind_size_B);
+         } else {
+            hk_sparse_note_mem_alias_range(
+               device, mem, true, hk_image_type_dim_bit(image->vk.image_type),
+               0, 0);
+         }
+      }
 
       for (unsigned z = 0; z < bind_extent.depth; z += 1) {
          for (unsigned y = 0; y < bind_extent.height;

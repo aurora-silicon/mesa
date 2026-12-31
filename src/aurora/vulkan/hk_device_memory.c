@@ -1938,26 +1938,39 @@ hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
    if (other_address)
       r->other_address = true;
    if (!r->all && lo < hi) {
-      /* The kept ranges neither overlap nor touch, so the ones the new range
-       * takes in are found in one pass. */
-      unsigned kept = 0;
-      for (unsigned i = 0; i < r->count; ++i) {
-         if (r->ranges[i].lo <= hi && lo <= r->ranges[i].hi) {
-            lo = MIN2(lo, r->ranges[i].lo);
-            hi = MAX2(hi, r->ranges[i].hi);
-         } else {
-            r->ranges[kept++] = r->ranges[i];
-         }
-      }
-      if (kept == HK_MEMORY_SHADER_RANGES) {
+      if (!hk_mem_byte_ranges_add(r->ranges, &r->count,
+                                  HK_MEMORY_SHADER_RANGES, lo, hi))
          r->all = true;
-      } else {
-         r->ranges[kept].lo = lo;
-         r->ranges[kept].hi = hi;
-         kept++;
-      }
-      r->count = kept;
    }
+   simple_mtx_unlock(&r->lock);
+}
+
+/* Bytes [offset, offset + size) of mem's BO are about to be mapped at a sparse
+ * GPU address (before VM_BIND). Round outward to hardware page granularity
+ * (AIL_PAGESIZE) and merge into the sticky sparse-interval table. Invalid,
+ * zero-size, overflowing, or excess intervals fail closed via sparse_all. */
+void
+hk_device_memory_note_sparse_range(struct hk_device_memory *mem,
+                                   uint64_t offset, uint64_t size)
+{
+   if (!mem)
+      return;
+
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+   uint64_t lo = 0, hi = 0;
+   const bool valid =
+      hk_mem_page_align_range(offset, size, AIL_PAGESIZE, &lo, &hi);
+
+   simple_mtx_lock(&r->lock);
+   r->sparse_tracked = true;
+   if (!valid) {
+      r->sparse_all = true;
+   } else if (!r->sparse_all) {
+      if (!hk_mem_byte_ranges_add(r->sparse_ranges, &r->sparse_count,
+                                  HK_MEMORY_SPARSE_RANGES, lo, hi))
+         r->sparse_all = true;
+   }
+   __atomic_fetch_add(&r->sparse_gen, 1u, __ATOMIC_SEQ_CST);
    simple_mtx_unlock(&r->lock);
 }
 
@@ -1973,23 +1986,37 @@ hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
 {
    struct hk_memory_shader_reach *r = &mem->shader_reach;
 
-   if (p_atomic_read(&mem->has_sparse_binding))
-      return false;
-
    if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
        mem->vk.import_handle_type || mem->vk.export_handle_types ||
        mem->vk.host_ptr || mem->alias_import || mem->host_alias_tracked ||
        mem->alias_fd)
       return false;
 
+   /* Snapshot sparse_gen before entering the lock so a concurrent sparse bind
+    * racing between checking has_sparse_binding and sparse_ranges fails
+    * closed. */
+   const uint32_t gen_before =
+      __atomic_load_n(&r->sparse_gen, __ATOMIC_SEQ_CST);
+   const bool has_sparse = p_atomic_read(&mem->has_sparse_binding);
+
    bool recorded = true;
    simple_mtx_lock(&r->lock);
-   if (r->other_address) {
+   if (r->other_address || r->sparse_all) {
+      recorded = false;
+   } else if ((has_sparse || p_atomic_read(&mem->has_sparse_binding)) &&
+              !r->sparse_tracked) {
+      /* Callers that raised has_sparse_binding without recording bounded
+       * intervals fail closed to whole-memory aliasing. */
+      recorded = false;
+   } else if (__atomic_load_n(&r->sparse_gen, __ATOMIC_SEQ_CST) !=
+              gen_before) {
+      recorded = false;
+   } else if (hk_mem_byte_ranges_overlap(r->sparse_ranges, r->sparse_count, lo,
+                                         hi)) {
       recorded = false;
    } else if (shaders) {
-      recorded = !r->all;
-      for (unsigned i = 0; i < r->count && recorded; ++i)
-         recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+      recorded = !r->all &&
+                 !hk_mem_byte_ranges_overlap(r->ranges, r->count, lo, hi);
    }
    simple_mtx_unlock(&r->lock);
    return recorded;

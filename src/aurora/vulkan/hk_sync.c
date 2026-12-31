@@ -3734,7 +3734,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    bool poison_all = false;
    bool cross_type = false;
    if (!eligible) {
-      if (mem_has_multi_dims || img_dim != HK_IMG_DIM_2D)
+      if (mem_has_multi_dims || img_dim != HK_IMG_DIM_2D ||
+          (mem->sparse_va_dims & ~img_dim) != 0)
          cross_type = true;
       if (!mem->image_va_binds_all_aliased) {
          bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
@@ -3759,7 +3760,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       const struct uinterval units = hk_va_bind_units(lo, hi);
       bool overlaps = mem->image_va_binds_all_aliased;
       if (overlaps) {
-         if (mem_has_multi_dims || img_dim != HK_IMG_DIM_2D)
+         if (mem_has_multi_dims || img_dim != HK_IMG_DIM_2D ||
+             (mem->sparse_va_dims & ~img_dim) != 0)
             cross_type = true;
       } else {
          uinterval_tree_foreach(struct hk_image, other, units,
@@ -3774,6 +3776,12 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                }
             }
          }
+         if (hk_mem_byte_ranges_overlap(mem->sparse_va_ranges,
+                                        mem->sparse_va_range_count, lo, hi)) {
+            overlaps = true;
+            if ((mem->sparse_va_dims & ~img_dim) != 0)
+               cross_type = true;
+         }
       }
       bool buf_overlaps = mem->buf_va_binds_all_aliased;
       if (!buf_overlaps) {
@@ -3787,6 +3795,13 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                }
                break;
             }
+         }
+         if (!buf_overlaps &&
+             hk_mem_byte_ranges_overlap(mem->sparse_buf_va_ranges,
+                                        mem->sparse_buf_va_range_count, lo,
+                                        hi)) {
+            buf_overlaps = true;
+            overlaps = true;
          }
       }
       image->va_bind_lo = lo;
@@ -3951,7 +3966,8 @@ hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
    }
    if (poison_all) {
-      if ((mem->bound_image_dims & ~HK_IMG_DIM_2D) != 0)
+      if ((mem->bound_image_dims & ~HK_IMG_DIM_2D) != 0 ||
+          (mem->sparse_va_dims & ~HK_IMG_DIM_2D) != 0)
          __atomic_store_n(&dev->had_cross_type_image_alias, 1,
                           __ATOMIC_RELEASE);
       __atomic_store_n(&mem->image_va_binds_all_aliased, true,
@@ -3967,6 +3983,115 @@ hk_sync_note_memory_va_alias_all(struct hk_device *dev,
                                  struct hk_device_memory *mem)
 {
    hk_sync_note_memory_va_alias_all_ex(dev, mem, true);
+}
+
+void
+hk_sync_note_sparse_va_bind(struct hk_device *dev, struct hk_device_memory *mem,
+                            uint64_t offset, uint64_t size, bool is_image,
+                            uint8_t img_dim)
+{
+   if (!dev || !mem)
+      return;
+
+   uint64_t lo = 0, hi = 0;
+   if (!hk_mem_page_align_range(offset, size, AIL_PAGESIZE, &lo, &hi)) {
+      hk_sync_note_memory_va_alias_all_ex(dev, mem, !is_image);
+      return;
+   }
+
+   const uint8_t eff_dim = is_image ? (img_dim ? img_dim : HK_IMG_DIM_ALL) : 0;
+
+   if (__atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE) &&
+       (is_image
+           ? (eff_dim == HK_IMG_DIM_2D ||
+              __atomic_load_n(&dev->had_cross_type_image_alias,
+                              __ATOMIC_ACQUIRE))
+           : __atomic_load_n(&mem->buf_va_binds_all_aliased,
+                             __ATOMIC_ACQUIRE)))
+      return;
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   bool bumped = false;
+   bool buf_aliased = false;
+   bool cross_type = false;
+   bool poison_all = false;
+   bool poison_buf_all = false;
+
+   if (is_image) {
+      if ((mem->image_va_binds_all_aliased &&
+           (eff_dim != HK_IMG_DIM_2D ||
+            (mem->bound_image_dims & ~eff_dim) != 0 ||
+            (mem->sparse_va_dims & ~eff_dim) != 0)) ||
+          (hk_mem_byte_ranges_overlap(mem->sparse_va_ranges,
+                                      mem->sparse_va_range_count, lo, hi) &&
+           (mem->sparse_va_dims & ~eff_dim) != 0))
+         cross_type = true;
+      mem->sparse_va_dims |= eff_dim;
+   }
+
+   if (!mem->image_va_binds_all_aliased) {
+      if (!hk_mem_byte_ranges_add(mem->sparse_va_ranges,
+                                  &mem->sparse_va_range_count,
+                                  HK_MEMORY_SPARSE_RANGES, lo, hi)) {
+         bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+         poison_all = true;
+      }
+   }
+
+   if (!is_image && !mem->buf_va_binds_all_aliased) {
+      if (mem->image_va_binds_all_aliased || poison_all ||
+          !hk_mem_byte_ranges_add(mem->sparse_buf_va_ranges,
+                                  &mem->sparse_buf_va_range_count,
+                                  HK_MEMORY_SPARSE_RANGES, lo, hi)) {
+         buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
+         poison_buf_all = true;
+      }
+   }
+
+   if (!mem->image_va_binds_all_aliased && !poison_all) {
+      const struct uinterval units = hk_va_bind_units(lo, hi);
+      uinterval_tree_foreach(struct hk_image, img, units, &mem->image_va_binds,
+                             va_bind_node) {
+         if (img->va_bind_lo < hi && lo < img->va_bind_hi) {
+            if (is_image &&
+                hk_image_type_dim_bit(img->vk.image_type) != eff_dim)
+               cross_type = true;
+            if (!__atomic_load_n(&img->has_va_alias, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&img->has_va_alias, 1, __ATOMIC_RELAXED);
+               bumped = true;
+            }
+            if (!is_image && !poison_buf_all && !mem->buf_va_binds_all_aliased &&
+                !__atomic_load_n(&img->has_buf_va_alias, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&img->has_buf_va_alias, 1, __ATOMIC_RELEASE);
+               __atomic_store_n(&img->g17p_storage_uncomp_mips, 0u,
+                                __ATOMIC_RELEASE);
+               __atomic_store_n(&img->g17p_storage_uncomp_layers_m0, 0ull,
+                                __ATOMIC_RELEASE);
+               buf_aliased = true;
+            }
+         }
+      }
+   }
+
+   if (cross_type)
+      __atomic_store_n(&dev->had_cross_type_image_alias, 1, __ATOMIC_RELEASE);
+   if (bumped) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   } else if (buf_aliased || poison_buf_all) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   }
+   if (poison_all) {
+      if ((mem->bound_image_dims & ~HK_IMG_DIM_2D) != 0 ||
+          (mem->sparse_va_dims & ~HK_IMG_DIM_2D) != 0)
+         __atomic_store_n(&dev->had_cross_type_image_alias, 1,
+                          __ATOMIC_RELEASE);
+      __atomic_store_n(&mem->image_va_binds_all_aliased, true,
+                       __ATOMIC_RELEASE);
+   }
+   if (poison_buf_all)
+      __atomic_store_n(&mem->buf_va_binds_all_aliased, true, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&dev->image_va_binds_lock);
 }
 
 void

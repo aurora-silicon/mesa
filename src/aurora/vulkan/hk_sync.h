@@ -2073,6 +2073,9 @@ void hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
                                          bool poison_buf);
 void hk_sync_note_memory_va_alias_all(struct hk_device *dev,
                                       struct hk_device_memory *mem);
+void hk_sync_note_sparse_va_bind(struct hk_device *dev,
+                                 struct hk_device_memory *mem, uint64_t offset,
+                                 uint64_t size, bool is_image, uint8_t img_dim);
 void hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                              struct hk_device_memory *mem);
 void hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image);

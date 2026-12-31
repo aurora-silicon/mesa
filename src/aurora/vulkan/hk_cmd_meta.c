@@ -18518,7 +18518,9 @@ hk_hoist_buffer_not_image_aliased(struct hk_device *dev,
    const struct uinterval units = hk_va_bind_units(lo, hi);
 
    simple_mtx_lock(&dev->image_va_binds_lock);
-   bool shared = mem->image_va_binds_all_aliased;
+   bool shared = mem->image_va_binds_all_aliased ||
+                 hk_mem_byte_ranges_overlap(mem->sparse_va_ranges,
+                                            mem->sparse_va_range_count, lo, hi);
    if (!shared) {
       uinterval_tree_foreach(struct hk_image, other, units,
                              &mem->image_va_binds, va_bind_node) {
@@ -19471,7 +19473,9 @@ hk_buffer_transfer_only(struct hk_device *dev, const struct hk_buffer *buffer,
    const struct uinterval units = hk_va_bind_units(lo, hi);
 
    simple_mtx_lock(&dev->image_va_binds_lock);
-   bool shared = mem->image_va_binds_all_aliased;
+   bool shared = mem->image_va_binds_all_aliased ||
+                 hk_mem_byte_ranges_overlap(mem->sparse_va_ranges,
+                                            mem->sparse_va_range_count, lo, hi);
    if (!shared) {
       uinterval_tree_foreach(struct hk_buffer, other, units,
                              &mem->buffer_va_binds, va_bind_node) {

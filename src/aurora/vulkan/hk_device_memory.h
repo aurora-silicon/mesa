@@ -27,7 +27,63 @@ struct hk_queue;
  * the BO byte ranges of the buffers and storage images bound there. A range
  * is never taken out again, and ranges that touch are kept as one. Guarded
  * by this memory object's lock (hk_device_memory_note_binding()). */
-#define HK_MEMORY_SHADER_RANGES 16
+#define HK_MEMORY_SHADER_RANGES 64
+#define HK_MEMORY_SPARSE_RANGES 64
+
+struct hk_mem_byte_range {
+   uint64_t lo, hi;
+};
+
+static inline bool
+hk_mem_byte_ranges_overlap(const struct hk_mem_byte_range *ranges,
+                           unsigned count, uint64_t lo, uint64_t hi)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      if (ranges[i].lo < hi && lo < ranges[i].hi)
+         return true;
+   }
+   return false;
+}
+
+static inline bool
+hk_mem_byte_ranges_add(struct hk_mem_byte_range *ranges, uint8_t *count,
+                       unsigned cap, uint64_t lo, uint64_t hi)
+{
+   unsigned kept = 0;
+   for (unsigned i = 0; i < *count; ++i) {
+      if (ranges[i].lo <= hi && lo <= ranges[i].hi) {
+         lo = MIN2(lo, ranges[i].lo);
+         hi = MAX2(hi, ranges[i].hi);
+      } else {
+         ranges[kept++] = ranges[i];
+      }
+   }
+   if (kept == cap)
+      return false;
+   ranges[kept].lo = lo;
+   ranges[kept].hi = hi;
+   *count = (uint8_t)(kept + 1);
+   return true;
+}
+
+static inline bool
+hk_mem_page_align_range(uint64_t offset, uint64_t size, uint64_t page_size,
+                        uint64_t *lo_out, uint64_t *hi_out)
+{
+   if (size == 0 || offset > UINT64_MAX - size)
+      return false;
+   const uint64_t mask = page_size - 1u;
+   const uint64_t lo = offset & ~mask;
+   const uint64_t raw_hi = offset + size;
+   if (raw_hi > UINT64_MAX - mask)
+      return false;
+   const uint64_t hi = (raw_hi + mask) & ~mask;
+   if (lo >= hi)
+      return false;
+   *lo_out = lo;
+   *hi_out = hi;
+   return true;
+}
 
 struct hk_memory_shader_reach {
    simple_mtx_t lock;
@@ -36,10 +92,17 @@ struct hk_memory_shader_reach {
    /* A binding maps the memory at a GPU address that is not the memory's
     * own. */
    bool other_address;
+   /* Bounded sticky sparse-bound byte intervals on this memory object.
+    * sparse_tracked is set once hk_device_memory_note_sparse_range() has
+    * recorded a bounded interval; sparse_all fails closed to the whole memory
+    * on interval overflow or an invalid/unbounded range. */
+   bool sparse_tracked;
+   bool sparse_all;
    uint8_t count;
-   struct {
-      uint64_t lo, hi;
-   } ranges[HK_MEMORY_SHADER_RANGES];
+   uint8_t sparse_count;
+   uint32_t sparse_gen;
+   struct hk_mem_byte_range ranges[HK_MEMORY_SHADER_RANGES];
+   struct hk_mem_byte_range sparse_ranges[HK_MEMORY_SPARSE_RANGES];
 };
 
 enum hk_cover_phys_cause {
@@ -378,6 +441,17 @@ struct hk_device_memory {
     * (HK_IMG_DIM_2D is also set when image_va_binds_all_aliased becomes true),
     * guarded by hk_device::image_va_binds_lock. */
    uint8_t bound_image_dims;
+   /* Sticky sparse-bound byte intervals on this memory object, guarded by
+    * hk_device::image_va_binds_lock. sparse_va_ranges tracks all sparse image
+    * and buffer binds (overflow fails closed to image_va_binds_all_aliased);
+    * sparse_buf_va_ranges tracks sparse buffer binds (overflow fails closed to
+    * buf_va_binds_all_aliased). sparse_va_dims tracks the union of
+    * hk_img_dim_bits across sparse image binds. */
+   uint8_t sparse_va_range_count;
+   uint8_t sparse_buf_va_range_count;
+   uint8_t sparse_va_dims;
+   struct hk_mem_byte_range sparse_va_ranges[HK_MEMORY_SPARSE_RANGES];
+   struct hk_mem_byte_range sparse_buf_va_ranges[HK_MEMORY_SPARSE_RANGES];
    /* True when allocated from a VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT type
     * (immutable after hk_AllocateMemory). */
    bool host_visible;
@@ -742,6 +816,8 @@ void hk_device_memory_note_free_linear_alias(struct hk_device *dev,
 
 void hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
                                    uint64_t hi, bool other_address);
+void hk_device_memory_note_sparse_range(struct hk_device_memory *mem,
+                                        uint64_t offset, uint64_t size);
 bool hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
                                           uint64_t lo, uint64_t hi,
                                           bool shaders);

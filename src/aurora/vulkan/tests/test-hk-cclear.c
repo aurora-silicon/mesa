@@ -908,6 +908,36 @@ test_submissions(void)
    submit(2);
    assert(!starts(1) && !strcmp(cb[1].pass.miss, "reachable"));
 
+   /* Bounded sparse intervals on a shared heap only reject overlapping ranges,
+    * keeping disjoint images eligible until an overlapping bind or interval
+    * table overflow fails closed. */
+   record_pair();
+   hk_device_memory_note_sparse_range(&mem, SIZE_B, AIL_PAGESIZE);
+   p_atomic_set(&mem.has_sparse_binding, true);
+   submit(2);
+   assert(starts(1) == 1 && !cb[1].pass.miss);
+
+   /* Overlapping sparse range on img[0] rejects with "reachable". */
+   hk_device_memory_note_sparse_range(&mem, 0, AIL_PAGESIZE);
+   submit(2);
+   assert(!starts(1) && !strcmp(cb[1].pass.miss, "reachable"));
+
+   /* Overflowing HK_MEMORY_SPARSE_RANGES disjoint sparse intervals fails
+    * closed for the whole memory object. */
+   record_pair();
+   for (unsigned i = 0; i < HK_MEMORY_SPARSE_RANGES; ++i) {
+      hk_device_memory_note_sparse_range(
+         &mem, SIZE_B + (uint64_t)i * 2 * AIL_PAGESIZE, AIL_PAGESIZE);
+   }
+   p_atomic_set(&mem.has_sparse_binding, true);
+   submit(2);
+   assert(starts(1) == 1 && !cb[1].pass.miss);
+   hk_device_memory_note_sparse_range(
+      &mem, SIZE_B + (uint64_t)HK_MEMORY_SPARSE_RANGES * 2 * AIL_PAGESIZE,
+      AIL_PAGESIZE);
+   submit(2);
+   assert(!starts(1) && !strcmp(cb[1].pass.miss, "reachable"));
+
    /* Memory that something else can write, or at another address. */
    record_pair();
    hk_device_memory_note_binding(&mem, 4 * SIZE_B, 5 * SIZE_B, true);
