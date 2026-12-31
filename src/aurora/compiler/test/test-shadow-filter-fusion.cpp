@@ -67,16 +67,22 @@ class ShadowFilterFusion : public testing::Test {
       return any;
    }
 
+   static unsigned count_in_block(nir_block *block, nir_op op)
+   {
+      unsigned n = 0;
+      nir_foreach_instr(instr, block) {
+         n += instr->type == nir_instr_type_alu &&
+              nir_instr_as_alu(instr)->op == op;
+      }
+      return n;
+   }
+
    static unsigned count(nir_shader *s, nir_op op)
    {
       unsigned n = 0;
       nir_foreach_function_impl(impl, s) {
-         nir_foreach_block(block, impl) {
-            nir_foreach_instr(instr, block) {
-               n += instr->type == nir_instr_type_alu &&
-                    nir_instr_as_alu(instr)->op == op;
-            }
-         }
+         nir_foreach_block(block, impl)
+            n += count_in_block(block, op);
       }
       return n;
    }
@@ -226,6 +232,175 @@ TEST_F(ShadowFilterFusion, OneMinusTexelMovesToTheReference)
 
          EXPECT_FALSE(optimize(build(8, body, nir_fp_exact)));
       }
+   }
+}
+
+TEST_F(ShadowFilterFusion, OneMinusTexelKeepsHoistedReference)
+{
+   for (bool less : {false, true}) {
+      for (bool swap : {false, true}) {
+         nir_block *pre_block = NULL;
+         nir_block *loop_header = NULL;
+
+         nir_shader *s = build(7, [&](nir_builder *b, nir_def *const *in) {
+            nir_def *ref = nir_ffma(b, in[0], in[1], in[2]);
+            pre_block = nir_cursor_current_block(b->cursor);
+
+            nir_loop *loop = nir_push_loop(b);
+            loop_header = nir_loop_first_block(loop);
+
+            nir_phi_instr *iv_phi = nir_phi_instr_create(b->shader);
+            nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+            nir_phi_instr_add_src(iv_phi, pre_block, in[3]);
+            nir_def *iv = &iv_phi->def;
+
+            nir_phi_instr *acc_phi = nir_phi_instr_create(b->shader);
+            nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+            nir_phi_instr_add_src(acc_phi, pre_block, nir_imm_float(b, 0.0f));
+            nir_def *acc = &acc_phi->def;
+
+            nir_def *d = nir_fmul(b, iv, in[5]);
+            nir_def *texel = one_minus(b, d);
+            nir_def *x = swap ? ref : texel;
+            nir_def *y = swap ? texel : ref;
+            nir_def *lit = less ? nir_flt(b, x, y) : nir_fge(b, x, y);
+            nir_def *acc_next = nir_fadd(
+               b, acc,
+               nir_bcsel(b, lit, nir_imm_float(b, 1.0f),
+                         nir_imm_float(b, 0.0f)));
+            nir_def *iv_next = nir_fadd(b, iv, in[4]);
+
+            nir_push_if(b, nir_fge(b, iv_next, in[6]));
+            nir_jump(b, nir_jump_break);
+            nir_pop_if(b, NULL);
+
+            nir_block *latch = nir_cursor_current_block(b->cursor);
+            nir_phi_instr_add_src(iv_phi, latch, iv_next);
+            nir_phi_instr_add_src(acc_phi, latch, acc_next);
+            nir_instr_insert(nir_before_block(loop_header), &iv_phi->instr);
+            nir_instr_insert(nir_before_block(loop_header), &acc_phi->instr);
+            nir_pop_loop(b, loop);
+
+            return acc_next;
+         });
+
+         EXPECT_FALSE(optimize(s)) << less << " " << swap;
+         EXPECT_EQ(count_in_block(pre_block, nir_op_ffma), 1u);
+         EXPECT_EQ(count_in_block(loop_header, nir_op_ffma), 0u);
+      }
+   }
+}
+
+TEST_F(ShadowFilterFusion, OneMinusNestedChainKeepsHoistedReference)
+{
+   /* Case 1: outer FFMA before loop, inner FFMA + compare inside loop.
+    * The inner FFMA (same block as compare) may fold, but the outer FFMA must
+    * not be pulled into the loop by the nested 1 - ffma rule. */
+   {
+      nir_block *pre_block = NULL;
+      nir_block *loop_header = NULL;
+
+      nir_shader *s = build(8, [&](nir_builder *b, nir_def *const *in) {
+         nir_def *outer = nir_ffma(b, in[0], in[1], in[2]);
+         pre_block = nir_cursor_current_block(b->cursor);
+
+         nir_loop *loop = nir_push_loop(b);
+         loop_header = nir_loop_first_block(loop);
+
+         nir_phi_instr *iv_phi = nir_phi_instr_create(b->shader);
+         nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+         nir_phi_instr_add_src(iv_phi, pre_block, in[3]);
+         nir_def *iv = &iv_phi->def;
+
+         nir_phi_instr *acc_phi = nir_phi_instr_create(b->shader);
+         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+         nir_phi_instr_add_src(acc_phi, pre_block, nir_imm_float(b, 0.0f));
+         nir_def *acc = &acc_phi->def;
+
+         nir_def *inner = nir_ffma(b, iv, in[4], outer);
+         nir_def *texel = one_minus(b, nir_fmul(b, iv, in[5]));
+         nir_def *lit = nir_flt(b, texel, inner);
+         nir_def *acc_next = nir_fadd(
+            b, acc,
+            nir_bcsel(b, lit, nir_imm_float(b, 1.0f), nir_imm_float(b, 0.0f)));
+         nir_def *iv_next = nir_fadd(b, iv, in[6]);
+
+         nir_push_if(b, nir_fge(b, iv_next, in[7]));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+
+         nir_block *latch = nir_cursor_current_block(b->cursor);
+         nir_phi_instr_add_src(iv_phi, latch, iv_next);
+         nir_phi_instr_add_src(acc_phi, latch, acc_next);
+         nir_instr_insert(nir_before_block(loop_header), &iv_phi->instr);
+         nir_instr_insert(nir_before_block(loop_header), &acc_phi->instr);
+         nir_pop_loop(b, loop);
+
+         return acc_next;
+      });
+
+      EXPECT_TRUE(optimize(s));
+      EXPECT_EQ(count_in_block(pre_block, nir_op_ffma), 1u);
+      EXPECT_EQ(count_in_block(loop_header, nir_op_ffma), 1u);
+   }
+
+   /* Case 2: both FFMA and its fneg are before the loop, while 1.0 + (-ffma)
+    * is inside the loop. Guarding fneg to the same block prevents pulling the
+    * hoisted FFMA into the loop. */
+   {
+      nir_block *pre_block = NULL;
+      nir_block *loop_header = NULL;
+
+      nir_shader *s = build(6, [&](nir_builder *b, nir_def *const *in) {
+         nir_def *outer = nir_ffma(b, in[0], in[1], in[2]);
+         nir_def *neg_outer = nir_fneg(b, outer);
+         pre_block = nir_cursor_current_block(b->cursor);
+
+         nir_loop *loop = nir_push_loop(b);
+         loop_header = nir_loop_first_block(loop);
+
+         nir_phi_instr *iv_phi = nir_phi_instr_create(b->shader);
+         nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+         nir_phi_instr_add_src(iv_phi, pre_block, in[3]);
+         nir_def *iv = &iv_phi->def;
+
+         nir_phi_instr *acc_phi = nir_phi_instr_create(b->shader);
+         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+         nir_phi_instr_add_src(acc_phi, pre_block, nir_imm_float(b, 0.0f));
+         nir_def *acc = &acc_phi->def;
+
+         nir_def *one_minus_outer =
+            nir_fadd(b, nir_imm_float(b, 1.0f), neg_outer);
+         nir_def *acc_next = nir_fadd(b, acc, nir_fmax(b, iv, one_minus_outer));
+         nir_def *iv_next = nir_fadd(b, iv, in[4]);
+
+         nir_push_if(b, nir_fge(b, iv_next, in[5]));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+
+         nir_block *latch = nir_cursor_current_block(b->cursor);
+         nir_phi_instr_add_src(iv_phi, latch, iv_next);
+         nir_phi_instr_add_src(acc_phi, latch, acc_next);
+         nir_instr_insert(nir_before_block(loop_header), &iv_phi->instr);
+         nir_instr_insert(nir_before_block(loop_header), &acc_phi->instr);
+         nir_pop_loop(b, loop);
+
+         return acc_next;
+      });
+
+      EXPECT_FALSE(optimize(s));
+      EXPECT_EQ(count_in_block(pre_block, nir_op_ffma), 1u);
+      EXPECT_EQ(count_in_block(loop_header, nir_op_ffma), 0u);
+   }
+
+   /* Case 3: FFMA -> fneg -> fadd all in the same block still folds. */
+   {
+      nir_shader *s = build(3, [](nir_builder *b, nir_def *const *in) {
+         return one_minus(b, nir_ffma(b, in[0], in[1], in[2]));
+      });
+      EXPECT_TRUE(optimize(s));
+      EXPECT_EQ(count(s, nir_op_ffma), 1u);
+      EXPECT_EQ(count(s, nir_op_fadd), 1u);
    }
 }
 

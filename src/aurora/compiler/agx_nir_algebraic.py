@@ -812,17 +812,24 @@ fuse_one_plus_mul = [
 # slope. 1 - x < y is 1 - y < x, and 1 - y goes through the multiply-adds to
 # their last addend, which the texels, and often all samples, have in common.
 # CSE leaves one subtraction of it.
+#
+# Guard the reference FFMA (and the nested FFMA -> fneg -> fadd chain) to
+# single-use within the same block: a static sole use inside a loop can execute
+# many times, and pulling a loop-invariant FFMA into the loop adds work per
+# iteration.
 opt_one_minus_compare = []
 for op in ('flt', 'fge'):
     texel = ('~fadd(is_used_once)', 1.0, ('fneg', 'd'))
-    ref = ('~ffma(is_used_once)', a, b, c)
+    ref = ('~ffma(agx_is_used_once_in_same_block)', a, b, c)
     one_minus_ref = ('ffma', ('fneg', a), b, ('fadd', 1.0, ('fneg', c)))
     opt_one_minus_compare += [
         (('~' + op, texel, ref), (op, one_minus_ref, 'd')),
         (('~' + op, ref, texel), (op, 'd', one_minus_ref)),
     ]
 opt_one_minus_compare += [
-    (('~fadd(nsz)', 1.0, ('fneg', ('~ffma(is_used_once,nsz)', a, b, c))),
+    (('~fadd(nsz)', 1.0,
+      ('fneg(agx_is_used_once_in_same_block)',
+       ('~ffma(agx_is_used_once_in_same_block,nsz)', a, b, c))),
      ('ffma', ('fneg', a), b, ('fadd', 1.0, ('fneg', c)))),
 ]
 
@@ -1472,6 +1479,18 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
          return false;
    }
    return true;
+}
+
+static bool
+agx_is_used_once_in_same_block(const nir_alu_instr *instr)
+{
+   if (!list_is_singular(&instr->def.uses))
+      return false;
+
+   nir_foreach_use(src, &instr->def) {
+      return nir_src_use_instr(src)->block == instr->instr.block;
+   }
+   return false;
 }
 """)
 
