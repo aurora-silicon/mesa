@@ -37575,16 +37575,19 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          }
       }
    }
-   /* On spilling AGX3 fragment and compute shaders (bounded by
+   /* On spilling AGX3 vertex, fragment, and compute shaders (bounded by
     * AGX_MAX_TRIAL_INSTRS via can_retry) with active load hoisting, try
     * per-block RA-demand-capped load hoisting so non-peak blocks keep full
     * 64-instruction hoisting while spilling peak blocks stop raising pressure.
-    * Keep strictly when spill operations drop without losing hoisting or
-    * regressing occupancy, scratch, memory loads, or scoreboard costs. */
+    * On vertex shaders, eliminating spills also avoids vertex TPS allocation
+    * and keeps TA||3D stage-prefix overlap eligible. Keep strictly when spill
+    * operations drop without losing hoisting or regressing occupancy, scratch,
+    * memory loads, or scoreboard costs. */
    bool fs_spill_ra_hoist_rescued = false;
    if (hoist_window == AGX_HOIST_WINDOW && can_retry && agx3_main &&
        hoist_max_dist > 0 &&
-       (nir->info.stage == MESA_SHADER_FRAGMENT ||
+       (nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_FRAGMENT ||
         nir->info.stage == MESA_SHADER_COMPUTE) &&
        agx_spill_ops(&out->stats) > 0) {
       static const unsigned spill_ra_caps[] = {
@@ -37609,12 +37612,15 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         struct agx_compile_attempt candidate = {0};
          struct agx_pack_gate gate = agx_tier_or_spill_gate(out);
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW,
-            cap, 0, 0, 0, &trial_max_dist, NULL, &snap, &gate);
+            cap, 0, 0, 0, &trial_max_dist,
+            nir->info.stage == MESA_SHADER_VERTEX ? &candidate : NULL, &snap,
+            &gate);
          if (ok && agx3c_fs_spill_ra_hoist_better(out, &info, trial_max_dist)) {
             util_dynarray_fini(binary);
             *binary = trial;
@@ -37622,12 +37628,19 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             *out = info;
             if (nir->info.stage == MESA_SHADER_FRAGMENT)
                fs_spill_ra_hoist_rescued = true;
+            if (nir->info.stage == MESA_SHADER_VERTEX) {
+               if (winner.vs.count)
+                  ralloc_free(winner.vs.events);
+               winner = candidate;
+            }
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
          } else {
+            if (ok && candidate.vs.count)
+               ralloc_free(candidate.vs.events);
             agx_drop_trial(&trial, refusal);
          }
       }
@@ -37663,7 +37676,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
          m5_fs_hoist_min_threads;
    const bool retry_unhoist_spill =
-      try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
+      try_unhoisted && can_retry && agx3_main &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((try_unhoisted && !compiled) || check_compute_hoist ||
        check_m5_fs_hoist || check_agx3b_cliff_hoist || retry_unhoist_spill) {
@@ -37758,11 +37771,19 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                 (info.device_loads <= out->device_loads &&
                  info.shared_loads <= out->shared_loads));
          } else {
+            const bool vs_eliminated_spills =
+               m5_vertex && agx_spill_ops(&out->stats) > 0 &&
+               agx_spill_ops(&info.stats) == 0 &&
+               agx_effective_scratch_B(&info) == 0;
+            const unsigned carrier_slack =
+               vs_eliminated_spills ? agx_spill_saving_wait_slack(out, &info)
+                                    : 0u;
             take_unhoist =
                agx_m5_sampled_sched_better(out, &info) &&
                (!m5_fragment ||
                 info.stats.texture_operations == out->stats.texture_operations) &&
-               agx_trial_carriers(&info) <= agx_trial_carriers(out);
+               agx_trial_carriers(&info) <=
+                  agx_trial_carriers(out) + carrier_slack;
          }
       }
       if (take_unhoist) {
