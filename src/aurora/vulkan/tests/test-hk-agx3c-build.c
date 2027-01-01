@@ -4795,6 +4795,17 @@ main(void)
       return 77;
    }
 
+   /* The dedicated CI replay must exercise every 16-lane path. The generic
+    * CPU-driver run may still skip feature-dependent sections. */
+   if (getenv("AURORA_TEST_REQUIRE_16_LANES") &&
+       (ctx.lanes != 16 || !ctx.can_encode || !ctx.can_sort || !ctx.can_build)) {
+      fprintf(stderr, "Required 16-lane AGX3C coverage unavailable "
+              "(lanes=%u encode=%d sort=%d build=%d)\n",
+              ctx.lanes, ctx.can_encode, ctx.can_sort, ctx.can_build);
+      fini(&ctx);
+      return 1;
+   }
+
    const VkGeometryTypeKHR types[] = {TRIANGLES, AABBS, INSTANCES};
    const uint32_t sizes[] = {1, 2, 8, 9, 10, 33, 100, 384, 385, 700};
    for (unsigned g = 0; g < 3; ++g)

@@ -52,7 +52,8 @@ meson test -C build-lavapipe --suite lavapipe \
 meson compile -C build-lavapipe vulkan_lvp lvp_devenv_icd
 meson devenv -C build-lavapipe \
   meson test -C "$PWD/build" --no-rebuild --suite lavapipe \
-  --wrapper 'env LP_NATIVE_VECTOR_WIDTH=512' --logbase lavapipe-16-lanes \
+  --wrapper 'env LP_NATIVE_VECTOR_WIDTH=512 AURORA_TEST_REQUIRE_16_LANES=1' \
+  --logbase lavapipe-16-lanes \
   --num-processes "$(nproc)" --timeout-multiplier 3 --print-errorlogs
 # They skip if there is no Lavapipe or it lacks a feature, which Meson accepts.
 if grep '"result": "SKIP"' build/meson-logs/lavapipe-16-lanes-env.json; then
