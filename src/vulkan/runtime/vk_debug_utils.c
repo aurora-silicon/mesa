@@ -346,7 +346,7 @@ vk_common_SetDebugUtilsObjectNameEXT(
       vk_free(alloc, object->object_name);
       object->object_name = NULL;
    }
-   if (pNameInfo->pObjectName != NULL) {
+   if (pNameInfo->pObjectName != NULL && pNameInfo->pObjectName[0] != '\0') {
       object->object_name = vk_strdup(alloc, pNameInfo->pObjectName,
                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!object->object_name)
