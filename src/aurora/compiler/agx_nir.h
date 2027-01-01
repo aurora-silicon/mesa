@@ -74,6 +74,7 @@ bool agx_nir_lower_g18_tile_samples(struct nir_shader *s, unsigned nr_samples);
 bool agx_nir_lower_g17p_1x_tile_samples(struct nir_shader *s);
 bool agx_nir_fold_u8_roundtrip(struct nir_shader *shader);
 bool agx_nir_fold_packed_3bit_signed(struct nir_shader *shader);
+bool agx_nir_opt_packed_sbfe(struct nir_shader *shader);
 bool agx_nir_fold_d3d_float_to_int(struct nir_shader *shader);
 bool agx_nir_opt_u8_absdiff(struct nir_shader *shader);
 bool agx_nir_opt_m5_narrow_to_float(struct nir_shader *shader);
@@ -713,6 +714,8 @@ bool agx_nir_fold_w8_byte_sum(struct nir_shader *nir);
 bool agx_nir_narrow_single_subgroup_barriers(struct nir_shader *shader);
 bool agx_nir_narrow_subgroup0_barriers(struct nir_shader *shader);
 bool agx_nir_opt_uniform_stride(struct nir_shader *shader);
+bool agx_nir_opt_uniform_stride_ex(struct nir_shader *shader,
+                                   bool has_preamble);
 bool agx_nir_fold_m5_offsets(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_fold_m5_offsets_ex(struct nir_shader *shader, bool soft_fault,
                                 bool full_u32_range);

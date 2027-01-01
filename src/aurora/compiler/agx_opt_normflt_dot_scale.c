@@ -163,20 +163,18 @@ extract_f16_scale_source(agx_index idx, agx_instr **def_instr, unsigned nalloc,
 }
 
 static bool
-is_overflow_safe_scale_factor(agx_index idx, agx_instr **def_instr,
-                              unsigned nalloc)
+is_int_to_float_convert(agx_index idx, agx_instr **def_instr, unsigned nalloc)
 {
-   if (idx.memory || agx_channels(idx) != 1)
+   if (idx.memory || agx_channels(idx) != 1 || idx.type != AGX_INDEX_NORMAL ||
+       idx.size != AGX_SIZE_32 || idx.value >= nalloc)
       return false;
-   if (idx.size == AGX_SIZE_16)
-      return idx.type == AGX_INDEX_NORMAL || idx.type == AGX_INDEX_UNIFORM;
-   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 ||
-       idx.value >= nalloc)
-      return false;
+
    const agx_instr *def = def_instr[idx.value];
    if (!def || def->op != AGX_OPCODE_CONVERT || def->saturate ||
-       def->nr_srcs != 2 || def->src[0].type != AGX_INDEX_IMMEDIATE)
+       def->nr_dests != 1 || def->nr_srcs != 2 ||
+       def->src[0].type != AGX_INDEX_IMMEDIATE)
       return false;
+
    switch ((enum agx_convert)def->src[0].value) {
    case AGX_CONVERT_U8_TO_F:
    case AGX_CONVERT_S8_TO_F:
@@ -188,6 +186,203 @@ is_overflow_safe_scale_factor(agx_index idx, agx_instr **def_instr,
    default:
       return false;
    }
+}
+
+static bool
+is_overflow_safe_scale_factor(agx_index idx, agx_instr **def_instr,
+                              const bool *is_mov_imm,
+                              const uint64_t *mov_imm_val, unsigned nalloc)
+{
+   if (idx.memory || agx_channels(idx) != 1)
+      return false;
+   if (idx.size == AGX_SIZE_16)
+      return idx.type == AGX_INDEX_NORMAL || idx.type == AGX_INDEX_UNIFORM;
+   if (is_int_to_float_convert(idx, def_instr, nalloc))
+      return true;
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 ||
+       idx.value >= nalloc)
+      return false;
+
+   const agx_instr *def = def_instr[idx.value];
+   if (!def || def->saturate || def->round_toward_zero || def->nr_dests != 1)
+      return false;
+
+   /* Affine functions of an integer-to-float conversion with bounded constants
+    * (e.g. `scale + 0.5f` or `fma(scale, 0.25f, 0.125f)` in IQ2/IQ3 blocks)
+    * satisfy `|val| <= 2^32 * 256 + 256 ~ 1.1e12`, so multiplying by
+    * `max_f16 * 65025 ~ 4.26e9` stays far below `FLT_MAX`. */
+   if ((def->op == AGX_OPCODE_FADD || def->op == AGX_OPCODE_FMUL) &&
+       def->nr_srcs == 2) {
+      for (unsigned s = 0; s < 2; ++s) {
+         float c = 0.0f;
+         if (is_int_to_float_convert(def->src[s], def_instr, nalloc) &&
+             eval_const_float(def->src[1 - s], is_mov_imm, mov_imm_val, nalloc,
+                              &c) &&
+             fabsf(c) <= 256.0f)
+            return true;
+      }
+   } else if (def->op == AGX_OPCODE_FFMA && def->nr_srcs == 3) {
+      float b = 0.0f;
+      if (eval_const_float(def->src[2], is_mov_imm, mov_imm_val, nalloc, &b) &&
+          fabsf(b) <= 256.0f) {
+         for (unsigned s = 0; s < 2; ++s) {
+            float a = 0.0f;
+            if (is_int_to_float_convert(def->src[s], def_instr, nalloc) &&
+                eval_const_float(def->src[1 - s], is_mov_imm, mov_imm_val,
+                                 nalloc, &a) &&
+                fabsf(a) <= 256.0f)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+extract_scaled_f16_partner(agx_index idx, agx_block *block,
+                           agx_instr **def_instr, agx_block **def_block,
+                           const bool *is_mov_imm, const uint64_t *mov_imm_val,
+                           unsigned nalloc, agx_index *out_f16,
+                           agx_instr **out_mul, unsigned *out_const_slot,
+                           float *out_const)
+{
+   agx_index d = agx_null();
+   if (extract_f16_scale_source(idx, def_instr, nalloc, &d)) {
+      if (out_f16)
+         *out_f16 = d;
+      if (out_mul)
+         *out_mul = NULL;
+      if (out_const_slot)
+         *out_const_slot = 0;
+      if (out_const)
+         *out_const = 1.0f;
+      return true;
+   }
+
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.memory ||
+       idx.abs || idx.neg || agx_channels(idx) != 1 || idx.value >= nalloc ||
+       def_block[idx.value] != block)
+      return false;
+
+   agx_instr *M = def_instr[idx.value];
+   if (!M || M->op != AGX_OPCODE_FMUL || M->saturate || M->no_contraction ||
+       M->no_reassoc || M->round_toward_zero || M->nr_dests != 1 ||
+       M->nr_srcs != 2 || M->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(M->dest[0]) != 1)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      agx_index d = agx_null();
+      float c = 0.0f;
+      if (extract_f16_scale_source(M->src[s], def_instr, nalloc, &d) &&
+          eval_const_float(M->src[1 - s], is_mov_imm, mov_imm_val, nalloc,
+                           &c) &&
+          c != 0.0f && fabsf(c) <= 1.0f) {
+         if (out_f16)
+            *out_f16 = d;
+         if (out_mul)
+            *out_mul = M;
+         if (out_const_slot)
+            *out_const_slot = 1 - s;
+         if (out_const)
+            *out_const = c;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+match_foldable_partner_fmul(agx_instr *P, agx_block *block,
+                            agx_instr **def_instr, agx_block **def_block,
+                            const bool *is_mov_imm, const uint64_t *mov_imm_val,
+                            unsigned nalloc, int *out_f16_slot,
+                            agx_index *out_f16, agx_instr **out_mul,
+                            unsigned *out_const_slot, float *out_const)
+{
+   if (!P || P->op != AGX_OPCODE_FMUL || P->saturate || P->no_contraction ||
+       P->no_reassoc || P->round_toward_zero || P->nr_dests != 1 ||
+       P->nr_srcs != 2 || P->dest[0].type != AGX_INDEX_NORMAL ||
+       P->dest[0].size != AGX_SIZE_32 || agx_channels(P->dest[0]) != 1 ||
+       P->dest[0].value >= nalloc)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      if (extract_scaled_f16_partner(P->src[s], block, def_instr, def_block,
+                                     is_mov_imm, mov_imm_val, nalloc, out_f16,
+                                     out_mul, out_const_slot, out_const) &&
+          is_overflow_safe_scale_factor(P->src[1 - s], def_instr, is_mov_imm,
+                                        mov_imm_val, nalloc)) {
+         if (out_f16_slot)
+            *out_f16_slot = (int)s;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+match_exit_mul_partner(unsigned v, agx_instr *U, agx_block *v_blk,
+                       agx_block *u_blk, agx_index *out_partner,
+                       unsigned *out_partner_slot)
+{
+   if (!U || u_blk != v_blk ||
+       (U->op != AGX_OPCODE_FMUL && U->op != AGX_OPCODE_FFMA) || U->saturate ||
+       U->no_contraction || U->no_reassoc || U->round_toward_zero ||
+       U->nr_dests != 1 || U->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(U->dest[0]) != 1)
+      return false;
+
+   unsigned hits = 0, slot = 0;
+   for (unsigned s = 0; s < 2; ++s) {
+      if (U->src[s].type == AGX_INDEX_NORMAL && U->src[s].value == v) {
+         hits++;
+         slot = s;
+      }
+   }
+   const bool in_addend =
+      U->op == AGX_OPCODE_FFMA && U->src[2].type == AGX_INDEX_NORMAL &&
+      U->src[2].value == v;
+   if (hits != 1 || in_addend)
+      return false;
+
+   *out_partner = U->src[1 - slot];
+   *out_partner_slot = 1 - slot;
+   return true;
+}
+
+static bool
+match_const_sel_bias(const agx_instr *I, const bool *is_mov_imm,
+                     const uint64_t *mov_imm_val, unsigned nalloc,
+                     float *out_c2, float *out_c3)
+{
+   if (!I ||
+       (I->op != AGX_OPCODE_ICMPSEL && I->op != AGX_OPCODE_FCMPSEL) ||
+       I->saturate || I->invert_cond || I->fcmpsel_minifloat_select ||
+       I->nr_dests != 1 || I->nr_srcs != 4 ||
+       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1)
+      return false;
+
+   if ((I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value != 0) ||
+       (I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value != 0))
+      return false;
+
+   float c2 = 0.0f, c3 = 0.0f;
+   if (!eval_const_float(I->src[2], is_mov_imm, mov_imm_val, nalloc, &c2) ||
+       !eval_const_float(I->src[3], is_mov_imm, mov_imm_val, nalloc, &c3))
+      return false;
+   if (fabsf(c2) > 256.0f || fabsf(c3) > 256.0f)
+      return false;
+
+   if (out_c2)
+      *out_c2 = c2;
+   if (out_c3)
+      *out_c3 = c3;
+   return true;
 }
 
 static bool
@@ -667,6 +862,9 @@ factor_normflt_dot_scale(agx_context *ctx)
    uint8_t *scale_exp = rzalloc_array(memctx, uint8_t, nalloc);
    bool *is_leaf = rzalloc_array(memctx, bool, nalloc);
    agx_index *leaf_lane = rzalloc_array(memctx, agx_index, nalloc);
+   unsigned *fadd_sel_bias = rzalloc_array(memctx, unsigned, nalloc);
+   uint8_t *fadd_sel_slot = rzalloc_array(memctx, uint8_t, nalloc);
+   bool any_fadd_sel_bias = false;
 
    /* Pass 1: forward propagation of homogeneous 255^k (k in {1, 2}) factors
     * within each basic block, seeded by both linear `* 255` leaves and
@@ -742,8 +940,24 @@ factor_normflt_dot_scale(agx_context *ctx)
                    I->src[1].value < nalloc &&
                    def_block[I->src[1].value] == block)
                   e1 = scale_exp[I->src[1].value];
-               if (e0 > 0 && e0 == e1)
+               if (e0 > 0 && e0 == e1) {
                   scale_exp[dst] = e0;
+               } else if ((e0 == 1 && e1 == 0) || (e1 == 1 && e0 == 0)) {
+                  const unsigned other_slot = (e0 == 1) ? 1u : 0u;
+                  const agx_index other = I->src[other_slot];
+                  if (other.type == AGX_INDEX_NORMAL &&
+                      other.size == AGX_SIZE_32 && !other.memory &&
+                      !other.abs && !other.neg && agx_channels(other) == 1 &&
+                      other.value < nalloc &&
+                      def_block[other.value] == block &&
+                      match_const_sel_bias(def_instr[other.value], is_mov_imm,
+                                           mov_imm_val, nalloc, NULL, NULL)) {
+                     scale_exp[dst] = 1;
+                     fadd_sel_bias[dst] = other.value + 1;
+                     fadd_sel_slot[dst] = (uint8_t)other_slot;
+                     any_fadd_sel_bias = true;
+                  }
+               }
             }
          } else if ((I->op == AGX_OPCODE_IADD && I->shift == 0) ||
                     (I->op == AGX_OPCODE_BITOP &&
@@ -855,22 +1069,111 @@ factor_normflt_dot_scale(agx_context *ctx)
 
    /* Count net instructions saved before exit rescales (1 per removable linear
     * leaf; N per N-term affine chain before cross-row bias-sum sharing) and
-    * required exit rescales per connected component. */
+    * required exit rescales per connected component. Exits within a component
+    * that share the same foldable 32-bit sub-block fmul partner (which is
+    * already live in F32 across those exits) with the same scale_exp share a
+    * single rescale and are counted once. */
+   struct exit_partner_key {
+      unsigned comp;
+      uint8_t exp;
+      unsigned partner_val;
+   };
+   struct exit_partner_key *seen_partners = NULL;
+   unsigned nseen_partners = 0, cap_seen_partners = 0;
+
    uint32_t *comp_saved = rzalloc_array(memctx, uint32_t, nalloc);
    uint32_t *comp_exits = rzalloc_array(memctx, uint32_t, nalloc);
+   struct sel_bias_comp_key {
+      unsigned comp;
+      unsigned sel_val;
+      uint32_t count;
+   };
+   struct sel_bias_comp_key *seen_sel_bias = NULL;
+   unsigned nseen_sel_bias = 0, cap_seen_sel_bias = 0;
+
    for (unsigned v = 0; v < nalloc; ++v) {
       if (scale_exp[v] == 0)
          continue;
       unsigned r = uf_find(parent, v);
+      if (fadd_sel_bias[v]) {
+         const unsigned sv = fadd_sel_bias[v] - 1;
+         bool found = false;
+         for (unsigned i = 0; i < nseen_sel_bias; ++i) {
+            if (seen_sel_bias[i].comp == r && seen_sel_bias[i].sel_val == sv) {
+               seen_sel_bias[i].count++;
+               found = true;
+               break;
+            }
+         }
+         if (!found) {
+            if (nseen_sel_bias == cap_seen_sel_bias) {
+               cap_seen_sel_bias =
+                  cap_seen_sel_bias ? cap_seen_sel_bias * 2 : 16;
+               seen_sel_bias = reralloc_array_size(
+                  memctx, seen_sel_bias, sizeof(*seen_sel_bias),
+                  cap_seen_sel_bias);
+            }
+            seen_sel_bias[nseen_sel_bias++] = (struct sel_bias_comp_key){
+               .comp = r,
+               .sel_val = sv,
+               .count = 1,
+            };
+         }
+      }
       if (is_leaf[v]) {
          if (ext_uses[v] == 0)
             comp_saved[r]++;
       } else {
          if (is_affine_root[v])
             comp_saved[r] += chain_len[v];
-         if (ext_uses[v] > 0)
-            comp_exits[r]++;
+         if (ext_uses[v] > 0) {
+            bool dup = false;
+            agx_index p = agx_null();
+            unsigned pslot = 0;
+            if (ext_uses[v] == 1 &&
+                match_exit_mul_partner(v, sole_ext_use[v], def_block[v],
+                                       sole_ext_blk[v], &p, &pslot) &&
+                p.type == AGX_INDEX_NORMAL && p.size == AGX_SIZE_32 &&
+                !p.memory && agx_channels(p) == 1 && p.value < nalloc &&
+                scale_exp[p.value] == 0 && def_block[p.value] == def_block[v] &&
+                match_foldable_partner_fmul(def_instr[p.value], def_block[v],
+                                            def_instr, def_block, is_mov_imm,
+                                            mov_imm_val, nalloc, NULL, NULL,
+                                            NULL, NULL, NULL)) {
+               for (unsigned i = 0; i < nseen_partners; ++i) {
+                  if (seen_partners[i].comp == r &&
+                      seen_partners[i].exp == scale_exp[v] &&
+                      seen_partners[i].partner_val == p.value) {
+                     dup = true;
+                     break;
+                  }
+               }
+               if (!dup) {
+                  if (nseen_partners == cap_seen_partners) {
+                     cap_seen_partners =
+                        cap_seen_partners ? cap_seen_partners * 2 : 32;
+                     seen_partners = reralloc_array_size(
+                        memctx, seen_partners, sizeof(*seen_partners),
+                        cap_seen_partners);
+                  }
+                  seen_partners[nseen_partners++] = (struct exit_partner_key){
+                     .comp = r,
+                     .exp = scale_exp[v],
+                     .partner_val = p.value,
+                  };
+               }
+            }
+            if (!dup)
+               comp_exits[r]++;
+         }
       }
+   }
+
+   /* Account for cloning a constant-arm select bias if it has uses outside a
+    * single component. */
+   for (unsigned i = 0; i < nseen_sel_bias; ++i) {
+      if (seen_sel_bias[i].count < uses[seen_sel_bias[i].sel_val])
+         comp_exits[seen_sel_bias[i].comp]++;
    }
 
    bool *comp_win = rzalloc_array(memctx, bool, nalloc);
@@ -1058,6 +1361,13 @@ factor_normflt_dot_scale(agx_context *ctx)
    uint32_t *partner_hits = rzalloc_array(memctx, uint32_t, nalloc);
    uint8_t *partner_exp = rzalloc_array(memctx, uint8_t, nalloc);
    bool *partner_folded = rzalloc_array(memctx, bool, nalloc);
+   bool *partner_is_foldable = rzalloc_array(memctx, bool, nalloc);
+   agx_index *partner_rescaled_e1 = rzalloc_array(memctx, agx_index, nalloc);
+   agx_index *partner_rescaled_e2 = rzalloc_array(memctx, agx_index, nalloc);
+   for (unsigned i = 0; i < nalloc; ++i) {
+      partner_rescaled_e1[i] = agx_null();
+      partner_rescaled_e2[i] = agx_null();
+   }
    bool any_partner_cand = false;
 
    for (unsigned v = 0; v < nalloc; ++v) {
@@ -1065,28 +1375,11 @@ factor_normflt_dot_scale(agx_context *ctx)
          continue;
       if (!comp_win[uf_find(parent, v)])
          continue;
-      agx_instr *U = sole_ext_use[v];
-      if (!U || sole_ext_blk[v] != def_block[v] ||
-          (U->op != AGX_OPCODE_FMUL && U->op != AGX_OPCODE_FFMA) ||
-          U->saturate || U->no_contraction || U->no_reassoc ||
-          U->round_toward_zero || U->nr_dests != 1 ||
-          U->dest[0].size != AGX_SIZE_32 || agx_channels(U->dest[0]) != 1)
+      agx_index p = agx_null();
+      unsigned pslot = 0;
+      if (!match_exit_mul_partner(v, sole_ext_use[v], def_block[v],
+                                  sole_ext_blk[v], &p, &pslot))
          continue;
-
-      unsigned hits = 0, slot = 0;
-      for (unsigned s = 0; s < 2; ++s) {
-         if (U->src[s].type == AGX_INDEX_NORMAL && U->src[s].value == v) {
-            hits++;
-            slot = s;
-         }
-      }
-      const bool in_addend =
-         U->op == AGX_OPCODE_FFMA && U->src[2].type == AGX_INDEX_NORMAL &&
-         U->src[2].value == v;
-      if (hits != 1 || in_addend)
-         continue;
-
-      const agx_index p = U->src[1 - slot];
       if (p.type != AGX_INDEX_NORMAL || p.size != AGX_SIZE_32 || p.memory ||
           agx_channels(p) != 1 || p.value >= nalloc || scale_exp[p.value] != 0 ||
           def_block[p.value] != def_block[v])
@@ -1115,30 +1408,50 @@ factor_normflt_dot_scale(agx_context *ctx)
                nd_cache = 0;
                continue;
             }
-            if (P->op != AGX_OPCODE_FMUL || P->saturate || P->no_contraction ||
-                P->no_reassoc || P->round_toward_zero || P->nr_dests != 1 ||
-                P->nr_srcs != 2 || P->dest[0].type != AGX_INDEX_NORMAL ||
-                P->dest[0].size != AGX_SIZE_32 ||
-                agx_channels(P->dest[0]) != 1 || P->dest[0].value >= nalloc)
+            if (P->nr_dests != 1 || P->dest[0].type != AGX_INDEX_NORMAL ||
+                P->dest[0].value >= nalloc)
                continue;
 
             const unsigned pv = P->dest[0].value;
-            if (!partner_hits[pv] || partner_hits[pv] != uses[pv] ||
-                (partner_exp[pv] != 1 && partner_exp[pv] != 2))
+            if (!partner_hits[pv])
                continue;
 
             int f16_slot = -1;
             agx_index d = agx_null();
-            for (unsigned s = 0; s < 2; ++s) {
-               if (extract_f16_scale_source(P->src[s], def_instr, nalloc, &d) &&
-                   is_overflow_safe_scale_factor(P->src[1 - s], def_instr,
-                                                 nalloc)) {
-                  f16_slot = (int)s;
-                  break;
-               }
-            }
-            if (f16_slot < 0)
+            agx_instr *scaled_mul = NULL;
+            unsigned const_slot = 0;
+            float mul_const = 1.0f;
+            if (!match_foldable_partner_fmul(
+                   P, block, def_instr, def_block, is_mov_imm, mov_imm_val,
+                   nalloc, &f16_slot, &d, &scaled_mul, &const_slot, &mul_const))
                continue;
+
+            partner_is_foldable[pv] = true;
+
+            if (partner_hits[pv] != uses[pv] ||
+                (partner_exp[pv] != 1 && partner_exp[pv] != 2))
+               continue;
+
+            const float factor =
+               (partner_exp[pv] == 1) ? 255.0f : 65025.0f;
+
+            if (scaled_mul) {
+               const float new_c = mul_const * factor;
+               if (uses[scaled_mul->dest[0].value] == 1) {
+                  agx_builder b =
+                     agx_init_builder(ctx, agx_before_instr(scaled_mul));
+                  scaled_mul->src[const_slot] =
+                     agx_mov_imm(&b, 32, fui(new_c));
+               } else {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(P));
+                  agx_index k = agx_mov_imm(&b, 32, fui(new_c));
+                  agx_index dK = agx_temp(ctx, AGX_SIZE_32);
+                  agx_fmul_to(&b, dK, d, k);
+                  P->src[f16_slot] = dK;
+               }
+               partner_folded[pv] = true;
+               continue;
+            }
 
             agx_index d_bare = d;
             d_bare.abs = false;
@@ -1153,8 +1466,6 @@ factor_normflt_dot_scale(agx_context *ctx)
                }
             }
             if (agx_is_null(dK)) {
-               const float factor =
-                  (partner_exp[pv] == 1) ? 255.0f : 65025.0f;
                agx_builder b = agx_init_builder(ctx, agx_before_instr(P));
                agx_index k = agx_mov_imm(&b, 32, fui(factor));
                dK = agx_temp(ctx, AGX_SIZE_32);
@@ -1180,47 +1491,54 @@ factor_normflt_dot_scale(agx_context *ctx)
       if (!comp_win[uf_find(parent, v)])
          continue;
 
-      const float factor = (scale_exp[v] == 1) ? 255.0f : 65025.0f;
+      const uint8_t exp = scale_exp[v];
+      const float factor = (exp == 1) ? 255.0f : 65025.0f;
       agx_instr *U = sole_ext_use[v];
       bool folded = false;
-      if (ext_uses[v] == 1 && U && sole_ext_blk[v] == def_block[v] &&
-          (U->op == AGX_OPCODE_FMUL || U->op == AGX_OPCODE_FFMA) &&
-          !U->saturate && !U->no_contraction && !U->no_reassoc &&
-          !U->round_toward_zero && U->nr_dests == 1 &&
-          U->dest[0].size == AGX_SIZE_32 && agx_channels(U->dest[0]) == 1) {
-         unsigned hits = 0, slot = 0;
-         for (unsigned s = 0; s < 2; ++s) {
-            if (U->src[s].type == AGX_INDEX_NORMAL && U->src[s].value == v) {
-               hits++;
-               slot = s;
-            }
-         }
-         const bool in_addend =
-            U->op == AGX_OPCODE_FFMA && U->src[2].type == AGX_INDEX_NORMAL &&
-            U->src[2].value == v;
-         if (hits == 1 && !in_addend) {
-            const agx_index d = U->src[1 - slot];
-            if (d.type == AGX_INDEX_NORMAL && d.size == AGX_SIZE_32 &&
-                d.value < nalloc && partner_folded[d.value]) {
-               exit_folded_in_use[v] = true;
-               folded = true;
-            } else if ((d.type == AGX_INDEX_NORMAL ||
-                        d.type == AGX_INDEX_UNIFORM) &&
-                       d.size == AGX_SIZE_16 && !d.memory &&
-                       agx_channels(d) == 1) {
-               agx_index d_bare = d;
-               d_bare.abs = false;
-               d_bare.neg = false;
-               agx_builder b = agx_init_builder(ctx, agx_before_instr(U));
+      agx_index d = agx_null();
+      unsigned dslot = 0;
+      if (ext_uses[v] == 1 &&
+          match_exit_mul_partner(v, U, def_block[v], sole_ext_blk[v], &d,
+                                 &dslot)) {
+         if (d.type == AGX_INDEX_NORMAL && d.size == AGX_SIZE_32 &&
+             d.value < nalloc && partner_folded[d.value]) {
+            exit_folded_in_use[v] = true;
+            folded = true;
+         } else if (d.type == AGX_INDEX_NORMAL && d.size == AGX_SIZE_32 &&
+                    d.value < nalloc && partner_is_foldable[d.value]) {
+            agx_index *slot_ref =
+               (exp == 1) ? &partner_rescaled_e1[d.value]
+                          : &partner_rescaled_e2[d.value];
+            if (agx_is_null(*slot_ref)) {
+               agx_instr *P = def_instr[d.value];
+               agx_builder b = agx_init_builder(ctx, agx_after_instr(P));
                agx_index k = agx_mov_imm(&b, 32, fui(factor));
-               agx_index dK = agx_temp(ctx, AGX_SIZE_32);
-               agx_fmul_to(&b, dK, d_bare, k);
-               dK.abs = d.abs;
-               dK.neg = d.neg;
-               U->src[1 - slot] = dK;
-               exit_folded_in_use[v] = true;
-               folded = true;
+               agx_index pK = agx_temp(ctx, AGX_SIZE_32);
+               agx_fmul_to(&b, pK, P->dest[0], k);
+               *slot_ref = pK;
             }
+            agx_index pK = *slot_ref;
+            pK.abs = d.abs;
+            pK.neg = d.neg;
+            U->src[dslot] = pK;
+            exit_folded_in_use[v] = true;
+            folded = true;
+         } else if ((d.type == AGX_INDEX_NORMAL ||
+                     d.type == AGX_INDEX_UNIFORM) &&
+                    d.size == AGX_SIZE_16 && !d.memory &&
+                    agx_channels(d) == 1) {
+            agx_index d_bare = d;
+            d_bare.abs = false;
+            d_bare.neg = false;
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(U));
+            agx_index k = agx_mov_imm(&b, 32, fui(factor));
+            agx_index dK = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmul_to(&b, dK, d_bare, k);
+            dK.abs = d.abs;
+            dK.neg = d.neg;
+            U->src[dslot] = dK;
+            exit_folded_in_use[v] = true;
+            folded = true;
          }
       }
 
@@ -1234,8 +1552,57 @@ factor_normflt_dot_scale(agx_context *ctx)
       }
    }
 
-   /* 3b. Rewrite internal uses of leaves -> raw normflt lanes, and external
-    * uses of non-folded exits -> exit_rescaled[v]. */
+   /* 3b. Rewrite internal uses of leaves -> raw normflt lanes, external uses of
+    * non-folded exits -> exit_rescaled[v], and rescale winning select biases. */
+   if (any_fadd_sel_bias) {
+      uint32_t *sel_win_uses = rzalloc_array(memctx, uint32_t, nalloc);
+      bool *sel_inplace_done = rzalloc_array(memctx, bool, nalloc);
+      agx_index *sel_clone = rzalloc_array(memctx, agx_index, nalloc);
+      for (unsigned i = 0; i < nalloc; ++i)
+         sel_clone[i] = agx_null();
+
+      for (unsigned v = 0; v < nalloc; ++v) {
+         if (fadd_sel_bias[v] && comp_win[uf_find(parent, v)])
+            sel_win_uses[fadd_sel_bias[v] - 1]++;
+      }
+
+      for (unsigned v = 0; v < nalloc; ++v) {
+         if (!fadd_sel_bias[v] || !comp_win[uf_find(parent, v)])
+            continue;
+         agx_instr *I = def_instr[v];
+         if (!I)
+            continue;
+
+         const unsigned sv = fadd_sel_bias[v] - 1;
+         agx_instr *S = def_instr[sv];
+         float c2 = 0.0f, c3 = 0.0f;
+         match_const_sel_bias(S, is_mov_imm, mov_imm_val, nalloc, &c2, &c3);
+         if (sel_win_uses[sv] == uses[sv]) {
+            if (!sel_inplace_done[sv]) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(S));
+               S->src[2] = agx_mov_imm(&b, 32, fui(c2 / 255.0f));
+               S->src[3] = agx_mov_imm(&b, 32, fui(c3 / 255.0f));
+               sel_inplace_done[sv] = true;
+            }
+         } else {
+            if (agx_is_null(sel_clone[sv])) {
+               agx_builder b = agx_init_builder(ctx, agx_after_instr(S));
+               agx_index k2 = agx_mov_imm(&b, 32, fui(c2 / 255.0f));
+               agx_index k3 = agx_mov_imm(&b, 32, fui(c3 / 255.0f));
+               agx_index dst = agx_temp(ctx, AGX_SIZE_32);
+               if (S->op == AGX_OPCODE_ICMPSEL)
+                  agx_icmpsel_to(&b, dst, S->src[0], S->src[1], k2, k3,
+                                 S->icond);
+               else
+                  agx_fcmpsel_to(&b, dst, S->src[0], S->src[1], k2, k3,
+                                 S->fcond);
+               sel_clone[sv] = dst;
+            }
+            I->src[fadd_sel_slot[v]] = sel_clone[sv];
+         }
+      }
+   }
+
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          const bool I_in_win =

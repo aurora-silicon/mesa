@@ -4401,6 +4401,97 @@ ilp_mark_consumed_with_dist(unsigned v, const int *load_id,
 
 /* Measure simultaneous in-flight sample overlap and issue-to-use distance
  * across non-loop and loop blocks (ignoring SPLIT/COLLECT plumbing). */
+/* Count how many device_load instructions in `block` issue while at least one
+ * earlier device_load in the same block is still unconsumed. A serialized loop
+ * (where each load is consumed before the next issues) returns 0 or near-0. */
+static unsigned
+ilp_block_device_load_overlaps(const agx_context *ctx, const agx_block *block,
+                               void *memctx)
+{
+   if (!ctx->alloc)
+      return 0;
+
+   unsigned nloads = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         nloads++;
+   }
+   if (nloads < 2)
+      return 0;
+
+   int *load_id = ralloc_array(memctx, int, ctx->alloc);
+   agx_instr **load_collect = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+   bool *consumed = rzalloc_array(memctx, bool, nloads);
+   if (!load_id || !load_collect || !consumed) {
+      ralloc_free(load_id);
+      ralloc_free(load_collect);
+      ralloc_free(consumed);
+      return 0;
+   }
+   for (unsigned v = 0; v < ctx->alloc; ++v)
+      load_id[v] = -1;
+
+   unsigned lid = 0, in_flight = 0, overlapping = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+      if (I->op == AGX_OPCODE_SPLIT && I->src[0].type == AGX_INDEX_NORMAL) {
+         const unsigned sv = I->src[0].value;
+         if (sv < ctx->alloc) {
+            if (load_id[sv] >= 0) {
+               agx_foreach_ssa_dest(I, d)
+                  load_id[I->dest[d].value] = load_id[sv];
+            } else if (load_collect[sv]) {
+               agx_foreach_ssa_dest(I, d)
+                  load_collect[I->dest[d].value] = load_collect[sv];
+            }
+         }
+         continue;
+      }
+      if (I->op == AGX_OPCODE_COLLECT) {
+         bool from_load = false;
+         agx_foreach_ssa_src(I, si) {
+            const unsigned sv = I->src[si].value;
+            if (sv < ctx->alloc && (load_id[sv] >= 0 || load_collect[sv])) {
+               from_load = true;
+               break;
+            }
+         }
+         if (from_load) {
+            agx_foreach_ssa_dest(I, d)
+               load_collect[I->dest[d].value] = I;
+         }
+         continue;
+      }
+
+      agx_foreach_ssa_src(I, si) {
+         const unsigned sv = I->src[si].value;
+         if (sv < ctx->alloc) {
+            ilp_mark_consumed_with_dist(sv, load_id, load_collect, consumed,
+                                        &in_flight, NULL, 0, NULL);
+         }
+      }
+
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         if (in_flight > 0)
+            overlapping++;
+         in_flight++;
+         agx_foreach_ssa_dest(I, d)
+            load_id[I->dest[d].value] = (int)lid;
+         lid++;
+      }
+   }
+
+   ralloc_free(load_id);
+   ralloc_free(load_collect);
+   ralloc_free(consumed);
+   return overlapping;
+}
+
 void
 agx_measure_sample_overlaps(const agx_context *ctx,
                             struct agx_sample_overlap_stats *out)
@@ -8293,6 +8384,8 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                g18_hoist_trailing_matmad_barrier(block);
             signed g18_matmad_ra_cap = 0;
             signed g18_matmad_ra_peak = 0;
+            signed g18_devload_ra_cap = 0;
+            signed g18_devload_ra_peak = 0;
             if (g18_compute && in_loop[block->index] && loads &&
                 load_cap == 0 && !ctx->ra_budget_cut && ra_size16 &&
                 device_loads >= 2 && !g18_direct_matmad_stores) {
@@ -8337,12 +8430,41 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      if (cap >= g18_matmad_ra_peak + 8)
                         g18_matmad_ra_cap = cap;
                   }
+               } else if (ctx->occupancy_remat_cap == 0 && samples == 0 &&
+                          device_loads >= 8 && program_peak >= 0 &&
+                          program_peak <= 112 && ctx->nir &&
+                          !ctx->nir->info.workgroup_size_variable) {
+                  /* High-occupancy G18G pure device-load loops sitting near
+                   * their occupancy ceiling get load_cap == 0 and serialize
+                   * every load one-by-one. When the loop's device loads are
+                   * genuinely serialized (< 1/4 overlapping before first use),
+                   * allow growth up to the 128-half (832-thread) tier so the
+                   * ILP scheduler can overlap multi-load waves without
+                   * disturbing loops that already pair loads at 1024 threads. */
+                  const unsigned tpw = ctx->nir->info.workgroup_size[0] *
+                                       ctx->nir->info.workgroup_size[1] *
+                                       ctx->nir->info.workgroup_size[2];
+                  const unsigned tier128_threads =
+                     agx_occupancy_for_register_count(128).max_threads;
+                  g18_devload_ra_peak =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  if (tpw > 0 && tpw <= tier128_threads &&
+                      g18_devload_ra_peak <= 104) {
+                     const signed cap =
+                        MIN2(128 - AGX_ILP_M5_OCCUPANCY_MARGIN,
+                             g18_static_compute_cap);
+                     if (cap >= g18_devload_ra_peak + 16 &&
+                         ilp_block_device_load_overlaps(ctx, block, memctx) *
+                            4u < device_loads)
+                        g18_devload_ra_cap = cap;
+                  }
                }
             }
             const bool g18_matmad_loop = g18_matmad_ra_cap > 0;
+            const bool g18_devload_loop = g18_devload_ra_cap > 0;
             if (loads && !g18_direct_matmad_stores &&
                 (dynamic || load_cap > 0 || g18_subpeak_load_enter ||
-                 g18_matmad_loop)) {
+                 g18_matmad_loop || g18_devload_loop)) {
                /* Prefer to hoist a bounded window of loads ahead of the oldest
                 * one no instruction has read yet, whichever first fits the
                 * register budget. This ranks candidates; register
@@ -8526,6 +8648,10 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                } else if (g18_matmad_loop) {
                   m5_matmad_ra_cap = g18_matmad_ra_cap;
                   cs_hard_cap = g18_matmad_ra_cap;
+                  cs_cap_sizes = ra_size16;
+                  cs_strict_ra = true;
+               } else if (g18_devload_loop) {
+                  cs_hard_cap = g18_devload_ra_cap;
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;
                }
@@ -8772,6 +8898,8 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      w_growth = g18_matmad_loop
                         ? MAX2(m5_matmad_ra_cap - peak, 0)
                         : MIN2(w_growth, MAX2(m5_matmad_ra_cap - peak, 0));
+                  } else if (g18_devload_loop) {
+                     w_growth = MAX2(g18_devload_ra_cap - g18_devload_ra_peak, 0);
                   }
                   if (occ_cap && w_growth <= 0)
                      continue;
@@ -10956,10 +11084,12 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
       return instr->op != AGX_OPCODE_TEXTURE_SAMPLE &&
              instr->op != AGX_OPCODE_TEXTURE_LOAD &&
              instr->op != AGX_OPCODE_IMAGE_LOAD &&
+             instr->op != AGX_OPCODE_LOCAL_LOAD &&
              (instr->op != AGX_OPCODE_DEVICE_LOAD ||
               instr->memory_can_reorder);
-   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE ||
-       P->op == AGX_OPCODE_ST_VARY)
+   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
+      return instr->op != AGX_OPCODE_LOCAL_LOAD;
+   if (P->op == AGX_OPCODE_ST_VARY)
       return true;
 
    /* On AGX3, same-base non-coherent loads stay in ascending address order so
@@ -10975,7 +11105,7 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
     * when their addresses are distinct-base or disjoint, so texture fetches
     * batch ahead of wide vector loads and kill shared coord/grad vectors early. */
    if (P->op == AGX_OPCODE_DEVICE_LOAD) {
-      if (P->coherent)
+      if (P->coherent || instr->op == AGX_OPCODE_LOCAL_LOAD)
          return false;
       if (agx3 && instr->op == AGX_OPCODE_DEVICE_LOAD) {
          if (allow_narrow_cross_wide && agx_instr_dest_halves(P) > 4u &&
@@ -11603,22 +11733,59 @@ agx_hoist_loads(agx_context *ctx)
             ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, 1u);
          }
       }
-      const unsigned nr_passes = (narrow_first_cap && ra_size16) ? 2u : 1u;
+      /* On AGX3 compute blocks with an RA demand cap, threadgroup SRAM
+       * local_load instructions are async scoreboarded reads (e.g. shared
+       * lookup tables in quantized GEMM/GEMV decode loops) that otherwise stay
+       * serialized one consumer at a time. When a block contains non-coherent
+       * local_load instructions, schedule hoisting in three passes ordered by
+       * latency/register-cost hierarchy:
+       *   Pass 0: narrow (<= 4-half) device loads and texture reads
+       *   Pass 1: non-coherent local_loads (FIFO-ordered, never crossing
+       *           barriers, local stores/atomics, or device loads)
+       *   Pass 2: wide (> 4-half) vector device loads into remaining headroom
+       * Blocks without non-coherent local_loads keep the existing 1- or 2-pass
+       * flow unchanged. */
+      bool split_local = false;
+      if (agx3 && ctx->stage == MESA_SHADER_COMPUTE && ra_size16) {
+         agx_foreach_instr_in_block(block, I) {
+            if (instr_after_logical_end(I))
+               break;
+            if (I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent) {
+               split_local = true;
+               break;
+            }
+         }
+      }
+      const unsigned nr_passes =
+         split_local ? 3u : ((narrow_first_cap && ra_size16) ? 2u : 1u);
       for (unsigned hoist_pass = 0; hoist_pass < nr_passes; ++hoist_pass) {
+         const bool local_pass = split_local && hoist_pass == 1u;
+         const bool narrow_pass =
+            split_local ? (hoist_pass == 0u)
+                        : (narrow_first_cap && ra_size16 && hoist_pass == 0u);
+         const bool wide_pass =
+            split_local ? (hoist_pass == 2u)
+                        : (narrow_first_cap && ra_size16 && hoist_pass == 1u);
          const bool allow_narrow_cross_wide =
-            narrow_first_cap && ra_size16 && hoist_pass == 0;
+            narrow_first_cap && ra_size16 && narrow_pass;
          if (narrow_first_cap && ra_size16) {
-            if (hoist_pass == 0) {
-               /* Pass 0: on blocks already above ra_cap, stop after the
-                * surgical shared-grad group pass so unrelated high-width
-                * sample/gradient chains do not inflate RA above the tier.
-                * Sub-peak blocks hoist narrow loads and texture reads first
-                * strictly within ra_cap before Pass 1 hoists wide loads. */
-               if (orig_demand > ra_cap)
-                  continue;
-               block_eff_cap = ra_cap;
+            if (narrow_pass || local_pass) {
+               /* Pass 0 / local pass: on non-compute blocks already above
+                * ra_cap, stop after the surgical shared-grad group pass so
+                * unrelated high-width sample/gradient chains do not inflate RA
+                * above the tier. On compute blocks (unless SUBPEAK_ONLY is
+                * set), hoist narrow (<= 4-half) loads and non-coherent
+                * local_loads strictly without growing orig_demand while the
+                * wide pass still skips wide loads above ra_cap. */
+               if (orig_demand > ra_cap) {
+                  if (ctx->stage != MESA_SHADER_COMPUTE || subpeak_only_cap)
+                     continue;
+                  block_eff_cap = orig_demand;
+               } else {
+                  block_eff_cap = ra_cap;
+               }
             } else {
-               /* Pass 1: strictly cap wide (> 4-half) vector loads at ra_cap
+               /* Wide pass: strictly cap wide (> 4-half) vector loads at ra_cap
                 * so peak blocks do not overflow the tier with simultaneous
                 * 8-half vector loads. */
                const signed cur_demand =
@@ -11637,9 +11804,11 @@ agx_hoist_loads(agx_context *ctx)
             break;
 
          const bool is_dev_load =
-            I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent;
+            !local_pass && I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent;
+         const bool is_local_load =
+            local_pass && I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent;
          const bool is_tex_load =
-            hoist_tex && !block->no_hoist_tex && !I->coherent &&
+            !local_pass && hoist_tex && !block->no_hoist_tex && !I->coherent &&
             (I->op == AGX_OPCODE_TEXTURE_LOAD ||
              I->op == AGX_OPCODE_IMAGE_LOAD ||
              hoist_is_explicit_lod_sample(I));
@@ -11660,17 +11829,17 @@ agx_hoist_loads(agx_context *ctx)
                }
             }
          }
-         if (!is_dev_load && !is_tex_load)
+         if (!is_dev_load && !is_tex_load && !is_local_load)
             continue;
          if (is_dev_load && hoist_pass == 0)
             block_dev_loads++;
-         if (narrow_first_cap && ra_size16) {
+         if (!local_pass && (narrow_pass || wide_pass)) {
             unsigned dest_halves = 0;
             agx_foreach_ssa_dest(I, d)
                dest_halves += agx_index_size_16(I->dest[d]);
             const bool is_wide_dev = is_dev_load && dest_halves > 4u;
-            if ((hoist_pass == 0 && is_wide_dev) ||
-                (hoist_pass == 1 && !is_wide_dev))
+            if ((narrow_pass && is_wide_dev) ||
+                (wide_pass && !is_wide_dev))
                continue;
          }
          if (load_dep_if &&
