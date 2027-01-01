@@ -4803,6 +4803,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    simple_mtx_init(&ctx->oq_lock, mtx_plain);
    simple_mtx_init(&ctx->xfb_cpu_lock, mtx_plain);
    simple_mtx_init(&ctx->query_lock, mtx_plain);
+   ctx->fast_link_cache =
+      rzalloc_array(ctx, struct agx_fast_link_cache_entry,
+                    AGX_FAST_LINK_CACHE_SIZE);
 
    pctx->destroy = agx_destroy_context;
    pctx->flush = agx_flush;
@@ -5579,6 +5582,8 @@ agx_destroy_screen(struct pipe_screen *pscreen)
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
+   if (util_queue_is_initialized(&screen->inline_blend_queue))
+      util_queue_destroy(&screen->inline_blend_queue);
 
    const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
 #ifdef _WIN32
@@ -5869,6 +5874,8 @@ agx_screen_init_common(struct agx_screen *agx_screen)
 #endif
    util_queue_init(&agx_screen->shader_compiler_queue, "agx_sh", 64,
                    num_threads, queue_flags, NULL);
+   util_queue_init(&agx_screen->inline_blend_queue, "agx_bl", 64,
+                   MIN2(num_threads, 2u), queue_flags, NULL);
 
    /* TODO: Refactor readonly data? */
    {

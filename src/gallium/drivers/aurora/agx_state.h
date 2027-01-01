@@ -385,11 +385,16 @@ struct agx_compiled_shader {
 
    /* A native AGX3 fragment main's NIR (serialized) and backend key exactly
     * as its backend compile took them, so that a link can compile the main
-    * and its colour epilog as one program (agx_compile_inline_blend_fs()).
+    * and its colour epilog as one program (agx_compile_inline_blend_part()).
     * NULL when the main cannot blend inline. */
    void *inline_blend_nir;
    size_t inline_blend_nir_size;
    struct agx_shader_key inline_blend_key;
+
+   /* This variant's key in the disk cache, if there is a cache: what names it
+    * in the keys of the programs that are made from it. */
+   cache_key disk_key;
+   bool has_disk_key;
 
    /* Auxiliary programs, or NULL if not used */
    struct agx_compiled_shader *gs_count, *pre_gs;
@@ -418,6 +423,20 @@ struct agx_fast_link_key {
 
    unsigned nr_samples_shaded;
 };
+
+#define AGX_FAST_LINK_CACHE_SIZE 128
+
+struct agx_fast_link_cache_entry {
+   uint64_t shader_id;
+   uint32_t hash;
+   struct agx_fast_link_key key;
+   struct agx_linked_shader *linked;
+};
+
+bool agx_inline_blend_fs_launchable(enum agx_chip chip,
+                                    const struct agx_compiled_shader *main,
+                                    const struct agx_fs_epilog_key *ekey,
+                                    const struct agx_shader_part *part);
 
 /* What a program that outputs the corners of triangles as points depends on
  * (agx_nir_lower_corners()). */
@@ -566,8 +585,10 @@ struct agx_uncompiled_shader {
     * corners of the triangles this shader outputs, NULL until the first one */
    struct hash_table *corner_progs;
 
-   /* agx_fast_link_key -> agx_linked_shader */
+   /* agx_fast_link_key -> agx_linked_shader; protected by linked_lock on
+    * slow-path lookups/inserts/job-claims so shared shaders are race-free. */
    struct hash_table *linked_shaders;
+   simple_mtx_t linked_lock;
 
    uint32_t xfb_strides[4];
    bool has_xfb_info;
@@ -1593,6 +1614,7 @@ struct agx_context {
    struct util_dynarray global_buffers;
 
    struct hash_table *generic_meta;
+   struct agx_fast_link_cache_entry *fast_link_cache;
    struct agx_bg_eot_cache bg_eot;
 
    /* Cached HAL200 bind-state block in CPU RAM so fragment-program-only
@@ -1931,6 +1953,10 @@ struct agx_screen {
 #endif
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
+
+   /* For the programs that blend inline: a draw can do without them for a
+    * while, so they never keep a shader waiting that it needs. */
+   struct util_queue inline_blend_queue;
 
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;

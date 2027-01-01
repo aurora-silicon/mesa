@@ -609,6 +609,16 @@ main(void)
    CHECK(ctx->batch == gfx_batch && gfx_batch->draws == blend_draws_before + 1);
    CHECK(ctx->skipped_no_program == blend_refused_before);
    CHECK(ctx->linked.fs != NULL);
+   if (expect_spill && ctx->linked.fs->inline_blend_job) {
+      util_queue_finish(&agx_screen(screen)->inline_blend_queue);
+      ctx->dirty |= AGX_DIRTY_BLEND;
+      blend_vdm_start = gfx_batch->vdm.current;
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
+      CHECK(ctx->batch == gfx_batch &&
+            gfx_batch->draws == blend_draws_before + 2);
+      CHECK(ctx->skipped_no_program == blend_refused_before);
+      CHECK(ctx->linked.fs != NULL);
+   }
    if (expect_spill)
       CHECK(ctx->linked.fs->inline_blend_fs != NULL);
    else
