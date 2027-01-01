@@ -273,6 +273,11 @@ struct agx_bo *agx_bo_create_at(struct agx_device *dev, size_t size,
                                 enum agx_bo_flags flags, struct agx_va *va,
                                 const char *label);
 
+void agx_note_gem_error(int error, unsigned gem_flags);
+int agx_last_gem_error(void);
+void agx_oom_event(struct agx_device *dev, const char *stage, uint64_t bytes,
+                   const char *label, unsigned flags, int error);
+
 void agx_bo_reference(struct agx_bo *bo);
 void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
 

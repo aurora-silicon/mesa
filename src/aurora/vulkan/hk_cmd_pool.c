@@ -31,6 +31,8 @@ struct hk_vdm_slab {
 #include "hk_physical_device.h"
 
 #include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -987,6 +989,8 @@ hk_cmd_large_bo_set_live(struct hk_device *dev, struct agx_bo *bo, bool live)
 static void
 hk_cmd_large_bo_unlink(struct agx_bo *bo, struct list_head *dead)
 {
+   if (unlikely(bo->dev && bo->dev->oom_diag.enabled))
+      p_atomic_add(&bo->dev->oom_diag.large_B, -(int64_t)bo->size);
    list_del(&bo->bucket_link);
    list_del(&bo->lru_link);
    if (dead)
@@ -1087,6 +1091,8 @@ hk_cmd_pool_free_large_bos(struct hk_cmd_pool *pool, struct util_dynarray *bos)
       list_add(&bo->bucket_link,
                &pool->free_large_bos[hk_cmd_large_bucket(bo->size)]);
       list_add(&bo->lru_link, &dev->cmd_bos.large_lru);
+      if (unlikely(dev->dev.oom_diag.enabled))
+         p_atomic_add(&dev->dev.oom_diag.large_B, (int64_t)bo->size);
    }
 
    while (!list_is_empty(&dev->cmd_bos.large_lru)) {
@@ -1733,6 +1739,150 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
    }
 }
 
+/* Untimed, read-only observation. No calls to the reaper's poll routine:
+ * even a successful poll there writes to the submission. */
+struct hk_oom_snapshot {
+   int64_t ticket, ns, cache_B[2], large_B;
+   unsigned records, probes, refs, unique, trunc;
+   struct {
+      char kind;
+      unsigned char probes, refs;
+   } row[32];
+   char proof[64];
+   unsigned char index[128], mask[128];
+   uint64_t size[128];
+};
+
+/* No timeline shortcuts, signal reuse, waits or status memoization. */
+static char
+hk_oom_status(struct hk_device *dev, uint32_t signal)
+{
+   int fd = -1;
+   if (!signal || !dev->dev.aurora_v2 ||
+       drmSyncobjExportSyncFile(dev->dev.fd, signal, &fd) || fd < 0)
+      return '?';
+
+   struct sync_fence_info payload = {0};
+   struct sync_file_info info = {
+      .num_fences = 1,
+      .sync_fence_info = (uintptr_t)&payload,
+   };
+   int ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
+   close(fd);
+   if (ret || info.num_fences != 1 || info.status < 0 || payload.status < 0)
+      return '?';
+   if (info.status == 0 && payload.status == 0)
+      return '0';
+   return info.status > 0 && payload.status > 0 ? '+' : '?';
+}
+
+static bool
+hk_oom_row(struct hk_device *dev, struct hk_oom_snapshot *s,
+           struct agx_bo **seen, const struct hk_cmd_pending *p, char kind)
+{
+   /* Stop at a whole record. A truncated prefix cannot establish exclusivity. */
+   const unsigned n = kind != 'F' && p->signals && p->attempted == p->chunks
+                         ? p->attempted : 0;
+   if (s->records == ARRAY_SIZE(s->row))
+      s->trunc |= 1;
+   if (n > ARRAY_SIZE(s->proof) - s->probes)
+      s->trunc |= 2;
+   if (p->count > ARRAY_SIZE(s->index) - s->refs)
+      s->trunc |= 4;
+   if (s->trunc)
+      return false;
+
+   unsigned r = s->records++;
+   s->row[r].kind = kind;
+   s->row[r].probes = n;
+   s->row[r].refs = p->count;
+   bool unknown = !n, busy = false;
+   for (unsigned i = 0; i < n; i++) {
+      char proof = hk_oom_status(dev, p->signals[i]);
+      s->proof[s->probes++] = proof;
+      unknown |= proof == '?';
+      busy |= proof == '0';
+   }
+
+   /* COMPLETE=1 BUSY=2 FAILED=4 UNKNOWN=8. Failed-list syncobjs may
+    * still carry an earlier submission's fence. Never inspect them. */
+   unsigned mask = kind == 'F' ? 4 : unknown ? 8 : busy ? 2 : 1;
+   for (unsigned i = 0; i < p->count; i++) {
+      struct agx_bo *bo = p->bos[i];
+      unsigned j = 0;
+      while (j < s->unique && seen[j] != bo)
+         j++;
+      if (j == s->unique) {
+         seen[s->unique++] = bo;
+         s->size[j] = bo->size;
+      }
+      s->index[s->refs++] = j;
+      s->mask[j] |= mask;
+   }
+   return true;
+}
+
+static void
+hk_oom_snapshot_locked(struct hk_device *dev, struct hk_oom_snapshot *s,
+                       int64_t ticket)
+{
+   simple_mtx_assert_locked(&dev->cmd_pending_lock);
+   struct agx_bo *seen[128];
+   *s = (struct hk_oom_snapshot){
+      .ticket = ticket,
+      .ns = os_time_get_nano(),
+      .cache_B = {p_atomic_read(&dev->dev.oom_diag.cache_B[0]),
+                  p_atomic_read(&dev->dev.oom_diag.cache_B[1])},
+      .large_B = p_atomic_read(&dev->dev.oom_diag.large_B),
+   };
+   list_for_each_entry(struct hk_queue, q, &dev->cmd_pending_queues, cmd_link) {
+      char kind = 'H';
+      list_for_each_entry(struct hk_cmd_pending, p, &q->cmd_pending, link) {
+         if (!hk_oom_row(dev, s, seen, p, kind))
+            return;
+         kind = 'T';
+      }
+   }
+   list_for_each_entry(struct hk_cmd_pending, p, &dev->cmd_pending_failed, link) {
+      if (!hk_oom_row(dev, s, seen, p, 'F'))
+         return;
+   }
+}
+
+/* Only scalar copies survive unlock. Per-snapshot indices are not handles.
+ * The host independently recomputes every mask from this bounded proof. */
+static void
+hk_oom_print(struct hk_device *dev, const struct hk_oom_snapshot *s)
+{
+   char rows[1024], bos[128 * 24 + 1];
+   unsigned a = 0, b = 0, ref = 0, probe = 0;
+   for (unsigned i = 0; i < s->records; i++) {
+      if (i)
+         rows[a++] = ',';
+      rows[a++] = s->row[i].kind;
+      if (!s->row[i].probes && s->row[i].kind != 'F')
+         rows[a++] = '-';
+      for (unsigned j = 0; j < s->row[i].probes; j++)
+         rows[a++] = s->proof[probe++];
+      rows[a++] = '/';
+      for (unsigned j = 0; j < s->row[i].refs; j++)
+         a += snprintf(rows + a, sizeof(rows) - a, "%s%u",
+                       j ? "." : "", (unsigned)s->index[ref++]);
+   }
+   rows[a] = 0;
+   for (unsigned i = 0; i < s->unique; i++)
+      b += snprintf(bos + b, sizeof(bos) - b, "%s%" PRIu64 ".%u",
+                    i ? "," : "", s->size[i], (unsigned)s->mask[i]);
+
+   fprintf(stderr, "HK47388 kind=snapshot pid=%ld fd=%d ns=%" PRId64
+           " ticket=%" PRId64 " trunc=%u cache_unadvised_B=%" PRId64
+           " cache_advised_B=%" PRId64 " idle_large_B=%" PRId64
+           " rows=%s bos=%s\n",
+           (long)getpid(), dev->dev.fd, s->ns, s->ticket, s->trunc,
+           s->cache_B[0], s->cache_B[1], s->large_B,
+           a ? rows : "-", b ? bos : "-");
+}
+
 void
 hk_cmd_pending_reap_cached(struct hk_device *dev,
                            const struct hk_queue *cached_queue,
@@ -1746,7 +1896,19 @@ hk_cmd_pending_reap_cached(struct hk_device *dev,
    struct list_head ready;
    list_inithead(&ready);
 
+   struct hk_oom_snapshot snapshot;
+   int64_t ticket = 0;
    simple_mtx_lock(&dev->cmd_pending_lock);
+   if (unlikely(dev->dev.oom_diag.enabled)) {
+      int64_t arm = p_atomic_read(&dev->dev.oom_diag.ticket);
+      if (arm > 0 &&
+          p_atomic_cmpxchg(&dev->dev.oom_diag.ticket, arm, -arm) == arm) {
+         int saved = errno;
+         ticket = arm;
+         hk_oom_snapshot_locked(dev, &snapshot, arm);
+         errno = saved;
+      }
+   }
    list_for_each_entry_safe(struct hk_queue, queue, &dev->cmd_pending_queues,
                             cmd_link)
       hk_cmd_pending_reap_queue(dev, queue, &ready, cached_queue, cached_valid,
@@ -1757,6 +1919,12 @@ hk_cmd_pending_reap_cached(struct hk_device *dev,
    list_for_each_entry_safe(struct hk_cmd_pending, p, &ready, link) {
       list_del(&p->link);
       hk_cmd_pending_release(dev, p, false);
+   }
+
+   if (unlikely(ticket)) {
+      int saved = errno;
+      hk_oom_print(dev, &snapshot);
+      errno = saved;
    }
 }
 

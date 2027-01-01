@@ -190,6 +190,14 @@ void agx_drm_bo_close(struct agx_device *dev, uint32_t handle);
 #define AGX_PLACEMENT_HEAVY (1u << 30)
 
 struct agx_device {
+   /* Private, opt-in, untimed failure evidence. Positive ticket = armed,
+    * negative = consumed. Cache mirrors never affect allocation policy. */
+   struct {
+      bool enabled;
+      int64_t ticket, last_reset_ns;
+      int64_t cache_B[2], large_B;
+   } oom_diag;
+
    /* Optional allocator for linked executables: returns a referenced BO with
     * the allocation at *offset. Without it, each program gets its own BO. */
    struct agx_bo *(*code_alloc)(struct agx_device *dev, size_t size,

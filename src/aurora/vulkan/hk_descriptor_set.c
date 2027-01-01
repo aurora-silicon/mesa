@@ -32,6 +32,10 @@
 #include "util/u_debug.h"
 
 #include <inttypes.h>
+#include <errno.h>
+#include <unistd.h>
+#include <stdio.h>
+#include "util/os_time.h"
 
 _Thread_local bool hk_desc_flush_fence_pending;
 
@@ -4845,6 +4849,10 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    if (!dev || !pool)
       return VK_SUCCESS;
 
+   const bool observe_reset = unlikely(dev->dev.oom_diag.enabled) &&
+      pool->recycle_sets && pool->capacity && pool->bo &&
+      pool->bo->dev == &dev->dev && !pool->update_after_bind &&
+      !pool->has_uab_sets;
    bool bump_uab = pool->update_after_bind;
    if (pool->linear && pool->recycle_sets && !pool->has_dynamic_sets) {
       bump_uab |= pool->has_uab_sets;
@@ -4864,6 +4872,9 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    if (bump_uab)
       hk_uab_bump_both_gens(dev);
    hk_descriptor_pool_drop_layouts(dev, pool);
+   /* Owned non-UAB pools only, after every old set has been invalidated. */
+   const uint64_t pre_B = observe_reset && list_is_empty(&pool->sets)
+                             ? pool->allocated_bytes : 0;
    pool->has_dynamic_sets = false;
    pool->has_uab_sets = false;
    pool->used_bytes = 0;
@@ -4946,6 +4957,19 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
          hk_descriptor_pool_recalibrate_next_chunk(pool);
    }
 
+   if (pre_B >= (UINT64_C(4) << 20)) {
+      const int saved = errno;
+      const int64_t now = os_time_get_nano();
+      int64_t *last = &dev->dev.oom_diag.last_reset_ns;
+      const int64_t prev = p_atomic_read(last);
+      if ((!prev || now - prev >= INT64_C(250000000)) &&
+          p_atomic_cmpxchg(last, prev, now) == prev) {
+         fprintf(stderr, "HK47388 kind=reset pid=%ld fd=%d ns=%" PRId64
+                 " pre_B=%" PRIu64 " post_B=%" PRIu64 "\n",
+                 (long)getpid(), dev->dev.fd, now, pre_B, pool->allocated_bytes);
+      }
+      errno = saved;
+   }
    return VK_SUCCESS;
 }
 

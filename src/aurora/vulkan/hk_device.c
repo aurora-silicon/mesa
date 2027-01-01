@@ -1896,6 +1896,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * vkFreeMemory, and driver-internal live BOs consume the same heap, so
     * include both across every logical device. */
    assert(pdev->mem_heap_count == 1);
+   dev->dev.oom_diag.enabled =
+      debug_get_bool_option("HK_OOM_EVIDENCE_47388", false);
    dev->dev.bo_cache.size_counter = pdev->mem_heaps[0].cached;
    dev->dev.live_bo_size_counter = pdev->mem_heaps[0].internal;
    bool succ = agx_open_device(NULL, &dev->dev);

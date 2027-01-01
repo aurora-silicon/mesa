@@ -652,13 +652,18 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    uint32_t alignment = 16384; /* Apple page size */
 
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
-   if (pAllocateInfo->allocationSize > UINT64_MAX - (alignment - 1))
+   if (pAllocateInfo->allocationSize > UINT64_MAX - (alignment - 1)) {
+      agx_oom_event(&dev->dev, "vk_overflow", pAllocateInfo->allocationSize,
+                    "App memory", flags, 0);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    /* VUID-vkAllocateMemory-pAllocateInfo-01713 applies to each request.
     * Cumulative allocations are checked separately against UMA capacity.
     */
    if (pAllocateInfo->allocationSize > heap->size) {
+      agx_oom_event(&dev->dev, "vk_size", pAllocateInfo->allocationSize,
+                    "App memory", flags, 0);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "allocationSize %" PRIu64 " exceeds heap %u size "
                        "(%" PRIu64 " bytes)",
@@ -675,6 +680,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
    if (aligned_size != (size_t)aligned_size) {
+      agx_oom_event(&dev->dev, "vk_address", aligned_size, "App memory", flags, 0);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "aligned allocationSize %" PRIu64 " exceeds %u-bit "
                        "address space",
@@ -682,13 +688,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
    uint64_t used = p_atomic_read(heap->used);
    uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
-   if (used > limit || aligned_size > limit - used)
+   if (used > limit || aligned_size > limit - used) {
+      agx_oom_event(&dev->dev, "vk_heap_pre", aligned_size, "App memory", flags, 0);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
                                  sizeof(*mem));
-   if (!mem)
+   if (!mem) {
+      agx_oom_event(&dev->dev, "vk_host", aligned_size, "App memory", flags, 0);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    mem->cover_notes = dev->cover_notes;
    mem->map = NULL;
@@ -754,6 +764,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                                        64 * 1024, access);
       if (mem->bo == NULL) {
          const int err = errno;
+         if (err == ENOMEM)
+            agx_oom_event(&dev->dev, "vk_import", aligned_size, "Host import",
+                          flags, err);
          result = vk_errorf(dev,
                             err == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                                           : VK_ERROR_INVALID_EXTERNAL_HANDLE,
@@ -875,6 +888,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024, va_flags,
                                  0);
             if (!va) {
+               if (!fixed_addr)
+                  agx_oom_event(&dev->dev, "vk_va", aligned_size, "App memory",
+                                flags, 0);
                /* A replay address that is already taken is the application's
                 * error to handle, not an out-of-memory condition. */
                result =
@@ -890,6 +906,15 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          }
       }
       if (!mem->bo) {
+         if (unlikely(dev->dev.oom_diag.enabled)) {
+            int err = mem_rejected ? 0 : agx_last_gem_error();
+            unsigned bo_flags = flags & ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE);
+            if (capture_replay)
+               bo_flags |= AGX_BO_NO_CACHE;
+            agx_oom_event(&dev->dev, mem_rejected ? "vk_admission" :
+                          err ? "vk_gem" : "vk_other", aligned_size,
+                          "App memory", bo_flags, err);
+         }
          if (mem_rejected) {
             result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                "Not enough free system memory for %" PRIu64
@@ -912,6 +937,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                                     mem->bo->size, &host_maps_before_pin);
       hk_host_map_info_fini(&host_maps_before_pin);
       if (result != VK_SUCCESS) {
+         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+             result == VK_ERROR_OUT_OF_HOST_MEMORY)
+            agx_oom_event(&dev->dev, "vk_import_track", aligned_size,
+                          "Host import", flags, 0);
          agx_bo_unreference(&dev->dev, mem->bo);
          mem->bo = NULL;
          vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
@@ -978,6 +1007,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
    if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
+      agx_oom_event(&dev->dev, "vk_heap_post", mem->bo->size, "App memory",
+                    p_atomic_read(&mem->bo->flags), 0);
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");

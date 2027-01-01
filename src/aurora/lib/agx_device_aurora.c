@@ -446,6 +446,7 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       gc.flags |= DRM_AURORA_GEM_BIND_ON_CREATE;
 
    if (agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_GEM_CREATE, &gc)) {
+      int gem_error = errno;
       int32_t vm_err = 0;
       if ((gc.flags & DRM_AURORA_GEM_BIND_ON_CREATE) &&
           agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0) {
@@ -454,6 +455,12 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
          gc.bind_prot = 0;
          if (!agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_GEM_CREATE, &gc))
             goto create_ok;
+         gem_error = errno;
+      }
+      if (unlikely(dev->oom_diag.enabled)) {
+         int saved = errno;
+         agx_note_gem_error(gem_error, gc.flags);
+         errno = saved;
       }
       fprintf(stderr, "DRM_IOCTL_AURORA_GEM_CREATE failed: %m\n");
       agx_va_free(dev, va, false);

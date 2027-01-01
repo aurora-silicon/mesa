@@ -6,6 +6,8 @@
 
 #include "agx_bo.h"
 #include <inttypes.h>
+#include <errno.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include "util/cache_ops.h"
 #include "util/hash_table.h"
@@ -118,6 +120,9 @@ agx_bo_cache_remove_locked(struct agx_device *dev, struct agx_bo *bo)
    list_del(&bo->bucket_link);
    list_del(&bo->lru_link);
    dev->bo_cache.size -= bo->size;
+   if (unlikely(dev->oom_diag.enabled))
+      p_atomic_add(&dev->oom_diag.cache_B[bo->purgeable],
+                   -(int64_t)bo->size);
    if (dev->bo_cache.size_counter)
       p_atomic_add(&dev->bo_cache.size_counter->value, -(int64_t)bo->size);
 }
@@ -258,6 +263,9 @@ agx_bo_cache_finish_advise(struct agx_device *dev, struct list_head *to_advise,
       list_addtail(&entry->lru_link, insert_before);
 
       dev->bo_cache.size += entry->size;
+      if (unlikely(dev->oom_diag.enabled))
+         p_atomic_add(&dev->oom_diag.cache_B[entry->purgeable],
+                      (int64_t)entry->size);
       if (dev->bo_cache.size_counter)
          p_atomic_add(&dev->bo_cache.size_counter->value, entry->size);
 
@@ -629,6 +637,9 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
 
    /* Update statistics */
    dev->bo_cache.size += bo->size;
+   if (unlikely(dev->oom_diag.enabled))
+      p_atomic_add(&dev->oom_diag.cache_B[bo->purgeable],
+                   (int64_t)bo->size);
    if (dev->bo_cache.size_counter)
       p_atomic_add(&dev->bo_cache.size_counter->value, bo->size);
 
@@ -1050,6 +1061,65 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
    return bo;
 }
 
+/* Never rely on errno surviving VM inspection, VA cleanup, or the outer
+ * large-BO retry. Only the last backend attempt can supply a GEM error. */
+static _Thread_local int last_gem_error;
+static _Thread_local unsigned last_gem_flags;
+
+void
+agx_note_gem_error(int error, unsigned gem_flags)
+{
+   last_gem_error = error;
+   last_gem_flags = gem_flags;
+}
+
+int
+agx_last_gem_error(void)
+{
+   return last_gem_error;
+}
+
+void
+agx_oom_event(struct agx_device *dev, const char *stage, uint64_t bytes,
+              const char *label, unsigned flags, int error)
+{
+   if (!dev->oom_diag.enabled)
+      return;
+
+   const int saved = errno;
+   const int64_t now = os_time_get_nano();
+   const int64_t prev = p_atomic_read(&dev->oom_diag.ticket);
+   int64_t ticket = 0;
+   /* Do not replace an unconsumed arm. No locks, ioctls or reaping here. */
+   if (now > 0 && prev <= 0 && (!prev || now + prev >= INT64_C(1000000000)) &&
+       p_atomic_cmpxchg(&dev->oom_diag.ticket, prev, now) == prev)
+      ticket = now;
+
+   const bool gem = !strcmp(stage, "bo_gem") || !strcmp(stage, "vk_gem");
+   char name[97] = {0};
+   for (unsigned i = 0; label && i < sizeof(name) - 1 && label[i]; i++) {
+      unsigned char c = label[i];
+      name[i] = c > ' ' && c <= '~' && c != '=' ? c : '_';
+   }
+   fprintf(stderr, "HK47388 kind=failure pid=%ld fd=%d ns=%" PRId64
+           " ticket=%" PRId64 " stage=%s size_B=%" PRIu64
+           " label=%s flags=%#x gem_flags=%#x errno=%d\n",
+           (long)getpid(), dev->fd, now, ticket, stage, bytes,
+           name[0] ? name : "-", flags, gem ? last_gem_flags : 0, error);
+   errno = saved;
+}
+
+/* App memory has another retry layer in hk_AllocateMemory. Only that
+ * caller knows when its failure is terminal. */
+static void
+agx_oom_internal(struct agx_device *dev, size_t size, const char *label,
+                 unsigned flags)
+{
+   if (dev->oom_diag.enabled && last_gem_error &&
+       (!label || strcmp(label, "App memory")))
+      agx_oom_event(dev, "bo_gem", size, label, flags, last_gem_error);
+}
+
 /* A BO whose only GPU address is `va`, which it takes over, also when it
  * fails. Never cached: the address is free again once the BO is. */
 struct agx_bo *
@@ -1065,8 +1135,12 @@ agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
    flags =
       (flags & ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE)) | AGX_BO_NO_CACHE;
 
+   if (unlikely(dev->oom_diag.enabled))
+      last_gem_error = 0;
    struct agx_bo *bo = dev->ops.bo_alloc(dev, ALIGN_POT(size, AIL_PAGESIZE),
                                          AIL_PAGESIZE, flags, va);
+   if (!bo)
+      agx_oom_internal(dev, ALIGN_POT(size, AIL_PAGESIZE), label, flags);
    return bo ? agx_bo_publish(dev, bo, label, count_live) : NULL;
 }
 
@@ -1077,6 +1151,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
 {
    struct agx_bo *bo;
    bool reused = false;
+   if (unlikely(dev->oom_diag.enabled))
+      last_gem_error = 0;
    assert(size > 0);
    if (size > SIZE_MAX - (AIL_PAGESIZE - 1))
       return NULL;
@@ -1138,11 +1214,14 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    }
    if (!bo) {
       agx_bo_cache_evict_all(dev);
+      if (unlikely(dev->oom_diag.enabled))
+         last_gem_error = 0;
       bo = dev->ops.bo_alloc(dev, size, align, flags, NULL);
    }
 
    if (!bo) {
       const int saved_errno = errno;
+      agx_oom_internal(dev, size, label, flags);
       /* Three unrelated failures reach here -- GEM_CREATE, the userspace VA
        * heap, and a kernel VM_BIND rejection -- and every caller turns all
        * three into one VK_ERROR_OUT_OF_DEVICE_MEMORY. Print what is left in
@@ -1179,6 +1258,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */
    if (reused && zero_on_reuse) {
+      if (unlikely(dev->oom_diag.enabled))
+         last_gem_error = 0;
       assert(!(bo->flags & AGX_BO_GPU_CACHED));
       void *map = agx_bo_map(bo);
       if (!map) {
