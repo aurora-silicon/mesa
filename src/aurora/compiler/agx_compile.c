@@ -44348,7 +44348,10 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          bool hoisted_sibling_desc = false;
          NIR_PASS(hoisted_sibling_desc, nir,
                   agx_nir_opt_hoist_sibling_if_descriptor_loads);
-         if (hoisted_sibling_desc) {
+         bool hoisted_guarded_desc = false;
+         NIR_PASS(hoisted_guarded_desc, nir,
+                  agx_nir_opt_licm_guarded_descriptor_loads);
+         if (hoisted_sibling_desc || hoisted_guarded_desc) {
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }
