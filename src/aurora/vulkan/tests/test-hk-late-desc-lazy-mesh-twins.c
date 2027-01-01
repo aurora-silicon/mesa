@@ -282,6 +282,31 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
 }
 
+/* Bytes written into earlier chunks of the measured graphics stream when a
+ * GPU-patched indirect draw moves it from read-only to writable memory. */
+static const struct hk_cs *measured_cs;
+static const void *measured_chunk;
+static const uint8_t *measured_start;
+static uint32_t measured_prev_B;
+
+__typeof__(hk_ensure_cs_gpu_writable) __real_hk_ensure_cs_gpu_writable,
+                                      __wrap_hk_ensure_cs_gpu_writable;
+void
+__wrap_hk_ensure_cs_gpu_writable(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   const void *chunk = cs->chunk.cpu;
+   const uint8_t *before = cs->current;
+   __real_hk_ensure_cs_gpu_writable(cmd, cs);
+   if (cs == measured_cs && cs->chunk.cpu != chunk) {
+      CHECK(chunk == measured_chunk);
+      const size_t link_B = cs->type == HK_CS_VDM ? AGX_VDM_STREAM_LINK_LENGTH
+                                                  : AGX_CDM_STREAM_LINK_LENGTH;
+      measured_prev_B += (before - measured_start) + link_B;
+      measured_chunk = cs->chunk.cpu;
+      measured_start = cs->chunk.cpu;
+   }
+}
+
 enum task { NO_TASK, TASK, TASK_WRITES };
 
 static const struct test_case {
@@ -586,6 +611,7 @@ create_pipeline(const struct test_case *t, VkPipelineLayout layout)
 struct recording {
    VkCommandBuffer cmd;
    struct hk_api_shader *task, *mesh;
+   bool gpu_writable;
    struct {
       uint32_t cmds, calls, stream_B, helper_kernels, skips, batched;
    } cost;
@@ -633,14 +659,21 @@ record(VkCommandPool pool, VkPipeline pipeline, unsigned layout)
    const struct hk_cs *cs = cmd->current_cs.gfx;
    CHECK(cs && !vk_command_buffer_has_error(&cmd->vk));
    const uint32_t cmds = cs->stats.cmds, calls = cs->stats.calls;
-   const uint8_t *start = cs->current;
+   measured_cs = cs;
+   measured_chunk = cs->chunk.cpu;
+   measured_start = cs->current;
+   measured_prev_B = 0;
    helper_kernels = 0;
    vk.CmdDrawMeshTasksIndirectEXT(r.cmd, buffer, GRIDS_AT, DRAWS, GRID_STRIDE);
+   measured_cs = NULL;
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
    if (cs == cmd->current_cs.gfx) {
       r.cost.cmds = cs->stats.cmds - cmds;
       r.cost.calls = cs->stats.calls - calls;
-      r.cost.stream_B = (const uint8_t *)cs->current - start;
+      CHECK(cs->chunk.cpu == measured_chunk);
+      r.cost.stream_B =
+         measured_prev_B + ((const uint8_t *)cs->current - measured_start);
+      r.gpu_writable = cs->gpu_writable;
    }
    r.cost.helper_kernels = helper_kernels;
    if (cmd->current_cs.pre_gfx)
@@ -1177,6 +1210,9 @@ main(void)
                 r[LATE].cost.batched, r[FIXED].cost.cmds, r[FIXED].cost.calls,
                 r[FIXED].cost.stream_B, r[FIXED].cost.helper_kernels,
                 r[FIXED].cost.skips, r[FIXED].cost.batched);
+         EXPECT(r[LATE].gpu_writable == r[FIXED].gpu_writable,
+                "indirect draws gpu_writable=%u, %u with fixed descriptors",
+                r[LATE].gpu_writable, r[FIXED].gpu_writable);
          /* G17P and its siblings skip the launches that a grid does not need,
           * with one kernel for all draws. */
          if (gen1 && !t->task && !in_compute)

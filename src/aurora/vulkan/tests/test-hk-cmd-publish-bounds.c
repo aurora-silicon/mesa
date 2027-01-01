@@ -140,6 +140,7 @@ static uint64_t next_fake_va = 0x8000100000ULL;
 static unsigned bo_create_count;
 static size_t bo_create_bytes;
 static unsigned bo_live_count;
+static bool fail_bo_create;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
                                     unsigned align, enum agx_bo_flags flags,
@@ -150,6 +151,8 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
 {
    (void)align;
    (void)label;
+   if (fail_bo_create)
+      return NULL;
    bo_create_count++;
    bo_create_bytes += size;
    bo_live_count++;
@@ -212,9 +215,15 @@ struct fixture {
 static void
 fixture_init(struct fixture *f)
 {
+   fail_bo_create = false;
    memset(f, 0, sizeof(*f));
    vk_object_base_init(NULL, &f->inst.vk.base, VK_OBJECT_TYPE_INSTANCE);
    f->inst.vk.alloc = *vk_default_allocator();
+   list_inithead(&f->inst.vk.debug_utils.callbacks);
+   list_inithead(&f->inst.vk.debug_utils.instance_callbacks);
+   list_inithead(&f->inst.vk.debug_report.callbacks);
+   mtx_init(&f->inst.vk.debug_utils.callbacks_mutex, mtx_plain);
+   mtx_init(&f->inst.vk.debug_report.callbacks_mutex, mtx_plain);
    vk_object_base_init(NULL, &f->pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    f->pdev.vk.instance = &f->inst.vk;
    f->pdev.dev.chip = AGX_CHIP_G17P;
@@ -261,6 +270,8 @@ static void
 fixture_fini(struct fixture *f)
 {
    hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_MAIN, &f->cmd.uploader.main.bos);
+   if (f->cmd.uploader.streams.bos.next)
+      hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_STREAM, &f->cmd.uploader.streams.bos);
    hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_USC, &f->cmd.uploader.usc.bos);
    hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_ROOT, &f->cmd.uploader.root.bos);
    list_for_each_entry_safe(struct hk_vdm_allocation, a, &f->cmd.vdm_allocations,
@@ -300,6 +311,8 @@ fixture_fini(struct fixture *f)
    simple_mtx_destroy(&f->dev.dev.vma_lock);
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
+   mtx_destroy(&f->inst.vk.debug_report.callbacks_mutex);
+   mtx_destroy(&f->inst.vk.debug_utils.callbacks_mutex);
 }
 
 /* 1. Retired BOs, burned BOs, and current BOs flush exact written bytes;
@@ -1184,11 +1197,103 @@ test_chunk_only_linked_stream_flush_bounds(void)
    printf("PASS test_chunk_only_linked_stream_flush_bounds\n");
 }
 
-/* 12. A G18 indirect launch seeds its stream with a 48-byte no-op launch and
- *     HK_CS_SPACE_PADDING zeroed read-ahead bytes, but advances the stream's
- *     current pointer over the launch alone. Exact-extent publication stops at
- *     current, so every byte the seed dirtied must still be clean, behind one
- *     fence, once hk_cmd_buffer_publish_cached_uploads() returns. */
+/* hk_ensure_cs_gpu_writable() moves a stream out of GPU read-only memory, also
+ * after an ordinary jump, and the stream stays out of it. Publication cleans
+ * every chunk with its jump. */
+static void
+test_gpu_writable_stream_chunks(unsigned readonly_jumps)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   struct hk_cs *cs = hk_cs_create(&f.cmd, false);
+   assert(cs != NULL);
+   list_addtail(&cs->node, &f.cmd.control_streams);
+   assert(!cs->gpu_writable);
+   assert(f.cmd.uploader.streams.current_bo->bo->flags & AGX_BO_READONLY);
+
+   const uint8_t *jumps[4];
+   unsigned nr_jumps = 0;
+   reset_flushes();
+   for (unsigned i = 0; i < readonly_jumps; ++i) {
+      cs->current = (uint8_t *)cs->end - HK_CS_SPACE_PADDING;
+      jumps[nr_jumps++] = cs->current;
+      hk_ensure_cs_has_space(&f.cmd, cs, HK_GFX_DRAW_RESERVATION);
+      assert(cs->chunk_only_linked);
+      assert(f.cmd.uploader.main.current_bo == NULL);
+   }
+
+   cs->current = (uint8_t *)cs->current + 64;
+   jumps[nr_jumps++] = cs->current;
+   hk_ensure_cs_gpu_writable(&f.cmd, cs);
+   assert(!vk_command_buffer_has_error(&f.cmd.vk));
+
+   const struct hk_cmd_bo *bo = f.cmd.uploader.main.current_bo;
+   assert(bo && !(bo->bo->flags & AGX_BO_READONLY));
+   assert((const uint8_t *)cs->chunk.cpu >= (const uint8_t *)bo->map &&
+          (const uint8_t *)cs->end <= (const uint8_t *)bo->map + bo->size);
+   assert(cs->current == cs->chunk.cpu);
+   assert(cs->stream_linked && !cs->chunk_only_linked);
+
+   /* Once is enough. */
+   const void *chunk = cs->chunk.cpu;
+   hk_ensure_cs_gpu_writable(&f.cmd, cs);
+   assert(cs->chunk.cpu == chunk && cs->current == chunk);
+
+   /* The chunk behind it is writable too. */
+   cs->current = (uint8_t *)cs->end - HK_CS_SPACE_PADDING;
+   jumps[nr_jumps++] = cs->current;
+   hk_ensure_cs_has_space(&f.cmd, cs, HK_GFX_DRAW_RESERVATION);
+   assert(!vk_command_buffer_has_error(&f.cmd.vk));
+   bo = f.cmd.uploader.main.current_bo;
+   assert(cs->chunk.cpu != chunk && !(bo->bo->flags & AGX_BO_READONLY));
+   assert((const uint8_t *)cs->chunk.cpu >= (const uint8_t *)bo->map &&
+          (const uint8_t *)cs->end <= (const uint8_t *)bo->map + bo->size);
+   assert(!cs->chunk_only_linked);
+
+   cs->current = (uint8_t *)cs->current + 192;
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   for (unsigned i = 0; i < nr_jumps; ++i)
+      assert(flushes_cover(jumps[i], AGX_VDM_STREAM_LINK_LENGTH));
+   assert(flushes_cover(cs->chunk.cpu, 192));
+
+   fixture_fini(&f);
+   printf("PASS test_gpu_writable_stream_chunks %u\n", readonly_jumps);
+}
+
+/* OOM during hk_ensure_cs_gpu_writable() must leave cs->gpu_writable false so
+ * a read-only chunk is never mislabelled as writable. */
+static void
+test_gpu_writable_oom_keeps_ro_state(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   struct hk_cs *cs = hk_cs_create(&f.cmd, false);
+   assert(cs != NULL);
+   list_addtail(&cs->node, &f.cmd.control_streams);
+   assert(!cs->gpu_writable);
+   const void *orig_chunk = cs->chunk.cpu;
+   const void *orig_cur = cs->current;
+
+   fail_bo_create = true;
+   hk_ensure_cs_gpu_writable(&f.cmd, cs);
+   fail_bo_create = false;
+
+   assert(vk_command_buffer_has_error(&f.cmd.vk));
+   assert(!cs->gpu_writable);
+   assert(cs->chunk.cpu == orig_chunk);
+   assert(cs->current == orig_cur);
+
+   fixture_fini(&f);
+   printf("PASS test_gpu_writable_oom_keeps_ro_state\n");
+}
+
+/* 12. A G18 indirect launch seeds its GPU-overwritten root stream with a
+ *     48-byte no-op launch and HK_CS_SPACE_PADDING zeroed read-ahead bytes.
+ *     The root must live in GPU-writable command memory (not GPU-RO stream
+ *     memory) and every seeded byte must be cleaned before publication ends. */
 static void
 test_g18_indirect_stream_padding_cleaned(void)
 {
@@ -1200,30 +1305,28 @@ test_g18_indirect_stream_padding_cleaned(void)
    uint32_t noop_tmpl[12];
    memset(noop_tmpl, 0x5a, sizeof(noop_tmpl));
 
-   /* The stream as hk_g18_emit_indirect_launch() leaves it: a seeded root,
-    * sealed after its one launch. */
+   /* The stream as hk_g18_emit_indirect_launch() leaves it: a seeded root in
+    * GPU-writable memory, sealed after its one launch. */
    reset_flushes();
    struct agx_ptr root =
       hk_g18_indirect_stream_alloc(&f.cmd, noop_tmpl, sizeof(noop_tmpl));
-   assert(f.cmd.uploader.streams.needs_clean);
    assert(root.cpu != NULL && root.gpu != 0);
    assert(memcmp(root.cpu, noop_tmpl, sizeof(noop_tmpl)) == 0);
-   struct hk_cmd_bo *bo = f.cmd.uploader.streams.current_bo;
-   assert(bo && bo->stream_only && !bo->stream_linked);
+   struct hk_cmd_bo *bo = f.cmd.uploader.main.current_bo;
+   assert(bo && !(bo->bo->flags & AGX_BO_READONLY));
+   assert(f.cmd.uploader.streams.current_bo == NULL);
    struct hk_cs *cs = hk_cs_create_at(&f.cmd, true, root);
    assert(cs != NULL);
    list_addtail(&cs->node, &f.cmd.control_streams);
    cs->current = (uint8_t *)cs->current + sizeof(noop_tmpl);
    cs->stats.cmds = 1;
+   cs->gpu_writable = true;
    cs->g18_dispatch_sealed = true;
    assert(fence_count == 0);
 
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
    assert(flushes_cover(root.cpu, sizeof(noop_tmpl) + HK_CS_SPACE_PADDING));
-   /* The stream BO stays on the exact-extent path. */
-   assert(!find_flush(bo->map, bo->size));
-   assert(!f.cmd.uploader.streams.needs_clean);
 
    fixture_fini(&f);
    printf("PASS test_g18_indirect_stream_padding_cleaned\n");
@@ -1493,6 +1596,10 @@ main(void)
    test_agx2_wc_cmd_spans();
    test_agx2_stream_spans();
    test_chunk_only_linked_stream_flush_bounds();
+   test_gpu_writable_stream_chunks(0);
+   test_gpu_writable_stream_chunks(1);
+   test_gpu_writable_stream_chunks(2);
+   test_gpu_writable_oom_keeps_ro_state();
    test_g18_indirect_stream_padding_cleaned();
    test_flush_mapped_memory_ranges();
    test_bo_sync_for_device_and_physical_sparse_map();
