@@ -6778,9 +6778,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          const int64_t audit_t0 =
             unlikely(dev->alias_audit) && flush_mem ? os_time_get_nano() : 0;
          if (unlikely(dev->frame_anatomy)) {
-            if (flush_mem)
+            if (flush_mem) {
                cs->anatomy_bar_flush_alias++;
-            else if (cmd->state.cs.cdm_stream_has_images)
+               if (alias_scope && !stream_opt_img_alias)
+                  cs->anatomy_bar_flush_m1++;
+               else if (!alias_scope && stream_opt_img_alias)
+                  cs->anatomy_bar_flush_m4++;
+               else if (alias_scope && stream_opt_img_alias)
+                  cs->anatomy_bar_flush_m5++;
+            } else if (cmd->state.cs.cdm_stream_has_images)
                cs->anatomy_bar_flush_images++;
             else
                cs->anatomy_bar_flush_other++;
@@ -6795,6 +6801,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                   (stream_opt_img_alias ? 4u : 0u) |
                   (cs->has_unflushed_sparse_xfer_dst ? 8u : 0u);
                p_atomic_inc(&dev->alias_audit_stats.cause_mask[mask]);
+               if (stream_opt_img_alias) {
+                  if (cs->pending_opt_img_alias_flush)
+                     p_atomic_inc(&dev->alias_audit_stats.opt_cause_pending_flag);
+                  if (cs == cmd->current_cs.cs &&
+                      cmd->state.cs.cdm_stream_has_images &&
+                      (cmd->state.cs.cdm_dirty_img_bloom == 0 ||
+                       cmd->state.cs.cdm_dirty_img_bloom == UINT64_MAX))
+                     p_atomic_inc(&dev->alias_audit_stats.opt_cause_dirty_allones);
+                  if (cs->has_unflushed_xfer_image_write)
+                     p_atomic_inc(&dev->alias_audit_stats.opt_cause_xfer_img);
+                  if (cs->has_unflushed_tiled_upload)
+                     p_atomic_inc(&dev->alias_audit_stats.opt_cause_tiled_upload);
+               }
                if (alias_scope) {
                   if (agx_cdm_ordering_memory_scope(&dev->dev))
                      p_atomic_inc(&dev->alias_audit_stats.alias_sub_ord_mem);

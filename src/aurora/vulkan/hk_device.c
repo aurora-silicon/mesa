@@ -2506,6 +2506,28 @@ hk_device_alias_audit_dump(struct hk_device *dev, const char *tag)
            (unsigned long long)p_atomic_read(&dev->alias_audit_stats.shadow_strict_buf_c2c_descbuf),
            (unsigned long long)p_atomic_read(&dev->alias_audit_stats.shadow_membar_c2c_zero_debt),
            (unsigned long long)p_atomic_read(&dev->alias_audit_stats.shadow_membar_c2c_zero_debt_descbuf));
+   fprintf(stderr,
+           "ALIAS_AUDIT_BLOOM[%s] opt_cause(pend=%llu dirty_all1=%llu xfer_img=%llu tiled=%llu) "
+           "bloom(calls=%llu wr_img=%llu meta_tex=%llu buf_act=%llu emb_only=%llu "
+           "w_clean=%llu w_hit=%llu w_m0=%llu r_clean=%llu r_hit=%llu r_m0=%llu both_clean=%llu)\n",
+           tag,
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.opt_cause_pending_flag),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.opt_cause_dirty_allones),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.opt_cause_xfer_img),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.opt_cause_tiled_upload),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_calls),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_writes_img),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_meta_or_texel),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_buf_active),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_embedded_only),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_write_sets_clean),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_write_sets_hit),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_write_mask_zero),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_read_sets_clean),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_read_sets_hit),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_read_mask_zero),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bloom_both_clean));
+   hk_sparse_alias_audit_dump(dev, tag);
    fflush(stderr);
 }
 

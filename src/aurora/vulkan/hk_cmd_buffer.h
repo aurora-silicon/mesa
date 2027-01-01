@@ -5232,6 +5232,9 @@ struct hk_cs {
     * have a second address, else behind image writes, else for the rest. */
    uint32_t anatomy_bar_reads_only;
    uint32_t anatomy_bar_flush_alias;
+   uint32_t anatomy_bar_flush_m1;
+   uint32_t anatomy_bar_flush_m4;
+   uint32_t anatomy_bar_flush_m5;
    uint32_t anatomy_bar_flush_images;
    uint32_t anatomy_bar_flush_other;
 
@@ -6631,6 +6634,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_bar_in += b->anatomy_bar_in;
    a->anatomy_bar_reads_only += b->anatomy_bar_reads_only;
    a->anatomy_bar_flush_alias += b->anatomy_bar_flush_alias;
+   a->anatomy_bar_flush_m1 += b->anatomy_bar_flush_m1;
+   a->anatomy_bar_flush_m4 += b->anatomy_bar_flush_m4;
+   a->anatomy_bar_flush_m5 += b->anatomy_bar_flush_m5;
    a->anatomy_bar_flush_images += b->anatomy_bar_flush_images;
    a->anatomy_bar_flush_other += b->anatomy_bar_flush_other;
    a->anatomy_api_barriers += b->anatomy_api_barriers;
@@ -8672,6 +8678,51 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
    }
 
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   const struct hk_device *audit_dev =
+      hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
+   if (unlikely(audit_dev->alias_audit)) {
+      struct hk_device *mdev = (struct hk_device *)audit_dev;
+      p_atomic_inc(&mdev->alias_audit_stats.bloom_calls);
+      if (writes_images)
+         p_atomic_inc(&mdev->alias_audit_stats.bloom_writes_img);
+      if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+          s->info.reads_texel_buffers || s->info.writes_texel_buffers) {
+         p_atomic_inc(&mdev->alias_audit_stats.bloom_meta_or_texel);
+      } else if (desc->buffer_active != 0) {
+         p_atomic_inc(&mdev->alias_audit_stats.bloom_buf_active);
+         const uint32_t all_s = BITFIELD_MASK(HK_MAX_SETS);
+         const uint32_t r_s =
+            accesses_images
+               ? (s->info.img_read_sets_mask ? (uint32_t)s->info.img_read_sets_mask : all_s)
+               : 0;
+         const uint32_t w_s =
+            writes_images
+               ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask : all_s)
+               : 0;
+         const uint32_t u_s =
+            (uint32_t)desc->buffer_active & ~(uint32_t)desc->embedded_samplers_mask;
+         if (u_s == 0)
+            p_atomic_inc(&mdev->alias_audit_stats.bloom_embedded_only);
+         if (writes_images) {
+            if (!s->info.img_write_sets_mask)
+               p_atomic_inc(&mdev->alias_audit_stats.bloom_write_mask_zero);
+            if ((u_s & w_s) == 0)
+               p_atomic_inc(&mdev->alias_audit_stats.bloom_write_sets_clean);
+            else
+               p_atomic_inc(&mdev->alias_audit_stats.bloom_write_sets_hit);
+         }
+         if (accesses_images) {
+            if (!s->info.img_read_sets_mask)
+               p_atomic_inc(&mdev->alias_audit_stats.bloom_read_mask_zero);
+            if ((u_s & r_s) == 0)
+               p_atomic_inc(&mdev->alias_audit_stats.bloom_read_sets_clean);
+            else
+               p_atomic_inc(&mdev->alias_audit_stats.bloom_read_sets_hit);
+         }
+         if ((u_s & (r_s | w_s)) == 0)
+            p_atomic_inc(&mdev->alias_audit_stats.bloom_both_clean);
+      }
+   }
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
        desc->buffer_active != 0) {

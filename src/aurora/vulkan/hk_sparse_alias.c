@@ -320,6 +320,82 @@ hk_sparse_bo_maybe_remove_locked(struct hk_sparse_alias *sa,
    }
 }
 
+static void
+hk_sparse_alias_audit_dump_locked(struct hk_device *dev, const char *tag)
+{
+   struct hk_sparse_alias *sa = &dev->sparse_alias;
+   uint32_t bo_live = 0, anon_bos = 0, dir_on_bos = 0;
+   uint64_t sum_rw_al = 0, sum_dir_al = 0, sum_opt_al = 0, sum_ro_al = 0;
+   uint64_t sum_whole_dir = 0, sum_range_dir = 0, sum_bound = 0;
+   for (uint32_t i = 0; i < sa->bo_capacity; ++i) {
+      struct hk_sparse_bo_entry *e = sa->bo_table[i];
+      if (!e || e == HK_SPARSE_BO_TOMBSTONE)
+         continue;
+      bo_live++;
+      if (e->uapi_handle == 0)
+         anon_bos++;
+      if (e->direct_alias_on)
+         dir_on_bos++;
+      sum_rw_al += e->aliased_pages;
+      sum_dir_al += e->direct_aliased_pages;
+      sum_opt_al += e->opt_img_aliased_pages;
+      sum_ro_al += e->ro_aliased_pages;
+      sum_whole_dir += e->whole_bo_direct_binds;
+      sum_range_dir += e->direct_range_binds;
+      sum_bound += e->total_bound;
+   }
+   fprintf(stderr,
+           "SPARSE_AUDIT[%s] ev(alias=%" PRIu64 " opt=%" PRIu64 " ro=%" PRIu64
+           ") pend_unbind=%u(inc=%llu dec_c=%llu dec_o=%llu) ovf=%u "
+           "raised(sp=%u opt=%u ro=%u) bos(live=%u/%u anon=%u) "
+           "sums(rw_al=%" PRIu64 " dir_al=%" PRIu64 " dir_on=%u "
+           "whole_dir=%" PRIu64 " range_dir=%" PRIu64 " opt_al=%" PRIu64
+           " ro_al=%" PRIu64 " bound=%" PRIu64 ") fallback=%llu\n",
+           tag, sa->alias_events, sa->opt_img_alias_events, sa->ro_alias_events,
+           sa->pending_unbind_txns,
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.pending_unbind_inc),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.pending_unbind_dec_commit),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.pending_unbind_dec_overflow),
+           (unsigned)sa->sparse_overflow,
+           (unsigned)sa->sparse_alias_raised,
+           (unsigned)sa->sparse_opt_img_alias_raised,
+           (unsigned)sa->sparse_ro_alias_raised,
+           bo_live, sa->bo_count, anon_bos,
+           sum_rw_al, sum_dir_al, dir_on_bos, sum_whole_dir, sum_range_dir,
+           sum_opt_al, sum_ro_al, sum_bound,
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.mark_direct_fallback_hits));
+   unsigned shown = 0;
+   for (uint32_t i = 0; i < sa->bo_capacity && shown < 8; ++i) {
+      struct hk_sparse_bo_entry *e = sa->bo_table[i];
+      if (!e || e == HK_SPARSE_BO_TOMBSTONE)
+         continue;
+      if (!e->aliased_pages && !e->direct_aliased_pages && !e->direct_alias_on)
+         continue;
+      fprintf(stderr,
+              "SPARSE_AUDIT_BO[%s] key=%u uapi=%u anon=%u pages=%u bound=%" PRIu64
+              " rw_al=%" PRIu64 " dir_al=%" PRIu64 " dir_on=%u whole_dir=%u "
+              "range_dir=%u opt_al=%" PRIu64 " ro_al=%" PRIu64 " owners=%u\n",
+              tag, e->bo_key, e->uapi_handle, (unsigned)(e->uapi_handle == 0),
+              e->num_pages, (uint64_t)e->total_bound, e->aliased_pages,
+              e->direct_aliased_pages, (unsigned)e->direct_alias_on,
+              e->whole_bo_direct_binds, e->direct_range_binds,
+              e->opt_img_aliased_pages, e->ro_aliased_pages,
+              e->mem_owner_count);
+      shown++;
+   }
+   fflush(stderr);
+}
+
+void
+hk_sparse_alias_audit_dump(struct hk_device *dev, const char *tag)
+{
+   if (!dev || !dev->alias_audit || !dev->sparse_alias.initialized)
+      return;
+   simple_mtx_lock(&dev->sparse_alias.lock);
+   hk_sparse_alias_audit_dump_locked(dev, tag);
+   simple_mtx_unlock(&dev->sparse_alias.lock);
+}
+
 static bool
 hk_sparse_raise_sparse_locked(struct hk_device *dev)
 {
@@ -335,6 +411,8 @@ hk_sparse_raise_sparse_locked(struct hk_device *dev)
               sa->alias_events, sa->sparse_overflow,
               p_atomic_read(&dev->alias_live));
    }
+   if (unlikely(dev->alias_audit))
+      hk_sparse_alias_audit_dump_locked(dev, "raise_sparse");
    return first;
 }
 
@@ -400,6 +478,8 @@ hk_sparse_drop_sparse_locked(struct hk_device *dev)
       fprintf(stderr, "M5_SPARSE_ALIAS sparse_ended live=%u\n",
               p_atomic_read(&dev->alias_live));
    }
+   if (unlikely(dev->alias_audit))
+      hk_sparse_alias_audit_dump_locked(dev, "drop_sparse");
 }
 
 static void
@@ -453,6 +533,17 @@ hk_sparse_mark_direct_locked(struct hk_device *dev, struct hk_device_memory *mem
       return;
    mem->sparse_direct_bind_counted = true;
    e->whole_bo_direct_binds++;
+   if (unlikely(dev->alias_audit)) {
+      p_atomic_inc(&dev->alias_audit_stats.mark_direct_fallback_hits);
+      fprintf(stderr,
+              "SPARSE_AUDIT_FALLBACK key=%u uapi=%u pages=%u bound=%" PRIu64
+              " has_buf=%u has_img=%u ever_tracked=%u\n",
+              e->bo_key, e->uapi_handle, e->num_pages, (uint64_t)e->total_bound,
+              (unsigned)p_atomic_read(&mem->has_buffer_binding),
+              (unsigned)p_atomic_read(&mem->has_direct_image_binding),
+              (unsigned)p_atomic_read(&mem->sparse_direct_ever_tracked));
+      fflush(stderr);
+   }
    if (e->total_bound > 0 && !e->direct_alias_on) {
       e->direct_alias_on = true;
       sa->alias_events++;
@@ -950,6 +1041,8 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
       /* Defer any alias_live drop across concurrent VM_BINDs until this
        * call's kernel agx_bo_bind() has updated the page tables. */
       sa->pending_unbind_txns++;
+      if (unlikely(dev->alias_audit))
+         p_atomic_inc(&dev->alias_audit_stats.pending_unbind_inc);
       *deferred_drop = true;
    }
 
@@ -1629,6 +1722,8 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
       /* Defer any alias_live drop across concurrent VM_BINDs until this
        * call's kernel agx_bo_bind() has updated the page tables. */
       sa->pending_unbind_txns++;
+      if (unlikely(dev->alias_audit))
+         p_atomic_inc(&dev->alias_audit_stats.pending_unbind_inc);
       *deferred_drop = true;
    }
 
@@ -1736,8 +1831,11 @@ hk_sparse_alias_commit_drop(struct hk_device *dev)
    if (!sa->initialized)
       return;
    simple_mtx_lock(&sa->lock);
-   if (sa->pending_unbind_txns > 0)
+   if (sa->pending_unbind_txns > 0) {
       sa->pending_unbind_txns--;
+      if (unlikely(dev->alias_audit))
+         p_atomic_inc(&dev->alias_audit_stats.pending_unbind_dec_commit);
+   }
    hk_sparse_drop_sparse_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
@@ -1751,8 +1849,11 @@ hk_sparse_alias_mark_overflow(struct hk_device *dev, bool had_pending_txn)
    if (!sa->initialized)
       return;
    simple_mtx_lock(&sa->lock);
-   if (had_pending_txn && sa->pending_unbind_txns > 0)
+   if (had_pending_txn && sa->pending_unbind_txns > 0) {
       sa->pending_unbind_txns--;
+      if (unlikely(dev->alias_audit))
+         p_atomic_inc(&dev->alias_audit_stats.pending_unbind_dec_overflow);
+   }
    hk_sparse_set_overflow_locked(sa);
    bool first = hk_sparse_raise_sparse_locked(dev);
    simple_mtx_unlock(&sa->lock);

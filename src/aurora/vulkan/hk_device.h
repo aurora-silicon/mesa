@@ -539,6 +539,27 @@ struct hk_device {
       uint64_t shadow_membar_c2c_zero_debt_descbuf;
       uint64_t flush_mem_cpu_ns;
       uint64_t last_dump;
+      /* Watchdog seq 47268/47270 sparse_alias + seq 47267 image blooms */
+      uint64_t pending_unbind_inc;
+      uint64_t pending_unbind_dec_commit;
+      uint64_t pending_unbind_dec_overflow;
+      uint64_t mark_direct_fallback_hits;
+      uint64_t opt_cause_pending_flag;
+      uint64_t opt_cause_dirty_allones;
+      uint64_t opt_cause_xfer_img;
+      uint64_t opt_cause_tiled_upload;
+      uint64_t bloom_calls;
+      uint64_t bloom_writes_img;
+      uint64_t bloom_meta_or_texel;
+      uint64_t bloom_buf_active;
+      uint64_t bloom_embedded_only;
+      uint64_t bloom_write_sets_clean;
+      uint64_t bloom_write_sets_hit;
+      uint64_t bloom_read_sets_clean;
+      uint64_t bloom_read_sets_hit;
+      uint64_t bloom_both_clean;
+      uint64_t bloom_write_mask_zero;
+      uint64_t bloom_read_mask_zero;
    } alias_audit_stats;
    /* Escape hatch HK_LATE_DESC_LAZY_TWINS=0: keep eager border/minLod
     * emulation on layouts with late-updated sampled descriptors. */

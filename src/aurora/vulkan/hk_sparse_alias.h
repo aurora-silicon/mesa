@@ -100,6 +100,7 @@ struct hk_sparse_alias {
 
 void hk_sparse_alias_init(struct hk_sparse_alias *sa);
 void hk_sparse_alias_fini(struct hk_sparse_alias *sa);
+void hk_sparse_alias_audit_dump(struct hk_device *dev, const char *tag);
 
 void hk_sparse_va_table_fini(struct hk_device *dev,
                              struct hk_sparse_va_table *tbl);

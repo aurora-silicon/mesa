@@ -1418,6 +1418,11 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
       HK_FA_FMT(" bar_flush=alias:%u,images:%u,other:%u",
                 cs->anatomy_bar_flush_alias, cs->anatomy_bar_flush_images,
                 cs->anatomy_bar_flush_other);
+   if (cs->anatomy_bar_flush_m1 || cs->anatomy_bar_flush_m4 ||
+       cs->anatomy_bar_flush_m5)
+      HK_FA_FMT(" bar_alias_m=%u,%u,%u",
+                cs->anatomy_bar_flush_m1, cs->anatomy_bar_flush_m4,
+                cs->anatomy_bar_flush_m5);
    /* Compute programs, as for fragment programs in render records. */
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *prog = cs->anatomy_fs[i].fs;
