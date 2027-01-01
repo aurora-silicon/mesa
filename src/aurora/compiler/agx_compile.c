@@ -44197,6 +44197,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }
+         bool sorted = false;
+         NIR_PASS(sorted, nir, agx_nir_opt_shared_exchange_sort);
+         if (sorted) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
       }
    }
 
