@@ -1622,6 +1622,26 @@ agx_predecessor_index(agx_block *succ, agx_block *pred)
    UNREACHABLE("Invalid predecessor");
 }
 
+/*
+ * True iff a loop header block actually has at least one backedge
+ * (predecessor index >= header index, including self-edges). Single-predecessor
+ * break-wrapper loops emitted by SPIR-V/NIR lowering have loop_header set
+ * without any backedge and never iterate.
+ */
+static inline bool
+agx_block_has_backedge(agx_block *blk)
+{
+   if (!blk || !blk->loop_header)
+      return false;
+
+   agx_foreach_predecessor(blk, P) {
+      if ((*P)->index >= blk->index)
+         return true;
+   }
+
+   return false;
+}
+
 static inline agx_block *
 agx_prev_block(agx_block *ins)
 {

@@ -497,6 +497,86 @@ TEST(Tier1TrialBudget, SpillHdrDryRunNestingAndShaderSizePolicy)
       1u, 1u, 0u, 100u, 1000u, 0u, UINT32_MAX));
 }
 
+TEST(Tier1TrialBudget, DummyLoopHeadersWithoutBackedgeDoNotInflateNestedCount)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *outer_hdr = agx_test_block(ctx);
+   outer_hdr->loop_header = true;
+   agx_block_add_successor(entry, outer_hdr);
+
+   agx_block *cur = outer_hdr;
+
+   /* 1 self-edge real loop inside outer_hdr. */
+   agx_block *self_loop = agx_test_block(ctx);
+   self_loop->loop_header = true;
+   agx_block_add_successor(cur, self_loop);
+   agx_block_add_successor(self_loop, self_loop);
+   cur = self_loop;
+
+   /* 4 multi-block real loops inside outer_hdr (total 5 real < 8). */
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_block *hdr = agx_test_block(ctx);
+      agx_block *latch = agx_test_block(ctx);
+      hdr->loop_header = true;
+      agx_block_add_successor(cur, hdr);
+      agx_block_add_successor(hdr, latch);
+      agx_block_add_successor(latch, hdr);
+      cur = latch;
+   }
+
+   /* 6 single-predecessor dummy break-wrapper loop_headers (no backedge).
+    * Counting all loop_header blocks would yield 11 (>= 8), falsely tripping
+    * the restricted dry-run cap; real-backedge counting stays at 5 (< 8). */
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_block *dummy = agx_test_block(ctx);
+      dummy->loop_header = true;
+      agx_block_add_successor(cur, dummy);
+      EXPECT_FALSE(agx_block_has_backedge(dummy));
+      cur = dummy;
+   }
+
+   agx_block *outer_latch = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(cur, outer_latch);
+   agx_block_add_successor(outer_latch, outer_hdr);
+   agx_block_add_successor(outer_latch, exit);
+
+   EXPECT_FALSE(agx_block_has_backedge(NULL));
+   EXPECT_FALSE(agx_block_has_backedge(entry));
+   EXPECT_TRUE(agx_block_has_backedge(outer_hdr));
+   EXPECT_TRUE(agx_block_has_backedge(self_loop));
+   EXPECT_FALSE(agx_block_has_backedge(outer_latch));
+
+   std::vector<uint32_t> real_prefix(ctx->num_blocks + 1u, 0u);
+   std::vector<uint32_t> all_prefix(ctx->num_blocks + 1u, 0u);
+   agx_foreach_block(ctx, blk) {
+      real_prefix[blk->index + 1u] = agx_block_has_backedge(blk) ? 1u : 0u;
+      all_prefix[blk->index + 1u] = blk->loop_header ? 1u : 0u;
+   }
+   for (unsigned bi = 1u; bi <= ctx->num_blocks; ++bi) {
+      real_prefix[bi] += real_prefix[bi - 1u];
+      all_prefix[bi] += all_prefix[bi - 1u];
+   }
+
+   const unsigned nested_real = agx_spill_hdr_dry_run_nested_loops(
+      real_prefix.data(), outer_hdr->index, outer_latch->index);
+   const unsigned nested_all = agx_spill_hdr_dry_run_nested_loops(
+      all_prefix.data(), outer_hdr->index, outer_latch->index);
+   EXPECT_EQ(nested_real, 5u);
+   EXPECT_EQ(nested_all, 11u);
+
+   EXPECT_TRUE(agx_spill_hdr_dry_run_allowed_ex(
+      350u, 5782u, nested_real, 1171u, 19946u, 0u, 0u));
+   EXPECT_FALSE(agx_spill_hdr_dry_run_allowed_ex(
+      350u, 5782u, nested_all, 1171u, 19946u, 0u, 0u));
+
+   ralloc_free(mem);
+}
+
 TEST(Tier1TrialBudget, RtStyleShallowNestedLoopGetsBoundedRescue)
 {
    /* Moderate RT compute shader with a primary outer loop enclosing 4 sibling
