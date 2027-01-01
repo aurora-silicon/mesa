@@ -141,6 +141,190 @@ leaf_dir_exists(const char *mount, const char *relative)
    return access(path, F_OK) == 0;
 }
 
+/* Flat-keyed cgroup files are extensible; require known keys exactly once
+ * and ignore unknown keys. Any malformed relevant data forfeits credit. */
+static bool
+read_named_counters(const char *directory, const char *name,
+                    const char *const *keys, unsigned count,
+                    unsigned required, uint64_t *values, unsigned *seen_out)
+{
+   if (!count || count >= sizeof(unsigned) * CHAR_BIT)
+      return false;
+   char path[PATH_MAX];
+   const int n = snprintf(path, sizeof(path), "%s%s%s", directory,
+                          !strcmp(directory, "/") ? "" : "/", name);
+   if (n < 0 || (size_t)n >= sizeof(path))
+      return false;
+   FILE *file = fopen(path, "re");
+   if (!file)
+      return false;
+
+   unsigned seen = 0;
+   char *line = NULL;
+   size_t capacity = 0;
+   ssize_t got;
+   while ((got = getline(&line, &capacity, file)) >= 0) {
+      if (memchr(line, '\0', (size_t)got) != NULL)
+         goto invalid;
+      char *space = strchr(line, ' ');
+      if (!space)
+         goto invalid;
+      *space = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         if (strcmp(line, keys[i]))
+            continue;
+         if ((seen & (1u << i)) || space[1] < '0' || space[1] > '9')
+            goto invalid;
+         errno = 0;
+         char *end;
+         unsigned long long value = strtoull(space + 1, &end, 10);
+         if (errno || end == space + 1 ||
+             (end != line + got &&
+              !(*end == '\n' && end + 1 == line + got)))
+            goto invalid;
+         values[i] = value;
+         seen |= 1u << i;
+         break;
+      }
+   }
+   if (ferror(file) || !feof(file) || (seen & required) != required)
+      goto invalid;
+
+   free(line);
+   fclose(file);
+   if (seen_out)
+      *seen_out = seen;
+   return true;
+
+invalid:
+   free(line);
+   fclose(file);
+   return false;
+}
+
+/* memory.stat is hierarchical. A process may occupy a non-leaf cgroup
+ * when domain controllers are disabled for descendants, and threaded
+ * domains also account for their subtree. Only credit an unambiguous,
+ * normal domain leaf with no live or dying descendant charges. */
+static bool
+normal_domain_leaf(const char *directory)
+{
+   char path[PATH_MAX];
+   const int n = snprintf(path, sizeof(path), "%s%s%s", directory,
+                          !strcmp(directory, "/") ? "" : "/", "cgroup.type");
+   if (n < 0 || (size_t)n >= sizeof(path))
+      return false;
+   FILE *file = fopen(path, "re");
+   if (!file)
+      return false;
+   char text[16];
+   size_t got = fread(text, 1, sizeof(text), file);
+   bool domain = !ferror(file) && feof(file) && got == 7 &&
+                 !memcmp(text, "domain\n", 7);
+   fclose(file);
+   if (!domain)
+      return false;
+
+   const char *keys[] = {
+      "nr_descendants", "nr_dying_descendants",
+      "nr_subsys_memory", "nr_dying_subsys_memory",
+   };
+   uint64_t values[ARRAY_SIZE(keys)] = {0};
+   unsigned seen;
+   if (!read_named_counters(directory, "cgroup.stat", keys, ARRAY_SIZE(keys),
+                            3u, values, &seen) || values[0] || values[1])
+      return false;
+   /* Kernel versions with subsystem counts expose both. If present, also
+    * exclude a disabled memory controller and dying memory csses. */
+   return !(seen & 12u) ||
+          ((seen & 12u) == 12u && values[2] == 1 && values[3] == 0);
+}
+
+/* Estimate own clean inactive file pages, not a reclaim guarantee. Bracket
+ * the hierarchical stat with leaf identity and charge samples; reject
+ * inconsistent counters and withhold any observed charge decrease. */
+static uint64_t
+inactive_file_credit(const char *directory, uint64_t *leaf_current)
+{
+   uint64_t before, after;
+   if (!normal_domain_leaf(directory) ||
+       !read_counter(directory, "memory.current", &before))
+      return 0;
+
+   const char *keys[] = {
+      "inactive_file", "file", "shmem", "file_dirty", "file_writeback",
+      "file_mapped",
+   };
+   uint64_t values[ARRAY_SIZE(keys)] = {0};
+   if (!read_named_counters(directory, "memory.stat", keys, ARRAY_SIZE(keys),
+                            (1u << ARRAY_SIZE(keys)) - 1, values, NULL) ||
+       !read_counter(directory, "memory.current", &after) ||
+       !normal_domain_leaf(directory))
+      return 0;
+
+   *leaf_current = MIN2(before, after);
+   if (values[1] > *leaf_current || values[0] > values[1] ||
+       values[2] > values[1])
+      return 0;
+
+   /* Exclude dirty, writeback, mapped and shmem pages conservatively.
+    * Subtract sequentially rather than summing potentially huge counters. */
+   uint64_t credit = MIN2(values[0], values[1] - values[2]);
+   for (unsigned i = 3; i < ARRAY_SIZE(keys); ++i)
+      credit -= MIN2(credit, values[i]);
+   if (after < before)
+      credit -= MIN2(credit, before - after);
+   return credit;
+}
+
+/* Protection is relative to the reclaim target. Verify the original leaf
+ * through that target (including it conservatively), refusing unknown
+ * protection. No rstat read occurs on unlimited or protected paths. */
+static bool
+unprotected_path_to_limit(const char *mount, const char *relative,
+                           size_t limit_len)
+{
+   char path[PATH_MAX];
+   size_t root_len, path_len;
+   if (!build_hierarchy_path(mount, relative, path, &root_len, &path_len))
+      return false;
+
+   while (path_len >= limit_len) {
+      uint64_t protect;
+      if (!read_counter(path, "memory.min", &protect) || protect)
+         return false;
+      if (path_len == limit_len)
+         return true;
+      if (path_len <= root_len)
+         return false;
+      char *slash = strrchr(path, '/');
+      if (!slash || (size_t)(slash - path) < root_len) {
+         path[root_len] = 0;
+         path_len = root_len;
+      } else {
+         *slash = 0;
+         path_len = (size_t)(slash - path);
+      }
+   }
+   return false;
+}
+
+static uint64_t
+inactive_file_credit_to_limit(const char *mount, const char *relative,
+                              size_t limit_len, uint64_t *leaf_current)
+{
+   char path[PATH_MAX];
+   size_t root_len, path_len;
+   if (!unprotected_path_to_limit(mount, relative, limit_len) ||
+       !build_hierarchy_path(mount, relative, path, &root_len, &path_len))
+      return 0;
+
+   uint64_t credit = inactive_file_credit(path, leaf_current);
+   if (credit && !unprotected_path_to_limit(mount, relative, limit_len))
+      return 0;
+   return credit;
+}
+
 static bool
 available_in_hierarchy(const char *mount, const char *relative,
                        uint64_t *available)
@@ -155,12 +339,32 @@ available_in_hierarchy(const char *mount, const char *relative,
 
    bool limited = false;
    uint64_t remaining = UINT64_MAX;
+   uint64_t credit = 0, descendant_current = 0;
+   bool sampled_credit = false;
    for (;;) {
-      uint64_t max, current;
+      uint64_t max, current, protect;
+      /* Once credit has been sampled, a protected calling subtree must
+       * not be credited towards an ancestor's limit, even if this
+       * intermediate node has no limit of its own. */
+      if (credit && (!read_counter(path, "memory.min", &protect) || protect))
+         credit = 0;
       /* An unlimited node, or the hierarchy root without memory.max, can
        * still have a limited descendant or ancestor. */
       if (read_counter(path, "memory.max", &max) &&
           read_counter(path, "memory.current", &current)) {
+         if (!sampled_credit) {
+            credit = inactive_file_credit_to_limit(mount, relative, path_len,
+                                                   &descendant_current);
+            sampled_credit = true;
+         }
+         /* An ancestor sample cannot account for less than the sampled
+          * descendant without a race. Do not credit inconsistent samples.
+          * The same leaf pages are charged at every ancestor; never add
+          * credit to free space when current already exceeds max. */
+         if (credit && current < descendant_current)
+            credit = 0;
+         descendant_current = current;
+         current -= MIN2(current, credit);
          uint64_t free_bytes = current < max ? max - current : 0;
          if (free_bytes < remaining)
             remaining = free_bytes;

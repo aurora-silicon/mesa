@@ -45,9 +45,10 @@ struct hk_cgroup_memory_cache {
    struct hk_cgroup_mount_entry entries[HK_CGROUP_CACHE_MAX_MOUNTS];
 };
 
-/* Return the smallest remaining hard memory limit in the calling process's
- * cgroup v2 ancestry. The proc paths are arguments so host tests can use a
- * synthetic hierarchy without changing the host's cgroups. */
+/* Estimate the smallest available memory under the calling process's cgroup
+ * v2 hard limits, including conservative credit for its own unprotected,
+ * clean inactive file cache. The proc paths are arguments so host tests can
+ * use a synthetic hierarchy without changing the host's cgroups. */
 bool hk_get_cgroup_memory_available(const char *proc_cgroup,
                                   const char *proc_mountinfo,
                                   uint64_t *available);
