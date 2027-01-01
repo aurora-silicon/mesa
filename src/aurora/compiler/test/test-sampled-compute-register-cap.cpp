@@ -1444,6 +1444,35 @@ TEST(M5ComputeRegisterRetry, TraversalThresholds)
    trial208_tiny.ra_spill_ops = 19;
    EXPECT_FALSE(
       agx_m5_compute_retry_worthwhile(true, 208, &trial184, &trial208_tiny));
+
+   /* A multi-step occupancy plunge (144 -> 192, 704 -> 512 threads, -27.3%)
+    * must not accept a partial spill reduction that leaves heavy spilling,
+    * while still accepting >= 75% or complete spill elimination. */
+   agx_shader_info heavy144 = {};
+   heavy144.nr_gprs = 144;
+   heavy144.stats.gprs = 143;
+   heavy144.ra_spill_ops = 919;
+   heavy144.ra_spill_bytes = 372;
+
+   agx_shader_info partial192 = heavy144;
+   partial192.nr_gprs = 192;
+   partial192.stats.gprs = 191;
+   partial192.ra_spill_ops = 539;
+   partial192.ra_spill_bytes = 256;
+   EXPECT_FALSE(
+      agx_m5_compute_retry_worthwhile(true, 192, &heavy144, &partial192));
+
+   agx_shader_info strong192 = partial192;
+   strong192.ra_spill_ops = 229;
+   strong192.ra_spill_bytes = 128;
+   EXPECT_TRUE(
+      agx_m5_compute_retry_worthwhile(true, 192, &heavy144, &strong192));
+
+   agx_shader_info clean192 = partial192;
+   clean192.ra_spill_ops = 0;
+   clean192.ra_spill_bytes = 0;
+   EXPECT_TRUE(
+      agx_m5_compute_retry_worthwhile(true, 192, &heavy144, &clean192));
 }
 
 TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)

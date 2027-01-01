@@ -34845,24 +34845,41 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
              (new_spills == old_spills && new_scratch < old_scratch);
    }
 
+   /* Require a stronger spill reduction when a retry plunges across multiple
+    * occupancy tiers (> 12.5% resident threads lost, e.g. 704 -> 512). */
+   const bool multi_step_drop =
+      old_threads > 0 && (old_threads - new_threads) * 8u > old_threads;
+
    switch (tier) {
    case 160:
    case 176:
    case 184:
       if (old_inner >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS &&
-          new_inner <= old_inner / 2 && new_spills <= old_spills)
+          (multi_step_drop
+              ? (new_inner * 4u <= old_inner && new_spills * 2u <= old_spills)
+              : (new_inner <= old_inner / 2 && new_spills <= old_spills)))
          return true;
       if (old_spills < 12 && old_scratch < 16)
          return !new_spills && !new_scratch;
+      if (multi_step_drop)
+         return (!new_spills && !new_scratch) ||
+                (new_spills < old_spills && new_spills * 4u <= old_spills);
       return (new_spills < old_spills && new_spills <= old_spills / 2) ||
              (new_scratch < 8 && new_scratch < old_scratch &&
               new_spills <= old_spills);
    case 192:
    case 208:
       if (old_inner >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS &&
-          new_inner <= old_inner / 2 && new_spills < old_spills)
+          (multi_step_drop
+              ? (new_inner * 4u <= old_inner && new_spills * 2u <= old_spills)
+              : (new_inner <= old_inner / 2 && new_spills < old_spills)))
          return true;
-      return old_spills >= 16 && new_spills <= old_spills - 16;
+      if (old_spills < 16 || new_spills > old_spills - 16)
+         return false;
+      if (!new_spills && !new_scratch)
+         return true;
+      return multi_step_drop ? new_spills * 4u <= old_spills
+                             : new_spills * 2u <= old_spills;
    default:
       UNREACHABLE("Invalid RT register budget");
    }
@@ -35522,7 +35539,12 @@ agx_compile_function_with_rt_budget_retries(
       if (tiers[i] > budget && tiers[i] <= max_regs)
          top_tier = tiers[i];
    }
+   const unsigned budget_threads =
+      agx_occupancy_for_register_count(budget).max_threads;
+   const unsigned top_tier_threads =
+      top_tier ? agx_occupancy_for_register_count(top_tier).max_threads : 0;
    if (retry_rt_budgets && top_tier &&
+       top_tier_threads * 4u >= budget_threads * 3u &&
        agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS)) {
       const bool initial_shifted =
          did_select_shifted_half ? *did_select_shifted_half : false;
