@@ -1032,6 +1032,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
          goto fail_alloc;
       }
+      mem->alias_import = true;
       /* Win32 WSI swapchain blit-destination images (created with
        * WSI_IMAGE_CREATE_INFO_MESA and TRANSFER_DST-only pre-augmentation
        * usage) are exclusively GPU-written by WSI present blits and never
@@ -1316,16 +1317,21 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       }
    }
 
-   /* An fd or dma-buf import has an address of its own, and another import,
-    * of this device or of another device or process, may map the same pages.
-    * Non-BDA imports stay scoped per resource/command buffer (tracked via
-    * scoped_fd_live) and promote to device-wide HK_ALIAS_CAUSE_FD only on
-    * BDA, host-import coexistence, vkGetDescriptorEXT, or when scoped_fd is
-    * disabled. An export reaches other devices and processes only across a
-    * submission boundary, after the memory-scoped flush that ends every
-    * command; brought back into this device it is an import, which counts
-    * here. */
-   if (fd_info && fd_info->handleType) {
+   /* An external import (fd, dma-buf, or Win32 handle) has an address of its
+    * own, and another import, of this device or of another device or process,
+    * may map the same pages. Non-BDA imports stay scoped per resource/command
+    * buffer (tracked via scoped_fd_live) and promote to device-wide
+    * HK_ALIAS_CAUSE_FD only on BDA, host-import coexistence,
+    * vkGetDescriptorEXT, or when scoped_fd is disabled. An export reaches
+    * other devices and processes only across a submission boundary, after the
+    * memory-scoped flush that ends every command; brought back into this
+    * device it is an import, which counts here. */
+   bool is_ext_import = (fd_info && fd_info->handleType);
+#ifdef _WIN32
+   if (win32_info != NULL)
+      is_ext_import = true;
+#endif
+   if (is_ext_import) {
       mem->alias_fd = true;
       const VkMemoryAllocateFlags bda_flags =
          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
@@ -1372,7 +1378,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 #endif
 
-   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
+   if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+       mem->alias_fd || mem->alias_import)
       hk_alias_range_add(dev, &mem->alias_range, hk_device_memory_addr(mem),
                          mem->bo->size);
 

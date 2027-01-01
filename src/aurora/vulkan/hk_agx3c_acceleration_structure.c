@@ -2511,7 +2511,8 @@ VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
 {
    dev->m5_native_as =
-      hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5;
+      hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5 &&
+      hk_rt_features_enabled(&dev->vk.enabled_features);
    dev->accel_struct_args = (struct vk_acceleration_structure_build_args){
       .subgroup_size = 32,
       .bvh_bounds_offset = dev->m5_native_as ? 0x50 :
@@ -2552,12 +2553,10 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
          hk_device_finish_accel_struct_state(dev);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
-      if (hk_rt_features_enabled(&dev->vk.enabled_features)) {
-         VkResult result = hk_m5_rt_init(dev);
-         if (result != VK_SUCCESS) {
-            hk_device_finish_accel_struct_state(dev);
-            return result;
-         }
+      VkResult result = hk_m5_rt_init(dev);
+      if (result != VK_SUCCESS) {
+         hk_device_finish_accel_struct_state(dev);
+         return result;
       }
    }
    return VK_SUCCESS;
@@ -2583,7 +2582,7 @@ hk_device_finish_accel_struct_state(struct hk_device *dev)
       ++page;
    }
    /* Never recycle the reservation if an alias failed to unbind. */
-   if (table_unmapped)
+   if (table_unmapped && dev->m5_as_table_va)
       agx_va_free(&dev->dev, dev->m5_as_table_va, false);
    util_dynarray_fini(&dev->m5_pending_as_ids);
    util_dynarray_fini(&dev->m5_as_table_pages);

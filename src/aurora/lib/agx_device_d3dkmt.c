@@ -180,11 +180,15 @@ static struct agx_d3dkmt_device_lease *agx_d3dkmt_device_leases;
  *
  * Lock hierarchy (strict one-way DAG):
  *   bo_cache.lock -> bo_map_lock -> vma_lock/arena->lock
- *     -> { ws->lock, ext->va_op_lock, ext->deferred_destroy_lock } (disjoint)
- *     -> g_pending_unmap_lock -> ext->va_life_lock (shared)
+ *     -> { ext->va_op_lock, ext->deferred_destroy_lock } (disjoint)
+ *     -> g_pending_unmap_lock -> ext->va_life_lock (shared) -> ws->lock
  *     -> { ws->explicit_dirty_lock, ws->sync_avail_lock } (pure leaf)
  *     -> bridge g_device_gate -> g_ctx_slot_lock[i] -> g_ctx_lock (pure leaf)
  *
+ * d3dkmt_wait_overlapping_unmaps() and d3dkmt_wait_foreign_pending_unmaps()
+ * hold ext->va_life_lock (shared) across d3dkmt_wait_fence_for() ->
+ * agx_d3dkmt_wait_bridge_fences() -> ws->lock, so ws->lock must never acquire
+ * ext->va_life_lock.
  * ext->va_op_lock serializes ws->va_context and ws->va_fence_next across
  * kernel D3DKMTUpdateGpuVirtualAddress syscalls without holding ws->lock.
  * Neither ext->deferred_destroy_lock nor g_pending_unmap_lock is ever held
@@ -650,6 +654,11 @@ agx_d3dkmt_wait_cpu_event(struct agx_d3dkmt_winsys *ws,
       return -1;
    }
 
+   if (agxw_bridge_is_sentinel(ws->device) && timeout_ms > 250u)
+      return agx_d3dkmt_wait_bridge_fences(ws, kmt, current, values, count,
+                                           wait_any, timeout_ms,
+                                           first_signaled);
+
    int slot = -1;
    HANDLE ev = NULL;
    simple_mtx_lock(&ws->lock);
@@ -734,6 +743,238 @@ agx_d3dkmt_wait_cpu_event(struct agx_d3dkmt_winsys *ws,
    return -1;
 }
 
+/* The driver can be replaced while a wait is pending (live update). Windows then
+ * drops the device without completing the fences, and the runtime answers every
+ * callback of that device with success and does nothing, so neither the event
+ * nor a callback status ends the wait. The adapter's LUID does change: opening
+ * the one this winsys was opened with fails once that adapter is gone. Any other
+ * failure (a sandbox, for example) says nothing about the device. */
+static bool
+agx_d3dkmt_bridge_adapter_gone(struct agx_d3dkmt_winsys *ws)
+{
+   if (ws->fns.OpenAdapterFromLuid == NULL || ws->fns.CloseAdapter == NULL)
+      return false;
+
+   struct agx_kmt_openadapterfromluid open = {.AdapterLuid = ws->luid};
+
+   agx_kmt_status st = ws->fns.OpenAdapterFromLuid(&open);
+   if (AGX_KMT_SUCCESS(st)) {
+      const struct agx_kmt_closeadapter close = {.hAdapter = open.hAdapter};
+      ws->fns.CloseAdapter(&close);
+      return false;
+   }
+   if ((uint32_t)st != 0xC000000Du && (uint32_t)st != 0xC00002B6u)
+      return false;
+
+   agx_d3dkmt_mark_device_lost(ws, NULL);
+   return true;
+}
+
+static int
+agx_d3dkmt_poll_bridge_fences(struct agx_d3dkmt_winsys *ws,
+                              const volatile uint64_t *const *current,
+                              const uint64_t *values, uint32_t count,
+                              bool wait_any, uint32_t timeout_ms,
+                              uint32_t *first_signaled)
+{
+   ULONGLONG start_ms = (timeout_ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
+   for (;;) {
+      bool lost = __atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE);
+      if (!lost && !agx_bridge_vma_winsys_healthy(ws)) {
+         agx_d3dkmt_mark_device_lost(ws, NULL);
+         lost = true;
+      }
+      if (lost) {
+         enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+            current, values, count, wait_any, first_signaled);
+         if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+            MemoryBarrier();
+            return 0;
+         }
+         errno = EIO;
+         return -1;
+      }
+      uint32_t slice = 250u;
+      if (timeout_ms != AGX_D3DKMT_INFINITE) {
+         ULONGLONG elapsed = GetTickCount64() - start_ms;
+         if (elapsed >= timeout_ms) {
+            enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+               current, values, count, wait_any, first_signaled);
+            if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+               MemoryBarrier();
+               return 0;
+            }
+            errno = ETIME;
+            return -1;
+         }
+         uint32_t rem = (uint32_t)(timeout_ms - elapsed);
+         if (rem < slice)
+            slice = rem;
+      }
+      if (agx_d3dkmt_poll_cpu_fences(current, values, count, wait_any,
+                                     slice, first_signaled) == 0)
+         return 0;
+      if (errno != ETIME)
+         return -1;
+      /* Marks the device lost; the next turn returns. */
+      (void)agx_d3dkmt_bridge_adapter_gone(ws);
+   }
+}
+
+int
+agx_d3dkmt_wait_bridge_fences(struct agx_d3dkmt_winsys *ws,
+                              const agx_kmt_handle *kmt,
+                              const volatile uint64_t *const *current,
+                              const uint64_t *values, uint32_t count,
+                              bool wait_any, uint32_t timeout_ms,
+                              uint32_t *first_signaled)
+{
+   ULONGLONG start_ms = (timeout_ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
+   int slot = -1;
+   HANDLE ev = NULL;
+   simple_mtx_lock(&ws->lock);
+   bool lost = __atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE);
+   if (!lost) {
+      for (uint32_t i = 0; i < AGX_D3DKMT_WAIT_EVENT_POOL; i++) {
+         if (ws->wait_events[i].in_use)
+            continue;
+         if (ws->wait_events[i].timed_out) {
+            if (ws->wait_events[i].ev == NULL ||
+                WaitForSingleObject(ws->wait_events[i].ev, 0) != WAIT_OBJECT_0)
+               continue;
+            ws->wait_events[i].timed_out = false;
+         }
+         if (ws->wait_events[i].ev == NULL) {
+            ws->wait_events[i].ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (ws->wait_events[i].ev == NULL)
+               break;
+         }
+         ResetEvent(ws->wait_events[i].ev);
+         ws->wait_events[i].in_use = true;
+         slot = (int)i;
+         ev = ws->wait_events[i].ev;
+         break;
+      }
+   }
+   simple_mtx_unlock(&ws->lock);
+
+   if (!lost && !agx_bridge_vma_winsys_healthy(ws)) {
+      agx_d3dkmt_mark_device_lost(ws, NULL);
+      lost = true;
+   }
+   if (lost) {
+      if (slot >= 0) {
+         simple_mtx_lock(&ws->lock);
+         ws->wait_events[slot].in_use = false;
+         ws->wait_events[slot].timed_out = false;
+         simple_mtx_unlock(&ws->lock);
+      }
+      enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+         current, values, count, wait_any, first_signaled);
+      if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+         MemoryBarrier();
+         return 0;
+      }
+      errno = EIO;
+      return -1;
+   }
+
+   if (slot < 0)
+      return agx_d3dkmt_poll_bridge_fences(ws, current, values, count,
+                                           wait_any, timeout_ms,
+                                           first_signaled);
+
+   struct agx_kmt_waitsyncfromcpu wait = {
+      .hDevice = ws->device,
+      .ObjectCount = count,
+      .ObjectHandleArray = kmt,
+      .FenceValueArray = values,
+      .hAsyncEvent = ev,
+      .Flags = wait_any ? AGX_KMT_WAITCPU_WAITANY : 0,
+   };
+
+   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromCpu(&wait);
+   if (!AGX_KMT_SUCCESS(st)) {
+      simple_mtx_lock(&ws->lock);
+      ws->wait_events[slot].in_use = false;
+      ws->wait_events[slot].timed_out = false;
+      simple_mtx_unlock(&ws->lock);
+      if ((uint32_t)st == 0xC00000BBu || (uint32_t)st == 0xC000000Du)
+         return agx_d3dkmt_poll_bridge_fences(ws, current, values, count,
+                                              wait_any, timeout_ms,
+                                              first_signaled);
+      return agx_d3dkmt_fail(st);
+   }
+
+   for (;;) {
+      DWORD slice = 250u;
+      if (timeout_ms != AGX_D3DKMT_INFINITE) {
+         ULONGLONG elapsed = GetTickCount64() - start_ms;
+         if (elapsed >= timeout_ms) {
+            simple_mtx_lock(&ws->lock);
+            ws->wait_events[slot].in_use = false;
+            ws->wait_events[slot].timed_out = true;
+            simple_mtx_unlock(&ws->lock);
+
+            enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+               current, values, count, wait_any, first_signaled);
+            if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+               MemoryBarrier();
+               return 0;
+            }
+            errno = ETIME;
+            return -1;
+         }
+         DWORD rem = (DWORD)(timeout_ms - elapsed);
+         if (rem < slice)
+            slice = rem;
+      }
+
+      DWORD wr = WaitForSingleObject(ev, slice);
+      if (wr == WAIT_OBJECT_0) {
+         simple_mtx_lock(&ws->lock);
+         ws->wait_events[slot].in_use = false;
+         ws->wait_events[slot].timed_out = false;
+         simple_mtx_unlock(&ws->lock);
+
+         MemoryBarrier();
+         enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+            current, values, count, wait_any, first_signaled);
+         if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED)
+            return 0;
+         errno = EIO;
+         return -1;
+      }
+
+      lost = __atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE);
+      if (!lost && !agx_bridge_vma_winsys_healthy(ws)) {
+         agx_d3dkmt_mark_device_lost(ws, NULL);
+         lost = true;
+      }
+      if (wr == WAIT_TIMEOUT && !lost &&
+          agx_d3dkmt_cpu_wait_probe(current, values, count, wait_any, NULL) ==
+             AGX_D3DKMT_CPU_WAIT_PENDING &&
+          !agx_d3dkmt_bridge_adapter_gone(ws))
+         continue;
+
+      /* Aborting early before WAIT_OBJECT_0: pin this slot until dxgkrnl
+       * signals the event (or winsys teardown closes it). */
+      simple_mtx_lock(&ws->lock);
+      ws->wait_events[slot].in_use = false;
+      ws->wait_events[slot].timed_out = true;
+      simple_mtx_unlock(&ws->lock);
+
+      enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+         current, values, count, wait_any, first_signaled);
+      if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+         MemoryBarrier();
+         return 0;
+      }
+      errno = EIO;
+      return -1;
+   }
+}
+
 int
 agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
                       const volatile uint64_t *fence_cpu, uint64_t value,
@@ -803,6 +1044,10 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
       return agx_d3dkmt_wait_cpu_event(ws, handles, current, values, 1, true,
                                        (uint32_t)(timeout_ms - elapsed), NULL);
    }
+
+   if (agxw_bridge_is_sentinel(ws->device))
+      return agx_d3dkmt_wait_bridge_fences(ws, handles, current, values,
+                                           1, true, AGX_D3DKMT_INFINITE, NULL);
 
    if (__atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE)) {
       errno = EIO;
