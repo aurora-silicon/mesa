@@ -139,7 +139,7 @@ static bool
 do_futex_fence_wait(struct util_queue_fence *fence,
                     bool timeout, int64_t abs_timeout)
 {
-   uint32_t v = p_atomic_read_relaxed(&fence->val);
+   uint32_t v = p_atomic_read(&fence->val);
    struct timespec ts;
    ts.tv_sec = abs_timeout / (1000*1000*1000);
    ts.tv_nsec = abs_timeout % (1000*1000*1000);
@@ -157,7 +157,7 @@ do_futex_fence_wait(struct util_queue_fence *fence,
             return false;
       }
 
-      v = p_atomic_read_relaxed(&fence->val);
+      v = p_atomic_read(&fence->val);
    }
 
    return true;
@@ -724,7 +724,7 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
 {
    bool removed = false;
 
-   if (util_queue_fence_is_signalled(fence))
+   if (util_queue_fence_is_signalled_acquire(fence))
       return;
 
    mtx_lock(&queue->lock);
@@ -742,10 +742,15 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
    }
    mtx_unlock(&queue->lock);
 
-   if (removed)
+   if (removed) {
       util_queue_fence_signal(fence);
-   else
-      util_queue_fence_wait(fence);
+   } else {
+      /* The fast wait/status probe is not an acquire on every backend, and a
+       * caller may release the job's output immediately after this returns. */
+      do {
+         _util_queue_fence_wait(fence);
+      } while (!util_queue_fence_is_signalled_acquire(fence));
+   }
 }
 
 /**
@@ -793,7 +798,8 @@ util_queue_finish(struct util_queue *queue)
    mtx_unlock(&queue->lock);
 
    for (unsigned i = 0; i < num_fences; ++i) {
-      util_queue_fence_wait(&fences[i]);
+      while (!util_queue_fence_is_signalled_acquire(&fences[i]))
+         _util_queue_fence_wait(&fences[i]);
       util_queue_fence_destroy(&fences[i]);
    }
    simple_mtx_unlock(&queue->finish_lock);
