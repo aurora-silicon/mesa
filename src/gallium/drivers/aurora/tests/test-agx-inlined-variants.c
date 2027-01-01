@@ -4,15 +4,16 @@
 
 /* A fragment shader that selects its path with uniforms gets variants with the
  * values compiled in (agx_fs_inline_uniforms). They compile on a queue of their
- * own. Verify that
- *  - a draw does not wait for one: with every thread of the queue blocked it
- *    uses the variant compiled ahead, and the next draw with unchanged state
- *    after the compile uses the new one,
- *  - each set of values is queued once, and no more than the cap are queued,
- *  - a variant that cannot be compiled leaves the draws to the other one,
+ * own, for which draws wait only briefly. Verify that
+ *  - the first draw with a set of values decides which program draws with them,
+ *    for every later draw, every context and every shader with this source,
+ *  - a draw does not wait longer than the screen allows,
+ *  - a variant that was late is there from the first draw of the next start,
+ *  - each set takes one place, also if several contexts draw with it at once,
+ *    and no more sets get a variant than there are places,
+ *  - a variant that cannot be compiled leaves the draws to the other program,
  *  - deleting the shader drops what has not started,
- *  - contexts that share the shader share the variants,
- *  - with a synchronous debug callback the first draw still compiles. */
+ *  - with a synchronous debug callback the first draw compiles. */
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -25,8 +26,10 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/disk_cache.h"
 #include "util/driconf.h"
 #include "util/hash_table.h"
+#include "util/os_time.h"
 #include "util/u_inlines.h"
 #include "util/u_queue.h"
 #include "util/xmlconfig.h"
@@ -265,243 +268,10 @@ debug_message(UNUSED void *data, UNUSED unsigned *id,
 {
 }
 
-struct racer {
-   struct draw_state s;
-   struct agx_uncompiled_shader *so;
-   pthread_barrier_t *barrier;
-};
-
-static void *
-race(void *data)
+/* The screen takes the file. */
+static struct pipe_screen *
+create_screen(void)
 {
-   struct racer *r = data;
-   r->s.pctx->bind_fs_state(r->s.pctx, r->so);
-   for (uint32_t i = 0; i < 3; ++i) {
-      set_mode(r->s.pctx, i);
-      pthread_barrier_wait(r->barrier);
-      draw(r->s.pctx, r->so);
-   }
-   r->s.pctx->bind_fs_state(r->s.pctx, NULL);
-   return NULL;
-}
-
-static void
-check_race(struct pipe_screen *screen, const struct util_debug_callback *cb)
-{
-   struct racer r[4];
-   pthread_t threads[ARRAY_SIZE(r)];
-   pthread_barrier_t barrier;
-   pthread_barrier_init(&barrier, NULL, ARRAY_SIZE(r));
-   for (unsigned i = 0; i < ARRAY_SIZE(r); ++i) {
-      r[i] = (struct racer){.s = create_state(screen), .barrier = &barrier};
-      r[i].s.pctx->set_debug_callback(r[i].s.pctx, cb);
-   }
-
-   for (unsigned round = 0; round < 8; ++round) {
-      struct agx_uncompiled_shader *so = create_fs(r[0].s.pctx);
-      for (unsigned i = 0; i < ARRAY_SIZE(r); ++i) {
-         r[i].so = so;
-         CHECK(!pthread_create(&threads[i], NULL, race, &r[i]));
-      }
-      for (unsigned i = 0; i < ARRAY_SIZE(r); ++i)
-         pthread_join(threads[i], NULL);
-      CHECK(so->nr_inlined == 3);
-      r[0].s.pctx->delete_fs_state(r[0].s.pctx, so);
-   }
-
-   for (unsigned i = 0; i < ARRAY_SIZE(r); ++i) {
-      r[i].s.pctx->set_debug_callback(r[i].s.pctx, NULL);
-      destroy_state(&r[i].s);
-   }
-   pthread_barrier_destroy(&barrier);
-}
-
-/* A debug callback that blocks the compile which reports to it. */
-static struct {
-   struct util_queue_fence reached, go;
-} hold;
-
-static void
-hold_message(UNUSED void *data, UNUSED unsigned *id,
-             UNUSED enum util_debug_type type, UNUSED const char *fmt,
-             UNUSED va_list args)
-{
-   if (!util_queue_fence_is_signalled(&hold.reached))
-      util_queue_fence_signal(&hold.reached);
-   util_queue_fence_wait(&hold.go);
-}
-
-static void *
-draw_thread(void *data)
-{
-   struct racer *r = data;
-   CHECK(uses(draw(r->s.pctx, r->so), 1));
-   return NULL;
-}
-
-/* A context whose own draw compiles a variant takes the place first. Another
- * one that drew meanwhile, and changes no state, must still get the variant. */
-static void
-check_debug_first(struct pipe_screen *screen)
-{
-   /* M6 sends no message from this compile, so nothing can hold it. */
-   if (agx_chip_is_agx3d(agx_screen(screen)->dev.chip))
-      return;
-
-   struct racer debug = {.s = create_state(screen)};
-   struct draw_state s = create_state(screen);
-   const struct util_debug_callback cb = {.debug_message = hold_message};
-
-   debug.so = create_fs(s.pctx);
-   s.pctx->bind_fs_state(s.pctx, debug.so);
-   set_mode(s.pctx, 2);
-   draw(s.pctx, debug.so);
-   util_queue_finish(&agx_screen(screen)->inlined_variant_queue);
-
-   /* One draw first, so that only the variant is left to compile. */
-   util_queue_fence_init(&hold.reached);
-   util_queue_fence_init(&hold.go);
-   debug.s.pctx->bind_fs_state(debug.s.pctx, debug.so);
-   debug.s.pctx->set_debug_callback(debug.s.pctx, &cb);
-   set_mode(debug.s.pctx, 2);
-   CHECK(uses(draw(debug.s.pctx, debug.so), 2));
-   util_queue_fence_reset(&hold.reached);
-   util_queue_fence_reset(&hold.go);
-   set_mode(debug.s.pctx, 1);
-
-   pthread_t thread;
-   CHECK(!pthread_create(&thread, NULL, draw_thread, &debug));
-   util_queue_fence_wait(&hold.reached);
-   CHECK(debug.so->nr_inlined == 2);
-   set_mode(s.pctx, 1);
-   CHECK(!draw(s.pctx, debug.so)->inline_uniforms);
-   util_queue_fence_signal(&hold.go);
-   pthread_join(thread, NULL);
-   CHECK(debug.so->nr_inlined == 2);
-   CHECK(uses(draw(s.pctx, debug.so), 1));
-
-   debug.s.pctx->set_debug_callback(debug.s.pctx, NULL);
-   debug.s.pctx->bind_fs_state(debug.s.pctx, NULL);
-   s.pctx->bind_fs_state(s.pctx, NULL);
-   s.pctx->delete_fs_state(s.pctx, debug.so);
-   util_queue_fence_destroy(&hold.reached);
-   util_queue_fence_destroy(&hold.go);
-   destroy_state(&s);
-   destroy_state(&debug.s);
-}
-
-static void
-check(struct pipe_screen *screen)
-{
-   struct util_queue *queue = &agx_screen(screen)->inlined_variant_queue;
-   CHECK(util_queue_is_initialized(queue));
-   struct draw_state s = create_state(screen), s2 = create_state(screen);
-   struct pipe_context *pctx = s.pctx;
-
-   /* A draw uses the variant compiled ahead and does not wait. */
-   struct agx_uncompiled_shader *so = create_fs(pctx);
-   pctx->bind_fs_state(pctx, so);
-   close_gate(queue);
-   set_mode(pctx, 1);
-   CHECK(!draw(pctx, so)->inline_uniforms);
-   CHECK(so->nr_inlined == 1);
-
-   /* The same values again, here and in another context, queue nothing. */
-   set_mode(pctx, 1);
-   CHECK(!draw(pctx, so)->inline_uniforms);
-   s2.pctx->bind_fs_state(s2.pctx, so);
-   set_mode(s2.pctx, 1);
-   CHECK(!draw(s2.pctx, so)->inline_uniforms);
-   CHECK(so->nr_inlined == 1);
-
-   /* Once it is done, a draw that changes no state takes it. */
-   open_gate();
-   util_queue_finish(queue);
-   CHECK(uses(draw(pctx, so), 1));
-   CHECK(uses(draw(s2.pctx, so), 1));
-   CHECK(uses(draw(pctx, so), 1));
-
-   /* Values past the cap queue nothing, those before it keep their variant. */
-   for (uint32_t i = 1; i <= AGX_MAX_INLINED_VARIANTS + 3; ++i) {
-      set_mode(pctx, i);
-      draw(pctx, so);
-   }
-   CHECK(so->nr_inlined == AGX_MAX_INLINED_VARIANTS);
-   util_queue_finish(queue);
-   for (uint32_t i = 1; i <= AGX_MAX_INLINED_VARIANTS + 3; ++i) {
-      set_mode(pctx, i);
-      const struct asahi_fs_shader_key *key = draw(pctx, so);
-      CHECK(i <= AGX_MAX_INLINED_VARIANTS ? uses(key, i)
-                                          : !key->inline_uniforms);
-   }
-
-   /* A variant that could not be compiled does not cost the draw. */
-   set_mode(pctx, 2);
-   CHECK(uses(draw(pctx, so), 2));
-   struct agx_compiled_shader *refused = agx_context(pctx)->fs;
-   refused->failed = true;
-   set_mode(pctx, 2);
-   CHECK(!draw(pctx, so)->inline_uniforms);
-   refused->failed = false;
-
-   s2.pctx->bind_fs_state(s2.pctx, NULL);
-   pctx->bind_fs_state(pctx, NULL);
-   pctx->delete_fs_state(pctx, so);
-
-   /* Deleting a shader drops its queued compiles: with the gate closed this
-    * would hang if it waited for them. */
-   so = create_fs(pctx);
-   pctx->bind_fs_state(pctx, so);
-   close_gate(queue);
-   for (uint32_t i = 0; i < 3; ++i) {
-      set_mode(pctx, i);
-      CHECK(!draw(pctx, so)->inline_uniforms);
-   }
-   CHECK(so->nr_inlined == 3);
-   pctx->bind_fs_state(pctx, NULL);
-   pctx->delete_fs_state(pctx, so);
-   open_gate();
-
-   /* And one that is deleted while they run waits for them. */
-   for (unsigned i = 0; i < 20; ++i) {
-      so = create_fs(pctx);
-      pctx->bind_fs_state(pctx, so);
-      for (uint32_t j = 0; j < 3; ++j) {
-         set_mode(pctx, j);
-         draw(pctx, so);
-      }
-      pctx->bind_fs_state(pctx, NULL);
-      pctx->delete_fs_state(pctx, so);
-   }
-
-   /* Debug messages arrive during the call that causes them. */
-   const struct util_debug_callback cb = {.debug_message = debug_message};
-   pctx->set_debug_callback(pctx, &cb);
-   so = create_fs(pctx);
-   pctx->bind_fs_state(pctx, so);
-   set_mode(pctx, 1);
-   CHECK(uses(draw(pctx, so), 1));
-   CHECK(so->nr_inlined == 1);
-   pctx->bind_fs_state(pctx, NULL);
-   pctx->delete_fs_state(pctx, so);
-   pctx->set_debug_callback(pctx, NULL);
-
-   /* Contexts that compile the same set at once take one place, whether their
-    * draws compile or the queue does. */
-   check_race(screen, &cb);
-   check_race(screen, NULL);
-   check_debug_first(screen);
-
-   destroy_state(&s2);
-   destroy_state(&s);
-}
-
-int
-main(void)
-{
-   /* Every variant has to be compiled, not read from an earlier run. */
-   setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
-
    const int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
    CHECK(fd >= 0);
 
@@ -515,11 +285,366 @@ main(void)
       .options_info = &info,
    };
    struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
-   CHECK(screen);
-   check(screen);
-   screen->destroy(screen);
    driDestroyOptionInfo(&info);
-   close(fd);
+   CHECK(screen);
+   return screen;
+}
+
+static struct agx_uncompiled_shader *
+bind_new_fs(struct pipe_context *pctx)
+{
+   struct agx_uncompiled_shader *so = create_fs(pctx);
+   pctx->bind_fs_state(pctx, so);
+   return so;
+}
+
+static void
+delete_fs(struct pipe_context *pctx, struct agx_uncompiled_shader *so)
+{
+   pctx->bind_fs_state(pctx, NULL);
+   pctx->delete_fs_state(pctx, so);
+}
+
+static void
+set_wait(struct pipe_screen *screen, int64_t ns)
+{
+   struct agx_screen *s = agx_screen(screen);
+   simple_mtx_lock(&s->inlined_choices_lock);
+   s->inlined_wait_left = ns;
+   simple_mtx_unlock(&s->inlined_choices_lock);
+}
+
+/* Forget all decisions, as a new start does. No shader may be alive. */
+static void
+forget(struct pipe_screen *screen)
+{
+   agx_destroy_inlined_choices(agx_screen(screen));
+   agx_init_inlined_choices(agx_screen(screen));
+}
+
+/* A variant that is not there at the first draw stays away. */
+static void
+check_late(struct pipe_screen *screen)
+{
+   struct util_queue *queue = &agx_screen(screen)->inlined_variant_queue;
+   struct draw_state s = create_state(screen), s2 = create_state(screen);
+   struct pipe_context *pctx = s.pctx;
+   struct agx_uncompiled_shader *so = bind_new_fs(pctx);
+
+   /* With every thread of the queue blocked, the draw gives up in time. */
+   close_gate(queue);
+   set_wait(screen, 20 * 1000 * 1000);
+   const int64_t start = os_time_get_nano();
+   set_mode(pctx, 1);
+   CHECK(!draw(pctx, so)->inline_uniforms);
+   CHECK(os_time_get_nano() - start >= 20 * 1000 * 1000);
+   CHECK(agx_screen(screen)->inlined_wait_left == 0);
+   CHECK(so->nr_inlined_jobs == 1 && so->inlined_choices->nr == 1);
+   open_gate();
+   util_queue_finish(queue);
+   CHECK(_mesa_hash_table_num_entries(so->variants) >= 2);
+
+   /* The variant is in the table by now, and the time is there again. */
+   set_wait(screen, INT64_MAX / 2);
+   for (unsigned i = 0; i < 2; ++i) {
+      CHECK(!draw(pctx, so)->inline_uniforms);
+      set_mode(pctx, 1);
+   }
+   s2.pctx->bind_fs_state(s2.pctx, so);
+   set_mode(s2.pctx, 1);
+   CHECK(!draw(s2.pctx, so)->inline_uniforms);
+
+   /* The same source again, here and in another context. */
+   struct agx_uncompiled_shader *again = bind_new_fs(pctx);
+   set_mode(pctx, 1);
+   CHECK(!draw(pctx, again)->inline_uniforms);
+   CHECK(again->inlined_choices == so->inlined_choices);
+   CHECK(so->inlined_choices->nr == 1);
+
+   /* Other values are another set. */
+   set_mode(pctx, 2);
+   CHECK(uses(draw(pctx, again), 2));
+   CHECK(so->inlined_choices->nr == 2);
+   set_wait(screen, 0);
+   set_mode(s2.pctx, 2);
+   CHECK(uses(draw(s2.pctx, so), 2));
+
+   s2.pctx->bind_fs_state(s2.pctx, NULL);
+   delete_fs(pctx, again);
+   pctx->delete_fs_state(pctx, so);
+   destroy_state(&s2);
+   destroy_state(&s);
+   forget(screen);
+}
+
+static void
+check_sets(struct pipe_screen *screen)
+{
+   struct draw_state s = create_state(screen);
+   struct pipe_context *pctx = s.pctx;
+   struct agx_uncompiled_shader *so = bind_new_fs(pctx);
+   set_wait(screen, INT64_MAX / 2);
+
+   /* Sets that find no place never get a variant, also after linking again. */
+   for (unsigned pass = 0; pass < 3; ++pass) {
+      for (uint32_t i = 1; i <= AGX_MAX_INLINED_VARIANTS + 3; ++i) {
+         const uint32_t mode = pass == 2 ? AGX_MAX_INLINED_VARIANTS + 4 - i : i;
+         set_mode(pctx, mode);
+         const struct asahi_fs_shader_key *key = draw(pctx, so);
+         CHECK(mode <= AGX_MAX_INLINED_VARIANTS ? uses(key, mode)
+                                                : !key->inline_uniforms);
+      }
+      if (pass == 1) {
+         delete_fs(pctx, so);
+         so = bind_new_fs(pctx);
+      }
+   }
+   CHECK(so->inlined_choices->nr == AGX_MAX_INLINED_VARIANTS);
+   delete_fs(pctx, so);
+   forget(screen);
+
+   /* A variant that the first draw finds refused is not used then either. */
+   so = bind_new_fs(pctx);
+   set_wait(screen, INT64_MAX / 2);
+   set_mode(pctx, 1);
+   CHECK(uses(draw(pctx, so), 1));
+   struct agx_compiled_shader *refused = agx_context(pctx)->fs;
+   refused->failed = true;
+   so->inlined_choices->nr = 0;
+   set_mode(pctx, 1);
+   CHECK(!draw(pctx, so)->inline_uniforms);
+   CHECK(so->inlined_choices->nr == 1 && !so->inlined_choices->sets[0].inlined);
+   delete_fs(pctx, so);
+   forget(screen);
+
+   /* Debug messages arrive during the call that causes them. */
+   const struct util_debug_callback cb = {.debug_message = debug_message};
+   pctx->set_debug_callback(pctx, &cb);
+   so = bind_new_fs(pctx);
+   set_wait(screen, 0);
+   set_mode(pctx, 1);
+   CHECK(uses(draw(pctx, so), 1));
+   CHECK(so->nr_inlined_jobs == 0 && so->inlined_choices->nr == 1);
+   delete_fs(pctx, so);
+   pctx->set_debug_callback(pctx, NULL);
+   destroy_state(&s);
+   forget(screen);
+}
+
+static void
+check_delete(struct pipe_screen *screen)
+{
+   struct util_queue *queue = &agx_screen(screen)->inlined_variant_queue;
+   struct draw_state s = create_state(screen);
+   struct pipe_context *pctx = s.pctx;
+
+   /* With the gate closed this would hang if it waited for the compiles. */
+   struct agx_uncompiled_shader *so = bind_new_fs(pctx);
+   close_gate(queue);
+   for (uint32_t i = 0; i < 3; ++i) {
+      set_wait(screen, 1);
+      set_mode(pctx, i);
+      CHECK(!draw(pctx, so)->inline_uniforms);
+   }
+   CHECK(so->nr_inlined_jobs == 3);
+   delete_fs(pctx, so);
+   open_gate();
+   forget(screen);
+
+   /* And one that is deleted while they run waits for them. */
+   for (unsigned i = 0; i < 20; ++i) {
+      so = bind_new_fs(pctx);
+      for (uint32_t j = 0; j < 3; ++j) {
+         set_wait(screen, 1);
+         set_mode(pctx, j);
+         draw(pctx, so);
+      }
+      delete_fs(pctx, so);
+      forget(screen);
+   }
+   destroy_state(&s);
+}
+
+struct racer {
+   struct draw_state s;
+   struct agx_uncompiled_shader *so;
+   pthread_barrier_t *barrier;
+   bool inlined[3];
+};
+
+static void *
+race(void *data)
+{
+   struct racer *r = data;
+   r->s.pctx->bind_fs_state(r->s.pctx, r->so);
+   for (uint32_t i = 0; i < ARRAY_SIZE(r->inlined); ++i) {
+      set_mode(r->s.pctx, i);
+      pthread_barrier_wait(r->barrier);
+      r->inlined[i] = draw(r->s.pctx, r->so)->inline_uniforms;
+      set_mode(r->s.pctx, i);
+      CHECK(draw(r->s.pctx, r->so)->inline_uniforms == r->inlined[i]);
+   }
+   r->s.pctx->bind_fs_state(r->s.pctx, NULL);
+   return NULL;
+}
+
+/* Contexts that draw with the same new set at once agree. */
+static void
+check_race(struct pipe_screen *screen)
+{
+   struct racer r[4];
+   pthread_t threads[ARRAY_SIZE(r)];
+   pthread_barrier_t barrier;
+   pthread_barrier_init(&barrier, NULL, ARRAY_SIZE(r));
+   for (unsigned i = 0; i < ARRAY_SIZE(r); ++i)
+      r[i] = (struct racer){.s = create_state(screen), .barrier = &barrier};
+
+   for (unsigned round = 0; round < 24; ++round) {
+      /* Two shaders with one source, each used by two contexts. */
+      for (unsigned i = 0; i < ARRAY_SIZE(r); ++i)
+         r[i].so = i < 2 ? create_fs(r[i].s.pctx) : r[i - 2].so;
+
+      /* No time, hardly any, or plenty */
+      set_wait(screen, round % 3 == 0   ? 0
+                       : round % 3 == 1 ? 300 * 1000
+                                        : INT64_MAX / 2);
+      for (unsigned i = 0; i < ARRAY_SIZE(r); ++i)
+         CHECK(!pthread_create(&threads[i], NULL, race, &r[i]));
+      for (unsigned i = 0; i < ARRAY_SIZE(r); ++i)
+         pthread_join(threads[i], NULL);
+
+      CHECK(r[0].so->inlined_choices->nr == ARRAY_SIZE(r[0].inlined));
+      for (unsigned i = 1; i < ARRAY_SIZE(r); ++i)
+         CHECK(!memcmp(r[i].inlined, r[0].inlined, sizeof(r[0].inlined)));
+
+      for (unsigned i = 0; i < 2; ++i)
+         r[i].s.pctx->delete_fs_state(r[i].s.pctx, r[i].so);
+      forget(screen);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(r); ++i)
+      destroy_state(&r[i].s);
+   pthread_barrier_destroy(&barrier);
+}
+
+struct waiter {
+   struct draw_state s;
+   struct agx_uncompiled_shader *so;
+   pthread_barrier_t *barrier;
+   uint32_t mode;
+   int64_t ns;
+};
+
+static void *
+wait_thread(void *data)
+{
+   struct waiter *w = data;
+   w->s.pctx->bind_fs_state(w->s.pctx, w->so);
+   set_mode(w->s.pctx, w->mode);
+   pthread_barrier_wait(w->barrier);
+   const int64_t start = os_time_get_nano();
+   CHECK(!draw(w->s.pctx, w->so)->inline_uniforms);
+   w->ns = os_time_get_nano() - start;
+   w->s.pctx->bind_fs_state(w->s.pctx, NULL);
+   return NULL;
+}
+
+/* The limit is one for all contexts that wait at once, not one for each. */
+static void
+check_limit(struct pipe_screen *screen)
+{
+   const int64_t limit = 300 * 1000 * 1000;
+   struct waiter w[4];
+   pthread_t threads[ARRAY_SIZE(w)];
+   pthread_barrier_t barrier;
+   pthread_barrier_init(&barrier, NULL, ARRAY_SIZE(w));
+   for (unsigned i = 0; i < ARRAY_SIZE(w); ++i) {
+      w[i] = (struct waiter){
+         .s = create_state(screen), .barrier = &barrier, .mode = i + 1};
+      w[i].so = i ? w[0].so : create_fs(w[0].s.pctx);
+
+      /* Leave nothing else to compile. */
+      w[i].s.pctx->bind_fs_state(w[i].s.pctx, w[i].so);
+      set_wait(screen, INT64_MAX / 2);
+      set_mode(w[i].s.pctx, 9);
+      draw(w[i].s.pctx, w[i].so);
+   }
+
+   close_gate(&agx_screen(screen)->inlined_variant_queue);
+   set_wait(screen, limit);
+   for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
+      CHECK(!pthread_create(&threads[i], NULL, wait_thread, &w[i]));
+   int64_t total = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(w); ++i) {
+      pthread_join(threads[i], NULL);
+      total += w[i].ns;
+   }
+   CHECK(total >= limit && total < 2 * limit);
+   CHECK(agx_screen(screen)->inlined_wait_left == 0);
+   open_gate();
+
+   w[0].s.pctx->delete_fs_state(w[0].s.pctx, w[0].so);
+   for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
+      destroy_state(&w[i].s);
+   pthread_barrier_destroy(&barrier);
+   forget(screen);
+}
+
+/* What was late in one start is there from the first draw of the next. */
+static void
+check_next_start(void)
+{
+   for (unsigned start = 0; start < 2; ++start) {
+      struct pipe_screen *screen = create_screen();
+      struct disk_cache *cache = agx_screen(screen)->disk_cache;
+      if (!cache) {
+         /* M6 has none (agx_disk_cache_init). */
+         CHECK(agx_chip_is_agx3d(agx_screen(screen)->dev.chip));
+         screen->destroy(screen);
+         return;
+      }
+      struct draw_state s = create_state(screen);
+      set_wait(screen, 0);
+      struct util_queue *queue = &agx_screen(screen)->inlined_variant_queue;
+      for (unsigned again = 0; again < 2; ++again) {
+         struct agx_uncompiled_shader *so = bind_new_fs(s.pctx);
+
+         /* Without the gate, the compile could end before the draw looks. */
+         close_gate(queue);
+         set_mode(s.pctx, 1);
+         CHECK(draw(s.pctx, so)->inline_uniforms == (start == 1));
+         CHECK(so->nr_inlined_jobs == (start == 0 && again == 0));
+         open_gate();
+         util_queue_finish(queue);
+         disk_cache_wait_for_idle(cache);
+         delete_fs(s.pctx, so);
+      }
+      destroy_state(&s);
+      screen->destroy(screen);
+   }
+}
+
+int
+main(void)
+{
+   setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+   struct pipe_screen *screen = create_screen();
+   CHECK(util_queue_is_initialized(&agx_screen(screen)->inlined_variant_queue));
+   check_late(screen);
+   check_sets(screen);
+   check_delete(screen);
+   check_race(screen);
+   check_limit(screen);
+   screen->destroy(screen);
+
+   char dir[] = "/tmp/agx-inlined-variants-XXXXXX";
+   CHECK(mkdtemp(dir));
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+   setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
+   check_next_start();
+   char command[sizeof(dir) + 16];
+   snprintf(command, sizeof(command), "rm -rf %s", dir);
+   CHECK(system(command) == 0);
+
    puts("inlined uniform variants passed");
    return 0;
 }

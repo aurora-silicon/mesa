@@ -455,7 +455,12 @@ static_assert(sizeof(struct agx_corner_key) == 16, "no implicit padding");
 /* Most fragment variants with inlined uniforms that one shader gets. */
 #define AGX_MAX_INLINED_VARIANTS 8
 
-struct agx_inlined_variant;
+/* Draws wait for these variants for at most this long in the life of a screen.
+ * A compositor or a small application gets all of its variants in this time. A
+ * page with hundreds of them starts without, not late. */
+#define AGX_INLINED_WAIT_NS (200 * 1000 * 1000ll)
+
+struct agx_inlined_variant_job;
 
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
@@ -570,21 +575,20 @@ struct agx_uncompiled_shader {
 
    /* Protects mutable lazily populated caches on this shared shader CSO
     * (variants, linked_shaders, passthrough_progs, passthrough_tcs,
-    * corner_progs, g17g_mrt_inputs, inlined). Leaf lock:
+    * corner_progs, g17g_mrt_inputs, inlined_jobs). Leaf lock:
     * never held across compilation, disk cache I/O, or BO allocation. */
    simple_mtx_t lock;
 
    struct hash_table *variants;
 
-   /* The fragment variants with inlined uniforms, capped so that uniforms that
-    * change every frame do not compile every frame. Each takes its place once,
-    * before it is compiled, and keeps it. */
-   struct agx_inlined_variant *inlined[AGX_MAX_INLINED_VARIANTS];
-   uint8_t nr_inlined;
+   /* Atomic, fragment only: set at the first draw that needs it. Owned by the
+    * screen. */
+   struct agx_inlined_choices *inlined_choices;
 
-   /* Atomic: how many of them are in the variants table, so that a context which
-    * drew without one notices (agx_update_fs). */
-   uint32_t inlined_done;
+   /* The variants with inlined uniforms that were queued for this shader. Jobs
+    * live as long as the shader that they compile. */
+   struct agx_inlined_variant_job *inlined_jobs[AGX_MAX_INLINED_VARIANTS];
+   uint8_t nr_inlined_jobs;
 
    /* Fast-path cache for compute variants indexed by custom_borders (0/1). */
    struct agx_compiled_shader *cached_cs[2];
@@ -1202,6 +1206,27 @@ struct asahi_fs_shader_key {
 };
 static_assert(sizeof(struct asahi_fs_shader_key) == 56, "no holes");
 
+/* For each set of inlinable uniform values that a fragment shader has drawn
+ * with: whether its draws use the variant with these values compiled in.
+ *
+ * The two programs can round differently, and OpenGL wants the same shader with
+ * the same state to give the same result each time (4.6 core, appendix A, rule
+ * 4), also after it was compiled and linked again. So the first draw with a set
+ * decides for the life of the screen, and the sets are kept by the hash of the
+ * source and not by shader. Sets are only ever added. One that finds no room
+ * never gets a variant, so uniforms that change every frame do not compile
+ * every frame.
+ */
+struct agx_inlined_choices {
+   uint8_t nir_blake3[BLAKE3_KEY_LEN];
+   simple_mtx_t lock;
+   unsigned nr;
+   struct {
+      struct asahi_fs_shader_key key;
+      bool inlined;
+   } sets[AGX_MAX_INLINED_VARIANTS];
+};
+
 struct asahi_cs_shader_key {
    bool custom_borders;
 };
@@ -1345,10 +1370,6 @@ struct agx_context {
    struct slab_child_pool transfer_pool;
    struct slab_child_pool transfer_pool_unsync;
    struct agx_compiled_shader *vs, *fs, *gs, *tcs;
-
-   /* agx_uncompiled_shader::inlined_done of the bound fragment shader
-    * when fs was last chosen. */
-   uint32_t fs_inlined_done;
    struct {
       struct agx_linked_shader *vs, *fs;
 
@@ -1983,9 +2004,19 @@ struct agx_screen {
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
 
-   /* Compiles fragment variants with inlined uniforms. A draw never waits for
-    * it, so it does not share threads with programs that a draw waits for. */
+   /* Compiles fragment variants with inlined uniforms. Draws hardly wait for
+    * it, so it does not share threads with programs that they do wait for. */
    struct util_queue inlined_variant_queue;
+
+   /* Protects the two below. Leaf lock. */
+   simple_mtx_t inlined_choices_lock;
+
+   /* How many nanoseconds draws may still wait for that queue. A draw takes all
+    * of it while it waits, so contexts together never wait longer. */
+   int64_t inlined_wait_left;
+
+   /* Source hash -> agx_inlined_choices */
+   struct hash_table *inlined_choices;
 
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
@@ -2915,6 +2946,8 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
 
 void agx_batch_init_state(struct agx_batch *batch);
 bool agx_update_vs(struct agx_batch *batch, unsigned index_size_B);
+void agx_init_inlined_choices(struct agx_screen *screen);
+void agx_destroy_inlined_choices(struct agx_screen *screen);
 bool agx_update_fs(struct agx_batch *batch);
 void agx_flush_shader_readers(struct agx_context *ctx);
 void agx_batch_record_barriers(struct agx_batch *batch);
