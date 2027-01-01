@@ -5724,6 +5724,8 @@ agx_destroy_screen(struct pipe_screen *pscreen)
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
+   if (util_queue_is_initialized(&screen->inlined_wait_queue))
+      util_queue_destroy(&screen->inlined_wait_queue);
    if (util_queue_is_initialized(&screen->inlined_variant_queue))
       util_queue_destroy(&screen->inlined_variant_queue);
    agx_destroy_inlined_choices(screen);
@@ -5970,6 +5972,10 @@ agx_screen_create(int fd, struct renderonly *ro,
                       UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
                    NULL);
    agx_init_inlined_choices(agx_screen);
+   util_queue_init(&agx_screen->inlined_wait_queue, "agx_iw", 8, 1,
+                   UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                      UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
+                   NULL);
    util_queue_init(&agx_screen->inlined_variant_queue, "agx_in", 64,
                    DIV_ROUND_UP(num_threads, 4),
                    UTIL_QUEUE_INIT_RESIZE_IF_FULL |

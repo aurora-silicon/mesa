@@ -2069,14 +2069,19 @@ struct agx_screen {
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
 
-   /* Compiles fragment variants with inlined uniforms. Draws hardly wait for
-    * it, so it does not share threads with programs that they do wait for. */
+   /* Compile fragment variants with inlined uniforms, apart from the programs
+    * that a draw cannot do without. The first one has normal priority and takes
+    * the variant that a draw waits for: a busy system would otherwise use up
+    * the waiting time before the compile gets a CPU. One thread is enough, as
+    * the draw that waits has taken all of inlined_wait_left. The second one
+    * compiles for the disk cache in the background. */
+   struct util_queue inlined_wait_queue;
    struct util_queue inlined_variant_queue;
 
    /* Protects the two below. Leaf lock. */
    simple_mtx_t inlined_choices_lock;
 
-   /* How many nanoseconds draws may still wait for that queue. A draw takes all
+   /* How many nanoseconds draws may still wait for a variant. A draw takes all
     * of it while it waits, so contexts together never wait longer. */
    int64_t inlined_wait_left;
 

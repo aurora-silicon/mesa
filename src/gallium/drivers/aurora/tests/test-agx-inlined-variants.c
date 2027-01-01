@@ -3,11 +3,13 @@
  */
 
 /* A fragment shader that selects its path with uniforms gets variants with the
- * values compiled in (agx_fs_inline_uniforms). They compile on a queue of their
- * own, for which draws wait only briefly. Verify that
+ * values compiled in (agx_fs_inline_uniforms). They compile on two queues of
+ * their own, and draws wait for one of them, but only briefly. Verify that
  *  - the first draw with a set of values decides which program draws with them,
  *    for every later draw, every context and every shader with this source,
  *  - a draw does not wait longer than the screen allows,
+ *  - what a draw waits for compiles at normal priority, and not behind what
+ *    compiles in the background,
  *  - a variant that was late is there from the first draw of the next start,
  *  - each set takes one place, also if several contexts draw with it at once,
  *    and no more sets get a variant than there are places,
@@ -19,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
@@ -44,47 +47,68 @@
       }                                                                        \
    } while (0)
 
-/* Occupies every thread of the queue until it is opened. */
+/* Occupies every thread of a queue until it is opened. */
 #define MAX_THREADS 64
-static struct {
+struct gate {
    struct util_queue_fence open;
    struct util_queue_fence done[MAX_THREADS];
    uint32_t waiting;
    unsigned threads;
-} gate;
+};
 
 static void
-gate_job(UNUSED void *job, UNUSED void *gdata, UNUSED int thread_index)
+gate_job(void *job, UNUSED void *gdata, UNUSED int thread_index)
 {
-   p_atomic_inc(&gate.waiting);
-   util_queue_fence_wait(&gate.open);
+   struct gate *gate = job;
+   p_atomic_inc(&gate->waiting);
+   util_queue_fence_wait(&gate->open);
 }
 
 static void
-close_gate(struct util_queue *queue)
+close_gate(struct gate *gate, struct util_queue *queue)
 {
-   gate.threads = queue->max_threads;
-   CHECK(gate.threads && gate.threads <= MAX_THREADS);
-   gate.waiting = 0;
-   util_queue_fence_init(&gate.open);
-   util_queue_fence_reset(&gate.open);
-   for (unsigned i = 0; i < gate.threads; ++i) {
-      util_queue_fence_init(&gate.done[i]);
-      util_queue_add_job(queue, &gate, &gate.done[i], gate_job, NULL, 0);
+   gate->threads = queue->max_threads;
+   CHECK(gate->threads && gate->threads <= MAX_THREADS);
+   gate->waiting = 0;
+   util_queue_fence_init(&gate->open);
+   util_queue_fence_reset(&gate->open);
+   for (unsigned i = 0; i < gate->threads; ++i) {
+      util_queue_fence_init(&gate->done[i]);
+      util_queue_add_job(queue, gate, &gate->done[i], gate_job, NULL, 0);
    }
-   while (p_atomic_read(&gate.waiting) != gate.threads)
+   while (p_atomic_read(&gate->waiting) != gate->threads)
       usleep(100);
 }
 
 static void
-open_gate(void)
+open_gate(struct gate *gate)
 {
-   util_queue_fence_signal(&gate.open);
-   for (unsigned i = 0; i < gate.threads; ++i) {
-      util_queue_fence_wait(&gate.done[i]);
-      util_queue_fence_destroy(&gate.done[i]);
+   util_queue_fence_signal(&gate->open);
+   for (unsigned i = 0; i < gate->threads; ++i) {
+      util_queue_fence_wait(&gate->done[i]);
+      util_queue_fence_destroy(&gate->done[i]);
    }
-   util_queue_fence_destroy(&gate.open);
+   util_queue_fence_destroy(&gate->open);
+}
+
+/* One for the variants that draws wait for, one for the others */
+static struct gate wait_gate, variant_gate;
+
+static void
+close_gates(struct pipe_screen *screen)
+{
+   close_gate(&wait_gate, &agx_screen(screen)->inlined_wait_queue);
+   close_gate(&variant_gate, &agx_screen(screen)->inlined_variant_queue);
+}
+
+/* Open both and wait for what was queued behind them. */
+static void
+open_gates(struct pipe_screen *screen)
+{
+   open_gate(&wait_gate);
+   open_gate(&variant_gate);
+   util_queue_finish(&agx_screen(screen)->inlined_wait_queue);
+   util_queue_finish(&agx_screen(screen)->inlined_variant_queue);
 }
 
 static void *
@@ -322,17 +346,59 @@ forget(struct pipe_screen *screen)
    agx_init_inlined_choices(agx_screen(screen));
 }
 
+static void
+nice_job(void *job, UNUSED void *gdata, UNUSED int thread_index)
+{
+   *(int *)job = getpriority(PRIO_PROCESS, 0);
+}
+
+static int
+get_nice(struct util_queue *queue)
+{
+   struct util_queue_fence done;
+   int nice = -100;
+   util_queue_fence_init(&done);
+   util_queue_add_job(queue, &nice, &done, nice_job, NULL, 0);
+   util_queue_fence_wait(&done);
+   util_queue_fence_destroy(&done);
+   return nice;
+}
+
+/* A draw waits for a thread with the priority of its own, whatever compiles in
+ * the background. */
+static void
+check_queues(struct pipe_screen *screen)
+{
+   struct util_queue *wait = &agx_screen(screen)->inlined_wait_queue;
+   struct util_queue *background = &agx_screen(screen)->inlined_variant_queue;
+#ifdef __linux__
+   CHECK(get_nice(wait) == getpriority(PRIO_PROCESS, 0));
+   CHECK(get_nice(background) == 19);
+#endif
+
+   struct draw_state s = create_state(screen);
+   struct agx_uncompiled_shader *so = bind_new_fs(s.pctx);
+   close_gate(&variant_gate, background);
+   set_wait(screen, INT64_MAX / 2);
+   set_mode(s.pctx, 1);
+   CHECK(uses(draw(s.pctx, so), 1));
+   open_gate(&variant_gate);
+
+   delete_fs(s.pctx, so);
+   destroy_state(&s);
+   forget(screen);
+}
+
 /* A variant that is not there at the first draw stays away. */
 static void
 check_late(struct pipe_screen *screen)
 {
-   struct util_queue *queue = &agx_screen(screen)->inlined_variant_queue;
    struct draw_state s = create_state(screen), s2 = create_state(screen);
    struct pipe_context *pctx = s.pctx;
    struct agx_uncompiled_shader *so = bind_new_fs(pctx);
 
-   /* With every thread of the queue blocked, the draw gives up in time. */
-   close_gate(queue);
+   /* With every thread blocked, the draw gives up in time. */
+   close_gates(screen);
    set_wait(screen, 20 * 1000 * 1000);
    const int64_t start = os_time_get_nano();
    set_mode(pctx, 1);
@@ -340,8 +406,7 @@ check_late(struct pipe_screen *screen)
    CHECK(os_time_get_nano() - start >= 20 * 1000 * 1000);
    CHECK(agx_screen(screen)->inlined_wait_left == 0);
    CHECK(so->nr_inlined_jobs == 1 && so->inlined_choices->nr == 1);
-   open_gate();
-   util_queue_finish(queue);
+   open_gates(screen);
    CHECK(_mesa_hash_table_num_entries(so->variants) >= 2);
 
    /* The variant is in the table by now, and the time is there again. */
@@ -434,13 +499,12 @@ check_sets(struct pipe_screen *screen)
 static void
 check_delete(struct pipe_screen *screen)
 {
-   struct util_queue *queue = &agx_screen(screen)->inlined_variant_queue;
    struct draw_state s = create_state(screen);
    struct pipe_context *pctx = s.pctx;
 
-   /* With the gate closed this would hang if it waited for the compiles. */
+   /* With the gates closed this would hang if it waited for the compiles. */
    struct agx_uncompiled_shader *so = bind_new_fs(pctx);
-   close_gate(queue);
+   close_gates(screen);
    for (uint32_t i = 0; i < 3; ++i) {
       set_wait(screen, 1);
       set_mode(pctx, i);
@@ -448,7 +512,7 @@ check_delete(struct pipe_screen *screen)
    }
    CHECK(so->nr_inlined_jobs == 3);
    delete_fs(pctx, so);
-   open_gate();
+   open_gates(screen);
    forget(screen);
 
    /* And one that is deleted while they run waits for them. */
@@ -569,7 +633,7 @@ check_limit(struct pipe_screen *screen)
       draw(w[i].s.pctx, w[i].so);
    }
 
-   close_gate(&agx_screen(screen)->inlined_variant_queue);
+   close_gates(screen);
    set_wait(screen, limit);
    for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
       CHECK(!pthread_create(&threads[i], NULL, wait_thread, &w[i]));
@@ -580,7 +644,7 @@ check_limit(struct pipe_screen *screen)
    }
    CHECK(total >= limit && total < 2 * limit);
    CHECK(agx_screen(screen)->inlined_wait_left == 0);
-   open_gate();
+   open_gates(screen);
 
    w[0].s.pctx->delete_fs_state(w[0].s.pctx, w[0].so);
    for (unsigned i = 0; i < ARRAY_SIZE(w); ++i)
@@ -604,20 +668,36 @@ check_next_start(void)
       }
       struct draw_state s = create_state(screen);
       set_wait(screen, 0);
-      struct util_queue *queue = &agx_screen(screen)->inlined_variant_queue;
       for (unsigned again = 0; again < 2; ++again) {
          struct agx_uncompiled_shader *so = bind_new_fs(s.pctx);
 
          /* Without the gate, the compile could end before the draw looks. */
-         close_gate(queue);
+         close_gates(screen);
          set_mode(s.pctx, 1);
          CHECK(draw(s.pctx, so)->inline_uniforms == (start == 1));
          CHECK(so->nr_inlined_jobs == (start == 0 && again == 0));
-         open_gate();
-         util_queue_finish(queue);
+         open_gates(screen);
          disk_cache_wait_for_idle(cache);
          delete_fs(s.pctx, so);
       }
+
+      /* A draw without time left leaves the thread to those that have some. */
+      struct agx_uncompiled_shader *so = bind_new_fs(s.pctx);
+      close_gate(&wait_gate, &agx_screen(screen)->inlined_wait_queue);
+      set_mode(s.pctx, 2 + start);
+      CHECK(!draw(s.pctx, so)->inline_uniforms);
+      CHECK(so->nr_inlined_jobs == 1);
+      util_queue_finish(&agx_screen(screen)->inlined_variant_queue);
+      CHECK(_mesa_hash_table_num_entries(so->variants) >= 2);
+      open_gate(&wait_gate);
+
+      /* This would hang if it waited for the compile. */
+      close_gates(screen);
+      set_mode(s.pctx, 4);
+      CHECK(!draw(s.pctx, so)->inline_uniforms);
+      CHECK(so->nr_inlined_jobs == 2);
+      delete_fs(s.pctx, so);
+      open_gates(screen);
       destroy_state(&s);
       screen->destroy(screen);
    }
@@ -628,7 +708,9 @@ main(void)
 {
    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
    struct pipe_screen *screen = create_screen();
+   CHECK(util_queue_is_initialized(&agx_screen(screen)->inlined_wait_queue));
    CHECK(util_queue_is_initialized(&agx_screen(screen)->inlined_variant_queue));
+   check_queues(screen);
    check_late(screen);
    check_sets(screen);
    check_delete(screen);

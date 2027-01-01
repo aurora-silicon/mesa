@@ -8131,10 +8131,11 @@ agx_fs_launch_shader(const struct agx_context *ctx)
    return ctx->fs;
 }
 
-/* A fragment variant with inlined uniforms on its way through
- * agx_screen::inlined_variant_queue. */
+/* A fragment variant with inlined uniforms on its way through one of the two
+ * queues of the screen. */
 struct agx_inlined_variant_job {
    struct agx_screen *screen;
+   struct util_queue *queue;
    struct agx_uncompiled_shader *so;
    struct asahi_fs_shader_key key;
    struct util_queue_fence done;
@@ -8273,6 +8274,9 @@ agx_queue_inlined_variant(struct agx_screen *screen,
    }
 
    job->screen = screen;
+   job->queue = wait > 0 && util_queue_is_initialized(&screen->inlined_wait_queue)
+                   ? &screen->inlined_wait_queue
+                   : &screen->inlined_variant_queue;
    job->so = so;
    job->key = *key;
    util_queue_fence_init(&job->done);
@@ -8293,7 +8297,7 @@ agx_queue_inlined_variant(struct agx_screen *screen,
       return;
    }
 
-   util_queue_add_job(&screen->inlined_variant_queue, job, &job->done,
+   util_queue_add_job(job->queue, job, &job->done,
                       agx_compile_inlined_variant, NULL, 0);
 
    if (wait > 0) {
@@ -9003,7 +9007,7 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
 
    for (unsigned i = 0; i < so->nr_inlined_jobs; ++i) {
       struct agx_inlined_variant_job *job = so->inlined_jobs[i];
-      util_queue_drop_job(&job->screen->inlined_variant_queue, &job->done);
+      util_queue_drop_job(job->queue, &job->done);
       util_queue_fence_destroy(&job->done);
       FREE(job);
    }
