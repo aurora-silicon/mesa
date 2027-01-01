@@ -1567,8 +1567,13 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
    };
    VkImageCreateInfo blit_create = info->create;
    blit_create.pNext = &blit_wsi;
+   /* The internal WSI blit destination is bound to its own dedicated
+    * allocation and never exposed to the application, so strip ALIAS_BIT
+    * (from wsi_configure_image) to avoid triggering conservative write-set
+    * fallbacks in drivers that treat aliased transfer targets as ambiguous. */
    blit_create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                          VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+                          VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+                          VK_IMAGE_CREATE_ALIAS_BIT);
    blit_create.tiling =
       linear_shared ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
    blit_create.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -1680,7 +1685,8 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
 
    create.pNext = &blit_usage2;
    create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+                     VK_IMAGE_CREATE_ALIAS_BIT);
    create.usage = (create.usage & ~VK_IMAGE_USAGE_STORAGE_BIT) |
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    if (chain->base.blit.queue) {
@@ -1758,6 +1764,10 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
 
    info->create_mem = chain->wsi->win32.use_d3d11_dxgi ?
       wsi_create_d3d11_image_mem : wsi_create_dxgi_image_mem;
+
+   /* Keep ALIAS_BIT from wsi_configure_image: applications can create
+    * another image backed by swapchain memory even without split-instance
+    * bind regions. Only the private blit destinations may clear it. */
 
    if (d3d11_direct) {
       const bool linear_shared = wsi_win32_d3d11_is_linear_shared();
