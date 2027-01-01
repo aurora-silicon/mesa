@@ -4,7 +4,8 @@ set -euo pipefail
 # Targeted fast first-check for aurora-wip pull requests.
 # Uses the same Meson configuration and ccache namespace as .github/ci/mesa-arm64.sh
 # so warm cache hits stay high, compiles only the test targets covering the
-# changed files, and runs them with --failfast. Full asahi.yml stays the merge gate.
+# changed files via ninja, and runs them with --maxfail 1. Full asahi.yml stays
+# the full merge gate.
 
 plan_only=0
 if [[ "${1:-}" == "--plan-only" ]]; then
@@ -16,16 +17,18 @@ files_list="${1:?usage: mesa-fast-check.sh [--plan-only] <changed-files.txt> [bu
 build_dir="${2:-build}"
 
 if [[ ! -s "$files_list" ]]; then
-  echo "fast-check: empty changed-files list, skipping"
+  echo "fast-check: not evaluated (empty changed-files list)"
   exit 0
 fi
 
 if [[ "$plan_only" -eq 0 ]]; then
-  export CC="ccache clang" CXX="ccache clang++"
+  export CC="${CC:-ccache clang}" CXX="${CXX:-ccache clang++}"
   export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$PWD}"
   export CCACHE_COMPILERCHECK=content
   export CCACHE_NAMESPACE=mesa-asahi
-  ccache --zero-stats
+  if command -v ccache >/dev/null 2>&1; then
+    ccache --zero-stats
+  fi
 
   if [[ ! -f "$build_dir/build.ninja" ]]; then
     meson setup "$build_dir" \
@@ -39,7 +42,6 @@ trap 'rm -f "$plan_json"' EXIT
 
 python3 - "$files_list" "$build_dir" "$plan_json" <<'PYTHON'
 import json
-import os
 import re
 import subprocess
 import sys
@@ -77,7 +79,7 @@ def target_rel_sources(t):
                 pass
     return rels
 
-def target_compile_arg(t):
+def target_ninja_output(t):
     fn = t.get("filename", [])
     if fn:
         try:
@@ -116,6 +118,10 @@ for t in tests:
         add_test(t)
 
 # 2. Area-based fast suites.
+gallium_core_changed = any(
+    p.startswith("src/gallium/drivers/aurora/") and not p.startswith("src/gallium/drivers/aurora/tests/")
+    for p in changed
+)
 for t in tests:
     name = t["name"]
     suites = set(t.get("suite", []))
@@ -129,10 +135,6 @@ for t in tests:
     if areas["gallium"] and is_asahi:
         # If only Gallium test files changed, step 1 already selected them directly.
         # Otherwise run fast non-shim Gallium unit tests under src/gallium/drivers/aurora/.
-        gallium_core_changed = any(
-            p.startswith("src/gallium/drivers/aurora/") and not p.startswith("src/gallium/drivers/aurora/tests/")
-            for p in changed
-        )
         is_shim = any("run-shim.py" in str(a) for a in t.get("cmd", []))
         if gallium_core_changed and not is_shim and any(
             any(s.startswith("src/gallium/drivers/aurora/") for s in target_sources_cache.get(dep, ()))
@@ -143,13 +145,19 @@ for t in tests:
         add_test(t)
 
 # 3. If compiler test-*.cpp files changed, extract their gtest suites so we run them first.
+# Match both unprefixed (Suite.*) and prefixed parameterized (*/Suite.*) TEST_P suites.
+# Any non-test-*.cpp change under src/aurora/compiler/ (including shared test headers)
+# still runs the full agx_tests suite.
 gtest_suites = []
-compiler_test_files = [p for p in changed if p.startswith("src/aurora/compiler/test/") and p.endswith(".cpp")]
-compiler_core_changed = any(
-    p.startswith("src/aurora/compiler/") and not p.startswith("src/aurora/compiler/test/")
+compiler_test_cpp = [
+    p for p in changed
+    if p.startswith("src/aurora/compiler/test/") and Path(p).name.startswith("test-") and p.endswith(".cpp")
+]
+compiler_non_test_cpp = any(
+    p.startswith("src/aurora/compiler/") and p not in compiler_test_cpp
     for p in changed
 )
-for p in compiler_test_files:
+for p in compiler_test_cpp:
     fp = Path(p)
     if fp.is_file():
         text = fp.read_text(errors="replace")
@@ -158,7 +166,12 @@ for p in compiler_test_files:
             if suite not in gtest_suites:
                 gtest_suites.append(suite)
 
-# Collect exact ninja build targets for all selected tests.
+filter_patterns = []
+for s in gtest_suites:
+    filter_patterns.append(f"{s}.*")
+    filter_patterns.append(f"*/{s}.*")
+
+# Collect exact ninja output paths for all selected tests.
 compile_targets = []
 compile_seen = set()
 agx_bin = None
@@ -167,7 +180,7 @@ for t in selected_tests:
         agx_bin = t["cmd"][0]
     for dep in t.get("depends", []):
         if dep in target_by_id:
-            arg = target_compile_arg(target_by_id[dep])
+            arg = target_ninja_output(target_by_id[dep])
             if arg not in compile_seen:
                 compile_seen.add(arg)
                 compile_targets.append(arg)
@@ -178,8 +191,8 @@ plan = {
     "compile_targets": compile_targets,
     "tests": [t["name"] for t in selected_tests],
     "agx_bin": agx_bin,
-    "agx_fast_filter": ":".join(f"{s}.*" for s in gtest_suites) if gtest_suites else "",
-    "agx_only_filtered": bool(gtest_suites) and areas["compiler"] and not compiler_core_changed and not areas["nir"],
+    "agx_fast_filter": ":".join(filter_patterns),
+    "agx_only_filtered": bool(gtest_suites) and areas["compiler"] and not compiler_non_test_cpp and not areas["nir"],
 }
 Path(out_json).write_text(json.dumps(plan, indent=2) + "\n")
 PYTHON
@@ -190,39 +203,64 @@ if [[ "$plan_only" -eq 1 ]]; then
 fi
 
 if python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))["skip"] else 1)' "$plan_json"; then
-  echo "fast-check: no mapped tests selected, skipping"
+  echo "fast-check: not evaluated (no mapped tests selected)"
   exit 0
 fi
 
 echo "=== fast-check plan ==="
 cat "$plan_json"
 
-mapfile -t compile_targets < <(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["compile_targets"]))' "$plan_json")
-meson compile -C "$build_dir" "${compile_targets[@]}"
+mapfile -t compile_targets < <(python3 -c '
+import json, sys
+for target in json.load(open(sys.argv[1]))["compile_targets"]:
+    print(target)
+' "$plan_json")
+
+if [[ "${#compile_targets[@]}" -gt 0 ]]; then
+  ninja_args=()
+  if [[ -n "${MESA_FAST_CHECK_JOBS:-}" ]]; then
+    ninja_args+=(-j "$MESA_FAST_CHECK_JOBS")
+  fi
+  ninja -C "$build_dir" "${ninja_args[@]}" "${compile_targets[@]}"
+fi
 
 agx_bin="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("agx_bin") or "")' "$plan_json")"
 agx_filter="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("agx_fast_filter") or "")' "$plan_json")"
 agx_only_filtered="$(python3 -c 'import json, sys; print("1" if json.load(open(sys.argv[1])).get("agx_only_filtered") else "0")' "$plan_json")"
 
+ran_filtered_agx=0
 if [[ -n "$agx_bin" && -n "$agx_filter" ]]; then
-  echo "=== fast-check: targeted agx_tests --gtest_filter=$agx_filter ==="
-  "$agx_bin" --gtest_filter="$agx_filter"
+  matched_cases="$("$agx_bin" --gtest_list_tests --gtest_filter="$agx_filter" | grep -c '^  ' || true)"
+  if [[ "$matched_cases" -gt 0 ]]; then
+    echo "=== fast-check: targeted agx_tests ($matched_cases cases, --gtest_filter=$agx_filter) ==="
+    "$agx_bin" --gtest_filter="$agx_filter"
+    ran_filtered_agx=1
+  else
+    echo "=== fast-check: filter '$agx_filter' matched 0 cases; falling back to full agx_tests ==="
+    agx_only_filtered=0
+  fi
 fi
 
 mapfile -t test_names < <(python3 -c '
 import json, sys
 p = json.load(open(sys.argv[1]))
-skip_full_agx = bool(p.get("agx_only_filtered"))
+skip_full_agx = (sys.argv[2] == "1")
 for name in p["tests"]:
     if skip_full_agx and name == "agx_tests":
         continue
     print(name)
-' "$plan_json")
+' "$plan_json" "$agx_only_filtered")
 
 if [[ "${#test_names[@]}" -gt 0 ]]; then
-  meson test -C "$build_dir" --no-rebuild --failfast \
-    --num-processes "$(nproc)" --timeout-multiplier 3 --print-errorlogs \
+  jobs="${MESA_FAST_CHECK_JOBS:-$(nproc)}"
+  meson test -C "$build_dir" --no-rebuild --maxfail 1 \
+    --num-processes "$jobs" --timeout-multiplier 3 --print-errorlogs \
     "${test_names[@]}"
+elif [[ "$ran_filtered_agx" -eq 0 ]]; then
+  echo "fast-check: error: planned run executed 0 tests" >&2
+  exit 1
 fi
 
-ccache --show-stats
+if command -v ccache >/dev/null 2>&1; then
+  ccache --show-stats
+fi

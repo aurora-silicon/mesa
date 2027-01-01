@@ -1,9 +1,12 @@
 name: asahi-fast
 
-# Advisory fast first-check for pull requests targeting aurora-wip.
+# Targeted fast first-check for pull requests targeting aurora-wip.
 # Compiles and runs only the targeted test subset for the changed driver area
-# with --failfast so broken PRs turn red in a few minutes instead of waiting
+# with --maxfail 1 so broken PRs turn red in a few minutes instead of waiting
 # for the full build-test suite. Full asahi.yml remains the required merge gate.
+# Note: pr-readiness counts every workflow check on a PR unless an owner adds
+# an explicit exception there; every test run here is a strict subset of
+# build-test, and skipped runs explicitly report "not evaluated".
 
 on:
   pull_request:
@@ -59,7 +62,7 @@ jobs:
               ...context.repo, basehead: `${base.sha}...${head.sha}`,
             });
             if (!data.files || data.files.length === 0 || data.files.length >= 300) {
-              core.notice(`fast-check skipped (${data.files ? data.files.length : 0} changed files; full asahi.yml covers it)`);
+              core.notice(`fast-check: not evaluated (${data.files ? data.files.length : 0} changed files; full asahi.yml covers it)`);
               core.setOutput('run', 'false');
               return;
             }
@@ -67,7 +70,7 @@ jobs:
             const mapped = /^src\/(aurora\/(compiler|vulkan|libagx|lib)\/|gallium\/drivers\/aurora\/|compiler\/nir\/)/;
             const matched = paths.filter(p => mapped.test(p));
             if (matched.length === 0) {
-              core.notice('fast-check skipped: no files under mapped Aurora/NIR test areas');
+              core.notice('fast-check: not evaluated (no files under mapped Aurora/NIR test areas; full asahi.yml covers it)');
               core.setOutput('run', 'false');
               return;
             }
