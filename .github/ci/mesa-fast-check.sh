@@ -144,19 +144,14 @@ for t in tests:
     if (areas["vulkan"] or areas["libagx"]) and name in BOREALIS_FAST_SMOKE:
         add_test(t)
 
-# 3. If compiler test-*.cpp files changed, extract their gtest suites so we run them first.
+# 3. If compiler test-*.cpp files changed, extract their gtest suites for a
+# fast-fail pre-pass before running the full agx_tests binary via meson test.
 # Match both unprefixed (Suite.*) and prefixed parameterized (*/Suite.*) TEST_P suites.
-# Any non-test-*.cpp change under src/aurora/compiler/ (including shared test headers)
-# still runs the full agx_tests suite.
 gtest_suites = []
 compiler_test_cpp = [
     p for p in changed
     if p.startswith("src/aurora/compiler/test/") and Path(p).name.startswith("test-") and p.endswith(".cpp")
 ]
-compiler_non_test_cpp = any(
-    p.startswith("src/aurora/compiler/") and p not in compiler_test_cpp
-    for p in changed
-)
 for p in compiler_test_cpp:
     fp = Path(p)
     if fp.is_file():
@@ -192,7 +187,6 @@ plan = {
     "tests": [t["name"] for t in selected_tests],
     "agx_bin": agx_bin,
     "agx_fast_filter": ":".join(filter_patterns),
-    "agx_only_filtered": bool(gtest_suites) and areas["compiler"] and not compiler_non_test_cpp and not areas["nir"],
 }
 Path(out_json).write_text(json.dumps(plan, indent=2) + "\n")
 PYTHON
@@ -226,40 +220,27 @@ fi
 
 agx_bin="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("agx_bin") or "")' "$plan_json")"
 agx_filter="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("agx_fast_filter") or "")' "$plan_json")"
-agx_only_filtered="$(python3 -c 'import json, sys; print("1" if json.load(open(sys.argv[1])).get("agx_only_filtered") else "0")' "$plan_json")"
 
-ran_filtered_agx=0
 if [[ -n "$agx_bin" && -n "$agx_filter" ]]; then
-  matched_cases="$("$agx_bin" --gtest_list_tests --gtest_filter="$agx_filter" | grep -c '^  ' || true)"
-  if [[ "$matched_cases" -gt 0 ]]; then
-    echo "=== fast-check: targeted agx_tests ($matched_cases cases, --gtest_filter=$agx_filter) ==="
-    "$agx_bin" --gtest_filter="$agx_filter"
-    ran_filtered_agx=1
-  else
-    echo "=== fast-check: filter '$agx_filter' matched 0 cases; falling back to full agx_tests ==="
-    agx_only_filtered=0
-  fi
+  echo "=== fast-check: quick pre-pass agx_tests --gtest_filter=$agx_filter ==="
+  "$agx_bin" --gtest_filter="$agx_filter"
 fi
 
 mapfile -t test_names < <(python3 -c '
 import json, sys
-p = json.load(open(sys.argv[1]))
-skip_full_agx = (sys.argv[2] == "1")
-for name in p["tests"]:
-    if skip_full_agx and name == "agx_tests":
-        continue
+for name in json.load(open(sys.argv[1]))["tests"]:
     print(name)
-' "$plan_json" "$agx_only_filtered")
+' "$plan_json")
 
-if [[ "${#test_names[@]}" -gt 0 ]]; then
-  jobs="${MESA_FAST_CHECK_JOBS:-$(nproc)}"
-  meson test -C "$build_dir" --no-rebuild --maxfail 1 \
-    --num-processes "$jobs" --timeout-multiplier 3 --print-errorlogs \
-    "${test_names[@]}"
-elif [[ "$ran_filtered_agx" -eq 0 ]]; then
-  echo "fast-check: error: planned run executed 0 tests" >&2
+if [[ "${#test_names[@]}" -eq 0 ]]; then
+  echo "fast-check: error: planned run selected 0 tests" >&2
   exit 1
 fi
+
+jobs="${MESA_FAST_CHECK_JOBS:-$(nproc)}"
+meson test -C "$build_dir" --no-rebuild --maxfail 1 \
+  --num-processes "$jobs" --timeout-multiplier 3 --print-errorlogs \
+  "${test_names[@]}"
 
 if command -v ccache >/dev/null 2>&1; then
   ccache --show-stats
