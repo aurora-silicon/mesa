@@ -69,6 +69,7 @@ agx_opt_compact_constants(agx_context *ctx)
       const bool wide_float_op =
          agx3 && (I->op == AGX_OPCODE_FLTNORM_AGX3 ||
                   I->op == AGX_OPCODE_PACK_RGB10A2_AGX3 ||
+                  I->op == AGX_OPCODE_RSQRT ||
                   (I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
                    (I->src[0].abs || I->src[0].neg)));
 
