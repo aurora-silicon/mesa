@@ -271,8 +271,24 @@ agx_spill_hdr_dry_run_allowed(unsigned loop_blocks, unsigned loop_instrs,
 }
 
 struct agx_shader_info;
+
+static inline unsigned
+agx_effective_resident_threads(unsigned max_threads, unsigned wg_size)
+{
+   if (wg_size > 0 && wg_size <= max_threads)
+      return (max_threads / wg_size) * wg_size;
+   return max_threads;
+}
+
+bool agx_m5_compute_retry_needed_wg(bool rt, unsigned tier,
+                                    const struct agx_shader_info *current,
+                                    unsigned wg_size);
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
                                  const struct agx_shader_info *current);
+bool agx_m5_compute_retry_worthwhile_wg(bool rt, unsigned tier,
+                                        const struct agx_shader_info *current,
+                                        const struct agx_shader_info *trial,
+                                        unsigned wg_size);
 bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *current,
                                      const struct agx_shader_info *trial);
