@@ -14,6 +14,10 @@
 #ifdef __linux__
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/inotify.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <poll.h>
 #endif
 
 static void
@@ -918,6 +922,116 @@ check_dynamic_swap_daemon(void)
    return 0;
 }
 
+#ifdef __linux__
+/* The parent counter is a FIFO. Its writer observes the actual memory.stat
+ * close and the FIFO reader's close, not elapsed time. Immediately after
+ * the stat was sampled, reclaim leaf pages before offering the ancestor
+ * counter. The old one-pass algorithm credits the reclaimed pages twice. */
+static void
+race_watch_drain(int watch, int stat_wd, int counter_wd,
+                 bool *stat_read, bool *reader_closed)
+{
+   union {
+      struct inotify_event align;
+      char data[4096];
+   } buf;
+   for (;;) {
+      ssize_t n = read(watch, buf.data, sizeof(buf.data));
+      if (n < 0 && errno == EAGAIN)
+         return;
+      assert(n > 0);
+      for (size_t off = 0; off < (size_t)n;) {
+         struct inotify_event *e =
+            (struct inotify_event *)(buf.data + off);
+         if (e->mask & IN_CLOSE_NOWRITE) {
+            if (e->wd == stat_wd)
+               *stat_read = true;
+            if (e->wd == counter_wd)
+               *reader_closed = true;
+         }
+         off += sizeof(*e) + e->len;
+      }
+   }
+}
+
+static void
+check_credit_reclaim_race(bool reclaim_leaf)
+{
+   const char *stat = "group mount/parent/leaf/memory.stat";
+   const char *counter = "group mount/parent/memory.current";
+   const char *leaf_current = "group mount/parent/leaf/memory.current";
+   const char *type = "group mount/parent/leaf/cgroup.type";
+   const char *topo = "group mount/parent/leaf/cgroup.stat";
+   write_file("group mount/parent/leaf/memory.max", "1000\n");
+   write_file(leaf_current, "400\n");
+   write_file("group mount/parent/memory.max", "1000\n");
+   write_file("group mount/parent/leaf/memory.min", "0\n");
+   write_file("group mount/parent/memory.min", "0\n");
+   write_file("group mount/parent/leaf/memory.low", "0\n");
+   write_file("group mount/parent/memory.low", "0\n");
+   write_file(type, "domain\n");
+   write_file(topo, "nr_descendants 0\nnr_dying_descendants 0\n");
+   write_file(stat, "file 300\nshmem 0\ninactive_file 300\n"
+                    "file_dirty 0\nfile_writeback 0\nfile_mapped 0\n");
+   assert(!unlink(counter));
+   assert(!mkfifo(counter, 0600));
+
+   int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+   assert(watch >= 0);
+   int stat_wd = inotify_add_watch(watch, stat, IN_CLOSE_NOWRITE);
+   int counter_wd = inotify_add_watch(watch, counter, IN_CLOSE_NOWRITE);
+   assert(stat_wd >= 0 && counter_wd >= 0);
+   pid_t child = fork();
+   assert(child >= 0);
+   if (!child) {
+      alarm(10);
+      bool stat_read = false;
+      for (;;) {
+         bool reader_closed = false;
+         int fd = open(counter, O_WRONLY | O_CLOEXEC);
+         assert(fd >= 0);
+         race_watch_drain(watch, stat_wd, counter_wd, &stat_read,
+                          &reader_closed);
+         const bool served_after_stat = stat_read;
+         if (served_after_stat && reclaim_leaf)
+            write_file(leaf_current, "100\n");
+         const char *value = served_after_stat ? "700\n" : "1000\n";
+         assert(write(fd, value, strlen(value)) == (ssize_t)strlen(value));
+         assert(!close(fd));
+         while (!reader_closed) {
+            struct pollfd pfd = {.fd = watch, .events = POLLIN};
+            assert(poll(&pfd, 1, 5000) == 1);
+            race_watch_drain(watch, stat_wd, counter_wd, &stat_read,
+                             &reader_closed);
+         }
+         if (served_after_stat)
+            _exit(0);
+      }
+   }
+   alarm(10);
+   uint64_t available;
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   int status;
+   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0);
+   alarm(0);
+   close(watch);
+   /* Raw sample was zero at the ancestor; after reclaim it is 300, not
+    * 600. Reject credit from the inconsistent sample rather than reusing it. */
+   assert(available == (reclaim_leaf ? 0 : 300));
+
+   assert(!unlink(counter));
+   write_file(counter, "1000\n");
+   assert(!unlink(stat));
+   assert(!unlink(type));
+   assert(!unlink(topo));
+   assert(!unlink("group mount/parent/leaf/memory.min"));
+   assert(!unlink("group mount/parent/memory.min"));
+   assert(!unlink("group mount/parent/leaf/memory.low"));
+   assert(!unlink("group mount/parent/memory.low"));
+}
+#endif
+
 static void
 check_inactive_file_credit(void)
 {
@@ -935,6 +1049,8 @@ check_inactive_file_credit(void)
    write_file("group mount/parent/memory.max", "1000\n");
    write_file("group mount/parent/memory.current", "1000\n");
    write_file("group mount/parent/memory.min", "0\n");
+   write_file("group mount/parent/leaf/memory.low", "0\n");
+   write_file("group mount/parent/memory.low", "0\n");
 
    /* Same pages are charged to the leaf and its full ancestor. */
    write_file(stat, "file_mapped 0\nfile 383\nunknown 7\n"
@@ -943,6 +1059,30 @@ check_inactive_file_credit(void)
    assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
    assert(available == 383);
    assert(8 <= available - available / 16);
+
+   /* Cached positive credit must never survive a live migration to a
+    * tighter cgroup, even when the original leaf still exists. */
+   assert(!mkdir("group mount/parent/newleaf", 0700));
+   write_file("group mount/parent/newleaf/memory.max", "100\n");
+   write_file("group mount/parent/newleaf/memory.current", "90\n");
+   write_file("group mount/parent/memory.current", "800\n");
+   struct hk_cgroup_memory_cache *cache = calloc(1, sizeof(*cache));
+   assert(cache);
+   int64_t now = INT64_C(1000000000);
+   assert(hk_get_cgroup_memory_available_cached(cache, "cgroup", "mountinfo",
+                                                 now, &available));
+   assert(available == 383);
+   write_file("cgroup", "0::/parent/newleaf\n");
+   assert(hk_get_cgroup_memory_available_cached(cache, "cgroup", "mountinfo",
+                                                 now + 1, &available));
+   assert(available == 10);
+   assert(!strcmp(cache->group, "/parent/newleaf"));
+   assert(!unlink("group mount/parent/newleaf/memory.max"));
+   assert(!unlink("group mount/parent/newleaf/memory.current"));
+   assert(!rmdir("group mount/parent/newleaf"));
+   write_file("cgroup", "0::/parent/leaf\n");
+   free(cache);
+   write_file("group mount/parent/memory.current", "1000\n");
 
    /* An unlimited leaf's own cache can still relieve a limited ancestor. */
    write_file("group mount/parent/leaf/memory.max", "max\n");
@@ -953,6 +1093,36 @@ check_inactive_file_credit(void)
    assert(available == 0);
    write_file("group mount/parent/leaf/memory.min", "0\n");
    write_file("group mount/parent/leaf/memory.max", "400\n");
+
+   /* Only explicit max is unlimited for credit; malformed, missing or
+    * truncated counters at any level preserve raw headroom only. */
+   write_file("group mount/parent/leaf/memory.max", "bogus\n");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file("group mount/parent/leaf/memory.max", "400");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file("group mount/parent/leaf/memory.max", "400\n");
+   write_file("group mount/parent/memory.current", "1000");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file("group mount/parent/memory.current", "broken\n");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   assert(!unlink("group mount/parent/memory.current"));
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file("group mount/parent/memory.current", "1000\n");
+   assert(!unlink("group mount/parent/memory.max"));
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file("group mount/parent/memory.max", "1000\n");
+
+   /* A known namespace boundary is not proof of the complete hierarchy. */
+   write_file("group mount/cgroup.type", "domain\n");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   assert(!unlink("group mount/cgroup.type"));
 
    /* Excess above a lowered hard limit consumes credit first. */
    write_file("group mount/parent/memory.current", "1020\n");
@@ -1028,6 +1198,14 @@ check_inactive_file_credit(void)
    assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
    assert(available == 0);
    write_file("group mount/parent/memory.min", "0\n");
+   write_file("group mount/parent/leaf/memory.low", "1\n");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file("group mount/parent/leaf/memory.low", "0\n");
+   write_file("group mount/parent/memory.low", "1\n");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file("group mount/parent/memory.low", "0\n");
 
    write_file(stat, "file 383\nshmem 0\ninactive_file 383\n"
                     "file_dirty 0\nfile_writeback 0\nfile_mapped 0\n"
@@ -1040,6 +1218,10 @@ check_inactive_file_credit(void)
    assert(available == 0);
    write_file(stat, "file 383\nshmem 0\ninactive_file 383\n"
                     "file_dirty 0\nfile_writeback 0\n");
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   write_file(stat, "file 383\nshmem 0\ninactive_file 383\n"
+                    "file_dirty 0\nfile_writeback 0\nfile_mapped 0");
    assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
    assert(available == 0);
    assert(!unlink(stat));
@@ -1055,6 +1237,12 @@ check_inactive_file_credit(void)
    assert(available == 0);
    alarm(0);
    write_file("group mount/parent/leaf/memory.min", "0\n");
+   write_file("group mount/parent/memory.low", "1\n");
+   alarm(5);
+   assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
+   assert(available == 0);
+   alarm(0);
+   write_file("group mount/parent/memory.low", "0\n");
    write_file("group mount/parent/leaf/memory.max", "max\n");
    write_file("group mount/parent/memory.max", "max\n");
    alarm(5);
@@ -1066,6 +1254,8 @@ check_inactive_file_credit(void)
 
    assert(!unlink("group mount/parent/leaf/memory.min"));
    assert(!unlink("group mount/parent/memory.min"));
+   assert(!unlink("group mount/parent/leaf/memory.low"));
+   assert(!unlink("group mount/parent/memory.low"));
 }
 
 int
@@ -1116,6 +1306,10 @@ main(int argc, char **argv)
    assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
    assert(available == UINT64_C(268435456));
 
+#ifdef __linux__
+   check_credit_reclaim_race(true);
+   check_credit_reclaim_race(false);
+#endif
    check_inactive_file_credit();
    write_file("group mount/parent/memory.max", "2147483648\n");
    write_file("group mount/parent/memory.current", "1073741824\n");

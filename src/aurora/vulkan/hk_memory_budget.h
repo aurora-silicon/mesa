@@ -27,7 +27,7 @@
 /* Cache resolved cgroup v2 hierarchy mounts for 1 s so frequent budget
  * queries skip re-parsing /proc/self/cgroup and /proc/self/mountinfo
  * (kernel show_mountinfo) while still reading live memory.max /
- * memory.current counters.
+ * memory.current counters. Reclaim-credit candidates revalidate membership.
  */
 #define HK_CGROUP_HIERARCHY_CACHE_TTL_NS (INT64_C(1000) * 1000 * 1000)
 #define HK_CGROUP_CACHE_MAX_MOUNTS       4u
@@ -35,6 +35,7 @@
 struct hk_cgroup_mount_entry {
    char mount[PATH_MAX];
    char relative[PATH_MAX];
+   bool root_mount;
 };
 
 struct hk_cgroup_memory_cache {
@@ -42,6 +43,7 @@ struct hk_cgroup_memory_cache {
    bool overflow;
    int64_t resolved_ns;
    unsigned count;
+   char group[PATH_MAX];
    struct hk_cgroup_mount_entry entries[HK_CGROUP_CACHE_MAX_MOUNTS];
 };
 
