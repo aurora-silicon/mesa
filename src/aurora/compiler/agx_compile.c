@@ -4094,7 +4094,6 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
               !sparse &&
               (!is_array ||
                (dim == GLSL_SAMPLER_DIM_2D &&
-                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                 !agx_is_agx3d(&b->shader->key->dev))) &&
               nir_src_is_const(intr->src[3]) &&
               nir_src_as_uint(intr->src[3]) == 0) {
@@ -36619,6 +36618,106 @@ agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
    return true;
 }
 
+bool
+agx3_compute_hoist_recovery_better(const struct agx_shader_info *base,
+                                   const struct agx_shader_info *cand,
+                                   unsigned tier_limit)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs || !tier_limit)
+      return false;
+
+   const struct agx_occupancy base_occ =
+      agx_occupancy_for_register_count(base->nr_gprs);
+   const struct agx_occupancy cand_occ =
+      agx_occupancy_for_register_count(cand->nr_gprs);
+   if (cand_occ.max_threads < base_occ.max_threads ||
+       cand->nr_gprs > tier_limit || cand->nr_gprs > base_occ.max_registers)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+   if (cand->stats.spills > base->stats.spills ||
+       cand->stats.fills > base->stats.fills ||
+       cand->ra_spill_bytes > base->ra_spill_bytes ||
+       cand->loop_ra_spill_ops > base->loop_ra_spill_ops ||
+       agx_effective_scratch_B(cand) > agx_effective_scratch_B(base) ||
+       (base_spills == 0 && (cand_spills != 0 ||
+                             agx_effective_scratch_B(cand) != 0)))
+      return false;
+
+   if (cand->stats.texture_operations > base->stats.texture_operations ||
+       cand->device_loads > base->device_loads ||
+       cand->shared_loads > base->shared_loads ||
+       cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+      return false;
+
+   if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
+       cand->loop_sample_overlaps < base->loop_sample_overlaps ||
+       cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps ||
+       cand->loop_mem_overlaps < base->loop_mem_overlaps ||
+       cand->pure_load_stream_overlaps < base->pure_load_stream_overlaps)
+      return false;
+
+   const unsigned loop_mem_gain =
+      cand->loop_mem_overlaps - base->loop_mem_overlaps;
+   const unsigned nonloop_mem_gain =
+      cand->nonloop_mem_overlaps - base->nonloop_mem_overlaps;
+   const unsigned sample_ovl_gain =
+      (cand->nonloop_sample_overlaps - base->nonloop_sample_overlaps) +
+      (cand->loop_sample_overlaps - base->loop_sample_overlaps);
+   const unsigned mem_ovl_gain = nonloop_mem_gain + loop_mem_gain;
+   const unsigned total_ovl_gain = MAX2(sample_ovl_gain, mem_ovl_gain);
+   const unsigned base_mem_dist =
+      base->nonloop_mem_issue_dist + base->loop_mem_issue_dist;
+   const unsigned cand_mem_dist =
+      cand->nonloop_mem_issue_dist + cand->loop_mem_issue_dist;
+   if (cand_mem_dist < base_mem_dist)
+      return false;
+   const unsigned mem_dist_gain = cand_mem_dist - base_mem_dist;
+
+   const unsigned loop_ovl_gain =
+      (cand->loop_sample_overlaps - base->loop_sample_overlaps) +
+      loop_mem_gain;
+   const unsigned base_loop_carriers = agx_trial_loop_carriers(base);
+   const unsigned cand_loop_carriers = agx_trial_loop_carriers(cand);
+   if (cand_loop_carriers > base_loop_carriers + loop_ovl_gain / 16u)
+      return false;
+
+   const unsigned base_carriers = agx_trial_carriers(base);
+   const unsigned cand_carriers = agx_trial_carriers(cand);
+   const unsigned max_extra_carriers =
+      MIN2(2u, MIN2(total_ovl_gain / 16u, mem_dist_gain / 64u));
+   if (cand_carriers > base_carriers + max_extra_carriers)
+      return false;
+
+   const bool fewer_carriers = cand_carriers < base_carriers;
+   const bool fewer_spills = cand_spills < base_spills ||
+                             cand->stats.spills < base->stats.spills ||
+                             cand->stats.fills < base->stats.fills;
+   const bool better_threads = cand_occ.max_threads > base_occ.max_threads;
+   if (total_ovl_gain == 0 && mem_dist_gain == 0 && !fewer_carriers &&
+       !fewer_spills && !better_threads)
+      return false;
+
+   /* Keep distance-only reorders strictly register-neutral inside the tier. */
+   if (total_ovl_gain == 0 && !fewer_carriers && !fewer_spills &&
+       !better_threads && cand->nr_gprs > base->nr_gprs)
+      return false;
+
+   const unsigned base_instrs = agx_pre_dead_copy_instrs(base);
+   const unsigned base_native = agx_pre_dead_copy_native(base);
+   const unsigned air_slack = MAX2(8u, base_instrs / 32u);
+   const unsigned native_slack = MAX2(8u, base_native / 32u);
+   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
+   if (agx_pre_dead_copy_instrs(cand) > base_instrs + air_slack ||
+       agx_pre_dead_copy_native(cand) > base_native + native_slack ||
+       cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
+      return false;
+
+   return true;
+}
+
 /* Splitting image writes only removes copies, so accept nothing in return for
  * them: no register, spill, wait, load or lost overlap. */
 bool
@@ -37356,10 +37455,10 @@ agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
           base_threads;
 }
 
-/* Above the 104-half (1,024-thread) occupancy cliff, AGX3B occupancy steps are
- * nearly flat while breaking multi-tap sample batches into serialized fetches
- * regresses L2 and DRAM texture throughput. Refuse to trade away non-loop
- * sample overlap on any tier step that stays above 104 halves. */
+/* Breaking multi-tap sample batches into serialized fetches regresses L2 and
+ * DRAM texture throughput on AGX3B even when stepping down to the 104-half
+ * (1,024-thread) occupancy tier. Refuse to trade away non-loop sample overlap
+ * in dense-sample compute shaders across any occupancy step. */
 bool
 agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
                                            const struct agx_shader_info *cand)
@@ -37368,8 +37467,7 @@ agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
        base->stats.texture_operations < 8u)
       return true;
 
-   if (cand->nr_gprs > 104u &&
-       cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps)
+   if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps)
       return false;
 
    return true;
@@ -37377,8 +37475,8 @@ agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
 
 /* A loop body repeats the cost of the lost overlap on every iteration. Keep the
  * lower tier there, so that the unroll choice still sees the better loop.
- * Outside loops, also keep non-loop overlap on steps that stay above 104
- * halves, where AGX3B occupancy gains are flat compared to sample batching. */
+ * Outside loops, also preserve non-loop sample overlap in dense-sample shaders
+ * across all occupancy steps. */
 bool
 agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand)
@@ -41085,6 +41183,100 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
                if (did_select_shifted_half)
                   *did_select_shifted_half = shifted;
                selected_dense_cap = dense_cap;
+               break;
+            }
+            agx_drop_trial(&trial, refusal);
+         }
+      }
+   }
+
+   /* Trial-selected post-occupancy-lift RA-demand-capped load hoist recovery
+    * for below-max-occupancy or spilling AGX3 compute shaders whose earlier
+    * occupancy/spill retries dropped load hoisting shader-wide
+    * (hoist_window == 0): recover narrow-first load batching strictly inside
+    * the final winning occupancy tier with zero extra spills, fills, scratch,
+    * or control-flow drains. */
+   const bool agx3_cs_hoist_recovery_eligible =
+      m5_compute && retry_remat && m5_hoist && !out->uses_ray_traversal &&
+      hoist_window == 0 && out->has_multi_mem_block &&
+      (out->device_loads >= 2u || out->stats.texture_operations >= 2u) &&
+      out->nr_gprs > 0 &&
+      out->nr_gprs <= (agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS) &&
+      (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
+          max_threads ||
+       agx_spill_ops(&out->stats) > 0 || agx_effective_scratch_B(out) > 0) &&
+      out->stats.instrs <= AGX_MAX_TRIAL_INSTRS && !agx_compile_should_abort();
+   if (agx3_cs_hoist_recovery_eligible) {
+      const unsigned tier_limit =
+         agx3_frag_dense_tier_limit(key->dev.encoding, out->nr_gprs);
+      const bool is_spilling =
+         agx_spill_ops(&out->stats) > 0 || agx_effective_scratch_B(out) > 0;
+      if (tier_limit > 32u) {
+         const unsigned cap_base =
+            is_spilling ? MIN2(out->nr_gprs, tier_limit) : tier_limit;
+         unsigned trial_caps[3];
+         unsigned ncaps = 0;
+         if (is_spilling) {
+            if (cap_base > 32u)
+               trial_caps[ncaps++] =
+                  (cap_base - 16u) | AGX_HOIST_RA_CAP_NARROW_FIRST;
+            if (cap_base > 32u)
+               trial_caps[ncaps++] =
+                  (cap_base - 16u) | AGX_HOIST_RA_CAP_SUBPEAK_ONLY;
+         } else {
+            if (tier_limit > 36u)
+               trial_caps[ncaps++] =
+                  (tier_limit - 8u) | AGX_HOIST_RA_CAP_NARROW_FIRST;
+            if (tier_limit > 44u)
+               trial_caps[ncaps++] =
+                  (tier_limit - 16u) | AGX_HOIST_RA_CAP_NARROW_FIRST;
+            if (tier_limit > 36u)
+               trial_caps[ncaps++] =
+                  (tier_limit - 8u) | AGX_HOIST_RA_CAP_SUBPEAK_ONLY;
+         }
+         const struct agx_occupancy cur_occ =
+            agx_occupancy_for_register_count(out->nr_gprs);
+         for (unsigned ci = 0; ci < ncaps; ++ci) {
+            const unsigned trial_hcap = trial_caps[ci];
+            struct util_dynarray trial = {0};
+            char refusal[AGX_REFUSAL_SIZE];
+            bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+            if (!ok && ci == 0u && !agx_compile_should_abort())
+               ok = agx_begin_trial_rescue(&trial, binary, prefix, refusal);
+            struct agx_shader_info info = initial_out;
+            struct agx_shader_key trial_key = initial_key;
+            unsigned offset = 0;
+            bool shifted = false;
+            unsigned trial_hoist_dist = 0;
+            struct agx_pack_gate hoist_gate = {
+               .cur_gprs = out->nr_gprs,
+               .cur_threads = cur_occ.max_threads,
+               .cur_spills = out->stats.spills,
+               .cur_fills = out->stats.fills,
+               .cur_scratch = agx_effective_scratch_B(out),
+               .max_gprs = tier_limit,
+               .require_zero_spills = !is_spilling,
+               .require_no_more_spills = is_spilling,
+            };
+            ok = ok && agx_compile_function_nir_ex(
+               nir, impl, &trial_key, &trial, &info, &offset, 0,
+               selected_sampled_cap, selected_budget, opt_select_shifted_half,
+               &shifted, selected_remat_cap, selected_split_remat,
+               selected_sched_mode, AGX_HOIST_WINDOW, trial_hcap, 0, 0,
+               selected_dense_cap, &trial_hoist_dist, NULL, &snap,
+               &hoist_gate);
+            if (ok && trial_hoist_dist > 0 &&
+                agx3_compute_hoist_recovery_better(out, &info, tier_limit)) {
+               util_dynarray_fini(binary);
+               *binary = trial;
+               *key = trial_key;
+               *out = info;
+               *offset_out = offset;
+               if (did_select_shifted_half)
+                  *did_select_shifted_half = shifted;
+               hoist_window = AGX_HOIST_WINDOW;
+               selected_hoist_ra_cap = trial_hcap;
+               hoist_max_dist = trial_hoist_dist;
                break;
             }
             agx_drop_trial(&trial, refusal);
