@@ -123,7 +123,7 @@ static unsigned checks;
    ROW(agx_chip_native_g15(c), "0000 01110 0000 000000 0 0")                    \
    ROW(agx_chip_d3dkmt_t8122_layout(c), "0000 01000 0000 000000 0 0")          \
    ROW(agx_chip_d3dkmt_needs_g15_context_store(c),                             \
-       "0000 00110 0000 000000 0 0")                                           \
+       "0000 01110 0000 000000 0 0")                                           \
    ROW(agx_chip_g17_m5(c), "0000 00000 0000 001111 0 0")                        \
    ROW(agx_chip_hal300_records(c), "0000 00000 0000 001000 1 0")                \
    ROW(agx_chip_m5_paths(c), "0000 00000 0000 001000 1 0")                      \

@@ -1201,17 +1201,22 @@ agx_d3dkmt_plan_native_agx3_vm_ex(const struct agxw_va_layout *layout,
    memset(plan, 0, sizeof(*plan));
 
    if (reserve_t8122_holes) {
-      /* T8122 (M3 base, G15G) kernel runtime reserves [0x10_0000_0000,
-       * 0x10_0800_0000), [0x70_0000_0000, 0x80_0000_0000), and the top half of
-       * the 2^40 USC window [0x100_8000_0000, 0x101_0000_0000). */
-      const struct agx_d3dkmt_vm_window windows[4] = {
+      /* T8122 (M3 base, G15G) on Windows uses AppleAgxWddm's 26B123 G15
+       * backend whose driver windows are [0x10_0200_0000, 0x10_8000_0000) and
+       * [0x70_0000_0000, 0x71_0000_0000). Keep the [0x10_0000_0000,
+       * 0x10_0200_0000) 32 MiB leaf reserved so agx_open_device() can bind
+       * the 64 KiB G15 client context store at 0x10_0000_0000 (which KMD does
+       * not map), while keeping [0x70_0000_0000, 0x80_0000_0000) and the top
+       * half of the 2^40 USC window [0x100_8000_0000, 0x101_0000_0000) clear. */
+      const struct agx_d3dkmt_vm_window windows[5] = {
          {AGX_ZERO_PAGE_ADDRESS, AGX_SCRATCH_PAGE_ADDRESS + AGX_D3DKMT_PAGE_SIZE,
           false},
+         {UINT64_C(0x1000000000), UINT64_C(0x1002000000), true},
          {UINT64_C(0x1080000000), UINT64_C(0x1100000000), true},
          {UINT64_C(0x4000000000), UINT64_C(0x7000000000), true},
          {shader_base, shader_base + shader_size, true},
       };
-      return plan_validate_windows(layout, kernel_start, kernel_end, windows, 4u,
+      return plan_validate_windows(layout, kernel_start, kernel_end, windows, 5u,
                                    plan);
    }
 
