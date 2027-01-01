@@ -209,6 +209,7 @@ struct hk_queue {
        * whether the latest submitted point carried an external/unproven wait. */
       uint64_t submitted_timeline_value;
       uint64_t minmax64_ready_point;
+      uint32_t minmax64_ext_wait_inflight;
       uint64_t packed_atomic_point;
       bool has_pending_ext_wait;
 

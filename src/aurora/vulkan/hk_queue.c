@@ -13483,12 +13483,28 @@ check_ts_aliases:
                                    may_refuse ? &refused : NULL);
    }
    if (result == VK_SUCCESS) {
+      const uint64_t prev_submitted =
+         p_atomic_read(&queue->drm.submitted_timeline_value);
       p_atomic_set(&queue->drm.submitted_timeline_value,
                    queue->drm.timeline_value);
-      if (waits_gpu_internal && !any_uses_events &&
-          !hk_queue_has_pending_external_wait(dev, queue))
-         p_atomic_set(&queue->drm.minmax64_ready_point,
-                      queue->drm.timeline_value);
+      if (minmax64_rdlock) {
+         if (waits_gpu_internal && !any_uses_events) {
+            if (!queue->drm.empty_wait_external_point &&
+                !queue->drm.sparse_wait_external_point &&
+                (!queue->drm.external_wait_point ||
+                 p_atomic_read(&queue->drm.signalled_value) >=
+                    queue->drm.external_wait_point) &&
+                !p_atomic_read(&queue->drm.pending_host_wait_point)) {
+               p_atomic_set(&queue->drm.minmax64_ready_point,
+                            queue->drm.timeline_value);
+            }
+         } else if (prev_submitted >
+                       p_atomic_read(&queue->drm.minmax64_ready_point) &&
+                    !hk_queue_has_pending_external_wait(dev, queue) &&
+                    !hk_single_queue_has_pending_host_wait(dev, queue)) {
+            p_atomic_set(&queue->drm.minmax64_ready_point, prev_submitted);
+         }
+      }
    }
    if (minmax64_rdlock)
       u_rwlock_rdunlock(&dev->minmax64_submit_lock);
@@ -22078,7 +22094,9 @@ hk_device_lock_minmax64(struct hk_device *dev)
          if (p_atomic_read(&q->drm.id) == UINT32_MAX || !q->drm.syncobj)
             continue;
          const uint64_t pt =
+            !p_atomic_read(&q->drm.minmax64_ext_wait_inflight) &&
             !hk_single_queue_has_pending_external_wait_atomic(dev, q) &&
+            !hk_single_queue_has_unsignalled_wait(dev, q) &&
             !hk_single_queue_has_pending_host_wait(dev, q)
                ? p_atomic_read(&q->drm.submitted_timeline_value)
                : p_atomic_read(&q->drm.minmax64_ready_point);
@@ -22514,6 +22532,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       prev_host_wait =
          hk_queue_begin_pending_wait(&queue->drm.pending_host_wait_point);
    }
+   if (unlikely(submit_has_external_wait))
+      p_atomic_inc(&queue->drm.minmax64_ext_wait_inflight);
    if (unlikely(submit_has_unmaterialized_wait)) {
       prev_external_wait =
          hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
@@ -22581,6 +22601,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          hk_queue_end_pending_wait(&queue->drm.pending_external_wait_point,
                                    prev_external_wait, point);
       }
+      p_atomic_dec(&queue->drm.minmax64_ext_wait_inflight);
    }
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
