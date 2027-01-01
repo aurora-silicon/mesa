@@ -2195,6 +2195,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->sparse_buffers.map_max_end = 0;
    u_rwlock_init(&dev->descriptor_buffers.lock);
    list_inithead(&dev->descriptor_buffers.list);
+   u_rwlock_init(&dev->sbt_buffers.lock);
+   list_inithead(&dev->sbt_buffers.list);
    u_rwlock_init(&dev->alias_ranges.lock);
    rb_tree_init(&dev->alias_ranges.tree);
    u_rwlock_init(&dev->shader_binary_cache.lock);
@@ -2563,6 +2565,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->scratch.lock);
    u_rwlock_destroy(&dev->sparse_buffers.lock);
    u_rwlock_destroy(&dev->descriptor_buffers.lock);
+   u_rwlock_destroy(&dev->sbt_buffers.lock);
    u_rwlock_destroy(&dev->alias_ranges.lock);
 
    if (dev->null_fs) {

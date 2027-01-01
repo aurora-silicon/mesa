@@ -268,19 +268,92 @@ hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address)
    return end;
 }
 
+bool
+hk_descriptor_buffer_range_overlaps(struct hk_device *dev, uint64_t lo,
+                                    uint64_t hi)
+{
+   if (!__atomic_load_n(&dev->descriptor_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+   if (lo == hi)
+      return false;
+   if (lo > hi)
+      return true;
+
+   bool overlaps = false;
+   u_rwlock_rdlock(&dev->descriptor_buffers.lock);
+   list_for_each_entry(struct hk_buffer, buffer, &dev->descriptor_buffers.list,
+                       descriptor_buffer_link) {
+      const uint64_t start = buffer->vk.device_address;
+      uint64_t end;
+      if (__builtin_add_overflow(start, buffer->vk.size, &end))
+         end = UINT64_MAX;
+      if (lo < end && start < hi) {
+         overlaps = true;
+         break;
+      }
+   }
+   u_rwlock_rdunlock(&dev->descriptor_buffers.lock);
+   return overlaps;
+}
+
+bool
+hk_sbt_buffer_range_overlaps(struct hk_device *dev, uint64_t lo, uint64_t hi)
+{
+   if (!__atomic_load_n(&dev->sbt_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+   if (lo == hi)
+      return false;
+   if (lo > hi)
+      return true;
+
+   bool overlaps = false;
+   u_rwlock_rdlock(&dev->sbt_buffers.lock);
+   list_for_each_entry(struct hk_buffer, buffer, &dev->sbt_buffers.list,
+                       sbt_buffer_link) {
+      const uint64_t start = buffer->vk.device_address;
+      uint64_t end;
+      if (__builtin_add_overflow(start, buffer->vk.size, &end))
+         end = UINT64_MAX;
+      if (lo < end && start < hi) {
+         overlaps = true;
+         break;
+      }
+   }
+   u_rwlock_rdunlock(&dev->sbt_buffers.lock);
+   return overlaps;
+}
+
 /* Note a buffer that just got its address. */
 static void
 hk_descriptor_buffer_add(struct hk_device *dev, struct hk_buffer *buffer)
 {
-   if (!(buffer->vk.usage &
-         (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-          VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)) ||
+   if (!hk_buffer_usage_is_desc_buf(buffer->vk.usage) ||
        !buffer->vk.device_address || buffer->descriptor_buffer_link.next)
       return;
 
    u_rwlock_wrlock(&dev->descriptor_buffers.lock);
    list_addtail(&buffer->descriptor_buffer_link, &dev->descriptor_buffers.list);
+   __atomic_add_fetch(&dev->descriptor_buffers.count, 1, __ATOMIC_RELEASE);
+   __atomic_add_fetch(&dev->descriptor_buffers.gen, 1, __ATOMIC_RELEASE);
    u_rwlock_wrunlock(&dev->descriptor_buffers.lock);
+   if (dev->host_alias.dynamic)
+      hk_device_desc_buf_added(dev);
+}
+
+static void
+hk_sbt_buffer_add(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   if (!hk_buffer_usage_is_sbt(buffer->vk.usage) ||
+       !buffer->vk.device_address || buffer->sbt_buffer_link.next)
+      return;
+
+   u_rwlock_wrlock(&dev->sbt_buffers.lock);
+   list_addtail(&buffer->sbt_buffer_link, &dev->sbt_buffers.list);
+   __atomic_add_fetch(&dev->sbt_buffers.count, 1, __ATOMIC_RELEASE);
+   __atomic_add_fetch(&dev->sbt_buffers.gen, 1, __ATOMIC_RELEASE);
+   u_rwlock_wrunlock(&dev->sbt_buffers.lock);
+   if (dev->host_alias.dynamic)
+      hk_device_desc_buf_added(dev);
 }
 
 bool
@@ -848,6 +921,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       hk_alias_range_add(dev, &buffer->alias_range, buffer->va->addr,
                          buffer->vk.size);
       hk_descriptor_buffer_add(dev, buffer);
+      hk_sbt_buffer_add(dev, buffer);
    }
 
    if (hk_buffer_is_sparse(buffer))
@@ -882,7 +956,15 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    if (buffer->descriptor_buffer_link.next) {
       u_rwlock_wrlock(&dev->descriptor_buffers.lock);
       list_del(&buffer->descriptor_buffer_link);
+      __atomic_sub_fetch(&dev->descriptor_buffers.count, 1, __ATOMIC_RELEASE);
       u_rwlock_wrunlock(&dev->descriptor_buffers.lock);
+   }
+
+   if (buffer->sbt_buffer_link.next) {
+      u_rwlock_wrlock(&dev->sbt_buffers.lock);
+      list_del(&buffer->sbt_buffer_link);
+      __atomic_sub_fetch(&dev->sbt_buffers.count, 1, __ATOMIC_RELEASE);
+      u_rwlock_wrunlock(&dev->sbt_buffers.lock);
    }
 
    if (hk_buffer_is_sparse(buffer))
@@ -1319,6 +1401,7 @@ hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
    if (dev->m5_native_as)
       hk_m5_as_buffer_bound(dev, &buffer->vk);
    hk_descriptor_buffer_add(dev, buffer);
+   hk_sbt_buffer_add(dev, buffer);
 
    return VK_SUCCESS;
 }

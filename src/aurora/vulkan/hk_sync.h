@@ -655,6 +655,9 @@ struct hk_sync_xfer_dst {
    bool device_address;
    bool img_bloom_known;
    bool sparse_unmapped_dst;
+   bool desc_buf_known;
+   bool may_write_desc_buf;
+   bool may_write_sbt;
 };
 
 #define HK_SYNC_RECENT_VDM_ATT 64

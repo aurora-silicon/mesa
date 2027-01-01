@@ -353,6 +353,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       !cs_pre->pending_xfer_visibility_flush &&
       !cs_pre->pending_att_flush &&
       !cs_pre->pending_memory_read_flush &&
+      !cs_pre->pending_memory_read_sbt_flush &&
       !cs_pre->has_unflushed_sparse_xfer_dst &&
       (size_t)((uint8_t *)cs_pre->end -
                (uint8_t *)cs_pre->rt_batch_links_start) >= min_space;
@@ -376,6 +377,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
          cs_pre->link_template_tails = NULL;
          cs_pre->link_template_count = 0;
          cs_pre->app_dispatch_end = NULL;
+         cs_pre->disjoint_barrier_end = NULL;
          cs_pre->overlap_precomp_end = NULL;
       } else {
          cs_pre->rt_batch_end = NULL;

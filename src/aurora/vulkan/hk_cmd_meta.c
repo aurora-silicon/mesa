@@ -18872,12 +18872,31 @@ hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
       (buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
       buffer->va;
    const uint64_t img_bloom = hk_buffer_xfer_img_bloom(buffer);
+   uint64_t va_lo = 0, va_hi = 0;
    if (lo_B >= hi_B || lo_B >= buffer->vk.size) {
       hk_sync_xfer_begin_dst_bloom(cmd, 0, 0, device_address, img_bloom);
    } else {
-      hk_sync_xfer_begin_dst_bloom(cmd, base + lo_B,
-                                   base + MIN2(hi_B, buffer->vk.size),
-                                   device_address, img_bloom);
+      va_lo = base + lo_B;
+      va_hi = base + MIN2(hi_B, buffer->vk.size);
+      hk_sync_xfer_begin_dst_bloom(cmd, va_lo, va_hi, device_address,
+                                   img_bloom);
+   }
+   const bool opaque_va =
+      !hk_buffer_has_one_address(buffer) || !dev->host_alias.dynamic || !base;
+   const bool may_desc_buf =
+      hk_buffer_usage_is_desc_buf(buffer->vk.usage) || opaque_va ||
+      hk_descriptor_buffer_range_overlaps((struct hk_device *)dev, va_lo,
+                                          va_hi);
+   const bool may_sbt =
+      hk_buffer_usage_is_sbt(buffer->vk.usage) || opaque_va ||
+      hk_sbt_buffer_range_overlaps((struct hk_device *)dev, va_lo, va_hi);
+   if (cmd->sync.xfer_depth == 1) {
+      cmd->sync.xfer_dst.desc_buf_known = true;
+      cmd->sync.xfer_dst.may_write_desc_buf = may_desc_buf;
+      cmd->sync.xfer_dst.may_write_sbt = may_sbt;
+   } else if (cmd->sync.xfer_dst.desc_buf_known) {
+      cmd->sync.xfer_dst.may_write_desc_buf |= may_desc_buf;
+      cmd->sync.xfer_dst.may_write_sbt |= may_sbt;
    }
    cmd->sync.xfer_dst.sparse_unmapped_dst |=
       hk_buffer_sparse_unmapped_dst(dev, buffer);
@@ -19396,6 +19415,14 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    /* As hk_CmdCopyBuffer2() would for one call writing every destination. */
    hk_sync_xfer_begin_dst(cmd, pending.batch.dst_lo, pending.batch.dst_hi,
                           pending.device_address);
+   if (cmd->sync.xfer_depth == 1) {
+      cmd->sync.xfer_dst.desc_buf_known = true;
+      cmd->sync.xfer_dst.may_write_desc_buf = pending.may_write_desc_buf;
+      cmd->sync.xfer_dst.may_write_sbt = pending.may_write_sbt;
+   } else if (cmd->sync.xfer_dst.desc_buf_known) {
+      cmd->sync.xfer_dst.may_write_desc_buf |= pending.may_write_desc_buf;
+      cmd->sync.xfer_dst.may_write_sbt |= pending.may_write_sbt;
+   }
    const bool was_xfer_upload = cmd->state.xfer_upload_recording;
    cmd->state.xfer_upload_recording = true;
    struct hk_meta_save save;
@@ -19555,7 +19582,8 @@ hk_copy_pending_note_qcopy_dst(struct hk_copy_pending *p, uint64_t dst,
 
 static void
 hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
-                    uint64_t size, bool device_address, bool track_qcopy_dst,
+                    uint64_t size, bool device_address, bool may_write_desc_buf,
+                    bool may_write_sbt, bool track_qcopy_dst,
                     bool track_qcopy_src)
 {
    struct hk_copy_pending *p = &cmd->copy_pending;
@@ -19566,6 +19594,8 @@ hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
       hk_copy_pending_flush(cmd);
 
    p->device_address |= device_address;
+   p->may_write_desc_buf |= may_write_desc_buf;
+   p->may_write_sbt |= may_write_sbt;
    if (track_qcopy_dst)
       hk_copy_pending_note_qcopy_dst(p, dst, size);
    if (track_qcopy_src)
@@ -19611,15 +19641,26 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info,
       dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, dst_buffer);
    const bool track_qcopy_src =
       dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, src_buffer);
+   const bool opaque_va =
+      !hk_buffer_has_one_address(dst_buffer) || !dev->host_alias.dynamic;
    for (uint32_t r = 0; r < info->regionCount; ++r) {
       const VkBufferCopy2 *region = &info->pRegions[r];
+      const uint64_t dst_addr = vk_meta_buffer_address(
+         &dev->vk, info->dstBuffer, region->dstOffset, region->size);
+      uint64_t dst_end;
+      if (__builtin_add_overflow(dst_addr, region->size, &dst_end))
+         dst_end = UINT64_MAX;
+      const bool region_opaque = opaque_va || !dst_addr;
+      const bool may_desc_buf =
+         hk_buffer_usage_is_desc_buf(dst_buffer->vk.usage) || region_opaque ||
+         hk_descriptor_buffer_range_overlaps(dev, dst_addr, dst_end);
+      const bool may_sbt =
+         hk_buffer_usage_is_sbt(dst_buffer->vk.usage) || region_opaque ||
+         hk_sbt_buffer_range_overlaps(dev, dst_addr, dst_end);
       hk_copy_pending_add(cmd,
                           hk_buffer_address_rw(src_buffer, region->srcOffset),
-                          vk_meta_buffer_address(&dev->vk, info->dstBuffer,
-                                                 region->dstOffset,
-                                                 region->size),
-                          region->size, device_address, track_qcopy_dst,
-                          track_qcopy_src);
+                          dst_addr, region->size, device_address, may_desc_buf,
+                          may_sbt, track_qcopy_dst, track_qcopy_src);
       if (!hoist_ok)
          cmd->copy_pending.hoist_unsafe = true;
    }
@@ -20003,10 +20044,22 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
          dst_buf->va;
       const bool track_qcopy_dst =
          dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, dst_buf);
-      hk_copy_pending_add(
-         cmd, upload_addr,
-         vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, range), range,
-         device_address, track_qcopy_dst, false);
+      const uint64_t dst_addr =
+         vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, range);
+      uint64_t dst_end;
+      if (__builtin_add_overflow(dst_addr, range, &dst_end))
+         dst_end = UINT64_MAX;
+      const bool opaque_va =
+         !hk_buffer_has_one_address(dst_buf) || !dev->host_alias.dynamic ||
+         !dst_addr;
+      const bool may_desc_buf =
+         hk_buffer_usage_is_desc_buf(dst_buf->vk.usage) || opaque_va ||
+         hk_descriptor_buffer_range_overlaps(dev, dst_addr, dst_end);
+      const bool may_sbt =
+         hk_buffer_usage_is_sbt(dst_buf->vk.usage) || opaque_va ||
+         hk_sbt_buffer_range_overlaps(dev, dst_addr, dst_end);
+      hk_copy_pending_add(cmd, upload_addr, dst_addr, range, device_address,
+                          may_desc_buf, may_sbt, track_qcopy_dst, false);
       if (dev->host_qcopy_enabled &&
           hk_buf_mark_qcopy_host_write(dev, dst_buf))
          cmd->copy_pending.qcopy_dst_has_write = true;

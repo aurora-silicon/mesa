@@ -4533,6 +4533,37 @@ struct hk_cs {
     * or shader binding table (trace_rays_addr != 0), or at stream close.
     * Cleared on any strong CDM flush. */
    bool pending_memory_read_flush;
+   /* AGX3 CDM: SBT-specific counterpart to pending_memory_read_flush, armed
+    * only when a deferred MEMORY_READ barrier covers prior writes that may
+    * target an SBT buffer. Materializes before trace_rays_addr != 0 launches
+    * or at stream close. Cleared on any strong CDM flush. */
+   bool pending_memory_read_sbt_flush;
+   /* AGX3 CDM: fail-closed counted proofs for unflushed launches in this
+    * stream. Every launch increments cs->stats.cmds; a predicate is proven
+    * false only when its counter equals cs->stats.cmds (matching
+    * hk_cs::one_address_cmds). Any untracked, synthetic, BDA, RT, meta, or
+    * merged launch that increments cs->stats.cmds without committing a proof
+    * fails closed automatically. Strong flushes reset all three counters to
+    * cs->stats.cmds. */
+   uint32_t proven_no_desc_buf_cmds;
+   uint32_t proven_no_sbt_cmds;
+   uint32_t proven_no_buf_write_cmds;
+   /* AGX3 CDM: true when an unflushed buffer transfer in this stream was
+    * narrowed as not overlapping any live descriptor/SBT buffer at record
+    * time, so a deferred MEMORY_READ barrier must tag HK_ALIAS_SITE_DESC_BUF
+    * in case a descriptor/SBT buffer is bound before submission. */
+   bool deferred_non_desc_buf_write;
+   /* AGX3 CDM: barrier-aware disjoint-bloom CDM||CDM overlap tracking for the
+    * current unflushed wave. wave_img_access_bloom is the union of image
+    * access blooms of launches since the last strong flush. At a weak compute
+    * barrier, pre_barrier_img_access_bloom snapshots wave_img_access_bloom and
+    * disjoint_barrier_end records cs->current so a following non-buffer-writing
+    * dispatch with disjoint image blooms can safely elide the intervening weak
+    * barrier while preserving WAR/RAW/WAW ordering for any later colliding or
+    * buffer-writing dispatch. */
+   uint64_t wave_img_access_bloom;
+   uint64_t pre_barrier_img_access_bloom;
+   void *disjoint_barrier_end;
    /* G15 CDM (agx_chip_indirect_geometry_flush()): a dependency covering
     * indirect command reads (hk_dependency_covers_indirect_read()) ran while
     * prior stream writes were not yet behind a wide-visibility flush
@@ -6272,6 +6303,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->rt_batch_end = NULL;
       a->rt_batch_count = 0;
       a->app_dispatch_end = NULL;
+      a->disjoint_barrier_end = NULL;
       a->overlap_precomp_end = NULL;
       a->query_copy_end = NULL;
       if (a->current == a->memory_flush_end)
@@ -6286,6 +6318,17 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
+      a->pending_memory_read_sbt_flush = false;
+      a->proven_no_desc_buf_cmds =
+         a->current == a->strong_flush_end ? a->stats.cmds : 0;
+      a->proven_no_sbt_cmds =
+         a->current == a->strong_flush_end ? a->stats.cmds : 0;
+      a->proven_no_buf_write_cmds =
+         a->current == a->strong_flush_end ? a->stats.cmds : 0;
+      a->deferred_non_desc_buf_write = false;
+      a->wave_img_access_bloom =
+         a->current != a->strong_flush_end ? UINT64_MAX : 0;
+      a->pre_barrier_img_access_bloom = 0;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
@@ -6339,6 +6382,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->rt_batch_end = NULL;
       a->rt_batch_count = 0;
       a->app_dispatch_end = NULL;
+      a->disjoint_barrier_end = NULL;
       a->overlap_precomp_end = NULL;
       a->query_copy_end = NULL;
       if (a->current == a->memory_flush_end)
@@ -6353,6 +6397,17 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
+      a->pending_memory_read_sbt_flush = false;
+      a->proven_no_desc_buf_cmds =
+         a->current == a->strong_flush_end ? a->stats.cmds : 0;
+      a->proven_no_sbt_cmds =
+         a->current == a->strong_flush_end ? a->stats.cmds : 0;
+      a->proven_no_buf_write_cmds =
+         a->current == a->strong_flush_end ? a->stats.cmds : 0;
+      a->deferred_non_desc_buf_write = false;
+      a->wave_img_access_bloom =
+         a->current != a->strong_flush_end ? UINT64_MAX : 0;
+      a->pre_barrier_img_access_bloom = 0;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
@@ -6939,6 +6994,8 @@ struct hk_xfer_overlap {
 struct hk_copy_pending {
    struct hk_copy_batch batch;
    bool device_address;
+   bool may_write_desc_buf;
+   bool may_write_sbt;
    bool crossed_barrier;
    bool hoist_unsafe;
    struct hk_qcopy_dst_write qcopy_dst_writes[HK_COPY_PENDING_QCOPY_WRITES_MAX];
@@ -8155,11 +8212,16 @@ struct hk_cmd_buffer {
    uint32_t alias_patched;
    uint32_t ro_shadow_patched;
    uint32_t opt_img_alias_patched;
+   uint32_t desc_buf_patched;
+   uint32_t desc_buf_gen;
+   uint32_t sbt_buf_gen;
    uint32_t alias_registered;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_RO_SHADOW site. */
    bool has_ro_shadow_sites;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_OPT_IMG site. */
    bool has_opt_img_alias_sites;
+   /* True if alias_sites holds at least one HK_ALIAS_SITE_DESC_BUF site. */
+   bool has_desc_buf_sites;
    /* True if this command buffer deferred a pure-SSBO visibility flush across
     * an optimal image dispatch or buffer-only barrier assuming
     * dev->live_linear_image_buffer_aliases == 0. */
@@ -8334,6 +8396,10 @@ enum hk_alias_site_flag {
     * dev->opt_img_alias_live > 0 without forcing memory scope onto pure-SSBO
     * or non-sparse image barriers. */
    HK_ALIAS_SITE_OPT_IMG = BITFIELD_BIT(1),
+   /* Deferred MEMORY_READ barrier narrowed using the set of descriptor / SBT
+    * buffers live at record time. Upgraded to memory scope if a new descriptor
+    * or SBT buffer is bound before submission. */
+   HK_ALIAS_SITE_DESC_BUF = BITFIELD_BIT(2),
 };
 
 struct hk_alias_site {
@@ -8381,6 +8447,36 @@ hk_cmd_buffer_drop_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
       sites[kept++] = sites[i];
    }
    cmd->alias_sites.size = kept * sizeof(*sites);
+}
+
+/* Whether cs->current's trailing weak barrier has no pinned non-plain alias
+ * patch site (i.e., either unpinned or a plain flags==0 site at the top of
+ * cmd->alias_sites that can be cleanly popped when eliding the barrier). */
+static inline bool
+hk_cdm_can_pop_plain_alias_site(struct hk_cmd_buffer *cmd,
+                                const struct hk_cs *cs)
+{
+   if (cs->current != cs->alias_pin)
+      return true;
+   if (!cmd->alias_sites.size)
+      return false;
+   const uint32_t *word =
+      (const uint32_t *)((const uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+   const struct hk_alias_site *top =
+      util_dynarray_top_ptr(&cmd->alias_sites, struct hk_alias_site);
+   return top->word == word && top->flags == 0;
+}
+
+static inline void
+hk_cdm_pop_plain_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (cs->current != cs->alias_pin)
+      return;
+   assert(hk_cdm_can_pop_plain_alias_site(cmd, cs));
+   (void)util_dynarray_pop(&cmd->alias_sites, struct hk_alias_site);
+   if (cs->alias_sites > 0)
+      cs->alias_sites--;
+   cs->alias_pin = NULL;
 }
 
 /* A patch site: the stream word of an AGX2 barrier record emitted with the
@@ -8622,6 +8718,49 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    } else {
       cs->has_unflushed_xfer_buffer_only = true;
    }
+   if (cmd->sync.xfer_dst.desc_buf_known &&
+       (!cmd->sync.xfer_dst.may_write_desc_buf ||
+        !cmd->sync.xfer_dst.may_write_sbt))
+      cs->deferred_non_desc_buf_write = true;
+   cs->disjoint_barrier_end = NULL;
+}
+
+static inline bool
+hk_cs_may_write_desc_buf(const struct hk_cs *cs)
+{
+   return !cs || cs->proven_no_desc_buf_cmds != cs->stats.cmds;
+}
+
+static inline bool
+hk_cs_may_write_sbt(const struct hk_cs *cs)
+{
+   return !cs || cs->proven_no_sbt_cmds != cs->stats.cmds;
+}
+
+static inline bool
+hk_cs_wave_may_write_buffer(const struct hk_cs *cs)
+{
+   return !cs || cs->proven_no_buf_write_cmds != cs->stats.cmds;
+}
+
+static inline void
+hk_cs_reset_wave_proofs(struct hk_cs *cs, uint32_t cmds)
+{
+   cs->proven_no_desc_buf_cmds = cmds;
+   cs->proven_no_sbt_cmds = cmds;
+   cs->proven_no_buf_write_cmds = cmds;
+   cs->deferred_non_desc_buf_write = false;
+   cs->wave_img_access_bloom = 0;
+   cs->pre_barrier_img_access_bloom = 0;
+   cs->disjoint_barrier_end = NULL;
+}
+
+/* Descriptor-buffer sets backed by application-writable memory (excluding
+ * driver-owned immutable embedded-sampler sets). */
+static inline uint32_t
+hk_descriptor_state_user_buffer_active(const struct hk_descriptor_state *desc)
+{
+   return desc->buffer_active & ~(uint32_t)desc->embedded_samplers_mask;
 }
 
 /* Compute exact bloom filters of images accessed (read or written) and
@@ -8646,8 +8785,7 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
 
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
-       desc->buffer_active != 0) {
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers) {
       *access_bloom_out = UINT64_MAX;
       *write_bloom_out = writes_images ? UINT64_MAX : 0;
       return;
@@ -8664,8 +8802,9 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
          ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
                                         : all_sets)
          : 0;
-   uint64_t access_bloom = 0;
-   uint64_t write_bloom = 0;
+   const uint32_t user_buf_sets = hk_descriptor_state_user_buffer_active(desc);
+   uint64_t access_bloom = (user_buf_sets & read_sets) ? UINT64_MAX : 0;
+   uint64_t write_bloom = (user_buf_sets & write_sets) ? UINT64_MAX : 0;
    const struct hk_device *dev =
       hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
    uint32_t active_sets =
@@ -8796,8 +8935,7 @@ hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
 
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
-       desc->buffer_active != 0)
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers)
       return;
 
    const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
@@ -8811,6 +8949,9 @@ hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
          ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
                                         : all_sets)
          : 0;
+   if ((hk_descriptor_state_user_buffer_active(desc) &
+        (read_sets | write_sets)) != 0)
+      return;
    uint32_t active_sets =
       (desc->bound_sets_mask | desc->push_active) & (read_sets | write_sets);
    if (!active_sets)
@@ -8967,6 +9108,15 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
 /* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
  * hk_cmd_xfer_one_address() describes. Such a launch ends with
  * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch_bloom_ex(struct hk_cmd_buffer *cmd,
+                                         struct hk_cs *cs, bool needs_flush,
+                                         bool writes_images,
+                                         bool writes_texel_buffers,
+                                         bool one_address,
+                                         uint64_t access_bloom,
+                                         uint64_t write_bloom,
+                                         bool may_write_desc_buf,
+                                         bool may_write_sbt);
 void hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd,
                                       struct hk_cs *cs, bool needs_flush,
                                       bool writes_images,
@@ -8993,13 +9143,28 @@ hk_cmd_xfer_one_address(const struct hk_cmd_buffer *cmd)
           !cmd->state.deferred_clear_flushing;
 }
 
-/* Counts a launch prepared with hk_agx3_prepare_cdm_launch(). */
+/* Counts a launch prepared with hk_agx3_prepare_cdm_launch(), committing its
+ * fail-closed desc-buf / SBT / buffer-write proofs alongside stats.cmds++. */
 static inline void
-hk_cdm_count_launch(struct hk_cs *cs, bool one_address)
+hk_cdm_count_launch_ex(struct hk_cs *cs, bool one_address,
+                       bool may_write_desc_buf, bool may_write_sbt,
+                       bool may_write_buf)
 {
    if (one_address && cs->one_address_cmds == cs->stats.cmds)
       cs->one_address_cmds++;
+   if (!may_write_desc_buf && cs->proven_no_desc_buf_cmds == cs->stats.cmds)
+      cs->proven_no_desc_buf_cmds++;
+   if (!may_write_sbt && cs->proven_no_sbt_cmds == cs->stats.cmds)
+      cs->proven_no_sbt_cmds++;
+   if (!may_write_buf && cs->proven_no_buf_write_cmds == cs->stats.cmds)
+      cs->proven_no_buf_write_cmds++;
    cs->stats.cmds++;
+}
+
+static inline void
+hk_cdm_count_launch(struct hk_cs *cs, bool one_address)
+{
+   hk_cdm_count_launch_ex(cs, one_address, true, true, true);
 }
 void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool uses_images);
@@ -14166,6 +14331,8 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->pending_ssbo_image_flush = false;
    cs->pending_indirect_arg_flush = false;
    cs->pending_memory_read_flush = false;
+   cs->pending_memory_read_sbt_flush = false;
+   hk_cs_reset_wave_proofs(cs, cs->stats.cmds);
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    cs->query_copy_end = NULL;
    if (!cmd->vk.base.device ||
@@ -14268,7 +14435,8 @@ hk_compute_launch_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
    if (!s->info.writes_external_memory || s->info.writes_optimal_images_only)
       return false;
 
-   if (!api || !api->cover_no_physical_writes || desc->buffer_active != 0 ||
+   if (!api || !api->cover_no_physical_writes ||
+       hk_descriptor_state_user_buffer_active(desc) != 0 ||
        desc->uab_sets_mask != 0)
       return true;
 
@@ -14284,6 +14452,34 @@ hk_compute_launch_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
          return true;
    }
    return false;
+}
+
+/* Fail-closed predicate: returns false only when a non-meta compute launch is
+ * proven to perform zero buffer writes (read-only compute shader, or an
+ * optimal-image-only shader with no linear-image-buffer alias and no VA
+ * aliasing). Transfer launches are tracked accurately via
+ * hk_cs_note_xfer_write_flags(). */
+static inline bool
+hk_compute_launch_may_write_buffer_mem(const struct hk_cmd_buffer *cmd,
+                                       const struct hk_shader *s)
+{
+   if (cmd->m5_rt_capture || cmd->state.as_build_recording || cmd->in_meta)
+      return true;
+   if (!s || s->info.stage != MESA_SHADER_COMPUTE)
+      return true;
+   if (s->b.info.uses_ray_traversal ||
+       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0)
+      return true;
+   if (!s->info.writes_external_memory)
+      return false;
+   if (s->info.writes_optimal_images_only && !s->info.writes_texel_buffers) {
+      struct hk_device *dev =
+         hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
+      if (dev && hk_cmd_no_linear_image_alias(dev) &&
+          !hk_cmd_alias_scope((struct hk_cmd_buffer *)cmd))
+         return false;
+   }
+   return true;
 }
 
 /* Fail-closed allowlist of precompiled libagx helpers that cannot write an

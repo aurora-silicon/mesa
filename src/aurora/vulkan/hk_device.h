@@ -531,11 +531,21 @@ struct hk_device {
       uint64_t map_max_end;
    } sparse_buffers;
    /* The buffers with a descriptor buffer usage and an address, for the extent
-    * of a bound one (hk_descriptor_buffer_end()). */
+    * of a bound one (hk_descriptor_buffer_end()) and MEMORY_READ narrowing. */
    struct {
       struct u_rwlock lock;
       struct list_head list;
+      uint32_t count;
+      uint32_t gen;
    } descriptor_buffers;
+   /* The buffers with SHADER_BINDING_TABLE_BIT_KHR and an address, for
+    * narrowing MEMORY_READ / SBT deferred CDM barrier flushes. */
+   struct {
+      struct u_rwlock lock;
+      struct list_head list;
+      uint32_t count;
+      uint32_t gen;
+   } sbt_buffers;
    /* Memory that can have a second GPU address (struct hk_alias_range), by
     * address. */
    struct {
@@ -1298,6 +1308,12 @@ void hk_device_ro_shadow_began(struct hk_device *dev);
 unsigned hk_device_patch_opt_img_alias_sites(struct hk_device *dev);
 void hk_device_opt_img_alias_began(struct hk_device *dev);
 
+/* Writes only the HK_ALIAS_SITE_DESC_BUF patch sites of live executable
+ * command buffers recorded before a new descriptor buffer or SBT buffer was
+ * bound, upgrading narrowed MEMORY_READ barriers to memory scope. */
+unsigned hk_device_patch_desc_buf_sites(struct hk_device *dev);
+void hk_device_desc_buf_added(struct hk_device *dev);
+
 static inline bool
 hk_device_ro_shadow_add(struct hk_device *dev)
 {
@@ -1466,6 +1482,9 @@ void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
 void hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
                                          struct vk_command_buffer *const *cmds,
                                          unsigned count);
+void hk_submit_patch_desc_buf_sites(struct hk_device *dev,
+                                    struct vk_command_buffer *const *cmds,
+                                    unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)

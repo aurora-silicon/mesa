@@ -125,6 +125,9 @@ struct hk_buffer {
    /** Link in hk_device::descriptor_buffers, if it may hold descriptors and has
     * an address. */
    struct list_head descriptor_buffer_link;
+   /** Link in hk_device::sbt_buffers, if it may hold a ray-tracing SBT and has
+    * an address. */
+   struct list_head sbt_buffer_link;
 };
 
 /* Tracked direct bindings keep their memory link until destruction/free.
@@ -557,9 +560,31 @@ const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
 bool hk_sparse_address_covers(struct hk_device *dev, uint64_t address,
                               uint64_t size, bool tail);
 
+static inline bool
+hk_buffer_usage_is_desc_buf(VkBufferUsageFlags2KHR usage)
+{
+   return (usage &
+           (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT)) != 0;
+}
+
+static inline bool
+hk_buffer_usage_is_sbt(VkBufferUsageFlags2KHR usage)
+{
+   return (usage & VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR) != 0;
+}
+
 /* The end address of the VkBuffer with a descriptor buffer usage that contains
  * `address`, or 0. */
 uint64_t hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address);
+
+/* Whether [lo, hi) overlaps any live descriptor buffer / SBT buffer VA range
+ * on `dev`. Wrapped ranges (lo > hi) fail closed when any live buffer exists. */
+bool hk_descriptor_buffer_range_overlaps(struct hk_device *dev, uint64_t lo,
+                                         uint64_t hi);
+bool hk_sbt_buffer_range_overlaps(struct hk_device *dev, uint64_t lo,
+                                  uint64_t hi);
 
 /* The buffer, if any, that a command given an address range must treat as
  * the range's buffer: only a range the application does not promise to be

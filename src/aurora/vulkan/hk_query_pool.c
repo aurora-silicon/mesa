@@ -4392,6 +4392,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          !cs->has_unflushed_sparse_xfer_dst &&
          !cs->pending_xfer_visibility_flush &&
          !cs->pending_memory_read_flush &&
+         !cs->pending_memory_read_sbt_flush &&
          !cs->pending_ssbo_image_flush &&
          !cs->pending_image_write_flush &&
          !cs->pending_gfx_visibility_flush &&
@@ -4449,6 +4450,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          !cs->has_unflushed_sparse_xfer_dst &&
          !cs->pending_xfer_visibility_flush &&
          !cs->pending_memory_read_flush &&
+         !cs->pending_memory_read_sbt_flush &&
          !cs->pending_ssbo_image_flush &&
          !cs->pending_image_write_flush &&
          !cs->pending_gfx_visibility_flush &&
