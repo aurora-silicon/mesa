@@ -20480,9 +20480,9 @@ hk_g17p_mono_layout_mismatch(const struct agx_shader_part *a,
 #define HK_MONO_FIELD(x)                                                       \
    if (a->info.x != m->info.x)                                                 \
       return #x;
-   /* A program with its own constant program launches with its own uniform
-    * layout (hk_linked_shader::g17p_layout): only the resources and varyings
-    * the draw still takes from the API shader must agree. */
+   /* A program with its own layout (hk_linked_shader::g17p_layout) launches
+    * with it: only the resources and varyings the draw still takes from the
+    * API shader must agree. */
    if (own_layout)
       goto resources;
    /* The draw loads the main's whole uniform window, so the monolithic
@@ -20544,6 +20544,162 @@ resources:
    return NULL;
 }
 
+/* On HAL300 (M5/M6), agx_nir_lower_sample_mask_deferred_m5 lowers force-never
+ * and demote/discard directly to inline sample_mask_agx(..., 0) instructions in
+ * the main fragment shader. For attachmentless side-effecting draws with no
+ * occlusion query, no attachment or visibility counter can observe coverage
+ * kills. Strip kill-only sample_mask_agx instructions when every later side
+ * effect is already software-guarded (ACCESS_INCLUDE_HELPERS) and no later
+ * helper-invocation query depends on hardware lane demotion. The kill is also
+ * what ends a quad whose lanes are all dead. Straight-line code bounds what
+ * such a quad runs without it; a loop does not, so keep a kill that comes
+ * before or inside one. */
+static bool
+hk_g17p_cf_has_sample_mask(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_sample_mask_agx)
+               return true;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (hk_g17p_cf_has_sample_mask(&nif->then_list) ||
+             hk_g17p_cf_has_sample_mask(&nif->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (hk_g17p_cf_has_sample_mask(&loop->body) ||
+             (nir_loop_has_continue_construct(loop) &&
+              hk_g17p_cf_has_sample_mask(&loop->continue_list)))
+            return true;
+         break;
+      }
+      default:
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+hk_g17p_check_strip_attachmentless_cf(struct exec_list *cf_list,
+                                      bool *seen_sample_mask,
+                                      unsigned *sample_mask_count)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_sample_mask_agx:
+               if (!nir_src_is_const(intr->src[1]) ||
+                   nir_src_as_uint(intr->src[1]) != 0u)
+                  return false;
+               *seen_sample_mask = true;
+               (*sample_mask_count)++;
+               break;
+            case nir_intrinsic_store_zs_agx:
+            case nir_intrinsic_zs_transaction_agx:
+               return false;
+            case nir_intrinsic_load_helper_invocation:
+            case nir_intrinsic_is_helper_invocation:
+               if (*seen_sample_mask)
+                  return false;
+               break;
+            default:
+               if (!*seen_sample_mask)
+                  break;
+               if (nir_intrinsic_infos[intr->intrinsic].flags &
+                   NIR_INTRINSIC_CAN_ELIMINATE)
+                  break;
+               if (intr->intrinsic == nir_intrinsic_store_scratch)
+                  break;
+               if (nir_intrinsic_has_access(intr) &&
+                   (nir_intrinsic_access(intr) & ACCESS_INCLUDE_HELPERS))
+                  break;
+               return false;
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const bool before = *seen_sample_mask;
+         bool after_then = before;
+         if (!hk_g17p_check_strip_attachmentless_cf(&nif->then_list,
+                                                    &after_then,
+                                                    sample_mask_count))
+            return false;
+         bool after_else = before;
+         if (!hk_g17p_check_strip_attachmentless_cf(&nif->else_list,
+                                                    &after_else,
+                                                    sample_mask_count))
+            return false;
+         *seen_sample_mask = after_then || after_else;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (*seen_sample_mask || hk_g17p_cf_has_sample_mask(&loop->body) ||
+             (nir_loop_has_continue_construct(loop) &&
+              hk_g17p_cf_has_sample_mask(&loop->continue_list)))
+            return false;
+         if (!hk_g17p_check_strip_attachmentless_cf(&loop->body,
+                                                    seen_sample_mask,
+                                                    sample_mask_count))
+            return false;
+         if (nir_loop_has_continue_construct(loop) &&
+             !hk_g17p_check_strip_attachmentless_cf(&loop->continue_list,
+                                                    seen_sample_mask,
+                                                    sample_mask_count))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+hk_g17p_strip_attachmentless_sample_mask(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool seen_sample_mask = false;
+   unsigned sample_mask_count = 0;
+   if (!hk_g17p_check_strip_attachmentless_cf(&impl->body, &seen_sample_mask,
+                                              &sample_mask_count) ||
+       sample_mask_count == 0)
+      return false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_sample_mask_agx)
+            nir_instr_remove(instr);
+      }
+   }
+   nir->info.fs.uses_discard = false;
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
 /* Replace the epilog's load_exported_agx with the main's exported values.
  * Returns false (leaving the shader unusable) for any unsupported shape. */
 static bool
@@ -20600,13 +20756,23 @@ hk_g17p_mono_resolve_exports(nir_shader *nir)
    return true;
 }
 
-/* Whether an inline-blend program carries its own constant program
- * (hk_g17p_inline_blend_own_layout()). */
+/* Whether an inline-blend program launches with its own uniform layout: it
+ * carries its own constant program (hk_g17p_inline_blend_own_layout()), or it
+ * is an attachmentless program that has none and disagrees with the API
+ * shader's layout. Eliding the kills and the late depth of the latter can
+ * leave a uniform-DMA span of the main unread, and the compile then packs the
+ * spans it still needs elsewhere. Its own spans are right for it as they are;
+ * compiling it again without DMA would load them once per pixel instead. */
 static bool
 hk_g17p_mono_own_layout(const struct hk_shader *shader,
-                        const struct agx_shader_part *part)
+                        const struct agx_shader_part *part,
+                        bool attachmentless_sidefx)
 {
-   return hk_g17p_inline_blend_own_layout(&shader->b, part);
+   if (hk_g17p_inline_blend_own_layout(&shader->b, part))
+      return true;
+
+   return attachmentless_sidefx && !part->info.has_preamble &&
+          hk_g17p_mono_layout_mismatch(&shader->b, part, false) != NULL;
 }
 
 /* Every native AGX3 / M5 fragment program that touches the tile opens the
@@ -20618,7 +20784,7 @@ static const char *
 hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
                           const struct agx_shader_part *expected,
                           const struct agx_shader_part *part,
-                          const char **check)
+                          bool attachmentless_sidefx, const char **check)
 {
    *check = "pixel protocol";
    const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
@@ -20660,8 +20826,10 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
              : !has_gate                 ? "no pixel entry"
                                          : "no final pixel release";
 
-   const bool own_layout = hk_g17p_mono_own_layout(shader, part);
-   if (own_layout && !hk_g17p_native_cprog_qualified(&part->info)) {
+   const bool own_layout =
+      hk_g17p_mono_own_layout(shader, part, attachmentless_sidefx);
+   if (own_layout && part->info.has_preamble &&
+       !hk_g17p_native_cprog_qualified(&part->info)) {
       *check = "constant program";
       return "constant program outside the native protocol";
    }
@@ -21500,7 +21668,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                : inline_samples
                   ? hk_g17p_mono_layout_mismatch(&expected, part, false)
                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, &expected,
-                                              part, &check);
+                                              part, ekey->attachmentless_sidefx,
+                                              &check);
             if (cached_why) {
                check = "cached program";
                HK_MONO_FAIL(cached_why);
@@ -21764,6 +21933,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
 
    if (!hk_g17p_mono_resolve_exports(nir))
       HK_MONO_REFUSE("exports");
+   if (ekey->attachmentless_sidefx && agx_chip_hal300_path(dev->dev.chip) &&
+       shader->b.info.writes_sample_mask) {
+      if (!hk_g17p_strip_attachmentless_sample_mask(nir))
+         HK_MONO_REFUSE("attachmentless sample_mask");
+   }
    if (use_postopt) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -21772,6 +21946,10 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
+      if (ekey->attachmentless_sidefx && agx_chip_hal300_path(dev->dev.chip)) {
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    }
    /* On AGX3B the packer ends a complete fragment program with the final
     * pixel release of its last tile operation or depth/stencil transaction
@@ -21910,9 +22088,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
             : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
-                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
-                                                         &expected, part,
-                                                         &check);
+                             : hk_g17p_mono_part_refusal(
+                                  dev->dev.chip, shader, &expected, part,
+                                  ekey->attachmentless_sidefx, &check);
       if (!why || !without)
          break;
 
@@ -22469,7 +22647,9 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
     * describing that layout. */
    const bool m5_blend = uniform_blend && !agx2;
    const bool own_layout =
-      !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
+      !m5_blend &&
+      (agx2 || hk_g17p_mono_own_layout(shader, mono,
+                                       key->epilog.attachmentless_sidefx));
    struct hk_shader *layout =
       own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
    struct hk_linked_shader *mono_linked = NULL;
@@ -29322,19 +29502,28 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
 
    /* An attachmentless side-effecting draw with no occlusion query, no
     * fragment shader interlock, and no prolog/epilog kills has no colour,
-    * depth, stencil, or visibility target that can observe late Z/S feedback.
-    * Elide deferred Z/S and sample-mask exports so monolithic linking DCEs
-    * the pass-through FragDepth/MOVMSK tail and keeps TRANSLUCENT pass type
-    * (preserving HSR-free side-effect ordering while unlocking hardware
-    * triangle merging). Fragment shader interlock draws manage their own
-    * pixel-class transaction and rely on consistent pass-type ordering across
-    * mixed per-pixel/per-sample draws, so leave them untouched. */
+    * depth, stencil, or visibility target that can observe late Z/S feedback
+    * or coverage kills. Elide deferred Z/S and sample-mask exports so
+    * monolithic linking DCEs the pass-through FragDepth/MOVMSK tail (and, on
+    * HAL300 where force-never and demote lower directly to inline
+    * sample_mask_agx, strips safe kill-only sample_mask_agx instructions) and
+    * keeps TRANSLUCENT pass type (preserving HSR-free side-effect ordering
+    * while unlocking hardware triangle merging). Fragment shader interlock
+    * draws manage their own pixel-class transaction and rely on consistent
+    * pass-type ordering across mixed per-pixel/per-sample draws, so leave
+    * them untouched. */
+   const bool hal300_elide_sample_mask =
+      agx_chip_hal300_path(dev->dev.chip) &&
+      fs != NULL &&
+      fs->g17p_mono_nir != NULL &&
+      fs->b.info.writes_sample_mask &&
+      !fs->info.fs.a2c_in_main;
    const bool attachmentless_sidefx =
       fs != NULL &&
       fs->info.fs.writes_memory &&
       !fs->b.info.agx3_colour_link.interlock &&
       !fs->b.info.early_fragment_tests &&
-      !fs->b.info.writes_sample_mask &&
+      (!fs->b.info.writes_sample_mask || hal300_elide_sample_mask) &&
       in->color_att_count == 0 &&
       !any_color_written &&
       !key->epilog.native_spills &&
@@ -29348,7 +29537,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       !key->prolog.run_zs_tests &&
       !key->epilog.link.sample_shading &&
       (key->epilog.link.write_z || key->epilog.link.write_s ||
-       key->epilog.link.sample_mask_after_force_early);
+       key->epilog.link.sample_mask_after_force_early ||
+       hal300_elide_sample_mask);
    if (attachmentless_sidefx) {
       key->epilog.link.write_z = false;
       key->epilog.link.write_s = false;
