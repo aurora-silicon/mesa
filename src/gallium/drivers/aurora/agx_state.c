@@ -7268,6 +7268,8 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
       agx_chip_local_read_tilebuffer(dev->chip) &&
       main->so && main->so->info.uses_fbfetch &&
       (!agx_chip_is_agx3d(dev->chip) || MAX2(ekey->nr_samples, 1) == 1);
+   if (!local_read) /* TEST ONLY: keep the split epilog */
+      return NULL;
    if (!(local_read ||
          (agx_chip_native_agx3(dev->chip) &&
           agx_dev_native_graphics_preamble(dev)) ||
