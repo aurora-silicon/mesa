@@ -75,7 +75,8 @@ jobs:
     env:
       # Sources that agx_tests, all that gcc-lto builds, does not use, except for
       # the headers in the second pattern. agx-gcc-lto.sh fails if it uses more.
-      AGX_TESTS_UNUSED: '^(src/(gallium|vulkan)/|src/aurora/(vulkan|drm-shim|tools|ci)/)'
+      # The Clang-only build script is not read by the GCC-LTO job.
+      AGX_TESTS_UNUSED: '^(src/(gallium|vulkan)/|src/aurora/(vulkan|drm-shim|tools|ci)/|\.github/ci/mesa-arm64\.sh$)'
       AGX_TESTS_USED: '^src/aurora/vulkan/hk_nir_[^/]*\.h$'
     steps:
       # The job still reports success, so its check never stays pending. If this
