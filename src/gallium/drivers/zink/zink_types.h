@@ -2127,6 +2127,8 @@ struct zink_context {
    struct zink_resource *swapchain;
    VkExtent2D swapchain_size;
    bool awaiting_resolve; //from tc info
+   struct pipe_resource *inline_resolved_src;
+   struct pipe_resource *inline_resolved_dst;
    bool in_rp; //renderpass is currently active
    bool rp_draw; //renderpass has draws
    bool rp_changed; //force renderpass restart
