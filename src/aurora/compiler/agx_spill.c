@@ -7723,7 +7723,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       }
       if (blk_loop_hdrs_prefix) {
          agx_foreach_block(ctx, blk) {
-            blk_loop_hdrs_prefix[blk->index + 1] = blk->loop_header ? 1u : 0u;
+            blk_loop_hdrs_prefix[blk->index + 1] =
+               agx_block_has_backedge(blk) ? 1u : 0u;
          }
          for (unsigned bi = 1; bi <= ctx->num_blocks; ++bi)
             blk_loop_hdrs_prefix[bi] += blk_loop_hdrs_prefix[bi - 1];
