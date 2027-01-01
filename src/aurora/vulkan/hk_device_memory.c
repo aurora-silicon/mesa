@@ -542,6 +542,19 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_IMPORT);
 
+   if (unlikely(dev->alias_audit)) {
+      p_atomic_inc(&dev->alias_audit_stats.host_import_total);
+      if (gpu_writes)
+         p_atomic_inc(&dev->alias_audit_stats.host_import_gpu_writes);
+      if (fd_aliasable)
+         p_atomic_inc(&dev->alias_audit_stats.host_import_fd_aliasable);
+      if (import.maps_alias)
+         p_atomic_inc(&dev->alias_audit_stats.host_import_maps_alias);
+      if (began > 0)
+         p_atomic_inc(&dev->alias_audit_stats.host_import_began_pos);
+      if ((unsigned)cls < 8)
+         p_atomic_inc(&dev->alias_audit_stats.host_import_cls[(unsigned)cls]);
+   }
    if (dev->host_alias.trace)
       fprintf(stderr, "M5_HOST_ALIAS import %p+%#" PRIx64 " writes=%u maps=%u "
               "fd_alias=%u ext=%u began=%d live=%u\n", pointer, size, gpu_writes,

@@ -650,6 +650,8 @@ hk_device_opt_img_alias_began(struct hk_device *dev)
 void
 hk_device_alias_began(struct hk_device *dev, enum hk_alias_cause cause)
 {
+   if (unlikely(dev->alias_audit) && (unsigned)cause < 4)
+      p_atomic_inc(&dev->alias_audit_stats.alias_began_cause[cause]);
    const unsigned patched = hk_device_patch_alias_sites(dev);
    if (dev->host_alias.trace) {
       static const char *const names[] = {
@@ -6773,6 +6775,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
+         const int64_t audit_t0 =
+            unlikely(dev->alias_audit) && flush_mem ? os_time_get_nano() : 0;
          if (unlikely(dev->frame_anatomy)) {
             if (flush_mem)
                cs->anatomy_bar_flush_alias++;
@@ -6781,8 +6785,146 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             else
                cs->anatomy_bar_flush_other++;
          }
+         if (unlikely(dev->alias_audit)) {
+            if (flush_mem) {
+               const uint64_t n =
+                  p_atomic_inc_return(&dev->alias_audit_stats.bar_flush_mem);
+               const unsigned mask =
+                  (alias_scope ? 1u : 0u) |
+                  (chains_cdm_host ? 2u : 0u) |
+                  (stream_opt_img_alias ? 4u : 0u) |
+                  (cs->has_unflushed_sparse_xfer_dst ? 8u : 0u);
+               p_atomic_inc(&dev->alias_audit_stats.cause_mask[mask]);
+               if (alias_scope) {
+                  if (agx_cdm_ordering_memory_scope(&dev->dev))
+                     p_atomic_inc(&dev->alias_audit_stats.alias_sub_ord_mem);
+                  if (dev->may_alias_memory)
+                     p_atomic_inc(&dev->alias_audit_stats.alias_sub_may_alias);
+                  if (p_atomic_read(&dev->alias_live))
+                     p_atomic_inc(&dev->alias_audit_stats.alias_sub_alias_live);
+                  if (dev->host_alias.dynamic && cmd->state.alias_host_wait)
+                     p_atomic_inc(&dev->alias_audit_stats.alias_sub_host_wait);
+                  if (dev->host_alias.dynamic && cmd->state.touches_alias_fd)
+                     p_atomic_inc(&dev->alias_audit_stats.alias_sub_touches_fd);
+                  if (dev->host_alias.fd_host_promoted)
+                     p_atomic_inc(&dev->alias_audit_stats.alias_fd_host_promoted_hits);
+                  if (dev->host_alias.fd_promoted_all)
+                     p_atomic_inc(&dev->alias_audit_stats.alias_fd_promoted_all_hits);
+               }
+               const bool has_m = pDependencyInfo->memoryBarrierCount > 0;
+               const bool has_b = pDependencyInfo->bufferMemoryBarrierCount > 0;
+               const bool has_i = pDependencyInfo->imageMemoryBarrierCount > 0;
+               if (has_m && !has_b && !has_i)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_mem_only);
+               else if (!has_m && has_b && !has_i)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_buf_only);
+               else if (!has_m && !has_b && has_i)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_img_only);
+               else
+                  p_atomic_inc(&dev->alias_audit_stats.bar_mixed);
+
+               const bool has_cdm_imgs = cmd->state.cs.cdm_stream_has_images;
+               const bool has_descbuf = cmd->state.cs.descriptors.buffer_active != 0;
+               const bool has_uab = cmd->state.cs.descriptors.uab_sets_mask != 0;
+               const bool has_xfer =
+                  cs->has_unflushed_xfer_write || cs->has_unflushed_sparse_xfer_dst ||
+                  cs->pending_xfer_visibility_flush || cs->imm_writes.size ||
+                  cmd->copy_pending.batch.count || cmd->tiled_upload_pending.count;
+               const bool has_gfx = gfx_open || fs2cs_stream;
+               const bool has_chains = chains_cdm || chains_fetch || chains_cdm_host;
+               const bool has_debt =
+                  cs->unflushed_avail || cs->pending_image_write_flush ||
+                  cs->pending_gfx_visibility_flush || cs->pending_att_flush ||
+                  cmd->state.cs.cdm_stream_has_as_build || cs->as_build;
+               if (has_cdm_imgs) {
+                  p_atomic_inc(&dev->alias_audit_stats.bar_has_cdm_imgs);
+                  if (cmd->state.cs.cdm_stream_optimal_images_only)
+                     p_atomic_inc(&dev->alias_audit_stats.bar_has_opt_imgs_only);
+               }
+               if (has_descbuf)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_has_descbuf);
+               if (has_uab)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_has_uab);
+               if (has_xfer)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_has_xfer);
+               if (has_gfx)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_has_gfx_or_fs2cs);
+               if (has_chains)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_has_chains);
+               if (has_debt)
+                  p_atomic_inc(&dev->alias_audit_stats.bar_has_pending_debt);
+
+               const bool zero_stream_debt =
+                  !has_cdm_imgs && !has_uab && !has_xfer && !has_gfx &&
+                  !has_chains && !has_debt && !cmd->state.alias_host_wait &&
+                  !cmd->state.touches_alias_fd &&
+                  !hk_sync_dependency_has_host_access(pDependencyInfo);
+               if (zero_stream_debt && !has_m && has_b && !has_i) {
+                  bool all_buf_ok = true;
+                  for (uint32_t bi = 0;
+                       bi < pDependencyInfo->bufferMemoryBarrierCount; ++bi) {
+                     const VkBufferMemoryBarrier2 *b =
+                        &pDependencyInfo->pBufferMemoryBarriers[bi];
+                     VK_FROM_HANDLE(hk_buffer, buf, b->buffer);
+                     if (!buf || buf->va || buf->alias_fd ||
+                         buf->raw_addr_wrapper ||
+                         (buf->vk.usage &
+                          VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
+                         (buf->bound_mem && buf->bound_mem->host_alias_tracked) ||
+                         b->srcStageMask != VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT ||
+                         b->dstStageMask != VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT ||
+                         (b->srcAccessMask &
+                          ~(VK_ACCESS_2_SHADER_WRITE_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) ||
+                         (b->dstAccessMask &
+                          ~(VK_ACCESS_2_SHADER_READ_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                            VK_ACCESS_2_SHADER_WRITE_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))) {
+                        all_buf_ok = false;
+                        break;
+                     }
+                  }
+                  if (all_buf_ok) {
+                     p_atomic_inc(
+                        &dev->alias_audit_stats.shadow_strict_buf_c2c_descbuf);
+                     if (!has_descbuf)
+                        p_atomic_inc(
+                           &dev->alias_audit_stats.shadow_strict_buf_c2c);
+                  }
+               } else if (zero_stream_debt && has_m && !has_b && !has_i) {
+                  bool all_mem_c2c = true;
+                  for (uint32_t mi = 0;
+                       mi < pDependencyInfo->memoryBarrierCount; ++mi) {
+                     const VkMemoryBarrier2 *mb =
+                        &pDependencyInfo->pMemoryBarriers[mi];
+                     if (mb->srcStageMask != VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT ||
+                         mb->dstStageMask != VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) {
+                        all_mem_c2c = false;
+                        break;
+                     }
+                  }
+                  if (all_mem_c2c) {
+                     p_atomic_inc(
+                        &dev->alias_audit_stats.shadow_membar_c2c_zero_debt_descbuf);
+                     if (!has_descbuf)
+                        p_atomic_inc(
+                           &dev->alias_audit_stats.shadow_membar_c2c_zero_debt);
+                  }
+               }
+               if ((n % 50000u) == 0u)
+                  hk_device_alias_audit_dump(dev, "periodic");
+            } else if (cmd->state.cs.cdm_stream_has_images) {
+               p_atomic_inc(&dev->alias_audit_stats.bar_flush_img);
+            } else {
+               p_atomic_inc(&dev->alias_audit_stats.bar_flush_other);
+            }
+         }
          hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, flush_mem);
+         if (unlikely(audit_t0 != 0))
+            p_atomic_add(&dev->alias_audit_stats.flush_mem_cpu_ns,
+                         (uint64_t)(os_time_get_nano() - audit_t0));
       } else if (cs->current == cs->strong_flush_end &&
                  cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;

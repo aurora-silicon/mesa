@@ -498,6 +498,48 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Diagnostic audit for bar_flush=alias 4-cause split + shadow-count
+    * (enabled only when HK_ALIAS_AUDIT=1 or dev->frame_anatomy). */
+   bool alias_audit;
+   struct {
+      uint64_t bar_flush_mem;
+      uint64_t bar_flush_img;
+      uint64_t bar_flush_other;
+      uint64_t cause_mask[16];
+      uint64_t alias_sub_ord_mem;
+      uint64_t alias_sub_may_alias;
+      uint64_t alias_sub_alias_live;
+      uint64_t alias_sub_host_wait;
+      uint64_t alias_sub_touches_fd;
+      uint64_t alias_fd_host_promoted_hits;
+      uint64_t alias_fd_promoted_all_hits;
+      uint64_t alias_began_cause[4];
+      uint64_t alias_get_cause[4];
+      uint64_t host_import_total;
+      uint64_t host_import_gpu_writes;
+      uint64_t host_import_fd_aliasable;
+      uint64_t host_import_maps_alias;
+      uint64_t host_import_began_pos;
+      uint64_t host_import_cls[8];
+      uint64_t bar_mem_only;
+      uint64_t bar_buf_only;
+      uint64_t bar_img_only;
+      uint64_t bar_mixed;
+      uint64_t bar_has_cdm_imgs;
+      uint64_t bar_has_opt_imgs_only;
+      uint64_t bar_has_descbuf;
+      uint64_t bar_has_uab;
+      uint64_t bar_has_xfer;
+      uint64_t bar_has_gfx_or_fs2cs;
+      uint64_t bar_has_chains;
+      uint64_t bar_has_pending_debt;
+      uint64_t shadow_strict_buf_c2c;
+      uint64_t shadow_strict_buf_c2c_descbuf;
+      uint64_t shadow_membar_c2c_zero_debt;
+      uint64_t shadow_membar_c2c_zero_debt_descbuf;
+      uint64_t flush_mem_cpu_ns;
+      uint64_t last_dump;
+   } alias_audit_stats;
    /* Escape hatch HK_LATE_DESC_LAZY_TWINS=0: keep eager border/minLod
     * emulation on layouts with late-updated sampled descriptors. */
    bool disable_late_desc_lazy_twins;
@@ -1400,9 +1442,13 @@ static inline void
 hk_device_alias_get(struct hk_device *dev, uint32_t n,
                     enum hk_alias_cause cause)
 {
+   if (unlikely(dev->alias_audit) && (unsigned)cause < 4)
+      p_atomic_add(&dev->alias_audit_stats.alias_get_cause[cause], n);
    if (hk_device_alias_add(dev, n))
       hk_device_alias_began(dev, cause);
 }
+
+void hk_device_alias_audit_dump(struct hk_device *dev, const char *tag);
 
 /* Undoes the add of n resources, after it (hk_device_alias_add()). */
 static inline void

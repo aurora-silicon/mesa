@@ -1808,6 +1808,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_g17p_storage_decomp_device_init(dev, pdev->dev.chip);
    dev->host_alias.trace = hk_va_tagged_caches(pdev->dev.chip) &&
       (pdev->dev.debug & AGX_DBG_HKTRACE);
+   dev->alias_audit = debug_get_bool_option("HK_ALIAS_AUDIT", false);
    /* A device whose dependencies always take memory scope has none to
     * decide per resource (agx_cdm_ordering_memory_scope()). */
    if (dev->may_alias_memory && hk_va_tagged_caches(pdev->dev.chip) &&
@@ -2222,6 +2223,23 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    /* Opt-in profiler; never fails device creation. */
    hk_frame_anatomy_init(dev);
+   if (dev->frame_anatomy)
+      dev->alias_audit = true;
+   if (dev->alias_audit) {
+      fprintf(stderr,
+              "ALIAS_AUDIT_DEV chip=%u num_dies=%u single_die=%u ord_mem=%u "
+              "may_alias=%u dynamic=%u scoped_fd=%u pure_ssbo_weak=%u "
+              "va_tagged=%u\n",
+              (unsigned)dev->dev.chip, (unsigned)dev->dev.params.num_dies,
+              (unsigned)agx_chip_is_agx3_single_die(dev->dev.chip),
+              (unsigned)agx_cdm_ordering_memory_scope(&dev->dev),
+              (unsigned)dev->may_alias_memory,
+              (unsigned)dev->host_alias.dynamic,
+              (unsigned)dev->host_alias.scoped_fd,
+              (unsigned)agx_chip_cdm_pure_ssbo_weak(dev->dev.chip),
+              (unsigned)hk_va_tagged_caches(dev->dev.chip));
+      fflush(stderr);
+   }
    hk_compute_kick_init(dev, instance->drirc.misc.compute_kick_ms);
    hk_device_bg_compile_init(dev);
 
@@ -2390,6 +2408,107 @@ fail_alloc:
    return result;
 }
 
+void
+hk_device_alias_audit_dump(struct hk_device *dev, const char *tag)
+{
+   if (!dev || !dev->alias_audit)
+      return;
+
+   const uint64_t mem = p_atomic_read(&dev->alias_audit_stats.bar_flush_mem);
+   const uint64_t img = p_atomic_read(&dev->alias_audit_stats.bar_flush_img);
+   const uint64_t oth = p_atomic_read(&dev->alias_audit_stats.bar_flush_other);
+   fprintf(stderr,
+           "ALIAS_AUDIT_STAT[%s] bar_flush(mem=%" PRIu64 " img=%" PRIu64
+           " other=%" PRIu64 ") cpu_us=%.1f "
+           "live(alias=%u opt_img=%u scoped_fd=%u fd_alias_host=%u "
+           "fd_host_prom=%u fd_prom_all=%u sparse_ovf=%u) "
+           "sub(ord=%llu may=%llu live=%llu host_wait=%llu touch_fd=%llu "
+           "fd_host_prom=%llu fd_prom_all=%llu) "
+           "began(imp=%llu sp=%llu cr=%llu fd=%llu) "
+           "get(imp=%llu sp=%llu cr=%llu fd=%llu) "
+           "host_imp(tot=%llu wr=%llu fd_al=%llu maps=%llu beg=%llu "
+           "cls=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu)\n",
+           tag, mem, img, oth,
+           (double)p_atomic_read(&dev->alias_audit_stats.flush_mem_cpu_ns) / 1000.0,
+           (unsigned)p_atomic_read(&dev->alias_live),
+           (unsigned)p_atomic_read(&dev->opt_img_alias_live),
+           (unsigned)p_atomic_read(&dev->host_alias.scoped_fd_live),
+           (unsigned)dev->host_alias.fd_aliasable_host_imports,
+           (unsigned)dev->host_alias.fd_host_promoted,
+           (unsigned)dev->host_alias.fd_promoted_all,
+           (unsigned)p_atomic_read(&dev->sparse_alias.overflowed),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_sub_ord_mem),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_sub_may_alias),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_sub_alias_live),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_sub_host_wait),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_sub_touches_fd),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_fd_host_promoted_hits),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_fd_promoted_all_hits),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_began_cause[0]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_began_cause[1]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_began_cause[2]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_began_cause[3]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_get_cause[0]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_get_cause[1]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_get_cause[2]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.alias_get_cause[3]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_total),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_gpu_writes),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_fd_aliasable),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_maps_alias),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_began_pos),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[0]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[1]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[2]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[3]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[4]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[5]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[6]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.host_import_cls[7]));
+   fprintf(stderr,
+           "ALIAS_AUDIT_MASKS[%s] m1=%llu m2=%llu m3=%llu m4=%llu m5=%llu "
+           "m6=%llu m7=%llu m8=%llu m9=%llu m10=%llu m11=%llu m12=%llu "
+           "m13=%llu m14=%llu m15=%llu | "
+           "shape(mem=%llu buf=%llu img=%llu mix=%llu cdm_img=%llu "
+           "opt_only=%llu descbuf=%llu uab=%llu xfer=%llu gfx=%llu "
+           "chains=%llu debt=%llu) | "
+           "shadow(strict_buf_c2c=%llu buf_c2c_descbuf=%llu "
+           "mem_c2c_0debt=%llu mem_c2c_0debt_descbuf=%llu)\n",
+           tag,
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[1]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[2]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[3]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[4]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[5]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[6]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[7]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[8]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[9]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[10]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[11]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[12]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[13]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[14]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.cause_mask[15]),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_mem_only),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_buf_only),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_img_only),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_mixed),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_cdm_imgs),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_opt_imgs_only),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_descbuf),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_uab),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_xfer),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_gfx_or_fs2cs),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_chains),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.bar_has_pending_debt),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.shadow_strict_buf_c2c),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.shadow_strict_buf_c2c_descbuf),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.shadow_membar_c2c_zero_debt),
+           (unsigned long long)p_atomic_read(&dev->alias_audit_stats.shadow_membar_c2c_zero_debt_descbuf));
+   fflush(stderr);
+}
+
 /* At most this long, for all queues together, at vkDestroyDevice. */
 #define HK_DESTROY_WAIT_NS (5ull * 1000000000ull)
 
@@ -2508,6 +2627,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 
    /* Retire pending profiler records while the queue syncobjs exist. */
+   hk_device_alias_audit_dump(dev, "destroy");
    hk_frame_anatomy_finish(dev);
 
    /* Aliases were created after their backing queues. Finish
