@@ -1795,6 +1795,153 @@ test_slice_unblocks_guarded_atomic_and_post_loads(void)
    ralloc_free(b->shader);
 }
 
+
+enum sibling_desc_case {
+   SIBLING_DESC_OK,
+   SIBLING_DESC_NESTED_OK,
+   SIBLING_DESC_DIFF_BASE,
+   SIBLING_DESC_DIFF_INDEX,
+   SIBLING_DESC_DIFF_PRED,
+   SIBLING_DESC_BAD_FLAGS,
+   SIBLING_DESC_ONLY_TWO_IFS,
+   SIBLING_DESC_ARM_STORE,
+   SIBLING_DESC_BRIDGE_STORE,
+};
+
+static nir_def *
+emit_sibling_desc_arm(nir_builder *b, nir_def *base, nir_def *index,
+                      unsigned access, unsigned payload_off, bool add_store)
+{
+   nir_def *shift = nir_ishl_imm(b, index, 5);
+   nir_def *desc = nir_load_constant_agx(
+      b, 4, 32, base, shift, .access = access, .base = 8,
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *addr =
+      nir_pack_64_2x32_split(b, nir_channel(b, desc, 0), nir_channel(b, desc, 1));
+   nir_def *val = nir_load_agx(
+      b, 1, 32, addr, nir_imm_int(b, payload_off),
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                ACCESS_CAN_SPECULATE,
+      .base = 8, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   if (add_store) {
+      nir_store_agx(b, val, addr, nir_imm_int(b, payload_off),
+                    .format = PIPE_FORMAT_R32_UINT);
+   }
+   return nir_iadd(b, val, nir_channel(b, desc, 2));
+}
+
+static void
+test_sibling_if_descriptor_hoist_case(const char *name,
+                                      enum sibling_desc_case kind)
+{
+   nir_builder b_ = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                   &agx_nir_options, "%s", name);
+   nir_builder *b = &b_;
+
+   nir_def *tid = nir_load_local_invocation_index(b);
+   nir_def *base0 = nir_pack_64_2x32_split(b, nir_imm_int(b, 0x1000),
+                                           nir_imm_int(b, 0));
+   nir_def *base1 = nir_pack_64_2x32_split(b, nir_imm_int(b, 0x2000),
+                                           nir_imm_int(b, 0));
+   nir_def *idx0 = nir_iadd_imm(b, tid, 1);
+   nir_def *idx1 = nir_iadd_imm(b, tid, 2);
+   nir_def *cond0 = nir_ieq_imm(b, nir_iand_imm(b, tid, 1), 0);
+   nir_def *cond1 = nir_ieq_imm(b, nir_iand_imm(b, tid, 2), 0);
+   nir_def *outer = nir_ine_imm(b, tid, 0xffffffffu);
+   const unsigned good_access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX;
+
+   if (kind == SIBLING_DESC_NESTED_OK)
+      nir_push_if(b, outer);
+
+   nir_def *r[3] = { NULL, NULL, NULL };
+   const unsigned n_ifs = (kind == SIBLING_DESC_ONLY_TWO_IFS) ? 2u : 3u;
+   for (unsigned i = 0; i < n_ifs; ++i) {
+      nir_def *c = (kind == SIBLING_DESC_DIFF_PRED && i == 2) ? cond1 : cond0;
+      nir_push_if(b, c);
+      nir_def *t = emit_sibling_desc_arm(
+         b,
+         (kind == SIBLING_DESC_DIFF_BASE && i == 1) ? base1 : base0,
+         (kind == SIBLING_DESC_DIFF_INDEX && i == 2) ? idx1 : idx0,
+         (kind == SIBLING_DESC_BAD_FLAGS && i == 1)
+            ? (good_access | ACCESS_COHERENT)
+            : good_access,
+         i * 16u, kind == SIBLING_DESC_ARM_STORE && i == 1);
+      nir_push_else(b, NULL);
+      nir_def *e = emit_sibling_desc_arm(b, base0, idx0, good_access,
+                                         i * 16u + 8u, false);
+      nir_pop_if(b, NULL);
+      r[i] = nir_if_phi(b, t, e);
+
+      if (i + 1 < n_ifs) {
+         /* Bridge ALU between sibling ifs (mirrors imadshl in real shaders). */
+         r[i] = nir_iadd(b, r[i], nir_ishl_imm(b, tid, i + 1));
+         if (kind == SIBLING_DESC_BRIDGE_STORE && i == 0) {
+            nir_store_agx(b, r[i], base0, nir_imm_int(b, 0),
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+      }
+   }
+
+   nir_def *sum = nir_iadd(b, r[0], r[1]);
+   if (n_ifs == 3)
+      sum = nir_iadd(b, sum, r[2]);
+   nir_store_agx(b, sum, base0, nir_imm_int(b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   if (kind == SIBLING_DESC_NESTED_OK)
+      nir_pop_if(b, NULL);
+
+   nir_validate_shader(b->shader, "before sibling desc hoist");
+   const bool progress =
+      agx_nir_opt_hoist_sibling_if_descriptor_loads(b->shader);
+   nir_validate_shader(b->shader, "after sibling desc hoist");
+
+   const bool expect_progress =
+      kind == SIBLING_DESC_OK || kind == SIBLING_DESC_NESTED_OK;
+   CHECK(progress == expect_progress);
+
+   unsigned desc_loads = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_constant_agx)
+            desc_loads++;
+      }
+   }
+   CHECK(desc_loads == (expect_progress ? 1u : n_ifs * 2u));
+
+   /* Idempotence check: a second run must report no progress. */
+   const bool second =
+      agx_nir_opt_hoist_sibling_if_descriptor_loads(b->shader);
+   nir_validate_shader(b->shader, "after second sibling desc hoist");
+   CHECK(!second);
+
+   ralloc_free(b->shader);
+}
+
+static void
+test_sibling_if_descriptor_hoist(void)
+{
+   test_sibling_if_descriptor_hoist_case("sibling_desc_ok", SIBLING_DESC_OK);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_nested_ok",
+                                         SIBLING_DESC_NESTED_OK);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_diff_base",
+                                         SIBLING_DESC_DIFF_BASE);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_diff_index",
+                                         SIBLING_DESC_DIFF_INDEX);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_diff_pred",
+                                         SIBLING_DESC_DIFF_PRED);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_bad_flags",
+                                         SIBLING_DESC_BAD_FLAGS);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_only_two_ifs",
+                                         SIBLING_DESC_ONLY_TWO_IFS);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_arm_store",
+                                         SIBLING_DESC_ARM_STORE);
+   test_sibling_if_descriptor_hoist_case("sibling_desc_bridge_store",
+                                         SIBLING_DESC_BRIDGE_STORE);
+}
+
 int
 main(void)
 {
@@ -1856,6 +2003,7 @@ main(void)
    test_narrow_into_wide_switch_tree();
    test_narrow_into_wide_negative_guards();
    test_slice_unblocks_guarded_atomic_and_post_loads();
+   test_sibling_if_descriptor_hoist();
 
    glsl_type_singleton_decref();
 

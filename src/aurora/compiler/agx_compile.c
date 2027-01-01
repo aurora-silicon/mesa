@@ -44343,6 +44343,16 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             nir_divergence_analysis(nir);
          }
       }
+
+      if (is_agx3 && stage == MESA_SHADER_COMPUTE && !key->secondary) {
+         bool hoisted_sibling_desc = false;
+         NIR_PASS(hoisted_sibling_desc, nir,
+                  agx_nir_opt_hoist_sibling_if_descriptor_loads);
+         if (hoisted_sibling_desc) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
    }
 
    agx_nir_ensure_scalarized(nir);

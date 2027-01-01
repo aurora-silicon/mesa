@@ -3389,3 +3389,283 @@ agx_nir_opt_hoist_if_loads(nir_shader *shader)
 
    return progress;
 }
+
+static nir_block *
+sibling_if_single_block(struct exec_list *list)
+{
+   if (exec_list_is_empty(list) || !exec_list_is_singular(list))
+      return NULL;
+
+   nir_cf_node *node =
+      exec_node_data(nir_cf_node, exec_list_get_head(list), node);
+   if (node->type != nir_cf_node_block)
+      return NULL;
+
+   nir_block *block = nir_cf_node_as_block(node);
+   return nir_block_ends_in_jump(block) ? NULL : block;
+}
+
+static bool
+sibling_bridge_block_ok(nir_block *block)
+{
+   if (nir_block_ends_in_jump(block))
+      return false;
+
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_phi:
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+sibling_arm_payload_instr_ok(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_agx:
+      case nir_intrinsic_load_constant_agx:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_global_constant:
+         if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
+            return false;
+         if (nir_intrinsic_has_access(intr) &&
+             (nir_intrinsic_access(intr) &
+              (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+            return false;
+         return true;
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+match_arm_descriptor_prefix(nir_block *block, nir_block *pre,
+                            nir_alu_instr **shift_out,
+                            nir_intrinsic_instr **load_out)
+{
+   nir_alu_instr *shift = NULL;
+   nir_intrinsic_instr *load = NULL;
+
+   nir_foreach_instr(instr, block) {
+      if (!shift) {
+         if (instr->type == nir_instr_type_load_const)
+            continue;
+         if (instr->type != nir_instr_type_alu)
+            return false;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_ishl || alu->def.num_components != 1 ||
+             alu->def.bit_size != 32)
+            return false;
+         if (!nir_src_is_const(alu->src[1].src) ||
+             nir_src_as_uint(alu->src[1].src) != 5u)
+            return false;
+         if (!nir_block_dominates(nir_def_block(alu->src[0].src.ssa), pre))
+            return false;
+         shift = alu;
+         continue;
+      }
+
+      if (!load) {
+         if (instr->type == nir_instr_type_load_const)
+            continue;
+         if (!is_constant_load(instr))
+            return false;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->def.num_components != 4 || intr->def.bit_size != 32)
+            return false;
+         if (nir_intrinsic_format(intr) != PIPE_FORMAT_R32_UINT ||
+             nir_intrinsic_base(intr) != 8 ||
+             nir_intrinsic_sign_extend(intr) != 0)
+            return false;
+         if (nir_intrinsic_access(intr) !=
+             (ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX))
+            return false;
+         if (intr->src[0].ssa->bit_size != 64 ||
+             !nir_block_dominates(nir_def_block(intr->src[0].ssa), pre))
+            return false;
+         if (intr->src[1].ssa != &shift->def)
+            return false;
+         load = intr;
+         continue;
+      }
+
+      if (!sibling_arm_payload_instr_ok(instr))
+         return false;
+   }
+
+   if (!shift || !load)
+      return false;
+
+   *shift_out = shift;
+   *load_out = load;
+   return true;
+}
+
+static bool
+sibling_desc_loads_equal(const nir_alu_instr *s0,
+                         const nir_intrinsic_instr *l0,
+                         const nir_alu_instr *s1,
+                         const nir_intrinsic_instr *l1)
+{
+   if (s0->no_signed_wrap != s1->no_signed_wrap ||
+       s0->no_unsigned_wrap != s1->no_unsigned_wrap)
+      return false;
+   if (s0->src[0].src.ssa != s1->src[0].src.ssa ||
+       s0->src[0].swizzle[0] != s1->src[0].swizzle[0])
+      return false;
+   if (l0->src[0].ssa != l1->src[0].ssa)
+      return false;
+   if (l0->num_components != l1->num_components ||
+       l0->def.bit_size != l1->def.bit_size)
+      return false;
+
+   const nir_intrinsic_info *info = &nir_intrinsic_infos[l0->intrinsic];
+   for (unsigned i = 0; i < info->num_index_slots; ++i) {
+      if (l0->const_index[i] != l1->const_index[i])
+         return false;
+   }
+   return true;
+}
+
+static bool
+hoist_sibling_desc_cf_list(struct exec_list *cf_list)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= hoist_sibling_desc_cf_list(&nif->then_list);
+         progress |= hoist_sibling_desc_cf_list(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= hoist_sibling_desc_cf_list(&loop->body);
+         if (nir_loop_has_continue_construct(loop))
+            progress |= hoist_sibling_desc_cf_list(&loop->continue_list);
+      }
+   }
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type != nir_cf_node_if)
+         continue;
+
+      nir_if *if0 = nir_cf_node_as_if(node);
+      nir_cf_node *prev = nir_cf_node_prev(&if0->cf_node);
+      if (!prev || prev->type != nir_cf_node_block)
+         continue;
+      nir_cf_node *n1 = nir_cf_node_next(&if0->cf_node);
+      if (!n1 || n1->type != nir_cf_node_block)
+         continue;
+      nir_cf_node *n2 = nir_cf_node_next(n1);
+      if (!n2 || n2->type != nir_cf_node_if)
+         continue;
+      nir_cf_node *n3 = nir_cf_node_next(n2);
+      if (!n3 || n3->type != nir_cf_node_block)
+         continue;
+      nir_cf_node *n4 = nir_cf_node_next(n3);
+      if (!n4 || n4->type != nir_cf_node_if)
+         continue;
+
+      nir_block *b01 = nir_cf_node_as_block(n1);
+      nir_if *if1 = nir_cf_node_as_if(n2);
+      nir_block *b12 = nir_cf_node_as_block(n3);
+      nir_if *if2 = nir_cf_node_as_if(n4);
+
+      if (if0->condition.ssa != if1->condition.ssa ||
+          if0->condition.ssa != if2->condition.ssa)
+         continue;
+      if (!sibling_bridge_block_ok(b01) || !sibling_bridge_block_ok(b12))
+         continue;
+
+      nir_block *arms[6] = {
+         sibling_if_single_block(&if0->then_list),
+         sibling_if_single_block(&if0->else_list),
+         sibling_if_single_block(&if1->then_list),
+         sibling_if_single_block(&if1->else_list),
+         sibling_if_single_block(&if2->then_list),
+         sibling_if_single_block(&if2->else_list),
+      };
+      bool ok = true;
+      for (unsigned k = 0; k < 6; ++k) {
+         if (!arms[k]) {
+            ok = false;
+            break;
+         }
+      }
+      if (!ok)
+         continue;
+
+      nir_block *pre = nir_cf_node_as_block(prev);
+      nir_alu_instr *shifts[6];
+      nir_intrinsic_instr *loads[6];
+      for (unsigned k = 0; k < 6; ++k) {
+         if (!match_arm_descriptor_prefix(arms[k], pre, &shifts[k],
+                                          &loads[k])) {
+            ok = false;
+            break;
+         }
+         if (k > 0 && !sibling_desc_loads_equal(shifts[0], loads[0], shifts[k],
+                                                loads[k])) {
+            ok = false;
+            break;
+         }
+      }
+      if (!ok)
+         continue;
+
+      /* Move any arm-local shift constant ahead of if0 before moving shift0. */
+      nir_def *amt = shifts[0]->src[1].src.ssa;
+      if (nir_def_block(amt) == arms[0])
+         nir_instr_move(nir_before_cf_node(&if0->cf_node), nir_def_instr(amt));
+
+      nir_instr_move(nir_before_cf_node(&if0->cf_node), &shifts[0]->instr);
+      nir_instr_move(nir_before_cf_node(&if0->cf_node), &loads[0]->instr);
+
+      for (unsigned k = 1; k < 6; ++k) {
+         nir_def_rewrite_uses(&loads[k]->def, &loads[0]->def);
+         nir_instr_remove(&loads[k]->instr);
+         if (nir_def_is_unused(&shifts[k]->def))
+            nir_instr_remove(&shifts[k]->instr);
+      }
+
+      progress = true;
+   }
+
+   return progress;
+}
+
+bool
+agx_nir_opt_hoist_sibling_if_descriptor_loads(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble)
+         continue;
+
+      nir_metadata_require(impl, nir_metadata_dominance);
+      const bool hoisted = hoist_sibling_desc_cf_list(&impl->body);
+      progress |= nir_progress(
+         hoisted, impl, nir_metadata_control_flow | nir_metadata_dominance);
+   }
+
+   return progress;
+}
