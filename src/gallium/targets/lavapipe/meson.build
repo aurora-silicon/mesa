@@ -72,7 +72,7 @@ if with_tests
           'tests/lvp_layout_oom_test.c',
           custom_target(
             'lvp_layout_oom_test.comp.spv.h',
-            input : 'tests/lvp_layout_oom_test.comp',
+            input : 'tests/lvp_layout_oom.comp',
             output : 'lvp_layout_oom_test.comp.spv.h',
             command : [
               prog_glslang, '-V', '--vn', 'compute_spv', '-o', '@OUTPUT@',
