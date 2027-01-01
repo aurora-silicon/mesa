@@ -274,6 +274,7 @@ bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
 bool agx_nir_opt_sample_setup(struct nir_shader *shader);
 bool agx_nir_opt_licm_agx2_integer(struct nir_shader *shader, unsigned budget);
 bool agx_nir_opt_licm_direct_sfu(struct nir_shader *shader, unsigned budget);
+bool agx_nir_opt_licm_guarded_descriptor_loads(struct nir_shader *shader);
 bool agx_nir_opt_licm_direct_const_loads(struct nir_shader *shader,
                                          unsigned budget);
 bool agx_nir_opt_dw_conv_3x3(struct nir_shader *shader);

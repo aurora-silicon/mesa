@@ -1304,3 +1304,244 @@ TEST(LicmCutset, HoistsLowPressureConditionalZeroSfuIntegerChain)
    EXPECT_EQ(count_loop_alu(post_loop, nir_op_imax), 0u);
    ralloc_free(b.shader);
 }
+
+enum guarded_desc_case {
+   GUARDED_DESC_OK,
+   GUARDED_DESC_FALSE_BACKEDGE,
+   GUARDED_DESC_VARIANT_INDEX,
+   GUARDED_DESC_COHERENT_LOAD,
+   GUARDED_DESC_MUTABLE_STORE,
+   GUARDED_DESC_BARRIER,
+   GUARDED_DESC_OVER_BUDGET,
+   GUARDED_DESC_UNDEF_GUARD,
+   GUARDED_DESC_UNDEF_ADDR,
+   GUARDED_DESC_UNDEF_GUARD_TRANSITIVE,
+   GUARDED_DESC_UNDEF_PHI_ENTRY,
+   GUARDED_DESC_UNDEF_ADDR_TRANSITIVE,
+   GUARDED_DESC_UNDEF_DOM_PHI,
+};
+
+static void
+run_guarded_desc_test(enum guarded_desc_case kind, bool expect_hoist)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "guarded_desc_%d", kind);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *tid = nir_channel(&b, lid, 0);
+   nir_def *inv_idx = nir_ushr_imm(&b, tid, 4);
+   nir_def *tex_base = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *tex_idx = nir_iadd_imm(&b, tid, 4);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *init_acc = nir_imm_int(&b, 0);
+   nir_def *imm_false = nir_imm_false(&b);
+   nir_def *imm_true = nir_imm_true(&b);
+   nir_def *undef_alu_pre =
+      (kind == GUARDED_DESC_UNDEF_GUARD_TRANSITIVE ||
+       kind == GUARDED_DESC_UNDEF_ADDR_TRANSITIVE)
+         ? nir_iadd_imm(&b, nir_undef(&b, 1, 32), 4)
+         : NULL;
+   nir_def *undef_phi_pre = NULL;
+   if (kind == GUARDED_DESC_UNDEF_DOM_PHI) {
+      nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      undef_phi_pre = nir_if_phi(&b, inv_idx, nir_undef(&b, 1, 32));
+   }
+
+   nir_loop *outer = nir_push_loop(&b);
+
+   nir_phi_instr *step_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&step_phi->instr, &step_phi->def, 1, 32);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+   nir_loop *inner = nir_push_loop(&b);
+   nir_def *limit =
+      (kind == GUARDED_DESC_UNDEF_GUARD)
+         ? nir_undef(&b, 1, 32)
+         : ((kind == GUARDED_DESC_UNDEF_GUARD_TRANSITIVE)
+               ? undef_alu_pre
+               : nir_load_preamble(&b, 1, 32, .base = 392));
+   nir_def *guard = nir_ult(&b, &step_phi->def, limit);
+   nir_push_if(&b, guard);
+
+   nir_def *samp_base = nir_load_preamble(&b, 1, 64, .base = 64);
+   nir_def *u_idx =
+      (kind == GUARDED_DESC_UNDEF_ADDR)
+         ? nir_undef(&b, 1, 32)
+         : ((kind == GUARDED_DESC_UNDEF_ADDR_TRANSITIVE)
+               ? undef_alu_pre
+               : ((kind == GUARDED_DESC_UNDEF_DOM_PHI) ? undef_phi_pre : NULL));
+   nir_def *samp_src =
+      (kind == GUARDED_DESC_VARIANT_INDEX)
+         ? &step_phi->def
+         : (u_idx ? u_idx : inv_idx);
+   nir_def *samp_off = nir_imul_imm(&b, samp_src, 72);
+   const enum gl_access_qualifier acc_flags =
+      (kind == GUARDED_DESC_COHERENT_LOAD)
+         ? (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE | ACCESS_COHERENT)
+         : ACCESS_CAN_SPECULATE;
+   nir_def *d0 = nir_load_constant_agx(&b, 1, 32, samp_base, samp_off,
+                                       .access = acc_flags,
+                                       .base = (36u << 16) | 8u,
+                                       .format = PIPE_FORMAT_R32_UINT,
+                                       .sign_extend = 0);
+   nir_def *d1 = nir_load_constant_agx(&b, 1, 16, samp_base, samp_off,
+                                       .access = ACCESS_CAN_SPECULATE,
+                                       .base = (32u << 16) | 8u,
+                                       .format = PIPE_FORMAT_R16_UINT,
+                                       .sign_extend = 0);
+   nir_def *d2_idx =
+      (kind == GUARDED_DESC_VARIANT_INDEX)
+         ? &step_phi->def
+         : (u_idx ? u_idx : tex_idx);
+   nir_def *d2 = nir_load_constant_agx(&b, 1, 32, tex_base, d2_idx,
+                                       .access = ACCESS_CAN_SPECULATE,
+                                       .base = (68u << 16) | 8u,
+                                       .format = PIPE_FORMAT_R32_UINT,
+                                       .sign_extend = 0);
+   nir_def *loads_sum = nir_iadd(&b, nir_iadd(&b, d0, d2), nir_u2u32(&b, d1));
+   if (kind == GUARDED_DESC_OVER_BUDGET) {
+      nir_def *d3 = nir_load_constant_agx(&b, 1, 32, tex_base, tex_idx,
+                                          .access = ACCESS_CAN_SPECULATE,
+                                          .base = (72u << 16) | 8u,
+                                          .format = PIPE_FORMAT_R32_UINT,
+                                          .sign_extend = 0);
+      loads_sum = nir_iadd(&b, loads_sum, d3);
+   }
+   nir_def *sum_then = nir_iadd(&b, &acc_phi->def, loads_sum);
+   nir_def *step_then = nir_iadd_imm(&b, &step_phi->def, 1);
+   if (kind == GUARDED_DESC_MUTABLE_STORE) {
+      nir_store_global(&b, sum_then, out_ptr, .align_mul = 4);
+   } else if (kind == GUARDED_DESC_BARRIER) {
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+   }
+
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *inner_exit =
+      nir_if_phi(&b, imm_false,
+                 (kind == GUARDED_DESC_FALSE_BACKEDGE) ? imm_false : imm_true);
+   nir_def *inner_acc = nir_if_phi(&b, sum_then, &acc_phi->def);
+   nir_def *inner_step = nir_if_phi(&b, step_then, &step_phi->def);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, inner);
+
+   nir_block *after_inner = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *exit_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&exit_phi->instr, &exit_phi->def, 1, 1);
+   nir_block *inner_merge = nir_loop_last_block(inner);
+   nir_phi_instr_add_src(exit_phi, inner_merge, inner_exit);
+   nir_instr_insert(nir_before_block(after_inner), &exit_phi->instr);
+   b.cursor = nir_after_block(after_inner);
+
+   nir_push_if(&b, &exit_phi->def);
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
+   nir_block *outer_header = nir_loop_first_block(outer);
+   nir_block *tail = nir_loop_last_block(outer);
+   nir_def *step_entry =
+      (kind == GUARDED_DESC_UNDEF_PHI_ENTRY) ? nir_undef(&b, 1, 32) : zero;
+   nir_phi_instr_add_src(step_phi, pre, step_entry);
+   nir_phi_instr_add_src(step_phi, tail, inner_step);
+   nir_phi_instr_add_src(acc_phi, pre, init_acc);
+   nir_phi_instr_add_src(acc_phi, tail, inner_acc);
+   nir_instr_insert(nir_before_block(outer_header), &step_phi->instr);
+   nir_instr_insert(nir_before_block(outer_header), &acc_phi->instr);
+   nir_pop_loop(&b, outer);
+
+   nir_store_global(&b, &acc_phi->def, out_ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "guarded_desc pre");
+
+   const bool changed = agx_nir_opt_licm_guarded_descriptor_loads(b.shader);
+   nir_validate_shader(b.shader, "guarded_desc post");
+   EXPECT_EQ(changed, expect_hoist) << "kind=" << kind;
+
+   nir_loop *post_loop = find_first_loop(b.shader);
+   ASSERT_NE(post_loop, nullptr);
+   const unsigned orig_loads = (kind == GUARDED_DESC_OVER_BUDGET) ? 4u : 3u;
+   EXPECT_EQ(count_loop_intrinsics(post_loop, nir_intrinsic_load_constant_agx),
+             expect_hoist ? 0u : orig_loads)
+      << "kind=" << kind;
+
+   if (expect_hoist) {
+      nir_cf_node *merge_node = nir_cf_node_prev(&post_loop->cf_node);
+      ASSERT_NE(merge_node, nullptr);
+      ASSERT_EQ(merge_node->type, nir_cf_node_block);
+      nir_block *merge_blk = nir_cf_node_as_block(merge_node);
+
+      nir_cf_node *if_node = nir_cf_node_prev(merge_node);
+      ASSERT_NE(if_node, nullptr);
+      ASSERT_EQ(if_node->type, nir_cf_node_if);
+      nir_if *hoist_if = nir_cf_node_as_if(if_node);
+
+      nir_instr *cond_instr = nir_def_instr(hoist_if->condition.ssa);
+      ASSERT_EQ(cond_instr->type, nir_instr_type_alu);
+      nir_alu_instr *cond_alu = nir_instr_as_alu(cond_instr);
+      EXPECT_EQ(cond_alu->op, nir_op_ult);
+      EXPECT_EQ(cond_alu->src[0].src.ssa, zero);
+
+      nir_block *then_blk = nir_if_first_then_block(hoist_if);
+      nir_block *else_blk = nir_if_first_else_block(hoist_if);
+      unsigned then_loads = 0;
+      nir_foreach_instr(instr, then_blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_constant_agx)
+            then_loads++;
+      }
+      EXPECT_EQ(then_loads, 3u);
+
+      EXPECT_TRUE(exec_list_is_empty(&else_blk->instr_list));
+
+      unsigned merge_phis = 0;
+      nir_foreach_phi(phi, merge_blk) {
+         merge_phis++;
+         bool saw_load = false, saw_undef = false;
+         nir_foreach_phi_src(ps, phi) {
+            nir_instr *src_i = nir_def_instr(ps->src.ssa);
+            if (ps->pred == then_blk &&
+                src_i->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(src_i)->intrinsic ==
+                   nir_intrinsic_load_constant_agx)
+               saw_load = true;
+            else if (ps->pred == else_blk &&
+                     src_i->type == nir_instr_type_undef)
+               saw_undef = true;
+         }
+         EXPECT_TRUE(saw_load && saw_undef);
+      }
+      EXPECT_EQ(merge_phis, 3u);
+   }
+
+   /* Idempotence check. */
+   EXPECT_FALSE(agx_nir_opt_licm_guarded_descriptor_loads(b.shader));
+   nir_validate_shader(b.shader, "guarded_desc idempotent");
+   ralloc_free(b.shader);
+}
+
+TEST(LicmCutset, GuardedFirstActiveDescriptorLoads)
+{
+   run_guarded_desc_test(GUARDED_DESC_OK, true);
+   run_guarded_desc_test(GUARDED_DESC_FALSE_BACKEDGE, false);
+   run_guarded_desc_test(GUARDED_DESC_VARIANT_INDEX, false);
+   run_guarded_desc_test(GUARDED_DESC_COHERENT_LOAD, false);
+   run_guarded_desc_test(GUARDED_DESC_MUTABLE_STORE, false);
+   run_guarded_desc_test(GUARDED_DESC_BARRIER, false);
+   run_guarded_desc_test(GUARDED_DESC_OVER_BUDGET, false);
+   run_guarded_desc_test(GUARDED_DESC_UNDEF_GUARD, false);
+   run_guarded_desc_test(GUARDED_DESC_UNDEF_ADDR, false);
+   run_guarded_desc_test(GUARDED_DESC_UNDEF_GUARD_TRANSITIVE, false);
+   run_guarded_desc_test(GUARDED_DESC_UNDEF_PHI_ENTRY, false);
+   run_guarded_desc_test(GUARDED_DESC_UNDEF_ADDR_TRANSITIVE, false);
+   run_guarded_desc_test(GUARDED_DESC_UNDEF_DOM_PHI, false);
+}

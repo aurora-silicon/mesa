@@ -10975,3 +10975,542 @@ agx_nir_opt_sample_setup(nir_shader *shader)
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
+
+static bool
+guarded_desc_block_ends_in_break(nir_block *block)
+{
+   nir_instr *last = nir_block_last_instr(block);
+   return last && last->type == nir_instr_type_jump &&
+          nir_instr_as_jump(last)->type == nir_jump_break;
+}
+
+static nir_block *
+guarded_desc_single_block(struct exec_list *list)
+{
+   if (exec_list_is_empty(list) || !exec_list_is_singular(list))
+      return NULL;
+   nir_cf_node *node =
+      exec_node_data(nir_cf_node, exec_list_get_head(list), node);
+   return node->type == nir_cf_node_block ? nir_cf_node_as_block(node) : NULL;
+}
+
+static nir_def *
+guarded_desc_phi_src_for_pred(nir_phi_instr *phi, nir_block *pred)
+{
+   nir_foreach_phi_src(src, phi) {
+      if (src->pred == pred)
+         return src->src.ssa;
+   }
+   return NULL;
+}
+
+static bool
+guarded_desc_loop_body_safe(nir_loop *outer_loop)
+{
+   nir_foreach_block_in_cf_node(block, &outer_loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_phi:
+         case nir_instr_type_alu:
+         case nir_instr_type_load_const:
+         case nir_instr_type_undef:
+         case nir_instr_type_jump:
+         case nir_instr_type_tex:
+            break;
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_preamble)
+               break;
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
+                nir_intrinsic_can_reorder(intr) &&
+                !(nir_intrinsic_access(intr) &
+                  (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+               break;
+            return false;
+         }
+         default:
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+struct guarded_desc_cone_ctx {
+   nir_block *pre;
+   nir_block *outer_header;
+   nir_block *inner_header;
+   struct set *visited;
+   bool ok;
+};
+
+static bool guarded_desc_check_guard_def(nir_def *def,
+                                         struct guarded_desc_cone_ctx *ctx);
+
+static bool
+guarded_desc_check_src_cb(nir_src *src, void *state)
+{
+   struct guarded_desc_cone_ctx *ctx = state;
+   if (!guarded_desc_check_guard_def(src->ssa, ctx)) {
+      ctx->ok = false;
+      return false;
+   }
+   return true;
+}
+
+struct guarded_desc_undef_ctx {
+   struct set *clean;
+   struct set *visiting;
+   unsigned nodes;
+   unsigned depth;
+   bool has_undef;
+};
+
+static bool guarded_desc_def_has_undef(nir_def *def,
+                                       struct guarded_desc_undef_ctx *ctx);
+
+static bool
+guarded_desc_undef_src_cb(nir_src *src, void *state)
+{
+   struct guarded_desc_undef_ctx *ctx = state;
+   if (guarded_desc_def_has_undef(src->ssa, ctx)) {
+      ctx->has_undef = true;
+      return false;
+   }
+   return true;
+}
+
+static bool
+guarded_desc_def_has_undef(nir_def *def, struct guarded_desc_undef_ctx *ctx)
+{
+   if (ctx->has_undef || !def)
+      return true;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_undef)
+      return true;
+   if (_mesa_set_search(ctx->clean, def))
+      return false;
+   if (_mesa_set_search(ctx->visiting, def))
+      return true;
+   if (ctx->depth >= 16u || ctx->nodes >= 64u)
+      return true;
+
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      _mesa_set_add(ctx->clean, def);
+      return false;
+   case nir_instr_type_alu:
+   case nir_instr_type_phi:
+   case nir_instr_type_intrinsic:
+   case nir_instr_type_tex:
+      break;
+   default:
+      return true;
+   }
+
+   ctx->nodes++;
+   ctx->depth++;
+   _mesa_set_add(ctx->visiting, def);
+   nir_foreach_src(instr, guarded_desc_undef_src_cb, ctx);
+   _mesa_set_remove_key(ctx->visiting, def);
+   ctx->depth--;
+
+   if (ctx->has_undef)
+      return true;
+
+   _mesa_set_add(ctx->clean, def);
+   return false;
+}
+
+static bool
+guarded_desc_contains_undef(nir_def *def)
+{
+   if (!def || nir_def_instr(def)->type == nir_instr_type_undef)
+      return true;
+   struct set *clean = _mesa_pointer_set_create(NULL);
+   struct set *visiting = _mesa_pointer_set_create(NULL);
+   struct guarded_desc_undef_ctx ctx = {
+      .clean = clean,
+      .visiting = visiting,
+      .nodes = 0,
+      .depth = 0,
+      .has_undef = false,
+   };
+   bool res = guarded_desc_def_has_undef(def, &ctx);
+   _mesa_set_destroy(visiting, NULL);
+   _mesa_set_destroy(clean, NULL);
+   return res;
+}
+
+static bool
+guarded_desc_check_guard_def(nir_def *def, struct guarded_desc_cone_ctx *ctx)
+{
+   if (!def)
+      return false;
+   if (nir_block_dominates(nir_def_block(def), ctx->pre))
+      return !guarded_desc_contains_undef(def);
+   if (_mesa_set_search(ctx->visited, def))
+      return true;
+   _mesa_set_add(ctx->visited, def);
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->block == ctx->outer_header) {
+      if (instr->type != nir_instr_type_phi)
+         return false;
+      nir_def *entry =
+         guarded_desc_phi_src_for_pred(nir_instr_as_phi(instr), ctx->pre);
+      return entry != NULL && !guarded_desc_contains_undef(entry);
+   }
+   if (instr->block != ctx->inner_header)
+      return false;
+
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+      break;
+   case nir_instr_type_intrinsic:
+      if (nir_instr_as_intrinsic(instr)->intrinsic !=
+          nir_intrinsic_load_preamble)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   ctx->ok = true;
+   nir_foreach_src(instr, guarded_desc_check_src_cb, ctx);
+   return ctx->ok;
+}
+
+struct guarded_desc_clone_ctx {
+   nir_builder *b;
+   nir_block *pre;
+   nir_block *outer_header;
+   nir_block *src_block;
+   struct hash_table *remap;
+};
+
+static nir_def *guarded_desc_clone_def(nir_def *def,
+                                       struct guarded_desc_clone_ctx *ctx);
+
+static bool
+guarded_desc_clone_dep_cb(nir_src *src, void *state)
+{
+   struct guarded_desc_clone_ctx *ctx = state;
+   guarded_desc_clone_def(src->ssa, ctx);
+   return true;
+}
+
+static bool
+guarded_desc_rewrite_clone_src_cb(nir_src *src, void *state)
+{
+   struct guarded_desc_clone_ctx *ctx = state;
+   struct hash_entry *e = _mesa_hash_table_search(ctx->remap, src->ssa);
+   if (e)
+      src->ssa = (nir_def *)e->data;
+   return true;
+}
+
+static nir_def *
+guarded_desc_clone_def(nir_def *def, struct guarded_desc_clone_ctx *ctx)
+{
+   struct hash_entry *e = _mesa_hash_table_search(ctx->remap, def);
+   if (e)
+      return (nir_def *)e->data;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (ctx->outer_header && instr->block == ctx->outer_header &&
+       instr->type == nir_instr_type_phi) {
+      nir_def *entry =
+         guarded_desc_phi_src_for_pred(nir_instr_as_phi(instr), ctx->pre);
+      _mesa_hash_table_insert(ctx->remap, def, entry);
+      return entry;
+   }
+   if (instr->block != ctx->src_block)
+      return def;
+
+   nir_foreach_src(instr, guarded_desc_clone_dep_cb, ctx);
+   nir_instr *clone = nir_instr_clone(ctx->b->shader, instr);
+   nir_foreach_src(clone, guarded_desc_rewrite_clone_src_cb, ctx);
+   nir_builder_instr_insert(ctx->b, clone);
+   nir_def *cdef = nir_instr_def(clone);
+   _mesa_hash_table_insert(ctx->remap, def, cdef);
+   return cdef;
+}
+
+static bool
+guarded_desc_addr_invariant(nir_def *def, nir_block *pre, nir_block *b_then,
+                            unsigned depth)
+{
+   if (!def || depth > 8)
+      return false;
+   if (nir_block_dominates(nir_def_block(def), pre))
+      return !guarded_desc_contains_undef(def);
+   if (nir_def_block(def) != b_then)
+      return false;
+
+   nir_instr *instr = nir_def_instr(def);
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      return true;
+   case nir_instr_type_intrinsic:
+      return nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_preamble;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (!guarded_desc_addr_invariant(alu->src[i].src.ssa, pre, b_then,
+                                          depth + 1))
+            return false;
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+try_hoist_guarded_desc_loop(nir_function_impl *impl, nir_loop *outer_loop)
+{
+   if (!loop_preheader_is_reachable(outer_loop) ||
+       !nir_loop_has_back_edge(outer_loop) ||
+       nir_loop_has_continue_construct(outer_loop))
+      return false;
+
+   nir_cf_node *pre_node = nir_cf_node_prev(&outer_loop->cf_node);
+   if (!pre_node || pre_node->type != nir_cf_node_block)
+      return false;
+   nir_block *pre = nir_cf_node_as_block(pre_node);
+
+   nir_block *outer_header = nir_loop_first_block(outer_loop);
+   if (nir_block_ends_in_jump(outer_header))
+      return false;
+   nir_foreach_instr(instr, outer_header) {
+      if (instr->type != nir_instr_type_phi)
+         return false;
+   }
+
+   nir_cf_node *n_inner = nir_cf_node_next(&outer_header->cf_node);
+   if (!n_inner || n_inner->type != nir_cf_node_loop)
+      return false;
+   nir_loop *inner_loop = nir_cf_node_as_loop(n_inner);
+   if (nir_loop_has_continue_construct(inner_loop))
+      return false;
+
+   nir_block *inner_header = nir_loop_first_block(inner_loop);
+   if (nir_block_ends_in_jump(inner_header) ||
+       util_dynarray_num_elements(&inner_header->predecessors, nir_block *) != 1 ||
+       *util_dynarray_element(&inner_header->predecessors, nir_block *, 0) !=
+          outer_header)
+      return false;
+
+   nir_cf_node *n_guard = nir_cf_node_next(&inner_header->cf_node);
+   if (!n_guard || n_guard->type != nir_cf_node_if)
+      return false;
+   nir_if *guard_if = nir_cf_node_as_if(n_guard);
+
+   nir_block *b_else = guarded_desc_single_block(&guard_if->else_list);
+   if (!b_else || !exec_list_is_empty(&b_else->instr_list))
+      return false;
+
+   nir_cf_node *n_inner_merge = nir_cf_node_next(&guard_if->cf_node);
+   if (!n_inner_merge || n_inner_merge->type != nir_cf_node_block ||
+       nir_cf_node_next(n_inner_merge) != NULL)
+      return false;
+   nir_block *b_inner_merge = nir_cf_node_as_block(n_inner_merge);
+   if (!guarded_desc_block_ends_in_break(b_inner_merge))
+      return false;
+
+   nir_cf_node *n_after_inner = nir_cf_node_next(&inner_loop->cf_node);
+   if (!n_after_inner || n_after_inner->type != nir_cf_node_block)
+      return false;
+   nir_block *b_after_inner = nir_cf_node_as_block(n_after_inner);
+   if (nir_block_ends_in_jump(b_after_inner))
+      return false;
+
+   nir_cf_node *n_exit_if = nir_cf_node_next(n_after_inner);
+   if (!n_exit_if || n_exit_if->type != nir_cf_node_if)
+      return false;
+   nir_if *exit_if = nir_cf_node_as_if(n_exit_if);
+   nir_block *b_exit_then = guarded_desc_single_block(&exit_if->then_list);
+   nir_block *b_exit_else = guarded_desc_single_block(&exit_if->else_list);
+   if (!b_exit_then || !guarded_desc_block_ends_in_break(b_exit_then) ||
+       !b_exit_else || !exec_list_is_empty(&b_exit_else->instr_list))
+      return false;
+
+   nir_cf_node *n_tail = nir_cf_node_next(&exit_if->cf_node);
+   if (!n_tail || n_tail->type != nir_cf_node_block ||
+       nir_cf_node_next(n_tail) != NULL)
+      return false;
+   nir_block *b_tail = nir_cf_node_as_block(n_tail);
+   if (!exec_list_is_empty(&b_tail->instr_list))
+      return false;
+
+   /* Prove that guard_if == false always reaches exit_if == true -> outer
+    * break without executing guard_if->then_list or taking the back-edge. */
+   nir_def *exit_cond = exit_if->condition.ssa;
+   nir_instr *exit_cond_instr = nir_def_instr(exit_cond);
+   if (exit_cond_instr->block != b_after_inner ||
+       exit_cond_instr->type != nir_instr_type_phi)
+      return false;
+   nir_def *from_inner = guarded_desc_phi_src_for_pred(
+      nir_instr_as_phi(exit_cond_instr), b_inner_merge);
+   if (!from_inner)
+      return false;
+
+   bool false_always_exits = false;
+   if (nir_src_is_const(nir_src_for_ssa(from_inner))) {
+      false_always_exits = nir_src_as_bool(nir_src_for_ssa(from_inner));
+   } else {
+      nir_instr *fi_instr = nir_def_instr(from_inner);
+      if (fi_instr->block == b_inner_merge &&
+          fi_instr->type == nir_instr_type_phi) {
+         nir_def *from_else =
+            guarded_desc_phi_src_for_pred(nir_instr_as_phi(fi_instr), b_else);
+         if (from_else && nir_src_is_const(nir_src_for_ssa(from_else)))
+            false_always_exits = nir_src_as_bool(nir_src_for_ssa(from_else));
+      }
+   }
+   if (!false_always_exits)
+      return false;
+
+   if (!guarded_desc_loop_body_safe(outer_loop))
+      return false;
+
+   /* Collect invariant raw load_constant_agx candidates in guard_if's entry
+    * then-block, capped to <= 5 raw register halves (e.g. r32 + r16 + r32). */
+   nir_block *b_then = nir_if_first_then_block(guard_if);
+   nir_intrinsic_instr *loads[4];
+   unsigned n_loads = 0;
+   unsigned total_halves = 0;
+   nir_foreach_instr(instr, b_then) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+         continue;
+      if (intr->def.num_components != 1 ||
+          (intr->def.bit_size != 16 && intr->def.bit_size != 32))
+         continue;
+      const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      if (!nir_intrinsic_can_reorder(intr) ||
+          !(access & ACCESS_CAN_SPECULATE) ||
+          (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) ||
+          nir_intrinsic_sign_extend(intr) != 0)
+         continue;
+      if (!guarded_desc_addr_invariant(intr->src[0].ssa, pre, b_then, 0) ||
+          !guarded_desc_addr_invariant(intr->src[1].ssa, pre, b_then, 0))
+         continue;
+      const unsigned halves = DIV_ROUND_UP(intr->def.bit_size, 16u);
+      if (n_loads >= ARRAY_SIZE(loads) || total_halves + halves > 5u)
+         return false;
+      loads[n_loads++] = intr;
+      total_halves += halves;
+   }
+   if (n_loads == 0)
+      return false;
+
+   void *mem = ralloc_context(NULL);
+   struct guarded_desc_cone_ctx cone = {
+      .pre = pre,
+      .outer_header = outer_header,
+      .inner_header = inner_header,
+      .visited = _mesa_pointer_set_create(mem),
+      .ok = true,
+   };
+   if (!guarded_desc_check_guard_def(guard_if->condition.ssa, &cone)) {
+      ralloc_free(mem);
+      return false;
+   }
+
+   /* Rewrite: clone P_entry before outer_loop, then hoist raw loads inside
+    * if (P_entry) { loads } else { undef } with nir_if_phi merges. */
+   nir_builder b = nir_builder_at(nir_before_cf_node(&outer_loop->cf_node));
+   struct guarded_desc_clone_ctx gclone = {
+      .b = &b,
+      .pre = pre,
+      .outer_header = outer_header,
+      .src_block = inner_header,
+      .remap = _mesa_pointer_hash_table_create(mem),
+   };
+   nir_def *p_entry = guarded_desc_clone_def(guard_if->condition.ssa, &gclone);
+
+   nir_push_if(&b, p_entry);
+   struct guarded_desc_clone_ctx lclone = {
+      .b = &b,
+      .pre = pre,
+      .outer_header = NULL,
+      .src_block = b_then,
+      .remap = _mesa_pointer_hash_table_create(mem),
+   };
+   nir_def *cloned[4];
+   for (unsigned i = 0; i < n_loads; ++i)
+      cloned[i] = guarded_desc_clone_def(&loads[i]->def, &lclone);
+
+   nir_push_else(&b, NULL);
+   nir_def *undefs[4];
+   for (unsigned i = 0; i < n_loads; ++i)
+      undefs[i] = nir_undef(&b, loads[i]->def.num_components,
+                            loads[i]->def.bit_size);
+   nir_pop_if(&b, NULL);
+
+   for (unsigned i = 0; i < n_loads; ++i) {
+      nir_def *merged = nir_if_phi(&b, cloned[i], undefs[i]);
+      nir_def_rewrite_uses(&loads[i]->def, merged);
+      nir_instr_remove(&loads[i]->instr);
+   }
+
+   ralloc_free(mem);
+   return true;
+}
+
+static bool
+hoist_one_guarded_desc_cf_list(nir_function_impl *impl,
+                               struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (hoist_one_guarded_desc_cf_list(impl, &nif->then_list) ||
+             hoist_one_guarded_desc_cf_list(impl, &nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (try_hoist_guarded_desc_loop(impl, loop))
+            return true;
+         if (hoist_one_guarded_desc_cf_list(impl, &loop->body))
+            return true;
+         if (nir_loop_has_continue_construct(loop) &&
+             hoist_one_guarded_desc_cf_list(impl, &loop->continue_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+bool
+agx_nir_opt_licm_guarded_descriptor_loads(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble)
+         continue;
+
+      bool impl_progress = false;
+      for (;;) {
+         nir_metadata_require(impl, nir_metadata_dominance);
+         if (!hoist_one_guarded_desc_cf_list(impl, &impl->body))
+            break;
+         impl_progress = true;
+         nir_progress(true, impl, nir_metadata_none);
+      }
+
+      if (!impl_progress)
+         nir_no_progress(impl);
+      progress |= impl_progress;
+   }
+
+   return progress;
+}
