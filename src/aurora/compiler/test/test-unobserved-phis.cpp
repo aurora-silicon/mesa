@@ -59,6 +59,7 @@ private:
       uint32_t d;
       switch (alu->op) {
       case nir_op_iadd: d = s[0] + s[1]; break;
+      case nir_op_bcsel: d = s[0] ? s[1] : s[2]; break;
       case nir_op_ixor: d = s[0] ^ s[1]; break;
       case nir_op_inot: d = !s[0]; break;
       case nir_op_ult: d = s[0] < s[1]; break;
@@ -247,6 +248,92 @@ protected:
       return next;
    }
 };
+
+/* Two variables remember the same last successful value. The update
+ * itself is computed from one of them. CSE cannot identify the cycle. */
+class EqualRecurrences : public UnobservedPhis {
+protected:
+   void check(bool different_init, bool different_update, bool invert,
+              bool nan = false, bool swizzle = false)
+   {
+      nir_variable *x = var(glsl_uint_type(), "x");
+      nir_variable *y = var(glsl_uint_type(), "y");
+      nir_variable *iv = var(glsl_uint_type(), "iv");
+      nir_def *a = input(0);
+      nir_def *b0 = different_init ? input(1) : a;
+      nir_def *limit = input(2);
+      nir_store_var(&b, x, a, 1);
+      nir_store_var(&b, y, b0, 1);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      nir_def *i = step(iv);
+      nir_def *vx = nir_load_var(&b, x);
+      nir_def *vy = nir_load_var(&b, y);
+      nir_def *next = nan ? input(3) : nir_iadd(&b, vx, i);
+      nir_def *other = different_update ? nir_ixor(&b, vx, i) : next;
+      nir_def *take = nir_ult(&b, i, limit);
+      nir_store_var(&b, x, nir_bcsel(&b, take, next, vx), 1);
+      nir_store_var(&b, y, invert ? nir_bcsel(&b, take, vy, other)
+                                  : nir_bcsel(&b, take, other, vy), 1);
+      store(nir_load_var(&b, x));
+      store(nir_load_var(&b, y));
+      break_if(nir_ult(&b, nir_imm_int(&b, 5), i));
+      nir_pop_loop(&b, NULL);
+      to_ssa();
+      ASSERT_EQ(carried(), 3u);
+      if (swizzle) {
+         /* Same source vector, different components of the true value. */
+         nir_def *vec = nullptr;
+         unsigned component = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_alu ||
+                   nir_instr_as_alu(instr)->op != nir_op_bcsel)
+                  continue;
+               if (!vec) {
+                  b.cursor = nir_before_instr(instr);
+                  vec = nir_load_preamble(&b, 2, 32, .base = 4);
+               }
+               nir_alu_src *src = &nir_instr_as_alu(instr)->src[1];
+               nir_src_rewrite(&src->src, vec);
+               src->swizzle[0] = component++;
+            }
+         }
+         ASSERT_EQ(component, 2u);
+         nir_validate_shader(b.shader, "different swizzles");
+         run();
+         EXPECT_EQ(carried(), 3u);
+         return;
+      }
+
+      nir_shader *orig = nir_shader_clone(NULL, b.shader);
+      run();
+      EXPECT_EQ(carried(), different_init || different_update || invert ? 3u : 2u);
+      for (unsigned n = 0; n <= 7; ++n) {
+         uint32_t inputs[] = {nan ? 0x7fc00123u : 47u, 0xffc00456u,
+                              n, 0x7fc00789u};
+         const auto trace = Interpreter(b.shader, inputs).trace;
+         EXPECT_EQ(Interpreter(orig, inputs).trace, trace);
+         if (nan) {
+            ASSERT_GE(trace.size(), 2u);
+            EXPECT_EQ(trace[0], n > 1 ? inputs[3] : inputs[0]);
+            EXPECT_EQ(trace[1], n > 1 ? inputs[3] : inputs[different_init]);
+         }
+      }
+      ralloc_free(orig);
+   }
+};
+TEST_F(EqualRecurrences, Merge) { check(false, false, false); }
+TEST_F(EqualRecurrences, InitialValue) { check(true, false, false); }
+TEST_F(EqualRecurrences, UpdateValue) { check(false, true, false); }
+TEST_F(EqualRecurrences, ArmOrder) { check(false, false, true); }
+
+TEST_F(EqualRecurrences, NaNPayload) { check(false, false, false, true); }
+TEST_F(EqualRecurrences, DistinctNaNs) { check(true, false, false, true); }
+TEST_F(EqualRecurrences, DifferentSwizzles)
+{
+   check(false, false, false, false, true);
+}
 
 enum class Use { Guarded, Always, AfterLoop, OtherIteration };
 

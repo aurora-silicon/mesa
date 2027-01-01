@@ -424,13 +424,114 @@ opt_unobserved_phis_impl(nir_function_impl *impl)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+/* Prove two loop-carried values equal by induction. An update must
+ * choose identical SSA values, or pass both previous values through
+ * on the same edges. Only revisit the original pair, and bound both
+ * the depth and total work of the comparison. No floating-point
+ * comparisons or arithmetic are involved, even for NaNs.
+ */
+struct phi_pair {
+   nir_def *a, *b;
+   unsigned budget;
+};
+
+static bool
+same_update(struct phi_pair *pair, nir_def *a, nir_def *b)
+{
+   if (a == b || (a == pair->a && b == pair->b))
+      return true;
+
+   if (!pair->budget || a->bit_size != b->bit_size ||
+       a->num_components != b->num_components)
+      return false;
+
+   --pair->budget;
+   if (nir_def_is_phi(a) && nir_def_is_phi(b)) {
+      nir_phi_instr *x = nir_def_as_phi(a);
+      nir_phi_instr *y = nir_def_as_phi(b);
+      if (x->instr.block != y->instr.block ||
+          nir_block_num_preds(x->instr.block) != 2)
+         return false;
+
+      nir_foreach_phi_src(src, x) {
+         if (!pair->budget)
+            return false;
+         --pair->budget;
+         nir_phi_src *other = nir_phi_get_src_from_block(y, src->pred);
+         if (!same_update(pair, src->src.ssa, other->src.ssa))
+            return false;
+      }
+      return true;
+   }
+
+   if (a->num_components != 1 || !nir_def_is_alu(a) || !nir_def_is_alu(b))
+      return false;
+
+   nir_alu_instr *x = nir_def_as_alu(a);
+   nir_alu_instr *y = nir_def_as_alu(b);
+   if (x->op != nir_op_bcsel || y->op != nir_op_bcsel ||
+       x->instr.block != y->instr.block ||
+       x->src[0].src.ssa != y->src[0].src.ssa)
+      return false;
+
+   for (unsigned i = 0; i < 3; i++) {
+      if (x->src[i].swizzle[0] != y->src[i].swizzle[0])
+         return false;
+   }
+
+   return same_update(pair, x->src[1].src.ssa, y->src[1].src.ssa) &&
+          same_update(pair, x->src[2].src.ssa, y->src[2].src.ssa);
+}
+
+static bool
+fold_equal_recurrences(nir_function_impl *impl)
+{
+   bool progress = false;
+
+   nir_foreach_block(block, impl) {
+      if (!is_loop_header(block) || nir_block_num_preds(block) != 2)
+         continue;
+
+      nir_foreach_phi_safe(x, block) {
+         /* Keep work linear even in very large loop headers. */
+         unsigned left = 64;
+         nir_foreach_phi(y, block) {
+            if (x == y || !left--)
+               break;
+            if (x->def.bit_size != y->def.bit_size ||
+                x->def.num_components != y->def.num_components)
+               continue;
+
+            struct phi_pair pair = {&x->def, &y->def, 24};
+            bool equal = true;
+            nir_foreach_phi_src(src, x) {
+               nir_phi_src *other = nir_phi_get_src_from_block(y, src->pred);
+               if (!same_update(&pair, src->src.ssa, other->src.ssa)) {
+                  equal = false;
+                  break;
+               }
+            }
+            if (equal) {
+               nir_def_replace(&x->def, &y->def);
+               progress = true;
+               break;
+            }
+         }
+      }
+   }
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 bool
 agx_nir_opt_unobserved_phis(nir_shader *shader)
 {
    bool progress = false;
 
-   nir_foreach_function_impl(impl, shader)
+   nir_foreach_function_impl(impl, shader) {
+      progress |= fold_equal_recurrences(impl);
       progress |= opt_unobserved_phis_impl(impl);
+   }
 
    return progress;
 }
