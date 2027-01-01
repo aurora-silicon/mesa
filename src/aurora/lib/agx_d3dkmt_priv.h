@@ -244,6 +244,7 @@ struct agx_d3dkmt_winsys {
    bool kmd_wb_overflow_clean; /* KMD advertises AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN */
    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
+   uint32_t present_wait_err_logged; /* caps present-order wait failure logs */
    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */
    uint32_t shader_readable_primary_count; /* live AGX_BO_PRIMARY BOs with SHADER_READABLE */
 

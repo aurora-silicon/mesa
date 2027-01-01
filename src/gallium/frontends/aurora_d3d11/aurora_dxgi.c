@@ -6,6 +6,7 @@
  * RotateResourceIdentities, Blt/Blt1, ResolveSharedResource, Offer/Reclaim).
  */
 #include "aurora_d3d11.h"
+#include "aurora_present_order.h"
 
 #include <string.h>
 
@@ -171,9 +172,11 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
     * frame must not wait for that. */
    uint32_t order_sync = 0u;
    uint64_t order_val = 0u;
-   const bool flip_model = src->rotates || src_alloc != dev->present_alloc;
-   dev->present_alloc = src_alloc;
-   if (wait_sync != 0u && flip_model && !flags.Flip && !dev->is_dwm &&
+   const bool flip_model = aurora_present_classify_flip_model(
+      flags.Flip, dev->is_dwm, dst != NULL, dst_alloc,
+      src->blt_resolve_prsrc != NULL, src->rotates, src_alloc,
+      &dev->present_alloc);
+   if (wait_sync != 0u && flip_model &&
        dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb &&
        !agx_context_present_fence(dev->pctx, &order_sync, &order_val))
       order_sync = 0u;

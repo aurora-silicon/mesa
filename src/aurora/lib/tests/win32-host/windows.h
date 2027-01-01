@@ -2,8 +2,11 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#if defined(_MSC_VER) || defined(__MINGW32__)
+#error "win32-host/windows.h is a host-test stub and must not be included in Windows builds"
+#endif
 /* Just enough of Windows to compile agx_device_d3dkmt.c on another host, for
- * test-d3dkmt-read-set.c. Nothing here waits, and there is one thread. */
+ * test-d3dkmt-present-order.c. Nothing here waits, and there is one thread. */
 #pragma once
 #include <pthread.h>
 #include <stdint.h>

@@ -6162,20 +6162,29 @@ bool
 agx_context_present_fence(struct pipe_context *pctx, uint32_t *out_sync_handle,
                           uint64_t *out_fence_value)
 {
-   struct agx_context *ctx = agx_context(threaded_context_unwrap_sync(pctx));
+   if (!pctx || !pctx->screen || !out_sync_handle || !out_fence_value)
+      return false;
+   pctx = threaded_context_unwrap_sync(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   if (ctx->queue_id == UINT32_MAX)
+      return false;
    agx_kmt_handle sync = 0;
-   if (ctx->queue_id == UINT32_MAX ||
-       !agx_d3dkmt_present_fence(agx_device(pctx->screen), ctx->queue_id, &sync,
-                                 out_fence_value))
+   uint64_t val = 0;
+   if (!agx_d3dkmt_present_fence(agx_device(pctx->screen), ctx->queue_id, &sync,
+                                 &val))
       return false;
    *out_sync_handle = (uint32_t)sync;
+   *out_fence_value = val;
    return true;
 }
 
 void
 agx_context_present_signalled(struct pipe_context *pctx, uint64_t value)
 {
-   struct agx_context *ctx = agx_context(threaded_context_unwrap_sync(pctx));
+   if (!pctx || !pctx->screen)
+      return;
+   pctx = threaded_context_unwrap_sync(pctx);
+   struct agx_context *ctx = agx_context(pctx);
    if (ctx->queue_id != UINT32_MAX)
       agx_d3dkmt_present_signalled(agx_device(pctx->screen), ctx->queue_id, value);
 }

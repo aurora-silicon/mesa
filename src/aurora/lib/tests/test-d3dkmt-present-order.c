@@ -29,8 +29,28 @@
  */
 
 #undef NDEBUG
+#include <windows.h>
+#include "util/simple_mtx.h"
+
+static simple_mtx_t *g_counted_ws_lock;
+static unsigned g_ws_lock_count;
+static unsigned g_lock_at_signal;
+static unsigned g_lock_at_wait;
+
+static inline void
+test_counted_simple_mtx_lock(simple_mtx_t *mtx)
+{
+   if (g_counted_ws_lock != NULL && mtx == g_counted_ws_lock)
+      g_ws_lock_count++;
+   simple_mtx_lock(mtx);
+}
+#define simple_mtx_lock(m) test_counted_simple_mtx_lock(m)
+
 #include "../agx_device_d3dkmt.c"
 
+#undef simple_mtx_lock
+
+#include "gallium/frontends/aurora_d3d11/aurora_present_order.h"
 #include <assert.h>
 
 #define CHECK(cond)                                                            \
@@ -140,6 +160,7 @@ fake_destroy_context(const struct agx_kmt_destroycontext *d)
 static agx_kmt_status AGX_KMT_API
 fake_wait(const struct agx_kmt_waitsyncfromgpu *w)
 {
+   g_lock_at_wait = g_ws_lock_count;
    CHECK(w->ObjectCount == 1);
    if (g_refuse_wait)
       return (agx_kmt_status)0xC000000Du;
@@ -158,6 +179,7 @@ fake_submit(const struct agx_kmt_submitcommand *c)
 static agx_kmt_status AGX_KMT_API
 fake_signal(const struct agx_kmt_signalsyncfromgpu *c)
 {
+   g_lock_at_signal = g_ws_lock_count;
    CHECK(c->ObjectCount == 1); /* no other fence was asked for */
    put(c->hContext, SIGNAL, c->ObjectHandleArray[0], c->MonitoredFenceValueArray[0]);
    return 0;
@@ -172,17 +194,41 @@ fake_invalidate(const struct agx_kmt_invalidatecache *c)
 
 static struct agx_device g_dev;
 static struct drm_asahi_params_global g_params;
+static struct agx_d3dkmt_winsys_ext *g_ext;
 static struct agx_d3dkmt_winsys *g_ws;
+static struct agx_d3dkmt_ctx g_contexts[2];
 static uint64_t g_drawn; /* the CPU's view of the drawing context's fence */
 static uint8_t g_ring_memory[AGX_D3DKMT_STAGING_RING * AGX_D3DKMT_STAGING_SLOT_SIZE];
 
 static void
+finish(void)
+{
+   g_counted_ws_lock = NULL;
+   if (g_ext == NULL)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(g_contexts); ++i) {
+      free(g_contexts[i].priv_scratch);
+      free(g_contexts[i].defer_cmdbuf);
+   }
+   util_sparse_array_finish(&g_dev.bo_map);
+   simple_mtx_destroy(&g_ws->explicit_dirty_lock);
+   simple_mtx_destroy(&g_ws->lock);
+   simple_mtx_destroy(&g_ext->deferred_destroy_lock);
+   simple_mtx_destroy(&g_ws->ww_lock);
+   simple_mtx_destroy(&g_dev.bo_map_lock);
+   free(g_ext);
+   g_ext = NULL;
+   g_ws = NULL;
+}
+
+static void
 start(void)
 {
-   static struct agx_d3dkmt_ctx contexts[2];
-   struct agx_d3dkmt_winsys_ext *ext = calloc(1, sizeof(*ext));
-   g_ws = &ext->base;
-   memset(contexts, 0, sizeof(contexts));
+   finish();
+   g_ext = calloc(1, sizeof(*g_ext));
+   CHECK(g_ext != NULL);
+   g_ws = &g_ext->base;
+   memset(g_contexts, 0, sizeof(g_contexts));
    memset(&g_dev, 0, sizeof(g_dev));
    memset(&g_drawing, 0, sizeof(g_drawing));
    memset(&g_presenting, 0, sizeof(g_presenting));
@@ -210,7 +256,7 @@ start(void)
    simple_mtx_init(&g_dev.bo_map_lock, mtx_plain);
    util_sparse_array_init(&g_dev.bo_map, sizeof(struct agx_bo), 512);
    simple_mtx_init(&g_ws->ww_lock, mtx_plain);
-   simple_mtx_init(&ext->deferred_destroy_lock, mtx_plain);
+   simple_mtx_init(&g_ext->deferred_destroy_lock, mtx_plain);
    static struct agx_va va;
    static struct agx_bo ring;
    va = (struct agx_va){.addr = g_ws->policy.layout.user_start + (1u << 26),
@@ -218,14 +264,14 @@ start(void)
    ring = (struct agx_bo){.va = &va, .size = sizeof(g_ring_memory), .dev = &g_dev,
                           ._map = g_ring_memory, .refcnt = 1, .uapi_handle = 1,
                           .flags = AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_NO_CONSERVATIVE_WRITE};
-   contexts[0].staging_ring = &ring;
-   contexts[0].fence_cpu = &g_drawn;
+   g_contexts[0].staging_ring = &ring;
+   g_contexts[0].fence_cpu = &g_drawn;
    g_drawn = 0;
    simple_mtx_init(&g_ws->lock, mtx_plain);
    simple_mtx_init(&g_ws->explicit_dirty_lock, mtx_plain);
-   contexts[0].hContext = DRAWING;
-   contexts[0].fence = 0x99u;
-   g_ws->ctxs = contexts;
+   g_contexts[0].hContext = DRAWING;
+   g_contexts[0].fence = 0x99u;
+   g_ws->ctxs = g_contexts;
    g_ws->ctx_capacity = 2;
 }
 
@@ -292,6 +338,8 @@ test_calls(void)
    CHECK(!agx_d3dkmt_present_fence(&g_dev, 0, &fence, &value));
    CHECK(!agx_d3dkmt_present_fence(&g_dev, 2, &fence, &value));
    CHECK(!agx_d3dkmt_present_fence(NULL, 1, &fence, &value));
+   CHECK(!agx_d3dkmt_present_fence(&g_dev, 1, NULL, &value));
+   CHECK(!agx_d3dkmt_present_fence(&g_dev, 1, &fence, NULL));
    CHECK(g_fences == 0);
 
    /* A value that was handed out but never signalled holds nobody up. */
@@ -332,15 +380,19 @@ test_calls(void)
    submit(1, 3);
    CHECK(g_drawing.count == 14);
 
-   /* A refused wait costs the order, not the device. */
-   CHECK(agx_d3dkmt_present_fence(&g_dev, 1, &fence, &value));
-   agx_d3dkmt_present_signalled(&g_dev, 1, value);
+   /* A refused wait costs the order, not the device, and rate-limits logs. */
    g_refuse_wait = true;
-   submit(1, 4);
+   for (unsigned i = 0; i < 12; ++i) {
+      CHECK(agx_d3dkmt_present_fence(&g_dev, 1, &fence, &value));
+      agx_d3dkmt_present_signalled(&g_dev, 1, value);
+      submit(1, 4);
+   }
    g_refuse_wait = false;
    CHECK(!g_ws->device_lost && !g_ws->ctxs[0].submit_failed);
+   CHECK(g_ws->present_wait_err_logged == 8u);
+   const unsigned after_refused = g_drawing.count;
    submit(1, 4);
-   CHECK(g_drawing.count == 18);
+   CHECK(g_drawing.count == after_refused + 2);
 
    /* A lost device hands out nothing. */
    g_ws->device_lost = true;
@@ -432,7 +484,7 @@ static void
 play(struct played *out, const struct program *program, enum order order)
 {
    start();
-   struct { struct packet *p; double end; } node[2];
+   struct { struct packet *p; double end; } node[2] = {{0}};
    unsigned on_node = 0;
    struct queue *turn = &g_drawing;
    struct game game = {.program = program, .order = order, .from = -1};
@@ -490,6 +542,8 @@ play(struct played *out, const struct program *program, enum order order)
             g_drawn = *reached(0x99u) = p[1].value;
          }
          node[0] = node[1];
+         node[1].p = NULL;
+         node[1].end = 0;
          on_node--;
       }
    }
@@ -563,11 +617,175 @@ test_scheduler(void)
    }
 }
 
+/* -------------------------------------------------------------------------
+ * 3. Hot-path lock count and Blt/MSAA present classification
+ * ------------------------------------------------------------------------- */
+static void
+test_zero_lock_reacquire(void)
+{
+   start();
+   struct { struct drm_asahi_cmd_header header; uint8_t body[16]; } command = {
+      .header = {.cmd_type = DRM_ASAHI_CMD_RENDER, .size = 16},
+   };
+   struct drm_asahi_submit s = {
+      .queue_id = 1,
+      .cmdbuf = (uintptr_t)&command,
+      .cmdbuf_size = sizeof(command),
+   };
+   struct agx_submit_virt later = {.defer_submit = true};
+
+   /* Direct submit without a pending present: 5 ws->lock acquisitions
+    * (empty defer check, acquire refs, build signals/retire, commit staging +
+    * snapshot present_wait, drop refs). Only 2 locks occur after signal
+    * (commit + drop refs), proving zero re-lock in d3dkmt_wait_for_present(). */
+   g_counted_ws_lock = &g_ws->lock;
+   g_ws_lock_count = 0;
+   CHECK(d3dkmt_submit(&g_dev, &s, NULL) == 0);
+   CHECK(g_ws_lock_count == 5u);
+   CHECK(g_ws_lock_count - g_lock_at_signal == 2u);
+
+   /* Direct submit WITH a pending present takes the exact same 5 locks and
+    * only 1 lock between signal and present wait (the commit lock). */
+   agx_kmt_handle fence = 0;
+   uint64_t value = 0;
+   CHECK(agx_d3dkmt_present_fence(&g_dev, 1, &fence, &value));
+   agx_d3dkmt_present_signalled(&g_dev, 1, value);
+   g_ws_lock_count = 0;
+   g_lock_at_wait = 0;
+   CHECK(d3dkmt_submit(&g_dev, &s, NULL) == 0);
+   CHECK(g_ws_lock_count == 5u);
+   CHECK(g_lock_at_wait - g_lock_at_signal == 1u);
+   CHECK(g_ws_lock_count - g_lock_at_signal == 2u);
+   CHECK(g_drawing.p[g_drawing.count - 1].kind == WAIT &&
+         g_drawing.p[g_drawing.count - 1].value == value);
+
+   /* Deferred flush without a pending present: 4 ws->lock acquisitions
+    * (claim defer_flushing, advance retire, commit+snapshot, drop refs),
+    * only 2 after signal. */
+   CHECK(d3dkmt_submit(&g_dev, &s, &later) == 0);
+   g_ws_lock_count = 0;
+   CHECK(agx_d3dkmt_flush_queue(&g_dev, 1) == 0);
+   CHECK(g_ws_lock_count == 4u);
+   CHECK(g_ws_lock_count - g_lock_at_signal == 2u);
+
+   /* Deferred flush WITH a pending present takes the exact same 4 locks and
+    * only 1 lock between signal and present wait. */
+   CHECK(agx_d3dkmt_present_fence(&g_dev, 1, &fence, &value));
+   agx_d3dkmt_present_signalled(&g_dev, 1, value);
+   CHECK(d3dkmt_submit(&g_dev, &s, &later) == 0);
+   g_ws_lock_count = 0;
+   g_lock_at_wait = 0;
+   CHECK(agx_d3dkmt_flush_queue(&g_dev, 1) == 0);
+   CHECK(g_ws_lock_count == 4u);
+   CHECK(g_lock_at_wait - g_lock_at_signal == 1u);
+   CHECK(g_ws_lock_count - g_lock_at_signal == 2u);
+   CHECK(g_drawing.p[g_drawing.count - 1].kind == WAIT &&
+         g_drawing.p[g_drawing.count - 1].value == value);
+
+   g_counted_ws_lock = NULL;
+}
+
+static void
+test_present_classification(void)
+{
+   /* Exhaustive single-step classification over all boolean & alloc inputs. */
+   const uint32_t allocs[] = {0u, 0x10u, 0x20u};
+   for (unsigned flip = 0; flip < 2; ++flip)
+      for (unsigned dwm = 0; dwm < 2; ++dwm)
+         for (unsigned has_dst = 0; has_dst < 2; ++has_dst)
+            for (unsigned d_i = 0; d_i < 2; ++d_i)
+               for (unsigned resolve = 0; resolve < 2; ++resolve)
+                  for (unsigned rot = 0; rot < 2; ++rot)
+                     for (unsigned s_i = 1; s_i < ARRAY_SIZE(allocs); ++s_i)
+                        for (unsigned l_i = 0; l_i < ARRAY_SIZE(allocs); ++l_i) {
+                           const uint32_t dst_alloc = d_i ? 0x30u : 0u;
+                           const uint32_t src_alloc = allocs[s_i];
+                           const uint32_t initial_last = allocs[l_i];
+                           uint32_t last = initial_last;
+                           const bool got = aurora_present_classify_flip_model(
+                              flip, dwm, has_dst, dst_alloc, resolve, rot,
+                              src_alloc, &last);
+                           const bool expect_candidate =
+                              !flip && !dwm && !has_dst && dst_alloc == 0u &&
+                              !resolve;
+                           const bool expect_flip =
+                              expect_candidate &&
+                              (rot || src_alloc != initial_last);
+                           CHECK(got == expect_flip);
+                           CHECK(last == (expect_candidate ? src_alloc : initial_last));
+                        }
+
+   /* E2E sequence through D3DKMT submission:
+    * 1. Explicit-dst Blt (with dst_alloc != 0 and dst_alloc == 0) on frame 1
+    *    and multi-swapchain alternating src_alloc never queues an order wait
+    *    and never mutates last_alloc.
+    * 2. Windowed MSAA Blt-resolve (dst == NULL, blt_resolve_prsrc != NULL)
+    *    never queues an order wait and never mutates last_alloc.
+    * 3. Intervening Blt / MSAA / Flip / DWM between same-buffer Blt presents
+    *    leaves last_alloc intact so the second same-buffer Blt does not stall.
+    * 4. Flip-model rotating/alternating buffers DO queue the order wait. */
+   start();
+   uint32_t last_alloc = 0u;
+
+   /* Explicit-dst Blt on frame 1 and alternating swapchains (dst_alloc != 0). */
+   CHECK(!aurora_present_classify_flip_model(false, false, true, 0x50u, false,
+                                             false, 0x10u, &last_alloc));
+   CHECK(last_alloc == 0u);
+   CHECK(!aurora_present_classify_flip_model(false, false, true, 0x51u, false,
+                                             true, 0x20u, &last_alloc));
+   CHECK(last_alloc == 0u);
+
+   /* Explicit-dst object with dst_alloc == 0 still excluded. */
+   CHECK(!aurora_present_classify_flip_model(false, false, true, 0u, false,
+                                             false, 0x20u, &last_alloc));
+   CHECK(last_alloc == 0u);
+
+   /* Windowed MSAA Blt-resolve (dst == NULL, dst_alloc == 0, resolve == true). */
+   CHECK(!aurora_present_classify_flip_model(false, false, false, 0u, true,
+                                             false, 0x30u, &last_alloc));
+   CHECK(last_alloc == 0u);
+   present(NONE, 0);
+   submit(1, 0);
+   CHECK(g_drawing.count == 2u); /* DRAW + SIGNAL only, no WAIT */
+
+   /* Same-buffer Blt candidate frame 1 records last_alloc = 0x10, then
+    * intervening explicit-dst Blt, MSAA resolve, real Flip, and DWM leave
+    * last_alloc == 0x10 so frame 2 on 0x10 stays non-flip-model. */
+   CHECK(aurora_present_classify_flip_model(false, false, false, 0u, false,
+                                            false, 0x10u, &last_alloc));
+   CHECK(last_alloc == 0x10u);
+   CHECK(!aurora_present_classify_flip_model(false, false, true, 0x60u, false,
+                                             false, 0x99u, &last_alloc));
+   CHECK(!aurora_present_classify_flip_model(false, false, false, 0u, true,
+                                             false, 0x98u, &last_alloc));
+   CHECK(!aurora_present_classify_flip_model(true, false, false, 0u, false,
+                                             true, 0x97u, &last_alloc));
+   CHECK(!aurora_present_classify_flip_model(false, true, false, 0u, false,
+                                             true, 0x96u, &last_alloc));
+   CHECK(last_alloc == 0x10u);
+   CHECK(!aurora_present_classify_flip_model(false, false, false, 0u, false,
+                                             false, 0x10u, &last_alloc));
+   CHECK(last_alloc == 0x10u);
+   present(NONE, 1);
+   submit(1, 1);
+   CHECK(g_drawing.count == 4u); /* Still no WAIT */
+
+   /* Rotating flip-model buffer queues ordering fence and next submit waits. */
+   CHECK(aurora_present_classify_flip_model(false, false, false, 0u, false,
+                                            true, 0x10u, &last_alloc));
+   present(BEHIND, 2);
+   submit(1, 2);
+   CHECK(g_drawing.count == 7u && g_drawing.p[6].kind == WAIT);
+}
+
 int
 main(void)
 {
    test_calls();
+   test_zero_lock_reacquire();
+   test_present_classification();
    test_scheduler();
+   finish();
    printf("test-d3dkmt-present-order: ok\n");
    return 0;
 }
