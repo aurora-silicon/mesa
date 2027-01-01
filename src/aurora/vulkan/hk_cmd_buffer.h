@@ -1088,6 +1088,7 @@ struct hk_descriptor_state {
       bool blend_const_launched;
       bool desc_rebind_launched;
       bool other_non_sets_dirty;
+      bool other_sets_dynbuf_dirty;
       uint64_t dynbuf_dirty_mask;
       uint64_t push_dirty_dwords;
       /* Dynamic-buffer slots and push dwords mutated since the running
@@ -1597,16 +1598,30 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
 
 /* Root changed only in descriptor set pointers/tables (root.sets[],
  * root.dynamic_buffers[], and/or root.set_dynamic_buffer_start[]), leaving
- * push constants, vertex attributes, and blend constants untouched. */
+ * push constants, vertex attributes, and blend constants untouched.
+ * When dynbuf_changed is false, root.dynamic_buffers[],
+ * root.set_dynamic_buffer_start[], and dynamic_buffer_sizes[] are proven
+ * unchanged and uab_sets_mask gained no new bits since the last launch/upload
+ * (push-descriptor flushes may clear a UAB bit, which is the safe direction). */
 static inline void
-hk_root_mark_sets_dirty(struct hk_descriptor_state *desc)
+hk_root_mark_sets_dirty_ex(struct hk_descriptor_state *desc,
+                           bool dynbuf_changed)
 {
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_OTHER;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
-   desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   if (dynbuf_changed) {
+      desc->root_change.other_sets_dynbuf_dirty = true;
+      desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   }
    desc->root_change.fs_push_dirty_dwords = UINT64_MAX;
+}
+
+static inline void
+hk_root_mark_sets_dirty(struct hk_descriptor_state *desc)
+{
+   hk_root_mark_sets_dirty_ex(desc, true);
 }
 
 /* Root changed only in draw.blend_constant[4]. */
@@ -1711,6 +1726,7 @@ hk_root_mark_clean(struct hk_descriptor_state *desc)
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
    desc->root_change.other_non_sets_dirty = false;
+   desc->root_change.other_sets_dynbuf_dirty = false;
    desc->root_change.dynbuf_dirty_mask = 0;
    desc->root_change.push_dirty_dwords = 0;
    desc->root_change.fs_dynbuf_dirty_mask = 0;
@@ -2532,6 +2548,9 @@ struct hk_ioto_history_entry {
    const struct hk_ioto_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *loader_linked;
    uint64_t loader_program;
+   /* g17p_ioto_prog_cache_gen[stage] at which loader_program was inserted into
+    * L2 prog_cache, or 0 if not recorded during the current generation. */
+   uint32_t prog_cache_gen;
    uint8_t range_count;
    uint8_t push_count;
    bool has_draw_params;
@@ -2556,8 +2575,23 @@ struct hk_graphics_ioto_cache_entry {
    uint8_t loader_range_count;
    uint8_t inline_push_count;
    bool inline_has_draw_params;
+   /* True when the MRU came from an L1 history hit that skipped refreshing
+    * L2 prog_cache; before a pipeline switch, bypass, or multi-draw writer
+    * overwrites MRU without demoting it, ensure it is inserted into L2. */
+   bool mru_l2_unverified;
    uint8_t history_count;
+   /* Per-slot bitmask of history[] entries demoted while mru_l2_unverified was
+    * true; before evicting such a victim from the full 7-slot ring, re-insert
+    * it into L2 so colliding pipelines cannot drop it from both caches. */
+   uint8_t history_l2_unverified_mask;
    uint16_t history_miss_streak;
+   /* L2 prog_cache generation at which loader_program was inserted, valid iff
+    * mru_prog_cache_program == loader_program (self-invalidates if a bypass
+    * emitter mutates loader_program directly). mru_prog_cache_gen sits in
+    * cache line 0 alongside history_miss_streak; mru_prog_cache_program sits
+    * alongside history_order/history_digest (cache line 1 on 64 B lines,
+    * same 128 B line on Apple Silicon). */
+   uint32_t mru_prog_cache_gen;
 
    /* If history_count is not 0, history_order[] has all slots of history[]:
     * first those in use, from the most to the least recently used one, then
@@ -2566,6 +2600,7 @@ struct hk_graphics_ioto_cache_entry {
     * and the digests tell that without a read of the large entries. */
    uint8_t history_order[HK_IOTO_HISTORY_SLOTS];
    uint32_t history_digest[HK_IOTO_HISTORY_SLOTS];
+   uint64_t mru_prog_cache_program;
 
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -3480,7 +3515,15 @@ hk_gfx_invalidate_ioto_prog_cache_stage(struct hk_graphics_state *gfx,
          }
       }
       gfx->g17p_ioto_prog_cache_gen[stage] = 1;
+      gfx->g17p_ioto[stage].mru_prog_cache_program = 0;
+      gfx->g17p_ioto[stage].mru_prog_cache_gen = 0;
+      for (unsigned h = 0; h < gfx->g17p_ioto[stage].history_count; ++h) {
+         const uint8_t slot = gfx->g17p_ioto[stage].history_order[h];
+         gfx->g17p_ioto[stage].history[slot].prog_cache_gen = 0;
+      }
    }
+   gfx->g17p_ioto[stage].mru_l2_unverified = false;
+   gfx->g17p_ioto[stage].history_l2_unverified_mask = 0;
    gfx->g17p_ioto[stage].history_miss_streak = 0;
 }
 
@@ -3545,6 +3588,21 @@ void hk_ioto_prog_cache_insert(struct hk_cmd_buffer *cmd, unsigned stage,
                                uint64_t program,
                                const struct agx3_ioto_uniform_range *ranges,
                                size_t count, bool have_hash, uint64_t addrs_h);
+void hk_ioto_ensure_mru_in_prog_cache_slow(
+   struct hk_cmd_buffer *cmd, unsigned prog_stage,
+   struct hk_graphics_ioto_cache_entry *cached);
+
+static ALWAYS_INLINE void
+hk_ioto_ensure_mru_in_prog_cache(struct hk_cmd_buffer *cmd, int prog_stage,
+                                 struct hk_graphics_ioto_cache_entry *cached)
+{
+   if (unlikely(cached->mru_l2_unverified)) {
+      cached->mru_l2_unverified = false;
+      if (prog_stage >= 0)
+         hk_ioto_ensure_mru_in_prog_cache_slow(cmd, (unsigned)prog_stage,
+                                               cached);
+   }
+}
 
 static inline void
 hk_gfx_invalidate_link_caches(struct hk_graphics_state *gfx)
