@@ -26,6 +26,7 @@
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_queue.h"
+#include "hk_sync.h"
 #include "hk_device_memory.h"
 #include "util/u_atomic.h"
 #include "util/u_call_once.h"
@@ -3058,9 +3059,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
       plane->mem = mem;
-      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
-                                  plane->bo_offset_B,
-                                  hk_ax03_plane_size_B(plane));
+      hk_sparse_alias_bind_direct_resource(
+         dev, &plane->sparse_direct_bind, mem, plane->bo_offset_B,
+         hk_ax03_plane_size_B(plane), HK_SPARSE_DIRECT_OPT_IMAGE,
+         hk_sync_image_bloom(plane->addr));
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -3107,8 +3109,13 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
-      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
-                                  bo_offset_B, plane->layout.size_B);
+      hk_sparse_alias_bind_direct_resource(
+         dev, &plane->sparse_direct_bind, mem, bo_offset_B,
+         plane->layout.size_B,
+         plane->layout.tiling == AIL_TILING_LINEAR
+            ? HK_SPARSE_DIRECT_IMAGE
+            : HK_SPARSE_DIRECT_OPT_IMAGE,
+         hk_sync_image_bloom(plane->addr));
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);

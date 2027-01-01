@@ -311,11 +311,21 @@ test_single_va_routing_ro_shadow_skip_and_canonical_sparse(void)
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(!hk_cdm_alias_scope(dev));
 
-   /* 3. Double-mapping page 2 of bo0 at a second VA escalates 0 -> 1 and patches
-    *    live executable command buffers in place. */
+   /* 3. Double-mapping page 2 of bo0 at a second VA escalates
+    *    sparse_scoped_alias_live 0 -> 1 (keeping global alias_live == 0) and
+    *    patches live HK_ALIAS_SITE_SPARSE_SCOPED barriers in place while
+    *    leaving unrelated non-sparse barriers untouched. */
    struct hk_cmd_buffer cmd;
-   uint32_t barrier_word = 0;
-   register_patch_cmd(dev, &cmd, &barrier_word);
+   uint32_t mid_word = 0;
+   uint32_t barrier_word = 0x60000160u;
+   register_patch_cmd(dev, &cmd, &mid_word);
+   struct hk_alias_site scoped_site = {
+      .word = &barrier_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_SPARSE_SCOPED,
+   };
+   util_dynarray_append(&cmd.alias_sites, scoped_site);
+   cmd.has_sparse_scoped_sites = true;
 
    VkSparseMemoryBind alias_bind = {
       .resourceOffset = 8 * AIL_PAGESIZE,
@@ -328,18 +338,23 @@ test_single_va_routing_ro_shadow_skip_and_canonical_sparse(void)
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
    assert(g_last_bind_op_count == 1);
    assert(g_last_bind_addrs[0] == va0.addr + 8 * AIL_PAGESIZE);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
    assert(p_atomic_read(&dev->va_alias_resources) == 1);
-   assert(hk_cdm_alias_scope(dev));
+   assert(!hk_cdm_alias_scope(dev));
+   assert(hk_cdm_sparse_scoped_alias_active(dev));
    assert(barrier_word == dev->host_alias.flush_word);
+   assert(mid_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
-   /* 4. Unbinding the duplicate VA drops alias_live cleanly back to 0. */
+   /* 4. Unbinding the duplicate VA drops sparse_scoped_alias_live cleanly back to 0. */
    alias_bind.memory = VK_NULL_HANDLE;
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(!hk_cdm_alias_scope(dev));
+   assert(!hk_cdm_sparse_scoped_alias_active(dev));
 
    /* 4b. Remapping the sole bound page of a BO to a different page of the SAME
     *     BO must preserve its entry cleanly without freeing/corrupting it. */
@@ -367,10 +382,12 @@ test_single_va_routing_ro_shadow_skip_and_canonical_sparse(void)
    /* 5. Rebinding VA 8 to bo0 page 2, then destroying buffer drops alias_live to 0. */
    alias_bind.memory = hk_device_memory_to_handle(&mem0);
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
    hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
 
@@ -411,11 +428,12 @@ test_concurrent_unbind_holds_alias_live_until_all_complete(void)
       .pBinds = setup_binds,
    };
    assert(hk_sparse_buffer_bind_memory(dev, &setup_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    /* Simulate two concurrent unbind transactions overlapping before kernel VM_BIND finishes:
     * T1 unbinds alias #1 (alias_events 2 -> 1), T2 unbinds alias #2 (alias_events 1 -> 0).
-    * Even if T2 finishes its kernel VM_BIND first, alias_live MUST stay 1 until T1 also commits! */
+    * Even if T2 finishes its kernel VM_BIND first, sparse_scoped_alias_live MUST stay 1 until T1 also commits! */
    VkSparseMemoryBind unbind1 = {.resourceOffset = AIL_PAGESIZE, .size = AIL_PAGESIZE, .memory = VK_NULL_HANDLE};
    VkSparseMemoryBind unbind2 = {.resourceOffset = 3 * AIL_PAGESIZE, .size = AIL_PAGESIZE, .memory = VK_NULL_HANDLE};
    VkSparseBufferMemoryBindInfo info1 = {.buffer = hk_buffer_to_handle(&buf), .bindCount = 1, .pBinds = &unbind1};
@@ -424,21 +442,22 @@ test_concurrent_unbind_holds_alias_live_until_all_complete(void)
    bool drop1 = false, drop2 = false;
    hk_sparse_alias_bind_buffer(dev, &buf, &info1, &drop1);
    assert(drop1);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    hk_sparse_alias_bind_buffer(dev, &buf, &info2, &drop2);
    assert(drop2);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    /* T2 commits first: T1's old alias PTE may still be live in the kernel! */
    hk_sparse_alias_commit_drop(dev);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   assert(hk_cdm_alias_scope(dev));
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
+   assert(hk_cdm_sparse_scoped_alias_active(dev));
 
-   /* T1 commits last: now both kernel VM_BINDs finished, so alias_live drops to 0. */
+   /* T1 commits last: now both kernel VM_BINDs finished, so sparse_scoped_alias_live drops to 0. */
    hk_sparse_alias_commit_drop(dev);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
-   assert(!hk_cdm_alias_scope(dev));
+   assert(!hk_cdm_sparse_scoped_alias_active(dev));
 
    hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
@@ -520,10 +539,12 @@ test_direct_mix_active_zero_cleanup_and_freed_handle_reuse(void)
       .pBinds = old_binds,
    };
    assert(hk_sparse_buffer_bind_memory(dev, &old_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    /* Free mem_old while buf_old still has stale VA slots pointing to handle 31. */
    hk_sparse_alias_memory_free(dev, &mem_old);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
 
@@ -561,7 +582,8 @@ test_direct_mix_active_zero_cleanup_and_freed_handle_reuse(void)
    /* Double-mapping bo_reused page 0 MUST still detect the alias (refs 1 -> 2)! */
    new_bind.resourceOffset = AIL_PAGESIZE;
    assert(hk_sparse_buffer_bind_memory(dev, &new_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    hk_sparse_va_table_fini(dev, &buf_new.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
@@ -759,14 +781,22 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    struct hk_cmd_buffer cmd;
    uint32_t mid_barrier_word = 0;
    uint32_t ro_shadow_barrier_word = 0x60000160u;
+   uint32_t scoped_barrier_word = 0x60000160u;
    register_patch_cmd(dev, &cmd, &mid_barrier_word);
    struct hk_alias_site ro_site = {
       .word = &ro_shadow_barrier_word,
       .value = dev->host_alias.flush_word,
       .flags = HK_ALIAS_SITE_RO_SHADOW,
    };
+   struct hk_alias_site scoped_site = {
+      .word = &scoped_barrier_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_SPARSE_SCOPED,
+   };
    util_dynarray_append(&cmd.alias_sites, ro_site);
+   util_dynarray_append(&cmd.alias_sites, scoped_site);
    cmd.has_ro_shadow_sites = true;
+   cmd.has_sparse_scoped_sites = true;
 
    const uint64_t ro_base = va0.addr + dev->dev.sparse_ro_offset;
    assert(hk_buffer_require_ro_shadow(dev, &buf) == VK_SUCCESS);
@@ -799,8 +829,10 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(!hk_cdm_alias_scope(dev));
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(ro_shadow_barrier_word == dev->host_alias.flush_word);
+   assert(scoped_barrier_word == 0x60000160u);
    assert(mid_barrier_word == 0x60000160u);
    assert(p_atomic_read(&cmd.ro_shadow_patched) == 1);
+   assert(p_atomic_read(&cmd.sparse_scoped_patched) == 0);
    assert(p_atomic_read(&cmd.alias_patched) == 0);
    assert(p_atomic_read(&cmd.alias_registered) == 1);
 
@@ -831,9 +863,11 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(mid_barrier_word == 0x60000160u);
 
    /* 7b. A real multi-VA bind on the SAME scoped promoted buffer (VA page 3 ->
-    *     bo0[0], aliasing VA page 0) still escalates alias_live 0 -> 1 and
-    *     patches the remaining mid-stream barrier word in the registered CB;
-    *     unbinding drops alias_live back to 0 while ro_shadow_live stays 1. */
+    *     bo0[0], aliasing VA page 0) escalates sparse_scoped_alias_live 0 -> 1
+    *     (keeping global alias_live == 0) and patches the sparse-scoped barrier
+    *     word in the registered CB while leaving unrelated mid-stream barriers
+    *     untouched; unbinding drops sparse_scoped_alias_live back to 0 while
+    *     ro_shadow_live stays 1. */
    VkSparseMemoryBind real_alias = {
       .resourceOffset = 3 * AIL_PAGESIZE,
       .size = AIL_PAGESIZE,
@@ -843,12 +877,16 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    info.pBinds = &real_alias;
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
    assert(g_last_bind_op_count == 2);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
    assert(p_atomic_read(&dev->va_alias_resources) == 1);
-   assert(hk_cdm_alias_scope(dev));
-   assert(mid_barrier_word == dev->host_alias.flush_word);
-   assert(p_atomic_read(&cmd.alias_patched) == 1);
-   assert(p_atomic_read(&cmd.alias_registered) == 0);
+   assert(!hk_cdm_alias_scope(dev));
+   assert(hk_cdm_sparse_scoped_alias_active(dev));
+   assert(scoped_barrier_word == dev->host_alias.flush_word);
+   assert(mid_barrier_word == 0x60000160u);
+   assert(p_atomic_read(&cmd.sparse_scoped_patched) == 1);
+   assert(p_atomic_read(&cmd.alias_patched) == 0);
+   assert(p_atomic_read(&cmd.alias_registered) == 1);
    cleanup_patch_cmd(dev, &cmd);
 
    real_alias.memory = VK_NULL_HANDLE;
@@ -912,7 +950,8 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
       .pBinds = freed_binds,
    };
    assert(hk_sparse_buffer_bind_memory(dev, &info2) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    /* Free mem_freed while buf2 still has stale slots, then promote: only
     * zero_bo must be bound (stale freed handle 52 must be skipped). */
@@ -1209,10 +1248,12 @@ test_sparse_image_single_va_opaque_tiled_and_cross_alias(void)
    };
    buf_info.pBinds = &buf_overlap;
    assert(hk_sparse_buffer_bind_memory(dev, &buf_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
    /* 5. Direct non-sparse image binding (has_direct_image_binding == true) on a
@@ -1355,7 +1396,8 @@ test_memory_free_transient_ro_ref_and_multi_owner(void)
    };
    assert(hk_sparse_buffer_bind_memory(dev, &binfo1) == VK_SUCCESS);
    assert(hk_sparse_buffer_bind_memory(dev, &binfo2) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
    assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 1);
    assert(mem1.sparse_bo_owner_epoch != 0);
 
@@ -1663,33 +1705,49 @@ test_direct_page_range_exact_tracking_and_shared_bo(void)
                                2 * AIL_PAGESIZE);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
-   /* 4. Sub-page straddling direct bind overlapping page 2 (ro_img) escalates
-    *    alias_live 0 -> 1 and patches ordinary mid-stream CB barriers! */
+   /* 4. Sub-page straddling direct bind overlapping page 2 (ro_img) raises
+    *    sparse_scoped_alias_live 0 -> 1 (keeping global alias_live == 0) and
+    *    patches sparse-scoped / direct-alias CB barriers without touching
+    *    unrelated non-sparse barriers. */
    struct hk_cmd_buffer cmd;
    uint32_t mid_word = 0, ro_word = 0;
    register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
+   uint32_t scoped_word = 0x60000160u;
+   struct hk_alias_site *ss =
+      util_dynarray_grow(&cmd.alias_sites, struct hk_alias_site, 1);
+   *ss = (struct hk_alias_site){
+      .word = &scoped_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_SPARSE_SCOPED,
+   };
+   cmd.has_sparse_scoped_sites = true;
    struct hk_sparse_direct_bind dir_straddle = {0};
    hk_sparse_alias_bind_direct(dev, &dir_straddle, &heap_mem,
                                2 * AIL_PAGESIZE - 4, 8);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   assert(mid_word == dev->host_alias.flush_word);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
+   assert(scoped_word == dev->host_alias.flush_word);
+   assert(mid_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
-   /* Destroying the overlapping direct bind drops alias_live 1 -> 0. */
+   /* Destroying the overlapping direct bind drops sparse_scoped_alias_live 1 -> 0. */
    hk_sparse_alias_unbind_direct(dev, &dir_straddle);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
    /* 5. Sparse bind overlapping an existing direct image page (page 4) raises
-    *    alias_live 0 -> 1, and vkFreeMemory BEFORE vkDestroyImage cleanly
-    *    drops alias_live and makes subsequent unbind_direct a safe no-op. */
+    *    sparse_scoped_alias_live 0 -> 1, and vkFreeMemory BEFORE vkDestroyImage
+    *    cleanly drops it and makes subsequent unbind_direct a safe no-op. */
    rw_bind.resourceOffset = 2 * AIL_PAGESIZE;
    rw_bind.size = AIL_PAGESIZE;
    rw_bind.memoryOffset = 4 * AIL_PAGESIZE;
    assert(hk_sparse_image_opaque_bind_memory(dev, &rw_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    hk_sparse_alias_memory_free(dev, &heap_mem);
    assert(p_atomic_read(&heap_mem.sparse_direct_bind_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
    /* Safe no-op after memory_free cleared bind->mem. */
    hk_sparse_alias_unbind_direct(dev, &dir_buf);
@@ -1745,13 +1803,15 @@ test_direct_page_range_exact_tracking_and_shared_bo(void)
    ro_info.bindCount = 2;
    ro_info.pBinds = smem_ov;
    assert(hk_sparse_image_opaque_bind_memory(dev, &ro_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    /* Free smem1 (shared_bo still has refcnt=2): smem2's overlap on page 2 keeps
-    * alias_live == 1! */
+    * sparse_scoped_alias_live == 1! */
    hk_sparse_alias_memory_free(dev, &smem1);
    shared_bo.refcnt = 1;
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    /* Unbind page 2 -> no more overlaps -> alias_live drops 1 -> 0. */
    smem_ov[1].memory = VK_NULL_HANDLE;
@@ -2053,9 +2113,10 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    rw1.vk.tiling = VK_IMAGE_TILING_LINEAR;
    register_patch_cmd_triple(dev, &cmd, &mid_word, &ro_word, &opt_word);
    assert(hk_sparse_image_opaque_bind_memory(dev, &rw1_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
    assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
-   assert(mid_word == dev->host_alias.flush_word);
+   assert(mid_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
    hk_sparse_va_table_fini(dev, &rw1.planes[0].sparse_va_table);
@@ -2090,7 +2151,8 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
       .pBinds = &sbuf_ov,
    };
    assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
 
    /* Register a CB while sparse_ro_img_alias_live dropped to 0 and verify
     * va_table_fini on sbuf transitions cleanly to sparse_ro_img_alias_live == 1
@@ -2098,6 +2160,7 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
    hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->ro_shadow_live) == 0);
    assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
@@ -2111,8 +2174,10 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
     *    sparse_ro_img_alias_live == 1. */
    struct hk_sparse_direct_bind dir_ov = {0};
    hk_sparse_alias_bind_direct(dev, &dir_ov, &tile_mem, 0, AIL_PAGESIZE);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
    hk_sparse_alias_unbind_direct(dev, &dir_ov);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
 
@@ -2525,7 +2590,8 @@ test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow(void)
          .pBinds = &buf_op,
       };
       assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) == VK_SUCCESS);
-      assert(p_atomic_read(&dev->alias_live) == 1);
+      assert(p_atomic_read(&dev->alias_live) == 0);
+      assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
       assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
 
       /* Unbind via hk_sparse_buffer_bind_memory (commit_buffer): drops
@@ -2835,21 +2901,25 @@ test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
       .pBinds = &sb,
    };
    assert(hk_sparse_buffer_bind_memory(dev, &sinfo) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   assert(mid_word == dev->host_alias.flush_word);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
+   assert(mid_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
    hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
 
-   /* Direct bind on page 0 escalates alias_live 0 -> 1; unbind drops back to
-    * alias_live == 0, opt_img_alias_live == 1. */
+   /* Direct bind on page 0 raises sparse_scoped_alias_live 0 -> 1; unbind
+    * drops back to sparse_scoped_alias_live == 0, opt_img_alias_live == 1. */
    struct hk_sparse_direct_bind db = {0};
    hk_sparse_alias_bind_direct(dev, &db, &tile_mem, 0, AIL_PAGESIZE);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
    hk_sparse_alias_unbind_direct(dev, &db);
+   assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
 
@@ -3036,6 +3106,112 @@ main(void)
    test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow();
    test_lazy_storage_promotion_and_opt_img_alias_scoping();
    test_ro_shadow_writable_usage_classification_and_isolation();
+   {
+      /* Scoped sparse-alias direct-resource bloom isolation + selective CB
+       * patching + fail-closed overflow escalation + clean unbind teardown. */
+      struct agx_bo fill = {.handle = 900, .uapi_handle = 900, .size = AIL_PAGESIZE};
+      struct agx_bo zero = {.handle = 901, .uapi_handle = 901, .size = AIL_PAGESIZE};
+      struct hk_device *dev = make_test_device(&fill, &zero);
+
+      struct agx_bo heap_bo = {.handle = 902, .uapi_handle = 902, .size = 8 * AIL_PAGESIZE};
+      struct hk_device_memory heap_mem = {.bo = &heap_bo};
+      heap_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+      const uint64_t bloom_a = UINT64_C(1) << 7;
+      const uint64_t bloom_b = UINT64_C(1) << 19;
+      const uint64_t bloom_img = UINT64_C(1) << 31;
+
+      struct hk_sparse_direct_bind dir_a = {0}, dir_b = {0}, dir_img = {0};
+      hk_sparse_alias_bind_direct_resource(dev, &dir_a, &heap_mem, 0, AIL_PAGESIZE,
+                                           HK_SPARSE_DIRECT_BUFFER, bloom_a);
+      hk_sparse_alias_bind_direct_resource(dev, &dir_b, &heap_mem, AIL_PAGESIZE,
+                                           AIL_PAGESIZE, HK_SPARSE_DIRECT_BUFFER,
+                                           bloom_b);
+      hk_sparse_alias_bind_direct_resource(dev, &dir_img, &heap_mem,
+                                           2 * AIL_PAGESIZE, AIL_PAGESIZE,
+                                           HK_SPARSE_DIRECT_OPT_IMAGE, bloom_img);
+
+      /* Register 3 CBs: unrelated (bloom_b), matching direct buf (bloom_a),
+       * and sparse-scoped. */
+      struct hk_cmd_buffer cmd_unrel = {0}, cmd_match = {0}, cmd_scoped = {0};
+      uint32_t w_unrel = 0x60000160u, w_match = 0x60000160u, w_scoped = 0x60000160u;
+      struct hk_cmd_buffer *cbs[3] = {&cmd_unrel, &cmd_match, &cmd_scoped};
+      for (unsigned i = 0; i < 3; ++i) {
+         cbs[i]->vk.base.device = &dev->vk;
+         util_dynarray_init(&cbs[i]->alias_sites, NULL);
+         p_atomic_set(&cbs[i]->alias_registered, 1);
+         list_addtail(&cbs[i]->alias_link, &dev->host_alias.cmd_buffers);
+      }
+      struct hk_alias_site *s;
+      s = util_dynarray_grow(&cmd_unrel.alias_sites, struct hk_alias_site, 1);
+      *s = (struct hk_alias_site){&w_unrel, dev->host_alias.flush_word, HK_ALIAS_SITE_DIRECT_BUF};
+      cmd_unrel.has_direct_buf_alias_sites = true;
+      cmd_unrel.alias_direct_buf_bloom = bloom_b;
+
+      s = util_dynarray_grow(&cmd_match.alias_sites, struct hk_alias_site, 1);
+      *s = (struct hk_alias_site){&w_match, dev->host_alias.flush_word, HK_ALIAS_SITE_DIRECT_BUF};
+      cmd_match.has_direct_buf_alias_sites = true;
+      cmd_match.alias_direct_buf_bloom = bloom_a;
+
+      s = util_dynarray_grow(&cmd_scoped.alias_sites, struct hk_alias_site, 1);
+      *s = (struct hk_alias_site){&w_scoped, dev->host_alias.flush_word, HK_ALIAS_SITE_SPARSE_SCOPED};
+      cmd_scoped.has_sparse_scoped_sites = true;
+
+      /* Sparse buffer binds page 0 (overlaps dir_a ONLY, not dir_b or dir_img):
+       * alias_live stays 0, sparse_scoped_alias_live == 1,
+       * sparse_direct_buf_bloom == bloom_a, sparse_direct_img_bloom == 0;
+       * cmd_match & cmd_scoped are patched, cmd_unrel stays untouched! */
+      struct agx_va sbuf_va = {.addr = UINT64_C(0x5200000000), .size_B = 4 * AIL_PAGESIZE};
+      struct hk_buffer sbuf = {0};
+      sbuf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      sbuf.vk.base.device = &dev->vk;
+      sbuf.vk.size = sbuf_va.size_B;
+      sbuf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+      sbuf.va = &sbuf_va;
+      sbuf.sparse_alias_tracked = true;
+      p_atomic_inc(&dev->sparse_alias.active_objects);
+
+      VkSparseMemoryBind sb = {
+         .resourceOffset = 0,
+         .size = AIL_PAGESIZE,
+         .memory = hk_device_memory_to_handle(&heap_mem),
+         .memoryOffset = 0,
+      };
+      VkSparseBufferMemoryBindInfo sbi = {
+         .buffer = hk_buffer_to_handle(&sbuf),
+         .bindCount = 1,
+         .pBinds = &sb,
+      };
+      assert(hk_sparse_buffer_bind_memory(dev, &sbi) == VK_SUCCESS);
+      assert(p_atomic_read(&dev->alias_live) == 0);
+      assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 1);
+      assert(hk_cdm_sparse_direct_buf_bloom(dev) == bloom_a);
+      assert(hk_cdm_sparse_direct_img_bloom(dev) == 0);
+      assert(w_match == dev->host_alias.flush_word);
+      assert(w_scoped == dev->host_alias.flush_word);
+      assert(w_unrel == 0x60000160u);
+
+      /* Unbind sparse buffer -> drops sparse_scoped_alias_live & blooms cleanly. */
+      hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
+      p_atomic_dec(&dev->sparse_alias.active_objects);
+      assert(p_atomic_read(&dev->sparse_scoped_alias_live) == 0);
+      assert(hk_cdm_sparse_direct_buf_bloom(dev) == 0);
+      assert(hk_cdm_sparse_direct_img_bloom(dev) == 0);
+
+      /* Fail-closed overflow escalates global alias_live 0 -> 1 and patches
+       * even unrelated CBs! */
+      hk_sparse_alias_mark_overflow(dev, false);
+      assert(p_atomic_read(&dev->alias_live) == 1);
+      assert(w_unrel == dev->host_alias.flush_word);
+
+      for (unsigned i = 0; i < 3; ++i)
+         cleanup_patch_cmd(dev, cbs[i]);
+      hk_sparse_alias_unbind_direct(dev, &dir_a);
+      hk_sparse_alias_unbind_direct(dev, &dir_b);
+      hk_sparse_alias_unbind_direct(dev, &dir_img);
+      hk_sparse_alias_memory_free(dev, &heap_mem);
+      destroy_test_device(dev);
+   }
    puts("PASS: hk_sparse_alias_live exact single-VA sparse alias tracking");
    return 0;
 }

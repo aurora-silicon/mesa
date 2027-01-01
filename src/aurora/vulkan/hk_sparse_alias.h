@@ -37,12 +37,22 @@ struct hk_sparse_alias_bind_op {
  * (buffer or image plane) on a VkDeviceMemory, protected by
  * dev->sparse_alias.lock. Embedded directly in hk_buffer and hk_image_plane so
  * ordinary non-sparse allocations perform zero heap allocations. */
+enum hk_sparse_direct_kind {
+   HK_SPARSE_DIRECT_UNKNOWN = 0,
+   HK_SPARSE_DIRECT_BUFFER = 1,
+   HK_SPARSE_DIRECT_IMAGE = 2,
+   HK_SPARSE_DIRECT_OPT_IMAGE = 3,
+};
+
 struct hk_sparse_direct_bind {
    struct list_head link;
+   struct list_head bo_link;
    struct hk_device_memory *mem;
    uint64_t bo_epoch;
+   uint64_t bloom;
    uint32_t first_page;
    uint32_t page_count;
+   uint8_t kind;
    bool counted_in_bo;
 };
 
@@ -72,11 +82,23 @@ struct hk_sparse_alias {
    uint32_t bo_used;
    uint64_t next_bo_epoch;
 
-   /* Sum of writable doubly-mapped BO pages involving at least one non-optimal
-    * sparse binding (total >= 2 && rw >= 1 && non_opt >= 1), exact
-    * direct-vs-sparse overlapping pages (total >= 1 && direct >= 1), plus
-    * conservative whole-BO direct fallbacks mixing sparse and direct binds. */
+   /* Total active non-optimal sparse/direct alias events
+    * (whole_bo_alias_events + sparse_scoped_alias_events +
+    * direct_alias_events). */
    uint64_t alias_events;
+   /* Conservative whole-BO direct fallbacks mixing sparse and untracked direct
+    * binds. Raises global dev->alias_live (along with sparse_overflow). */
+   uint64_t whole_bo_alias_events;
+   /* Sum of tracked writable doubly-mapped BO pages involving at least one
+    * non-optimal sparse binding (total >= 2 && rw >= 1 && non_opt >= 1).
+    * Raises scoped dev->sparse_scoped_alias_live rather than global
+    * dev->alias_live so unrelated non-sparse passes stay free of FLUSH_MEMORY. */
+   uint64_t sparse_scoped_alias_events;
+   /* Sum of tracked exact direct-vs-sparse overlapping pages
+    * (total >= 1 && direct >= 1). Raises scoped dev->sparse_scoped_alias_live
+    * and publishes the overlapping direct resources into
+    * dev->sparse_direct_{buf,img}_bloom. */
+   uint64_t direct_alias_events;
    /* Sum of writable doubly-mapped BO pages whose sparse bindings are all
     * VK_IMAGE_TILING_OPTIMAL single-VA sparse images (total >= 2 && rw >= 1 &&
     * non_opt == 0). Raises dev->opt_img_alias_live rather than dev->alias_live
@@ -89,12 +111,17 @@ struct hk_sparse_alias {
     * or dev->ro_shadow_writable_live; transfer writes to read-only sparse
     * images self-flush explicitly via sparse_ro_xfer_write. */
    uint64_t ro_alias_events;
+   /* Currently published direct-vs-sparse bloom masks (protected by lock). */
+   uint64_t active_direct_buf_bloom;
+   uint64_t active_direct_img_bloom;
    /* Number of in-flight vkQueueBindSparse transactions that unbound or
     * replaced sparse VA slots and have not yet finished kernel VM_BIND. */
    uint32_t pending_unbind_txns;
    bool sparse_alias_raised;
+   bool sparse_scoped_alias_raised;
    bool sparse_opt_img_alias_raised;
    bool sparse_ro_alias_raised;
+   bool direct_bloom_dirty;
    bool sparse_overflow;
 };
 
@@ -151,6 +178,12 @@ bool hk_sparse_alias_collect_ro_binds(struct hk_device *dev,
                                       struct util_dynarray *ops,
                                       struct util_dynarray *refs);
 
+void hk_sparse_alias_bind_direct_resource(struct hk_device *dev,
+                                          struct hk_sparse_direct_bind *bind,
+                                          struct hk_device_memory *mem,
+                                          uint64_t offset_B, uint64_t size_B,
+                                          enum hk_sparse_direct_kind kind,
+                                          uint64_t bloom);
 void hk_sparse_alias_bind_direct(struct hk_device *dev,
                                  struct hk_sparse_direct_bind *bind,
                                  struct hk_device_memory *mem,

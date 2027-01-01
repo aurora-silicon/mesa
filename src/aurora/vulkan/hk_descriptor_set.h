@@ -269,6 +269,16 @@ struct hk_descriptor_set {
     * or storage-texel buffer descriptor has been written or copied into this
     * set. */
    bool has_sparse_residency_writable_buf;
+   /* Atomic monotonic flag: true if any writable SPARSE_BINDING_BIT or
+    * SPARSE_RESIDENCY_BIT buffer descriptor has been written or copied into
+    * this set (scoped sparse-alias). */
+   bool has_sparse_writable_buf;
+   /* Bloom filter of direct non-sparse writable buffer base VAs
+    * (hk_sync_image_bloom(buf->vk.device_address)) written into this set;
+    * cs_storage_buf_unsafe is set if any writable direct buffer lacks a single
+    * known GPU VA. Sticky for the lifetime of the set allocation. */
+   uint64_t cs_storage_buf_bloom;
+   bool cs_storage_buf_unsafe;
    /* Atomic monotonic flag: true if any sampler requiring software MIN/MAX
     * emulation (sampler->minmax_flags != 0) has been written, initialized, or
     * copied into this set. */
@@ -392,6 +402,9 @@ struct hk_push_descriptor_set {
    bool gfx_img_view_unsafe;
    bool has_alias_fd;
    bool has_sparse_residency_writable_buf;
+   bool has_sparse_writable_buf;
+   uint64_t cs_storage_buf_bloom;
+   bool cs_storage_buf_unsafe;
    bool has_minmax_sampler;
    uint8_t border_sampler_flags;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];

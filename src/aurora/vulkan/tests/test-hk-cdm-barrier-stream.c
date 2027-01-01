@@ -20899,6 +20899,133 @@ main(void)
    test_agx2_reads_only_and_deferred_vis_flushes();
    test_agx2_copy_pending_and_hoist();
    test_opt_img_alias_scoping_and_selective_sites();
+   {
+      /* Scoped sparse-alias + non-sparse image transfer opt_img_alias tests:
+       * 1. Under alias_live == 0 && sparse_scoped_alias_live == 1 on M5/G17P:
+       *    (a) Unrelated non-sparse 17-dispatch compute chain stays weak (0
+       *        FLUSH_MEMORY barriers!) even when direct_buf_write_bloom has
+       *        non-overlapping bits.
+       *    (b) Stream touching a sparse buffer (may_write_sparse_scoped) or a
+       *        direct buffer/image whose bloom intersects
+       *        dev->sparse_direct_{buf,img}_bloom emits FLUSH_MEMORY.
+       *    (c) Overflow fallback (alias_live == 1) forces FLUSH_MEMORY even on
+       *        unrelated non-sparse compute streams.
+       *    (d) Late submit-time patching via hk_submit_patch_sparse_scoped_sites
+       *        and hk_submit_patch_sparse_direct_sites patches ONLY matching
+       *        CBs and leaves unrelated CBs untouched.
+       * 2. Under opt_img_alias_live == 1, a tracked non-sparse optimal image
+       *    transfer (img_bloom_known == true, sparse_img_dst == false) does NOT
+       *    set pending_opt_img_alias_flush, while sparse/unknown image transfers
+       *    still set it and emit FLUSH_MEMORY. */
+      const VkMemoryBarrier2 ssbo_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      };
+      const VkDependencyInfo ssbo_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &ssbo_bar,
+      };
+      struct fixture f;
+
+      /* 1a. Unrelated non-sparse 17-dispatch chain under sparse_scoped_alias_live == 1. */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      const uint32_t mem_word = memory_flush_record(&f);
+      p_atomic_set(&f.dev.sparse_scoped_alias_live, 1);
+      __atomic_store_n(&f.dev.sparse_direct_buf_bloom, UINT64_C(1) << 11,
+                       __ATOMIC_RELEASE);
+      for (unsigned d = 0; d < 17; ++d) {
+         emit_native_launch(&f);
+         f.cs.direct_buf_write_bloom |= UINT64_C(1) << 3;
+         if (d + 1 < 17) {
+            hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &ssbo_dep);
+            assert(tail_word(&f) == WEAK_RECORD);
+         }
+      }
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cmd.has_direct_buf_alias_sites);
+      assert(!f.cmd.has_sparse_scoped_sites);
+      assert(f.cmd.alias_direct_buf_bloom == (UINT64_C(1) << 3));
+
+      /* 1d. Submit-time direct-alias patching leaves unrelated CB untouched,
+       *     and upgrades it once bit 3 enters sparse_direct_buf_bloom. */
+      struct vk_command_buffer *cmds[1] = {&f.cmd.vk};
+      hk_submit_patch_sparse_scoped_sites(&f.dev, cmds, 1);
+      hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+      assert(!p_atomic_read(&f.cmd.direct_buf_alias_patched));
+      assert(tail_word(&f) == WEAK_RECORD);
+
+      __atomic_store_n(&f.dev.sparse_direct_buf_bloom,
+                       (UINT64_C(1) << 11) | (UINT64_C(1) << 3),
+                       __ATOMIC_RELEASE);
+      hk_submit_patch_sparse_direct_sites(&f.dev, cmds, 1);
+      assert(p_atomic_read(&f.cmd.direct_buf_alias_patched) == 1);
+      alias_copy_fixture_fini(&f);
+
+      /* 1b(i). Stream with may_write_sparse_scoped emits FLUSH_MEMORY. */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      p_atomic_set(&f.dev.sparse_scoped_alias_live, 1);
+      emit_native_launch(&f);
+      f.cs.may_write_sparse_scoped = true;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &ssbo_dep);
+      assert(tail_word(&f) == mem_word);
+      assert(!f.cs.may_write_sparse_scoped);
+      alias_copy_fixture_fini(&f);
+
+      /* 1b(ii). Stream with matching direct_buf_write_bloom emits FLUSH_MEMORY. */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      p_atomic_set(&f.dev.sparse_scoped_alias_live, 1);
+      __atomic_store_n(&f.dev.sparse_direct_buf_bloom, UINT64_C(1) << 5,
+                       __ATOMIC_RELEASE);
+      emit_native_launch(&f);
+      f.cs.direct_buf_write_bloom = UINT64_C(1) << 5;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &ssbo_dep);
+      assert(tail_word(&f) == mem_word);
+      assert(f.cs.direct_buf_write_bloom == 0);
+      alias_copy_fixture_fini(&f);
+
+      /* 1c. Overflow fallback (alias_live == 1) forces FLUSH_MEMORY even on
+       *     unrelated non-sparse stream. */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      p_atomic_set(&f.dev.alias_live, 1);
+      emit_native_launch(&f);
+      f.cs.direct_buf_write_bloom = UINT64_C(1) << 3;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &ssbo_dep);
+      assert(tail_word(&f) == mem_word);
+      alias_copy_fixture_fini(&f);
+
+      /* 2. Non-sparse optimal image transfer under opt_img_alias_live == 1
+       *    does NOT set pending_opt_img_alias_flush or emit FLUSH_MEMORY,
+       *    while a sparse image transfer DOES. */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      emit_native_launch(&f);
+      f.cmd.sync.xfer_dst.img_bloom_known = true;
+      f.cmd.sync.xfer_dst.img_bloom = UINT64_C(1) << 9;
+      f.cmd.sync.xfer_dst.sparse_img_dst = false;
+      hk_cs_note_xfer_write_flags(&f.cmd, &f.cs);
+      assert(!f.cs.pending_opt_img_alias_flush);
+      assert(f.cs.direct_img_write_bloom == (UINT64_C(1) << 9));
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(tail_word(&f) != mem_word);
+      alias_copy_fixture_fini(&f);
+
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      p_atomic_set(&f.dev.opt_img_alias_live, 1);
+      emit_native_launch(&f);
+      f.cmd.sync.xfer_dst.img_bloom_known = true;
+      f.cmd.sync.xfer_dst.img_bloom = UINT64_C(1) << 9;
+      f.cmd.sync.xfer_dst.sparse_img_dst = true;
+      hk_cs_note_xfer_write_flags(&f.cmd, &f.cs);
+      assert(f.cs.pending_opt_img_alias_flush);
+      assert(f.cs.may_write_sparse_scoped);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(tail_word(&f) == mem_word);
+      alias_copy_fixture_fini(&f);
+   }
    test_copy_batch_interval_conflicts_and_packing();
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();

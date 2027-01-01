@@ -931,7 +931,8 @@ hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
       const bool flush_mem =
          alias_scope || open_cs->pending_gfx_visibility_alias ||
          open_cs->has_unflushed_sparse_xfer_dst ||
-         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes) ||
+         hk_cs_sparse_scoped_alias_needed(dev, cmd, open_cs);
       if (unlikely(open_cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, open_cs);
       if (hk_cdm_visibility_flush_needed(dev, open_cs, flush_mem)) {
@@ -4238,15 +4239,18 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       uint32_t emitted = 0;
       for (uint32_t d = 0; d < draw_count; ++d) {
          if (d > 0) {
-            if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
+            const bool draw_alias =
+               alias_scope ||
+               hk_cs_sparse_scoped_alias_needed(dev, cmd, open_cs);
+            if (hk_cdm_visibility_flush_needed(dev, open_cs, draw_alias)) {
                hk_ensure_cs_has_space(cmd, open_cs,
                                       agx2 ? AGX_CDM_BARRIER_LENGTH
                                            : AGX3_CDM_BARRIER_SIZE);
-               hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+               hk_cdm_visibility_flush(dev, open_cs, draw_alias);
             }
             open_cs->app_dispatch_end = NULL;
             open_cs->overlap_precomp_end = NULL;
-            if (!agx2 && !alias_scope)
+            if (!agx2 && !draw_alias)
                hk_cdm_note_alias_site(cmd, open_cs);
          }
          if (prep[d].state_captured)
@@ -4327,15 +4331,18 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       uint32_t emitted = 0;
       for (uint32_t d = 0; d < draw_count && dispatched; ++d) {
          if (d > 0) {
-            if (hk_cdm_visibility_flush_needed(dev, cdm_cs, alias_scope)) {
+            const bool draw_alias =
+               alias_scope ||
+               hk_cs_sparse_scoped_alias_needed(dev, cmd, cdm_cs);
+            if (hk_cdm_visibility_flush_needed(dev, cdm_cs, draw_alias)) {
                hk_ensure_cs_has_space(cmd, cdm_cs,
                                       agx2 ? AGX_CDM_BARRIER_LENGTH
                                            : AGX3_CDM_BARRIER_SIZE);
-               hk_cdm_visibility_flush(dev, cdm_cs, alias_scope);
+               hk_cdm_visibility_flush(dev, cdm_cs, draw_alias);
             }
             cdm_cs->app_dispatch_end = NULL;
             cdm_cs->overlap_precomp_end = NULL;
-            if (!agx2 && !alias_scope)
+            if (!agx2 && !draw_alias)
                hk_cdm_note_alias_site(cmd, cdm_cs);
          }
          if (prep[d].state_captured)

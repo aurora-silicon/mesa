@@ -377,12 +377,28 @@ static inline void
 hk_descriptor_set_note_sparse_writable_buffer(struct hk_descriptor_set *set,
                                               const struct hk_buffer *buffer)
 {
-   if (likely(!buffer ||
-              !(buffer->vk.create_flags &
-                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)))
+   if (unlikely(!buffer))
       return;
-   __atomic_store_n(&set->has_sparse_residency_writable_buf, true,
-                    __ATOMIC_RELEASE);
+   if (unlikely(buffer->vk.create_flags &
+                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
+      __atomic_store_n(&set->has_sparse_residency_writable_buf, true,
+                       __ATOMIC_RELEASE);
+   }
+   if (unlikely(buffer->vk.create_flags &
+                (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                 VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT))) {
+      __atomic_store_n(&set->has_sparse_writable_buf, true, __ATOMIC_RELEASE);
+      return;
+   }
+   if (unlikely(buffer->va || !buffer->vk.device_address)) {
+      __atomic_store_n(&set->cs_storage_buf_unsafe, true, __ATOMIC_RELEASE);
+      return;
+   }
+   const uint64_t bloom = hk_sync_image_bloom(buffer->vk.device_address);
+   if (bloom)
+      __atomic_fetch_or(&set->cs_storage_buf_bloom, bloom, __ATOMIC_RELAXED);
+   else
+      __atomic_store_n(&set->cs_storage_buf_unsafe, true, __ATOMIC_RELEASE);
 }
 
 static inline void
@@ -2501,6 +2517,22 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
             __atomic_store_n(&dst->has_sparse_residency_writable_buf, true,
                              __ATOMIC_RELEASE);
          }
+         if (unlikely(__atomic_load_n(&src->has_sparse_writable_buf,
+                                      __ATOMIC_ACQUIRE))) {
+            __atomic_store_n(&dst->has_sparse_writable_buf, true,
+                             __ATOMIC_RELEASE);
+         }
+         if (unlikely(__atomic_load_n(&src->cs_storage_buf_unsafe,
+                                      __ATOMIC_ACQUIRE))) {
+            __atomic_store_n(&dst->cs_storage_buf_unsafe, true,
+                             __ATOMIC_RELEASE);
+         }
+         const uint64_t src_sbb =
+            __atomic_load_n(&src->cs_storage_buf_bloom, __ATOMIC_RELAXED);
+         if (src_sbb) {
+            __atomic_fetch_or(&dst->cs_storage_buf_bloom, src_sbb,
+                              __ATOMIC_RELAXED);
+         }
          if (unlikely(__atomic_load_n(&src->has_minmax_sampler,
                                       __ATOMIC_ACQUIRE))) {
             hk_descriptor_set_mark_minmax(dst);
@@ -3242,6 +3274,9 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
    if (hash_changed) {
       push_set->has_alias_fd = false;
       push_set->has_sparse_residency_writable_buf = false;
+      push_set->has_sparse_writable_buf = false;
+      push_set->cs_storage_buf_bloom = 0;
+      push_set->cs_storage_buf_unsafe = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
       push_set->immutable_samplers_hash = layout->immutable_samplers_hash;
@@ -3296,6 +3331,9 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .has_alias_fd = push_set->has_alias_fd,
       .has_sparse_residency_writable_buf =
          push_set->has_sparse_residency_writable_buf,
+      .has_sparse_writable_buf = push_set->has_sparse_writable_buf,
+      .cs_storage_buf_bloom = push_set->cs_storage_buf_bloom,
+      .cs_storage_buf_unsafe = push_set->cs_storage_buf_unsafe,
       .has_minmax_sampler = push_set->has_minmax_sampler,
       .border_sampler_flags = push_set->border_sampler_flags,
    };
@@ -3383,6 +3421,9 @@ hk_push_descriptor_set_commit(struct hk_push_descriptor_set *push_set,
    push_set->has_alias_fd |= set->has_alias_fd;
    push_set->has_sparse_residency_writable_buf |=
       set->has_sparse_residency_writable_buf;
+   push_set->has_sparse_writable_buf |= set->has_sparse_writable_buf;
+   push_set->cs_storage_buf_bloom |= set->cs_storage_buf_bloom;
+   push_set->cs_storage_buf_unsafe |= set->cs_storage_buf_unsafe;
    push_set->has_minmax_sampler |= set->has_minmax_sampler;
    push_set->border_sampler_flags |= set->border_sampler_flags;
    /* set->*_img_alias_state was seeded from push_set->*_img_alias_state in

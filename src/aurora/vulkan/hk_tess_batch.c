@@ -239,7 +239,8 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                   vk_command_buffer_set_error(&cmd->vk,
                                               VK_ERROR_OUT_OF_HOST_MEMORY);
                assert(cs->current == cs->strong_flush_end);
-               if (hk_cmd_alias_scope(cmd)) {
+               if (hk_cmd_alias_scope(cmd) ||
+                   hk_cs_sparse_scoped_alias_needed(dev, cmd, cs)) {
                   if (cs->current != cs->memory_flush_end)
                      hk_cdm_cache_flush(dev, cs);
                } else {

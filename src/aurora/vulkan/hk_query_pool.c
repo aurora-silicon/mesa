@@ -264,7 +264,8 @@ hk_query_flush_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool need_mem = hk_cmd_alias_scope(cmd) ||
                          hk_cdm_visible_completion(dev) ||
                          agx_chip_indirect_geometry_flush(dev->dev.chip) ||
-                         cs->has_unflushed_sparse_xfer_dst;
+                         cs->has_unflushed_sparse_xfer_dst ||
+                         hk_cs_sparse_scoped_alias_needed(dev, cmd, cs);
    if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk))
@@ -358,7 +359,9 @@ hk_cmd_write_as_properties_batch(
        * across every GPU generation. Emit the single pre-batch visibility flush
        * lazily right before the first launch so OOM in metadata/vertex-table
        * setup stops before touching the control stream. */
-      const bool need_mem = hk_cmd_alias_scope(cmd);
+      const bool need_mem =
+         hk_cmd_alias_scope(cmd) ||
+         hk_cs_sparse_scoped_alias_needed(dev, cmd, cs);
       bool pre_flushed = false;
       const enum agx_barrier barrier =
          hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
@@ -1345,7 +1348,9 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    if (!set_available && !cs->query_reset_pending && cs->stats.cmds) {
       /* Earlier copies may still be reading this pool. Only consecutive
        * resets can omit this dependency. */
-      const bool need_mem = hk_cmd_alias_scope(cmd);
+      const bool need_mem =
+         hk_cmd_alias_scope(cmd) ||
+         hk_cs_sparse_scoped_alias_needed(dev, cmd, cs);
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
          hk_cdm_ensure_flush_space(cmd, cs);
          if (vk_command_buffer_has_error(&cmd->vk))
@@ -4384,7 +4389,9 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
       if (!cs)
          return;
-      const bool need_mem = hk_cmd_alias_scope(cmd);
+      const bool need_mem =
+         hk_cmd_alias_scope(cmd) ||
+         hk_cs_sparse_scoped_alias_needed(dev, cmd, cs);
       const bool skip_leading_flush =
          !redirectable && !sparse_dst && !need_mem &&
          agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
@@ -4441,7 +4448,9 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          return;
       const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                         AGX_CS_GENERATION_AGX2;
-      const bool need_mem = hk_cmd_alias_scope(cmd);
+      const bool need_mem =
+         hk_cmd_alias_scope(cmd) ||
+         hk_cs_sparse_scoped_alias_needed(dev, cmd, cs);
       const bool skip_leading_flush =
          !redirectable && !sparse_dst && !need_mem &&
          agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
@@ -4753,7 +4762,9 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
 
       const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                         AGX_CS_GENERATION_AGX2;
-      const bool need_mem = hk_cmd_alias_scope(cmd);
+      const bool need_mem =
+         hk_cmd_alias_scope(cmd) ||
+         hk_cs_sparse_scoped_alias_needed(dev, cmd, cs);
       hk_cdm_ensure_flush_space(cmd, cs);
       if (vk_command_buffer_has_error(&cmd->vk)) {
          cmd->sync.kind_override = 0;

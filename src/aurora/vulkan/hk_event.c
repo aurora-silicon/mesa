@@ -1049,7 +1049,8 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
          hk_cmd_alias_scope(cmd) || cs->has_unflushed_sparse_xfer_dst ||
          (dev->host_alias.dynamic && ro_shadow_buf_writes &&
           p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
-         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes) ||
+         hk_cs_sparse_scoped_alias_needed(dev, cmd, cs);
       if (!flush_mem) {
          hk_cdm_note_alias_site_flags(
             cmd, cs,

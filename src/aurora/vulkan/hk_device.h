@@ -283,6 +283,19 @@ struct hk_device {
     * barriers off device-wide alias_live while scoping FLUSH_MEMORY and
     * HK_ALIAS_SITE_OPT_IMG patches to optimal-image-writing streams. */
    uint32_t opt_img_alias_live;
+   /* Live count of tracked non-overflow sparse physical-page aliases
+    * (non-optimal sparse+sparse or tracked direct+sparse page overlaps).
+    * Keeps unrelated non-sparse compute/render passes off device-wide
+    * alias_live while scoping FLUSH_MEMORY to streams that may write sparse
+    * resources, aliased direct resources (sparse_direct_{buf,img}_bloom),
+    * BDA/UAB/descriptor-buffer/RT/AS, or unknown targets. Atomic. */
+   uint32_t sparse_scoped_alias_live;
+   /* Atomic 64-bit bloom masks of direct non-sparse VkBuffer / VkImage plane
+    * VAs (hk_sync_image_bloom()) that currently overlap at least one live
+    * bound sparse page. UINT64_MAX if any aliased direct binding has unknown
+    * resource kind or VA. */
+   uint64_t sparse_direct_buf_bloom;
+   uint64_t sparse_direct_img_bloom;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -1158,6 +1171,25 @@ hk_cdm_opt_img_alias_active(const struct hk_device *dev)
           p_atomic_read(&dev->opt_img_alias_live) != 0;
 }
 
+static inline bool
+hk_cdm_sparse_scoped_alias_active(const struct hk_device *dev)
+{
+   return hk_va_tagged_caches(dev->dev.chip) && dev->host_alias.dynamic &&
+          p_atomic_read(&dev->sparse_scoped_alias_live) != 0;
+}
+
+static inline uint64_t
+hk_cdm_sparse_direct_buf_bloom(const struct hk_device *dev)
+{
+   return __atomic_load_n(&dev->sparse_direct_buf_bloom, __ATOMIC_ACQUIRE);
+}
+
+static inline uint64_t
+hk_cdm_sparse_direct_img_bloom(const struct hk_device *dev)
+{
+   return __atomic_load_n(&dev->sparse_direct_img_bloom, __ATOMIC_ACQUIRE);
+}
+
 /* On AGX2 (M1/M2), CDM barrier records upgrade to the full word (0xfffff)
  * once a sparse resource has been used or while any resource with a second
  * GPU virtual address is live (capture-and-replay buffers, imported
@@ -1298,6 +1330,21 @@ void hk_device_ro_shadow_began(struct hk_device *dev);
 unsigned hk_device_patch_opt_img_alias_sites(struct hk_device *dev);
 void hk_device_opt_img_alias_began(struct hk_device *dev);
 
+/* Writes only the HK_ALIAS_SITE_SPARSE_SCOPED patch sites of live executable
+ * command buffers when dev->sparse_scoped_alias_live leaves 0. */
+unsigned hk_device_patch_sparse_scoped_sites(struct hk_device *dev);
+void hk_device_sparse_scoped_alias_began(struct hk_device *dev);
+
+/* Writes HK_ALIAS_SITE_DIRECT_BUF / HK_ALIAS_SITE_DIRECT_IMG patch sites of
+ * live executable command buffers whose direct-resource write bloom intersects
+ * newly aliased direct buffer/image bits. */
+unsigned hk_device_patch_sparse_direct_sites(struct hk_device *dev,
+                                             uint64_t buf_bloom,
+                                             uint64_t img_bloom);
+void hk_device_sparse_direct_alias_began(struct hk_device *dev,
+                                         uint64_t buf_bloom,
+                                         uint64_t img_bloom);
+
 static inline bool
 hk_device_ro_shadow_add(struct hk_device *dev)
 {
@@ -1356,6 +1403,21 @@ hk_device_opt_img_alias_put(struct hk_device *dev)
 {
    if (dev->host_alias.dynamic)
       p_atomic_dec(&dev->opt_img_alias_live);
+}
+
+static inline bool
+hk_device_sparse_scoped_alias_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->sparse_scoped_alias_live) == 1;
+}
+
+static inline void
+hk_device_sparse_scoped_alias_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->sparse_scoped_alias_live);
 }
 
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
@@ -1464,6 +1526,12 @@ void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
                                      struct vk_command_buffer *const *cmds,
                                      unsigned count);
 void hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
+                                         struct vk_command_buffer *const *cmds,
+                                         unsigned count);
+void hk_submit_patch_sparse_scoped_sites(struct hk_device *dev,
+                                         struct vk_command_buffer *const *cmds,
+                                         unsigned count);
+void hk_submit_patch_sparse_direct_sites(struct hk_device *dev,
                                          struct vk_command_buffer *const *cmds,
                                          unsigned count);
 

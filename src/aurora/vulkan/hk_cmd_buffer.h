@@ -4406,6 +4406,15 @@ struct hk_cs {
     * cannot mask an unflushed sparse optimal image write when
     * dev->opt_img_alias_live > 0. */
    bool pending_opt_img_alias_flush;
+   /* Sticky per-stream scoped sparse-alias write tracking, cleared ONLY by a
+    * memory-scoped CDM flush (or stream close). may_write_sparse_scoped covers
+    * sparse buffers, sparse/linear/unknown images, BDA/UAB/descriptor-buffer/
+    * RT/AS, and untracked meta writes; direct_{buf,img}_write_bloom accumulate
+    * hk_sync_image_bloom() bits of tracked non-sparse direct buffer/image
+    * writes for exact intersection against dev->sparse_direct_{buf,img}_bloom. */
+   bool may_write_sparse_scoped;
+   uint64_t direct_buf_write_bloom;
+   uint64_t direct_img_write_bloom;
    /* AGX3 CDM: true while every unflushed transfer write in this CDM stream
     * came from a tracked global-store pure-buffer transfer
     * (xfer_global_store_recording && img_bloom_known && img_bloom == 0 &&
@@ -5783,6 +5792,8 @@ struct hk_g17p_pending_indirect {
     * the G15 indirect-geometry flush in hk_flush_pending_indirect()) clears
     * cs->may_write_ro_shadow_buf, so restore it once the batch is emitted. */
    bool may_write_ro_shadow_buf;
+   bool may_write_sparse_scoped;
+   uint64_t direct_buf_write_bloom;
    /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
     * hk_flush_pending_indirect() gives that site its record. */
    uint32_t lazy_twin_site;
@@ -6298,6 +6309,17 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->may_write_ro_shadow_buf =
          a->current != a->memory_flush_end &&
          (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
+      a->may_write_sparse_scoped =
+         a->current != a->memory_flush_end &&
+         (a->may_write_sparse_scoped || b->may_write_sparse_scoped);
+      a->direct_buf_write_bloom =
+         a->current != a->memory_flush_end
+            ? (a->direct_buf_write_bloom | b->direct_buf_write_bloom)
+            : 0;
+      a->direct_img_write_bloom =
+         a->current != a->memory_flush_end
+            ? (a->direct_img_write_bloom | b->direct_img_write_bloom)
+            : 0;
       a->sparse_xfer_dst_end_flush =
          a->current == a->memory_flush_end && b->sparse_xfer_dst_end_flush;
       a->pending_indirect_geom_word = NULL;
@@ -6365,6 +6387,17 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->may_write_ro_shadow_buf =
          a->current != a->memory_flush_end &&
          (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
+      a->may_write_sparse_scoped =
+         a->current != a->memory_flush_end &&
+         (a->may_write_sparse_scoped || b->may_write_sparse_scoped);
+      a->direct_buf_write_bloom =
+         a->current != a->memory_flush_end
+            ? (a->direct_buf_write_bloom | b->direct_buf_write_bloom)
+            : 0;
+      a->direct_img_write_bloom =
+         a->current != a->memory_flush_end
+            ? (a->direct_img_write_bloom | b->direct_img_write_bloom)
+            : 0;
       a->sparse_xfer_dst_end_flush =
          a->current == a->memory_flush_end && b->sparse_xfer_dst_end_flush;
       a->pending_indirect_geom_word = NULL;
@@ -6945,6 +6978,8 @@ struct hk_copy_pending {
    uint8_t qcopy_dst_count;
    bool qcopy_dst_untracked;
    bool qcopy_dst_has_write;
+   uint64_t buf_bloom;
+   bool buf_bloom_known;
 };
 
 /* Frame anatomy profiler only: API pipeline barriers */
@@ -7093,6 +7128,7 @@ struct hk_tiled_upload_pending {
    bool src_valid;
    bool single_address_ok;
    bool crossed_barrier;
+   bool sparse_img_dst;
 };
 
 struct hk_as_build_va_interval {
@@ -8155,11 +8191,24 @@ struct hk_cmd_buffer {
    uint32_t alias_patched;
    uint32_t ro_shadow_patched;
    uint32_t opt_img_alias_patched;
+   uint32_t sparse_scoped_patched;
+   uint32_t direct_buf_alias_patched;
+   uint32_t direct_img_alias_patched;
    uint32_t alias_registered;
+   /* Union of direct non-sparse buffer/image write blooms across alias_sites
+    * tagged with HK_ALIAS_SITE_DIRECT_{BUF,IMG} in this command buffer. */
+   uint64_t alias_direct_buf_bloom;
+   uint64_t alias_direct_img_bloom;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_RO_SHADOW site. */
    bool has_ro_shadow_sites;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_OPT_IMG site. */
    bool has_opt_img_alias_sites;
+   /* True if alias_sites holds at least one HK_ALIAS_SITE_SPARSE_SCOPED site. */
+   bool has_sparse_scoped_sites;
+   /* True if alias_sites holds at least one HK_ALIAS_SITE_DIRECT_BUF site. */
+   bool has_direct_buf_alias_sites;
+   /* True if alias_sites holds at least one HK_ALIAS_SITE_DIRECT_IMG site. */
+   bool has_direct_img_alias_sites;
    /* True if this command buffer deferred a pure-SSBO visibility flush across
     * an optimal image dispatch or buffer-only barrier assuming
     * dev->live_linear_image_buffer_aliases == 0. */
@@ -8334,6 +8383,17 @@ enum hk_alias_site_flag {
     * dev->opt_img_alias_live > 0 without forcing memory scope onto pure-SSBO
     * or non-sparse image barriers. */
    HK_ALIAS_SITE_OPT_IMG = BITFIELD_BIT(1),
+   /* Boundary separating a CDM write possibly targeting a sparse resource,
+    * BDA/UAB/descriptor-buffer/RT/AS, or unknown target. Patched when
+    * dev->sparse_scoped_alias_live > 0 without touching unrelated non-sparse
+    * streams. */
+   HK_ALIAS_SITE_SPARSE_SCOPED = BITFIELD_BIT(2),
+   /* Boundary separating a tracked non-sparse direct buffer write; patched
+    * when cmd->alias_direct_buf_bloom intersects dev->sparse_direct_buf_bloom. */
+   HK_ALIAS_SITE_DIRECT_BUF = BITFIELD_BIT(3),
+   /* Boundary separating a tracked non-sparse direct image write; patched
+    * when cmd->alias_direct_img_bloom intersects dev->sparse_direct_img_bloom. */
+   HK_ALIAS_SITE_DIRECT_IMG = BITFIELD_BIT(4),
 };
 
 struct hk_alias_site {
@@ -8546,9 +8606,56 @@ hk_cs_has_opt_img_alias_writes(const struct hk_cmd_buffer *cmd,
            (cs == cmd->current_cs.cs &&
             cmd->state.cs.cdm_stream_has_images &&
             (cmd->state.cs.cdm_dirty_img_bloom == 0 ||
-             cmd->state.cs.cdm_dirty_img_bloom == UINT64_MAX)) ||
-           cs->has_unflushed_xfer_image_write ||
-           cs->has_unflushed_tiled_upload);
+             cmd->state.cs.cdm_dirty_img_bloom == UINT64_MAX)));
+}
+
+static inline uint64_t
+hk_cs_direct_img_write_bloom(const struct hk_cmd_buffer *cmd,
+                             const struct hk_cs *cs)
+{
+   if (!cs)
+      return 0;
+   uint64_t bloom = cs->direct_img_write_bloom;
+   if (cs == cmd->current_cs.cs && cmd->state.cs.cdm_stream_has_images) {
+      const uint64_t dirty = cmd->state.cs.cdm_dirty_img_bloom;
+      if (dirty && dirty != UINT64_MAX)
+         bloom |= dirty;
+   }
+   return bloom;
+}
+
+static inline bool
+hk_cs_sparse_scoped_alias_needed(const struct hk_device *dev,
+                                 const struct hk_cmd_buffer *cmd,
+                                 const struct hk_cs *cs)
+{
+   if (!cs || !hk_cdm_sparse_scoped_alias_active(dev))
+      return false;
+   if (cs->may_write_sparse_scoped)
+      return true;
+   if (cs->direct_buf_write_bloom &&
+       (cs->direct_buf_write_bloom & hk_cdm_sparse_direct_buf_bloom(dev)))
+      return true;
+   const uint64_t img_bloom = hk_cs_direct_img_write_bloom(cmd, cs);
+   if (img_bloom && (img_bloom & hk_cdm_sparse_direct_img_bloom(dev)))
+      return true;
+   return false;
+}
+
+static inline uint32_t
+hk_cs_sparse_alias_site_flags(const struct hk_cmd_buffer *cmd,
+                              const struct hk_cs *cs)
+{
+   if (!cs)
+      return 0;
+   uint32_t flags = 0;
+   if (cs->may_write_sparse_scoped)
+      flags |= HK_ALIAS_SITE_SPARSE_SCOPED;
+   if (cs->direct_buf_write_bloom)
+      flags |= HK_ALIAS_SITE_DIRECT_BUF;
+   if (hk_cs_direct_img_write_bloom(cmd, cs))
+      flags |= HK_ALIAS_SITE_DIRECT_IMG;
+   return flags;
 }
 
 /* Record PBE image writes on the open compute stream without promoting a
@@ -8559,9 +8666,15 @@ hk_cdm_note_image_write_bloom(struct hk_cmd_buffer *cmd,
                               struct hk_cs *cs,
                               bool writes_texel_buffers, uint64_t write_bloom)
 {
-   if (cs && (writes_texel_buffers || write_bloom == 0 ||
-              write_bloom == UINT64_MAX))
-      cs->pending_opt_img_alias_flush = true;
+   if (cs) {
+      if (writes_texel_buffers || write_bloom == 0 ||
+          write_bloom == UINT64_MAX) {
+         cs->pending_opt_img_alias_flush = true;
+         cs->may_write_sparse_scoped = true;
+      } else {
+         cs->direct_img_write_bloom |= write_bloom;
+      }
+   }
    if (cs != cmd->current_cs.cs)
       return;
    if (!cmd->state.cs.cdm_stream_has_images) {
@@ -8613,7 +8726,25 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (xfer_img_write) {
       cs->has_unflushed_xfer_image_write = true;
       cs->has_unflushed_xfer_buffer_only = false;
-      cs->pending_opt_img_alias_flush = true;
+      if (cmd->sync.xfer_dst.sparse_img_dst ||
+          !cmd->sync.xfer_dst.img_bloom_known ||
+          cmd->sync.xfer_dst.img_bloom == UINT64_MAX) {
+         cs->pending_opt_img_alias_flush = true;
+         cs->may_write_sparse_scoped = true;
+      } else {
+         cs->direct_img_write_bloom |= cmd->sync.xfer_dst.img_bloom;
+      }
+   } else {
+      if (cmd->sync.xfer_dst.sparse_buf_dst ||
+          cmd->sync.xfer_dst.sparse_unmapped_dst) {
+         cs->may_write_sparse_scoped = true;
+      } else if (cmd->sync.xfer_dst.buf_bloom_known) {
+         cs->direct_buf_write_bloom |= cmd->sync.xfer_dst.buf_bloom;
+      } else if (cmd->sync.xfer_dst.valid) {
+         cs->may_write_sparse_scoped = true;
+      }
+   }
+   if (xfer_img_write) {
    } else if (!cmd->state.xfer_global_store_recording ||
               cs->has_unflushed_xfer_image_write ||
               cs->has_unflushed_tiled_upload ||
@@ -14464,6 +14595,180 @@ hk_libagx_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
    }
 }
 
+/* Classify a compute launch's memory writes for scoped sparse aliasing:
+ * sets *may_write_sparse_out when the launch can write a sparse buffer/image,
+ * BDA/UAB/descriptor-buffer/RT/AS, or unknown target, and accumulates exact
+ * direct non-sparse writable buffer blooms into *direct_buf_bloom_out. */
+static inline void
+hk_compute_launch_classify_sparse_alias_writes(
+   const struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_api_shader *api, bool *may_write_sparse_out,
+   uint64_t *direct_buf_bloom_out)
+{
+   *may_write_sparse_out = false;
+   *direct_buf_bloom_out = 0;
+
+   if (!s || cmd->m5_rt_capture || cmd->state.as_build_recording) {
+      *may_write_sparse_out = true;
+      return;
+   }
+
+   if (s->info.stage != MESA_SHADER_COMPUTE) {
+      if (s->info.writes_external_memory || cmd->state.gfx.xfb_enabled)
+         *may_write_sparse_out = true;
+      return;
+   }
+
+   if (cmd->in_meta) {
+      if (cmd->sync.xfer_depth)
+         return;
+      if (s->info.writes_external_memory)
+         *may_write_sparse_out = true;
+      return;
+   }
+
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (s->b.info.uses_ray_traversal || desc->root.cs.trace_rays_addr) {
+      *may_write_sparse_out = true;
+      return;
+   }
+
+   if (!s->info.writes_external_memory || s->info.writes_optimal_images_only)
+      return;
+
+   if (!api || !api->cover_no_physical_writes || desc->buffer_active != 0 ||
+       desc->uab_sets_mask != 0) {
+      *may_write_sparse_out = true;
+      return;
+   }
+
+   uint64_t buf_bloom = 0;
+   u_foreach_bit(idx, desc->bound_sets_mask) {
+      const struct hk_descriptor_set *set = desc->sets[idx];
+      if (!set ||
+          __atomic_load_n(&set->has_sparse_writable_buf, __ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&set->cs_storage_buf_unsafe, __ATOMIC_ACQUIRE)) {
+         *may_write_sparse_out = true;
+         return;
+      }
+      buf_bloom |=
+         __atomic_load_n(&set->cs_storage_buf_bloom, __ATOMIC_RELAXED);
+   }
+   u_foreach_bit(idx, desc->push_active) {
+      const struct hk_push_descriptor_set *push_set = desc->push[idx];
+      if (!push_set || push_set->has_sparse_writable_buf ||
+          push_set->cs_storage_buf_unsafe) {
+         *may_write_sparse_out = true;
+         return;
+      }
+      buf_bloom |= push_set->cs_storage_buf_bloom;
+   }
+   *direct_buf_bloom_out = buf_bloom;
+}
+
+static inline void
+hk_compute_launch_note_sparse_alias_writes(const struct hk_cmd_buffer *cmd,
+                                           struct hk_cs *cs,
+                                           const struct hk_shader *s,
+                                           const struct hk_api_shader *api)
+{
+   bool may_sparse = false;
+   uint64_t buf_bloom = 0;
+   hk_compute_launch_classify_sparse_alias_writes(cmd, s, api, &may_sparse,
+                                                  &buf_bloom);
+   if (may_sparse)
+      cs->may_write_sparse_scoped = true;
+   if (buf_bloom)
+      cs->direct_buf_write_bloom |= buf_bloom;
+}
+
+/* Fail-closed classification of precompiled libagx helpers for scoped sparse
+ * aliasing. Pure driver-internal helpers (VDM/indirect/DGC/query-pool internal
+ * state) never write application memory; transfer helpers inside xfer_depth
+ * are tracked by hk_cs_note_xfer_write_flags(); all other helpers fail closed. */
+static inline bool
+hk_libagx_may_write_sparse_scoped(const struct hk_cmd_buffer *cmd,
+                                  enum libagx_program idx)
+{
+   if (cmd->state.as_build_recording)
+      return true;
+
+   switch (idx) {
+   case LIBAGX_AX03_DECODE_Y:
+   case LIBAGX_AX03_DECODE_UV:
+   case LIBAGX_AX12_DECODE_Y:
+   case LIBAGX_AX12_DECODE_UV:
+   case LIBAGX_DECOMPRESS_0:
+   case LIBAGX_DECOMPRESS_1:
+   case LIBAGX_DECOMPRESS_2:
+   case LIBAGX_RESET_COMPRESSION_METADATA_0:
+   case LIBAGX_RESET_COMPRESSION_METADATA_1:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_0:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_1:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_2:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_3:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_4:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_5:
+   case LIBAGX_M5_DECOMPRESS_RGBA16F_0:
+   case LIBAGX_M5_DECOMPRESS_RGBA16F_1:
+   case LIBAGX_AGX3_DECOMPRESS_0:
+   case LIBAGX_AGX3_DECOMPRESS_1:
+   case LIBAGX_AGX3_DECOMPRESS_2:
+   case LIBAGX_AGX3_DECOMPRESS_3:
+   case LIBAGX_AGX3_DECOMPRESS_4:
+   case LIBAGX_AGX3_DECOMPRESS_5:
+   case LIBAGX_FAST_CLEAR_0:
+   case LIBAGX_FAST_CLEAR_1:
+   case LIBAGX_FAST_CLEAR_2:
+   case LIBAGX_FAST_CLEAR_3:
+   case LIBAGX_FAST_CLEAR_4:
+   case LIBAGX_FAST_CLEAR_5:
+   case LIBAGX_FAST_CLEAR_6:
+   case LIBAGX_FAST_CLEAR_7:
+   case LIBAGX_FAST_CLEAR_8:
+   case LIBAGX_FAST_CLEAR_9:
+   case LIBAGX_FAST_CLEAR_10:
+   case LIBAGX_FAST_CLEAR_11:
+   case LIBAGX_FAST_CLEAR_12:
+   case LIBAGX_FAST_CLEAR_13:
+   case LIBAGX_FAST_CLEAR_14:
+   case LIBAGX_COPY_IMAGE_0:
+   case LIBAGX_COPY_IMAGE_1:
+   case LIBAGX_COPY_IMAGE_2:
+   case LIBAGX_COPY_IMAGE_3:
+   case LIBAGX_COPY_IMAGE_4:
+   case LIBAGX_COPY_IMAGE_5:
+   case LIBAGX_COPY_SOLID_TILES:
+   case LIBAGX_MIPMAP_UNORM8X4:
+   case LIBAGX_MIPMAP_UNORM8X4_2LEVEL:
+   case LIBAGX_MIPMAP_UNORM8X4_ODD:
+   case LIBAGX_RESOLVE_UNORM8X4:
+      return cmd->sync.xfer_depth == 0;
+   case LIBAGX_FILL:
+   case LIBAGX_FILL_UINT4:
+   case LIBAGX_COPY_UINT4:
+   case LIBAGX_COPY_UINT:
+   case LIBAGX_COPY_UCHAR:
+      return cmd->sync.xfer_depth == 0;
+   case LIBAGX_COPY_QUERY_0:
+   case LIBAGX_COPY_QUERY_1:
+   case LIBAGX_COPY_QUERY_2:
+   case LIBAGX_COPY_QUERY_3:
+   case LIBAGX_COPY_QUERY_4:
+   case LIBAGX_COPY_QUERY_G17P_0:
+   case LIBAGX_COPY_QUERY_G17P_1:
+   case LIBAGX_COPY_QUERY_G17P_2:
+   case LIBAGX_COPY_QUERY_G17P_3:
+   case LIBAGX_COPY_QUERY_G17P_4:
+   case LIBAGX_WRITE_U32:
+   case LIBAGX_WRITE_U32S:
+   case LIBAGX_WRITE_U32S_ORDERED:
+      return true;
+   default:
+      return hk_libagx_may_write_ro_shadow_buf(cmd, idx);
+   }
+}
+
 /* Whether a dispatch is known at record time to launch nothing. */
 static inline bool
 hk_grid_is_empty_direct(struct agx_grid grid)
@@ -14543,6 +14848,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
    if (hk_compute_launch_may_write_ro_shadow_buf(cmd, s, cmd->state.cs.shader))
       cs->may_write_ro_shadow_buf = true;
+   hk_compute_launch_note_sparse_alias_writes(cmd, cs, s, cmd->state.cs.shader);
    if (uses_images && cs == cmd->current_cs.cs &&
        cs->current != cs->strong_flush_end)
       hk_cdm_note_image_write(cmd, cs, true);

@@ -154,12 +154,27 @@ run_case(enum wait_kind kind)
    CHECK(r);
 
    unsigned patched = ~0u;
+   unsigned scoped_patched = ~0u;
+   unsigned direct_patched = ~0u;
    char line[256];
    rewind(log);
    while (fgets(line, sizeof(line), log)) {
-      if (sscanf(line, "M5_HOST_ALIAS began cause=sparse patched=%u",
-                 &patched) == 1)
+      unsigned n = 0;
+      if (sscanf(line, "M5_HOST_ALIAS began cause=sparse patched=%u", &n) == 1) {
+         patched = n;
          break;
+      }
+      if (sscanf(line, "M5_HOST_ALIAS sparse-scoped-began patched=%u", &n) == 1)
+         scoped_patched = n;
+      if (sscanf(line,
+                 "M5_HOST_ALIAS sparse-direct-began buf=0x%*llx img=0x%*llx patched=%u",
+                 &n) == 1)
+         direct_patched = n;
+   }
+   if (patched == ~0u && (scoped_patched != ~0u || direct_patched != ~0u)) {
+      const unsigned s = scoped_patched != ~0u ? scoped_patched : 0;
+      const unsigned d = direct_patched != ~0u ? direct_patched : 0;
+      patched = s > d ? s : d;
    }
    fclose(log);
 

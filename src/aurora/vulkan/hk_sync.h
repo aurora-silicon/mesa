@@ -651,10 +651,14 @@ struct hk_sync_xfer_write {
 struct hk_sync_xfer_dst {
    uint64_t lo, hi;
    uint64_t img_bloom;
+   uint64_t buf_bloom;
    bool valid;
    bool device_address;
    bool img_bloom_known;
+   bool buf_bloom_known;
    bool sparse_unmapped_dst;
+   bool sparse_img_dst;
+   bool sparse_buf_dst;
 };
 
 #define HK_SYNC_RECENT_VDM_ATT 64

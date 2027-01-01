@@ -5375,7 +5375,9 @@ hk_gen1_as_chain_barrier(struct hk_cmd_buffer *cmd)
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    return agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
-                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+                !hk_cmd_alias_scope(cmd) &&
+                !hk_cdm_sparse_scoped_alias_active(dev) &&
+                !HK_PERF(dev, FULLCDMBARRIER)
              ? AGX_BARRIER_NONE
              : AGX_BARRIER_ALL;
 }

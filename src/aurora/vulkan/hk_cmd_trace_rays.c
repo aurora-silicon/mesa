@@ -338,7 +338,9 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       0x40u + (size_t)(cs_pre->rt_batch_count + 1u) * AGX3_CDM_STREAM_LINK_SIZE;
    const bool coalesce =
       (m5_can_coalesce ||
-       (!m5 && !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER))) &&
+       (!m5 && !hk_cmd_alias_scope(cmd) &&
+        !hk_cdm_sparse_scoped_alias_active(dev) &&
+        !HK_PERF(dev, FULLCDMBARRIER))) &&
       cs_pre == cmd->current_cs.cs &&
       cs_pre->rt_batch_count > 0 &&
       cs_pre->rt_batch_count < ARRAY_SIZE(cs_pre->rt_batch_slots) &&
@@ -404,7 +406,9 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    hk_ensure_cs_has_space(cmd, cs,
                           0x40u + batch_n * AGX3_CDM_STREAM_LINK_SIZE);
    const bool flush_mem =
-      hk_cmd_alias_scope(cmd) || (coalescing && cs->rt_batch_memory_scope);
+      hk_cmd_alias_scope(cmd) ||
+      hk_cs_sparse_scoped_alias_needed(dev, cmd, cs) ||
+      (coalescing && cs->rt_batch_memory_scope);
    if (m5)
       hk_cdm_visibility_flush(dev, cs, flush_mem);
    const bool flush_had_memory_scope =
@@ -481,7 +485,8 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
                 : NULL;
    if (link_tail && links_start != cs->alias_pin && cs == cmd->current_cs.cs &&
        !HK_PERF(dev, FULLCDMBARRIER) &&
-       (m5 || !hk_cmd_alias_scope(cmd))) {
+       (m5 || (!hk_cmd_alias_scope(cmd) &&
+               !hk_cdm_sparse_scoped_alias_active(dev)))) {
       cs->rt_batch_end = cs->current;
       cs->rt_batch_links_start = links_start;
       cs->rt_batch_tail = link_tail;
@@ -504,6 +509,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * before the returning Stream Link runs the raygen kernel; restore it so
     * later indirect-dispatch prep, events, and stream tails flush it. */
    cs->may_write_ro_shadow_buf = true;
+   cs->may_write_sparse_scoped = true;
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
@@ -517,7 +523,8 @@ hk_trace_rays_setup_barrier(struct hk_cmd_buffer *cmd, bool indirect_consumer)
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const enum agx_chip chip = dev->dev.chip;
 
-   if (hk_cmd_alias_scope(cmd) || HK_PERF(dev, FULLCDMBARRIER))
+   if (hk_cmd_alias_scope(cmd) || hk_cdm_sparse_scoped_alias_active(dev) ||
+       HK_PERF(dev, FULLCDMBARRIER))
       return AGX_BARRIER_ALL;
 
    if (indirect_consumer) {
