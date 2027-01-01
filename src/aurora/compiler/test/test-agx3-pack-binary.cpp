@@ -613,9 +613,10 @@ TEST_F(AGX3PackBinary, MeshUnconsumedSelectorStillRefusesExport)
    EXPECT_TRUE(pack(b, false).empty());
 }
 
-/* Five coherent loads fill slots 1..5. Retire the live subset reused by
- * allocate_uvb before it issues, then wait on the full allocation mask even
- * when no loads were pending. G18G uses the AGX3C packer before transcoding. */
+/* Six coherent loads fill slots 1..6 on G17S (five on G17P). Retire the live
+ * subset reused by allocate_uvb before it issues, then wait on the full
+ * allocation mask even when no loads were pending. G18G uses the AGX3C packer
+ * before transcoding. */
 TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsForExportSlots)
 {
    const struct {
@@ -624,8 +625,8 @@ TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsForExportSlots)
       uint16_t mask;
    } cases[] = {
       {AGX_CHIP_G17P, 5, 0x19},
-      {AGX_CHIP_G17S, 5, 0x1f},
-      {AGX_CHIP_G17S, 0, 0x1f},
+      {AGX_CHIP_G17S, 6, 0x3f},
+      {AGX_CHIP_G17S, 0, 0x3f},
       {AGX_CHIP_G18G, 0, 0x01},
    };
 
