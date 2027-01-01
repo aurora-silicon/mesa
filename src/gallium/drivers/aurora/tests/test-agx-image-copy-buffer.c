@@ -1530,6 +1530,106 @@ check_copy_buffer_va_bounds_and_image_copy_va(void)
    close(fd);
 }
 
+/* A game that changes a small sRGB texture fills an UNORM staging texture for
+ * each level and copies it. No such copy may wait for the GPU, not even for the
+ * copy of the level before it. */
+static void
+check_srgb_copies_stay_on_gpu(void)
+{
+   int fd = -1;
+   struct pipe_screen *screen = NULL;
+   driOptionCache info, cache;
+   struct pipe_context *pctx = open_shim_ctx(&fd, &screen, &info, &cache);
+   struct agx_context *ctx = agx_context(pctx);
+
+   /* M5 copies all textures through maps */
+   if (!agx_chip_g17_m5(agx_device(screen)->chip)) {
+      static uint32_t texels[65 * 65];
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_SRGB,
+         .width0 = 65,
+         .height0 = 65,
+         .depth0 = 1,
+         .array_size = 1,
+         .last_level = 6,
+         .bind = PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *tex = screen->resource_create(screen, &templ);
+      CHECK(tex != NULL);
+
+      for (unsigned l = 0; l <= templ.last_level; ++l) {
+         struct pipe_box box = {.width = u_minify(65, l),
+                                .height = u_minify(65, l),
+                                .depth = 1};
+         pctx->texture_subdata(pctx, tex, l, PIPE_MAP_WRITE, &box, texels,
+                               box.width * 4, 0);
+      }
+      pctx->flush(pctx, NULL, 0);
+
+      const uint64_t submitted =
+         p_atomic_read(&agx_screen(screen)->flush_cur_seqid);
+      unsigned renders = 0, converted = 0;
+
+      for (unsigned l = 0; l <= templ.last_level; ++l) {
+         struct pipe_resource staging_templ = templ;
+         staging_templ.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+         staging_templ.usage = PIPE_USAGE_STAGING;
+         staging_templ.width0 = u_minify(65, l);
+         staging_templ.height0 = u_minify(65, l);
+         staging_templ.last_level = 0;
+         staging_templ.bind |= PIPE_BIND_RENDER_TARGET;
+         struct pipe_resource *staging =
+            screen->resource_create(screen, &staging_templ);
+         CHECK(staging != NULL);
+
+         struct pipe_box box = {.width = staging->width0,
+                                .height = staging->height0,
+                                .depth = 1};
+         pctx->texture_subdata(pctx, staging, 0, PIPE_MAP_WRITE, &box, texels,
+                               box.width * 4, 0);
+         if (l == 0) {
+            /* As the Direct3D 11 frontend copies the first level */
+            struct pipe_blit_info blit = {
+               .src = {.resource = staging, .format = staging->format,
+                       .box = box},
+               .dst = {.resource = tex, .format = staging->format, .box = box},
+               .mask = PIPE_MASK_RGBA,
+               .filter = PIPE_TEX_FILTER_NEAREST,
+            };
+            pctx->blit(pctx, &blit);
+         } else {
+            pctx->resource_copy_region(pctx, tex, l, 0, 0, 0, staging, 0, &box);
+         }
+         if (p_atomic_read(&agx_screen(screen)->flush_cur_seqid) != submitted) {
+            fprintf(stderr, "the copy to level %u waited for the GPU\n", l);
+            exit(1);
+         }
+
+         struct agx_batch *writer =
+            agx_writer_get(ctx, agx_resource(tex)->bo->handle);
+         CHECK(writer != NULL);
+         if (!agx_batch_is_compute(writer)) {
+            CHECK(writer->key.cbufs[0].texture == tex);
+            CHECK(writer->key.cbufs[0].level == l);
+            converted += util_format_is_srgb(writer->key.cbufs[0].format);
+            renders++;
+         }
+         pipe_resource_reference(&staging, NULL);
+      }
+      /* The bits are copied, nothing converts them on the way. */
+      CHECK(!converted);
+      printf("sRGB copies: %u levels, %u rendered, none waited\n",
+             templ.last_level + 1, renders);
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&tex, NULL);
+   }
+
+   pctx->destroy(pctx);
+   screen->destroy(screen);
+   close(fd);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1582,6 +1682,11 @@ main(int argc, char **argv)
       return 0;
    }
 
+   if (argc > 1 && !strcmp(argv[1], "--check-srgb-copies")) {
+      check_srgb_copies_stay_on_gpu();
+      return 0;
+   }
+
    check_block_buf2img_formats();
    check_alignment_and_tiled_plan();
    check_tiled_plan_bounds();
@@ -1601,5 +1706,6 @@ main(int argc, char **argv)
    check_image_copy_stride_wrap();
    check_compute_blit_format_and_null_guards();
    check_copy_buffer_va_bounds_and_image_copy_va();
+   check_srgb_copies_stay_on_gpu();
    return 0;
 }

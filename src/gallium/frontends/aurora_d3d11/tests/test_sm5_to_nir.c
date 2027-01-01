@@ -694,6 +694,104 @@ test_domain_tri(void)
    ralloc_free(ds);
 }
 
+/* The arithmetic that a value depends on, and how much of it is exact */
+static void
+count_arithmetic(nir_def *def, struct set *seen, unsigned *all, unsigned *exact);
+
+static bool
+count_source(nir_src *src, void *data)
+{
+   void **d = data;
+   count_arithmetic(src->ssa, d[0], d[1], d[2]);
+   return true;
+}
+
+static void
+count_arithmetic(nir_def *def, struct set *seen, unsigned *all, unsigned *exact)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (_mesa_set_search(seen, instr))
+      return;
+   _mesa_set_add(seen, instr);
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_fmul || alu->op == nir_op_fadd ||
+          alu->op == nir_op_ffma || alu->op == nir_op_ffma_weak) {
+         ++*all;
+         *exact += (alu->fp_math_ctrl & nir_fp_exact) == nir_fp_exact;
+      }
+   }
+   void *data[] = {seen, all, exact};
+   nir_foreach_src(instr, count_source, data);
+}
+
+/* A mesh that is drawn again with another shader must get the same depth, for
+ * a test against equal depth. So the compiler may not rearrange what a position
+ * is computed from, as it does by what else needs the parts. Here o1 needs one.
+ * It stays free to rearrange o2, which position has nothing to do with. */
+static void
+test_position_is_invariant(void)
+{
+   uint32_t code[] = {
+      0x00010040u, 0,
+      TOK_OP(SM5_OP_DCL_CONSTANT_BUFFER, 4, 0), TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 4,
+      TOK_OP(SM5_OP_DCL_INPUT, 3, 0), TOK_MASK(SM5_OPERAND_INPUT, 0xf, 1), 0,
+      TOK_OP(SM5_OP_DCL_OUTPUT_SIV, 4, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+         SM5_NAME_POSITION,
+      TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 1,
+      TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 2,
+      TOK_OP(SM5_OP_DCL_TEMPS, 2, 0), 1,
+      /* r0 = v0.y * c1; r0 = c0 * v0.x + r0; o1 = r0; o0 = r0 + c3 */
+      TOK_OP(SM5_OP_MUL, 8, 0), TOK_MASK(SM5_OPERAND_TEMP, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_INPUT, SWZ(1, 1, 1, 1), 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 1,
+      TOK_OP(SM5_OP_MAD, 10, 0), TOK_MASK(SM5_OPERAND_TEMP, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 0,
+         TOK_SWZ(SM5_OPERAND_INPUT, XXXX, 1), 0,
+         TOK_SWZ(SM5_OPERAND_TEMP, XYZW, 1), 0,
+      TOK_OP(SM5_OP_MOV, 5, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 1,
+         TOK_SWZ(SM5_OPERAND_TEMP, XYZW, 1), 0,
+      TOK_OP(SM5_OP_ADD, 8, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_TEMP, XYZW, 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 3,
+      TOK_OP(SM5_OP_ADD, 8, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 2,
+         TOK_SWZ(SM5_OPERAND_INPUT, XYZW, 1), 0,
+         TOK_SWZ(SM5_OPERAND_CONSTANT_BUFFER, XYZW, 2), 0, 2,
+      TOK_OP(SM5_OP_RET, 1, 0),
+   };
+   code[1] = ARRAY_SIZE(code);
+   nir_shader *vs = aurora_sm5_to_nir(code, code[1], NULL, 0, NULL, 0,
+                                      &agx_nir_options, NULL);
+   CHECK(vs != NULL);
+   nir_validate_shader(vs, "position");
+
+   unsigned all[2] = {0}, exact[2] = {0};
+   nir_foreach_block(block, nir_shader_get_entrypoint(vs)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_store_deref)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         const int slot = nir_intrinsic_get_var(store, 0)->data.location;
+         if (slot != VARYING_SLOT_POS && slot != VARYING_SLOT_VAR2)
+            continue;
+         const unsigned i = slot == VARYING_SLOT_VAR2;
+         struct set *seen = _mesa_pointer_set_create(NULL);
+         count_arithmetic(store->src[1].ssa, seen, &all[i], &exact[i]);
+         _mesa_set_destroy(seen, NULL);
+      }
+   }
+   if (!all[0] || exact[0] != all[0] || !all[1] || exact[1]) {
+      fprintf(stderr, "FAIL: %u of %u operations for the position are exact, "
+                      "%u of %u for another output\n",
+              exact[0], all[0], exact[1], all[1]);
+      exit(1);
+   }
+   ralloc_free(vs);
+   printf("PASS: positions are invariant\n");
+}
+
 static void
 test_geometry_emit_cut(void)
 {
@@ -927,12 +1025,304 @@ test_ps_register_shared_with_system_value(void)
    printf("PASS: pixel shader registers shared with system values\n");
 }
 
+static void
+fold_constants(nir_shader *nir)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+}
+
+/* The other end of the test above: a vertex or geometry shader writes o1 = (11, 12), declared as
+ * fxc does. A system value has to be in its own slot, for the rasterizer and the
+ * pixel shader, and a register with anything else in it has to stay whole, for
+ * the next stage and for stream output, which know it by its number. */
+static void
+test_output_register_shared_with_system_value(void)
+{
+   enum { NONE = -1, UNDECLARED = -2 };
+   static const struct {
+      const char *name;
+      bool gs;
+      uint32_t sysval[2];
+      int slot[2];  /* of the system value */
+      bool varying; /* the register is an ordinary output as well */
+   } cases[] = {
+      {"vs varying, layer", false, {0, SM5_NAME_RENDER_TARGET_ARRAY_INDEX},
+       {NONE, VARYING_SLOT_LAYER}, true},
+      {"gs varying, viewport", true, {0, SM5_NAME_VIEWPORT_ARRAY_INDEX},
+       {NONE, VARYING_SLOT_VIEWPORT}, true},
+      {"gs layer, viewport", true,
+       {SM5_NAME_RENDER_TARGET_ARRAY_INDEX, SM5_NAME_VIEWPORT_ARRAY_INDEX},
+       {VARYING_SLOT_LAYER, VARYING_SLOT_VIEWPORT}, true},
+      {"gs varying, primitive", true, {0, SM5_NAME_PRIMITIVE_ID},
+       {NONE, VARYING_SLOT_PRIMITIVE_ID}, true},
+      {"gs layer", true, {SM5_NAME_RENDER_TARGET_ARRAY_INDEX, 0},
+       {VARYING_SLOT_LAYER, UNDECLARED}, false},
+      {"gs primitive", true, {SM5_NAME_PRIMITIVE_ID, 0},
+       {VARYING_SLOT_PRIMITIVE_ID, UNDECLARED}, false},
+      {"vs varyings", false, {0, 0}, {NONE, NONE}, true},
+   };
+   bool failed = false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const bool gs = cases[i].gs;
+      const unsigned comps = cases[i].slot[1] == UNDECLARED ? 1 : 2;
+      uint32_t code[64] = {
+         ((uint32_t)(gs ? SM5_PROG_GS : SM5_PROG_VS) << 16) | 0x50u, 0};
+      unsigned n = 2;
+      struct aurora_sm5_sig_elem sig[2] = {{0}};
+      if (gs) {
+         const uint32_t head[] = {
+            TOK_OP(SM5_OP_DCL_GS_INPUT_PRIMITIVE, 1, 1u << 11),
+            TOK_OP(SM5_OP_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY, 1, 1u << 11),
+            TOK_OP(SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT, 2, 0), 1,
+         };
+         memcpy(&code[n], head, sizeof(head));
+         n += ARRAY_SIZE(head);
+      }
+      for (unsigned k = 0; k < comps; ++k) {
+         const uint32_t sv = cases[i].sysval[k];
+         code[n++] = TOK_OP(!sv                          ? SM5_OP_DCL_OUTPUT
+                            : sv == SM5_NAME_PRIMITIVE_ID ? SM5_OP_DCL_OUTPUT_SGV
+                                                          : SM5_OP_DCL_OUTPUT_SIV,
+                            sv ? 4 : 3, 0);
+         code[n++] = TOK_MASK(SM5_OPERAND_OUTPUT, 1u << k, 1);
+         code[n++] = 1;
+         if (sv)
+            code[n++] = sv;
+         sig[k].reg = 1;
+         sig[k].mask = 1u << k;
+         sig[k].sysval = sv;
+      }
+      const uint32_t body[] = {
+         TOK_OP(SM5_OP_MOV, 8, 0),
+            TOK_MASK(SM5_OPERAND_OUTPUT, BITFIELD_MASK(comps), 1), 1,
+            TOK_IMM(4), 11, 12, 0, 0,
+         TOK_OP(gs ? SM5_OP_EMIT : SM5_OP_NOP, 1, 0),
+         TOK_OP(SM5_OP_RET, 1, 0),
+      };
+      memcpy(&code[n], body, sizeof(body));
+      n += ARRAY_SIZE(body);
+      code[1] = n;
+
+      struct aurora_sm5_info info = {0};
+      nir_shader *nir = aurora_sm5_to_nir(code, n, NULL, 0, sig, comps,
+                                          &agx_nir_options, &info);
+      CHECK(nir != NULL);
+      nir_validate_shader(nir, cases[i].name);
+      fold_constants(nir);
+
+      uint32_t slot[2] = {0}, varying[2] = {0};
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_store_deref)
+               continue;
+            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+            const nir_variable *var = nir_intrinsic_get_var(store, 0);
+            for (unsigned k = 0; k < comps; ++k) {
+               const bool own = var->data.location == cases[i].slot[k];
+               if (!own && var->data.location != VARYING_SLOT_VAR1)
+                  continue;
+               const unsigned c = own ? 0 : k;
+               if (c >= store->src[1].ssa->num_components)
+                  continue;
+               nir_scalar v = nir_scalar_resolved(store->src[1].ssa, c);
+               CHECK(nir_scalar_is_const(v));
+               *(own ? &slot[k] : &varying[k]) = nir_scalar_as_uint(v);
+            }
+         }
+      }
+      for (unsigned k = 0; k < comps; ++k) {
+         const uint32_t want_slot = cases[i].slot[k] >= 0 ? 11 + k : 0;
+         const uint32_t want_varying = cases[i].varying ? 11 + k : 0;
+         if (slot[k] != want_slot || varying[k] != want_varying) {
+            fprintf(stderr, "FAIL: %s: o1.%c is %u in its slot and %u in the "
+                            "register, not %u and %u\n",
+                    cases[i].name, "xy"[k], slot[k], varying[k], want_slot,
+                    want_varying);
+            failed = true;
+         }
+      }
+
+      /* Stream output finds the variable of register 1 by this. */
+      unsigned named = 0;
+      nir_foreach_shader_out_variable(var, nir)
+         named += var->data.driver_location == 1;
+      CHECK(named == 1);
+      ralloc_free(nir);
+   }
+   if (failed)
+      exit(1);
+   printf("PASS: output registers shared with system values\n");
+}
+
+/* Translate a shader of any stage before the rasterizer that passes register 1,
+ * two components wide or one, from its input to its output. */
+static nir_shader *
+pass_register_1(mesa_shader_stage stage, const struct aurora_sm5_sig_elem *sig,
+                unsigned comps)
+{
+   const uint32_t mask = BITFIELD_MASK(comps);
+   uint32_t code[96];
+   unsigned n = 0;
+#define EMIT(...)                                                            \
+   do {                                                                      \
+      const uint32_t tokens[] = {__VA_ARGS__};                               \
+      memcpy(&code[n], tokens, sizeof(tokens));                              \
+      n += ARRAY_SIZE(tokens);                                               \
+   } while (0)
+
+   switch (stage) {
+   case MESA_SHADER_VERTEX:
+      EMIT(((uint32_t)SM5_PROG_VS << 16) | 0x50u, 0,
+           TOK_OP(SM5_OP_DCL_INPUT, 3, 0), TOK_MASK(SM5_OPERAND_INPUT, mask, 1), 1);
+      break;
+   case MESA_SHADER_TESS_CTRL:
+      /* Without a control point phase, it passes everything on. */
+      EMIT(((uint32_t)SM5_PROG_HS << 16) | 0x50u, 0,
+           TOK_OP(SM5_OP_HS_DECLS, 1, 0),
+           TOK_OP(SM5_OP_DCL_INPUT_CONTROL_POINT_COUNT, 1, (3u << 11)),
+           TOK_OP(SM5_OP_DCL_OUTPUT_CONTROL_POINT_COUNT, 1, (3u << 11)),
+           TOK_OP(SM5_OP_DCL_TESS_DOMAIN, 1, ((uint32_t)SM5_TESS_DOMAIN_TRI << 11)),
+           TOK_OP(SM5_OP_HS_FORK_PHASE, 1, 0),
+           TOK_OP(SM5_OP_DCL_OUTPUT_SIV, 4, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0x1, 1), 0,
+              SM5_NAME_FINAL_TRI_INSIDE_TESSFACTOR,
+           TOK_OP(SM5_OP_MOV, 5, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0x1, 1), 0, TOK_IMM(1), F_ONE,
+           TOK_OP(SM5_OP_RET, 1, 0));
+      break;
+   case MESA_SHADER_TESS_EVAL:
+      EMIT(((uint32_t)SM5_PROG_DS << 16) | 0x50u, 0,
+           TOK_OP(SM5_OP_DCL_INPUT_CONTROL_POINT_COUNT, 1, (3u << 11)),
+           TOK_OP(SM5_OP_DCL_TESS_DOMAIN, 1, ((uint32_t)SM5_TESS_DOMAIN_TRI << 11)),
+           TOK_OP(SM5_OP_DCL_INPUT, 4, 0), TOK_MASK(SM5_OPERAND_INPUT_CONTROL_POINT, mask, 2), 3, 1);
+      break;
+   default:
+      EMIT(((uint32_t)SM5_PROG_GS << 16) | 0x50u, 0,
+           TOK_OP(SM5_OP_DCL_GS_INPUT_PRIMITIVE, 1, 1u << 11),
+           TOK_OP(SM5_OP_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY, 1, 1u << 11),
+           TOK_OP(SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT, 2, 0), 1,
+           TOK_OP(SM5_OP_DCL_INPUT, 4, 0), TOK_MASK(SM5_OPERAND_INPUT, mask, 2), 1, 1);
+      break;
+   }
+
+   if (stage != MESA_SHADER_TESS_CTRL) {
+      for (unsigned k = 0; k < comps; ++k) {
+         if (sig[k].sysval)
+            EMIT(TOK_OP(SM5_OP_DCL_OUTPUT_SIV, 4, 0),
+                 TOK_MASK(SM5_OPERAND_OUTPUT, 1u << k, 1), 1, sig[k].sysval);
+         else
+            EMIT(TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0),
+                 TOK_MASK(SM5_OPERAND_OUTPUT, 1u << k, 1), 1);
+      }
+      if (stage == MESA_SHADER_VERTEX)
+         EMIT(TOK_OP(SM5_OP_MOV, 5, 0), TOK_MASK(SM5_OPERAND_OUTPUT, mask, 1), 1,
+              TOK_SWZ(SM5_OPERAND_INPUT, XYZW, 1), 1);
+      else
+         EMIT(TOK_OP(SM5_OP_MOV, 6, 0), TOK_MASK(SM5_OPERAND_OUTPUT, mask, 1), 1,
+              TOK_SWZ(stage == MESA_SHADER_GEOMETRY
+                         ? SM5_OPERAND_INPUT : SM5_OPERAND_INPUT_CONTROL_POINT,
+                      XYZW, 2), 0, 1);
+      if (stage == MESA_SHADER_GEOMETRY)
+         EMIT(TOK_OP(SM5_OP_EMIT, 1, 0));
+      EMIT(TOK_OP(SM5_OP_RET, 1, 0));
+   }
+#undef EMIT
+   code[1] = n;
+
+   /* The runtime names system values in the inputs of these stages too, but
+    * not in those of a vertex shader. */
+   const bool vs = stage == MESA_SHADER_VERTEX;
+   nir_shader *nir =
+      aurora_sm5_to_nir_ex(code, n, vs ? NULL : sig, vs ? 0 : comps, sig, comps,
+                           NULL, 0, &agx_nir_options, NULL);
+   CHECK(nir != NULL);
+   nir_validate_shader(nir, "register 1");
+   return nir;
+}
+
+static const nir_variable *
+register_1(nir_shader *nir, nir_variable_mode mode)
+{
+   nir_foreach_variable_with_modes(var, nir, mode) {
+      if (var->data.driver_location == 1)
+         return var;
+   }
+   CHECK(!"register 1");
+   return NULL;
+}
+
+/* What one stage writes into a register, the next one has to find there, also
+ * where a layer or viewport index is beside it. */
+static void
+test_register_between_stages(void)
+{
+   static const struct {
+      const char *name;
+      uint32_t sysval[2];
+      unsigned comps;
+   } cases[] = {
+      {"varying, layer", {0, SM5_NAME_RENDER_TARGET_ARRAY_INDEX}, 2},
+      {"layer, viewport",
+       {SM5_NAME_RENDER_TARGET_ARRAY_INDEX, SM5_NAME_VIEWPORT_ARRAY_INDEX}, 2},
+      {"layer", {SM5_NAME_RENDER_TARGET_ARRAY_INDEX, 0}, 1},
+      {"varyings", {0, 0}, 2},
+   };
+   static const mesa_shader_stage links[][2] = {
+      {MESA_SHADER_VERTEX, MESA_SHADER_GEOMETRY},
+      {MESA_SHADER_VERTEX, MESA_SHADER_TESS_CTRL},
+      {MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL},
+      {MESA_SHADER_TESS_EVAL, MESA_SHADER_GEOMETRY},
+   };
+   bool failed = false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const struct aurora_sm5_sig_elem sig[2] = {
+         {.reg = 1, .mask = 0x1, .sysval = cases[i].sysval[0]},
+         {.reg = 1, .mask = 0x2, .sysval = cases[i].sysval[1]},
+      };
+      for (unsigned l = 0; l < ARRAY_SIZE(links); ++l) {
+         nir_shader *from = pass_register_1(links[l][0], sig, cases[i].comps);
+         nir_shader *to = pass_register_1(links[l][1], sig, cases[i].comps);
+         const nir_variable *out = register_1(from, nir_var_shader_out);
+         const nir_variable *in = register_1(to, nir_var_shader_in);
+         const unsigned written =
+            glsl_get_components(glsl_without_array(out->type));
+         const unsigned read =
+            glsl_get_components(glsl_without_array(in->type));
+         if (out->data.location != in->data.location ||
+             MIN2(written, read) < cases[i].comps) {
+            fprintf(stderr, "FAIL: %s, %s to %s shader: %u components written "
+                            "to slot %d, %u read from slot %d\n",
+                    cases[i].name, _mesa_shader_stage_to_string(links[l][0]),
+                    _mesa_shader_stage_to_string(links[l][1]), written,
+                    out->data.location, read, in->data.location);
+            failed = true;
+         }
+         ralloc_free(from);
+         ralloc_free(to);
+      }
+   }
+   if (failed)
+      exit(1);
+   printf("PASS: registers with system values between stages\n");
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    test_packed_ps_inputs();
    test_ps_register_shared_with_system_value();
+   test_output_register_shared_with_system_value();
+   test_register_between_stages();
    test_gears_vs_ps();
    test_early_ret_vs_g15s();
    test_cleartype_textured_ps();
@@ -942,6 +1332,7 @@ main(void)
    test_hull_passthrough();
    test_domain_tri();
    test_geometry_emit_cut();
+   test_position_is_invariant();
    glsl_type_singleton_decref();
    printf("ALL SM5-TO-NIR + AGX G17G/G15S/G18G HOST TESTS PASSED!\n");
    return 0;

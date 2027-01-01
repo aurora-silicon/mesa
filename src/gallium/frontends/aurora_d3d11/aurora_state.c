@@ -1758,7 +1758,9 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
          if (!srv || !srv->res || !srv_prsrc)
             continue;
          if (!srv->is_raw_or_struct && i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
-            views[i] = aurora_srv_get_view(dev, srv);
+            uint8_t sdim =
+               (stage_sh && i < AURORA_MAX_SRV_SLOTS) ? stage_sh->info.srv_dim[i] : 0u;
+            views[i] = aurora_srv_get_view_for_dim(dev, srv, sdim);
             if (views[i] && i + 1u > max_tex)
                max_tex = i + 1u;
          }

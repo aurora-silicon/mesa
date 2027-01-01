@@ -94,6 +94,8 @@ struct win_db_shard {
    HANDLE h_db;
    uint64_t uuid;
    uint64_t loaded_idx_offset;
+   uint64_t cached_db_size;
+   uint64_t last_sync_tick_ms;
    void *mem_ctx;
    struct hash_table *index_ht;
 };
@@ -570,6 +572,8 @@ win_db_shard_clear_index_locked(struct win_db_shard *shard)
       shard->mem_ctx = NULL;
    }
    shard->loaded_idx_offset = sizeof(struct win_db_file_header);
+   shard->cached_db_size = 0;
+   shard->last_sync_tick_ms = 0;
 }
 
 static bool
@@ -761,6 +765,8 @@ win_db_shard_sync_locked(struct win_db_shard *shard, bool exclusive,
       idx_size = sizeof(struct win_db_file_header);
    }
 
+   shard->cached_db_size = db_size;
+   shard->last_sync_tick_ms = GetTickCount64();
    if (out_db_size)
       *out_db_size = db_size;
    if (out_idx_size)
@@ -1209,6 +1215,8 @@ win_cache_put_exec(void *job, void *gdata, int thread_index)
       }
    }
    shard->loaded_idx_offset = idx_size + sizeof(ie);
+   shard->cached_db_size = db_size + record_size;
+   shard->last_sync_tick_ms = GetTickCount64();
 
 out_unlock:
    win_file_unlock(shard->h_idx);
@@ -1235,9 +1243,12 @@ win_cache_ensure_queue(struct disk_cache *cache)
       return true;
    AcquireSRWLockExclusive(&cache->queue_lock);
    if (!p_atomic_read(&cache->queue_init)) {
+      /* Do not set UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY on cache_queue:
+       * win_cache_put_exec() and shard compaction hold shard->lock exclusively
+       * against foreground PSO disk_cache_get() calls, so lower-priority worker
+       * threads can cause priority-inversion stalls on map load. */
       bool ok = util_queue_init(&cache->cache_queue, "disk$", 64, 2,
-                                UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                                UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+                                UTIL_QUEUE_INIT_RESIZE_IF_FULL,
                                 NULL);
       if (ok)
          p_atomic_set(&cache->queue_init, true);
@@ -1515,6 +1526,23 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
    void *result = NULL;
    uint32_t out_uncomp_size = 0;
 
+   /* Fast shared-lock miss check when this shard's in-RAM index was synced
+    * within the last 5 s: intra-process puts update shard->index_ht directly
+    * (and queued puts hit in_flight_table above), so parallel PSO compile
+    * threads can take misses in ~50 ns with zero exclusive lock contention
+    * and zero LockFileEx / GetFileSizeEx / ReadFile syscalls. */
+   AcquireSRWLockShared(&shard->lock);
+   const uint64_t shared_now_ms = GetTickCount64();
+   if (shard->index_ht != NULL && shard->uuid != 0 &&
+       shared_now_ms >= shard->last_sync_tick_ms &&
+       (shared_now_ms - shard->last_sync_tick_ms) < 5000u) {
+      if (!_mesa_hash_table_search(shard->index_ht, key)) {
+         ReleaseSRWLockShared(&shard->lock);
+         return NULL;
+      }
+   }
+   ReleaseSRWLockShared(&shard->lock);
+
    AcquireSRWLockExclusive(&shard->lock);
    if (!win_db_shard_ensure_handles_locked(cache, shard_idx) ||
        !win_file_lock(shard->h_idx, false)) {
@@ -1523,9 +1551,19 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
    }
 
    uint64_t db_size = 0, idx_size = 0;
-   if (!win_db_shard_sync_locked(shard, false, &db_size, &idx_size))
-      goto out_unlock;
+   bool synced_this_call = false;
+   const uint64_t excl_now_ms = GetTickCount64();
+   if (shard->index_ht != NULL && shard->uuid != 0 &&
+       excl_now_ms >= shard->last_sync_tick_ms &&
+       (excl_now_ms - shard->last_sync_tick_ms) < 5000u) {
+      db_size = shard->cached_db_size;
+   } else {
+      if (!win_db_shard_sync_locked(shard, false, &db_size, &idx_size))
+         goto out_unlock;
+      synced_this_call = true;
+   }
 
+retry_lookup:;
    struct hash_entry *he = _mesa_hash_table_search(shard->index_ht, key);
    if (!he)
       goto out_unlock;
@@ -1533,6 +1571,12 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
    struct win_db_mem_entry *me = (struct win_db_mem_entry *)he->data;
    if (me->db_offset + me->db_record_size > db_size ||
        me->db_record_size < sizeof(struct win_db_data_header)) {
+      if (!synced_this_call) {
+         synced_this_call = true;
+         if (win_db_shard_sync_locked(shard, false, &db_size, &idx_size))
+            goto retry_lookup;
+         goto out_unlock;
+      }
       _mesa_hash_table_remove(shard->index_ht, he);
       goto out_unlock;
    }
@@ -1548,6 +1592,12 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
        dhdr.stored_size == 0 ||
        dhdr.stored_size > WIN_CACHE_MAX_ENTRY_BYTES ||
        (uint64_t)sizeof(dhdr) + dhdr.driver_blob_size + dhdr.stored_size != me->db_record_size) {
+      if (!synced_this_call) {
+         synced_this_call = true;
+         if (win_db_shard_sync_locked(shard, false, &db_size, &idx_size))
+            goto retry_lookup;
+         goto out_unlock;
+      }
       /* Tombstoned or invalidated entry: drop stale in-memory entry. */
       _mesa_hash_table_remove(shard->index_ht, he);
       goto out_unlock;

@@ -510,6 +510,35 @@ main(void)
       assert(hk_dev_has_g18_partial_depth_store(&g18_new));
       assert(!hk_dev_has_g18_partial_depth_store(&g17g_bit));
    }
+
+   /* 8x multisampling on M5: every Linux kernel takes it, a Windows kernel
+    * driver only with feature bit 50. */
+   static_assert(DRM_ASAHI_FEATURE_M5_MSAA_8X == (1ULL << 50),
+                 "DRM_ASAHI_FEATURE_M5_MSAA_8X matches the Windows contract");
+   static const struct {
+      enum agx_chip chip;
+      bool m5;
+   } msaa_8x[] = {
+      { AGX_CHIP_G17G, true },  { AGX_CHIP_G17S, true },
+      { AGX_CHIP_G17C, true },  { AGX_CHIP_G17D, true },
+      { AGX_CHIP_G13G, false }, { AGX_CHIP_G16G, false },
+      { AGX_CHIP_G17P, false }, { AGX_CHIP_G18G, false },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(msaa_8x); ++i) {
+      const struct agx_device linux_old = { .chip = msaa_8x[i].chip };
+      const struct agx_device windows_old = {
+         .chip = msaa_8x[i].chip,
+         .is_d3dkmt = true,
+      };
+      const struct agx_device windows_new = {
+         .chip = msaa_8x[i].chip,
+         .is_d3dkmt = true,
+         .params.features = DRM_ASAHI_FEATURE_M5_MSAA_8X,
+      };
+      assert(hk_dev_has_msaa_8x(&linux_old) == msaa_8x[i].m5);
+      assert(!hk_dev_has_msaa_8x(&windows_old));
+      assert(hk_dev_has_msaa_8x(&windows_new) == msaa_8x[i].m5);
+   }
    {
 
       const enum pipe_format mixed_565[3] = {

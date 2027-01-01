@@ -77,6 +77,14 @@ struct agx_d3dkmt_ctx {
    uint64_t fence_next;
    bool fence_shared;
    bool submit_failed;
+
+   /* See agx_d3dkmt_present_fence(). Values start at 1; due is 0 when no
+    * present is ahead of the next submission. */
+   agx_kmt_handle present_fence;
+   const volatile uint64_t *present_cpu;
+   uint64_t present_next;
+   uint64_t present_due;
+
    bool completion_unknown;
    uint32_t submit_refs;
 
@@ -236,6 +244,7 @@ struct agx_d3dkmt_winsys {
    bool kmd_wb_overflow_clean; /* KMD advertises AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN */
    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
+   uint32_t present_wait_err_logged; /* caps present-order wait failure logs */
    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */
    uint32_t shader_readable_primary_count; /* live AGX_BO_PRIMARY BOs with SHADER_READABLE */
 
@@ -263,6 +272,9 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_mappable_wc;
    uint32_t cached_mappable_wc_count;
    uint32_t cached_mappable_wc_cap;
+   struct agxw_submit_read_range *cached_writable_shared;
+   uint32_t cached_writable_shared_count;
+   uint32_t cached_writable_shared_cap;
    struct agxw_submit_read_range *cached_writable_cpu;
    uint32_t cached_writable_cpu_count;
    uint32_t cached_writable_cpu_cap;
@@ -362,7 +374,7 @@ agx_d3dkmt_mark_device_lost(struct agx_d3dkmt_winsys *ws,
                             struct agx_d3dkmt_ctx *ctx)
 {
    simple_mtx_lock(&ws->lock);
-   ws->device_lost = true;
+   __atomic_store_n(&ws->device_lost, true, __ATOMIC_RELEASE);
    if (ctx != NULL)
       ctx->submit_failed = true;
    simple_mtx_unlock(&ws->lock);
@@ -374,7 +386,7 @@ agx_d3dkmt_mark_completion_unknown(struct agx_d3dkmt_winsys *ws,
                                     struct agx_d3dkmt_ctx *ctx)
 {
    simple_mtx_lock(&ws->lock);
-   ws->device_lost = true;
+   __atomic_store_n(&ws->device_lost, true, __ATOMIC_RELEASE);
    ctx->submit_failed = true;
    ctx->completion_unknown = true;
    simple_mtx_unlock(&ws->lock);
@@ -399,6 +411,12 @@ int agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
 
 int agx_d3dkmt_poll_cpu_fences(
    const volatile uint64_t *const *current, const uint64_t *wanted,
+   uint32_t count, bool wait_any, uint32_t timeout_ms,
+   uint32_t *first_signaled);
+
+int agx_d3dkmt_wait_bridge_fences(
+   struct agx_d3dkmt_winsys *ws, const agx_kmt_handle *kmt,
+   const volatile uint64_t *const *current, const uint64_t *values,
    uint32_t count, bool wait_any, uint32_t timeout_ms,
    uint32_t *first_signaled);
 

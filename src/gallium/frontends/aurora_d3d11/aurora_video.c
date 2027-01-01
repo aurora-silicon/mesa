@@ -16,12 +16,18 @@
  *     (DXGI_FORMAT_P010 native hardware output, compressed header entropy
  *     updates, backward probability adaptation, multi-tile, segmentation,
  *     dynamic resolution reference scaling, temporal MV)
+ *   - AV1 Main profile 4:2:0, 8-bit (DXGI_FORMAT_NV12) and 10-bit
+ *     (DXGI_FORMAT_P010); AVD has no film grain synthesis, so the CPU adds the
+ *     grain to the copy the application gets
  *
  * When \\.\AppleAvd is unavailable or not ready, truthfully reports zero
  * hardware video profiles so callers cleanly fall back to software decode.
  */
 #include "aurora_d3d11.h"
 #include "aurora_dxva_structs.h"
+#include "aurora_video_av1.h"
+#include "aurora_video_av1_grain.h"
+#include "aurora_video_handle.h"
 #include "aurora_video_vp9.h"
 #include "aurora/lib/agx_d3dkmt_core.h"
 #include "compiler/glsl_types.h"
@@ -88,6 +94,7 @@ enum aurora_avd_profile_id {
    AURORA_PROF_HEVC_MAIN10,
    AURORA_PROF_VP9_PROFILE0,
    AURORA_PROF_VP9_PROFILE2,
+   AURORA_PROF_AV1_PROFILE0,
 };
 
 #define AURORA_MAX_VIDEO_PROFILES 8u
@@ -170,14 +177,24 @@ struct aurora_avd_surface_slot {
    uint64_t uv_off;
    uint64_t comp_off;
    uint64_t mv_off;
+   uint64_t seg_off; /* AV1 segment map */
    struct aurora_avd_comp_layout comp;
    bool hevc_is_intra;
    bool valid;
 };
 
+struct aurora_av1_state {
+   struct aurora_av1_frame frame;
+   /* What each surface's picture hands to later ones, by surface index. */
+   struct aurora_av1_picture pictures[AVD_MAX_SURFACES];
+   /* The shown picture with its film grain, then the synthesis' own memory. */
+   uint8_t *grain;
+   size_t grain_size;
+};
+
 struct aurora_video_decoder {
    HANDLE avd_handle;
-   bool owns_avd_handle;
+   bool avd_handle_shared;
    AURORA_AVD_CAPS_OUT caps;
    enum aurora_avd_profile_id profile;
    DXGI_FORMAT output_format;
@@ -195,6 +212,9 @@ struct aurora_video_decoder {
 
    /* Persistent VP9 entropy/context/temporal-MV state (allocated on demand). */
    struct aurora_vp9_state *vp9;
+
+   /* AV1 picture state (allocated on demand). */
+   struct aurora_av1_state *av1;
 
    /* Active frame state between BeginFrame / SubmitBuffers / EndFrame. */
    struct aurora_video_decoder_output_view *cur_view;
@@ -223,11 +243,14 @@ struct aurora_video_decoder {
    uint8_t last_status;
 
    /* Best-effort WDDM Node 1 (AGXW_NODE_VIDEO_DECODE) context + resident 4 KiB
-    * dummy DMA BO for Task Manager Video Decode engine utilization bracketing
-    * around IOCTL_AVD_SUBMIT. */
+    * dummy DMA BO + monitored fence for Task Manager Video Decode engine
+    * utilization bracketing around IOCTL_AVD_SUBMIT. */
    HANDLE wddm_node1_ctx;
    struct agx_bo *wddm_node1_dma_bo;
    uint64_t wddm_node1_dma_va;
+   D3DKMT_HANDLE wddm_node1_fence;
+   const volatile uint64_t *wddm_node1_fence_va;
+   uint64_t wddm_node1_fence_val;
    bool wddm_node1_attempted;
 };
 
@@ -240,6 +263,24 @@ void aurora_video_free_dummy_dma_bo(struct pipe_screen *pscreen,
  * WDDM Node 1 (Video Decode) Task Manager Utilization Bracket (Non-Fatal)
  * ========================================================================= */
 static volatile LONG64 g_avd_wddm_tag_seq = 0;
+
+static inline uint64_t
+avd_read_fence_u64(const volatile uint64_t *p)
+{
+#if defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
+   return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+   /* Monitored fence CPU pages are read-only; avoid cmpxchg8b writes on x86. */
+   const volatile uint32_t *w = (const volatile uint32_t *)p;
+   uint32_t hi1, lo, hi2;
+   do {
+      hi1 = w[1];
+      lo = w[0];
+      hi2 = w[1];
+   } while (hi1 != hi2);
+   return ((uint64_t)hi2 << 32) | (uint64_t)lo;
+#endif
+}
 
 static void
 avd_ensure_wddm_node1_ctx(struct aurora_device *dev,
@@ -287,8 +328,32 @@ avd_ensure_wddm_node1_ctx(struct aurora_device *dev,
    if (SUCCEEDED(hr) && cc.hContext != NULL) {
       dec->wddm_node1_ctx = cc.hContext;
       dec->wddm_node1_dma_bo = dma_bo;
-      aurora_log("AVD WDDM Node 1 context created hCtx=%p dma_va=0x%llx",
-                 dec->wddm_node1_ctx, (unsigned long long)dec->wddm_node1_dma_va);
+      if (dev->kt_callbacks.pfnCreateSynchronizationObject2Cb &&
+          dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
+         D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 cso;
+         memset(&cso, 0, sizeof(cso));
+         cso.Info.Type = D3DDDI_MONITORED_FENCE;
+         cso.Info.MonitoredFence.InitialFenceValue = 0u;
+         HRESULT shr = dev->kt_callbacks.pfnCreateSynchronizationObject2Cb(
+            dev->hRTDevice.handle, &cso);
+         if (SUCCEEDED(shr) && cso.hSyncObject != 0u &&
+             cso.Info.MonitoredFence.FenceValueCPUVirtualAddress != NULL) {
+            dec->wddm_node1_fence = cso.hSyncObject;
+            dec->wddm_node1_fence_va =
+               (const volatile uint64_t *)cso.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+            dec->wddm_node1_fence_val = 0u;
+         } else if (SUCCEEDED(shr) && cso.hSyncObject != 0u &&
+                    dev->kt_callbacks.pfnDestroySynchronizationObjectCb) {
+            D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT dso;
+            memset(&dso, 0, sizeof(dso));
+            dso.hSyncObject = cso.hSyncObject;
+            (void)dev->kt_callbacks.pfnDestroySynchronizationObjectCb(
+               dev->hRTDevice.handle, &dso);
+         }
+      }
+      aurora_log("AVD WDDM Node 1 context created hCtx=%p dma_va=0x%llx fence=0x%x",
+                 dec->wddm_node1_ctx, (unsigned long long)dec->wddm_node1_dma_va,
+                 (unsigned)dec->wddm_node1_fence);
    } else {
       aurora_video_free_dummy_dma_bo(dev->screen, dma_bo);
       dec->wddm_node1_dma_va = 0u;
@@ -312,6 +377,19 @@ avd_destroy_wddm_node1_ctx(struct aurora_device *dev,
       }
       dec->wddm_node1_ctx = NULL;
    }
+   if (dec->wddm_node1_fence != 0u) {
+      if (dev->hRTDevice.handle &&
+          dev->kt_callbacks.pfnDestroySynchronizationObjectCb) {
+         D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT dso;
+         memset(&dso, 0, sizeof(dso));
+         dso.hSyncObject = dec->wddm_node1_fence;
+         (void)dev->kt_callbacks.pfnDestroySynchronizationObjectCb(
+            dev->hRTDevice.handle, &dso);
+      }
+      dec->wddm_node1_fence = 0u;
+   }
+   dec->wddm_node1_fence_va = NULL;
+   dec->wddm_node1_fence_val = 0u;
    if (dec->wddm_node1_dma_bo) {
       aurora_video_free_dummy_dma_bo(dev->screen, dec->wddm_node1_dma_bo);
       dec->wddm_node1_dma_bo = NULL;
@@ -332,6 +410,14 @@ avd_wddm_begin_decode(struct aurora_device *dev,
        !dev->hRTDevice.handle || !dev->kt_callbacks.pfnSubmitCommandCb)
       return false;
 
+   /* Keep at most one telemetry packet in flight per decoder on Node 1 so
+    * VidSch's SW queue can never accumulate a multi-packet backlog while a
+    * prior submission has not retired yet. */
+   if (dec->wddm_node1_fence != 0u && dec->wddm_node1_fence_va != NULL) {
+      if (avd_read_fence_u64(dec->wddm_node1_fence_va) < dec->wddm_node1_fence_val)
+         return false;
+   }
+
    uint64_t seq = (uint64_t)InterlockedIncrement64(&g_avd_wddm_tag_seq);
    uint64_t tag = (((uint64_t)GetCurrentProcessId() & 0xffffffffull) << 32) |
                   (seq & 0xffffffffull);
@@ -343,7 +429,7 @@ avd_wddm_begin_decode(struct aurora_device *dev,
    priv.magic = AGXW_VIDEO_DMA_MAGIC;
    priv.version = AGXW_VIDEO_DMA_VERSION;
    priv.op = AGXW_VIDEO_DMA_OP_BEGIN;
-   priv.timeout_ms = 1500u;
+   priv.timeout_ms = 250u;
    priv.tag = tag;
 
    /* Pass non-zero CommandLength (16B) at a resident dummy GPU VA so Windows
@@ -361,6 +447,22 @@ avd_wddm_begin_decode(struct aurora_device *dev,
    HRESULT hr = dev->kt_callbacks.pfnSubmitCommandCb(dev->hRTDevice.handle, &sc);
    if (FAILED(hr))
       return false;
+   if (dec->wddm_node1_fence != 0u && dec->wddm_node1_fence_va != NULL &&
+       dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
+      uint64_t next_val = dec->wddm_node1_fence_val + 1u;
+      D3DKMT_HANDLE sync_arr[1] = { dec->wddm_node1_fence };
+      UINT64 val_arr[1] = { next_val };
+      D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sg;
+      memset(&sg, 0, sizeof(sg));
+      sg.hContext = dec->wddm_node1_ctx;
+      sg.ObjectCount = 1u;
+      sg.ObjectHandleArray = sync_arr;
+      sg.MonitoredFenceValueArray = val_arr;
+      if (SUCCEEDED(dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
+             dev->hRTDevice.handle, &sg))) {
+         dec->wddm_node1_fence_val = next_val;
+      }
+   }
    if (out_tag)
       *out_tag = tag;
    return true;
@@ -465,88 +567,16 @@ avd_fill_comp_420(struct aurora_avd_comp_layout *comp, uint32_t bit_depth,
    comp->size = y + y_meta + uv + uv_meta;
 }
 
-/* Process-wide fallback \\.\AppleAvd handle opened pre-sandbox (e.g. during
- * CreateDevice before Chromium/Edge GPU lowers its LPAC sandbox token). Normal
- * unsandboxed processes still open a private per-decoder handle directly. */
-static SRWLOCK g_avd_fallback_lock = SRWLOCK_INIT;
-static HANDLE g_avd_fallback_handle = INVALID_HANDLE_VALUE;
-static bool g_avd_cached_caps_valid = false;
-static AURORA_AVD_CAPS_OUT g_avd_cached_caps;
-
-static inline bool
-avd_caps_is_ready(const AURORA_AVD_CAPS_OUT *caps)
-{
-   return caps != NULL &&
-          agx_d3dkmt_avd_caps_ready(caps->Ready, caps->QfwActive, caps->Quirks);
-}
-
-void
-aurora_video_preopen_avd(void)
-{
-   AcquireSRWLockExclusive(&g_avd_fallback_lock);
-   if (g_avd_fallback_handle == INVALID_HANDLE_VALUE) {
-      HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-      if (h != INVALID_HANDLE_VALUE) {
-         AURORA_AVD_CAPS_OUT caps;
-         memset(&caps, 0, sizeof(caps));
-         DWORD br = 0;
-         if (DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0,
-                             &caps, sizeof(caps), &br, NULL) &&
-             br >= sizeof(caps) && avd_caps_is_ready(&caps)) {
-            g_avd_fallback_handle = h;
-            g_avd_cached_caps = caps;
-            g_avd_cached_caps_valid = true;
-         } else {
-            CloseHandle(h);
-         }
-      }
-   }
-   ReleaseSRWLockExclusive(&g_avd_fallback_lock);
-}
-
 static bool
 avd_probe_caps(AURORA_AVD_CAPS_OUT *out)
 {
-   memset(out, 0, sizeof(*out));
-   HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (h != INVALID_HANDLE_VALUE) {
-      DWORD br = 0;
-      BOOL ok = DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
-      bool good = ok && br >= sizeof(*out) && avd_caps_is_ready(out);
-      if (good) {
-         AcquireSRWLockExclusive(&g_avd_fallback_lock);
-         if (g_avd_fallback_handle == INVALID_HANDLE_VALUE) {
-            g_avd_fallback_handle = h;
-            h = INVALID_HANDLE_VALUE;
-         }
-         g_avd_cached_caps = *out;
-         g_avd_cached_caps_valid = true;
-         ReleaseSRWLockExclusive(&g_avd_fallback_lock);
-      }
-      if (h != INVALID_HANDLE_VALUE)
-         CloseHandle(h);
-      return good;
-   }
+   bool shared;
+   HANDLE h = aurora_avd_open(out, &shared);
 
-   /* Sandboxed GPU process fallback (e.g. Edge LPAC after LowerToken). */
-   AcquireSRWLockShared(&g_avd_fallback_lock);
-   HANDLE fh = g_avd_fallback_handle;
-   bool have_cached = g_avd_cached_caps_valid;
-   if (have_cached)
-      *out = g_avd_cached_caps;
-   ReleaseSRWLockShared(&g_avd_fallback_lock);
-
-   if (fh != INVALID_HANDLE_VALUE) {
-      DWORD br = 0;
-      BOOL ok = DeviceIoControl(fh, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
-      if (ok && br >= sizeof(*out) && avd_caps_is_ready(out))
-         return true;
-   }
-   return have_cached && avd_caps_is_ready(out);
+   if (h == INVALID_HANDLE_VALUE)
+      return false;
+   aurora_avd_close(h, shared);
+   return true;
 }
 
 static bool
@@ -606,6 +636,8 @@ guid_to_profile(const GUID *g)
       return AURORA_PROF_VP9_PROFILE0;
    if (memcmp(g, &AURORA_DXVA_VP9_VLD_10BIT_PROFILE2, sizeof(GUID)) == 0)
       return AURORA_PROF_VP9_PROFILE2;
+   if (memcmp(g, &AURORA_DXVA_AV1_VLD_PROFILE0, sizeof(GUID)) == 0)
+      return AURORA_PROF_AV1_PROFILE0;
    return AURORA_PROF_UNKNOWN;
 }
 
@@ -621,6 +653,8 @@ profile_supported_by_caps(enum aurora_avd_profile_id p, const AURORA_AVD_CAPS_OU
    case AURORA_PROF_VP9_PROFILE0:
    case AURORA_PROF_VP9_PROFILE2:
       return (caps->Capabilities & AURORA_AVD_CAP_VP9) != 0u;
+   case AURORA_PROF_AV1_PROFILE0:
+      return (caps->Capabilities & AURORA_AVD_CAP_AV1) != 0u;
    default:
       return false;
    }
@@ -636,6 +670,7 @@ profile_format_ok(enum aurora_avd_profile_id p, DXGI_FORMAT fmt)
       return fmt == DXGI_FORMAT_NV12;
    case AURORA_PROF_HEVC_MAIN10:
    case AURORA_PROF_VP9_PROFILE2:
+   case AURORA_PROF_AV1_PROFILE0:
       return fmt == DXGI_FORMAT_P010 || fmt == DXGI_FORMAT_NV12;
    default:
       return false;
@@ -678,56 +713,78 @@ pb_push_comp(struct avd_prog *pb, uint64_t comp_base, const uint32_t offsets[4])
 /* =========================================================================
  * Surface Pool & Output Copy
  * ========================================================================= */
+struct avd_surface_layout {
+   struct aurora_avd_comp_layout comp;
+   uint32_t bpl;
+   uint64_t uv_off;
+   uint64_t comp_off;
+   uint64_t mv_off;
+   uint64_t total;
+};
+
+static struct avd_surface_layout
+avd_surface_layout(uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth, uint64_t mv_size)
+{
+   struct avd_surface_layout l;
+   uint32_t aw = avd_align_up(coded_w, 64u);
+   uint32_t ah = avd_align_up(coded_h, 16u);
+
+   l.bpl = aw * ((bit_depth > 8u) ? 2u : 1u);
+   avd_fill_comp_420(&l.comp, bit_depth, aw, ah);
+   l.uv_off = (uint64_t)l.bpl * ah;
+   l.comp_off = avd_align_up((uint32_t)(l.uv_off + l.uv_off / 2u), AVD_ALIGN_BYTES);
+   l.mv_off = avd_align_up((uint32_t)(l.comp_off + l.comp.size), AVD_ALIGN_BYTES);
+   l.total = avd_align_up((uint32_t)(l.mv_off + mv_size + 256u), 4096u);
+   return l;
+}
+
 static struct aurora_avd_surface_slot *
-avd_get_or_alloc_surface(struct aurora_video_decoder *dec, uint32_t idx,
-                         uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
-                         bool is_hevc)
+avd_get_or_alloc_surface_mv(struct aurora_video_decoder *dec, uint32_t idx,
+                            uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
+                            uint64_t mv_size)
 {
    if (idx >= AVD_MAX_SURFACES)
       return NULL;
    struct aurora_avd_surface_slot *slot = &dec->surfaces[idx];
-   uint32_t bpp = (bit_depth > 8u) ? 2u : 1u;
-   uint32_t bpl = avd_align_up(coded_w, 64u) * bpp;
-   uint32_t ah = avd_align_up(coded_h, 16u);
 
    if (slot->valid && slot->coded_w == coded_w && slot->coded_h == coded_h &&
-       slot->bit_depth == bit_depth && slot->bpl == bpl)
+       slot->bit_depth == bit_depth)
       return slot;
 
-   struct aurora_avd_comp_layout comp;
-   avd_fill_comp_420(&comp, bit_depth, avd_align_up(coded_w, 64u), ah);
-
-   uint64_t y_size = (uint64_t)bpl * ah;
-   uint64_t uv_size = (uint64_t)bpl * (ah / 2u);
-   uint64_t comp_off = avd_align_up((uint32_t)(y_size + uv_size), AVD_ALIGN_BYTES);
-   uint64_t mv_off = avd_align_up((uint32_t)(comp_off + comp.size), AVD_ALIGN_BYTES);
-   uint64_t mv_size;
-   if (is_hevc) {
-      mv_size = (uint64_t)avd_div_up(avd_align_up(coded_w, 64u), 64u) *
-                avd_div_up(ah, 64u) * 256u;
-   } else {
-      uint32_t per_mb = (dec->caps.Quirks & AURORA_AVD_QUIRK_H264_MV_128) ? 128u : 64u;
-      mv_size = (uint64_t)(avd_div_up(coded_w, 16u) + 1u) *
-                (avd_div_up(coded_h, 16u) + 1u) * per_mb;
-   }
-   uint64_t total = avd_align_up((uint32_t)(mv_off + mv_size + 256u), 4096u);
-
-   if (!avd_ensure_dma_size(dec->avd_handle, &slot->dma, total)) {
+   struct avd_surface_layout l = avd_surface_layout(coded_w, coded_h, bit_depth, mv_size);
+   if (!avd_ensure_dma_size(dec->avd_handle, &slot->dma, l.total)) {
       slot->valid = false;
       return NULL;
    }
    slot->coded_w = coded_w;
    slot->coded_h = coded_h;
-   slot->bpl = bpl;
+   slot->bpl = l.bpl;
    slot->bit_depth = bit_depth;
    slot->y_off = 0u;
-   slot->uv_off = y_size;
-   slot->comp_off = comp_off;
-   slot->mv_off = mv_off;
-   slot->comp = comp;
+   slot->uv_off = l.uv_off;
+   slot->comp_off = l.comp_off;
+   slot->mv_off = l.mv_off;
+   slot->comp = l.comp;
    slot->hevc_is_intra = false;
    slot->valid = true;
    return slot;
+}
+
+static struct aurora_avd_surface_slot *
+avd_get_or_alloc_surface(struct aurora_video_decoder *dec, uint32_t idx,
+                         uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
+                         bool is_hevc)
+{
+   uint64_t mv_size;
+   if (is_hevc) {
+      mv_size = (uint64_t)avd_div_up(avd_align_up(coded_w, 64u), 64u) *
+                avd_div_up(avd_align_up(coded_h, 16u), 64u) * 256u;
+   } else {
+      uint32_t per_mb = (dec->caps.Quirks & AURORA_AVD_QUIRK_H264_MV_128) ? 128u : 64u;
+      mv_size = (uint64_t)(avd_div_up(coded_w, 16u) + 1u) *
+                (avd_div_up(coded_h, 16u) + 1u) * per_mb;
+   }
+   return avd_get_or_alloc_surface_mv(dec, idx, coded_w, coded_h, bit_depth, mv_size);
 }
 
 static void
@@ -3165,6 +3222,210 @@ avd_decode_vp9_frame(struct aurora_device *dev, struct aurora_video_decoder *dec
    return S_OK;
 }
 
+/* =========================================================================
+ * AV1 Hardware Decoder Packer (DXVA_PicParams_AV1 + Tile_AV1)
+ * ========================================================================= */
+static struct aurora_av1_surface_addr
+avd_av1_surface_addr(const struct aurora_avd_surface_slot *slot)
+{
+   struct aurora_av1_surface_addr addr;
+   for (unsigned i = 0u; i < 4u; ++i)
+      addr.comp[i] = slot->dma.iova + slot->comp_off + slot->comp.offsets[i];
+   addr.motion_field = slot->dma.iova + slot->mv_off;
+   return addr;
+}
+
+/* Room for the motion field and the segment map behind the pixels. The width
+ * after super-resolution keeps it the same for every denominator. */
+static uint32_t
+avd_av1_motion_field_bytes(uint32_t w, uint32_t h)
+{
+   return avd_align_up(aurora_av1_motion_field_size(w, h), AVD_ALIGN_BYTES);
+}
+
+static bool
+avd_av1_surface_fits(uint32_t w, uint32_t h, uint32_t bit_depth)
+{
+   uint64_t extra = (uint64_t)avd_av1_motion_field_bytes(w, h) +
+                    aurora_av1_segment_map_size(w, h);
+   return avd_surface_layout(w, h, bit_depth, extra).total <= AURORA_AVD_MAX_BUF_BYTES;
+}
+
+/* Points shown at a copy of the decoded picture with the frame's film grain.
+ * The decoded picture itself stays as it is: later frames predict from it. */
+static bool
+avd_av1_add_film_grain(struct aurora_av1_state *st, const struct aurora_avd_surface_slot *slot,
+                       struct aurora_avd_surface_slot *shown)
+{
+   const struct aurora_av1_frame *frame = &st->frame;
+   const size_t planes = (size_t)(slot->uv_off + slot->uv_off / 2u);
+   const size_t size = planes + aurora_av1_grain_work_size(frame->upscaled_w);
+
+   if (st->grain_size < size) {
+      free(st->grain);
+      st->grain = malloc(size);
+      st->grain_size = st->grain ? size : 0u;
+      if (!st->grain)
+         return false;
+   }
+
+   *shown = *slot;
+   shown->dma.cpu = st->grain;
+   shown->y_off = 0u;
+
+   const struct aurora_av1_grain_image src = {
+      .y = slot->dma.cpu + slot->y_off,
+      .uv = slot->dma.cpu + slot->uv_off,
+      .pitch = slot->bpl,
+   };
+   const struct aurora_av1_grain_image dst = {
+      .y = shown->dma.cpu + shown->y_off,
+      .uv = shown->dma.cpu + shown->uv_off,
+      .pitch = shown->bpl,
+   };
+   return aurora_av1_apply_grain(&frame->pic, frame->bit_depth, frame->upscaled_w,
+                                 frame->coded_h, &src, &dst, st->grain + planes);
+}
+
+static HRESULT
+avd_decode_av1_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
+{
+   struct aurora_av1_state *st = dec->av1;
+   if (!st)
+      return E_INVALIDARG;
+
+   struct aurora_av1_frame *frame = &st->frame;
+   const char *why = aurora_av1_check_frame(dec->pic_buf, dec->pic_size, dec->slc_buf,
+                                            dec->slc_size, dec->bs_size, frame);
+   uint32_t cur_idx = frame->pic.CurrPicTextureIndex;
+   if (cur_idx >= AVD_MAX_SURFACES)
+      return E_INVALIDARG;
+
+   /* From here on the surface no longer holds its old picture. */
+   struct aurora_av1_picture *cur = &st->pictures[cur_idx];
+   cur->valid = false;
+
+   struct aurora_av1_program_info info;
+   memset(&info, 0, sizeof(info));
+   const struct aurora_avd_surface_slot *ref_slot[AURORA_AV1_REFS] = { NULL };
+   for (unsigned i = 0u; i < AURORA_AV1_REFS && !why; ++i) {
+      uint8_t idx = frame->ref_surface[i];
+      if (idx >= AVD_MAX_SURFACES || !dec->surfaces[idx].valid || !st->pictures[idx].valid)
+         continue;
+      why = aurora_av1_check_ref(frame, &st->pictures[idx]);
+      ref_slot[i] = &dec->surfaces[idx];
+      info.ref[i] = &st->pictures[idx];
+      info.ref_addr[i] = avd_av1_surface_addr(ref_slot[i]);
+   }
+   if (why) {
+      aurora_log_err("AVD AV1 frame %ux%u refused: %s", (unsigned)frame->pic.width,
+                     (unsigned)frame->pic.height, why);
+      return E_INVALIDARG;
+   }
+
+   uint32_t mf_size = avd_av1_motion_field_bytes(frame->upscaled_w, frame->coded_h);
+   uint32_t seg_size = aurora_av1_segment_map_size(frame->upscaled_w, frame->coded_h);
+   struct aurora_avd_surface_slot *dst =
+      avd_get_or_alloc_surface_mv(dec, cur_idx, frame->upscaled_w, frame->coded_h,
+                                  frame->bit_depth, (uint64_t)mf_size + seg_size);
+   if (!dst)
+      return E_OUTOFMEMORY;
+   dst->seg_off = dst->mv_off + mf_size;
+
+   struct aurora_av1_work_layout work;
+   aurora_av1_work_layout(frame, &work);
+   if (!avd_ensure_dma_size(dec->avd_handle, &dec->scratch_dma, work.total))
+      return E_OUTOFMEMORY;
+   memset(dec->scratch_dma.cpu, 0, work.total);
+
+   aurora_av1_init_picture(frame, info.ref, cur);
+
+   /* The decoder writes the adapted tables; the ones it started with stand in
+    * for them if it does not. */
+   uint8_t *cdf_in = dec->scratch_dma.cpu + work.cdf_in;
+   uint8_t *cdf_out = dec->scratch_dma.cpu + work.cdf_out;
+   aurora_av1_load_cdfs(frame, info.ref, &cur->cdfs);
+   memcpy(cdf_in, &cur->cdfs, sizeof(cur->cdfs));
+   memcpy(cdf_out, &cur->cdfs, sizeof(cur->cdfs));
+
+   /* The segment map of a frame that does not update it is the previous one. */
+   int prev = aurora_av1_prev_segment_ref(frame, info.ref);
+   uint8_t *seg_cpu = dst->dma.cpu + dst->seg_off;
+   if (!frame->pic.segmentation.enabled ||
+       (!frame->pic.segmentation.update_map && prev < 0))
+      memset(seg_cpu, 0, seg_size);
+   else if (!frame->pic.segmentation.update_map)
+      memcpy(seg_cpu, ref_slot[prev]->dma.cpu + ref_slot[prev]->seg_off,
+             aurora_av1_segment_map_size(frame->coded_w, frame->coded_h));
+
+   info.frame = frame;
+   info.cur = cur;
+   info.cur_addr = avd_av1_surface_addr(dst);
+   info.bitstream = dec->bs_dma.iova;
+   info.y = dst->dma.iova + dst->y_off;
+   info.uv = dst->dma.iova + dst->uv_off;
+   info.bytes_per_line = dst->bpl;
+   info.seg = dst->dma.iova + dst->seg_off;
+   info.prev_seg = prev >= 0 ? ref_slot[prev]->dma.iova + ref_slot[prev]->seg_off
+                             : dec->scratch_dma.iova + work.no_prev_seg;
+   info.work = dec->scratch_dma.iova;
+   info.work_layout = &work;
+
+   uint32_t words =
+      aurora_av1_build_program(&info, dec->submit_in->Words, dec->submit_in_max_words);
+   if (words == 0u)
+      return E_OUTOFMEMORY;
+
+   dec->submit_in->Codec = AURORA_AVD_CODEC_AV1;
+   dec->submit_in->ProgWords = words;
+   dec->submit_in->PpKicks = frame->tile_cols * frame->tile_rows;
+   dec->submit_in->TimeoutMs = 2000u;
+   dec->submit_in->Flags = 0u;
+   dec->submit_in->Reserved = 0u;
+
+   AURORA_AVD_SUBMIT_OUT out;
+   memset(&out, 0, sizeof(out));
+   DWORD br = 0;
+   size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)words * sizeof(uint32_t);
+   uint64_t wddm_tag = 0u;
+   bool wddm_armed = avd_wddm_begin_decode(dev, dec, &wddm_tag);
+   BOOL io_ok = DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                                &out, sizeof(out), &br, NULL);
+   if (wddm_armed)
+      avd_wddm_end_decode(dev, dec, wddm_tag);
+   if (!io_ok) {
+      aurora_log_err("AVD AV1 IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
+      return E_FAIL;
+   }
+   if (out.Status != 0u || out.DartError != 0u) {
+      aurora_log_err("AVD AV1 decode error st=%u vp=%u desc=%u dart=0x%x@0x%llx vpst=%08x/%08x",
+                     out.Status, out.VpUsed, out.DescStatus, out.DartError,
+                     (unsigned long long)out.DartFaultAddr, out.VpStatus[0], out.VpStatus[1]);
+      return E_FAIL;
+   }
+
+   memcpy(&cur->cdfs, cdf_out, sizeof(cur->cdfs));
+   cur->valid = true;
+
+   dec->has_decoded = true;
+   dec->last_feedback_num = frame->pic.StatusReportFeedbackNumber;
+   dec->last_pic_entry = (uint8_t)cur_idx;
+   dec->last_field_pic_flag = 0u;
+   dec->last_status = 0u;
+   dec->frames_submitted++;
+
+   const struct aurora_avd_surface_slot *shown = dst;
+   struct aurora_avd_surface_slot grainy;
+   if (frame->pic.film_grain.apply_grain) {
+      if (avd_av1_add_film_grain(st, dst, &grainy))
+         shown = &grainy;
+      else
+         aurora_log_err("AVD AV1 film grain left out: bad parameters or no memory");
+   }
+   avd_copy_surface_to_output_view(dev, shown, dec->cur_view);
+   return S_OK;
+}
+
 static HRESULT
 avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
 {
@@ -3180,6 +3441,8 @@ avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder
    case AURORA_PROF_VP9_PROFILE0:
    case AURORA_PROF_VP9_PROFILE2:
       return avd_decode_vp9_frame(dev, dec);
+   case AURORA_PROF_AV1_PROFILE0:
+      return avd_decode_av1_frame(dev, dec);
    default:
       return E_NOTIMPL;
    }
@@ -3205,6 +3468,8 @@ avd_collect_profiles(GUID out_guids[AURORA_MAX_VIDEO_PROFILES])
       out_guids[n++] = AURORA_DXVA_VP9_VLD_PROFILE0;
       out_guids[n++] = AURORA_DXVA_VP9_VLD_10BIT_PROFILE2;
    }
+   if (caps.Capabilities & AURORA_AVD_CAP_AV1)
+      out_guids[n++] = AURORA_DXVA_AV1_VLD_PROFILE0;
    return n;
 }
 
@@ -3266,9 +3531,14 @@ video_GetDecoderConfigCount(D3D10DDI_HDEVICE hDevice,
        !profile_supported_by_caps(p, &caps) ||
        !profile_format_ok(p, desc->OutputFormat))
       return;
+   UINT min_dim = (p == AURORA_PROF_AV1_PROFILE0) ? 16u : 64u;
    UINT max_dim = (p == AURORA_PROF_H264) ? 4096u : 8192u;
-   if (desc->SampleWidth < 64u || desc->SampleHeight < 64u ||
+   if (desc->SampleWidth < min_dim || desc->SampleHeight < min_dim ||
        desc->SampleWidth > max_dim || desc->SampleHeight > max_dim)
+      return;
+   if (p == AURORA_PROF_AV1_PROFILE0 &&
+       !avd_av1_surface_fits(desc->SampleWidth, desc->SampleHeight,
+                             desc->OutputFormat == DXGI_FORMAT_P010 ? 10u : 8u))
       return;
    /* H.264 supports both ConfigBitstreamRaw=1 (long slices, e.g. FFmpeg) and
     * ConfigBitstreamRaw=2 (short slices, required by Chromium/Edge D3D11VideoDecoder). */
@@ -3427,30 +3697,17 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
    if (p == AURORA_PROF_UNKNOWN || !profile_format_ok(p, args->Desc.OutputFormat))
       return E_INVALIDARG;
 
-   HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   bool owns_handle = true;
-   if (h == INVALID_HANDLE_VALUE) {
-      AcquireSRWLockShared(&g_avd_fallback_lock);
-      h = g_avd_fallback_handle;
-      ReleaseSRWLockShared(&g_avd_fallback_lock);
-      owns_handle = false;
-      if (h == INVALID_HANDLE_VALUE)
-         return E_FAIL;
-   }
-
-   DWORD br = 0;
-   if (!DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, &dec->caps, sizeof(dec->caps), &br, NULL) ||
-       br < sizeof(dec->caps) || !avd_caps_is_ready(&dec->caps) ||
-       !profile_supported_by_caps(p, &dec->caps)) {
-      if (owns_handle)
-         CloseHandle(h);
+   bool shared;
+   HANDLE h = aurora_avd_open(&dec->caps, &shared);
+   if (h == INVALID_HANDLE_VALUE)
+      return E_FAIL;
+   if (!profile_supported_by_caps(p, &dec->caps)) {
+      aurora_avd_close(h, shared);
       return E_FAIL;
    }
 
    dec->avd_handle = h;
-   dec->owns_avd_handle = owns_handle;
+   dec->avd_handle_shared = shared;
    dec->profile = p;
    dec->output_format = args->Desc.OutputFormat;
    dec->sample_width = args->Desc.SampleWidth;
@@ -3462,8 +3719,7 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
                       (size_t)dec->submit_in_max_words * sizeof(uint32_t);
    dec->submit_in = (AURORA_AVD_SUBMIT_IN *)calloc(1, sub_bytes);
    if (!dec->submit_in) {
-      if (dec->owns_avd_handle)
-         CloseHandle(dec->avd_handle);
+      aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
       dec->avd_handle = INVALID_HANDLE_VALUE;
       return E_OUTOFMEMORY;
    }
@@ -3471,8 +3727,7 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
    if (!avd_dma_alloc(dec->avd_handle, AVD_BS_BUF_BYTES, &dec->bs_dma)) {
       free(dec->submit_in);
       dec->submit_in = NULL;
-      if (dec->owns_avd_handle)
-         CloseHandle(dec->avd_handle);
+      aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
       dec->avd_handle = INVALID_HANDLE_VALUE;
       return E_OUTOFMEMORY;
    }
@@ -3483,21 +3738,32 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
          avd_dma_free(dec->avd_handle, &dec->bs_dma);
          free(dec->submit_in);
          dec->submit_in = NULL;
-         if (dec->owns_avd_handle)
-            CloseHandle(dec->avd_handle);
+         aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
          dec->avd_handle = INVALID_HANDLE_VALUE;
          return E_OUTOFMEMORY;
       }
       aurora_vp9_init_state(dec->vp9);
    }
 
+   if (p == AURORA_PROF_AV1_PROFILE0) {
+      dec->av1 = (struct aurora_av1_state *)calloc(1, sizeof(*dec->av1));
+      if (!dec->av1) {
+         avd_dma_free(dec->avd_handle, &dec->bs_dma);
+         free(dec->submit_in);
+         dec->submit_in = NULL;
+         aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
+         dec->avd_handle = INVALID_HANDLE_VALUE;
+         return E_OUTOFMEMORY;
+      }
+   }
+
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    avd_ensure_wddm_node1_ctx(dev, dec);
 
-   aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u owns=%d",
+   aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u shared=%d",
               (unsigned)p, dec->sample_width, dec->sample_height,
               (unsigned)dec->output_format, dec->config_bitstream_raw,
-              (int)dec->owns_avd_handle);
+              (int)dec->avd_handle_shared);
    return S_OK;
 }
 
@@ -3517,8 +3783,10 @@ video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
    free(dec->slc_buf);
    free(dec->submit_in);
    free(dec->vp9);
-   if (dec->owns_avd_handle && dec->avd_handle != INVALID_HANDLE_VALUE)
-      CloseHandle(dec->avd_handle);
+   if (dec->av1)
+      free(dec->av1->grain);
+   free(dec->av1);
+   aurora_avd_close(dec->avd_handle, dec->avd_handle_shared);
    memset(dec, 0, sizeof(*dec));
 }
 
@@ -3586,6 +3854,20 @@ video_DecoderExtension(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
       st.bBufType = 0xffu;
       st.bStatus = dec->last_status;
       st.bReserved8Bits = 0u;
+      st.wNumMbsAffected = 0xffffu;
+      memcpy(args->pPrivateOutputData, &st, sizeof(st));
+      return S_OK;
+   }
+
+   if (dec->profile == AURORA_PROF_AV1_PROFILE0) {
+      if (args->PrivateOutputDataSize < sizeof(AURORA_DXVA_Status_AV1))
+         return E_FAIL;
+      AURORA_DXVA_Status_AV1 st;
+      memset(&st, 0, sizeof(st));
+      st.StatusReportFeedbackNumber = dec->last_feedback_num;
+      st.CurrPic.Index = dec->last_pic_entry;
+      st.bBufType = 0xffu;
+      st.bStatus = dec->last_status;
       st.wNumMbsAffected = 0xffffu;
       memcpy(args->pPrivateOutputData, &st, sizeof(st));
       return S_OK;
@@ -4050,6 +4332,58 @@ vp_create_2d_slice_view_locked(struct aurora_device *dev,
    return dev->pctx->create_sampler_view(dev->pctx, prsrc, &templ);
 }
 
+/* Clip caller-supplied destination rect into target_rect and proportionally
+ * adjust source rect in 64-bit arithmetic so extreme LONG coordinates in
+ * st->dst_rect cannot overflow signed 32-bit subtraction and negative scrolled
+ * coordinates never reach pipe_context::blit(). */
+static bool
+vp_clip_blit_rects(const RECT *srect, const RECT *drect, const RECT *target,
+                   RECT *cs_out, RECT *cd_out)
+{
+   int64_t cd_left = MAX2((int64_t)drect->left, (int64_t)target->left);
+   int64_t cd_top = MAX2((int64_t)drect->top, (int64_t)target->top);
+   int64_t cd_right = MIN2((int64_t)drect->right, (int64_t)target->right);
+   int64_t cd_bottom = MIN2((int64_t)drect->bottom, (int64_t)target->bottom);
+   if (cd_right <= cd_left || cd_bottom <= cd_top)
+      return false;
+
+   int64_t dw_orig = (int64_t)drect->right - (int64_t)drect->left;
+   int64_t dh_orig = (int64_t)drect->bottom - (int64_t)drect->top;
+   int64_t sw_orig = (int64_t)srect->right - (int64_t)srect->left;
+   int64_t sh_orig = (int64_t)srect->bottom - (int64_t)srect->top;
+   if (dw_orig <= 0 || dh_orig <= 0 || sw_orig <= 0 || sh_orig <= 0)
+      return false;
+
+   int64_t off_l = cd_left - (int64_t)drect->left;
+   int64_t off_t = cd_top - (int64_t)drect->top;
+   int64_t off_r = cd_right - (int64_t)drect->left;
+   int64_t off_b = cd_bottom - (int64_t)drect->top;
+
+   int64_t cs_left = (int64_t)srect->left + (off_l * sw_orig) / dw_orig;
+   int64_t cs_top = (int64_t)srect->top + (off_t * sh_orig) / dh_orig;
+   int64_t cs_right =
+      (int64_t)srect->left + (off_r * sw_orig + dw_orig - 1) / dw_orig;
+   int64_t cs_bottom =
+      (int64_t)srect->top + (off_b * sh_orig + dh_orig - 1) / dh_orig;
+
+   cs_left = CLAMP(cs_left, (int64_t)srect->left, (int64_t)srect->right);
+   cs_top = CLAMP(cs_top, (int64_t)srect->top, (int64_t)srect->bottom);
+   cs_right = CLAMP(cs_right, cs_left, (int64_t)srect->right);
+   cs_bottom = CLAMP(cs_bottom, cs_top, (int64_t)srect->bottom);
+   if (cs_right <= cs_left || cs_bottom <= cs_top)
+      return false;
+
+   cd_out->left = (LONG)cd_left;
+   cd_out->top = (LONG)cd_top;
+   cd_out->right = (LONG)cd_right;
+   cd_out->bottom = (LONG)cd_bottom;
+   cs_out->left = (LONG)cs_left;
+   cs_out->top = (LONG)cs_top;
+   cs_out->right = (LONG)cs_right;
+   cs_out->bottom = (LONG)cs_bottom;
+   return true;
+}
+
 static void
 vp_draw_quad_pass_locked(struct aurora_device *dev,
                          struct pipe_resource *dst_prsrc, UINT dst_level,
@@ -4060,6 +4394,14 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
 {
    UINT dw = u_minify(dst_prsrc->width0, dst_level);
    UINT dh = u_minify(dst_prsrc->height0, dst_level);
+
+   struct pipe_scissor_state sc;
+   sc.minx = (unsigned)CLAMP(scissor_rect->left, 0, (LONG)dw);
+   sc.miny = (unsigned)CLAMP(scissor_rect->top, 0, (LONG)dh);
+   sc.maxx = (unsigned)CLAMP(scissor_rect->right, 0, (LONG)dw);
+   sc.maxy = (unsigned)CLAMP(scissor_rect->bottom, 0, (LONG)dh);
+   if (sc.maxx <= sc.minx || sc.maxy <= sc.miny)
+      return;
 
    struct pipe_framebuffer_state fb;
    memset(&fb, 0, sizeof(fb));
@@ -4075,8 +4417,8 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
 
    float vx = (float)dst_rect->left;
    float vy = (float)dst_rect->top;
-   float vw = (float)(dst_rect->right - dst_rect->left);
-   float vh = (float)(dst_rect->bottom - dst_rect->top);
+   float vw = (float)((int64_t)dst_rect->right - (int64_t)dst_rect->left);
+   float vh = (float)((int64_t)dst_rect->bottom - (int64_t)dst_rect->top);
    struct pipe_viewport_state vp;
    memset(&vp, 0, sizeof(vp));
    vp.scale[0] = 0.5f * vw;
@@ -4090,17 +4432,14 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
    vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
    vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
    dev->pctx->set_viewport_states(dev->pctx, 0, 1, &vp);
-
-   struct pipe_scissor_state sc;
-   sc.minx = (unsigned)CLAMP(scissor_rect->left, 0, (LONG)dw);
-   sc.miny = (unsigned)CLAMP(scissor_rect->top, 0, (LONG)dh);
-   sc.maxx = (unsigned)CLAMP(scissor_rect->right, 0, (LONG)dw);
-   sc.maxy = (unsigned)CLAMP(scissor_rect->bottom, 0, (LONG)dh);
-   if (sc.maxx <= sc.minx || sc.maxy <= sc.miny) {
-      dev->fb_dirty = true;
-      return;
-   }
    dev->pctx->set_scissor_states(dev->pctx, 0, 1, &sc);
+
+   bool suspended_predication = false;
+   if (dev->predication_active && dev->pctx->render_condition) {
+      dev->pctx->render_condition(dev->pctx, NULL, false,
+                                  PIPE_RENDER_COND_NO_WAIT);
+      suspended_predication = true;
+   }
 
    void *saved_velems = dev->bound_velems_cso;
    void *saved_vs = dev->bound_vs_cso;
@@ -4186,6 +4525,12 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
    } else {
       dev->pctx->set_scissor_states(dev->pctx, 0, 1, &dev->scissors[0]);
       dev->scissor_dirty = true;
+   }
+   if (suspended_predication && dev->pctx->render_condition) {
+      dev->pctx->render_condition(
+         dev->pctx,
+         dev->predication_query ? dev->predication_query->pq : NULL,
+         dev->predication_value, PIPE_RENDER_COND_NO_WAIT);
    }
    dev->fb_dirty = true;
 }
@@ -4505,25 +4850,29 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
 
       if (src_is_yuv && dst_is_yuv) {
          /* YUV -> YUV (NV12/P010 scaling/crop/format-convert via linear GPU blit). */
+         RECT cs, cd;
+         if (!vp_clip_blit_rects(&srect, &drect, &target_rect, &cs, &cd))
+            continue;
+
          struct pipe_blit_info info;
          memset(&info, 0, sizeof(info));
          info.dst.resource = dst->prsrc;
          info.dst.level = dst_mip;
          info.dst.format = dst->prsrc->format;
-         info.dst.box.x = drect.left;
-         info.dst.box.y = drect.top;
+         info.dst.box.x = cd.left;
+         info.dst.box.y = cd.top;
          info.dst.box.z = (int)dst_slice;
-         info.dst.box.width = drect.right - drect.left;
-         info.dst.box.height = drect.bottom - drect.top;
+         info.dst.box.width = cd.right - cd.left;
+         info.dst.box.height = cd.bottom - cd.top;
          info.dst.box.depth = 1;
          info.src.resource = src->prsrc;
          info.src.level = src_mip;
          info.src.format = src->prsrc->format;
-         info.src.box.x = srect.left;
-         info.src.box.y = srect.top;
+         info.src.box.x = cs.left;
+         info.src.box.y = cs.top;
          info.src.box.z = (int)src_slice;
-         info.src.box.width = srect.right - srect.left;
-         info.src.box.height = srect.bottom - srect.top;
+         info.src.box.width = cs.right - cs.left;
+         info.src.box.height = cs.bottom - cs.top;
          info.src.box.depth = 1;
          info.mask = PIPE_MASK_RGBA;
          info.filter = PIPE_TEX_FILTER_LINEAR;
@@ -4538,20 +4887,20 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
          info.dst.resource = dst->yuv_uv_prsrc;
          info.dst.level = dst_mip;
          info.dst.format = dst->yuv_uv_prsrc->format;
-         info.dst.box.x = drect.left / 2;
-         info.dst.box.y = drect.top / 2;
+         info.dst.box.x = cd.left / 2;
+         info.dst.box.y = cd.top / 2;
          info.dst.box.z = (int)dst_slice;
-         info.dst.box.width = MAX2((drect.right - drect.left + 1) / 2, 1);
-         info.dst.box.height = MAX2((drect.bottom - drect.top + 1) / 2, 1);
+         info.dst.box.width = MAX2((cd.right - cd.left + 1) / 2, 1);
+         info.dst.box.height = MAX2((cd.bottom - cd.top + 1) / 2, 1);
          info.dst.box.depth = 1;
          info.src.resource = src->yuv_uv_prsrc;
          info.src.level = src_mip;
          info.src.format = src->yuv_uv_prsrc->format;
-         info.src.box.x = srect.left / 2;
-         info.src.box.y = srect.top / 2;
+         info.src.box.x = cs.left / 2;
+         info.src.box.y = cs.top / 2;
          info.src.box.z = (int)src_slice;
-         info.src.box.width = MAX2((srect.right - srect.left + 1) / 2, 1);
-         info.src.box.height = MAX2((srect.bottom - srect.top + 1) / 2, 1);
+         info.src.box.width = MAX2((cs.right - cs.left + 1) / 2, 1);
+         info.src.box.height = MAX2((cs.bottom - cs.top + 1) / 2, 1);
          info.src.box.depth = 1;
          info.mask = PIPE_MASK_RGBA;
          info.filter = PIPE_TEX_FILTER_LINEAR;
@@ -4565,26 +4914,30 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
          dst->yuv_gpu_dirty = true;
          dev->has_unflushed_work = true;
       } else if (!src_is_yuv && !dst_is_yuv) {
-         /* RGB -> RGB linear GPU blit. */
+         /* RGB -> RGB linear GPU blit (clipped to target_rect). */
+         RECT cs, cd;
+         if (!vp_clip_blit_rects(&srect, &drect, &target_rect, &cs, &cd))
+            continue;
+
          struct pipe_blit_info info;
          memset(&info, 0, sizeof(info));
          info.dst.resource = dst->prsrc;
          info.dst.level = dst_mip;
          info.dst.format = util_format_linear(dst->prsrc->format);
-         info.dst.box.x = drect.left;
-         info.dst.box.y = drect.top;
+         info.dst.box.x = cd.left;
+         info.dst.box.y = cd.top;
          info.dst.box.z = (int)dst_slice;
-         info.dst.box.width = drect.right - drect.left;
-         info.dst.box.height = drect.bottom - drect.top;
+         info.dst.box.width = cd.right - cd.left;
+         info.dst.box.height = cd.bottom - cd.top;
          info.dst.box.depth = 1;
          info.src.resource = src->prsrc;
          info.src.level = src_mip;
          info.src.format = util_format_linear(src->prsrc->format);
-         info.src.box.x = srect.left;
-         info.src.box.y = srect.top;
+         info.src.box.x = cs.left;
+         info.src.box.y = cs.top;
          info.src.box.z = (int)src_slice;
-         info.src.box.width = srect.right - srect.left;
-         info.src.box.height = srect.bottom - srect.top;
+         info.src.box.width = cs.right - cs.left;
+         info.src.box.height = cs.bottom - cs.top;
          info.src.box.depth = 1;
          info.mask = PIPE_MASK_RGBA;
          info.filter = PIPE_TEX_FILTER_LINEAR;
@@ -4656,8 +5009,8 @@ video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
             /* UV plane (BT.709 studio 16..240) */
             RECT uv_drect = {
                drect.left / 2, drect.top / 2,
-               MAX2((drect.right + 1) / 2, drect.left / 2 + 1),
-               MAX2((drect.bottom + 1) / 2, drect.top / 2 + 1),
+               (LONG)MAX2(((int64_t)drect.right + 1) / 2, (int64_t)(drect.left / 2) + 1),
+               (LONG)MAX2(((int64_t)drect.bottom + 1) / 2, (int64_t)(drect.top / 2) + 1),
             };
             RECT uv_trect = {
                target_rect.left / 2, target_rect.top / 2,

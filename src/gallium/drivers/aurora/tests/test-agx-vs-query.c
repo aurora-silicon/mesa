@@ -448,6 +448,11 @@ check_vs(struct pipe_context *pctx)
       };
       pctx->set_framebuffer_state(pctx, &fb);
       draw(pctx);
+      if (ctx->linked.fs && ctx->linked.fs->inline_blend_job) {
+         util_queue_finish(&agx_screen(pctx->screen)->inline_blend_queue);
+         ctx->dirty |= AGX_DIRTY_BLEND;
+         draw(pctx);
+      }
       CHECK(ctx->linked.fs && ctx->linked.fs->inline_blend_fs);
       CHECK(ctx->batch->g17p_fragment_shader == ctx->linked.fs->inline_blend_fs);
       before = ctx->batch->vdm.current;

@@ -10,6 +10,7 @@
  */
 
 #include "sm5_to_nir.h"
+#include "aurora/compiler/agx_nir.h"
 #include "sm5_tokens.h"
 
 #include <stdio.h>
@@ -701,6 +702,33 @@ sm5_input_var_mask(const struct sm5_ctx *c, const struct sm5_io_decl *d)
    return mask;
 }
 
+/* Where a register goes between two stages before the rasterizer. A layer or
+ * viewport index that is alone in the register can use its own slot, as can the
+ * primitive ID of a geometry shader. Beside anything else, the register is an
+ * ordinary varying: what a stage writes into it, the next one reads by the
+ * register's number. Between the control and the evaluation shader it always
+ * is, as nobody else looks at it there. */
+static int
+sm5_register_slot(const struct sm5_ctx *c, const struct sm5_io_decl *d,
+                  uint32_t reg, bool output, enum sm5_sysval_name sysval,
+                  unsigned *comps, bool *is_int)
+{
+   const bool in_patch = c->stage == (output ? MESA_SHADER_TESS_CTRL
+                                             : MESA_SHADER_TESS_EVAL);
+   unsigned slot_comps = *comps;
+   const int slot =
+      sm5_varying_loc_for_sysval(sysval, reg, &slot_comps, is_int);
+
+   /* The three above are the integers among the slots. */
+   if (*is_int && (d->mask != 0x1 || in_patch)) {
+      *is_int = false;
+      return VARYING_SLOT_VAR0 + (int)reg;
+   }
+
+   *comps = slot_comps;
+   return slot;
+}
+
 static nir_variable *
 sm5_get_input_var(struct sm5_ctx *c, uint32_t reg)
 {
@@ -747,7 +775,7 @@ sm5_get_input_var(struct sm5_ctx *c, uint32_t reg)
               c->stage == MESA_SHADER_GEOMETRY) {
       bool is_int = false;
       unsigned c_ov = 4;
-      loc = sm5_varying_loc_for_sysval(sysval, reg, &c_ov, &is_int);
+      loc = sm5_register_slot(c, d, reg, false, sysval, &c_ov, &is_int);
       const struct glsl_type *elem_t =
          is_int ? glsl_int_type() : glsl_vec4_type();
       unsigned arr_len = (c->stage == MESA_SHADER_GEOMETRY)
@@ -795,7 +823,7 @@ sm5_get_output_var_tcs_cp(struct sm5_ctx *c, uint32_t reg)
       snprintf(vname, sizeof(vname), "cp_out_%u", reg);
       bool is_int = false;
       unsigned c_ov = 4;
-      int loc = sm5_varying_loc_for_sysval(d->sysval, reg, &c_ov, &is_int);
+      int loc = sm5_register_slot(c, d, reg, true, d->sysval, &c_ov, &is_int);
       unsigned cp_out = MAX2(c->hs_out_cp_count, 1u);
       const struct glsl_type *type =
          glsl_array_type(glsl_vec4_type(), cp_out, 0);
@@ -849,7 +877,7 @@ sm5_get_output_shadow(struct sm5_ctx *c, uint32_t reg)
       if (c->stage == MESA_SHADER_VERTEX ||
           c->stage == MESA_SHADER_TESS_EVAL ||
           c->stage == MESA_SHADER_GEOMETRY) {
-         loc = sm5_varying_loc_for_sysval(d->sysval, reg, &comps, &is_int);
+         loc = sm5_register_slot(c, d, reg, true, d->sysval, &comps, &is_int);
       } else if (c->stage == MESA_SHADER_FRAGMENT) {
          loc = FRAG_RESULT_DATA0 + (int)reg;
          comps = 4;
@@ -918,6 +946,35 @@ sm5_load_ds_patch_reg(struct sm5_ctx *c, uint32_t reg)
    return nir_vec(b, ch, 4);
 }
 
+/* A layer or viewport index or a primitive ID that shares its register goes to
+ * its own slot too, for the rasterizer and the pixel shader. */
+static void
+sm5_store_shared_sysvals(struct sm5_ctx *c, const struct sm5_io_decl *d,
+                         nir_def *value)
+{
+   for (unsigned k = 0; k < 4; ++k) {
+      unsigned comps = 0;
+      bool is_int = false;
+      const int slot =
+         sm5_varying_loc_for_sysval(d->comp_sysval[k], 0, &comps, &is_int);
+      if (!is_int || d->var->data.location == slot)
+         continue;
+
+      nir_variable *var =
+         nir_find_variable_with_location(c->nir, nir_var_shader_out, slot);
+      if (!var) {
+         var = nir_variable_create(
+            c->nir, nir_var_shader_out, glsl_int_type(),
+            gl_varying_slot_name_for_stage(slot, c->stage));
+         var->data.location = slot;
+         /* Not a register, see aurora_attach_so_info() */
+         var->data.driver_location = SM5_MAX_IO_REGS;
+         var->data.stream = d->stream;
+      }
+      nir_store_var(&c->b, var, nir_channel(&c->b, value, k), 0x1);
+   }
+}
+
 static void
 sm5_flush_normal_outputs(struct sm5_ctx *c)
 {
@@ -928,6 +985,7 @@ sm5_flush_normal_outputs(struct sm5_ctx *c)
          nir_store_var(b, c->outputs[r].var,
                        nir_trim_vector(b, v, c->outputs[r].num_comps),
                        BITFIELD_MASK(c->outputs[r].num_comps));
+         sm5_store_shared_sysvals(c, &c->outputs[r], v);
       }
    }
    unsigned total_cc = c->num_out_clip + c->num_out_cull;
@@ -3741,6 +3799,7 @@ sm5_translate_inst(struct sm5_ctx *c)
       if (slot < AURORA_MAX_SRV_SLOTS) {
          c->srvs[slot].declared = true;
          c->srvs[slot].dim = sm5_decode_dcl_res_dim(tok0);
+         c->info.srv_dim[slot] = (uint8_t)c->srvs[slot].dim;
          c->srvs[slot].samples = (tok0 >> 16) & 0x7fu;
          for (unsigned k = 0; k < 4; ++k)
             c->srvs[slot].ret_type[k] = (enum sm5_return_type)((rtt >> (4u * k)) & 0xfu);
@@ -5588,6 +5647,16 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
       }
    }
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   /* Direct3D has no word for it, but applications draw a mesh again with
+    * another shader and test for the same depth: a pass for depth alone and
+    * then colour, or one more light. That needs the same bits from the same
+    * instructions, whatever else the shaders compute. */
+   nir_foreach_shader_out_variable(var, nir) {
+      if (stage != MESA_SHADER_FRAGMENT &&
+          var->data.location == VARYING_SLOT_POS)
+         var->data.invariant = true;
+   }
+   NIR_PASS(_, nir, agx_nir_contract_invariant);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_constant_folding);

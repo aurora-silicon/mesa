@@ -3386,6 +3386,10 @@ struct hk_cs {
    /* Fat pointer to the start of the current chunk of the control stream */
    struct agx_ptr chunk;
 
+   /* The GPU can write the current and all later chunks
+    * (hk_ensure_cs_gpu_writable()) */
+   bool gpu_writable;
+
    /* Start pointer of the root control stream */
    void *start;
 
@@ -5272,6 +5276,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->current = b_current;
       a->end = b->end;
       a->chunk = b->chunk;
+      a->gpu_writable = b->gpu_writable;
       a->stream_linked |= linked || b->stream_linked;
       a->chunk_only_linked = false;
       a->strong_flush_end = b->strong_flush_end;
@@ -8567,6 +8572,13 @@ hk_pool_alloc_from_cached(struct hk_cmd_buffer *cmd,
                                          cpu_cached_out);
 }
 
+/* Whether hk_pool_cs_alloc() hands out memory that the GPU can only read. */
+static inline bool
+hk_pool_cs_gpu_readonly(const struct hk_device *dev)
+{
+   return agx_chip_agx3_path(dev->dev.chip) || dev->dev.primary_write_contract;
+}
+
 struct agx_ptr hk_pool_cs_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                                 uint32_t alignment);
 struct agx_ptr hk_pool_vdm_primary_alloc(struct hk_cmd_buffer *cmd,
@@ -9578,6 +9590,8 @@ hk_cmd_buffer_get_cs(struct hk_cmd_buffer *cmd, bool compute)
 
 void hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             size_t space);
+
+void hk_ensure_cs_gpu_writable(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 static inline uint64_t
 hk_cs_alloc_for_indirect(struct hk_cs *cs, size_t size_B)

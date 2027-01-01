@@ -1500,6 +1500,7 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp',
+      '-Wl,--wrap=hk_ensure_cs_gpu_writable',
       '-Wl,--wrap=agx_compile_shader_nir',
       '-Wl,--wrap=agx_compile_shader_nir_capture',
       '-Wl,--wrap=agx_compile_shader_nir_capture_ex',

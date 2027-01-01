@@ -44,6 +44,7 @@
 #define AURORA_AVD_QUIRK_NO_RECOVERY_RESET (1u << 5)
 #define AURORA_AVD_QUIRK_DIRECT_HOST       (1u << 6)
 #define AURORA_AVD_MAX_PROG_WORDS          16384u
+#define AURORA_AVD_MAX_BUF_BYTES           (64u * 1024u * 1024u)
 
 typedef struct _AURORA_AVD_CAPS_OUT {
    uint32_t AbiVersion;
@@ -723,8 +724,18 @@ typedef struct _AURORA_DXVA_Tile_AV1 {
    UCHAR Reserved8Bits;
 } AURORA_DXVA_Tile_AV1;
 
+typedef struct _AURORA_DXVA_Status_AV1 {
+   UINT StatusReportFeedbackNumber;
+   AURORA_DXVA_PicEntry_AV1 CurrPic;
+   UCHAR bBufType;
+   UCHAR bStatus;
+   UCHAR bReserved8Bits;
+   USHORT wNumMbsAffected;
+} AURORA_DXVA_Status_AV1;
+
 #pragma pack(pop)
 
 _Static_assert(sizeof(AURORA_DXVA_Status_H264) == 12, "DXVA_Status_H264 size");
 _Static_assert(sizeof(AURORA_DXVA_Status_HEVC) == 8, "DXVA_Status_HEVC size");
 _Static_assert(sizeof(AURORA_DXVA_Status_VPx) == 10, "DXVA_Status_VPx size");
+_Static_assert(sizeof(AURORA_DXVA_Status_AV1) == 45, "DXVA_Status_AV1 size");

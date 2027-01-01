@@ -1230,11 +1230,8 @@ hk_GetPhysicalDeviceImageFormatProperties2(
        !(pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) {
 
       sampleCounts =
-         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT
-#ifndef _WIN32
-         | (agx_chip_g17_m5(pdev->dev.chip) ? VK_SAMPLE_COUNT_8_BIT : 0)
-#endif
-         ;
+         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT |
+         (hk_dev_has_msaa_8x(&pdev->dev) ? VK_SAMPLE_COUNT_8_BIT : 0);
 
       VkSampleCountFlags attachmentSampleCounts = UINT32_MAX;
       if (features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)

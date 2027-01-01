@@ -32474,7 +32474,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                    struct agx_draw *draw, bool *needs_idx_robust,
                    bool *g17p_native_bind_tail_emitted,
                    const struct agx_draw *conditional_direct,
-                   struct hk_robust_index_batch *batch)
+                   struct hk_robust_index_batch *batch,
+                   bool gpu_writable_cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -32789,13 +32790,6 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          return NULL;
    }
 
-   /* HAL200's indexed draw packet carries its own native restart-state
-    * record. Geometry/XFB lowers even a non-indexed API draw to that packet,
-    * so emitting the legacy state here as well produces two consecutive
-    * restart records before the synthetic indexed draw. */
-   if ((draw->restart || geom) && !agx_chip_agx3_path(dev->dev.chip))
-      hk_flush_index(cmd, cs);
-
    /* The HAL200 draw-state selector holds 16-bit scissor and
     * depth-bias indices. A stream whose arrays are about to exceed that
     * (only reachable with >65k distinct scissor/depth-bias states) is ended
@@ -32815,6 +32809,23 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 
       hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
    }
+
+   /* Switch GPU-patched draws (robust-index, GPU-patched mesh dispatches, or
+    * mesh skip-links) to writable stream memory after any render-pass split
+    * and before emitting restart state or the HAL200 bind tail, so no stream
+    * link ever separates the bind tail from its draw. */
+   if (gpu_writable_cs || (*needs_idx_robust && !adj)) {
+      hk_ensure_cs_gpu_writable(cmd, cs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+
+   /* HAL200's indexed draw packet carries its own native restart-state
+    * record. Geometry/XFB lowers even a non-indexed API draw to that packet,
+    * so emitting the legacy state here as well produces two consecutive
+    * restart records before the synthetic indexed draw. */
+   if ((draw->restart || geom) && !agx_chip_agx3_path(dev->dev.chip))
+      hk_flush_index(cmd, cs);
 
    /* Load operations come before every read of the pass. So the application may
     * order the reads with a barrier between attachment accesses. The wait of such
@@ -33847,6 +33858,16 @@ hk_queue_vdm_truncate(struct hk_cmd_buffer *cmd,
 
    ((struct libagx_vdm_truncate_job *)pre->vdm_truncate_pending.jobs.cpu)
       [pre->vdm_truncate_pending.count++] = *job;
+}
+
+/* Switch before emitting restart state: a link invalidates that state on
+ * HAL300. Native AGX3 callers switch before bind-tail publication, so this is
+ * a no-op there once already writable. */
+static bool
+hk_prepare_robust_index_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   hk_ensure_cs_gpu_writable(cmd, cs);
+   return !vk_command_buffer_has_error(&cmd->vk);
 }
 
 static void
@@ -36698,7 +36719,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          hk_flush_gfx_state(cmd, draw_id, &draw, &needs_idx_robust,
                             &g17p_native_bind_tail_emitted,
                             conditional_direct_indexed ? &api_draw : NULL,
-                            batch);
+                            batch, false);
       /* If we failed to allocate a control stream, we've already lost the
        * device. Just drop the draw so we don't crash.
        */
@@ -36968,11 +36989,14 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          assert(!geom && !tess && !adj);
          perf_debug(cmd, "lowering robust index buffer");
 
+         cs->current = out;
+         if (!hk_prepare_robust_index_stream(cmd, cs))
+            return;
+
          /* The kernel writes the M5 Index List into a slot reserved after
           * this point; its restart state goes before it. */
          if (agx_chip_hal300_path(dev->dev.chip) && draw.restart)
-            out = hk_m5_emit_restart_index(cmd, cs, out, draw);
-         cs->current = out;
+            cs->current = hk_m5_emit_restart_index(cmd, cs, cs->current, draw);
 
          draw = hk_draw_as_indexed_indirect(cmd, draw);
          if (!hk_robust_index_rewrite_admitted(dev, draw, topology)) {
@@ -37225,7 +37249,8 @@ hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
 /* Record the VDM mesh launch of a draw whose object program, root and
  * object parameters are already set up. */
 static void
-hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
+hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+                      bool gpu_writable_cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -37236,7 +37261,7 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    struct agx_draw dummy = {.b = agx_1d(3)};
    bool robust = false, tail = false;
    struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &dummy, &robust,
-                                         &tail, NULL, NULL);
+                                         &tail, NULL, NULL, gpu_writable_cs);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
 
@@ -37461,7 +37486,7 @@ hk_draw_mesh_sw_task(struct hk_cmd_buffer *cmd, uint64_t grid,
     * HK_MESH_LAUNCH_WGS mesh workgroups. */
    gfx->mesh.launch = 0;
    gfx->mesh.object_params = params_alloc.gpu;
-   hk_record_mesh_launch(cmd, draw_id);
+   hk_record_mesh_launch(cmd, draw_id, false);
    if (vk_command_buffer_has_error(&cmd->vk) || !cmd->current_cs.gfx)
       return;
    hk_dispatch_task_kernel(cmd, task, record, grid, cpu_grid, draw_id,
@@ -37624,7 +37649,7 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
          gfx->mesh.last_g17p_params.va = gfx->mesh.object_params;
       }
       gfx->mesh.launch = 0;
-      hk_record_mesh_launch(cmd, draw_id);
+      hk_record_mesh_launch(cmd, draw_id, false);
       return;
    }
 
@@ -37650,11 +37675,22 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
       };
    }
 
+   const bool need_skip_link =
+      !cpu_grid && agx_vdm_stream_link_core_supported(dev->dev.chip) &&
+      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
    const uint32_t tail_launches = launches - 1;
    const size_t tail_bytes = (size_t)tail_launches *
                              (AGX_VDM_MESH_STATE_LENGTH +
                               AGX_VDM_MESH_DISPATCH_LENGTH);
    if (cmd->current_cs.gfx) {
+      /* Switch to GPU-writable memory before launch 0 when a pre-graphics
+       * skip-link will patch patch_addr, so launch 0 and continuations stay in
+       * one chunk without a mid-draw VDM_STREAM_LINK invalidating the tail. */
+      if (need_skip_link) {
+         hk_ensure_cs_gpu_writable(cmd, cmd->current_cs.gfx);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
       hk_ensure_cs_has_space(cmd, cmd->current_cs.gfx,
                              HK_GFX_DRAW_RESERVATION + tail_bytes);
       if (vk_command_buffer_has_error(&cmd->vk))
@@ -37663,7 +37699,7 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
 
    gfx->mesh.launch = 0;
    gfx->mesh.object_params = params_alloc.gpu;
-   hk_record_mesh_launch(cmd, draw_id);
+   hk_record_mesh_launch(cmd, draw_id, need_skip_link);
    if (vk_command_buffer_has_error(&cmd->vk) || !cmd->current_cs.gfx)
       return;
 
@@ -37682,8 +37718,7 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
                                             sizeof(params_cpu[0])))
       return;
 
-   if (!cpu_grid && agx_vdm_stream_link_core_supported(dev->dev.chip) &&
-       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+   if (need_skip_link) {
       hk_g17p_queue_mesh_skip_link(cmd, cs, patch_cpu, patch_addr, grid,
                                    count_address, pred_addr, draw_id, pred_inv);
    }
@@ -37790,7 +37825,7 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    hk_g17p_note_depth_use(cmd);
    bool robust = false, tail = false;
    struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &draw2, &robust, &tail,
-                                         NULL, NULL);
+                                         NULL, NULL, false);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
 
@@ -38146,7 +38181,7 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    struct agx_draw dummy = {.b = agx_1d(3)};
    bool robust = false, tail = false;
    struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &dummy, &robust,
-                                         &tail, NULL, NULL);
+                                         &tail, NULL, NULL, task_gpu_dispatch);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
 
@@ -38785,6 +38820,14 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
+   /* Batched robust-index draws are patched by compute: switch to writable
+    * memory before publishing vertex state / HAL200 bind tail. */
+   if (batch) {
+      hk_ensure_cs_gpu_writable(cmd, cs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
    /* An indirect count is not known when the draw is recorded. */
    cs->g17p_primitive_bound = UINT64_MAX;
 
@@ -38866,6 +38909,9 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_upload_stat(cmd, draws, 1);
    if (batch) {
+      if (!hk_prepare_robust_index_stream(cmd, cs))
+         return;
+
       /* A HAL300 Index List carries no restart value: the kernel writes it
        * into a slot reserved after this point, so its restart state goes
        * before it. Batched records were admitted by
@@ -39110,6 +39156,12 @@ hk_agx3_emit_indirect_multi_spans(struct hk_cmd_buffer *cmd,
    if ((batch && !republishes) ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL)
       return start;
+
+   if (batch) {
+      hk_ensure_cs_gpu_writable(cmd, cs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return start;
+   }
 
    struct hk_shader *hw_vs = NULL;
    bool uses_base_param = false;
@@ -39917,7 +39969,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    bool needs_idx_robust = false;
    bool tail_emitted = false;
    struct hk_cs *cs = hk_flush_gfx_state(
-      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL);
+      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL, false);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return true;
 
@@ -40698,7 +40750,7 @@ hk_CmdDrawIndirectStateAURORA(VkCommandBuffer commandBuffer,
    bool needs_idx_robust = false;
    bool tail_emitted = false;
    struct hk_cs *cs = hk_flush_gfx_state(
-      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL);
+      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL, false);
    if (!cs || vk_command_buffer_has_error(&cmd->vk)) {
       gfx->g17p_hoist_preamble_requested = prev_hoist_req;
       gfx->g17p_hoisted_preamble_va = prev_hoist_va;
@@ -42229,6 +42281,11 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    int eligible = agx_chip_agx3_path(dev->dev.chip) ? -1 : 0;
    struct hk_addr_range ib = gfx->index.buffer;
 
+   /* The kernel patches one of these draws. */
+   hk_ensure_cs_gpu_writable(cmd, cs);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      goto out;
+
    /* Draw 0 flushes any pending graphics state through the standard path. */
    {
       hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
@@ -42747,6 +42804,12 @@ hk_cmd_dgc_vdm_truncate_begin(struct hk_cmd_buffer *cmd,
    if (!cs)
       return false;
 
+   /* The count kernel patches these draws. Switch before recording any
+    * draw site, so a later robust-index draw cannot split that site. */
+   hk_ensure_cs_gpu_writable(cmd, cs);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
    trunc->cs = cs;
    trunc->spans = (struct hk_vdm_span_list){
       .spans = trunc->stack_spans,
@@ -43031,7 +43094,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    bool needs_idx_robust = false;
    bool tail_emitted = false;
    struct hk_cs *cs = hk_flush_gfx_state(
-      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL);
+      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL, false);
    if (!cs || vk_command_buffer_has_error(&cmd->vk)) {
       *gen = (struct hk_generated_commands_state){0};
       hk_generated_end_gfx_tokens(cmd, layout, &saved, false);

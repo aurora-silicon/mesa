@@ -1818,11 +1818,18 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
       return false;
 
    if (needs_copy) {
+      void *new_map = agx_bo_map(new_);
+      const void *old_map = agx_bo_map(old);
+      if (!new_map || !old_map) {
+         agx_bo_unreference(dev, new_);
+         return false;
+      }
+
       perf_debug_ctx(ctx, "Shadowing %zu bytes on the CPU (%s)", size,
                      (old->flags & AGX_BO_WRITEBACK) ? "cached" : "uncached");
       agx_resource_debug(rsrc, "Shadowed: ");
 
-      memcpy(agx_bo_map(new_), agx_bo_map(old), size);
+      memcpy(new_map, old_map, size);
 #ifdef _WIN32
       agx_bo_mark_cpu_written(new_, 0, size);
 #endif
@@ -4796,6 +4803,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    simple_mtx_init(&ctx->oq_lock, mtx_plain);
    simple_mtx_init(&ctx->xfb_cpu_lock, mtx_plain);
    simple_mtx_init(&ctx->query_lock, mtx_plain);
+   ctx->fast_link_cache =
+      rzalloc_array(ctx, struct agx_fast_link_cache_entry,
+                    AGX_FAST_LINK_CACHE_SIZE);
 
    pctx->destroy = agx_destroy_context;
    pctx->flush = agx_flush;
@@ -5572,6 +5582,8 @@ agx_destroy_screen(struct pipe_screen *pscreen)
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
+   if (util_queue_is_initialized(&screen->inline_blend_queue))
+      util_queue_destroy(&screen->inline_blend_queue);
 
    const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
 #ifdef _WIN32
@@ -5862,6 +5874,8 @@ agx_screen_init_common(struct agx_screen *agx_screen)
 #endif
    util_queue_init(&agx_screen->shader_compiler_queue, "agx_sh", 64,
                    num_threads, queue_flags, NULL);
+   util_queue_init(&agx_screen->inline_blend_queue, "agx_bl", 64,
+                   MIN2(num_threads, 2u), queue_flags, NULL);
 
    /* TODO: Refactor readonly data? */
    {
@@ -5870,7 +5884,12 @@ agx_screen_init_common(struct agx_screen *agx_screen)
       if (!bo)
          return NULL;
 
-      agx_pack_txf_sampler((struct agx_sampler_packed *)agx_bo_map(bo));
+      struct agx_sampler_packed *txf_map = agx_bo_map(bo);
+      if (!txf_map) {
+         agx_bo_unreference(&agx_screen->dev, bo);
+         return NULL;
+      }
+      agx_pack_txf_sampler(txf_map);
 #ifdef _WIN32
       agx_bo_mark_cpu_written(bo, 0, bo->size);
 #endif
@@ -6144,6 +6163,37 @@ agx_context_get_last_submit_fence(struct pipe_context *pctx,
    *out_sync_handle = (uint32_t)sync;
    *out_fence_value = val;
    return true;
+}
+
+bool
+agx_context_present_fence(struct pipe_context *pctx, uint32_t *out_sync_handle,
+                          uint64_t *out_fence_value)
+{
+   if (!pctx || !pctx->screen || !out_sync_handle || !out_fence_value)
+      return false;
+   pctx = threaded_context_unwrap_sync(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   if (ctx->queue_id == UINT32_MAX)
+      return false;
+   agx_kmt_handle sync = 0;
+   uint64_t val = 0;
+   if (!agx_d3dkmt_present_fence(agx_device(pctx->screen), ctx->queue_id, &sync,
+                                 &val))
+      return false;
+   *out_sync_handle = (uint32_t)sync;
+   *out_fence_value = val;
+   return true;
+}
+
+void
+agx_context_present_signalled(struct pipe_context *pctx, uint64_t value)
+{
+   if (!pctx || !pctx->screen)
+      return;
+   pctx = threaded_context_unwrap_sync(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   if (ctx->queue_id != UINT32_MAX)
+      agx_d3dkmt_present_signalled(agx_device(pctx->screen), ctx->queue_id, value);
 }
 
 bool

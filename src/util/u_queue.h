@@ -191,6 +191,30 @@ util_queue_fence_is_signalled(struct util_queue_fence *fence)
 #endif
 #endif
 
+/* Unlike util_queue_fence_is_signalled(), this establishes acquire ordering
+ * with util_queue_fence_signal() (and on the standard fence, synchronizes
+ * with the signal's mutex release) so the caller may immediately read or
+ * release worker-published job output when it returns true.
+ */
+static inline bool
+util_queue_fence_is_signalled_acquire(struct util_queue_fence *fence)
+{
+#ifdef UTIL_QUEUE_FENCE_FUTEX
+#if defined(PIPE_ATOMIC_GCC_INTRINSIC) && defined(USE_GCC_ATOMIC_BUILTINS)
+   return p_atomic_read(&fence->val) == 0;
+#else
+   /* Some atomic backends implement p_atomic_read() as a volatile load rather
+    * than an acquire load. Use a non-modifying CAS to establish acquire. */
+   return p_atomic_cmpxchg(&fence->val, 0, 0) == 0;
+#endif
+#else
+   mtx_lock(&fence->mutex);
+   const bool signalled = fence->signalled != 0;
+   mtx_unlock(&fence->mutex);
+   return signalled;
+#endif
+}
+
 void
 _util_queue_fence_wait(struct util_queue_fence *fence);
 
