@@ -6676,6 +6676,7 @@ agx_create_shader_state(struct pipe_context *pctx,
 
    so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
+   simple_mtx_init(&so->linked_lock, mtx_plain);
    so->base = *cso;
 
    nir_shader *nir = cso->type == PIPE_SHADER_IR_NIR
@@ -6810,6 +6811,7 @@ agx_create_compute_state(struct pipe_context *pctx,
 
    so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
+   simple_mtx_init(&so->linked_lock, mtx_plain);
    so->type = MESA_SHADER_COMPUTE;
    so->variants = _mesa_hash_table_create(so, asahi_cs_shader_key_hash,
                                           asahi_cs_shader_key_equal);
@@ -7253,9 +7255,10 @@ agx_inline_blend_epilog_admitted(nir_shader *epilog)
  * from the program it launches, so the two must agree on the rest, as
  * Borealis requires of its inline-blend programs
  * (hk_g17p_mono_layout_mismatch()). */
-static bool
+bool
 agx_inline_blend_fs_launchable(enum agx_chip chip,
                                const struct agx_compiled_shader *main,
+                               const struct agx_fs_epilog_key *ekey,
                                const struct agx_shader_part *part)
 {
    const struct agx_shader_info *a = &main->b.info, *m = &part->info;
@@ -7289,6 +7292,16 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
        (m->rodata.size_16 && ((m->rodata.base_uniform & 1) ||
                               !agx_g17p_fs_rodata_qualified(m))))
       return false;
+
+   /* A textured fragment relocates its blend constants after the launched
+    * program's uniform footprint (agx_create_inline_blend_fs()). Reject parts
+    * that overflow the native uniform file before caching or launching. */
+   if (ekey->blend_constant_base) {
+      uint16_t blend_base;
+      if (!agx3_g17p_fragment_blend_constant_base(
+             chip, agx_g17p_fragment_uniform_end(m), &blend_base))
+         return false;
+   }
 
    /* A program that spills where the main does not runs slower than the
     * split link. */
@@ -7411,11 +7424,12 @@ agx_compile_inline_blend_part(struct agx_device *dev,
        * constant program, and its pixel transaction must be proven. */
       bkey.no_preamble = false;
       bkey.g17p_native_uniforms = true;
+      bkey.g17p_uniform_dma = false;
       bkey.m5_uniform_blend = true;
    }
 
    ok = agx_compile_shader_nir(nir, &bkey, part) && part->info.binary_size &&
-        agx_inline_blend_fs_launchable(dev->chip, main, part);
+        agx_inline_blend_fs_launchable(dev->chip, main, ekey, part);
    if (!ok) {
       free(part->binary);
       memset(part, 0, sizeof(*part));
@@ -7476,7 +7490,8 @@ agx_get_inline_blend_part(struct agx_context *ctx,
       return NULL;
 
    struct disk_cache *cache = screen->disk_cache;
-   if (agx_disk_cache_retrieve_inline_blend(cache, main, ekey, part))
+   if (agx_disk_cache_retrieve_inline_blend(cache, screen->dev.chip, main,
+                                            ekey, part))
       return NULL;
 
    if (util_queue_is_initialized(&screen->inline_blend_queue) &&
@@ -7486,7 +7501,7 @@ agx_get_inline_blend_part(struct agx_context *ctx,
          util_queue_fence_init(&job->ready);
          job->screen = screen;
          job->main = main;
-         job->epilog = *ekey;
+         agx_fs_epilog_key_copy_clean(&job->epilog, ekey);
          util_queue_add_job(&screen->inline_blend_queue, job, &job->ready,
                             agx_inline_blend_job_run, NULL, 0);
          return job;
@@ -7506,16 +7521,21 @@ agx_create_inline_blend_fs(struct agx_device *dev,
                            struct agx_shader_part *part,
                            uint16_t *blend_constant_base)
 {
-   if (!part->info.binary_size)
+   if (!part->info.binary_size) {
+      free(part->binary);
+      part->binary = NULL;
       return NULL;
+   }
 
    struct agx_compiled_shader *fs = CALLOC_STRUCT(agx_compiled_shader);
    if (!fs) {
       free(part->binary);
+      part->binary = NULL;
       return NULL;
    }
 
    fs->b = *part;
+   part->binary = NULL;
    fs->so = main->so;
    fs->stage = main->stage;
    fs->g17p_texture_resources = main->g17p_texture_resources;
@@ -7557,11 +7577,13 @@ fail:
 }
 
 /* Link a program from its parts, with the part that blends inline if there is
- * one (which this takes). */
+ * one (which this takes). When @require_inline_blend is true, fail instead of
+ * falling back to allocate a duplicate split epilog link. */
 static struct agx_linked_shader *
 agx_link_program(struct agx_context *ctx, struct agx_uncompiled_shader *so,
                  struct agx_fast_link_key *key,
-                 struct agx_shader_part *inline_blend)
+                 struct agx_shader_part *inline_blend,
+                 bool require_inline_blend)
 {
    struct agx_compiled_shader *prolog = NULL, *epilog = NULL;
    struct agx_compiled_shader *inline_fs = NULL;
@@ -7582,6 +7604,8 @@ agx_link_program(struct agx_context *ctx, struct agx_uncompiled_shader *so,
                                              key->main, &key->epilog.fs,
                                              inline_blend,
                                              &blend_constant_base);
+      if (require_inline_blend && !inline_fs)
+         return NULL;
 
       /* A multisampled G17G epilog stores through the coverage register as
        * G17P's does: Apple's 4x fragment reads SR39 and names it in LSTCOL
@@ -7673,26 +7697,34 @@ agx_link_program(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    return linked;
 }
 
-/* If the program that blends inline is ready, link it and let it take over. */
+/* If the program that blends inline is ready, link it and let it take over.
+ * Caller holds so->linked_lock; any claimed job is returned via *done_job so
+ * it can be destroyed after releasing the lock. */
 static struct agx_linked_shader *
-agx_take_inline_blend(struct agx_context *ctx, struct agx_uncompiled_shader *so,
-                      struct agx_fast_link_key *key, struct hash_entry *ent)
+agx_take_inline_blend_locked(struct agx_context *ctx,
+                             struct agx_uncompiled_shader *so,
+                             struct agx_fast_link_key *key,
+                             struct hash_entry *ent,
+                             struct agx_inline_blend_job **done_job)
 {
+   simple_mtx_assert_locked(&so->linked_lock);
+
    struct agx_linked_shader *split = ent->data;
    struct agx_inline_blend_job *job = split->inline_blend_job;
 
-   if (!util_queue_fence_is_signalled(&job->ready))
+   if (!util_queue_fence_is_signalled_acquire(&job->ready))
       return split;
 
    struct agx_shader_part part = job->part;
    memset(&job->part, 0, sizeof(job->part));
    split->inline_blend_job = NULL;
-   agx_inline_blend_job_free(job);
+   *done_job = job;
 
    if (!part.info.binary_size)
       return split;
 
-   struct agx_linked_shader *linked = agx_link_program(ctx, so, key, &part);
+   struct agx_linked_shader *linked =
+      agx_link_program(ctx, so, key, &part, true);
    if (!linked)
       return split;
 
@@ -7706,13 +7738,43 @@ static struct agx_linked_shader *
 asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
                 struct agx_fast_link_key *key)
 {
-   /* Try the cache */
-   struct hash_entry *ent = _mesa_hash_table_search(so->linked_shaders, key);
+   const uint32_t hash = agx_fast_link_key_hash(key);
+   struct agx_fast_link_cache_entry *slot = NULL;
+
+   /* Lock-free per-context L1 cache for finalized linked shaders (those with
+    * no pending inline_blend_job). Steady-state draws resolve here without
+    * touching so->linked_lock or so->linked_shaders. */
+   if (likely(ctx->fast_link_cache)) {
+      const uint32_t idx =
+         (hash ^ (uint32_t)so->id ^ (uint32_t)(so->id >> 32)) &
+         (AGX_FAST_LINK_CACHE_SIZE - 1);
+      slot = &ctx->fast_link_cache[idx];
+      if (likely(slot->shader_id == so->id && slot->hash == hash &&
+                 agx_fast_link_key_equal(&slot->key, key)))
+         return slot->linked;
+   }
+
+   /* Slow path: synchronize shared-shader table access and job claims. */
+   struct agx_inline_blend_job *done_job = NULL;
+   simple_mtx_lock(&so->linked_lock);
+
+   struct hash_entry *ent =
+      _mesa_hash_table_search_pre_hashed(so->linked_shaders, hash, key);
    if (ent) {
       struct agx_linked_shader *linked = ent->data;
-      return likely(!linked->inline_blend_job)
-                ? linked
-                : agx_take_inline_blend(ctx, so, key, ent);
+      if (unlikely(linked->inline_blend_job))
+         linked = agx_take_inline_blend_locked(ctx, so, key, ent, &done_job);
+      const bool cacheable = !linked->inline_blend_job;
+      simple_mtx_unlock(&so->linked_lock);
+      if (done_job)
+         agx_inline_blend_job_free(done_job);
+      if (likely(slot && cacheable)) {
+         slot->shader_id = so->id;
+         slot->hash = hash;
+         memcpy(&slot->key, key, sizeof(*key));
+         slot->linked = linked;
+      }
+      return linked;
    }
 
    /* Never link on top of a refused main program: agx_fast_link() would
@@ -7723,8 +7785,10 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    if (key->main && key->main->upload_failed && !p_atomic_read(&key->main->bo))
       agx_upload_compiled_shader(agx_device(ctx->base.screen), key->main);
 
-   if (!agx_program_usable(key->main))
+   if (!agx_program_usable(key->main)) {
+      simple_mtx_unlock(&so->linked_lock);
       return NULL;
+   }
 
    struct agx_shader_part inline_blend = {0};
    struct agx_inline_blend_job *job = NULL;
@@ -7732,8 +7796,9 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
       job = agx_get_inline_blend_part(ctx, key, &inline_blend);
 
    struct agx_linked_shader *linked =
-      agx_link_program(ctx, so, key, &inline_blend);
+      agx_link_program(ctx, so, key, &inline_blend, false);
    if (!linked) {
+      simple_mtx_unlock(&so->linked_lock);
       if (job)
          agx_inline_blend_job_free(job);
       return NULL;
@@ -7744,7 +7809,17 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    /* Cache the fast linked program */
    union asahi_shader_key *cloned_key =
       ralloc_memdup(so->linked_shaders, key, sizeof(*key));
-   _mesa_hash_table_insert(so->linked_shaders, cloned_key, linked);
+   _mesa_hash_table_insert_pre_hashed(so->linked_shaders, hash, cloned_key,
+                                      linked);
+   const bool cacheable = !job;
+   simple_mtx_unlock(&so->linked_lock);
+
+   if (likely(slot && cacheable)) {
+      slot->shader_id = so->id;
+      slot->hash = hash;
+      memcpy(&slot->key, key, sizeof(*key));
+      slot->linked = linked;
+   }
    return linked;
 }
 
@@ -8867,6 +8942,7 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
 
       _mesa_hash_table_destroy(so->linked_shaders, NULL);
    }
+   simple_mtx_destroy(&so->linked_lock);
 
    blob_finish(&so->serialized_nir);
    blob_finish(&so->early_serialized_nir);
@@ -10641,7 +10717,9 @@ agx_g17p_graphics_template_emit_plan(
    return true;
 }
 
-static struct agx_g17p_graphics_template *
+static simple_mtx_t agx_g17p_template_lock = SIMPLE_MTX_INITIALIZER;
+
+static const struct agx_g17p_graphics_template *
 agx_g17p_graphics_program_find_plan(
    struct agx_linked_shader *linked,
    const struct agx3_g17p_graphics_program_desc *desc)
@@ -10651,21 +10729,13 @@ agx_g17p_graphics_program_find_plan(
                                                 desc->uniform_range_count))
       return NULL;
 
-   struct agx_g17p_graphics_template **slot =
-      &linked->g17p_graphics_templates;
-   while (*slot) {
-      struct agx_g17p_graphics_template *entry = *slot;
+   for (const struct agx_g17p_graphics_template *entry =
+           p_atomic_read(&linked->g17p_graphics_templates);
+        entry; entry = entry->next) {
       if (entry->has_plan &&
           agx_g17p_graphics_template_matches_shape(entry, desc) &&
-          hk_ioto_patch_plan_fits(&entry->plan, desc->uniform_ranges)) {
-         if (*slot != linked->g17p_graphics_templates) {
-            *slot = entry->next;
-            entry->next = linked->g17p_graphics_templates;
-            linked->g17p_graphics_templates = entry;
-         }
+          hk_ioto_patch_plan_fits(&entry->plan, desc->uniform_ranges))
          return entry;
-      }
-      slot = &entry->next;
    }
    return NULL;
 }
@@ -10682,14 +10752,11 @@ agx_g17p_graphics_program_relocate_cached(
       return agx_g17p_graphics_template_emit_plan(plan, desc->uniform_ranges,
                                                   output, capacity, written);
 
-   struct agx_g17p_graphics_template **slot =
-      &linked->g17p_graphics_templates;
-   while (*slot) {
-      struct agx_g17p_graphics_template *entry = *slot;
-      if (entry->has_plan) {
-         slot = &entry->next;
+   for (const struct agx_g17p_graphics_template *entry =
+           p_atomic_read(&linked->g17p_graphics_templates);
+        entry; entry = entry->next) {
+      if (entry->has_plan)
          continue;
-      }
       uint16_t length;
       /* The composer checks the complete shader/imageblock state, range
        * layout, address-cache topology and immediate instruction widths.
@@ -10698,15 +10765,9 @@ agx_g17p_graphics_program_relocate_cached(
       if (agx3_g17p_graphics_program_template_relocate(
              chip, &entry->desc, desc, &entry->program, output, capacity,
              &length)) {
-         if (*slot != linked->g17p_graphics_templates) {
-            *slot = entry->next;
-            entry->next = linked->g17p_graphics_templates;
-            linked->g17p_graphics_templates = entry;
-         }
          *written = length;
          return true;
       }
-      slot = &entry->next;
    }
    return false;
 }
@@ -10717,24 +10778,44 @@ agx_g17p_graphics_program_generate_cached(
    const struct agx3_g17p_graphics_program_desc *desc, void *output,
    size_t capacity, size_t *written)
 {
+   simple_mtx_lock(&agx_g17p_template_lock);
+
+   /* Another thread may have published a matching template while we waited. */
+   if (agx_g17p_graphics_program_relocate_cached(chip, linked, desc, output,
+                                                 capacity, written)) {
+      simple_mtx_unlock(&agx_g17p_template_lock);
+      return true;
+   }
+
    const bool can_plan = agx_g17p_graphics_desc_supports_plan(desc);
    unsigned count = 0;
    unsigned shapes = 0;
-   struct agx_g17p_graphics_template **slot =
-      &linked->g17p_graphics_templates;
-   while (*slot) {
-      if (can_plan && (*slot)->has_plan &&
-          agx_g17p_graphics_template_matches_shape(*slot, desc))
+   for (const struct agx_g17p_graphics_template *cur =
+           linked->g17p_graphics_templates;
+        cur; cur = cur->next) {
+      if (can_plan && cur->has_plan &&
+          agx_g17p_graphics_template_matches_shape(cur, desc))
          ++shapes;
-      slot = &(*slot)->next;
       ++count;
+   }
+
+   /* Published entries are immutable and never freed while @linked is alive
+    * so lock-free readers and repeat draws cannot race eviction. Bound memory
+    * by falling back to an unpublished program once the cache is full (moving
+    * ranges are already covered by an address-independent template). */
+   if (count >= AGX_G17P_GRAPHICS_TEMPLATE_LIMIT) {
+      simple_mtx_unlock(&agx_g17p_template_lock);
+      return agx3_g17p_graphics_program_write_unpublished(
+         chip, desc, output, capacity, written);
    }
 
    struct agx_g17p_graphics_template *entry =
       rzalloc(linked, struct agx_g17p_graphics_template);
-   if (!entry)
+   if (!entry) {
+      simple_mtx_unlock(&agx_g17p_template_lock);
       return agx3_g17p_graphics_program_write_unpublished(
          chip, desc, output, capacity, written);
+   }
 
    entry->desc = *desc;
    memcpy(entry->ranges, desc->uniform_ranges,
@@ -10765,6 +10846,7 @@ agx_g17p_graphics_program_generate_cached(
              chip, &entry->desc, &entry->program) ||
           entry->program.program.length > capacity) {
          ralloc_free(entry);
+         simple_mtx_unlock(&agx_g17p_template_lock);
          return false;
       }
    }
@@ -10776,20 +10858,12 @@ agx_g17p_graphics_program_generate_cached(
          entry->program.program.length, entry->desc.patchable);
    }
 
-   /* Bound memory and lookup cost even when an application keeps changing
-    * its uniform allocation layout. The coldest entry is evicted. */
-   if (count == AGX_G17P_GRAPHICS_TEMPLATE_LIMIT) {
-      slot = &linked->g17p_graphics_templates;
-      while ((*slot)->next)
-         slot = &(*slot)->next;
-      ralloc_free(*slot);
-      *slot = NULL;
-   }
    entry->next = linked->g17p_graphics_templates;
-   linked->g17p_graphics_templates = entry;
-   linked->g17p_graphics_templates_generated++;
+   p_atomic_set(&linked->g17p_graphics_templates, entry);
+   p_atomic_inc(&linked->g17p_graphics_templates_generated);
    *written = entry->program.program.length;
    memcpy(output, entry->program.program.bytes, *written);
+   simple_mtx_unlock(&agx_g17p_template_lock);
    return true;
 }
 
@@ -11072,7 +11146,8 @@ agx_draw_repeat_record_program(struct agx_batch *batch,
    r->range_count = count;
    r->table_mask = table_mask;
    r->plan = plan;
-   r->templates_generated = linked->g17p_graphics_templates_generated;
+   r->templates_generated =
+      p_atomic_read(&linked->g17p_graphics_templates_generated);
    r->vs = cs;
    r->linked_vs = linked;
    r->program_ok = true;
@@ -11217,9 +11292,10 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
    /* With absolute constant-program branches, relocation does not depend on
     * program_va. Try the cached patch plan before computing a conservative size
     * bound so plan hits allocate the exact program size with no 6 KiB staging
-    * buffer. */
+    * buffer. Published templates form an immutable prepend-only list, so plan
+    * lookup and emission are lock-free across contexts. */
    bool relocated = false;
-   if (linked->g17p_graphics_templates) {
+   if (p_atomic_read(&linked->g17p_graphics_templates)) {
       const struct agx_g17p_graphics_template *plan =
          agx_g17p_graphics_program_find_plan(linked, &desc);
       if (plan) {
@@ -24187,8 +24263,8 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
    uint8_t *out = batch->vdm.current;
 
    if (vs_dirty) {
-      /* A new template may have evicted the recorded one */
-      if (r->linked_vs->g17p_graphics_templates_generated !=
+      /* Re-evaluate if another template (e.g. address-independent) was added. */
+      if (p_atomic_read(&r->linked_vs->g17p_graphics_templates_generated) !=
           r->templates_generated)
          return false;
 

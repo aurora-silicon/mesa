@@ -4803,6 +4803,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    simple_mtx_init(&ctx->oq_lock, mtx_plain);
    simple_mtx_init(&ctx->xfb_cpu_lock, mtx_plain);
    simple_mtx_init(&ctx->query_lock, mtx_plain);
+   ctx->fast_link_cache =
+      rzalloc_array(ctx, struct agx_fast_link_cache_entry,
+                    AGX_FAST_LINK_CACHE_SIZE);
 
    pctx->destroy = agx_destroy_context;
    pctx->flush = agx_flush;

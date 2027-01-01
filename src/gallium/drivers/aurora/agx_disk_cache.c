@@ -359,11 +359,15 @@ agx_disk_cache_inline_blend_key(struct disk_cache *cache,
    if (!cache || !main->has_disk_key)
       return false;
 
+   struct agx_fs_epilog_key clean_epilog;
+   agx_fs_epilog_key_copy_clean(&clean_epilog, epilog);
+
    static const char kind[] = "inline blend";
-   uint8_t data[sizeof(kind) + sizeof(cache_key) + sizeof(*epilog)];
+   uint8_t data[sizeof(kind) + sizeof(cache_key) + sizeof(clean_epilog)];
    memcpy(data, kind, sizeof(kind));
    memcpy(data + sizeof(kind), main->disk_key, sizeof(cache_key));
-   memcpy(data + sizeof(kind) + sizeof(cache_key), epilog, sizeof(*epilog));
+   memcpy(data + sizeof(kind) + sizeof(cache_key), &clean_epilog,
+          sizeof(clean_epilog));
    disk_cache_compute_key(cache, data, sizeof(data), key);
    return true;
 }
@@ -392,6 +396,7 @@ agx_disk_cache_store_inline_blend(struct disk_cache *cache,
 
 bool
 agx_disk_cache_retrieve_inline_blend(struct disk_cache *cache,
+                                     enum agx_chip chip,
                                      const struct agx_compiled_shader *main,
                                      const struct agx_fs_epilog_key *epilog,
                                      struct agx_shader_part *part)
@@ -421,10 +426,15 @@ agx_disk_cache_retrieve_inline_blend(struct disk_cache *cache,
              shader_info_valid(&check);
    if (ok && binary_size) {
       part->binary = malloc(binary_size);
-      if (part->binary)
+      if (part->binary) {
          blob_copy_bytes(&blob, part->binary, binary_size);
-      else
+         if (!agx_inline_blend_fs_launchable(chip, main, epilog, part)) {
+            free(part->binary);
+            ok = false;
+         }
+      } else {
          ok = false;
+      }
    }
    if (!ok)
       memset(part, 0, sizeof(*part));
@@ -432,6 +442,7 @@ agx_disk_cache_retrieve_inline_blend(struct disk_cache *cache,
    free(buffer);
    return ok;
 #else
+   (void)chip;
    return false;
 #endif
 }

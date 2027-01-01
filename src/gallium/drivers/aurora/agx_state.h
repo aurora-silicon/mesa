@@ -424,6 +424,20 @@ struct agx_fast_link_key {
    unsigned nr_samples_shaded;
 };
 
+#define AGX_FAST_LINK_CACHE_SIZE 128
+
+struct agx_fast_link_cache_entry {
+   uint64_t shader_id;
+   uint32_t hash;
+   struct agx_fast_link_key key;
+   struct agx_linked_shader *linked;
+};
+
+bool agx_inline_blend_fs_launchable(enum agx_chip chip,
+                                    const struct agx_compiled_shader *main,
+                                    const struct agx_fs_epilog_key *ekey,
+                                    const struct agx_shader_part *part);
+
 /* What a program that outputs the corners of triangles as points depends on
  * (agx_nir_lower_corners()). */
 struct agx_corner_key {
@@ -571,8 +585,10 @@ struct agx_uncompiled_shader {
     * corners of the triangles this shader outputs, NULL until the first one */
    struct hash_table *corner_progs;
 
-   /* agx_fast_link_key -> agx_linked_shader */
+   /* agx_fast_link_key -> agx_linked_shader; protected by linked_lock on
+    * slow-path lookups/inserts/job-claims so shared shaders are race-free. */
    struct hash_table *linked_shaders;
+   simple_mtx_t linked_lock;
 
    uint32_t xfb_strides[4];
    bool has_xfb_info;
@@ -1598,6 +1614,7 @@ struct agx_context {
    struct util_dynarray global_buffers;
 
    struct hash_table *generic_meta;
+   struct agx_fast_link_cache_entry *fast_link_cache;
    struct agx_bg_eot_cache bg_eot;
 
    /* Cached HAL200 bind-state block in CPU RAM so fragment-program-only
