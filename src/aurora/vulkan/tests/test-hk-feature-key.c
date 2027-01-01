@@ -436,10 +436,10 @@ check_fragment_rq_keys(enum agx_chip chip, struct hk_device *dev)
       CHECK(hk_fs_sample_variant_cache_key(dev, &sample_src, 4, sample[on]));
       CHECK(hk_first_fan_variant_cache_key(dev, main_fs, &fan_src, fan[on]));
       CHECK(hk_emulation_twin_cache_key(dev, &fs->s, &twin_src, HK_TWIN_BORDER,
-                                        true, false, 0, false, false, 0,
+                                        true, false, 0, false, false, 0, 0,
                                         twin[on]));
       CHECK(hk_emulation_twin_cache_key(dev, &cs->s, &twin_src, HK_TWIN_BORDER,
-                                        true, false, 0, false, false, 0,
+                                        true, false, 0, false, false, 0, 0,
                                         cs_twin[on]));
       CHECK(hk_tier1_variant_cache_key_bytes(
          dev, nir, sizeof(nir), 0, &rs, &key, 0, 0, MESA_SHADER_FRAGMENT, 1, 0,
@@ -576,31 +576,31 @@ main(void)
       b->vk.enabled_features = base_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_vs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk0));
+                                        false, 0, 0, tk0));
       b->vk.enabled_features = lva_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_vs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk1));
+                                        false, 0, 0, tk1));
       CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       /* FS twin key is unaffected by legacyVertexAttributes. */
       b->vk.enabled_features = base_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk2));
+                                        false, 0, 0, tk2));
       b->vk.enabled_features = lva_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk3));
+                                        false, 0, 0, tk3));
       CHECK(!memcmp(tk2, tk3, sizeof(tk2)));
       /* rayTracingPositionFetch separates twin keys. */
       b->vk.enabled_features = rq_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk2));
+                                        false, 0, 0, tk2));
       b->vk.enabled_features = pf_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk3));
+                                        false, 0, 0, tk3));
       CHECK(memcmp(tk2, tk3, sizeof(tk2)));
       b->vk.enabled_features = base_f;
 
@@ -682,11 +682,11 @@ main(void)
       b->vk.enabled_features = base_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk0));
+                                        false, 0, 0, tk0));
       b->vk.enabled_features = storage_uab_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk1));
+                                        false, 0, 0, tk1));
       if (agx_chip_is_agx3d(chips[i]))
          CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       else
@@ -696,11 +696,11 @@ main(void)
       b->vk.enabled_features = base_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk2));
+                                        false, 0, 0, tk2));
       b->vk.enabled_features = storage_uab_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk3));
+                                        false, 0, 0, tk3));
       CHECK(!memcmp(tk2, tk3, sizeof(tk2)));
 
       /* Descriptor-buffer layouts bypass record-time tables on G18G too. */
@@ -708,11 +708,11 @@ main(void)
       b->vk.enabled_features = base_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk0));
+                                        false, 0, 0, tk0));
       b->vk.enabled_features = storage_uab_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk1));
+                                        false, 0, 0, tk1));
       CHECK(!memcmp(tk0, tk1, sizeof(tk0)));
       fake_src.features = 0;
 
@@ -723,29 +723,29 @@ main(void)
       b->m5_native_as = false;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk0));
+                                        false, 0, 0, tk0));
       b->gen1_native_rq = true;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk1));
+                                        false, 0, 0, tk1));
       CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       b->gen1_native_rq = false;
       b->m5_rt.enabled = true;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk1));
+                                        false, 0, 0, tk1));
       CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       b->m5_rt.enabled = false;
       b->m5_native_as = true;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk1));
+                                        false, 0, 0, tk1));
       CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       b->m5_native_as = false;
       b->vk.enabled_features.rayTracingInvocationReorder = true;
       CHECK(hk_emulation_twin_cache_key(b, fake_cs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, 0, tk1));
+                                        false, 0, 0, tk1));
       CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       b->vk.enabled_features = base_f;
    }

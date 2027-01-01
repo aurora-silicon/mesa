@@ -615,6 +615,49 @@ hk_CreateSampler(VkDevice device,
          hk_twin_prebuild_start(dev);
    }
 
+   /* Track repeat/mirror samplers and fractional minLod/maxLod clamps for the
+    * lazy NPOT small-mip texel-offset workaround. Use SEQ_CST stores/loads so
+    * concurrent sampler and image-view creation in either order cannot miss
+    * promoting pdev->npot_offset_emulation. */
+   if (!info->unnormalizedCoordinates) {
+      const VkSamplerAddressMode modes[3] = {
+         info->addressModeU, info->addressModeV, info->addressModeW,
+      };
+      bool has_repeat_mirror = false;
+      for (unsigned i = 0; i < 3; ++i) {
+         if (modes[i] == VK_SAMPLER_ADDRESS_MODE_REPEAT ||
+             modes[i] == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ||
+             modes[i] == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE) {
+            has_repeat_mirror = true;
+            break;
+         }
+      }
+      if (has_repeat_mirror) {
+         const float min_q = CLAMP(info->minLod, 0.0f, 15.984375f);
+         const float max_q = CLAMP(info->maxLod, 0.0f, 15.984375f);
+         const unsigned min_raw = (unsigned)roundf(min_q * 64.0f);
+         const unsigned max_raw = (unsigned)roundf(max_q * 64.0f);
+         const bool min_frac = info->minLod > 0.0f && info->minLod < 15.0f &&
+                               (min_raw & 63u) != 0;
+         const bool max_frac = info->maxLod > 0.0f && info->maxLod < 15.0f &&
+                               (max_raw & 63u) != 0;
+         const bool frac_lod = min_frac || max_frac;
+         __atomic_store_n(&pdev->has_repeat_mirror_sampler, 1u,
+                          __ATOMIC_SEQ_CST);
+         if (frac_lod) {
+            __atomic_store_n(&pdev->has_frac_lod_repeat_sampler, 1u,
+                             __ATOMIC_SEQ_CST);
+         }
+         if (__atomic_load_n(&pdev->has_npot_small_mip_view,
+                             __ATOMIC_SEQ_CST)) {
+            const uint32_t bits =
+               HK_NPOT_OFFSET_BASIC | (frac_lod ? HK_NPOT_OFFSET_FRAC_LOD : 0u);
+            if ((p_atomic_read(&pdev->npot_offset_emulation) & bits) != bits)
+               hk_note_npot_offset_emulation(pdev, bits);
+         }
+      }
+   }
+
    /* Sanity check the noborder setting. There's no way to recover from it being
     * wrong but at least we can make noise to lint for errors in the driconf.
     */

@@ -626,7 +626,7 @@ fs2cs_shader_has_late_lazy_source(const struct hk_api_shader *api)
            api->lod_bias_source ||
            (api->long_texel_source &&
             (api->long_texel_trigger_mask & HK_LONG_TEXEL_INTEGER)) ||
-           api->store_window_source);
+           api->store_window_source || api->npot_offset_source);
 }
 
 unsigned
@@ -715,6 +715,10 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
                    fs_orig->store_window_source != NULL) &&
           (hk_api_shader_needs_store_window_twin_relaxed(pdev, vs_orig) ||
            hk_api_shader_needs_store_window_twin_relaxed(pdev, fs_orig))) ||
+         (unlikely(vs_orig->npot_offset_source != NULL ||
+                   fs_orig->npot_offset_source != NULL) &&
+          (hk_api_shader_needs_npot_offset_twin_relaxed(pdev, vs_orig) ||
+           hk_api_shader_needs_npot_offset_twin_relaxed(pdev, fs_orig))) ||
          vs_need_minmax || fs_need_minmax || vs_need_border || fs_need_border;
       if (!needs_promote &&
           unlikely(vs_orig->min_lod_source != NULL ||
@@ -4007,6 +4011,14 @@ fs2cs_record_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *target_cs,
       fs_api->late_desc_lazy_twin
          ? hk_api_shader_store_window_unemulated_mask(fs_api)
          : 0;
+   const uint8_t vs_npot_offset =
+      vs_api->late_desc_lazy_twin
+         ? hk_api_shader_npot_offset_unemulated_mask(vs_api)
+         : 0;
+   const uint8_t fs_npot_offset =
+      fs_api->late_desc_lazy_twin
+         ? hk_api_shader_npot_offset_unemulated_mask(fs_api)
+         : 0;
    struct hk_lazy_twin_site site = {
       .kind = HK_LAZY_TWIN_SITE_FS2CS,
       .cs = target_cs,
@@ -4021,6 +4033,8 @@ fs2cs_record_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *target_cs,
       .long_texel_trigger_mask = vs_long_texel | fs_long_texel,
       .store_window_unemulated_mask =
          vs_store_window | fs_store_window,
+      .npot_offset_unemulated_mask =
+         vs_npot_offset | fs_npot_offset,
       .min_lod_unemulated_mask = vs_min_lod | fs_min_lod,
       .root_gpu = p->root_alloc.gpu,
       .root_cpu = p->root_alloc.cpu,

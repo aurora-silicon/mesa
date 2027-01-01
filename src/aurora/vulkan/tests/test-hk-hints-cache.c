@@ -86,6 +86,8 @@ static const struct {
     hk_long_texel_buffer_remember},
    {"store_window", offsetof(struct hk_physical_device, store_window),
     hk_store_window_remember},
+   {"npot_offset", offsetof(struct hk_physical_device, npot_offset_emulation),
+    hk_npot_offset_emulation_remember},
 };
 
 static uint32_t *
