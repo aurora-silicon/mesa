@@ -1446,6 +1446,77 @@ TEST(M5ComputeRegisterRetry, TraversalThresholds)
       agx_m5_compute_retry_worthwhile(true, 208, &trial184, &trial208_tiny));
 }
 
+TEST(M5ComputeRegisterRetry, WorkgroupQuantizedEffectiveOccupancy)
+{
+   /* Effective resident threads quantize to whole workgroups when a fixed
+    * workgroup size fits within max_threads, and fall back to raw max_threads
+    * when unknown (0) or exceeding max_threads. */
+   EXPECT_EQ(agx_effective_resident_threads(704u, 0u), 704u);
+   EXPECT_EQ(agx_effective_resident_threads(704u, 64u), 704u);
+   EXPECT_EQ(agx_effective_resident_threads(640u, 64u), 640u);
+   EXPECT_EQ(agx_effective_resident_threads(704u, 128u), 640u);
+   EXPECT_EQ(agx_effective_resident_threads(640u, 128u), 640u);
+   EXPECT_EQ(agx_effective_resident_threads(576u, 128u), 512u);
+   EXPECT_EQ(agx_effective_resident_threads(512u, 128u), 512u);
+   EXPECT_EQ(agx_effective_resident_threads(512u, 1024u), 512u);
+
+   /* 16x8 (128 threads/WG) heavy spiller at 144 halves (704 -> 5 WGs = 640)
+    * stepping to 160 halves (640 -> 5 WGs = 640) loses zero resident WGs, so
+    * a 28% spill reduction wins for wg_size=128 while still requiring >=50%
+    * for unquantized/64-thread workgroups. */
+   agx_shader_info g144 = {};
+   g144.nr_gprs = 144;
+   g144.stats.gprs = 143;
+   g144.ra_spill_ops = 1256;
+   g144.ra_spill_bytes = 488;
+
+   agx_shader_info g160_better = g144;
+   g160_better.nr_gprs = 160;
+   g160_better.stats.gprs = 159;
+   g160_better.ra_spill_ops = 900;
+   g160_better.ra_spill_bytes = 360;
+
+   EXPECT_FALSE(
+      agx_m5_compute_retry_worthwhile_wg(true, 160, &g144, &g160_better, 0));
+   EXPECT_FALSE(
+      agx_m5_compute_retry_worthwhile_wg(true, 160, &g144, &g160_better, 64));
+   EXPECT_TRUE(
+      agx_m5_compute_retry_worthwhile_wg(true, 160, &g144, &g160_better, 128));
+
+   /* Same effective occupancy still rejects non-improving trials. */
+   agx_shader_info g160_same = g144;
+   g160_same.nr_gprs = 160;
+   g160_same.stats.gprs = 159;
+   EXPECT_FALSE(
+      agx_m5_compute_retry_worthwhile_wg(true, 160, &g144, &g160_same, 128));
+
+   /* Mild spiller at 144 halves needs 160-half retry at zero WG loss on 16x8,
+    * but not on 8x8 where 704 -> 640 drops a real resident workgroup. */
+   agx_shader_info g144_mild = {};
+   g144_mild.nr_gprs = 144;
+   g144_mild.stats.gprs = 143;
+   g144_mild.ra_spill_ops = 10;
+   g144_mild.ra_spill_bytes = 16;
+   EXPECT_FALSE(agx_m5_compute_retry_needed_wg(true, 160, &g144_mild, 64));
+   EXPECT_TRUE(agx_m5_compute_retry_needed_wg(true, 160, &g144_mild, 128));
+
+   /* Real 1-WG occupancy drop on 16x8 (144 -> 184: 5 WGs = 640 -> 4 WGs = 512)
+    * keeps the strict >=50% spill-reduction gate intact. */
+   agx_shader_info g184_partial = g144;
+   g184_partial.nr_gprs = 184;
+   g184_partial.stats.gprs = 183;
+   g184_partial.ra_spill_ops = 900;
+   g184_partial.ra_spill_bytes = 360;
+   EXPECT_FALSE(
+      agx_m5_compute_retry_worthwhile_wg(true, 184, &g144, &g184_partial, 128));
+
+   agx_shader_info g184_half = g184_partial;
+   g184_half.ra_spill_ops = 600;
+   g184_half.ra_spill_bytes = 240;
+   EXPECT_TRUE(
+      agx_m5_compute_retry_worthwhile_wg(true, 184, &g144, &g184_half, 128));
+}
+
 TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
 {
    agx_shader_info wide = {};

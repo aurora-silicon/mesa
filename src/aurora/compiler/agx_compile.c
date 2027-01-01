@@ -34761,8 +34761,9 @@ agx_info_gprs(const struct agx_shader_info *info)
 }
 
 bool
-agx_m5_compute_retry_needed(bool rt, unsigned tier,
-                            const struct agx_shader_info *current)
+agx_m5_compute_retry_needed_wg(bool rt, unsigned tier,
+                               const struct agx_shader_info *current,
+                               unsigned wg_size)
 {
    if (!current)
       return rt;
@@ -34775,9 +34776,14 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
    const unsigned inner_spills =
       rt ? current->innermost_loop_ra_spill_ops : 0;
 
-   if (gprs > 0 && (spills > 0 || scratch > 0) &&
-       agx_occupancy_for_register_count(tier).max_threads >=
-       agx_occupancy_for_register_count(gprs).max_threads)
+   const unsigned tier_threads = agx_effective_resident_threads(
+      agx_occupancy_for_register_count(tier).max_threads, wg_size);
+   const unsigned cur_threads =
+      gprs > 0 ? agx_effective_resident_threads(
+                    agx_occupancy_for_register_count(gprs).max_threads, wg_size)
+               : 0;
+
+   if (gprs > 0 && (spills > 0 || scratch > 0) && tier_threads >= cur_threads)
       return true;
 
    if (!rt)
@@ -34800,9 +34806,17 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
 }
 
 bool
-agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
-                                const struct agx_shader_info *current,
-                                const struct agx_shader_info *trial)
+agx_m5_compute_retry_needed(bool rt, unsigned tier,
+                            const struct agx_shader_info *current)
+{
+   return agx_m5_compute_retry_needed_wg(rt, tier, current, 0);
+}
+
+bool
+agx_m5_compute_retry_worthwhile_wg(bool rt, unsigned tier,
+                                   const struct agx_shader_info *current,
+                                   const struct agx_shader_info *trial,
+                                   unsigned wg_size)
 {
    if (!trial || !agx_info_gprs(trial))
       return false;
@@ -34813,9 +34827,12 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
    const unsigned old_gprs = agx_info_gprs(current);
    const unsigned new_gprs = agx_info_gprs(trial);
    const unsigned old_threads =
-      old_gprs > 0 ? agx_occupancy_for_register_count(old_gprs).max_threads : 0;
-   const unsigned new_threads =
-      agx_occupancy_for_register_count(new_gprs).max_threads;
+      old_gprs > 0 ? agx_effective_resident_threads(
+                        agx_occupancy_for_register_count(old_gprs).max_threads,
+                        wg_size)
+                   : 0;
+   const unsigned new_threads = agx_effective_resident_threads(
+      agx_occupancy_for_register_count(new_gprs).max_threads, wg_size);
    const unsigned old_spills =
       rt ? current->ra_spill_ops : agx_spill_ops(&current->stats);
    const unsigned new_spills =
@@ -34837,8 +34854,9 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
       return new_spills <= old_spills / 2 && new_scratch <= old_scratch;
    }
 
-   /* Same or higher occupancy tier (e.g. 176 -> 184 at 576 threads or
-    * 192 -> 208 at 512 threads): any allocator spill improvement wins. */
+   /* Same or higher effective occupancy tier (e.g. 176 -> 184 at 576 threads,
+    * 192 -> 208 at 512 threads, or 144 -> 160 for a 16x8 workgroup where both
+    * fit 5 workgroups = 640 threads): any allocator spill improvement wins. */
    if (old_threads > 0 && new_threads >= old_threads) {
       return (new_inner < old_inner && new_spills <= old_spills) ||
              new_spills < old_spills ||
@@ -34866,6 +34884,14 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
    default:
       UNREACHABLE("Invalid RT register budget");
    }
+}
+
+bool
+agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
+                                const struct agx_shader_info *current,
+                                const struct agx_shader_info *trial)
+{
+   return agx_m5_compute_retry_worthwhile_wg(rt, tier, current, trial, 0);
 }
 
 bool
@@ -35556,6 +35582,15 @@ agx_compile_function_with_rt_budget_retries(
       agx_trial_budget_set_compiled(out->stats.instrs);
    unsigned ra_file_align = attempt->ra_file_alignment;
    unsigned selected_budget = budget;
+   unsigned wg_size = 0;
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       !nir->info.workgroup_size_variable) {
+      const uint64_t wg = (uint64_t)nir->info.workgroup_size[0] *
+                          nir->info.workgroup_size[1] *
+                          nir->info.workgroup_size[2];
+      if (wg > 0 && wg <= 1024u)
+         wg_size = (unsigned)wg;
+   }
 
    for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
       const unsigned tier = tiers[i];
@@ -35564,7 +35599,7 @@ agx_compile_function_with_rt_budget_retries(
       if (ra_file_align > 0 && (tier % ra_file_align) != 0)
          continue;
       const struct agx_shader_info *current = compiled ? out : NULL;
-      if (!agx_m5_compute_retry_needed(true, tier, current))
+      if (!agx_m5_compute_retry_needed_wg(true, tier, current, wg_size))
          break;
 
       struct util_dynarray trial = {0};
@@ -35586,7 +35621,9 @@ agx_compile_function_with_rt_budget_retries(
       if (trial_file_align > 0 && ra_file_align == 0)
          ra_file_align = trial_file_align;
 
-      if (ok && agx_m5_compute_retry_worthwhile(true, tier, current, &info)) {
+      if (ok &&
+          agx_m5_compute_retry_worthwhile_wg(true, tier, current, &info,
+                                             wg_size)) {
          util_dynarray_fini(binary);
          *binary = trial;
          *key = trial_key;
