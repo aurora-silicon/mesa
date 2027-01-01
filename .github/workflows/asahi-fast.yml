@@ -1,0 +1,96 @@
+name: asahi-fast
+
+# Advisory fast first-check for pull requests targeting aurora-wip.
+# Compiles and runs only the targeted test subset for the changed driver area
+# with --failfast so broken PRs turn red in a few minutes instead of waiting
+# for the full build-test suite. Full asahi.yml remains the required merge gate.
+
+on:
+  pull_request:
+    branches: [aurora-wip]
+    paths-ignore:
+      - '.github/ci/Containerfile.mesa'
+      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/overlay-build.yml'
+      - '.github/flatpak-gl/**'
+      - '.github/workflows/flatpak-gl.yml'
+      - '.github/workflows/tla-ordering-fyi.yml'
+      - '.github/ci/tla-ordering-run.py'
+      - '.github/workflows/pr-*.yml'
+      - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/aurora/**'
+      - '.github/CODEOWNERS'
+      - '.gitlab-ci/**'
+      - '.gitlab-ci.yml'
+      - 'docs/**'
+      - '**.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asahi-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-check:
+    name: fast-check
+    # Keep fork PRs on GitHub-hosted Arm runners, matching asahi.yml.
+    runs-on: >-
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
+          github.repository == 'aurora-silicon/mesa' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          'ubicloud-standard-30-arm' ||
+          github.repository == 'aurora-silicon/mesa' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 25
+    steps:
+      - name: Determine fast-check scope
+        id: scope
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { base, head } = context.payload.pull_request;
+            const { data } = await github.rest.repos.compareCommitsWithBasehead({
+              ...context.repo, basehead: `${base.sha}...${head.sha}`,
+            });
+            if (!data.files || data.files.length === 0 || data.files.length >= 300) {
+              core.notice(`fast-check skipped (${data.files ? data.files.length : 0} changed files; full asahi.yml covers it)`);
+              core.setOutput('run', 'false');
+              return;
+            }
+            const paths = [...new Set(data.files.flatMap(f => [f.filename, f.previous_filename].filter(Boolean)))];
+            const mapped = /^src\/(aurora\/(compiler|vulkan|libagx|lib)\/|gallium\/drivers\/aurora\/|compiler\/nir\/)/;
+            const matched = paths.filter(p => mapped.test(p));
+            if (matched.length === 0) {
+              core.notice('fast-check skipped: no files under mapped Aurora/NIR test areas');
+              core.setOutput('run', 'false');
+              return;
+            }
+            const outPath = path.join(process.env.RUNNER_TEMP, 'fast-check-files.txt');
+            fs.writeFileSync(outPath, paths.join('\n') + '\n', 'utf8');
+            core.info(`fast-check matched ${matched.length}/${paths.length} changed file(s)`);
+            core.setOutput('run', 'true');
+            core.setOutput('files_path', outPath);
+
+      - name: Check out
+        if: steps.scope.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore the compiler cache (read-only)
+        if: steps.scope.outputs.run == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+
+      - name: Build and run targeted fast checks
+        if: steps.scope.outputs.run == 'true'
+        run: bash .github/ci/mesa-fast-check.sh "${{ steps.scope.outputs.files_path }}"
