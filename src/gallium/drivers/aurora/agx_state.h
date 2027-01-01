@@ -582,8 +582,8 @@ struct agx_uncompiled_shader {
    struct agx_inlined_variant *inlined[AGX_MAX_INLINED_VARIANTS];
    uint8_t nr_inlined;
 
-   /* Atomic: how many of them came from the queue, so that a context which drew
-    * without one notices (agx_update_fs). */
+   /* Atomic: how many of them are in the variants table, so that a context which
+    * drew without one notices (agx_update_fs). */
    uint32_t inlined_done;
 
    /* Fast-path cache for compute variants indexed by custom_borders (0/1). */

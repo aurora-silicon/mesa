@@ -4915,6 +4915,11 @@ agx_get_shader_variant(struct agx_screen *screen,
    }
 
    _mesa_hash_table_insert(so->variants, cloned_key, compiled);
+
+   /* Whoever compiled it: a context that sees the new count finds it. */
+   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
+      p_atomic_inc(&so->inlined_done);
+
    simple_mtx_unlock(&so->lock);
 
    return compiled;
@@ -8077,10 +8082,6 @@ agx_compile_inlined_variant(void *data, UNUSED void *gdata,
    union asahi_shader_key key = {.fs = job->key};
 
    agx_get_shader_variant(job->screen, NULL, job->so, &key);
-
-   /* After the variant is in the table: a context that sees the new count
-    * finds the variant. */
-   p_atomic_inc(&job->so->inlined_done);
 }
 
 /*

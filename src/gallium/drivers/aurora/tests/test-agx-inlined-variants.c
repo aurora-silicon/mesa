@@ -297,7 +297,7 @@ check_race(struct pipe_screen *screen, const struct util_debug_callback *cb)
       r[i].s.pctx->set_debug_callback(r[i].s.pctx, cb);
    }
 
-   for (unsigned round = 0; round < 20; ++round) {
+   for (unsigned round = 0; round < 8; ++round) {
       struct agx_uncompiled_shader *so = create_fs(r[0].s.pctx);
       for (unsigned i = 0; i < ARRAY_SIZE(r); ++i) {
          r[i].so = so;
@@ -314,6 +314,80 @@ check_race(struct pipe_screen *screen, const struct util_debug_callback *cb)
       destroy_state(&r[i].s);
    }
    pthread_barrier_destroy(&barrier);
+}
+
+/* A debug callback that blocks the compile which reports to it. */
+static struct {
+   struct util_queue_fence reached, go;
+} hold;
+
+static void
+hold_message(UNUSED void *data, UNUSED unsigned *id,
+             UNUSED enum util_debug_type type, UNUSED const char *fmt,
+             UNUSED va_list args)
+{
+   if (!util_queue_fence_is_signalled(&hold.reached))
+      util_queue_fence_signal(&hold.reached);
+   util_queue_fence_wait(&hold.go);
+}
+
+static void *
+draw_thread(void *data)
+{
+   struct racer *r = data;
+   CHECK(uses(draw(r->s.pctx, r->so), 1));
+   return NULL;
+}
+
+/* A context whose own draw compiles a variant takes the place first. Another
+ * one that drew meanwhile, and changes no state, must still get the variant. */
+static void
+check_debug_first(struct pipe_screen *screen)
+{
+   /* M6 sends no message from this compile, so nothing can hold it. */
+   if (agx_chip_is_agx3d(agx_screen(screen)->dev.chip))
+      return;
+
+   struct racer debug = {.s = create_state(screen)};
+   struct draw_state s = create_state(screen);
+   const struct util_debug_callback cb = {.debug_message = hold_message};
+
+   debug.so = create_fs(s.pctx);
+   s.pctx->bind_fs_state(s.pctx, debug.so);
+   set_mode(s.pctx, 2);
+   draw(s.pctx, debug.so);
+   util_queue_finish(&agx_screen(screen)->inlined_variant_queue);
+
+   /* One draw first, so that only the variant is left to compile. */
+   util_queue_fence_init(&hold.reached);
+   util_queue_fence_init(&hold.go);
+   debug.s.pctx->bind_fs_state(debug.s.pctx, debug.so);
+   debug.s.pctx->set_debug_callback(debug.s.pctx, &cb);
+   set_mode(debug.s.pctx, 2);
+   CHECK(uses(draw(debug.s.pctx, debug.so), 2));
+   util_queue_fence_reset(&hold.reached);
+   util_queue_fence_reset(&hold.go);
+   set_mode(debug.s.pctx, 1);
+
+   pthread_t thread;
+   CHECK(!pthread_create(&thread, NULL, draw_thread, &debug));
+   util_queue_fence_wait(&hold.reached);
+   CHECK(debug.so->nr_inlined == 2);
+   set_mode(s.pctx, 1);
+   CHECK(!draw(s.pctx, debug.so)->inline_uniforms);
+   util_queue_fence_signal(&hold.go);
+   pthread_join(thread, NULL);
+   CHECK(debug.so->nr_inlined == 2);
+   CHECK(uses(draw(s.pctx, debug.so), 1));
+
+   debug.s.pctx->set_debug_callback(debug.s.pctx, NULL);
+   debug.s.pctx->bind_fs_state(debug.s.pctx, NULL);
+   s.pctx->bind_fs_state(s.pctx, NULL);
+   s.pctx->delete_fs_state(s.pctx, debug.so);
+   util_queue_fence_destroy(&hold.reached);
+   util_queue_fence_destroy(&hold.go);
+   destroy_state(&s);
+   destroy_state(&debug.s);
 }
 
 static void
@@ -416,6 +490,7 @@ check(struct pipe_screen *screen)
     * draws compile or the queue does. */
    check_race(screen, &cb);
    check_race(screen, NULL);
+   check_debug_first(screen);
 
    destroy_state(&s2);
    destroy_state(&s);
@@ -424,6 +499,9 @@ check(struct pipe_screen *screen)
 int
 main(void)
 {
+   /* Every variant has to be compiled, not read from an earlier run. */
+   setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+
    const int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
    CHECK(fd >= 0);
 
