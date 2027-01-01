@@ -14,6 +14,7 @@
  *  - contexts that share the shader share the variants,
  *  - with a synchronous debug callback the first draw still compiles. */
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,6 +265,57 @@ debug_message(UNUSED void *data, UNUSED unsigned *id,
 {
 }
 
+struct racer {
+   struct draw_state s;
+   struct agx_uncompiled_shader *so;
+   pthread_barrier_t *barrier;
+};
+
+static void *
+race(void *data)
+{
+   struct racer *r = data;
+   r->s.pctx->bind_fs_state(r->s.pctx, r->so);
+   for (uint32_t i = 0; i < 3; ++i) {
+      set_mode(r->s.pctx, i);
+      pthread_barrier_wait(r->barrier);
+      draw(r->s.pctx, r->so);
+   }
+   r->s.pctx->bind_fs_state(r->s.pctx, NULL);
+   return NULL;
+}
+
+static void
+check_race(struct pipe_screen *screen, const struct util_debug_callback *cb)
+{
+   struct racer r[4];
+   pthread_t threads[ARRAY_SIZE(r)];
+   pthread_barrier_t barrier;
+   pthread_barrier_init(&barrier, NULL, ARRAY_SIZE(r));
+   for (unsigned i = 0; i < ARRAY_SIZE(r); ++i) {
+      r[i] = (struct racer){.s = create_state(screen), .barrier = &barrier};
+      r[i].s.pctx->set_debug_callback(r[i].s.pctx, cb);
+   }
+
+   for (unsigned round = 0; round < 20; ++round) {
+      struct agx_uncompiled_shader *so = create_fs(r[0].s.pctx);
+      for (unsigned i = 0; i < ARRAY_SIZE(r); ++i) {
+         r[i].so = so;
+         CHECK(!pthread_create(&threads[i], NULL, race, &r[i]));
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(r); ++i)
+         pthread_join(threads[i], NULL);
+      CHECK(so->nr_inlined == 3);
+      r[0].s.pctx->delete_fs_state(r[0].s.pctx, so);
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(r); ++i) {
+      r[i].s.pctx->set_debug_callback(r[i].s.pctx, NULL);
+      destroy_state(&r[i].s);
+   }
+   pthread_barrier_destroy(&barrier);
+}
+
 static void
 check(struct pipe_screen *screen)
 {
@@ -278,7 +330,7 @@ check(struct pipe_screen *screen)
    close_gate(queue);
    set_mode(pctx, 1);
    CHECK(!draw(pctx, so)->inline_uniforms);
-   CHECK(so->nr_inlined_jobs == 1 && so->info.inlined_variants == 1);
+   CHECK(so->nr_inlined == 1);
 
    /* The same values again, here and in another context, queue nothing. */
    set_mode(pctx, 1);
@@ -286,7 +338,7 @@ check(struct pipe_screen *screen)
    s2.pctx->bind_fs_state(s2.pctx, so);
    set_mode(s2.pctx, 1);
    CHECK(!draw(s2.pctx, so)->inline_uniforms);
-   CHECK(so->nr_inlined_jobs == 1 && so->info.inlined_variants == 1);
+   CHECK(so->nr_inlined == 1);
 
    /* Once it is done, a draw that changes no state takes it. */
    open_gate();
@@ -300,8 +352,7 @@ check(struct pipe_screen *screen)
       set_mode(pctx, i);
       draw(pctx, so);
    }
-   CHECK(so->nr_inlined_jobs == AGX_MAX_INLINED_VARIANTS);
-   CHECK(so->info.inlined_variants == AGX_MAX_INLINED_VARIANTS);
+   CHECK(so->nr_inlined == AGX_MAX_INLINED_VARIANTS);
    util_queue_finish(queue);
    for (uint32_t i = 1; i <= AGX_MAX_INLINED_VARIANTS + 3; ++i) {
       set_mode(pctx, i);
@@ -332,7 +383,7 @@ check(struct pipe_screen *screen)
       set_mode(pctx, i);
       CHECK(!draw(pctx, so)->inline_uniforms);
    }
-   CHECK(so->nr_inlined_jobs == 3);
+   CHECK(so->nr_inlined == 3);
    pctx->bind_fs_state(pctx, NULL);
    pctx->delete_fs_state(pctx, so);
    open_gate();
@@ -356,10 +407,15 @@ check(struct pipe_screen *screen)
    pctx->bind_fs_state(pctx, so);
    set_mode(pctx, 1);
    CHECK(uses(draw(pctx, so), 1));
-   CHECK(so->nr_inlined_jobs == 0 && so->info.inlined_variants == 1);
+   CHECK(so->nr_inlined == 1);
    pctx->bind_fs_state(pctx, NULL);
    pctx->delete_fs_state(pctx, so);
    pctx->set_debug_callback(pctx, NULL);
+
+   /* Contexts that compile the same set at once take one place, whether their
+    * draws compile or the queue does. */
+   check_race(screen, &cb);
+   check_race(screen, NULL);
 
    destroy_state(&s2);
    destroy_state(&s);
