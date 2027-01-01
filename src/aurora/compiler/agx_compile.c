@@ -37736,11 +37736,22 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
       const unsigned saved_size = binary->size;
       const bool saved_shifted =
          did_select_shifted_half ? *did_select_shifted_half : false;
+      const unsigned rt_max_regs =
+         agx3b_main ? AGX3B_NUM_REGS
+                    : (g18g_main ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+      /* Giant RT megakernels (> AGX_RT_HOPELESS_INSTRS) spill severely under
+       * the default RT occupancy cap and do not run Tier-1 retries during
+       * fast_compile. Pass the explicit register-file ceiling instead of 0
+       * because RA interprets m5_rt_register_budget == 0 as the default cap. */
+      const unsigned fast_rt_budget =
+         (cap_rt && agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS))
+            ? rt_max_regs
+            : rt_budget;
       bool r = agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_OFF,
-         rt_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
-      if (!r && rt_budget != 0) {
+         fast_rt_budget, opt_select_shifted_half, did_select_shifted_half, 0,
+         false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
+      if (!r && cap_rt && fast_rt_budget < rt_max_regs) {
          *out = saved_out;
          *key = saved_key;
          binary->size = saved_size;
@@ -37748,8 +37759,8 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
             *did_select_shifted_half = saved_shifted;
          r = agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_OFF,
-            0, opt_select_shifted_half, did_select_shifted_half, 0, false,
-            AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
+            rt_max_regs, opt_select_shifted_half, did_select_shifted_half, 0,
+            false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
       }
       return r;
    }

@@ -89,8 +89,8 @@ extern "C" {
  * spills more and so hardly ever wins, and each budget is a whole back end run
  * of ten seconds or more for a kernel of this size.
  */
-#define AGX_RT_HOPELESS_INSTRS    65536u
-#define AGX_RT_HOPELESS_SPILL_OPS 256u
+#define AGX_RT_HOPELESS_INSTRS    12288u
+#define AGX_RT_HOPELESS_SPILL_OPS 64u
 
 /* Each optional whole-shader retry compiles the whole function (or shader)
  * again. Past this size one backend compile takes seconds, and a soft-fp64

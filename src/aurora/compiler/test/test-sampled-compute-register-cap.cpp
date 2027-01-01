@@ -1802,8 +1802,81 @@ TEST(M5ComputeRegisterRetry, StepUpFallsBackTo768Threads)
    EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, false), 0u);
 }
 
+static nir_shader *
+build_agx3b_rt_pressure_shader(const char *name, unsigned live_words,
+                               unsigned pad_iters)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "%s", name);
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 0;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 4)),
+                                0x200000000ull);
+   nir_def *trip = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *live[160];
+   assert(live_words <= ARRAY_SIZE(live));
+   for (unsigned i = 0; i < live_words; ++i) {
+      nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                                   .align_mul = 4);
+      live[i] = nir_ixor(&b, nir_imul_imm(&b, v, (int)(2654435761u + i * 2u)),
+                         gid);
+   }
+
+   nir_variable *it_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "it");
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, it_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc_var, gid, 1);
+
+   /* Keep live[] genuinely live across a dynamic loop containing ray traversal
+    * and an aliasing global store so Tier-1 remat/scheduling cannot sink them. */
+   nir_push_loop(&b);
+   {
+      nir_def *it = nir_load_var(&b, it_var);
+      nir_break_if(&b, nir_uge(&b, it, trip));
+
+      nir_def *acc = nir_load_var(&b, acc_var);
+      nir_def *dyn_addr =
+         nir_iadd(&b, base,
+                  nir_u2u64(&b, nir_ishl_imm(&b, nir_iand_imm(&b, acc, 255), 2)));
+      nir_store_global(&b, acc, dyn_addr, .write_mask = 1, .align_mul = 4);
+
+      nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                 nir_load_preamble(&b, 1, 64, .base = 12),
+                                 nir_iadd_imm(&b, gid, 0x210000),
+                                 nir_imm_int(&b, 0), .base = 123);
+
+      nir_def *step = live[0];
+      for (unsigned i = 0; i < pad_iters; ++i) {
+         acc = nir_ixor(&b, nir_iadd(&b, acc, step),
+                        nir_imm_int(&b, (int)(0x9e3779b9u + i * 7u)));
+      }
+
+      for (unsigned i = 0; i < live_words; ++i)
+         acc = nir_ixor(&b, nir_iadd(&b, acc, live[i]), nir_ishl_imm(&b, acc, 1));
+
+      nir_store_var(&b, acc_var, acc, 1);
+      nir_store_var(&b, it_var, nir_iadd_imm(&b, it, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), base, .write_mask = 1,
+                    .align_mul = 4);
+
+   agx_preprocess_nir(b.shader);
+   return b.shader;
+}
+
 TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)
 {
+   EXPECT_EQ(AGX_RT_HOPELESS_INSTRS, 12288u);
+   EXPECT_EQ(AGX_RT_HOPELESS_SPILL_OPS, 64u);
+
    agx_shader_info info = {};
    info.stats.instrs = AGX_RT_HOPELESS_INSTRS + 1;
    info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS;
@@ -1812,9 +1885,98 @@ TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)
    info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS - 1;
    EXPECT_FALSE(agx_rt_budget_hopeless(&info));
 
+   /* Normal / <= 12288-instruction RT kernels stay on the full budget search
+    * regardless of spill count. */
    info.ra_spill_ops = 100000;
    info.stats.instrs = AGX_RT_HOPELESS_INSTRS;
    EXPECT_FALSE(agx_rt_budget_hopeless(&info));
+}
+
+TEST(M5ComputeRegisterRetry, GiantRtFastCompileUsesFullRegisterFile)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Normal-sized RT shader (<= 12288 instrs) in fast_compile stays clamped to
+    * the default AGX3B RT budget (144 halves). */
+   {
+      nir_shader *nir =
+         build_agx3b_rt_pressure_shader("agx3b_rt_normal_fast", 84, 0);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.fast_compile = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_ray_traversal);
+      EXPECT_LE(part.info.nr_gprs, AGX_AGX3B_RT_REGISTER_BUDGET);
+
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   /* Giant RT shader (> 12288 instrs) in fast_compile receives the explicit
+    * AGX3B_NUM_REGS (192) budget instead of being silently clamped to 144. */
+   {
+      nir_shader *nir =
+         build_agx3b_rt_pressure_shader("agx3b_rt_giant_fast", 84, 7000);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.fast_compile = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_ray_traversal);
+      EXPECT_GT(part.info.stats.instrs, AGX_RT_HOPELESS_INSTRS);
+      EXPECT_GT(part.info.nr_gprs, AGX_AGX3B_RT_REGISTER_BUDGET);
+      EXPECT_LE(part.info.nr_gprs, (unsigned)AGX3B_NUM_REGS);
+
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(M5ComputeRegisterRetry, GiantSpillingRtTier1KeepsTopTierBudget)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Giant RT shader (> 12288 instrs) that still spills >= 64 ops at top_tier
+    * (192 halves) accepts top_tier immediately in Tier-1 without falling back
+    * to the 144-half budget ladder. */
+   nir_shader *nir =
+      build_agx3b_rt_pressure_shader("agx3b_rt_giant_tier1_hopeless", 136, 7000);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   key.max_scratch_B = 8192;
+   key.no_preamble = true;
+   key.fast_compile = false;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+      << agx_last_compile_refusal();
+   EXPECT_TRUE(part.info.uses_ray_traversal);
+   EXPECT_TRUE(agx_rt_budget_hopeless(&part.info))
+      << "instrs=" << part.info.stats.instrs
+      << " ra_spill_ops=" << part.info.ra_spill_ops;
+   EXPECT_GT(part.info.nr_gprs, AGX_AGX3B_RT_REGISTER_BUDGET);
+   EXPECT_LE(part.info.nr_gprs, (unsigned)AGX3B_NUM_REGS);
+
+   free(part.binary);
+   ralloc_free(nir);
+   glsl_type_singleton_decref();
 }
 
 TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
