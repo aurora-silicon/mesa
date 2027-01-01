@@ -28,6 +28,31 @@ meson setup build \
   -Dgallium-drivers=aurora -Dvulkan-drivers=aurora \
   -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
 meson compile -C build
+# Shader compilation queues are covered by three native gtests registered in
+# the generic util suite, which the driver suites below do not select.
+meson test -C build --no-rebuild --timeout-multiplier 3 --print-errorlogs \
+  --logbase util-queue \
+  --test-args='--gtest_filter=UtilQueue.DropFullRing:UtilQueue.DestroyFullRing:UtilQueueAccounting.CancelledBytesDoNotPreventResize' \
+  util_tests
+# GTest may return success for a filter that selects no tests. Require all
+# three cases to run rather than silently losing this coverage.
+python3 - <<'PY'
+import xml.etree.ElementTree as ET
+
+expected = {
+    ("UtilQueue", "DropFullRing"),
+    ("UtilQueue", "DestroyFullRing"),
+    ("UtilQueueAccounting", "CancelledBytesDoNotPreventResize"),
+}
+cases = {
+    (case.get("classname"), case.get("name"))
+    for case in ET.parse("build/meson-logs/util-queue.junit.xml").iter("testcase")
+    if case.get("status") == "run"
+    and all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+}
+if not expected <= cases:
+    raise SystemExit(f"Missing successful queue tests: {sorted(expected - cases)}")
+PY
 # Per-test timeouts only catch hangs. The default ones (30 s for most tests) are
 # close to the compile-heavy unit tests' runtime on a loaded shared runner, where
 # several of them time out together and pass on re-run, so give them 3x.
