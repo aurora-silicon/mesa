@@ -4895,9 +4895,6 @@ agx_get_shader_variant(struct agx_screen *screen,
       return existing;
    }
 
-   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
-      p_atomic_set(&so->info.inlined_variants, so->info.inlined_variants + 1);
-
    /* key may be destroyed after we return, so clone it before using it as a
     * hash table key. The clone is logically owned by the hash table.
     */
@@ -8063,7 +8060,28 @@ agx_fs_launch_shader(const struct agx_context *ctx)
    return ctx->fs;
 }
 
-#define AGX_MAX_INLINED_VARIANTS 8
+/* A fragment variant with inlined uniforms on its way through
+ * agx_screen::inlined_variant_queue. */
+struct agx_inlined_variant_job {
+   struct agx_screen *screen;
+   struct agx_uncompiled_shader *so;
+   struct asahi_fs_shader_key key;
+   struct util_queue_fence done;
+};
+
+static void
+agx_compile_inlined_variant(void *data, UNUSED void *gdata,
+                            UNUSED int thread_index)
+{
+   struct agx_inlined_variant_job *job = data;
+   union asahi_shader_key key = {.fs = job->key};
+
+   agx_get_shader_variant(job->screen, NULL, job->so, &key);
+
+   /* After the variant is in the table: a context that sees the new count
+    * finds the variant. */
+   p_atomic_inc(&job->so->inlined_jobs_done);
+}
 
 /*
  * Uber-shaders choose their path with uniforms: Hyprland's colour management
@@ -8074,6 +8092,12 @@ agx_fs_launch_shader(const struct agx_context *ctx)
  * (PIPE_RESOURCE_FLAG_DRV_PRIV, agx_create_context): mesa/st writes every
  * uniform change into a fresh upload and binds it, which raises
  * AGX_STAGE_DIRTY_CONST. Any other buffer can change while it stays bound.
+ *
+ * Compiling such a program takes from milliseconds to seconds, and the first
+ * frames of a scene need many of them. So a draw does not wait: it uses the
+ * program that reads the uniforms, which was compiled ahead, until the other
+ * one is done. Debug output is the exception, it stays in the order of the
+ * draws.
  */
 static void
 agx_fs_inline_uniforms(struct agx_context *ctx,
@@ -8101,21 +8125,51 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
       memcpy(&values[i], map + offset_B, 4);
    }
 
-   memcpy(key->inlined_uniforms, values, n * 4);
-   key->inline_uniforms = true;
+   struct asahi_fs_shader_key inlined = *key;
+   memcpy(inlined.inlined_uniforms, values, n * 4);
+   inlined.inline_uniforms = true;
 
-   /* Past the cap, keep using the variants already built but build no more */
-   if (p_atomic_read(&so->info.inlined_variants) >= AGX_MAX_INLINED_VARIANTS) {
-      simple_mtx_lock(&so->lock);
-      const bool over_cap =
-         so->info.inlined_variants >= AGX_MAX_INLINED_VARIANTS &&
-         !_mesa_hash_table_search(so->variants, key);
-      simple_mtx_unlock(&so->lock);
-      if (over_cap) {
-         memset(key->inlined_uniforms, 0, sizeof(key->inlined_uniforms));
-         key->inline_uniforms = false;
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   const bool sync = agx_shader_compile_sync(screen, &ctx->base, false) ||
+                     !util_queue_is_initialized(&screen->inlined_variant_queue);
+   struct agx_inlined_variant_job *job = NULL;
+   bool use = false;
+
+   simple_mtx_lock(&so->lock);
+   struct hash_entry *he = _mesa_hash_table_search(so->variants, &inlined);
+   if (he) {
+      /* The program without inlined values draws if this one cannot. */
+      use = !((struct agx_compiled_shader *)he->data)->failed;
+   } else if (so->info.inlined_variants < AGX_MAX_INLINED_VARIANTS) {
+      /* Past the cap, keep using the variants already built but build no
+       * more. */
+      bool queued = false;
+      for (unsigned i = 0; i < so->nr_inlined_jobs && !queued; ++i)
+         queued = asahi_fs_shader_key_equal(&so->inlined_jobs[i]->key, &inlined);
+
+      if (!queued && sync) {
+         so->info.inlined_variants++;
+         use = true;
+      } else if (!queued) {
+         job = CALLOC_STRUCT(agx_inlined_variant_job);
+         if (job) {
+            job->screen = screen;
+            job->so = so;
+            job->key = inlined;
+            util_queue_fence_init(&job->done);
+            so->inlined_jobs[so->nr_inlined_jobs++] = job;
+            so->info.inlined_variants++;
+         }
       }
    }
+   simple_mtx_unlock(&so->lock);
+
+   if (job)
+      util_queue_add_job(&screen->inlined_variant_queue, job, &job->done,
+                         agx_compile_inlined_variant, NULL, 0);
+
+   if (use)
+      *key = inlined;
 }
 
 /* Whether the draw needs a fragment shader that doesn't notice the samples */
@@ -8245,7 +8299,8 @@ agx_update_fs(struct agx_batch *batch)
    struct agx_uncompiled_shader *so = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    bool inlined_changed =
       so->info.nr_inlinable_uniforms &&
-      (ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_CONST);
+      ((ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_CONST) ||
+       ctx->fs_inlined_jobs_done != p_atomic_read(&so->inlined_jobs_done));
 
    if (!(ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG | AGX_DIRTY_RS |
                        AGX_DIRTY_BLEND | AGX_DIRTY_SAMPLE_MASK |
@@ -8309,6 +8364,8 @@ agx_update_fs(struct agx_batch *batch)
    if (ctx->g17g_mrt_split)
       key.g17g_mrt_output = ctx->g17g_mrt_rt + 1;
 
+   /* Before the lookup, so that a job that ends after it is seen next time. */
+   ctx->fs_inlined_jobs_done = p_atomic_read(&so->inlined_jobs_done);
    agx_fs_inline_uniforms(ctx, so, &key);
 
    agx_update_shader(ctx, &ctx->fs, MESA_SHADER_FRAGMENT,
@@ -8723,6 +8780,18 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
    ralloc_free(so->precompile.nir);
    so->precompile.nir = NULL;
    util_queue_fence_destroy(&so->ready);
+
+   for (unsigned i = 0; i < so->nr_inlined_jobs; ++i) {
+      struct agx_inlined_variant_job *job = so->inlined_jobs[i];
+      util_queue_drop_job(&job->screen->inlined_variant_queue, &job->done);
+      util_queue_fence_destroy(&job->done);
+      FREE(job);
+   }
+
+   /* Pairs with the last insertion by one of these jobs: the check of a fence
+    * that has been signalled orders nothing. */
+   simple_mtx_lock(&so->lock);
+   simple_mtx_unlock(&so->lock);
 
    hash_table_foreach(so->variants, ent) {
       agx_delete_compiled_shader(dev, ent->data);

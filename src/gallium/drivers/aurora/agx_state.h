@@ -452,6 +452,11 @@ struct agx_corner_key {
 };
 static_assert(sizeof(struct agx_corner_key) == 16, "no implicit padding");
 
+/* Most fragment variants with inlined uniforms that one shader gets. */
+#define AGX_MAX_INLINED_VARIANTS 8
+
+struct agx_inlined_variant_job;
+
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
    mesa_shader_stage type;
@@ -561,8 +566,8 @@ struct agx_uncompiled_shader {
       uint8_t nr_inlinable_uniforms;
       uint16_t inlinable_uniform_dw_offsets[MAX_INLINABLE_UNIFORMS];
 
-      /* Fragment variants compiled with inlined uniforms, capped so that
-       * uniforms that change every frame do not compile every frame.
+      /* Fragment variants with inlined uniforms, compiled or queued, capped
+       * so that uniforms that change every frame do not compile every frame.
        */
       uint8_t inlined_variants;
 
@@ -570,11 +575,23 @@ struct agx_uncompiled_shader {
 
    /* Protects mutable lazily populated caches on this shared shader CSO
     * (variants, linked_shaders, passthrough_progs, passthrough_tcs,
-    * corner_progs, g17g_mrt_inputs, info.inlined_variants). Leaf lock:
+    * corner_progs, g17g_mrt_inputs, info.inlined_variants, inlined_jobs).
+    * Leaf lock:
     * never held across compilation, disk cache I/O, or BO allocation. */
    simple_mtx_t lock;
 
    struct hash_table *variants;
+
+   /* The inlined-uniform variants that compile on inlined_variant_queue. A
+    * finished one is in the variants table. Jobs live as long as the shader,
+    * so that a variant that could not be compiled is not queued again. */
+   struct agx_inlined_variant_job *inlined_jobs[AGX_MAX_INLINED_VARIANTS];
+   uint8_t nr_inlined_jobs;
+
+   /* Atomic: how many of these jobs are done, so that a context which drew
+    * without one notices (agx_update_fs). */
+   uint32_t inlined_jobs_done;
+
    /* Fast-path cache for compute variants indexed by custom_borders (0/1). */
    struct agx_compiled_shader *cached_cs[2];
    /* [output primitive][polygon mode][edge flags][primitive ID] */
@@ -1334,6 +1351,10 @@ struct agx_context {
    struct slab_child_pool transfer_pool;
    struct slab_child_pool transfer_pool_unsync;
    struct agx_compiled_shader *vs, *fs, *gs, *tcs;
+
+   /* agx_uncompiled_shader::inlined_jobs_done of the bound fragment shader
+    * when fs was last chosen. */
+   uint32_t fs_inlined_jobs_done;
    struct {
       struct agx_linked_shader *vs, *fs;
 
@@ -1967,6 +1988,10 @@ struct agx_screen {
    struct agx_device dev;
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
+
+   /* Compiles fragment variants with inlined uniforms. A draw never waits for
+    * it, so it does not share threads with programs that a draw waits for. */
+   struct util_queue inlined_variant_queue;
 
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
