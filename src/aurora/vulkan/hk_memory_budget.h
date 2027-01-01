@@ -63,6 +63,13 @@ bool hk_get_cgroup_memory_available_cached(struct hk_cgroup_memory_cache *cache,
                                            int64_t now_ns,
                                            uint64_t *available);
 
+/* Compiled only into the native memory-budget test executable. Observe
+ * counter reads before opening and successful flat-keyed reads after close. */
+#ifdef HK_MEMORY_BUDGET_TEST_READ_OBSERVER
+void hk_memory_budget_test_observe_read(const char *directory, const char *name,
+                                        bool before);
+#endif
+
 /* Query SwapTotal or a single sample of MemFree and SwapFree, in bytes. */
 bool hk_get_total_swap_memory(uint64_t *swap_total);
 bool hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free);

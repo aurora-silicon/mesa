@@ -14,10 +14,6 @@
 #ifdef __linux__
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <sys/inotify.h>
-#include <sys/wait.h>
-#include <fcntl.h>
-#include <poll.h>
 #endif
 
 static void
@@ -922,35 +918,35 @@ check_dynamic_swap_daemon(void)
    return 0;
 }
 
-#ifdef __linux__
-/* The parent counter is a FIFO. Its writer observes the actual memory.stat
- * close and the FIFO reader's close, not elapsed time. Immediately after
- * the stat was sampled, reclaim leaf pages before offering the ancestor
- * counter. The old one-pass algorithm credits the reclaimed pages twice. */
-static void
-race_watch_drain(int watch, int stat_wd, int counter_wd,
-                 bool *stat_read, bool *reader_closed)
+/* Drive the exact race at its logical observation point rather than relying
+ * on a FIFO writer and filesystem-specific notification scheduling. The
+ * observer exists only in this test executable, not in the driver. */
+static bool race_active, race_stat_read, race_mutated, race_reclaim_leaf;
+
+static bool
+race_path_ends_with(const char *path, const char *suffix)
 {
-   union {
-      struct inotify_event align;
-      char data[4096];
-   } buf;
-   for (;;) {
-      ssize_t n = read(watch, buf.data, sizeof(buf.data));
-      if (n < 0 && errno == EAGAIN)
-         return;
-      assert(n > 0);
-      for (size_t off = 0; off < (size_t)n;) {
-         struct inotify_event *e =
-            (struct inotify_event *)(buf.data + off);
-         if (e->mask & IN_CLOSE_NOWRITE) {
-            if (e->wd == stat_wd)
-               *stat_read = true;
-            if (e->wd == counter_wd)
-               *reader_closed = true;
-         }
-         off += sizeof(*e) + e->len;
-      }
+   const size_t path_len = strlen(path), suffix_len = strlen(suffix);
+   return path_len >= suffix_len &&
+          !strcmp(path + path_len - suffix_len, suffix);
+}
+
+void
+hk_memory_budget_test_observe_read(const char *directory, const char *name,
+                                   bool before)
+{
+   if (!race_active)
+      return;
+   if (!before && !strcmp(name, "memory.stat") &&
+       race_path_ends_with(directory, "/group mount/parent/leaf")) {
+      race_stat_read = true;
+   } else if (before && race_stat_read && !race_mutated &&
+              !strcmp(name, "memory.current") &&
+              race_path_ends_with(directory, "/group mount/parent")) {
+      if (race_reclaim_leaf)
+         write_file("group mount/parent/leaf/memory.current", "100\n");
+      write_file("group mount/parent/memory.current", "700\n");
+      race_mutated = true;
    }
 }
 
@@ -973,54 +969,21 @@ check_credit_reclaim_race(bool reclaim_leaf)
    write_file(topo, "nr_descendants 0\nnr_dying_descendants 0\n");
    write_file(stat, "file 300\nshmem 0\ninactive_file 300\n"
                     "file_dirty 0\nfile_writeback 0\nfile_mapped 0\n");
-   assert(!unlink(counter));
-   assert(!mkfifo(counter, 0600));
+   write_file(counter, "1000\n");
 
-   int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-   assert(watch >= 0);
-   int stat_wd = inotify_add_watch(watch, stat, IN_CLOSE_NOWRITE);
-   int counter_wd = inotify_add_watch(watch, counter, IN_CLOSE_NOWRITE);
-   assert(stat_wd >= 0 && counter_wd >= 0);
-   pid_t child = fork();
-   assert(child >= 0);
-   if (!child) {
-      alarm(10);
-      bool stat_read = false;
-      for (;;) {
-         bool reader_closed = false;
-         int fd = open(counter, O_WRONLY | O_CLOEXEC);
-         assert(fd >= 0);
-         race_watch_drain(watch, stat_wd, counter_wd, &stat_read,
-                          &reader_closed);
-         const bool served_after_stat = stat_read;
-         if (served_after_stat && reclaim_leaf)
-            write_file(leaf_current, "100\n");
-         const char *value = served_after_stat ? "700\n" : "1000\n";
-         assert(write(fd, value, strlen(value)) == (ssize_t)strlen(value));
-         assert(!close(fd));
-         while (!reader_closed) {
-            struct pollfd pfd = {.fd = watch, .events = POLLIN};
-            assert(poll(&pfd, 1, 5000) == 1);
-            race_watch_drain(watch, stat_wd, counter_wd, &stat_read,
-                             &reader_closed);
-         }
-         if (served_after_stat)
-            _exit(0);
-      }
-   }
-   alarm(10);
+   race_stat_read = race_mutated = false;
+   race_reclaim_leaf = reclaim_leaf;
+   race_active = true;
    uint64_t available;
    assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
-   int status;
-   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-          WEXITSTATUS(status) == 0);
-   alarm(0);
-   close(watch);
+   race_active = false;
+   /* Prove the mutation was actually injected after the stat and before
+    * an ancestor counter read, rather than silently passing unexercised. */
+   assert(race_stat_read && race_mutated);
    /* Raw sample was zero at the ancestor; after reclaim it is 300, not
     * 600. Reject credit from the inconsistent sample rather than reusing it. */
    assert(available == (reclaim_leaf ? 0 : 300));
 
-   assert(!unlink(counter));
    write_file(counter, "1000\n");
    assert(!unlink(stat));
    assert(!unlink(type));
@@ -1030,7 +993,6 @@ check_credit_reclaim_race(bool reclaim_leaf)
    assert(!unlink("group mount/parent/leaf/memory.low"));
    assert(!unlink("group mount/parent/memory.low"));
 }
-#endif
 
 static void
 check_inactive_file_credit(void)
@@ -1306,10 +1268,8 @@ main(int argc, char **argv)
    assert(hk_get_cgroup_memory_available("cgroup", "mountinfo", &available));
    assert(available == UINT64_C(268435456));
 
-#ifdef __linux__
    check_credit_reclaim_race(true);
    check_credit_reclaim_race(false);
-#endif
    check_inactive_file_credit();
    write_file("group mount/parent/memory.max", "2147483648\n");
    write_file("group mount/parent/memory.current", "1073741824\n");

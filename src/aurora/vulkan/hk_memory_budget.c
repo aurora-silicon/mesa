@@ -73,6 +73,10 @@ read_counter_state(const char *directory, const char *name, uint64_t *value)
    if (!directory || !name || !value)
       return COUNTER_INVALID;
 
+#ifdef HK_MEMORY_BUDGET_TEST_READ_OBSERVER
+   hk_memory_budget_test_observe_read(directory, name, true);
+#endif
+
    char path[PATH_MAX];
    const int n = !strcmp(directory, "/")
                     ? snprintf(path, sizeof(path), "/%s", name)
@@ -219,6 +223,9 @@ read_named_counters(const char *directory, const char *name,
    fclose(file);
    if (seen_out)
       *seen_out = seen;
+#ifdef HK_MEMORY_BUDGET_TEST_READ_OBSERVER
+   hk_memory_budget_test_observe_read(directory, name, false);
+#endif
    return true;
 
 invalid:
