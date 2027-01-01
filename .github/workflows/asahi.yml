@@ -118,8 +118,27 @@ jobs:
           key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
           restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
 
+      - name: Check whether the pull request changes Zink
+        if: matrix.compiler == 'clang' && github.event_name == 'pull_request'
+        id: zink_scope
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { base, head } = context.payload.pull_request;
+            const { data } = await github.rest.repos.compareCommitsWithBasehead({
+              ...context.repo, basehead: `${base.sha}...${head.sha}`,
+            });
+            const paths = data.files.flatMap(f => [f.filename, f.previous_filename].filter(Boolean));
+            const relevant = /^(src\/gallium\/(drivers|winsys)\/zink\/|\.github\/ci\/mesa-arm64\.sh$|\.github\/workflows\/asahi\.yml$)/;
+            const skip = data.files.length > 0 && data.files.length < 300 &&
+                         !paths.some(p => relevant.test(p));
+            core.setOutput('skip', skip);
+
       - name: Build and test
         if: matrix.compiler == 'clang'
+        env:
+          AURORA_CI_COMPILE_ZINK: ${{ github.event_name == 'pull_request' && steps.zink_scope.outputs.skip != 'true' }}
         run: bash .github/ci/mesa-arm64.sh
 
       - name: Test the AGX compiler with Fedora GCC and LTO
@@ -250,6 +269,15 @@ jobs:
         with:
           name: asahi-meson-logs
           path: build/meson-logs/
+          retention-days: 5
+
+      - name: Upload Zink compile logs
+        if: failure() && matrix.compiler == 'clang' && github.event_name == 'pull_request' && steps.zink_scope.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zink-meson-logs
+          path: build-zink/meson-logs/
+          if-no-files-found: ignore
           retention-days: 5
 
   # A build restores the newest cache with its prefix, so the older ones are never
