@@ -49,6 +49,11 @@ union pipe_query_result;
 bool agx_context_get_last_submit_fence(struct pipe_context *pctx,
                                        uint32_t *out_sync_handle,
                                        uint64_t *out_fence_value);
+/* For a present on a queue of its own: agx_d3dkmt_present_fence(). */
+bool agx_context_present_fence(struct pipe_context *pctx,
+                               uint32_t *out_sync_handle,
+                               uint64_t *out_fence_value);
+void agx_context_present_signalled(struct pipe_context *pctx, uint64_t value);
 bool agx_context_ensure_queue(struct pipe_context *pctx);
 void agx_context_flush_deferred(struct pipe_context *pctx);
 bool agx_resource_has_active_writer(struct pipe_context *pctx,

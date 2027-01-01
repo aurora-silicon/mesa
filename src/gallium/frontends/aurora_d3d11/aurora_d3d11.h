@@ -267,6 +267,7 @@ struct aurora_resource {
    uint32_t row_pitch;
    bool is_primary;
    bool is_direct_scanout;
+   bool rotates; /* a buffer of the flip model */
    bool is_shared;
    bool owns_km_resource;
 
@@ -529,6 +530,7 @@ struct aurora_device {
 
    /* Lazily created VM-only kernel context for PresentCb. */
    HANDLE hKMContext;
+   D3DKMT_HANDLE present_alloc; /* of the last present */
 
    /* Strict total lock ordering (NEVER invert):
     *   Level 1: dev->lock        (immediate pipe_context, bound state, draws,

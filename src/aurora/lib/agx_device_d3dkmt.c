@@ -7332,6 +7332,62 @@ d3dkmt_patch_cmdbuf_barriers(const uint8_t *src, uint8_t *dst, uint32_t size,
       *out_add_cdm = add_cdm;
 }
 
+struct d3dkmt_present_wait {
+   agx_kmt_handle hContext;
+   agx_kmt_handle fence;
+   const volatile uint64_t *cpu;
+   uint64_t due;
+};
+
+/* Snapshot and consume pending present-order state while ws->lock is already
+ * held so non-present submissions pay a single predicted-not-taken branch and
+ * zero extra lock acquisitions. */
+static inline struct d3dkmt_present_wait
+d3dkmt_take_present_wait_locked(struct agx_d3dkmt_ctx *ctx)
+{
+   const uint64_t due = ctx->present_due;
+   if (likely(due == 0))
+      return (struct d3dkmt_present_wait){0};
+   ctx->present_due = 0;
+   return (struct d3dkmt_present_wait){
+      .hContext = ctx->hContext,
+      .fence = ctx->present_fence,
+      .cpu = ctx->present_cpu,
+      .due = due,
+   };
+}
+
+/* The caller has just submitted to `ctx`, snapshotted `w` under ws->lock, and
+ * still holds `ctx->submit_refs` so `w->fence` / `w->cpu` stay live. */
+static void
+d3dkmt_wait_for_present(struct agx_d3dkmt_winsys *ws,
+                        const struct d3dkmt_present_wait *w)
+{
+   if (w->due == 0 || w->fence == 0 ||
+       (w->cpu != NULL && *w->cpu >= w->due))
+      return;
+
+   const agx_kmt_handle fence[1] = {w->fence};
+   const uint64_t value[1] = {w->due};
+   const struct agx_kmt_waitsyncfromgpu wait = {
+      .hContext = w->hContext,
+      .ObjectCount = 1,
+      .ObjectHandleArray = fence,
+      .MonitoredFenceValueArray = value,
+   };
+   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
+   /* Only the order is lost, no picture depends on it. */
+   if (!AGX_KMT_SUCCESS(st)) {
+      if (__atomic_load_n(&ws->present_wait_err_logged, __ATOMIC_RELAXED) < 8u &&
+          __atomic_fetch_add(&ws->present_wait_err_logged, 1u,
+                             __ATOMIC_RELAXED) < 8u) {
+         d3dkmt_log_flushed(
+            "present order: wait failed status=0x%08x ctx=0x%x\n",
+            (unsigned)st, (unsigned)w->hContext);
+      }
+   }
+}
+
 static int
 d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
 {
@@ -7597,7 +7653,11 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    ctx->staging_retire[staging_slot] = retire;
    ctx->staging_slot = (staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
    d3dkmt_explicit_dirty_commit_locked(ws, ctx, dirty_snapshot_gen, retire);
+   const struct d3dkmt_present_wait present_wait =
+      d3dkmt_take_present_wait_locked(ctx);
    simple_mtx_unlock(&ws->lock);
+   if (unlikely(present_wait.due != 0))
+      d3dkmt_wait_for_present(ws, &present_wait);
    ret = 0;
 
 out:
@@ -8718,7 +8778,11 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    ctx->staging_retire[staging_slot] = retire;
    ctx->staging_slot = (staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
    d3dkmt_explicit_dirty_commit_locked(ws, ctx, dirty_snapshot_gen, retire);
+   const struct d3dkmt_present_wait present_wait =
+      d3dkmt_take_present_wait_locked(ctx);
    simple_mtx_unlock(&ws->lock);
+   if (unlikely(present_wait.due != 0))
+      d3dkmt_wait_for_present(ws, &present_wait);
    if (n_out > 0)
       agx_d3dkmt_notify_sync_avail(ws);
    ret = 0;
@@ -9911,6 +9975,62 @@ agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
    return pending;
 }
 
+bool
+agx_d3dkmt_present_fence(struct agx_device *dev, uint32_t queue_id,
+                         agx_kmt_handle *out_sync, uint64_t *out_value)
+{
+   if (dev == NULL || out_sync == NULL || out_value == NULL)
+      return false;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   if (ws == NULL)
+      return false;
+
+   *out_sync = 0;
+   *out_value = 0;
+
+   bool ok = false;
+   simple_mtx_lock(&ws->lock);
+   struct agx_d3dkmt_ctx *ctx = ctx_get(ws, queue_id);
+   if (ctx != NULL && !ws->device_lost && !ctx->submit_failed) {
+      if (ctx->present_fence == 0) {
+         struct agx_kmt_createsyncobj2 fence = {
+            .hDevice = ws->device,
+            .Info = {
+               .Type = AGX_KMT_SYNC_MONITORED_FENCE,
+               .MonitoredFence = {.InitialFenceValue = 0, .EngineAffinity = 1},
+            },
+         };
+         if (agx_d3dkmt_create_monitored_fence(ws, &fence, "present order") == 0) {
+            ctx->present_fence = fence.hSyncObject;
+            ctx->present_cpu = (const volatile uint64_t *)fence.Info
+                                  .MonitoredFence.FenceValueCPUVirtualAddress;
+         }
+      }
+      if (ctx->present_fence != 0) {
+         *out_sync = ctx->present_fence;
+         *out_value = ++ctx->present_next;
+         ok = true;
+      }
+   }
+   simple_mtx_unlock(&ws->lock);
+   return ok;
+}
+
+void
+agx_d3dkmt_present_signalled(struct agx_device *dev, uint32_t queue_id,
+                             uint64_t value)
+{
+   struct agx_d3dkmt_winsys *ws = dev != NULL ? agx_d3dkmt_ws(dev) : NULL;
+   if (ws == NULL)
+      return;
+
+   simple_mtx_lock(&ws->lock);
+   struct agx_d3dkmt_ctx *ctx = ctx_get(ws, queue_id);
+   if (ctx != NULL && value <= ctx->present_next)
+      ctx->present_due = MAX2(ctx->present_due, value);
+   simple_mtx_unlock(&ws->lock);
+}
+
 static int
 d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
 {
@@ -9955,6 +10075,10 @@ d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
 
    struct agx_kmt_destroysyncobj d = {.hSyncObject = local.fence};
    ws->fns.DestroySynchronizationObject(&d);
+   if (local.present_fence != 0) {
+      d.hSyncObject = local.present_fence;
+      ws->fns.DestroySynchronizationObject(&d);
+   }
    return 0;
 }
 
@@ -10713,6 +10837,10 @@ agx_d3dkmt_close_device(struct agx_device *dev)
 
       struct agx_kmt_destroysyncobj ds = {.hSyncObject = ws->ctxs[i].fence};
       ws->fns.DestroySynchronizationObject(&ds);
+      if (ws->ctxs[i].present_fence != 0) {
+         ds.hSyncObject = ws->ctxs[i].present_fence;
+         ws->fns.DestroySynchronizationObject(&ds);
+      }
    }
    free(ws->wb_track);
    ws->wb_track = NULL;
