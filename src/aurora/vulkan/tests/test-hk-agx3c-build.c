@@ -18,6 +18,7 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
+#include "libagx/agx3_as_margin.h"
 #include "libagx/agx3c_as_metadata.h"
 #include "libagx/gen1_as.h"
 #include "util/macros.h"
@@ -35,11 +36,20 @@
 static const uint32_t plan_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan.spv.h"
 };
+static const uint32_t plan_batched_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_batched.spv.h"
+};
 static const uint32_t plan_pairs_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_pairs.spv.h"
 };
+static const uint32_t plan_pairs_batched_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_pairs_batched.spv.h"
+};
 static const uint32_t plan_collapse_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_collapse.spv.h"
+};
+static const uint32_t plan_collapse_batched_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_collapse_batched.spv.h"
 };
 static const uint32_t plan_fused_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_fused.spv.h"
@@ -61,6 +71,9 @@ static const uint32_t batch_leaf_spv[] = {
 };
 static const uint32_t gen1_node_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf.spv.h"
+};
+static const uint32_t gen1_node_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_instances.spv.h"
 };
 static const uint32_t gen1_batch_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
@@ -95,6 +108,12 @@ static const uint32_t hploc_shuffle_spv[] = {
 static const uint32_t hploc_short_spv[] = {
 #include "vulkan/runtime/bvh/hploc_internal_short.spv.h"
 };
+static const uint32_t presplit_analyze_spv[] = {
+#include "vulkan/runtime/bvh/presplit_analyze.spv.h"
+};
+static const uint32_t presplit_triangles_spv[] = {
+#include "vulkan/runtime/bvh/presplit_triangles.spv.h"
+};
 
 enum { ARENA_BYTES = 64 * 1024 * 1024, LEAF_GROUP = 32 };
 /* Morton sort workgroups on M5. */
@@ -103,6 +122,9 @@ enum planner {
    PLAN,
    PLAN_PAIRS,
    PLAN_COLLAPSE,
+   PLAN_BATCHED,
+   PLAN_PAIRS_BATCHED,
+   PLAN_COLLAPSE_BATCHED,
    PLAN_FUSED, /* binary collapse, whatever the build's flags */
    PLAN_FUSED_AREA,
    PLAN_FUSED_PAIRS,
@@ -138,7 +160,8 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
-   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope, gen1_node;
+   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope, gen1_node,
+      gen1_node_instances;
    VkPipeline leaves[LEAF_PASS_COUNT];
    uint8_t *map;
    uint64_t address;
@@ -423,10 +446,17 @@ init(struct context *ctx)
    };
    VK_OK(vkCreatePipelineLayout(ctx->device, &linfo, NULL, &ctx->layout));
    ctx->plan[PLAN] = make_pipeline(ctx, plan_spv, sizeof(plan_spv));
+   ctx->plan[PLAN_BATCHED] =
+      make_pipeline(ctx, plan_batched_spv, sizeof(plan_batched_spv));
    ctx->plan[PLAN_PAIRS] =
       make_pipeline(ctx, plan_pairs_spv, sizeof(plan_pairs_spv));
+   ctx->plan[PLAN_PAIRS_BATCHED] =
+      make_pipeline(ctx, plan_pairs_batched_spv, sizeof(plan_pairs_batched_spv));
    ctx->plan[PLAN_COLLAPSE] =
       make_pipeline(ctx, plan_collapse_spv, sizeof(plan_collapse_spv));
+   ctx->plan[PLAN_COLLAPSE_BATCHED] =
+      make_pipeline(ctx, plan_collapse_batched_spv,
+                    sizeof(plan_collapse_batched_spv));
    ctx->plan[PLAN_FUSED] =
       make_pipeline(ctx, plan_fused_spv, sizeof(plan_fused_spv));
    ctx->plan[PLAN_FUSED_AREA] =
@@ -451,6 +481,8 @@ init(struct context *ctx)
       ctx->leaves[GEN1_FUSED] = make_special_pipeline(
          ctx, gen1_leaf_morton_spv, sizeof(gen1_leaf_morton_spv), &special);
       ctx->gen1_node = make_pipeline(ctx, gen1_node_spv, sizeof(gen1_node_spv));
+      ctx->gen1_node_instances = make_pipeline(ctx, gen1_node_instances_spv,
+                                               sizeof(gen1_node_instances_spv));
       ctx->node = make_pipeline(ctx, node_spv, sizeof(node_spv));
       ctx->node_pairs =
          make_pipeline(ctx, node_pairs_spv, sizeof(node_pairs_spv));
@@ -467,6 +499,7 @@ fini(struct context *ctx)
    for (unsigned i = 0; i < LEAF_PASS_COUNT; ++i)
       vkDestroyPipeline(ctx->device, ctx->leaves[i], NULL);
    vkDestroyPipeline(ctx->device, ctx->gen1_node, NULL);
+   vkDestroyPipeline(ctx->device, ctx->gen1_node_instances, NULL);
    vkDestroyPipeline(ctx->device, ctx->node, NULL);
    vkDestroyPipeline(ctx->device, ctx->node_pairs, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
@@ -669,9 +702,9 @@ write_box(struct tree *t, uint32_t id)
 }
 
 static void
-make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
-             enum shape shape, enum bounds_mode bounds, enum opacity opacity,
-             uint32_t leaves, uint32_t active)
+make_tree_in_arena(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
+                   enum shape shape, enum bounds_mode bounds,
+                   enum opacity opacity, uint32_t leaves, uint32_t active)
 {
    struct hk_agx3_as_layout layout;
    assert(active && active <= leaves && hk_agx3_as_layout_init(leaves, &layout));
@@ -680,7 +713,6 @@ make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
       .leaves = leaves, .active = active,
       .node_bound = layout.node_bound, .slot_bound = layout.slot_bound,
    };
-   ctx->used = 0;
    t->nodes = calloc(layout.node_bound, sizeof(*t->nodes));
    t->numbers = calloc(leaves, sizeof(*t->numbers));
    assert(t->nodes && t->numbers);
@@ -720,6 +752,15 @@ make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
       write_box(t, leaves + i);
    t->header_map->active_leaf_count = active;
    t->header_map->ir_internal_node_count = internals;
+}
+
+static void
+make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
+             enum shape shape, enum bounds_mode bounds, enum opacity opacity,
+             uint32_t leaves, uint32_t active)
+{
+   ctx->used = 0;
+   make_tree_in_arena(ctx, t, type, shape, bounds, opacity, leaves, active);
 }
 
 static void
@@ -887,7 +928,8 @@ plan_by_area(enum planner planner, uint32_t flags)
 static bool
 has_pairs(enum planner planner)
 {
-   return planner == PLAN_PAIRS || planner == PLAN_FUSED_PAIRS;
+   return planner == PLAN_PAIRS || planner == PLAN_PAIRS_BATCHED ||
+          planner == PLAN_FUSED_PAIRS;
 }
 
 /* The planner of a small build without pairs. */
@@ -990,10 +1032,10 @@ run(struct context *ctx, struct plan *p)
    submit(ctx);
 }
 
-/* Plan the tree into scratch full of garbage, as a build's is. */
+/* Allocate scratch full of garbage for planning `t`, as a build's is. */
 static struct plan
-plan_tree(struct context *ctx, const struct tree *t, enum planner planner,
-          uint32_t flags)
+prepare_plan(struct context *ctx, const struct tree *t, enum planner planner,
+             uint32_t flags)
 {
    struct plan p = {
       .planner = planner,
@@ -1022,6 +1064,14 @@ plan_tree(struct context *ctx, const struct tree *t, enum planner planner,
    memset(p.jobs, 0xdd, jobs);
    memset(p.envelope, 0xbb, sizeof(*p.envelope));
    memset(p.state, 0xaa, HK_AGX3_M5_PLAN_TAIL_B);
+   return p;
+}
+
+static struct plan
+plan_tree(struct context *ctx, const struct tree *t, enum planner planner,
+          uint32_t flags)
+{
+   struct plan p = prepare_plan(ctx, t, planner, flags);
    run(ctx, &p);
    return p;
 }
@@ -1083,56 +1133,53 @@ check_job(const struct tree *t, struct plan *p, uint32_t id, uint32_t j)
 }
 
 static void
-check_plan(struct context *ctx, const struct tree *t, enum planner planner,
-           uint32_t flags)
+verify_plan(const struct tree *t, struct plan *p)
 {
-   const size_t mark = ctx->used;
-   struct plan p = plan_tree(ctx, t, planner, flags);
-   const uint32_t jobs = p.state->job_count;
-   assert(p.state->error == 0);
+   const uint32_t jobs = p->state->job_count;
+   assert(p->state->error == 0);
    assert(jobs && jobs <= t->node_bound);
-   p.slot_used = calloc(t->slot_bound, sizeof(*p.slot_used));
-   p.slot_job = malloc(t->slot_bound * sizeof(*p.slot_job));
-   assert(p.slot_used && p.slot_job);
-   memset(p.slot_job, 0xff, t->slot_bound * sizeof(*p.slot_job));
+   p->slot_used = calloc(t->slot_bound, sizeof(*p->slot_used));
+   p->slot_job = malloc(t->slot_bound * sizeof(*p->slot_job));
+   assert(p->slot_used && p->slot_job);
+   memset(p->slot_job, 0xff, t->slot_bound * sizeof(*p->slot_job));
    for (uint32_t j = 0; j < jobs; ++j) {
-      assert(p.jobs[j].root_slot < t->slot_bound);
-      assert(p.slot_job[p.jobs[j].root_slot] == NONE);
-      p.slot_job[p.jobs[j].root_slot] = j;
+      assert(p->jobs[j].root_slot < t->slot_bound);
+      assert(p->slot_job[p->jobs[j].root_slot] == NONE);
+      p->slot_job[p->jobs[j].root_slot] = j;
    }
 
    const uint32_t root = root_id(t);
-   const uint32_t depth = check_job(t, &p, root, p.slot_job[0]);
-   assert(p.visited == jobs);
-   assert(p.state->next_slot == 3 + p.slots);
-   assert(p.state->depth == depth);
-   assert(p.state->groups_y == 1 && p.state->groups_z == 1);
-   assert(p.state->saved_offsets == 0 && p.state->saved_positions == 0);
+   const uint32_t depth = check_job(t, p, root, p->slot_job[0]);
+   assert(p->visited == jobs);
+   assert(p->state->next_slot == 3 + p->slots);
+   assert(p->state->depth == depth);
+   assert(p->state->groups_y == 1 && p->state->groups_z == 1);
+   assert(p->state->saved_offsets == 0 && p->state->saved_positions == 0);
    const uint32_t *dispatch =
-      (const uint32_t *)((const uint8_t *)p.state + HK_AGX3_PLAN_ENCODE_DISPATCH);
+      (const uint32_t *)((const uint8_t *)p->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
    assert(dispatch[0] ==
           (jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1) / HK_AGX3_NODE_JOBS_PER_GROUP);
    assert(dispatch[1] == 1 && dispatch[2] == 1);
 
-   const struct hk_agx3_envelope_job *e = p.envelope;
+   const struct hk_agx3_envelope_job *e = p->envelope;
    assert(e->bounds == t->ir + node_offset(t, root));
-   assert(e->output_bvh == IMAGE_ADDRESS && e->end_slot == p.state->next_slot);
+   assert(e->output_bvh == IMAGE_ADDRESS && e->end_slot == p->state->next_slot);
    assert(e->primitive_count == t->active && e->node_count == jobs);
    assert(e->depth == depth && e->opaque_build_word == 0);
    assert(e->resource_id == 7 && e->geometry_type == t->type);
    assert(e->leaf_bound == t->leaves);
 
-   if (plan_by_area(planner, flags) && t->bounds != BOUNDS_UNDEFINED) {
+   if (plan_by_area(p->planner, p->flags) && t->bounds != BOUNDS_UNDEFINED) {
       const double best = reference_cost(t);
-      assert(fabs(p.cost - best) <= best * 1e-5 + 1e-6);
+      assert(fabs(p->cost - best) <= best * 1e-5 + 1e-6);
       if (t->bounds == BOUNDS_POINT) {
-         assert(best == 0.0 && p.cost == 0.0);
+         assert(best == 0.0 && p->cost == 0.0);
          if (t->shape == BALANCED)
             assert(depth <= util_logbase2_ceil(t->active) / 2 + 1);
       }
    }
 
-   if (flags & UPDATE) {
+   if (p->flags & UPDATE) {
       uint32_t *parent = malloc(t->node_bound * sizeof(*parent)), planned = 0;
       assert(parent);
       memset(parent, 0xff, t->node_bound * sizeof(*parent));
@@ -1141,15 +1188,182 @@ check_plan(struct context *ctx, const struct tree *t, enum planner planner,
             if (t->nodes[t->leaves + i].child[c] != NONE)
                parent[t->nodes[t->leaves + i].child[c]] = t->leaves + i;
       for (uint32_t i = 0; i < t->node_bound; ++i) {
-         assert(p.nodes[i].parent == parent[i]);
-         planned += p.nodes[i].job != NONE;
+         assert(p->nodes[i].parent == parent[i]);
+         planned += p->nodes[i].job != NONE;
       }
       assert(planned == jobs);
       free(parent);
    }
-   free(p.slot_used);
-   free(p.slot_job);
+   free(p->slot_used);
+   free(p->slot_job);
+}
+
+static void
+check_plan(struct context *ctx, const struct tree *t, enum planner planner,
+           uint32_t flags)
+{
+   const size_t mark = ctx->used;
+   struct plan p = plan_tree(ctx, t, planner, flags);
+   verify_plan(t, &p);
    ctx->used = mark;
+}
+
+static uint32_t
+m5_plan_phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
+{
+   if (phase == 4)
+      return 1;
+   if (phase == HK_AGX3_PLAN_COLLAPSE) {
+      if (!HK_AGX3_PLAN_BY_AREA(args->build_flags))
+         return 0;
+      return args->node_bound > args->leaf_bound
+                ? args->node_bound - args->leaf_bound
+                : 1;
+   }
+   if (phase == 1 || phase == 2)
+      return args->node_bound > args->leaf_bound
+                ? args->node_bound - args->leaf_bound
+                : 1;
+   return args->node_bound;
+}
+
+static void
+run_batched_plans(struct context *ctx, enum planner planner,
+                  const struct tree *trees, struct plan *plans, uint32_t count)
+{
+   static const uint32_t phases[] = {0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4};
+   struct hk_agx3_plan_batch_args push = {.count = count};
+   struct hk_agx3_plan_args *tasks =
+      alloc_arena(ctx, count * sizeof(*tasks), 8, &push.tasks);
+   for (uint32_t i = 0; i < count; ++i)
+      tasks[i] = plans[i].args;
+
+   uint64_t ends_gpu[ARRAY_SIZE(phases)] = {0};
+   uint32_t groups[ARRAY_SIZE(phases)] = {0};
+   for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+      uint32_t *ends = alloc_arena(ctx, count * sizeof(*ends), 4, &ends_gpu[p]);
+      for (uint32_t i = 0; i < count; ++i) {
+         const uint32_t th = m5_plan_phase_threads(&plans[i].args, phases[p]);
+         groups[p] += th ? (th + 63u) / 64u : 0u;
+         ends[i] = groups[p];
+      }
+   }
+
+   begin(ctx, ctx->plan[planner]);
+   const VkMemoryBarrier barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_HOST_READ_BIT,
+   };
+   for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+      if (!groups[p])
+         continue;
+      VkPipeline pipe = phases[p] == HK_AGX3_PLAN_COLLAPSE
+                           ? ctx->plan[PLAN_COLLAPSE_BATCHED]
+                           : ctx->plan[planner];
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      push.phase = phases[p];
+      push.group_ends = ends_gpu[p];
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, groups[p], 1, 1);
+      vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                              VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 1, &barrier, 0, NULL, 0, NULL);
+   }
+   submit(ctx);
+
+   for (uint32_t i = 0; i < count; ++i)
+      verify_plan(&trees[i], &plans[i]);
+}
+
+/* Verify batched multi-phase M5 planning (PLAN_BATCHED, PLAN_PAIRS_BATCHED,
+ * and PLAN_COLLAPSE_BATCHED), including mixed SAH-by-area and FAST_BUILD
+ * tasks in the same batch where COLLAPSE assigns zero workgroups to the
+ * non-area tasks. */
+static void
+check_batched_plans(struct context *ctx)
+{
+   /* 1. Heterogeneous unpaired batch: mixed geometry types, flags, and sizes,
+    * mixing SAH-by-area and FAST_BUILD (0-group tasks in COLLAPSE). */
+   {
+      static const struct {
+         VkGeometryTypeKHR type;
+         enum shape shape;
+         enum opacity opacity;
+         uint32_t leaves, active, flags;
+      } specs[] = {
+         {TRIANGLES, RANDOM, OPAQUE, 512, 512, 0},
+         {TRIANGLES, BALANCED, MIXED, 400, 350, FAST_BUILD},
+         {TRIANGLES, SKEWED, OPAQUE, 385, 385, UPDATE},
+         {AABBS, RANDOM, OPAQUE, 450, 400, UPDATE | FAST_BUILD},
+         {INSTANCES, RANDOM, OPAQUE, 700, 650, 0},
+         {INSTANCES, BALANCED, OPAQUE, 400, 400, FAST_BUILD},
+      };
+      const uint32_t n = ARRAY_SIZE(specs);
+      struct tree trees[ARRAY_SIZE(specs)];
+      struct plan plans[ARRAY_SIZE(specs)];
+      ctx->used = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+         make_tree_in_arena(ctx, &trees[i], specs[i].type, specs[i].shape,
+                            BOUNDS_NORMAL, specs[i].opacity, specs[i].leaves,
+                            specs[i].active);
+         plans[i] = prepare_plan(ctx, &trees[i], PLAN_BATCHED, specs[i].flags);
+      }
+      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, n);
+      for (uint32_t i = 0; i < n; ++i)
+         free_tree(&trees[i]);
+   }
+
+   /* 2. Pure FAST_BUILD batch: skips COLLAPSE completely (5 dispatches). */
+   {
+      const uint32_t n = 3;
+      struct tree trees[3];
+      struct plan plans[3];
+      ctx->used = 0;
+      make_tree_in_arena(ctx, &trees[0], TRIANGLES, RANDOM, BOUNDS_NORMAL,
+                         OPAQUE, 420, 420);
+      make_tree_in_arena(ctx, &trees[1], INSTANCES, BALANCED, BOUNDS_NORMAL,
+                         OPAQUE, 500, 480);
+      make_tree_in_arena(ctx, &trees[2], AABBS, SKEWED, BOUNDS_NORMAL,
+                         OPAQUE, 390, 390);
+      for (uint32_t i = 0; i < n; ++i)
+         plans[i] = prepare_plan(ctx, &trees[i], PLAN_BATCHED,
+                                 FAST_BUILD | (i == 1 ? UPDATE : 0));
+      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, n);
+      for (uint32_t i = 0; i < n; ++i)
+         free_tree(&trees[i]);
+   }
+
+   /* 3. Paired triangle batch (PLAN_PAIRS_BATCHED + PLAN_COLLAPSE_BATCHED). */
+   {
+      static const struct {
+         enum shape shape;
+         enum opacity opacity;
+         uint32_t leaves, active;
+      } specs[] = {
+         {BALANCED, OPAQUE, 400, 400},
+         {RANDOM, MIXED, 512, 460},
+         {SKEWED, UNHINTED, 385, 385},
+         {RANDOM, OPAQUE, 700, 700},
+      };
+      const uint32_t n = ARRAY_SIZE(specs);
+      struct tree trees[ARRAY_SIZE(specs)];
+      struct plan plans[ARRAY_SIZE(specs)];
+      ctx->used = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+         make_tree_in_arena(ctx, &trees[i], TRIANGLES, specs[i].shape,
+                            BOUNDS_NORMAL, specs[i].opacity, specs[i].leaves,
+                            specs[i].active);
+         pair_records(&trees[i], root_id(&trees[i]));
+         plans[i] = prepare_plan(ctx, &trees[i], PLAN_PAIRS_BATCHED, 0);
+      }
+      run_batched_plans(ctx, PLAN_PAIRS_BATCHED, trees, plans, n);
+      for (uint32_t i = 0; i < n; ++i)
+         free_tree(&trees[i]);
+   }
 }
 
 static void
@@ -2045,8 +2259,8 @@ trace_bruteforce(const struct tree *t, const float o[3], const float d[3],
 
 static uint8_t *
 encode_native_image(struct context *ctx, const struct tree *t,
-                    enum planner planner, uint32_t flags, uint32_t *jobs_out,
-                    uint32_t *end_slot_out)
+                    enum planner planner, uint32_t flags, bool top_level,
+                    uint32_t *jobs_out, uint32_t *end_slot_out)
 {
    struct hk_agx3_as_layout layout;
    assert(hk_agx3_as_layout_init(t->leaves, &layout));
@@ -2100,6 +2314,7 @@ encode_native_image(struct context *ctx, const struct tree *t,
       .job_count = jobs,
       .counts = p.args.state,
       .leaf_bound = t->leaves,
+      .flags = top_level ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0,
    };
    begin(ctx, has_pairs(planner) ? ctx->node_pairs : ctx->node);
    vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -2152,9 +2367,10 @@ check_end_to_end_native(struct context *ctx, const char *label,
    const size_t mark = ctx->used;
    uint32_t sah_jobs = 0, sah_end = 0, bin_jobs = 0, bin_end = 0;
    uint8_t *sah_img =
-      encode_native_image(ctx, &t, planner, flags, &sah_jobs, &sah_end);
+      encode_native_image(ctx, &t, planner, flags, type == INSTANCES, &sah_jobs,
+                          &sah_end);
    uint8_t *bin_img = encode_native_image(ctx, &t, base_planner, base_flags,
-                                          &bin_jobs, &bin_end);
+                                          type == INSTANCES, &bin_jobs, &bin_end);
 
    /* Decode both native GPU BVH8 images, verify 7-bit quantized child bounds
     * tightly enclose every leaf and every primitive is reached exactly once. */
@@ -3208,7 +3424,7 @@ check_build_quality(struct context *ctx)
          if (!ctx->can_encode)
             continue;
          uint32_t jobs, end;
-         image[n] = encode_native_image(ctx, &t, PLAN_PAIRS, 0, &jobs, &end);
+         image[n] = encode_native_image(ctx, &t, PLAN_PAIRS, 0, false, &jobs, &end);
          bool *seen = calloc(COUNT, sizeof(*seen));
          assert(seen);
          float lo[3], hi[3];
@@ -3274,6 +3490,1301 @@ check_build_quality(struct context *ctx)
          vkDestroyPipeline(ctx->device, hploc[n][s], NULL);
 }
 
+struct presplit_tri {
+   float v[3][3];
+   uint32_t geom_flags;
+   bool active;
+};
+
+/* Decode a QTB block and assert every quantized triangle vertex in the leaf
+ * node matches its full float32 record vertex within 1.5 QTB quantization
+ * steps (proving QTB bounds use full record vertices even when root_word
+ * bounds are clipped). */
+static void
+validate_presplit_image(const uint8_t *image, uint32_t end_slot, uint32_t slot,
+                        uint32_t orig_count, const struct presplit_tri *tris,
+                        uint32_t *tighter_leaves, bool *seen_orig)
+{
+   assert(slot < end_slot);
+   const uint64_t *node = (const uint64_t *)(image + (size_t)slot * 64u);
+   uint32_t kind, count, child_slot;
+   float base[3], step[3];
+   decode_node_header(node, &kind, &count, &child_slot, base, step);
+
+   for (uint32_t c = 0; c < count; ++c) {
+      float clo[3], chi[3];
+      decode_child_bounds(node[c], base, step, clo, chi);
+      if (kind == HK_AGX3_NODE_INNER) {
+         validate_presplit_image(image, end_slot, child_slot + c, orig_count,
+                                 tris, tighter_leaves, seen_orig);
+         continue;
+      }
+      assert(kind == HK_AGX3_NODE_LEAF);
+      const uint32_t blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+      assert(child_slot + blocks + c < end_slot);
+      const uint32_t *rec =
+         (const uint32_t *)(image + (size_t)(child_slot + blocks + c) * 64u);
+      assert((rec[0] & 0x40u) != 0u);
+      const uint32_t prim0 = rec[14] & 0x3fffffffu;
+      const uint32_t prim1 = rec[15] & 0x3fffffffu;
+      assert(prim0 < orig_count && tris[prim0].active);
+      seen_orig[prim0] = true;
+      if (prim1 != prim0) {
+         assert(prim1 < orig_count && tris[prim1].active);
+         seen_orig[prim1] = true;
+      }
+
+      float x[4], y[4], z[4];
+      memcpy(x, &rec[1], sizeof(x));
+      memcpy(y, &rec[5], sizeof(y));
+      memcpy(z, &rec[9], sizeof(z));
+      const float p[4][3] = {
+         {x[0], y[0], z[0]}, {x[1], y[1], z[1]},
+         {x[2], y[2], z[2]}, {x[3], y[3], z[3]},
+      };
+      if (prim1 == prim0) {
+         /* Unpaired record repeats vertex 2 into vertex 3. */
+         for (unsigned a = 0; a < 3; ++a)
+            assert(p[3][a] == p[2][a]);
+      }
+
+      /* Verify QTB decoded vertices are never clamped by clipped leaf boxes. */
+      const uint32_t block = HK_AGX3_M5_QTB_BLOCK(c);
+      const uint32_t lane = HK_AGX3_M5_QTB_LANE(c);
+      const uint32_t *qtb =
+         (const uint32_t *)(image + (size_t)(child_slot + block) * 64u);
+      assert((qtb[0] & 0xffu) == 6u);
+      uint32_t qb_bits[3] = {
+         qtb[0] & 0xffff0000u,
+         qtb[1] << 16,
+         qtb[1] & 0xffff0000u,
+      };
+      float qbase[3], qstep[3];
+      const uint32_t qexp[3] = {
+         qtb[2] & 0xffu, (qtb[2] >> 8) & 0xffu, (qtb[0] >> 8) & 0xffu,
+      };
+      for (unsigned a = 0; a < 3; ++a) {
+         memcpy(&qbase[a], &qb_bits[a], sizeof(float));
+         assert(qexp[a] >= 1u && qexp[a] <= 247u);
+         qstep[a] = ldexpf(1.0f, (int)qexp[a] - 127);
+      }
+      const uint32_t w0 = qtb[4 + lane * 3 + 0];
+      const uint32_t w1 = qtb[4 + lane * 3 + 1];
+      const uint32_t w2 = qtb[4 + lane * 3 + 2];
+      const uint32_t qv[4][3] = {
+         {(w2 >> 24) & 0xffu, (w2 >> 16) & 0xffu, (w2 >> 8) & 0xffu},
+         {w2 & 0xffu, (w1 >> 24) & 0xffu, (w1 >> 16) & 0xffu},
+         {(w1 >> 8) & 0xffu, w1 & 0xffu, (w0 >> 24) & 0xffu},
+         {(w0 >> 16) & 0xffu, (w0 >> 8) & 0xffu, w0 & 0xffu},
+      };
+      for (unsigned v = 0; v < 4; ++v) {
+         for (unsigned a = 0; a < 3; ++a) {
+            const float dec = qbase[a] + (float)qv[v][a] * qstep[a];
+            const float tol = 1.5f * qstep[a] + 1e-5f * (1.0f + fabsf(p[v][a]));
+            assert(fabsf(dec - p[v][a]) <= tol);
+         }
+      }
+
+      /* Check if clipped root_word bounds are strictly smaller than the full
+       * triangle vertex box (for unpaired leaves). */
+      if (prim1 == prim0 && tighter_leaves) {
+         float vlo[3] = {INFINITY, INFINITY, INFINITY};
+         float vhi[3] = {-INFINITY, -INFINITY, -INFINITY};
+         for (unsigned v = 0; v < 3; ++v)
+            for (unsigned a = 0; a < 3; ++a) {
+               vlo[a] = fminf(vlo[a], p[v][a]);
+               vhi[a] = fmaxf(vhi[a], p[v][a]);
+            }
+         const float full_d[3] = {vhi[0] - vlo[0], vhi[1] - vlo[1], vhi[2] - vlo[2]};
+         const float clip_d[3] = {chi[0] - clo[0], chi[1] - clo[1], chi[2] - clo[2]};
+         const float full_a = full_d[0] * full_d[1] + full_d[1] * full_d[2] + full_d[0] * full_d[2];
+         const float clip_a = clip_d[0] * clip_d[1] + clip_d[1] * clip_d[2] + clip_d[0] * clip_d[2];
+         if (full_a > 0.0f && clip_a < 0.85f * full_a)
+            (*tighter_leaves)++;
+      }
+   }
+}
+
+struct presplit_run_result {
+   uint32_t orig_active;
+   uint32_t final_active;
+   uint32_t tighter_leaves;
+   uint32_t hits;
+   uint64_t visits;
+   double rel_area;
+};
+
+static struct presplit_run_result
+run_presplit_scene(struct context *ctx, VkPipeline analyze, VkPipeline split,
+                   VkPipeline sort, VkPipeline hploc, enum planner planner,
+                   const struct presplit_tri *tris, uint32_t orig_count,
+                   uint32_t extra_budget, bool do_presplit, uint32_t rays,
+                   uint32_t ray_seed, bool check_gen1_leaf)
+{
+   const uint32_t total_leaves = do_presplit ? orig_count + extra_budget : orig_count;
+   struct hk_agx3_as_layout layout;
+   assert(hk_agx3_as_layout_init(total_leaves, &layout));
+
+   struct tree t = {
+      .type = TRIANGLES, .shape = BALANCED, .bounds = BOUNDS_NORMAL,
+      .opacity = OPAQUE, .leaves = total_leaves,
+      .node_bound = layout.node_bound, .slot_bound = layout.slot_bound,
+   };
+   ctx->used = 0;
+   t.nodes = calloc(layout.node_bound, sizeof(*t.nodes));
+   assert(t.nodes);
+   const size_t ir_bytes = node_offset(&t, layout.node_bound);
+   t.ir_map = alloc_arena(ctx, ir_bytes, 64, &t.ir);
+   t.header_map = alloc_arena(ctx, sizeof(*t.header_map), 64, &t.header);
+   memset(t.ir_map, 0, ir_bytes);
+   memset(t.header_map, 0, sizeof(*t.header_map));
+
+   uint64_t ids_gpu[2];
+   struct key32_id_pair *ids_map[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      ids_map[i] = alloc_arena(ctx, total_leaves * sizeof(*ids_map[i]), 64, &ids_gpu[i]);
+      memset(ids_map[i], 0xcc, total_leaves * sizeof(*ids_map[i]));
+   }
+
+   float scene_lo[3] = {INFINITY, INFINITY, INFINITY};
+   float scene_hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+   uint32_t orig_active = 0;
+   for (uint32_t i = 0; i < orig_count; ++i) {
+      if (!tris[i].active) {
+         ((uint32_t *)ids_map[0])[i] = VK_BVH_INVALID_NODE;
+         continue;
+      }
+      struct vk_ir_triangle_node *ir =
+         (struct vk_ir_triangle_node *)(t.ir_map + node_offset(&t, i));
+      float lo[3] = {INFINITY, INFINITY, INFINITY};
+      float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+      for (unsigned v = 0; v < 3; ++v) {
+         for (unsigned a = 0; a < 3; ++a) {
+            ir->coords[v][a] = tris[i].v[v][a];
+            lo[a] = fminf(lo[a], tris[i].v[v][a]);
+            hi[a] = fmaxf(hi[a], tris[i].v[v][a]);
+         }
+      }
+      memcpy(&ir->base.aabb.min, lo, sizeof(lo));
+      memcpy(&ir->base.aabb.max, hi, sizeof(hi));
+      ir->triangle_id = i;
+      ir->geometry_id_and_flags = tris[i].geom_flags;
+      memcpy(t.nodes[i].lo, lo, sizeof(lo));
+      memcpy(t.nodes[i].hi, hi, sizeof(hi));
+      t.nodes[i].records = 1;
+      t.nodes[i].opacities = 1;
+      for (unsigned a = 0; a < 3; ++a) {
+         scene_lo[a] = fminf(scene_lo[a], lo[a]);
+         scene_hi[a] = fmaxf(scene_hi[a], hi[a]);
+      }
+      ((uint32_t *)ids_map[0])[i] = ir_id(&t, i);
+      orig_active++;
+   }
+   assert(orig_active > 0);
+   t.header_map->active_leaf_count = orig_active;
+   for (unsigned a = 0; a < 3; ++a) {
+      t.header_map->min_bounds[a] = emulated_float(scene_lo[a]);
+      t.header_map->max_bounds[a] = emulated_float(scene_hi[a]);
+   }
+
+   if (do_presplit) {
+      /* Zero vk_presplit_state at sort_buffer_offset[1], matching runtime. */
+      memset(ids_map[1], 0, sizeof(struct vk_presplit_state));
+      const struct presplit_args ps_args = {
+         .bvh = t.ir,
+         .header = t.header,
+         .ids = ids_gpu[0],
+         .state = ids_gpu[1],
+         .orig_leaf_count = orig_count,
+         .leaf_count = total_leaves,
+      };
+      dispatch(ctx, analyze, &ps_args, sizeof(ps_args),
+               DIV_ROUND_UP(total_leaves, ctx->lanes));
+      dispatch(ctx, split, &ps_args, sizeof(ps_args),
+               DIV_ROUND_UP(orig_count, ctx->lanes));
+
+      /* Validate post-presplit invariants: active count, valid IDs,
+       * non-opaque triangles untouched, clipped bounds finite and contained. */
+      const uint32_t final_active = t.header_map->active_leaf_count;
+      assert(final_active >= orig_active && final_active <= total_leaves);
+      uint32_t counted_active = 0;
+      uint32_t *ref_counts = calloc(orig_count, sizeof(*ref_counts));
+      assert(ref_counts);
+      for (uint32_t i = 0; i < total_leaves; ++i) {
+         const uint32_t id = ((uint32_t *)ids_map[0])[i];
+         if (id == VK_BVH_INVALID_NODE)
+            continue;
+         counted_active++;
+         assert((id & 3u) == vk_ir_node_triangle);
+         const uint32_t slot = (id & ~3u) / sizeof(struct vk_ir_triangle_node);
+         assert(slot == i && slot < total_leaves);
+         const struct vk_ir_triangle_node *ir =
+            (const struct vk_ir_triangle_node *)(t.ir_map + node_offset(&t, i));
+         assert(ir->triangle_id < orig_count && tris[ir->triangle_id].active);
+         assert(ir->geometry_id_and_flags == tris[ir->triangle_id].geom_flags);
+         ref_counts[ir->triangle_id]++;
+         float vlo[3] = {INFINITY, INFINITY, INFINITY};
+         float vhi[3] = {-INFINITY, -INFINITY, -INFINITY};
+         for (unsigned v = 0; v < 3; ++v)
+            for (unsigned a = 0; a < 3; ++a) {
+               assert(ir->coords[v][a] == tris[ir->triangle_id].v[v][a]);
+               vlo[a] = fminf(vlo[a], ir->coords[v][a]);
+               vhi[a] = fmaxf(vhi[a], ir->coords[v][a]);
+            }
+         float blo[3], bhi[3];
+         memcpy(blo, &ir->base.aabb.min, sizeof(blo));
+         memcpy(bhi, &ir->base.aabb.max, sizeof(bhi));
+         for (unsigned a = 0; a < 3; ++a) {
+            assert(isfinite(blo[a]) && isfinite(bhi[a]) && blo[a] <= bhi[a]);
+            assert(blo[a] >= vlo[a] && bhi[a] <= vhi[a]);
+         }
+         memcpy(t.nodes[i].lo, blo, sizeof(blo));
+         memcpy(t.nodes[i].hi, bhi, sizeof(bhi));
+         t.nodes[i].records = 1;
+         t.nodes[i].opacities = 1;
+      }
+      assert(counted_active == final_active);
+      for (uint32_t i = 0; i < orig_count; ++i) {
+         if (!tris[i].active)
+            assert(ref_counts[i] == 0);
+         else if ((tris[i].geom_flags & VK_GEOMETRY_OPAQUE) == 0u)
+            assert(ref_counts[i] == 1);
+         else
+            assert(ref_counts[i] >= 1 && ref_counts[i] <= 8);
+      }
+      free(ref_counts);
+   }
+
+   t.active = t.header_map->active_leaf_count;
+   /* Morton sort directly on the post-presplit ids_map[0] buffer. */
+   const uint32_t groups = DIV_ROUND_UP(t.leaves, SORT_GROUP * SORT_KEYS);
+   const uint32_t passes = util_logbase2_ceil(groups) + 1;
+   for (uint32_t pass = 0; pass < passes; ++pass) {
+      const struct morton_sort_args sargs = {
+         .bvh = t.ir, .header = t.header,
+         .ids_even = ids_gpu[0], .ids_odd = ids_gpu[1],
+         .leaf_count = t.leaves, .pass = pass,
+      };
+      dispatch(ctx, sort, &sargs, sizeof(sargs), groups);
+   }
+   const uint64_t sorted = ids_gpu[passes & 1];
+   const uint64_t other = ids_gpu[~passes & 1];
+
+   uint64_t ranges_gpu;
+   uint32_t *ranges = alloc_arena(ctx, t.leaves * 4, 64, &ranges_gpu);
+   memset(ranges, 0xff, t.leaves * 4);
+   t.header_map->ir_internal_node_count = 0;
+   const struct hploc_args hargs = {
+      .header = t.header, .bvh = t.ir, .ids = sorted, .ranges = ranges_gpu,
+      .cluster_ids = other, .internal_node_base = node_offset(&t, t.leaves),
+      .ir_leaf_stride = sizeof(struct vk_ir_triangle_node),
+      .ir_leaf_type = vk_ir_node_triangle,
+   };
+   dispatch(ctx, hploc, &hargs, sizeof(hargs), DIV_ROUND_UP(t.leaves, ctx->lanes));
+
+   t.internals = t.header_map->ir_internal_node_count;
+   assert(t.internals == t.active - 1);
+   for (uint32_t i = t.leaves; i < t.leaves + t.internals; ++i) {
+      const struct vk_ir_box_node *box =
+         (const struct vk_ir_box_node *)(t.ir_map + node_offset(&t, i));
+      struct node *n = &t.nodes[i];
+      *n = (struct node){.opacities = 1};
+      for (unsigned c = 0; c < 2; ++c) {
+         const uint32_t offset = box->children[c] & ~3u;
+         const uint32_t root_offset = node_offset(&t, t.leaves);
+         const uint32_t child =
+            offset < root_offset ? offset / sizeof(struct vk_ir_triangle_node)
+                                 : t.leaves + (offset - root_offset) / sizeof(*box);
+         assert(child < i && ir_id(&t, child) == box->children[c]);
+         n->child[c] = child;
+         n->records += t.nodes[child].records;
+      }
+      memcpy(n->lo, &box->base.aabb.min, sizeof(n->lo));
+      memcpy(n->hi, &box->base.aabb.max, sizeof(n->hi));
+   }
+   assert(t.nodes[root_id(&t)].records == t.active);
+
+   struct presplit_run_result res = {
+      .orig_active = orig_active,
+      .final_active = t.active,
+      .rel_area = relative_area(&t),
+   };
+
+   if (ctx->can_encode) {
+      uint32_t jobs = 0, end_slot = 0;
+      uint8_t *image = encode_native_image(ctx, &t, planner, 0, false, &jobs, &end_slot);
+      bool *seen_orig = calloc(orig_count, sizeof(*seen_orig));
+      assert(seen_orig);
+      validate_presplit_image(image, end_slot, 0, orig_count, tris,
+                              &res.tighter_leaves, seen_orig);
+      for (uint32_t i = 0; i < orig_count; ++i)
+         assert(seen_orig[i] == tris[i].active);
+      free(seen_orig);
+
+      /* Also verify Gen1 leaf encoder writes clipped root_word bounds while
+       * preserving full QTB vertex quantization when requested. */
+      if (check_gen1_leaf && do_presplit && res.final_active > orig_active) {
+         uint64_t gjobs_gpu, gimg_gpu, gstat_gpu, gstate_gpu;
+         struct hk_agx3_leaf_job *gjob =
+            alloc_arena(ctx, sizeof(*gjob), 64, &gjobs_gpu);
+         uint8_t *gimg = alloc_arena(ctx, 16 * 64, 64, &gimg_gpu);
+         uint32_t *gstat = alloc_arena(ctx, 64, 64, &gstat_gpu);
+         struct hk_agx3_plan_state *gstate =
+            alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &gstate_gpu);
+         memset(gimg, 0xee, 16 * 64);
+         *gstat = NONE;
+         *gstate = (struct hk_agx3_plan_state){.job_count = 1};
+         /* Pick the first split triangle slot written into IR at orig_count. */
+         const uint32_t split_slot = orig_count;
+         *gjob = (struct hk_agx3_leaf_job){
+            .intermediate_bvh = t.ir,
+            .output_bvh = gimg_gpu,
+            .root_slot = 0,
+            .child_slot = 1,
+            .child_count = 1,
+            .node_kind = HK_AGX3_NODE_LEAF,
+            .triangle_offsets = { node_offset(&t, split_slot) },
+         };
+         const struct hk_agx3_leaf_args gpush = {
+            .jobs = gjobs_gpu, .status = gstat_gpu, .job_count = 1,
+            .counts = gstate_gpu, .leaf_bound = total_leaves,
+         };
+         dispatch(ctx, ctx->gen1_node, &gpush, sizeof(gpush), 1);
+         assert(*gstat == HK_AGX3_LEAF_SUCCESS);
+         uint32_t gen1_tighter = 0;
+         bool *gseen = calloc(orig_count, sizeof(*gseen));
+         assert(gseen);
+         validate_presplit_image(gimg, 16, 0, orig_count, tris, &gen1_tighter, gseen);
+         assert(gen1_tighter == 1u);
+         free(gseen);
+      }
+
+      /* Trace rays against brute force over the original unsplit triangles. */
+      const struct node *root = &t.nodes[root_id(&t)];
+      for (uint32_t r = 0; r < rays; ++r) {
+         const uint32_t h = (ray_seed * 4099u + r) * 29u;
+         float o[3], d[3], len = 0.0f;
+         for (unsigned a = 0; a < 3; ++a) {
+            const float p = (float)(hash(h + 1 + a) & 0xffffu) / 65535.0f;
+            const float q = (float)(hash(h + 4 + a) & 0xffffu) / 65535.0f;
+            o[a] = root->lo[a] + (root->hi[a] - root->lo[a]) * p;
+            d[a] = 2.0f * q - 1.0f;
+            if (fabsf(d[a]) < 1e-3f)
+               d[a] = 1e-3f;
+            len += d[a] * d[a];
+         }
+         for (unsigned a = 0; a < 3; ++a)
+            d[a] /= sqrtf(len);
+
+         struct ray_hit ref = {.prim = NONE, .t = 1e9f, .visits = 0};
+         for (uint32_t i = 0; i < orig_count; ++i) {
+            if (!tris[i].active)
+               continue;
+            float th;
+            if (ray_tri_hit(o, d, 0.0f, ref.t, tris[i].v[0], tris[i].v[1],
+                            tris[i].v[2], &th) &&
+                (th < ref.t || (th == ref.t && i < ref.prim))) {
+               ref.t = th;
+               ref.prim = i;
+            }
+         }
+         const struct ray_hit hit = trace_native_bvh(&t, image, o, d, 1e9f);
+         assert(hit.prim == ref.prim || fabsf(hit.t - ref.t) <= 1e-3f);
+         res.hits += ref.prim != NONE;
+         res.visits += hit.visits;
+      }
+   }
+
+   free_tree(&t);
+   return res;
+}
+
+static void
+check_triangle_presplit_bvh(struct context *ctx)
+{
+   const VkPipeline analyze =
+      make_runtime_pipeline(ctx, presplit_analyze_spv, sizeof(presplit_analyze_spv), 0);
+   const VkPipeline split =
+      make_runtime_pipeline(ctx, presplit_triangles_spv, sizeof(presplit_triangles_spv), 0);
+   const VkPipeline sort =
+      make_runtime_pipeline(ctx, morton_sort_spv, sizeof(morton_sort_spv), 0);
+   const VkPipeline hploc =
+      make_runtime_pipeline(ctx, hploc_spv, sizeof(hploc_spv),
+                            VK_BUILD_FLAG_HPLOC_MERGE_CREDIT);
+
+   /* 1. SkewedLong: 512 small detail triangles + 32 long diagonal planks. */
+   {
+      enum { SMALL = 512, LONG = 32, TOTAL = SMALL + LONG, RAYS = 600 };
+      struct presplit_tri *tris = calloc(TOTAL, sizeof(*tris));
+      assert(tris);
+      for (uint32_t i = 0; i < SMALL; ++i) {
+         const uint32_t h = i * 7u + 13u;
+         const float x = 100.0f * (float)(hash(h) & 0xffffu) / 65535.0f;
+         const float y = 100.0f * (float)(hash(h + 1) & 0xffffu) / 65535.0f;
+         const float z = 100.0f * (float)(hash(h + 2) & 0xffffu) / 65535.0f;
+         tris[i] = (struct presplit_tri){
+            .v = {{x, y, z}, {x + 1.0f, y + 0.1f, z}, {x, y + 1.0f, z + 0.2f}},
+            .geom_flags = VK_GEOMETRY_OPAQUE,
+            .active = true,
+         };
+      }
+      for (uint32_t i = 0; i < LONG; ++i) {
+         const float off = (float)i * 2.5f;
+         tris[SMALL + i] = (struct presplit_tri){
+            .v = {{off, 0.0f, off * 0.25f},
+                  {off + 80.0f, 80.0f, off * 0.25f + 75.0f},
+                  {off + 82.0f, 80.0f, off * 0.25f + 74.0f}},
+            .geom_flags = VK_GEOMETRY_OPAQUE,
+            .active = true,
+         };
+      }
+      const uint32_t extra = TOTAL / 4u;
+      const struct presplit_run_result base =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN_PAIRS,
+                            tris, TOTAL, extra, false, RAYS, 1, false);
+      const struct presplit_run_result opt_pairs =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN_PAIRS,
+                            tris, TOTAL, extra, true, RAYS, 1, true);
+      const struct presplit_run_result opt_unpaired =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN,
+                            tris, TOTAL, extra, true, RAYS, 1, false);
+
+      printf("  presplit SkewedLong: active %u -> %u, area %.2f -> %.2f",
+             base.final_active, opt_pairs.final_active, base.rel_area, opt_pairs.rel_area);
+      if (ctx->can_encode) {
+         printf(", visits %.2f -> %.2f (%+.1f%%), tighter_leaves=%u (%u hits)",
+                (double)base.visits / RAYS, (double)opt_pairs.visits / RAYS,
+                100.0 * ((double)opt_pairs.visits / base.visits - 1.0),
+                opt_pairs.tighter_leaves, opt_pairs.hits);
+      }
+      printf("\n");
+      assert(opt_pairs.final_active > base.final_active);
+      assert(opt_pairs.rel_area < 0.85 * base.rel_area);
+      if (ctx->can_encode) {
+         assert(opt_pairs.tighter_leaves > 0 && opt_unpaired.tighter_leaves > 0);
+         assert(opt_pairs.visits < base.visits * 85 / 100);
+         assert(opt_unpaired.visits < base.visits * 85 / 100);
+      }
+
+      /* Tight budget exhaustion (only 4 extra leaf slots): must cap cleanly. */
+      const struct presplit_run_result tight =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN_PAIRS,
+                            tris, TOTAL, 4, true, 200, 2, false);
+      assert(tight.final_active <= TOTAL + 4);
+      assert(tight.final_active > TOTAL);
+
+      /* Mixed opaque + non-opaque: non-opaque planks must never split. */
+      for (uint32_t i = 0; i < LONG; i += 2)
+         tris[SMALL + i].geom_flags = 0u;
+      const struct presplit_run_result mixed =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN_PAIRS,
+                            tris, TOTAL, extra, true, 200, 3, false);
+      assert(mixed.final_active > TOTAL);
+      assert(mixed.final_active < opt_pairs.final_active);
+      free(tris);
+   }
+
+   /* 2. UniformGrid (axis-aligned uniform quads): must emit ZERO extra leaves. */
+   {
+      enum { GRID = 16, TOTAL = GRID * GRID * 2 };
+      struct presplit_tri *tris = calloc(TOTAL, sizeof(*tris));
+      assert(tris);
+      uint32_t idx = 0;
+      for (uint32_t y = 0; y < GRID; ++y) {
+         for (uint32_t x = 0; x < GRID; ++x) {
+            const float fx = (float)x, fy = (float)y;
+            tris[idx++] = (struct presplit_tri){
+               .v = {{fx, fy, 0.0f}, {fx + 1.0f, fy, 0.0f}, {fx, fy + 1.0f, 0.0f}},
+               .geom_flags = VK_GEOMETRY_OPAQUE,
+               .active = true,
+            };
+            tris[idx++] = (struct presplit_tri){
+               .v = {{fx + 1.0f, fy + 1.0f, 0.0f}, {fx, fy + 1.0f, 0.0f}, {fx + 1.0f, fy, 0.0f}},
+               .geom_flags = VK_GEOMETRY_OPAQUE,
+               .active = true,
+            };
+         }
+      }
+      const struct presplit_run_result res =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN_PAIRS,
+                            tris, TOTAL, TOTAL / 4u, true, 200, 4, false);
+      assert(res.final_active == TOTAL);
+      free(tris);
+   }
+
+   /* 3. Edge cases: inactive leaves, degenerate zero-area tris, extreme scale,
+    * and orig_active < 64 bypass. */
+   {
+      enum { TOTAL = 128 };
+      struct presplit_tri *tris = calloc(TOTAL, sizeof(*tris));
+      assert(tris);
+      for (uint32_t i = 0; i < TOTAL; ++i) {
+         const float s = 1e6f;
+         const float x = (float)(i % 16) * s;
+         const float y = (float)(i / 16) * s;
+         tris[i] = (struct presplit_tri){
+            .v = {{x, y, 0.0f}, {x + s, y, 0.0f}, {x, y + s, 0.0f}},
+            .geom_flags = VK_GEOMETRY_OPAQUE,
+            .active = (i % 3) != 0, /* 85 active, 43 inactive */
+         };
+      }
+      /* Zero-area degenerate triangle + huge diagonal triangle. */
+      tris[1] = (struct presplit_tri){
+         .v = {{1e6f, 1e6f, 0.0f}, {1e6f, 1e6f, 0.0f}, {1e6f, 1e6f, 0.0f}},
+         .geom_flags = VK_GEOMETRY_OPAQUE,
+         .active = true,
+      };
+      tris[2] = (struct presplit_tri){
+         .v = {{0.0f, 0.0f, 0.0f}, {16e6f, 16e6f, 16e6f}, {16.1e6f, 16e6f, 16e6f}},
+         .geom_flags = VK_GEOMETRY_OPAQUE,
+         .active = true,
+      };
+      const struct presplit_run_result edge =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN_PAIRS,
+                            tris, TOTAL, TOTAL / 4u, true, 200, 5, false);
+      assert(edge.final_active > edge.orig_active);
+
+      /* Active count < 64 bypasses splitting even when orig_count >= 64. */
+      for (uint32_t i = 40; i < TOTAL; ++i)
+         tris[i].active = false;
+      const struct presplit_run_result small_active =
+         run_presplit_scene(ctx, analyze, split, sort, hploc, PLAN_PAIRS,
+                            tris, TOTAL, TOTAL / 4u, true, 100, 6, false);
+      assert(small_active.final_active == small_active.orig_active);
+      free(tris);
+   }
+
+   vkDestroyPipeline(ctx->device, analyze, NULL);
+   vkDestroyPipeline(ctx->device, split, NULL);
+   vkDestroyPipeline(ctx->device, sort, NULL);
+   vkDestroyPipeline(ctx->device, hploc, NULL);
+}
+
+/* The margin that a ray brings for the boxes of a structure, as
+ * agx_nir_gen1_ray_core_words() and hk_m5_rt_setup() compute it but for the
+ * last ulp. They count bounds up to `near` from the world's origin; with an
+ * infinite `near`, up to the farthest bound. */
+static float
+ray_margin(bool m5, const float o[3], unsigned major, const float lo[3],
+           const float hi[3], float near)
+{
+   float far[3], origin = 0, farthest = 0;
+   for (unsigned a = 0; a < 3; ++a) {
+      far[a] = fmaxf(fabsf(o[a] - lo[a]), fabsf(o[a] - hi[a]));
+      farthest = fmaxf(farthest, far[a]);
+      origin = fmaxf(origin, fabsf(o[a]));
+      far[a] = fminf(far[a], fabsf(o[a]) + near);
+   }
+   if (m5)
+      return fminf(farthest, origin + near) * 0x1p-20f;
+   return (far[major] + fmaxf(far[(major + 1) % 3], far[(major + 2) % 3])) * 0x1.4p-22f;
+}
+
+/* A box test that rounds as hardware may: planes are steps from the node's
+ * base, which is relative to the ray, and only the two minor axes of the
+ * direction get the ray's margin. */
+static bool
+ray_grid_hit(const float o[3], const float inv_d[3], unsigned major,
+             float margin, const float base[3], const float step[3],
+             uint64_t word, float tmax, float *t)
+{
+   float tn = 0, tf = tmax;
+   for (unsigned a = 0; a < 3; ++a) {
+      const float qlo = (word >> (57 - 7 * a)) & 127, qhi = (word >> (36 - 7 * a)) & 127;
+      const float widen = a == major ? 0 : margin, from = base[a] - o[a];
+      const float t0 = (from + qlo * step[a] - widen) * inv_d[a];
+      const float t1 = (from + qhi * step[a] + widen) * inv_d[a];
+      tn = fmaxf(tn, fminf(t0, t1));
+      tf = fminf(tf, fmaxf(t0, t1));
+   }
+   *t = tn;
+   return tn <= tf;
+}
+
+/* The first face of a hollow box, which rays can start in. */
+static bool
+ray_shell_hit(const float o[3], const float inv_d[3], const float box[6], float *t)
+{
+   float tn = -INFINITY, tf = INFINITY;
+   for (unsigned a = 0; a < 3; ++a) {
+      const float t0 = (box[a] - o[a]) * inv_d[a], t1 = (box[a + 3] - o[a]) * inv_d[a];
+      tn = fmaxf(tn, fminf(t0, t1));
+      tf = fminf(tf, fmaxf(t0, t1));
+   }
+   *t = tn >= 0 ? tn : tf;
+   return tn <= tf && tf >= 0;
+}
+
+/* Trace a structure of hollow boxes. Counts the instances that the ray enters. */
+static struct ray_hit
+trace_instances(const uint8_t *image, float (*boxes)[6], const float o[3],
+                const float d[3], unsigned major, float margin, uint64_t *entered)
+{
+   const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+   struct ray_hit hit = {.prim = NONE, .t = INFINITY};
+   struct {
+      uint32_t slot;
+      float t;
+   } stack[256] = {{0}};
+   for (uint32_t sp = 1; sp > 0;) {
+      const uint32_t slot = stack[--sp].slot;
+      if (stack[sp].t > hit.t)
+         continue;
+      ++hit.visits;
+      const uint64_t *node = (const uint64_t *)(image + (size_t)slot * 64u);
+      uint32_t kind, count, child_slot;
+      float base[3], step[3];
+      decode_node_header(node, &kind, &count, &child_slot, base, step);
+      assert(kind == HK_AGX3_NODE_INNER || kind == HK_AGX3_NODE_INSTANCES);
+      const uint32_t first = sp;
+      for (uint32_t c = 0; c < count; ++c) {
+         float t;
+         if (!ray_grid_hit(o, inv_d, major, margin, base, step, node[c], hit.t, &t))
+            continue;
+         if (kind == HK_AGX3_NODE_INSTANCES) {
+            const uint32_t id =
+               ((const uint32_t *)(image + (size_t)(child_slot + 2 * c) * 64u))[25];
+            ++*entered;
+            if (ray_shell_hit(o, inv_d, boxes[id], &t) &&
+                (t < hit.t || (t == hit.t && id < hit.prim))) {
+               hit.t = t;
+               hit.prim = id;
+            }
+            continue;
+         }
+         /* The nearest child comes off the stack first. */
+         uint32_t i = sp++;
+         assert(sp <= ARRAY_SIZE(stack));
+         for (; i > first && stack[i - 1].t < t; --i)
+            stack[i] = stack[i - 1];
+         stack[i].slot = child_slot + c;
+         stack[i].t = t;
+      }
+   }
+   return hit;
+}
+
+/* What the encoder adds to each side of a top-level box (agx3_as_margin.h). */
+static float
+box_slack(const float box[6])
+{
+   float beyond[3];
+   for (unsigned a = 0; a < 3; ++a) {
+      const float reach = fmaxf(fabsf(box[a]), fabsf(box[a + 3]));
+      beyond[a] = fmaxf(fminf(reach, AGX3_AS_BOX_FAR) - AGX3_AS_BOX_NEAR, 0);
+   }
+   return AGX3_AS_BOX_SLACK * fmaxf(beyond[0] + beyond[1],
+                                    beyond[2] + fmaxf(beyond[0], beyond[1]));
+}
+
+/* Whether the nodes at two slots have the same boxes and the same instances below
+ * them. The plan hands out slots in no fixed order, so those can differ. */
+static bool
+same_boxes(const uint8_t *const image[2], uint32_t slot0, uint32_t slot1)
+{
+   const uint32_t slot[2] = {slot0, slot1};
+   const uint64_t *node[2];
+   uint32_t kind[2], count[2], child_slot[2];
+   float base[2][3], step[2][3];
+   for (unsigned i = 0; i < 2; ++i) {
+      node[i] = (const uint64_t *)(image[i] + (size_t)slot[i] * 64u);
+      decode_node_header(node[i], &kind[i], &count[i], &child_slot[i], base[i], step[i]);
+   }
+   if (kind[0] != kind[1] || count[0] != count[1] ||
+       memcmp(base[0], base[1], sizeof(base[0])) || memcmp(step[0], step[1], sizeof(step[0])))
+      return false;
+   for (uint32_t c = 0; c < count[0]; ++c) {
+      /* The bounds are the upper 42 bits. */
+      if (node[0][c] >> 22 != node[1][c] >> 22)
+         return false;
+      if (kind[0] == HK_AGX3_NODE_INNER) {
+         if (!same_boxes(image, child_slot[0] + c, child_slot[1] + c))
+            return false;
+      } else {
+         uint32_t id[2];
+         for (unsigned i = 0; i < 2; ++i)
+            id[i] = ((const uint32_t *)(image[i] + (size_t)(child_slot[i] + 2 * c) * 64u))[25];
+         if (id[0] != id[1])
+            return false;
+      }
+   }
+   return true;
+}
+
+/* One instance that reaches far out must not make rays enter the others, and no
+ * ray may lose a hit: neither near the world's origin, nor far out on the long
+ * instance. Compared with boxes without slack and rays whose margin covers the
+ * farthest bound, which is what the paper does, and what the driver did. */
+static void
+check_long_instances(struct context *ctx)
+{
+   enum { COUNT = 4096, RAYS = 2000 };
+   static const struct {
+      const char *name;
+      float long_half[3];  /* half the size of the first instance */
+      float offset;        /* of all the others, along each axis */
+      float max_entered;   /* against the old margins */
+   } scenes[] = {
+      {"cube", {4, 4, 4}, 0, 1},
+      {"cube at 3e4", {4, 4, 4}, 3e4, 1},
+      {"cube at 1e6", {4, 4, 4}, 1e6, 1.5},
+      {"x 1e6", {1e6, 4, 4}, 0, 1},
+      {"x 1e7", {1e7, 4, 4}, 0, 1},
+      {"x 1e8", {1e8, 4, 4}, 0, 0.2},
+      {"y 1e8", {4, 1e8, 4}, 0, 0.2},
+      {"x and z 1e8", {1e8, 4, 1e8}, 0, 0.2},
+      {"all 1e8", {1e8, 1e8, 1e8}, 0, 0.2},
+      {"x 1e38", {1e38, 4, 4}, 0, 0.2},
+   };
+   const VkPipeline sort =
+      make_runtime_pipeline(ctx, morton_sort_spv, sizeof(morton_sort_spv), 0);
+   const VkPipeline hploc = make_runtime_pipeline(ctx, hploc_spv, sizeof(hploc_spv),
+                                                  VK_BUILD_FLAG_HPLOC_MERGE_CREDIT);
+   float (*boxes)[6] = calloc(COUNT, sizeof(*boxes));
+   assert(boxes);
+   unsigned failures = 0;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(scenes); ++s) {
+      ctx->used = 0;
+      struct tree t;
+      make_spatial_tree(ctx, &t, INSTANCES, COUNT);
+      float reach = 0;
+      for (uint32_t i = 0; i < COUNT; ++i) {
+         for (unsigned a = 0; a < 3; ++a) {
+            float centre = scenes[s].offset + 1000 * (hash(i * 6 + a) * 0x1p-32f);
+            float half = 1 + 5 * (hash(i * 6 + 3 + a) * 0x1p-32f);
+            if (i == 0) {
+               half = scenes[s].long_half[a];
+               if (half > 1000)
+                  centre = 0;
+            }
+            boxes[i][a] = centre - half;
+            boxes[i][a + 3] = centre + half;
+            reach = fmaxf(reach, fmaxf(fabsf(boxes[i][a]), fabsf(boxes[i][a + 3])));
+         }
+         struct vk_ir_node *ir = (struct vk_ir_node *)(t.ir_map + node_offset(&t, i));
+         memcpy(&ir->aabb, boxes[i], sizeof(boxes[i]));
+         memcpy(t.nodes[i].lo, boxes[i], sizeof(t.nodes[i].lo));
+         memcpy(t.nodes[i].hi, boxes[i] + 3, sizeof(t.nodes[i].hi));
+      }
+      build_hploc(ctx, &t, sort, hploc);
+      float root[6];
+      memcpy(root, t.nodes[root_id(&t)].lo, 3 * sizeof(float));
+      memcpy(root + 3, t.nodes[root_id(&t)].hi, 3 * sizeof(float));
+
+      const size_t mark = ctx->used;
+      uint8_t *image[2];
+      for (unsigned fixed = 0; fixed < 2; ++fixed) {
+         ctx->used = mark;
+         uint32_t jobs, end;
+         const uint8_t *encoded =
+            encode_native_image(ctx, &t, PLAN, 0, fixed, &jobs, &end);
+         /* The boxes of the second one have the slack, up to rounding it. */
+         for (uint32_t i = 0; i < COUNT && fixed; ++i) {
+            const float slack = 0.999f * box_slack(boxes[i]);
+            for (unsigned a = 0; a < 3; ++a) {
+               t.nodes[i].lo[a] = boxes[i][a] - slack;
+               t.nodes[i].hi[a] = boxes[i][a + 3] + slack;
+            }
+         }
+         bool *seen = calloc(COUNT, sizeof(*seen));
+         assert(seen);
+         float lo[3], hi[3];
+         validate_native_subtree(&t, encoded, end, 0, seen, lo, hi);
+         for (uint32_t i = 0; i < COUNT; ++i)
+            assert(seen[i]);
+         free(seen);
+         image[fixed] = malloc((size_t)end * 64u);
+         assert(image[fixed]);
+         memcpy(image[fixed], encoded, (size_t)end * 64u);
+      }
+
+      /* Structures close to the origin stay as they are. */
+      const bool ordinary = reach <= AGX3_AS_BOX_NEAR;
+      assert(!ordinary || same_boxes((const uint8_t *const *)image, 0, 0));
+
+      /* Together, a ray and a box have at least the margin of the paper for
+       * that box: 5 * 2^-24 of the distances along the major and a minor axis. */
+      for (uint32_t i = 0; i < COUNT; i += i ? 37 : 1) {
+         const float added = box_slack(boxes[i]);
+         double slack = INFINITY;
+         for (unsigned a = 0; a < 3; ++a) {
+            const float lo = boxes[i][a] - added, hi = boxes[i][a + 3] + added;
+            assert(isfinite(lo) && isfinite(hi));
+            slack = fmin(slack, fmin((double)boxes[i][a] - lo, (double)hi - boxes[i][a + 3]));
+         }
+         assert(slack >= 0);
+         for (unsigned k = 0; k < 8 && reach < AGX3_AS_BOX_FAR; ++k) {
+            float o[3];
+            double far[3];
+            for (unsigned a = 0; a < 3; ++a) {
+               o[a] = random_float(i * 24 + k * 3 + a, k * 4);
+               far[a] = fmax(fabs((double)o[a] - boxes[i][a]),
+                             fabs((double)o[a] - boxes[i][a + 3]));
+            }
+            for (unsigned major = 0; major < 3; ++major) {
+               const double paper =
+                  0x1.4p-22 * (far[major] + fmax(far[(major + 1) % 3], far[(major + 2) % 3]));
+               for (unsigned m5 = 0; m5 < 2; ++m5) {
+                  const float margin = ray_margin(m5, o, major, root, root + 3, AGX3_AS_NEAR);
+                  assert(margin + slack >= paper * (1 - 0x1p-20));
+                  if (ordinary)
+                     assert(margin == ray_margin(m5, o, major, root, root + 3, INFINITY));
+               }
+            }
+         }
+      }
+
+      uint64_t visits[2][2] = {{0}}, entered[2][2] = {{0}};
+      uint32_t hits = 0, long_hits = 0, lost[2][2] = {{0}};
+      for (uint32_t r = 0; r < RAYS; ++r) {
+         /* Half of the rays have random directions. The others aim at the edge
+          * of an instance, or far out along that of the long one. */
+         const uint32_t h = (s * RAYS + r) * 16;
+         const bool aimed = r & 1, at_long = (r & 3) == 3;
+         const uint32_t target = at_long ? 0 : hash(h) % COUNT;
+         const unsigned along = hash(h + 1) % 3;
+         float o[3], d[3], length = 0;
+         unsigned major = 0;
+         for (unsigned a = 0; a < 3; ++a) {
+            const float u = hash(h + 2 + a) * 0x1p-32f, v = hash(h + 5 + a) * 0x1p-32f;
+            o[a] = scenes[s].offset + 1000 * u;
+            d[a] = 2 * v - 1;
+            if (aimed) {
+               const float *box = boxes[target];
+               const bool is_long = box[a + 3] - box[a] > 1000;
+               const float edge = v < 0.5f ? box[a] : box[a + 3];
+               /* From the origin of the ray to 1e8 out, on a log scale. */
+               const float out = o[a] + (v < 0.5f ? -1 : 1) * exp2f(26.5f * u);
+               d[a] = (is_long ? CLAMP(out, box[a], box[a + 3])
+                       : a == along ? box[a] + (box[a + 3] - box[a]) * v : edge) - o[a];
+            }
+            if (d[a] == 0)
+               d[a] = 1e-6f;
+            length += d[a] * d[a];
+         }
+         for (unsigned a = 0; a < 3; ++a) {
+            d[a] /= sqrtf(length);
+            if (fabsf(d[a]) > fabsf(d[major]))
+               major = a;
+         }
+
+         const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+         struct ray_hit reference = {.prim = NONE, .t = INFINITY};
+         for (uint32_t i = 0; i < COUNT; ++i) {
+            float th;
+            if (ray_shell_hit(o, inv_d, boxes[i], &th) && th < reference.t) {
+               reference.t = th;
+               reference.prim = i;
+            }
+         }
+         hits += reference.prim != NONE;
+         long_hits += reference.prim == 0;
+         for (unsigned m5 = 0; m5 < 2; ++m5) {
+            for (unsigned fixed = 0; fixed < 2; ++fixed) {
+               const float margin = ray_margin(m5, o, major, root, root + 3,
+                                               fixed ? AGX3_AS_NEAR : INFINITY);
+               uint64_t n = 0;
+               const struct ray_hit hit =
+                  trace_instances(image[fixed], boxes, o, d, major, margin, &n);
+               lost[m5][fixed] += hit.prim != reference.prim || hit.t != reference.t;
+               if (!aimed) {
+                  visits[m5][fixed] += hit.visits;
+                  entered[m5][fixed] += n;
+               }
+            }
+         }
+      }
+      for (unsigned m5 = 0; m5 < 2; ++m5) {
+         const bool ok = !lost[m5][0] && !lost[m5][1] && hits > RAYS / 8 && long_hits > 0 &&
+                         entered[m5][1] <= scenes[s].max_entered * entered[m5][0] &&
+                         visits[m5][1] <= 1.1 * visits[m5][0];
+         printf("long instances, %s margin, %s: a random ray visits %.1f to %.1f nodes "
+                "and enters %.2f to %.2f instances; %u hits, %u of the long one, "
+                "%u and %u lost%s\n",
+                m5 ? "M5" : "GEN1", scenes[s].name, visits[m5][0] / (RAYS / 2.0),
+                visits[m5][1] / (RAYS / 2.0), entered[m5][0] / (RAYS / 2.0),
+                entered[m5][1] / (RAYS / 2.0), hits, long_hits, lost[m5][0], lost[m5][1],
+                ok ? "" : ": FAILED");
+         failures += !ok;
+         if (ordinary)
+            assert(visits[m5][0] == visits[m5][1] && entered[m5][0] == entered[m5][1]);
+      }
+      free(image[0]);
+      free(image[1]);
+      free_tree(&t);
+   }
+   fflush(stdout);
+   assert(!failures);
+   free(boxes);
+   vkDestroyPipeline(ctx->device, sort, NULL);
+   vkDestroyPipeline(ctx->device, hploc, NULL);
+}
+
+/* A node that reaches far out has a base far from its other children. When a
+ * bound of theirs is on the node's grid, rounding the base relative to the ray
+ * moves the bound across the ray, so top-level nodes take the next step. */
+static void
+check_far_nodes(struct context *ctx)
+{
+   static const float children[2][3][6] = {
+      /* The base is -2^27, and 64 steps of 2^21 end at zero. The slack of the
+       * first box, 48, fits before the base. */
+      {{-0x1p27 + 64, 0, 0, 0x1p26, 1000, 1000}, {-10, 10, 0, 0, 20, 1000},
+       {0, 30, 0, 10, 40, 1000}},
+      /* All bounds are on the grid, close to the origin. */
+      {{-512, 0, 0, 256, 1000, 1000}, {-8, 10, 0, 0, 20, 1000}, {0, 30, 0, 8, 40, 1000}},
+   };
+   static const struct {
+      const char *name;
+      bool gen1, instances;
+   } encoders[] = {
+      {"M5", false, false}, {"M5, top level", false, true},
+      {"GEN1", true, false}, {"GEN1, instances", true, true},
+   };
+   enum { CHILDREN = 3 };
+   for (unsigned far = 0; far < 2; ++far) {
+      const float (*boxes)[6] = children[!far];
+      uint64_t words[ARRAY_SIZE(encoders)][8];
+      for (unsigned e = 0; e < ARRAY_SIZE(encoders); ++e) {
+         ctx->used = 0;
+         uint64_t ir_gpu, job_gpu, node_gpu, status_gpu, state_gpu;
+         struct vk_ir_instance_node *ir =
+            alloc_arena(ctx, CHILDREN * sizeof(*ir), 64, &ir_gpu);
+         struct hk_agx3_leaf_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+         uint64_t *node = alloc_arena(ctx, 1024, 1024, &node_gpu);
+         uint32_t *status = alloc_arena(ctx, 4, 64, &status_gpu);
+         struct hk_agx3_plan_state *state =
+            alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
+         *state = (struct hk_agx3_plan_state){.job_count = 1};
+         memset(ir, 0, CHILDREN * sizeof(*ir));
+         memset(node, 0xee, 1024);
+         *status = NONE;
+         *job = (struct hk_agx3_leaf_job){
+            .intermediate_bvh = ir_gpu, .output_bvh = node_gpu,
+            .child_slot = 3, .child_count = CHILDREN, .node_kind = HK_AGX3_NODE_INNER,
+         };
+         for (unsigned c = 0; c < CHILDREN; ++c) {
+            memcpy(&ir[c].base.aabb, boxes[c], sizeof(boxes[c]));
+            job->triangle_offsets[c] = c * sizeof(*ir);
+         }
+         const struct hk_agx3_leaf_args args = {
+            .jobs = job_gpu, .status = status_gpu, .job_count = 1, .counts = state_gpu,
+            .flags = !encoders[e].gen1 && encoders[e].instances
+                        ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0,
+         };
+         dispatch(ctx,
+                  !encoders[e].gen1        ? ctx->node
+                  : encoders[e].instances ? ctx->gen1_node_instances
+                                          : ctx->gen1_node,
+                  &args, sizeof(args), 1);
+         assert(*status == HK_AGX3_LEAF_SUCCESS);
+         memcpy(words[e], node, sizeof(words[e]));
+      }
+      for (unsigned e = 0; e < ARRAY_SIZE(encoders); ++e) {
+         if (!far) {
+            /* No change close to the origin. */
+            assert(!memcmp(words[e], words[e & ~1u], sizeof(words[e])));
+            continue;
+         }
+         uint32_t kind, count, child_slot, lost = 0, hits = 0;
+         float base[3], step[3];
+         decode_node_header(words[e], &kind, &count, &child_slot, base, step);
+         assert(kind == HK_AGX3_NODE_INNER && count == CHILDREN);
+         assert(base[0] == -0x1p27f && step[0] == 0x1p21f);
+         for (unsigned c = 0; c < CHILDREN; ++c) {
+            float lo[3], hi[3];
+            decode_child_bounds(words[e][c], base, step, lo, hi);
+            const float next = encoders[e].instances ? step[0] : 0;
+            if (c == 1)
+               assert(hi[0] == next);
+            else if (c == 2)
+               assert(lo[0] == -next);
+            for (unsigned a = 0; a < 3; ++a)
+               assert(lo[a] <= boxes[c][a] && hi[a] >= boxes[c][a + 3]);
+         }
+         /* Rays that start within a rounding error of the bound. */
+         for (uint32_t r = 0; r < 4000; ++r) {
+            const unsigned c = 1 + r % 2;
+            const float side = c == 1 ? -1 : 1;
+            const float o[3] = {side * 8 * (hash(r * 4) * 0x1p-32f), 0,
+                                300 + 400 * (hash(r * 4 + 1) * 0x1p-32f)};
+            const float d[3] = {0.4f * (hash(r * 4 + 2) * 0x1p-32f) - 0.2f, 1,
+                                0.4f * (hash(r * 4 + 3) * 0x1p-32f) - 0.2f};
+            const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+            const float *box = boxes[c];
+            float t;
+            if (!d[0] || !d[2] || !ray_shell_hit(o, inv_d, box, &t))
+               continue;
+            const float root[6] = {-0x1p27, 0, 0, 0x1p26, 1000, 1000};
+            const float margin =
+               ray_margin(!encoders[e].gen1, o, 1, root, root + 3, AGX3_AS_NEAR);
+            ++hits;
+            lost += !ray_grid_hit(o, inv_d, 1, margin, base, step, words[e][c],
+                                  INFINITY, &t);
+         }
+         printf("far node, %s: %u of %u hits lost\n", encoders[e].name, lost, hits);
+         fflush(stdout);
+         assert(hits > 1000 && (encoders[e].instances ? lost == 0 : lost > 0));
+      }
+   }
+
+   /* One-sided far-negative instance, symmetric far-positive, and high-exponent
+    * FLT_MAX boundary cases. When a far base puts the last grid line on or
+    * within AGX3_AS_STEP_SLACK of a child's upper bound, top-level nodes must
+    * take the next exponent so clamping to `last` does not drop the slack. */
+   static const struct {
+      const char *name;
+      float boxes[2][6];
+      float expect_base_x;
+      float base_step_x;
+      bool expect_bump;
+      unsigned near_child; /* child index to test rays against, or UINT32_MAX */
+      bool check_exact_ray;
+      bool plain_misses_ray;
+      float ray_o[3], ray_d[3];
+      bool sweep_rays;
+      bool plain_loses_sweep;
+   } edge_cases[] = {
+      {
+         /* Exact counterexample: base = -127 * 2^20 = -133169152, step = 2^20,
+          * last = 0 sits right on near_hi.x = 0. */
+         .name = "one-sided last=0",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = true,
+      },
+      {
+         /* Strictly below last=0, within unit * AGX3_AS_STEP_SLACK (64.0). */
+         .name = "one-sided within slack",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, -1.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-4.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = true,
+      },
+      {
+         /* Exact boundary: near_hi.x + 64 == 0 == last; full slack fits on
+          * line 127 without bumping the exponent. */
+         .name = "one-sided exact boundary (-64)",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-100.0f, 10.0f, 0.0f, -64.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = false,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = false,
+         .ray_o = {-67.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = false,
+      },
+      {
+         /* Symmetric one-sided far-positive with near box at origin: base = 0
+          * (<= AGX3_AS_BOX_NEAR), so base - o is exact and no bump is needed. */
+         .name = "one-sided far-positive near origin",
+         .boxes = {{0.0f, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f},
+                   {1000.0f, 0.0f, 0.0f, 133000000.0f, 10.0f, 10.0f}},
+         .expect_base_x = 0.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = false,
+         .near_child = 0,
+         .check_exact_ray = false,
+         .sweep_rays = true,
+         .plain_loses_sweep = false,
+      },
+      {
+         /* Far-positive base > AGX3_AS_BOX_NEAR (65280) with widened node_hi
+          * landing on last = 65280 + 127 * 2^20 = 133234432. */
+         .name = "far-positive base > near at last",
+         .boxes = {{65281.0f, 0.0f, 0.0f, 65546.0f, 10.0f, 10.0f},
+                   {100000.0f, 0.0f, 0.0f, 133234384.0f, 10.0f, 10.0f}},
+         .expect_base_x = 65280.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* High-exponent one-sided far-negative: base = -127 * 2^121, e = 248,
+          * last = 0. Top-level bumps e = 248 -> 249 cleanly without overflow. */
+         .name = "far-negative e=248->249",
+         .boxes = {{-3.37e38f, 0.0f, 0.0f, -1e24f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -0x1.fcp127f,
+         .base_step_x = 0x1p121f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+      },
+      {
+         /* Near-FLT_MAX finite last at e = 248: base = 0x7bff0000,
+          * last = 0x7f7ffe00 < FLT_MAX. Top-level bumps e = 248 -> 249. */
+         .name = "far-positive near-FLT_MAX e=248->249",
+         .boxes = {{0x1.fep120f, 0.0f, 0.0f, 0x1p121f, 10.0f, 10.0f},
+                   {0x1.ep127f, 0.0f, 0.0f, 0x1.fffcp127f, 10.0f, 10.0f}},
+         .expect_base_x = 0x1.fep120f,
+         .base_step_x = 0x1p121f,
+         .expect_bump = true,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* FLT_MAX upper bound: fit_root already selects e = 249 (last = +inf,
+          * hi + slack = +inf). Must stay at e = 249 with no overflow. */
+         .name = "far-positive FLT_MAX e=249",
+         .boxes = {{0x1.fep120f, 0.0f, 0.0f, 0x1p121f, 10.0f, 10.0f},
+                   {0x1.ep127f, 0.0f, 0.0f, FLT_MAX, 10.0f, 10.0f}},
+         .expect_base_x = 0x1.fep120f,
+         .base_step_x = 0x1p122f,
+         .expect_bump = false,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* Most negative valid bf16 base (-0x1.fep127f): fit_root selects
+          * e = 249 (last = +inf). Must stay at e = 249 and hit cleanly. */
+         .name = "far-negative most-negative base e=249",
+         .boxes = {{-0x1.fep127f, 0.0f, 0.0f, -1e24f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -0x1.fep127f,
+         .base_step_x = 0x1p122f,
+         .expect_bump = false,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = false,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+      },
+   };
+
+   for (unsigned s = 0; s < ARRAY_SIZE(edge_cases); ++s) {
+      float root[6];
+      for (unsigned a = 0; a < 3; ++a) {
+         root[a] = fminf(edge_cases[s].boxes[0][a], edge_cases[s].boxes[1][a]);
+         root[a + 3] = fmaxf(edge_cases[s].boxes[0][a + 3], edge_cases[s].boxes[1][a + 3]);
+      }
+      for (unsigned e = 0; e < ARRAY_SIZE(encoders); ++e) {
+         ctx->used = 0;
+         uint64_t ir_gpu, job_gpu, node_gpu, status_gpu, state_gpu;
+         struct vk_ir_instance_node *ir =
+            alloc_arena(ctx, 2 * sizeof(*ir), 64, &ir_gpu);
+         struct hk_agx3_leaf_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+         uint64_t *node = alloc_arena(ctx, 1024, 1024, &node_gpu);
+         uint32_t *status = alloc_arena(ctx, 4, 64, &status_gpu);
+         struct hk_agx3_plan_state *state =
+            alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
+         *state = (struct hk_agx3_plan_state){.job_count = 1};
+         memset(ir, 0, 2 * sizeof(*ir));
+         memset(node, 0xee, 1024);
+         *status = NONE;
+         *job = (struct hk_agx3_leaf_job){
+            .intermediate_bvh = ir_gpu, .output_bvh = node_gpu,
+            .child_slot = 3, .child_count = 2, .node_kind = HK_AGX3_NODE_INNER,
+         };
+         for (unsigned c = 0; c < 2; ++c) {
+            memcpy(&ir[c].base.aabb, edge_cases[s].boxes[c], sizeof(edge_cases[s].boxes[c]));
+            job->triangle_offsets[c] = c * sizeof(*ir);
+         }
+         const struct hk_agx3_leaf_args args = {
+            .jobs = job_gpu, .status = status_gpu, .job_count = 1, .counts = state_gpu,
+            .flags = !encoders[e].gen1 && encoders[e].instances
+                        ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0,
+         };
+         dispatch(ctx,
+                  !encoders[e].gen1        ? ctx->node
+                  : encoders[e].instances ? ctx->gen1_node_instances
+                                          : ctx->gen1_node,
+                  &args, sizeof(args), 1);
+         assert(*status == HK_AGX3_LEAF_SUCCESS);
+
+         uint32_t kind, count, child_slot;
+         float base[3], step[3];
+         decode_node_header(node, &kind, &count, &child_slot, base, step);
+         assert(kind == HK_AGX3_NODE_INNER && count == 2);
+         assert(base[0] == edge_cases[s].expect_base_x);
+         assert(isfinite(step[0]));
+         for (unsigned c = 0; c < 2; ++c) {
+            float lo[3], hi[3];
+            decode_child_bounds(node[c], base, step, lo, hi);
+            for (unsigned a = 0; a < 3; ++a)
+               assert(lo[a] <= edge_cases[s].boxes[c][a] &&
+                      hi[a] >= edge_cases[s].boxes[c][a + 3]);
+         }
+
+         if (edge_cases[s].check_exact_ray) {
+            const unsigned c = edge_cases[s].near_child;
+            const float inv_d0[3] = {
+               1.0f / edge_cases[s].ray_d[0],
+               1.0f / edge_cases[s].ray_d[1],
+               1.0f / edge_cases[s].ray_d[2],
+            };
+            float t = 0.0f;
+            assert(ray_shell_hit(edge_cases[s].ray_o, inv_d0, edge_cases[s].boxes[c], &t));
+            const float margin0 =
+               ray_margin(!encoders[e].gen1, edge_cases[s].ray_o, 1, root, root + 3, AGX3_AS_NEAR);
+            const bool hit0 = ray_grid_hit(edge_cases[s].ray_o, inv_d0, 1, margin0,
+                                           base, step, node[c], INFINITY, &t);
+            const bool want_hit = encoders[e].instances || !edge_cases[s].plain_misses_ray;
+            assert(hit0 == want_hit);
+         }
+
+         const float want_step =
+            edge_cases[s].expect_bump && encoders[e].instances
+               ? edge_cases[s].base_step_x * 2.0f
+               : edge_cases[s].base_step_x;
+         assert(step[0] == want_step);
+
+         if (edge_cases[s].sweep_rays) {
+            const unsigned c = edge_cases[s].near_child;
+            const float *box = edge_cases[s].boxes[c];
+            uint32_t lost = 0, hits = 0;
+            for (uint32_t r = 0; r < 4000; ++r) {
+               const float o[3] = {
+                  box[3] - 8.0f * (hash(r * 4) * 0x1p-32f), 0.0f,
+                  1.0f + 8.0f * (hash(r * 4 + 1) * 0x1p-32f),
+               };
+               const float d[3] = {
+                  0.4f * (hash(r * 4 + 2) * 0x1p-32f) - 0.2f, 1.0f,
+                  0.4f * (hash(r * 4 + 3) * 0x1p-32f) - 0.2f,
+               };
+               const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+               float t;
+               if (!d[0] || !d[2] || !ray_shell_hit(o, inv_d, box, &t))
+                  continue;
+               const float margin =
+                  ray_margin(!encoders[e].gen1, o, 1, root, root + 3, AGX3_AS_NEAR);
+               ++hits;
+               lost += !ray_grid_hit(o, inv_d, 1, margin, base, step, node[c],
+                                     INFINITY, &t);
+            }
+            printf("far node (%s), %s: %u of %u hits lost\n",
+                   edge_cases[s].name, encoders[e].name, lost, hits);
+            fflush(stdout);
+            const bool expect_lost = !encoders[e].instances && edge_cases[s].plain_loses_sweep;
+            assert(hits > 500 && (expect_lost ? lost > 0 : lost == 0));
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -3307,6 +4818,9 @@ main(void)
    check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 10000, 9500);
    check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 20000, 19000);
    check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 36000, 36000);
+
+   /* Batched multi-phase M5 planning (unpaired, pure FAST_BUILD, and paired). */
+   check_batched_plans(&ctx);
 
    /* Degenerate bounds (zero-area points and INF/NaN) across fused and
     * multi-phase builds, triangles (paired/unpaired) and instances. */
@@ -3386,8 +4900,13 @@ main(void)
              "alias 24 KiB of shared memory\n");
    }
 
+   if (ctx.can_encode)
+      check_far_nodes(&ctx);
    if (ctx.can_build) {
       check_build_quality(&ctx);
+      if (ctx.can_encode)
+         check_long_instances(&ctx);
+      check_triangle_presplit_bvh(&ctx);
    } else {
       printf("Skipping the common builder: no subgroup of eight lanes with "
              "vote and shuffle operations\n");

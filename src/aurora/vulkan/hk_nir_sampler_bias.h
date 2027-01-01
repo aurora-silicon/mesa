@@ -8,6 +8,7 @@
 #define HK_TEXTURE_FLAG_COMBINED_BIAS  (1u << 3)
 #define HK_TEXTURE_FLAG_CLAMP_TO_1_ALT (1u << 6)
 #define HK_TEXTURE_FLAG_NO_MINMAX      (1u << 7)
+#define HK_TEXTURE_FLAG_NO_SCALED      (1u << 11)
 
 /* A sample's sampler, when the shader's pipeline layout fixes it (an
  * immutable sampler). */
@@ -16,8 +17,8 @@ struct hk_known_sampler_bias {
    float bias;
    /* The bias is strictly hk_d3d_nearest_mip's +1/64 over an API bias of 0,
     * and the sampler's filtering state makes +1/64 a no-op at explicit level
-    * 0 (nearest mip, equal mag/min filter, isotropic, non-comparison,
-    * normalized coordinates, weighted-average reduction, non-YCbCr). */
+    * 0 (nearest mip, equal mag/min filter, isotropic, normalized coordinates,
+    * non-YCbCr). */
    bool nearest_mip_adjustment_only;
 };
 

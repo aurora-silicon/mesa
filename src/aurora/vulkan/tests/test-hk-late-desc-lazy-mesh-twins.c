@@ -693,8 +693,11 @@ set_need(enum need need, bool on)
    VK_FROM_HANDLE(hk_descriptor_set, set, sets[LATE]);
    struct hk_physical_device *pdev =
       container_of(hk->vk.physical, struct hk_physical_device, vk);
-   if (need == BORDER)
+   if (need == BORDER) {
       p_atomic_set(&pdev->border_emulation, on);
+      __atomic_store_n(&set->border_sampler_flags,
+                       on ? HK_BORDER_SAMPLER_CUSTOM : 0, __ATOMIC_RELEASE);
+   }
    if (need == MINMAX) {
       p_atomic_set(&pdev->minmax_emulation, on);
       __atomic_store_n(&set->has_minmax_sampler, on, __ATOMIC_RELEASE);
@@ -782,18 +785,18 @@ check_patch(const struct test_case *t, const struct recording *r,
    VK_FROM_HANDLE(hk_device, hk, dev);
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, r->cmd);
    const bool gen1 = agx_chip_gen1_mesh(hk->dev.chip);
-   const struct hk_lazy_twin_site *sites = cmd->lazy_twin_sites.data;
-   const unsigned count = util_dynarray_num_elements(&cmd->lazy_twin_sites,
-                                                     struct hk_lazy_twin_site);
+   const unsigned count = hk_lazy_twin_site_count(&cmd->lazy_twin_sites);
 
    /* Which launches there are to patch. */
    unsigned mesh_sites = 0, mesh_kernels = 0, objects = 0, task_kernels = 0;
    for (unsigned i = 0; i < count; ++i) {
-      const bool mesh = sites[i].ref == r->mesh->lazy_twin_ref;
-      CHECK(mesh || (r->task && sites[i].ref == r->task->lazy_twin_ref));
-      if (is_kernel(&sites[i])) {
+      const struct hk_lazy_twin_site *site =
+         hk_lazy_twin_site_at(&cmd->lazy_twin_sites, i);
+      const bool mesh = site->ref == r->mesh->lazy_twin_ref;
+      CHECK(mesh || (r->task && site->ref == r->task->lazy_twin_ref));
+      if (is_kernel(site)) {
          ++*(mesh ? &mesh_kernels : &task_kernels);
-         EXPECT(in_live_stream(cmd, &sites[i]), "site %u", i);
+         EXPECT(in_live_stream(cmd, site), "site %u", i);
       } else
          ++*(mesh ? &mesh_sites : &objects);
    }
@@ -823,15 +826,21 @@ check_patch(const struct test_case *t, const struct recording *r,
    uint8_t(*before)[RECORD_MAX_B] = calloc(MAX2(count, 1), sizeof(*before));
    uint8_t(*after)[RECORD_MAX_B] = calloc(MAX2(count, 1), sizeof(*after));
    CHECK(before && after);
-   for (unsigned i = 0; i < count; ++i)
-      memcpy(before[i], sites[i].record, record_size(&sites[i]));
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_lazy_twin_site *site =
+         hk_lazy_twin_site_at(&cmd->lazy_twin_sites, i);
+      memcpy(before[i], site->record, record_size(site));
+   }
 
    /* Nothing needs an emulation yet. */
    struct vk_command_buffer *cmd_vk = &cmd->vk;
    VK(hk_submit_patch_lazy_twin_sites(hk, &cmd_vk, 1, false));
-   for (unsigned i = 0; i < count; ++i)
-      EXPECT(!memcmp(before[i], sites[i].record, record_size(&sites[i])),
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_lazy_twin_site *site =
+         hk_lazy_twin_site_at(&cmd->lazy_twin_sites, i);
+      EXPECT(!memcmp(before[i], site->record, record_size(site)),
              "site %u changed for nothing", i);
+   }
 
    const bool force = need == EVERYTHING;
    set_need(need, true);
@@ -841,6 +850,7 @@ check_patch(const struct test_case *t, const struct recording *r,
       if (!twins[i])
          continue;
       twins[i] = hk_resolve_emulation_twin_ex(hk, twins[i], force,
+                                              need == BORDER || force,
                                               need == MINMAX || force);
       CHECK(twins[i]);
    }
@@ -869,7 +879,8 @@ check_patch(const struct test_case *t, const struct recording *r,
 
    unsigned next_program = 0, next_launch = 0, launch_count = 0;
    for (unsigned i = 0; i < count; ++i) {
-      const struct hk_lazy_twin_site *site = &sites[i];
+      const struct hk_lazy_twin_site *site =
+         hk_lazy_twin_site_at(&cmd->lazy_twin_sites, i);
       const bool mesh = site->ref == r->mesh->lazy_twin_ref;
       const size_t size = record_size(site);
       memcpy(after[i], site->record, size);
@@ -926,8 +937,10 @@ check_patch(const struct test_case *t, const struct recording *r,
                 "site %u: no heap pointers", i);
       }
       for (unsigned j = 0; mesh && j < i; ++j) {
-         EXPECT(is_kernel(&sites[j]) || site->ref != sites[j].ref ||
-                   !site_needs(&sites[j], need) || !gen1 ||
+         const struct hk_lazy_twin_site *other_site =
+            hk_lazy_twin_site_at(&cmd->lazy_twin_sites, j);
+         EXPECT(is_kernel(other_site) || site->ref != other_site->ref ||
+                   !site_needs(other_site, need) || !gen1 ||
                    memcmp(after[i] + first, after[j] + first, end - first),
                 "sites %u and %u share a program", i, j);
       }
@@ -937,9 +950,12 @@ check_patch(const struct test_case *t, const struct recording *r,
 
    /* The same command buffer again. */
    VK(hk_submit_patch_lazy_twin_sites(hk, &cmd_vk, 1, force));
-   for (unsigned i = 0; i < count; ++i)
-      EXPECT(!memcmp(after[i], sites[i].record, record_size(&sites[i])),
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_lazy_twin_site *site =
+         hk_lazy_twin_site_at(&cmd->lazy_twin_sites, i);
+      EXPECT(!memcmp(after[i], site->record, record_size(site)),
              "site %u was patched again", i);
+   }
 
 out:
    set_need(need, false);

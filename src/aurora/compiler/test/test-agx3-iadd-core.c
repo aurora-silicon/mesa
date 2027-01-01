@@ -416,6 +416,40 @@ test_native_immediate_subtract(void)
    }
    d=m5[0].d; d.wait_mask=256;
    CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
+
+   /* AGX3C/AGX3D 32-bit saturating add/sub with 8-bit immediate in slot B:
+    * unsigned accepts 0..255 (f28=0, f43=0, f54=1), signed accepts 0..127
+    * (f28=1, f43=1, f54=1). Narrow sources, AGX3B, and signed >127 reject. */
+   const struct agx3_isub_imm_desc sat_u_sub = {
+      .dest = 4, .src = 6, .immediate = 255, .src_kill = true, .saturate = true,
+      .wait_mask = 1,
+   };
+   CHECK(agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_u_sub, out, &len));
+   CHECK(len == 12);
+   CHECK(agx3_iadd_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_u_sub, out, &len));
+   CHECK(len == 12);
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3B, &sat_u_sub, out, &len));
+
+   struct agx3_isub_imm_desc sat_s = {
+      .dest = 4, .src = 6, .immediate = 127, .sign_extend = true,
+      .saturate = true, .imm_signed = true,
+   };
+   CHECK(agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+   CHECK(len == 12);
+   CHECK(agx3_iadd_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+   CHECK(len == 12);
+
+   sat_s.immediate = 128;
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+   CHECK(!agx3_iadd_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+
+   struct agx3_isub_imm_desc sat_bad = sat_u_sub;
+   sat_bad.src_16 = true;
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_bad, out, &len));
+   sat_bad = sat_u_sub;
+   sat_bad.saturate = false;
+   sat_bad.imm_signed = true;
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_bad, out, &len));
 }
 
 static void
@@ -795,7 +829,7 @@ test_m5_imad(void)
    CHECK(!agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
    d.dest_64 = false;
    d.src_a_16 = true;
-   CHECK(!agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
+   CHECK(agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
    d.src_a_16 = false;
    d.src_c_cache = d.src_c_kill = true;
    CHECK(!agx3_imad_encode(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
@@ -924,7 +958,21 @@ test_native_isub_and_saturate(void)
    bad.src_kill = true;
    bad.src_cache = true;
    CHECK(!agx3_iadd_encode(AGX_ISA_ENCODING_AGX3B, &bad, out, &len));
-   CHECK(!agx3_iadd_encode_g18g(AGX_ISA_ENCODING_AGX3C, &v[0].d, out, &len));
+   /* G18G encodes unshifted register-register mixed-width isub32 (v[0..8]),
+    * while shifted mixed-width subtract and saturating narrow subtract
+    * remain refused. */
+   for (unsigned i = 0; i < 9; ++i) {
+      len = 0;
+      CHECK(agx3_iadd_encode_g18g(AGX_ISA_ENCODING_AGX3C, &v[i].d, out, &len));
+   }
+   bad = v[0].d;
+   bad.shift = 1;
+   len = 0;
+   CHECK(!agx3_iadd_encode_g18g(AGX_ISA_ENCODING_AGX3C, &bad, out, &len));
+   bad = v[12].d;
+   bad.src_16 = true;
+   len = 0;
+   CHECK(!agx3_iadd_encode_g18g(AGX_ISA_ENCODING_AGX3C, &bad, out, &len));
 }
 
 int
@@ -1348,6 +1396,38 @@ main(void)
          CHECK(agx3_imad_encode(AGX_ISA_ENCODING_AGX3B,&m,out,&len));
          CHECK(len==12 && !memcmp(out,native[i],12));
       }
+   }
+
+   /* G18G unshifted register-register mixed-width isub32 encodes natively via
+    * agx3_iadd_encode_g18g, while shifted or saturating mixed-width subtract
+    * stays refused. */
+   {
+      const struct agx3_iadd_desc pos[] = {
+         {.dest = 0, .src_a_is_register = true, .src_a_reg = 2, .src = 4,
+          .src_16 = true, .subtract = true, .src_a_cache = true},
+         {.dest = 0, .src_a_is_register = true, .src_a_reg = 2, .src = 4,
+          .src_16 = true, .sign_extend = true, .subtract = true},
+         {.dest = 0, .src_a_is_register = true, .src_a_reg = 3, .src_a_16 = true,
+          .src = 4, .subtract = true, .src_cache = true},
+         {.dest = 0, .src_a_is_register = true, .src_a_reg = 3, .src_a_16 = true,
+          .src_a_sign_extend = true, .src = 5, .src_16 = true,
+          .subtract = true},
+      };
+      for (unsigned i = 0; i < sizeof(pos) / sizeof(pos[0]); ++i) {
+         len = 0;
+         CHECK(agx3_iadd_encode_g18g(AGX_ISA_ENCODING_AGX3C, &pos[i], out, &len));
+         CHECK(len > 0);
+      }
+
+      struct agx3_iadd_desc bad_shift = pos[0];
+      bad_shift.shift = 1;
+      len = 0;
+      CHECK(!agx3_iadd_encode_g18g(AGX_ISA_ENCODING_AGX3C, &bad_shift, out, &len));
+
+      struct agx3_iadd_desc bad_sat = pos[0];
+      bad_sat.saturate = true;
+      len = 0;
+      CHECK(!agx3_iadd_encode_g18g(AGX_ISA_ENCODING_AGX3C, &bad_sat, out, &len));
    }
 
    test_apple_shift_witnesses();

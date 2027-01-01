@@ -84,6 +84,13 @@ hk_binding_is_gfx_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
       stage_flags, VK_SHADER_STAGE_ALL_GRAPHICS, type);
 }
 
+static bool
+hk_binding_is_cs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return hk_binding_is_image_for_stages(
+      stage_flags, VK_SHADER_STAGE_COMPUTE_BIT, type);
+}
+
 /* Converted immutable samplers reserve one native record per image plane. */
 static unsigned
 binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
@@ -542,6 +549,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->native_sampler_indices = agx_chip_agx3_path(pdev->dev.chip);
    layout->border_swizzle_from_image =
       agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip);
+   layout->sampler_lod_bias_in_desc =
+      !agx_chip_sampler_has_lod_bias(pdev->dev.chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -577,6 +586,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    uint64_t buffer_size = 0;
    uint64_t max_variable_size = 0;
    uint32_t dynamic_buffer_count = 0;
+   uint8_t desc_buf_border_flags = 0;
+
    for (uint32_t b = 0; b < num_bindings; b++) {
       /* We stashed the pCreateInfo->pBindings[] index (plus one) in the
        * immutable_samplers pointer.  Check for NULL (empty binding) and then
@@ -616,6 +627,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
          hk_binding_is_vs_image(binding->stageFlags, binding->descriptorType);
       const bool is_gfx_image_binding =
          hk_binding_is_gfx_image(binding->stageFlags, binding->descriptorType);
+      const bool is_cs_image_binding =
+         hk_binding_is_cs_image(binding->stageFlags, binding->descriptorType);
 
       layout->binding[b].flags = binding_flags;
       if (layout->binding[b].flags & late_binding_flags) {
@@ -624,6 +637,12 @@ hk_CreateDescriptorSetLayout(VkDevice device,
             layout->has_uab_vs_images = true;
          if (is_gfx_image_binding)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image_binding) {
+            layout->has_uab_cs_images = true;
+            if (layout->binding[b].flags &
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+               layout->has_uab_cs_img_update_unused = true;
+         }
       }
       if (pCreateInfo->flags &
           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
@@ -631,6 +650,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
             layout->has_uab_vs_images = true;
          if (is_gfx_image_binding)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image_binding)
+            layout->has_uab_cs_images = true;
       }
 
       layout->binding[b].array_size = binding->descriptorCount;
@@ -673,6 +694,20 @@ hk_CreateDescriptorSetLayout(VkDevice device,
                hk_sampler_from_handle(binding->pImmutableSamplers[i]);
             if (unlikely(s && s->minmax_flags))
                layout->has_minmax_immutable_sampler = true;
+            if (unlikely(s && s->has_border)) {
+               if (!s->deferred_rgba4_border) {
+                  layout->immutable_border_sampler_flags |=
+                     HK_BORDER_SAMPLER_CUSTOM;
+                  desc_buf_border_flags |= HK_BORDER_SAMPLER_CUSTOM;
+               } else if (binding->descriptorType ==
+                          VK_DESCRIPTOR_TYPE_SAMPLER) {
+                  layout->immutable_border_sampler_flags |=
+                     HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+                  desc_buf_border_flags |= HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+               } else {
+                  desc_buf_border_flags |= HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+               }
+            }
             *samplers++ = s;
          }
       }
@@ -755,6 +790,19 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
                                __ATOMIC_ACQ_REL)) {
          __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
+   }
+   if (unlikely(desc_buf_border_flags) &&
+       (pCreateInfo->flags &
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+       !(pCreateInfo->flags &
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)) {
+      const uint32_t prev = __atomic_fetch_or(
+         &pdev->border_desc_buffer_used, desc_buf_border_flags,
+         __ATOMIC_ACQ_REL);
+      if ((prev & desc_buf_border_flags) != desc_buf_border_flags) {
+         __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
                             __ATOMIC_ACQ_REL);
       }
    }
@@ -1104,6 +1152,7 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    layout->native_sampler_indices = native_sampler_indices;
    layout->border_swizzle_from_image =
       agx_chip_has_border_color_swizzle_from_image(chip);
+   layout->sampler_lod_bias_in_desc = !agx_chip_sampler_has_lod_bias(chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -1172,12 +1221,20 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
          hk_binding_is_vs_image(binding->stage_flags, binding->type);
       const bool is_gfx_image =
          hk_binding_is_gfx_image(binding->stage_flags, binding->type);
+      const bool is_cs_image =
+         hk_binding_is_cs_image(binding->stage_flags, binding->type);
       if (binding->flags & late_binding_flags) {
          layout->has_update_after_bind = true;
          if (is_vs_image)
             layout->has_uab_vs_images = true;
          if (is_gfx_image)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image) {
+            layout->has_uab_cs_images = true;
+            if (binding->flags &
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+               layout->has_uab_cs_img_update_unused = true;
+         }
       }
       if (info.flags &
           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
@@ -1185,6 +1242,8 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
             layout->has_uab_vs_images = true;
          if (is_gfx_image)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image)
+            layout->has_uab_cs_images = true;
       }
 
       if (!info.flags &&

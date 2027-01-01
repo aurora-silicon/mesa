@@ -25,12 +25,16 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "vk_pipeline_layout.h"
 
 #define MAX_FLUSHES 64
 
@@ -241,6 +245,8 @@ fixture_init(struct fixture *f)
          list_inithead(&f->pool.free_spans[t][b]);
    }
    list_inithead(&f->pool.free_ioto_spans);
+   list_inithead(&f->pool.free_ioto_stream_spans);
+   list_inithead(&f->pool.free_ioto_chunk_spans);
    list_inithead(&f->pool.free_vdm_spans);
    list_inithead(&f->pool.free_cs);
 
@@ -251,11 +257,16 @@ fixture_init(struct fixture *f)
    list_inithead(&f->cmd.uploader.root.bos);
    list_inithead(&f->cmd.vdm_allocations);
    list_inithead(&f->cmd.control_streams);
+   util_dynarray_init(&f->cmd.large_bos, NULL);
 }
 
 static void
 fixture_fini(struct fixture *f)
 {
+   hk_ioto_arena_finish(&f->cmd);
+   util_dynarray_foreach(&f->cmd.large_bos, struct agx_bo *, bo)
+      agx_bo_unreference(&f->dev.dev, *bo);
+   util_dynarray_fini(&f->cmd.large_bos);
    hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_MAIN, &f->cmd.uploader.main.bos);
    hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_USC, &f->cmd.uploader.usc.bos);
    hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_ROOT, &f->cmd.uploader.root.bos);
@@ -282,6 +293,25 @@ fixture_fini(struct fixture *f)
             hk_device_free_span(&f->dev, bo->span);
             vk_free(&f->dev.vk.alloc, bo);
          }
+      }
+   }
+   list_for_each_entry_safe(struct hk_vdm_allocation, a,
+                            &f->pool.free_ioto_spans, link) {
+      list_del(&a->link);
+      hk_device_free_span(&f->dev, a);
+   }
+   if (f->pool.free_ioto_stream_spans.next) {
+      list_for_each_entry_safe(struct hk_vdm_allocation, a,
+                               &f->pool.free_ioto_stream_spans, link) {
+         list_del(&a->link);
+         hk_device_free_span(&f->dev, a);
+      }
+   }
+   if (f->pool.free_ioto_chunk_spans.next) {
+      list_for_each_entry_safe(struct hk_vdm_allocation, a,
+                               &f->pool.free_ioto_chunk_spans, link) {
+         list_del(&a->link);
+         hk_device_free_span(&f->dev, a);
       }
    }
    list_for_each_entry_safe(struct hk_vdm_allocation, a,
@@ -829,11 +859,25 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
 
    assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
 
-   /* Control-stream roots allocate from uploader.streams (stream_only BO). */
-   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, 4096, 1024);
+   /* G18G VDM roots match M5 (32 KiB) and G18G CDM roots shrink from 64 KiB
+    * to 32 KiB (HK_G18_CDM_ROOT_SIZE) while fitting a full 256-launch batch
+    * plus the final 0x2000 reservation without overflowing into a CDM link. */
+   const uint32_t vdm_root_sz = hk_cs_root_size(AGX_CHIP_G18G, false);
+   const uint32_t cdm_root_sz = hk_cs_root_size(AGX_CHIP_G18G, true);
+   assert(vdm_root_sz == HK_G17P_VDM_ROOT_SIZE);
+   assert(cdm_root_sz == HK_G18_CDM_ROOT_SIZE);
+   assert(hk_cs_space_fits(cdm_root_sz - HK_HOST_WRITE_FLUSH_SIZE -
+                              (HK_AGX3D_BATCH_LAUNCHES - 1u) * 48u,
+                           0x2000u, AGX_CDM_STREAM_LINK_LENGTH));
+
+   /* Two 32 KiB G18G roots share one 64 KiB stream_only BO. */
+   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, cdm_root_sz, 1024);
    assert(s_ptr.cpu != NULL && s_ptr.gpu != 0);
    struct hk_cmd_bo *s_bo = f.cmd.uploader.streams.current_bo;
    assert(s_bo && s_bo->stream_only && !s_bo->stream_linked);
+   struct agx_ptr s_ptr2 = hk_pool_cs_alloc(&f.cmd, vdm_root_sz, 1024);
+   assert(s_ptr2.cpu != NULL && s_ptr2.gpu != 0);
+   assert(f.cmd.uploader.streams.current_bo == s_bo);
    assert(f.cmd.uploader.main.current_bo == NULL);
 
    /* Root descriptor tables allocate from CPU-cached uploader.root and reuse
@@ -1342,9 +1386,264 @@ test_bo_sync_for_device_and_physical_sparse_map(void)
    printf("PASS test_bo_sync_for_device_and_physical_sparse_map\n");
 }
 
+/* Verify that hk_cmd_buffer_publish_cached_uploads() piggybacks pending
+ * descriptor dc civac fences onto its single completion fence when command
+ * uploads are dirty, drains the fence on an empty command buffer when
+ * descriptor flushes are pending, and emits zero fences on an empty command
+ * buffer with no pending descriptor flushes. */
+static void
+test_desc_flush_fence_hoist_into_cb_publish(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   /* 1. Empty CB + no pending descriptor flush -> 0 fences. */
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 0 && !hk_desc_flush_fence_pending);
+
+   /* 2. Empty CB + pending descriptor flush -> drains 1 fence and clears flag. */
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 3. Dirty CB + pending descriptor flush -> shares the single CB fence. */
+   struct agx_ptr p = hk_pool_alloc(&f.cmd, 256, 64);
+   assert(p.cpu != NULL);
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 4. hk_FlushMappedMemoryRanges() also clears pending descriptor fence. */
+   uint8_t mem_buf[4096] = {0};
+   struct agx_bo mem_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(mem_buf),
+      .flags = AGX_BO_WRITEBACK,
+      ._map = mem_buf,
+   };
+   struct hk_device_memory mem = {
+      .vk = {.size = sizeof(mem_buf)},
+      .bo = &mem_bo,
+      .map = mem_buf,
+   };
+   vk_object_base_init(&f.dev.vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   const VkMappedMemoryRange r = {
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .memory = hk_device_memory_to_handle(&mem),
+      .offset = 0,
+      .size = 256,
+   };
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_FlushMappedMemoryRanges(hk_device_to_handle(&f.dev), 1, &r) ==
+          VK_SUCCESS);
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 5. Direct hk_CmdBindDescriptorSets() flushes a never-updated set's
+    *    deferred uncleaned_span and notes the pending fence for CB end. */
+   vk_object_base_init(&f.dev.vk, &f.cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   uint8_t set_buf[256] = {0};
+   struct hk_descriptor_set_layout bind_layout = {0};
+   vk_object_base_init(&f.dev.vk, &bind_layout.vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   struct vk_pipeline_layout pipe_layout = {0};
+   vk_object_base_init(&f.dev.vk, &pipe_layout.base,
+                       VK_OBJECT_TYPE_PIPELINE_LAYOUT);
+   pipe_layout.set_count = 1;
+   pipe_layout.set_layouts[0] = &bind_layout.vk;
+   struct hk_descriptor_set bind_set = {0};
+   vk_object_base_init(&f.dev.vk, &bind_set.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   bind_set.layout = &bind_layout;
+   bind_set.mapped_ptr = set_buf;
+   bind_set.addr = UINT64_C(0x60000000);
+   bind_set.size = sizeof(set_buf);
+   bind_set.cpu_cached = true;
+   bind_set.uncleaned_span = hk_desc_uncleaned_pack(0, sizeof(set_buf));
+
+   VkDescriptorSet bind_ds = hk_descriptor_set_to_handle(&bind_set);
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(&f.cmd),
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            vk_pipeline_layout_to_handle(&pipe_layout), 0, 1,
+                            &bind_ds, 0, NULL);
+   assert(bind_set.uncleaned_span == 0);
+   assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
+   assert(find_flush(set_buf, sizeof(set_buf)));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+   vk_object_base_finish(&bind_set.base);
+   vk_object_base_finish(&pipe_layout.base);
+   vk_object_base_finish(&bind_layout.vk.base);
+
+   /* 6. hk_SetEvent() drains a pending descriptor flush fence before setting
+    *    the event word visible to waiting GPU work. */
+   uint64_t ev_status[2] = {0, 0};
+   struct hk_event ev = {0};
+   vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+   simple_mtx_init(&ev.lock, mtx_plain);
+   util_dynarray_init(&ev.ops, NULL);
+   ev.status = ev_status;
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_SetEvent(hk_device_to_handle(&f.dev), hk_event_to_handle(&ev)) ==
+          VK_SUCCESS);
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+   assert(ev_status[0] == HK_EVENT_SET);
+   util_dynarray_fini(&ev.ops);
+   simple_mtx_destroy(&ev.lock);
+   vk_object_base_finish(&ev.base);
+
+   fixture_fini(&f);
+   printf("PASS test_desc_flush_fence_hoist_into_cb_publish\n");
+}
+
+/* Verify that Ioto arena growth steps through recyclable 16K -> 64K -> 128K
+ * slab spans without calling dc civac mid-draw, cleans every retired span to
+ * its exact written prefix at publication behind a single fence, recycles all
+ * three span sizes in O(1) buckets, and keeps the publication fence when a
+ * rare > 128 KiB BO fallback chunk is retired before an empty active chunk. */
+static void
+test_ioto_arena_deferred_clean_and_bucketed_spans(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   const unsigned bos_before = bo_live_count;
+
+   reset_flushes();
+
+   /* 1. Initial reservation starts at 16 KiB span with zero mid-draw flushes. */
+   struct hk_ioto_reservation r1 = {0};
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, 4096, "prog1", &r1));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r1, 3000) == r1.va);
+   assert(f.cmd.ioto.span && f.cmd.ioto.capacity == HK_CMD_SPAN_SIZE);
+   assert(f.cmd.ioto.cursor == 3000);
+   uint8_t *span1_map = f.cmd.ioto.map;
+   struct hk_vdm_allocation *span1 = f.cmd.ioto.span;
+   assert(flush_count == 0 && fence_count == 0);
+
+   /* 2. Overflow 16 KiB -> grows to 64 KiB stream span, ZERO mid-draw flushes. */
+   struct hk_ioto_reservation r2 = {0};
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, 15000, "prog2", &r2));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r2, 14000) == r2.va);
+   assert(f.cmd.ioto.span && f.cmd.ioto.capacity == HK_CMD_STREAM_SPAN_SIZE);
+   assert(span1->used_size == 3000);
+   uint8_t *span2_map = f.cmd.ioto.map;
+   struct hk_vdm_allocation *span2 = f.cmd.ioto.span;
+   assert(flush_count == 0 && fence_count == 0);
+
+   /* 3. Overflow 64 KiB -> grows to 128 KiB chunk span, ZERO mid-draw flushes. */
+   struct hk_ioto_reservation r3 = {0};
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, 60000, "prog3", &r3));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r3, 55000) == r3.va);
+   assert(f.cmd.ioto.span && f.cmd.ioto.capacity == HK_CMD_BO_SIZE);
+   assert(span2->used_size == 14000);
+   uint8_t *span3_map = f.cmd.ioto.map;
+   struct hk_vdm_allocation *span3 = f.cmd.ioto.span;
+   assert(flush_count == 0 && fence_count == 0);
+
+   /* 4. Publication cleans all 3 spans to their exact written bounds behind 1 fence. */
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count == 3);
+   assert(find_flush(span1_map, 3000));
+   assert(find_flush(span2_map, 14000));
+   assert(find_flush(span3_map, 55000));
+
+   /* 5. Finishing the arena returns all 3 spans into their distinct O(1) buckets
+    *    with used_size cleared, and the next recording reuses the exact same spans
+    *    without allocating any new slab BOs. */
+   hk_ioto_arena_finish(&f.cmd);
+   assert(f.pool.num_free_ioto_spans == 1);
+   assert(f.pool.num_free_ioto_stream_spans == 1);
+   assert(f.pool.num_free_ioto_chunk_spans == 1);
+   assert(span1->used_size == 0 && span2->used_size == 0 && span3->used_size == 0);
+
+   const unsigned bo_creates_before = bo_create_count;
+   reset_flushes();
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, 1024, "reuse1", &r1));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r1, 512) == r1.va);
+   assert(f.cmd.ioto.span == span1 && f.pool.num_free_ioto_spans == 0);
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, 16000, "reuse2", &r2));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r2, 16000) == r2.va);
+   assert(f.cmd.ioto.span == span2 && f.pool.num_free_ioto_stream_spans == 0);
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, 50000, "reuse3", &r3));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r3, 40000) == r3.va);
+   assert(f.cmd.ioto.span == span3 && f.pool.num_free_ioto_chunk_spans == 0);
+   assert(bo_create_count == bo_creates_before);
+   assert(flush_count == 0 && fence_count == 0);
+
+   /* 6. Rare > 128 KiB BO fallback chunk retired before an empty active chunk:
+    *    retired BO is cleaned at retirement and publication still emits the fence! */
+   struct hk_ioto_reservation r_big = {0};
+   const size_t big_sz = HK_CMD_BO_SIZE + 4096;
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, big_sz, "big", &r_big));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r_big, big_sz) == r_big.va);
+   assert(!f.cmd.ioto.span && f.cmd.ioto.bo != NULL);
+   uint8_t *big_map = f.cmd.ioto.map;
+   assert(flush_count == 0);
+
+   /* Grow into a fresh span while leaving the new active chunk empty (cursor == 0). */
+   assert(hk_ioto_arena_try_grow(&f.cmd, 256));
+   assert(f.cmd.ioto.span != NULL && f.cmd.ioto.cursor == 0);
+   assert(f.cmd.ioto.cleaned_retired_bo);
+   assert(flush_count == 1 && find_flush(big_map, big_sz));
+
+   /* Clear retired_spans' used_size? No, test that even a fresh CB with only
+    * cleaned_retired_bo (no retired_spans, cursor == 0) still emits 1 fence! */
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(!f.cmd.ioto.cleaned_retired_bo);
+   /* All 3 earlier slab spans were also cleaned at publish. */
+   assert(find_flush(span1_map, 512));
+   assert(find_flush(span2_map, 16000));
+   assert(find_flush(span3_map, 40000));
+
+   /* Isolated fence test: retired non-span BO followed by empty active span only. */
+   hk_ioto_arena_finish(&f.cmd);
+   reset_flushes();
+   assert(hk_cmd_reserve_ioto_program(&f.cmd, big_sz, "big2", &r_big));
+   assert(hk_cmd_publish_ioto_program(&f.cmd, &r_big, big_sz) == r_big.va);
+   assert(hk_ioto_arena_try_grow(&f.cmd, 256));
+   assert(f.cmd.ioto.cursor == 0 && f.cmd.ioto.cleaned_retired_bo);
+   assert(flush_count == 1 && fence_count == 0);
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !f.cmd.ioto.cleaned_retired_bo);
+
+   fixture_fini(&f);
+   assert(bo_live_count == bos_before);
+   printf("PASS test_ioto_arena_deferred_clean_and_bucketed_spans\n");
+}
+
+static void
+test_stream_root_sizes(void)
+{
+   const enum agx_chip linkable[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(linkable); ++i) {
+      assert(hk_cs_root_size(linkable[i], true) == 16384);
+      assert(hk_cs_root_size(linkable[i], false) == 32768);
+   }
+
+   assert(hk_cs_root_size(AGX_CHIP_G18G, true) == 32768);
+   assert(hk_cs_root_size(AGX_CHIP_UNKNOWN, true) == HK_CS_ROOT_SIZE);
+   assert(hk_cs_root_size(AGX_CHIP_UNKNOWN, false) == HK_CS_ROOT_SIZE);
+}
+
 int
 main(void)
 {
+   test_stream_root_sizes();
    test_rt_launch_slot_read_ahead();
    test_retired_and_burned_bo_bounds();
    test_retired_vdm_span_bounds();
@@ -1361,5 +1660,7 @@ main(void)
    test_g18_indirect_stream_padding_cleaned();
    test_flush_mapped_memory_ranges();
    test_bo_sync_for_device_and_physical_sparse_map();
+   test_desc_flush_fence_hoist_into_cb_publish();
+   test_ioto_arena_deferred_clean_and_bucketed_spans();
    return 0;
 }

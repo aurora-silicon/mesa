@@ -1245,7 +1245,15 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
 {
    nir_enter_query_agx(b, .base = 4);
    nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
-   nir_def *lid = nir_load_local_invocation_index(b);
+   const bool fragment = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+
+   /* Without a workgroup every subgroup writes the context, before its own
+    * rays: the values are the device's, so subgroups that share a USC write
+    * the same ones. */
+   nir_def *first =
+      fragment
+         ? nir_ieq_imm(b, nir_load_active_subgroup_invocation_agx(b, 16), 0)
+         : nir_ieq_imm(b, nir_load_local_invocation_index(b), 0);
 
    /* Read per-device GPU addresses from fixed reserved uniform slots u24..u35
     * so compiled compute shaders bake no device-specific addresses and remain
@@ -1263,7 +1271,7 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
     * dispatches run side by side (hk_dispatch_m5_native()), and a workgroup
     * of one rewrites this context while the other's rays are in flight. A
     * per-shader layout would need their barrier back. */
-   nir_push_if(b, nir_ieq_imm(b, lid, 0));
+   nir_push_if(b, first);
    {
       nir_def *rec_end =
          nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_RECORD_END);
@@ -1318,7 +1326,11 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
    }
    nir_pop_if(b, NULL);
 
-   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
+   /* The launch waits for its registers, not for these stores. */
+   if (fragment)
+      nir_rt_scs_barrier_agx(b);
+   else
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
 }
 
 /* Exact power-of-two rescaling for all-subnormal finite ray directions:
@@ -4408,7 +4420,14 @@ static bool
 m5_hw_workgroup_fits_cliques(const nir_shader *shader,
                              const struct hk_m5_rt_hw_config *hw)
 {
-   if (!hw || hw->cliques == 0 || shader->info.stage != MESA_SHADER_COMPUTE ||
+   if (!hw || hw->cliques == 0)
+      return false;
+
+   /* A fragment shader has no workgroup: each subgroup is one clique. */
+   if (shader->info.stage == MESA_SHADER_FRAGMENT)
+      return true;
+
+   if (shader->info.stage != MESA_SHADER_COMPUTE ||
        shader->info.workgroup_size_variable)
       return false;
 
@@ -4424,38 +4443,55 @@ m5_hw_workgroup_fits_cliques(const nir_shader *shader,
 static void
 m5_hw_emit_sweep(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
 {
-   if (hw->split_scs)
-      return;
    nir_def *id = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
    nir_def *first = nir_iand_imm(b, id, ~31u);
    nir_def *lane = nir_iand_imm(b, id, 31u);
 
-   /* Discard dirty warp-contiguous SCS cache lines for section 3 (32 x 64 B =
-    * 2048 B -> 4 rows) and the hot section-10 header + committed-hit slots
-    * (512 B + 1024 B -> 3 rows) before kernel exit so dead per-clique scratch
-    * is not written back to DRAM on SLC eviction. */
-   nir_def *s3 = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
+   /* Discard dirty warp-contiguous SCS cache lines before kernel exit so dead
+    * per-clique scratch is not written back to DRAM on SLC eviction:
+    * - AGX3C (M5): section 3 (32 x 64 B = 2048 B -> 4 rows) + hot section-10
+    *   header & committed-hit slots (512 B + 1024 B -> 3 rows) = 7 rows.
+    * - AGX3D (G18G split_scs): Array A (32 x 16 B -> 1 row), Array B
+    *   (32 x 64 B -> 4 rows), S6 (32 x 16 B -> 1 row), and hot section-10
+    *   header & committed-hit slots (3 rows) = 9 rows (never touching s3). */
    nir_def *s10_warp =
       nir_iadd_imm(b, nir_ishl_imm(b, first, m5_hw_s10_stride_shift(hw)),
                    hw->stacks_end);
 
-   const struct {
+   struct m5_scs_touch {
       nir_def *base;
       unsigned offset;
-   } touch[7] = {
-      {s3, 0x0000u},
-      {s3, 0x0200u},
-      {s3, 0x0400u},
-      {s3, 0x0600u},
-      {s10_warp, 0x0000u},
-      {s10_warp, 0x0200u},
-      {s10_warp, 0x0400u},
-   };
+   } touch[9];
+   unsigned count = 0;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(touch); ++i) {
+   if (hw->split_scs) {
+      nir_def *a_warp =
+         nir_iadd_imm(b, nir_ishl_imm(b, first, 4), HK_M5_RT_G18_A_BASE_B);
+      nir_def *b_warp =
+         nir_iadd_imm(b, nir_ishl_imm(b, first, 6), HK_M5_RT_G18_B_BASE_B);
+      nir_def *s6_warp =
+         nir_iadd_imm(b, nir_ishl_imm(b, first, 4), HK_M5_RT_G18_S6_BASE_B);
+      touch[count++] = (struct m5_scs_touch){a_warp, 0x0000u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0000u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0200u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0400u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0600u};
+      touch[count++] = (struct m5_scs_touch){s6_warp, 0x0000u};
+   } else {
+      nir_def *s3 = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
+      touch[count++] = (struct m5_scs_touch){s3, 0x0000u};
+      touch[count++] = (struct m5_scs_touch){s3, 0x0200u};
+      touch[count++] = (struct m5_scs_touch){s3, 0x0400u};
+      touch[count++] = (struct m5_scs_touch){s3, 0x0600u};
+   }
+   touch[count++] = (struct m5_scs_touch){s10_warp, 0x0000u};
+   touch[count++] = (struct m5_scs_touch){s10_warp, 0x0200u};
+   touch[count++] = (struct m5_scs_touch){s10_warp, 0x0400u};
+
+   for (unsigned i = 0; i < count; ++i) {
       const unsigned flags = AGX_NIR_SCS_TOUCH |
          (i == 0 ? AGX_NIR_SCS_TOUCH_FENCE_BEFORE : 0) |
-         (i + 1 == ARRAY_SIZE(touch) ? AGX_NIR_SCS_TOUCH_FENCE_AFTER : 0);
+         (i + 1 == count ? AGX_NIR_SCS_TOUCH_FENCE_AFTER : 0);
       nir_load_scs_indexed_agx(b, 4, 32, touch[i].base, lane,
                                .base = touch[i].offset,
                                .component = 4,

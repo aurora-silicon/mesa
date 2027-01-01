@@ -177,22 +177,65 @@ bool hk_g17p_buffer_to_image_copy_supported(
  * layer/slice coordinates. This is shared by BC, ETC2/EAC and ASTC LDR: only
  * their Vulkan block geometry differs. The returned byte span reaches the
  * final source byte read and therefore covers padding gaps between rows and
- * slices. */
+ * slices.
+ *
+ * Enforces Vulkan VUID-VkCopyBufferToImageInfo2-dstImage-07975
+ * (buffer_offset must be a multiple of the texel block size). */
 bool hk_g17p_compressed_buffer_to_image_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
    struct hk_g17p_compressed_copy_plan *plan);
 
-/* Resolve the same block geometry for a raw compressed image readback. */
+/* Bounded app-compatibility fallback for spec-invalid block-unaligned
+ * bufferOffset values (violating VUID-VkCopyBufferToImageInfo2-dstImage-07975,
+ * e.g. stock RTX Remix / HL2 RTX streaming .rtex.dds staging buffers with a
+ * 148-byte DDS+DX10 header). Keeps all extent, mip, layer, row/height stride,
+ * overflow, and buffer-size bounds checks intact; callers must route
+ * unaligned offsets exclusively to a byte-safe raw copy path. */
+bool hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan);
+
+/* Resolve the same block geometry for a raw compressed image readback.
+ * Enforces VUID-VkCopyImageToBufferInfo2-srcImage-07975 (buffer_offset must
+ * be a multiple of the texel block size). */
 bool hk_g17p_compressed_image_to_buffer_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
    struct hk_g17p_compressed_copy_plan *plan);
 
-/* Resolve an R8/RGBA8/BGRA8 upload into one raw compute copy per 2D array
- * layer.  The returned byte span includes row and layer padding and is checked
- * against the source buffer before any command is emitted. */
+/* Bounded app-compatibility fallback for spec-invalid block-unaligned
+ * compressed image-to-buffer readbacks; callers must route unaligned offsets
+ * exclusively to a byte-safe raw copy path. */
+bool hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan);
+
+/* Resolve an uncompressed power-of-two color upload into raw compute copy
+ * geometry. The returned byte span includes row and layer padding and is
+ * checked against the source buffer before any command is emitted. Enforces
+ * VUID-VkCopyBufferToImageInfo2-dstImage-07975 (buffer_offset must be a
+ * multiple of the texel block size). */
 bool hk_g17p_uncompressed_buffer_to_image_copy_plan(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan);
+
+/* Bounded app-compatibility fallback for spec-invalid element-unaligned
+ * uncompressed buffer-to-image uploads. Keeps all extent, mip, layer,
+ * row/height stride, overflow, and buffer-size bounds checks intact; callers
+ * must bypass aligned-only tiled upload / storage-PBE fast paths and route
+ * unaligned offsets exclusively to the byte-safe raw copy kernel. */
+bool hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan);
+
+/* Bounded app-compatibility fallback for spec-invalid element-unaligned
+ * uncompressed image-to-buffer readbacks on non-compressed AIL layouts. */
+bool hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
    struct hk_g17p_uncompressed_copy_plan *plan);
@@ -334,7 +377,31 @@ hk_g17p_compressed_mip_level_through_pbe_format(enum agx_chip chip,
                                               width, height);
 }
 
-/* Bitwise-exact channel packing modes for HAL200/AGX3B compute copies from a
+/* Whether a chip supports the AGX3 compute copy from a losslessly compressed
+ * colour source into an uncompressed destination. The shader reads through
+ * the hardware texture unit (nir_txf) and writes raw AIL tiles/rows
+ * (nir_store_global), so it applies across every AGX3 family (Gen9/HAL200 and
+ * Gen10/HAL300, including AGX3D). AGX2 already uses compute imageblock copies
+ * in vk_meta_copy_image(). */
+static inline bool
+hk_agx3_comp_src_copy_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Four-channel 8-bit UNORM formats that libagx_resolve_unorm8x4 averages
+ * directly byte-by-byte without channel conversion when src and dst have the
+ * same format. sRGB formats are excluded because resolve averages in linear
+ * space. */
+static inline bool
+hk_raw_resolve_unorm8x4_format_supported(VkFormat format)
+{
+   return format == VK_FORMAT_R8G8B8A8_UNORM ||
+          format == VK_FORMAT_B8G8R8A8_UNORM ||
+          format == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+}
+
+/* Bitwise-exact channel packing modes for AGX3 compute copies from a
  * losslessly compressed colour source into an uncompressed destination. Every
  * admitted mode uses the canonical UINT view of the source's AIL compression
  * channel class (ail_is_view_compatible()), preserving all bit patterns
@@ -397,9 +464,44 @@ struct hk_agx3_compressed_buf2img_grid {
    uint32_t groups_y;
 };
 
+/* Whether a chip supports the AGX3 Gen10 compressed buffer-to-image compute
+ * upload. Admission follows the HAL300 / Gen10 compressed storage PBE path so
+ * AGX3D (G18G) is admitted alongside AGX3C (M5). */
+static inline bool
+hk_agx3_compressed_buf2img_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_hal300_path(chip) &&
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
 /* Whether a canonical integer storage-PBE view format is supported by the
  * AGX3 Gen10 compressed buffer-to-image compute upload. */
 bool hk_agx3_compressed_buf2img_view_format_supported(VkFormat view_format);
+
+/* Dispatch grid for the AGX3 Gen10 compressed-destination image-to-image
+ * compute copy. Each 16x16 workgroup aligns to 16x16 (and 16x8 for 16B)
+ * compression blocks with each 32-lane warp writing one contiguous 8x4
+ * Morton subtile inside a single block. */
+struct hk_agx3_gen10_copy_grid {
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   uint32_t groups_x;
+   uint32_t groups_y;
+};
+
+/* Whether a canonical integer storage-PBE view format is supported by the
+ * AGX3 Gen10 compressed-destination compute image copy. */
+bool hk_agx3_gen10_copy_view_format_supported(VkFormat view_format);
+
+/* Whether the AGX3 Gen10 compute blit can write this destination format. The
+ * storage PBE converts the shader's float vector to the format, sRGB encoding
+ * included, as the end-of-tile PBE does for a render target. */
+bool hk_agx3_gen10_blit_dst_format_supported(VkFormat format);
+
+bool hk_agx3_gen10_copy_grid_init(uint32_t x0, uint32_t y0, uint32_t width,
+                                  uint32_t height, uint32_t max_groups_x,
+                                  uint32_t max_groups_y,
+                                  struct hk_agx3_gen10_copy_grid *grid);
 
 /* Return the canonical bitwise storage-PBE view format for a HAL200/AGX3B
  * compute imageblock upload (R8G8B8A8_UINT for 4-byte 8-bit formats,
@@ -478,3 +580,133 @@ bool hk_g17p_linear_tiled_slice_addrs_valid(uint64_t dst_addr, uint64_t dst_off,
                                             uint64_t src_addr, uint64_t src_off,
                                             uint64_t src_layout_size_B,
                                             uint64_t slice_B);
+
+struct hk_1to1_rgba8_blit_plan {
+   uint32_t src_x0;
+   uint32_t src_y0;
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+   bool flip_x;
+   bool flip_y;
+   bool exact_tile;
+};
+
+/* Whether a 1:1 blit between two 8-bit 4-channel UNORM or sRGB color formats
+ * is a pure channel copy or R<->B swizzle without colorspace conversion.
+ * Sets *swap_rb_out when red and blue must be exchanged. */
+bool hk_1to1_rgba8_blit_formats(VkFormat src_format, VkFormat dst_format,
+                                bool *swap_rb_out);
+
+/* Validate and normalize one 2D 1:1 (unscaled, optionally X/Y-flipped) blit
+ * region against source and destination mip extents. src_x0/src_y0 name the
+ * source texel corresponding to destination (dst_x0, dst_y0): the minimum
+ * source coordinate when unflipped, or the maximum inclusive coordinate when
+ * flipped along that axis. */
+bool hk_1to1_rgba8_blit_region_plan(const VkImageBlit2 *region,
+                                    uint32_t src_mip_w, uint32_t src_mip_h,
+                                    uint32_t dst_mip_w, uint32_t dst_mip_h,
+                                    struct hk_1to1_rgba8_blit_plan *plan);
+
+/* Whether a 1:1 blit into a linear 4-byte-per-texel destination slice can use
+ * 128-bit coalesced uvec4 stores with a 32-bit uvec4 element index. */
+bool hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
+                                        uint32_t dst_pitch_B, uint32_t width,
+                                        uint32_t height);
+
+/* Destination subresource tile footprint for AGX3B 32x32 compute imageblock
+ * transfers. Regions on the same (level, layer) whose 32x32 tile boxes overlap
+ * must not execute concurrently without a barrier. */
+struct hk_g17p_block_tile_rect {
+   uint32_t level;
+   uint32_t base_layer;
+   uint32_t layer_count;
+   uint32_t x0;
+   uint32_t y0;
+   uint32_t width;
+   uint32_t height;
+};
+
+bool hk_g17p_block_tile_rects_overlap(const struct hk_g17p_block_tile_rect *a,
+                                      const struct hk_g17p_block_tile_rect *b);
+
+/* Whether an AGX3B compressed compute block-copy destination mode is supported
+ * through the 32x32 compute imageblock + compressed PBE (imgwblk), and its
+ * imageblock pixel stride in bytes (4, 8, or 16). */
+bool hk_g17p_block_copy_dst_mode_supported(enum hk_g17p_comp_src_copy_mode mode,
+                                           uint32_t *tile_stride_B_out);
+
+/* Proven AGX3B 32x32 compute imageblock + compressed PBE (imgwblk) destination
+ * encodings shared by compressed compute resolve and blit transfers. */
+enum hk_g17p_block_xfer_fmt {
+   HK_G17P_BLOCK_XFER_NONE = 0,
+   HK_G17P_BLOCK_XFER_U8NORM_1,
+   HK_G17P_BLOCK_XFER_S8NORM_1,
+   HK_G17P_BLOCK_XFER_SRGBA8_1,
+   HK_G17P_BLOCK_XFER_U8NORM_2,
+   HK_G17P_BLOCK_XFER_S8NORM_2,
+   HK_G17P_BLOCK_XFER_SRGBA8_2,
+   HK_G17P_BLOCK_XFER_U8NORM_4,
+   HK_G17P_BLOCK_XFER_S8NORM_4,
+   HK_G17P_BLOCK_XFER_SRGBA8_4,
+   HK_G17P_BLOCK_XFER_RGB10A2,
+   HK_G17P_BLOCK_XFER_RG11B10F,
+   HK_G17P_BLOCK_XFER_F16_1,
+   HK_G17P_BLOCK_XFER_F16_2,
+   HK_G17P_BLOCK_XFER_F16_4,
+   HK_G17P_BLOCK_XFER_F32_1,
+   HK_G17P_BLOCK_XFER_F32_2,
+   HK_G17P_BLOCK_XFER_F32_4,
+   HK_G17P_BLOCK_XFER_I8_1,
+   HK_G17P_BLOCK_XFER_I8_2,
+   HK_G17P_BLOCK_XFER_I8_4,
+   HK_G17P_BLOCK_XFER_I16_1,
+   HK_G17P_BLOCK_XFER_I16_2,
+   HK_G17P_BLOCK_XFER_I16_4,
+   HK_G17P_BLOCK_XFER_I32_1,
+   HK_G17P_BLOCK_XFER_I32_2,
+   HK_G17P_BLOCK_XFER_I32_4,
+};
+
+struct hk_g17p_block_xfer_format_desc {
+   enum hk_g17p_block_xfer_fmt fmt;
+   VkFormat pbe_view_format;
+   uint32_t tile_stride_B;
+   bool is_int;
+   bool is_sint;
+};
+
+/* Classify a destination VkFormat for AGX3B compute imageblock + imgwblk
+ * compressed resolve/blit writes. For sRGB formats, pbe_view_format strips
+ * sRGB (matching BG_EOT) while preserving channel order so the shader packs
+ * sRGB once via pack_format(SRGBA8) and the PBE handles any BGRA swizzle. */
+bool hk_g17p_block_xfer_format_info(VkFormat format,
+                                    struct hk_g17p_block_xfer_format_desc *out);
+
+struct hk_blit_region_plan {
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+   float x_off;
+   float y_off;
+   float x_scale;
+   float y_scale;
+};
+
+/* Validate and normalize one 2D/2D-array blit region for a compute blit.
+ * Flips move into the source scale, so the destination rectangle is always
+ * positive. Computes normalized source UV scale and offset in double precision
+ * matching vk_meta_blit_resolve.c. */
+bool hk_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
+                         uint32_t src_mip_h, uint32_t dst_mip_w,
+                         uint32_t dst_mip_h, struct hk_blit_region_plan *plan);
+
+/* hk_blit_plan_region() for AGX3B 32x32 compute imageblock + imgwblk
+ * compressed blits: the destination rectangle must consist of whole 32x32
+ * tiles, or reach the edge of the mip level. */
+bool hk_g17p_block_blit_plan_region(const VkImageBlit2 *region,
+                                    uint32_t src_mip_w, uint32_t src_mip_h,
+                                    uint32_t dst_mip_w, uint32_t dst_mip_h,
+                                    struct hk_blit_region_plan *plan);

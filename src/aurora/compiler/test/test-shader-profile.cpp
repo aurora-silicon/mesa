@@ -8,6 +8,8 @@ extern "C" {
 #include "agx_compile.h"
 #include "agx_nir.h"
 #include "agx_shader_profile.h"
+#include "agx3_matrix_core.h"
+#include "agx3_transcode.h"
 }
 
 namespace {
@@ -1325,5 +1327,351 @@ TEST(ShaderProfile, FogInputsRequireIdenticalReadsAndPrivateSlots)
       if (mode == Good)
          nir_validate_shader(b.shader, "shared fog inputs");
       ralloc_free(b.shader);
+   }
+}
+
+/* G18G (AGX3D) packs and transcodes both agx3_fold_bounded_stride()
+ * (lddev with total_shift=4, f75=4 -> f87=2) and agx3_fold_material_scale()
+ * (imadd32 with 8-bit immediate 128 and no addend) without refusal. */
+TEST(ShaderProfile, G18GBoundedStrideAndMaterialScaleTranscodeToAgx3d)
+{
+   /* 1. Folded bounded vertex stride: lddev f75=4 -> agx3d f87=2. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      ctx->stage = MESA_SHADER_VERTEX;
+      ctx->nir = rzalloc(mem, nir_shader);
+      ctx->nir->info.stage = MESA_SHADER_VERTEX;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index partial = agx_temp(ctx, AGX_SIZE_32);
+      agx_iadd_to(b, partial, agx_zero(), x, 1);
+      agx_index offset = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *shift = agx_iadd_to(b, offset, agx_zero(), partial, 4);
+      shift->bounded_stride = true;
+
+      agx_index loaded = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *load = agx_device_load_to(
+         b, loaded, agx_uniform(0, AGX_SIZE_64), agx_abs(offset),
+         AGX_FORMAT_I32, 1, 0, false);
+      load->memory_index_is_bytes = true;
+      load->memory_byte_offset = 0;
+
+      agx_device_store(b, loaded, agx_uniform(4, AGX_SIZE_64), agx_zero(),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      ASSERT_EQ(agx3_fold_bounded_stride(ctx), 1u);
+      EXPECT_FALSE(load->memory_index_is_bytes);
+      EXPECT_EQ(unsigned(load->shift), 2u);
+
+      agx_compute_liveness(ctx);
+      agx_ra(ctx);
+      ASSERT_FALSE(ctx->ra_failed);
+      agx_lower_pseudo(ctx);
+      agx_opt_register_cache(ctx);
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_program(ctx, &bin));
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "") << " at +0x" << std::hex << fail_off;
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+
+   /* 2. Folded material scale: imad x, #128, #0 -> agx3d imadd32. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      ctx->nir = rzalloc(mem, nir_shader);
+      ctx->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index mid = agx_temp(ctx, AGX_SIZE_32);
+      agx_iadd_to(b, mid, agx_zero(), x, 3);
+      agx_index scaled = agx_temp(ctx, AGX_SIZE_32);
+      agx_iadd_to(b, scaled, agx_zero(), mid, 4);
+      agx_device_store(b, scaled, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_fold_material_scale(ctx));
+
+      agx_compute_liveness(ctx);
+      agx_ra(ctx);
+      ASSERT_FALSE(ctx->ra_failed);
+      agx_lower_pseudo(ctx);
+      agx_opt_register_cache(ctx);
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_program(ctx, &bin));
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << (why ? why : "") << " at +0x" << std::hex << fail_off;
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+}
+
+/* End-to-end G18G compile covering unlocked pure-NIR passes: compute math,
+ * uniform affine bcsel, late bcsel_guard, and tail-merge-if. */
+TEST(ShaderProfile, G18GEndToEndParityNirPassesCompileCleanly)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g18g_parity_nir");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *u_cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *u_a = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *u_b = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *lid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *x = nir_u2f32(&b, lid);
+
+   /* Uniform affine bcsel + redundant nested bcsel_guard. */
+   nir_def *aff = nir_bcsel(&b, u_cond, x, nir_ffma(&b, x, u_a, u_b));
+   nir_def *c = nir_ult_imm(&b, lid, 16);
+   nir_def *s1 = nir_bcsel(&b, c, aff, nir_fadd_imm(&b, x, 1.0f));
+   nir_def *s2 = nir_bcsel(&b, c, nir_fmul_imm(&b, s1, 2.0f), x);
+
+   /* Structurally isomorphic if/else suffix for tail_merge_if. */
+   nir_push_if(&b, c);
+   nir_def *t0 = nir_fadd(&b, s2, u_a);
+   for (unsigned i = 0; i < 16; ++i)
+      t0 = nir_ffma(&b, t0, u_a, u_b);
+   nir_store_global(&b, t0, base, .align_mul = 4);
+   nir_push_else(&b, NULL);
+   nir_def *e0 = nir_fadd(&b, x, u_b);
+   for (unsigned i = 0; i < 16; ++i)
+      e0 = nir_ffma(&b, e0, u_a, u_b);
+   nir_store_global(&b, e0, base, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_NE(part.binary, nullptr);
+   EXPECT_GT(part.info.binary_size, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(ShaderProfile, HoistMatmadLoadsPingPongAndAddrSlice)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+
+   auto reg16 = [](unsigned n, unsigned chans) {
+      agx_index r = agx_register(n, AGX_SIZE_16);
+      r.channels_m1 = chans - 1;
+      return r;
+   };
+   auto reg32 = [](unsigned n, unsigned chans) {
+      agx_index r = agx_register(n, AGX_SIZE_32);
+      r.channels_m1 = chans - 1;
+      return r;
+   };
+
+   agx_index base = reg32(32, 2);
+   agx_index idx = agx_register(36, AGX_SIZE_32);
+   agx_index laddr = agx_register(38, AGX_SIZE_16);
+   agx_index acc = reg32(56, 8); /* halves 56..71 */
+
+   /* Step 0 feeds matmad0 via halves 40..55. */
+   agx_index a0 = reg16(40, 8);
+   agx_index b0 = reg16(48, 8);
+   agx_instr *m0 = agx_matmad16_agx3_to(
+      b, acc, a0, b0, agx_null(),
+      AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+
+   /* Step 1 computes an address in r34, loads into disjoint halves 72..87,
+    * and feeds matmad1. Both the address ALU, device_load, and companion
+    * local_load should hoist ahead of m0 in order. */
+   agx_instr *addr1 = agx_iadd_to(b, agx_register(34, AGX_SIZE_32), idx,
+                                  agx_immediate(32), 0);
+   agx_instr *dev1 = agx_device_load_to(b, reg16(72, 4), base,
+                                        agx_register(34, AGX_SIZE_32),
+                                        AGX_FORMAT_I16, 0xf, 0, false);
+   agx_instr *loc1 = agx_local_load_to(b, reg16(80, 4), agx_immediate(32),
+                                       laddr, AGX_FORMAT_I16, 0xf);
+   agx_instr *m1 = agx_matmad16_agx3_to(b, acc, reg16(72, 8), reg16(80, 8), acc,
+                                        AGX3_MATRIX_INPUT_F16);
+
+   EXPECT_TRUE(agx3_hoist_matmad_loads(b->shader));
+   EXPECT_EQ(addr1->link.next, &dev1->link);
+   EXPECT_EQ(dev1->link.next, &loc1->link);
+   EXPECT_EQ(loc1->link.next, &m0->link);
+   EXPECT_EQ(m0->link.next, &m1->link);
+   ralloc_free(mem);
+}
+
+TEST(ShaderProfile, HoistMatmadLoadsPairwiseTwoBankCooldown)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+
+   auto reg16 = [](unsigned n, unsigned chans) {
+      agx_index r = agx_register(n, AGX_SIZE_16);
+      r.channels_m1 = chans - 1;
+      return r;
+   };
+   auto reg32 = [](unsigned n, unsigned chans) {
+      agx_index r = agx_register(n, AGX_SIZE_32);
+      r.channels_m1 = chans - 1;
+      return r;
+   };
+
+   agx_index base = reg32(32, 2);
+   agx_index idx = agx_register(36, AGX_SIZE_32);
+   agx_index acc = reg32(88, 8); /* halves 88..103 */
+   agx_index bankA = reg16(40, 8);
+   agx_index bankB = reg16(56, 8);
+   agx_index qA = reg16(48, 8);
+   agx_index qB = reg16(64, 8);
+
+   /* 2-bank ping-pong loop: A -> B -> A -> B.
+    * Step 1 (B) hoists before M0. Step 2 (A) must NOT hoist before M1 because
+    * M0's source bank A is still cooling. Once unhoisted Step 2's device_load
+    * separates M1 from M2, Step 3 (B) hoists before M2 for pairwise batching. */
+   agx_instr *dev0 = agx_device_load_to(b, reg16(40, 4), base, idx,
+                                        AGX_FORMAT_I16, 0xf, 0, false);
+   agx_instr *m0 = agx_matmad16_agx3_to(
+      b, acc, bankA, qA, agx_null(),
+      AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+   agx_instr *dev1 = agx_device_load_to(b, reg16(56, 4), base, idx,
+                                        AGX_FORMAT_I16, 0xf, 0, false);
+   agx_instr *m1 = agx_matmad16_agx3_to(b, acc, bankB, qB, acc,
+                                        AGX3_MATRIX_INPUT_F16);
+   agx_instr *dev2 = agx_device_load_to(b, reg16(40, 4), base, idx,
+                                        AGX_FORMAT_I16, 0xf, 0, false);
+   agx_instr *m2 = agx_matmad16_agx3_to(b, acc, bankA, qA, acc,
+                                        AGX3_MATRIX_INPUT_F16);
+   agx_instr *dev3 = agx_device_load_to(b, reg16(56, 4), base, idx,
+                                        AGX_FORMAT_I16, 0xf, 0, false);
+   agx_instr *m3 = agx_matmad16_agx3_to(b, acc, bankB, qB, acc,
+                                        AGX3_MATRIX_INPUT_F16);
+
+   EXPECT_TRUE(agx3_hoist_matmad_loads(b->shader));
+   EXPECT_EQ(dev0->link.next, &dev1->link);
+   EXPECT_EQ(dev1->link.next, &m0->link);
+   EXPECT_EQ(m0->link.next, &m1->link);
+   EXPECT_EQ(m1->link.next, &dev2->link);
+   EXPECT_EQ(dev2->link.next, &dev3->link);
+   EXPECT_EQ(dev3->link.next, &m2->link);
+   EXPECT_EQ(m2->link.next, &m3->link);
+   ralloc_free(mem);
+}
+
+TEST(ShaderProfile, HoistMatmadLoadsNegativeGuards)
+{
+   enum Case {
+      ExposesOwnCooldown,
+      LocalOnlyNoDeviceLoad,
+      CoherentDeviceLoad,
+      AddrAluWarOnMatmad,
+      DeviceLoadWritesAccum,
+      BarrierBlocksHoist,
+      StoreBlocksHoist,
+      TouchesR0l,
+   };
+
+   for (unsigned c = ExposesOwnCooldown; c <= TouchesR0l; ++c) {
+      SCOPED_TRACE(c);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+
+      auto reg16 = [](unsigned n, unsigned chans) {
+         agx_index r = agx_register(n, AGX_SIZE_16);
+         r.channels_m1 = chans - 1;
+         return r;
+      };
+      auto reg32 = [](unsigned n, unsigned chans) {
+         agx_index r = agx_register(n, AGX_SIZE_32);
+         r.channels_m1 = chans - 1;
+         return r;
+      };
+
+      agx_index base = reg32(32, 2);
+      agx_index idx = agx_register(36, AGX_SIZE_32);
+      agx_index laddr = agx_register(38, AGX_SIZE_16);
+      agx_index acc = reg32(56, 8); /* halves 56..71 */
+
+      agx_instr *m0 = agx_matmad16_agx3_to(
+         b, acc, reg16(40, 8), reg16(48, 8), agx_null(),
+         AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+
+      switch (c) {
+      case ExposesOwnCooldown:
+         /* Hoisting dev1 (halves 72..75) would expose m0 directly to loc1
+          * overwriting m0's own source bank (halves 40..43). */
+         agx_device_load_to(b, reg16(72, 4), base, idx, AGX_FORMAT_I16, 0xf, 0,
+                            false);
+         agx_local_load_to(b, reg16(40, 4), agx_immediate(32), laddr,
+                           AGX_FORMAT_I16, 0xf);
+         break;
+      case LocalOnlyNoDeviceLoad:
+         /* MUL_MAT-style local_load-only loop must be left untouched. */
+         agx_local_load_to(b, reg16(72, 4), agx_immediate(32), laddr,
+                           AGX_FORMAT_I16, 0xf);
+         break;
+      case CoherentDeviceLoad:
+         agx_device_load_to(b, reg16(72, 4), base, idx, AGX_FORMAT_I16, 0xf, 0,
+                            true);
+         break;
+      case AddrAluWarOnMatmad:
+         /* Address ALU overwrites halves 40..41 (part of m0->src[0]). */
+         agx_iadd_to(b, agx_register(40, AGX_SIZE_32), idx, agx_immediate(32),
+                     0);
+         agx_device_load_to(b, reg16(72, 4), base,
+                            agx_register(40, AGX_SIZE_32), AGX_FORMAT_I16, 0xf,
+                            0, false);
+         break;
+      case DeviceLoadWritesAccum:
+         /* Destination overlaps m0's accumulator halves 56..71. */
+         agx_device_load_to(b, reg16(60, 4), base, idx, AGX_FORMAT_I16, 0xf, 0,
+                            false);
+         break;
+      case BarrierBlocksHoist:
+         agx_scoped_barrier_agx3(b, 0x1);
+         agx_device_load_to(b, reg16(72, 4), base, idx, AGX_FORMAT_I16, 0xf, 0,
+                            false);
+         break;
+      case StoreBlocksHoist:
+         agx_device_store(b, idx, base, idx, AGX_FORMAT_I32, 0x1, 0, false);
+         agx_device_load_to(b, reg16(72, 4), base, idx, AGX_FORMAT_I16, 0xf, 0,
+                            false);
+         break;
+      case TouchesR0l:
+         agx_device_load_to(b, reg16(0, 4), base, idx, AGX_FORMAT_I16, 0xf, 0,
+                            false);
+         break;
+      }
+
+      EXPECT_FALSE(agx3_hoist_matmad_loads(b->shader));
+      agx_block *blk = agx_start_block(b->shader);
+      EXPECT_EQ(agx_first_instr(blk), m0);
+      ralloc_free(mem);
    }
 }

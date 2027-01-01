@@ -210,9 +210,10 @@ agx_can_fold_half_uniform(const agx_instr *I, agx_instr **defs)
  * source of the |x| or -x that would fold into `src`. vkQuake's ssao_evaluate
  * has roundeven of a negated half. */
 static bool
-agx3_lacks_float_modifier(enum agx_isa_encoding encoding, const agx_instr *I,
+agx3_lacks_float_modifier(const struct agx_device_key *dev, const agx_instr *I,
                           agx_index src, agx_index def)
 {
+   const enum agx_isa_encoding encoding = dev->encoding;
    const bool agx3b = encoding == AGX_ISA_ENCODING_AGX3B;
    const bool half = src.size == AGX_SIZE_16;
 
@@ -239,12 +240,16 @@ agx3_lacks_float_modifier(enum agx_isa_encoding encoding, const agx_instr *I,
        * modified word beside an immediate would pack, but stays separate too.
        */
       return agx3b && I->dest[0].size == AGX_SIZE_16;
-   case AGX_OPCODE_HMUL:
-      /* AGX3B saturated register HMUL encodes .abs (ep3) but not .neg. */
-      return agx3b && I->saturate && def.neg;
    case AGX_OPCODE_HADD:
-      /* AGX3B saturated register HADD encodes plain registers only. */
-      return agx3b && I->saturate;
+      /* Saturating AGX3B HADD takes plain registers only; AGX3C (M5 and G18G)
+       * encodes all .abs/.neg/.saturate combinations natively. */
+      return I->saturate && agx3b;
+   case AGX_OPCODE_HMUL:
+      /* Saturating AGX3B HMUL encodes .abs (f16mul.ep3) but not .neg; AGX3C
+       * (M5 and G18G) encodes both modifiers natively. */
+      return I->saturate && agx3b && def.neg;
+   case AGX_OPCODE_HFMA:
+      return false;
    default:
       return false;
    }
@@ -275,15 +280,14 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       if (ins->op == AGX_OPCODE_FCMPSEL && s >= 2)
          continue;
 
-      /* AGX3C/AGX3D compare and compare-select have no grounded abs/neg
-       * modifier on comparands; folding a preheader fabs/fneg into a loop
-       * FCMP/FCMPSEL/BREAK_IF_FCMP forces agx_lower_m5_alu_operands() to
-       * re-materialize it inside the loop on every iteration. Keep single-neg
-       * folding only when agx_lower_m5_alu_operands() can mirror it away
-       * without materializing a move. */
+      /* AGX3C/AGX3D BREAK_IF_FCMP has no general abs/neg modifier on
+       * comparands; folding a preheader fabs/fneg into a loop BREAK_IF_FCMP
+       * forces agx_lower_m5_alu_operands() to re-materialize it inside the
+       * loop on every iteration. Keep single-neg folding only when
+       * agx_lower_m5_alu_operands() can mirror it away without materializing a
+       * move. FCMP and FCMPSEL encode comparand abs/neg natively on AGX3C/D. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          (ins->op == AGX_OPCODE_FCMPSEL || ins->op == AGX_OPCODE_FCMP ||
-           ins->op == AGX_OPCODE_BREAK_IF_FCMP) &&
+          ins->op == AGX_OPCODE_BREAK_IF_FCMP &&
           s < 2 && (def->src[0].abs || def->src[0].neg || src.abs || src.neg)) {
          const bool has_abs = def->src[0].abs || src.abs;
          const agx_index other = ins->src[1 - s];
@@ -300,8 +304,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             lhs.size == src.size && rhs.size == other.size &&
             !lhs.memory && !rhs.memory && !lhs.abs && !rhs.abs &&
             lhs.neg && rhs.neg;
-         if (ins->op == AGX_OPCODE_FCMPSEL ||
-             !(mirrorable_imm || mirrorable_pair))
+         if (!(mirrorable_imm || mirrorable_pair))
             continue;
       }
 
@@ -316,48 +319,50 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       if (src.size == AGX_SIZE_16 && def->src[0].size == AGX_SIZE_32)
          continue;
 
-      /* G17P (AGX3B) and G18G (AGX3C/AGX3D) do not have generally grounded f32
-       * arithmetic over an f16 register with mixed operand kinds.  On both
-       * AGX3B and G18G, unmodified all-scalar-register F32 FFMA carries
-       * independent per-operand f16/f32 width bits via
-       * agx3_falu_fma_mod_runtime, unmodified all-scalar-register F32 FADD
-       * takes one f16 GPR alongside an f32 GPR (via agx3_alu_fadd_mixed_half /
-       * agx3_falu_add_mod_runtime), and unmodified all-scalar-register F32 FMUL
-       * reads f16 GPR operands natively (agx3_alu_fmul_mixed on AGX3B,
-       * agx3_falu_mul_mod_runtime on G18G). Allow folding unmodified scalar f16
-       * GPR widenings into those forms while keeping explicit widening for
-       * unsupported mixed-kind or modified shapes. */
+      /* G17P (AGX3B) does not have generally grounded f32 arithmetic over an
+       * f16 register with mixed operand kinds.  On AGX3B, unmodified
+       * all-scalar-register F32 FFMA carries independent per-operand f16/f32
+       * width bits via agx3_falu_fma_mod_runtime, unmodified all-scalar-register
+       * F32 FADD takes one f16 GPR alongside an f32 GPR (via
+       * agx3_alu_fadd_mixed_half), and unmodified all-scalar-register F32 FMUL
+       * reads f16 GPR operands natively (agx3_alu_fmul_mixed). Allow folding
+       * unmodified scalar f16 GPR widenings into those forms while keeping
+       * explicit widening for unsupported mixed-kind or modified shapes.
+       * AGX3C (including G18G/AGX3D) handles half GPRs across modified,
+       * saturated, single-minifloat, and uniform-mixed FADD/FMUL/FFMA forms
+       * and legalizes any remaining unsupported shape in
+       * agx_lower_agx3_fma_sources() / agx_materialize_agx3_alu_constants(). */
       if (ctx->key &&
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_g18g(&ctx->key->dev)) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           (ins->op == AGX_OPCODE_FADD || ins->op == AGX_OPCODE_FMUL ||
            ins->op == AGX_OPCODE_FFMA) &&
           src.size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16) {
          const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-         const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+         const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
          bool allow_half_uniform =
             !ctx->is_preamble &&
             def->src[0].type == AGX_INDEX_UNIFORM && !def->src[0].memory &&
             !def->src[0].abs && !def->src[0].neg && !src.abs && !src.neg &&
             agx_can_fold_half_uniform(ins, defs);
-         const bool plain_half_gpr =
+         const bool half_gpr_base =
             (is_agx3b || is_g18g) &&
-            !ins->saturate && ins->nr_dests == 1 && !ins->dest[0].memory &&
+            ins->nr_dests == 1 && !ins->dest[0].memory &&
             ins->dest[0].size == AGX_SIZE_32 &&
             agx_channels(ins->dest[0]) == 1 &&
             (def->src[0].type == AGX_INDEX_NORMAL ||
              def->src[0].type == AGX_INDEX_REGISTER) &&
-            !def->src[0].memory && agx_channels(def->src[0]) == 1 &&
+            !def->src[0].memory && agx_channels(def->src[0]) == 1;
+         const bool plain_half_gpr =
+            half_gpr_base && !ins->saturate &&
             !def->src[0].abs && !def->src[0].neg && !src.abs && !src.neg;
          bool allow_ffma_gpr =
-            plain_half_gpr && ins->op == AGX_OPCODE_FFMA &&
-            ins->nr_srcs == 3;
+            (plain_half_gpr || (!ctx->is_preamble && half_gpr_base)) &&
+            ins->op == AGX_OPCODE_FFMA && ins->nr_srcs == 3;
          if (allow_ffma_gpr) {
             agx_index eff[3];
-            bool all_regs = true;
-            bool all_regs_or_u32 = is_agx3b && !ctx->is_preamble;
+            bool all_regs = plain_half_gpr;
+            bool all_regs_or_u32 = !ctx->is_preamble;
             bool has_u32 = false;
-            unsigned other_half_regs = 0;
             agx_foreach_src(ins, k) {
                agx_index opnd = ins->src[k];
                if (k != s) {
@@ -368,36 +373,36 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
                      opnd = peeked;
                }
                eff[k] = opnd;
-               const bool is_reg =
+               const bool is_reg_plain =
                   (opnd.type == AGX_INDEX_NORMAL ||
                    opnd.type == AGX_INDEX_REGISTER) &&
                   !opnd.memory && agx_channels(opnd) == 1 && !opnd.abs &&
                   !opnd.neg;
+               const bool is_reg_u =
+                  (opnd.type == AGX_INDEX_NORMAL ||
+                   opnd.type == AGX_INDEX_REGISTER) &&
+                  !opnd.memory && agx_channels(opnd) == 1;
                const bool is_u32 =
                   opnd.type == AGX_INDEX_UNIFORM &&
                   opnd.size == AGX_SIZE_32 && !opnd.memory &&
                   !(opnd.value & 1) && opnd.value < 512 &&
-                  agx_channels(opnd) == 1 && !opnd.abs && !opnd.neg;
-               all_regs &= is_reg;
-               all_regs_or_u32 &= is_reg || is_u32;
+                  agx_channels(opnd) == 1;
+               all_regs &= is_reg_plain;
+               all_regs_or_u32 &= is_reg_u || is_u32;
                has_u32 |= is_u32;
-               if (k != s && is_reg && opnd.size == AGX_SIZE_16)
-                  other_half_regs++;
             }
             const bool two_imm =
-               is_agx3b && s < 2 &&
+               is_agx3b && plain_half_gpr && s < 2 &&
                eff[2].type == AGX_INDEX_IMMEDIATE && eff[2].value <= 255 &&
                !eff[2].abs && !eff[2].neg && !eff[2].memory &&
                eff[1 - s].type == AGX_INDEX_IMMEDIATE &&
                eff[1 - s].value <= 255 && !eff[1 - s].abs &&
                !eff[1 - s].neg && !eff[1 - s].memory;
-            allow_ffma_gpr =
-               all_regs ||
-               (all_regs_or_u32 && has_u32 && other_half_regs == 0) || two_imm;
+            allow_ffma_gpr = all_regs || (all_regs_or_u32 && has_u32) || two_imm;
          }
          bool allow_fmul_gpr =
-            plain_half_gpr && ins->op == AGX_OPCODE_FMUL &&
-            ins->nr_srcs == 2;
+            (plain_half_gpr || (!ctx->is_preamble && half_gpr_base)) &&
+            ins->op == AGX_OPCODE_FMUL && ins->nr_srcs == 2;
          if (allow_fmul_gpr) {
             agx_index other = ins->src[1 - s];
             agx_index peeked = agx_peek_fmov_src(other, defs);
@@ -405,33 +410,43 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
                 peeked.type == AGX_INDEX_UNIFORM ||
                 peeked.type == AGX_INDEX_IMMEDIATE)
                other = peeked;
-            /* Native agx3_alu_fmul_mixed / agx3_alu_fmul_abs_mixed on AGX3B
-             * accept a plain f16 GPR alongside an f32 GPR with optional .abs
-             * (never .neg). On G18G, agx3_falu_mul_mod_runtime encodes any
-             * scalar f16/f32 GPR combination with optional .abs/.neg. */
-            allow_fmul_gpr =
+            const bool other_u32 =
+               !ctx->is_preamble &&
+               other.type == AGX_INDEX_UNIFORM &&
+               other.size == AGX_SIZE_32 && !other.memory &&
+               !(other.value & 1) && other.value < 512 &&
+               agx_channels(other) == 1;
+            const bool other_reg =
+               plain_half_gpr &&
                (other.type == AGX_INDEX_NORMAL ||
                 other.type == AGX_INDEX_REGISTER) &&
                !other.memory && agx_channels(other) == 1 &&
                (is_g18g ? (other.size == AGX_SIZE_32 || other.size == AGX_SIZE_16)
                         : (other.size == AGX_SIZE_32 && !other.neg));
+            allow_fmul_gpr = other_reg || other_u32;
          }
          bool allow_fadd_gpr = false;
-         if (plain_half_gpr && ins->op == AGX_OPCODE_FADD &&
-             ins->nr_srcs == 2) {
+         if ((plain_half_gpr || (!ctx->is_preamble && half_gpr_base)) &&
+             ins->op == AGX_OPCODE_FADD && ins->nr_srcs == 2) {
             agx_index other = ins->src[1 - s];
             agx_index peeked = agx_peek_fmov_src(other, defs);
             if (peeked.abs || peeked.neg ||
                 peeked.type == AGX_INDEX_UNIFORM ||
                 peeked.type == AGX_INDEX_IMMEDIATE)
                other = peeked;
-            /* Native agx3_falu_add_mod_runtime accepts a plain f16 GPR
-             * alongside an f32 GPR with optional .abs/.neg. */
-            allow_fadd_gpr =
+            const bool other_u32 =
+               !ctx->is_preamble &&
+               other.type == AGX_INDEX_UNIFORM &&
+               other.size == AGX_SIZE_32 && !other.memory &&
+               !(other.value & 1) && other.value < 512 &&
+               agx_channels(other) == 1;
+            const bool other_reg =
+               plain_half_gpr &&
                (other.type == AGX_INDEX_NORMAL ||
                 other.type == AGX_INDEX_REGISTER) &&
                !other.memory && other.size == AGX_SIZE_32 &&
                agx_channels(other) == 1;
+            allow_fadd_gpr = other_reg || other_u32;
          }
          if (!allow_half_uniform && !allow_ffma_gpr &&
              !allow_fmul_gpr && !allow_fadd_gpr)
@@ -450,6 +465,16 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
          if (other.type == AGX_INDEX_NORMAL && other.size == AGX_SIZE_16)
             continue;
       }
+
+      /* AGX3 derivatives use a single width for the source and result, and
+       * AGX3 SINC takes a 32-bit float register source only (agx3_emit_funop).
+       * Keep the conversion before a word derivative or SINC of a half value.
+       */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          (ins->op == AGX_OPCODE_DFDX || ins->op == AGX_OPCODE_DFDY ||
+           ins->op == AGX_OPCODE_SINC_AGX3) &&
+          src.size != def->src[0].size)
+         continue;
 
       /* The reciprocal square root takes one width for source and result
        * (agx3_alu_hrsqrt and agx3_alu_f32rsqrt_mod). Folding an f16 widening
@@ -475,7 +500,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
           src.size == AGX_SIZE_32 &&
           def->src[0].size == AGX_SIZE_16 &&
           (ins->op != AGX_OPCODE_FLTNORM_AGX3 ||
-           agx_is_g18g(&ctx->key->dev) ||
+           agx_is_agx3d(&ctx->key->dev) ||
            (ins->format != AGX_FORMAT_U8NORM &&
             ins->format != AGX_FORMAT_S8NORM) ||
            (def->src[0].type != AGX_INDEX_NORMAL &&
@@ -485,7 +510,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       /* Keep |x| or -x as its own move in front of a form without that
        * modifier. The packer refuses the folded form, and the whole shader
        * with it. */
-      if (ctx->key && agx3_lacks_float_modifier(ctx->key->dev.encoding, ins,
+      if (ctx->key && agx3_lacks_float_modifier(&ctx->key->dev, ins,
                                                 src, def->src[0]))
          continue;
 
@@ -500,21 +525,6 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
           (folded.abs || folded.neg))
          continue;
 
-      /* AGX3B saturated half HMUL/HADD forms created by backward saturate
-       * folding only encode 16-bit GPRs (with optional .abs on HMUL.sat,
-       * plain GPRs on HADD.sat). Do not fold uniforms, immediates, or
-       * unsupported sign modifiers back into them during forward optimization. */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          ins->saturate &&
-          (ins->op == AGX_OPCODE_HMUL || ins->op == AGX_OPCODE_HADD)) {
-         if ((folded.type != AGX_INDEX_NORMAL &&
-              folded.type != AGX_INDEX_REGISTER) ||
-             folded.size != AGX_SIZE_16 || folded.memory ||
-             agx_channels(folded) != 1 || folded.neg ||
-             (ins->op == AGX_OPCODE_HADD && folded.abs))
-            continue;
-      }
-
       /* AGX3B (and non-G18G AGX3C) native half widening (agx3_alu_widen_half)
        * encodes abs(h16) or neg(h16), but refuses combined -abs(h16). */
       if (ctx->key &&
@@ -527,83 +537,114 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
          continue;
 
       /* On AGX3B, mixed-precision f32 FMUL/FADD/FFMA with a half-width source
-       * requires operands that fit its native mixed encodings (the packer
-       * refuses f32.neg / f16.abs / f16.neg on unsaturated mixed FMUL, and
-       * half-uniform forms still require a full-width GPR).  Keep the fmov
-       * separate whenever folding it onto another operand would break that
-       * contract, while still allowing encodable modified single-half FADD
-       * and saturated mixed FMUL. */
+       * requires operands that fit its native mixed encodings:
+       *  - uniform FALU (agx3_uniform_float_encode) carries independent
+       *    per-operand widths, abs/neg modifiers, and saturation whenever all
+       *    operands are scalar GPRs or aligned 32-bit uniforms (u0..u510) with
+       *    at least one GPR and at least one uniform;
+       *  - all-register forms refuse f32.neg / f16.abs / f16.neg on
+       *    unsaturated mixed FMUL, and half-uniform forms still require a
+       *    full-width GPR.
+       * Keep the fmov separate whenever folding it onto another operand would
+       * break that contract. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           ins->nr_dests == 1 && ins->dest[0].size == AGX_SIZE_32 &&
           !agx_is_fmov(ins) &&
           (ins->op == AGX_OPCODE_FMUL || ins->op == AGX_OPCODE_FADD ||
            ins->op == AGX_OPCODE_FFMA)) {
-         if (folded.size == AGX_SIZE_16 && (folded.abs || folded.neg) &&
-             !ins->saturate &&
-             (ins->op == AGX_OPCODE_FMUL || ins->op == AGX_OPCODE_FFMA))
-            continue;
-
-         unsigned other_half_gprs = 0;
-         unsigned other_half_uniforms = 0;
-         bool other_full_gpr = false;
+         bool uniform_falu_ok = !ctx->is_preamble;
+         bool uf_has_gpr = false;
+         bool uf_has_u32 = false;
          agx_foreach_src(ins, k) {
-            if (k == s)
-               continue;
-            const agx_index o = ins->src[k];
-            if ((o.type == AGX_INDEX_NORMAL || o.type == AGX_INDEX_REGISTER) &&
-                o.size == AGX_SIZE_16)
-               other_half_gprs++;
-            else if (o.type == AGX_INDEX_UNIFORM && o.size == AGX_SIZE_16)
-               other_half_uniforms++;
-            else if ((o.type == AGX_INDEX_NORMAL ||
-                      o.type == AGX_INDEX_REGISTER) &&
-                     o.size == AGX_SIZE_32 && !o.memory &&
-                     agx_channels(o) == 1)
-               other_full_gpr = true;
+            agx_index o = k == s ? folded : ins->src[k];
+            if (k != s) {
+               agx_index peeked = agx_peek_fmov_src(o, defs);
+               if (peeked.type == AGX_INDEX_UNIFORM &&
+                   peeked.size == AGX_SIZE_32 && !peeked.memory &&
+                   !(peeked.value & 1) && peeked.value < 512 &&
+                   agx_channels(peeked) == 1)
+                  o = peeked;
+            }
+            const bool is_reg =
+               (o.type == AGX_INDEX_NORMAL || o.type == AGX_INDEX_REGISTER) &&
+               !o.memory && agx_channels(o) == 1 &&
+               (o.size == AGX_SIZE_16 || o.size == AGX_SIZE_32);
+            const bool is_u32 =
+               o.type == AGX_INDEX_UNIFORM && o.size == AGX_SIZE_32 &&
+               !o.memory && !(o.value & 1) && o.value < 512 &&
+               agx_channels(o) == 1;
+            uf_has_gpr |= is_reg;
+            uf_has_u32 |= is_u32;
+            uniform_falu_ok &= is_reg || is_u32;
          }
-         if (other_half_uniforms > 0 &&
-             (folded.type == AGX_INDEX_UNIFORM ||
-              folded.type == AGX_INDEX_IMMEDIATE) &&
-             !other_full_gpr)
-            continue;
-         if (other_half_gprs > 0) {
-            if (ins->op == AGX_OPCODE_FMUL) {
-               /* Native agx3_alu_fmul_abs_mixed admits f32.abs without .neg
-                * for unsaturated mixed FMUL; saturated mixed FMUL uses
-                * agx3_falu_mul_mod_runtime (registers only). */
-               if ((!ins->saturate && folded.neg) ||
-                   folded.type == AGX_INDEX_UNIFORM ||
-                   folded.type == AGX_INDEX_IMMEDIATE)
+         uniform_falu_ok &= uf_has_gpr && uf_has_u32;
+
+         if (!uniform_falu_ok) {
+            if (folded.size == AGX_SIZE_16 && (folded.abs || folded.neg) &&
+                !ins->saturate &&
+                (ins->op == AGX_OPCODE_FMUL || ins->op == AGX_OPCODE_FFMA))
+               continue;
+
+            unsigned other_half_gprs = 0;
+            unsigned other_half_uniforms = 0;
+            bool other_full_gpr = false;
+            agx_foreach_src(ins, k) {
+               if (k == s)
                   continue;
-            } else if (ins->op == AGX_OPCODE_FADD) {
-               /* Modified single-half register FADD encodes via
-                * agx3_falu_add_mod_runtime; reject non-GPR operands. */
-               if (folded.type == AGX_INDEX_UNIFORM ||
-                   folded.type == AGX_INDEX_IMMEDIATE)
-                  continue;
-            } else {
-               if (ins->saturate) {
+               const agx_index o = ins->src[k];
+               if ((o.type == AGX_INDEX_NORMAL ||
+                    o.type == AGX_INDEX_REGISTER) &&
+                   o.size == AGX_SIZE_16)
+                  other_half_gprs++;
+               else if (o.type == AGX_INDEX_UNIFORM && o.size == AGX_SIZE_16)
+                  other_half_uniforms++;
+               else if ((o.type == AGX_INDEX_NORMAL ||
+                         o.type == AGX_INDEX_REGISTER) &&
+                        o.size == AGX_SIZE_32 && !o.memory &&
+                        agx_channels(o) == 1)
+                  other_full_gpr = true;
+            }
+            if (other_half_uniforms > 0 &&
+                (folded.type == AGX_INDEX_UNIFORM ||
+                 folded.type == AGX_INDEX_IMMEDIATE) &&
+                !other_full_gpr)
+               continue;
+            if (other_half_gprs > 0) {
+               if (ins->op == AGX_OPCODE_FMUL) {
+                  /* Native agx3_alu_fmul_abs_mixed admits f32.abs without .neg
+                   * for unsaturated mixed FMUL; saturated mixed FMUL uses
+                   * agx3_falu_mul_mod_runtime (registers only). */
+                  if ((!ins->saturate && folded.neg) ||
+                      folded.type == AGX_INDEX_UNIFORM ||
+                      folded.type == AGX_INDEX_IMMEDIATE)
+                     continue;
+               } else if (ins->op == AGX_OPCODE_FADD) {
+                  /* Modified single-half register FADD encodes via
+                   * agx3_falu_add_mod_runtime; reject non-GPR operands. */
                   if (folded.type == AGX_INDEX_UNIFORM ||
                       folded.type == AGX_INDEX_IMMEDIATE)
                      continue;
                } else {
-                  if (folded.abs || folded.neg)
-                     continue;
-                  if (folded.type == AGX_INDEX_UNIFORM &&
-                      (ctx->is_preamble || other_half_gprs > 1 ||
-                       folded.size != AGX_SIZE_32 || (folded.value & 1) ||
-                       folded.value >= 512))
-                     continue;
-                  if (folded.type == AGX_INDEX_IMMEDIATE && s == 2) {
-                     const bool mul_imm =
-                        (ins->src[0].type == AGX_INDEX_IMMEDIATE &&
-                         ins->src[0].value <= 255 && !ins->src[0].abs &&
-                         !ins->src[0].neg) !=
-                        (ins->src[1].type == AGX_INDEX_IMMEDIATE &&
-                         ins->src[1].value <= 255 && !ins->src[1].abs &&
-                         !ins->src[1].neg);
-                     if (!mul_imm || folded.value > 255)
+                  if (ins->saturate) {
+                     if (folded.type == AGX_INDEX_UNIFORM ||
+                         folded.type == AGX_INDEX_IMMEDIATE)
                         continue;
+                  } else {
+                     if (folded.abs || folded.neg)
+                        continue;
+                     if (folded.type == AGX_INDEX_UNIFORM)
+                        continue;
+                     if (folded.type == AGX_INDEX_IMMEDIATE && s == 2) {
+                        const bool mul_imm =
+                           (ins->src[0].type == AGX_INDEX_IMMEDIATE &&
+                            ins->src[0].value <= 255 && !ins->src[0].abs &&
+                            !ins->src[0].neg) !=
+                           (ins->src[1].type == AGX_INDEX_IMMEDIATE &&
+                            ins->src[1].value <= 255 && !ins->src[1].abs &&
+                            !ins->src[1].neg);
+                        if (!mul_imm || folded.value > 255)
+                           continue;
+                     }
                   }
                }
             }
@@ -653,70 +694,571 @@ image_write_source_can_be_immediate(agx_instr *I, unsigned s)
  * bits of their 16-bit source register. When an unpacked byte lane masks with
  * 0xff before converting to float, drop the mask and convert directly from the
  * raw packed half register. */
-/* Fold nested immediate bit-ANDs: (x & m1) & m2 -> x & (m1 & m2), or alias
- * the inner AND directly when m1 is already a subset of m2 (e.g. a 32-bit
- * shift-count mask & 31 following an explicit & 15). */
-static void
-agx_optimizer_bitop_and(agx_context *ctx, agx_instr **defs, agx_instr *I)
+/* The constant operand of a bitwise operation, as an immediate or through
+ * the mov_imm that materialized it. */
+static bool
+agx_bitop_constant(agx_instr **defs, unsigned nr_defs, agx_index src,
+                   uint64_t *value)
 {
-   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       I->op != AGX_OPCODE_BITOP || I->truth_table != UTIL_LUT2(a & b) ||
-       I->saturate || I->nr_dests != 1 || I->nr_srcs != 2 ||
-       I->dest[0].size != AGX_SIZE_32 || I->dest[0].memory ||
-       agx_channels(I->dest[0]) != 1)
-      return;
-
-   unsigned imm_idx;
-   if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
-       I->src[1].type == AGX_INDEX_NORMAL)
-      imm_idx = 0;
-   else if (I->src[1].type == AGX_INDEX_IMMEDIATE &&
-            I->src[0].type == AGX_INDEX_NORMAL)
-      imm_idx = 1;
-   else
-      return;
-
-   const agx_index m2 = I->src[imm_idx];
-   const agx_index v = I->src[1 - imm_idx];
-   if (m2.abs || m2.neg || v.abs || v.neg || v.memory ||
-       v.size != I->dest[0].size || agx_channels(v) != 1)
-      return;
-
-   agx_instr *def = defs[v.value];
-   if (!def || def->op != AGX_OPCODE_BITOP ||
-       def->truth_table != UTIL_LUT2(a & b) || def->saturate ||
-       def->nr_dests != 1 || def->nr_srcs != 2 ||
-       def->dest[0].size != v.size)
-      return;
-
-   unsigned inner_imm_idx;
-   if (def->src[0].type == AGX_INDEX_IMMEDIATE &&
-       (def->src[1].type == AGX_INDEX_NORMAL ||
-        def->src[1].type == AGX_INDEX_REGISTER))
-      inner_imm_idx = 0;
-   else if (def->src[1].type == AGX_INDEX_IMMEDIATE &&
-            (def->src[0].type == AGX_INDEX_NORMAL ||
-             def->src[0].type == AGX_INDEX_REGISTER))
-      inner_imm_idx = 1;
-   else
-      return;
-
-   const agx_index m1 = def->src[inner_imm_idx];
-   const agx_index inner = def->src[1 - inner_imm_idx];
-   if (m1.abs || m1.neg || inner.abs || inner.neg || inner.memory ||
-       inner.size != v.size || agx_channels(inner) != 1)
-      return;
-
-   const uint32_t combined = m1.value & m2.value;
-   if (combined == m1.value) {
-      I->op = AGX_OPCODE_MOV;
-      I->nr_srcs = 1;
-      I->src[0] = v;
-      I->truth_table = 0;
-   } else {
-      I->src[1 - imm_idx] = inner;
-      I->src[imm_idx] = agx_immediate(combined);
+   if (src.abs || src.neg || src.memory)
+      return false;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      *value = src.value;
+      return true;
    }
+   if (src.type != AGX_INDEX_NORMAL || src.value >= nr_defs)
+      return false;
+   const agx_instr *def = defs[src.value];
+   if (!def || def->op != AGX_OPCODE_MOV_IMM || def->nr_dests != 1)
+      return false;
+   const unsigned bits =
+      agx_size_align_16(MIN2(def->dest[0].size, src.size)) * 16;
+   *value = bits >= 64 ? def->imm : (def->imm & BITFIELD64_MASK(bits));
+   return true;
+}
+
+static bool
+agx_bitop_plain_reg(agx_index idx, enum agx_size size)
+{
+   return (idx.type == AGX_INDEX_NORMAL || idx.type == AGX_INDEX_REGISTER) &&
+          !idx.abs && !idx.neg && !idx.memory && idx.size == size &&
+          agx_channels(idx) == 1;
+}
+
+static uint64_t
+agx_known_nonzero_mask(agx_instr **defs, unsigned nr_defs, agx_index v,
+                       unsigned bits)
+{
+   const uint64_t full = BITFIELD64_MASK(bits);
+   if (v.type != AGX_INDEX_NORMAL || v.abs || v.neg || v.memory ||
+       agx_channels(v) != 1 || v.value >= nr_defs)
+      return full;
+
+   const agx_instr *def = defs[v.value];
+   if (!def || def->nr_dests != 1 || def->saturate)
+      return full;
+
+   if (def->op == AGX_OPCODE_BFEIL && def->nr_srcs == 3 &&
+       def->dest[0].size == v.size && agx_is_equiv(def->src[0], agx_zero())) {
+      if (def->imm > 0 && def->imm < bits)
+         return BITFIELD64_MASK(def->imm);
+      if (def->imm == 0 && def->src[2].type == AGX_INDEX_IMMEDIATE &&
+          !def->src[2].abs && !def->src[2].neg && !def->src[2].memory) {
+         const unsigned src_bits = agx_size_align_16(def->src[1].size) * 16;
+         if (src_bits <= bits && def->src[2].value < src_bits)
+            return BITFIELD64_MASK(src_bits - def->src[2].value);
+      }
+      return full;
+   }
+
+   if (def->op == AGX_OPCODE_BITOP && def->nr_srcs == 2 &&
+       def->truth_table == UTIL_LUT2(a & b) && def->dest[0].size == v.size) {
+      uint64_t m = 0;
+      for (unsigned s = 0; s < 2; ++s) {
+         if (agx_bitop_constant(defs, nr_defs, def->src[s], &m))
+            return m & full;
+      }
+      return full;
+   }
+
+   if (def->op == AGX_OPCODE_MOV && def->nr_srcs == 1 &&
+       def->dest[0].size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16 &&
+       v.size == AGX_SIZE_32 && !def->src[0].abs && !def->src[0].neg &&
+       !def->src[0].memory) {
+      return 0xffffull & agx_known_nonzero_mask(defs, nr_defs, def->src[0], 16);
+   }
+
+   return full;
+}
+
+/* Fold constant-operand and nested constant bitwise ops (AND/OR/XOR) across
+ * all encodings (AGX2, AGX3B, AGX3C, AGX3D) for 16-bit and 32-bit widths:
+ *   - Identities: x & 0 -> 0, x & ~0 -> x, x | 0 -> x, x | ~0 -> ~0, x ^ 0 -> x
+ *   - Nested AND: (x & m1) & m2 -> 0 / (x & m1) / (x & (m1 & m2))
+ *   - Nested OR:  (x | m1) | m2 -> ~0 / (x | m1) / (x | (m1 | m2))
+ *   - Nested XOR: (x ^ m1) ^ m2 -> x / (x ^ (m1 ^ m2))
+ * Returns the replacement instruction (MOV / MOV_IMM) if I was replaced and
+ * removed, or NULL if I was updated in place or left unchanged. */
+static agx_instr *
+agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, unsigned nr_defs,
+                          agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_BITOP || I->saturate || I->nr_dests != 1 ||
+       I->nr_srcs != 2 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1)
+      return NULL;
+
+   const unsigned tt = I->truth_table;
+   if (tt != UTIL_LUT2(a & b) && tt != UTIL_LUT2(a | b) &&
+       tt != UTIL_LUT2(a ^ b))
+      return NULL;
+
+   const enum agx_size size = I->dest[0].size;
+   if (size != AGX_SIZE_16 && size != AGX_SIZE_32)
+      return NULL;
+
+   const uint64_t width_mask = size == AGX_SIZE_16 ? 0xffffull : 0xffffffffull;
+
+   unsigned const_idx = 2;
+   uint64_t m2_raw = 0;
+   for (unsigned s = 0; s < 2; ++s) {
+      if (agx_bitop_constant(defs, nr_defs, I->src[s], &m2_raw)) {
+         const_idx = s;
+         break;
+      }
+   }
+   if (const_idx == 2)
+      return NULL;
+
+   const agx_index v = I->src[1 - const_idx];
+   if (v.abs || v.neg || v.memory || agx_channels(v) != 1)
+      return NULL;
+
+   const uint64_t m2 = m2_raw & width_mask;
+
+   /* Constant-constant fold. */
+   uint64_t v_const = 0;
+   if (agx_bitop_constant(defs, nr_defs, v, &v_const)) {
+      const uint64_t lhs = v_const & width_mask;
+      const uint64_t res =
+         tt == UTIL_LUT2(a & b)   ? (lhs & m2)
+         : tt == UTIL_LUT2(a | b) ? (lhs | m2)
+                                  : (lhs ^ m2);
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], res);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   /* Single-instruction constant identities. */
+   if (tt == UTIL_LUT2(a & b) && m2 == 0) {
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], 0);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   if (tt == UTIL_LUT2(a | b) && m2 == width_mask) {
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], width_mask);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   if (((tt == UTIL_LUT2(a & b) && m2 == width_mask) ||
+        ((tt == UTIL_LUT2(a | b) || tt == UTIL_LUT2(a ^ b)) && m2 == 0)) &&
+       agx_bitop_plain_reg(v, size)) {
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   if (tt == UTIL_LUT2(a & b) && agx_bitop_plain_reg(v, size)) {
+      const unsigned bits = agx_size_align_16(size) * 16;
+      const uint64_t known = agx_known_nonzero_mask(defs, nr_defs, v, bits);
+      if ((known & m2) == known) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+         agx_remove_instruction(I);
+         return mov;
+      }
+   }
+
+   /* Nested constant bitwise op: (inner op m1) op m2. */
+   const bool can_complement_imm =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
+   if (v.type == AGX_INDEX_NORMAL && v.size == size && v.value < nr_defs) {
+      const agx_instr *def = defs[v.value];
+      if (def && def->op == AGX_OPCODE_BITOP && def->truth_table == tt &&
+          !def->saturate && def->nr_dests == 1 && def->nr_srcs == 2 &&
+          def->dest[0].size == size) {
+         unsigned inner_const_idx = 2;
+         uint64_t m1_raw = 0;
+         for (unsigned s = 0; s < 2; ++s) {
+            if (agx_bitop_constant(defs, nr_defs, def->src[s], &m1_raw)) {
+               inner_const_idx = s;
+               break;
+            }
+         }
+         if (inner_const_idx != 2) {
+            const agx_index inner = def->src[1 - inner_const_idx];
+            const uint64_t m1 = m1_raw & width_mask;
+
+            if (tt == UTIL_LUT2(a & b)) {
+               const uint64_t combined = m1 & m2;
+               if (combined == 0) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], 0);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (combined == m1) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (agx_bitop_plain_reg(inner, size)) {
+                  if (combined <= 0xff) {
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined);
+                     return NULL;
+                  }
+                  if (can_complement_imm && inner.type == AGX_INDEX_NORMAL &&
+                      (combined ^ width_mask) <= 0xff) {
+                     I->truth_table = UTIL_LUT2(a & ~b);
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined ^ width_mask);
+                     return NULL;
+                  }
+                  if (combined == m2) {
+                     I->src[1 - const_idx] = inner;
+                  }
+               }
+            } else if (tt == UTIL_LUT2(a | b)) {
+               const uint64_t combined = (m1 | m2) & width_mask;
+               if (combined == width_mask) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], width_mask);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (combined == m1) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (agx_bitop_plain_reg(inner, size)) {
+                  if (combined <= 0xff) {
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined);
+                     return NULL;
+                  }
+                  if (can_complement_imm && inner.type == AGX_INDEX_NORMAL &&
+                      (combined ^ width_mask) <= 0xff) {
+                     I->truth_table = UTIL_LUT2(a | ~b);
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined ^ width_mask);
+                     return NULL;
+                  }
+                  if (combined == m2) {
+                     I->src[1 - const_idx] = inner;
+                  }
+               }
+            } else {
+               /* tt == UTIL_LUT2(a ^ b) */
+               const uint64_t combined = (m1 ^ m2) & width_mask;
+               if (combined == 0) {
+                  if (agx_bitop_plain_reg(inner, size)) {
+                     agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                     agx_instr *mov = agx_mov_to(&b, I->dest[0], inner);
+                     agx_remove_instruction(I);
+                     return mov;
+                  }
+                  return NULL;
+               }
+               if (agx_bitop_plain_reg(inner, size)) {
+                  if (combined <= 0xff) {
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined);
+                     return NULL;
+                  }
+                  if (can_complement_imm && inner.type == AGX_INDEX_NORMAL &&
+                      (combined ^ width_mask) <= 0xff) {
+                     I->truth_table = UTIL_LUT2(~(a ^ b));
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined ^ width_mask);
+                     return NULL;
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /* On AGX3, `x & ~u8`, `x | ~u8`, and `x ^ ~u8` (for 1 <= u8 <= 255) pack
+    * directly into native bit_andc / bit_orc / bit_xnor with an 8-bit
+    * immediate, eliminating the materialized ~u8 MOV_IMM and its register. */
+   if (can_complement_imm && I->src[const_idx].type == AGX_INDEX_NORMAL &&
+       v.type == AGX_INDEX_NORMAL && agx_bitop_plain_reg(v, size) &&
+       (m2 ^ width_mask) <= 0xff) {
+      I->truth_table = tt == UTIL_LUT2(a & b)   ? UTIL_LUT2(a & ~b)
+                       : tt == UTIL_LUT2(a | b) ? UTIL_LUT2(a | ~b)
+                                                : UTIL_LUT2(~(a ^ b));
+      I->src[0] = v;
+      I->src[1] = agx_immediate(m2 ^ width_mask);
+   }
+   return NULL;
+}
+
+static bool
+agx_match_zext16(agx_instr **defs, unsigned nr_defs, agx_index idx,
+                 agx_index *out_h16)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.abs ||
+       idx.neg || idx.memory || agx_channels(idx) != 1 || idx.value >= nr_defs)
+      return false;
+
+   const agx_instr *def = defs[idx.value];
+   if (!def || def->op != AGX_OPCODE_MOV || def->saturate ||
+       def->nr_dests != 1 || def->nr_srcs != 1 ||
+       def->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   const agx_index s = def->src[0];
+   if (s.type != AGX_INDEX_NORMAL || s.size != AGX_SIZE_16 || s.abs || s.neg ||
+       s.memory || agx_channels(s) != 1)
+      return false;
+
+   *out_h16 = s;
+   return true;
+}
+
+static bool
+agx_match_shl_zext16(agx_instr **defs, unsigned nr_defs, agx_index idx,
+                     unsigned shift_want, agx_index *out_h16)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.abs ||
+       idx.neg || idx.memory || agx_channels(idx) != 1 || idx.value >= nr_defs)
+      return false;
+
+   const agx_instr *def = defs[idx.value];
+   if (!def || def->op != AGX_OPCODE_BFI || def->saturate ||
+       def->nr_dests != 1 || def->nr_srcs != 3 || def->bfi_mask != 0 ||
+       def->dest[0].size != AGX_SIZE_32 ||
+       !agx_is_equiv(def->src[0], agx_zero()) ||
+       def->src[2].type != AGX_INDEX_IMMEDIATE ||
+       def->src[2].abs || def->src[2].neg || def->src[2].memory ||
+       def->src[2].value != shift_want)
+      return false;
+
+   return agx_match_zext16(defs, nr_defs, def->src[1], out_h16);
+}
+
+static bool
+agx_match_imm_shift16(agx_instr **defs, unsigned nr_defs, agx_index idx,
+                      unsigned *out_sh)
+{
+   if (idx.abs || idx.neg || idx.memory || agx_channels(idx) != 1)
+      return false;
+   uint64_t v = 0;
+   if (idx.type == AGX_INDEX_IMMEDIATE) {
+      v = idx.value;
+   } else if (idx.type == AGX_INDEX_NORMAL && idx.value < nr_defs &&
+              defs[idx.value] && defs[idx.value]->op == AGX_OPCODE_MOV_IMM) {
+      v = defs[idx.value]->imm;
+   } else {
+      return false;
+   }
+   if (v >= 16)
+      return false;
+   *out_sh = (unsigned)v;
+   return true;
+}
+
+static bool
+agx_match_narrow_split_zext16(agx_instr **defs, unsigned nr_defs,
+                              const uint8_t *uses, unsigned nr_uses,
+                              const agx_instr *I, unsigned *out_zext,
+                              agx_index *out_x16, unsigned *out_imm)
+{
+   if (!uses || I->op != AGX_OPCODE_SPLIT || I->nr_dests != 2 ||
+       I->nr_srcs != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].size != AGX_SIZE_16 || I->dest[0].memory ||
+       agx_channels(I->dest[0]) != 1 ||
+       I->src[0].type != AGX_INDEX_NORMAL || I->src[0].size != AGX_SIZE_32 ||
+       I->src[0].memory || agx_channels(I->src[0]) != 1 ||
+       I->src[0].value >= nr_uses || I->src[0].value >= nr_defs ||
+       uses[I->src[0].value] != 1)
+      return false;
+
+   const bool hi_dead =
+      agx_is_null(I->dest[1]) ||
+      (I->dest[1].type == AGX_INDEX_NORMAL && I->dest[1].value < nr_uses &&
+       uses[I->dest[1].value] == 0);
+   if (!hi_dead)
+      return false;
+
+   const agx_instr *op = defs[I->src[0].value];
+   if (!op || op == I || op->saturate || op->nr_dests != 1 ||
+       op->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   if (op->op == AGX_OPCODE_BITOP && op->nr_srcs == 2 &&
+       (op->truth_table == UTIL_LUT2(a & b) ||
+        op->truth_table == UTIL_LUT2(a | b) ||
+        op->truth_table == UTIL_LUT2(a ^ b))) {
+      for (unsigned s = 0; s < 2; ++s) {
+         uint64_t c = 0;
+         if (agx_bitop_constant(defs, nr_defs, op->src[s], &c) &&
+             (c & 0xffffull) <= 0xffull &&
+             agx_match_zext16(defs, nr_defs, op->src[1 - s], out_x16)) {
+            *out_zext = op->src[1 - s].value;
+            *out_imm = (unsigned)(c & 0xffull);
+            return true;
+         }
+      }
+   } else if (op->op == AGX_OPCODE_BFEIL && op->nr_srcs == 3 && op->imm == 0 &&
+              agx_is_equiv(op->src[0], agx_zero()) &&
+              agx_match_imm_shift16(defs, nr_defs, op->src[2], out_imm) &&
+              agx_match_zext16(defs, nr_defs, op->src[1], out_x16)) {
+      *out_zext = op->src[1].value;
+      return true;
+   } else if (op->op == AGX_OPCODE_BFI && op->nr_srcs == 3 &&
+              op->bfi_mask == 0 && agx_is_equiv(op->src[0], agx_zero()) &&
+              agx_match_imm_shift16(defs, nr_defs, op->src[2], out_imm) &&
+              agx_match_zext16(defs, nr_defs, op->src[1], out_x16)) {
+      *out_zext = op->src[1].value;
+      return true;
+   }
+
+   return false;
+}
+
+/* Narrow low-16-only splits of 32-bit bitwise/shift operations fed by a
+ * zero-extended 16-bit SSA value when every use of that zero-extension is
+ * narrowable (eliminating both the widening move and the split without
+ * keeping both widths live simultaneously, e.g. mxfp4 nibble unpacks). */
+static agx_instr *
+agx_optimizer_narrow_split_zext16(agx_context *ctx, agx_instr **defs,
+                                  unsigned nr_defs, const uint8_t *uses,
+                                  const uint8_t *zext_narrow_uses,
+                                  unsigned nr_uses, agx_instr *I)
+{
+   unsigned zext_val = 0, imm = 0;
+   agx_index x16;
+   if (!zext_narrow_uses ||
+       !agx_match_narrow_split_zext16(defs, nr_defs, uses, nr_uses, I,
+                                      &zext_val, &x16, &imm))
+      return NULL;
+
+   if (zext_val >= nr_uses || uses[zext_val] == UINT8_MAX ||
+       zext_narrow_uses[zext_val] != uses[zext_val])
+      return NULL;
+
+   agx_instr *op = defs[I->src[0].value];
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *repl = NULL;
+
+   if (op->op == AGX_OPCODE_BITOP) {
+      repl = agx_bitop_to(&b, I->dest[0], x16, agx_immediate(imm),
+                          op->truth_table);
+   } else if (op->op == AGX_OPCODE_BFEIL) {
+      unsigned sh = imm;
+      agx_index src16 = x16;
+      if (sh > 0 && x16.value < nr_defs) {
+         const agx_instr *xdef = defs[x16.value];
+         if (xdef && xdef->op == AGX_OPCODE_BFEIL && !xdef->saturate &&
+             xdef->nr_dests == 1 && xdef->nr_srcs == 3 && xdef->imm == 0 &&
+             xdef->dest[0].size == AGX_SIZE_16 &&
+             agx_is_equiv(xdef->src[0], agx_zero()) &&
+             xdef->src[1].type == AGX_INDEX_NORMAL &&
+             xdef->src[1].size == AGX_SIZE_16 && !xdef->src[1].abs &&
+             !xdef->src[1].neg && !xdef->src[1].memory &&
+             agx_channels(xdef->src[1]) == 1 &&
+             xdef->src[2].type == AGX_INDEX_IMMEDIATE &&
+             !xdef->src[2].abs && !xdef->src[2].neg && !xdef->src[2].memory &&
+             xdef->src[2].value < 16 - sh) {
+            src16 = xdef->src[1];
+            sh += xdef->src[2].value;
+         }
+      }
+      repl = sh == 0
+                ? agx_mov_to(&b, I->dest[0], src16)
+                : agx_bfeil_to(&b, I->dest[0], agx_zero(), src16,
+                               agx_immediate(sh), 0);
+   } else if (op->op == AGX_OPCODE_BFI) {
+      repl = imm == 0
+                ? agx_mov_to(&b, I->dest[0], x16)
+                : agx_bfi_to(&b, I->dest[0], agx_zero(), x16,
+                             agx_immediate(imm), 0);
+   }
+
+   if (!repl)
+      return NULL;
+
+   if (I->dest[1].type == AGX_INDEX_NORMAL && I->dest[1].value < nr_defs)
+      defs[I->dest[1].value] = NULL;
+   agx_remove_instruction(I);
+   if (repl->op == AGX_OPCODE_BITOP) {
+      agx_instr *folded = agx_optimizer_bitop_const(ctx, defs, nr_defs, repl);
+      if (folded)
+         repl = folded;
+   }
+   return repl;
+}
+
+/* Fold byte-reassembly and two-half-pack 32-bit OR idioms on G18G:
+ *   or(bfi(#0, zext32(x16 >> 8), #8), zext32(x16 & 255)) -> mov zext32(x16)
+ *   or(bfi(#0, zext32(hi16), #16), zext32(lo16))         -> collect(lo16, hi16)
+ */
+static agx_instr *
+agx_optimizer_fold_byte_reassembly_or(agx_context *ctx, agx_instr **defs,
+                                      unsigned nr_defs, agx_instr *I)
+{
+   if (!ctx->key || !agx_is_agx3d(&ctx->key->dev) ||
+       I->op != AGX_OPCODE_BITOP || I->truth_table != UTIL_LUT2(a | b) ||
+       I->saturate || I->nr_dests != 1 || I->nr_srcs != 2 ||
+       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1)
+      return NULL;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      agx_index hi, lo;
+      if (agx_match_shl_zext16(defs, nr_defs, I->src[s], 8, &hi) &&
+          agx_match_zext16(defs, nr_defs, I->src[1 - s], &lo) &&
+          hi.value < nr_defs && lo.value < nr_defs) {
+         const agx_instr *hi_def = defs[hi.value];
+         const agx_instr *lo_def = defs[lo.value];
+         if (hi_def && hi_def->op == AGX_OPCODE_BFEIL && !hi_def->saturate &&
+             hi_def->nr_dests == 1 && hi_def->nr_srcs == 3 &&
+             hi_def->imm == 0 && hi_def->dest[0].size == AGX_SIZE_16 &&
+             agx_is_equiv(hi_def->src[0], agx_zero()) &&
+             hi_def->src[1].type == AGX_INDEX_NORMAL &&
+             hi_def->src[1].size == AGX_SIZE_16 && !hi_def->src[1].abs &&
+             !hi_def->src[1].neg && !hi_def->src[1].memory &&
+             agx_channels(hi_def->src[1]) == 1 &&
+             hi_def->src[2].type == AGX_INDEX_IMMEDIATE &&
+             !hi_def->src[2].abs && !hi_def->src[2].neg &&
+             !hi_def->src[2].memory && hi_def->src[2].value == 8 &&
+             lo_def && lo_def->op == AGX_OPCODE_BITOP && !lo_def->saturate &&
+             lo_def->nr_dests == 1 && lo_def->nr_srcs == 2 &&
+             lo_def->truth_table == UTIL_LUT2(a & b) &&
+             lo_def->dest[0].size == AGX_SIZE_16) {
+            const agx_index orig = hi_def->src[1];
+            bool lo_ok = false;
+            for (unsigned ls = 0; ls < 2; ++ls) {
+               uint64_t mask = 0;
+               if (agx_bitop_constant(defs, nr_defs, lo_def->src[ls], &mask) &&
+                   (mask & 0xffffull) == 0xffull &&
+                   agx_is_equiv(lo_def->src[1 - ls], orig)) {
+                  lo_ok = true;
+                  break;
+               }
+            }
+            if (lo_ok) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+               agx_instr *mov = agx_mov_to(&b, I->dest[0], orig);
+               agx_remove_instruction(I);
+               return mov;
+            }
+         }
+      }
+
+      if (agx_match_shl_zext16(defs, nr_defs, I->src[s], 16, &hi) &&
+          agx_match_zext16(defs, nr_defs, I->src[1 - s], &lo)) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *col = agx_collect_to(&b, I->dest[0], 2);
+         col->src[0] = lo;
+         col->src[1] = hi;
+         agx_remove_instruction(I);
+         return col;
+      }
+   }
+
+   return NULL;
 }
 
 static void
@@ -782,14 +1324,47 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
    }
 }
 
+static bool
+agx3b_fsel_cmp_will_inline(const agx_instr *I, unsigned c, agx_instr **defs)
+{
+   const agx_index cmp = I->src[c];
+   if (cmp.type != AGX_INDEX_NORMAL)
+      return cmp.type == AGX_INDEX_IMMEDIATE;
+   const agx_instr *cdef = defs[cmp.value];
+   if (!cdef || cdef->op != AGX_OPCODE_MOV_IMM)
+      return true;
+   if (cmp.size != AGX_SIZE_32 || cmp.memory || cmp.abs || cmp.neg ||
+       agx_channels(cmp) != 1 || cdef->dest[0].size != AGX_SIZE_32)
+      return false;
+   if (cdef->imm == 0)
+      return true;
+   const agx_index partner = I->src[c ^ 1];
+   if (partner.type != AGX_INDEX_NORMAL || partner.size != AGX_SIZE_32 ||
+       partner.memory || partner.abs || partner.neg ||
+       agx_channels(partner) != 1)
+      return false;
+   const float k = uif((uint32_t)cdef->imm);
+   return isnormal(k) && agx_minifloat_exact(k);
+}
+
 static void
 agx_optimizer_minifloat_select(agx_context *ctx, agx_instr **defs,
                                agx_instr *I)
 {
-   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 ||
        I->fcmpsel_minifloat_select || I->saturate ||
        I->dest[0].size != AGX_SIZE_32)
+      return;
+
+   /* On AGX3B, uniform comparands only witness register or zero alternatives;
+    * folding a non-zero minifloat select arm ahead of constant promotion when
+    * either comparand is already uniform or a non-inlineable MOV_IMM would
+    * block promoting that comparand to a uniform and force a GPR mov_imm.
+    * Defer such selects to agx_opt_agx3_fsel_immediates() after promotion. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       (!agx3b_fsel_cmp_will_inline(I, 0, defs) ||
+        !agx3b_fsel_cmp_will_inline(I, 1, defs)))
       return;
 
    for (unsigned s = 2; s < 4; ++s) {
@@ -805,6 +1380,7 @@ agx_optimizer_minifloat_select(agx_context *ctx, agx_instr **defs,
          continue;
 
       if (other.type == AGX_INDEX_IMMEDIATE ||
+          (other.type != AGX_INDEX_IMMEDIATE && other.size != AGX_SIZE_32) ||
           (other.type == AGX_INDEX_NORMAL && defs[other.value] &&
            defs[other.value]->op == AGX_OPCODE_MOV_IMM))
          return;
@@ -820,23 +1396,142 @@ agx_optimizer_minifloat_select(agx_context *ctx, agx_instr **defs,
  * min/max selects interpret the same constant in both pairs as a float.
  */
 static bool
-agx3_can_fold_fsel_threshold(const agx_instr *I)
+agx3_can_fold_fsel_threshold(const agx_context *ctx, const agx_instr *I)
 {
-   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 ||
-       I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
-       agx_channels(I->dest[0]) != 1 || I->saturate)
+   if (I->nr_dests != 1 || agx_channels(I->dest[0]) != 1 || I->saturate)
       return false;
 
-   agx_foreach_src(I, s) {
+   const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   if (I->op == AGX_OPCODE_FCMP) {
+      if (I->nr_srcs != 2 ||
+          (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32))
+         return false;
+
+      for (unsigned s = 0; s < 2; ++s) {
+         const agx_index x = I->src[s];
+         if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+             x.memory || x.abs || x.neg || agx_channels(x) != 1)
+            return false;
+      }
+
+      if (I->src[0].value == I->src[1].value)
+         return false;
+
+      return I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+             I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
+             I->fcond == AGX_FCOND_GE || I->fcond == AGX_FCOND_LTN ||
+             I->fcond == AGX_FCOND_GTN;
+   }
+
+   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
+      return false;
+
+   const bool dest_16 = I->dest[0].size == AGX_SIZE_16;
+   if (dest_16 && I->fcmpsel_minifloat_select)
+      return false;
+   if (!dest_16 && I->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
       const agx_index x = I->src[s];
       if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
           x.memory || x.abs || x.neg || agx_channels(x) != 1)
          return false;
    }
 
+   if (I->src[0].value == I->src[1].value)
+      return false;
+
+   /* Both AGX3B fsel (ep22/ep26/ep27) and AGX3C/AGX3D fseli32/fself32/fseli16
+    * encode an 8-bit minifloat comparand against a 32-bit register alongside
+    * register, 8-bit immediate, or uniform selected operands (AGX3B also
+    * encodes 16-bit uniform select operands on 16-bit destinations). */
+   for (unsigned s = 2; s < 4; ++s) {
+      const agx_index x = I->src[s];
+      if (x.memory || x.abs || x.neg || agx_channels(x) != 1)
+         return false;
+      if (x.type == AGX_INDEX_IMMEDIATE) {
+         if (x.value > UINT8_MAX)
+            return false;
+      } else if (x.type == AGX_INDEX_NORMAL) {
+         if (x.size != I->dest[0].size)
+            return false;
+      } else if (x.type == AGX_INDEX_UNIFORM) {
+         if (agx3b) {
+            if (x.size != I->dest[0].size || x.value >= 512 ||
+                (!dest_16 && (x.value & 1)))
+               return false;
+         } else {
+            if (dest_16 || x.size != AGX_SIZE_32 || (x.value & 1) ||
+                x.value >= 512)
+               return false;
+         }
+      } else {
+         return false;
+      }
+   }
+
+   if (I->fcmpsel_minifloat_select &&
+       I->src[2].type == AGX_INDEX_IMMEDIATE &&
+       I->src[3].type == AGX_INDEX_IMMEDIATE)
+      return false;
+
    return I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
           I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
-          I->fcond == AGX_FCOND_GE || agx_fcmpsel_is_tied_minmax(I);
+          I->fcond == AGX_FCOND_GE || I->fcond == AGX_FCOND_LTN ||
+          I->fcond == AGX_FCOND_GTN;
+}
+
+static bool
+agx3b_can_fold_fsel_select_minifloat(const agx_context *ctx, const agx_instr *I)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
+       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || I->nr_dests != 1 ||
+       I->saturate || I->fcmpsel_minifloat_select ||
+       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1)
+      return false;
+
+   unsigned imm_cmps = 0;
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index x = I->src[s];
+      if (x.type == AGX_INDEX_IMMEDIATE) {
+         if (x.value > UINT8_MAX || x.abs || x.neg || x.memory)
+            return false;
+         imm_cmps++;
+      } else if (x.type == AGX_INDEX_NORMAL) {
+         if (x.memory || agx_channels(x) != 1 ||
+             (x.size != AGX_SIZE_16 && x.size != AGX_SIZE_32))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   if (imm_cmps > 1)
+      return false;
+
+   bool has_normal_sel = false;
+   for (unsigned s = 2; s < 4; ++s) {
+      const agx_index x = I->src[s];
+      if (x.memory || x.abs || x.neg || agx_channels(x) != 1 ||
+          x.size != AGX_SIZE_32)
+         return false;
+      if (x.type == AGX_INDEX_NORMAL) {
+         has_normal_sel = true;
+      } else if (x.type == AGX_INDEX_UNIFORM) {
+         if (x.value >= 512 || (x.value & 1))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   if (!has_normal_sel)
+      return false;
+   if (I->src[2].type == AGX_INDEX_NORMAL &&
+       I->src[3].type == AGX_INDEX_NORMAL &&
+       I->src[2].value == I->src[3].value)
+      return false;
+
+   return true;
 }
 
 bool
@@ -856,7 +1551,8 @@ agx_opt_agx3_fsel_immediates(agx_context *ctx)
          if (isnormal(k) && agx_minifloat_exact(k))
             has_imm32 = true;
       }
-      if (!has_fsel && agx3_can_fold_fsel_threshold(I))
+      if (!has_fsel && (agx3_can_fold_fsel_threshold(ctx, I) ||
+                        agx3b_can_fold_fsel_select_minifloat(ctx, I)))
          has_fsel = true;
       if (has_fsel && has_imm32)
          break;
@@ -886,48 +1582,69 @@ agx_opt_agx3_fsel_immediates(agx_context *ctx)
           I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1)
          constants[I->dest[0].value].bits = I->imm;
 
-      const bool fold = agx3_can_fold_fsel_threshold(I);
-      const bool tied = fold && agx_fcmpsel_is_tied_minmax(I);
+      const bool fold = agx3_can_fold_fsel_threshold(ctx, I);
+      const bool tied =
+         fold && I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I);
+      const bool fold_sel = agx3b_can_fold_fsel_select_minifloat(ctx, I);
       agx_foreach_ssa_src(I, s) {
-         if (!fold || (!tied && s >= 2))
+         const bool can_fold_src =
+            (fold && (s < 2 || tied)) || (fold_sel && s >= 2);
+         if (!can_fold_src)
             constants[I->src[s].value].keep = true;
       }
    }
 
    bool progress = false;
    agx_foreach_instr_global(ctx, I) {
-      if (!agx3_can_fold_fsel_threshold(I))
-         continue;
+      if (agx3_can_fold_fsel_threshold(ctx, I)) {
+         const bool tied =
+            I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I);
+         for (unsigned s = 0; s < 2; ++s) {
+            const struct threshold c = constants[I->src[s].value];
+            const float k = uif(c.bits);
+            if (c.keep || !isnormal(k) || !agx_minifloat_exact(k))
+               continue;
 
-      const bool tied = agx_fcmpsel_is_tied_minmax(I);
-      for (unsigned s = 0; s < 2; ++s) {
-         const struct threshold c = constants[I->src[s].value];
-         const float k = uif(c.bits);
-         if (c.keep || !isnormal(k) || !agx_minifloat_exact(k))
-            continue;
-
-         const agx_index imm = agx_immediate_f(k);
-         if (tied) {
-            /* AGX3B takes the minifloat twice. AGX3C/D fself32 takes
-             * an ordered comparison and a float alternative. Put k on
-             * the false arm so NaN x returns k. Equality is bit-exact
-             * because k is finite and nonzero, excluding signed-zero ties.
-             */
-            const agx_index x = I->src[s ^ 1];
-            I->src[0] = x;
-            I->src[1] = imm;
-            I->src[2] = x;
-            I->src[3] = imm;
-            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
-               I->fcond = I->fcond == AGX_FCOND_GTN ? AGX_FCOND_GT
-                                                     : AGX_FCOND_LT;
-         } else {
-            /* Ordered comparisons select raw payloads. */
-            I->src[s] = imm;
+            const agx_index imm = agx_immediate_f(k);
+            if (tied) {
+               /* AGX3B takes the minifloat twice. AGX3C/D fself32 takes
+                * an ordered comparison and a float alternative. Put k on
+                * the false arm so NaN x returns k. Equality is bit-exact
+                * because k is finite and nonzero, excluding signed-zero ties.
+                */
+               const agx_index x = I->src[s ^ 1];
+               I->src[0] = x;
+               I->src[1] = imm;
+               I->src[2] = x;
+               I->src[3] = imm;
+               if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+                  I->fcond = I->fcond == AGX_FCOND_GTN ? AGX_FCOND_GT
+                                                        : AGX_FCOND_LT;
+               I->fcmpsel_minifloat_select = true;
+            } else {
+               /* Ordered comparisons select raw payloads (or preserve any
+                * already-folded minifloat select operand). */
+               I->src[s] = imm;
+            }
+            progress = true;
+            break;
          }
-         I->fcmpsel_minifloat_select = tied;
-         progress = true;
-         break;
+      }
+
+      if (agx3b_can_fold_fsel_select_minifloat(ctx, I)) {
+         for (unsigned s = 2; s < 4; ++s) {
+            if (I->src[s].type != AGX_INDEX_NORMAL)
+               continue;
+            const struct threshold c = constants[I->src[s].value];
+            const float k = uif(c.bits);
+            if (c.keep || c.bits <= UINT8_MAX || !isnormal(k) ||
+                !agx_minifloat_exact(k))
+               continue;
+            I->src[s] = agx_immediate_f(k);
+            I->fcmpsel_minifloat_select = true;
+            progress = true;
+            break;
+         }
       }
    }
 
@@ -954,7 +1671,10 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (I->op == AGX_OPCODE_MATMAD8_AGX3 ||
        I->op == AGX_OPCODE_MATMAD16_AGX3 ||
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32 ||
-       I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16)
+       I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16 ||
+       I->op == AGX_OPCODE_NORMFLT_AGX3 ||
+       I->op == AGX_OPCODE_UNPACK_RGB10A2_AGX3 ||
+       I->op == AGX_OPCODE_SAMPLE_MASK_AGX3)
       return;
    /* 64-bit moves are lowered post-RA by agx_lower_64bit_postra(), which
     * expects register/uniform sources on AGX_OPCODE_MOV and immediate values
@@ -981,7 +1701,17 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (agx_preserve_g17p_tied_fcmpsel(ctx, I, s) &&
           !(s < 2 && agx_g17p_tied_minmax(ctx, I)))
          continue;
-      if (src.neg)
+      /* AGX3D natively encodes 32-bit saturating register-minus-immediate
+       * subtraction (isub32 with f54=1 and 8-bit immediate in slot B). Allow
+       * folding a small non-negative subtrahend while keeping its negation. */
+      const bool agx3d_sat_sub_imm =
+         ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_IADD && I->saturate &&
+         I->shift == 0 && I->nr_dests == 1 && I->nr_srcs == 2 &&
+         I->dest[0].size == AGX_SIZE_32 && s == 1 && src.neg &&
+         !I->src[0].neg && I->src[0].type != AGX_INDEX_IMMEDIATE &&
+         I->src[0].size == AGX_SIZE_32 && src.abs == I->src[0].abs;
+      if (src.neg && !agx3d_sat_sub_imm)
          continue;
       if (I->op == AGX_OPCODE_ALLOCATE_UVB_M5 ||
           I->op == AGX_OPCODE_STORE_UVB_M5 ||
@@ -1045,6 +1775,14 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
          continue;
 
+      /* AGX3 unary integer ops and conversions read register sources only and
+       * have no immediate encoding; keep any unfolded constant in its
+       * register. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          (I->op == AGX_OPCODE_POPCOUNT || I->op == AGX_OPCODE_BITREV ||
+           I->op == AGX_OPCODE_FFS || I->op == AGX_OPCODE_CONVERT))
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd
@@ -1061,6 +1799,15 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * `iadd d32, h16, #0` of a compare that folded to a constant. */
       if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 &&
+          I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
+         continue;
+
+      /* No AGX3 encoding has an imad of two immediate factors either. A late
+       * pass can leave two constants by proving which arm a select takes:
+       * `(x < 16 ? 255 : z) * 32 + w` inside `if (x < 8)`. Keep the second
+       * one in its register. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_IMAD && s < 2 &&
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
@@ -1094,7 +1841,7 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * inlined immediate leaves a form the packer cannot encode, so keep
        * the constants in registers (alacritty's discard test, bg.a == 0).
        * M6 only. */
-      if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
+      if (ctx->key && agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16)
          continue;
 
@@ -1104,26 +1851,20 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * vertex shaders: ffma r32, #k16, #k16, r32). Keep the second constant
        * multiplicand in its register. */
       if (ctx->key && agx_encoding_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_FFMA && s < 2 &&
+          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA) && s < 2 &&
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
       /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
        * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
-       * and saturated half HMUL/HADD in registers. G18G's saturated and
-       * f32->f16 narrowing FADD/FMUL/FFMA forms take register/uniform operands
-       * only, so never inline immediates into them. */
+       * and saturating HADD/HMUL in registers. AGX3C (M5 and G18G) encodes
+       * saturating minifloat HADD/HMUL/HFMA natively. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->saturate &&
           ((I->dest[0].size != AGX_SIZE_32 &&
             ((I->op == AGX_OPCODE_FFMA && s == 2) ||
              I->op == AGX_OPCODE_FMUL)) ||
-           I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HADD))
-         continue;
-      if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
-          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-           I->op == AGX_OPCODE_FMUL) &&
-          (I->saturate || I->dest[0].size == AGX_SIZE_16))
+           I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -1282,7 +2023,10 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
          I->src[s] = agx_immediate_f(f);
       } else if (value == def->imm) {
-         I->src[s] = agx_immediate(value);
+         if (agx3d_sat_sub_imm && !src.abs && value > 127)
+            continue;
+         I->src[s] = agx3d_sat_sub_imm ? agx_neg(agx_immediate(value))
+                                       : agx_immediate(value);
       } else if (value_u16 == def->imm &&
                  agx_allows_16bit_immediate(I, ctx->key->dev.encoding)) {
          I->src[s] = agx_abs(agx_immediate(value_u16));
@@ -1348,6 +2092,11 @@ agx_optimizer_not(agx_context *ctx, agx_instr *I, agx_instr *use)
    if (I->op != AGX_OPCODE_BITOP || use->op != AGX_OPCODE_NOT)
       return false;
 
+   /* A wider not also sets the bits above a half. The remapped operation only
+    * does that if the original one clears them. */
+   if (I->dest[0].size != use->dest[0].size && (I->truth_table & 1))
+      return false;
+
    /* G17P has native word-wide NAND/NOR/XNOR, but the half-width forms
     * still need the separate complement. Do not create an unencodable
     * truth table or disable the supported word-wide fusion. */
@@ -1378,59 +2127,53 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    if (use->round_toward_zero)
       return false;
 
-   /* G17P's standalone saturate is an f32add.ep2 of the value and -0.
-    * Pulling that modifier into its producer invents saturated forms for
-    * operations such as transcendental functions. AGX3B's 32-bit FFMA, FADD,
-    * and FMUL all have native saturated forms (including minifloat immediates
-    * via f32mul.ep2/3 and f32fma.ep4/5), and G18G encodes saturated 32-bit
-    * and f32->f16 narrowing FFMA, FADD, and FMUL when no operand is an
-    * immediate; every other producer keeps the separate saturate. */
+   /* G17P's standalone saturate is an f32add.ep2/f16add.ep2 of the value and
+    * -0. Pulling that modifier into its producer invents saturated forms for
+    * operations such as transcendental functions. AGX3B natively encodes
+    * saturated 32-bit FFMA/FADD/FMUL (including minifloat immediates via
+    * f32mul.ep2/3 and f32fma.ep4/5) plus register-source 16-bit HADD (plain)
+    * and HMUL (optional .abs). AGX3D natively encodes saturated 32-bit and
+    * f32->f16 narrowing FFMA/FADD/FMUL (including minifloat immediates), plus
+    * 16-bit HADD/HMUL/HFMA when no operand is an immediate (and without
+    * unsupported .abs/.neg). Every other producer keeps the separate
+    * saturate. */
    if (ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_g18g(&ctx->key->dev)) &&
+        agx_is_agx3d(&ctx->key->dev)) &&
        use->saturate) {
       bool allow_sat = false;
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->dest[0].size == AGX_SIZE_32 &&
-          use->dest[0].size == AGX_SIZE_32 &&
-          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-           I->op == AGX_OPCODE_FMUL)) {
-         allow_sat = true;
-      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-                 I->dest[0].size == AGX_SIZE_16 &&
-                 use->dest[0].size == AGX_SIZE_16 && I->nr_srcs == 2 &&
-                 (I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HADD)) {
-         /* AGX3B has native saturated half multiply (plain or .abs on GPRs,
-          * agx3_alu_hmul_saturate / agx3_alu_hmul_abs) and saturated half add
-          * (plain GPRs or r16 + -0.0, agx3_alu_hadd_saturate /
-          * agx3_alu_hadd_saturate_negzero). HFMA.sat remains AGX3C-only. */
-         const agx_index s0 = I->src[0], s1 = I->src[1];
-         const bool s0_reg =
-            (s0.type == AGX_INDEX_NORMAL || s0.type == AGX_INDEX_REGISTER) &&
-            s0.size == AGX_SIZE_16 && !s0.memory && agx_channels(s0) == 1;
-         const bool s1_reg =
-            (s1.type == AGX_INDEX_NORMAL || s1.type == AGX_INDEX_REGISTER) &&
-            s1.size == AGX_SIZE_16 && !s1.memory && agx_channels(s1) == 1;
-         if (I->op == AGX_OPCODE_HMUL) {
-            allow_sat = s0_reg && s1_reg && !s0.neg && !s1.neg;
-         } else {
-            allow_sat =
-               s0_reg && !s0.abs && !s0.neg &&
-               ((s1_reg && !s1.abs && !s1.neg) ||
-                agx_is_equiv(s1, agx_negzero()));
-         }
-      } else if (agx_is_g18g(&ctx->key->dev) &&
-                 I->dest[0].size == AGX_SIZE_32 &&
-                 (use->dest[0].size == AGX_SIZE_32 ||
-                  use->dest[0].size == AGX_SIZE_16) &&
-                 (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-                  I->op == AGX_OPCODE_FMUL)) {
-         allow_sat = true;
-         agx_foreach_src(I, s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
-               allow_sat = false;
-               break;
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+         if (I->dest[0].size == AGX_SIZE_32 &&
+             use->dest[0].size == AGX_SIZE_32 &&
+             (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+              I->op == AGX_OPCODE_FMUL)) {
+            allow_sat = true;
+         } else if (I->dest[0].size == AGX_SIZE_16 &&
+                    use->dest[0].size == AGX_SIZE_16 &&
+                    !agx_is_fmov(I) &&
+                    (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL)) {
+            allow_sat = true;
+            agx_foreach_src(I, s) {
+               if (I->src[s].type == AGX_INDEX_IMMEDIATE || I->src[s].neg ||
+                   (I->op == AGX_OPCODE_HADD && I->src[s].abs)) {
+                  allow_sat = false;
+                  break;
+               }
             }
+         }
+      } else if (agx_is_agx3d(&ctx->key->dev)) {
+         if (I->dest[0].size == AGX_SIZE_32 &&
+             (use->dest[0].size == AGX_SIZE_32 ||
+              use->dest[0].size == AGX_SIZE_16) &&
+             (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+              I->op == AGX_OPCODE_FMUL)) {
+            allow_sat = true;
+         } else if (I->dest[0].size == AGX_SIZE_16 &&
+                    use->dest[0].size == AGX_SIZE_16 &&
+                    !agx_is_fmov(I) &&
+                    (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
+                     I->op == AGX_OPCODE_HFMA)) {
+            allow_sat = true;
          }
       }
       if (!allow_sat)
@@ -1479,16 +2222,15 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
        ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          I->op != AGX_OPCODE_FMUL) ||
-        (agx_is_g18g(&ctx->key->dev) &&
+        (agx_is_agx3d(&ctx->key->dev) &&
          I->op != AGX_OPCODE_FMUL && I->op != AGX_OPCODE_FADD &&
          I->op != AGX_OPCODE_FFMA)))
       return false;
 
-   /* Fold immediate operands only for native narrowing forms. AGX3D
-    * also needs the explicit move for an immediate-bearing FMUL. */
+   /* Fold immediate operands only for native narrowing forms. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
-       (I->op != AGX_OPCODE_FMUL || agx_is_g18g(&ctx->key->dev))) {
+       I->op != AGX_OPCODE_FMUL) {
       bool has_imm = false;
       agx_foreach_src(I, s) {
          if (I->src[s].type == AGX_INDEX_IMMEDIATE)
@@ -1530,6 +2272,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    /* saturate(saturate(x)) = saturate(x) */
    I->saturate |= use->saturate;
    I->no_contraction |= use->no_contraction;
+   I->no_reassoc |= use->no_reassoc;
    I->dest[0] = use->dest[0];
    return true;
 }
@@ -1777,7 +2520,8 @@ done:
 }
 
 static void
-agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
+agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, const uint8_t *uses,
+                       unsigned nr_uses, agx_instr *I)
 {
    agx_foreach_ssa_src(I, s) {
       agx_index src = I->src[s];
@@ -1786,11 +2530,12 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (def == NULL)
          continue; /* happens for phis in loops */
 
-      /* Preserve an aligned 64-bit device-load/store base assembled from
+      /* Preserve an aligned 64-bit device-load/store/atomic base assembled from
        * adjacent uniform words. The native form reads those same words. */
       if (ctx->key &&
           ((I->op == AGX_OPCODE_DEVICE_LOAD && s == 0) ||
-           (I->op == AGX_OPCODE_DEVICE_STORE && s == 1)) &&
+           (I->op == AGX_OPCODE_DEVICE_STORE && s == 1) ||
+           (I->op == AGX_OPCODE_ATOMIC && s == 1)) &&
           src.size == AGX_SIZE_64 && agx_channels(src) == 1 &&
           !src.abs && !src.neg && !src.memory &&
           def->op == AGX_OPCODE_COLLECT && def->nr_srcs == 2 &&
@@ -1799,46 +2544,56 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
           !def->saturate) {
          const agx_index lo = def->src[0], hi = def->src[1];
          const bool is_store = I->op == AGX_OPCODE_DEVICE_STORE;
+         const bool is_atomic = I->op == AGX_OPCODE_ATOMIC;
          const bool m5_uniform_base =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !is_store;
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            ((!is_store && !is_atomic) ||
+             (!ctx->is_preamble &&
+              (!ctx->nir || !ctx->nir->info.internal) &&
+              !ctx->key->secondary && (is_atomic || !I->coherent) &&
+              !src.kill && !src.cache && !src.discard &&
+              !lo.kill && !lo.cache && !lo.discard &&
+              !hi.kill && !hi.cache && !hi.discard));
 
-         /* On AGX3B the LDDEV/STDEV base operand is orthogonal to element
-          * width and component mask and reads any four-half-aligned uniform
-          * across 0..508 directly. Keep the non-internal, non-secondary,
-          * non-coherent scope, and match agx3_translate_mem data and mask
-          * invariants across I8/I16/F16/I32. */
-         const bool data_present = is_store ? I->nr_srcs >= 3 : I->nr_dests == 1;
+         /* On AGX3B the LDDEV/STDEV/ATOMICDEV base operand is orthogonal to
+          * element width and component mask and reads any four-half-aligned
+          * uniform across 0..508 directly. Keep the non-internal,
+          * non-secondary, non-coherent (for load/store) scope, and match
+          * agx3_translate_mem data and mask invariants across I8/I16/F16/I32. */
+         const bool data_present =
+            (is_store || is_atomic) ? I->nr_srcs >= 3 : I->nr_dests == 1;
          const agx_index data =
             data_present ? (is_store ? I->src[0] : I->dest[0]) : agx_null();
          const bool agx3b_fmt_ok =
-            data_present && !data.memory &&
-            ((I->format == AGX_FORMAT_I8 &&
-              ((!I->memory_is_packed && I->mask == 0x1 &&
-                (data.size == AGX_SIZE_32 || data.size == AGX_SIZE_16) &&
-                agx_channels(data) == 1) ||
-               (I->memory_is_packed && !is_store &&
-                data.size == AGX_SIZE_32 && agx_channels(data) == 1 &&
-                I->mask >= 0x1 && I->mask <= 0xf) ||
-               (I->memory_is_packed && is_store &&
-                data.size == AGX_SIZE_16 &&
-                I->mask >= 0x1 && I->mask <= 0xf &&
-                agx_channels(data) == DIV_ROUND_UP(util_bitcount(I->mask), 2)))) ||
-             ((I->format == AGX_FORMAT_I16 || I->format == AGX_FORMAT_F16) &&
-              !I->memory_is_packed &&
-              (data.size == AGX_SIZE_16 || data.size == AGX_SIZE_32) &&
-              I->mask >= 0x1 && I->mask <= 0xf &&
-              util_last_bit(I->mask) <= agx_channels(data)) ||
-             (I->format == AGX_FORMAT_I32 &&
-              !I->memory_is_packed &&
-              data.size == AGX_SIZE_32 &&
-              I->mask >= 0x1 && I->mask <= 0xf &&
-              util_last_bit(I->mask) <= agx_channels(data)));
+            is_atomic ||
+            (data_present && !data.memory &&
+             ((I->format == AGX_FORMAT_I8 &&
+               ((!I->memory_is_packed && I->mask == 0x1 &&
+                 (data.size == AGX_SIZE_32 || data.size == AGX_SIZE_16) &&
+                 agx_channels(data) == 1) ||
+                (I->memory_is_packed && !is_store &&
+                 data.size == AGX_SIZE_32 && agx_channels(data) == 1 &&
+                 I->mask >= 0x1 && I->mask <= 0xf) ||
+                (I->memory_is_packed && is_store &&
+                 data.size == AGX_SIZE_16 &&
+                 I->mask >= 0x1 && I->mask <= 0xf &&
+                 agx_channels(data) == DIV_ROUND_UP(util_bitcount(I->mask), 2)))) ||
+              ((I->format == AGX_FORMAT_I16 || I->format == AGX_FORMAT_F16) &&
+               !I->memory_is_packed &&
+               (data.size == AGX_SIZE_16 || data.size == AGX_SIZE_32) &&
+               I->mask >= 0x1 && I->mask <= 0xf &&
+               util_last_bit(I->mask) <= agx_channels(data)) ||
+              (I->format == AGX_FORMAT_I32 &&
+               !I->memory_is_packed &&
+               data.size == AGX_SIZE_32 &&
+               I->mask >= 0x1 && I->mask <= 0xf &&
+               util_last_bit(I->mask) <= agx_channels(data))));
 
          const bool agx3b_uniform_base =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             !ctx->is_preamble &&
             (!ctx->nir || !ctx->nir->info.internal) && !ctx->key->secondary &&
-            !I->coherent && agx3b_fmt_ok &&
+            (is_atomic || !I->coherent) && agx3b_fmt_ok &&
             !src.kill && !src.cache && !src.discard &&
             !lo.kill && !lo.cache && !lo.discard &&
             !hi.kill && !hi.cache && !hi.discard;
@@ -1910,7 +2665,7 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       bool g18g_zext_iadd = false;
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_g18g(&ctx->key->dev)) &&
+           agx_is_agx3d(&ctx->key->dev)) &&
           I->op == AGX_OPCODE_IADD &&
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == 1 && !I->saturate &&
@@ -1934,35 +2689,70 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             agx3b_zext_iadd = !other.memory && agx_channels(other) == 1 &&
                               !(src.neg && other.neg) &&
                               (other_reg || other_imm);
-         } else if (agx_is_g18g(&ctx->key->dev) && I->shift <= 4 &&
-                    !I->src[0].neg && !I->src[1].neg &&
+         } else if (agx_is_agx3d(&ctx->key->dev) &&
+                    ((I->shift == 0 && !(src.neg && other.neg) &&
+                      ((!src.neg && !other.neg) ||
+                       (uses && src.value < nr_uses && uses[src.value] == 1))) ||
+                     (I->shift <= 4 && !I->src[0].neg && !I->src[1].neg)) &&
                     other.type == AGX_INDEX_NORMAL) {
             g18g_zext_iadd =
                !other.memory && agx_channels(other) == 1 && other_reg;
          }
       }
 
+      /* On G18G (AGX3D), 32-bit BFEIL with zero base, width 0..31, and a
+       * non-immediate 32-bit register shift count encodes a zero-extended
+       * 16-bit value operand natively via agx3_alu_srl_reg() (width 0) or
+       * agx3_alu_bfeil_m5() (width 1..31, AGX3_MN_srl, f24 = 1). Keep
+       * immediate-shift BFEIL at 32-bit so agx_optimizer_inline_imm() still
+       * inlines the shift immediate instead of materializing mov_imm. */
+      const bool g18g_zext_bfeil =
+         ctx->key && agx_is_agx3d(&ctx->key->dev) &&
+         I->op == AGX_OPCODE_BFEIL && s == 1 &&
+         I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
+         agx_channels(I->dest[0]) == 1 &&
+         I->nr_srcs == 3 && I->imm <= 31 &&
+         I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value == 0 &&
+         !I->src[0].abs && !I->src[0].neg && !I->src[0].memory &&
+         I->src[2].type == AGX_INDEX_NORMAL &&
+         I->src[2].size == AGX_SIZE_32 && !I->src[2].memory &&
+         !I->src[2].abs && !I->src[2].neg &&
+         agx_channels(I->src[2]) == 1 &&
+         (!defs[I->src[2].value] ||
+          defs[I->src[2].value]->op != AGX_OPCODE_MOV_IMM) &&
+         def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
+         !src.abs && !src.neg && !src.memory && agx_channels(src) == 1 &&
+         (def->src[0].type == AGX_INDEX_NORMAL ||
+          def->src[0].type == AGX_INDEX_REGISTER) &&
+         !def->src[0].memory && !def->src[0].abs && !def->src[0].neg &&
+         agx_channels(def->src[0]) == 1;
+
       /* Unshifted, non-saturating register+register iadd/isub with a normal
        * partner also takes sign-extended (plain) halves on AGX3B, and
        * non-negated shift 0..4 register+register iadd takes them on G18G,
        * which agx_lower_agx3_widening_int() then leaves to
-       * agx3_iadd_encode(). */
+       * agx3_iadd_encode(). On G18G, 32-bit register-count SRL/BFEIL (zero
+       * base, width 0..31, and a 32-bit register shift) natively zero-extends
+       * a 16-bit value source (agx3_alu_srl_reg / agx3_alu_bfeil_m5, f24 = 1). */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_g18g(&ctx->key->dev)) &&
+           agx_is_agx3d(&ctx->key->dev)) &&
           def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
           ((I->op == AGX_OPCODE_IADD && !agx3b_zext_iadd && !g18g_zext_iadd &&
-            (I->saturate || I->shift != 0 || agx_is_g18g(&ctx->key->dev) ||
+            (I->saturate || I->shift != 0 || agx_is_agx3d(&ctx->key->dev) ||
              I->src[1 - s].type != AGX_INDEX_NORMAL ||
              (I->src[0].neg && I->src[1].neg))) ||
            I->op == AGX_OPCODE_IMAD ||
            I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_ICMPSEL ||
-           I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+           I->op == AGX_OPCODE_BFI ||
+           (I->op == AGX_OPCODE_BFEIL && !g18g_zext_bfeil) ||
            (I->op == AGX_OPCODE_EXTR && s < 2) ||
            I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_BALLOT ||
            I->op == AGX_OPCODE_QUAD_BALLOT ||
            I->op == AGX_OPCODE_ICMP_BALLOT ||
-           I->op == AGX_OPCODE_ICMP_QUAD_BALLOT))
+           I->op == AGX_OPCODE_ICMP_QUAD_BALLOT ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            I->op == AGX_OPCODE_FFS)))
          continue;
 
       /* M5's funnel extract takes two word registers. Only a zero-extended
@@ -2011,14 +2801,16 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (def->src[0].type == AGX_INDEX_IMMEDIATE)
          continue;
 
-      /* Native AGX3B and AGX3C texel fetches can read a static descriptor
-       * directly from CProg uniforms. Keep it through copy propagation, then
-       * let uniform-source validation enforce the witnessed range/alignment. */
+      /* Native AGX3B and AGX3C texel fetches and image loads can read a static
+       * descriptor directly from CProg uniforms. Keep it through copy
+       * propagation, then let uniform-source validation enforce the witnessed
+       * range/alignment. */
       const bool agx3_texture_uniform =
          ctx->key &&
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-         I->op == AGX_OPCODE_TEXTURE_LOAD && s == 3 &&
+         (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD) && s == 3 &&
          def->src[0].type == AGX_INDEX_UNIFORM &&
          agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
                                   def->src[0].value, def->src[0].size);
@@ -2051,14 +2843,6 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             def->src[0].type == AGX_INDEX_UNIFORM))
          continue;
 
-      /* Keep AGX3B saturated HMUL with .abs in registers so copyprop does not
-       * combine .abs with a uniform operand outside the 8-byte form. */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_HMUL && I->saturate &&
-          def->src[0].type == AGX_INDEX_UNIFORM &&
-          (I->src[0].abs || I->src[1].abs))
-         continue;
-
       /* Forward a descriptor uniform into SMP only when the pair it forms is
        * a native one. Otherwise agx_lower_uniform_sources would copy it back
        * per instruction, where the shared SSA move serves every sample. */
@@ -2081,19 +2865,8 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             const bool u_ok = u.type == AGX_INDEX_UNIFORM &&
                               u.size == AGX_SIZE_64 && !(u.value & 3) &&
                               u.value <= 252 && !u.abs && !u.neg;
-            if (!u_ok)
+            if (!u_ok || other->type == AGX_INDEX_IMMEDIATE)
                continue;
-            if (ctx->key->dev.emit_agx3d) {
-               const bool other_ok = other->type == AGX_INDEX_UNIFORM &&
-                                     other->size == AGX_SIZE_64 &&
-                                     !(other->value & 3) &&
-                                     other->value <= 252 && !other->abs &&
-                                     !other->neg;
-               if (!other_ok)
-                  continue;
-            } else if (other->type == AGX_INDEX_IMMEDIATE) {
-               continue;
-            }
          }
       }
 
@@ -2179,9 +2952,8 @@ bool
 agx_eval_immediate_icond(agx_context *ctx, enum agx_icond icond, agx_index x,
                          agx_index y, bool *result)
 {
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       x.type != AGX_INDEX_IMMEDIATE || y.type != AGX_INDEX_IMMEDIATE ||
-       x.neg || y.neg)
+   if (!ctx->key || x.type != AGX_INDEX_IMMEDIATE ||
+       y.type != AGX_INDEX_IMMEDIATE || x.neg || y.neg)
       return false;
 
    /* A 16-bit immediate with its top bit set is negative in a 16-bit signed
@@ -2256,7 +3028,7 @@ agx_eval_const_icond(agx_context *ctx, agx_instr **defs, enum agx_icond icond,
    if (agx_eval_immediate_icond(ctx, icond, x, y, result))
       return true;
 
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding))
+   if (!ctx->key)
       return false;
 
    uint32_t xv = 0, yv = 0;
@@ -2499,9 +3271,8 @@ agx_select_compare_cut(const void *a, const void *b)
 static void
 agx_optimizer_select_guard(agx_context *ctx, agx_instr **defs, agx_instr *I)
 {
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       I->op != AGX_OPCODE_ICMPSEL || I->saturate || I->invert_cond ||
-       agx_channels(I->dest[0]) != 1)
+   if (!ctx->key || I->op != AGX_OPCODE_ICMPSEL || I->saturate ||
+       I->invert_cond || agx_channels(I->dest[0]) != 1)
       return;
    for (unsigned branch = 2; branch < 4; ++branch) {
       const agx_index value = I->src[branch];
@@ -2686,6 +3457,7 @@ agx_optimizer_cmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
    } else {
       I->op = AGX_OPCODE_FCMPSEL;
       I->fcond = def->fcond;
+      I->no_reassoc = def->no_reassoc;
    }
 }
 
@@ -2695,28 +3467,41 @@ agx_optimizer_cmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
  *    ballot(cmp(x, y)) -> ballot_cmp(x, y)
  */
 
-/* Whether the AGX3B packer has an immediate form for a ballot of this
- * comparison (agx3_emit_subgroup_ballot, non-quad). */
+/* Whether the AGX3 packer has an immediate/zero-comparand form for a SIMD
+ * ballot of this comparison (agx3_emit_subgroup_ballot / _g18g, non-quad). */
 static bool
-agx3b_ballot_compare_encodable(const agx_instr *def)
+agx3_ballot_imm_compare_encodable(enum agx_isa_encoding enc, bool g18g,
+                                  const agx_instr *def)
 {
-   if (def->src[1].type != AGX_INDEX_IMMEDIATE)
+   if (def->src[0].type == AGX_INDEX_IMMEDIATE ||
+       def->src[1].type != AGX_INDEX_IMMEDIATE)
       return false;
    const uint32_t value = def->src[1].value;
-   /* A 16-bit source has only the equal-to-zero form. */
-   if (def->src[0].size == AGX_SIZE_16)
-      return def->op == AGX_OPCODE_ICMP && !def->invert_cond && value == 0 &&
-             (def->icond == AGX_ICOND_UEQ || def->icond == AGX_ICOND_SEQ);
    if (def->op == AGX_OPCODE_FCMP)
-      return value == 0;
+      return def->src[0].size == AGX_SIZE_32 && value == 0 &&
+             agx3_subgroup_float_ballot_zero_encodable(enc, g18g, def->fcond);
+   /* A 16-bit source has only the equal-to-zero form (non-inverted on AGX3B,
+    * where inverted UEQ/SEQ #0 remaps to UGT #0). */
+   if (def->src[0].size == AGX_SIZE_16)
+      return def->op == AGX_OPCODE_ICMP && value == 0 &&
+             (def->icond == AGX_ICOND_UEQ || def->icond == AGX_ICOND_SEQ) &&
+             (!def->invert_cond || enc == AGX_ISA_ENCODING_AGX3C);
+   if (def->op != AGX_OPCODE_ICMP || def->src[0].size != AGX_SIZE_32 ||
+       value > UINT8_MAX)
+      return false;
    switch (def->icond) {
-   case AGX_ICOND_UEQ: return !def->invert_cond || value == 0;
+   case AGX_ICOND_UEQ:
+      return !def->invert_cond || value == 0 || enc == AGX_ISA_ENCODING_AGX3C;
    case AGX_ICOND_SEQ:
    case AGX_ICOND_SLT:
-   case AGX_ICOND_SGT: return value == 0;
-   case AGX_ICOND_ULT: return !def->invert_cond || value != 0;
-   case AGX_ICOND_UGT: return !def->invert_cond || value != UINT16_MAX;
-   default: return false;
+   case AGX_ICOND_SGT:
+      return value == 0;
+   case AGX_ICOND_ULT:
+      return !def->invert_cond || value != 0;
+   case AGX_ICOND_UGT:
+      return !def->invert_cond || value < UINT8_MAX;
+   default:
+      return false;
    }
 }
 
@@ -2751,7 +3536,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
     * directly via agx3_subgroup_encode_quad_ballot_imm()). */
    if (I->op == AGX_OPCODE_QUAD_BALLOT && ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_g18g(&ctx->key->dev)) &&
+        agx_is_agx3d(&ctx->key->dev)) &&
        I->src[0].type == AGX_INDEX_IMMEDIATE) {
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
       agx_index predicate = agx_temp(ctx, AGX_SIZE_16);
@@ -2797,6 +3582,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (quad && I->dest[0].size == AGX_SIZE_16 && ctx->key &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (def->op != AGX_OPCODE_ICMP ||
+        def->src[0].type == AGX_INDEX_IMMEDIATE ||
         def->src[1].type != AGX_INDEX_IMMEDIATE || def->src[1].value != 0 ||
         (def->icond != AGX_ICOND_UEQ && def->icond != AGX_ICOND_SEQ)))
       return;
@@ -2804,7 +3590,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    /* G18G's general ballot form tests a predicate against an immediate. Keep
     * register comparisons separate instead of fusing an unsupported shape.
     * M6 only: the M5 keeps the fused register form. */
-   if (!quad && ctx->key && agx_is_g18g(&ctx->key->dev) &&
+   if (!quad && ctx->key && agx_is_agx3d(&ctx->key->dev) &&
        def->src[1].type != AGX_INDEX_IMMEDIATE)
       return;
 
@@ -2837,18 +3623,22 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
         def->src[0].size == AGX_SIZE_32 &&
         def->src[1].type == AGX_INDEX_IMMEDIATE && def->src[1].value == 0 &&
         agx3_subgroup_float_ballot_zero_encodable(
-           ctx->key->dev.encoding, agx_is_g18g(&ctx->key->dev), def->fcond));
+           ctx->key->dev.encoding, agx_is_agx3d(&ctx->key->dev), def->fcond));
 
-   /* The AGX3C SIMD ballot accepts an immediate on the right only,
-    * and signed comparisons require zero there. Commute unsigned word
-    * forms locally so other users of the comparison are unaffected. */
+   /* The AGX3C SIMD ballot accepts an immediate on the right only, and
+    * non-equal-to-zero 16-bit sources, signed non-zero immediates, and
+    * out-of-range bounds cannot be encoded directly. Commute unsigned word
+    * forms locally on M5 so other users of the comparison are unaffected. */
    const bool agx3c_integer =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&ctx->key->dev) && def->op == AGX_OPCODE_ICMP;
+      !agx_is_agx3d(&ctx->key->dev) && def->op == AGX_OPCODE_ICMP;
    const bool left_imm = agx3c_integer && def->src[0].type == AGX_INDEX_IMMEDIATE;
-   const bool signed_imm =
-      agx3c_integer && def->src[1].type == AGX_INDEX_IMMEDIATE &&
-      def->src[1].value != 0 && !agx_icond_is_unsigned(def->icond);
+   const bool agx3_imm_unencodable =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       def->src[1].type == AGX_INDEX_IMMEDIATE) &&
+      !agx3_ballot_imm_compare_encodable(ctx->key->dev.encoding,
+                                         agx_is_agx3d(&ctx->key->dev), def);
    if (quad && (agx3_modifiers || agx3c_float_immediate || left_imm))
       return;
 
@@ -2858,6 +3648,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (left_imm && !agx3_modifiers && !def->invert_cond &&
        def->src[1].size == AGX_SIZE_32 &&
        def->src[1].type != AGX_INDEX_IMMEDIATE &&
+       def->src[0].value <= UINT8_MAX &&
        agx_icond_is_unsigned(def->icond)) {
       enum agx_icond swapped = def->icond == AGX_ICOND_ULT ? AGX_ICOND_UGT :
                                def->icond == AGX_ICOND_UGT ? AGX_ICOND_ULT :
@@ -2874,18 +3665,15 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
     * ballot the lanes where it is zero: the witnessed simd_broadcast_first()
     * form.
     */
-   /* Likewise for a constant the immediate form cannot take (see
-    * agx3_emit_subgroup_ballot): `x != N` for a nonzero N (the register-zero
-    * equality form it would otherwise take is measured wrong on G17P), signed
-    * and float comparisons against anything but zero, `!(x < 0)`,
-    * `!(x > 0xffff)`, and any 16-bit source but `x == 0`. Ballot the opposite compare instead, exactly as for a
-    * register operand below. The same applies on every AGX3 encoder to a
-    * comparison with a source modifier, and on AGX3C to a float comparison
-    * against a constant. */
+   /* Likewise for any immediate comparison the target ballot form cannot
+    * encode (see agx3_emit_subgroup_ballot / _g18g): `x != N` for a nonzero N
+    * on G17P, signed and float comparisons against anything but zero,
+    * `!(x < 0)`, `!(x > 255)`, any 16-bit immediate form other than
+    * equal-to-zero, any comparison with a source modifier, and on AGX3C any
+    * unsupported float comparison against a constant. */
    if (!quad && ctx->key &&
-       ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         !agx3b_ballot_compare_encodable(def)) ||
-        agx3_modifiers || agx3c_float_immediate || left_imm || signed_imm)) {
+       (agx3_imm_unencodable || agx3_modifiers || agx3c_float_immediate ||
+        left_imm)) {
       agx_index opposite = agx_temp(ctx, AGX_SIZE_16);
 
       if (def->op == AGX_OPCODE_ICMP) {
@@ -2893,7 +3681,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
                      !def->invert_cond);
       } else {
          agx_fcmp_to(&b, opposite, def->src[0], def->src[1], def->fcond,
-                     !def->invert_cond);
+                     !def->invert_cond)->no_reassoc = def->no_reassoc;
       }
 
       agx_icmp_ballot_to(&b, I->dest[0], opposite, agx_zero(), AGX_ICOND_UEQ,
@@ -2924,8 +3712,9 @@ agx_optimizer_bitop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       agx_index src = I->src[s];
       agx_instr *def = defs[src.value];
 
-      /* If we find a not, select new operation and fuse */
-      if (def->op == AGX_OPCODE_NOT) {
+      /* If we find a not, select new operation and fuse. A not of a half
+       * leaves the upper bits of a wider operation clear, so keep it. */
+      if (def->op == AGX_OPCODE_NOT && src.size == I->dest[0].size) {
          const unsigned truth_table =
             util_lut2_invert_source(I->truth_table, s);
          agx_index other = I->src[1 - s];
@@ -2946,84 +3735,39 @@ agx_optimizer_bitop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             def->src[0].size == AGX_SIZE_32 &&
             (def->src[0].type == AGX_INDEX_UNIFORM ||
              other.type == AGX_INDEX_UNIFORM);
+         const bool valid_comp_imm_fold =
+            other.type == AGX_INDEX_IMMEDIATE && !I->saturate &&
+            agx_channels(I->dest[0]) == 1 &&
+            (I->dest[0].size == AGX_SIZE_16 ||
+             I->dest[0].size == AGX_SIZE_32) &&
+            other.value <= 0xff && !other.abs && !other.neg &&
+            !other.memory && def->src[0].type == AGX_INDEX_NORMAL &&
+            !def->src[0].abs && !def->src[0].neg && !def->src[0].memory &&
+            agx_channels(def->src[0]) == 1 &&
+            def->src[0].size == I->dest[0].size &&
+            (truth_table == 0x9u /* XNOR */ ||
+             (s == 0 && (truth_table == 0x2u /* ANDC */ ||
+                         truth_table == 0xbu /* ORC */)));
+         if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+             other.type == AGX_INDEX_IMMEDIATE &&
+             truth_table != AGX3_SEL_TT_AND &&
+             truth_table != AGX3_SEL_TT_OR &&
+             truth_table != AGX3_SEL_TT_XOR &&
+             !valid_comp_imm_fold)
+            continue;
          if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
              !native_uniform_word &&
              truth_table != AGX3_SEL_TT_AND &&
              truth_table != AGX3_SEL_TT_OR &&
              truth_table != AGX3_SEL_TT_XOR &&
-             truth_table != AGX3_SEL_TT_NOT)
+             truth_table != AGX3_SEL_TT_NOT &&
+             !valid_comp_imm_fold)
             continue;
 
          I->truth_table = truth_table;
          I->src[s] = def->src[0];
       }
    }
-}
-
-/* The constant operand of a bitwise operation, as an immediate or through
- * the mov_imm that materialized it. */
-static bool
-agx_bitop_constant(agx_instr **defs, agx_index src, uint64_t *value)
-{
-   if (src.abs || src.neg || src.memory)
-      return false;
-   if (src.type == AGX_INDEX_IMMEDIATE) {
-      *value = src.value;
-      return true;
-   }
-   if (src.type != AGX_INDEX_NORMAL)
-      return false;
-   const agx_instr *def = defs[src.value];
-   if (!def || def->op != AGX_OPCODE_MOV_IMM)
-      return false;
-   *value = def->imm;
-   return true;
-}
-
-/* x & c2 where x = y & c1 is x itself when c1 sets no bit that c2 clears.
- * AGX3B meets it whenever a byte that u2u8 has already masked is masked
- * again, as agx_pack_integer_8_agx3 does for each even channel of a packed
- * 8-bit store. Returns the move that replaces I, or NULL. */
-static agx_instr *
-agx_optimizer_redundant_and(agx_context *ctx, agx_instr **defs, agx_instr *I)
-{
-   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       I->op != AGX_OPCODE_BITOP || I->truth_table != UTIL_LUT2(a & b) ||
-       I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate ||
-       I->dest[0].type != AGX_INDEX_NORMAL || agx_channels(I->dest[0]) != 1)
-      return NULL;
-
-   const unsigned bits = agx_size_align_16(I->dest[0].size) * 16;
-   const uint64_t width = bits >= 64 ? UINT64_MAX : BITFIELD64_MASK(bits);
-
-   for (unsigned s = 0; s < 2; ++s) {
-      const agx_index val = I->src[s];
-      uint64_t c2;
-      if (val.type != AGX_INDEX_NORMAL || val.abs || val.neg || val.memory ||
-          val.size != I->dest[0].size || agx_channels(val) != 1 ||
-          !agx_bitop_constant(defs, I->src[1 - s], &c2))
-         continue;
-
-      const agx_instr *def = defs[val.value];
-      if (!def || def->op != AGX_OPCODE_BITOP ||
-          def->truth_table != UTIL_LUT2(a & b) || def->nr_dests != 1 ||
-          def->nr_srcs != 2 || def->saturate ||
-          def->dest[0].size != val.size)
-         continue;
-
-      for (unsigned t = 0; t < 2; ++t) {
-         uint64_t c1;
-         if (agx_bitop_constant(defs, def->src[t], &c1) &&
-             (c1 & ~c2 & width) == 0) {
-            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_instr *mov = agx_mov_to(&b, I->dest[0], val);
-            agx_remove_instruction(I);
-            return mov;
-         }
-      }
-   }
-
-   return NULL;
 }
 
 /*
@@ -3049,6 +3793,75 @@ agx_optimizer_signext(agx_context *ctx, agx_instr **defs, agx_instr *I)
    }
 }
 
+/* The value of an integer source widened to `bits`: an immediate is its exact
+ * constant, a mov_imm-defined half sign-extends unless .abs zero-extends it. */
+static bool
+agx_int_constant(agx_instr **defs, agx_index src, unsigned bits,
+                 uint64_t *value)
+{
+   if (src.neg || src.memory)
+      return false;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      *value = src.value;
+      return true;
+   }
+   if (src.type != AGX_INDEX_NORMAL || agx_channels(src) != 1)
+      return false;
+   const agx_instr *def = defs[src.value];
+   const unsigned src_bits = agx_size_align_16(src.size) * 16;
+   if (!def || def->op != AGX_OPCODE_MOV_IMM || src_bits > bits)
+      return false;
+   *value = def->imm & BITFIELD64_MASK(src_bits);
+   if (src_bits < bits && !src.abs)
+      *value = util_sign_extend(*value, src_bits);
+   return true;
+}
+
+/*
+ * A not, bitop or imad whose every source is a constant is itself a constant.
+ * Inlining leaves such an instruction with no register source, which AGX3 has
+ * no encoding for: the G17P packer refused `bitop d, #0, #0` (a lowered not)
+ * and `imad d, #0, #72, #48` in PengVIn's fragment shaders. Fold them into a
+ * mov_imm, as the fmov and icmp folds do. Returns the move that replaces I,
+ * or NULL.
+ */
+static agx_instr *
+agx_optimizer_fold_constant_int(agx_context *ctx, agx_instr **defs,
+                                agx_instr *I)
+{
+   if ((I->op != AGX_OPCODE_BITOP && I->op != AGX_OPCODE_NOT &&
+        I->op != AGX_OPCODE_IMAD) ||
+       I->nr_dests != 1 || I->saturate || I->shift ||
+       I->dest[0].type != AGX_INDEX_NORMAL || agx_channels(I->dest[0]) != 1 ||
+       I->dest[0].size == AGX_SIZE_64)
+      return NULL;
+
+   const unsigned bits = agx_size_align_16(I->dest[0].size) * 16;
+   uint64_t v[3];
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      if (!agx_int_constant(defs, I->src[s], bits, &v[s]))
+         return NULL;
+   }
+
+   uint64_t result = 0;
+   if (I->op == AGX_OPCODE_NOT) {
+      result = ~v[0];
+   } else if (I->op == AGX_OPCODE_BITOP) {
+      /* Truth table bit i is the result for a = bit 0 of i, b = bit 1. */
+      for (unsigned i = 0; i < 4; ++i) {
+         if (I->truth_table & BITFIELD_BIT(i))
+            result |= ((i & 1) ? v[0] : ~v[0]) & ((i & 2) ? v[1] : ~v[1]);
+      }
+   } else {
+      result = v[0] * v[1] + v[2];
+   }
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *mov =
+      agx_mov_imm_to(&b, I->dest[0], result & BITFIELD64_MASK(bits));
+   agx_remove_instruction(I);
+   return mov;
+}
 
 struct fadd_cmp_cand {
    agx_instr *cmp;
@@ -3131,13 +3944,23 @@ fcond_is_ieee_ordered(enum agx_fcond cond)
  * Unrolled reverse-Z shadow PCF kernels (e.g. 48x textureGather -> 192x
  * `(1.0 - d_i) < z`) repeat the same constant subtraction on every sample
  * against one pixel depth `z`. Computing `z' = C - z` (or `z - C`) once per
- * block eliminates N - 1 FADD instructions and their live temporaries while
- * preserving IEEE NaN and +/-Inf comparison semantics for finite C.
+ * block eliminates N - 1 FADD instructions and their live temporaries.
+ *
+ * Because this algebraic reassociation can alter finite rounding boundaries
+ * (e.g. `(1.0 - 2^-25) < 1.0`) and overflow-to-Inf comparisons (e.g.
+ * `(FLT_MAX + C) < +Inf` or `(-Inf + C) == -FLT_MAX`), it is gated on
+ * fast-math semantics (`!no_reassoc` and `!no_contraction` on the FADD,
+ * `!no_reassoc` on the comparison, and non-RTZ FP32 execution mode).
  */
 static void
 agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
                               unsigned alloc)
 {
+   if (ctx->nir &&
+       nir_is_rounding_mode_rtz(ctx->nir->info.float_controls_execution_mode,
+                                32))
+      return;
+
    unsigned cmp_count = 0;
    agx_foreach_instr_global(ctx, I) {
       if ((I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL) &&
@@ -3163,6 +3986,30 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
       }
    }
 
+   /* agx_optimizer_cmpsel() fuses FCMP into ICMPSEL -> FCMPSEL earlier in
+    * agx_optimizer_forward() without removing the now-dead FCMP, leaving two
+    * apparent uses of the feeding FADD until agx_dce runs. Drop dead pure
+    * FCMPs and recount so fused selects see their true single-use FADD. */
+   bool dropped_dead_fcmp = false;
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op == AGX_OPCODE_FCMP && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && I->dest[0].value < alloc &&
+          uses[I->dest[0].value] == 0) {
+         agx_remove_instruction(I);
+         dropped_dead_fcmp = true;
+      }
+   }
+   if (dropped_dead_fcmp) {
+      memset(uses, 0, alloc * sizeof(*uses));
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v < alloc && uses[v] < 2)
+               uses[v]++;
+         }
+      }
+   }
+
    struct util_dynarray cands = UTIL_DYNARRAY_INIT;
 
    agx_foreach_block(ctx, block) {
@@ -3172,7 +4019,7 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
 
       agx_foreach_instr_in_block(block, I) {
          if ((I->op != AGX_OPCODE_FCMP && I->op != AGX_OPCODE_FCMPSEL) ||
-             I->nr_dests != 1 || I->nr_srcs < 2 ||
+             I->nr_dests != 1 || I->nr_srcs < 2 || I->no_reassoc ||
              !fcond_is_ieee_ordered(I->fcond))
             continue;
          if (I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I))
@@ -3204,7 +4051,7 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
             if (!F || F->op != AGX_OPCODE_FADD || F->nr_dests != 1 ||
                 F->nr_srcs != 2 || F->dest[0].size != AGX_SIZE_32 ||
                 agx_channels(F->dest[0]) != 1 || F->saturate ||
-                F->no_contraction || F->round_toward_zero)
+                F->no_contraction || F->no_reassoc || F->round_toward_zero)
                continue;
 
             float c_val = 0.0f;
@@ -3308,6 +4155,44 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
       free(uses);
 }
 
+/* Fold a constant popcount into a mov_imm before immediate inlining.
+ * AGX3 has no immediate encoding for popcount, and folding eliminates both the
+ * constant load and the unary op. A 16-bit source counts its low 16 bits
+ * without sign extension (matching uint(popcount(ushort))). Returns the move
+ * that replaces I, or NULL. */
+static agx_instr *
+agx_optimizer_fold_constant_popcount(agx_context *ctx, agx_instr **defs,
+                                     agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_POPCOUNT || I->nr_dests != 1 || I->nr_srcs != 1 ||
+       I->saturate || I->shift || I->dest[0].type != AGX_INDEX_NORMAL ||
+       agx_channels(I->dest[0]) != 1 || I->dest[0].size == AGX_SIZE_64)
+      return NULL;
+
+   const agx_index src = I->src[0];
+   if (src.abs || src.neg || src.memory || src.size == AGX_SIZE_64)
+      return NULL;
+
+   const unsigned src_bits = agx_size_align_16(src.size) * 16;
+   uint64_t val = 0;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      val = src.value & BITFIELD64_MASK(src_bits);
+   } else if (src.type == AGX_INDEX_NORMAL && agx_channels(src) == 1) {
+      const agx_instr *def = defs[src.value];
+      if (!def || def->op != AGX_OPCODE_MOV_IMM)
+         return NULL;
+      val = def->imm & BITFIELD64_MASK(src_bits);
+   } else {
+      return NULL;
+   }
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *mov =
+      agx_mov_imm_to(&b, I->dest[0], util_bitcount((uint32_t)val));
+   agx_remove_instruction(I);
+   return mov;
+}
+
 void
 agx_optimizer_forward(agx_context *ctx)
 {
@@ -3325,19 +4210,99 @@ agx_optimizer_forward(agx_context *ctx)
    if (defs == stack_defs)
       memset(stack_defs, 0, initial_alloc * sizeof(*defs));
 
+   uint8_t stack_uses[1024];
+   uint8_t *uses = NULL;
+   uint8_t stack_zext_narrow[1024];
+   uint8_t *zext_narrow_uses = NULL;
+   unsigned nr_uses = 0;
+   if (ctx->key && agx_is_agx3d(&ctx->key->dev)) {
+      uses = initial_alloc <= ARRAY_SIZE(stack_uses)
+                ? stack_uses
+                : calloc(initial_alloc, sizeof(*uses));
+      if (uses) {
+         nr_uses = initial_alloc;
+         if (uses == stack_uses)
+            memset(stack_uses, 0, initial_alloc * sizeof(*stack_uses));
+
+         bool has_split_32_to_16 = false;
+         agx_foreach_instr_global(ctx, I) {
+            agx_foreach_ssa_dest(I, d) {
+               if (I->dest[d].value < initial_alloc)
+                  defs[I->dest[d].value] = I;
+            }
+            if (I->op == AGX_OPCODE_SPLIT && I->nr_dests == 2 &&
+                I->nr_srcs == 1 && I->dest[0].size == AGX_SIZE_16 &&
+                I->src[0].size == AGX_SIZE_32)
+               has_split_32_to_16 = true;
+            agx_foreach_ssa_src(I, s) {
+               unsigned v = I->src[s].value;
+               if (v < nr_uses && uses[v] < UINT8_MAX)
+                  uses[v]++;
+            }
+         }
+
+         if (has_split_32_to_16) {
+            zext_narrow_uses =
+               initial_alloc <= ARRAY_SIZE(stack_zext_narrow)
+                  ? stack_zext_narrow
+                  : calloc(initial_alloc, sizeof(*zext_narrow_uses));
+            if (zext_narrow_uses) {
+               if (zext_narrow_uses == stack_zext_narrow)
+                  memset(stack_zext_narrow, 0,
+                         initial_alloc * sizeof(*stack_zext_narrow));
+               agx_foreach_instr_global(ctx, I) {
+                  unsigned zext_val = 0, imm = 0;
+                  agx_index x16;
+                  if (agx_match_narrow_split_zext16(defs, initial_alloc, uses,
+                                                    nr_uses, I, &zext_val,
+                                                    &x16, &imm) &&
+                      zext_val < nr_uses &&
+                      zext_narrow_uses[zext_val] < UINT8_MAX)
+                     zext_narrow_uses[zext_val]++;
+               }
+            }
+         }
+
+         memset(defs, 0, initial_alloc * sizeof(*defs));
+      }
+   }
+
    agx_foreach_instr_global_safe(ctx, I) {
       struct agx_opcode_info info = agx_opcodes_info[I->op];
 
       agx_foreach_ssa_dest(I, d) {
-         defs[I->dest[d].value] = I;
+         if (I->dest[d].value < initial_alloc)
+            defs[I->dest[d].value] = I;
       }
 
       /* Optimize moves */
-      agx_optimizer_copyprop(ctx, defs, I);
+      agx_optimizer_copyprop(ctx, defs, uses, nr_uses, I);
+
+      agx_instr *narrow_split = agx_optimizer_narrow_split_zext16(
+         ctx, defs, initial_alloc, uses, zext_narrow_uses, nr_uses, I);
+      if (narrow_split) {
+         if (narrow_split->dest[0].value < initial_alloc)
+            defs[narrow_split->dest[0].value] = narrow_split;
+         continue;
+      }
+
+      agx_instr *folded_int = agx_optimizer_fold_constant_int(ctx, defs, I);
+      if (folded_int) {
+         defs[folded_int->dest[0].value] = folded_int;
+         continue;
+      }
+
+      if (I->op == AGX_OPCODE_POPCOUNT) {
+         agx_instr *folded = agx_optimizer_fold_constant_popcount(ctx, defs, I);
+         if (folded) {
+            defs[folded->dest[0].value] = folded;
+            continue;
+         }
+      }
 
       /* Propagate fmov down */
-      if (info.is_float || I->op == AGX_OPCODE_FCMPSEL ||
-          I->op == AGX_OPCODE_FCMP)
+      if ((info.is_float && I->op != AGX_OPCODE_NORMFLT_AGX3) ||
+          I->op == AGX_OPCODE_FCMPSEL || I->op == AGX_OPCODE_FCMP)
          agx_optimizer_fmov(ctx, defs, I);
 
       /* Inline immediates if we can. TODO: systematic */
@@ -3348,7 +4313,16 @@ agx_optimizer_forward(agx_context *ctx)
           I->op != AGX_OPCODE_UNIFORM_STORE && I->op != AGX_OPCODE_EXPORT)
          agx_optimizer_inline_imm(ctx, defs, I);
 
-      agx_optimizer_bitop_and(ctx, defs, I);
+      agx_instr *bitop_repl =
+         agx_optimizer_bitop_const(ctx, defs, initial_alloc, I);
+      if (!bitop_repl)
+         bitop_repl =
+            agx_optimizer_fold_byte_reassembly_or(ctx, defs, initial_alloc, I);
+      if (bitop_repl) {
+         if (bitop_repl->dest[0].value < initial_alloc)
+            defs[bitop_repl->dest[0].value] = bitop_repl;
+         continue;
+      }
       agx_optimizer_convert_u8(ctx, defs, I);
       agx_optimizer_minifloat_select(ctx, defs, I);
 
@@ -3400,9 +4374,10 @@ agx_optimizer_forward(agx_context *ctx)
          agx_optimizer_ballot(ctx, defs, I);
       } else if (I->op == AGX_OPCODE_BITOP) {
          agx_optimizer_bitop(ctx, defs, I);
-         agx_instr *mov = agx_optimizer_redundant_and(ctx, defs, I);
-         if (mov)
-            defs[mov->dest[0].value] = mov;
+         agx_instr *repl =
+            agx_optimizer_bitop_const(ctx, defs, initial_alloc, I);
+         if (repl && repl->dest[0].value < initial_alloc)
+            defs[repl->dest[0].value] = repl;
       } else if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) {
          agx_optimizer_signext(ctx, defs, I);
       }
@@ -3440,6 +4415,10 @@ agx_optimizer_forward(agx_context *ctx)
 
    agx_optimizer_factor_fadd_cmp(ctx, defs, initial_alloc);
 
+   if (zext_narrow_uses && zext_narrow_uses != stack_zext_narrow)
+      free(zext_narrow_uses);
+   if (uses && uses != stack_uses)
+      free(uses);
    if (defs != stack_defs)
       free(defs);
 }

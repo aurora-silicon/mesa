@@ -1137,3 +1137,594 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
 
    return progress;
 }
+
+static bool
+all_uses_fold_u16_hi(const nir_def *def, bool agx3b, bool m5, bool g18g)
+{
+   if (list_is_empty(&def->uses))
+      return true;
+
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if (alu->def.num_components != 1)
+         return false;
+
+      switch (alu->op) {
+      case nir_op_u2u8:
+      case nir_op_u2u16:
+      case nir_op_i2i8:
+      case nir_op_i2i16:
+      case nir_op_u2f16:
+      case nir_op_i2f16:
+      case nir_op_u2f32:
+      case nir_op_i2f32:
+         break;
+
+      case nir_op_iadd:
+      case nir_op_isub: {
+         if (alu->def.bit_size != 32)
+            return false;
+         unsigned idx = (use == &alu->src[0].src) ? 0 : 1;
+         nir_alu_src *other = &alu->src[1 - idx];
+         if (g18g) {
+            if (alu->op == nir_op_isub || nir_src_is_const(other->src))
+               return false;
+         } else if (m5 && !agx3b) {
+            if (nir_src_is_const(other->src) &&
+                nir_alu_src_as_uint(*other) <= 255)
+               return false;
+         }
+         break;
+      }
+
+      case nir_op_imul:
+         /* AGX3C (M5) folds zero-extended 16-bit sources directly into IMAD;
+          * AGX3B and G18G refuse mixed-width IMAD in agx_optimizer. */
+         if (!m5 || agx3b || g18g || alu->def.bit_size != 32)
+            return false;
+         break;
+
+      case nir_op_imadshl_agx:
+         if (!m5 || agx3b || g18g || alu->def.bit_size != 32)
+            return false;
+         if (use != &alu->src[0].src && use != &alu->src[1].src)
+            return false;
+         if (!nir_src_is_const(alu->src[3].src) ||
+             nir_alu_src_as_uint(alu->src[3]) != 0)
+            return false;
+         break;
+
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+scalar_has_other_use(const nir_def *def, unsigned comp,
+                     const nir_instr *ignore)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return true;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user == ignore)
+         continue;
+      if (user->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(user);
+         const unsigned src_idx =
+            (const nir_alu_src *)container_of(use, nir_alu_src, src) - alu->src;
+         const unsigned ncomp = nir_ssa_alu_instr_src_components(alu, src_idx);
+         bool uses_comp = false;
+         for (unsigned c = 0; c < ncomp; ++c) {
+            if (alu->src[src_idx].swizzle[c] == comp) {
+               uses_comp = true;
+               break;
+            }
+         }
+         if (!uses_comp)
+            continue;
+      }
+      return true;
+   }
+   return false;
+}
+
+/*
+ * Late cleanup for AGX3 after agx_nir_lower_algebraic_late turns unmasked
+ * extract_u16(x, 1) (originating from x >> 16) into
+ * u2u32(unpack_32_2x16_split_y(x)).
+ *
+ * When x is still live alongside the extract (e.g. bitwise hash mixing
+ * `x ^ (x >> 16)` or bitfield unpack) and a consumer cannot fold a
+ * zero-extended 16-bit half directly (bitwise ops, compares, selects, stores,
+ * or AGX3B/G18G imul/imad), agx_split cannot kill x in place and lowers to
+ * two 16/32-bit moves (split copy + zext mov) instead of a single native
+ * 32-bit shift/bfeil (x >> 16). When x has no other use, RA already emits a
+ * single 6-byte FSCIB zext mov directly from x's high half, so leave it
+ * untouched.
+ */
+bool
+agx_nir_opt_high_half_extract_to_ushr(nir_shader *shader, bool agx3b, bool m5,
+                                      bool g18g)
+{
+   if (!agx3b && !m5)
+      return false;
+
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_u2u32 || alu->def.bit_size != 32 ||
+                alu->def.num_components != 1)
+               continue;
+
+            nir_def *half_def = alu->src[0].src.ssa;
+            if (half_def->bit_size != 16 || half_def->num_components != 1 ||
+                !list_is_singular(&half_def->uses))
+               continue;
+
+            nir_instr *half_instr = nir_def_instr(half_def);
+            if (half_instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *unp = nir_instr_as_alu(half_instr);
+            if (unp->op != nir_op_unpack_32_2x16_split_y)
+               continue;
+
+            nir_def *word_def = unp->src[0].src.ssa;
+            const unsigned word_comp = unp->src[0].swizzle[0];
+            if (word_def->bit_size != 32)
+               continue;
+
+            if (!scalar_has_other_use(word_def, word_comp, half_instr))
+               continue;
+
+            if (all_uses_fold_u16_hi(&alu->def, agx3b, m5, g18g))
+               continue;
+
+            b.cursor = nir_before_instr(instr);
+            nir_def *word = nir_channel(&b, word_def, word_comp);
+            nir_def *shifted = nir_ushr_imm(&b, word, 16);
+            nir_def_replace(&alu->def, shifted);
+            nir_instr_remove(half_instr);
+            impl_progress = true;
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+static bool
+match_u2u32_from_u8(nir_scalar s, nir_scalar *y_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32 || !nir_scalar_is_alu(s) ||
+       nir_scalar_alu_op(s) != nir_op_u2u32)
+      return false;
+   nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+   if (src.def->bit_size != 8)
+      return false;
+   if (y_out)
+      *y_out = src;
+   return true;
+}
+
+static bool
+match_u2u32_from_u8_or_u16(nir_scalar s, nir_scalar *src_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32 || !nir_scalar_is_alu(s) ||
+       nir_scalar_alu_op(s) != nir_op_u2u32)
+      return false;
+   nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+   if (src.def->bit_size != 8 && src.def->bit_size != 16)
+      return false;
+   if (src_out)
+      *src_out = src;
+   return true;
+}
+
+static bool
+cmp_feeds_only_u16_bcsel(const nir_def *def)
+{
+   if (list_is_empty(&def->uses))
+      return false;
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->op != nir_op_bcsel || alu->def.bit_size != 16 ||
+          alu->def.num_components != 1)
+         return false;
+      if (use != &alu->src[0].src)
+         return false;
+   }
+   return true;
+}
+
+static bool
+is_minmax32_op(nir_op op)
+{
+   return op == nir_op_imin || op == nir_op_imax ||
+          op == nir_op_umin || op == nir_op_umax;
+}
+
+/*
+ * On G18G, narrow 32-bit signed comparisons and min/max trees over
+ * zero-extended unsigned bytes to native 16-bit unsigned operations:
+ *
+ * 1. Within a basic block, when a 32-bit signed value `x` is compared via
+ *    `ilt` against >= 4 zero-extended bytes `u2u32(y@8)` whose boolean results
+ *    feed only 16-bit `bcsel`s (native G18G `isel16` with `ULT`), clamp `x`
+ *    once to a 16-bit unsigned bound:
+ *      u2u32(y@8) <s x  <=>  u2u16(y@8) <u (uint16_t)clamp(x, 0, 256)
+ *      x <s u2u32(y@8)  <=>  !(u2u16(y@8) <u (uint16_t)(clamp(x, -1, 255) + 1))
+ *    Both identities are bit-exact for all int32_t x and uint8_t y without
+ *    overflow at INT32_MIN or INT32_MAX.
+ *
+ * 2. Narrow 32-bit `imin`/`imax`/`umin`/`umax` trees whose operands are
+ *    `u2u32(u8/u16)` (so both inputs lie in [0, 65535]) to 16-bit `umin`/`umax`
+ *    when doing so eliminates at least as many `u2u32` widenings as it keeps.
+ */
+bool
+agx_nir_opt_narrow_u8_cmp(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      /* Pass 1: per-block narrowing of >= 4 shared 32-bit ilt(x, u2u32(y@8)) /
+       * ilt(u2u32(y@8), x) feeding 16-bit bcsels. */
+      nir_foreach_block(block, impl) {
+         struct cmp_cand {
+            nir_def *x;
+            unsigned comp;
+            unsigned lo_cnt;
+            unsigned hi_cnt;
+            nir_instr *first_lo;
+            nir_instr *first_hi;
+            nir_def *bound_lo;
+            nir_def *bound_hi;
+         } cands[8];
+         unsigned nr_cands = 0;
+
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_ilt || alu->def.num_components != 1)
+               continue;
+            if (!cmp_feeds_only_u16_bcsel(&alu->def))
+               continue;
+
+            nir_scalar s0 = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+            nir_scalar s1 = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+            if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
+               continue;
+
+            const bool u0 = match_u2u32_from_u8(s0, NULL);
+            const bool u1 = match_u2u32_from_u8(s1, NULL);
+            if (u0 == u1)
+               continue;
+
+            nir_scalar x = nir_scalar_chase_movs(u0 ? s1 : s0);
+            unsigned ci = nr_cands;
+            for (unsigned i = 0; i < nr_cands; ++i) {
+               if (cands[i].x == x.def && cands[i].comp == x.comp) {
+                  ci = i;
+                  break;
+               }
+            }
+            if (ci == nr_cands) {
+               if (nr_cands == ARRAY_SIZE(cands))
+                  continue;
+               cands[nr_cands++] = (struct cmp_cand){
+                  .x = x.def,
+                  .comp = x.comp,
+               };
+            }
+            if (u0) {
+               if (cands[ci].lo_cnt++ == 0)
+                  cands[ci].first_lo = instr;
+            } else {
+               if (cands[ci].hi_cnt++ == 0)
+                  cands[ci].first_hi = instr;
+            }
+         }
+
+         bool any_cand = false;
+         for (unsigned i = 0; i < nr_cands; ++i) {
+            if (cands[i].lo_cnt >= 4) {
+               b.cursor = nir_before_instr(cands[i].first_lo);
+               nir_def *xd = nir_channel(&b, cands[i].x, cands[i].comp);
+               nir_def *clamped =
+                  nir_imin(&b, nir_imax(&b, xd, nir_imm_int(&b, 0)),
+                           nir_imm_int(&b, 256));
+               cands[i].bound_lo = nir_u2u16(&b, clamped);
+               any_cand = true;
+            }
+            if (cands[i].hi_cnt >= 4) {
+               b.cursor = nir_before_instr(cands[i].first_hi);
+               nir_def *xd = nir_channel(&b, cands[i].x, cands[i].comp);
+               nir_def *clamped =
+                  nir_imin(&b, nir_imax(&b, xd, nir_imm_int(&b, -1)),
+                           nir_imm_int(&b, 255));
+               cands[i].bound_hi = nir_u2u16(&b, nir_iadd_imm(&b, clamped, 1));
+               any_cand = true;
+            }
+         }
+         if (!any_cand)
+            continue;
+
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_ilt || alu->def.num_components != 1)
+               continue;
+            if (!cmp_feeds_only_u16_bcsel(&alu->def))
+               continue;
+
+            nir_scalar s0 = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+            nir_scalar s1 = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+            if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
+               continue;
+
+            nir_scalar y0, y1;
+            const bool u0 = match_u2u32_from_u8(s0, &y0);
+            const bool u1 = match_u2u32_from_u8(s1, &y1);
+            if (u0 == u1)
+               continue;
+
+            nir_scalar x = nir_scalar_chase_movs(u0 ? s1 : s0);
+            for (unsigned i = 0; i < nr_cands; ++i) {
+               if (cands[i].x != x.def || cands[i].comp != x.comp)
+                  continue;
+
+               if (u0 && cands[i].bound_lo) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def *y16 = nir_u2u16(&b, nir_channel(&b, y0.def, y0.comp));
+                  nir_def *cmp = nir_ult(&b, y16, cands[i].bound_lo);
+                  nir_def_replace(&alu->def, cmp);
+                  impl_progress = true;
+               } else if (u1 && cands[i].bound_hi) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def *y16 = nir_u2u16(&b, nir_channel(&b, y1.def, y1.comp));
+                  nir_def *cmp = nir_ult(&b, y16, cands[i].bound_hi);
+                  nir_foreach_use_safe(use, &alu->def) {
+                     nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(use));
+                     nir_def *t_ssa = sel->src[1].src.ssa;
+                     uint8_t t_swiz = sel->src[1].swizzle[0];
+                     nir_def *f_ssa = sel->src[2].src.ssa;
+                     uint8_t f_swiz = sel->src[2].swizzle[0];
+                     nir_src_rewrite(&sel->src[0].src, cmp);
+                     sel->src[0].swizzle[0] = 0;
+                     nir_src_rewrite(&sel->src[1].src, f_ssa);
+                     sel->src[1].swizzle[0] = f_swiz;
+                     nir_src_rewrite(&sel->src[2].src, t_ssa);
+                     sel->src[2].swizzle[0] = t_swiz;
+                  }
+                  nir_instr_remove(instr);
+                  impl_progress = true;
+               }
+               break;
+            }
+         }
+      }
+
+      /* Pass 2: narrow 32-bit imin/imax/umin/umax trees over u2u32(u8/u16)
+       * operands to 16-bit umin/umax when doing so is profitable. */
+      bool has_minmax = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (!is_minmax32_op(alu->op) || alu->def.bit_size != 32 ||
+                alu->def.num_components != 1)
+               continue;
+            nir_scalar s0 = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+            nir_scalar s1 = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+            if (match_u2u32_from_u8_or_u16(s0, NULL) &&
+                match_u2u32_from_u8_or_u16(s1, NULL)) {
+               has_minmax = true;
+               break;
+            }
+         }
+         if (has_minmax)
+            break;
+      }
+
+      if (has_minmax) {
+         nir_index_ssa_defs(impl);
+         const unsigned n = impl->ssa_alloc;
+         uint8_t *is_narrow = rzalloc_array(NULL, uint8_t, n);
+         nir_def **narrow_def = rzalloc_array(NULL, nir_def *, n);
+         if (!is_narrow || !narrow_def) {
+            ralloc_free(is_narrow);
+            ralloc_free(narrow_def);
+            progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+            continue;
+         }
+
+         /* Identify all 32-bit SSA defs provably in [0, 65535] via u2u32 or
+          * min/max closure. Value 1 = u2u32 leaf, 2 = candidate minmax op. */
+         unsigned minmax_cnt = 0;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+                  continue;
+               if (alu->op == nir_op_u2u32) {
+                  nir_def *src = alu->src[0].src.ssa;
+                  if (src->bit_size == 8 || src->bit_size == 16)
+                     is_narrow[alu->def.index] = 1;
+               } else if (is_minmax32_op(alu->op)) {
+                  const unsigned i0 = alu->src[0].src.ssa->index;
+                  const unsigned i1 = alu->src[1].src.ssa->index;
+                  if (i0 < n && i1 < n && is_narrow[i0] && is_narrow[i1]) {
+                     is_narrow[alu->def.index] = 2;
+                     minmax_cnt++;
+                  }
+               }
+            }
+         }
+
+         /* Check profitability: count u2u32 leaves that become dead vs
+          * minmax roots that still have non-minmax 32-bit uses. */
+         unsigned dead_u2u32 = 0;
+         unsigned root_u2u32 = 0;
+         if (minmax_cnt > 0) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->def.index >= n)
+                     continue;
+                  const uint8_t tag = is_narrow[alu->def.index];
+                  if (tag == 1) {
+                     bool used_by_minmax = false;
+                     bool other_use = false;
+                     nir_foreach_use_including_if(use, &alu->def) {
+                        if (nir_src_is_if(use)) {
+                           other_use = true;
+                           break;
+                        }
+                        nir_instr *p = nir_src_use_instr(use);
+                        if (p->type == nir_instr_type_alu &&
+                            nir_instr_as_alu(p)->def.index < n &&
+                            is_narrow[nir_instr_as_alu(p)->def.index] == 2) {
+                           used_by_minmax = true;
+                        } else {
+                           other_use = true;
+                           break;
+                        }
+                     }
+                     if (used_by_minmax && !other_use)
+                        dead_u2u32++;
+                  } else if (tag == 2) {
+                     bool other_use = false;
+                     nir_foreach_use_including_if(use, &alu->def) {
+                        if (nir_src_is_if(use)) {
+                           other_use = true;
+                           break;
+                        }
+                        nir_instr *p = nir_src_use_instr(use);
+                        if (!(p->type == nir_instr_type_alu &&
+                              nir_instr_as_alu(p)->def.index < n &&
+                              is_narrow[nir_instr_as_alu(p)->def.index] == 2)) {
+                           other_use = true;
+                           break;
+                        }
+                     }
+                     if (other_use)
+                        root_u2u32++;
+                  }
+               }
+            }
+         }
+
+         if (dead_u2u32 > root_u2u32) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->def.index >= n)
+                     continue;
+                  const uint8_t tag = is_narrow[alu->def.index];
+                  if (tag == 1) {
+                     bool used_by_minmax = false;
+                     nir_foreach_use(use, &alu->def) {
+                        nir_instr *p = nir_src_use_instr(use);
+                        if (p->type == nir_instr_type_alu &&
+                            nir_instr_as_alu(p)->def.index < n &&
+                            is_narrow[nir_instr_as_alu(p)->def.index] == 2) {
+                           used_by_minmax = true;
+                           break;
+                        }
+                     }
+                     if (!used_by_minmax)
+                        continue;
+                     b.cursor = nir_before_instr(instr);
+                     nir_def *src = nir_channel(&b, alu->src[0].src.ssa,
+                                                alu->src[0].swizzle[0]);
+                     narrow_def[alu->def.index] =
+                        src->bit_size == 16 ? src : nir_u2u16(&b, src);
+                  } else if (tag == 2) {
+                     nir_def *s0d = alu->src[0].src.ssa;
+                     nir_def *s1d = alu->src[1].src.ssa;
+                     nir_def *a16 =
+                        s0d->index < n ? narrow_def[s0d->index] : NULL;
+                     nir_def *b16 =
+                        s1d->index < n ? narrow_def[s1d->index] : NULL;
+                     nir_alu_instr *s0a = NULL;
+                     nir_alu_instr *s1a = NULL;
+                     if (!a16 && nir_def_instr(s0d)->type == nir_instr_type_alu &&
+                         nir_def_as_alu(s0d)->op == nir_op_u2u32 &&
+                         nir_def_as_alu(s0d)->src[0].src.ssa->bit_size == 16)
+                        s0a = nir_def_as_alu(s0d);
+                     if (!b16 && nir_def_instr(s1d)->type == nir_instr_type_alu &&
+                         nir_def_as_alu(s1d)->op == nir_op_u2u32 &&
+                         nir_def_as_alu(s1d)->src[0].src.ssa->bit_size == 16)
+                        s1a = nir_def_as_alu(s1d);
+                     if ((!a16 && !s0a) || (!b16 && !s1a))
+                        continue;
+                     b.cursor = nir_before_instr(instr);
+                     if (!a16)
+                        a16 = nir_channel(&b, s0a->src[0].src.ssa,
+                                          s0a->src[0].swizzle[0]);
+                     if (!b16)
+                        b16 = nir_channel(&b, s1a->src[0].src.ssa,
+                                          s1a->src[0].swizzle[0]);
+                     const bool is_min =
+                        alu->op == nir_op_imin || alu->op == nir_op_umin;
+                     nir_def *res16 =
+                        is_min ? nir_umin(&b, a16, b16) : nir_umax(&b, a16, b16);
+                     narrow_def[alu->def.index] = res16;
+                     nir_def *wide = nir_u2u32(&b, res16);
+                     nir_def_replace(&alu->def, wide);
+                     impl_progress = true;
+                  }
+               }
+            }
+         }
+
+         ralloc_free(is_narrow);
+         ralloc_free(narrow_def);
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}

@@ -705,136 +705,213 @@ test_completed_timeline_wait(void)
 {
    struct test_fixture *f = new_fixture();
    const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
-   struct hk_gpu_waits *gw = &f->dev.gpu_waits;
-   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
-
    struct vk_sync tl;
    init_timeline_sync(f, &tl, 0);
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
 
-   /* Value 0 is trivially satisfied for any private timeline. */
-   T("timeline wait for value 0 is elided cross-queue without raising floor",
-     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 0, floor) &&
-     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
-   T("timeline wait for value 0 is elided on wait-only submits",
+   /* Timeline value 0 is always satisfied on private non-virtio timelines. */
+   T("private timeline wait on value 0 is elided before any signal",
      hk_gpu_waits_take(&f->dev, NULL, &tl, 0, NULL));
-
-   /* Coalesced run: values 1..3 signalled at consecutive points 10..12. */
-   f->q1.sync.submitted[HK_SYNC_VDM] = 5;
-   f->q1.sync.submitted[HK_SYNC_CDM] = 7;
-   const struct vk_sync_signal s1 = {.sync = &tl, .signal_value = 1};
-   publish_completion(&f->dev, &f->q1, 10, 1, &s1);
-   f->q1.sync.submitted[HK_SYNC_VDM] = 6;
-   f->q1.sync.submitted[HK_SYNC_CDM] = 8;
-   const struct vk_sync_signal s2 = {.sync = &tl, .signal_value = 2};
-   publish_completion(&f->dev, &f->q1, 11, 1, &s2);
-   f->q1.sync.submitted[HK_SYNC_VDM] = 7;
-   f->q1.sync.submitted[HK_SYNC_CDM] = 9;
-   const struct vk_sync_signal s3 = {.sync = &tl, .signal_value = 3};
-   publish_completion(&f->dev, &f->q1, 12, 1, &s3);
-
-   /* Non-contiguous higher run: value 10 signalled at point 20. */
-   f->q1.sync.submitted[HK_SYNC_VDM] = 15;
-   f->q1.sync.submitted[HK_SYNC_CDM] = 17;
-   const struct vk_sync_signal s10 = {.sync = &tl, .signal_value = 10};
-   publish_completion(&f->dev, &f->q1, 20, 1, &s10);
-
-   /* Before point 10 completes, cross-queue wait keeps its kernel in_sync. */
-   hk_queue_note_signalled(&f->q1, 9);
-   memset(floor, 0, sizeof(floor));
-   T("uncompleted cross-queue timeline wait keeps kernel input sync",
-     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 1, floor) &&
-     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
-   T("uncompleted wait-only timeline wait keeps kernel input sync",
+   T("private timeline wait on value 1 still needs DRM before any signal",
      !hk_gpu_waits_take(&f->dev, NULL, &tl, 1, NULL));
 
-   /* Once point 11 completes, values 1 and 2 are elided with zero floor,
-    * while value 3 still needs either kernel sync (cross-queue) or ordinals
-    * (same-queue). */
+   /* Coalesced run: values 1..4 at queue points 11..14, then a gap to value 8
+    * at queue point 20. */
+   f->q1.sync.submitted[HK_SYNC_CDM] = 40;
+   for (uint64_t v = 1; v <= 4; ++v) {
+      const struct vk_sync_signal s = {.sync = &tl, .signal_value = v};
+      publish_completion(&f->dev, &f->q1, 10 + v, 1, &s);
+   }
+   f->q1.sync.submitted[HK_SYNC_CDM] = 80;
+   const struct vk_sync_signal s8 = {.sync = &tl, .signal_value = 8};
+   publish_completion(&f->dev, &f->q1, 20, 1, &s8);
+
+   /* Before point 12 completes, cross-queue wait on value 2 needs DRM, while
+    * same-queue wait falls back to exact prior ordinals. */
    hk_queue_note_signalled(&f->q1, 11);
-   memset(floor, 0, sizeof(floor));
-   T("completed cross-queue timeline wait inside coalesced run elides with zero floor",
-     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 2, floor) &&
+   T("cross-queue timeline wait on 1 is elided at point 11",
+     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 1, floor) &&
      !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
-   T("completed timeline wait is not consumed and can be elided repeatedly",
-     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 2, floor) &&
-     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
-   T("completed wait-only timeline wait elides without queue or floor",
+   T("wait-only timeline wait on 1 is elided at point 11",
      hk_gpu_waits_take(&f->dev, NULL, &tl, 1, NULL));
-   memset(floor, 0, sizeof(floor));
-   T("completed same-queue timeline wait elides without raising ordinal floor",
+   T("timeline completion proof is reusable and not consumed",
+     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 1, floor) &&
+     has_done_tag(&f->dev.gpu_waits, &tl));
+   T("same-queue completed timeline wait imports no ordinals",
+     hk_gpu_waits_take(&f->dev, &f->q1, &tl, 1, floor) &&
+     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
+   T("cross-queue timeline wait on 2 still needs DRM at point 11",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 2, floor));
+   T("same-queue uncompleted timeline wait still lowers to ordinals",
      hk_gpu_waits_take(&f->dev, &f->q1, &tl, 2, floor) &&
-     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
-   T("uncompleted higher value in coalesced run still needs cross-queue sync",
-     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 3, floor));
-   memset(floor, 0, sizeof(floor));
-   T("uncompleted higher value same-queue still lowers to exact ordinals",
-     hk_gpu_waits_take(&f->dev, &f->q1, &tl, 3, floor) &&
-     floor[HK_SYNC_VDM] == 7 && floor[HK_SYNC_CDM] == 9);
+     floor[HK_SYNC_CDM] == 40);
 
-   /* A wait strictly below a completed run's first_value (value 6 < 10) is
-    * covered once point 20 completes. */
-   T("gap value below uncompleted run is not elided early",
+   /* Advance to point 13: values 1..3 elided; value 4 and gap value 6 not yet. */
+   memset(floor, 0, sizeof(floor));
+   hk_queue_note_signalled(&f->q1, 13);
+   T("coalesced run midpoint value 3 is elided at point 13",
+     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 3, floor) &&
+     !floor[HK_SYNC_CDM]);
+   T("coalesced run end value 4 still needs DRM at point 13",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 4, floor));
+   T("gap value 6 still needs DRM before point 20",
      !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 6, floor));
-   hk_queue_note_signalled(&f->q1, 20);
-   memset(floor, 0, sizeof(floor));
-   T("gap value below completed run is elided cross-queue with zero floor",
-     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 6, floor) &&
-     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
-   T("value above highest completed run is never elided",
-     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 11, floor));
 
-   /* Negative guards: shared, multi-queue, host-signalled, queue-cleared,
-    * virtio, and disabled timeline completion tracking. */
-   struct vk_sync shared_tl = {
-      .type = t,
-      .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE,
-   };
-   T("shared timeline never elides via done proof",
+   /* Advance to point 20: gap value 6 and value 8 are elided; value 9 is not. */
+   hk_queue_note_signalled(&f->q1, 20);
+   T("gap value 6 is elided once later signal 8 at point 20 completes",
+     hk_gpu_waits_take(&f->dev, &f->q2, &tl, 6, floor) &&
+     !floor[HK_SYNC_CDM]);
+   T("value 8 is elided at point 20 even when exact-prior lowering is off",
+     (f->dev.gpu_waits.enabled = false,
+      hk_gpu_waits_take(&f->dev, &f->q1, &tl, 8, floor)) &&
+     !floor[HK_SYNC_CDM]);
+   f->dev.gpu_waits.enabled = true;
+   T("value above every published signal still needs DRM",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 9, floor));
+
+   /* Virtio must never elide timeline waits via completion tracking. */
+   f->dev.dev.is_virtio = true;
+   T("virtio never elides completed timeline waits",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 8, floor) &&
+     !hk_gpu_waits_take(&f->dev, NULL, &tl, 0, NULL));
+   f->dev.dev.is_virtio = false;
+
+   /* Shared timelines always use DRM (including value 0). */
+   struct vk_sync shared_tl;
+   init_timeline_sync(f, &shared_tl, 0);
+   vk_sync_add_flags(&shared_tl, VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE);
+   const struct vk_sync_signal shared_s = {.sync = &shared_tl, .signal_value = 1};
+   publish_completion(&f->dev, &f->q1, 21, 1, &shared_s);
+   hk_queue_note_signalled(&f->q1, 21);
+   T("shared timeline never elides waits via completion proof",
+     !hk_gpu_waits_take(&f->dev, NULL, &shared_tl, 1, NULL) &&
      !hk_gpu_waits_take(&f->dev, NULL, &shared_tl, 0, NULL));
 
+   /* Multi-queue timeline permanently disqualifies completion elision. */
    struct vk_sync mq_tl;
    init_timeline_sync(f, &mq_tl, 0);
    const struct vk_sync_signal mq1 = {.sync = &mq_tl, .signal_value = 1};
    const struct vk_sync_signal mq2 = {.sync = &mq_tl, .signal_value = 2};
-   publish_completion(&f->dev, &f->q1, 21, 1, &mq1);
-   publish_completion(&f->dev, &f->q2, 21, 1, &mq2);
-   hk_queue_note_signalled(&f->q1, 25);
-   hk_queue_note_signalled(&f->q2, 25);
-   T("multi-queue timeline never elides via done proof",
-     !hk_gpu_waits_take(&f->dev, &f->q2, &mq_tl, 1, floor));
+   publish_completion(&f->dev, &f->q1, 22, 1, &mq1);
+   hk_queue_note_signalled(&f->q1, 22);
+   T("single-queue timeline elides before second producer",
+     hk_gpu_waits_take(&f->dev, NULL, &mq_tl, 1, NULL));
+   publish_completion(&f->dev, &f->q2, 23, 1, &mq2);
+   hk_queue_note_signalled(&f->q2, 23);
+   T("multi-queue timeline never elides waits via completion proof",
+     !hk_gpu_waits_take(&f->dev, NULL, &mq_tl, 1, NULL) &&
+     !hk_gpu_waits_take(&f->dev, NULL, &mq_tl, 2, NULL));
 
+   /* Host signal invalidates the completion tag. */
    struct vk_sync host_tl;
    init_timeline_sync(f, &host_tl, 0);
-   const struct vk_sync_signal hs1 = {.sync = &host_tl, .signal_value = 1};
-   publish_completion(&f->dev, &f->q1, 22, 1, &hs1);
-   T("host signal invalidates timeline completion tag",
+   const struct vk_sync_signal hs = {.sync = &host_tl, .signal_value = 1};
+   publish_completion(&f->dev, &f->q1, 24, 1, &hs);
+   hk_queue_note_signalled(&f->q1, 24);
+   T("host signal invalidates timeline completion proof",
      t->signal(&f->dev.vk, &host_tl, 2) == VK_SUCCESS &&
-     !hk_gpu_waits_take(&f->dev, &f->q2, &host_tl, 1, floor));
+     !hk_gpu_waits_take(&f->dev, NULL, &host_tl, 1, NULL));
 
-   struct vk_sync zp_tl;
-   init_timeline_sync(f, &zp_tl, 0);
-   const struct vk_sync_signal zp1 = {.sync = &zp_tl, .signal_value = 1};
-   const struct vk_sync_signal zp2 = {.sync = &zp_tl, .signal_value = 2};
-   publish_completion(&f->dev, &f->q1, 23, 1, &zp1);
+   /* A zero queue_point clears earlier runs and records no completion proof. */
+   struct vk_sync zero_pt_tl;
+   init_timeline_sync(f, &zero_pt_tl, 0);
+   const struct vk_sync_signal zp1 = {.sync = &zero_pt_tl, .signal_value = 1};
+   const struct vk_sync_signal zp2 = {.sync = &zero_pt_tl, .signal_value = 2};
+   publish_completion(&f->dev, &f->q1, 25, 1, &zp1);
+   hk_queue_note_signalled(&f->q1, 25);
    publish_completion(&f->dev, &f->q1, 0, 1, &zp2);
-   T("queue_point==0 clears timeline completion history",
-     !hk_gpu_waits_take(&f->dev, &f->q2, &zp_tl, 1, floor));
+   T("zero queue_point clears prior timeline completion runs",
+     !hk_gpu_waits_take(&f->dev, NULL, &zero_pt_tl, 1, NULL) &&
+     !hk_gpu_waits_take(&f->dev, NULL, &zero_pt_tl, 2, NULL));
 
-   f->dev.dev.is_virtio = true;
-   T("virtio never elides timeline waits via done proof",
-     !hk_gpu_waits_take(&f->dev, NULL, &tl, 1, NULL) &&
-     !hk_gpu_waits_take(&f->dev, NULL, &tl, 0, NULL));
-   f->dev.dev.is_virtio = false;
-
-   gw->done_timeline_disabled = true;
-   T("disabled timeline tracking never elides waits via done proof",
-     !hk_gpu_waits_take(&f->dev, NULL, &tl, 1, NULL) &&
-     !hk_gpu_waits_take(&f->dev, NULL, &tl, 0, NULL));
-   gw->done_timeline_disabled = false;
-
+   /* Queue teardown drops the timeline completion tag. */
    hk_gpu_waits_clear_queue(&f->dev, &f->q1);
-   T("clear_queue drops timeline completion proof",
-     !hk_gpu_waits_take(&f->dev, &f->q2, &tl, 1, floor));
+   T("clear_queue invalidates timeline completion proof",
+     !hk_gpu_waits_take(&f->dev, NULL, &tl, 8, NULL));
+
+   /* Global timeline disable blocks completion elision including value 0. */
+   struct vk_sync dis_tl;
+   init_timeline_sync(f, &dis_tl, 0);
+   const struct vk_sync_signal ds = {.sync = &dis_tl, .signal_value = 1};
+   publish_completion(&f->dev, &f->q2, 30, 1, &ds);
+   hk_queue_note_signalled(&f->q2, 30);
+   T("timeline elides before global timeline disable",
+     hk_gpu_waits_take(&f->dev, NULL, &dis_tl, 1, NULL));
+   f->dev.gpu_waits.done_timeline_disabled = true;
+   T("done_timeline_disabled blocks timeline completion elision",
+     !hk_gpu_waits_take(&f->dev, NULL, &dis_tl, 1, NULL) &&
+     !hk_gpu_waits_take(&f->dev, NULL, &dis_tl, 0, NULL));
+
+   free_fixture(f);
+}
+
+static void
+test_batched_forget_helpers(void)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct vk_sync b1 = {.type = t};
+   struct vk_sync b2 = {.type = t};
+   struct vk_sync tl1, tl2;
+   init_timeline_sync(f, &tl1, 0);
+   init_timeline_sync(f, &tl2, 0);
+
+   f->q1.sync.submitted[HK_SYNC_CDM] = 15;
+   const struct vk_sync_signal sigs[3] = {
+      {.sync = &b1, .signal_value = 0},
+      {.sync = &b2, .signal_value = 0},
+      {.sync = &tl1, .signal_value = 1},
+   };
+   publish_completion(&f->dev, &f->q1, 10, 3, sigs);
+   hk_queue_note_signalled(&f->q1, 10);
+
+   /* Batched forget_waits skips timelines and consumes all binaries. */
+   const struct vk_sync_wait mixed_waits[3] = {
+      {.sync = &tl1, .wait_value = 1},
+      {.sync = &b1, .wait_value = 0},
+      {.sync = &b2, .wait_value = 0},
+   };
+   hk_gpu_waits_forget_waits(&f->dev, 3, mixed_waits);
+   T("batched forget_waits consumes every binary tag",
+     !has_done_tag(&f->dev.gpu_waits, &b1) &&
+     !has_done_tag(&f->dev.gpu_waits, &b2) &&
+     !find_wait_tag(&f->dev.gpu_waits, &b1) &&
+     !find_wait_tag(&f->dev.gpu_waits, &b2));
+   T("batched forget_waits preserves timeline completion and ordinal records",
+     has_done_tag(&f->dev.gpu_waits, &tl1) &&
+     hk_gpu_waits_take(&f->dev, NULL, &tl1, 1, NULL));
+
+   /* Timeline-only forget_waits is a zero-lock no-op. */
+   const struct vk_sync_wait tl_only = {.sync = &tl1, .wait_value = 1};
+   hk_gpu_waits_forget_waits(&f->dev, 1, &tl_only);
+   T("timeline-only forget_waits leaves timeline untouched",
+     has_done_tag(&f->dev.gpu_waits, &tl1));
+
+   /* Batched forget_signals forgets multiple binary and timeline records. */
+   const struct vk_sync_signal s_tl2 = {.sync = &tl2, .signal_value = 1};
+   publish_completion(&f->dev, &f->q1, 11, 2, sigs);
+   publish_completion(&f->dev, &f->q1, 12, 1, &s_tl2);
+   const struct vk_sync_signal forget_sigs[3] = {
+      {.sync = &b1, .signal_value = 0},
+      {.sync = &b2, .signal_value = 0},
+      {.sync = &tl1, .signal_value = 2},
+   };
+   hk_gpu_waits_forget_signals(&f->dev, 3, forget_sigs);
+   T("batched forget_signals clears all target records while leaving others",
+     !has_done_tag(&f->dev.gpu_waits, &b1) &&
+     !has_done_tag(&f->dev.gpu_waits, &b2) &&
+     !has_done_tag(&f->dev.gpu_waits, &tl1) &&
+     has_done_tag(&f->dev.gpu_waits, &tl2));
+
+   /* Batched forget_destroyed drops permanent and temporary syncs together. */
+   publish_completion(&f->dev, &f->q1, 13, 1, &sigs[0]);
+   hk_gpu_waits_forget_destroyed(&f->dev, &tl2, &b1);
+   T("batched forget_destroyed removes both timeline and binary entries",
+     !find_timeline(&f->dev.gpu_waits, &tl2) &&
+     !has_done_tag(&f->dev.gpu_waits, &tl2) &&
+     !has_done_tag(&f->dev.gpu_waits, &b1) &&
+     !find_wait_tag(&f->dev.gpu_waits, &b1));
 
    free_fixture(f);
 }
@@ -1883,6 +1960,7 @@ main(void)
    test_submit_signal_failure();
    test_completed_binary_wait();
    test_completed_timeline_wait();
+   test_batched_forget_helpers();
    test_opaque_fd_sharing();
    test_opaque_fd_export_interleaved();
    test_timeline_opaque_fd_failure(false, false);

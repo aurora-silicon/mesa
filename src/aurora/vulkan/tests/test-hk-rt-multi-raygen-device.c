@@ -92,7 +92,7 @@ static const char *const form_names[] = {"direct", "indirect", "indirect 2"};
 
 /* What a walk of one compute stream found. */
 struct walk {
-   unsigned launches, indirect_launches, calls;
+   unsigned launches, indirect_launches, group_launches, calls;
 };
 
 /* The memory of the streams of a command buffer. */
@@ -152,6 +152,7 @@ walk_stream(const struct chunk *chunks, unsigned count, uint64_t addr,
       }
       walk->launches++;
       walk->indirect_launches += mode != 0;
+      walk->group_launches += mode == AGX_CDM_MODE_INDIRECT_GLOBAL;
       w += mode_words[mode];
    }
    fprintf(stderr, "FAIL the stream does not end\n");
@@ -410,19 +411,33 @@ main(int argc, char **argv)
        * writes the group counts, then one Mode-1 indirect launch per group on
        * chips with native indirect groups (or a grid helper + Mode-2 indirect
        * launch per group on legacy G15). */
+      const struct agx_device *dev = &hk_device_from_handle(device)->dev;
       const bool native_groups =
-         agx_dev_native_indirect_groups(&hk_device_from_handle(device)->dev);
+         agx_dev_native_indirect_groups(dev) || agx_chip_hal300_path(dev->chip);
+      const unsigned expected_groups = native_groups ? RAYGENS : 0;
       const unsigned min_inline_launches =
          native_groups ? 1 + RAYGENS : 1 + 2 * RAYGENS;
       const struct walk walk = walk_command_buffer(cb);
+      VK_FROM_HANDLE(hk_cmd_buffer, hcb, cb);
+      bool saw_bda_write = false;
+      list_for_each_entry(struct hk_cs, cs, &hcb->control_streams, node) {
+         if (cs->type != HK_CS_CDM)
+            continue;
+         CHECK(cs->uses_bda);
+         if (cs->writes_bda)
+            saw_bda_write = true;
+      }
+      CHECK(saw_bda_write);
       const bool ok = calls ? walk.calls == 1 && walk.indirect_launches == 0 &&
                                  walk.launches >= 1
                             : walk.calls == 0 &&
                                  walk.indirect_launches == RAYGENS &&
+                                 walk.group_launches == expected_groups &&
                                  walk.launches >= min_inline_launches;
-      printf("%s %-10s %u launches (%u indirect), %u links with return\n",
+      printf("%s %-10s %u launches (%u indirect, %u mode 1), "
+             "%u links with return\n",
              ok ? "ok  " : "FAIL", form_names[form], walk.launches,
-             walk.indirect_launches, walk.calls);
+             walk.indirect_launches, walk.group_launches, walk.calls);
       failed |= !ok;
 
       const VkSubmitInfo submit = {

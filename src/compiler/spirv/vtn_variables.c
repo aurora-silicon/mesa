@@ -2864,6 +2864,32 @@ vtn_access_from_spirv(SpvMemoryAccessMask access)
 }
 
 
+static enum gl_access_qualifier
+vtn_pointer_access(struct vtn_builder *b, const struct vtn_pointer *ptr,
+                   SpvMemoryAccessMask access)
+{
+   enum gl_access_qualifier result = vtn_access_from_spirv(access);
+
+   /* For the Vulkan memory model, NonPrivatePointer opts ordinary loads
+    * and stores into availability and visibility operations. Keep volatile
+    * accesses conservative. Atomics have their own semantics.
+    */
+   if (b->options->mark_private_physical_access &&
+       b->mem_model == SpvMemoryModelVulkan &&
+       ptr->mode == vtn_variable_mode_phys_ssbo) {
+      if (access & (SpvMemoryAccessNonPrivatePointerMask |
+                    SpvMemoryAccessMakePointerAvailableMask |
+                    SpvMemoryAccessMakePointerVisibleMask)) {
+         b->has_nonprivate_phys_ssbo_access = true;
+      } else if (!(access & SpvMemoryAccessVolatileMask)) {
+         b->has_private_phys_ssbo_access = true;
+         result |= ACCESS_VULKAN_PRIVATE;
+      }
+   }
+
+   return result;
+}
+
 SpvMemorySemanticsMask
 vtn_mode_to_memory_semantics(enum vtn_variable_mode mode)
 {
@@ -3316,6 +3342,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
 
       vtn_emit_make_visible_barrier(b, src_access, src_scope, src->mode);
 
+      vtn_record_phys_ssbo_nonprivate(b, dest, dest_access);
+      vtn_record_phys_ssbo_nonprivate(b, src, src_access);
       vtn_variable_copy(b, dest, src,
                         vtn_access_from_spirv(dest_access),
                         vtn_access_from_spirv(src_access));
@@ -3346,6 +3374,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
 
       vtn_emit_make_visible_barrier(b, src_access, src_scope, src->mode);
 
+      vtn_record_phys_ssbo_nonprivate(b, dest, dest_access);
+      vtn_record_phys_ssbo_nonprivate(b, src, src_access);
       nir_memcpy_deref_with_access(&b->nb,
                                    vtn_pointer_to_deref(b, dest),
                                    vtn_pointer_to_deref(b, src),
@@ -3375,7 +3405,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
 
       vtn_emit_make_visible_barrier(b, access, scope, src->mode);
 
-      vtn_push_ssa_value(b, w[2], vtn_variable_load(b, src, vtn_access_from_spirv(access)));
+      enum gl_access_qualifier nir_access = vtn_pointer_access(b, src, access);
+      vtn_push_ssa_value(b, w[2], vtn_variable_load(b, src, nir_access));
       break;
    }
 
@@ -3474,7 +3505,7 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       vtn_get_mem_operands(b, w, count, &idx, &access, &alignment, &scope, NULL);
       dest = vtn_align_pointer(b, dest, alignment);
 
-      enum gl_access_qualifier nir_access = vtn_access_from_spirv(access);
+      enum gl_access_qualifier nir_access = vtn_pointer_access(b, dest, access);
       if (!vtn_try_store_large_constant_array(b, src_val, dest, nir_access)) {
          struct vtn_ssa_value *src = vtn_ssa_value(b, w[2]);
          vtn_variable_store(b, src, dest, nir_access);

@@ -142,6 +142,7 @@ fixture_fini(struct test_fixture *f)
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.oq_ends);
    util_dynarray_fini(&f->cmd.meta_push_saves);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    free(f->cmd.retained_set);
 }
@@ -1201,6 +1202,9 @@ test_g17p_primary_face_and_blend_const_dirty(void)
    };
    f->cmd.state.gfx.render.g17p_rt0_layout_supported = true;
    f->cmd.vk.dynamic_graphics_state.cb.attachment_count = 1;
+   f->cmd.vk.dynamic_graphics_state.cb.color_write_enables = 0x1;
+   f->cmd.vk.dynamic_graphics_state.cb.attachments[0].blend_enable = true;
+   f->cmd.vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
    f->cmd.vk.dynamic_graphics_state.cb.attachments[0].src_color_blend_factor =
       VK_BLEND_FACTOR_CONSTANT_COLOR;
 

@@ -74,6 +74,21 @@ op_is_add_or(nir_op op)
    return op == nir_op_iadd || op == nir_op_ior || op == nir_op_ixor;
 }
 
+/* Whether op, which is an addition or alike, has the same bits from #bit up
+ * without the addend.
+ */
+static bool
+is_addend_below(opt_uub_state *state, nir_op op, nir_scalar addend,
+                nir_scalar other, unsigned bit)
+{
+   const uint32_t max = uub(state, addend);
+   if (max > BITFIELD64_MASK(bit))
+      return false;
+
+   /* There is no carry if the addend fits in the low zeros of the other. */
+   return op != nir_op_iadd || util_last_bit(max) <= num_lsb_zero(state, other);
+}
+
 static bool
 get_disjoint_add_src(opt_uub_state *state, nir_scalar *src, unsigned constant)
 {
@@ -191,37 +206,18 @@ opt_uub_iand(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
    return false;
 }
 
-static nir_op
-invert_cmp(nir_op op)
-{
-   switch (op) {
-   case nir_op_ult:
-      return nir_op_uge;
-   case nir_op_uge:
-      return nir_op_ult;
-   case nir_op_ilt:
-      return nir_op_ige;
-   case nir_op_ige:
-      return nir_op_ilt;
-   default:
-      UNREACHABLE("unexpected cmp op");
-   }
-}
-
-/* ult src, const: if uub(src) < cmp -> true
- * uge src, const: if uub(src) < cmp -> false
- * ilt src, const: if uub(src) >= 0 && cmp <  0 -> false
- *                 if uub(src) >= 0 && cmp >= 0 -> ult src, const
- * ige src, const: if uub(src) >= 0 && cmp <  0 -> true
- *                 if uub(src) >= 0 && cmp >= 0 -> uge src, const
- */
+/* Fold integer comparisons against a constant using unsigned upper bounds and
+ * signed range bounds (which also supply a sound unsigned lower bound whenever
+ * sr.lower_bound >= 0). */
 static bool
 opt_uub_cmp(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 {
    assert(alu->op == nir_op_ult || alu->op == nir_op_uge ||
-          alu->op == nir_op_ilt || alu->op == nir_op_ige);
+          alu->op == nir_op_ilt || alu->op == nir_op_ige ||
+          alu->op == nir_op_ieq || alu->op == nir_op_ine);
 
-   if (nir_src_bit_size(alu->src[0].src) > 32)
+   const unsigned bit_size = nir_src_bit_size(alu->src[0].src);
+   if (bit_size == 1 || bit_size > 32)
       return false;
 
    nir_scalar src, cmp;
@@ -230,35 +226,87 @@ opt_uub_cmp(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
    if (!get_src_and_const(alu, &src, &cmp, &const_src_idx))
       return false;
 
-   uint32_t src_uub = uub(state, src);
+   bool known = false;
+   bool replacement = false;
 
-   /* To make the code below more uniform, make sure the constant is always
-    * the RHS operand by inverting the opcode when it isn't.
-    */
-   nir_op op = const_src_idx == 0 ? invert_cmp(alu->op) : alu->op;
-
-   if (op == nir_op_ilt || op == nir_op_ige) {
-      /* If src could be negative, there's nothing we can prove. */
-      if (util_sign_extend(src_uub, src.def->bit_size) < 0)
-         return false;
-
-      if (nir_scalar_as_int(cmp) < 0) {
-         /* src >= 0 && cmp < 0: ige -> true, ilt -> false  */
-         bool replacement = op == nir_op_ige;
-         b->cursor = nir_after_instr(&alu->instr);
-         nir_def_replace(&alu->def, nir_imm_bool(b, replacement));
-         return true;
+   if (alu->op == nir_op_ieq || alu->op == nir_op_ine) {
+      const uint32_t uc = nir_scalar_as_uint(cmp);
+      const int64_t sc = nir_scalar_as_int(cmp);
+      bool eq_result = false;
+      if (uub(state, src) < uc) {
+         known = true;
+         eq_result = false;
+      } else {
+         const nir_signed_range sr = signed_range(state, src);
+         if (sr.upper_bound < sc || sr.lower_bound > sc) {
+            known = true;
+            eq_result = false;
+         } else if (sr.lower_bound == sc && sr.upper_bound == sc) {
+            known = true;
+            eq_result = true;
+         }
       }
+      replacement = alu->op == nir_op_ieq ? eq_result : !eq_result;
+   } else if (alu->op == nir_op_ult || alu->op == nir_op_uge) {
+      const uint32_t c = nir_scalar_as_uint(cmp);
+      uint32_t u_hi = uub(state, src);
+      const nir_signed_range sr = signed_range(state, src);
+      const bool has_u_lo = sr.lower_bound >= 0;
+      const uint32_t u_lo = has_u_lo ? (uint32_t)sr.lower_bound : 0u;
+      if (has_u_lo)
+         u_hi = MIN2(u_hi, (uint32_t)sr.upper_bound);
 
-      /* src >= 0 && cmp >= 0: same as unsigned cmp. */
-      op = op == nir_op_ilt ? nir_op_ult : nir_op_uge;
+      bool lt_result = false;
+      if (const_src_idx == 1) {
+         /* src < c */
+         if (u_hi < c) {
+            known = true;
+            lt_result = true;
+         } else if (has_u_lo && u_lo >= c) {
+            known = true;
+            lt_result = false;
+         }
+      } else {
+         /* c < src */
+         if (u_hi <= c) {
+            known = true;
+            lt_result = false;
+         } else if (has_u_lo && u_lo > c) {
+            known = true;
+            lt_result = true;
+         }
+      }
+      replacement = alu->op == nir_op_ult ? lt_result : !lt_result;
+   } else {
+      const int64_t c = nir_scalar_as_int(cmp);
+      const nir_signed_range sr = signed_range(state, src);
+
+      bool lt_result = false;
+      if (const_src_idx == 1) {
+         /* src < c */
+         if (sr.upper_bound < c) {
+            known = true;
+            lt_result = true;
+         } else if (sr.lower_bound >= c) {
+            known = true;
+            lt_result = false;
+         }
+      } else {
+         /* c < src */
+         if (sr.upper_bound <= c) {
+            known = true;
+            lt_result = false;
+         } else if (sr.lower_bound > c) {
+            known = true;
+            lt_result = true;
+         }
+      }
+      replacement = alu->op == nir_op_ilt ? lt_result : !lt_result;
    }
 
-   if (src_uub >= nir_scalar_as_uint(cmp))
+   if (!known)
       return false;
 
-   /* Replace ult with true, uge with false. */
-   bool replacement = op == nir_op_ult;
    b->cursor = nir_after_instr(&alu->instr);
    nir_def_replace(&alu->def, nir_imm_bool(b, replacement));
    return true;
@@ -402,17 +450,30 @@ opt_uub_imul(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
    return false;
 }
 
-/* shr(iadd(src0, src1), #c) -> shr(src0, #c) if src1 is fully shifted away. */
+/* shr(iadd(src0, src1), #c) -> shr(src0, #c), and likewise for
+ * ubfe(iadd(src0, src1), #c, width), if src1 is fully shifted away.
+ * The low addend cannot carry into bit c when src0 has c low zero bits.
+ * Bitfield width is unchanged. */
 static bool
-opt_uub_shr(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
+opt_uub_shr_or_ubfe(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 {
-   assert(alu->op == nir_op_ishr || alu->op == nir_op_ushr);
+   assert(alu->op == nir_op_ishr || alu->op == nir_op_ushr ||
+          alu->op == nir_op_ubfe);
 
    nir_scalar src, shift;
    unsigned const_src_idx;
 
-   if (!get_src_and_const(alu, &src, &shift, &const_src_idx) || const_src_idx != 1)
+   if (alu->op == nir_op_ubfe) {
+      nir_scalar srcs[3];
+      get_srcs(alu, srcs);
+      src = srcs[0];
+      shift = srcs[1];
+      if (!nir_scalar_is_const(shift))
+         return false;
+   } else if (!get_src_and_const(alu, &src, &shift, &const_src_idx) ||
+              const_src_idx != 1) {
       return false;
+   }
 
    if (!nir_scalar_is_alu(src))
       return false;
@@ -430,14 +491,56 @@ opt_uub_shr(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
    };
 
    for (unsigned i = 0; i < 2; i++) {
-      if (uub(state, iadd_src[i]) > BITFIELD64_MASK(cshift))
-         continue;
-
-      if (op == nir_op_iadd && num_lsb_zero(state, iadd_src[!i]) < cshift)
+      if (!is_addend_below(state, op, iadd_src[i], iadd_src[!i], cshift))
          continue;
 
       nir_src_rewrite(&alu->src[0].src, iadd_src[!i].def);
       alu->src[0].swizzle[0] = iadd_src[!i].comp;
+      return true;
+   }
+
+   return false;
+}
+
+/* {u,i}bitfield_extract(iadd(src0, src1), #off, bits) ->
+ * {u,i}bitfield_extract(src0, #off, bits) if src1 only reaches the bits below
+ * the field.
+ *
+ * The result depends only on the bits of the source from off up, for every
+ * value of bits.
+ */
+static bool
+opt_uub_bitfield_extract(nir_alu_instr *alu, opt_uub_state *state)
+{
+   assert(alu->op == nir_op_ubitfield_extract ||
+          alu->op == nir_op_ibitfield_extract);
+
+   nir_scalar srcs[3];
+   get_srcs(alu, srcs);
+
+   if (!nir_scalar_is_const(srcs[1]) || !nir_scalar_is_alu(srcs[0]))
+      return false;
+
+   /* An offset past the end, which includes negative ones, is undefined. */
+   const uint32_t off = nir_scalar_as_uint(srcs[1]);
+   if (off == 0 || off >= alu->def.bit_size)
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(srcs[0]);
+   if (!op_is_add_or(op))
+      return false;
+
+   nir_scalar add_src[2] = {
+      nir_scalar_chase_alu_src(srcs[0], 0),
+      nir_scalar_chase_alu_src(srcs[0], 1),
+   };
+
+   for (unsigned i = 0; i < 2; i++) {
+      if (!is_addend_below(state, op, add_src[i], add_src[!i], off))
+         continue;
+
+      nir_src_rewrite(&alu->src[0].src, add_src[!i].def);
+      alu->src[0].swizzle[0] = add_src[!i].comp;
       return true;
    }
 
@@ -742,6 +845,8 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
    case nir_op_uge:
    case nir_op_ilt:
    case nir_op_ige:
+   case nir_op_ieq:
+   case nir_op_ine:
       return alu->def.bit_size <= 32 && opt_uub_cmp(b, alu, state);
    case nir_op_umin:
    case nir_op_umax:
@@ -750,7 +855,8 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
       return alu->def.bit_size <= 32 && opt_uub_minmax(b, alu, state);
    case nir_op_ishr:
    case nir_op_ushr:
-      return alu->def.bit_size <= 32 && opt_uub_shr(b, alu, state);
+   case nir_op_ubfe:
+      return alu->def.bit_size <= 32 && opt_uub_shr_or_ubfe(b, alu, state);
    case nir_op_imul:
       if (alu->def.bit_size <= 32)
          return opt_uub_imul(b, alu, state);
@@ -765,6 +871,9 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
       return opt_uub_i2i32(b, alu, state);
    case nir_op_iabs:
       return alu->def.bit_size <= 32 && opt_uub_iabs(b, alu, state);
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract:
+      return alu->def.bit_size <= 32 && opt_uub_bitfield_extract(alu, state);
    default:
       return false;
    }

@@ -99,10 +99,44 @@ test_zls_depth_only(void)
    }
 }
 
+static void
+test_fragment_optional_scratch(void)
+{
+   struct agx_device dev = {0};
+
+   /* M5 takes optional fragment static TPS when the kernel carries render
+    * resources; without that feature, optional fragment spills stay off. */
+   static const enum agx_chip m5_chips[] = {
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
+      dev.chip = m5_chips[i];
+      dev.params.features = 0;
+      assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+      dev.params.features = DRM_ASAHI_FEATURE_RENDER_RESOURCES;
+      assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   }
+
+   /* G18G keeps optional fragment spills off so staged render prefixes are not
+    * displaced by the g18 render-scratch payload. */
+   dev.chip = AGX_CHIP_G18G;
+   dev.params.features =
+      DRM_ASAHI_FEATURE_RENDER_RESOURCES | DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+   assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+
+   /* AGX3B and AGX2 leave the decision to agx_sampled_compute_register_cap(). */
+   dev.chip = AGX_CHIP_G17P;
+   dev.params.features = 0;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   dev.chip = AGX_CHIP_G13G;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+}
+
 int
 main(void)
 {
    test_zls_depth_only();
+   test_fragment_optional_scratch();
 
    struct agx_device dev = {0};
    dev.chip = AGX_CHIP_G17P;
@@ -567,6 +601,16 @@ main(void)
    };
    assert(!hk_queue_sibling_compute_supported(&g13_dev, false));
 
+   /* G18G (AGX3D) keeps cumulative signals enabled but disables sibling
+    * compute kernel queues to avoid ~3x contention on concurrent multi-dispatch
+    * depth>=2 submissions. */
+   struct agx_device g18_dev = {
+      .chip = AGX_CHIP_G18G,
+      .params.features = sib_features,
+   };
+   assert(hk_queue_uses_cumulative_signals(&g18_dev));
+   assert(!hk_queue_sibling_compute_supported(&g18_dev, true));
+
    /* Memory scope on every compute and transfer dependency: an M5 device of
     * more than one die, where the scoped ordering record is grounded (the M5
     * Ultra). There it holds on a device through which no memory can alias;
@@ -884,6 +928,8 @@ main(void)
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX2, false, 8));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3B, false, 8));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3B, false, 16));
+   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, true, 8));
+   assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, true, 16));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, false, 8));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, false, 16));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, true, 8));
@@ -891,6 +937,43 @@ main(void)
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 8));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 16));
    assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_UNKNOWN, false, 8));
+
+   /* Workgroup-scope cooperative-matrix shapes: FP configs include 32x16@64
+    * (16x16 per subgroup) plus 32x16@128 and 32x32@256; INT8 configs are only
+    * exposed when hardware GEMM16 is present and every INT8 shape must divide
+    * across wg_invocations / 32 subgroups into >= 16x16 subgroup tiles. */
+   assert(hk_cmat_max_workgroup_size() == 256);
+   {
+      unsigned n_fp = 0, n_i8_off = 0, n_i8 = 0;
+      const struct hk_cmat_wg_shape *fp =
+         hk_cmat_wg_shape_table(true, false, &n_fp);
+      const struct hk_cmat_wg_shape *i8_off =
+         hk_cmat_wg_shape_table(false, true, &n_i8_off);
+      const struct hk_cmat_wg_shape *i8 =
+         hk_cmat_wg_shape_table(true, true, &n_i8);
+      assert(fp && n_fp == 3);
+      assert(fp[0].wg_invocations == 64 && fp[0].m_gran == 32 &&
+             fp[0].n_gran == 16 && fp[0].k_gran == 16);
+      assert(!i8_off && n_i8_off == 0);
+      assert(i8 && n_i8 == 3);
+      for (unsigned i = 0; i < n_i8; ++i) {
+         assert(i8[i].wg_invocations >= 32 && i8[i].wg_invocations % 32 == 0);
+         assert(i8[i].k_gran >= 16 && i8[i].k_gran % 16 == 0);
+         const unsigned num_sg = i8[i].wg_invocations / 32;
+         bool fits16 = false;
+         for (unsigned sg_m = 1; sg_m <= num_sg; ++sg_m) {
+            if (num_sg % sg_m)
+               continue;
+            const unsigned sg_n = num_sg / sg_m;
+            if (i8[i].m_gran % sg_m == 0 && (i8[i].m_gran / sg_m) >= 16 &&
+                (i8[i].m_gran / sg_m) % 16 == 0 &&
+                i8[i].n_gran % sg_n == 0 && (i8[i].n_gran / sg_n) >= 16 &&
+                (i8[i].n_gran / sg_n) % 16 == 0)
+               fits16 = true;
+         }
+         assert(fits16);
+      }
+   }
 
    /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while VDM indirect
     * index bounds cover all AGX3 path chips (including G17D per

@@ -893,3 +893,502 @@ TEST_F(SpillPhiSources, RematOnlyPreservesBlockEntryElseHeader)
    EXPECT_EQ(first->op, AGX_OPCODE_ELSE_FCMP);
    agx_validate(b->shader, "remat_only else_fcmp header");
 }
+
+/* When loop-header pruning drops doomed W_entry values that never survive to
+ * any backedge, promote backedge-resident loop-used values into the freed
+ * header slots across all GPU families once a second dry run proves zero
+ * in-loop eviction/reload and zero regression on already-surviving header
+ * values. */
+TEST(SpillLoopHeaderPromotion, PromotesBackedgeResidentAfterPruning)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *header = agx_test_block(b->shader);
+      agx_block *then_ = agx_test_block(b->shader);
+      agx_block *else_ = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, header);
+      agx_block_add_successor(header, then_);
+      agx_block_add_successor(header, else_);
+      agx_block_add_successor(then_, latch);
+      agx_block_add_successor(else_, latch);
+      agx_block_add_successor(latch, header);
+      agx_block_add_successor(latch, exit);
+      header->loop_header = true;
+
+      auto leaf = [&](unsigned i) {
+         return agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
+      };
+
+      /* Spill all four loop-live values in entry so d1/d2 are in S on both
+       * diamond branches and dropped at latch in dry-run 1, freeing 4 halves
+       * of header entry budget. */
+      b->cursor = agx_after_block(entry);
+      agx_index d1 = leaf(0);
+      agx_index d2 = leaf(1);
+      agx_index kept = leaf(2);
+      agx_index promo = leaf(3);
+      agx_index e0 = leaf(4);
+      agx_index e1 = leaf(5);
+      agx_index e2 = leaf(6);
+      agx_unit_test(b, e0);
+      agx_unit_test(b, e1);
+      agx_unit_test(b, e2);
+
+      b->cursor = agx_after_block(then_);
+      agx_index t0 = leaf(10);
+      agx_unit_test(b, t0);
+      agx_unit_test(b, d1);
+
+      b->cursor = agx_after_block(else_);
+      agx_index t1 = leaf(11);
+      agx_unit_test(b, t1);
+      agx_unit_test(b, d2);
+
+      b->cursor = agx_after_block(latch);
+      agx_unit_test(b, kept);
+      agx_unit_test(b, promo);
+      agx_unit_test(b, kept);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, kept);
+
+      agx_compute_liveness(b->shader);
+      agx_test_spill(b->shader, 6);
+
+      EXPECT_FALSE(b->shader->ra_failed);
+      agx_validate(b->shader, "loop header backedge promotion");
+      agx_compute_liveness(b->shader);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false),
+                6u + agx_reserved_registers(b->shader));
+
+      auto count_fills = [](agx_block *blk) {
+         unsigned n = 0;
+         agx_foreach_instr_in_block(blk, I) {
+            if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+               n++;
+         }
+         return n;
+      };
+      auto count_stores = [](agx_block *blk) {
+         unsigned n = 0;
+         agx_foreach_instr_in_block(blk, I) {
+            if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+               n++;
+         }
+         return n;
+      };
+
+      /* promo enters once via entry and stays resident across the entire loop
+       * with zero in-loop fills in latch and zero in-loop spills. */
+      EXPECT_EQ(count_fills(header), 0u);
+      EXPECT_EQ(count_fills(latch), 0u);
+      EXPECT_EQ(count_stores(then_), 0u);
+      EXPECT_EQ(count_stores(else_), 0u);
+      EXPECT_EQ(count_stores(latch), 0u);
+      EXPECT_EQ(count_fills(entry), 2u);
+
+      ralloc_free(mem);
+   }
+}
+
+/* If promoting a backedge-resident candidate would cause that candidate to be
+ * evicted mid-loop, the verification dry run rejects it instead of wasting a
+ * preheader fill and an in-loop eviction. */
+TEST(SpillLoopHeaderPromotion, SkipsCandidateEvictedMidLoop)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *then_ = agx_test_block(b->shader);
+   agx_block *else_ = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, then_);
+   agx_block_add_successor(header, else_);
+   agx_block_add_successor(then_, latch);
+   agx_block_add_successor(else_, latch);
+   agx_block_add_successor(latch, header);
+   agx_block_add_successor(latch, exit);
+   header->loop_header = true;
+
+   auto leaf = [&](unsigned i) {
+      return agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
+   };
+
+   b->cursor = agx_after_block(entry);
+   agx_index d1 = leaf(0);
+   agx_index d2 = leaf(1);
+   agx_index kept = leaf(2);
+   agx_index promo = leaf(3);
+   agx_index e0 = leaf(4);
+   agx_index e1 = leaf(5);
+   agx_index e2 = leaf(6);
+   agx_unit_test(b, e0);
+   agx_unit_test(b, e1);
+   agx_unit_test(b, e2);
+
+   /* Two overlapping temporaries in then_ leave room for only kept (2h), so
+    * promoting promo into W_entry(header) would evict promo in then_. */
+   b->cursor = agx_after_block(then_);
+   agx_unit_test(b, d1);
+   agx_index t0 = leaf(10);
+   agx_index t1 = leaf(11);
+   agx_unit_test(b, t0);
+   agx_unit_test(b, t1);
+
+   b->cursor = agx_after_block(else_);
+   agx_index t2 = leaf(12);
+   agx_unit_test(b, t2);
+   agx_unit_test(b, d2);
+
+   b->cursor = agx_after_block(latch);
+   agx_unit_test(b, kept);
+   agx_unit_test(b, promo);
+   agx_unit_test(b, kept);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, kept);
+
+   agx_compute_liveness(b->shader);
+   agx_test_spill(b->shader, 6);
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   agx_validate(b->shader, "loop header promotion negative");
+   agx_compute_liveness(b->shader);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false),
+             6u + agx_reserved_registers(b->shader));
+
+   auto count_fills = [](agx_block *blk) {
+      unsigned n = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+            n++;
+      }
+      return n;
+   };
+   auto count_stores = [](agx_block *blk) {
+      unsigned n = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+            n++;
+      }
+      return n;
+   };
+
+   EXPECT_EQ(count_fills(entry), 1u);
+   EXPECT_EQ(count_fills(latch), 1u);
+   EXPECT_EQ(count_stores(then_), 0u);
+   EXPECT_EQ(count_stores(else_), 0u);
+   EXPECT_EQ(count_stores(latch), 0u);
+
+   ralloc_free(mem);
+}
+
+/*
+ * Protecting loop-header RA_MEM phi stack slots and peeling bypass merge phis
+ * into rmw_phi prevents unrelated in-loop spills from stealing a temporarily
+ * dead loop-header phi slot, eliminating stack-to-stack copies at the backedge.
+ */
+TEST(LoopMemPhiCoalesce, ProtectsSlotAndPeelsBypassMergePhi)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *update = agx_test_block(b->shader);
+   agx_block *skip = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+   agx_block *back = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, update);
+   agx_block_add_successor(header, skip);
+   agx_block_add_successor(update, merge);
+   agx_block_add_successor(skip, merge);
+   agx_block_add_successor(merge, back);
+   agx_block_add_successor(merge, exit_blk);
+   agx_block_add_successor(back, header);
+   header->loop_header = true;
+
+   b->cursor = agx_after_block(entry);
+   agx_index init_gpr = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index other_gpr = agx_preload(b, agx_register(4, AGX_SIZE_16));
+   agx_index init_mem = agx_temp(b->shader, AGX_SIZE_16);
+   init_mem.memory = true;
+   agx_mov_to(b, init_mem, init_gpr);
+
+   b->cursor = agx_after_block(header);
+   agx_index p_hdr = agx_temp(b->shader, AGX_SIZE_16);
+   p_hdr.memory = true;
+   agx_instr *hdr_phi = agx_phi_to(b, p_hdr, 2);
+
+   /* In update: load p_hdr (killing p_hdr in this arm), spill an unrelated
+    * live temp while p_hdr is dead, then spill the updated accumulator before
+    * reloading the unrelated temp. Without loop_mem_phi_targets + bypass merge
+    * peeling, tmp_mem steals p_hdr's slot and forces a stack-to-stack copy. */
+   b->cursor = agx_after_block(update);
+   agx_index loaded = agx_mov(b, p_hdr);
+   agx_index tmp_mem = agx_temp(b->shader, AGX_SIZE_16);
+   tmp_mem.memory = true;
+   agx_instr *tmp_spill = agx_mov_to(b, tmp_mem, other_gpr);
+   agx_index upd_gpr = agx_hadd(b, loaded, other_gpr);
+   agx_index upd_mem = agx_temp(b->shader, AGX_SIZE_16);
+   upd_mem.memory = true;
+   agx_instr *upd_spill = agx_mov_to(b, upd_mem, upd_gpr);
+   agx_index tmp_reload = agx_mov(b, tmp_mem);
+   agx_unit_test(b, tmp_reload);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p_merge = agx_temp(b->shader, AGX_SIZE_16);
+   p_merge.memory = true;
+   agx_instr *merge_phi = agx_phi_to(b, p_merge, 2);
+   merge_phi->src[0] = upd_mem;
+   merge_phi->src[1] = p_hdr;
+
+   hdr_phi->src[0] = init_mem;
+   hdr_phi->src[1] = p_merge;
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_index final_gpr = agx_mov(b, p_merge);
+   agx_unit_test(b, final_gpr);
+   agx_unit_test(b, other_gpr);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   /* Count RA_MEM moves across the loop body and backedge. Because no GPR
+    * spilling was triggered by agx_ra(), manual memory moves remain as
+    * physical AGX_OPCODE_MOV ops carrying their assigned RA_MEM slot values. */
+   unsigned init_slot = UINT32_MAX;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+         init_slot = I->dest[0].value;
+   }
+
+   unsigned update_stores = 0, update_loads = 0;
+   unsigned merge_mem_ops = 0, back_mem_ops = 0;
+   unsigned tmp_slot = UINT32_MAX, upd_slot = UINT32_MAX;
+   agx_foreach_instr_in_block(update, I) {
+      if (I->op == AGX_OPCODE_MOV && I->dest[0].memory) {
+         update_stores++;
+         if (tmp_slot == UINT32_MAX)
+            tmp_slot = I->dest[0].value;
+         else
+            upd_slot = I->dest[0].value;
+      } else if (I->op == AGX_OPCODE_MOV && I->src[0].memory) {
+         update_loads++;
+      }
+   }
+   agx_foreach_instr_in_block(merge, I) {
+      if (I->op == AGX_OPCODE_MOV && (I->dest[0].memory || I->src[0].memory))
+         merge_mem_ops++;
+   }
+   agx_foreach_instr_in_block(back, I) {
+      if (I->op == AGX_OPCODE_MOV && (I->dest[0].memory || I->src[0].memory))
+         back_mem_ops++;
+   }
+
+   /* Exactly the 2 explicit spills (tmp + upd) and 2 fills (p_hdr + tmp),
+    * zero stack-to-stack copies anywhere on the merge/backedge, and tmp_mem
+    * did not steal p_hdr's slot (upd_slot == init_slot != tmp_slot). */
+   (void)tmp_spill;
+   (void)upd_spill;
+   EXPECT_NE(init_slot, UINT32_MAX);
+   EXPECT_EQ(upd_slot, init_slot);
+   EXPECT_NE(tmp_slot, init_slot);
+   EXPECT_EQ(update_stores, 2u);
+   EXPECT_EQ(update_loads, 2u);
+   EXPECT_EQ(merge_mem_ops, 0u);
+   EXPECT_EQ(back_mem_ops, 0u);
+
+   ralloc_free(mem);
+}
+
+/*
+ * Negative / boundary test: when scratch capacity only admits a single 32-bit
+ * slot (no spare slot exists for avoidance), loop-header RA_MEM phi protection
+ * falls back cleanly to first-fit instead of failing RA with ra_mem_exhausted.
+ */
+TEST(LoopMemPhiCoalesce, FallsBackCleanlyWhenMemSlotsExhausted)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+   key.has_scratch = true;
+   /* 4 bytes = 2 halves = exactly one 32-bit RA_MEM slot on AGX3C. */
+   key.max_scratch_B = 4;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *back = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, body);
+   agx_block_add_successor(body, back);
+   agx_block_add_successor(body, exit_blk);
+   agx_block_add_successor(back, header);
+   header->loop_header = true;
+
+   b->cursor = agx_after_block(entry);
+   agx_index init_gpr = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index other_gpr = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index init_mem = agx_temp(b->shader, AGX_SIZE_32);
+   init_mem.memory = true;
+   agx_mov_to(b, init_mem, init_gpr);
+
+   b->cursor = agx_after_block(header);
+   agx_index p_hdr = agx_temp(b->shader, AGX_SIZE_32);
+   p_hdr.memory = true;
+   agx_instr *hdr_phi = agx_phi_to(b, p_hdr, 2);
+
+   /* Non-overlapping tmp_mem must share the sole slot with p_hdr, then die
+    * before upd_mem is written so RA succeeds within 4 bytes of scratch. */
+   b->cursor = agx_after_block(body);
+   agx_index loaded = agx_mov(b, p_hdr);
+   agx_index tmp_mem = agx_temp(b->shader, AGX_SIZE_32);
+   tmp_mem.memory = true;
+   agx_mov_to(b, tmp_mem, other_gpr);
+   agx_index tmp_reload = agx_mov(b, tmp_mem);
+   agx_index upd_gpr = agx_fadd(b, loaded, tmp_reload);
+   agx_index upd_mem = agx_temp(b->shader, AGX_SIZE_32);
+   upd_mem.memory = true;
+   agx_mov_to(b, upd_mem, upd_gpr);
+
+   hdr_phi->src[0] = init_mem;
+   hdr_phi->src[1] = upd_mem;
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_index final_gpr = agx_mov(b, upd_mem);
+   agx_unit_test(b, final_gpr);
+   agx_unit_test(b, other_gpr);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_FALSE(b->shader->ra_mem_exhausted);
+   EXPECT_LE(b->shader->scratch_size_B, 4u);
+
+   ralloc_free(mem);
+}
+
+/*
+ * Negative / edge test: a non-bypass two-way merge phi (`merge = phi(a, b)`
+ * where neither arm passes through `p_hdr`) must still allocate cleanly
+ * without corrupting live memory slots.
+ */
+TEST(LoopMemPhiCoalesce, NonBypassMergePhiAllocatesCleanly)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *arm_a = agx_test_block(b->shader);
+   agx_block *arm_b = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+   agx_block *back = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, arm_a);
+   agx_block_add_successor(header, arm_b);
+   agx_block_add_successor(arm_a, merge);
+   agx_block_add_successor(arm_b, merge);
+   agx_block_add_successor(merge, back);
+   agx_block_add_successor(merge, exit_blk);
+   agx_block_add_successor(back, header);
+   header->loop_header = true;
+
+   b->cursor = agx_after_block(entry);
+   agx_index g0 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index g1 = agx_preload(b, agx_register(4, AGX_SIZE_16));
+   agx_index init_mem = agx_temp(b->shader, AGX_SIZE_16);
+   init_mem.memory = true;
+   agx_mov_to(b, init_mem, g0);
+
+   b->cursor = agx_after_block(header);
+   agx_index p_hdr = agx_temp(b->shader, AGX_SIZE_16);
+   p_hdr.memory = true;
+   agx_instr *hdr_phi = agx_phi_to(b, p_hdr, 2);
+
+   b->cursor = agx_after_block(arm_a);
+   agx_index la = agx_mov(b, p_hdr);
+   agx_index va = agx_hadd(b, la, g1);
+   agx_index ma = agx_temp(b->shader, AGX_SIZE_16);
+   ma.memory = true;
+   agx_mov_to(b, ma, va);
+
+   b->cursor = agx_after_block(arm_b);
+   agx_index lb = agx_mov(b, p_hdr);
+   agx_index vb = agx_hmul(b, lb, g1);
+   agx_index mb = agx_temp(b->shader, AGX_SIZE_16);
+   mb.memory = true;
+   agx_mov_to(b, mb, vb);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p_merge = agx_temp(b->shader, AGX_SIZE_16);
+   p_merge.memory = true;
+   agx_instr *merge_phi = agx_phi_to(b, p_merge, 2);
+   merge_phi->src[0] = ma;
+   merge_phi->src[1] = mb;
+
+   hdr_phi->src[0] = init_mem;
+   hdr_phi->src[1] = p_merge;
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_index out = agx_mov(b, p_merge);
+   agx_unit_test(b, out);
+   agx_unit_test(b, g1);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+
+   ralloc_free(mem);
+}

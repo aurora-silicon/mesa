@@ -108,6 +108,25 @@ desc_type_is_signed(const struct glsl_type *type)
    return false;
 }
 
+static uint32_t
+vtn_cmat_decode_stride(const struct vtn_function *fn)
+{
+   if (!fn || !fn->type || fn->type->length < 1)
+      return 0;
+
+   const struct vtn_type *ptr = fn->type->params[0];
+   if (!ptr || ptr->base_type != vtn_base_type_pointer)
+      return 0;
+
+   if (ptr->stride)
+      return ptr->stride;
+
+   if (!ptr->pointed || !ptr->pointed->type)
+      return 0;
+
+   return glsl_get_explicit_size(ptr->pointed->type, true);
+}
+
 void
 vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
                                    const uint32_t *w, unsigned count)
@@ -133,6 +152,7 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
          vtn_emit_make_visible_barrier(b, access, scope, src->mode);
       }
 
+      vtn_record_phys_ssbo_nonprivate(b, src, access);
       nir_deref_instr *dst = vtn_create_cmat_temporary(b, dst_type->type, "cmat_bitcast");
       nir_cmat_load(&b->nb, &dst->def, vtn_pointer_to_ssa(b, src), stride,
                     .matrix_layout = vtn_matrix_layout_to_glsl(layout),
@@ -159,6 +179,7 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
          vtn_get_mem_operands(b, w, count, &idx, &access, &alignment, &scope, NULL);
       }
 
+      vtn_record_phys_ssbo_nonprivate(b, dest, access);
       nir_deref_instr *src = vtn_get_cmat_deref(b, w[2]);
       nir_cmat_store(&b->nb, vtn_pointer_to_ssa(b, dest), &src->def, stride,
                      .matrix_layout = vtn_matrix_layout_to_glsl(layout),
@@ -354,12 +375,16 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
          decode_fn = vtn_value(b, w[idx], vtn_value_type_function)->func;
          decode_fn->referenced = true;
          decode_fn->nir_func->cmat_call = true;
+         decode_fn->nir_func->cmat_decode_stride =
+            vtn_cmat_decode_stride(decode_fn);
          idx++;
       }
       if (tensor_addressing & SpvTensorAddressingOperandsDecodeVectorFuncMask) {
          decode_vec_fn = vtn_value(b, w[idx], vtn_value_type_function)->func;
          decode_vec_fn->referenced = true;
          decode_vec_fn->nir_func->cmat_call = true;
+         decode_vec_fn->nir_func->cmat_decode_stride =
+            vtn_cmat_decode_stride(decode_vec_fn);
          idx++;
       }
       assert(idx == count);
@@ -369,6 +394,8 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
 
       struct vtn_type *layout_type = vtn_get_value_type(b, w[5]);
       tensor_load.layout_clamp_mode = layout_type->tensor_layout_clamp_mode;
+      vtn_record_phys_ssbo_nonprivate(b, src_p, access);
+      tensor_load.access = src_p->access | vtn_access_from_spirv(access);
 
       struct vtn_ssa_value *layout_val = vtn_ssa_value(b, w[5]);
       nir_deref_instr *layout_tmp = vtn_create_cmat_temporary(b, layout_val->type, "store_layout_tmp");
@@ -432,6 +459,8 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
 
       struct vtn_type *layout_type = vtn_get_value_type(b, w[3]);
       tensor_load.layout_clamp_mode = layout_type->tensor_layout_clamp_mode;
+      vtn_record_phys_ssbo_nonprivate(b, dest, access);
+      tensor_load.access = dest->access | vtn_access_from_spirv(access);
       nir_cmat_call_op op = nir_cmat_call_op_tensor_store;
       nir_cmat_call_instr *call = nir_cmat_call_instr_create(b->nb.shader, op, NULL, NULL);
 

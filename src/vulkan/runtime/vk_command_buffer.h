@@ -106,6 +106,17 @@ struct vk_command_buffer {
    /** VkCommandBufferAllocateInfo::level */
    VkCommandBufferLevel level;
 
+   /**
+    * If set, vk_cmd_enqueue_unless_primary_*() calls this for every command of
+    * a primary before the driver records it. If it returns true, the command is
+    * added to cmd_queue instead, and the driver replays cmd_queue later. The
+    * driver must have initialized cmd_queue. A reset clears this.
+    *
+    * It is not called for the commands without a vk_cmd_enqueue_*() function.
+    */
+   bool (*defer_cmd)(struct vk_command_buffer *cmd_buffer,
+                     enum vk_cmd_type type);
+
    const struct vk_command_buffer_ops *ops;
 
    struct vk_dynamic_graphics_state dynamic_graphics_state;
@@ -127,7 +138,9 @@ struct vk_command_buffer {
    /** Link in vk_command_pool::command_buffers if pool != NULL */
    struct list_head pool_link;
 
-   /** Command list for emulated secondary command buffers */
+   /** Command list for emulated secondary command buffers, and for the
+    * commands of a primary that defer_cmd defers
+    */
    struct vk_cmd_queue cmd_queue;
 
    /** Object list for meta objects */
@@ -200,8 +213,17 @@ struct vk_command_buffer {
 
    /* Common graphics pipelines are immutable.  The pipeline binder retains
     * exact identity so a rebind can skip work when none of that pipeline's
-    * static states changed. */
+    * static states changed, and caches directed dynamic-state diff masks for
+    * frequent (prev_id -> next_id) transitions sharing the same dynamic_set. */
    const struct vk_pipeline *last_graphics_pipeline;
+#define VK_CMD_DYN_STATE_TRANSITION_CACHE_SIZE 8
+   uint8_t dyn_state_transition_count;
+   uint8_t dyn_state_transition_next;
+   struct {
+      uint64_t prev_id;
+      uint64_t next_id;
+      BITSET_DECLARE(diff, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+   } dyn_state_transitions[VK_CMD_DYN_STATE_TRANSITION_CACHE_SIZE];
 };
 
 VK_DEFINE_HANDLE_CASTS(vk_command_buffer, base, VkCommandBuffer,

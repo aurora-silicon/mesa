@@ -316,6 +316,131 @@ TEST(AgxOptLogSqrt, Exp2CancelAndRsqRcpReduction)
    ralloc_free(s);
 }
 
+TEST(AgxOptLogSqrt, RcpFromRsqReplacesAfterAndBeforeRsq)
+{
+   /* Case 1: frsq(d2) precedes frcp(d2) in the same block. */
+   {
+      nir_shader *s = make_frag_shader("rcp_after_rsq");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
+
+      nir_def *d2 = nir_fadd(&b, nir_ffma(&b, vx, vx, nir_fmul(&b, vy, vy)),
+                             nir_imm_float(&b, 0.0625f));
+      nir_def *rsq = nir_frsq(&b, d2);
+      nir_def *rcp = nir_frcp(&b, d2);
+      emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_log_sqrt(s));
+      nir_validate_shader(s, "after rcp_after_rsq");
+      nir_opt_dce(s);
+
+      EXPECT_EQ(count_alu_op(s, nir_op_frsq), 1u);
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 0u);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      ralloc_free(s);
+   }
+
+   /* Case 2: frcp(d2) precedes frsq(d2) in the same block, with an
+    * intermediate mov feeding frsq after frcp. */
+   {
+      nir_shader *s = make_frag_shader("rcp_before_rsq");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *d2 = nir_fabs(&b, nir_channel(&b, v, 0));
+
+      nir_def *rcp = nir_frcp(&b, d2);
+      nir_def *d2_copy = nir_mov(&b, d2);
+      nir_def *rsq = nir_frsq(&b, d2_copy);
+      emit_export(&b, nir_fadd(&b, rcp, rsq), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_log_sqrt(s));
+      nir_validate_shader(s, "after rcp_before_rsq");
+      nir_opt_dce(s);
+
+      EXPECT_EQ(count_alu_op(s, nir_op_frsq), 1u);
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 0u);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptLogSqrt, RcpFromRsqRejectsUnknownSignStrictMathAndCrossBlock)
+{
+   /* Unknown sign: must NOT rewrite frcp(v) using frsq(v). */
+   {
+      nir_shader *s = make_frag_shader("rcp_unknown_sign");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *vx = nir_channel(&b, v, 0);
+
+      nir_def *rsq = nir_frsq(&b, vx);
+      nir_def *rcp = nir_frcp(&b, vx);
+      emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 1u);
+      ralloc_free(s);
+   }
+
+   /* Strict FP math flags on either frcp or frsq must block rewrite. */
+   for (unsigned flag : {nir_fp_exact, nir_fp_preserve_nan,
+                         nir_fp_preserve_inf, nir_fp_preserve_signed_zero}) {
+      for (bool strict_rsq : {false, true}) {
+         nir_shader *s = make_frag_shader("rcp_strict_fp");
+         nir_builder b =
+            nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+         nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+         nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+         nir_def *d2 = nir_fabs(&b, nir_channel(&b, v, 0));
+
+         b.fp_math_ctrl = strict_rsq ? flag : nir_fp_fast_math;
+         nir_def *rsq = nir_frsq(&b, d2);
+         b.fp_math_ctrl = strict_rsq ? nir_fp_fast_math : flag;
+         nir_def *rcp = nir_frcp(&b, d2);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+
+         nir_divergence_analysis(s);
+         EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+         EXPECT_EQ(count_alu_op(s, nir_op_frcp), 1u);
+         ralloc_free(s);
+      }
+   }
+
+   /* Cross-block frsq/frcp must NOT be rewritten. */
+   {
+      nir_shader *s = make_frag_shader("rcp_cross_block");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *d2 = nir_fabs(&b, nir_channel(&b, v, 0));
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 20), 0);
+
+      nir_def *rsq = nir_frsq(&b, d2);
+      nir_push_if(&b, cond);
+      nir_def *rcp = nir_frcp(&b, d2);
+      emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 1u);
+      ralloc_free(s);
+   }
+}
+
 /* =========================================================================
  * Pass 2: agx_nir_opt_sink_varyings
  * ========================================================================= */
@@ -683,6 +808,628 @@ TEST(AgxOptSinkVaryings, CrossLaneThroughConvertAluTypesAndImplicitLodTex)
    EXPECT_TRUE(found_comp1);
 
    ralloc_free(s);
+}
+
+TEST(AgxOptSinkVaryings, PerLaneGatherBoundedImageDepthAndMultiStepPostSampleMask)
+{
+   /* Explicit-LOD tg4, load_global_bounded, bindless_image_store,
+    * store_zs_agx, load_barycentric_sample, and non-zero constant user-varying
+    * array offsets are all per-lane safe and must sink into divergent CF. */
+   {
+      nir_shader *s = make_frag_shader("sink_per_lane_and_nonzero_offset");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *bary_sample =
+         nir_load_barycentric_sample(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *v_cond = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_tg4 = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+      nir_def *v_bnd = emit_load_varying(&b, bary, VARYING_SLOT_VAR2, 2, 1);
+      nir_def *v_img = emit_load_varying(&b, bary, VARYING_SLOT_VAR3, 3, 1);
+      nir_def *v_zs =
+         emit_load_varying(&b, bary_sample, VARYING_SLOT_VAR4, 4, 1);
+
+      nir_intrinsic_instr *arr = nir_intrinsic_instr_create(
+         s, nir_intrinsic_load_interpolated_input);
+      arr->num_components = 1;
+      arr->src[0] = nir_src_for_ssa(bary);
+      arr->src[1] = nir_src_for_ssa(nir_imm_int(&b, 1));
+      nir_intrinsic_set_base(arr, 5);
+      nir_intrinsic_set_component(arr, 0);
+      nir_intrinsic_set_dest_type(arr, nir_type_float32);
+      nir_io_semantics sem = {};
+      sem.location = VARYING_SLOT_VAR5;
+      sem.num_slots = 2;
+      nir_intrinsic_set_io_semantics(arr, sem);
+      nir_def_init(&arr->instr, &arr->def, 1, 32);
+      nir_builder_instr_insert(&b, &arr->instr);
+      nir_def *v_arr = &arr->def;
+
+      nir_if *nif =
+         nir_push_if(&b, nir_flt(&b, v_cond, nir_imm_float(&b, 0.5f)));
+
+      nir_tex_instr *tg4 = nir_tex_instr_create(s, 1);
+      tg4->op = nir_texop_tg4;
+      tg4->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tg4->dest_type = nir_type_float32;
+      tg4->coord_components = 2;
+      tg4->is_gather_implicit_lod = false;
+      tg4->component = 0;
+      tg4->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord, nir_vec2(&b, v_tg4, nir_imm_float(&b, 0.5f)));
+      nir_def_init(&tg4->instr, &tg4->def, 4, 32);
+      nir_builder_instr_insert(&b, &tg4->instr);
+
+      nir_def *gval = nir_load_global_bounded(
+         &b, 1, 32, nir_imm_int64(&b, 0x1000), nir_f2u32(&b, v_bnd),
+         nir_imm_int(&b, 256), .align_mul = 4);
+
+      nir_intrinsic_instr *ist = nir_bindless_image_store(
+         &b, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+         nir_imm_int(&b, 0), nir_vec4(&b, v_img, v_img, v_img, v_img),
+         nir_imm_int(&b, 0));
+      nir_intrinsic_set_image_dim(ist, GLSL_SAMPLER_DIM_2D);
+      nir_intrinsic_set_format(ist, PIPE_FORMAT_R32G32B32A32_FLOAT);
+      nir_intrinsic_set_src_type(ist, nir_type_float32);
+
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, 0xff, 16), v_zs,
+                       nir_undef(&b, 1, 16), .base = 1);
+
+      nir_def *r1 = nir_fadd(
+         &b, nir_fadd(&b, nir_channel(&b, &tg4->def, 0), nir_u2f32(&b, gval)),
+         v_arr);
+      nir_push_else(&b, nif);
+      nir_def *r2 = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, nif);
+      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after sink_varyings per-lane + nonzero offset");
+
+      EXPECT_EQ(count_varyings_in_block(nir_start_block(impl)), 1u);
+      EXPECT_EQ(count_varyings_in_block(nir_if_first_then_block(nif)), 5u);
+      ralloc_free(s);
+   }
+
+   /* Negative control: implicit-LOD tg4 and load_global_bounded -> ddx must
+    * stay cross-lane and remain pinned in start_block. */
+   {
+      nir_shader *s = make_frag_shader("no_sink_implicit_tg4_and_bounded_ddx");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_cond = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_imp = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+      nir_def *v_ddx = emit_load_varying(&b, bary, VARYING_SLOT_VAR2, 2, 1);
+
+      nir_if *nif =
+         nir_push_if(&b, nir_flt(&b, v_cond, nir_imm_float(&b, 0.5f)));
+
+      nir_tex_instr *tg4 = nir_tex_instr_create(s, 1);
+      tg4->op = nir_texop_tg4;
+      tg4->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tg4->dest_type = nir_type_float32;
+      tg4->coord_components = 2;
+      tg4->is_gather_implicit_lod = true;
+      tg4->component = 0;
+      tg4->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord, nir_vec2(&b, v_imp, nir_imm_float(&b, 0.5f)));
+      nir_def_init(&tg4->instr, &tg4->def, 4, 32);
+      nir_builder_instr_insert(&b, &tg4->instr);
+
+      nir_def *gval = nir_load_global_bounded(
+         &b, 1, 32, nir_imm_int64(&b, 0x1000), nir_f2u32(&b, v_ddx),
+         nir_imm_int(&b, 256), .align_mul = 4);
+      nir_def *d = nir_ddx(&b, nir_u2f32(&b, gval));
+
+      nir_def *r1 = nir_fadd(&b, nir_channel(&b, &tg4->def, 0), d);
+      nir_push_else(&b, nif);
+      nir_def *r2 = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, nif);
+      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_sink_varyings(s, true));
+      EXPECT_EQ(count_varyings_in_block(nir_start_block(impl)), 3u);
+      EXPECT_EQ(count_varyings_in_block(nir_if_first_then_block(nif)), 0u);
+      ralloc_free(s);
+   }
+
+   /* Multi-step scalar ALU chain before sample_mask_agx sinks in reverse order
+    * (exposing the varying for post-kill sinking), while a 2-divergent-input
+    * chain stays before sample_mask_agx to avoid widening live pressure. */
+   {
+      nir_shader *s = make_frag_shader("sink_multistep_alu_past_sample_mask");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *u1 = nir_load_preamble(&b, 1, 32, .base = 18);
+      nir_def *other_div = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_alpha = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_chain = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+      nir_def *v_other = emit_load_varying(&b, bary, VARYING_SLOT_VAR2, 2, 1);
+
+      nir_def *t1 = nir_fmul(&b, v_chain, u0);
+      nir_def *t2 = nir_fadd(&b, t1, u1);
+
+      nir_def *bad1 = nir_fmul(&b, v_other, u0);
+      nir_def *bad2 = nir_fadd(&b, bad1, other_div);
+
+      nir_def *kill = nir_flt(&b, v_alpha, nir_imm_float(&b, 0.5f));
+      nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                                nir_imm_intN_t(&b, 1, 16));
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+      emit_export(&b, nir_fadd(&b, t2, bad2), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after multistep alu past sample_mask");
+
+      nir_block *start = nir_start_block(impl);
+      bool seen_sm = false;
+      bool v_chain_after_sm = false;
+      bool v_other_before_sm = false;
+      bool t1_after_sm = false;
+      bool t2_after_sm = false;
+      bool bad1_before_sm = false;
+      bool bad2_before_sm = false;
+      nir_foreach_instr(instr, start) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+               seen_sm = true;
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_load_interpolated_input) {
+               if (nir_intrinsic_base(intr) == 1 && seen_sm)
+                  v_chain_after_sm = true;
+               if (nir_intrinsic_base(intr) == 2 && !seen_sm)
+                  v_other_before_sm = true;
+            }
+         } else if (instr == nir_def_instr(t1) && seen_sm) {
+            t1_after_sm = true;
+         } else if (instr == nir_def_instr(t2) && seen_sm) {
+            t2_after_sm = true;
+         } else if (instr == nir_def_instr(bad1) && !seen_sm) {
+            bad1_before_sm = true;
+         } else if (instr == nir_def_instr(bad2) && !seen_sm) {
+            bad2_before_sm = true;
+         }
+      }
+      EXPECT_TRUE(seen_sm);
+      EXPECT_TRUE(v_chain_after_sm);
+      EXPECT_TRUE(t1_after_sm);
+      EXPECT_TRUE(t2_after_sm);
+      EXPECT_TRUE(v_other_before_sm);
+      EXPECT_TRUE(bad1_before_sm);
+      EXPECT_TRUE(bad2_before_sm);
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptLogSqrtSinkVaryings, SinkVaryingsInlineBlendInterlockBarriers)
+{
+   /* 1. Inline-blend + discard (sample_mask_agx) FS with uses_fbfetch_output:
+    *    non-alpha varyings and scalar ALU sink past sample_mask_agx while
+    *    remaining strictly before load_local_pixel_agx. */
+   {
+      nir_shader *s = make_frag_shader("sink_inline_blend_before_lpl");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_alpha = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_rgb = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 3);
+
+      nir_def *scaled_r = nir_fmul(&b, nir_channel(&b, v_rgb, 0), u0);
+
+      nir_def *kill = nir_flt(&b, v_alpha, nir_imm_float(&b, 0.5f));
+      nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                                nir_imm_intN_t(&b, 1, 16));
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+      nir_def *src_r = nir_fadd(&b, scaled_r, nir_channel(&b, v_rgb, 1));
+      nir_def *src_g = nir_fmul(&b, nir_channel(&b, v_rgb, 2), v_alpha);
+      nir_def *src = nir_vec4(&b, src_r, src_g, nir_imm_float(&b, 0.0f), v_alpha);
+
+      nir_def *dst = nir_load_local_pixel_agx(
+         &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      nir_def *blended = nir_fadd(&b, src, dst);
+      nir_store_local_pixel_agx(&b, blended, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after inline blend varying sink");
+
+      nir_block *start = nir_start_block(impl);
+      bool seen_sm = false;
+      bool seen_lpl = false;
+      unsigned rgb_between_sm_and_lpl = 0;
+      unsigned varyings_after_lpl = 0;
+      bool alpha_before_sm = false;
+      bool scaled_r_between_sm_and_lpl = false;
+      nir_foreach_instr(instr, start) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+               seen_sm = true;
+            } else if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+               seen_lpl = true;
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_load_interpolated_input) {
+               if (seen_lpl) {
+                  varyings_after_lpl++;
+               } else if (nir_intrinsic_base(intr) == 0 && !seen_sm) {
+                  alpha_before_sm = true;
+               } else if (nir_intrinsic_base(intr) == 1 && seen_sm) {
+                  rgb_between_sm_and_lpl++;
+               }
+            }
+         } else if (instr == nir_def_instr(scaled_r) && seen_sm && !seen_lpl) {
+            scaled_r_between_sm_and_lpl = true;
+         }
+      }
+      EXPECT_TRUE(seen_sm);
+      EXPECT_TRUE(seen_lpl);
+      EXPECT_TRUE(alpha_before_sm);
+      EXPECT_EQ(rgb_between_sm_and_lpl, 3u);
+      EXPECT_EQ(varyings_after_lpl, 0u);
+      EXPECT_TRUE(scaled_r_between_sm_and_lpl);
+      ralloc_free(s);
+   }
+
+   /* 2. Contrasting test: inline-blend FS where a varying is read ONLY after
+    *    load_local_pixel_agx must NOT sink past load_local_pixel_agx (zero
+    *    interlock widening), both without and with an earlier sample_mask. */
+   {
+      nir_shader *s = make_frag_shader("sink_inline_blend_no_interlock_widen");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_late = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+
+      nir_def *dst = nir_load_local_pixel_agx(
+         &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      nir_def *blended =
+         nir_fadd(&b, dst, nir_vec4(&b, v_late, v_late, v_late, v_late));
+      nir_store_local_pixel_agx(&b, blended, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after contrasting no-interlock-widen");
+
+      bool seen_lpl = false;
+      bool v_late_before_lpl = false;
+      nir_foreach_instr(instr, nir_start_block(impl)) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx)
+            seen_lpl = true;
+         else if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+                  !seen_lpl)
+            v_late_before_lpl = true;
+      }
+      EXPECT_TRUE(seen_lpl);
+      EXPECT_TRUE(v_late_before_lpl);
+      ralloc_free(s);
+   }
+
+   /* 2b. With sample_mask_agx before load_local_pixel_agx, a varying read only
+    *     after load_local_pixel_agx may sink past sample_mask_agx but MUST stop
+    *     strictly before load_local_pixel_agx. */
+   {
+      nir_shader *s =
+         make_frag_shader("sink_inline_blend_clamped_before_lpl_with_sm");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_alpha = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_late = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+
+      nir_def *kill = nir_flt(&b, v_alpha, nir_imm_float(&b, 0.5f));
+      nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                                nir_imm_intN_t(&b, 1, 16));
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+      nir_def *dst = nir_load_local_pixel_agx(
+         &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      nir_def *blended =
+         nir_fadd(&b, dst, nir_vec4(&b, v_late, v_late, v_late, v_alpha));
+      nir_store_local_pixel_agx(&b, blended, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after clamped sink before lpl");
+
+      bool seen_sm = false;
+      bool seen_lpl = false;
+      bool v_late_between_sm_and_lpl = false;
+      bool v_late_after_lpl = false;
+      nir_foreach_instr(instr, nir_start_block(impl)) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+            seen_sm = true;
+         } else if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+            seen_lpl = true;
+         } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+                    nir_intrinsic_base(intr) == 1) {
+            if (seen_lpl)
+               v_late_after_lpl = true;
+            else if (seen_sm)
+               v_late_between_sm_and_lpl = true;
+         }
+      }
+      EXPECT_TRUE(v_late_between_sm_and_lpl);
+      EXPECT_FALSE(v_late_after_lpl);
+      ralloc_free(s);
+   }
+
+   /* 3. Inline-blend FS where load_local_pixel_agx is in an earlier dominating
+    *    block must NOT sink varyings into post-interlock blocks, and must NOT
+    *    wrap load_local_pixel_agx in a newly created uniform-guard if. */
+   {
+      nir_shader *s = make_frag_shader("sink_inline_blend_post_interlock_cfg");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *ucond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_cond = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_branch = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+      nir_def *v_a = emit_load_varying(&b, bary, VARYING_SLOT_VAR2, 2, 1);
+      nir_def *v_b = emit_load_varying(&b, bary, VARYING_SLOT_VAR3, 3, 1);
+
+      nir_def *dst = nir_load_local_pixel_agx(
+         &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      /* Uniform bcsel placed after load_local_pixel_agx must not wrap lpl. */
+      nir_def *sel = nir_bcsel(&b, ucond, v_a, v_b);
+
+      nir_if *nif =
+         nir_push_if(&b, nir_flt(&b, v_cond, nir_imm_float(&b, 0.5f)));
+      nir_def *then_val = nir_fadd(&b, v_branch, sel);
+      nir_push_else(&b, nif);
+      nir_def *else_val = sel;
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, then_val, else_val);
+      nir_def *blended =
+         nir_fadd(&b, dst, nir_vec4(&b, phi, phi, phi, phi));
+      nir_store_local_pixel_agx(&b, blended, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after post-interlock cfg check");
+
+      EXPECT_EQ(count_varyings_in_block(nir_start_block(impl)), 4u);
+      EXPECT_EQ(count_varyings_in_block(nir_if_first_then_block(nif)), 0u);
+      EXPECT_EQ(count_ifs_recursive(&impl->body), 1u);
+      ralloc_free(s);
+   }
+
+   /* 4. Contrasting two-break loop test: a varying defined before a loop whose
+    *    body conditionally executes load_local_pixel_agx before breaking, and
+    *    used after the loop, must NOT sink into the loop header when walking
+    *    up out of the post-interlock after-loop block. */
+   {
+      nir_shader *s = make_frag_shader("sink_inline_blend_two_break_loop");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *u_d =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *u_e =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 18), 0);
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_after = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_loop_first_block(loop);
+      nir_if *if_d = nir_push_if(&b, u_d);
+      nir_def *dst_d = nir_load_local_pixel_agx(
+         &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      nir_store_local_pixel_agx(&b, dst_d, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      nir_jump(&b, nir_jump_break);
+      nir_push_else(&b, if_d);
+      nir_if *if_e = nir_push_if(&b, u_e);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, if_e);
+      nir_pop_if(&b, if_d);
+      nir_pop_loop(&b, loop);
+
+      emit_export(&b, v_after, 8);
+
+      nir_divergence_analysis(s);
+      nir_metadata_require(impl, nir_metadata_instr_index);
+      EXPECT_FALSE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after two-break loop check");
+
+      EXPECT_EQ(count_varyings_in_block(nir_start_block(impl)), 1u);
+      EXPECT_EQ(count_varyings_in_block(hdr), 0u);
+      ralloc_free(s);
+   }
+
+   /* 5. Store-first MRT (opaque RT0 store_local_pixel_agx before blended RT1
+    *    load_local_pixel_agx): RT0 store already acquires the colour pixel
+    *    lock (0xC), so a varying read between RT0 store and RT1 load must NOT
+    *    sink past RT0's store_local_pixel_agx. */
+   {
+      nir_shader *s = make_frag_shader("sink_inline_blend_store_first_mrt");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_alpha = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_rt1 = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+
+      nir_def *kill = nir_flt(&b, v_alpha, nir_imm_float(&b, 0.5f));
+      nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                                nir_imm_intN_t(&b, 1, 16));
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+      /* Opaque RT0 store acquires the pixel lock before RT1 blend math. */
+      nir_store_local_pixel_agx(
+         &b, nir_vec4(&b, v_alpha, v_alpha, v_alpha, v_alpha),
+         nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16), .base = 0,
+         .write_mask = 0xf, .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+
+      nir_def *rt1_src = nir_fmul(&b, v_rt1, u0);
+      nir_def *rt1_dst = nir_load_local_pixel_agx(
+         &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 1,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      nir_def *blended =
+         nir_fadd(&b, rt1_dst, nir_vec4(&b, rt1_src, rt1_src, rt1_src, rt1_src));
+      nir_store_local_pixel_agx(&b, blended, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 1,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after store-first MRT sink");
+
+      bool seen_sm = false;
+      bool seen_store0 = false;
+      bool v_rt1_between_sm_and_store0 = false;
+      bool v_rt1_after_store0 = false;
+      nir_foreach_instr(instr, nir_start_block(impl)) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+            seen_sm = true;
+         } else if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx &&
+                    nir_intrinsic_base(intr) == 0) {
+            seen_store0 = true;
+         } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+                    nir_intrinsic_base(intr) == 1) {
+            if (seen_store0)
+               v_rt1_after_store0 = true;
+            else if (seen_sm)
+               v_rt1_between_sm_and_store0 = true;
+         }
+      }
+      EXPECT_TRUE(v_rt1_between_sm_and_store0);
+      EXPECT_FALSE(v_rt1_after_store0);
+      ralloc_free(s);
+   }
+
+   /* 6. load_sample_groups_agx acts as a pixel-interlock barrier (also
+    *    exercising the AGX2 is_agx3=false path). */
+   {
+      nir_shader *s = make_frag_shader("sink_sample_groups_barrier");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_alpha = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v_late = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+
+      nir_def *kill = nir_flt(&b, v_alpha, nir_imm_float(&b, 0.5f));
+      nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                                nir_imm_intN_t(&b, 1, 16));
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+      nir_def *sg =
+         nir_load_sample_groups_agx(&b, nir_imm_intN_t(&b, 0xff, 16));
+      nir_def *sum = nir_fadd(&b, v_late, nir_u2f32(&b, sg));
+      emit_export(&b, sum, 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_sink_varyings(s, false));
+      nir_validate_shader(s, "after load_sample_groups barrier");
+
+      bool seen_sm = false;
+      bool seen_sg = false;
+      bool v_late_between_sm_and_sg = false;
+      bool v_late_after_sg = false;
+      nir_foreach_instr(instr, nir_start_block(impl)) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+            seen_sm = true;
+         } else if (intr->intrinsic == nir_intrinsic_load_sample_groups_agx) {
+            seen_sg = true;
+         } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+                    nir_intrinsic_base(intr) == 1) {
+            if (seen_sg)
+               v_late_after_sg = true;
+            else if (seen_sm)
+               v_late_between_sm_and_sg = true;
+         }
+      }
+      EXPECT_TRUE(v_late_between_sm_and_sg);
+      EXPECT_FALSE(v_late_after_sg);
+      ralloc_free(s);
+   }
+
+   /* 7. begin_invocation_interlock blocks sinking into post-interlock CFG
+    *    blocks (and preserves valid metadata when returning false). */
+   {
+      nir_shader *s = make_frag_shader("sink_begin_invocation_interlock");
+      s->info.fs.uses_fbfetch_output = true;
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *ucond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v_late = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+
+      nir_begin_invocation_interlock(&b);
+      nir_if *nif = nir_push_if(&b, ucond);
+      emit_export(&b, v_late, 8);
+      nir_pop_if(&b, nif);
+
+      nir_divergence_analysis(s);
+      nir_metadata_require(impl, nir_metadata_instr_index);
+      EXPECT_FALSE(agx_nir_opt_sink_varyings(s, true));
+      nir_validate_shader(s, "after begin_invocation_interlock barrier");
+
+      EXPECT_EQ(count_varyings_in_block(nir_start_block(impl)), 1u);
+      EXPECT_EQ(count_varyings_in_block(nir_if_first_then_block(nif)), 0u);
+      ralloc_free(s);
+   }
 }
 
 /* =========================================================================
@@ -1242,6 +1989,75 @@ TEST(AgxOptSqrtThresholdGuards, RejectsSideEffectsAndNonSpeculatableLoadsInIfB)
       EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr))
          << "bad instr kind " << kind << " in b5 should be rejected";
       ralloc_free(s);
+   }
+}
+
+TEST(AgxOptSqrtThresholdGuards, RejectsNonSpeculatableUniformTexInGuards)
+{
+   /* Uniform bindless explicit-LOD texture ops with can_speculate == false must
+    * NOT be speculated in either if_a or if_b, whereas can_speculate == true
+    * (e.g. Borealis soft-fault shaders) continues to optimize. */
+   for (bool in_if_a : {true, false}) {
+      for (bool can_speculate : {false, true}) {
+         SCOPED_TRACE(in_if_a ? "in_if_a" : "in_if_b");
+         SCOPED_TRACE(can_speculate ? "can_speculate" : "no_speculate");
+
+         nir_shader *s = make_frag_shader("case2_uniform_bindless_txl");
+         nir_function_impl *impl = nir_shader_get_entrypoint(s);
+         nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+         nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+         nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+         nir_def *vx = nir_channel(&b, v, 0);
+         nir_def *vy = nir_channel(&b, v, 1);
+         nir_def *x = nir_fmul(&b, vx, vx);
+         nir_def *t = nir_fsat(
+            &b, nir_fadd(&b, nir_fsqrt(&b, x), nir_imm_float(&b, -1.0f)));
+         nir_def *tex_h = nir_load_preamble(&b, 1, 32, .base = 0);
+         nir_def *samp_h = nir_load_preamble(&b, 1, 32, .base = 2);
+
+         auto emit_bindless_txl = [&]() -> nir_def * {
+            nir_tex_instr *tex = nir_tex_instr_create(s, 4);
+            tex->op = nir_texop_txl;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->texture_non_uniform = false;
+            tex->sampler_non_uniform = false;
+            tex->can_speculate = can_speculate;
+            tex->src[0] =
+               nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, vx, vy));
+            tex->src[1] =
+               nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+            tex->src[2] =
+               nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+            tex->src[3] =
+               nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            return nir_channel(&b, &tex->def, 0);
+         };
+
+         nir_def *zero_a = nir_imm_float(&b, 0.0f);
+         nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+         nir_def *a_val =
+            in_if_a ? emit_bindless_txl() : nir_fadd_imm(&b, vx, 1.0f);
+         nir_pop_if(&b, if_a);
+         nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+         nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+         nir_def *b_val = in_if_a ? vy : emit_bindless_txl();
+         nir_def *diff = nir_fadd(&b, b_val, nir_fneg(&b, a_phi));
+         nir_def *blended = nir_ffma(&b, t, diff, a_phi);
+         nir_pop_if(&b, if_b);
+         emit_export(&b, nir_if_phi(&b, blended, a_phi), 8);
+
+         nir_divergence_analysis(s);
+         EXPECT_EQ(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr),
+                   can_speculate);
+         nir_validate_shader(s, "after uniform bindless txl guard");
+         ralloc_free(s);
+      }
    }
 }
 

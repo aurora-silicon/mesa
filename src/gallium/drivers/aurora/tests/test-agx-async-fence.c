@@ -23,6 +23,7 @@
 
 #include "util/driconf.h"
 #include "util/xmlconfig.h"
+#include "agx_device_aurora.h"
 #include "agx_fence.h"
 #include "agx_state.h"
 
@@ -37,18 +38,34 @@
       }                                                                        \
    } while (0)
 
-enum export_mode { EXPORT_OK, EXPORT_FAILS, EXPORT_NO_FD, EXPORT_FAILS_WITH_FD };
+enum export_mode {
+   EXPORT_OK,
+   EXPORT_FAILS,
+   EXPORT_NO_FD,
+   EXPORT_FAILS_WITH_FD,
+   EXPORT_EINVAL_ONCE,
+};
 
 static enum export_mode export_mode;
 static bool polls_pending;
 static int info_status, info_errno;
 static unsigned exports, infos, resets, wait_calls, sync_merges;
-static unsigned syncobj_creates, syncobj_destroys;
+static unsigned syncobj_creates, syncobj_destroys, syncobj_resets;
+static unsigned syncobj_transfers, syncobj_imports, timeline_waits;
+static uint32_t last_reset_handle, last_transfer_dst, last_transfer_src;
+static uint32_t last_import_handle, last_timeline_wait_handle;
+static uint64_t last_timeline_wait_point;
+static unsigned last_timeline_wait_flags;
+static int transfer_errno, timeline_wait_errno;
+static unsigned timeline_wait_eintr_remaining;
 static unsigned wait_eintr_remaining;
 static bool wait_errno_etime;
 static void (*wait_blocking_hook)(void);
 static enum pipe_reset_status last_reset;
 static int sync_file = -1;
+static bool vm_status_mock_active;
+static int32_t vm_status_mock_error;
+static unsigned vm_status_ioctl_calls;
 
 /* Whatever was exported has been closed again. */
 static void
@@ -69,6 +86,10 @@ drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
    CHECK(handle);
    if (export_mode == EXPORT_FAILS)
       return -EINVAL;
+   if (export_mode == EXPORT_EINVAL_ONCE) {
+      export_mode = EXPORT_OK;
+      return -EINVAL;
+   }
    if (export_mode == EXPORT_FAILS_WITH_FD) {
       check_closed();
       sync_file = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -115,6 +136,18 @@ ioctl(int fd, unsigned long request, ...)
       return 0;
    }
 
+   if (vm_status_mock_active && request == DRM_IOCTL_ASAHI_GET_PARAMS) {
+      struct drm_asahi_get_params *params = arg;
+      if (params && params->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS &&
+          params->size >= sizeof(struct drm_asahi_vm_status)) {
+         vm_status_ioctl_calls++;
+         struct drm_asahi_vm_status *status =
+            (struct drm_asahi_vm_status *)(uintptr_t)params->pointer;
+         status->error = vm_status_mock_error;
+         return 0;
+      }
+   }
+
    /* Everything else belongs to the drm-shim preload. */
    static int (*next)(int, unsigned long, ...);
    if (!next)
@@ -143,6 +176,92 @@ drmSyncobjDestroy(int fd, uint32_t handle)
       next = dlsym(RTLD_NEXT, "drmSyncobjDestroy");
    CHECK(next);
    return next(fd, handle);
+}
+
+int
+drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count)
+{
+   syncobj_resets++;
+   if (handles && handle_count)
+      last_reset_handle = handles[0];
+   static int (*next)(int, const uint32_t *, uint32_t);
+   if (!next)
+      next = dlsym(RTLD_NEXT, "drmSyncobjReset");
+   CHECK(next);
+   return next(fd, handles, handle_count);
+}
+
+int
+drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
+                   uint32_t src_handle, uint64_t src_point, uint32_t flags)
+{
+   syncobj_transfers++;
+   last_transfer_dst = dst_handle;
+   last_transfer_src = src_handle;
+   if (transfer_errno) {
+      errno = transfer_errno;
+      return -1;
+   }
+   static int (*next)(int, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t);
+   if (!next)
+      next = dlsym(RTLD_NEXT, "drmSyncobjTransfer");
+   CHECK(next);
+   return next(fd, dst_handle, dst_point, src_handle, src_point, flags);
+}
+
+int
+drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
+{
+   syncobj_imports++;
+   last_import_handle = handle;
+   static int (*next)(int, uint32_t, int);
+   if (!next)
+      next = dlsym(RTLD_NEXT, "drmSyncobjImportSyncFile");
+   CHECK(next);
+   return next(fd, handle, sync_file_fd);
+}
+
+int
+drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
+                       uint32_t num_handles, int64_t timeout_nsec,
+                       unsigned flags, uint32_t *first_signaled)
+{
+   timeline_waits++;
+   if (handles && num_handles)
+      last_timeline_wait_handle = handles[0];
+   if (points && num_handles)
+      last_timeline_wait_point = points[0];
+   last_timeline_wait_flags = flags;
+   if (timeline_wait_eintr_remaining) {
+      timeline_wait_eintr_remaining--;
+      errno = EINTR;
+      return -1;
+   }
+   if (timeline_wait_errno) {
+      errno = timeline_wait_errno;
+      return -1;
+   }
+   static int (*next)(int, uint32_t *, uint64_t *, uint32_t, int64_t, unsigned,
+                      uint32_t *);
+   if (!next)
+      next = dlsym(RTLD_NEXT, "drmSyncobjTimelineWait");
+   CHECK(next);
+   return next(fd, handles, points, num_handles, timeout_nsec, flags,
+               first_signaled);
+}
+
+int
+drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
+{
+   static uint32_t synthetic_handle = 0x7000u;
+   static int (*next)(int, int, uint32_t *);
+   if (!next)
+      next = dlsym(RTLD_NEXT, "drmSyncobjFDToHandle");
+   CHECK(next);
+   int ret = next(fd, obj_fd, handle);
+   if (!ret && handle && *handle == 0)
+      *handle = ++synthetic_handle;
+   return ret;
 }
 
 /* With polls_pending, a zero-timeout poll sees every batch still running,
@@ -718,6 +837,276 @@ check_fence_pool_and_handoff(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static void
+check_ext_semaphore_fd(struct pipe_screen *screen)
+{
+   CHECK(screen->caps.fence_signal);
+   CHECK(screen->semaphore_create == agx_semaphore_create);
+
+   struct agx_screen *agx_scr = agx_screen(screen);
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   CHECK(pctx->create_fence_fd == agx_create_fence_fd);
+   CHECK(pctx->fence_server_sync == agx_fence_server_sync);
+   CHECK(pctx->fence_server_signal == agx_fence_server_signal);
+
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = on_reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+
+   export_mode = EXPORT_OK;
+   polls_pending = false;
+   wait_errno_etime = false;
+   wait_eintr_remaining = 0;
+   transfer_errno = 0;
+
+   /* Null-argument safety. */
+   CHECK(agx_semaphore_create(NULL) == NULL);
+   agx_fence_server_signal(NULL, NULL, 0);
+   agx_fence_server_signal(pctx, NULL, 0);
+
+   /* 1. semaphore_create() allocates a non-pooled semaphore syncobj. */
+   const unsigned pool_ready = agx_scr->submit_syncobjs.ready;
+   const unsigned pool_ret = agx_scr->submit_syncobjs.returned;
+   struct pipe_fence_handle *created_sem = screen->semaphore_create(screen);
+   CHECK(created_sem && created_sem->syncobj != 0);
+   CHECK(created_sem->is_semaphore && !created_sem->owns_private_handle);
+   syncobj_destroys = 0;
+   agx_fence_reference(screen, &created_sem, NULL);
+   CHECK(syncobj_destroys == 1);
+   CHECK(agx_scr->submit_syncobjs.ready == pool_ready);
+   CHECK(agx_scr->submit_syncobjs.returned == pool_ret);
+
+   /* 2. PIPE_FD_TYPE_SYNCOBJ import marks is_semaphore; fence_server_sync
+    * exports the syncobj into ctx->in_sync_fd AND resets the binary syncobj. */
+   int dummy_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   CHECK(dummy_fd >= 0);
+   struct pipe_fence_handle *sem = NULL;
+   pctx->create_fence_fd(pctx, &sem, dummy_fd, PIPE_FD_TYPE_SYNCOBJ);
+   CHECK(sem && sem->syncobj != 0 && sem->is_semaphore &&
+         !sem->owns_private_handle);
+
+   syncobj_resets = 0;
+   last_reset_handle = 0;
+   exports = 0;
+   pctx->fence_server_sync(pctx, sem, 0);
+   CHECK(exports == 1);
+   CHECK(syncobj_resets == 1 && last_reset_handle == sem->syncobj);
+   CHECK(ctx->in_sync_fd >= 0);
+   check_closed();
+
+   /* 2b. Unmaterialized semaphore (-EINVAL on first export) waits for fence
+    * availability via WAIT_AVAILABLE (retrying EINTR) without faulting. */
+   close(ctx->in_sync_fd);
+   ctx->in_sync_fd = -1;
+   export_mode = EXPORT_EINVAL_ONCE;
+   exports = 0;
+   syncobj_resets = 0;
+   timeline_waits = 0;
+   timeline_wait_errno = 0;
+   timeline_wait_eintr_remaining = 1;
+   last_timeline_wait_handle = 0;
+   last_timeline_wait_point = UINT64_MAX;
+   last_timeline_wait_flags = 0;
+   pctx->fence_server_sync(pctx, sem, 0);
+   CHECK(exports == 2);
+   CHECK(timeline_waits == 2);
+   CHECK(last_timeline_wait_handle == sem->syncobj);
+   CHECK(last_timeline_wait_point == 0);
+   CHECK(last_timeline_wait_flags == DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE);
+   CHECK(syncobj_resets == 1 && last_reset_handle == sem->syncobj);
+   CHECK(!p_atomic_read(&ctx->any_faults));
+   CHECK(ctx->in_sync_fd >= 0);
+   check_closed();
+
+   /* 3. Wait -> Signal with no intervening draw forwards ctx->in_sync_fd into
+    * the signaled semaphore without exporting signaled ctx->syncobj. */
+   struct pipe_fence_handle *sem_out = screen->semaphore_create(screen);
+   CHECK(sem_out && sem_out->syncobj != 0);
+   exports = 0;
+   syncobj_imports = 0;
+   last_import_handle = 0;
+   pctx->fence_server_signal(pctx, sem_out, 0);
+   CHECK(exports == 0);
+   CHECK(syncobj_imports == 1 && last_import_handle == sem_out->syncobj);
+   CHECK(fcntl(ctx->in_sync_fd, F_GETFD) != -1);
+
+   close(ctx->in_sync_fd);
+   ctx->in_sync_fd = -1;
+
+   /* 4. Normal fence_server_sync on a non-semaphore fence must NOT reset it. */
+   struct pipe_fence_handle *regular = agx_fence_create(ctx);
+   CHECK(regular && !regular->is_semaphore);
+   syncobj_resets = 0;
+   pctx->fence_server_sync(pctx, regular, 0);
+   CHECK(syncobj_resets == 0);
+   check_closed();
+   agx_fence_reference(screen, &regular, NULL);
+   close(ctx->in_sync_fd);
+   ctx->in_sync_fd = -1;
+
+   /* 5. fence_server_signal flushes pending work and copies ctx->syncobj to
+    * sem_out->syncobj via drmSyncobjTransfer. */
+   syncobj_transfers = 0;
+   last_transfer_dst = last_transfer_src = 0;
+   pctx->fence_server_signal(pctx, sem_out, 0);
+   CHECK(syncobj_transfers == 1);
+   CHECK(last_transfer_dst == sem_out->syncobj);
+   CHECK(last_transfer_src == ctx->syncobj);
+
+   /* 6. EOPNOTSUPP from drmSyncobjTransfer falls back to export + import. */
+   transfer_errno = EOPNOTSUPP;
+   exports = 0;
+   syncobj_imports = 0;
+   last_import_handle = 0;
+   pctx->fence_server_signal(pctx, sem_out, 0);
+   CHECK(exports == 1);
+   CHECK(syncobj_imports == 1 && last_import_handle == sem_out->syncobj);
+   check_closed();
+   transfer_errno = 0;
+
+   /* 7. Non-zero timeline value faults the context. */
+   resets = 0;
+   last_reset = PIPE_NO_RESET;
+   pctx->fence_server_signal(pctx, sem_out, 1);
+   CHECK(p_atomic_read(&ctx->any_faults));
+   CHECK(resets == 1 && last_reset == PIPE_GUILTY_CONTEXT_RESET);
+
+   /* 8. Signaling on an already-faulted context transfers ctx->dummy_syncobj
+    * so external waiters do not hang indefinitely. */
+   syncobj_transfers = 0;
+   last_transfer_dst = last_transfer_src = 0;
+   pctx->fence_server_signal(pctx, sem_out, 0);
+   CHECK(syncobj_transfers == 1);
+   CHECK(last_transfer_dst == sem_out->syncobj);
+   CHECK(last_transfer_src == ctx->dummy_syncobj);
+
+   agx_fence_reference(screen, &sem, NULL);
+   agx_fence_reference(screen, &sem_out, NULL);
+   close(dummy_fd);
+   pctx->destroy(pctx);
+}
+
+/* When the kernel fails a VM asynchronously (e.g. a compute job hits the
+ * watchdog timeout), get_device_reset_status() must report
+ * PIPE_GUILTY_CONTEXT_RESET immediately without waiting for the next submit,
+ * and retiring a batch on drm/aurora must also mark the context faulted. */
+static void
+check_vm_failed_reset_status(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct agx_aurora_v2_state *saved_v2 = dev->aurora_v2;
+   const uint64_t saved_features = dev->params.features;
+
+   /* 1. drm/aurora mapped VM status page with DRM_AURORA_FEAT_VM_STATUS_ERROR. */
+   struct drm_aurora_vm_status_page page = {
+      .status = DRM_AURORA_VM_STATUS_OK,
+      .error = 0,
+   };
+   struct agx_aurora_v2_state v2 = {
+      .info.feat_compat = DRM_AURORA_FEAT_VM_STATUS_ERROR,
+      .vm_status = &page,
+      .vm_status_size = sizeof(page),
+      .vm_status_vm_id = dev->vm_id,
+   };
+   dev->aurora_v2 = &v2;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   struct pipe_context *unknown_ctx = screen->context_create(screen, NULL, 0);
+   struct pipe_context *tc_ctx =
+      screen->context_create(screen, NULL, PIPE_CONTEXT_PREFER_THREADED);
+   CHECK(pctx && unknown_ctx && tc_ctx);
+
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = on_reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+
+   /* Healthy VM: clean context reports NO_RESET, unknown-reset context keeps
+    * PIPE_UNKNOWN_CONTEXT_RESET. */
+   agx_context_mark_reset(agx_context(unknown_ctx), PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   CHECK(unknown_ctx->get_device_reset_status(unknown_ctx) ==
+         PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(tc_ctx->get_device_reset_status(tc_ctx) == PIPE_NO_RESET);
+
+   /* Submit a compute batch on drm/aurora (ctx->async_submit == false) and
+    * keep it in flight while the kernel fails the VM with -ETIMEDOUT. */
+   polls_pending = true;
+   resets = 0;
+   last_reset = PIPE_NO_RESET;
+   ctx->async_submit = false;
+   struct agx_batch *batch = agx_get_batch(ctx);
+   struct drm_asahi_cmd_compute c = {0};
+   agx_batch_submit(ctx, batch, &c, NULL);
+   CHECK(agx_batch_is_submitted(batch));
+
+   __atomic_store_n(&page.error, -ETIMEDOUT, __ATOMIC_RELEASE);
+
+   /* Before any next submit or batch retirement, get_device_reset_status()
+    * immediately reports PIPE_GUILTY_CONTEXT_RESET and upgrades an earlier
+    * PIPE_UNKNOWN_CONTEXT_RESET. */
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(unknown_ctx->get_device_reset_status(unknown_ctx) ==
+         PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(tc_ctx->get_device_reset_status(tc_ctx) == PIPE_GUILTY_CONTEXT_RESET);
+
+   /* Retiring the completed batch on drm/aurora (even with async_submit false)
+    * marks ctx->any_faults and fires the reset callback once. */
+   polls_pending = false;
+   CHECK(agx_reap_completed_batches(ctx) == 1);
+   CHECK(p_atomic_read(&ctx->any_faults));
+   CHECK(resets == 1 && last_reset == PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+
+   tc_ctx->destroy(tc_ctx);
+   unknown_ctx->destroy(unknown_ctx);
+   pctx->destroy(pctx);
+
+   /* 2. drm/aurora legacy status word (without DRM_AURORA_FEAT_VM_STATUS_ERROR). */
+   v2.info.feat_compat = 0;
+   page.error = 0;
+   page.status = DRM_AURORA_VM_STATUS_OK;
+   pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   __atomic_store_n(&page.status, DRM_AURORA_VM_STATUS_FAULT, __ATOMIC_RELEASE);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   __atomic_store_n(&page.status, DRM_AURORA_VM_STATUS_LOST, __ATOMIC_RELEASE);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   pctx->destroy(pctx);
+
+   /* 3. Stock drm/asahi DRM_ASAHI_FEATURE_VM_STATUS ioctl path. */
+   const bool saved_is_virtio = dev->is_virtio;
+   dev->aurora_v2 = NULL;
+   dev->is_virtio = false;
+   dev->params.features |= DRM_ASAHI_FEATURE_VM_STATUS;
+   vm_status_mock_active = true;
+   vm_status_mock_error = 0;
+   vm_status_ioctl_calls = 0;
+   pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   CHECK(vm_status_ioctl_calls == 1);
+   vm_status_mock_error = -ETIMEDOUT;
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(vm_status_ioctl_calls == 2);
+
+   /* 4. Virtio guests hold a virtgpu fd and must not send raw asahi ioctls. */
+   dev->is_virtio = true;
+   vm_status_ioctl_calls = 0;
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   CHECK(vm_status_ioctl_calls == 0);
+   dev->is_virtio = saved_is_virtio;
+
+   pctx->destroy(pctx);
+
+   vm_status_mock_active = false;
+   vm_status_mock_error = 0;
+   vm_status_ioctl_calls = 0;
+   dev->params.features = saved_features;
+   dev->aurora_v2 = saved_v2;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -820,6 +1209,8 @@ main(int argc, char **argv)
    check_fence_populate_null_ctx(screen);
    check_fence_finish_flushes_idle_tc(screen);
    check_fence_pool_and_handoff(screen);
+   check_ext_semaphore_fd(screen);
+   check_vm_failed_reset_status(screen);
 
    screen->destroy(screen);
    driDestroyOptionInfo(&info);

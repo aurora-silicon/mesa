@@ -378,7 +378,7 @@ target_supports_program(const char *target, const nir_function *func)
        !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
-      return target_has_spill_decompress(target);
+      return target_has_spill_decompress(target) || !target_is_agx3(target);
    if (!strcmp(func->name, "libagx_agx3_reset_compression_metadata"))
       return agx_chip_raw_metadata_writes_stale(target_chip(target));
 
@@ -408,7 +408,8 @@ target_supports_program(const char *target, const nir_function *func)
            * serialization and property kernels (copy.cl, C87 GPU-side AS
            * operations). */
           ((!strcmp(target, "g17g") || !strcmp(target, "g18g")) &&
-           !strncmp(func->name, "libagx_agx3_as_", strlen("libagx_agx3_as_"))) ||
+           !strncmp(func->name, "libagx_agx3_as_",
+                    strlen("libagx_agx3_as_"))) ||
           !strcmp(func->name, "libagx_fill_uint4") ||
           !strcmp(func->name, "libagx_gen1_as_property") ||
           !strcmp(func->name, "libagx_gen1_as_copy") ||
@@ -422,7 +423,9 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_gen1_as_deserialize") ||
           !strcmp(func->name, "libagx_gen1_as_deserialize_references") ||
           !strcmp(func->name, "libagx_gen1_as_empty") ||
+          !strcmp(func->name, "libagx_gen1_as_patch_table") ||
           !strcmp(func->name, "libagx_fast_clear") ||
+          !strcmp(func->name, "libagx_copy_solid_tiles") ||
           (target_has_spill_decompress(target) &&
            !strcmp(func->name, "libagx_reset_compression_metadata")) ||
           !strcmp(func->name, "libagx_copy_image") ||
@@ -454,6 +457,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_trace_rays_select_launch") ||
           !strcmp(func->name, "libagx_draw_indirect_byte_count") ||
           !strcmp(func->name, "libagx_conditional_render") ||
+          !strcmp(func->name, "libagx_conditional_render_multi") ||
           /* M5 task draws with a GPU-side grid, count or predicate: one
            * invocation of constant loads, compares and four global stores
            * into the mesh dispatch record and the draw's execute word. */
@@ -511,10 +515,12 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
           !strcmp(func->name, "libagx_tess_setup_indirect") ||
+          !strcmp(func->name, "libagx_tess_setup_indirect_batch") ||
           !strcmp(func->name, "libagx_tess_isoline") ||
           !strcmp(func->name, "libagx_tess_tri") ||
           !strcmp(func->name, "libagx_tess_quad") ||
           !strcmp(func->name, "libagx_prefix_sum_tess") ||
+          !strcmp(func->name, "libagx_prefix_sum_tess_batch") ||
           !strcmp(func->name, "libagx_draw_without_adj") ||
           /* Materialises an adjacency decomposition as an index buffer, which
            * is the only remap a G17P hardware vertex shader observes: it reads
@@ -539,7 +545,9 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_dgc_patch_roots") ||
           !strcmp(func->name, "libagx_dgc_patch_roots_batch") ||
           !strcmp(func->name, "libagx_dgc_select_actions") ||
-          !strcmp(func->name, "libagx_dgc_widen_indices");
+          !strcmp(func->name, "libagx_dgc_widen_indices") ||
+          !strcmp(func->name, "libagx_dgc_draw_indexed") ||
+          !strcmp(func->name, "libagx_build_dgc_vdm_batch");
 }
 
 /* AGX3 has no grounded INTL instruction encoding. Expand the 16-bit Morton
@@ -763,9 +771,10 @@ compile_variant(FILE *fp_c, const nir_shader *kernel,
          key.reserved_preamble += AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
       }
 
-      if (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
-          !strcmp(libfunc->name, "libagx_agx3_decompress") ||
-          !strcmp(libfunc->name, "libagx_agx3_reset_compression_metadata")) {
+      if (key.dev.encoding != AGX_ISA_ENCODING_AGX2 &&
+          (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
+           !strcmp(libfunc->name, "libagx_agx3_decompress") ||
+           !strcmp(libfunc->name, "libagx_agx3_reset_compression_metadata"))) {
          key.g17p_texture_uniform_base = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
          NIR_PASS(_, clone, nir_shader_intrinsics_pass,
                   lower_m5_decompress_load, nir_metadata_none, NULL);
