@@ -15927,9 +15927,9 @@ hk_g18_prepare_precomp_launch(
  * on the GPU, followed by the zeroed bytes the hardware reads past the end of
  * a stream.
  *
- * The stream's current pointer ends at the launch, so the exact-extent clean
- * in hk_cmd_bo_clean_unlinked_streams() never reaches the zeroed bytes. Clean
- * them here when command memory is CPU-cached; publication fences. */
+ * The GPU writes the launch directly into this root, so allocate from the
+ * GPU-writable main uploader rather than GPU-read-only stream memory; main
+ * uploader publication cleans the full root_size extent (launch + padding). */
 struct agx_ptr
 hk_g18_indirect_stream_alloc(struct hk_cmd_buffer *cmd, const void *noop_tmpl,
                              size_t tmpl_size)
@@ -15938,17 +15938,13 @@ hk_g18_indirect_stream_alloc(struct hk_cmd_buffer *cmd, const void *noop_tmpl,
    const size_t root_size = hk_cs_root_size(dev->dev.chip, true);
    assert(tmpl_size <= root_size &&
           HK_CS_SPACE_PADDING <= root_size - tmpl_size);
-   struct agx_ptr root = hk_pool_cs_alloc(cmd, root_size, 1024);
+   struct agx_ptr root = hk_pool_alloc(cmd, root_size, 1024);
    if (!root.cpu)
       return root;
 
    uint8_t *padding = (uint8_t *)root.cpu + tmpl_size;
    memcpy(root.cpu, noop_tmpl, tmpl_size);
    memset(padding, 0, HK_CS_SPACE_PADDING);
-   if (hk_g17p_cached_cmd_memory(&dev->dev)) {
-      util_flush_inval_range_no_fence(padding, HK_CS_SPACE_PADDING);
-      cmd->uploader.streams.needs_clean = true;
-   }
    return root;
 }
 
@@ -16086,6 +16082,7 @@ hk_g18_emit_indirect_launch(
    }
    exec_cs->current = (uint8_t *)exec_cs->current + sizeof(tmpl);
    exec_cs->stats.cmds = 1;
+   exec_cs->gpu_writable = true;
    exec_cs->g18_dispatch_sealed = true;
 
    struct drm_asahi_g18_compute_resources exec_res = *target_res;
@@ -17023,7 +17020,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    return true;
 }
 
-static void hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+static void hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             bool gpu_writable);
 
 __attribute__((hot)) void
 hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
@@ -17034,9 +17032,6 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    size_t link_length =
       vdm ? AGX_VDM_STREAM_LINK_LENGTH : AGX_CDM_STREAM_LINK_LENGTH;
 
-   /* Assert that we have space for a link tag */
-   assert((cs->current + link_length) <= cs->end && "Encoder overflowed");
-
    /* Always leave room for a link tag, in case we run out of space later,
     * plus padding because VDM apparently overreads?
     *
@@ -17046,7 +17041,7 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (likely(hk_cs_space_fits(cs->end - cs->current, space, link_length)))
       return;
 
-   hk_cs_next_chunk(cmd, cs);
+   hk_cs_next_chunk(cmd, cs, cs->gpu_writable);
 }
 
 /* Continue the stream in memory that the GPU can write. Needed ahead of
@@ -17059,25 +17054,30 @@ hk_ensure_cs_gpu_writable(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs->gpu_writable || !hk_pool_cs_gpu_readonly(hk_cmd_buffer_device(cmd)))
       return;
 
-   cs->gpu_writable = true;
-   hk_cs_next_chunk(cmd, cs);
+   hk_cs_next_chunk(cmd, cs, true);
 }
 
 static void
-hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                 bool gpu_writable)
 {
    const bool vdm = cs->type == HK_CS_VDM;
+   const size_t link_length =
+      vdm ? AGX_VDM_STREAM_LINK_LENGTH : AGX_CDM_STREAM_LINK_LENGTH;
+
+   /* Assert that we have space for a link tag */
+   assert((cs->current + link_length) <= cs->end && "Encoder overflowed");
 
    /* Ordinary chunks use the stream slab and exact chunk-only publication.
     * GPU-written chunks need the writable main uploader instead. */
    size_t size = HK_CS_CHUNK_SIZE;
-   struct agx_ptr T = cs->gpu_writable ? hk_pool_alloc(cmd, size, 256)
-                                       : hk_pool_cs_alloc(cmd, size, 256);
+   struct agx_ptr T = gpu_writable ? hk_pool_alloc(cmd, size, 256)
+                                   : hk_pool_cs_alloc(cmd, size, 256);
    if (!T.cpu)
       return;
 
    const bool keep_chunk_only =
-      !cs->gpu_writable && (!cs->stream_linked || cs->chunk_only_linked);
+      !gpu_writable && (!cs->stream_linked || cs->chunk_only_linked);
    void *old_chunk_start = cs->chunk.cpu ? cs->chunk.cpu : cs->start;
 
    /* Jump from the old control stream to the new control stream. */
@@ -17106,6 +17106,7 @@ hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->current = T.cpu;
    cs->end = cs->current + size;
    cs->chunk = T;
+   cs->gpu_writable = gpu_writable;
    cs->stream_linked |= linked;
    /* The predecessor chunk may already have been cache-cleaned above; do not
     * patch a recorded barrier word in a retired chunk. */
