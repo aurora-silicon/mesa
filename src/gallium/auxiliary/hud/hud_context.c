@@ -106,12 +106,18 @@ hud_draw_colored_prims(struct hud_context *hud, unsigned prim,
    hud->constants.scale[0] = hud_scale;
    hud->constants.scale[1] = yscale * hud_scale;
    struct pipe_resource *cb_releasebuf = NULL;
-   pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &cb_releasebuf);
+   if (!pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf,
+                                     &cb_releasebuf))
+      return;
 
    struct pipe_resource *vb_releasebuf = NULL;
    u_upload_data(hud->pipe->stream_uploader, 0,
                  num_vertices * 2 * sizeof(float), 16, buffer,
                  &vbuffer.buffer_offset, &vbuffer.buffer.resource, &vb_releasebuf);
+   if (!vbuffer.buffer.resource) {
+      pipe_resource_release(hud->pipe, cb_releasebuf);
+      return;
+   }
    u_upload_unmap(hud->pipe->stream_uploader);
 
    cso_set_vertex_buffers(cso, 1, &vbuffer);
@@ -583,7 +589,8 @@ hud_draw_results(struct hud_context *hud, struct pipe_resource *tex)
    pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0,
                            &hud->font_sampler_view);
    cso_set_samplers(cso, MESA_SHADER_FRAGMENT, 1, sampler_states);
-   pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[0]);
+   bool has_cb0 = pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX,
+                                               &hud->constbuf, &releasebuf[0]);
 
    /* draw accumulated vertices for background quads */
    cso_set_blend(cso, &hud->alpha_blend);
@@ -599,15 +606,19 @@ hud_draw_results(struct hud_context *hud, struct pipe_resource *tex)
       hud->constants.scale[0] = hud_scale;
       hud->constants.scale[1] = hud_scale;
 
-      pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[1]);
-
-      cso_set_vertex_buffers(cso, 1, &hud->bg.vbuf);
-      cso_draw_arrays(cso, MESA_PRIM_QUADS, 0, hud->bg.num_vertices);
+      if (pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf,
+                                       &releasebuf[1])) {
+         has_cb0 = true;
+         cso_set_vertex_buffers(cso, 1, &hud->bg.vbuf);
+         cso_draw_arrays(cso, MESA_PRIM_QUADS, 0, hud->bg.num_vertices);
+      } else {
+         has_cb0 = false;
+      }
    }
    hud->bg.vbuf.buffer.resource = NULL;
 
    /* draw accumulated vertices for text */
-   if (hud->text.num_vertices) {
+   if (hud->text.num_vertices && has_cb0) {
       cso_set_vertex_shader_handle(cso, hud->vs_text);
       cso_set_vertex_elements(cso, &hud->text_velems);
       cso_set_vertex_buffers(cso, 1, &hud->text.vbuf);
@@ -631,9 +642,10 @@ hud_draw_results(struct hud_context *hud, struct pipe_resource *tex)
    hud->constants.translate[1] = 0;
    hud->constants.scale[0] = hud_scale;
    hud->constants.scale[1] = hud_scale;
-   pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[2]);
+   has_cb0 = pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX,
+                                          &hud->constbuf, &releasebuf[2]);
 
-   if (hud->whitelines.num_vertices) {
+   if (hud->whitelines.num_vertices && has_cb0) {
       cso_set_vertex_shader_handle(cso, hud->vs_color);
       cso_set_vertex_buffers(cso, 1, &hud->whitelines.vbuf);
       cso_set_fragment_shader_handle(hud->cso, hud->fs_color);

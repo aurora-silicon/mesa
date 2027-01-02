@@ -270,8 +270,11 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
    }
 
    upload->buffer = screen->resource_create(screen, &buffer);
-   if (upload->buffer == NULL)
+   if (upload->buffer == NULL) {
+      pipe_resource_release(upload->pipe, *releasebuf);
+      *releasebuf = NULL;
       return 0;
+   }
 
    /* Map the new buffer. */
    upload->map = pipe_buffer_map_range(upload->pipe, upload->buffer,
@@ -281,6 +284,8 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
       u_upload_release_buffer(upload);
       pipe_resource_release(upload->pipe, upload->buffer);
       upload->buffer = NULL;
+      pipe_resource_release(upload->pipe, *releasebuf);
+      *releasebuf = NULL;
       return 0;
    }
 
@@ -335,6 +340,7 @@ u_upload_alloc(struct u_upload_mgr *upload,
 
       if (unlikely(!buffer_size)) {
          *out_offset = ~0;
+         *outbuf = NULL;
          *ptr = NULL;
          *releasebuf = NULL;
          return;
@@ -352,6 +358,7 @@ u_upload_alloc(struct u_upload_mgr *upload,
       if (unlikely(!upload->map)) {
          upload->transfer = NULL;
          *out_offset = ~0;
+         *outbuf = NULL;
          *ptr = NULL;
          *releasebuf = NULL;
          return;

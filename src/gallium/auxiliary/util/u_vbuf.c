@@ -1138,6 +1138,16 @@ get_upload_offset_size(struct u_vbuf *mgr,
 }
 
 
+static void
+u_vbuf_clear_user_real_buffers(struct u_vbuf *mgr)
+{
+   uint32_t mask = mgr->user_vb_mask;
+   while (mask) {
+      unsigned j = u_bit_scan(&mask);
+      mgr->real_vertex_buffer[j].buffer.resource = NULL;
+   }
+}
+
 static enum pipe_error
 u_vbuf_upload_buffers(struct u_vbuf *mgr,
                       int start_vertex, unsigned num_vertices,
@@ -1171,8 +1181,11 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
                        mgr->has_signed_vb_offset ? 0 : offset,
                        size, 4, ptr + offset, &real_vb->buffer_offset,
                        &real_vb->buffer.resource, &releasebufs[rcount]);
-         if (!real_vb->buffer.resource)
+         if (!real_vb->buffer.resource) {
+            u_vbuf_clear_user_real_buffers(mgr);
+            *release_count = rcount;
             return PIPE_ERROR_OUT_OF_MEMORY;
+         }
 
          if (releasebufs[rcount])
             rcount++;
@@ -1235,8 +1248,11 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
                     mgr->has_signed_vb_offset ? 0 : start,
                     end - start, 4,
                     ptr + start, &real_vb->buffer_offset, &real_vb->buffer.resource, &releasebufs[rcount]);
-      if (!real_vb->buffer.resource)
+      if (!real_vb->buffer.resource) {
+         u_vbuf_clear_user_real_buffers(mgr);
+         *release_count = rcount;
          return PIPE_ERROR_OUT_OF_MEMORY;
+      }
 
       if (releasebufs[rcount])
          rcount++;
@@ -1768,11 +1784,11 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
          drawid_offset++;
    }
 
+out:
    if (mgr->using_translate) {
       u_vbuf_translate_end(mgr);
    }
 
-out:
    pipe_resource_release(pipe, releasebuf);
    for (unsigned i = 0; i < release_count; i++)
       pipe_resource_release(pipe, releasebufs[i]);
