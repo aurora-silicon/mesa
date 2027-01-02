@@ -562,6 +562,7 @@ struct pipe_image_view
          unsigned level:8;            /**< mipmap level to use */
          bool single_layer_view;      /**< single layer view of array */
          bool is_2d_view_of_3d;
+         bool is_array_view;          /**< layered 1D or 2D array view, also of a non-array resource */
       } tex;
       struct {
          unsigned offset;   /**< offset in bytes */

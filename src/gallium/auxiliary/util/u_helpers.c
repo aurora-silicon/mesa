@@ -519,6 +519,41 @@ util_clamp_color(enum pipe_format format,
    return clamp_color;
 }
 
+/**
+ * The target a shader accesses a bound texture image through, which can differ
+ * from the target of the resource.
+ */
+enum pipe_texture_target
+util_image_view_target(const struct pipe_image_view *v)
+{
+   const enum pipe_texture_target target = v->resource->target;
+
+   switch (target) {
+   case PIPE_TEXTURE_1D:
+      return v->u.tex.is_array_view ? PIPE_TEXTURE_1D_ARRAY : target;
+
+   case PIPE_TEXTURE_1D_ARRAY:
+      return v->u.tex.single_layer_view ? PIPE_TEXTURE_1D : target;
+
+   case PIPE_TEXTURE_2D:
+   case PIPE_TEXTURE_3D:
+   case PIPE_TEXTURE_CUBE:
+   case PIPE_TEXTURE_2D_ARRAY:
+   case PIPE_TEXTURE_CUBE_ARRAY:
+      /* A single layer/face is a 2D image.
+       *
+       * Note that OpenGL does not otherwise support 2D views of 3D.
+       * Drivers that use this helper must support that anyway.
+       */
+      if (v->u.tex.single_layer_view)
+         return PIPE_TEXTURE_2D;
+      return v->u.tex.is_array_view ? PIPE_TEXTURE_2D_ARRAY : target;
+
+   default:
+      return target;
+   }
+}
+
 /*
  * Some hardware does not use a distinct descriptor for images, so it is
  * convenient for drivers to reuse their texture descriptor packing for shader
@@ -552,34 +587,7 @@ util_image_to_sampler_view(struct pipe_image_view *v)
       out.u.tex2d_from_buf.width = v->u.tex2d_from_buf.width;
       out.u.tex2d_from_buf.height = v->u.tex2d_from_buf.height;
    } else {
-      /* For a single layer view of a multilayer image, we need to swap in the
-       * non-layered texture target to match the texture instruction.
-       */
-      if (v->u.tex.single_layer_view) {
-         switch (out.target) {
-         case PIPE_TEXTURE_1D_ARRAY:
-            /* A single layer is a 1D image */
-            out.target = PIPE_TEXTURE_1D;
-            break;
-
-         case PIPE_TEXTURE_3D:
-         case PIPE_TEXTURE_CUBE:
-         case PIPE_TEXTURE_2D_ARRAY:
-         case PIPE_TEXTURE_CUBE_ARRAY:
-            /* A single layer/face is a 2D image.
-             *
-             * Note that OpenGL does not otherwise support 2D views of 3D.
-             * Drivers that use this helper must support that anyway.
-             */
-            out.target = PIPE_TEXTURE_2D;
-            break;
-
-         default:
-            /* Other texture targets already only have 1 layer, nothing to do */
-            break;
-         }
-      }
-
+      out.target = util_image_view_target(v);
       out.u.tex.first_layer = v->u.tex.first_layer;
       out.u.tex.last_layer = v->u.tex.last_layer;
 

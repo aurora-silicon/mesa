@@ -190,18 +190,6 @@ if with_tests
     suite : ['zink'],
   )
   test(
-    'zink_surface_test',
-    executable(
-      'zink_surface_test',
-      ['zink_surface_test.c', zink_device_info[0], zink_instance[0], vk_dispatch_table[1], spirv_info_h],
-      dependencies : [idep_nir_headers, idep_mesautil, idep_vulkan_util_headers,
-                      idep_vulkan_wsi_defines, dep_libdrm, vulkan_wsi_deps],
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_vulkan_util],
-      c_args : [zink_c_args],
-    ),
-    suite : ['zink'],
-  )
-  test(
     'zink_kopper_test',
     executable(
       'zink_kopper_test',

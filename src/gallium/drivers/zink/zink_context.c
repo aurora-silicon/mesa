@@ -2239,7 +2239,7 @@ create_image_surface(struct zink_context *ctx, const struct pipe_image_view *vie
    struct zink_resource *res = zink_resource(pres);
    struct pipe_surface tmpl = {0};
    bool tex2d_from_buf = view->access & PIPE_IMAGE_ACCESS_TEX2D_FROM_BUFFER;
-   enum pipe_texture_target target = tex2d_from_buf ? PIPE_TEXTURE_2D : zink_image_view_target(view);
+   enum pipe_texture_target target = tex2d_from_buf ? PIPE_TEXTURE_2D : util_image_view_target(view);
    unsigned depth = 1, z = 0;
    tmpl.format = view->format;
    if (tex2d_from_buf) {
@@ -2348,7 +2348,8 @@ zink_set_shader_images(struct pipe_context *pctx,
                   changed = a->base.u.tex.first_layer != b->u.tex.first_layer ||
                             a->base.u.tex.last_layer != b->u.tex.last_layer ||
                             a->base.u.tex.level != b->u.tex.level ||
-                            a->base.u.tex.single_layer_view != b->u.tex.single_layer_view;
+                            a->base.u.tex.single_layer_view != b->u.tex.single_layer_view ||
+                            a->base.u.tex.is_array_view != b->u.tex.is_array_view;
                }
             }
          }
