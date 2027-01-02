@@ -4793,6 +4793,8 @@ agx_destroy_context(struct pipe_context *pctx)
    }
 
    if (ctx->submit_quarantined) {
+      util_dynarray_fini(&ctx->resident_tex_handles);
+      util_dynarray_fini(&ctx->resident_img_handles);
       slab_destroy_child(&ctx->transfer_pool);
       slab_destroy_child(&ctx->transfer_pool_unsync);
       simple_mtx_destroy(&ctx->oq_lock);
@@ -4858,6 +4860,9 @@ agx_destroy_context(struct pipe_context *pctx)
    }
    if (ctx->sib.anchor)
       drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
+
+   util_dynarray_fini(&ctx->resident_tex_handles);
+   util_dynarray_fini(&ctx->resident_img_handles);
 
    slab_destroy_child(&ctx->transfer_pool);
    slab_destroy_child(&ctx->transfer_pool_unsync);
@@ -5218,6 +5223,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
          drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
       if (ctx->queue_id != UINT32_MAX)
          agx_destroy_command_queue(dev, ctx->queue_id);
+      util_dynarray_fini(&ctx->resident_tex_handles);
+      util_dynarray_fini(&ctx->resident_img_handles);
       slab_destroy_child(&ctx->transfer_pool);
       slab_destroy_child(&ctx->transfer_pool_unsync);
       simple_mtx_destroy(&ctx->oq_lock);
@@ -5315,6 +5322,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_scratch_init(agx_device(screen), &ctx->scratch_vs);
    agx_scratch_init(agx_device(screen), &ctx->scratch_fs);
    agx_scratch_init(agx_device(screen), &ctx->scratch_cs);
+
+   ctx->resident_tex_handles = UTIL_DYNARRAY_INIT;
+   ctx->resident_img_handles = UTIL_DYNARRAY_INIT;
 
    ctx->bo_user = p_atomic_inc_return(&agx_screen(screen)->context_seq);
    p_atomic_inc(&screen->num_contexts);
@@ -5621,6 +5631,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->load_constbuf = true;
    caps->seamless_cube_map_per_texture = true;
    caps->texture_buffer_objects = true;
+   caps->bindless_texture = true;
    caps->null_textures = true;
    caps->texture_multisample = true;
    caps->image_load_formatted = true;
@@ -5995,6 +6006,7 @@ agx_destroy_screen(struct pipe_screen *pscreen)
    if (screen->dev.ro)
       screen->dev.ro->destroy(screen->dev.ro);
 
+   agx_bindless_screen_finish(screen);
    agx_bo_unreference(&screen->dev, screen->rodata);
    u_transfer_helper_destroy(pscreen->transfer_helper);
    slab_destroy_parent(&screen->transfer_pool);
@@ -6136,6 +6148,7 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    simple_mtx_init(&agx_screen->submit_syncobjs.lock, mtx_plain);
    simple_mtx_init(&agx_screen->flush_seqid_lock, mtx_plain);
+   agx_bindless_screen_init(agx_screen);
    slab_create_parent(&agx_screen->transfer_pool, sizeof(struct agx_transfer),
                       16);
 

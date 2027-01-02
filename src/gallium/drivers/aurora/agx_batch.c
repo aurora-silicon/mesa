@@ -570,6 +570,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->g17p_fragment_linked = NULL;
    batch->g17p_bind_tail_latched = false;
    memset(batch->g17p_resource_pair, 0, sizeof(batch->g17p_resource_pair));
+   memset(batch->stage_bindless, 0, sizeof(batch->stage_bindless));
    batch->g17p_have_latched_vs = false;
    batch->g17p_latched_vs_shader = NULL;
    batch->g17p_latched_vs_pipeline_template = 0;

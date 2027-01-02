@@ -319,6 +319,8 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
                                ARRAY_SIZE(unif->sampler_handle)))))));
 
    const bool custom_border = agx_chip_agx3_path(dev->chip);
+   const bool uses_bindless = st->shader && st->shader->info.uses_bindless_resources;
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
    if (custom_border) {
       for (unsigned s = 0; s < max_samplers; ++s) {
          unif->custom_border_sampler_handle[s] = -1;
@@ -336,13 +338,19 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
       unif->lod_bias[s] = st->samplers[s]->lod_bias_as_fp16;
 
       if (custom_border && st->samplers[s]->uses_custom_border) {
-         uint16_t handle;
-         if (!agx_gallium_g17p_custom_border_handle(dev->chip, s, &handle)) {
-            batch->pool.failed = true;
-            continue;
-         }
+         if (uses_bindless) {
+            agx_bindless_sampler_register_state(screen, st->samplers[s]);
+            unif->custom_border_sampler_handle[s] =
+               st->samplers[s]->bindless_clamp_idx;
+         } else {
+            uint16_t handle;
+            if (!agx_gallium_g17p_custom_border_handle(dev->chip, s, &handle)) {
+               batch->pool.failed = true;
+               continue;
+            }
 
-         unif->custom_border_sampler_handle[s] = handle;
+            unif->custom_border_sampler_handle[s] = handle;
+         }
          memcpy(unif->custom_border[s], st->samplers[s]->custom_border,
                 sizeof(unif->custom_border[s]));
 
@@ -379,10 +387,17 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
     * program (G17G's sixteenth API sampler, handle 16, is past the
     * immediate field and read the heap handle's empty entry instead:
     * GLES3 texture.units.all_units). */
-   if (st->shader && st->shader->uses_bindless_samplers) {
+   if (st->shader &&
+       (st->shader->uses_bindless_samplers || uses_bindless)) {
       u_foreach_bit(s, st->valid_samplers) {
          if ((unsigned)s >= max_samplers || !st->samplers[s])
             continue;
+
+         if (uses_bindless) {
+            agx_bindless_sampler_register_state(screen, st->samplers[s]);
+            unif->sampler_handle[s] = st->samplers[s]->bindless_sampler_idx;
+            continue;
+         }
 
          if (agx_chip_agx3_path(dev->chip)) {
             /* The G17P graphics Ioto program publishes the per-stage HAL200

@@ -4,6 +4,7 @@
  */
 
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/compiler/agx_nir_texture.h"
 #include "compiler/nir/nir_builtin_builder.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/bitset.h"
@@ -143,6 +144,209 @@ sampler_index(nir_builder *b, nir_tex_instr *tex, bool native)
 }
 
 static nir_def *
+load_bindless_slot_meta(nir_builder *b, nir_def *slot,
+                        unsigned descriptor_size, unsigned field_offset,
+                        unsigned components, unsigned bit_size, unsigned align)
+{
+   const unsigned table = AGX_SYSVAL_STAGE(stage_for_descriptors(b->shader));
+   struct agx_stage_uniforms *s = NULL;
+   nir_def *base = nir_load_sysval_agx(b, 1, 64, .desc_set = table,
+                                       .binding = (uintptr_t)&s->texture_base);
+   const unsigned slot_size = AGX_BINDLESS_SLOT_RECORDS * descriptor_size;
+   const unsigned meta_off =
+      agx_bindless_meta_offset_B(descriptor_size) + field_offset;
+   nir_def *byte_off =
+      nir_iadd_imm(b, nir_imul_imm(b, slot, slot_size), meta_off);
+   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, byte_off));
+   return nir_load_global_constant(b, components, bit_size, addr,
+                                   .align_mul = align);
+}
+
+static nir_def *
+gl_bindless_slot_from_tex(nir_builder *b, nir_tex_instr *tex)
+{
+   const int off_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+   if (off_idx >= 0) {
+      nir_def *rec = nir_u2u32(b, tex->src[off_idx].src.ssa);
+      return nir_ushr_imm(b, rec, AGX_BINDLESS_SLOT_RECORD_SHIFT);
+   }
+   const int h_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   if (h_idx >= 0) {
+      nir_intrinsic_instr *intr = nir_src_as_intrinsic(tex->src[h_idx].src);
+      if (intr && intr->intrinsic == nir_intrinsic_load_texture_handle_agx)
+         return nir_ushr_imm(b, nir_u2u32(b, intr->src[0].ssa),
+                             AGX_BINDLESS_SLOT_RECORD_SHIFT);
+   }
+   return nir_imm_int(b, 0);
+}
+
+static nir_def *
+load_bound_tex_base(nir_builder *b)
+{
+   const unsigned table = AGX_SYSVAL_STAGE(stage_for_descriptors(b->shader));
+   struct agx_stage_uniforms *s = NULL;
+   return nir_load_sysval_agx(b, 1, 32, .desc_set = table,
+                              .binding = (uintptr_t)&s->bound_tex_base);
+}
+
+static bool
+is_gl_bindless_raw_handle(nir_def *def)
+{
+   if (def->bit_size != 64)
+      return false;
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
+   if (intr && (intr->intrinsic == nir_intrinsic_load_texture_handle_agx ||
+                intr->intrinsic == nir_intrinsic_load_sampler_handle_agx ||
+                intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+                intr->intrinsic == nir_intrinsic_bindless_sampler_agx))
+      return false;
+   return true;
+}
+
+static bool
+lower_gl_bindless_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct agx_lower_bindings_options *options = data;
+   const unsigned desc_size =
+      options->descriptor_size ? options->descriptor_size
+                               : AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      bool is_read_or_query = false;
+      switch (intr->intrinsic) {
+      case nir_intrinsic_bindless_image_load:
+      case nir_intrinsic_bindless_image_sparse_load:
+      case nir_intrinsic_bindless_image_size:
+      case nir_intrinsic_bindless_image_samples:
+      case nir_intrinsic_bindless_image_samples_identical:
+         is_read_or_query = true;
+         break;
+      case nir_intrinsic_bindless_image_store:
+      case nir_intrinsic_bindless_image_atomic:
+      case nir_intrinsic_bindless_image_atomic_swap:
+         break;
+      default:
+         return false;
+      }
+
+      if (!is_gl_bindless_raw_handle(intr->src[0].ssa))
+         return false;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *slot = clamp_index_u32(
+         b, nir_u2u32(b, intr->src[0].ssa), AGX_BINDLESS_MAX_SLOTS - 1);
+
+      if ((options->g17p_bindless_storage || options->native_buffer_metadata) &&
+          intr->intrinsic == nir_intrinsic_bindless_image_size &&
+          nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+         nir_def *size = load_bindless_slot_meta(
+            b, slot, desc_size,
+            offsetof(struct agx_bindless_slot_meta, image_buffer_size), 1, 32,
+            4);
+         nir_def_replace(&intr->def, nir_u2uN(b, size, intr->def.bit_size));
+         return true;
+      }
+
+      nir_def *record = nir_ishl_imm(b, slot, AGX_BINDLESS_SLOT_RECORD_SHIFT);
+      if (!is_read_or_query)
+         record = nir_iadd_imm(b, record, 1);
+
+      nir_src_rewrite(&intr->src[0], nir_load_texture_handle_agx(b, record));
+      return true;
+   }
+
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const int tex_h_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   const int smp_h_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+
+   if (tex->op == nir_texop_lod_bias) {
+      nir_def *raw = NULL;
+      if (smp_h_idx >= 0 && is_gl_bindless_raw_handle(tex->src[smp_h_idx].src.ssa))
+         raw = tex->src[smp_h_idx].src.ssa;
+      else if (tex_h_idx >= 0 &&
+               is_gl_bindless_raw_handle(tex->src[tex_h_idx].src.ssa))
+         raw = tex->src[tex_h_idx].src.ssa;
+      if (!raw)
+         return false;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *slot =
+         clamp_index_u32(b, nir_u2u32(b, raw), AGX_BINDLESS_MAX_SLOTS - 1);
+      nir_def *bias = load_bindless_slot_meta(
+         b, slot, desc_size,
+         offsetof(struct agx_bindless_slot_meta, lod_bias_fp16), 1, 16, 2);
+      nir_def_replace(&tex->def, bias);
+      return true;
+   }
+
+   if (tex_h_idx < 0 || !is_gl_bindless_raw_handle(tex->src[tex_h_idx].src.ssa))
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *raw = tex->src[tex_h_idx].src.ssa;
+   nir_def *slot =
+      clamp_index_u32(b, nir_u2u32(b, raw), AGX_BINDLESS_MAX_SLOTS - 1);
+   tex->backend_flags |= AGX_TEXTURE_FLAG_GL_BINDLESS;
+
+   /* Clamp fixed-point depth shadow reference to [0, 1] per OpenGL 4.6 8.23.1. */
+   const int ref_idx = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   if (ref_idx >= 0) {
+      nir_def *clamp = load_bindless_slot_meta(
+         b, slot, desc_size,
+         offsetof(struct agx_bindless_slot_meta, clamp_shadow_ref), 1, 16, 2);
+      nir_def *ref = tex->src[ref_idx].src.ssa;
+      nir_src_rewrite(&tex->src[ref_idx].src,
+                      nir_bcsel(b, nir_ine_imm(b, clamp, 0), nir_fsat(b, ref),
+                                ref));
+   }
+
+   nir_def *record = nir_ishl_imm(b, slot, AGX_BINDLESS_SLOT_RECORD_SHIFT);
+   nir_src_rewrite(&tex->src[tex_h_idx].src,
+                   nir_load_texture_handle_agx(b, record));
+
+   if (smp_h_idx >= 0) {
+      if (!nir_tex_instr_need_sampler(tex)) {
+         nir_tex_instr_remove_src(tex, smp_h_idx);
+      } else {
+         const unsigned max_smp =
+            (options->g17p_native_sampler_handles ? AGX_BINDLESS_MAX_SAMPLERS
+                                                  : AGX_SAMPLER_HEAP_SIZE) -
+            1;
+         nir_def *smp_idx;
+         const bool query_lod = options->g17p_native_sampler_handles &&
+                                !options->g18 && !options->table_index_crawls &&
+                                tex->op == nir_texop_lod;
+         if (query_lod) {
+            smp_idx = nir_u2u32(
+               b, load_bindless_slot_meta(
+                     b, slot, desc_size,
+                     offsetof(struct agx_bindless_slot_meta,
+                              query_lod_sampler_idx),
+                     1, 16, 2));
+         } else {
+            smp_idx = nir_unpack_64_2x32_split_y(b, raw);
+         }
+         smp_idx = clamp_index_u32(b, smp_idx, max_smp);
+         if (options->g17p_native_sampler_handles) {
+            nir_src_rewrite(&tex->src[smp_h_idx].src, nir_u2u64(b, smp_idx));
+         } else {
+            nir_src_rewrite(&tex->src[smp_h_idx].src, nir_u2u16(b, smp_idx));
+            if (options->uses_bindless_samplers)
+               *options->uses_bindless_samplers = true;
+         }
+      }
+   }
+
+   return true;
+}
+
+static nir_def *
 load_custom_border_sampler(nir_builder *b, nir_def *index)
 {
    struct agx_stage_uniforms *s = NULL;
@@ -181,7 +385,8 @@ lower_custom_border_query(nir_builder *b, nir_tex_instr *tex, bool native_index)
 
 static bool
 lower_sampler(nir_builder *b, nir_tex_instr *tex, bool wide_native_handle,
-              bool clamp_to_zero, bool native_index, bool query_lod_bank)
+              bool clamp_to_zero, bool native_index, bool query_lod_bank,
+              bool uses_bindless_resources)
 {
    if (!nir_tex_instr_need_sampler(tex))
       return false;
@@ -199,6 +404,23 @@ lower_sampler(nir_builder *b, nir_tex_instr *tex, bool wide_native_handle,
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
       return false;
 
+   if ((tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS) &&
+       (clamp_to_zero || noncompare)) {
+      nir_def *slot = gl_bindless_slot_from_tex(b, tex);
+      const unsigned field =
+         noncompare
+            ? offsetof(struct agx_bindless_slot_meta, probe_sampler_idx)
+            : offsetof(struct agx_bindless_slot_meta,
+                       custom_border_sampler_idx);
+      nir_def *handle = load_bindless_slot_meta(
+         b, slot, AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE, field, 1, 16, 2);
+      nir_steal_tex_src(tex, nir_tex_src_sampler_handle);
+      if (wide_native_handle)
+         handle = nir_u2u64(b, handle);
+      nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, handle);
+      return true;
+   }
+
    nir_def *index = sampler_index(b, tex, native_index);
    nir_steal_tex_src(tex, nir_tex_src_sampler_offset);
 
@@ -208,11 +430,11 @@ lower_sampler(nir_builder *b, nir_tex_instr *tex, bool wide_native_handle,
    nir_def *handle = (clamp_to_zero || noncompare)
                        ? load_custom_border_sampler(b, index)
                        : nir_load_sampler_handle_agx(b, index);
-   if (noncompare)
+   if (noncompare && !uses_bindless_resources)
       handle = nir_iadd_imm(b, handle,
          AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE -
          AGX_GALLIUM_G17P_CUSTOM_BORDER_BASE);
-   if (query_lod_bank) {
+   if (query_lod_bank && !uses_bindless_resources) {
       /* The ordinary table maps API i to native i+1. The query bank is
        * disjoint from both this bank and the custom-border companions.
        * G17G uploads no such bank, so it keeps the ordinary handle. */
@@ -425,6 +647,9 @@ lower(nir_builder *b, nir_instr *instr, void *data)
             nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS)))
          force_bindless = true;
 
+      if (options->uses_bindless_resources)
+         force_bindless = true;
+
       /* If we can determine statically that the image fits in texture state
        * registers, avoid lowering to bindless access.
        */
@@ -452,6 +677,8 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 
       index = nir_iadd_imm(b, nir_imul_imm(b, index, options->image_records),
                            offset);
+      if (options->uses_bindless_resources)
+         index = nir_iadd(b, load_bound_tex_base(b), index);
 
       nir_rewrite_image_intrinsic(intr, nir_load_texture_handle_agx(b, index),
                                   nir_image_intrinsic_type_bindless);
@@ -512,6 +739,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       const bool noncompare =
          tex->backend_flags & AGX_TEXTURE_FLAG_BORDER_NONCOMPARE;
       const bool sampler_outside_bindful =
+         options->uses_bindless_resources ||
          tex->sampler_index >= bindful_sampler_count ||
          (dynamic_sampler &&
           BITSET_LAST_BIT(b->shader->info.samplers_used) >
@@ -523,15 +751,19 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       if ((sampler_outside_bindful || clamp_to_zero || noncompare || query_lod) &&
           lower_sampler(b, tex, options->g17p_native_sampler_handles,
                         clamp_to_zero, options->g17p_shadow_gather,
-                        query_lod)) {
+                        query_lod, options->uses_bindless_resources)) {
          progress = true;
          if (!clamp_to_zero && uses_bindless_samplers)
             *uses_bindless_samplers = true;
       }
 
       /* Nothing to do for "real" bindless */
-      if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+      if ((tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS) ||
+          nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
          return progress;
+
+      if (options->uses_bindless_resources)
+         force_bindless = true;
 
       /* Textures are mapped 1:1, so if we can prove it fits in a texture state
        * register, use the texture state register.
@@ -551,6 +783,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
        * layer clamps read the descriptor. Keep that shape here; the handle
        * added below feeds the crawl alone (AGX_TEXTURE_FLAG_TABLE_INDEX). */
       if (options->table_index_crawls &&
+          !options->uses_bindless_resources &&
           tex->texture_index < AGX_NUM_TEXTURE_STATE_REGS &&
           nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) == -1)
          tex->backend_flags |= AGX_TEXTURE_FLAG_TABLE_INDEX;
@@ -570,6 +803,8 @@ lower(nir_builder *b, nir_instr *instr, void *data)
          PIPE_MAX_SHADER_SAMPLER_VIEWS);
       const unsigned max_tex_slot = tex_count ? tex_count - 1 : 0;
       index = clamp_index_u32(b, index, max_tex_slot);
+      if (options->uses_bindless_resources)
+         index = nir_iadd(b, load_bound_tex_base(b), index);
 
       nir_tex_instr_add_src(tex, nir_tex_src_texture_handle,
                             nir_load_texture_handle_agx(b, index));
@@ -581,6 +816,19 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 static nir_def *
 query_custom_border(nir_builder *b, nir_tex_instr *tex)
 {
+   if (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS) {
+      nir_def *slot = gl_bindless_slot_from_tex(b, tex);
+      nir_def *border = load_bindless_slot_meta(
+         b, slot, AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE,
+         offsetof(struct agx_bindless_slot_meta, custom_border), 4, 32, 4);
+      nir_def *res = nir_convert_to_bit_size(
+         b, border, nir_alu_type_get_base_type(tex->dest_type),
+         tex->def.bit_size);
+      if (tex->def.num_components < 4)
+         res = nir_trim_vector(b, res, tex->def.num_components);
+      return res;
+   }
+
    return nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
                                   tex->dest_type, false, false);
 }
@@ -588,6 +836,15 @@ query_custom_border(nir_builder *b, nir_tex_instr *tex)
 static nir_def *
 has_custom_border(nir_builder *b, nir_tex_instr *tex)
 {
+   if (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS) {
+      nir_def *slot = gl_bindless_slot_from_tex(b, tex);
+      nir_def *clamp_idx = load_bindless_slot_meta(
+         b, slot, AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE,
+         offsetof(struct agx_bindless_slot_meta, custom_border_sampler_idx), 1,
+         16, 2);
+      return nir_ige_imm(b, clamp_idx, 0);
+   }
+
    return nir_build_texture_query(b, tex,
                                   nir_texop_has_custom_border_color_agx, 1,
                                   nir_type_bool1, false, false);
@@ -654,20 +911,40 @@ custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
                                    : ordinary;
    nir_def *interior = nir_ieq(b, one_c, zero_c);
 
-   struct agx_stage_uniforms *s = NULL;
-   nir_def *packed = load_stage_array(
-      b, sampler_index(b, tex, false), 1, 16,
-      (uintptr_t)&s->custom_border_compare,
-      sizeof(s->custom_border_compare[0]), 2, PIPE_MAX_SAMPLERS);
-   packed = nir_u2u32(b, packed);
+   nir_def *packed;
+   if (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS) {
+      nir_def *slot = gl_bindless_slot_from_tex(b, tex);
+      nir_def *state = load_bindless_slot_meta(
+         b, slot, AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE,
+         offsetof(struct agx_bindless_slot_meta, custom_border_compare_func),
+         1, 16, 2);
+      nir_def *f = nir_iand_imm(b, nir_u2u32(b, state), 7);
+      nir_def *cl = nir_bcsel(
+         b,
+         nir_ine_imm(b, nir_iand_imm(b, nir_u2u32(b, state),
+                                     AGX_BORDER_COMPARE_CLAMP_REF),
+                     0),
+         nir_imm_int(b, 8), nir_imm_int(b, 0));
+      packed = nir_ior(b, f, cl);
+   } else {
+      struct agx_stage_uniforms *s = NULL;
+      packed = nir_u2u32(
+         b, load_stage_array(b, sampler_index(b, tex, false), 1, 16,
+                             (uintptr_t)&s->custom_border_compare,
+                             sizeof(s->custom_border_compare[0]), 2,
+                             PIPE_MAX_SAMPLERS));
+   }
    nir_def *func = nir_iand_imm(b, packed, 7);
    nir_def *fixed = nir_ine_imm(b, nir_iand_imm(b, packed, 8), 0);
    nir_def *ref = tex->src[nir_tex_instr_src_index(
       tex, nir_tex_src_comparator)].src.ssa;
    nir_def *depth = nir_channel(
       b,
-      nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
-                              nir_type_float | ref->bit_size, false, false),
+      (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS)
+         ? query_custom_border(b, tex)
+         : nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                                   nir_type_float | ref->bit_size, false,
+                                   false),
       0);
 
    /* OpenGL 4.6 section 8.23 clamps both operands for fixed-point depth;
@@ -723,20 +1000,40 @@ custom_border_shadow_filtered(nir_builder *b, nir_tex_instr *tex,
 {
    const unsigned color_comps =
       tex->is_sparse ? tex->def.num_components - 1 : tex->def.num_components;
-   struct agx_stage_uniforms *s = NULL;
-   nir_def *packed = load_stage_array(
-      b, sampler_index(b, tex, false), 1, 16,
-      (uintptr_t)&s->custom_border_compare,
-      sizeof(s->custom_border_compare[0]), 2, PIPE_MAX_SAMPLERS);
-   packed = nir_u2u32(b, packed);
+   nir_def *packed;
+   if (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS) {
+      nir_def *slot = gl_bindless_slot_from_tex(b, tex);
+      nir_def *state = load_bindless_slot_meta(
+         b, slot, AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE,
+         offsetof(struct agx_bindless_slot_meta, custom_border_compare_func),
+         1, 16, 2);
+      nir_def *f = nir_iand_imm(b, nir_u2u32(b, state), 7);
+      nir_def *cl = nir_bcsel(
+         b,
+         nir_ine_imm(b, nir_iand_imm(b, nir_u2u32(b, state),
+                                     AGX_BORDER_COMPARE_CLAMP_REF),
+                     0),
+         nir_imm_int(b, 8), nir_imm_int(b, 0));
+      packed = nir_ior(b, f, cl);
+   } else {
+      struct agx_stage_uniforms *s = NULL;
+      packed = nir_u2u32(
+         b, load_stage_array(b, sampler_index(b, tex, false), 1, 16,
+                             (uintptr_t)&s->custom_border_compare,
+                             sizeof(s->custom_border_compare[0]), 2,
+                             PIPE_MAX_SAMPLERS));
+   }
    nir_def *func = nir_iand_imm(b, packed, 7);
    nir_def *fixed = nir_ine_imm(b, nir_iand_imm(b, packed, 8), 0);
    nir_def *ref = tex->src[nir_tex_instr_src_index(
       tex, nir_tex_src_comparator)].src.ssa;
    nir_def *depth = nir_channel(
       b,
-      nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
-                              nir_type_float | ref->bit_size, false, false),
+      (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS)
+         ? query_custom_border(b, tex)
+         : nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                                   nir_type_float | ref->bit_size, false,
+                                   false),
       0);
    ref = nir_bcsel(b, fixed, nir_fsat(b, ref), ref);
    depth = nir_bcsel(b, fixed, nir_fsat(b, depth), depth);
@@ -790,11 +1087,20 @@ shadow_gather_border(nir_builder *b, nir_tex_instr *tex, nir_def *ordinary)
                                 : &raw->def;
    }
 
-   struct agx_stage_uniforms *s = NULL;
-   nir_def *state = load_stage_array(
-      b, sampler_index(b, tex, true), 1, 16,
-      (uintptr_t)&s->custom_border_compare_func,
-      sizeof(s->custom_border_compare_func[0]), 2, PIPE_MAX_SAMPLERS);
+   nir_def *state;
+   if (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS) {
+      nir_def *slot = gl_bindless_slot_from_tex(b, tex);
+      state = load_bindless_slot_meta(
+         b, slot, AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE,
+         offsetof(struct agx_bindless_slot_meta, custom_border_compare_func),
+         1, 16, 2);
+   } else {
+      struct agx_stage_uniforms *s = NULL;
+      state = load_stage_array(
+         b, sampler_index(b, tex, true), 1, 16,
+         (uintptr_t)&s->custom_border_compare_func,
+         sizeof(s->custom_border_compare_func[0]), 2, PIPE_MAX_SAMPLERS);
+   }
    nir_def *func = nir_iand_imm(b, state, 0xff);
    nir_def *clamp = nir_ine_imm(b, nir_iand_imm(b, state,
                                             AGX_BORDER_COMPARE_CLAMP_REF), 0);
@@ -802,9 +1108,13 @@ shadow_gather_border(nir_builder *b, nir_tex_instr *tex, nir_def *ordinary)
                                                 nir_tex_src_comparator)].src.ssa;
    ref = nir_bcsel(b, clamp, nir_fsat(b, ref), ref);
    ref = nir_f2f32(b, ref);
-   nir_def *border = nir_channel(b, nir_build_texture_query(
-      b, tex, nir_texop_custom_border_color_agx, 4, nir_type_float32,
-      false, false), 0);
+   nir_def *border = nir_channel(
+      b,
+      (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS)
+         ? query_custom_border(b, tex)
+         : nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                                   nir_type_float32, false, false),
+      0);
    static_assert(PIPE_FUNC_LESS == (unsigned)COMPARE_FUNC_LESS, "compare order");
    static_assert(PIPE_FUNC_GEQUAL == (unsigned)COMPARE_FUNC_GEQUAL, "compare order");
    nir_def *compared = nir_ieq_imm(b, func, PIPE_FUNC_ALWAYS);
@@ -878,8 +1188,11 @@ lower_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex)
       nir_def *ref = tex->src[comparator].src.ssa;
       nir_def *border = nir_channel(
          b,
-         nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
-                                 nir_type_float | ref->bit_size, false, false),
+         (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS)
+            ? query_custom_border(b, tex)
+            : nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx,
+                                      4, nir_type_float | ref->bit_size, false,
+                                      false),
          0);
       nir_def *shifted_ref = nir_fadd(b, ref, nir_fsub_imm(b, 1.0, border));
 
@@ -1010,8 +1323,9 @@ lower_custom_border(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 bool
-agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
-                                   bool g18, bool *fully_supported)
+agx_nir_lower_custom_border_native_ex(nir_shader *shader, bool shadow_gather,
+                                      bool g18, bool uses_bindless_resources,
+                                      bool *fully_supported)
 {
    if (!shader_stage_valid(shader)) {
       if (fully_supported)
@@ -1038,6 +1352,7 @@ agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
          .g17p_native_sampler_handles = true,
          .g17p_shadow_gather = shadow_gather,
          .g18 = g18,
+         .uses_bindless_resources = uses_bindless_resources,
          .bindful_sampler_count = AGX_GALLIUM_G17P_API_SAMPLERS,
       };
       progress |= nir_shader_instructions_pass(
@@ -1049,7 +1364,8 @@ agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
        * after the initial texture-lowering pass.
        */
       if (!g18)
-         progress |= agx_nir_rebind_g17p_texture_crawls(shader);
+         progress |= agx_nir_rebind_g17p_texture_crawls_ex(
+            shader, uses_bindless_resources);
 
       /* Gallium variants apply this pass after the common AGX preprocess so
        * ordinary shaders do not pay for border emulation. Lower the small
@@ -1064,12 +1380,21 @@ agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
    return progress;
 }
 
+bool
+agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
+                                   bool g18, bool *fully_supported)
+{
+   return agx_nir_lower_custom_border_native_ex(shader, shadow_gather, g18,
+                                                false, fully_supported);
+}
+
 /* G17G has no comparison-disabled companion bank, so depth-compare gathers
  * use the reference-shifted form instead. The border sampling itself is the
  * same clamp-to-one/clamp-to-zero pair; the texture handles stay bindful for
  * the descriptor crawl (AGX_TEXTURE_FLAG_TABLE_INDEX). */
 bool
-agx_nir_lower_custom_border_g17g(nir_shader *shader)
+agx_nir_lower_custom_border_g17g_ex(nir_shader *shader,
+                                    bool uses_bindless_resources)
 {
    if (!shader_stage_valid(shader))
       return false;
@@ -1088,10 +1413,14 @@ agx_nir_lower_custom_border_g17g(nir_shader *shader)
          .uses_bindless_samplers = &uses_bindless_samplers,
          .g17p_native_sampler_handles = true,
          .table_index_crawls = true,
+         .uses_bindless_resources = uses_bindless_resources,
          .bindful_sampler_count = AGX_GALLIUM_G17P_API_SAMPLERS,
       };
       progress |= nir_shader_instructions_pass(
          shader, lower, nir_metadata_control_flow, &options);
+
+      if (uses_bindless_resources)
+         progress |= agx_nir_rebind_g17p_texture_crawls_ex(shader, true);
 
       /* Gallium variants apply this pass after the common AGX preprocess so
        * ordinary shaders do not pay for border emulation. Lower the small
@@ -1104,6 +1433,12 @@ agx_nir_lower_custom_border_g17g(nir_shader *shader)
    }
 
    return progress;
+}
+
+bool
+agx_nir_lower_custom_border_g17g(nir_shader *shader)
+{
+   return agx_nir_lower_custom_border_g17g_ex(shader, false);
 }
 
 bool
@@ -1151,6 +1486,9 @@ lower_index_to_offset_sat(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 static bool
 lower_shadow_ref_clamp(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
+   if (tex->backend_flags & AGX_TEXTURE_FLAG_GL_BINDLESS)
+      return false;
+
    const int ref_idx = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
    if (ref_idx < 0)
       return false;
@@ -1182,10 +1520,17 @@ agx_nir_lower_bindings(nir_shader *shader,
    if (!shader_stage_valid(shader) || !options)
       return false;
 
+   bool progress = false;
+
+   if (options->uses_bindless_resources) {
+      progress |= nir_shader_instructions_pass(
+         shader, lower_gl_bindless_instr, nir_metadata_control_flow, options);
+   }
+
    /* First lower index to offset with saturating 32-bit arithmetic so huge
     * dynamic offsets cannot wrap around past UINT32_MAX before clamping. */
-   bool progress = nir_shader_tex_pass(shader, lower_index_to_offset_sat,
-                                       nir_metadata_control_flow, NULL);
+   progress |= nir_shader_tex_pass(shader, lower_index_to_offset_sat,
+                                   nir_metadata_control_flow, NULL);
 
    /* Before the texture offset turns into a handle below. */
    progress |= nir_shader_tex_pass(shader, lower_shadow_ref_clamp,
@@ -1266,7 +1611,8 @@ agx_nir_rebind_g17g_image_loads(nir_shader *shader)
  * need the same treatment because their layer clamp forces a crawl.
  */
 bool
-agx_nir_rebind_g17p_texture_crawls(nir_shader *shader)
+agx_nir_rebind_g17p_texture_crawls_ex(nir_shader *shader,
+                                      bool direct_heap_indices)
 {
    if (!shader_stage_valid(shader))
       return false;
@@ -1322,9 +1668,14 @@ agx_nir_rebind_g17p_texture_crawls(nir_shader *shader)
 
             b.cursor = nir_before_instr(instr);
             nir_steal_tex_src(tex, nir_tex_src_texture_handle);
-            if (!register_cube && nir_src_is_const(handle->src[0]) &&
-                nir_src_as_uint(handle->src[0]) <
-                   AGX_NUM_TEXTURE_STATE_REGS) {
+            if (direct_heap_indices) {
+               tex->texture_index = 0;
+               nir_steal_tex_src(tex, nir_tex_src_texture_offset);
+               nir_tex_instr_add_src(tex, nir_tex_src_texture_offset,
+                                     nir_u2u64(&b, handle->src[0].ssa));
+            } else if (!register_cube && nir_src_is_const(handle->src[0]) &&
+                       nir_src_as_uint(handle->src[0]) <
+                          AGX_NUM_TEXTURE_STATE_REGS) {
                tex->texture_index = nir_src_as_uint(handle->src[0]);
             } else {
                tex->texture_index = 0;
@@ -1346,6 +1697,12 @@ agx_nir_rebind_g17p_texture_crawls(nir_shader *shader)
       NIR_PASS(_, shader, nir_opt_dce);
 
    return progress;
+}
+
+bool
+agx_nir_rebind_g17p_texture_crawls(nir_shader *shader)
+{
+   return agx_nir_rebind_g17p_texture_crawls_ex(shader, false);
 }
 
 /*

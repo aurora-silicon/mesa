@@ -43,6 +43,7 @@
 #include "agx_bg_eot.h"
 #include "agx_helpers.h"
 #include "agx_native_descriptor.h"
+#include "agx_bindless.h"
 #include "agx_nir_texture.h"
 
 #ifdef __GLIBC__
@@ -254,6 +255,11 @@ struct PACKED agx_stage_uniforms {
     * clamped to [0, 1]: its API format is fixed-point, but Z24 is stored as
     * Z32_FLOAT, which the hardware compares unclamped. */
    uint16_t clamp_shadow_ref[PIPE_MAX_SAMPLERS];
+
+   /* Record offset of bound textures/images inside screen->bindless.tex_heap
+    * when a shader uses GL_ARB_bindless_texture (0 otherwise). */
+   uint32_t bound_tex_base;
+   uint32_t _bound_tex_pad;
 
    /* G16G/G17P shadow-gather border comparison (see
     * agx_shadow_gather_custom_border), in pipe_compare_func order. Kept
@@ -484,6 +490,7 @@ struct agx_uncompiled_shader {
       bool needs_sample_count;
       bool uses_buffer_textures;
       bool uses_query_lod;
+      bool uses_bindless_resources;
       bool writes_memory;
       /* A vertex or tessellation evaluation shader that writes gl_Layer. */
       bool writes_layer;
@@ -621,7 +628,12 @@ struct agx_uncompiled_shader {
    struct {
       struct agx_screen *screen;
       nir_shader *nir;
-      struct util_debug_callback debug;
+      /* Per-context resident GL_ARB_bindless_texture handles. */
+   struct util_dynarray resident_tex_handles; /* struct agx_bindless_tex_handle * */
+   struct util_dynarray resident_img_handles; /* struct agx_resident_img_entry */
+   uint32_t resident_tex_custom_borders;
+
+   struct util_debug_callback debug;
       mesa_shader_stage next_stage;
       bool support_lod_bias;
       bool robust;
@@ -1031,6 +1043,7 @@ struct agx_batch {
 
    /* Uploaded descriptors */
    uint32_t texture_count[MESA_SHADER_STAGES];
+   bool stage_bindless[MESA_SHADER_STAGES];
 
    uint64_t samplers[MESA_SHADER_STAGES];
    uint32_t sampler_count[MESA_SHADER_STAGES];
@@ -1666,6 +1679,11 @@ struct agx_context {
    bool active_queries;
    bool active_draw_without_restart;
 
+   /* Per-context resident GL_ARB_bindless_texture handles. */
+   struct util_dynarray resident_tex_handles; /* struct agx_bindless_tex_handle * */
+   struct util_dynarray resident_img_handles; /* struct agx_resident_img_entry */
+   uint32_t resident_tex_custom_borders;
+
    struct util_debug_callback debug;
    bool is_noop;
 
@@ -2041,6 +2059,14 @@ struct agx_sampler_state {
     * each entry the chip's sampler layout could express. */
    struct agx_gallium_sampler_descriptor native[AGX_NATIVE_SAMPLER_ENTRIES];
    uint8_t native_packed;
+
+   /* Lazily populated indices into screen->bindless.sampler_heap when this
+    * sampler is bound alongside a shader using GL_ARB_bindless_texture. */
+   bool bindless_registered;
+   uint16_t bindless_sampler_idx;
+   int16_t bindless_clamp_idx;
+   int16_t bindless_probe_idx;
+   uint16_t bindless_query_lod_idx;
 };
 
 struct agx_sampler_view {
@@ -2072,6 +2098,7 @@ struct agx_screen {
    /* Atomic: monotonic screen-wide identifier for uncompiled shader CSOs. */
    uint64_t next_shader_id;
    struct agx_bo *rodata;
+   struct agx_bindless_state bindless;
 
    /* Empty handles occupy the front and returned handles the back. */
    struct {
@@ -2597,6 +2624,11 @@ struct agx_lower_bindings_options {
    /* G18G: no G17P query-LOD bank; LOD queries keep the ordinary handle. */
    bool g18;
    bool g17p_bindless_storage;
+   /* Shader uses GL_ARB_bindless_texture handles (unified screen descriptor
+    * heap and sampler heap). */
+   bool uses_bindless_resources;
+   /* Descriptor size in bytes (24 on AGX2, 32 on AGX3). */
+   unsigned descriptor_size;
    unsigned image_records;
    /* Keep a crawled texture bindful when its index fits the state table:
     * the handle serves the descriptor read, the operation names the entry. */
@@ -2615,8 +2647,37 @@ bool agx_nir_lower_custom_border_g17p(nir_shader *shader, bool shadow_gather);
  * emulation and reports shadow operations it cannot emulate. */
 bool agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
                                         bool g18, bool *fully_supported);
+bool agx_nir_lower_custom_border_native_ex(nir_shader *shader,
+                                           bool shadow_gather, bool g18,
+                                           bool uses_bindless_resources,
+                                           bool *fully_supported);
 bool agx_nir_lower_custom_border_g17g(nir_shader *shader);
+bool agx_nir_lower_custom_border_g17g_ex(nir_shader *shader,
+                                         bool uses_bindless_resources);
 bool agx_nir_rebind_g17p_texture_crawls(nir_shader *shader);
+bool agx_nir_rebind_g17p_texture_crawls_ex(nir_shader *shader,
+                                           bool direct_heap_indices);
+
+bool agx_pack_texture_internal(
+   enum agx_descriptor_generation descriptor_generation,
+   struct agx_gallium_texture_descriptor *out, struct agx_resource *rsrc,
+   enum pipe_format format, const struct pipe_sampler_view *state,
+   bool no_compress);
+bool agx_pack_pbe_internal(struct agx_device *dev,
+                           struct agx_gallium_pbe_descriptor *out,
+                           struct pipe_image_view *view, bool block_access,
+                           bool arrays_as_2d, bool force_2d_array, bool emrt,
+                           bool native_storage_write, uint8_t *native_emrt);
+void agx_g17p_fill_storage_tail(uint8_t *tail, unsigned record_size_B,
+                                const struct pipe_image_view *view,
+                                unsigned texture_index, bool emrt);
+void agx_fill_g17p_buffer_texture_meta(uint8_t *entry,
+                                       const struct agx_sampler_view *tex);
+void agx_decompress_shared_view(struct agx_batch *batch,
+                                struct agx_resource *rsrc,
+                                unsigned first_level, unsigned last_level,
+                                unsigned first_layer, unsigned last_layer,
+                                const char *reason);
 
 /* Chips whose shadow gathers rebuild the API border depth comparison: the
  * native custom-border sampler returns one, so border taps would otherwise

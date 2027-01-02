@@ -41,6 +41,9 @@
  * the sampler reads it from, layer included (agx_nir_pack_uniform_levels). */
 #define AGX_TEXTURE_FLAG_LEVEL_WORD (1 << 10)
 
+/* Originated from a GL_ARB_bindless_texture handle in Gallium Aurora. */
+#define AGX_TEXTURE_FLAG_GL_BINDLESS (1 << 11)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384
