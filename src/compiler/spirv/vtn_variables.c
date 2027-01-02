@@ -523,6 +523,11 @@ vtn_pointer_dereference(struct vtn_builder *b,
          unsigned field = deref_chain->link[idx].id;
          tail = nir_build_deref_struct(&b->nb, tail, field);
          type = type->members[field];
+      } else if (type->base_type == vtn_base_type_vector && type->length == 1) {
+         /* A 1-component vector has a scalar NIR type; the only valid
+          * component index is 0, so the deref already points to the scalar.
+          */
+         type = type->array_element;
       } else {
          nir_def *arr_index =
             vtn_access_link_as_ssa(b, deref_chain->link[idx], 1,
@@ -711,6 +716,59 @@ vtn_pointer_to_descriptor(struct vtn_builder *b, struct vtn_pointer *ptr)
    return vtn_descriptor_load(b, ptr->mode, ptr->desc_index);
 }
 
+static nir_def *
+vtn_long_vector_robust_element_in_bounds(struct vtn_builder *b,
+                                         struct vtn_pointer *ptr,
+                                         nir_deref_instr *base_deref,
+                                         enum gl_access_qualifier access)
+{
+   struct vtn_type *pointed = ptr->type->pointed;
+   if (ptr->mode != vtn_variable_mode_ssbo ||
+       !vtn_type_is_long_vector(pointed))
+      return NULL;
+
+   const enum gl_access_qualifier full_access =
+      ptr->access | pointed->access | access;
+   if (!(full_access & ACCESS_ROBUST_PER_ELEMENT) ||
+       (full_access & ACCESS_ROBUST_PER_COMPONENT))
+      return NULL;
+
+   const nir_address_format addr_format =
+      vtn_mode_to_address_format(b, ptr->mode);
+   unsigned len_bits;
+   switch (addr_format) {
+   case nir_address_format_64bit_global_32bit_offset:
+   case nir_address_format_64bit_global_32bit_offset_map:
+   case nir_address_format_64bit_bounded_global:
+   case nir_address_format_64bit_bounded_global_map:
+   case nir_address_format_32bit_index_offset:
+   case nir_address_format_32bit_index_offset_pack64:
+   case nir_address_format_vec2_index_32bit_offset:
+      len_bits = 32;
+      break;
+   case nir_address_format_64bit_global_64bit_offset:
+   case nir_address_format_64bit_bounded_global_64bit_offset:
+      len_bits = 64;
+      break;
+   default:
+      return NULL;
+   }
+
+   const unsigned elems = glsl_get_length(pointed->type);
+   const unsigned stride = glsl_get_explicit_stride(pointed->type);
+   vtn_assert(elems > 0 && stride > 0);
+   const uint64_t total_bytes = (uint64_t)elems * stride;
+   if (len_bits == 32 && total_bytes > UINT32_MAX)
+      return nir_imm_false(&b->nb);
+
+   nir_deref_instr *byte_arr = nir_build_deref_cast(
+      &b->nb, &base_deref->def, base_deref->modes,
+      glsl_array_type(glsl_uint8_t_type(), 0, 1), 0);
+   nir_def *remaining = nir_deref_buffer_array_length(
+      &b->nb, len_bits, &byte_arr->def, .access = full_access);
+   return nir_uge_imm(&b->nb, remaining, total_bytes);
+}
+
 static void
 _vtn_variable_load_store(struct vtn_builder *b, bool load,
                          struct vtn_pointer *ptr,
@@ -815,6 +873,30 @@ _vtn_variable_load_store(struct vtn_builder *b, bool load,
          access |= ACCESS_COMPOSITE_PART;
 
       unsigned elems = glsl_get_length(ptr->type->pointed->type);
+      struct vtn_pointer base_ptr = *ptr;
+      nir_def *in_bounds = NULL;
+      if (ptr->mode == vtn_variable_mode_ssbo &&
+          vtn_type_is_long_vector(ptr->type->pointed)) {
+         const enum gl_access_qualifier full_access =
+            ptr->access | ptr->type->pointed->access | access;
+         if ((full_access & ACCESS_ROBUST_PER_ELEMENT) &&
+             !(full_access & ACCESS_ROBUST_PER_COMPONENT)) {
+            base_ptr.deref = vtn_pointer_to_deref(b, ptr);
+            in_bounds = vtn_long_vector_robust_element_in_bounds(
+               b, ptr, base_ptr.deref, access);
+         }
+      }
+
+      nir_def *zero = NULL;
+      if (in_bounds) {
+         if (load) {
+            zero = nir_imm_zero(
+               &b->nb, 1,
+               glsl_get_bit_size(ptr->type->pointed->array_element->type));
+         }
+         nir_push_if(&b->nb, in_bounds);
+      }
+
       struct vtn_access_chain chain = {
          .length = 1,
          .link = {
@@ -823,9 +905,20 @@ _vtn_variable_load_store(struct vtn_builder *b, bool load,
       };
       for (unsigned i = 0; i < elems; i++) {
          chain.link[0].id = i;
-         struct vtn_pointer *elem = vtn_pointer_dereference(b, ptr, &chain);
+         struct vtn_pointer *elem = vtn_pointer_dereference(b, &base_ptr, &chain);
          _vtn_variable_load_store(b, load, elem, ptr->type->pointed->access | access,
                                   &(*inout)->elems[i]);
+      }
+
+      if (in_bounds) {
+         nir_pop_if(&b->nb, NULL);
+         if (load) {
+            for (unsigned i = 0; i < elems; i++) {
+               vtn_assert((*inout)->elems[i]->def->bit_size == zero->bit_size);
+               (*inout)->elems[i]->def =
+                  nir_if_phi(&b->nb, (*inout)->elems[i]->def, zero);
+            }
+         }
       }
       return;
    }
@@ -863,7 +956,8 @@ vtn_try_store_large_constant_array(struct vtn_builder *b,
       return false;
 
    struct vtn_type *pointed = dest->type->pointed;
-   if (!pointed || pointed->base_type != vtn_base_type_array ||
+   if (!pointed || (pointed->base_type != vtn_base_type_array &&
+                    pointed->base_type != vtn_base_type_vector) ||
        !pointed->type || !glsl_type_is_array(pointed->type))
       return false;
 
@@ -935,6 +1029,11 @@ vtn_try_store_large_constant_array(struct vtn_builder *b,
    const enum gl_access_qualifier store_access =
       dest->access | pointed->access | elem_type->access | access;
    nir_deref_instr *arr_deref = vtn_pointer_to_deref(b, dest);
+   nir_def *in_bounds =
+      vtn_long_vector_robust_element_in_bounds(b, dest, arr_deref, access);
+
+   if (in_bounds)
+      nir_push_if(&b->nb, in_bounds);
 
    nir_variable *idx_var =
       nir_local_variable_create(b->nb.impl, glsl_uint_type(), "const_store_idx");
@@ -965,6 +1064,9 @@ vtn_try_store_large_constant_array(struct vtn_builder *b,
       nir_store_var(&b->nb, idx_var, nir_iadd_imm(&b->nb, idx, 1), 1);
    }
    nir_pop_loop(&b->nb, loop);
+
+   if (in_bounds)
+      nir_pop_if(&b->nb, NULL);
 
    return true;
 }
@@ -1012,6 +1114,12 @@ _vtn_variable_copy(struct vtn_builder *b, struct vtn_pointer *dest,
    case GLSL_TYPE_INTERFACE:
    case GLSL_TYPE_ARRAY:
    case GLSL_TYPE_STRUCT: {
+      if (vtn_type_is_long_vector(src->type->pointed)) {
+         vtn_variable_store(b, vtn_variable_load(b, src, src_access),
+                            dest, dest_access);
+         return;
+      }
+
       struct vtn_access_chain chain = {
          .length = 1,
          .link = {
@@ -3209,9 +3317,9 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       vtn_fail_if(ptr_type->storage_class == SpvStorageClassUniform &&
                   base->mode != vtn_variable_mode_ssbo,
                   "OpRawAccessChainNV Uniform Base must point to a BufferBlock");
-      vtn_fail_if(glsl_type_is_struct_or_ifc(ptr_type->pointed->type) ||
-                  glsl_type_is_array(ptr_type->pointed->type) ||
-                  glsl_type_is_matrix(ptr_type->pointed->type),
+      vtn_fail_if(ptr_type->pointed->base_type == vtn_base_type_struct ||
+                  ptr_type->pointed->base_type == vtn_base_type_array ||
+                  ptr_type->pointed->base_type == vtn_base_type_matrix,
                   "OpRawAccessChainNV Result Type pointee must not be a "
                   "struct, array, or matrix");
       vtn_fail_if(!base->deref && vtn_type_is_block_array(b, base->type->pointed),
@@ -3568,8 +3676,9 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
                   ptr_type->type == NULL,
                   "OpConvertPtrToU can only be used on physical pointers");
 
-      vtn_fail_if(u_type->base_type != vtn_base_type_vector &&
-                  u_type->base_type != vtn_base_type_scalar,
+      vtn_fail_if((u_type->base_type != vtn_base_type_vector &&
+                   u_type->base_type != vtn_base_type_scalar) ||
+                  !glsl_type_is_vector_or_scalar(u_type->type),
                   "OpConvertPtrToU can only be used to cast to a vector or "
                   "scalar type");
 
@@ -3588,8 +3697,9 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
                   ptr_type->type == NULL,
                   "OpConvertUToPtr can only be used on physical pointers");
 
-      vtn_fail_if(u_type->base_type != vtn_base_type_vector &&
-                  u_type->base_type != vtn_base_type_scalar,
+      vtn_fail_if((u_type->base_type != vtn_base_type_vector &&
+                   u_type->base_type != vtn_base_type_scalar) ||
+                  !glsl_type_is_vector_or_scalar(u_type->type),
                   "OpConvertUToPtr can only be used to cast from a vector or "
                   "scalar type");
 

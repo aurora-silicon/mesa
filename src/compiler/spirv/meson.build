@@ -109,6 +109,7 @@ if with_tests and not with_nir_headers_only
         'tests/control_flow_tests.cpp',
         'tests/fs_sample_shading.cpp',
         'tests/hit_object.cpp',
+        'tests/long_vector.cpp',
         'tests/matrix_multiply.cpp',
         'tests/non_semantic.cpp',
         'tests/raw_access_chains.cpp',

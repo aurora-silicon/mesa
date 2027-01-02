@@ -133,6 +133,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .Kernel = true,
    .Linkage = true,
    .LiteralSampler = true,
+   .LongVectorEXT = true,
    .Matrix = true,
    .MeshShadingEXT = true,
    .MeshShadingNV = true,
@@ -2123,21 +2124,59 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
       break;
    }
 
-   case SpvOpTypeVector: {
+   case SpvOpTypeVector:
+   case SpvOpTypeVectorIdEXT: {
       struct vtn_type *base = vtn_get_type(b, w[2]);
-      unsigned elems = w[3];
+      uint64_t elems_u64;
+      if (opcode == SpvOpTypeVectorIdEXT) {
+         struct vtn_type *count_type = vtn_get_value_type(b, w[3]);
+         vtn_fail_if(count_type->base_type != vtn_base_type_scalar ||
+                     !glsl_type_is_integer_32(count_type->type),
+                     "Component count for OpTypeVectorIdEXT must be a 32-bit "
+                     "integer constant");
+         if (glsl_get_base_type(count_type->type) == GLSL_TYPE_INT) {
+            int64_t signed_elems = vtn_constant_int(b, w[3]);
+            vtn_fail_if(signed_elems <= 0,
+                        "Invalid component count for OpTypeVectorIdEXT");
+            elems_u64 = (uint64_t)signed_elems;
+         } else {
+            elems_u64 = vtn_constant_uint(b, w[3]);
+         }
+      } else {
+         elems_u64 = w[3];
+      }
 
       vtn_fail_if(base->base_type != vtn_base_type_scalar,
-                  "Base type for OpTypeVector must be a scalar");
-      vtn_fail_if((elems < 2 || elems > 4) && (elems != 8) && (elems != 16),
-                  "Invalid component count for OpTypeVector");
+                  "Base type for %s must be a scalar",
+                  spirv_op_to_string(opcode));
+      vtn_fail_if(elems_u64 == 0 || elems_u64 > UINT32_MAX,
+                  "Invalid component count for %s",
+                  spirv_op_to_string(opcode));
+
+      unsigned elems = (unsigned)elems_u64;
+      if (b->options->environment == NIR_SPIRV_OPENCL) {
+         vtn_fail_if((elems < 2 || elems > 4) && elems != 8 && elems != 16 &&
+                     !(b->enabled_capabilities.LongVectorEXT && elems == 1),
+                     "Invalid component count for %s",
+                     spirv_op_to_string(opcode));
+      } else if (!b->enabled_capabilities.LongVectorEXT) {
+         vtn_fail_if((elems < 2 || elems > 4) && elems != 8 && elems != 16,
+                     "Invalid component count for %s",
+                     spirv_op_to_string(opcode));
+      }
 
       val->type->base_type = vtn_base_type_vector;
-      val->type->type = glsl_vector_type(glsl_get_base_type(base->type), elems);
       val->type->length = elems;
-      val->type->stride = glsl_type_is_boolean(val->type->type)
+      val->type->stride = glsl_type_is_boolean(base->type)
          ? 4 : glsl_get_bit_size(base->type) / 8;
       val->type->array_element = base;
+      if (elems > 4 && b->options->environment != NIR_SPIRV_OPENCL) {
+         val->type->type = glsl_array_type(base->type, elems,
+                                           val->type->stride);
+      } else {
+         val->type->type = glsl_vector_type(glsl_get_base_type(base->type),
+                                            elems);
+      }
       break;
    }
 
@@ -2147,6 +2186,8 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
 
       vtn_fail_if(base->base_type != vtn_base_type_vector,
                   "Base type for OpTypeMatrix must be a vector");
+      vtn_fail_if(base->length < 2 || base->length > 4,
+                  "Invalid row count for OpTypeMatrix");
       vtn_fail_if(columns < 2 || columns > 4,
                   "Invalid column count for OpTypeMatrix");
 
@@ -4123,7 +4164,16 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
       assert(op == nir_intrinsic_image_deref_store ||
              op == nir_intrinsic_image_heap_store);
       intrin->num_components = 4;
-      intrin->src[3] = nir_src_for_ssa(nir_pad_vec4(&b->nb, value->def));
+      nir_def *val_def;
+      if (glsl_type_is_array(value->type)) {
+         nir_def *comps[4];
+         for (unsigned i = 0; i < 4; i++)
+            comps[i] = value->elems[i]->def;
+         val_def = nir_vec(&b->nb, comps, 4);
+      } else {
+         val_def = nir_pad_vec4(&b->nb, value->def);
+      }
+      intrin->src[3] = nir_src_for_ssa(val_def);
       /* Only OpImageWrite can support a lod parameter if
        * SPV_AMD_shader_image_load_store_lod is used but the current NIR
        * intrinsics definition for atomics requires us to set it for
@@ -4132,7 +4182,7 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
       intrin->src[4] = nir_src_for_ssa(image.lod);
 
       nir_alu_type src_type =
-         get_image_type(b, nir_get_nir_type_for_glsl_type(value->type), operands);
+         get_image_type(b, nir_get_nir_type_for_glsl_type(vtn_vector_scalar_type(value->type)), operands);
       nir_intrinsic_set_src_type(intrin, src_type);
       break;
    }
@@ -4715,23 +4765,105 @@ vtn_handle_composite(struct vtn_builder *b, SpvOp opcode,
    struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, type->type);
 
    switch (opcode) {
-   case SpvOpVectorExtractDynamic:
-      ssa->def = nir_vector_extract(&b->nb, vtn_get_nir_ssa(b, w[3]),
-                                    vtn_get_nir_ssa(b, w[4]));
+   case SpvOpVectorExtractDynamic: {
+      struct vtn_ssa_value *vec = vtn_ssa_value(b, w[3]);
+      nir_def *idx = vtn_get_nir_ssa(b, w[4]);
+      if (glsl_type_is_array(vec->type)) {
+         nir_variable *tmp =
+            nir_local_variable_create(b->nb.impl, vec->type, "long_vec_extract");
+         nir_deref_instr *var_deref = nir_build_deref_var(&b->nb, tmp);
+         vtn_local_store(b, vec, var_deref, 0);
+         if (idx->bit_size != var_deref->def.bit_size) {
+            struct vtn_type *idx_type = vtn_get_value_type(b, w[4]);
+            bool is_signed =
+               nir_alu_type_get_base_type(
+                  nir_get_nir_type_for_glsl_type(idx_type->type)) == nir_type_int;
+            idx = is_signed ? nir_i2iN(&b->nb, idx, var_deref->def.bit_size)
+                            : nir_u2uN(&b->nb, idx, var_deref->def.bit_size);
+         }
+         nir_deref_instr *elem_deref = nir_build_deref_array(&b->nb, var_deref, idx);
+         ssa->def = nir_load_deref(&b->nb, elem_deref);
+      } else if (vec->def->num_components == 1) {
+         ssa->def = vec->def;
+      } else {
+         ssa->def = nir_vector_extract(&b->nb, vec->def, idx);
+      }
       break;
+   }
 
-   case SpvOpVectorInsertDynamic:
-      ssa->def = nir_vector_insert(&b->nb, vtn_get_nir_ssa(b, w[3]),
-                                   vtn_get_nir_ssa(b, w[4]),
-                                   vtn_get_nir_ssa(b, w[5]));
+   case SpvOpVectorInsertDynamic: {
+      struct vtn_ssa_value *vec = vtn_ssa_value(b, w[3]);
+      nir_def *comp = vtn_get_nir_ssa(b, w[4]);
+      nir_def *idx = vtn_get_nir_ssa(b, w[5]);
+      if (glsl_type_is_array(vec->type)) {
+         nir_variable *tmp =
+            nir_local_variable_create(b->nb.impl, vec->type, "long_vec_insert");
+         nir_deref_instr *var_deref = nir_build_deref_var(&b->nb, tmp);
+         vtn_local_store(b, vec, var_deref, 0);
+         if (idx->bit_size != var_deref->def.bit_size) {
+            struct vtn_type *idx_type = vtn_get_value_type(b, w[5]);
+            bool is_signed =
+               nir_alu_type_get_base_type(
+                  nir_get_nir_type_for_glsl_type(idx_type->type)) == nir_type_int;
+            idx = is_signed ? nir_i2iN(&b->nb, idx, var_deref->def.bit_size)
+                            : nir_u2uN(&b->nb, idx, var_deref->def.bit_size);
+         }
+         nir_deref_instr *elem_deref = nir_build_deref_array(&b->nb, var_deref, idx);
+         nir_store_deref(&b->nb, elem_deref, comp, 1);
+         ssa = vtn_local_load(b, var_deref, 0);
+      } else if (vec->def->num_components == 1) {
+         ssa->def = comp;
+      } else {
+         ssa->def = nir_vector_insert(&b->nb, vec->def, comp, idx);
+      }
       break;
+   }
 
-   case SpvOpVectorShuffle:
-      ssa->def = vtn_vector_shuffle(b, glsl_get_vector_elements(type->type),
-                                    vtn_get_nir_ssa(b, w[3]),
-                                    vtn_get_nir_ssa(b, w[4]),
-                                    w + 5);
+   case SpvOpVectorShuffle: {
+      struct vtn_ssa_value *v0 = vtn_ssa_value(b, w[3]);
+      struct vtn_ssa_value *v1 = vtn_ssa_value(b, w[4]);
+      vtn_fail_if(count < 5 || count - 5 != type->length,
+                  "OpVectorShuffle component count must match result vector length");
+      if (!glsl_type_is_array(type->type) &&
+          !glsl_type_is_array(v0->type) &&
+          !glsl_type_is_array(v1->type) &&
+          type->length >= 2) {
+         ssa->def = vtn_vector_shuffle(b, glsl_get_vector_elements(type->type),
+                                       v0->def, v1->def, w + 5);
+      } else {
+         unsigned len0 = vtn_vector_component_count(v0->type);
+         unsigned len1 = vtn_vector_component_count(v1->type);
+         unsigned out_len = type->length;
+         unsigned bit_size = glsl_get_bit_size(vtn_vector_scalar_type(type->type));
+         nir_def *short_comps[NIR_MAX_VEC_COMPONENTS];
+
+         for (unsigned i = 0; i < out_len; i++) {
+            uint32_t index = w[5 + i];
+            vtn_fail_if(index != 0xffffffff && index >= len0 + len1,
+                        "OpVectorShuffle: All Component literals must either be "
+                        "FFFFFFFF or in [0, N - 1] (inclusive)");
+            nir_def *comp;
+            if (index == 0xffffffff)
+               comp = nir_undef(&b->nb, 1, bit_size);
+            else if (index < len0)
+               comp = vtn_vector_extract_component(b, v0, index);
+            else
+               comp = vtn_vector_extract_component(b, v1, index - len0);
+
+            if (glsl_type_is_array(type->type))
+               ssa->elems[i]->def = comp;
+            else
+               short_comps[i] = comp;
+         }
+
+         if (!glsl_type_is_array(type->type)) {
+            ssa->def = out_len == 1
+               ? short_comps[0]
+               : nir_vec(&b->nb, short_comps, out_len);
+         }
+      }
       break;
+   }
 
    case SpvOpCompositeConstruct:
    case SpvOpCompositeConstructReplicateEXT: {
@@ -4742,13 +4874,47 @@ vtn_handle_composite(struct vtn_builder *b, SpvOp opcode,
          nir_deref_instr *mat = vtn_create_cmat_temporary(b, type->type, "cmat_construct");
          nir_cmat_construct(&b->nb, &mat->def, vtn_get_nir_ssa(b, w[3]));
          vtn_set_ssa_value_var(b, ssa, mat->var);
+      } else if (type->base_type == vtn_base_type_vector &&
+                 glsl_type_is_array(type->type)) {
+         if (opcode == SpvOpCompositeConstructReplicateEXT) {
+            nir_def *src = vtn_get_nir_ssa(b, w[3]);
+            vtn_assert(glsl_get_bit_size(vtn_vector_scalar_type(type->type)) == src->bit_size);
+            for (unsigned i = 0; i < type->length; i++)
+               ssa->elems[i]->def = src;
+         } else {
+            unsigned dest_idx = 0;
+            for (unsigned i = 0; i < elems; i++) {
+               struct vtn_ssa_value *src = vtn_ssa_value(b, w[3 + i]);
+               unsigned src_comps = vtn_vector_component_count(src->type);
+               vtn_assert(dest_idx + src_comps <= type->length);
+               for (unsigned j = 0; j < src_comps; j++) {
+                  nir_def *comp = vtn_vector_extract_component(b, src, j);
+                  vtn_assert(glsl_get_bit_size(vtn_vector_scalar_type(type->type)) == comp->bit_size);
+                  ssa->elems[dest_idx++]->def = comp;
+               }
+            }
+            vtn_assert(dest_idx == type->length);
+         }
       } else if (glsl_type_is_vector_or_scalar(type->type)) {
          if (opcode == SpvOpCompositeConstructReplicateEXT) {
             nir_def *src = vtn_get_nir_ssa(b, w[3]);
             vtn_assert(glsl_get_bit_size(type->type) == src->bit_size);
-            unsigned swiz[NIR_MAX_VEC_COMPONENTS] = { 0, };
-            ssa->def = nir_swizzle(&b->nb, src, swiz,
-                                   glsl_get_vector_elements(type->type));
+            if (type->length == 1) {
+               ssa->def = src;
+            } else {
+               unsigned swiz[NIR_MAX_VEC_COMPONENTS] = { 0, };
+               ssa->def = nir_swizzle(&b->nb, src, swiz,
+                                      glsl_get_vector_elements(type->type));
+            }
+         } else if (elems == 1) {
+            vtn_fail_if(!b->enabled_capabilities.LongVectorEXT,
+                        "OpCompositeConstruct with a single constituent "
+                        "requires LongVectorEXT");
+            nir_def *src = vtn_get_nir_ssa(b, w[3]);
+            vtn_fail_if(src->num_components != glsl_get_vector_elements(type->type) ||
+                        src->bit_size != glsl_get_bit_size(type->type),
+                        "OpCompositeConstruct single constituent type mismatch");
+            ssa->def = src;
          } else {
             nir_def *srcs[NIR_MAX_VEC_COMPONENTS];
             for (unsigned i = 0; i < elems; i++) {
@@ -5806,6 +5972,7 @@ vtn_handle_variable_or_type_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpTypeInt:
    case SpvOpTypeFloat:
    case SpvOpTypeVector:
+   case SpvOpTypeVectorIdEXT:
    case SpvOpTypeMatrix:
    case SpvOpTypeImage:
    case SpvOpTypeSampler:
@@ -5914,7 +6081,9 @@ vtn_nir_select(struct vtn_builder *b, struct vtn_ssa_value *src0,
 
       dest->elems = vtn_alloc_array(b, struct vtn_ssa_value *, elems);
       for (unsigned i = 0; i < elems; i++) {
-         dest->elems[i] = vtn_nir_select(b, src0,
+         struct vtn_ssa_value *cond =
+            glsl_type_is_array(src0->type) ? src0->elems[i] : src0;
+         dest->elems[i] = vtn_nir_select(b, cond,
                                          src1->elems[i], src2->elems[i]);
       }
    }
@@ -5940,7 +6109,7 @@ vtn_handle_select(struct vtn_builder *b, SpvOp opcode,
 
    vtn_fail_if((cond_val->type->base_type != vtn_base_type_scalar &&
                 cond_val->type->base_type != vtn_base_type_vector) ||
-               !glsl_type_is_boolean(cond_val->type->type),
+               !glsl_type_is_boolean(vtn_vector_scalar_type(cond_val->type->type)),
                "OpSelect must have either a vector of booleans or "
                "a boolean as Condition type");
 

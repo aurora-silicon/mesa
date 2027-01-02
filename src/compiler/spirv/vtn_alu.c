@@ -169,6 +169,11 @@ vtn_mediump_downconvert_value(struct vtn_builder *b, struct vtn_ssa_value *src)
 
       if (glsl_type_is_vector_or_scalar(src->type)) {
          srcmp->def = vtn_mediump_downconvert(b, base_type, src->def);
+      } else if (glsl_type_is_array(src->type)) {
+         enum glsl_base_type elem_base = glsl_get_base_type(glsl_get_array_element(src->type));
+         unsigned elems = glsl_get_length(src->type);
+         for (unsigned i = 0; i < elems; i++)
+            srcmp->elems[i]->def = vtn_mediump_downconvert(b, elem_base, src->elems[i]->def);
       } else {
          assert(glsl_get_base_type(src->type) == GLSL_TYPE_FLOAT);
          for (int i = 0; i < glsl_get_matrix_columns(src->type); i++)
@@ -456,10 +461,12 @@ fp_math_ctrl_for_type(struct vtn_builder *b, struct vtn_type *type)
 
    /* Some ALU like modf and frexp return a struct of two values. */
    if (glsl_type_is_struct(type->type)) {
-      base_type = glsl_get_base_type(type->type->fields.structure[0].type);
+      base_type = glsl_get_base_type(glsl_without_array(type->type->fields.structure[0].type));
    } else if (glsl_type_is_cmat(type->type)) {
       struct glsl_cmat_description desc = *glsl_get_cmat_description(type->type);
       base_type = desc.element_type;
+   } else if (glsl_type_is_array(type->type)) {
+      base_type = glsl_get_base_type(glsl_without_array(type->type));
    } else {
       base_type = glsl_get_base_type(type->type);
    }
@@ -600,6 +607,11 @@ vtn_mediump_upconvert_value(struct vtn_builder *b, struct vtn_ssa_value *value)
    struct vtn_ssa_value *value_full = vtn_create_ssa_value(b, value->type);
    if (glsl_type_is_vector_or_scalar(value->type)) {
       value_full->def = vtn_mediump_upconvert(b, base_type, value->def);
+   } else if (glsl_type_is_array(value->type)) {
+      enum glsl_base_type elem_base = glsl_get_base_type(glsl_get_array_element(value->type));
+      unsigned elems = glsl_get_length(value->type);
+      for (unsigned i = 0; i < elems; i++)
+         value_full->elems[i]->def = vtn_mediump_upconvert(b, elem_base, value->elems[i]->def);
    } else {
       for (int i = 0; i < glsl_get_matrix_columns(value->type); i++)
          value_full->elems[i]->def = vtn_mediump_upconvert(b, base_type, value->elems[i]->def);
@@ -804,6 +816,291 @@ vtn_handle_convert(struct vtn_builder *b, SpvOp opcode,
    return result;
 }
 
+static void
+vtn_handle_alu_elem(struct vtn_builder *b, SpvOp opcode,
+                    struct vtn_value *dest_val,
+                    const struct glsl_type *dest_type,
+                    const struct glsl_type *src0_type,
+                    nir_def *src[4],
+                    nir_def **out_def0, nir_def **out_def1)
+{
+   nir_def *res0 = NULL;
+   nir_def *res1 = NULL;
+
+   switch (opcode) {
+   case SpvOpIAddCarry:
+      res0 = nir_iadd(&b->nb, src[0], src[1]);
+      res1 = nir_b2iN(&b->nb, nir_ult(&b->nb, res0, src[0]), src[0]->bit_size);
+      break;
+
+   case SpvOpISubBorrow:
+      res0 = nir_isub(&b->nb, src[0], src[1]);
+      res1 = nir_b2iN(&b->nb, nir_ult(&b->nb, src[0], src[1]), src[0]->bit_size);
+      break;
+
+   case SpvOpUMulExtended: {
+      if (src[0]->bit_size == 32) {
+         nir_def *umul = nir_umul_2x32_64(&b->nb, src[0], src[1]);
+         res0 = nir_unpack_64_2x32_split_x(&b->nb, umul);
+         res1 = nir_unpack_64_2x32_split_y(&b->nb, umul);
+      } else {
+         res0 = nir_imul(&b->nb, src[0], src[1]);
+         res1 = nir_umul_high(&b->nb, src[0], src[1]);
+      }
+      break;
+   }
+
+   case SpvOpSMulExtended: {
+      if (src[0]->bit_size == 32) {
+         nir_def *umul = nir_imul_2x32_64(&b->nb, src[0], src[1]);
+         res0 = nir_unpack_64_2x32_split_x(&b->nb, umul);
+         res1 = nir_unpack_64_2x32_split_y(&b->nb, umul);
+      } else {
+         res0 = nir_imul(&b->nb, src[0], src[1]);
+         res1 = nir_imul_high(&b->nb, src[0], src[1]);
+      }
+      break;
+   }
+
+   case SpvOpDPdx:
+   case SpvOpDPdxFine:
+   case SpvOpDPdxCoarse:
+   case SpvOpDPdy:
+   case SpvOpDPdyFine:
+   case SpvOpDPdyCoarse:
+   case SpvOpFwidth:
+   case SpvOpFwidthFine:
+   case SpvOpFwidthCoarse:
+      res0 = vtn_handle_deriv(b, opcode, src[0]);
+      break;
+
+   case SpvOpVectorTimesScalar:
+      /* The builder will take care of splatting for us. */
+      res0 = nir_fmul(&b->nb, src[0], src[1]);
+      break;
+
+   case SpvOpIsNan: {
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+      res0 = nir_fneu(&b->nb, src[0], src[0]);
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+
+   case SpvOpOrdered: {
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+      res0 = nir_iand(&b->nb, nir_feq(&b->nb, src[0], src[0]),
+                              nir_feq(&b->nb, src[1], src[1]));
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+
+   case SpvOpUnordered: {
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+      res0 = nir_ior(&b->nb, nir_fneu(&b->nb, src[0], src[0]),
+                             nir_fneu(&b->nb, src[1], src[1]));
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+
+   case SpvOpIsInf: {
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf;
+      nir_def *inf = nir_imm_floatN_t(&b->nb, INFINITY, src[0]->bit_size);
+      res0 = nir_feq(&b->nb, nir_fabs(&b->nb, src[0]), inf);
+
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+
+   case SpvOpFUnordEqual: {
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+
+      res0 =
+         nir_ior(&b->nb,
+                 nir_feq(&b->nb, src[0], src[1]),
+                 nir_ior(&b->nb,
+                         nir_fneu(&b->nb, src[0], src[0]),
+                         nir_fneu(&b->nb, src[1], src[1])));
+
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+
+   case SpvOpFUnordLessThan:
+   case SpvOpFUnordGreaterThan:
+   case SpvOpFUnordLessThanEqual:
+   case SpvOpFUnordGreaterThanEqual: {
+      bool swap;
+      unsigned unused_fp_math_ctrl;
+      nir_op op = vtn_nir_alu_op_for_spirv_opcode(b, opcode, &swap,
+                                                  &unused_fp_math_ctrl);
+
+      nir_def *s0 = swap ? src[1] : src[0];
+      nir_def *s1 = swap ? src[0] : src[1];
+
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+
+      /* Use the property FUnordLessThan(a, b) ≡ !FOrdGreaterThanEqual(a, b). */
+      switch (op) {
+      case nir_op_fge: op = nir_op_flt; break;
+      case nir_op_flt: op = nir_op_fge; break;
+      default: UNREACHABLE("Impossible opcode.");
+      }
+
+      res0 = nir_inot(&b->nb, nir_build_alu(&b->nb, op, s0, s1, NULL, NULL));
+
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+
+   case SpvOpLessOrGreater:
+   case SpvOpFOrdNotEqual: {
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+
+      res0 =
+         nir_iand(&b->nb,
+                  nir_fneu(&b->nb, src[0], src[1]),
+                  nir_iand(&b->nb,
+                          nir_feq(&b->nb, src[0], src[0]),
+                          nir_feq(&b->nb, src[1], src[1])));
+
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+
+   case SpvOpUConvert:
+   case SpvOpConvertFToU:
+   case SpvOpConvertFToS:
+   case SpvOpConvertSToF:
+   case SpvOpConvertUToF:
+   case SpvOpSConvert:
+   case SpvOpFConvert:
+   case SpvOpSatConvertSToU:
+   case SpvOpSatConvertUToS:
+      res0 = vtn_handle_convert(b, opcode, dest_val, dest_type,
+                                src0_type, src[0]);
+      break;
+
+   case SpvOpBitFieldInsert:
+   case SpvOpBitFieldSExtract:
+   case SpvOpBitFieldUExtract:
+   case SpvOpShiftLeftLogical:
+   case SpvOpShiftRightArithmetic:
+   case SpvOpShiftRightLogical: {
+      bool swap;
+      unsigned extra_fp_math_ctrl;
+      nir_op op = vtn_nir_alu_op_for_spirv_opcode(b, opcode, &swap, &extra_fp_math_ctrl);
+
+      assert(!extra_fp_math_ctrl);
+
+      assert (op == nir_op_ushr || op == nir_op_ishr || op == nir_op_ishl ||
+              op == nir_op_bitfield_insert || op == nir_op_ubitfield_extract ||
+              op == nir_op_ibitfield_extract);
+
+      nir_def *op_src[4] = { src[0], src[1], src[2], src[3] };
+      for (unsigned i = 0; i < nir_op_infos[op].num_inputs; i++) {
+         unsigned src_bit_size =
+            nir_alu_type_get_type_size(nir_op_infos[op].input_types[i]);
+         if (src_bit_size == 0)
+            continue;
+         if (src_bit_size != op_src[i]->bit_size) {
+            assert(src_bit_size == 32);
+            op_src[i] = nir_u2u32(&b->nb, op_src[i]);
+         }
+      }
+      res0 = nir_build_alu(&b->nb, op, op_src[0], op_src[1], op_src[2], op_src[3]);
+      break;
+   }
+
+   case SpvOpSignBitSet:
+      res0 = nir_i2b(&b->nb,
+         nir_ushr(&b->nb, src[0], nir_imm_int(&b->nb, src[0]->bit_size - 1)));
+      break;
+
+   case SpvOpUCountTrailingZerosINTEL:
+      res0 = nir_umin(&b->nb, nir_find_lsb(&b->nb, src[0]),
+                      nir_imm_int(&b->nb, 32u));
+      break;
+
+   case SpvOpBitCount:
+      res0 = nir_u2uN(&b->nb, nir_bit_count(&b->nb, src[0]),
+                      glsl_get_bit_size(dest_type));
+      break;
+
+   case SpvOpSDotKHR:
+   case SpvOpUDotKHR:
+   case SpvOpSUDotKHR:
+   case SpvOpSDotAccSatKHR:
+   case SpvOpUDotAccSatKHR:
+   case SpvOpSUDotAccSatKHR:
+      UNREACHABLE("Should have called vtn_handle_integer_dot instead.");
+
+   default: {
+      bool swap;
+      unsigned extra_fp_math_ctrl;
+      nir_op op = vtn_nir_alu_op_for_spirv_opcode(b, opcode, &swap,
+                                                  &extra_fp_math_ctrl);
+
+      nir_def *s0 = swap ? src[1] : src[0];
+      nir_def *s1 = swap ? src[0] : src[1];
+
+      switch (op) {
+      case nir_op_ishl:
+      case nir_op_ishr:
+      case nir_op_ushr:
+         if (s1->bit_size != 32)
+            s1 = nir_u2u32(&b->nb, s1);
+         break;
+      default:
+         break;
+      }
+
+      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
+
+      b->nb.fp_math_ctrl |= extra_fp_math_ctrl;
+
+      res0 = nir_build_alu(&b->nb, op, s0, s1, src[2], src[3]);
+
+      b->nb.fp_math_ctrl = save_fp_math_ctrl;
+      break;
+   }
+   }
+
+   switch (opcode) {
+   case SpvOpIAdd:
+   case SpvOpIMul:
+   case SpvOpISub:
+   case SpvOpShiftLeftLogical:
+   case SpvOpSNegate: {
+      nir_alu_instr *alu = nir_def_as_alu(res0);
+      if (alu) {
+         alu->no_signed_wrap |= vtn_has_decoration(b, dest_val, SpvDecorationNoSignedWrap);
+         alu->no_unsigned_wrap |= vtn_has_decoration(b, dest_val, SpvDecorationNoUnsignedWrap);
+      }
+      break;
+   }
+   default:
+      break;
+   }
+
+   *out_def0 = res0;
+   if (out_def1)
+      *out_def1 = res1;
+}
+
 void
 vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
                const uint32_t *w, unsigned count)
@@ -840,7 +1137,95 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
       return;
    }
 
+   bool has_long_vec = glsl_type_is_array(dest_type);
+   for (unsigned i = 0; i < num_inputs; i++)
+      has_long_vec |= glsl_type_is_array(vtn_src[i]->type);
+
    struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
+
+   if (has_long_vec) {
+      switch (opcode) {
+      case SpvOpAny: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *res = vtn_src[0]->elems[0]->def;
+         for (unsigned c = 1; c < elems; c++)
+            res = nir_ior(&b->nb, res, vtn_src[0]->elems[c]->def);
+         dest->def = res;
+         break;
+      }
+
+      case SpvOpAll: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *res = vtn_src[0]->elems[0]->def;
+         for (unsigned c = 1; c < elems; c++)
+            res = nir_iand(&b->nb, res, vtn_src[0]->elems[c]->def);
+         dest->def = res;
+         break;
+      }
+
+      case SpvOpDot: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *acc;
+         if (glsl_type_is_bfloat_16(dest_type)) {
+            acc = nir_bfmul(&b->nb, vtn_src[0]->elems[0]->def,
+                            vtn_src[1]->elems[0]->def);
+            for (unsigned c = 1; c < elems; c++) {
+               acc = nir_bffma(&b->nb, vtn_src[0]->elems[c]->def,
+                               vtn_src[1]->elems[c]->def, acc);
+            }
+         } else {
+            acc = nir_fmul(&b->nb, vtn_src[0]->elems[0]->def,
+                           vtn_src[1]->elems[0]->def);
+            for (unsigned c = 1; c < elems; c++) {
+               acc = nir_fadd(&b->nb, acc,
+                              nir_fmul(&b->nb, vtn_src[0]->elems[c]->def,
+                                       vtn_src[1]->elems[c]->def));
+            }
+         }
+         dest->def = acc;
+         break;
+      }
+
+      case SpvOpIAddCarry:
+      case SpvOpISubBorrow:
+      case SpvOpUMulExtended:
+      case SpvOpSMulExtended: {
+         vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         const struct glsl_type *src0_elem = vtn_vector_scalar_type(vtn_src[0]->type);
+         for (unsigned c = 0; c < elems; c++) {
+            nir_def *elem_src[4] = { NULL, };
+            for (unsigned i = 0; i < num_inputs; i++)
+               elem_src[i] = vtn_vector_elem(b, vtn_src[i], c);
+            vtn_handle_alu_elem(b, opcode, dest_val, src0_elem, src0_elem,
+                                elem_src, &dest->elems[0]->elems[c]->def,
+                                &dest->elems[1]->elems[c]->def);
+         }
+         break;
+      }
+
+      default: {
+         unsigned elems = glsl_get_length(dest_type);
+         const struct glsl_type *dst_elem = vtn_vector_scalar_type(dest_type);
+         const struct glsl_type *src0_elem = vtn_vector_scalar_type(vtn_src[0]->type);
+         for (unsigned c = 0; c < elems; c++) {
+            nir_def *elem_src[4] = { NULL, };
+            for (unsigned i = 0; i < num_inputs; i++)
+               elem_src[i] = vtn_vector_elem(b, vtn_src[i], c);
+            vtn_handle_alu_elem(b, opcode, dest_val, dst_elem, src0_elem,
+                                elem_src, &dest->elems[c]->def, NULL);
+         }
+         break;
+      }
+      }
+
+      if (mediump_16bit)
+         dest = vtn_mediump_upconvert_value(b, dest);
+      vtn_push_ssa_value(b, w[2], dest);
+      b->nb.fp_math_ctrl = nir_fp_fast_math;
+      return;
+   }
+
    nir_def *src[4] = { NULL, };
    for (unsigned i = 0; i < num_inputs; i++) {
       vtn_assert(glsl_type_is_vector_or_scalar(vtn_src[i]->type));
@@ -871,263 +1256,13 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
       break;
 
    case SpvOpIAddCarry:
-      vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
-      dest->elems[0]->def = nir_iadd(&b->nb, src[0], src[1]);
-      dest->elems[1]->def = nir_b2iN(&b->nb,
-                                     nir_ult(&b->nb, dest->elems[0]->def, src[0]),
-                                     src[0]->bit_size);
-      break;
-
    case SpvOpISubBorrow:
+   case SpvOpUMulExtended:
+   case SpvOpSMulExtended:
       vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
-      dest->elems[0]->def = nir_isub(&b->nb, src[0], src[1]);
-      dest->elems[1]->def = nir_b2iN(&b->nb,
-                                     nir_ult(&b->nb, src[0], src[1]),
-                                     src[0]->bit_size);
+      vtn_handle_alu_elem(b, opcode, dest_val, dest_type, vtn_src[0]->type,
+                          src, &dest->elems[0]->def, &dest->elems[1]->def);
       break;
-
-   case SpvOpUMulExtended: {
-      vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
-      if (src[0]->bit_size == 32) {
-         nir_def *umul = nir_umul_2x32_64(&b->nb, src[0], src[1]);
-         dest->elems[0]->def = nir_unpack_64_2x32_split_x(&b->nb, umul);
-         dest->elems[1]->def = nir_unpack_64_2x32_split_y(&b->nb, umul);
-      } else {
-         dest->elems[0]->def = nir_imul(&b->nb, src[0], src[1]);
-         dest->elems[1]->def = nir_umul_high(&b->nb, src[0], src[1]);
-      }
-      break;
-   }
-
-   case SpvOpSMulExtended: {
-      vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
-      if (src[0]->bit_size == 32) {
-         nir_def *umul = nir_imul_2x32_64(&b->nb, src[0], src[1]);
-         dest->elems[0]->def = nir_unpack_64_2x32_split_x(&b->nb, umul);
-         dest->elems[1]->def = nir_unpack_64_2x32_split_y(&b->nb, umul);
-      } else {
-         dest->elems[0]->def = nir_imul(&b->nb, src[0], src[1]);
-         dest->elems[1]->def = nir_imul_high(&b->nb, src[0], src[1]);
-      }
-      break;
-   }
-
-   case SpvOpDPdx:
-   case SpvOpDPdxFine:
-   case SpvOpDPdxCoarse:
-   case SpvOpDPdy:
-   case SpvOpDPdyFine:
-   case SpvOpDPdyCoarse:
-   case SpvOpFwidth:
-   case SpvOpFwidthFine:
-   case SpvOpFwidthCoarse:
-      dest->def = vtn_handle_deriv(b, opcode, src[0]);
-      break;
-
-   case SpvOpVectorTimesScalar:
-      /* The builder will take care of splatting for us. */
-      dest->def = nir_fmul(&b->nb, src[0], src[1]);
-      break;
-
-   case SpvOpIsNan:{
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-      dest->def = nir_fneu(&b->nb, src[0], src[0]);
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   }
-
-   case SpvOpOrdered: {
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-      dest->def = nir_iand(&b->nb, nir_feq(&b->nb, src[0], src[0]),
-                                   nir_feq(&b->nb, src[1], src[1]));
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   }
-
-   case SpvOpUnordered: {
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-      dest->def = nir_ior(&b->nb, nir_fneu(&b->nb, src[0], src[0]),
-                                  nir_fneu(&b->nb, src[1], src[1]));
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   }
-
-   case SpvOpIsInf: {
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf;
-      nir_def *inf = nir_imm_floatN_t(&b->nb, INFINITY, src[0]->bit_size);
-      dest->def = nir_feq(&b->nb, nir_fabs(&b->nb, src[0]), inf);
-
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   }
-
-   case SpvOpFUnordEqual: {
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-
-      /* This could also be implemented as !(a < b || b < a).  If one or both
-       * of the source are numbers, later optimization passes can easily
-       * eliminate the isnan() checks.  This may trim the sequence down to a
-       * single (a == b) operation.  Otherwise, the optimizer can transform
-       * whatever is left to !(a < b || b < a).  Since some applications will
-       * open-code this sequence, these optimizations are needed anyway.
-       */
-      dest->def =
-         nir_ior(&b->nb,
-                 nir_feq(&b->nb, src[0], src[1]),
-                 nir_ior(&b->nb,
-                         nir_fneu(&b->nb, src[0], src[0]),
-                         nir_fneu(&b->nb, src[1], src[1])));
-
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   }
-
-   case SpvOpFUnordLessThan:
-   case SpvOpFUnordGreaterThan:
-   case SpvOpFUnordLessThanEqual:
-   case SpvOpFUnordGreaterThanEqual: {
-      bool swap;
-      unsigned unused_fp_math_ctrl;
-      nir_op op = vtn_nir_alu_op_for_spirv_opcode(b, opcode, &swap,
-                                                  &unused_fp_math_ctrl);
-
-      if (swap) {
-         nir_def *tmp = src[0];
-         src[0] = src[1];
-         src[1] = tmp;
-      }
-
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-
-      /* Use the property FUnordLessThan(a, b) ≡ !FOrdGreaterThanEqual(a, b). */
-      switch (op) {
-      case nir_op_fge: op = nir_op_flt; break;
-      case nir_op_flt: op = nir_op_fge; break;
-      default: UNREACHABLE("Impossible opcode.");
-      }
-
-      dest->def =
-         nir_inot(&b->nb,
-                  nir_build_alu(&b->nb, op, src[0], src[1], NULL, NULL));
-
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   }
-
-   case SpvOpLessOrGreater:
-   case SpvOpFOrdNotEqual: {
-      /* For all the SpvOpFOrd* comparisons apart from NotEqual, the value
-       * from the ALU will probably already be false if the operands are not
-       * ordered so we don’t need to handle it specially.
-       */
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-
-      /* This could also be implemented as (a < b || b < a).  If one or both
-       * of the source are numbers, later optimization passes can easily
-       * eliminate the isnan() checks.  This may trim the sequence down to a
-       * single (a != b) operation.  Otherwise, the optimizer can transform
-       * whatever is left to (a < b || b < a).  Since some applications will
-       * open-code this sequence, these optimizations are needed anyway.
-       */
-      dest->def =
-         nir_iand(&b->nb,
-                  nir_fneu(&b->nb, src[0], src[1]),
-                  nir_iand(&b->nb,
-                          nir_feq(&b->nb, src[0], src[0]),
-                          nir_feq(&b->nb, src[1], src[1])));
-
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   }
-
-   case SpvOpUConvert:
-   case SpvOpConvertFToU:
-   case SpvOpConvertFToS:
-   case SpvOpConvertSToF:
-   case SpvOpConvertUToF:
-   case SpvOpSConvert:
-   case SpvOpFConvert:
-   case SpvOpSatConvertSToU:
-   case SpvOpSatConvertUToS:
-      dest->def = vtn_handle_convert(b, opcode, dest_val, dest_type,
-                                     vtn_src[0]->type, src[0]);
-      break;
-
-   case SpvOpBitFieldInsert:
-   case SpvOpBitFieldSExtract:
-   case SpvOpBitFieldUExtract:
-   case SpvOpShiftLeftLogical:
-   case SpvOpShiftRightArithmetic:
-   case SpvOpShiftRightLogical: {
-      bool swap;
-      unsigned extra_fp_math_ctrl;
-      nir_op op = vtn_nir_alu_op_for_spirv_opcode(b, opcode, &swap, &extra_fp_math_ctrl);
-
-      assert(!extra_fp_math_ctrl);
-
-      assert (op == nir_op_ushr || op == nir_op_ishr || op == nir_op_ishl ||
-              op == nir_op_bitfield_insert || op == nir_op_ubitfield_extract ||
-              op == nir_op_ibitfield_extract);
-
-      for (unsigned i = 0; i < nir_op_infos[op].num_inputs; i++) {
-         unsigned src_bit_size =
-            nir_alu_type_get_type_size(nir_op_infos[op].input_types[i]);
-         if (src_bit_size == 0)
-            continue;
-         if (src_bit_size != src[i]->bit_size) {
-            assert(src_bit_size == 32);
-            /* Convert the Shift, Offset and Count  operands to 32 bits, which is the bitsize
-             * supported by the NIR instructions. See discussion here:
-             *
-             * https://lists.freedesktop.org/archives/mesa-dev/2018-April/193026.html
-             */
-            src[i] = nir_u2u32(&b->nb, src[i]);
-         }
-      }
-      dest->def = nir_build_alu(&b->nb, op, src[0], src[1], src[2], src[3]);
-      break;
-   }
-
-   case SpvOpSignBitSet:
-      dest->def = nir_i2b(&b->nb,
-         nir_ushr(&b->nb, src[0], nir_imm_int(&b->nb, src[0]->bit_size - 1)));
-      break;
-
-   case SpvOpUCountTrailingZerosINTEL:
-      dest->def = nir_umin(&b->nb,
-                               nir_find_lsb(&b->nb, src[0]),
-                               nir_imm_int(&b->nb, 32u));
-      break;
-
-   case SpvOpBitCount: {
-      /* bit_count always returns int32, but the SPIR-V opcode just says the return
-       * value needs to be big enough to store the number of bits.
-       */
-      dest->def = nir_u2uN(&b->nb, nir_bit_count(&b->nb, src[0]), glsl_get_bit_size(dest_type));
-      break;
-   }
-
-   case SpvOpSDotKHR:
-   case SpvOpUDotKHR:
-   case SpvOpSUDotKHR:
-   case SpvOpSDotAccSatKHR:
-   case SpvOpUDotAccSatKHR:
-   case SpvOpSUDotAccSatKHR:
-      UNREACHABLE("Should have called vtn_handle_integer_dot instead.");
 
    case SpvOpFDot2MixAcc32VALVE: {
       vtn_assert(glsl_get_base_type(vtn_src[2]->type) == GLSL_TYPE_FLOAT);
@@ -1180,55 +1315,9 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
       break;
    }
 
-   default: {
-      bool swap;
-      unsigned extra_fp_math_ctrl;
-      nir_op op = vtn_nir_alu_op_for_spirv_opcode(b, opcode, &swap,
-                                                  &extra_fp_math_ctrl);
-
-      if (swap) {
-         nir_def *tmp = src[0];
-         src[0] = src[1];
-         src[1] = tmp;
-      }
-
-      switch (op) {
-      case nir_op_ishl:
-      case nir_op_ishr:
-      case nir_op_ushr:
-         if (src[1]->bit_size != 32)
-            src[1] = nir_u2u32(&b->nb, src[1]);
-         break;
-      default:
-         break;
-      }
-
-      const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
-
-      b->nb.fp_math_ctrl |= extra_fp_math_ctrl;
-
-      dest->def = nir_build_alu(&b->nb, op, src[0], src[1], src[2], src[3]);
-
-      b->nb.fp_math_ctrl = save_fp_math_ctrl;
-      break;
-   } /* default */
-   }
-
-   switch (opcode) {
-   case SpvOpIAdd:
-   case SpvOpIMul:
-   case SpvOpISub:
-   case SpvOpShiftLeftLogical:
-   case SpvOpSNegate: {
-      nir_alu_instr *alu = nir_def_as_alu(dest->def);
-      if (alu) {
-         alu->no_signed_wrap |= vtn_has_decoration(b, dest_val, SpvDecorationNoSignedWrap);
-         alu->no_unsigned_wrap |= vtn_has_decoration(b, dest_val, SpvDecorationNoUnsignedWrap);
-      }
-      break;
-   }
    default:
-      /* Do nothing. */
+      vtn_handle_alu_elem(b, opcode, dest_val, dest_type, vtn_src[0]->type,
+                          src, &dest->def, NULL);
       break;
    }
 
@@ -1258,13 +1347,16 @@ vtn_handle_integer_dot(struct vtn_builder *b, SpvOp opcode,
    vtn_assert(count >= num_inputs + 3);
 
    struct vtn_ssa_value *vtn_src[3] = { NULL, };
+   struct vtn_type *vtn_src_type[3] = { NULL, };
    nir_def *src[3] = { NULL, };
 
    for (unsigned i = 0; i < num_inputs; i++) {
       vtn_src[i] = vtn_ssa_value(b, w[i + 3]);
-      src[i] = vtn_src[i]->def;
-
-      vtn_assert(glsl_type_is_vector_or_scalar(vtn_src[i]->type));
+      vtn_src_type[i] = vtn_get_value_type(b, w[i + 3]);
+      if (!glsl_type_is_array(vtn_src[i]->type)) {
+         vtn_assert(glsl_type_is_vector_or_scalar(vtn_src[i]->type));
+         src[i] = vtn_src[i]->def;
+      }
    }
 
    /* For all of the opcodes *except* SpvOpSUDotKHR and SpvOpSUDotAccSatKHR,
@@ -1275,10 +1367,10 @@ vtn_handle_integer_dot(struct vtn_builder *b, SpvOp opcode,
     * The practical requirement is the same bit-size and the same number of
     * components.
     */
-   vtn_fail_if(glsl_get_bit_size(vtn_src[0]->type) !=
-               glsl_get_bit_size(vtn_src[1]->type) ||
-               glsl_get_vector_elements(vtn_src[0]->type) !=
-               glsl_get_vector_elements(vtn_src[1]->type),
+   vtn_fail_if(glsl_get_bit_size(vtn_vector_scalar_type(vtn_src[0]->type)) !=
+               glsl_get_bit_size(vtn_vector_scalar_type(vtn_src[1]->type)) ||
+               vtn_vector_component_count(vtn_src[0]->type) !=
+               vtn_vector_component_count(vtn_src[1]->type),
                "Vector 1 and vector 2 source of opcode %s must have the same "
                "type",
                spirv_op_to_string(opcode));
@@ -1295,6 +1387,57 @@ vtn_handle_integer_dot(struct vtn_builder *b, SpvOp opcode,
                   "Accumulator type must be the same as Result Type for "
                   "opcode %s",
                   spirv_op_to_string(opcode));
+   }
+
+   if (glsl_type_is_array(vtn_src[0]->type) ||
+       (vtn_src_type[0]->base_type == vtn_base_type_vector &&
+        vtn_src_type[0]->length == 1)) {
+      nir_def *(*src0_conversion)(nir_builder *, nir_def *, unsigned);
+      nir_def *(*src1_conversion)(nir_builder *, nir_def *, unsigned);
+
+      switch (opcode) {
+      case SpvOpSDotKHR:
+      case SpvOpSDotAccSatKHR:
+         src0_conversion = nir_i2iN;
+         src1_conversion = nir_i2iN;
+         break;
+
+      case SpvOpUDotKHR:
+      case SpvOpUDotAccSatKHR:
+         src0_conversion = nir_u2uN;
+         src1_conversion = nir_u2uN;
+         break;
+
+      case SpvOpSUDotKHR:
+      case SpvOpSUDotAccSatKHR:
+         src0_conversion = nir_i2iN;
+         src1_conversion = nir_u2uN;
+         break;
+
+      default:
+         UNREACHABLE("Invalid opcode.");
+      }
+
+      const unsigned vector_components =
+         vtn_vector_component_count(vtn_src[0]->type);
+      nir_def *dest = NULL;
+      for (unsigned i = 0; i < vector_components; i++) {
+         nir_def *const s0 = src0_conversion(
+            &b->nb, vtn_vector_extract_component(b, vtn_src[0], i), dest_size);
+         nir_def *const s1 = src1_conversion(
+            &b->nb, vtn_vector_extract_component(b, vtn_src[1], i), dest_size);
+         nir_def *const mul_result = nir_imul(&b->nb, s0, s1);
+         dest = (i == 0) ? mul_result : nir_iadd(&b->nb, dest, mul_result);
+      }
+
+      if (num_inputs == 3) {
+         dest = (opcode == SpvOpUDotAccSatKHR)
+            ? nir_uadd_sat(&b->nb, dest, src[2])
+            : nir_iadd_sat(&b->nb, dest, src[2]);
+      }
+
+      vtn_push_nir_ssa(b, w[2], dest);
+      return;
    }
 
    unsigned packed_bit_size = 8;
@@ -1508,6 +1651,23 @@ vtn_handle_integer_dot(struct vtn_builder *b, SpvOp opcode,
    vtn_push_nir_ssa(b, w[2], dest);
 }
 
+static bool
+vtn_type_is_bitcastable(const struct vtn_type *type)
+{
+   if (!type || !type->type)
+      return false;
+
+   switch (type->base_type) {
+   case vtn_base_type_scalar:
+   case vtn_base_type_vector:
+      return true;
+   case vtn_base_type_pointer:
+      return glsl_type_is_vector_or_scalar(type->type);
+   default:
+      return false;
+   }
+}
+
 void
 vtn_handle_bitcast(struct vtn_builder *b, const uint32_t *w, unsigned count)
 {
@@ -1537,13 +1697,103 @@ vtn_handle_bitcast(struct vtn_builder *b, const uint32_t *w, unsigned count)
       return;
    }
 
-   struct nir_def *src = vtn_get_nir_ssa(b, w[3]);
+   struct vtn_type *src_type = vtn_get_value_type(b, w[3]);
+   vtn_fail_if(!vtn_type_is_bitcastable(type) ||
+               !vtn_type_is_bitcastable(src_type),
+               "OpBitcast operands must be scalar, vector, or pointer types");
 
-   vtn_fail_if(src->num_components * src->bit_size !=
-               glsl_get_vector_elements(type->type) * glsl_get_bit_size(type->type),
+   struct vtn_ssa_value *src_val = vtn_ssa_value(b, w[3]);
+
+   unsigned src_comps = vtn_vector_component_count(src_val->type);
+   unsigned src_bits = glsl_get_bit_size(vtn_vector_scalar_type(src_val->type));
+   unsigned dst_comps = vtn_vector_component_count(type->type);
+   unsigned dst_bits = glsl_get_bit_size(vtn_vector_scalar_type(type->type));
+
+   vtn_fail_if(src_bits < 8 || dst_bits < 8,
+               "OpBitcast cannot operate on boolean types");
+   vtn_fail_if((uint64_t)src_comps * src_bits !=
+               (uint64_t)dst_comps * dst_bits,
                "Source (%%%u) and destination (%%%u) of OpBitcast must have the same "
                "total number of bits", w[3], w[2]);
-   nir_def *val =
-      nir_bitcast_vector(&b->nb, src, glsl_get_bit_size(type->type));
-   vtn_push_nir_ssa(b, w[2], val);
+
+   if (!glsl_type_is_array(src_val->type) && !glsl_type_is_array(type->type)) {
+      nir_def *val = nir_bitcast_vector(&b->nb, src_val->def, dst_bits);
+      vtn_push_nir_ssa(b, w[2], val);
+      return;
+   }
+
+   struct vtn_ssa_value *dst = vtn_create_ssa_value(b, type->type);
+   nir_def *short_dst[NIR_MAX_VEC_COMPONENTS];
+
+   if (src_bits == dst_bits) {
+      for (unsigned i = 0; i < dst_comps; i++) {
+         nir_def *comp = vtn_vector_extract_component(b, src_val, i);
+         if (glsl_type_is_array(type->type))
+            dst->elems[i]->def = comp;
+         else
+            short_dst[i] = comp;
+      }
+   } else if (src_bits > dst_bits) {
+      unsigned ratio = src_bits / dst_bits;
+      for (unsigned i = 0; i < src_comps; i++) {
+         nir_def *s = vtn_vector_extract_component(b, src_val, i);
+         if (ratio == 8) {
+            /* 64-bit -> 8x8-bit via two 32-bit halves so NIR stays <= vec4. */
+            nir_def *halves = nir_unpack_64_2x32(&b->nb, s);
+            for (unsigned h = 0; h < 2; h++) {
+               nir_def *bytes = nir_bitcast_vector(
+                  &b->nb, nir_channel(&b->nb, halves, h), 8);
+               for (unsigned j = 0; j < 4; j++) {
+                  unsigned out_idx = i * 8 + h * 4 + j;
+                  nir_def *comp = nir_channel(&b->nb, bytes, j);
+                  if (glsl_type_is_array(type->type))
+                     dst->elems[out_idx]->def = comp;
+                  else
+                     short_dst[out_idx] = comp;
+               }
+            }
+         } else {
+            nir_def *unpacked = nir_bitcast_vector(&b->nb, s, dst_bits);
+            for (unsigned j = 0; j < ratio; j++) {
+               unsigned out_idx = i * ratio + j;
+               nir_def *comp = nir_channel(&b->nb, unpacked, j);
+               if (glsl_type_is_array(type->type))
+                  dst->elems[out_idx]->def = comp;
+               else
+                  short_dst[out_idx] = comp;
+            }
+         }
+      }
+   } else {
+      unsigned ratio = dst_bits / src_bits;
+      for (unsigned i = 0; i < dst_comps; i++) {
+         nir_def *packed;
+         if (ratio == 8) {
+            /* 8x8-bit -> 64-bit via two 32-bit halves so NIR stays <= vec4. */
+            nir_def *halves[2];
+            for (unsigned h = 0; h < 2; h++) {
+               nir_def *bytes[4];
+               for (unsigned j = 0; j < 4; j++)
+                  bytes[j] = vtn_vector_extract_component(b, src_val, i * 8 + h * 4 + j);
+               halves[h] = nir_bitcast_vector(&b->nb, nir_vec(&b->nb, bytes, 4), 32);
+            }
+            packed = nir_pack_64_2x32_split(&b->nb, halves[0], halves[1]);
+         } else {
+            nir_def *group[4];
+            for (unsigned j = 0; j < ratio; j++)
+               group[j] = vtn_vector_extract_component(b, src_val, i * ratio + j);
+            packed = nir_bitcast_vector(&b->nb, nir_vec(&b->nb, group, ratio), dst_bits);
+         }
+         if (glsl_type_is_array(type->type))
+            dst->elems[i]->def = packed;
+         else
+            short_dst[i] = packed;
+      }
+   }
+
+   if (!glsl_type_is_array(type->type)) {
+      dst->def = dst_comps == 1 ? short_dst[0]
+                                : nir_vec(&b->nb, short_dst, dst_comps);
+   }
+   vtn_push_ssa_value(b, w[2], dst);
 }
