@@ -2084,6 +2084,7 @@ if _win_cross_native_llvm
   _dep_llvm_method = 'config-tool'
 endif
 
+add_languages('cpp', native : true, required : true)
 dep_llvm = dependency(
   'llvm',
   method : _dep_llvm_method,

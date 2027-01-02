@@ -403,35 +403,35 @@ struct agx_fs_epilog_link_info {
    /* If set, the API fragment shader uses sample shading. This means the epilog
     * will be invoked per-sample as well.
     */
-   unsigned sample_shading : 1;
+   uint8_t sample_shading : 1;
 
    /* If set, broadcast location #0 value to all render targets. This
     * implements gl_FragColor semantics. This tells the driver to set remap
     * appropriately.
     */
-   unsigned broadcast_rt0 : 1;
+   uint8_t broadcast_rt0 : 1;
 
    /* If set, force location 0's W channel to 1.0. This optimizes blending
     * calculations in some applications.
     */
-   unsigned loc0_w_1 : 1;
+   uint8_t loc0_w_1 : 1;
 
    /* If set, the API fragment shader wants to write depth/stencil respectively.
     * This happens in the epilog for correctness when the epilog discards.
     */
-   unsigned write_z : 1;
-   unsigned write_s : 1;
+   uint8_t write_z : 1;
+   uint8_t write_s : 1;
 
    /* Whether the fragment prolog or main fragment shader already ran tests due
     * to early_fragment_tests. In this case, the epilog must not run tests.
     */
-   unsigned already_ran_zs : 1;
+   uint8_t already_ran_zs : 1;
 
    /* Whether the main fragment shader ran tests before discards due to
     * early_fragment_tests. In this case, the epilog must mask the stores in
     * software instead.
     */
-   bool sample_mask_after_force_early : 1;
+   uint8_t sample_mask_after_force_early : 1;
 
    /* If set, the colour exports are packed by the components each location
     * actually writes rather than laid out on the fragment ABI's
@@ -439,7 +439,7 @@ struct agx_fs_epilog_link_info {
     * unrolled per sample repeats this layout once per sample, so the packing
     * is what decides whether its exports fit the register file.
     */
-   unsigned packed_colour : 1;
+   uint8_t packed_colour : 1;
 
    /* Components each colour location exports, four bits per location. Only
     * consulted for the packing above.

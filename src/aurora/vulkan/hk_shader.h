@@ -65,10 +65,13 @@ struct vk_pipeline_robustness_state;
 struct vk_shader_module;
 
 struct hk_tess_info {
-   enum tess_primitive_mode mode : 8;
-   enum gl_tess_spacing spacing  : 8;
-   bool points;
-   bool ccw;
+   /* Fixed-width bitfields: with the MS bitfield layout used by the Windows
+    * ARM64 target, an `enum` bitfield allocates a whole 4-byte unit, which
+    * made this struct 8 bytes instead of the 4 the shader ABI requires. */
+   uint32_t mode : 8;
+   uint32_t spacing : 8;
+   uint32_t points : 1;
+   uint32_t ccw : 1;
 };
 static_assert(sizeof(struct hk_tess_info) == 4, "packed");
 

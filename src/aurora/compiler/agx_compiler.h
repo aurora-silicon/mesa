@@ -203,18 +203,18 @@ typedef struct {
     * last use in a block and the source is not live after the block). Set by
     * liveness analysis.
     */
-   bool kill : 1;
+   unsigned kill : 1;
 
    /* Cache hints */
-   bool cache   : 1;
-   bool discard : 1;
+   unsigned cache   : 1;
+   unsigned discard : 1;
 
    /* src - float modifiers */
-   bool abs : 1;
-   bool neg : 1;
+   unsigned abs : 1;
+   unsigned neg : 1;
 
    /* Register class */
-   bool memory : 1;
+   unsigned memory : 1;
 
    unsigned channels_m1     : 3;
    enum agx_size size       : 2;
@@ -227,7 +227,7 @@ typedef struct {
     * TODO: Unify.
     */
    unsigned reg : AGX_NUM_MODELED_REGS_LOG2;
-   bool has_reg     : 1;
+   unsigned has_reg     : 1;
    unsigned padding : 4;
 } agx_index;
 static_assert(sizeof(agx_index) == 8, "packed");

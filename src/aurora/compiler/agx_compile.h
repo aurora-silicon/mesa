@@ -42,22 +42,22 @@ struct agx_cf_binding {
    uint8_t cf_base;
 
    /* Slot being bound */
-   gl_varying_slot slot : 8;
+   uint8_t slot : 8;
 
    /* First component bound.
     *
     * Must be 2 (Z) or 3 (W) if slot == VARYING_SLOT_POS.
     */
-   unsigned offset : 2;
+   uint8_t offset : 2;
 
    /* Number of components bound */
-   unsigned count : 3;
+   uint8_t count : 3;
 
    /* Is smooth shading enabled? If false, flat shading is used */
-   bool smooth : 1;
+   uint8_t smooth : 1;
 
    /* Perspective correct interpolation */
-   bool perspective : 1;
+   uint8_t perspective : 1;
 
    /* Hardware-generated barycentric coordinate coefficient source (vec2) */
    uint8_t barycentric : 1;

@@ -1280,16 +1280,25 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          aurora_unlock(dev);
       }
    } else if ((pArgs->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
-            !(pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) &&
             r->usage != D3D10_DDI_USAGE_STAGING &&
-            !is_shared && !is_presentable && !is_primary &&
-            /* Private resources only: anything shared, presented, remote,
-             * keyed-mutex, GDI-compatible, cross-adapter, tiled or protected
-             * keeps its contents exactly as allocated, since a deferred clear
-             * could land after another device's writes. */
-            (pArgs->MiscFlags & ~(UINT)(D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
-                                        0x4u /* TEXTURECUBE */ |
-                                        D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP)) == 0u) {
+            /* A8 render targets used by the IME (Windows.TextInputHost):
+             * old IMM32 path uses a plain shared A8 render target, modern
+             * TSF path uses an A8 surface that is also presentable/primary
+             * (BindFlags PRESENT / DISPLAYABLE_SURFACE / pPrimaryDesc).
+             * All of them are alpha masks whose untouched region must read
+             * zero, so zero-initialize every A8 render target regardless of
+             * sharing/present/primary flags. Every other resource keeps the
+             * old rules: shared, presented, primary, remote, keyed-mutex,
+             * GDI-compatible, cross-adapter, tiled or protected surfaces keep
+             * their contents exactly as allocated, since a deferred clear
+             * could land after another device's writes. Plain private
+             * resources still zero-init as before. */
+            (pArgs->Format == DXGI_FORMAT_A8_UNORM ||
+             (!(pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) &&
+              !is_presentable && !is_primary && !is_shared &&
+              (pArgs->MiscFlags & ~(UINT)(D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
+                                          0x4u /* TEXTURECUBE */ |
+                                          D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP)) == 0u))) {
       aurora_lock(dev);
       aurora_zero_init_render_target_locked(dev, r);
       aurora_unlock(dev);
