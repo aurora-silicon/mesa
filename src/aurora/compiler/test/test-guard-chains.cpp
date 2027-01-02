@@ -1679,6 +1679,45 @@ TEST(GuardUniformBlend, Agx3bCompilesGuardedFragment)
    ralloc_free(b.shader);
 }
 
+TEST(GuardUniformBlend, Agx2CompilesGuardedFragment)
+{
+   /* Verify AGX2 (G13G/G14G) runs agx_nir_guard_uniform_blend on user
+    * fragment shaders during full compilation. */
+   const enum agx_chip chips[] = { AGX_CHIP_G13G, AGX_CHIP_G14G };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2 uniform blend");
+      b.shader->info.internal = false;
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *cond = nir_ine_imm(&b, u, 0);
+      nir_def *frag = nir_load_frag_coord(&b);
+      nir_def *rgb[3];
+      for (unsigned j = 0; j < 3; ++j) {
+         nir_def *x = nir_channel(&b, frag, j);
+         nir_def *log = nir_flog2(&b, x);
+         nir_def *y = nir_fexp2(&b, nir_fmul(&b, log, u));
+         rgb[j] = nir_bcsel(&b, cond, y, x);
+      }
+      make_store_global(&b, nir_vec3(&b, rgb[0], rgb[1], rgb[2]),
+                        nir_load_preamble(&b, 1, 64, .base = 4), 4);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chips[ci]);
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      EXPECT_NE(nir_block_get_following_if(nir_start_block(impl)), nullptr);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 enum diamond_load_case {
    DIAMOND_MATCH_POSITIVE,
    DIAMOND_MATCH_LOAD_AGX_POSITIVE,
