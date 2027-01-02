@@ -13039,6 +13039,7 @@ check_ts_aliases:
             const bool partial_ordered =
                queue->sync.load_hazard_frag || g17p_no_overflow;
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
+            uint16_t ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM];
             if ((agx_chip_agx3_path(dev->dev.chip) ||
                  dev->dev.aurora_v2 != NULL) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
@@ -13049,10 +13050,10 @@ check_ts_aliases:
                const uint64_t whole = hk_drm_render_prefix(
                   base, sync->barrier[HK_SYNC_VDM],
                   sync->prior[HK_SYNC_VDM]);
-               const uint64_t vertex = hk_drm_render_prefix(
+               uint64_t vertex = hk_drm_render_prefix(
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
-               const uint64_t ta_cdm = hk_drm_render_prefix(
+               uint64_t ta_cdm = hk_drm_render_prefix(
                   prior_base[HK_SYNC_CDM], sync->barrier_ta[HK_SYNC_CDM],
                   sync->prior_ta[HK_SYNC_CDM]);
                struct hk_drm_tiling_prefix_state tst = {
@@ -13063,12 +13064,37 @@ check_ts_aliases:
                   .m5_staged_v2 = m5_staged_v2,
                   .stage_prefixes = stage_prefixes,
                };
+               /* Limit the conservative wait to the collapsed-prefix
+                * Aurora queue path, not exact multi-pair admission. */
+               const bool collapsed = dev->dev.aurora_v2 &&
+                                      queue->sync.ta_waits_previous;
+               /* A staged render also has independent compute prefixes.
+                * Partial fragments must not run ahead of the compute wait.
+                * Keep direct and other queue forms unchanged. */
+               if (collapsed && g17p_staged) {
+                  const uint64_t whole_cdm = hk_drm_render_prefix(
+                     prior_base[HK_SYNC_CDM], sync->barrier[HK_SYNC_CDM],
+                     sync->prior[HK_SYNC_CDM]);
+                  hk_drm_require_whole_compute_ta(
+                     queue->sync.load_hazard_frag_cdm || g17p_no_overflow,
+                     whole_cdm, &ta_cdm, header.cdm_barrier,
+                     command_prior[HK_SYNC_CDM], &ta_cdm_barrier,
+                     &ta_command_prior[HK_SYNC_CDM]);
+               }
+               const bool whole_ta = collapsed &&
+                  hk_drm_require_whole_ta_for_partial_render(
+                     partial_ordered, whole, &vertex, header.vdm_barrier,
+                     command_prior[HK_SYNC_VDM], cur_ord,
+                     queue->sync.ta_cover, queue->sync.ta_cover_at,
+                     non_hal300_staged_cap || queue->sync.ta_waits_previous,
+                     queue->sync.ta_waits_previous, &tst);
                if (hk_drm_agx3_resolve_tiling_prefix(
                       dev->dev.params.features,
                       non_hal300_staged_cap, sync->ta_split,
                       cdm_stage_split, partial_ordered,
                       queue->sync.load_hazard_frag,
-                      queue->sync.ta_waits_previous, cs->m5_vertex_tps,
+                      queue->sync.ta_waits_previous,
+                      cs->m5_vertex_tps || whole_ta,
                       cur_ord, whole, vertex, ta_cdm,
                       queue->sync.ta_cdm_cover, queue->sync.ta_cdm_cover_at,
                       &tst, &queue->sync.ta_cover, &queue->sync.ta_cover_at,
@@ -13159,7 +13185,7 @@ check_ts_aliases:
                struct drm_asahi_cmd_header g18_header = header;
                if (m5_staged_v2 || stage_prefixes) {
                   const struct drm_asahi_render_stage_prefixes sp = {
-                     .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
+                     .ta_cdm_barrier = ta_cdm_barrier,
                      .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
                      .ta_vdm_barrier = ta_vdm_barrier,
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
@@ -13209,7 +13235,7 @@ check_ts_aliases:
                struct drm_asahi_cmd_render_staged staged = {
                   .render = {.legacy = cmd},
                   .stage_prefixes = {
-                     .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
+                     .ta_cdm_barrier = ta_cdm_barrier,
                      .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
                      .ta_vdm_barrier = ta_vdm_barrier,
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
@@ -13230,7 +13256,7 @@ check_ts_aliases:
             } else if (stage_prefixes) {
                const struct drm_asahi_cmd_render_with_stage_prefixes staged = {
                   .legacy = cmd,
-                  .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
+                  .ta_cdm_barrier = ta_cdm_barrier,
                   .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
                   .ta_vdm_barrier = ta_vdm_barrier,
                   .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
@@ -13242,7 +13268,7 @@ check_ts_aliases:
             } else if (stage_cdm) {
                const struct drm_asahi_cmd_render_with_stage_prior staged = {
                   .legacy = cmd,
-                  .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
+                  .ta_cdm_barrier = ta_cdm_barrier,
                   .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
                };
                header.size = sizeof(staged);
