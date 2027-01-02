@@ -15,6 +15,7 @@
  */
 
 #include "hk_acceleration_structure.h"
+#include "hk_micromap.h"
 #include "hk_host_as.h"
 #include "hk_agx3_as_format.h"
 #include "hk_agx3c_acceleration_structure.h"
@@ -1152,6 +1153,18 @@ hk_CreateAccelerationStructureKHR(VkDevice device,
    VkResult result = vk_common_CreateAccelerationStructureKHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
+   if (info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR ||
+       info->type == VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR)
+      p_atomic_set(&dev->omm_active, 1);
+   if (info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+      VK_FROM_HANDLE(vk_acceleration_structure, as, *out);
+      if (replay_address && vk_acceleration_structure_get_va(as) != replay_address) {
+         vk_common_DestroyAccelerationStructureKHR(device, *out, alloc);
+         *out = VK_NULL_HANDLE;
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      }
+      return VK_SUCCESS;
+   }
    return hk_gen1_register_as(device, alloc, out, replay_address);
 }
 
@@ -1171,6 +1184,11 @@ hk_CreateAccelerationStructure2KHR(
       vk_common_CreateAccelerationStructure2KHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
+   if (info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR ||
+       info->type == VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR)
+      p_atomic_set(&dev->omm_active, 1);
+   if (info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+      return VK_SUCCESS;
    return hk_gen1_register_as(device, alloc, out, 0);
 }
 
@@ -4095,6 +4113,7 @@ hk_agx3b_native_build_config(VkDevice device,
     * along diagonal geometry. */
    state->config.triangle_presplit =
       dev->g17p_native_as &&
+      !hk_blas_has_omm(state->build_info) &&
       vk_as_can_presplit_triangles(state->build_info,
                                    state->orig_leaf_node_count);
    state->config.updateable =
@@ -4916,14 +4935,29 @@ hk_GetAccelerationStructureBuildSizesKHR(
 
    VK_FROM_HANDLE(hk_device, dev, _device);
 
+   if (dev->g17p_native_as &&
+       pBuildInfo->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+      p_atomic_set(&dev->omm_active, 1);
+      hk_khr_omm_get_build_sizes(pBuildInfo, pSizeInfo);
+      return;
+   }
+   if (dev->g17p_native_as && hk_blas_has_omm(pBuildInfo))
+      p_atomic_set(&dev->omm_active, 1);
+
    if (dev->g17p_native_as) {
       uint64_t leaves = 0;
       for (uint32_t i = 0; i < pBuildInfo->geometryCount; ++i)
-         leaves += pMaxPrimitiveCounts[i];
+         leaves += pMaxPrimitiveCounts ? pMaxPrimitiveCounts[i] : 0;
       if (!leaves) {
          struct hk_agx3_as_layout layout;
          hk_gen1_as_layout_init(0, &layout);
          pSizeInfo->accelerationStructureSize = layout.as_bytes;
+         if (hk_blas_has_omm(pBuildInfo)) {
+            uint64_t omm_table =
+               hk_blas_omm_table_size(pBuildInfo, pMaxPrimitiveCounts, NULL);
+            pSizeInfo->accelerationStructureSize =
+               ALIGN_POT(pSizeInfo->accelerationStructureSize, 16) + omm_table;
+         }
          pSizeInfo->buildScratchSize = 256;
          pSizeInfo->updateScratchSize = 256;
          return;
@@ -4932,6 +4966,12 @@ hk_GetAccelerationStructureBuildSizesKHR(
 
    vk_get_as_build_sizes(_device, buildType, pBuildInfo, pMaxPrimitiveCounts,
                          pSizeInfo, &dev->accel_struct_args);
+   if (dev->g17p_native_as && hk_blas_has_omm(pBuildInfo)) {
+      uint64_t omm_table =
+         hk_blas_omm_table_size(pBuildInfo, pMaxPrimitiveCounts, NULL);
+      pSizeInfo->accelerationStructureSize =
+         ALIGN_POT(pSizeInfo->accelerationStructureSize, 16) + omm_table;
+   }
 }
 
 void
@@ -4946,8 +4986,17 @@ hk_cmd_build_acceleration_structures(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    uint32_t empty_count = 0;
+   uint32_t omm_as_count = 0;
+   bool need_post_omm = false;
+   const bool omm_enabled =
+      (dev->vk.enabled_features.micromapEXT || dev->vk.enabled_features.micromap) &&
+      p_atomic_read(&dev->omm_active) != 0;
    if (dev->g17p_native_as) {
       for (uint32_t i = 0; i < infoCount; ++i) {
+         if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+            omm_as_count++;
+            continue;
+         }
          const VkAccelerationStructureGeometryKHR *geometry =
             pInfos[i].geometryCount ? (pInfos[i].pGeometries ?
                pInfos[i].pGeometries : pInfos[i].ppGeometries[0]) : NULL;
@@ -4986,15 +5035,18 @@ hk_cmd_build_acceleration_structures(
             return;
          }
          empty_count += primitives == 0;
+         if (primitives > 0 &&
+             (hk_blas_has_omm(&pInfos[i]) || (instances && omm_enabled)))
+            need_post_omm = true;
       }
    }
 
-   const uint32_t nonempty_count = infoCount - empty_count;
+   const uint32_t nonempty_count = infoCount - empty_count - omm_as_count;
    VkAccelerationStructureBuildGeometryInfoKHR *nonempty_infos = NULL;
    const VkAccelerationStructureBuildRangeInfoKHR **nonempty_ranges = NULL;
    VkDeviceAddress *nonempty_indirect = NULL;
    uint32_t *nonempty_strides = NULL;
-   if (empty_count && nonempty_count) {
+   if ((empty_count || omm_as_count) && nonempty_count) {
       nonempty_infos = malloc(nonempty_count * sizeof(*nonempty_infos));
       nonempty_ranges = malloc(nonempty_count * sizeof(*nonempty_ranges));
       if (pIndirectDeviceAddresses) {
@@ -5038,7 +5090,17 @@ hk_cmd_build_acceleration_structures(
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 
-   if (empty_count) {
+   if (omm_as_count) {
+      for (uint32_t i = 0; i < infoCount; ++i) {
+         if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+            hk_khr_omm_cmd_build(cmd, &pInfos[i]);
+            if (vk_command_buffer_has_error(&cmd->vk))
+               break;
+         }
+      }
+   }
+
+   if (empty_count || omm_as_count) {
       const bool was_xfer = cmd->state.xfer_global_store_recording;
       const enum agx_barrier empty_barrier =
          hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
@@ -5047,6 +5109,8 @@ hk_cmd_build_acceleration_structures(
       cmd->state.xfer_global_store_recording = true;
       uint32_t n = 0;
       for (uint32_t i = 0; i < infoCount; ++i) {
+         if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+            continue;
          uint64_t primitives = 0;
          for (uint32_t g = 0; g < pInfos[i].geometryCount; ++g)
             primitives += ppBuildRangeInfos[i][g].primitiveCount;
@@ -5072,7 +5136,8 @@ hk_cmd_build_acceleration_structures(
       cmd->state.xfer_global_store_recording = was_xfer;
       if (cmd->current_cs.cs)
          cmd->current_cs.cs->overlap_precomp_end = NULL;
-      hk_flush_buffer_write_cp(commandBuffer);
+      if (empty_count)
+         hk_flush_buffer_write_cp(commandBuffer);
    }
    if (nonempty_count)
       vk_cmd_build_acceleration_structures_indirect(commandBuffer, &dev->vk, &dev->meta,
@@ -5081,6 +5146,48 @@ hk_cmd_build_acceleration_structures(
          nonempty_indirect ? nonempty_indirect : pIndirectDeviceAddresses,
          nonempty_strides ? nonempty_strides : pIndirectStrides,
          &dev->accel_struct_args);
+
+   if (need_post_omm && !vk_command_buffer_has_error(&cmd->vk)) {
+      vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      for (uint32_t i = 0; i < infoCount; ++i) {
+         if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+            continue;
+         uint64_t primitives = 0;
+         for (uint32_t g = 0; g < pInfos[i].geometryCount; ++g)
+            primitives += ppBuildRangeInfos[i][g].primitiveCount;
+         if (!primitives)
+            continue;
+         VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                        pInfos[i].dstAccelerationStructure);
+         if (hk_blas_has_omm(&pInfos[i])) {
+            struct hk_agx3_as_layout layout;
+            hk_gen1_as_layout_init_no_qtb(primitives, dev->gen1_records_first,
+                                          &layout);
+            uint64_t base_bytes = layout.as_bytes;
+            if (pInfos[i].flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) {
+               base_bytes = ALIGN_POT(base_bytes, 8) +
+                            HK_AGX3_RETAINED_BYTES((uint64_t)layout.node_bound,
+                                                   primitives);
+            }
+            uint64_t omm_offset = ALIGN_POT(base_bytes, 16);
+            uint64_t dst_metadata =
+               pInfos[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                  ? hk_gen1_as_metadata_addr(cmd, dst)
+                  : 0;
+            hk_cmd_build_blas_omm_table(
+               cmd, dst, dst_metadata, omm_offset, &pInfos[i],
+               ppBuildRangeInfos[i],
+               pIndirectDeviceAddresses ? pIndirectDeviceAddresses[i] : 0,
+               pIndirectStrides ? pIndirectStrides[i] : 0);
+         } else if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+                    omm_enabled) {
+            uint64_t metadata = hk_gen1_as_metadata_addr(cmd, dst);
+            hk_cmd_scan_tlas_omm(cmd, dst, metadata);
+         }
+         if (vk_command_buffer_has_error(&cmd->vk))
+            break;
+      }
+   }
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.as_build_recording = was_as_build;
@@ -5119,14 +5226,31 @@ hk_as_note_build_addrs_qcopy(
          const VkAccelerationStructureGeometryKHR *geom =
             info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
          switch (geom->geometryType) {
-         case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
+         case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
             hk_device_memory_note_qcopy_gpu_bound_addr(
                dev, geom->geometry.triangles.vertexData.deviceAddress);
             hk_device_memory_note_qcopy_gpu_bound_addr(
                dev, geom->geometry.triangles.indexData.deviceAddress);
             hk_device_memory_note_qcopy_gpu_bound_addr(
                dev, geom->geometry.triangles.transformData.deviceAddress);
+            const VkAccelerationStructureTrianglesOpacityMicromapEXT *omm_ext =
+               vk_find_struct_const(
+                  geom->geometry.triangles.pNext,
+                  ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT);
+            if (omm_ext && omm_ext->indexType != VK_INDEX_TYPE_NONE_KHR) {
+               hk_device_memory_note_qcopy_gpu_bound_addr(
+                  dev, omm_ext->indexBuffer.deviceAddress);
+            }
+            const VkAccelerationStructureTrianglesOpacityMicromapKHR *omm_khr =
+               vk_find_struct_const(
+                  geom->geometry.triangles.pNext,
+                  ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR);
+            if (omm_khr && omm_khr->indexType != VK_INDEX_TYPE_NONE_KHR) {
+               hk_device_memory_note_qcopy_gpu_bound_addr(
+                  dev, omm_khr->indexBuffer);
+            }
             break;
+         }
          case VK_GEOMETRY_TYPE_AABBS_KHR:
             hk_device_memory_note_qcopy_gpu_bound_addr(
                dev, geom->geometry.aabbs.data.deviceAddress);
@@ -5135,8 +5259,18 @@ hk_as_note_build_addrs_qcopy(
             hk_device_memory_note_qcopy_gpu_bound_addr(
                dev, geom->geometry.instances.data.deviceAddress);
             break;
-         default:
+         default: {
+            const VkAccelerationStructureGeometryMicromapDataKHR *mm_data =
+               vk_find_struct_const(
+                  geom->pNext,
+                  ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR);
+            if (mm_data) {
+               hk_device_memory_note_qcopy_gpu_bound_addr(dev, mm_data->data);
+               hk_device_memory_note_qcopy_gpu_bound_addr(
+                  dev, mm_data->triangleArray);
+            }
             break;
+         }
          }
       }
    }
@@ -5360,8 +5494,10 @@ hk_GetDeviceAccelerationStructureCompatibilityKHR(
    const uint8_t *format_uuid =
       dev->g17p_native_as ? gen1_uuid : hk_soft_as_format_uuid;
    bool compat = (dev->g17p_native_as || dev->vk.as_build_ops == &hk_as_build_ops) &&
-      memcmp(pVersionInfo->pVersionData, pdev->vk.properties.driverUUID, VK_UUID_SIZE) == 0 &&
-      memcmp(pVersionInfo->pVersionData + VK_UUID_SIZE, format_uuid, VK_UUID_SIZE) == 0;
+      ((memcmp(pVersionInfo->pVersionData, pdev->vk.properties.driverUUID, VK_UUID_SIZE) == 0 &&
+        memcmp(pVersionInfo->pVersionData + VK_UUID_SIZE, format_uuid, VK_UUID_SIZE) == 0) ||
+       (dev->g17p_native_as &&
+        hk_omm_serial_uuid_matches(pdev, pVersionInfo->pVersionData)));
    *pCompatibility = compat
                         ? VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR
                         : VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
@@ -5454,6 +5590,12 @@ hk_CmdCopyAccelerationStructureKHR(
        (info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR &&
         info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   if (src->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR ||
+       dst->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+      hk_omm_cmd_copy(cmd, vk_acceleration_structure_get_va(dst), dst->size,
+                      vk_acceleration_structure_get_va(src), src->size);
       return;
    }
    if (src->size < LIBAGX_GEN1_AS_EMPTY_BYTES ||
@@ -5569,6 +5711,11 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+   if (src->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+      hk_omm_cmd_serialize(cmd, info->dst.deviceAddress,
+                           vk_acceleration_structure_get_va(src), src->size);
+      return;
+   }
    if (src->size < LIBAGX_GEN1_AS_EMPTY_BYTES ||
        DIV_ROUND_UP(src->size, 16) > UINT32_MAX) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -5620,6 +5767,13 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    }
    if (!dev->g17p_native_as || info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   if (dev->vk.enabled_features.micromapEXT || dev->vk.enabled_features.micromap)
+      p_atomic_set(&dev->omm_active, 1);
+   if (dst->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+      hk_omm_cmd_deserialize(cmd, vk_acceleration_structure_get_va(dst),
+                             dst->size, info->src.deviceAddress);
       return;
    }
    if (dst->size < LIBAGX_GEN1_AS_EMPTY_BYTES ||

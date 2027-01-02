@@ -17,15 +17,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* What as_properties.cl needs of OpenCL C. Threads run one at a time. */
+/* What as_properties.cl and omm.cl need of OpenCL C. Threads run one at a time. */
 #define global
+#define local
+#define CLK_LOCAL_MEM_FENCE 0
+#define barrier(x) ((void)(x))
 #define KERNEL(wg_size) static UNUSED void
 #define min(a, b) MIN2(a, b)
 #define max(a, b) MAX2(a, b)
 static struct {
    uint32_t x;
-} cl_global_id;
+} cl_global_id, cl_local_id, cl_group_id;
 #include "aurora/libagx/as_properties.cl"
+#include "aurora/libagx/omm.cl"
 
 #undef NDEBUG
 #include <assert.h>
@@ -474,6 +478,163 @@ alloc_object(struct object *o)
    return o->data != NULL;
 }
 
+static void
+check_omm_generic_serialize_and_compacted_update(void)
+{
+   /* 1. GENERIC_KHR OMM serialized via libagx_gen1_as_serialize() must emit
+    * LIBAGX_OMM_SERIAL_FORMAT_UUID_BYTES in serialized[2..3] so that
+    * libagx_omm_deserialize() into an OPACITY_MICROMAP_KHR AS succeeds. */
+   uint8_t omm_src[512];
+   uint8_t serialized[512];
+   uint8_t omm_dst[512];
+   memset(omm_src, 0, sizeof(omm_src));
+   memset(serialized, UNTOUCHED, sizeof(serialized));
+   memset(omm_dst, UNTOUCHED, sizeof(omm_dst));
+
+   struct libagx_omm_header *hdr = (struct libagx_omm_header *)omm_src;
+   hdr->magic = LIBAGX_OMM_MAGIC;
+   hdr->version = LIBAGX_OMM_VERSION;
+   hdr->triangle_count = 2u;
+   hdr->build_flags = 0u;
+   hdr->data_offset = libagx_omm_data_offset(2u);
+   hdr->data_bytes = 8u;
+   hdr->total_bytes = libagx_omm_align_up(hdr->data_offset + hdr->data_bytes, 16u);
+   struct libagx_omm_packed_triangle *tris =
+      (struct libagx_omm_packed_triangle *)(omm_src + LIBAGX_OMM_HEADER_BYTES);
+   tris[0] = (struct libagx_omm_packed_triangle){0u, 1u, LIBAGX_OMM_FORMAT_2_STATE};
+   tris[1] = (struct libagx_omm_packed_triangle){1u, 2u, LIBAGX_OMM_FORMAT_4_STATE};
+   uint32_t *words = (uint32_t *)(omm_src + hdr->data_offset);
+   words[0] = 0x12345678u;
+   words[1] = 0x9abcdef0u;
+
+   uint8_t as_uuid[32];
+   uint8_t omm_uuid[32];
+   for (unsigned i = 0; i < 16; ++i) {
+      as_uuid[i] = (uint8_t)(0x40u + i);
+      omm_uuid[i] = (uint8_t)(0x40u + i);
+   }
+   const uint8_t as_fmt[16] = LIBAGX_GEN1_AS_SERIAL_FORMAT_UUID_BYTES;
+   const uint8_t omm_fmt[16] = LIBAGX_OMM_SERIAL_FORMAT_UUID_BYTES;
+   memcpy(as_uuid + 16, as_fmt, 16);
+   memcpy(omm_uuid + 16, omm_fmt, 16);
+
+   struct libagx_gen1_as_metadata dummy_meta = {0};
+   for (uint32_t t = 0; t < 32; ++t) {
+      cl_global_id.x = t;
+      libagx_gen1_as_serialize((uint64_t *)serialized, (uint64_t *)omm_src,
+                               (uint64_t *)&dummy_meta, (uint64_t *)as_uuid,
+                               sizeof(omm_src));
+   }
+   assert(memcmp(serialized, omm_uuid, 32) == 0);
+   assert(((uint64_t *)serialized)[4] ==
+          LIBAGX_OMM_SERIAL_HEADER_BYTES + hdr->total_bytes);
+
+   for (uint32_t t = 0; t < 32; ++t) {
+      cl_global_id.x = t;
+      libagx_omm_deserialize((uint32_t *)omm_dst, (const uint64_t *)serialized,
+                             (const uint64_t *)omm_uuid, sizeof(omm_dst), 32u);
+   }
+   assert(memcmp(omm_dst, omm_src, hdr->total_bytes) == 0);
+
+   /* 2. Compacted-BLAS UPDATE: libagx_omm_build_blas_table() derives
+    * omm_offset = ALIGN_POT(live.storage_bytes, 16) from dst_metadata, stays
+    * strictly within dst_size, normalizes indices across multiple geometries
+    * via prefix-sum binary search, and rejects OOB without writing past dst. */
+   uint8_t blas_buf[4096];
+   memset(blas_buf, UNTOUCHED, sizeof(blas_buf));
+   const uint64_t compacted_storage = 520u;
+   const uint64_t expected_omm_off = ALIGN_POT(compacted_storage, 16u);
+   struct libagx_gen1_as_metadata blas_meta = {
+      .native_base = (uint64_t)(uintptr_t)blas_buf,
+      .image_bytes = 384u,
+      .retained_offset = 384u,
+      .retained_bytes = compacted_storage - 384u,
+      .storage_bytes = compacted_storage,
+      .build_flags = 1u,
+      .geometry_type = 0u,
+      .resource_id = 3u,
+      .version = LIBAGX_GEN1_AS_METADATA_VERSION,
+   };
+   uint8_t idx_u8[3] = {2u, 0xfcu, 0xffu};
+   uint16_t idx_u16[2] = {5u, 0xfffdu};
+   const uint64_t geoms_hdr_bytes = ALIGN_POT(
+      LIBAGX_BLAS_OMM_HEADER_BYTES + 4u * sizeof(struct libagx_blas_omm_geom_desc),
+      16u);
+   const uint64_t g1_off = geoms_hdr_bytes;
+   const uint64_t g3_off = g1_off + ALIGN_POT(3u * sizeof(int32_t), 16u);
+   const uint64_t total_table_bytes =
+      g3_off + ALIGN_POT(2u * sizeof(int32_t), 16u);
+   const uint64_t compacted_dst_size = expected_omm_off + total_table_bytes;
+   const uint64_t stale_worst_case_off = 2048u; /* past compacted_dst_size! */
+
+   struct libagx_blas_omm_build_geom geoms[4] = {
+      {
+         .flags = LIBAGX_BLAS_OMM_FLAG_GEOM_OPAQUE,
+         .prim_count = 4u,
+         .indexed_prim_end = 0u,
+      },
+      {
+         .omm_va = 0x100000ull,
+         .index_buffer = (uint64_t)(uintptr_t)idx_u8,
+         .index_stride = sizeof(uint8_t),
+         .indices_offset = g1_off,
+         .indexed_prim_end = 3u,
+         .base_triangle = 10u,
+         .prim_count = 3u,
+         .index_type = LIBAGX_OMM_INDEX_U8,
+         .flags = LIBAGX_BLAS_OMM_FLAG_HAS_OMM,
+      },
+      {
+         .omm_va = 0x200000ull,
+         .indexed_prim_end = 3u,
+         .base_triangle = 7u,
+         .prim_count = 2u,
+         .index_type = LIBAGX_OMM_INDEX_NONE,
+         .flags = LIBAGX_BLAS_OMM_FLAG_HAS_OMM | LIBAGX_BLAS_OMM_FLAG_DIRECT_INDEX,
+      },
+      {
+         .omm_va = 0x300000ull,
+         .index_buffer = (uint64_t)(uintptr_t)idx_u16,
+         .index_stride = sizeof(uint16_t),
+         .indices_offset = g3_off,
+         .indexed_prim_end = 5u,
+         .base_triangle = 20u,
+         .prim_count = 2u,
+         .index_type = LIBAGX_OMM_INDEX_U16,
+         .flags = LIBAGX_BLAS_OMM_FLAG_HAS_OMM,
+      },
+   };
+
+   for (uint32_t t = 0; t < 8u; ++t) {
+      cl_global_id.x = t;
+      libagx_omm_build_blas_table(blas_buf, compacted_dst_size,
+                                  (const uint64_t *)&blas_meta,
+                                  stale_worst_case_off, total_table_bytes, 4u,
+                                  geoms, NULL, 0u, 5u, 8u);
+   }
+   assert(*(uint64_t *)(blas_buf + LIBAGX_GEN1_AS_BLAS_OMM_OFFSET) ==
+          expected_omm_off);
+   for (uint64_t i = compacted_dst_size; i < sizeof(blas_buf); ++i)
+      assert(blas_buf[i] == UNTOUCHED);
+   const int32_t *g1_out = (const int32_t *)(blas_buf + expected_omm_off + g1_off);
+   assert(g1_out[0] == 12 && g1_out[1] == -4 && g1_out[2] == -1);
+   const int32_t *g3_out = (const int32_t *)(blas_buf + expected_omm_off + g3_off);
+   assert(g3_out[0] == 25 && g3_out[1] == -3);
+
+   /* Verify OOB rejection when dst_size is too small for the OMM table. */
+   memset(blas_buf, UNTOUCHED, sizeof(blas_buf));
+   for (uint32_t t = 0; t < 8u; ++t) {
+      cl_global_id.x = t;
+      libagx_omm_build_blas_table(blas_buf, compacted_dst_size - 16u,
+                                  (const uint64_t *)&blas_meta,
+                                  stale_worst_case_off, total_table_bytes, 4u,
+                                  geoms, NULL, 0u, 5u, 8u);
+   }
+   assert(*(uint64_t *)(blas_buf + LIBAGX_GEN1_AS_BLAS_OMM_OFFSET) == 0ul);
+   for (uint64_t i = expected_omm_off; i < sizeof(blas_buf); ++i)
+      assert(blas_buf[i] == UNTOUCHED);
+}
+
 int
 main(void)
 {
@@ -506,6 +667,7 @@ main(void)
    const unsigned deser_checks =
       check_tlas_deserialize_relocated(&src, &dst, &expected);
    check_mixed_node_copy_rebase(&src, &dst, &expected);
+   check_omm_generic_serialize_and_compacted_update();
 
    free(src.data);
    free(dst.data);

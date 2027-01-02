@@ -25,6 +25,7 @@
 #include "hk_queue.h"
 #include "hk_shader.h"
 #include "hk_acceleration_structure.h"
+#include "hk_micromap.h"
 #include "hk_video.h"
 
 #include "libagx_dgc.h"
@@ -64,7 +65,9 @@ hk_is_acceleration_structure_query(VkQueryType type)
    return type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ||
           type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ||
           type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ||
-          type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR;
+          type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR ||
+          type == VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT ||
+          type == VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT;
 }
 
 static inline void *
@@ -124,6 +127,8 @@ hk_reports_per_query(struct hk_query_pool *pool)
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   case VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT:
+   case VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT:
       return 1;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
       return util_bitcount(pool->vk.pipeline_statistics);
@@ -370,6 +375,36 @@ hk_cmd_write_as_properties_batch(
          const struct hk_as_pending_prop_write *w = &writes[i];
          VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
          if (dev->g17p_native_as) {
+            if (as->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+               if (!pre_flushed) {
+                  hk_cdm_ensure_flush_space(cmd, cs);
+                  if (vk_command_buffer_has_error(&cmd->vk)) {
+                     cmd->state.xfer_global_store_recording = was_global_store;
+                     return;
+                  }
+                  hk_cdm_visibility_flush(dev, cs, need_mem);
+                  if (!need_mem)
+                     hk_cdm_note_alias_site(cmd, cs);
+                  cs->overlap_precomp_end = NULL;
+                  pre_flushed = true;
+               }
+               uint32_t omm_kind =
+                  w->query_type ==
+                        VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                     ? 0
+                  : w->query_type ==
+                        VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR
+                     ? 1
+                  : w->query_type ==
+                        VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
+                     ? 2
+                     : 3;
+               libagx_omm_property(
+                  cmd, agx_1d(1), barrier,
+                  vk_acceleration_structure_get_va(as),
+                  hk_query_report_addr(dev, w->pool, w->query), omm_kind);
+               continue;
+            }
             uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
             if (!metadata) {
                cmd->state.xfer_global_store_recording = was_global_store;
@@ -548,6 +583,106 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
    hk_cmd_write_as_properties_batch(cmd, writes, accelerationStructureCount);
    if (writes != stack_writes)
       free(writes);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdWriteMicromapsPropertiesEXT(VkCommandBuffer commandBuffer,
+                                  uint32_t micromapCount,
+                                  const VkMicromapEXT *pMicromaps,
+                                  VkQueryType queryType,
+                                  VkQueryPool queryPool, uint32_t firstQuery)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   uint32_t kind;
+   if (queryType == VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT)
+      kind = 0;
+   else if (queryType == VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT)
+      kind = 2;
+   else {
+      hk_copy_pending_drain(cmd);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   if (!dev->g17p_native_as || pool->vk.query_type != queryType ||
+       firstQuery > pool->vk.query_count ||
+       micromapCount > pool->vk.query_count - firstQuery) {
+      hk_copy_pending_drain(cmd);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   if (!micromapCount)
+      return;
+
+   hk_copy_pending_drain(cmd);
+   hk_as_build_pending_drain(cmd);
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
+   struct hk_cs *cs = hk_query_command_cs(cmd);
+   if (!cs)
+      return;
+
+   const bool need_mem = hk_cmd_alias_scope(cmd);
+   const enum agx_barrier barrier =
+      hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
+         ? AGX_BARRIER_OVERLAP
+         : AGX_BARRIER_ALL;
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+
+   hk_cdm_ensure_flush_space(cmd, cs);
+   if (vk_command_buffer_has_error(&cmd->vk)) {
+      cmd->state.xfer_global_store_recording = was_global_store;
+      return;
+   }
+   hk_cdm_visibility_flush(dev, cs, need_mem);
+   if (!need_mem)
+      hk_cdm_note_alias_site(cmd, cs);
+   cs->overlap_precomp_end = NULL;
+
+   for (uint32_t i = 0; i < micromapCount; ++i) {
+      VK_FROM_HANDLE(hk_micromap, mm, pMicromaps[i]);
+      libagx_omm_property(cmd, agx_1d(1), barrier, hk_micromap_get_va(mm),
+                          hk_query_report_addr(dev, pool, firstQuery + i),
+                          kind);
+      if (vk_command_buffer_has_error(&cmd->vk)) {
+         cmd->state.xfer_global_store_recording = was_global_store;
+         return;
+      }
+   }
+   cmd->state.xfer_global_store_recording = was_global_store;
+
+   cs = hk_cmd_buffer_get_cs(cmd, true);
+   if (!cs)
+      return;
+   hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+   hk_cdm_publish_flush(dev, cs);
+
+   if (hk_query_reset_publish_meta_fill(dev->dev.chip, pool->avail_shift)) {
+      cmd->state.xfer_global_store_recording = true;
+      hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs,
+                             hk_query_available_addr(pool, firstQuery),
+                             (uint64_t)micromapCount * sizeof(uint32_t), 1);
+      cmd->state.xfer_global_store_recording = was_global_store;
+      return;
+   }
+
+   uint64_t stack_addrs[64];
+   uint64_t *addrs =
+      micromapCount <= ARRAY_SIZE(stack_addrs)
+         ? stack_addrs
+         : malloc(micromapCount * sizeof(*addrs));
+   if (!addrs) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   for (uint32_t i = 0; i < micromapCount; ++i)
+      addrs[i] = hk_query_available_addr(pool, firstQuery + i);
+   hk_query_publish_avail_addrs(cmd, addrs, micromapCount);
+   if (addrs != stack_addrs)
+      free(addrs);
 }
 
 static void

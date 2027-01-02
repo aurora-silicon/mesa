@@ -7,6 +7,8 @@ hk_files = files(
   'hk_agx3c_acceleration_structure.c',
   'hk_agx3c_rt.c',
   'hk_host_as.c',
+  'hk_micromap.c',
+  'hk_micromap.h',
   'hk_acceleration_structure.h',
   'hk_buffer.c',
   'hk_buffer.h',

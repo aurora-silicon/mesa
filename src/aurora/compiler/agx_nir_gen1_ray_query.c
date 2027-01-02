@@ -21,6 +21,7 @@ struct gen1_rq_state {
    nir_variable *flags;
    nir_variable *query;
    nir_variable *as, *origin, *direction, *tmin, *tmax, *mask, *active;
+   nir_variable *has_omm;
    nir_variable *result[4], *candidate[4], *started, *cursor, *refills, *ctrl;
    nir_variable *committed_type, *committed_t;
    nir_variable *reported;
@@ -1199,9 +1200,10 @@ gen1_candidate_packet(nir_builder *b, nir_def *query, nir_def *lane,
       nir_def *iflags = nir_load_global_constant(b, 1, 32,
          nir_iadd_imm(b, node, 8), .align_mul = 4);
       *instance_flags = iflags;
+      nir_def *geom_op = nir_bcsel(b, aabb, nir_test_mask(b, geo, 0x80000000),
+         nir_ieq_imm(b, nir_iand_imm(b, marker, 31), 8));
       nir_def *op = nir_bcsel(b, nir_test_mask(b, iflags, 8), nir_imm_false(b),
-         nir_bcsel(b, aabb, nir_test_mask(b, geo, 0x80000000),
-                   nir_ieq_imm(b, nir_iand_imm(b, marker, 31), 8)));
+         geom_op);
       op = nir_ior(b, op, nir_test_mask(b, iflags, 4));
       *opaque = nir_bcsel(b, nir_test_mask(b, flags, 2), nir_imm_false(b),
                           nir_ior(b, op, nir_test_mask(b, flags, 1)));
@@ -2012,6 +2014,7 @@ static void
 gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
                         nir_def *lane, nir_deref_instr *flags,
                         nir_deref_instr *active,
+                        nir_deref_instr *has_omm,
                         nir_deref_instr *result[4],
                         nir_deref_instr *committed_type,
                         nir_deref_instr *committed_t,
@@ -2020,7 +2023,10 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
                         bool hw_only, bool term_always,
                         unsigned payload_uniform)
 {
-   nir_push_if(b, gen1_rq_hw_commits(b, flags));
+   nir_def *hw_commits = gen1_rq_hw_commits(b, flags);
+   if (has_omm)
+      hw_commits = nir_iand(b, hw_commits, nir_inot(b, nir_load_deref(b, has_omm)));
+   nir_push_if(b, hw_commits);
    nir_def *hit = nir_load_scs_indexed_agx(b, committed_in_scs ? 1 : 2, 32,
                                            query, lane, .base = 256,
                                            .component = 3);
@@ -2424,9 +2430,381 @@ gen1_rq_committed_scs_node(nir_builder *b, nir_deref_instr *committed_type)
    return nir_if_phi(b, node, miss);
 }
 
+enum gen1_omm_action {
+   GEN1_OMM_REJECT = 0,
+   GEN1_OMM_COMMIT = 1,
+   GEN1_OMM_CANDIDATE = 2,
+};
+
+/* Branchless barycentric (u, v) to Vulkan opacity micromap subtriangle index
+ * for subdivision levels 0..12 (verified bijection with spec space-filling
+ * curve). */
+static nir_def *
+gen1_rq_omm_subtriangle_index(nir_builder *b, nir_def *u, nir_def *v,
+                              nir_def *subdiv_level)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_push_if(b, nir_ine_imm(b, subdiv_level, 0));
+   nir_def *level = nir_umin(b, subdiv_level, nir_imm_int(b, 12));
+   nir_def *n = nir_ishl(b, nir_imm_int(b, 1), level);
+   nir_def *nf = nir_u2f32(b, n);
+   nir_def *su = nir_fmul(b, nir_fsat(b, u), nf);
+   nir_def *sv = nir_fmul(b, nir_fsat(b, v), nf);
+   nir_def *n_minus_1 = nir_iadd_imm(b, n, -1);
+   nir_def *iu0 = nir_umin(b, nir_f2u32(b, su), n_minus_1);
+   nir_def *iv0 = nir_umin(b, nir_f2u32(b, sv), n_minus_1);
+   nir_def *fu0 = nir_fsub(b, su, nir_u2f32(b, iu0));
+   nir_def *fv0 = nir_fsub(b, sv, nir_u2f32(b, iv0));
+   nir_def *sum_uv0 = nir_iadd(b, iu0, iv0);
+   nir_def *over = nir_uge(b, sum_uv0, n);
+   nir_def *excess = nir_isub(b, sum_uv0, n_minus_1);
+   nir_def *iu_ge_iv = nir_uge(b, iu0, iv0);
+   nir_def *iu =
+      nir_bcsel(b, nir_iand(b, over, iu_ge_iv), nir_isub(b, iu0, excess), iu0);
+   nir_def *iv = nir_bcsel(b, nir_iand(b, over, nir_inot(b, iu_ge_iv)),
+                           nir_isub(b, iv0, excess), iv0);
+   nir_def *fu = nir_bcsel(b, over, nir_imm_float(b, 1.0f), fu0);
+   nir_def *fv = nir_bcsel(b, over, nir_imm_float(b, 1.0f), fv0);
+   nir_def *sum_uv = nir_iadd(b, iu, iv);
+   nir_def *inv = nir_iand(
+      b, nir_flt(b, nir_imm_float(b, 1.0f), nir_fadd(b, fu, fv)),
+      nir_ult(b, nir_iadd_imm(b, sum_uv, 1), n));
+   nir_def *iw = nir_isub(
+      b, nir_bcsel(b, inv, nir_iadd_imm(b, n, -2), n_minus_1), sum_uv);
+
+   nir_variable *idx_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "omm_idx");
+   nir_variable *cu_var =
+      nir_local_variable_create(b->impl, glsl_uint16_t_type(), "omm_cu");
+   nir_variable *cv_var =
+      nir_local_variable_create(b->impl, glsl_uint16_t_type(), "omm_cv");
+   nir_variable *cw_var =
+      nir_local_variable_create(b->impl, glsl_uint16_t_type(), "omm_cw");
+   nir_variable *bit_var =
+      nir_local_variable_create(b->impl, glsl_uint16_t_type(), "omm_bit");
+   nir_store_var(b, idx_var, zero, 1);
+   nir_store_var(b, cu_var, nir_u2u16(b, iu), 1);
+   nir_store_var(b, cv_var, nir_u2u16(b, iv), 1);
+   nir_store_var(b, cw_var, nir_u2u16(b, iw), 1);
+   nir_store_var(b, bit_var, nir_u2u16(b, level), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *bit = nir_load_var(b, bit_var);
+      nir_break_if(b, nir_ieq_imm(b, bit, 0));
+      bit = nir_iadd_imm(b, bit, -1);
+      nir_store_var(b, bit_var, bit, 1);
+
+      nir_def *cu = nir_load_var(b, cu_var);
+      nir_def *cv = nir_load_var(b, cv_var);
+      nir_def *cw = nir_load_var(b, cw_var);
+      nir_def *bit32 = nir_u2u32(b, bit);
+      nir_def *bu = nir_iand_imm(b, nir_ushr(b, cu, bit32), 1);
+      nir_def *bv = nir_iand_imm(b, nir_ushr(b, cv, bit32), 1);
+      nir_def *bw = nir_iand_imm(b, nir_ushr(b, cw, bit32), 1);
+      nir_def *bit0 = nir_ixor(b, nir_ior(b, bu, bw), nir_imm_intN_t(b, 1, 16));
+      nir_def *bit1 = nir_ior(b, bu, bv);
+      nir_def *flip = nir_bcsel(
+         b, nir_ieq_imm(b, nir_ior(b, nir_ior(b, bu, bv), bw), 0),
+         nir_imm_intN_t(b, 0xffff, 16), nir_imm_intN_t(b, 0, 16));
+      nir_def *idx = nir_ior(
+         b, nir_ishl_imm(b, nir_load_var(b, idx_var), 2),
+         nir_u2u32(b, nir_ior(b, nir_ishl_imm(b, bit1, 1), bit0)));
+      nir_store_var(b, idx_var, idx, 1);
+
+      nir_def *swap = nir_ine_imm(b, bit0, 0);
+      nir_def *nu = nir_bcsel(b, swap, cw, cu);
+      nir_def *nw = nir_bcsel(b, swap, cu, cw);
+      nir_store_var(b, cu_var, nir_ixor(b, nu, flip), 1);
+      nir_store_var(b, cv_var, nir_ixor(b, cv, flip), 1);
+      nir_store_var(b, cw_var, nir_ixor(b, nw, flip), 1);
+   }
+   nir_pop_loop(b, NULL);
+   nir_def *computed = nir_load_var(b, idx_var);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, computed, zero);
+}
+
+static unsigned
+gen1_rq_omm_commit_cand_fields(const struct gen1_rq_state *state)
+{
+   unsigned f = state->committed_cand_fields;
+   if (state->committed_needs_hit_words)
+      f |= GEN1_RQ_CAND_PRIM | GEN1_RQ_CAND_GEO;
+   if (state->hw_fields & GEN1_RQ_HW_NODE)
+      f |= GEN1_RQ_CAND_NODE;
+   if (state->hw_fields & GEN1_RQ_HW_UV)
+      f |= GEN1_RQ_CAND_UV;
+   if (state->hw_fields & GEN1_RQ_HW_LEAF)
+      f |= GEN1_RQ_CAND_LEAF;
+   return f;
+}
+
+static void
+gen1_rq_commit_omm_candidate(nir_builder *b, nir_def *query, nir_def *lane,
+                             const struct agx_gen1_ray_candidate *c,
+                             nir_def *paired, nir_def *distance,
+                             nir_def *ray_flags, nir_deref_instr *active,
+                             nir_deref_instr *result[4],
+                             nir_deref_instr *committed_type,
+                             nir_deref_instr *committed_t,
+                             const struct gen1_rq_state *state)
+{
+   if (state->committed_in_scs) {
+      nir_store_deref(b, committed_t, distance, 1);
+      nir_store_deref(b, committed_type, nir_imm_intN_t(b, 1, 16), 1);
+      if (state->committed_needs_hit_words ||
+          (state->hw_fields & (GEN1_RQ_HW_UV | GEN1_RQ_HW_NODE | GEN1_RQ_HW_LEAF))) {
+         nir_def *packet[4], *op, *iflags;
+         gen1_candidate_packet(b, query, lane, c, paired, nir_imm_false(b),
+                               distance, ray_flags,
+                               gen1_rq_omm_commit_cand_fields(state), packet,
+                               &op, &iflags);
+         if (state->committed_needs_hit_words) {
+            nir_store_scs_indexed_agx(b, nir_channels(b, packet[2], 0x3),
+                                      query, lane, .base = 256, .component = 3);
+         }
+         if (state->hw_fields & GEN1_RQ_HW_UV) {
+            nir_store_scs_indexed_agx(b, nir_channels(b, packet[3], 0x3),
+                                      query, lane, .base = 512, .component = 3);
+         }
+         if (state->hw_fields & GEN1_RQ_HW_LEAF) {
+            nir_store_scs_indexed_agx(b, nir_channels(b, packet[3], 0xc),
+                                      query, lane, .base = 1024, .component = 3);
+         }
+         if (state->hw_fields & GEN1_RQ_HW_NODE) {
+            nir_def *node = nir_pack_64_2x32(b, nir_channels(b, packet[0], 0x3));
+            gen1_rq_store_scs_ptr48(b, query, lane, 7680, node);
+         }
+      }
+   } else {
+      nir_def *packet[4], *op, *iflags;
+      gen1_candidate_packet(b, query, lane, c, paired, nir_imm_false(b),
+                            distance, ray_flags,
+                            gen1_rq_omm_commit_cand_fields(state), packet, &op,
+                            &iflags);
+      for (unsigned i = 0; i < 4; i++)
+         nir_store_deref(b, result[i], packet[i], 15);
+   }
+   nir_push_if(b, nir_test_mask(b, ray_flags,
+                                SpvRayFlagsTerminateOnFirstHitKHRMask));
+   nir_store_deref(b, active, nir_imm_false(b), 1);
+   nir_pop_if(b, NULL);
+}
+
+/* Evaluate Vulkan opacity micromap + instance/ray opacity & cull precedence
+ * for one queued candidate when the TLAS contains at least one OMM BLAS.
+ * Loads only the minimal fields needed so full candidate packets are not kept
+ * live across the subtriangle curve loop.
+ * Returns GEN1_OMM_REJECT (0), GEN1_OMM_COMMIT (1), or GEN1_OMM_CANDIDATE (2).
+ */
+static nir_def *
+gen1_rq_eval_omm_candidate(nir_builder *b, nir_def *query, nir_def *lane,
+                           const struct agx_gen1_ray_candidate *c,
+                           nir_def *paired, nir_def *aabb, nir_def *ray_flags)
+{
+   nir_def *node = agx_nir_gen1_candidate_instance_pointer(b, query, lane);
+   /* Full VkGeometryInstanceFlagsKHR (bits 0..5) live in record + 112 >> 24. */
+   nir_def *sbt_and_flags = nir_load_global_constant(
+      b, 1, 32, nir_iadd_imm(b, node, 112), .align_mul = 4);
+   nir_def *inst_flags = nir_ushr_imm(b, sbt_and_flags, 24);
+   nir_def *inst_force_opaque = nir_test_mask(b, inst_flags, 0x4);
+   nir_def *inst_force_no_opaque = nir_test_mask(b, inst_flags, 0x8);
+   nir_def *inst_force_2_state = nir_test_mask(b, inst_flags, 0x10);
+   nir_def *inst_disable_omm = nir_test_mask(b, inst_flags, 0x20);
+   nir_def *ray_opaque =
+      nir_test_mask(b, ray_flags, SpvRayFlagsOpaqueKHRMask);
+   nir_def *ray_no_opaque =
+      nir_test_mask(b, ray_flags, SpvRayFlagsNoOpaqueKHRMask);
+   nir_def *ray_cull_opaque =
+      nir_test_mask(b, ray_flags, SpvRayFlagsCullOpaqueKHRMask);
+   nir_def *ray_cull_no_opaque =
+      nir_test_mask(b, ray_flags, SpvRayFlagsCullNoOpaqueKHRMask);
+
+   nir_variable *action_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "omm_action");
+   nir_store_var(b, action_var, nir_imm_int(b, GEN1_OMM_REJECT), 1);
+
+   nir_push_if(b, aabb);
+   {
+      /* AABBs have no OMM; apply ray opacity overrides then CullOpaque /
+       * CullNoOpaque in software since GEN1_RQ_CONTROL_QUEUE disables HW
+       * opacity culling. */
+      nir_def *aabb_geo = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, c->compressed_address, 24), .align_mul = 4);
+      nir_def *geom_opaque = nir_test_mask(b, aabb_geo, 0x80000000);
+      nir_def *pre_ray_op = nir_bcsel(
+         b, inst_force_no_opaque, nir_imm_false(b),
+         nir_ior(b, inst_force_opaque, geom_opaque));
+      nir_def *final_op = nir_bcsel(
+         b, ray_no_opaque, nir_imm_false(b),
+         nir_ior(b, pre_ray_op, ray_opaque));
+      nir_def *culled = nir_ior(
+         b, nir_iand(b, ray_cull_opaque, final_op),
+         nir_iand(b, ray_cull_no_opaque, nir_inot(b, final_op)));
+      nir_store_var(b, action_var,
+                    nir_bcsel(b, culled, nir_imm_int(b, GEN1_OMM_REJECT),
+                              nir_imm_int(b, GEN1_OMM_CANDIDATE)),
+                    1);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_def *marker = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, c->compressed_address, -4), .align_mul = 4);
+      nir_def *geom_opaque = nir_ieq_imm(b, nir_iand_imm(b, marker, 31), 8);
+      /* Triangle state: 0=TRANSPARENT, 1=OPAQUE, 2=UNKNOWN_TRANSPARENT,
+       * 3=UNKNOWN_OPAQUE. Default without OMM: geom_opaque ? 1 : 3. */
+      nir_variable *state_var =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "omm_state");
+      nir_store_var(b, state_var,
+                    nir_bcsel(b, geom_opaque, nir_imm_int(b, 1),
+                              nir_imm_int(b, 3)),
+                    1);
+
+      nir_push_if(b, nir_inot(b, inst_disable_omm));
+      {
+         nir_def *blas = nir_load_global_constant(
+            b, 1, 64, nir_iadd_imm(b, node, 88), .align_mul = 8);
+         nir_def *omm_off = nir_load_global_constant(
+            b, 1, 64, nir_iadd_imm(b, blas, 168), .align_mul = 8);
+         nir_push_if(b, nir_ine_imm(b, omm_off, 0));
+         {
+            nir_def *table = nir_iadd(b, blas, omm_off);
+            nir_def *geo_word = nir_load_global_constant(
+               b, 1, 32,
+               nir_iadd(b, c->compressed_address,
+                        nir_u2u64(b, nir_bcsel(b, paired, nir_imm_int(b, 48),
+                                               nir_imm_int(b, 12)))),
+               .align_mul = 4);
+            nir_def *geo_idx = nir_iand_imm(b, geo_word, 0xffffff);
+            nir_def *desc_addr = nir_iadd(
+               b, nir_iadd_imm(b, table, 16),
+               nir_ishl_imm(b, nir_u2u64(b, geo_idx), 5));
+            nir_def *desc_flags = nir_load_global_constant(
+               b, 1, 32, nir_iadd_imm(b, desc_addr, 24), .align_mul = 4);
+            /* LIBAGX_BLAS_OMM_FLAG_HAS_OMM = bit 0 */
+            nir_push_if(b, nir_test_mask(b, desc_flags, 1));
+            {
+               nir_def *primoff = nir_bcsel(
+                  b, paired,
+                  nir_iadd_imm(b, nir_ishl_imm(b,
+                     nir_iand_imm(b, nir_ushr_imm(b, c->flags, 10), 1), 2), 52),
+                  nir_imm_int(b, 28));
+               nir_def *prim_word = nir_load_global_constant(
+                  b, 1, 32, nir_iadd(b, c->compressed_address, nir_u2u64(b, primoff)),
+                  .align_mul = 4);
+               nir_def *prim_idx = nir_iand_imm(b, prim_word, 0x3fffffff);
+               /* LIBAGX_BLAS_OMM_FLAG_DIRECT_INDEX = bit 1 */
+               nir_push_if(b, nir_test_mask(b, desc_flags, 2));
+               nir_def *base_tri = nir_load_global_constant(
+                  b, 1, 32, nir_iadd_imm(b, desc_addr, 16), .align_mul = 4);
+               nir_def *direct_idx = nir_iadd(b, base_tri, prim_idx);
+               nir_push_else(b, NULL);
+               nir_def *indices_off = nir_load_global_constant(
+                  b, 1, 64, nir_iadd_imm(b, desc_addr, 8), .align_mul = 8);
+               nir_def *loaded_idx = nir_load_global_constant(
+                  b, 1, 32,
+                  nir_iadd(b, nir_iadd(b, table, indices_off),
+                           nir_ishl_imm(b, nir_u2u64(b, prim_idx), 2)),
+                  .align_mul = 4);
+               nir_pop_if(b, NULL);
+               nir_def *tri_idx = nir_if_phi(b, direct_idx, loaded_idx);
+
+               nir_push_if(b, nir_ilt_imm(b, tri_idx, 0));
+               {
+                  /* Special indices: -1->0, -2->1, -3->2, -4->3 = ~tri_idx. */
+                  nir_store_var(b, state_var, nir_inot(b, tri_idx), 1);
+               }
+               nir_push_else(b, NULL);
+               {
+                  nir_def *omm_va = nir_load_global_constant(
+                     b, 1, 64, desc_addr, .align_mul = 8);
+                  nir_push_if(b, nir_ine_imm(b, omm_va, 0));
+                  {
+                     nir_def *tri = nir_load_global_constant(
+                        b, 2, 32,
+                        nir_iadd(b, nir_iadd_imm(b, omm_va, 64),
+                                 nir_ishl_imm(b, nir_u2u64(b, tri_idx), 3)),
+                        .align_mul = 8);
+                     nir_def *tri_word_off =
+                        nir_u2u64(b, nir_channel(b, tri, 0));
+                     nir_def *tri_meta = nir_channel(b, tri, 1);
+                     nir_def *subdiv = nir_iand_imm(b, tri_meta, 0xffff);
+                     nir_def *format = nir_ushr_imm(b, tri_meta, 16);
+                     nir_def *subtri = gen1_rq_omm_subtriangle_index(
+                        b, nir_channel(b, c->barycentrics, 0),
+                        nir_channel(b, c->barycentrics, 1), subdiv);
+                     nir_def *data_off = nir_load_global_constant(
+                        b, 1, 64, nir_iadd_imm(b, omm_va, 16), .align_mul = 8);
+                     nir_def *is_4state = nir_ieq_imm(b, format, 2);
+                     nir_def *bit_pos = nir_bcsel(
+                        b, is_4state, nir_ishl_imm(b, subtri, 1), subtri);
+                     nir_def *word_off =
+                        nir_u2u64(b, nir_ushr_imm(b, bit_pos, 5));
+                     nir_def *bit_in_word = nir_iand_imm(b, bit_pos, 31);
+                     nir_def *word_addr = nir_iadd(
+                        b, nir_iadd(b, omm_va, data_off),
+                        nir_ishl_imm(b, nir_iadd(b, tri_word_off, word_off), 2));
+                     nir_def *word = nir_load_global_constant(
+                        b, 1, 32, word_addr, .align_mul = 4);
+                     nir_def *mask =
+                        nir_bcsel(b, is_4state, nir_imm_int(b, 3),
+                                  nir_imm_int(b, 1));
+                     nir_def *raw_state =
+                        nir_iand(b, nir_ushr(b, word, bit_in_word), mask);
+                     nir_store_var(b, state_var, raw_state, 1);
+                  }
+                  nir_pop_if(b, NULL);
+               }
+               nir_pop_if(b, NULL);
+
+               /* ForceOpacityMicromap2State collapses 2->0 and 3->1. */
+               nir_def *force_2 = nir_ior(
+                  b,
+                  nir_test_mask(b, ray_flags,
+                                SpvRayFlagsForceOpacityMicromap2StateKHRMask),
+                  inst_force_2_state);
+               nir_def *cur = nir_load_var(b, state_var);
+               nir_store_var(b, state_var,
+                             nir_bcsel(b, force_2, nir_iand_imm(b, cur, 1), cur),
+                             1);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_def *st = nir_load_var(b, state_var);
+      /* State 0 (TRANSPARENT) is unconditionally a miss, even with ForceOpaque. */
+      nir_push_if(b, nir_ine_imm(b, st, 0));
+      {
+         nir_def *pre_ray_op = nir_bcsel(
+            b, inst_force_no_opaque, nir_imm_false(b),
+            nir_ior(b, inst_force_opaque, nir_ieq_imm(b, st, 1)));
+         nir_def *final_op = nir_bcsel(
+            b, ray_no_opaque, nir_imm_false(b),
+            nir_ior(b, pre_ray_op, ray_opaque));
+         nir_def *culled = nir_ior(
+            b, nir_iand(b, ray_cull_opaque, final_op),
+            nir_iand(b, ray_cull_no_opaque, nir_inot(b, final_op)));
+         nir_def *tri_act = nir_bcsel(
+            b, culled, nir_imm_int(b, GEN1_OMM_REJECT),
+            nir_bcsel(b, final_op, nir_imm_int(b, GEN1_OMM_COMMIT),
+                      nir_imm_int(b, GEN1_OMM_CANDIDATE)));
+         nir_store_var(b, action_var, tri_act, 1);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   return nir_load_var(b, action_var);
+}
+
 static void
 gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
                          nir_def *lane, nir_deref_instr *active,
+                         nir_deref_instr *has_omm,
                          nir_deref_instr *cursor, nir_deref_instr *flags,
                          nir_deref_instr *minimum, nir_deref_instr *result[4],
                          nir_deref_instr *committed_type,
@@ -2475,7 +2853,35 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
          nir_def *leaf_type = nir_iand_imm(b, nir_ushr_imm(b, w1, 27), 7);
          nir_def *is_box = nir_ieq_imm(b, leaf_type, 5);
          nir_if *valid_if = nir_push_if(b, nir_inot(b, is_box));
-         if (more) {
+         if (has_omm) {
+            nir_push_if(b, nir_load_deref(b, has_omm));
+            struct agx_gen1_ray_candidate c =
+               agx_nir_gen1_load_candidate(b, query, lane, index);
+            nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
+            nir_def *action = gen1_rq_eval_omm_candidate(
+               b, query, lane, &c, paired, nir_imm_false(b), ray_flags);
+            nir_push_if(b, nir_ieq_imm(b, action, GEN1_OMM_COMMIT));
+            gen1_rq_commit_omm_candidate(b, query, lane, &c, paired, distance,
+                                         ray_flags, active, result,
+                                         committed_type, committed_t, state);
+            nir_pop_if(b, NULL);
+            nir_def *emit_t = nir_ieq_imm(b, action, GEN1_OMM_CANDIDATE);
+            nir_push_else(b, NULL);
+            nir_def *emit_f = nir_imm_true(b);
+            nir_pop_if(b, NULL);
+            nir_def *emit_cand = nir_if_phi(b, emit_t, emit_f);
+            if (more) {
+               nir_store_var(b, more, emit_cand, 1);
+            } else {
+               nir_if *emit_if = nir_push_if(b, emit_cand);
+               state->fused_valid_if = emit_if;
+               state->fused_cand_index = index;
+               b->cursor = nir_cf_reinsert(body1_cf, b->cursor);
+               if (has_body2)
+                  b->cursor = nir_cf_reinsert(body2_cf, b->cursor);
+               nir_pop_if(b, emit_if);
+            }
+         } else if (more) {
             nir_store_var(b, more, nir_imm_true(b), 1);
          } else {
             state->fused_valid_if = valid_if;
@@ -2487,7 +2893,7 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
          nir_pop_if(b, valid_if);
       } else {
          struct agx_gen1_ray_candidate c = { .distance = distance };
-         if (state->cand_fields & GEN1_RQ_CAND_UV) {
+         if (has_omm || (state->cand_fields & GEN1_RQ_CAND_UV)) {
             nir_def *quad = nir_load_scs_indexed_agx(b, 4, 32, offset, query,
                .base = 1920, .component = 0);
             c.compressed_address = nir_iand_imm(b,
@@ -2508,18 +2914,58 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
          /* Hardware queues boxes all the same: reject them by the actual type. */
          nir_if *valid_if = nir_push_if(b, nir_inot(b, is_box));
          nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
-         nir_def *packet[4], *opaque, *instance_flags;
-         gen1_candidate_packet(b, query, lane, &c, paired, nir_imm_false(b),
-                               distance, ray_flags, state->cand_fields, packet,
-                               &opaque, &instance_flags);
-         for (unsigned i = 0; i < 4; i++)
-            nir_store_deref(b, candidate[i], packet[i], 15);
-         if (more) {
-            nir_store_var(b, more, nir_imm_true(b), 1);
+         if (has_omm) {
+            nir_push_if(b, nir_load_deref(b, has_omm));
+            nir_def *action = gen1_rq_eval_omm_candidate(
+               b, query, lane, &c, paired, nir_imm_false(b), ray_flags);
+            nir_push_if(b, nir_ieq_imm(b, action, GEN1_OMM_COMMIT));
+            gen1_rq_commit_omm_candidate(b, query, lane, &c, paired, distance,
+                                         ray_flags, active, result,
+                                         committed_type, committed_t, state);
+            nir_push_else(b, NULL);
+            nir_push_if(b, nir_ieq_imm(b, action, GEN1_OMM_CANDIDATE));
+            nir_def *omm_packet[4], *op1, *if1;
+            gen1_candidate_packet(b, query, lane, &c, paired, nir_imm_false(b),
+                                  distance, ray_flags, state->cand_fields,
+                                  omm_packet, &op1, &if1);
+            for (unsigned i = 0; i < 4; i++)
+               nir_store_deref(b, candidate[i], omm_packet[i], 15);
+            nir_pop_if(b, NULL);
+            nir_pop_if(b, NULL);
+            nir_def *emit_t = nir_ieq_imm(b, action, GEN1_OMM_CANDIDATE);
+            nir_push_else(b, NULL);
+            nir_def *packet[4], *op2, *if2;
+            gen1_candidate_packet(b, query, lane, &c, paired, nir_imm_false(b),
+                                  distance, ray_flags, state->cand_fields,
+                                  packet, &op2, &if2);
+            for (unsigned i = 0; i < 4; i++)
+               nir_store_deref(b, candidate[i], packet[i], 15);
+            nir_def *emit_f = nir_imm_true(b);
+            nir_pop_if(b, NULL);
+            nir_def *emit_cand = nir_if_phi(b, emit_t, emit_f);
+            if (more) {
+               nir_store_var(b, more, emit_cand, 1);
+            } else {
+               nir_if *emit_if = nir_push_if(b, emit_cand);
+               b->cursor = nir_cf_reinsert(body1_cf, b->cursor);
+               if (has_body2)
+                  b->cursor = nir_cf_reinsert(body2_cf, b->cursor);
+               nir_pop_if(b, emit_if);
+            }
          } else {
-            b->cursor = nir_cf_reinsert(body1_cf, b->cursor);
-            if (has_body2)
-               b->cursor = nir_cf_reinsert(body2_cf, b->cursor);
+            nir_def *packet[4], *opaque, *instance_flags;
+            gen1_candidate_packet(b, query, lane, &c, paired, nir_imm_false(b),
+                                  distance, ray_flags, state->cand_fields,
+                                  packet, &opaque, &instance_flags);
+            for (unsigned i = 0; i < 4; i++)
+               nir_store_deref(b, candidate[i], packet[i], 15);
+            if (more) {
+               nir_store_var(b, more, nir_imm_true(b), 1);
+            } else {
+               b->cursor = nir_cf_reinsert(body1_cf, b->cursor);
+               if (has_body2)
+                  b->cursor = nir_cf_reinsert(body2_cf, b->cursor);
+            }
          }
          nir_pop_if(b, valid_if);
       }
@@ -2529,8 +2975,11 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
       nir_def *leaf_type = nir_iand_imm(b, nir_ushr_imm(b, c.flags, 11), 7);
       nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
       nir_def *is_box = nir_ieq_imm(b, leaf_type, 5);
+      nir_def *skip_aabb = state->ignores_aabbs
+         ? nir_imm_true(b)
+         : nir_test_mask(b, ray_flags, SpvRayFlagsSkipAABBsKHRMask);
       nir_def *skip = nir_ior(b, dual_op_cull, nir_bcsel(b, is_box,
-         nir_test_mask(b, ray_flags, SpvRayFlagsSkipAABBsKHRMask),
+         skip_aabb,
          nir_test_mask(b, ray_flags, SpvRayFlagsSkipTrianglesKHRMask)));
       nir_def *aabb = is_box;
       nir_def *distance =
@@ -2540,26 +2989,74 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
       nir_def *interval = nir_iand(b, nir_ior(b, aabb,
          nir_fge(b, distance, nir_load_deref(b, minimum))), nir_fge(b, best, distance));
       nir_if *valid_if = nir_push_if(b, nir_iand(b, interval, nir_inot(b, skip)));
-      /* Hardware handles opaque triangle commits, facing culls, single opacity
-       * culls, and SkipTriangles directly. Any surviving candidate here is
-       * guaranteed to be an unculled non-opaque triangle or procedural AABB. */
-      if (!state->cand_in_scs) {
-         nir_def *packet[4], *opaque, *instance_flags;
-         gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance, ray_flags,
-                               state->cand_fields, packet, &opaque, &instance_flags);
-         for (unsigned i = 0; i < 4; i++)
-            nir_store_deref(b, candidate[i], packet[i], 15);
-      }
-      if (more) {
-         nir_store_var(b, more, nir_imm_true(b), 1);
-      } else {
-         if (state->cand_in_scs) {
-            state->fused_valid_if = valid_if;
-            state->fused_cand_index = index;
+      if (has_omm) {
+         nir_push_if(b, nir_load_deref(b, has_omm));
+         nir_def *action = gen1_rq_eval_omm_candidate(
+            b, query, lane, &c, paired, aabb, ray_flags);
+         nir_push_if(b, nir_ieq_imm(b, action, GEN1_OMM_COMMIT));
+         gen1_rq_commit_omm_candidate(b, query, lane, &c, paired, distance,
+                                      ray_flags, active, result,
+                                      committed_type, committed_t, state);
+         nir_push_else(b, NULL);
+         if (!state->cand_in_scs) {
+            nir_push_if(b, nir_ieq_imm(b, action, GEN1_OMM_CANDIDATE));
+            nir_def *packet[4], *op1, *if1;
+            gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance,
+                                  ray_flags, state->cand_fields, packet, &op1,
+                                  &if1);
+            for (unsigned i = 0; i < 4; i++)
+               nir_store_deref(b, candidate[i], packet[i], 15);
+            nir_pop_if(b, NULL);
          }
-         b->cursor = nir_cf_reinsert(body1_cf, b->cursor);
-         if (has_body2)
-            b->cursor = nir_cf_reinsert(body2_cf, b->cursor);
+         nir_pop_if(b, NULL);
+         nir_def *emit_t = nir_ieq_imm(b, action, GEN1_OMM_CANDIDATE);
+         nir_push_else(b, NULL);
+         if (!state->cand_in_scs) {
+            nir_def *packet2[4], *op2, *if2;
+            gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance,
+                                  ray_flags, state->cand_fields, packet2,
+                                  &op2, &if2);
+            for (unsigned i = 0; i < 4; i++)
+               nir_store_deref(b, candidate[i], packet2[i], 15);
+         }
+         nir_def *emit_f = nir_imm_true(b);
+         nir_pop_if(b, NULL);
+         nir_def *emit_cand = nir_if_phi(b, emit_t, emit_f);
+         if (more) {
+            nir_store_var(b, more, emit_cand, 1);
+         } else {
+            nir_if *emit_if = nir_push_if(b, emit_cand);
+            if (state->cand_in_scs) {
+               state->fused_valid_if = emit_if;
+               state->fused_cand_index = index;
+            }
+            b->cursor = nir_cf_reinsert(body1_cf, b->cursor);
+            if (has_body2)
+               b->cursor = nir_cf_reinsert(body2_cf, b->cursor);
+            nir_pop_if(b, emit_if);
+         }
+      } else {
+         /* Hardware handles opaque triangle commits, facing culls, single opacity
+          * culls, and SkipTriangles directly. Any surviving candidate here is
+          * guaranteed to be an unculled non-opaque triangle or procedural AABB. */
+         if (!state->cand_in_scs) {
+            nir_def *packet[4], *opaque, *instance_flags;
+            gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance, ray_flags,
+                                  state->cand_fields, packet, &opaque, &instance_flags);
+            for (unsigned i = 0; i < 4; i++)
+               nir_store_deref(b, candidate[i], packet[i], 15);
+         }
+         if (more) {
+            nir_store_var(b, more, nir_imm_true(b), 1);
+         } else {
+            if (state->cand_in_scs) {
+               state->fused_valid_if = valid_if;
+               state->fused_cand_index = index;
+            }
+            b->cursor = nir_cf_reinsert(body1_cf, b->cursor);
+            if (has_body2)
+               b->cursor = nir_cf_reinsert(body2_cf, b->cursor);
+         }
       }
       nir_pop_if(b, valid_if);
    }
@@ -2576,7 +3073,7 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
       control, true, state->layout->payload_uniform,
       state->layout->status_uniform);
    nir_store_deref(b, active, completed, 1);
-   gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
+   gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, has_omm, result,
                            committed_type, committed_t, state->committed_in_scs,
                            state->hw_fields, false, false, false,
                            (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0,
@@ -2607,6 +3104,7 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
 
 static void
 gen1_candidate_next(nir_builder *b, nir_deref_instr *active,
+                    nir_deref_instr *has_omm,
                     nir_deref_instr *cursor, nir_deref_instr *flags,
                     nir_deref_instr *minimum, nir_deref_instr *result[4],
                     nir_deref_instr *committed_type,
@@ -2627,9 +3125,10 @@ gen1_candidate_next(nir_builder *b, nir_deref_instr *active,
    nir_store_deref(b, ctrl_deref,
       nir_load_scs_indexed_agx(b, 1, 32, query, lane, .base = 1792, .component = 2), 1);
    nir_push_loop(b);
-   gen1_emit_candidate_step(b, id, query, lane, active, cursor, flags, minimum,
-                            result, committed_type, committed_t, candidate,
-                            refills, ctrl_deref, more, NULL, NULL, false, state);
+   gen1_emit_candidate_step(b, id, query, lane, active, has_omm, cursor, flags,
+                            minimum, result, committed_type, committed_t,
+                            candidate, refills, ctrl_deref, more, NULL, NULL,
+                            false, state);
    nir_pop_loop(b, NULL);
 }
 
@@ -2677,7 +3176,8 @@ gen1_candidate_key_less(nir_builder *b, nir_def *x, nir_def *y)
  * hit prunes the traversal, but the keys do not depend on that. */
 static void
 gen1_rq_next_in_order(nir_builder *b, const struct gen1_rq_state *state,
-                      nir_deref_instr *active, nir_deref_instr *flags,
+                      nir_deref_instr *active, nir_deref_instr *has_omm,
+                      nir_deref_instr *flags,
                       nir_deref_instr *minimum, nir_deref_instr *result[4],
                       nir_deref_instr *candidate[4], nir_deref_instr *refills,
                       nir_deref_instr *reported, nir_variable *more)
@@ -2702,7 +3202,6 @@ gen1_rq_next_in_order(nir_builder *b, const struct gen1_rq_state *state,
    nir_def *count = nir_iand_imm(b, nir_ushr_imm(b, control, 21), 15);
    /* Every candidate of a queue is in the same instance. */
    nir_def *node = agx_nir_gen1_candidate_instance_pointer(b, query, lane);
-   nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
 
    nir_store_var(b, index_var, nir_imm_int(b, 0), 1);
    nir_push_loop(b);
@@ -2710,6 +3209,7 @@ gen1_rq_next_in_order(nir_builder *b, const struct gen1_rq_state *state,
       nir_def *index = nir_load_var(b, index_var);
       nir_break_if(b, nir_uge(b, index, count));
       nir_store_var(b, index_var, nir_iadd_imm(b, index, 1), 1);
+      nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
 
       /* The same tests as in gen1_emit_candidate_step(). */
       struct agx_gen1_ray_candidate c =
@@ -2734,29 +3234,81 @@ gen1_rq_next_in_order(nir_builder *b, const struct gen1_rq_state *state,
       nir_def *in_order = nir_iand(b,
          gen1_candidate_key_less(b, last, key),
          gen1_candidate_key_less(b, key, nir_load_var(b, next)));
-      nir_push_if(b, nir_iand(b, nir_iand(b, interval, nir_inot(b, skip)),
-                              in_order));
-      nir_def *packet[4], *opaque, *instance_flags;
-      gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance,
-                            ray_flags, state->cand_fields, packet, &opaque,
-                            &instance_flags);
-      for (unsigned i = 0; i < 4; i++)
-         nir_store_deref(b, candidate[i], packet[i], 15);
-      nir_store_var(b, next, key, 15);
-      nir_pop_if(b, NULL);
+      if (has_omm) {
+         nir_push_if(b, nir_iand(b, interval, nir_inot(b, skip)));
+         nir_push_if(b, nir_load_deref(b, has_omm));
+         {
+            nir_def *action = gen1_rq_eval_omm_candidate(
+               b, query, lane, &c, paired, aabb, ray_flags);
+            nir_push_if(b, nir_ieq_imm(b, action, GEN1_OMM_COMMIT));
+            {
+               nir_def *has_comm = nir_ine_imm(
+                  b, nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result[2]), 0), 30), 0);
+               nir_def *closer = nir_bcsel(
+                  b, has_comm, nir_flt(b, distance, best), nir_fge(b, best, distance));
+               nir_push_if(b, closer);
+               gen1_rq_commit_omm_candidate(b, query, lane, &c, paired,
+                                            distance, ray_flags, active, result,
+                                            NULL, NULL, state);
+               nir_pop_if(b, NULL);
+            }
+            nir_push_else(b, NULL);
+            {
+               nir_push_if(b, nir_iand(b, nir_ieq_imm(b, action, GEN1_OMM_CANDIDATE),
+                                       in_order));
+               nir_def *packet[4], *op1, *if1;
+               gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance,
+                                     ray_flags, state->cand_fields, packet,
+                                     &op1, &if1);
+               for (unsigned i = 0; i < 4; i++)
+                  nir_store_deref(b, candidate[i], packet[i], 15);
+               nir_store_var(b, next, key, 15);
+               nir_pop_if(b, NULL);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_push_else(b, NULL);
+         {
+            nir_push_if(b, in_order);
+            nir_def *packet[4], *opaque, *instance_flags;
+            gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance,
+                                  ray_flags, state->cand_fields, packet,
+                                  &opaque, &instance_flags);
+            for (unsigned i = 0; i < 4; i++)
+               nir_store_deref(b, candidate[i], packet[i], 15);
+            nir_store_var(b, next, key, 15);
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+         nir_pop_if(b, NULL);
+         nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
+      } else {
+         nir_push_if(b, nir_iand(b, nir_iand(b, interval, nir_inot(b, skip)),
+                                 in_order));
+         nir_def *packet[4], *opaque, *instance_flags;
+         gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance,
+                               ray_flags, state->cand_fields, packet, &opaque,
+                               &instance_flags);
+         for (unsigned i = 0; i < 4; i++)
+            nir_store_deref(b, candidate[i], packet[i], 15);
+         nir_store_var(b, next, key, 15);
+         nir_pop_if(b, NULL);
+      }
    }
    nir_pop_loop(b, NULL);
 
+   nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
    nir_def *refill = nir_iadd_imm(b, nir_load_deref(b, refills), 1);
    nir_store_deref(b, refills, refill, 1);
    nir_break_if(b, nir_ior(b,
       nir_ieq_imm(b, nir_iand_imm(b, control, 1), 0),
       nir_ugt_imm(b, refill, AGX_GEN1_CANDIDATE_REFILL_BOUND)));
    nir_def *completed = gen1_rq_refill_with_control(
-      b, query, lane, id, best, control, true,
+      b, query, lane, id, nir_channel(b, nir_load_deref(b, result[1]), 2),
+      control, true,
       state->layout->payload_uniform, state->layout->status_uniform);
    nir_store_deref(b, active, completed, 1);
-   gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
+   gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, has_omm, result,
                            NULL, NULL, false, state->hw_fields, false, false,
                            false,
                            (state->common_flags &
@@ -2816,7 +3368,8 @@ struct gen1_rq_demoted_phi {
 static bool
 gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
                           nir_intrinsic_instr *proceed,
-                          nir_deref_instr *active, nir_deref_instr *cursor,
+                          nir_deref_instr *active, nir_deref_instr *has_omm,
+                          nir_deref_instr *cursor,
                           nir_deref_instr *flags, nir_deref_instr *minimum,
                           nir_deref_instr *result[4],
                           nir_deref_instr *committed_type,
@@ -3090,10 +3643,10 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
    nir_def *lane = nir_iand_imm(b, id, 31);
    nir_def *query = nir_iadd_imm(
       b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 256 * 32), 0x2f8000);
-   gen1_emit_candidate_step(b, id, query, lane, active, cursor, flags, minimum,
-                            result, committed_type, committed_t, candidate,
-                            refills, ctrl_deref, NULL, &body1_cf, &body2_cf,
-                            has_body2, state);
+   gen1_emit_candidate_step(b, id, query, lane, active, has_omm, cursor, flags,
+                            minimum, result, committed_type, committed_t,
+                            candidate, refills, ctrl_deref, NULL, &body1_cf,
+                            &body2_cf, has_body2, state);
 
    state->fused_proceed = proceed;
    return true;
@@ -4201,6 +4754,36 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
    return true;
 }
 
+/* Returns true if any ray-query initializer in the shader may intersect
+ * triangles (i.e. does not statically set SpvRayFlagsSkipTrianglesKHRMask). */
+bool
+agx3b_nir_ray_query_needs_omm(const nir_shader *shader)
+{
+   if (!shader)
+      return false;
+
+   bool saw_init = false;
+   nir_foreach_function(f, shader) {
+      if (!f->impl)
+         continue;
+      nir_foreach_block(block, f->impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_initialize)
+               continue;
+            saw_init = true;
+            struct gen1_rq_flag_bits bits =
+               gen1_analyze_flags(nir_get_scalar(intr->src[2].ssa, 0));
+            if (!(bits.ones & SpvRayFlagsSkipTrianglesKHRMask))
+               return true;
+         }
+      }
+   }
+   return !saw_init;
+}
+
 struct gen1_rq_op {
    nir_intrinsic_instr *intr;
    unsigned query_idx;
@@ -4535,6 +5118,7 @@ gen1_rq_emit_launch(nir_builder *b,
                     nir_def *ray_tmax,
                     nir_deref_instr *flags,
                     nir_deref_instr *active,
+                    nir_deref_instr *has_omm,
                     nir_deref_instr *started,
                     nir_deref_instr *refills,
                     nir_deref_instr *result[4],
@@ -4578,7 +5162,18 @@ gen1_rq_emit_launch(nir_builder *b,
       nir_load_preamble(b, 1, 64, .base = gen1_rq_savebase_uniform(layout));
    nir_def *saveindex = nir_imul_imm(b, nir_ushr_imm(b, id, 5), 12);
    nir_def *cull_mode = nir_iand_imm(b, nir_ushr_imm(b, ray_flags, 4), 3);
+   nir_def *tlas_has_omm = NULL;
+   if (has_omm) {
+      tlas_has_omm = nir_ine_imm(
+         b,
+         nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, address, 164),
+                                  .align_mul = 4),
+         0);
+      nir_store_deref(b, has_omm, tlas_has_omm, 1);
+   }
    nir_def *flag16 = gen1_rq_flag16(b, ray_flags);
+   if (tlas_has_omm)
+      flag16 = nir_bcsel(b, tlas_has_omm, nir_imm_false(b), flag16);
    nir_def *words[2];
    agx_nir_gen1_ray_core_words(b, ray_origin, ray_direction, ray_tmax, lo, hi,
                                cull_mode, flag16, words);
@@ -4597,6 +5192,13 @@ gen1_rq_emit_launch(nir_builder *b,
       query_control = nir_bcsel(b,
          nir_test_mask(b, ray_flags, opacity_flags), query_control,
          nir_ior_imm(b, query_control, GEN1_RQ_CONTROL_CULL_NO_OPAQUE));
+   }
+   if (tlas_has_omm) {
+      nir_def *omm_ctrl = nir_bcsel(
+         b, nir_test_mask(b, ray_flags, SpvRayFlagsSkipTrianglesKHRMask),
+         nir_imm_int(b, GEN1_RQ_CONTROL_QUEUE | GEN1_RQ_CONTROL_SKIP_TRIANGLES),
+         nir_imm_int(b, GEN1_RQ_CONTROL_QUEUE));
+      query_control = nir_bcsel(b, tlas_has_omm, omm_ctrl, query_control);
    }
    nir_store_scs_indexed_agx(b, nir_vec2(b, query_control, ray_tmin),
       query, lane, .base = 0, .component = 3);
@@ -4629,7 +5231,7 @@ gen1_rq_emit_launch(nir_builder *b,
       const bool skip_distance =
          !(eager_hw_fields & GEN1_RQ_HW_DISTANCE) &&
          !state->needs_candidates && state->no_candidates;
-      gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
+      gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, has_omm, result,
                               committed_type, committed_t,
                               state->committed_in_scs, eager_hw_fields,
                               skip_distance, !state->restart,
@@ -4652,11 +5254,89 @@ gen1_rq_emit_launch(nir_builder *b,
             nir_pop_if(b, NULL);
          }
       } else {
-         /* No candidate is ever exposed to the shader. If hardware suspended
-          * traversal (e.g. on an ignored AABB or unconfirmed non-opaque
-          * triangle), refill until traversal completes or TerminateOnFirstHit
-          * ends the query. Ray flags that leave no candidate do not prevent
-          * this: hardware queues AABBs in spite of SkipAABBs. */
+         /* No candidate is ever exposed to the shader. When the TLAS has OMMs,
+          * drain queued candidates in software, committing OMM-opaque hits and
+          * ignoring non-opaque candidates. Otherwise let hardware finish any
+          * suspended traversal (e.g. on ignored AABBs). */
+         if (has_omm) {
+            nir_push_if(b, nir_load_deref(b, has_omm));
+            nir_push_if(b, nir_load_deref(b, active));
+            nir_variable *omm_cursor = nir_local_variable_create(
+               b->impl, glsl_uint_type(), "rq_omm_cursor");
+            nir_variable *omm_ctrl = nir_local_variable_create(
+               b->impl, glsl_uint_type(), "rq_omm_ctrl");
+            nir_store_var(b, omm_cursor, nir_imm_int(b, 0), 1);
+            nir_store_var(b, omm_ctrl,
+               nir_load_scs_indexed_agx(b, 1, 32, query, lane,
+                                        .base = 1792, .component = 2), 1);
+            nir_push_loop(b);
+            {
+               nir_def *idx = nir_load_var(b, omm_cursor);
+               nir_def *ctrl = nir_load_var(b, omm_ctrl);
+               nir_def *cnt = nir_iand_imm(b, nir_ushr_imm(b, ctrl, 21), 15);
+               nir_push_if(b, nir_ult(b, idx, cnt));
+               {
+                  nir_store_var(b, omm_cursor, nir_iadd_imm(b, idx, 1), 1);
+                  nir_def *best = gen1_rq_load_best_t(
+                     b, result, committed_t, state->committed_in_scs);
+                  struct agx_gen1_ray_candidate c =
+                     agx_nir_gen1_load_candidate(b, query, lane, idx);
+                  nir_def *leaf_type =
+                     nir_iand_imm(b, nir_ushr_imm(b, c.flags, 11), 7);
+                  nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
+                  nir_def *is_box = nir_ieq_imm(b, leaf_type, 5);
+                  nir_def *skip = nir_ior(b, is_box,
+                     nir_test_mask(b, ray_flags,
+                                   SpvRayFlagsSkipTrianglesKHRMask));
+                  nir_def *interval = nir_iand(b,
+                     nir_fge(b, c.distance, ray_tmin),
+                     nir_fge(b, best, c.distance));
+                  nir_push_if(b, nir_iand(b, interval, nir_inot(b, skip)));
+                  {
+                     nir_def *action = gen1_rq_eval_omm_candidate(
+                        b, query, lane, &c, paired, nir_imm_false(b), ray_flags);
+                     nir_push_if(b, nir_ieq_imm(b, action, GEN1_OMM_COMMIT));
+                     gen1_rq_commit_omm_candidate(b, query, lane, &c, paired,
+                                                  c.distance, ray_flags, active,
+                                                  result, committed_type,
+                                                  committed_t, state);
+                     nir_pop_if(b, NULL);
+                  }
+                  nir_pop_if(b, NULL);
+               }
+               nir_push_else(b, NULL);
+               {
+                  nir_def *refill = nir_iadd_imm(b, nir_load_deref(b, refills), 1);
+                  nir_store_deref(b, refills, refill, 1);
+                  nir_push_if(b, nir_ior(b,
+                     nir_ieq_imm(b, nir_iand_imm(b, ctrl, 1), 0),
+                     nir_ugt_imm(b, refill, AGX_GEN1_CANDIDATE_REFILL_BOUND)));
+                  nir_store_deref(b, active, nir_imm_false(b), 1);
+                  nir_push_else(b, NULL);
+                  nir_def *ok = gen1_rq_refill_with_control(
+                     b, query, lane, id,
+                     gen1_rq_load_best_t(b, result, committed_t,
+                                         state->committed_in_scs),
+                     ctrl, true, layout->payload_uniform,
+                     layout->status_uniform);
+                  nir_store_deref(b, active, ok, 1);
+                  nir_push_if(b, ok);
+                  nir_def *nctrl = nir_load_scs_indexed_agx(
+                     b, 1, 32, query, lane, .base = 1792, .component = 2);
+                  nir_store_var(b, omm_ctrl, nctrl, 1);
+                  nir_store_deref(b, active,
+                     nir_ine_imm(b, nir_iand_imm(b, nctrl, 0x01e00001u), 0), 1);
+                  nir_store_var(b, omm_cursor, nir_imm_int(b, 0), 1);
+                  nir_pop_if(b, NULL);
+                  nir_pop_if(b, NULL);
+               }
+               nir_pop_if(b, NULL);
+               nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
+            }
+            nir_pop_loop(b, NULL);
+            nir_pop_if(b, NULL);
+            nir_push_else(b, NULL);
+         }
          nir_push_if(b, nir_load_deref(b, active));
          nir_push_loop(b);
          nir_def *control = nir_load_scs_indexed_agx(b, 1, 32, query, lane,
@@ -4676,22 +5356,28 @@ gen1_rq_emit_launch(nir_builder *b,
             nir_def *distance = gen1_rq_hw_commit_distance(b,
                nir_load_preamble(b, 1, 64, .base = layout->payload_uniform),
                nir_ishl_imm(b, id, 5), ray_flags, nir_imm_false(b));
-            nir_store_deref(b, result[1],
-                            nir_vec4(b, zero, zero, distance, zero), 15);
+            if (state->committed_in_scs)
+               nir_store_deref(b, committed_t, distance, 1);
+            else
+               nir_store_deref(b, result[1],
+                               nir_vec4(b, zero, zero, distance, zero), 15);
          }
          nir_def *refill_ok = gen1_rq_refill_with_control(
             b, query, lane, id,
-            nir_channel(b, nir_load_deref(b, result[1]), 2), control, false,
-            layout->payload_uniform, layout->status_uniform);
+            gen1_rq_load_best_t(b, result, committed_t, state->committed_in_scs),
+            control, false, layout->payload_uniform, layout->status_uniform);
          nir_store_deref(b, active, refill_ok, 1);
-         gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
-                                 NULL, NULL, false, eager_hw_fields, false,
+         gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, has_omm, result,
+                                 committed_type, committed_t,
+                                 state->committed_in_scs, eager_hw_fields, false,
                                  false, true,
                                  (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0,
                                  layout->payload_uniform);
          nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
          nir_pop_loop(b, NULL);
          nir_pop_if(b, NULL);
+         if (has_omm)
+            nir_pop_if(b, NULL);
          nir_store_deref(b, active, nir_imm_false(b), 1);
       }
    } else {
@@ -5124,6 +5810,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    (void)num_queries;
 
    util_dynarray_foreach(&queries, struct gen1_rq_state, state) {
+      const bool omm = layout->candidates && layout->opacity_micromap &&
+                       !(state->common_flags & SpvRayFlagsSkipTrianglesKHRMask);
       state->needs_candidates = layout->candidates &&
          (state->uses_candidates ||
           (state->proceed_observable && !state->no_candidates));
@@ -5131,7 +5819,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->ignores_aabbs =
          (state->common_flags & SpvRayFlagsSkipAABBsKHRMask) ||
          !state->observes_aabbs;
-      state->committed_in_scs = layout->candidates && state->needs_candidates &&
+      state->committed_in_scs = layout->candidates &&
+         (state->needs_candidates || omm) &&
          state->exclusive_committed_payload_scs && state->exclusive_scs &&
          !state->overwritten && !state->committed_overwritten &&
          !state->restart;
@@ -5140,8 +5829,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       /* Without candidates only hardware commits hits, and SCS keeps the last
        * one across refills, unless another query overwrote SCS in between. */
       const bool can_defer_committed =
-         state->exclusive_committed_scs && !state->overwritten &&
-         !state->committed_overwritten &&
+         !state->committed_in_scs && !omm && state->exclusive_committed_scs &&
+         !state->overwritten && !state->committed_overwritten &&
          (!layout->candidates || (!state->needs_candidates && state->no_candidates));
       state->defer_committed_uv = can_defer_committed &&
          state->committed_uv_loads == 1;
@@ -5179,6 +5868,11 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->active =
          nir_local_variable_create(impl,
             gen1_rq_field_type(state->query->type, glsl_bool_type()), "rq_active");
+      if (omm) {
+         state->has_omm =
+            nir_local_variable_create(impl,
+               gen1_rq_field_type(state->query->type, glsl_bool_type()), "rq_has_omm");
+      }
       state->refills = nir_local_variable_create(impl,
          gen1_rq_field_type(state->query->type, glsl_uint_type()), "rq_refills");
       if (state->needs_candidates) {
@@ -5498,6 +6192,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       nir_deref_instr *mask = state->mask
          ? gen1_rq_field_deref(&b, query, state->mask) : NULL;
       nir_deref_instr *active = gen1_rq_field_deref(&b, query, state->active);
+      nir_deref_instr *has_omm = state->has_omm
+         ? gen1_rq_field_deref(&b, query, state->has_omm) : NULL;
       nir_deref_instr *result[4] = {NULL};
       nir_deref_instr *committed_type = NULL, *committed_t = NULL;
       if (state->committed_in_scs) {
@@ -5549,6 +6245,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             nir_store_deref(&b, mask, intr->src[3].ssa, 1);
          nir_def *init_active = nir_ine_imm(&b, intr->src[1].ssa, 0);
          nir_store_deref(&b, active, init_active, 1);
+         if (has_omm)
+            nir_store_deref(&b, has_omm, nir_imm_false(&b), 1);
          if (state->committed_in_scs) {
             nir_store_deref(&b, committed_type, nir_imm_intN_t(&b, 0, 16), 1);
             nir_store_deref(&b, committed_t, intr->src[7].ssa, 1);
@@ -5576,9 +6274,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                                 intr->src[1].ssa, intr->src[2].ssa,
                                 intr->src[3].ssa, intr->src[4].ssa,
                                 intr->src[5].ssa, intr->src[6].ssa,
-                                intr->src[7].ssa, flags, active, started,
-                                refills, result, committed_type, committed_t,
-                                ctrl);
+                                intr->src[7].ssa, flags, active, has_omm,
+                                started, refills, result, committed_type,
+                                committed_t, ctrl);
             nir_pop_if(&b, NULL);
             if (state->needs_candidates) {
                nir_intrinsic_instr *proceed = NULL;
@@ -5588,10 +6286,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                   if (!state->exclusive_scs ||
                       glsl_type_is_array(state->query->type) || !ctrl ||
                       !gen1_rq_fuse_proceed_loop(&b, loop, proceed, active,
-                                                 cursor, flags, tmin, result,
-                                                 committed_type, committed_t,
-                                                 candidate, refills, ctrl,
-                                                 state)) {
+                                                 has_omm, cursor, flags, tmin,
+                                                 result, committed_type,
+                                                 committed_t, candidate,
+                                                 refills, ctrl, state)) {
                      gen1_rq_guard_proceed_loop(&b, loop, active);
                   }
                }
@@ -5609,9 +6307,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                      nir_store_deref(&b, candidate[i], nir_undef(&b, 4, 32), 15);
                }
                nir_push_if(&b, nir_load_deref(&b, active));
-               gen1_candidate_next(&b, active, cursor, flags, tmin, result,
-                                   committed_type, committed_t, candidate,
-                                   refills, more, state);
+               gen1_candidate_next(&b, active, has_omm, cursor, flags, tmin,
+                                   result, committed_type, committed_t,
+                                   candidate, refills, more, state);
                nir_pop_if(&b, NULL);
                value = nir_load_var(&b, more);
             } else {
@@ -5642,19 +6340,19 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                              state->restart
                                 ? nir_channel(&b, nir_load_deref(&b, result[1]), 2)
                                 : nir_load_deref(&b, tmax),
-                             flags, active, started, refills, result,
+                             flags, active, has_omm, started, refills, result,
                              committed_type, committed_t, NULL);
          if (state->restart) {
             nir_push_if(&b, nir_load_deref(&b, active));
-            gen1_rq_next_in_order(&b, state, active, flags, tmin, result,
-                                  candidate, refills, reported, more);
+            gen1_rq_next_in_order(&b, state, active, has_omm, flags, tmin,
+                                  result, candidate, refills, reported, more);
             nir_pop_if(&b, NULL);
          } else if (state->needs_candidates) {
             nir_pop_if(&b, NULL);
             nir_push_if(&b, nir_load_deref(&b, active));
-            gen1_candidate_next(&b, active, cursor, flags, tmin, result,
-                                committed_type, committed_t, candidate, refills,
-                                more, state);
+            gen1_candidate_next(&b, active, has_omm, cursor, flags, tmin,
+                                result, committed_type, committed_t, candidate,
+                                refills, more, state);
             nir_pop_if(&b, NULL);
          }
          nir_pop_if(&b, NULL);

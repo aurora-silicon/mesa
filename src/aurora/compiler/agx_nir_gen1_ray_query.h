@@ -11,6 +11,7 @@ struct agx_gen1_ray_query_layout {
    bool graphics_stage;
    bool compute_kernel;
    bool position_fetch;
+   bool opacity_micromap;
 };
 nir_def *agx_nir_gen1_load_tri_vertex(struct nir_builder *b,
                                       nir_def *leaf_tag, unsigned column);
@@ -23,6 +24,7 @@ bool agx_nir_gen1_ray_query_for_kernel(nir_shader *shader);
 bool agx_nir_opt_gen1_candidate_type(nir_shader *shader);
 bool agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
                                              bool position_fetch);
+bool agx3b_nir_ray_query_needs_omm(const nir_shader *shader);
 /* Run it before agx_preprocess_nir(): an array of queries that the shader
  * indexes becomes arrays of temporaries, and only preprocessing removes those. */
 bool agx_nir_lower_gen1_ray_query(nir_shader *shader,

@@ -47,6 +47,16 @@ main(void)
       {LIBAGX_GEN1_AS_DESERIALIZE, "libagx_gen1_as_deserialize", 32},
       {LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES, "libagx_gen1_as_deserialize_references", 32},
       {LIBAGX_GEN1_AS_EMPTY, "libagx_gen1_as_empty", 1},
+      {LIBAGX_OMM_BUILD_SCAN_BLOCKS, "libagx_omm_build_scan_blocks", 256},
+      {LIBAGX_OMM_BUILD_SCAN_SUMS, "libagx_omm_build_scan_sums", 256},
+      {LIBAGX_OMM_BUILD_FINALIZE_TRIS, "libagx_omm_build_finalize_tris", 64},
+      {LIBAGX_OMM_BUILD_COPY_DATA, "libagx_omm_build_copy_data", 64},
+      {LIBAGX_OMM_PROPERTY, "libagx_omm_property", 1},
+      {LIBAGX_OMM_COPY, "libagx_omm_copy", 32},
+      {LIBAGX_OMM_SERIALIZE, "libagx_omm_serialize", 32},
+      {LIBAGX_OMM_DESERIALIZE, "libagx_omm_deserialize", 32},
+      {LIBAGX_OMM_BUILD_BLAS_TABLE, "libagx_omm_build_blas_table", 64},
+      {LIBAGX_OMM_SCAN_TLAS, "libagx_omm_scan_tlas", 32},
    };
 
    for (unsigned i = 0; i < sizeof(kernels) / sizeof(kernels[0]); ++i) {

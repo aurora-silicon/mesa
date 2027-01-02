@@ -211,7 +211,7 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
    }
    uvec2 blas_words = unpackUint2x32(blas);
    uvec2 relative = unpackUint2x32(transform - record_offset);
-   store128(record, uvec4(26u, root_flags, sbt >> 24, inst_mask));
+   store128(record, uvec4(26u, root_flags, (sbt >> 24) & 0xfu, inst_mask));
    store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
    store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));

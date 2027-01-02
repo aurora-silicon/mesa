@@ -674,6 +674,12 @@ hk_get_device_features(
       /* VK_EXT_ray_tracing_invocation_reorder */
       .rayTracingInvocationReorder =
          supported_extensions->EXT_ray_tracing_invocation_reorder,
+
+      /* VK_EXT_opacity_micromap / VK_KHR_opacity_micromap */
+      .micromapEXT = supported_extensions->EXT_opacity_micromap,
+      .micromapCaptureReplay = supported_extensions->EXT_opacity_micromap,
+      .micromapHostCommands = false,
+      .micromap = supported_extensions->KHR_opacity_micromap,
       .bufferDeviceAddressMultiDevice = false,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
@@ -1497,6 +1503,12 @@ hk_get_device_properties(const struct agx_device *dev,
 
       .rayTracingInvocationReorderReorderingHint =
          VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_EXT,
+
+      /* VK_EXT_opacity_micromap / VK_KHR_opacity_micromap */
+      .maxOpacity2StateSubdivisionLevel = 12,
+      .maxOpacity4StateSubdivisionLevel = 12,
+      .maxOpacityLossy4StateSubdivisionLevel = 12,
+      .maxMicromapTriangles = (1u << 29) - 1,
 
       .maxPerStageDescriptorSamplers = HK_MAX_DESCRIPTORS,
       .maxPerStageDescriptorUniformBuffers = HK_MAX_DESCRIPTORS,
@@ -2754,6 +2766,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.EXT_ray_tracing_invocation_reorder = true;
       supported_extensions.KHR_ray_tracing_maintenance1 = true;
       supported_extensions.KHR_ray_tracing_position_fetch = true;
+      supported_extensions.EXT_opacity_micromap = true;
+      supported_extensions.KHR_opacity_micromap = true;
    }
 
    /* M5-format structures (G17G/S/C/D and G18G) have a software query

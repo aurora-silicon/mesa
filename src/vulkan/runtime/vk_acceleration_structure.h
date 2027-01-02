@@ -74,6 +74,8 @@ struct vk_acceleration_structure {
    uint64_t offset;
    uint64_t size;
 
+   VkAccelerationStructureTypeKHR type;
+
    /* Optional driver index into a native acceleration-structure table. */
    uint32_t driver_resource_id;
 };

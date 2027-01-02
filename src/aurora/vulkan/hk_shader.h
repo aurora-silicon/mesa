@@ -1345,6 +1345,12 @@ struct hk_api_shader {
     * has the same. */
    struct hk_border_source *viewport_source;
 
+   /* Non-NULL for a Gen1 compute ray-query shader compiled without OMM
+    * lowering while no OMM or OMM-bearing BLAS existed on the device yet:
+    * holds post-descriptor / pre-ray-query NIR to compile the OMM twin from
+    * once dev->omm_active becomes non-zero (hk_omm_twin()). */
+   struct hk_border_source *omm_source;
+
    /* Non-NULL for a compute shader matched as a separable 1D byte-image
     * stencil: holds the dispatch validation plan and compiled tiled variant. */
    struct hk_byte_stencil_variant *byte_stencil;
@@ -2895,6 +2901,9 @@ hk_can_remap_viewport(const struct hk_api_shader *last)
  * every viewport and topology. NULL if there is no memory for it. */
 struct hk_api_shader *hk_viewport_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
+
+struct hk_api_shader *hk_omm_twin(struct hk_device *dev,
+                                  struct hk_api_shader *obj);
 
 struct blob;
 struct blob_reader;

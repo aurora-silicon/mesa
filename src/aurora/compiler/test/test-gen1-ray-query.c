@@ -4512,6 +4512,207 @@ gen1_rq_refill_ctrl_retires_before_break(void)
    printf("Gen1_RQ_REFILL_CTRL_RETIRES_BEFORE_BREAK_PASS\n");
 }
 
+static bool
+nir_has_local_var_named(const nir_shader *shader, const char *name)
+{
+   const nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_foreach_function_temp_variable(var, impl) {
+      if (var->name && strcmp(var->name, name) == 0)
+         return true;
+   }
+   return false;
+}
+
+static void
+gen1_rq_omm_precedence_and_fastpaths(void)
+{
+   const struct agx_gen1_ray_query_layout omm_layout = {
+      .payload_uniform = 12,
+      .bvh_uniform = 16,
+      .status_uniform = 24,
+      .candidates = true,
+      .launch_header = 0x210000,
+      .context_uniform = 20,
+      .as_table_uniform = 32,
+      .savebase_uniform = 8,
+      .request_uniform = 4,
+      .intersect_context_uniform = 123,
+      .compute_kernel = true,
+      .opacity_micromap = true,
+   };
+
+   /* 1. Verify Opaque|CullNoOpaque and NoOpaque|CullOpaque precedence on both
+    * triangles and AABBs: Opaque/NoOpaque must override opacity BEFORE
+    * CullOpaque/CullNoOpaque runs, so Opaque|CullNoOpaque keeps candidates
+    * while Opaque|CullOpaque rejects them. */
+   const uint32_t flag_cases[] = {
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask,
+      SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsCullOpaqueKHRMask,
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsCullOpaqueKHRMask,
+      SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask,
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(flag_cases); ++ci) {
+      const uint32_t flags = flag_cases[ci];
+      const bool expect_all_culled = (ci >= 2);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 OMM flag precedence");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+      nir_variable *qvar =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "rq");
+      qvar->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, qvar)->def;
+      nir_def *as = nir_load_global(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, flags),
+                        nir_imm_int(&b, 0xff), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0.0f), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *ctype = nir_rq_load(
+         &b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_type,
+         .committed = false);
+      nir_push_if(&b, nir_ieq_imm(&b, ctype, 1));
+      nir_rq_generate_intersection(&b, rq, nir_imm_float(&b, 1.0f));
+      nir_push_else(&b, NULL);
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *hit = nir_rq_load(
+         &b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_type,
+         .committed = true);
+      nir_store_global(&b, hit, nir_imm_int64(&b, 0x10003000000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx3b_nir_ray_query_needs_omm(b.shader));
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &omm_layout));
+      nir_validate_shader(b.shader, "after OMM flag precedence lowering");
+
+      /* Both committed_in_scs and cand_in_scs must remain active under OMM! */
+      CHECK(!nir_has_local_var_named(b.shader, "rq_packet"));
+      CHECK(!nir_has_local_var_named(b.shader, "rq_candidate"));
+
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+         NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         NIR_PASS(progress, b.shader, nir_opt_algebraic);
+         NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+         NIR_PASS(progress, b.shader, nir_opt_dce);
+      } while (progress);
+
+      /* In the Opaque|CullNoOpaque and NoOpaque|CullOpaque cases, the AABB
+       * branch (rq_generate_intersection -> committed_type = 2) must survive;
+       * in Opaque|CullOpaque and NoOpaque|CullNoOpaque, OMM candidates are
+       * unconditionally rejected so committed_type=2 is dead on the OMM path. */
+      bool found_gen_t = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_load_const)
+               continue;
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (lc->def.bit_size == 16 && lc->def.num_components == 1 &&
+                lc->value[0].u16 == 2)
+               found_gen_t = true;
+         }
+      }
+      if (!expect_all_culled)
+         CHECK(found_gen_t);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Verify SkipTrianglesKHR skips OMM completely (agx3b_nir_ray_query_needs_omm
+    * returns false), and opaque-only ray queries keep !needs_candidates +
+    * committed_in_scs without allocating rq_packet or rq_candidate. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 OMM SkipTriangles");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+      nir_variable *qvar =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "rq");
+      qvar->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, qvar)->def;
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipTrianglesKHRMask),
+                        nir_imm_int(&b, 0xff), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0.0f), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      CHECK(!agx3b_nir_ray_query_needs_omm(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 OMM opaque-only fastpath");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+      nir_variable *qvar =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "rq");
+      qvar->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, qvar)->def;
+      nir_def *as = nir_load_global(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_rq_initialize(&b, rq, as,
+                        nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
+                                           SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 0xff), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0.0f), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      nir_def *hit_t = nir_rq_load(
+         &b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, hit_t, nir_imm_int64(&b, 0x10003000000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &omm_layout));
+      nir_validate_shader(b.shader, "after OMM opaque-only lowering");
+      CHECK(!nir_has_local_var_named(b.shader, "rq_packet"));
+      CHECK(!nir_has_local_var_named(b.shader, "rq_candidate"));
+      CHECK(!nir_has_local_var_named(b.shader, "rq_cursor"));
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   printf("Gen1_RQ_OMM_PRECEDENCE_AND_FASTPATHS_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -4554,6 +4755,7 @@ int main(void) {
  unpeel_dxc_rotated_proceed_loop();
  multi_as_warp_init_hoist();
  gen1_rq_refill_ctrl_retires_before_break();
+ gen1_rq_omm_precedence_and_fastpaths();
  glsl_type_singleton_decref();
  return 0;
 }
