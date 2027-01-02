@@ -345,7 +345,13 @@ hk_queue_record_host_seq(struct hk_device *dev, struct hk_queue *queue,
 {
    if ((!dev->vk.host_seq_passed && !dev->vk.host_seq_status) ||
        !signal_count || !queue_point || !queue->host_seq_src ||
-       p_atomic_read(&queue->sib.used) ||
+       /* After sibling use, the host-copy drain cannot use the primary
+        * page or the slot's opportunistic cache ahead of a kernel query.
+        * Keep kernel waits while a host copy can still touch its output.
+        */
+       (dev->host_qcopy_kernel_signals && p_atomic_read(&queue->sib.used) &&
+        p_atomic_read(&dev->host_qcopy_op_inflight) > 0) ||
+       p_atomic_read(&queue->drm.non_kick_timeline_point) >= queue_point ||
        !agx_aurora_v2_has_progress_timeline(&dev->dev))
       return;
 
@@ -419,7 +425,7 @@ hk_queue_query_syncobj_done(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t signalled = p_atomic_read(&queue->drm.signalled_value);
    const uint32_t qid = p_atomic_read(&queue->drm.id);
    uint64_t done = 0;
-   if (qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
+   if (qid != UINT32_MAX &&
        p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled &&
        agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done)) {
       done = MAX2(done, signalled);
@@ -3366,7 +3372,8 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
    struct drm_asahi_sync *chunk_signal = (void *)(uintptr_t)out_syncs;
    if (chunk_timelines) {
       const bool aurora_progress_anchor =
-         agx_aurora_v2_has_progress_timeline(&dev->dev) && !queue->sib.used;
+         agx_aurora_v2_has_progress_timeline(&dev->dev) &&
+         hk_queue_siblings_retired(queue);
       assert(submit->out_sync_count == 1 &&
              (chunk_signal->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ ||
               (aurora_progress_anchor &&
@@ -5602,7 +5609,7 @@ hk_queue_peek_done(struct hk_device *dev, const struct hk_queue *queue,
                    uint64_t signalled, uint64_t *done_out)
 {
    const uint32_t qid = p_atomic_read(&queue->drm.id);
-   return qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
+   return qid != UINT32_MAX &&
           p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled &&
           agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, done_out);
 }
@@ -11744,9 +11751,9 @@ check_ts_aliases:
     * SSTT flush fence instead of creating a cumulative join fence against
     * unrelated in-flight renders/computes on this kernel queue; the queue's
     * own timeline still chains at timeline_value for vkQueueWaitIdle(). */
-   const bool aurora_progress_anchor =
+   bool aurora_progress_anchor =
       !flush_sstt && agx_aurora_v2_has_progress_timeline(&dev->dev) &&
-      !queue->sib.used;
+      hk_queue_siblings_retired(queue);
    syncs[wait_count + kernel_signal_count] = (struct drm_asahi_sync){
       .sync_type = (kernel_cumulative || aurora_progress_anchor)
          ? DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE
@@ -12112,6 +12119,17 @@ check_ts_aliases:
          } else {
             queue->sib.async_submit[sib_target] = sib_async;
          }
+      }
+   }
+   /* Sibling kernel queues never feed the primary progress page. Drop a
+    * progress-only cumulative anchor so a 0-signal sibling KICK does not arm
+    * an unread sibling progress timeline; keep CUMULATIVE when kernel signals
+    * need the prior timeline chain joined into their scope. */
+   if (sib_target && aurora_progress_anchor) {
+      aurora_progress_anchor = false;
+      if (!kernel_cumulative) {
+         syncs[wait_count + kernel_signal_count].sync_type =
+            DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ;
       }
    }
    const bool host_writes =
@@ -13548,11 +13566,18 @@ check_ts_aliases:
                                   queue->drm.timeline_value);
       }
    }
-   /* A reaper on another thread may see the new point as soon as
-    * pending_end publishes it. The primary progress page cannot report
-    * completion of work submitted on a sibling. */
-   if (result == VK_SUCCESS && sib_target)
-      hk_queue_set_sib_used(queue, true);
+   /* Publish the gap before pending_end exposes the point to a reaper.
+    * Include primary work submitted without a progress anchor while a
+    * sibling was busy. A later empty submit can signal from that point.
+    */
+   if (result == VK_SUCCESS) {
+      if ((sib_target || !aurora_progress_anchor) &&
+          agx_aurora_v2_has_progress_timeline(&dev->dev))
+         p_atomic_set(&queue->drm.non_kick_timeline_point,
+                      queue->drm.timeline_value);
+      if (sib_target)
+         hk_queue_set_sib_used(queue, true);
+   }
    if (result == VK_SUCCESS && retire)
       hk_cmd_pending_allow_retire(pending, target_async);
    hk_cmd_pending_end(dev, pending, queue, result);
@@ -13561,11 +13586,6 @@ check_ts_aliases:
          queue->drm.last_sstt_flush_cdm_ord = kq_base[HK_SYNC_CDM] + 1;
          queue->drm.last_sstt_flush_point = queue->drm.timeline_value;
          queue->drm.sparse_signal_point = 0;
-         if (!aurora_progress_anchor &&
-             agx_aurora_v2_has_progress_timeline(&dev->dev)) {
-            p_atomic_set(&queue->drm.non_kick_timeline_point,
-                         queue->drm.timeline_value);
-         }
       }
       if (nr_vdm)
          queue->drm.last_sq_point[HK_SYNC_VDM] = queue->drm.timeline_value;

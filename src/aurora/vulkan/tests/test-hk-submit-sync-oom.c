@@ -255,6 +255,7 @@ __wrap_drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
    return 0;
 }
 
+static unsigned syncobj_query_calls;
 static uint64_t mock_syncobj_query_point;
 static uint32_t mock_syncobj_query_alt_handle;
 static uint64_t mock_syncobj_query_alt_point;
@@ -264,6 +265,7 @@ __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
                        uint32_t handle_count)
 {
    (void)fd;
+   syncobj_query_calls++;
    for (uint32_t i = 0; i < handle_count; i++) {
       if (mock_syncobj_query_alt_handle &&
           handles[i] == mock_syncobj_query_alt_handle)
@@ -504,6 +506,7 @@ fixture_init_opts(struct test_fixture *f, enum agx_chip chip, uint64_t features,
    mock_timeline_wait_hook = NULL;
    mock_timeline_wait_ctx = NULL;
    recorded_transfer_count = 0;
+   syncobj_query_calls = 0;
    mock_syncobj_query_point = 0;
    mock_syncobj_query_alt_handle = 0;
    mock_syncobj_query_alt_point = 0;
@@ -1722,6 +1725,12 @@ test_h1_sibling_queue_interaction(void)
                    DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
    fixture_enable_gpu_waits(&f);
    CHECK(f.queue->sib.count == 3);
+   /* No mock progress slots. The shared syncobj supplies observations. */
+   struct agx_aurora_v2_state v2 = {0};
+   v2.info.feat_compat = DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE;
+   v2.info.default_submit_ring_bytes = 65536;
+   simple_mtx_init(&v2.queues_lock, mtx_plain);
+   f.dev.dev.aurora_v2 = &v2;
    /* Keep enough work in flight so hk_sibling_deep() allows sibling routing. */
    f.queue->drm.signalled_value = 5;
    mock_syncobj_query_point = 5;
@@ -1805,7 +1814,10 @@ test_h1_sibling_queue_interaction(void)
    const struct recorded_submit *r_sib = &recorded[recorded_count - 1];
    CHECK(r_sib->queue_id != 7);
    CHECK(f.queue->sib.used);
+   CHECK(r_sib->syncs[r_sib->in_sync_count].sync_type ==
+         DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ);
    const uint64_t sib_pt = f.queue->sib.last_point;
+   CHECK(f.queue->drm.non_kick_timeline_point == sib_pt);
    const struct drm_asahi_cmd_header *h_sib = only_compute_command(r_sib);
    const struct drm_asahi_cmd_compute_with_prior *c_sib =
       (const void *)(h_sib + 1);
@@ -1824,12 +1836,323 @@ test_h1_sibling_queue_interaction(void)
    const struct drm_asahi_cmd_header *hr = only_render_command(r_remapped);
    const struct drm_asahi_cmd_render_with_prior *cr = (const void *)(hr + 1);
    CHECK(cr->prior_vdm > 0 && cr->prior_vdm <= vdm_frag_ord);
+   CHECK(r_remapped->syncs[r_remapped->in_sync_count].sync_type ==
+         DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ);
+   const uint64_t gap = f.queue->drm.timeline_value;
+   CHECK(f.queue->drm.non_kick_timeline_point == gap);
+
+   hk_queue_note_signalled(f.queue, gap);
+   mock_syncobj_query_point = gap;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_render) == VK_SUCCESS);
+   const struct recorded_submit *after = &recorded[recorded_count - 1];
+   CHECK(after->queue_id == 7 && f.queue->sib.used);
+   CHECK(after->syncs[after->in_sync_count].sync_type ==
+         DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE);
+   CHECK(f.queue->drm.non_kick_timeline_point == gap);
+
+   /* Second (post-drain) 0-signal sibling burst: aurora_progress_anchor was
+    * eligible before sib_target selection, but must downgrade to non-cumulative
+    * on the sibling queue so unread sibling progress timelines stay unarmed. */
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_render) == VK_SUCCESS);
+   f.queue->sib.next = 1;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_big) == VK_SUCCESS);
+   const struct recorded_submit *r_sib2 = &recorded[recorded_count - 1];
+   CHECK(r_sib2->queue_id != 7);
+   CHECK(r_sib2->syncs[r_sib2->in_sync_count].sync_type ==
+         DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ);
+   const uint64_t sib_pt2 = f.queue->sib.last_point;
+   CHECK(sib_pt2 == f.queue->drm.timeline_value && sib_pt2 > gap);
+   CHECK(f.queue->drm.non_kick_timeline_point == sib_pt2);
+
+   /* A post-drain sibling submit with API signals (kernel_cumulative == true)
+    * must retain CUMULATIVE so the kernel joins prior work into output scope. */
+   hk_queue_note_signalled(f.queue, sib_pt2);
+   mock_syncobj_query_point = sib_pt2;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_render) == VK_SUCCESS);
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_render) == VK_SUCCESS);
+   sig1.signal_value = 3;
+   struct vk_queue_submit sub_big_sig = {
+      .command_buffer_count = 1,
+      .command_buffers = &cmd_big,
+      .signal_count = 1,
+      .signals = &sig1,
+   };
+   f.queue->sib.next = 1;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_big_sig) == VK_SUCCESS);
+   const struct recorded_submit *r_sib_sig = &recorded[recorded_count - 1];
+   CHECK(r_sib_sig->queue_id != 7);
+   CHECK(r_sib_sig->out_sync_count == 2);
+   CHECK(r_sib_sig->syncs[r_sib_sig->in_sync_count + 1].handle ==
+         f.queue->drm.syncobj);
+   CHECK(r_sib_sig->syncs[r_sib_sig->in_sync_count + 1].sync_type ==
+         DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE);
+   CHECK(f.queue->drm.non_kick_timeline_point == f.queue->sib.last_point);
+   f.dev.dev.aurora_v2 = NULL;
+   simple_mtx_destroy(&v2.queues_lock);
 
    vk_object_base_finish(&big_cdm.vk.base);
    vk_object_base_finish(&vdm2.vk.base);
    vk_object_base_finish(&vdm1.vk.base);
    fixture_finish(&f);
    printf("H1 sibling queue interaction: PASS\n");
+}
+
+/* Verify post-sibling-drain host_seq recording + status + host_qcopy flush:
+ * - While host_qcopy_op_inflight > 0 and sib.used is set, hk_queue_record_host_seq()
+ *   keeps kernel waits instead of recording host_seq.
+ * - Once host_qcopy_op_inflight == 0 after sibling drain, primary anchored
+ *   submits resume host_seq recording; hk_queue_host_seq_status() observes
+ *   PENDING -> PASSED via the primary progress page without opportunistically
+ *   bumping slot->signalled_value (sticky slot->sib_used).
+ * - hk_device_flush_ready_host_qcopies() respects non_kick_timeline_point
+ *   (falling back to drmSyncobjQuery while a gap is open, and reading the
+ *   primary progress page with zero queries once the gap drains).
+ */
+static void
+test_sibling_post_drain_host_seq_and_qcopy(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
+   fixture_enable_gpu_waits(&f);
+
+   struct agx_aurora_v2_state v2 = {0};
+   struct drm_aurora_queue_progress prog = {0};
+   v2.info.feat_compat = DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE;
+   v2.info.default_submit_ring_bytes = 65536;
+   v2.queues[0].active = true;
+   v2.queues[0].queue_id = 7;
+   v2.queues[0].progress = &prog;
+   simple_mtx_init(&v2.queues_lock, mtx_plain);
+   f.dev.dev.aurora_v2 = &v2;
+
+   int32_t vm_ok = 0;
+   f.dev.vm_status_mirror.word = &vm_ok;
+   f.dev.host_qcopy_kernel_signals = true;
+   simple_mtx_init(&f.dev.vk.host_seq_mtx, mtx_plain);
+   f.dev.vk.host_seq_passed = hk_queue_host_seq_passed;
+   f.dev.vk.host_seq_status = hk_queue_host_seq_status;
+   hk_queue_set_drm_id(f.queue, 7);
+   CHECK(f.queue->host_seq_src != NULL && f.queue->host_seq_slot != NULL);
+
+   f.queue->sib.submitted[0][HK_SYNC_VDM] = f.queue->sync.submitted[HK_SYNC_VDM];
+   f.queue->sib.submitted[0][HK_SYNC_CDM] = f.queue->sync.submitted[HK_SYNC_CDM];
+   hk_queue_set_sib_used(f.queue, true);
+   f.queue->sib.last_point = 10;
+   f.queue->drm.non_kick_timeline_point = 10;
+   hk_queue_note_signalled(f.queue, 10);
+   mock_syncobj_query_point = 10;
+   CHECK(hk_queue_siblings_retired(f.queue));
+   CHECK(__atomic_load_n(&f.queue->host_seq_slot->sib_used, __ATOMIC_ACQUIRE));
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer vdm;
+   struct hk_cs cs;
+   init_vdm_cmd(&f.dev, &pool, &vdm, &cs, false);
+   struct vk_command_buffer *cmd = &vdm.vk;
+
+   struct vk_drm_syncobj tl_blocked, tl_resumed, tl_unanchored;
+   init_wrapped_syncobj(&f, &tl_blocked, 520, true);
+   init_wrapped_syncobj(&f, &tl_resumed, 521, true);
+   init_wrapped_syncobj(&f, &tl_unanchored, 522, true);
+
+   /* 1. Post-drain with host_qcopy_op_inflight > 0: host_seq stays suppressed. */
+   p_atomic_set(&f.dev.host_qcopy_op_inflight, 1);
+   struct vk_sync_signal sig_blocked = {
+      .sync = &tl_blocked.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 1,
+   };
+   struct vk_queue_submit sub_blocked = {
+      .command_buffer_count = 1,
+      .command_buffers = &cmd,
+      .signal_count = 1,
+      .signals = &sig_blocked,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_blocked) == VK_SUCCESS);
+   CHECK(f.queue->drm.timeline_value == 11);
+   CHECK(recorded[recorded_count - 1]
+            .syncs[recorded[recorded_count - 1].in_sync_count + 1]
+            .sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE);
+   CHECK(tl_blocked.host_seq_src == NULL);
+
+   /* 2. Post-drain with host_qcopy_op_inflight == 0: host_seq resumes. */
+   p_atomic_set(&f.dev.host_qcopy_op_inflight, 0);
+   struct vk_sync_signal sig_resumed = {
+      .sync = &tl_resumed.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 2,
+   };
+   struct vk_queue_submit sub_resumed = {
+      .command_buffer_count = 1,
+      .command_buffers = &cmd,
+      .signal_count = 1,
+      .signals = &sig_resumed,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_resumed) == VK_SUCCESS);
+   CHECK(f.queue->drm.timeline_value == 12);
+   CHECK(tl_resumed.host_seq_src == f.queue->host_seq_src);
+   CHECK(tl_resumed.host_seq == 12 && tl_resumed.host_seq_value == 2);
+
+   __atomic_store_n(&prog.completed_timeline, 11, __ATOMIC_RELEASE);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, tl_resumed.host_seq_src,
+                                  tl_resumed.host_seq) == VK_HOST_SEQ_PENDING);
+   __atomic_store_n(&prog.completed_timeline, 12, __ATOMIC_RELEASE);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, tl_resumed.host_seq_src,
+                                  tl_resumed.host_seq) == VK_HOST_SEQ_PASSED);
+   /* Sticky slot->sib_used prevents opportunistic slot->signalled_value bump. */
+   CHECK(__atomic_load_n(&f.queue->host_seq_slot->signalled_value,
+                         __ATOMIC_ACQUIRE) == 10);
+
+   /* 3. hk_device_flush_ready_host_qcopies() respects open vs drained gap. */
+   struct hk_host_qcopy_worker *w = &f.queue->host_qcopy;
+   CHECK(mtx_init(&w->lock, mtx_plain) == thrd_success);
+   list_inithead(&w->jobs);
+   w->lock_init = true;
+   p_atomic_set(&w->op_inflight, 1);
+   p_atomic_set(&f.dev.host_qcopy_op_inflight, 1);
+
+   /* Open gap (non_kick 13 > signalled 10): must fall back to drmSyncobjQuery
+    * and ignore prog == 14. */
+   f.queue->drm.non_kick_timeline_point = 13;
+   __atomic_store_n(&prog.completed_timeline, 14, __ATOMIC_RELEASE);
+   mock_syncobj_query_point = 10;
+   syncobj_query_calls = 0;
+   hk_device_flush_ready_host_qcopies(&f.dev);
+   CHECK(syncobj_query_calls == 1);
+   CHECK(p_atomic_read(&f.queue->drm.signalled_value) == 10);
+
+   /* Drained gap (non_kick 10 <= signalled 10): reads primary progress page
+    * directly with zero drmSyncobjQuery calls. */
+   f.queue->drm.non_kick_timeline_point = 10;
+   __atomic_store_n(&prog.completed_timeline, 12, __ATOMIC_RELEASE);
+   syncobj_query_calls = 0;
+   hk_device_flush_ready_host_qcopies(&f.dev);
+   CHECK(syncobj_query_calls == 0);
+   CHECK(p_atomic_read(&f.queue->drm.signalled_value) == 12);
+
+   p_atomic_set(&w->op_inflight, 0);
+   p_atomic_set(&f.dev.host_qcopy_op_inflight, 0);
+   w->lock_init = false;
+   mtx_destroy(&w->lock);
+
+   /* 4. Unretired sibling blocks host_seq even when host_qcopy_op_inflight == 0. */
+   f.queue->sib.last_point = 15;
+   struct vk_sync_signal sig_unanchored = {
+      .sync = &tl_unanchored.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 3,
+   };
+   struct vk_queue_submit sub_unanchored = {
+      .command_buffer_count = 1,
+      .command_buffers = &cmd,
+      .signal_count = 1,
+      .signals = &sig_unanchored,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub_unanchored) == VK_SUCCESS);
+   CHECK(f.queue->drm.timeline_value == 13);
+   CHECK(tl_unanchored.host_seq_src == NULL);
+   CHECK(f.queue->drm.non_kick_timeline_point == 13);
+
+   f.dev.dev.aurora_v2 = NULL;
+   simple_mtx_destroy(&f.dev.vk.host_seq_mtx);
+   simple_mtx_destroy(&v2.queues_lock);
+   vk_object_base_finish(&vdm.vk.base);
+   fixture_finish(&f);
+   printf("sibling post-drain host_seq + host_qcopy: PASS\n");
+}
+
+/* Verify multi-chunk queue_submit_looped() (chunk_timelines == true) before
+ * and after sibling drain: unanchored chunks use TIMELINE_SYNCOBJ and raise
+ * non_kick_timeline_point; once siblings drain, chunks resume CUMULATIVE
+ * anchors and pass the chunk_timelines invariant while sib.used stays sticky.
+ */
+static void
+test_sibling_post_drain_chunk_timelines(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
+   CHECK(f.queue->sib.count == 3);
+   f.dev.submit_batch_size = 1;
+
+   struct agx_aurora_v2_state v2 = {0};
+   v2.info.feat_compat = DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE;
+   v2.info.default_submit_ring_bytes = 65536;
+   simple_mtx_init(&v2.queues_lock, mtx_plain);
+   f.dev.dev.aurora_v2 = &v2;
+
+   f.queue->sib.submitted[0][HK_SYNC_VDM] = f.queue->sync.submitted[HK_SYNC_VDM];
+   f.queue->sib.submitted[0][HK_SYNC_CDM] = f.queue->sync.submitted[HK_SYNC_CDM];
+   hk_queue_set_sib_used(f.queue, true);
+   f.queue->sib.last_point = 10;
+   f.queue->drm.non_kick_timeline_point = 10;
+   f.queue->drm.signalled_value = 9;
+   mock_syncobj_query_point = 9;
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer vdm[3];
+   struct hk_cs cs[3];
+   struct vk_command_buffer *cmds[3];
+   for (unsigned i = 0; i < 3; i++) {
+      init_vdm_cmd(&f.dev, &pool, &vdm[i], &cs[i], false);
+      cmds[i] = &vdm[i].vk;
+   }
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 3,
+      .command_buffers = cmds,
+   };
+
+   /* Before sibling drain: 3 chunks emit non-cumulative TIMELINE_SYNCOBJ and
+    * advance non_kick_timeline_point to the final chunk point (13). */
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == 3);
+   for (unsigned c = 0; c < 3; c++) {
+      const struct recorded_submit *r = &recorded[c];
+      CHECK(r->queue_id == 7);
+      CHECK(r->out_sync_count >= 1);
+      const struct drm_asahi_sync *qsig = &r->syncs[r->in_sync_count];
+      CHECK(qsig->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ);
+      CHECK(qsig->handle == f.queue->drm.syncobj);
+      CHECK(qsig->timeline_value == 11 + c);
+   }
+   CHECK(f.queue->drm.timeline_value == 13);
+   CHECK(f.queue->drm.non_kick_timeline_point == 13);
+
+   /* After sibling + gap drain: 3 chunks resume TIMELINE_SYNCOBJ_CUMULATIVE
+    * through queue_submit_looped() while sib.used remains sticky. */
+   hk_queue_note_signalled(f.queue, 13);
+   mock_syncobj_query_point = 13;
+   recorded_count = 0;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == 3);
+   for (unsigned c = 0; c < 3; c++) {
+      const struct recorded_submit *r = &recorded[c];
+      CHECK(r->queue_id == 7);
+      CHECK(r->out_sync_count >= 1);
+      const struct drm_asahi_sync *qsig = &r->syncs[r->in_sync_count];
+      CHECK(qsig->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE);
+      CHECK(qsig->handle == f.queue->drm.syncobj);
+      CHECK(qsig->timeline_value == 14 + c);
+   }
+   CHECK(f.queue->sib.used);
+   CHECK(f.queue->drm.timeline_value == 16);
+   CHECK(f.queue->drm.non_kick_timeline_point == 13);
+
+   f.dev.dev.aurora_v2 = NULL;
+   simple_mtx_destroy(&v2.queues_lock);
+   for (unsigned i = 0; i < 3; i++)
+      vk_object_base_finish(&vdm[i].vk.base);
+   fixture_finish(&f);
+   printf("sibling post-drain chunk_timelines: PASS\n");
 }
 
 struct h2_wait_ctx {
@@ -2305,6 +2628,8 @@ main(void)
    run_h1_cross_submission_case(false);
    run_h1_cross_submission_case(true);
    test_h1_sibling_queue_interaction();
+   test_sibling_post_drain_host_seq_and_qcopy();
+   test_sibling_post_drain_chunk_timelines();
    test_h2_sparse_multibatch_fence_ordering();
 
    /* 1. Legacy split: chunk 0 (in only -> save/restore out[0]),

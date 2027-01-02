@@ -257,8 +257,8 @@ struct hk_queue {
        * fence cannot overtake an earlier batch's semaphore signal. */
       uint64_t sparse_signal_point;
 
-      /* Highest queue->drm.syncobj timeline point installed outside a primary
-       * queue KICK (e.g. queue_submit_empty transfer or sibling kernel queue);
+      /* Highest queue->drm.syncobj point not tracked by the primary progress
+       * page (empty transfer, sibling, or primary without a progress anchor);
        * while signalled_value < non_kick_timeline_point, timeline queries fall
        * back to drmSyncobjQuery instead of the queue progress page. */
       uint64_t non_kick_timeline_point;
@@ -669,6 +669,17 @@ hk_queue_set_sib_used(struct hk_queue *queue, bool used)
    p_atomic_set(&queue->sib.used, used);
    if (queue->host_seq_slot != NULL)
       __atomic_store_n(&queue->host_seq_slot->sib_used, used, __ATOMIC_RELEASE);
+}
+
+/* Submission thread only. A sibling permanently changes the primary's
+ * ordinals, but stops blocking new progress anchors once the shared timeline
+ * has been observed past its last submission. Never poll just to opt in.
+ */
+static inline bool
+hk_queue_siblings_retired(const struct hk_queue *queue)
+{
+   return !queue->sib.used ||
+          p_atomic_read(&queue->drm.signalled_value) >= queue->sib.last_point;
 }
 
 static inline void

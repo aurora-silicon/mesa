@@ -774,6 +774,46 @@ test_queue_teardown_lifetime_safety(void)
 }
 
 static void
+test_sibling_progress_gap(void)
+{
+   struct fixture f;
+   fixture_init(&f, 0);
+   struct hk_queue *q = &f.q_a;
+   CHECK(hk_queue_siblings_retired(q));
+
+   hk_queue_set_sib_used(q, true);
+   q->sib.last_point = 3;
+   q->drm.non_kick_timeline_point = 3;
+   f.prog_a.completed_timeline = 5;
+   CHECK(!hk_queue_siblings_retired(q));
+   CHECK(!hk_queue_timeline_point_retired(&f.dev, q, 3));
+
+   /* A primary without a progress anchor extends the gap beyond the
+    * sibling. New anchors are allowed, but page reads still fall back.
+    */
+   q->drm.non_kick_timeline_point = 4;
+   hk_queue_note_signalled(q, 3);
+   CHECK(hk_queue_siblings_retired(q));
+   CHECK(!hk_queue_timeline_point_retired(&f.dev, q, 5));
+   hk_queue_note_signalled(q, 4);
+   /* host_seq_status reads the primary progress page post-drain while leaving
+    * slot->signalled_value untouched because slot->sib_used stays sticky. */
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, q->host_seq_src, 5) ==
+         VK_HOST_SEQ_PASSED);
+   CHECK(__atomic_load_n(&q->host_seq_slot->signalled_value,
+                         __ATOMIC_ACQUIRE) == 4);
+   CHECK(hk_queue_timeline_point_retired(&f.dev, q, 5));
+   CHECK(q->sib.used && q->drm.signalled_value == 5);
+
+   q->sib.last_point = 6;
+   q->drm.non_kick_timeline_point = 6;
+   CHECK(!hk_queue_siblings_retired(q));
+   CHECK(!hk_queue_timeline_point_retired(&f.dev, q, 6));
+   CHECK(!drm_query_calls);
+   fixture_fini(&f);
+}
+
+static void
 test_drm_id_replacement_drm_gen_and_monotonic_cas(void)
 {
    struct fixture f;
@@ -928,6 +968,7 @@ main(void)
    test_binary_fence_poll_spin_reset_and_fault();
    test_binary_multi_fence_and_wait_elision();
    test_queue_teardown_lifetime_safety();
+   test_sibling_progress_gap();
    test_drm_id_replacement_drm_gen_and_monotonic_cas();
    test_concurrent_queue_replace_and_status_stress();
    return EXIT_SUCCESS;

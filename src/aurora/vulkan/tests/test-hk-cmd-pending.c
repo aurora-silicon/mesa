@@ -521,6 +521,128 @@ test_vm_status_mirror_fast_reap(void)
    }
 }
 
+/* After siblings drain (signalled_value >= non_kick_timeline_point),
+ * hk_cmd_pending_reap_queue() resumes reading the primary progress page even
+ * while sib.used remains sticky, and falls back to drmSyncobjQuery (which
+ * fails on fd == -1) whenever a sibling or unanchored gap is open. */
+static void
+test_sibling_progress_reap(void)
+{
+   struct hk_device dev;
+   struct hk_queue queue;
+   init_test_device(&dev, AGX_CHIP_G17S);
+   memset(&queue, 0, sizeof(queue));
+   list_inithead(&queue.cmd_pending);
+
+   int32_t vm_ok = 0;
+   dev.vm_status_mirror.word = &vm_ok;
+   struct drm_aurora_vm_status_page status = {.deferred_ok = 1};
+   struct drm_aurora_queue_progress prog = {.completed_timeline = 6};
+   struct agx_aurora_v2_state aurora = {0};
+   aurora.info.feat_compat = DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE;
+   aurora.vm_status = &status;
+   aurora.queues[0].active = true;
+   aurora.queues[0].queue_id = 11;
+   aurora.queues[0].progress = &prog;
+   dev.dev.aurora_v2 = &aurora;
+
+   queue.drm.id = 11;
+   queue.drm.syncobj = 1;
+   hk_queue_set_sib_used(&queue, true);
+   queue.sib.last_point = 3;
+   queue.drm.non_kick_timeline_point = 4;
+
+   dev.cmd_syncobjs[0] = 0x3333;
+   dev.cmd_syncobjs[1] = 0x4444;
+   dev.cmd_syncobj_count = 2;
+
+   struct agx_bo extra_gap = { .refcnt = 2 };
+   struct agx_bo extra_after = { .refcnt = 2 };
+   struct agx_bo *extras_gap[1] = { &extra_gap };
+   struct agx_bo *extras_after[1] = { &extra_after };
+   struct hk_cmd_pending *p_gap = NULL, *p_after = NULL;
+
+   assert(hk_cmd_pending_begin(&dev, 1, extras_gap, 1, &queue, NULL, NULL,
+                               false, &p_gap) == VK_SUCCESS);
+   (void)hk_cmd_pending_signal(p_gap);
+   queue.drm.timeline_value = 4;
+   hk_cmd_pending_end(&dev, p_gap, &queue, VK_SUCCESS);
+
+   assert(hk_cmd_pending_begin(&dev, 1, extras_after, 1, &queue, NULL, NULL,
+                               false, &p_after) == VK_SUCCESS);
+   (void)hk_cmd_pending_signal(p_after);
+   queue.drm.timeline_value = 6;
+   hk_cmd_pending_end(&dev, p_after, &queue, VK_SUCCESS);
+
+   /* Gap still open (signalled 3 < non_kick_timeline_point 4): progress page
+    * must not be consulted, and fd == -1 makes drmSyncobjQuery fail. */
+   hk_queue_note_signalled(&queue, 3);
+   hk_cmd_pending_reap(&dev);
+   assert(p_atomic_read(&dev.cmd_pending_active) == 1);
+   assert(list_length(&queue.cmd_pending) == 2);
+   assert(p_atomic_read(&queue.drm.signalled_value) == 3);
+   assert(p_atomic_read(&extra_gap.refcnt) == 3);
+   assert(p_atomic_read(&extra_after.refcnt) == 3);
+
+   /* Once the gap retires (signalled 4 >= 4), progress-page reaping resumes
+    * while sib.used stays true and retires both entries with zero ioctls. */
+   hk_queue_note_signalled(&queue, 4);
+   hk_cmd_pending_reap(&dev);
+   assert(list_is_empty(&queue.cmd_pending));
+   assert(p_atomic_read(&dev.cmd_pending_active) == 0);
+   assert(p_atomic_read(&queue.sib.used));
+   assert(p_atomic_read(&queue.drm.signalled_value) == 6);
+   assert(p_atomic_read(&extra_gap.refcnt) == 2);
+   assert(p_atomic_read(&extra_after.refcnt) == 2);
+   assert(dev.cmd_syncobj_count == 2);
+
+   /* A second sibling burst re-opens the gap at point 8, blocking progress
+    * reads until signalled reaches 8, then cached reaping resumes on point 10. */
+   queue.sib.last_point = 8;
+   queue.drm.non_kick_timeline_point = 8;
+   prog.completed_timeline = 10;
+
+   struct hk_cmd_pending *p_sib2 = NULL, *p_after2 = NULL;
+   assert(hk_cmd_pending_begin(&dev, 1, extras_gap, 1, &queue, NULL, NULL,
+                               false, &p_sib2) == VK_SUCCESS);
+   (void)hk_cmd_pending_signal(p_sib2);
+   queue.drm.timeline_value = 8;
+   hk_cmd_pending_end(&dev, p_sib2, &queue, VK_SUCCESS);
+
+   assert(hk_cmd_pending_begin(&dev, 1, extras_after, 1, &queue, NULL, NULL,
+                               false, &p_after2) == VK_SUCCESS);
+   (void)hk_cmd_pending_signal(p_after2);
+   queue.drm.timeline_value = 10;
+   hk_cmd_pending_end(&dev, p_after2, &queue, VK_SUCCESS);
+
+   hk_cmd_pending_reap(&dev);
+   assert(p_atomic_read(&dev.cmd_pending_active) == 1);
+   assert(list_length(&queue.cmd_pending) == 2);
+   assert(p_atomic_read(&queue.drm.signalled_value) == 6);
+
+   hk_queue_note_signalled(&queue, 8);
+   bool cached_valid = false;
+   uint64_t cached_done = 0;
+   hk_cmd_pending_reap_cached(&dev, &queue, &cached_valid, &cached_done);
+   assert(!cached_valid);
+   assert(p_atomic_read(&dev.cmd_pending_active) == 1);
+   assert(p_atomic_read(&extra_gap.refcnt) == 2);
+   assert(p_atomic_read(&extra_after.refcnt) == 3);
+
+   hk_cmd_pending_reap_cached(&dev, &queue, &cached_valid, &cached_done);
+   assert(cached_valid && cached_done == 10);
+   assert(list_is_empty(&queue.cmd_pending));
+   assert(p_atomic_read(&dev.cmd_pending_active) == 0);
+   assert(p_atomic_read(&queue.drm.signalled_value) == 10);
+   assert(p_atomic_read(&extra_after.refcnt) == 2);
+   assert(dev.cmd_syncobj_count == 2);
+
+   dev.cmd_syncobj_count = 0;
+   hk_cmd_pending_finish(&dev);
+   simple_mtx_destroy(&dev.cmd_pending_lock);
+   simple_mtx_destroy(&dev.dev.bo_map_lock);
+}
+
 /* Large pool allocations come back to their pool on reset and are handed
  * out again to a request of 1x-2x their size with the same flags. */
 static void
@@ -607,6 +729,7 @@ main(void)
    test_lost_post_loss_recording_recycled(false);
    test_lost_post_loss_recording_recycled(true);
    test_vm_status_mirror_fast_reap();
+   test_sibling_progress_reap();
    test_large_bo_recycle();
    puts("hk_cmd_pending: ok");
    return 0;

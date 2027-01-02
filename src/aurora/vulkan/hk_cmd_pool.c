@@ -1766,7 +1766,7 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
       uint64_t queried = 0;
       const uint32_t qid = p_atomic_read(&queue->drm.id);
       const bool use_progress =
-         qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
+         qid != UINT32_MAX &&
          p_atomic_read(&queue->drm.non_kick_timeline_point) <= reached;
       if ((use_progress &&
            agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &queried)) ||
