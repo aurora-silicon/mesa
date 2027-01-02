@@ -250,5 +250,49 @@ main(void)
       hk_render_pass_template_build(&r_b, &sig_b);
       assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
    }
+
+   /* Per-RT direct resolve mask predicate and per-CB cache hit propagation. */
+   {
+      struct hk_rendering_state r = {0};
+      assert(!hk_render_color_resolved(&r, 0));
+      assert(!hk_render_color_resolved(&r, 1));
+
+      /* Legacy pass-wide bool with zero mask resolves all slots. */
+      r.g17p_direct_color_resolve = true;
+      assert(hk_render_color_resolved(&r, 0));
+      assert(hk_render_color_resolved(&r, 1));
+
+      /* Per-RT mask restricts resolution to exact resolved attachment bits. */
+      r.g17p_direct_color_resolve_mask = BITFIELD_BIT(0);
+      assert(hk_render_color_resolved(&r, 0));
+      assert(!hk_render_color_resolved(&r, 1));
+
+      /* AGX2 per-RT mask continues to work independently. */
+      r.g17p_direct_color_resolve = false;
+      r.g17p_direct_color_resolve_mask = 0;
+      r.agx2_resolve_mask = BITFIELD_BIT(1);
+      assert(!hk_render_color_resolved(&r, 0));
+      assert(hk_render_color_resolved(&r, 1));
+
+      /* Per-CB cache hit restores exact direct_color_resolve_mask. */
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      dev.dev.chip = AGX_CHIP_G17G;
+      cmd.state.gfx.render = (struct hk_rendering_state){0};
+      cmd.state.gfx.render.cr.layers = 1;
+      cmd.state.gfx.render.cr.whole_attachments = true;
+      struct hk_g17p_bg_eot_cache_entry *e =
+         hk_g17p_bg_eot_cache_get(&cmd, &info, false);
+      assert(e != NULL);
+      e->direct_color_resolve_variants = BITFIELD_BIT(2);
+      e->direct_color_resolve_mask = BITFIELD_BIT(1);
+      cmd.state.gfx.render.g17p_direct_color_resolve = false;
+      cmd.state.gfx.render.g17p_direct_color_resolve_mask = 0;
+      assert(hk_g17p_bg_eot_cache_get(&cmd, &info, false) == e);
+      assert(cmd.state.gfx.render.g17p_direct_color_resolve);
+      assert(cmd.state.gfx.render.g17p_direct_color_resolve_mask ==
+             BITFIELD_BIT(1));
+   }
    return 0;
 }

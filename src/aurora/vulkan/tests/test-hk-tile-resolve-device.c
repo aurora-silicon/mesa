@@ -28,8 +28,8 @@
  * have to wait for it: nothing else does if nothing is drawn after it resumes.
  *
  * The driver can continue the stream of the pass before. If only that one
- * stores a colour, the end of the merged pass has to store it, and AGX3 can't
- * resolve another colour in the tile then.
+ * stores a colour, the end of the merged pass has to store it, and native AGX3
+ * (up to G17P) can't resolve another colour in the tile then; HAL300 can.
  *
  * A vkCmdResolveImage after the pass can become a resolve in the tile as well.
  * Then the pass has to process empty tiles even if its depth store is dropped
@@ -39,6 +39,7 @@
  * its colours resolve. The pass has to store the samples for that, but only of
  * what is resolved, and only if memory doesn't have them already.
  */
+#include "c11/threads.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -280,9 +281,10 @@ static const struct test {
     0, ZS, MOST},
    {"both, wide, larger", WIDE, 2, ANY, DROP, true, LARGER_ZS_RESOLVE, PLAIN, 1,
     0, ZS, MOST},
-   /* AGX3 can't resolve one colour in the tile and store another. The other one
-    * is never written, so up to G17P the end of the pass drops it from the
-    * programs. That must not change who resolves the first one. */
+   /* Native AGX3 (up to G17P) can't resolve one colour in the tile and store
+    * another; HAL300 resolves per-RT in the MRT EOT. The other one is never
+    * written, so up to G17P the end of the pass drops it from the programs.
+    * That must not change who resolves the first one. */
    {"narrow, one kept", NARROW, 2, ANY, DROP, true, WHOLE, .keep = 2},
    {"narrow, first kept", NARROW, 2, ANY, DROP, true, WHOLE, .keep = 1},
    {"narrow, one kept, drawn", NARROW, 2, LOAD, DROP, true, WHOLE, .keep = 2,
@@ -499,7 +501,7 @@ check_pass(VkCommandPool pool, const struct test *t,
       in_tile || (clears && (!clear_draw || !agx_chip_agx3_path(chip)));
    const bool may = t->resolve && whole && t->format != UINT &&
                     (!t->view_mask || t->view_mask == BITFIELD_MASK(layers)) &&
-                    !info.flags && !(t->keep && agx_chip_agx3_path(chip));
+                    !info.flags && !(t->keep && agx_chip_native_agx3(chip));
    /* One render for each image and view. AGX2 resolves depth and stencil of
     * one image separately, and it replaces a pass that only clears with an
     * image clear. */
@@ -958,7 +960,7 @@ check_two_passes(VkCommandPool pool, VkSampleCountFlagBits samples, bool both)
    cmd->state.gfx.render.color_written |= 1;
    const unsigned resolves = end_rendering(cb, &waiting);
 
-   const bool may = !agx_chip_agx3_path(chip) || !(merged || both);
+   const bool may = !agx_chip_native_agx3(chip) || !(merged || both);
    const bool ok = resolves == !in_tile && (!in_tile || (may && empty));
    printf("%s %ux two passes, the second with %s: %s, resolves %s, %u streams "
           "after it%s\n",
@@ -2617,6 +2619,408 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
    return folded_passes == ARRAY_SIZE(pass2_stores);
 }
 
+static void
+check_hal300_mrt_direct_resolve(VkCommandPool pool)
+{
+   const VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_4_BIT;
+
+   /* 1. Mixed MRT: RT0 AVERAGE+DROP direct-resolves while RT1 STORE stays MSAA. */
+   {
+      struct target ms[2] = {
+         create_target(NARROW, samples, SIZE, 1, 0),
+         create_target(NARROW, samples, SIZE, 1, 0),
+      };
+      struct target res0 = create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0);
+      VkRenderingAttachmentInfo att[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[0].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = res0.view,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = CLEAR,
+            .storeOp = DROP,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[1].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_NONE,
+            .loadOp = LOAD,
+            .storeOp = STORE,
+         },
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = att,
+      };
+      VkCommandBuffer cb = begin_commands(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      const struct hk_rendering_state *r = &cmd->state.gfx.render;
+      CHECK(r->g17p_direct_color_resolve);
+      CHECK(r->g17p_direct_color_resolve_mask == BITFIELD_BIT(0));
+      CHECK(hk_render_color_resolved(r, 0));
+      CHECK(!hk_render_color_resolved(r, 1));
+      CHECK(cmd->current_cs.gfx && cmd->current_cs.gfx->cr.process_empty_tiles);
+      CHECK(r->cr.eot.partial.usc != r->cr.eot.main.usc);
+      cmd->current_cs.gfx->stats.cmds = 1;
+      cmd->state.gfx.render.color_written = 0x3;
+      unsigned waiting;
+      CHECK(end_rendering(cb, &waiting) == 0);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      destroy_target(&ms[0]);
+      destroy_target(&ms[1]);
+      destroy_target(&res0);
+   }
+
+   /* 2. Simultaneous STORE+AVERAGE on 2-RT MRT (narrow + wide F16). */
+   {
+      struct target ms[2] = {
+         create_target(NARROW, samples, SIZE, 1, 0),
+         create_target(WIDE, samples, SIZE, 1, 0),
+      };
+      struct target res[2] = {
+         create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0),
+         create_target(WIDE, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0),
+      };
+      VkRenderingAttachmentInfo att[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[0].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = res[0].view,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = CLEAR,
+            .storeOp = STORE,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[1].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = res[1].view,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = CLEAR,
+            .storeOp = STORE,
+         },
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = att,
+      };
+      VkCommandBuffer cb = begin_commands(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      const struct hk_rendering_state *r = &cmd->state.gfx.render;
+      CHECK(r->g17p_direct_color_resolve);
+      CHECK(r->g17p_direct_color_resolve_mask == 0x3);
+      CHECK(hk_render_color_resolved(r, 0));
+      CHECK(hk_render_color_resolved(r, 1));
+      CHECK(r->cr.eot.partial.usc != r->cr.eot.main.usc);
+      cmd->current_cs.gfx->stats.cmds = 1;
+      cmd->state.gfx.render.color_written = 0x3;
+      unsigned waiting;
+      CHECK(end_rendering(cb, &waiting) == 0);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      for (unsigned i = 0; i < 2; ++i) {
+         destroy_target(&ms[i]);
+         destroy_target(&res[i]);
+      }
+   }
+
+   /* 3. Partial meta fallback + per-CB cache preservation: RT0 AVERAGE
+    * direct-resolves while RT1 (UINT SAMPLE_ZERO, R32F AVERAGE, or MIN) falls
+    * back to MSAA store + 1 meta-resolve stream on both miss and cache hit. */
+   const struct {
+      VkFormat rt1_fmt;
+      VkResolveModeFlagBits rt1_mode;
+   } partial_cases[] = {
+      {UINT, ZERO},
+      {VK_FORMAT_R32_SFLOAT, VK_RESOLVE_MODE_AVERAGE_BIT},
+      {NARROW, LEAST},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(partial_cases); ++c) {
+      struct target ms[2] = {
+         create_target(NARROW, samples, SIZE, 1, 0),
+         create_target(partial_cases[c].rt1_fmt, samples, SIZE, 1, 0),
+      };
+      struct target res[2] = {
+         create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0),
+         create_target(partial_cases[c].rt1_fmt, VK_SAMPLE_COUNT_1_BIT, SIZE,
+                       1, 0),
+      };
+      VkRenderingAttachmentInfo att[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[0].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = res[0].view,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = ANY,
+            .storeOp = DROP,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[1].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = partial_cases[c].rt1_mode,
+            .resolveImageView = res[1].view,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = ANY,
+            .storeOp = DROP,
+         },
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = att,
+      };
+      VkCommandBuffer cb = begin_commands(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         PROC(CmdBeginRendering)(cb, &info);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk));
+         const struct hk_rendering_state *r = &cmd->state.gfx.render;
+         CHECK(r->g17p_direct_color_resolve);
+         CHECK(r->g17p_direct_color_resolve_mask == BITFIELD_BIT(0));
+         CHECK(hk_render_color_resolved(r, 0));
+         CHECK(!hk_render_color_resolved(r, 1));
+         cmd->current_cs.gfx->stats.cmds = 1;
+         cmd->state.gfx.render.color_written = 0x3;
+         unsigned waiting;
+         CHECK(end_rendering(cb, &waiting) == 1);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      for (unsigned i = 0; i < 2; ++i) {
+         destroy_target(&ms[i]);
+         destroy_target(&res[i]);
+      }
+   }
+
+   /* 4. 8-output EOT budget cap: 5x 2x MSAA RTs all STORE+AVERAGE emit 5 MSAA
+    * stores + 3 direct resolves (RT0..RT2) in EOT and meta-resolve RT3..RT4. */
+   {
+      struct target ms[5], res[5];
+      VkRenderingAttachmentInfo att[5];
+      for (unsigned i = 0; i < 5; ++i) {
+         ms[i] = create_target(NARROW, VK_SAMPLE_COUNT_2_BIT, SIZE, 1, 0);
+         res[i] = create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0);
+         att[i] = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[i].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = res[i].view,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = CLEAR,
+            .storeOp = STORE,
+         };
+      }
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 5,
+         .pColorAttachments = att,
+      };
+      VkCommandBuffer cb = begin_commands(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      const struct hk_rendering_state *r = &cmd->state.gfx.render;
+      CHECK(r->g17p_direct_color_resolve);
+      CHECK(r->g17p_direct_color_resolve_mask == 0x7);
+      CHECK(hk_render_color_resolved(r, 0) && hk_render_color_resolved(r, 1) &&
+            hk_render_color_resolved(r, 2));
+      CHECK(!hk_render_color_resolved(r, 3) && !hk_render_color_resolved(r, 4));
+      cmd->current_cs.gfx->stats.cmds = 1;
+      cmd->state.gfx.render.color_written = 0x1f;
+      unsigned waiting;
+      CHECK(end_rendering(cb, &waiting) == 2);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      for (unsigned i = 0; i < 5; ++i) {
+         destroy_target(&ms[i]);
+         destroy_target(&res[i]);
+      }
+   }
+
+   /* 5. Negative controls: partial renderArea and SUSPENDING/RESUMING must
+    * never direct-resolve on mixed MRT. */
+   {
+      struct target ms[2] = {
+         create_target(NARROW, samples, SIZE, 1, 0),
+         create_target(NARROW, samples, SIZE, 1, 0),
+      };
+      struct target res0 = create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0);
+      VkRenderingAttachmentInfo att[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[0].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = res0.view,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = ANY,
+            .storeOp = DROP,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ms[1].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = VK_RESOLVE_MODE_NONE,
+            .loadOp = LOAD,
+            .storeOp = STORE,
+         },
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{16, 16}, {SIZE / 2, SIZE / 2}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = att,
+      };
+      VkCommandBuffer cb = begin_commands(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(!cmd->state.gfx.render.g17p_direct_color_resolve);
+      CHECK(cmd->state.gfx.render.g17p_direct_color_resolve_mask == 0);
+      unsigned waiting;
+      CHECK(end_rendering(cb, &waiting) == 1);
+
+      info.renderArea = (VkRect2D){{0, 0}, {SIZE, SIZE}};
+      info.flags = VK_RENDERING_SUSPENDING_BIT;
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(!cmd->state.gfx.render.g17p_direct_color_resolve);
+      CHECK(cmd->state.gfx.render.g17p_direct_color_resolve_mask == 0);
+      CHECK(end_rendering(cb, &waiting) == 0);
+
+      info.flags = VK_RENDERING_RESUMING_BIT;
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(!cmd->state.gfx.render.g17p_direct_color_resolve);
+      CHECK(cmd->state.gfx.render.g17p_direct_color_resolve_mask == 0);
+      CHECK(end_rendering(cb, &waiting) == 1);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      destroy_target(&ms[0]);
+      destroy_target(&ms[1]);
+      destroy_target(&res0);
+   }
+}
+
+struct g17p_dev_cache_race_ctx {
+   VkImageView ms_view;
+   VkImageView res_view;
+   unsigned rounds;
+   unsigned ready;
+};
+
+static int
+g17p_dev_cache_resolve_race_worker(void *arg)
+{
+   struct g17p_dev_cache_race_ctx *ctx = arg;
+   VkCommandPool pool;
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   };
+   CHECK(PROC(CreateCommandPool)(device, &pool_info, NULL, &pool) ==
+         VK_SUCCESS);
+   VkCommandBuffer cb;
+   const VkCommandBufferAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   CHECK(PROC(AllocateCommandBuffers)(device, &alloc, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+
+   for (unsigned iter = 0; iter < ctx->rounds; ++iter) {
+      CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ctx->ms_view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+         .resolveImageView = ctx->res_view,
+         .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = CLEAR,
+         .storeOp = DROP,
+         .clearValue.color.uint32 = {0x1000u + iter, 0, 0, 1},
+      };
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+
+      /* Release both threads into the same fresh device-cache key together so
+       * lock-free lookups race with final-store publication. */
+      const unsigned target = 2u * (iter + 1u);
+      __atomic_fetch_add(&ctx->ready, 1u, __ATOMIC_ACQ_REL);
+      while (__atomic_load_n(&ctx->ready, __ATOMIC_ACQUIRE) < target)
+         thrd_yield();
+
+      PROC(CmdBeginRendering)(cb, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(cmd->state.gfx.render.g17p_direct_color_resolve);
+      unsigned waiting;
+      CHECK(end_rendering(cb, &waiting) == 0);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      CHECK(PROC(ResetCommandBuffer)(cb, 0) == VK_SUCCESS);
+   }
+
+   PROC(DestroyCommandPool)(device, pool, NULL);
+   return 0;
+}
+
+static void
+check_g17p_dev_cache_resolve_race(void)
+{
+   struct target ms = create_target(NARROW, VK_SAMPLE_COUNT_2_BIT, SIZE, 1, 0);
+   struct target res = create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0);
+   struct g17p_dev_cache_race_ctx ctx = {
+      .ms_view = ms.view,
+      .res_view = res.view,
+      .rounds = 32,
+      .ready = 0,
+   };
+   thrd_t threads[2];
+   for (unsigned t = 0; t < 2; ++t)
+      CHECK(thrd_create(&threads[t], g17p_dev_cache_resolve_race_worker,
+                        &ctx) == thrd_success);
+   for (unsigned t = 0; t < 2; ++t)
+      CHECK(thrd_join(threads[t], NULL) == thrd_success);
+   destroy_target(&ms);
+   destroy_target(&res);
+}
+
 int
 main(void)
 {
@@ -2676,6 +3080,11 @@ main(void)
    };
    CHECK(PROC(CreateCommandPool)(device, &pool_info, NULL, &pool) ==
          VK_SUCCESS);
+
+   if (agx_chip_native_agx3(dev->dev.chip) && dev->g17p_bg_eot_dev_cache) {
+      context = "G17P device BG/EOT cache concurrent resolve publication";
+      check_g17p_dev_cache_resolve_race();
+   }
 
    unsigned narrow = 0, dropped = 0, merged = 0;
    for (unsigned samples = 2; samples <= 4; samples *= 2) {
@@ -2742,6 +3151,10 @@ main(void)
    const bool z_store_ops_ok = check_pending_z_store_across_buffer_ops(pool);
    context = "zero-draw MSAA resolve-only pass folding";
    const bool resolve_pass_folded = check_msaa_resolve_pass_folding(pool);
+   if (agx_chip_hal300_path(dev->dev.chip)) {
+      context = "HAL300 per-RT MRT direct resolve";
+      check_hal300_mrt_direct_resolve(pool);
+   }
 
    /* The checks above mean nothing if the driver never resolves in the tile. */
    context = "no narrow pass resolves in the tile";

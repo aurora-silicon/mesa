@@ -1208,6 +1208,7 @@ struct hk_g17p_bg_eot_dev_entry {
    uint16_t key_size;
    /* bits 0..3: valid_variants; bits 4..7: direct_color_resolve_variants */
    uint8_t variant_state;
+   uint8_t direct_color_resolve_mask;
    struct hk_bg_eot program[4];
    /* Last: only the first key_size bytes are used, so a lookup of a pass with
     * few targets reads one contiguous run. */
@@ -1581,6 +1582,7 @@ hk_g17p_bg_eot_dev_insert(struct hk_g17p_bg_eot_dev_cache *dc,
    e->key_size = key_size;
    e->hash = hash;
    e->variant_state = 0;
+   e->direct_color_resolve_mask = 0;
    memset(e->program, 0, sizeof(e->program));
    __atomic_store_n(&dc->index[i], (uint16_t)(++dc->count), __ATOMIC_RELEASE);
    return e;
@@ -2334,6 +2336,8 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
              !memcmp(entry->key, &cache_key, key_size)) {
             gfx->render.g17p_direct_color_resolve |=
                entry->direct_color_resolve_variants != 0;
+            gfx->render.g17p_direct_color_resolve_mask |=
+               entry->direct_color_resolve_mask;
             return entry;
          }
       }
@@ -2350,6 +2354,7 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
    cached->key_size = key_size;
    cached->valid_variants = 0;
    cached->direct_color_resolve_variants = 0;
+   cached->direct_color_resolve_mask = 0;
    cached->dev_entry = NULL;
    cached->valid = true;
    cmd->g17p_bg_eot_cache_used = true;
@@ -2371,13 +2376,17 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
             __atomic_load_n(&de->variant_state, __ATOMIC_ACQUIRE);
          const uint8_t valid = state & 0xfu;
          const uint8_t resolve_mask = (state >> 4) & 0xfu;
+         const uint8_t resolve_rt_mask =
+            resolve_mask ? de->direct_color_resolve_mask : 0;
          for (unsigned v = 0; v < ARRAY_SIZE(de->program); ++v) {
             if (valid & BITFIELD_BIT(v))
                cached->program[v] = de->program[v];
          }
          cached->valid_variants = valid;
          cached->direct_color_resolve_variants = resolve_mask;
+         cached->direct_color_resolve_mask = resolve_rt_mask;
          gfx->render.g17p_direct_color_resolve |= resolve_mask != 0;
+         gfx->render.g17p_direct_color_resolve_mask |= resolve_rt_mask;
          cached->dev_entry = de;
       } else {
          simple_mtx_lock(&dc->lock);
@@ -2388,13 +2397,17 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
             const uint8_t state = de->variant_state;
             const uint8_t valid = state & 0xfu;
             const uint8_t resolve_mask = (state >> 4) & 0xfu;
+            const uint8_t resolve_rt_mask =
+               resolve_mask ? de->direct_color_resolve_mask : 0;
             for (unsigned v = 0; v < ARRAY_SIZE(de->program); ++v) {
                if (valid & BITFIELD_BIT(v))
                   cached->program[v] = de->program[v];
             }
             cached->valid_variants = valid;
             cached->direct_color_resolve_variants = resolve_mask;
+            cached->direct_color_resolve_mask = resolve_rt_mask;
             gfx->render.g17p_direct_color_resolve |= resolve_mask != 0;
+            gfx->render.g17p_direct_color_resolve_mask |= resolve_rt_mask;
          }
          cached->dev_entry = de;
          simple_mtx_unlock(&dc->lock);
@@ -2814,6 +2827,41 @@ hk_m5_mrt_layout_supported(const struct hk_rendering_state *render)
    return true;
 }
 
+static bool
+hk_m5_mrt_rt_may_direct_resolve(const struct hk_device *dev,
+                                const struct hk_rendering_state *render,
+                                const struct agx_bg_eot_key *key,
+                                const VkRenderingAttachmentInfo *att,
+                                unsigned rt)
+{
+   const VkRenderingAttachmentFlagsKHR supported_flags =
+      VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR |
+      VK_RENDERING_ATTACHMENT_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR;
+   const struct hk_image_view *view = render->color_att[rt].iview;
+   const struct hk_image_view *resolve = render->color_att[rt].resolve_iview;
+   const enum pipe_format format = key->tib.logical_format[rt];
+
+   if (!view || !resolve || key->tib.nr_samples <= 1)
+      return false;
+   if (att->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT)
+      return false;
+   if (render->color_att[rt].flags & ~supported_flags)
+      return false;
+   if (util_format_is_pure_integer(format) ||
+       hk_agx3_format_needs_shader_resolve(format))
+      return false;
+   if (view->vk.image->samples != key->tib.nr_samples ||
+       resolve->vk.image->samples != 1 ||
+       resolve->vk.format != view->vk.format)
+      return false;
+   if (!(key->tib.layered ? resolve->planes[0].layered_eot_pbe_valid
+                          : resolve->planes[0].eot_pbe_valid))
+      return false;
+   const uint8_t selector = agx_mrt_eot_selector(dev->dev.chip, format);
+   return selector == 0x15 || selector == 0x35 || selector == 0x55 ||
+          selector == 0x75 || selector == 0x95;
+}
+
 /* hk_m5_mrt_layout_supported() for the draws of the current pass, which all
  * have the same layout. */
 static inline bool
@@ -3156,28 +3204,9 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    }
    key = &tile_key;
    if (store && !partial_render) {
-      bool shader_resolve = false;
-      for (unsigned rt = 0; rt < count; ++rt)
-         resolving |= render->color_att[rt].resolve_iview != NULL;
-      for (unsigned rt = 0; rt < count; ++rt) {
-         /* The EOT resolve averages the samples of a tile. Only AVERAGE may
-          * use it: SAMPLE_ZERO (every integer resolve, Vulkan 1.4 table
-          * "resolve modes") averaged produces values that are neither
-          * sample, so it resolves from the stored samples after the pass.
-          * Nor is it built to store the samples of another attachment, which
-          * may also come from an earlier pass that this one continues. */
-         shader_resolve |= !render->color_att[rt].resolve_iview &&
-                           key->op[rt] == AGX_EOT_STORE;
-         shader_resolve |= render->color_att[rt].resolve_iview &&
-            (hk_agx3_format_needs_shader_resolve(key->tib.logical_format[rt]) ||
-             info->pColorAttachments[rt].storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
-             info->pColorAttachments[rt].resolveMode !=
-                VK_RESOLVE_MODE_AVERAGE_BIT);
-      }
-      /* Raw tile words need floating-point arithmetic after the store.
-       * Keep all attachments together on the shared shader resolve path. */
-      resolving &= !shader_resolve && hk_render_may_resolve_in_tile(render) &&
-                   !agx_tilebuffer_spills(&render->tilebuffer);
+      resolving = key->tib.nr_samples > 1 &&
+                  hk_render_may_resolve_in_tile(render) &&
+                  !agx_tilebuffer_spills(&render->tilebuffer);
    }
    for (unsigned rt = 0; rt < count; ++rt) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[rt];
@@ -3186,7 +3215,6 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
             goto unsupported;
          continue;
       }
-      const bool has_resolve = att->resolveMode != VK_RESOLVE_MODE_NONE;
       /* An attachment the EOT does not store (a final EOT of a DONT_CARE or
        * NONE attachment without resolve) is simply absent from the store:
        * the M5 multi-target EOT numbers its PBEs and offset arguments by
@@ -3196,13 +3224,6 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
          continue;
       if (render->tilebuffer.spilled[rt]) continue;
       active[active_count++] = rt;
-      /* A final resolve-only EOT writes the single-sample descriptors.
-       * Partial EOTs always preserve the multisample source for reload. */
-      if ((has_resolve && att->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT &&
-           att->resolveMode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) ||
-          (resolving && (!has_resolve ||
-                         att->storeOp == VK_ATTACHMENT_STORE_OP_STORE)))
-         goto unsupported;
       if (store) {
          if (key->op[rt] != AGX_EOT_STORE)
             goto unsupported;
@@ -3229,8 +3250,53 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       if (key->op[rt] != AGX_BG_EOT_NONE)
          goto unsupported;
    }
+   uint8_t ms_store_mask = 0;
+   uint8_t direct_resolve_mask = 0;
+   unsigned output_count = 0;
+   if (store && key->tib.nr_samples > 1) {
+      uint8_t want_dual_resolve = 0;
+      for (unsigned i = 0; i < active_count; ++i) {
+         const unsigned rt = active[i];
+         const VkRenderingAttachmentInfo *att = &info->pColorAttachments[rt];
+         const bool can_resolve =
+            resolving &&
+            hk_m5_mrt_rt_may_direct_resolve(dev, render, key, att, rt);
+         const bool want_store = att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+         if (can_resolve && !want_store) {
+            direct_resolve_mask |= BITFIELD_BIT(rt);
+         } else {
+            ms_store_mask |= BITFIELD_BIT(rt);
+            if (can_resolve && want_store)
+               want_dual_resolve |= BITFIELD_BIT(rt);
+         }
+      }
+      /* The MRT EOT builtin supports at most HK_MAX_RTS (8) outputs total.
+       * Emit simultaneous MSAA store + 1x resolve only while within budget;
+       * overflow targets stay MSAA-stored and resolve via meta after the pass. */
+      unsigned extra_budget =
+         active_count < HK_MAX_RTS ? HK_MAX_RTS - active_count : 0;
+      u_foreach_bit(rt, want_dual_resolve) {
+         if (!extra_budget)
+            break;
+         direct_resolve_mask |= BITFIELD_BIT(rt);
+         extra_budget--;
+      }
+      output_count =
+         util_bitcount(ms_store_mask) + util_bitcount(direct_resolve_mask);
+   } else if (store) {
+      output_count = active_count;
+   }
+   if (store && !output_count)
+      goto unsupported;
    key->mixed_mrt = true;
-   key->multisample_store = store && !resolving && key->tib.nr_samples > 1;
+   if (store && key->tib.nr_samples > 1 && ms_store_mask && direct_resolve_mask) {
+      key->multisample_store = false;
+      key->m5_mrt_ms_store_mask = ms_store_mask;
+      key->m5_mrt_resolve_mask = direct_resolve_mask;
+   } else {
+      key->multisample_store =
+         store && !direct_resolve_mask && key->tib.nr_samples > 1;
+   }
    const unsigned clear_base = loads ? 8 : 4;
    if (clears)
       key->reserved_preamble = clear_base + 8 * count;
@@ -3246,38 +3312,59 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    if (store) {
       struct hk_native_pbe_descriptor descriptors[HK_MAX_RTS];
       uint64_t arguments[1 + HK_MAX_RTS] = {0};
+      unsigned out_idx = 0;
       for (unsigned i = 0; i < active_count; ++i) {
          const unsigned rt = active[i];
-         const struct hk_image_view *view = resolving
-            ? render->color_att[rt].resolve_iview : render->color_att[rt].iview;
-         if (!view || !(key->tib.layered
-                           ? view->planes[0].layered_eot_pbe_valid
-                           : view->planes[0].eot_pbe_valid))
-            goto unsupported;
-         descriptors[i] = hk_render_view_eot_pbe(
-            dev, view, key->tib.layered,
-            resolving ? render->color_att[rt].g17p_uncompressed_resolve_eot
-                      : render->color_att[rt].g17p_uncompressed_eot);
-         if (resolving && util_format_is_srgb(key->tib.logical_format[rt]) &&
-             !(render->color_att[rt].flags &
-               VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR))
-            ((uint8_t *)&descriptors[i])[15] |= 0x20;
+         const bool emit_ms = key->tib.nr_samples == 1 ||
+            (ms_store_mask & BITFIELD_BIT(rt)) != 0;
+         const bool emit_resolve =
+            (direct_resolve_mask & BITFIELD_BIT(rt)) != 0;
+         if (emit_ms) {
+            const struct hk_image_view *view = render->color_att[rt].iview;
+            if (!view || !(key->tib.layered
+                              ? view->planes[0].layered_eot_pbe_valid
+                              : view->planes[0].eot_pbe_valid) ||
+                out_idx >= ARRAY_SIZE(descriptors))
+               goto unsupported;
+            descriptors[out_idx] = hk_render_view_eot_pbe(
+               dev, view, key->tib.layered,
+               render->color_att[rt].g17p_uncompressed_eot);
+            arguments[1 + out_idx] = agx_tilebuffer_offset_B(&key->tib, rt);
+            out_idx++;
+         }
+         if (emit_resolve) {
+            const struct hk_image_view *res =
+               render->color_att[rt].resolve_iview;
+            if (!res || !(key->tib.layered
+                             ? res->planes[0].layered_eot_pbe_valid
+                             : res->planes[0].eot_pbe_valid) ||
+                out_idx >= ARRAY_SIZE(descriptors))
+               goto unsupported;
+            descriptors[out_idx] = hk_render_view_eot_pbe(
+               dev, res, key->tib.layered,
+               render->color_att[rt].g17p_uncompressed_resolve_eot);
+            if (util_format_is_srgb(key->tib.logical_format[rt]) &&
+                !(render->color_att[rt].flags &
+                  VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR))
+               ((uint8_t *)&descriptors[out_idx])[15] |= 0x20;
+            arguments[1 + out_idx] = agx_tilebuffer_offset_B(&key->tib, rt);
+            out_idx++;
+         }
       }
+      assert(out_idx == output_count);
       uint64_t pbes = hk_pool_upload(cmd, descriptors,
-                                      active_count * sizeof(descriptors[0]), 32);
+                                     out_idx * sizeof(descriptors[0]), 32);
       if (!pbes)
          return (struct hk_bg_eot){0};
       /* Genuine builtin ABI: U0 is the contiguous PBE table pointer;
-       * U4+4rt carries each tile byte offset. IMGWBLK selects descriptorrt. */
+       * U4+4*out carries each output's tile byte offset. IMGWBLK selects
+       * descriptor out. */
       arguments[0] = pbes;
-      for (unsigned i = 0; i < active_count; ++i) {
-         const unsigned rt = active[i];
-         arguments[1 + i] = agx_tilebuffer_offset_B(&key->tib, rt);
-      }
-      uint64_t table = hk_pool_upload(cmd, arguments, 8 * (1 + active_count), 16);
+      uint64_t table = hk_pool_upload(cmd, arguments, 8 * (1 + out_idx), 16);
       if (!table)
          return (struct hk_bg_eot){0};
-      ranges[range_count++] = (struct agx3_ioto_uniform_range){0, 4 * (1 + active_count), table};
+      ranges[range_count++] =
+         (struct agx3_ioto_uniform_range){0, 4 * (1 + out_idx), table};
    } else {
       if (loads) {
          if (!dev->rodata.bo || !dev->rodata.bo->va)
@@ -3344,8 +3431,11 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    memcpy(reservation.map, program.bytes, program.length);
    hk_cmd_buffer_retain_bo(cmd, shader->bo);
    uint64_t published = hk_cmd_publish_ioto_program(cmd, &reservation, program.length);
-   if (published && resolving)
+   if (published && direct_resolve_mask) {
       cmd->state.gfx.render.g17p_direct_color_resolve = true;
+      cmd->state.gfx.render.g17p_direct_color_resolve_mask |=
+         direct_resolve_mask;
+   }
    return (struct hk_bg_eot){
       .usc = published,
       .primary_storage_B = desc.scratch_size,
@@ -3487,10 +3577,17 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       &key->tib, &compact_key.tib, attachment_map);
    /* Wide multisample colors use the same typed tile program with or without
     * a final resolve. The narrow RT0 loader only covers eight-byte samples. */
+   const VkRenderingAttachmentFlagsKHR supported_resolve_flags =
+      VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR |
+      VK_RENDERING_ATTACHMENT_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR;
    if (active_count > 1 ||
        (key->tib.nr_samples > 1 && key->tib.sample_size_B > 8) ||
        (active_count == 1 && render->color_att[attachment_map[0]].resolve_iview &&
-        (agx_g17p_mrt_eot_selector(key->tib.logical_format[attachment_map[0]]) != 0x75 ||
+        (info->pColorAttachments[attachment_map[0]].resolveMode !=
+            VK_RESOLVE_MODE_AVERAGE_BIT ||
+         (render->color_att[attachment_map[0]].flags &
+          ~supported_resolve_flags) ||
+         agx_g17p_mrt_eot_selector(key->tib.logical_format[attachment_map[0]]) != 0x75 ||
          hk_agx3_format_needs_shader_resolve(
             key->tib.logical_format[attachment_map[0]]))))
       return hk_build_m5_mrt_bg_eot(cmd, key, info, store, partial_render);
@@ -3694,8 +3791,11 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       hk_cmd_buffer_retain_bo(cmd, shader->bo);
    uint64_t published =
       hk_g17p_bg_eot_publish(cmd, dc, &reservation, program.length);
-   if (published && final_resolve)
+   if (published && final_resolve) {
       cmd->state.gfx.render.g17p_direct_color_resolve = true;
+      cmd->state.gfx.render.g17p_direct_color_resolve_mask |=
+         BITFIELD_BIT(logical);
+   }
    if (published && in_device)
       *in_device = dc != NULL;
    return (struct hk_bg_eot){
@@ -3905,8 +4005,11 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    if (likely(!anatomy_ops) && cache &&
        (cache->valid_variants & BITFIELD_BIT(variant))) {
       assert(hk_bg_eot_cache_supported(dev->dev.chip));
-      render->g17p_direct_color_resolve |=
-         (cache->direct_color_resolve_variants & BITFIELD_BIT(variant)) != 0;
+      if (cache->direct_color_resolve_variants & BITFIELD_BIT(variant)) {
+         render->g17p_direct_color_resolve = true;
+         render->g17p_direct_color_resolve_mask |=
+            cache->direct_color_resolve_mask;
+      }
       return cache->program[variant];
    }
 
@@ -4050,9 +4153,11 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                         AGX_CS_GENERATION_AGX2;
       const uint32_t prog_align = agx2 ? 64 : AGX_IOTO_PROGRAM_ALIGNMENT;
       if (cache && (cache->valid_variants & BITFIELD_BIT(variant))) {
-         render->g17p_direct_color_resolve |=
-            (cache->direct_color_resolve_variants &
-             BITFIELD_BIT(variant)) != 0;
+         if (cache->direct_color_resolve_variants & BITFIELD_BIT(variant)) {
+            render->g17p_direct_color_resolve = true;
+            render->g17p_direct_color_resolve_mask |=
+               cache->direct_color_resolve_mask;
+         }
          return cache->program[variant];
       }
 
@@ -4068,16 +4173,22 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
             __atomic_load_n(&de->variant_state, __ATOMIC_ACQUIRE);
          if (fast_state & BITFIELD_BIT(variant)) {
             program = de->program[variant];
-            render->g17p_direct_color_resolve |=
-               (fast_state & BITFIELD_BIT(4 + variant)) != 0;
+            if (fast_state & BITFIELD_BIT(4 + variant)) {
+               render->g17p_direct_color_resolve = true;
+               render->g17p_direct_color_resolve_mask |=
+                  de->direct_color_resolve_mask;
+            }
             built = true;
          } else {
             simple_mtx_lock(&dc->lock);
             const uint8_t state = de->variant_state;
             if (state & BITFIELD_BIT(variant)) {
                program = de->program[variant];
-               render->g17p_direct_color_resolve |=
-                  (state & BITFIELD_BIT(4 + variant)) != 0;
+               if (state & BITFIELD_BIT(4 + variant)) {
+                  render->g17p_direct_color_resolve = true;
+                  render->g17p_direct_color_resolve_mask |=
+                     de->direct_color_resolve_mask;
+               }
                built = true;
             } else if (hk_g17p_bg_eot_arena_room(
                           dev, dc, &dc->program, true,
@@ -4089,7 +4200,10 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                const uint32_t saved_data_cursor = dc->data.cursor;
                const bool prev_direct_resolve =
                   render->g17p_direct_color_resolve;
+               const uint8_t prev_direct_resolve_mask =
+                  render->g17p_direct_color_resolve_mask;
                render->g17p_direct_color_resolve = false;
+               render->g17p_direct_color_resolve_mask = 0;
                bool in_device = false;
                program = agx2
                   ? hk_build_agx2_bg_eot(cmd, &key, info,
@@ -4102,15 +4216,21 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                                          dc, &in_device);
                const bool built_direct_resolve =
                   render->g17p_direct_color_resolve;
+               const uint8_t built_direct_resolve_mask =
+                  render->g17p_direct_color_resolve_mask;
                render->g17p_direct_color_resolve =
                   prev_direct_resolve || built_direct_resolve;
+               render->g17p_direct_color_resolve_mask =
+                  prev_direct_resolve_mask | built_direct_resolve_mask;
                built = true;
                if (program.usc && in_device &&
                    !vk_command_buffer_has_error(&cmd->vk)) {
                   de->program[variant] = program;
                   uint8_t next_state = state | BITFIELD_BIT(variant);
-                  if (store && !partial_render && built_direct_resolve)
+                  if (store && !partial_render && built_direct_resolve) {
                      next_state |= BITFIELD_BIT(4 + variant);
+                     de->direct_color_resolve_mask = built_direct_resolve_mask;
+                  }
                   __atomic_store_n(&de->variant_state, next_state,
                                    __ATOMIC_RELEASE);
                } else if (!program.usc) {
@@ -4138,8 +4258,11 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       if (cache && program.usc && !vk_command_buffer_has_error(&cmd->vk)) {
          cache->program[variant] = program;
          cache->valid_variants |= BITFIELD_BIT(variant);
-         if (store && !partial_render && render->g17p_direct_color_resolve)
+         if (store && !partial_render && render->g17p_direct_color_resolve) {
             cache->direct_color_resolve_variants |= BITFIELD_BIT(variant);
+            cache->direct_color_resolve_mask =
+               render->g17p_direct_color_resolve_mask;
+         }
       }
       return program;
    }
@@ -9943,6 +10066,7 @@ retry_eval:
    if (color_added) {
       render->color_att_count = info->colorAttachmentCount;
       render->g17p_direct_color_resolve = false;
+      render->g17p_direct_color_resolve_mask = 0;
       render->tilebuffer = added_color_tib;
       if (agx_chip_agx3bc_path(dev->dev.chip))
          render->g17p_rt0_layout_supported = true;
@@ -10161,6 +10285,7 @@ retry_eval:
 
       render->color_att_count = info->colorAttachmentCount;
       render->g17p_direct_color_resolve = false;
+      render->g17p_direct_color_resolve_mask = 0;
       render->tilebuffer = upgraded_tib;
       render->color_written = new_color_written;
       render->color_covered = 0;
@@ -10464,6 +10589,7 @@ retry_eval:
       }
    } else if (color_eot_changed) {
       render->g17p_direct_color_resolve = false;
+      render->g17p_direct_color_resolve_mask = 0;
       VkRenderingAttachmentInfo eot_atts[HK_MAX_RTS];
       assert(prev->color_att_count <= HK_MAX_RTS);
       for (uint32_t i = 0; i < prev->color_att_count; ++i) {
@@ -10932,7 +11058,7 @@ retry_eval:
       for (uint32_t i = 0; i < render->color_att_count; ++i) {
          const struct hk_image_view *res_iview =
             render->color_att[i].resolve_iview;
-         if (!res_iview)
+         if (!res_iview || !hk_render_color_resolved(render, i))
             continue;
          const uint32_t level = res_iview->vk.base_mip_level;
          hk_sync_pass_footprint(
@@ -13134,6 +13260,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          render->cr.eot.partial = bg_eot_cache->program[3];
          render->g17p_direct_color_resolve |=
             bg_eot_cache->direct_color_resolve_variants != 0;
+         render->g17p_direct_color_resolve_mask |=
+            bg_eot_cache->direct_color_resolve_mask;
       } else {
          render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
                                               incomplete_render_area,
@@ -14397,13 +14525,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->cclear.pending_count = 0;
    cmd->zclear.pending = (struct hk_zclear_pass){0};
    cmd->undef_contents.count = 0;
-}
-
-static inline bool
-hk_render_color_resolved(const struct hk_rendering_state *render, unsigned i)
-{
-   return render->g17p_direct_color_resolve ||
-          (render->agx2_resolve_mask & BITFIELD_BIT(i));
 }
 
 static bool

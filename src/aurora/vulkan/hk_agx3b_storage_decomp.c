@@ -1982,8 +1982,7 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
       }
       if (!mid_pass_split && att->resolve_mode != VK_RESOLVE_MODE_NONE &&
           att->resolve_iview && att->resolve_iview->vk.image &&
-          (render->g17p_direct_color_resolve ||
-           (render->agx2_resolve_mask & BITFIELD_BIT(i)))) {
+          hk_render_color_resolved(render, i)) {
          struct hk_image *res_img =
             container_of(att->resolve_iview->vk.image, struct hk_image, vk);
          if (res_img->g17p_storage_decomp) {

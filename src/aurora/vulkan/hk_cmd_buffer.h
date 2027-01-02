@@ -1921,6 +1921,7 @@ struct hk_g17p_bg_eot_cache_entry {
    uint16_t key_size;
    uint8_t valid_variants;
    uint8_t direct_color_resolve_variants;
+   uint8_t direct_color_resolve_mask;
    bool valid;
 };
 
@@ -2056,8 +2057,11 @@ struct hk_rendering_state {
    /* Attachmentless rendering pass with no multiview. */
    bool no_attachments;
 
-   /* The main G17P EOT writes the single-sample resolve target directly. */
+   /* The main G17P/HAL300 EOT writes at least one single-sample resolve target
+    * directly; g17p_direct_color_resolve_mask names the exact color attachment
+    * bits resolved in EOT (0 on legacy/G17P paths that resolve all targets). */
    bool g17p_direct_color_resolve;
+   uint8_t g17p_direct_color_resolve_mask;
    uint8_t agx2_resolve_mask;
 
    /* Exact admission result for the current physical tilebuffer layout.
@@ -2253,6 +2257,16 @@ hk_render_has_active_stencil(const struct hk_rendering_state *render)
 {
    return render->active_stencil &&
           render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
+}
+
+static inline bool
+hk_render_color_resolved(const struct hk_rendering_state *render, unsigned i)
+{
+   if (render->agx2_resolve_mask & BITFIELD_BIT(i))
+      return true;
+   if (render->g17p_direct_color_resolve_mask)
+      return (render->g17p_direct_color_resolve_mask & BITFIELD_BIT(i)) != 0;
+   return render->g17p_direct_color_resolve;
 }
 
 static inline int

@@ -19516,7 +19516,6 @@ hk_cs_capture_fragment_attachments(const struct hk_device *dev,
     * targets and their resolve targets would otherwise overflow the table and
     * fail the submit. */
    const bool g17p = agx_chip_native_agx3(dev->dev.chip);
-   const bool resolves_written = !g17p || render->g17p_direct_color_resolve;
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       views[view_count++] = (struct hk_attachment_view_ref){
@@ -19524,7 +19523,9 @@ hk_cs_capture_fragment_attachments(const struct hk_device *dev,
          .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
       };
       views[view_count++] = (struct hk_attachment_view_ref){
-         .view = resolves_written ? render->color_att[i].resolve_iview : NULL,
+         .view = (!g17p || hk_render_color_resolved(render, i))
+                    ? render->color_att[i].resolve_iview
+                    : NULL,
          .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
       };
    }
@@ -19577,7 +19578,8 @@ hk_cs_add_direct_resolves(const struct hk_device *dev,
                                    : render->layer_count;
    unsigned remaining = 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
-      if (render->color_att[i].resolve_iview)
+      if (render->color_att[i].resolve_iview &&
+          hk_render_color_resolved(render, i))
          remaining++;
    }
 
@@ -19597,7 +19599,7 @@ hk_cs_add_direct_resolves(const struct hk_device *dev,
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
       struct hk_image_view *res_view =
          render->color_att[i].resolve_iview;
-      if (!res_view)
+      if (!res_view || !hk_render_color_resolved(render, i))
          continue;
       remaining--;
       hk_cs_add_fragment_attachment_view(

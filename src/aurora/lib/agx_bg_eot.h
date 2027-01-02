@@ -68,6 +68,13 @@ struct agx_bg_eot_key {
    enum agx_bg_eot_op op[8];
    /* AGX2 targets resolved through a single-sample PBE at end of tile. */
    uint8_t resolve_mask;
+   /* HAL300/M5 MRT targets whose EOT stores unresolved samples and/or resolves
+    * directly through a single-sample PBE. When non-zero on a mixed_mrt EOT
+    * key, each stored RT in m5_mrt_ms_store_mask emits an MSAA output and each
+    * stored RT in m5_mrt_resolve_mask emits a 1x resolved output (both bits
+    * set emits simultaneous store+resolve for that RT). */
+   uint8_t m5_mrt_ms_store_mask;
+   uint8_t m5_mrt_resolve_mask;
    unsigned reserved_preamble;
    /* Replicate a single-sample WSI colour into every multisample tile lane. */
    bool single_sample_reload;

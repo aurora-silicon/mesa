@@ -699,7 +699,8 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
           key->tib.spilled[0] ||
           agx_tilebuffer_offset_B(&key->tib, 0) != 0 ||
           key->store_and_resolve || key->m5_store_and_resolve ||
-          key->multisample_store || key->resolve_mask)
+          key->multisample_store || key->resolve_mask ||
+          key->m5_mrt_ms_store_mask || key->m5_mrt_resolve_mask)
          return false;
       for (unsigned rt = 1; rt < ARRAY_SIZE(key->op); ++rt) {
          if (key->op[rt] != AGX_BG_EOT_NONE)
@@ -749,41 +750,81 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
       key->tib.layered && key->m5_store_and_resolve;
    const bool m5_dual_store = agx_chip_hal300_path(dev->chip) &&
       key->dual_store_rt0;
+   const bool m5_mrt_per_rt = agx_chip_hal300_path(dev->chip) &&
+      key->mixed_mrt &&
+      (key->m5_mrt_ms_store_mask || key->m5_mrt_resolve_mask);
    if ((agx_chip_g17_m5(dev->chip) ||
         (g18g && (key->mixed_mrt || m5_layered_pair || m5_dual_store))) &&
        m5_stores &&
        (m5_stores > 1 || key->op[0] != AGX_EOT_STORE ||
-        m5_layered_pair || m5_dual_store)) {
+        m5_layered_pair || m5_dual_store || m5_mrt_per_rt)) {
       if (agx_tilebuffer_spills(&key->tib))
          return false;
       uint8_t selectors[8];
-      unsigned active = 0;
-      for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
-         if (key->op[rt] != AGX_EOT_STORE)
-            continue;
-         const unsigned selector =
-            agx_mrt_eot_selector(dev->chip, key->tib.logical_format[rt]);
-         if (selector != 0x15 && selector != 0x35 && selector != 0x55 &&
-             selector != 0x75 && selector != 0x95)
+      unsigned outputs = 0;
+      unsigned sample_mask = 0;
+      if (m5_mrt_per_rt) {
+         if (m5_layered_pair || m5_dual_store || key->tib.nr_samples <= 1)
             return false;
-         selectors[active++] = selector;
+         for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
+            const bool ms =
+               (key->m5_mrt_ms_store_mask & BITFIELD_BIT(rt)) != 0;
+            const bool res =
+               (key->m5_mrt_resolve_mask & BITFIELD_BIT(rt)) != 0;
+            if (key->op[rt] != AGX_EOT_STORE) {
+               if (ms || res)
+                  return false;
+               continue;
+            }
+            if (!ms && !res)
+               return false;
+            const unsigned selector =
+               agx_mrt_eot_selector(dev->chip, key->tib.logical_format[rt]);
+            if (selector != 0x15 && selector != 0x35 && selector != 0x55 &&
+                selector != 0x75 && selector != 0x95)
+               return false;
+            if (ms) {
+               if (outputs >= ARRAY_SIZE(selectors))
+                  return false;
+               sample_mask |= BITFIELD_BIT(outputs);
+               selectors[outputs++] = selector;
+            }
+            if (res) {
+               if (outputs >= ARRAY_SIZE(selectors))
+                  return false;
+               selectors[outputs++] = selector;
+            }
+         }
+         if (!outputs)
+            return false;
+      } else {
+         for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
+            if (key->op[rt] != AGX_EOT_STORE)
+               continue;
+            const unsigned selector =
+               agx_mrt_eot_selector(dev->chip, key->tib.logical_format[rt]);
+            if (selector != 0x15 && selector != 0x35 && selector != 0x55 &&
+                selector != 0x75 && selector != 0x95)
+               return false;
+            selectors[outputs++] = selector;
+         }
+         if (m5_layered_pair) {
+            if (outputs != 1 || !key->multisample_store)
+               return false;
+            selectors[1] = selectors[0];
+            outputs = 2;
+         } else if (m5_dual_store) {
+            if (outputs != 1)
+               return false;
+            selectors[1] = selectors[0];
+            outputs = 2;
+         }
+         sample_mask = m5_layered_pair ? 1 :
+            key->multisample_store ? (1u << outputs) - 1 : 0;
       }
       size_t size;
-      if (m5_layered_pair) {
-         if (m5_stores != 1 || !key->multisample_store)
-            return false;
-         selectors[1] = selectors[0];
-         m5_stores = 2;
-      } else if (m5_dual_store) {
-         if (m5_stores != 1)
-            return false;
-         selectors[1] = selectors[0];
-         m5_stores = 2;
-      }
-      const unsigned sample_mask = m5_layered_pair ? 1 :
-         key->multisample_store ? (1u << m5_stores) - 1 : 0;
       if (!agx3_m5_mrt_eot_generate_sample_mask(
-             m5_stores, selectors, sample_mask, key->tib.layered,
+             outputs, selectors, sample_mask, key->tib.layered,
              out->inline_text, sizeof(out->inline_text), &size))
          return false;
       if (g18g) {
@@ -814,9 +855,9 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
             .main_size = size,
             /* Native ordinary register extent fits the qualified RT0
              * allocation; each per-target wire needs eight staging halves. */
-            .nr_gprs = agx3_m5_mrt_eot_nr_gprs(m5_stores),
+            .nr_gprs = agx3_m5_mrt_eot_nr_gprs(outputs),
             .agx3_staging_known = true,
-            .agx3_staging_halfs = agx3_m5_mrt_eot_staging_halfs(m5_stores),
+            .agx3_staging_halfs = agx3_m5_mrt_eot_staging_halfs(outputs),
          },
       };
       out->bin_owned = false;
