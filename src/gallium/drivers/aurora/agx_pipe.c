@@ -5294,6 +5294,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->depth_clip_disable = true;
    caps->mixed_framebuffer_sizes = true;
    caps->fragment_shader_derivatives = true;
+   caps->compute_shader_derivatives = true;
    caps->demote_to_helper_invocation = true;
    caps->framebuffer_no_attachment = true;
    caps->shader_pack_half_float = true;

@@ -6166,6 +6166,22 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    if (nir->info.stage == MESA_SHADER_KERNEL)
       nir->info.stage = MESA_SHADER_COMPUTE;
 
+   /* GL_NV_compute_shader_derivatives with derivative_group_quadsNV requires
+    * remapping workgroup local IDs into 2x2 quads so subgroup quad swaps match
+    * spatial neighbors. st/mesa already ran nir_lower_compute_system_values()
+    * without quad shuffling (leaving load_local_invocation_id unshuffled and
+    * load_local_invocation_index unlowered), so rewrite the remaining IDs and
+    * shuffle load_local_invocation_id here before texture/binding lowering. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.derivative_group == DERIVATIVE_GROUP_QUADS) {
+      NIR_PASS(_, nir, agx_nir_lower_quad_derivative_ids);
+      const nir_lower_compute_system_values_options csv_options = {
+         .shuffle_local_ids_for_quad_derivatives = true,
+         .has_base_workgroup_id = false,
+      };
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
+   }
+
    blob_init(&so->early_serialized_nir);
    nir_serialize(&so->early_serialized_nir, nir, true);
 
@@ -6203,6 +6219,18 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       NIR_PASS(_, nir, agx_nir_lower_texture_early, support_lod_bias);
       if (agx_chip_g17_m5(dev->chip))
          NIR_PASS(_, nir, agx_nir_lower_rectangle_lod);
+   }
+
+   /* Lower compute derivatives and implicit-LOD sampling after early texture
+    * lowering so any API sampler LOD bias is folded into txb before converting
+    * tex/txb to explicit-gradient txd. On M5, lower the newly created txd. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.derivative_group != DERIVATIVE_GROUP_NONE) {
+      bool lowered_deriv = false;
+      NIR_PASS(lowered_deriv, nir, agx_nir_lower_compute_derivatives);
+      if (lowered_deriv && agx_chip_g17_m5(dev->chip))
+         NIR_PASS(_, nir, nir_lower_tex,
+                  &(nir_lower_tex_options){.lower_txd = true});
    }
 
    /* Keep API image bindings alive after atomics/stores become global memory
