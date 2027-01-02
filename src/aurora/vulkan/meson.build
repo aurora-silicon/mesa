@@ -139,7 +139,6 @@ hk_files = files(
   'hk_native_vertex_template.h',
   'hk_native_descriptor_pack.h',
   'hk_native_sampler.h',
-  'hk_physical_device.c',
   'hk_physical_device.h',
   'hk_pipeline_statistics_core.c',
   'hk_pipeline_statistics_core.h',
@@ -1206,7 +1205,7 @@ endif
 
 subdir('bvh')
 
-hk_deps = [
+hk_common_deps = [
   dep_libdrm,
   idep_nir,
   idep_vulkan_runtime,
@@ -1214,6 +1213,9 @@ hk_deps = [
   idep_vulkan_wsi,
   idep_vulkan_wsi_headers,
   idep_agx_pack,
+]
+
+hk_deps = hk_common_deps + [
   idep_libagx,
   idep_libagx_shaders_h,
 ]
@@ -1266,29 +1268,50 @@ hk_compiler_id = custom_target(
   ],
 )
 
+hk_includes = [
+  inc_gallium,
+  inc_gallium_aux,
+  inc_include,
+  inc_src,
+  inc_asahi,
+  inc_virtio_gpu,
+  inc_virtio_vdrm,
+  include_directories('.'),
+]
+hk_c_args = [borealis_lto_args, '-Wno-c2x-extensions']
+
+# Only hk_physical_device.c needs the compiler ID. Keep the hash off the
+# other objects' critical path, including the generated libagx sources.
+hk_physical_device_headers = [hk_entrypoints[0], hk_drirc[1], sha1_h]
+hk_physical_device = static_library(
+  'hk_physical_device',
+  'hk_physical_device.c',
+  hk_physical_device_headers,
+  hk_compiler_id,
+  libagx[1],
+  libagx_shaders[0],
+  include_directories : [hk_includes, include_directories('../libagx')],
+  c_args : hk_c_args,
+  dependencies : hk_common_deps,
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)
+
 libhk = static_library(
   'hk',
   [
     hk_entrypoints,
-    hk_compiler_id,
     hk_drirc,
     hk_float64_spv,
     hk_files,
     hk_bvh_spv,
-    sha1_h,
+    # agx_compiler.h needs this independently of the compiler ID.
+    agx_opcodes_h,
   ],
-  include_directories : [
-    inc_gallium,
-    inc_gallium_aux,
-    inc_include,
-    inc_src,
-    inc_asahi,
-    inc_virtio_gpu,
-    inc_virtio_vdrm,
-    include_directories('.'),
-  ],
+  objects : hk_physical_device.extract_objects('hk_physical_device.c'),
+  include_directories : hk_includes,
   link_with : [libasahi_lib, libasahi_layout, libasahi_compiler],
-  c_args : [borealis_lto_args, '-Wno-c2x-extensions'],
+  c_args : hk_c_args,
   dependencies : [hk_deps],
   gnu_symbol_visibility : 'hidden',
 )
@@ -2333,7 +2356,7 @@ if with_tests
     # tests/hints-cache replaces the generated hk_compiler_id.h. -iquote comes
     # before every -I.
     hints_cache_test = executable('hk_hints_cache_test',
-      files('tests/test-hk-hints-cache.c'),
+      files('tests/test-hk-hints-cache.c'), hk_physical_device_headers,
       c_args : ['-iquote', meson.current_source_dir() / 'tests/hints-cache'],
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
         inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],

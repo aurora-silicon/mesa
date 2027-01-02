@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 
 # Keep new driver sources in the hash by default. In particular hk_cmd_draw.c
@@ -50,6 +51,20 @@ def sources(root, dependencies):
                     yield path.relative_to(root)
 
 
+def write_if_changed(path, data):
+    try:
+        if path.read_bytes() == data:
+            return
+    except FileNotFoundError:
+        pass
+
+    # Keep the old output intact until the complete replacement is closed.
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        tmp = Path(directory) / path.name
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
+
 def generate(root, output, depfile, *args):
     digest = hashlib.sha256()
     dependencies = []
@@ -72,12 +87,11 @@ def generate(root, output, depfile, *args):
 
     escaped = [p.replace('$', '$$').replace(' ', '\\ ').replace('#', '\\#')
                for p in dependencies]
-    Path(depfile).write_text(output + ': ' + ' '.join(escaped) + '\n')
+    deps = output + ': ' + ' '.join(escaped) + '\n'
+    write_if_changed(Path(depfile), deps.encode())
     values = ', '.join(f'0x{b:02x}' for b in digest.digest())
     header = f'static const uint8_t hk_compiler_id[32] = {{ {values} }};\n'
-    path = Path(output)
-    if not path.exists() or path.read_text() != header:
-        path.write_text(header)
+    write_if_changed(Path(output), header.encode())
 
 
 if __name__ == '__main__':
