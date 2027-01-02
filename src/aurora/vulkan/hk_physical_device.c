@@ -1924,7 +1924,7 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_EXT_device_generated_commands */
       .maxIndirectPipelineCount = 4096,
-      .maxIndirectShaderObjectCount = 0,
+      .maxIndirectShaderObjectCount = 4096,
       .maxIndirectSequenceCount = HK_DGC_MAX_SEQUENCES,
       .maxIndirectCommandsTokenCount = HK_DGC_MAX_TOKENS,
       .maxIndirectCommandsTokenOffset = HK_DGC_MAX_TOKEN_OFFSET,
@@ -1934,8 +1934,10 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT,
       .supportedIndirectCommandsShaderStages =
          hk_generated_commands_stages(features),
-      .supportedIndirectCommandsShaderStagesPipelineBinding = 0,
-      .supportedIndirectCommandsShaderStagesShaderBinding = 0,
+      .supportedIndirectCommandsShaderStagesPipelineBinding =
+         VK_SHADER_STAGE_COMPUTE_BIT,
+      .supportedIndirectCommandsShaderStagesShaderBinding =
+         VK_SHADER_STAGE_COMPUTE_BIT,
       .deviceGeneratedCommandsTransformFeedback = features->transformFeedback,
       .deviceGeneratedCommandsMultiDrawIndirectCount = true,
 

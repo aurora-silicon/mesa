@@ -33,6 +33,8 @@
 #include "hk_shader.h"
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
+#include "util/simple_mtx.h"
+#include "vk_pipeline.h"
 
 /* Every sequence adds the root table it uploads and one entry per emulation
  * that submission may still switch on, for each view and each launch of the
@@ -91,7 +93,19 @@ hk_CreateIndirectCommandsLayoutEXT(
    /* What the properties do not offer must not be used. Do not record
     * something else than what was asked for. */
    struct hk_generated_action_info action;
-   if (!hk_generated_action_info(layout, &action)) {
+   bool valid = hk_generated_action_info(layout, &action);
+   if (valid && (layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IES))) {
+      for (uint32_t i = 0; i < pCreateInfo->tokenCount; ++i) {
+         const VkIndirectCommandsLayoutTokenEXT *tok = &pCreateInfo->pTokens[i];
+         if (tok->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT &&
+             tok->data.pExecutionSet->shaderStages !=
+                VK_SHADER_STAGE_COMPUTE_BIT) {
+            valid = false;
+            break;
+         }
+      }
+   }
+   if (!valid) {
       vk_indirect_command_layout_destroy(&dev->vk, pAllocator, layout);
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "unsupported indirect commands layout");
@@ -113,10 +127,18 @@ hk_DestroyIndirectCommandsLayoutEXT(
       vk_indirect_command_layout_destroy(&dev->vk, pAllocator, layout);
 }
 
-/* No stage supports execution set tokens
- * (supportedIndirectCommandsShaderStagesPipelineBinding and
- * supportedIndirectCommandsShaderStagesShaderBinding), so there is nothing to
- * use a set with. */
+struct hk_indirect_execution_set {
+   struct vk_object_base base;
+   simple_mtx_t lock;
+   bool is_shaders;
+   uint32_t max_count;
+   struct hk_api_shader *slots[];
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(hk_indirect_execution_set, base,
+                               VkIndirectExecutionSetEXT,
+                               VK_OBJECT_TYPE_INDIRECT_EXECUTION_SET_EXT)
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateIndirectExecutionSetEXT(
    VkDevice _device, const VkIndirectExecutionSetCreateInfoEXT *pCreateInfo,
@@ -125,9 +147,77 @@ hk_CreateIndirectExecutionSetEXT(
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
 
-   *pIndirectExecutionSet = VK_NULL_HANDLE;
-   return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                    "indirect execution sets are not supported");
+   bool is_shaders = false;
+   uint32_t max_count = 0;
+   struct hk_api_shader *initial = NULL;
+
+   switch (pCreateInfo->type) {
+   case VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT: {
+      const VkIndirectExecutionSetPipelineInfoEXT *pinfo =
+         pCreateInfo->info.pPipelineInfo;
+      VK_FROM_HANDLE(vk_pipeline, pipeline, pinfo->initialPipeline);
+      if (!pipeline || pipeline->stages != VK_SHADER_STAGE_COMPUTE_BIT ||
+          pinfo->maxPipelineCount == 0 ||
+          pinfo->maxPipelineCount > HK_DGC_MAX_IES_ENTRIES) {
+         *pIndirectExecutionSet = VK_NULL_HANDLE;
+         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "unsupported indirect execution set pipeline info");
+      }
+      struct vk_shader *vk_s =
+         vk_pipeline_get_shader(pipeline, MESA_SHADER_COMPUTE);
+      if (!vk_s) {
+         *pIndirectExecutionSet = VK_NULL_HANDLE;
+         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "compute pipeline missing compute shader");
+      }
+      is_shaders = false;
+      max_count = pinfo->maxPipelineCount;
+      initial = container_of(vk_s, struct hk_api_shader, vk);
+      break;
+   }
+   case VK_INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT: {
+      const VkIndirectExecutionSetShaderInfoEXT *sinfo =
+         pCreateInfo->info.pShaderInfo;
+      if (sinfo->shaderCount != 1 || sinfo->maxShaderCount == 0 ||
+          sinfo->maxShaderCount > HK_DGC_MAX_IES_ENTRIES) {
+         *pIndirectExecutionSet = VK_NULL_HANDLE;
+         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "unsupported indirect execution set shader info");
+      }
+      VK_FROM_HANDLE(vk_shader, vk_s, sinfo->pInitialShaders[0]);
+      if (!vk_s || vk_s->stage != MESA_SHADER_COMPUTE) {
+         *pIndirectExecutionSet = VK_NULL_HANDLE;
+         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "only compute shader indirect execution sets are supported");
+      }
+      is_shaders = true;
+      max_count = sinfo->maxShaderCount;
+      initial = container_of(vk_s, struct hk_api_shader, vk);
+      break;
+   }
+   default:
+      *pIndirectExecutionSet = VK_NULL_HANDLE;
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "unknown indirect execution set type");
+   }
+
+   const size_t size =
+      sizeof(struct hk_indirect_execution_set) +
+      sizeof(struct hk_api_shader *) * max_count;
+   struct hk_indirect_execution_set *ies = vk_object_zalloc(
+      &dev->vk, pAllocator, size, VK_OBJECT_TYPE_INDIRECT_EXECUTION_SET_EXT);
+   if (!ies) {
+      *pIndirectExecutionSet = VK_NULL_HANDLE;
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   simple_mtx_init(&ies->lock, mtx_plain);
+   ies->is_shaders = is_shaders;
+   ies->max_count = max_count;
+   ies->slots[0] = initial;
+
+   *pIndirectExecutionSet = hk_indirect_execution_set_to_handle(ies);
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -135,6 +225,14 @@ hk_DestroyIndirectExecutionSetEXT(VkDevice _device,
                                   VkIndirectExecutionSetEXT indirectExecutionSet,
                                   const VkAllocationCallbacks *pAllocator)
 {
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_FROM_HANDLE(hk_indirect_execution_set, ies, indirectExecutionSet);
+
+   if (!ies)
+      return;
+
+   simple_mtx_destroy(&ies->lock);
+   vk_object_free(&dev->vk, pAllocator, ies);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -143,6 +241,26 @@ hk_UpdateIndirectExecutionSetPipelineEXT(
    uint32_t executionSetWriteCount,
    const VkWriteIndirectExecutionSetPipelineEXT *pExecutionSetWrites)
 {
+   VK_FROM_HANDLE(hk_indirect_execution_set, ies, indirectExecutionSet);
+   if (!ies || !executionSetWriteCount)
+      return;
+
+   simple_mtx_lock(&ies->lock);
+   for (uint32_t i = 0; i < executionSetWriteCount; ++i) {
+      const VkWriteIndirectExecutionSetPipelineEXT *w = &pExecutionSetWrites[i];
+      if (w->index >= ies->max_count)
+         continue;
+      if (w->pipeline == VK_NULL_HANDLE) {
+         ies->slots[w->index] = NULL;
+         continue;
+      }
+      VK_FROM_HANDLE(vk_pipeline, pipeline, w->pipeline);
+      struct vk_shader *vk_s =
+         vk_pipeline_get_shader(pipeline, MESA_SHADER_COMPUTE);
+      ies->slots[w->index] =
+         vk_s ? container_of(vk_s, struct hk_api_shader, vk) : NULL;
+   }
+   simple_mtx_unlock(&ies->lock);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -151,6 +269,23 @@ hk_UpdateIndirectExecutionSetShaderEXT(
    uint32_t executionSetWriteCount,
    const VkWriteIndirectExecutionSetShaderEXT *pExecutionSetWrites)
 {
+   VK_FROM_HANDLE(hk_indirect_execution_set, ies, indirectExecutionSet);
+   if (!ies || !executionSetWriteCount)
+      return;
+
+   simple_mtx_lock(&ies->lock);
+   for (uint32_t i = 0; i < executionSetWriteCount; ++i) {
+      const VkWriteIndirectExecutionSetShaderEXT *w = &pExecutionSetWrites[i];
+      if (w->index >= ies->max_count)
+         continue;
+      if (w->shader == VK_NULL_HANDLE) {
+         ies->slots[w->index] = NULL;
+         continue;
+      }
+      VK_FROM_HANDLE(vk_shader, vk_s, w->shader);
+      ies->slots[w->index] = container_of(vk_s, struct hk_api_shader, vk);
+   }
+   simple_mtx_unlock(&ies->lock);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -844,6 +979,157 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
    }
 }
 
+static void
+hk_execute_generated_compute_ies(struct hk_cmd_buffer *cmd,
+                                 const struct vk_indirect_command_layout *layout,
+                                 const struct hk_generated_action_info *action,
+                                 const VkGeneratedCommandsInfoEXT *info,
+                                 uint32_t count)
+{
+   VK_FROM_HANDLE(hk_indirect_execution_set, ies, info->indirectExecutionSet);
+   if (!ies)
+      return;
+
+   uint32_t stack_indices[64];
+   struct hk_api_shader *stack_shaders[64];
+   uint32_t *slot_indices = stack_indices;
+   struct hk_api_shader **slot_shaders = stack_shaders;
+   uint32_t num_slots = 0;
+
+   simple_mtx_lock(&ies->lock);
+   const uint32_t max_count = ies->max_count;
+   for (uint32_t k = 0; k < max_count; ++k) {
+      if (ies->slots[k])
+         num_slots++;
+   }
+   if (num_slots > ARRAY_SIZE(stack_indices)) {
+      slot_indices = malloc(sizeof(uint32_t) * num_slots);
+      slot_shaders = malloc(sizeof(struct hk_api_shader *) * num_slots);
+      if (!slot_indices || !slot_shaders) {
+         simple_mtx_unlock(&ies->lock);
+         free(slot_indices);
+         free(slot_shaders);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
+   uint32_t n = 0;
+   for (uint32_t k = 0; k < max_count; ++k) {
+      if (ies->slots[k]) {
+         slot_indices[n] = k;
+         slot_shaders[n] = ies->slots[k];
+         n++;
+      }
+   }
+   simple_mtx_unlock(&ies->lock);
+
+   if (!num_slots)
+      goto out;
+
+   uint64_t total_dispatches;
+   uint64_t selected_size_B;
+   if (__builtin_mul_overflow((uint64_t)count, (uint64_t)num_slots,
+                              &total_dispatches) ||
+       total_dispatches > UINT32_MAX - 63u ||
+       __builtin_mul_overflow(total_dispatches,
+                              sizeof(VkDispatchIndirectCommand),
+                              &selected_size_B) ||
+       selected_size_B > UINT32_MAX) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+      goto out;
+   }
+
+   const uint64_t slot_indices_gpu =
+      hk_pool_upload(cmd, slot_indices, num_slots * sizeof(uint32_t), 4);
+   const uint64_t selected_args =
+      hk_pool_alloc(cmd, (uint32_t)selected_size_B, 4).gpu;
+   if (!slot_indices_gpu || !selected_args)
+      goto out;
+
+   if (!hk_meta_dgc_ies_select_compute(
+          cmd, info->indirectAddress, layout->stride, layout->ies_src_offset_B,
+          action->offset_B, info->sequenceCountAddress, count, slot_indices_gpu,
+          num_slots, selected_args))
+      goto out;
+
+   struct hk_api_shader *saved_shader = cmd->state.cs.shader;
+   const bool has_push_tokens =
+      (layout->dgc_info &
+       (BITFIELD_BIT(MESA_VK_DGC_PC) | BITFIELD_BIT(MESA_VK_DGC_SI))) != 0;
+
+   if (has_push_tokens) {
+      struct agx_ptr desc_ptr =
+         hk_pool_alloc(cmd, sizeof(struct libagx_dgc_desc), 8);
+      if (!desc_ptr.cpu)
+         goto out;
+
+      struct libagx_dgc_desc desc = {
+         .sequences = info->indirectAddress,
+         .count = info->sequenceCountAddress,
+         .zero_page = AGX_ZERO_PAGE_ADDRESS,
+         .stride_B = layout->stride,
+         .push_offset_B = hk_root_descriptor_offset(push),
+      };
+      const uint64_t push_dwords = hk_generated_push_tokens(layout, &desc);
+      memcpy(desc_ptr.cpu, &desc, sizeof(desc));
+
+      struct hk_generated_commands_state *gen = &cmd->state.generated;
+      *gen = (struct hk_generated_commands_state){
+         .active = true,
+         .bind_point = VK_PIPELINE_BIND_POINT_COMPUTE,
+         .push_dwords = push_dwords,
+         .desc = desc_ptr.gpu,
+      };
+      struct hk_descriptor_state *descriptors = &cmd->state.cs.descriptors;
+
+      bool ok = true;
+      for (uint32_t i = 0; i < count && ok; ++i) {
+         gen->sequence = i;
+         for (uint32_t k = 0; k < num_slots; ++k) {
+            const uint32_t remaining = (count - i) * num_slots - k;
+            if (!hk_generated_reserve_roots(cmd, 1, remaining)) {
+               ok = false;
+               break;
+            }
+            hk_cmd_bind_compute_shader(cmd, slot_shaders[k]);
+            hk_root_mark_dirty(descriptors);
+            const uint64_t dispatch_args =
+               selected_args +
+               ((uint64_t)i * num_slots + k) * sizeof(VkDispatchIndirectCommand);
+            hk_cmd_dispatch_generated(cmd, dispatch_args);
+            if (vk_command_buffer_has_error(&cmd->vk)) {
+               ok = false;
+               break;
+            }
+         }
+      }
+
+      *gen = (struct hk_generated_commands_state){0};
+      hk_descriptor_state_invalidate_uploaded_root(descriptors);
+      hk_root_mark_dirty(descriptors);
+   } else {
+      for (uint32_t i = 0; i < count; ++i) {
+         for (uint32_t k = 0; k < num_slots; ++k) {
+            hk_cmd_bind_compute_shader(cmd, slot_shaders[k]);
+            const uint64_t dispatch_args =
+               selected_args +
+               ((uint64_t)i * num_slots + k) * sizeof(VkDispatchIndirectCommand);
+            hk_cmd_dispatch_generated(cmd, dispatch_args);
+            if (vk_command_buffer_has_error(&cmd->vk))
+               goto restore_shader;
+         }
+      }
+   }
+
+restore_shader:
+   hk_cmd_bind_compute_shader(cmd, saved_shader);
+out:
+   if (slot_indices != stack_indices) {
+      free(slot_indices);
+      free(slot_shaders);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdExecuteGeneratedCommandsEXT(
    VkCommandBuffer commandBuffer, VkBool32 isPreprocessed,
@@ -894,6 +1180,10 @@ hk_CmdExecuteGeneratedCommandsEXT(
    } else {
       hk_copy_pending_drain(cmd);
       hk_cmd_split_query_access_cs(cmd);
+      if (layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IES)) {
+         hk_execute_generated_compute_ies(cmd, layout, &action, info, count);
+         return;
+      }
    }
 
    uint32_t draws_per_seq = 1;

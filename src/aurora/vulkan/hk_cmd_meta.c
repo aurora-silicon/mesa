@@ -579,6 +579,7 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT_PREP,
    HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT,
    HK_META_OBJECT_KEY_DGC_EXPAND_DRAW_COUNT,
+   HK_META_OBJECT_KEY_DGC_IES_SELECT_COMPUTE,
 };
 
 enum hk_meta_sparse_buffer_flags {
@@ -22031,5 +22032,200 @@ hk_meta_dgc_expand_draw_count(struct hk_cmd_buffer *cmd,
    hk_descriptor_state_invalidate_uploaded_root(cs_desc);
    hk_root_mark_dirty(cs_desc);
 
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+
+struct hk_dgc_ies_select_compute_push {
+   uint64_t sequences_addr;
+   uint64_t seq_count_addr;
+   uint64_t slot_indices_addr;
+   uint64_t dst_addr;
+   uint32_t seq_stride_B;
+   uint32_t ies_offset_B;
+   uint32_t dispatch_offset_B;
+   uint32_t max_seq_count;
+   uint32_t num_slots;
+};
+
+static VkResult
+hk_get_dgc_ies_select_compute_pipeline(struct hk_device *dev,
+                                       VkPipelineLayout *layout_out,
+                                       VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_DGC_IES_SELECT_COMPUTE;
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0,
+      .size = sizeof(struct hk_dgc_ies_select_compute_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &pc_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pipeline_out =
+      vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (*pipeline_out != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk_dgc_ies_select_compute");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *sequences_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, sequences_addr)));
+   nir_def *seq_count_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, seq_count_addr)));
+   nir_def *slot_indices_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, slot_indices_addr)));
+   nir_def *dst_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, dst_addr)));
+   nir_def *seq_stride_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, seq_stride_B)));
+   nir_def *ies_offset_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, ies_offset_B)));
+   nir_def *dispatch_offset_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, dispatch_offset_B)));
+   nir_def *max_seq_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, max_seq_count)));
+   nir_def *num_slots = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, num_slots)));
+
+   nir_def *total = nir_imul(&b, max_seq_count, num_slots);
+   nir_push_if(&b, nir_ult(&b, idx, total));
+   {
+      nir_def *seq = nir_udiv(&b, idx, num_slots);
+      nir_def *slot_k = nir_umod(&b, idx, num_slots);
+
+      nir_def *eff_seq;
+      nir_push_if(&b, nir_ine_imm(&b, seq_count_addr, 0));
+      nir_def *loaded_seq = nir_umin(
+         &b, nir_load_global(&b, 1, 32, seq_count_addr, .align_mul = 4),
+         max_seq_count);
+      nir_pop_if(&b, NULL);
+      eff_seq = nir_if_phi(&b, loaded_seq, max_seq_count);
+
+      nir_def *out_addr = nir_iadd(
+         &b, dst_addr,
+         nir_umul_2x32_64(&b, idx, nir_imm_int(&b, sizeof(VkDispatchIndirectCommand))));
+
+      nir_def *zero_grid = nir_imm_ivec3(&b, 0, 0, 0);
+      nir_def *grid_val = zero_grid;
+      nir_push_if(&b, nir_ult(&b, seq, eff_seq));
+      {
+         nir_def *seq_addr = nir_iadd(
+            &b, sequences_addr, nir_umul_2x32_64(&b, seq, seq_stride_B));
+         nir_def *ies_idx = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, seq_addr, nir_u2u64(&b, ies_offset_B)),
+            .align_mul = 4);
+         nir_def *want_idx = nir_load_global(
+            &b, 1, 32,
+            nir_iadd(&b, slot_indices_addr,
+                     nir_umul_2x32_64(&b, slot_k, nir_imm_int(&b, 4))),
+            .align_mul = 4);
+         nir_push_if(&b, nir_ieq(&b, ies_idx, want_idx));
+         nir_def *loaded_grid = nir_load_global(
+            &b, 3, 32, nir_iadd(&b, seq_addr, nir_u2u64(&b, dispatch_offset_B)),
+            .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         grid_val = nir_if_phi(&b, loaded_grid, zero_grid);
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *final_grid = nir_if_phi(&b, grid_val, zero_grid);
+      nir_store_global(&b, final_grid, out_addr, .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+bool
+hk_meta_dgc_ies_select_compute(struct hk_cmd_buffer *cmd,
+                               uint64_t sequences_addr, uint32_t seq_stride_B,
+                               uint32_t ies_offset_B,
+                               uint32_t dispatch_offset_B,
+                               uint64_t seq_count_addr, uint32_t max_seq_count,
+                               uint64_t slot_indices_addr, uint32_t num_slots,
+                               uint64_t dst_addr)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkResult result =
+      hk_get_dgc_ies_select_compute_pipeline(dev, &layout, &pipeline);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+
+   const struct hk_dgc_ies_select_compute_push push = {
+      .sequences_addr = sequences_addr,
+      .seq_count_addr = seq_count_addr,
+      .slot_indices_addr = slot_indices_addr,
+      .dst_addr = dst_addr,
+      .seq_stride_B = seq_stride_B,
+      .ies_offset_B = ies_offset_B,
+      .dispatch_offset_B = dispatch_offset_B,
+      .max_seq_count = max_seq_count,
+      .num_slots = num_slots,
+   };
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
+   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   disp->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                          sizeof(push), &push);
+   const uint32_t total = max_seq_count * num_slots;
+   disp->CmdDispatch(cb, DIV_ROUND_UP(total, 64u), 1, 1);
+
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   disp->CmdPipelineBarrier2(cb, &dep);
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    return !vk_command_buffer_has_error(&cmd->vk);
 }

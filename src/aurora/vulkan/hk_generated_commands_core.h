@@ -27,6 +27,7 @@
 #define HK_DGC_MAX_TOKENS       128
 #define HK_DGC_MAX_TOKEN_OFFSET 2047
 #define HK_DGC_MAX_STRIDE       2048
+#define HK_DGC_MAX_IES_ENTRIES  4096
 
 static_assert(HK_DGC_MAX_STRIDE / 4 < LIBAGX_DGC_SEQUENCE_INDEX,
               "a token dword must not alias the sequence index marker");
@@ -55,7 +56,7 @@ struct hk_generated_action_info {
 };
 
 /* The action token of a layout. False for what the driver does not advertise:
- * execution sets and ray tracing. */
+ * ray tracing and non-compute execution sets. */
 static inline bool
 hk_generated_action_info(const struct vk_indirect_command_layout *layout,
                          struct hk_generated_action_info *out)
@@ -64,10 +65,11 @@ hk_generated_action_info(const struct vk_indirect_command_layout *layout,
       layout->dgc_info &
       (BITFIELD_BIT(MESA_VK_DGC_DRAW) | BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED) |
        BITFIELD_BIT(MESA_VK_DGC_DRAW_MESH) | BITFIELD_BIT(MESA_VK_DGC_DISPATCH));
-   const uint32_t unsupported =
-      BITFIELD_BIT(MESA_VK_DGC_IES) | BITFIELD_BIT(MESA_VK_DGC_RT);
+   const bool has_ies = (layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IES)) != 0;
 
-   if (util_bitcount(actions) != 1 || (layout->dgc_info & unsupported) ||
+   if (util_bitcount(actions) != 1 ||
+       (layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_RT)) ||
+       (has_ies && !(actions & BITFIELD_BIT(MESA_VK_DGC_DISPATCH))) ||
        (layout->draw_count && (actions & BITFIELD_BIT(MESA_VK_DGC_DISPATCH))) ||
        (layout->stride & 3) || layout->stride > HK_DGC_MAX_STRIDE)
       return false;
