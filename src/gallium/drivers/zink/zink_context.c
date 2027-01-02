@@ -1286,6 +1286,8 @@ zink_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *pres,
 
       if (zink_is_swapchain(res)) {
          if (!zink_kopper_acquire(ctx, res, UINT64_MAX)) {
+            zink_resource_reference(&sampler_view->import2d, NULL);
+            pipe_resource_reference(&sampler_view->base.texture, NULL);
             FREE_CL(sampler_view);
             return NULL;
          }
