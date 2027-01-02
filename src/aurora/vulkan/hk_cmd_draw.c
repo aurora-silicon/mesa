@@ -50396,16 +50396,24 @@ hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
       hk_xfer_check_draw(cmd, count, count + sizeof(uint32_t));
 }
 
+/* The draw of one sequence with an explicit gl_DrawID. */
+void
+hk_cmd_draw_generated_id(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+                         uint64_t args, bool indexed)
+{
+   const struct hk_addr_range ib = cmd->state.gfx.index.buffer;
+
+   hk_draw(cmd, draw_id,
+           indexed ? agx_draw_indexed_indirect(args, ib.addr, ib.range, 0, 0)
+                   : agx_draw_indirect(args));
+}
+
 /* The draw of one sequence. It is the only one of its command: gl_DrawID is
  * zero. */
 void
 hk_cmd_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args, bool indexed)
 {
-   const struct hk_addr_range ib = cmd->state.gfx.index.buffer;
-
-   hk_draw(cmd, 0,
-           indexed ? agx_draw_indexed_indirect(args, ib.addr, ib.range, 0, 0)
-                   : agx_draw_indirect(args));
+   hk_cmd_draw_generated_id(cmd, 0, args, indexed);
 }
 
 bool
@@ -50540,10 +50548,17 @@ out:
 }
 
 void
-hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid)
+hk_cmd_draw_mesh_generated_id(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+                              uint64_t grid)
 {
    hk_foreach_view(cmd)
-      hk_draw_mesh_native(cmd, grid, NULL, 0, 0);
+      hk_draw_mesh_native(cmd, grid, NULL, draw_id, 0);
+}
+
+void
+hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid)
+{
+   hk_cmd_draw_mesh_generated_id(cmd, 0, grid);
 }
 
 /* Sequences that are draws and nothing else are the records of a multi-draw.

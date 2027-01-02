@@ -686,18 +686,19 @@ hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
 }
 
 static void
-hk_generated_action(struct hk_cmd_buffer *cmd, enum hk_generated_action action,
-                    uint64_t args)
+hk_generated_action_id(struct hk_cmd_buffer *cmd,
+                       enum hk_generated_action action, uint32_t draw_id,
+                       uint64_t args)
 {
    switch (action) {
    case HK_GENERATED_DRAW:
-      hk_cmd_draw_generated(cmd, args, false);
+      hk_cmd_draw_generated_id(cmd, draw_id, args, false);
       break;
    case HK_GENERATED_DRAW_INDEXED:
-      hk_cmd_draw_generated(cmd, args, true);
+      hk_cmd_draw_generated_id(cmd, draw_id, args, true);
       break;
    case HK_GENERATED_DRAW_MESH:
-      hk_cmd_draw_mesh_generated(cmd, args);
+      hk_cmd_draw_mesh_generated_id(cmd, draw_id, args);
       break;
    case HK_GENERATED_DISPATCH:
       hk_cmd_dispatch_generated(cmd, args);
@@ -711,7 +712,7 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
                              const struct hk_generated_action_info *action,
                              const VkGeneratedCommandsInfoEXT *info,
                              uint32_t count, uint64_t args,
-                             uint32_t args_stride_B,
+                             uint32_t args_stride_B, uint32_t draws_per_seq,
                              struct hk_dgc_vdm_truncate *trunc)
 {
    const bool graphics = action->action != HK_GENERATED_DISPATCH;
@@ -782,6 +783,7 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
          hk_root_mark_dirty(descriptors);
 
       if (trunc && trunc->active) {
+         assert(draws_per_seq == 1);
          if (!hk_cmd_dgc_vdm_truncate_record(
                 cmd, trunc, i, args + (uint64_t)i * args_stride_B,
                 action->action == HK_GENERATED_DRAW_INDEXED)) {
@@ -789,12 +791,17 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
             break;
          }
       } else {
-         hk_generated_action(cmd, action->action,
-                             args + (uint64_t)i * args_stride_B);
-         if (vk_command_buffer_has_error(&cmd->vk)) {
-            recorded_all = false;
-            break;
+         for (uint32_t d = 0; d < draws_per_seq; ++d) {
+            const uint64_t draw_args =
+               args + ((uint64_t)i * draws_per_seq + d) * args_stride_B;
+            hk_generated_action_id(cmd, action->action, d, draw_args);
+            if (vk_command_buffer_has_error(&cmd->vk)) {
+               recorded_all = false;
+               break;
+            }
          }
+         if (!recorded_all)
+            break;
       }
       if (unlikely(has_raw_buf_tokens)) {
          if (cmd->current_cs.gfx)
@@ -859,10 +866,16 @@ hk_CmdExecuteGeneratedCommandsEXT(
    }
 
    const bool graphics = action.action != HK_GENERATED_DISPATCH;
+   if (action.draw_count && !info->maxDrawCount)
+      return;
+
    uint64_t args = info->indirectAddress + action.offset_B;
    uint32_t args_stride_B = layout->stride;
+   const uint32_t token_size_B =
+      action.draw_count ? sizeof(VkDrawIndirectCountIndirectCommandEXT)
+                        : action.words * 4u;
    const uint64_t args_size_B =
-      (uint64_t)(count - 1) * args_stride_B + action.words * 4;
+      (uint64_t)(count - 1) * args_stride_B + token_size_B;
    const uint64_t avail_size_B =
       info->indirectAddressSize >= action.offset_B
          ? info->indirectAddressSize - action.offset_B
@@ -876,9 +889,59 @@ hk_CmdExecuteGeneratedCommandsEXT(
    if (graphics) {
       hk_cmd_begin_generated_draws(cmd, info->indirectAddress, seq_size_B,
                                    info->sequenceCountAddress);
+      if (action.draw_count)
+         hk_xfer_check_draw_slow(cmd, 0, UINT64_MAX);
    } else {
       hk_copy_pending_drain(cmd);
       hk_cmd_split_query_access_cs(cmd);
+   }
+
+   uint32_t draws_per_seq = 1;
+   if (action.draw_count) {
+      const uint32_t max_draw_count = info->maxDrawCount;
+      uint64_t total_draws;
+      uint64_t expanded_size_B;
+      if (__builtin_mul_overflow((uint64_t)count, (uint64_t)max_draw_count,
+                                 &total_draws) ||
+          total_draws > UINT32_MAX - 63u ||
+          __builtin_mul_overflow(total_draws, (uint64_t)action.words * 4u,
+                                 &expanded_size_B) ||
+          expanded_size_B > UINT32_MAX) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+         return;
+      }
+
+      const uint64_t expanded =
+         hk_pool_alloc(cmd, (uint32_t)expanded_size_B, 4).gpu;
+      if (!expanded)
+         return;
+
+      if (!hk_meta_dgc_expand_draw_count(cmd, args, args_stride_B,
+                                         info->sequenceCountAddress, count,
+                                         max_draw_count, action.words,
+                                         expanded))
+         return;
+
+      args = expanded;
+      args_stride_B = action.words * 4u;
+      draws_per_seq = max_draw_count;
+
+      if (action.has_tokens) {
+         hk_generated_token_sequences(cmd, layout, &action, info, count, args,
+                                      args_stride_B, draws_per_seq, NULL);
+         return;
+      }
+
+      for (uint32_t i = 0; i < count; ++i) {
+         for (uint32_t d = 0; d < draws_per_seq; ++d) {
+            const uint64_t draw_args =
+               args + ((uint64_t)i * draws_per_seq + d) * args_stride_B;
+            hk_generated_action_id(cmd, action.action, d, draw_args);
+            if (vk_command_buffer_has_error(&cmd->vk))
+               return;
+         }
+      }
+      return;
    }
 
    if (action.only && (action.action == HK_GENERATED_DRAW ||
@@ -951,7 +1014,7 @@ hk_CmdExecuteGeneratedCommandsEXT(
 
    if (!action.only) {
       hk_generated_token_sequences(cmd, layout, &action, info, count, args,
-                                   args_stride_B,
+                                   args_stride_B, draws_per_seq,
                                    trunc.active ? &trunc : NULL);
       return;
    }
@@ -966,8 +1029,8 @@ hk_CmdExecuteGeneratedCommandsEXT(
             break;
          }
       } else {
-         hk_generated_action(cmd, action.action,
-                             args + (uint64_t)i * args_stride_B);
+         hk_generated_action_id(cmd, action.action, 0,
+                                args + (uint64_t)i * args_stride_B);
          if (vk_command_buffer_has_error(&cmd->vk)) {
             recorded_all = false;
             break;

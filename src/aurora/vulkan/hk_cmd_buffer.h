@@ -14276,6 +14276,8 @@ void hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
                                   uint64_t args_size_B, uint64_t count);
 void hk_cmd_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
                            bool indexed);
+void hk_cmd_draw_generated_id(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+                              uint64_t args, bool indexed);
 bool hk_cmd_dgc_vdm_truncate_begin(struct hk_cmd_buffer *cmd,
                                    struct hk_dgc_vdm_truncate *trunc,
                                    uint64_t args, uint64_t args_size_B,
@@ -14290,6 +14292,15 @@ void hk_cmd_dgc_vdm_truncate_end(struct hk_cmd_buffer *cmd,
                                  uint64_t count_addr, uint32_t max_count,
                                  bool ok);
 void hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid);
+void hk_cmd_draw_mesh_generated_id(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+                                   uint64_t grid);
+bool hk_meta_dgc_expand_draw_count(struct hk_cmd_buffer *cmd,
+                                   uint64_t sequences_addr,
+                                   uint32_t seq_stride_B,
+                                   uint64_t seq_count_addr,
+                                   uint32_t max_seq_count,
+                                   uint32_t max_draw_count, uint32_t words,
+                                   uint64_t dst_addr);
 bool hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
                                  uint64_t avail_size_B, uint32_t stride_B,
                                  uint32_t max_count, uint64_t count,

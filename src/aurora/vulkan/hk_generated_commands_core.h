@@ -46,10 +46,16 @@ struct hk_generated_action_info {
    /* The action is the only token, so the sequences are the array of arguments
     * of a multi-draw. */
    bool only;
+   /* The layout carries non-action tokens (push constants, sequence index,
+    * vertex/index buffers). */
+   bool has_tokens;
+   /* The action token is a DRAW*COUNT token carrying a
+    * VkDrawIndirectCountIndirectCommandEXT. */
+   bool draw_count;
 };
 
 /* The action token of a layout. False for what the driver does not advertise:
- * execution sets, ray tracing and draws with a count of their own. */
+ * execution sets and ray tracing. */
 static inline bool
 hk_generated_action_info(const struct vk_indirect_command_layout *layout,
                          struct hk_generated_action_info *out)
@@ -62,13 +68,15 @@ hk_generated_action_info(const struct vk_indirect_command_layout *layout,
       BITFIELD_BIT(MESA_VK_DGC_IES) | BITFIELD_BIT(MESA_VK_DGC_RT);
 
    if (util_bitcount(actions) != 1 || (layout->dgc_info & unsupported) ||
-       layout->draw_count || (layout->stride & 3) ||
-       layout->stride > HK_DGC_MAX_STRIDE)
+       (layout->draw_count && (actions & BITFIELD_BIT(MESA_VK_DGC_DISPATCH))) ||
+       (layout->stride & 3) || layout->stride > HK_DGC_MAX_STRIDE)
       return false;
 
    *out = (struct hk_generated_action_info){
       .offset_B = layout->draw_src_offset_B,
-      .only = layout->dgc_info == actions,
+      .only = layout->dgc_info == actions && !layout->draw_count,
+      .has_tokens = layout->dgc_info != actions,
+      .draw_count = layout->draw_count,
    };
 
    switch (ffs(actions) - 1) {

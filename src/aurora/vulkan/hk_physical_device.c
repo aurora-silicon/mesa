@@ -1937,7 +1937,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .supportedIndirectCommandsShaderStagesPipelineBinding = 0,
       .supportedIndirectCommandsShaderStagesShaderBinding = 0,
       .deviceGeneratedCommandsTransformFeedback = features->transformFeedback,
-      .deviceGeneratedCommandsMultiDrawIndirectCount = false,
+      .deviceGeneratedCommandsMultiDrawIndirectCount = true,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,

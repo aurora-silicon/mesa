@@ -578,6 +578,7 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_COPY_MEMORY_INDIRECT,
    HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT_PREP,
    HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT,
+   HK_META_OBJECT_KEY_DGC_EXPAND_DRAW_COUNT,
 };
 
 enum hk_meta_sparse_buffer_flags {
@@ -21770,4 +21771,265 @@ out:
    hk_sync_xfer_end(cmd);
    if (unlikely(sparse_ro_dst))
       hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
+}
+
+struct hk_dgc_expand_draw_count_push {
+   uint64_t sequences_addr;
+   uint64_t seq_count_addr;
+   uint64_t dst_addr;
+   uint32_t seq_stride_B;
+   uint32_t max_seq_count;
+   uint32_t max_draw_count;
+   uint32_t words;
+};
+
+static VkResult
+hk_get_dgc_expand_draw_count_pipeline(struct hk_device *dev,
+                                      VkPipelineLayout *layout_out,
+                                      VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_DGC_EXPAND_DRAW_COUNT;
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0,
+      .size = sizeof(struct hk_dgc_expand_draw_count_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &pc_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pipeline_out =
+      vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (*pipeline_out != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk_dgc_expand_draw_count");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *sequences_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, sequences_addr)));
+   nir_def *seq_count_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, seq_count_addr)));
+   nir_def *dst_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, dst_addr)));
+   nir_def *seq_stride_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, seq_stride_B)));
+   nir_def *max_seq_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, max_seq_count)));
+   nir_def *max_draw_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, max_draw_count)));
+   nir_def *words = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, words)));
+
+   nir_def *total = nir_imul(&b, max_seq_count, max_draw_count);
+   nir_push_if(&b, nir_ult(&b, idx, total));
+   {
+      nir_def *seq = nir_udiv(&b, idx, max_draw_count);
+      nir_def *draw = nir_umod(&b, idx, max_draw_count);
+
+      nir_def *eff_seq;
+      nir_push_if(&b, nir_ine_imm(&b, seq_count_addr, 0));
+      nir_def *loaded_seq = nir_umin(
+         &b, nir_load_global(&b, 1, 32, seq_count_addr, .align_mul = 4),
+         max_seq_count);
+      nir_pop_if(&b, NULL);
+      eff_seq = nir_if_phi(&b, loaded_seq, max_seq_count);
+
+      nir_def *out_base = nir_iadd(
+         &b, dst_addr,
+         nir_umul_2x32_64(&b, idx, nir_ishl_imm(&b, words, 2)));
+
+      nir_def *imm_false = nir_imm_false(&b);
+      nir_def *imm_zero64 = nir_imm_int64(&b, 0);
+      nir_def *src_base_valid = imm_false;
+      nir_def *src_base_val = imm_zero64;
+      nir_push_if(&b, nir_ult(&b, seq, eff_seq));
+      {
+         nir_def *tok_addr = nir_iadd(
+            &b, sequences_addr, nir_umul_2x32_64(&b, seq, seq_stride_B));
+         nir_def *buf_addr = hk_load_global_u64_unaligned4(
+            &b, nir_iadd_imm(
+                   &b, tok_addr,
+                   offsetof(VkDrawIndirectCountIndirectCommandEXT, bufferAddress)));
+         nir_def *draw_stride = nir_load_global(
+            &b, 1, 32,
+            nir_iadd_imm(&b, tok_addr,
+                         offsetof(VkDrawIndirectCountIndirectCommandEXT, stride)),
+            .align_mul = 4);
+         nir_def *cmd_count = nir_umin(
+            &b,
+            nir_load_global(
+               &b, 1, 32,
+               nir_iadd_imm(
+                  &b, tok_addr,
+                  offsetof(VkDrawIndirectCountIndirectCommandEXT, commandCount)),
+               .align_mul = 4),
+            max_draw_count);
+         src_base_valid = nir_ult(&b, draw, cmd_count);
+         src_base_val =
+            nir_iadd(&b, buf_addr, nir_umul_2x32_64(&b, draw, draw_stride));
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *active = nir_if_phi(&b, src_base_valid, imm_false);
+      nir_def *src_base = nir_if_phi(&b, src_base_val, imm_zero64);
+
+      nir_push_if(&b, active);
+      {
+         for (uint32_t w = 0; w < 5; ++w) {
+            if (w >= 3)
+               nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, w), words));
+            nir_def *val = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, src_base, w * 4u), .align_mul = 4);
+            nir_store_global(&b, val, nir_iadd_imm(&b, out_base, w * 4u),
+                             .align_mul = 4);
+            if (w >= 3)
+               nir_pop_if(&b, NULL);
+         }
+      }
+      nir_push_else(&b, NULL);
+      {
+         for (uint32_t w = 0; w < 5; ++w) {
+            if (w >= 3)
+               nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, w), words));
+            nir_store_global(&b, nir_imm_int(&b, 0),
+                             nir_iadd_imm(&b, out_base, w * 4u),
+                             .align_mul = 4);
+            if (w >= 3)
+               nir_pop_if(&b, NULL);
+         }
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+bool
+hk_meta_dgc_expand_draw_count(struct hk_cmd_buffer *cmd,
+                              uint64_t sequences_addr, uint32_t seq_stride_B,
+                              uint64_t seq_count_addr, uint32_t max_seq_count,
+                              uint32_t max_draw_count, uint32_t words,
+                              uint64_t dst_addr)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkResult result =
+      hk_get_dgc_expand_draw_count_pipeline(dev, &layout, &pipeline);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+
+   struct vk_shader *vk_s =
+      vk_pipeline_get_shader(vk_pipeline_from_handle(pipeline),
+                             MESA_SHADER_COMPUTE);
+   struct hk_shader *s =
+      hk_only_variant(container_of(vk_s, struct hk_api_shader, vk));
+
+   hk_zclear_internal_begin(cmd);
+   struct hk_cs *pre =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+   hk_zclear_internal_end(cmd);
+   if (!pre)
+      return false;
+
+   const struct hk_dgc_expand_draw_count_push push = {
+      .sequences_addr = sequences_addr,
+      .seq_count_addr = seq_count_addr,
+      .dst_addr = dst_addr,
+      .seq_stride_B = seq_stride_B,
+      .max_seq_count = max_seq_count,
+      .max_draw_count = max_draw_count,
+      .words = words,
+   };
+
+   struct hk_descriptor_state *cs_desc = &cmd->state.cs.descriptors;
+   uint8_t saved_push[sizeof(push)];
+   memcpy(saved_push, cs_desc->root.push, sizeof(push));
+   const struct {
+      uint32_t base_group[3];
+      uint64_t group_count_addr;
+      uint64_t grid_helper_sparse_map_addr;
+      uint64_t trace_rays_addr;
+      uint64_t constant_data_addr;
+   } saved_cs = {
+      .base_group = {
+         cs_desc->root.cs.base_group[0],
+         cs_desc->root.cs.base_group[1],
+         cs_desc->root.cs.base_group[2],
+      },
+      .group_count_addr = cs_desc->root.cs.group_count_addr,
+      .grid_helper_sparse_map_addr = cs_desc->root.cs.grid_helper_sparse_map_addr,
+      .trace_rays_addr = cs_desc->root.cs.trace_rays_addr,
+      .constant_data_addr = cs_desc->root.cs.constant_data_addr,
+   };
+   const bool saved_in_meta = cmd->in_meta;
+
+   cmd->in_meta = true;
+   memcpy(cs_desc->root.push, &push, sizeof(push));
+   cs_desc->root.cs.base_group[0] = 0;
+   cs_desc->root.cs.base_group[1] = 0;
+   cs_desc->root.cs.base_group[2] = 0;
+   cs_desc->root.cs.group_count_addr = 0;
+   cs_desc->root.cs.grid_helper_sparse_map_addr = 0;
+   cs_desc->root.cs.trace_rays_addr = 0;
+   cs_desc->root.cs.constant_data_addr = 0;
+   hk_descriptor_state_invalidate_uploaded_root(cs_desc);
+   hk_root_mark_dirty(cs_desc);
+
+   const uint32_t total = max_seq_count * max_draw_count;
+   const uint32_t threads = DIV_ROUND_UP(total, 64u) * 64u;
+   hk_dispatch_with_local_size(cmd, pre, s, agx_1d(threads),
+                               agx_workgroup(64, 1, 1));
+   hk_cs_note_bda_access(cmd, pre, true);
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      hk_cdm_ensure_flush_space(cmd, pre);
+      hk_cdm_cache_flush(dev, pre);
+   }
+
+   cmd->in_meta = saved_in_meta;
+   memcpy(cs_desc->root.push, saved_push, sizeof(push));
+   cs_desc->root.cs.base_group[0] = saved_cs.base_group[0];
+   cs_desc->root.cs.base_group[1] = saved_cs.base_group[1];
+   cs_desc->root.cs.base_group[2] = saved_cs.base_group[2];
+   cs_desc->root.cs.group_count_addr = saved_cs.group_count_addr;
+   cs_desc->root.cs.grid_helper_sparse_map_addr =
+      saved_cs.grid_helper_sparse_map_addr;
+   cs_desc->root.cs.trace_rays_addr = saved_cs.trace_rays_addr;
+   cs_desc->root.cs.constant_data_addr = saved_cs.constant_data_addr;
+   hk_descriptor_state_invalidate_uploaded_root(cs_desc);
+   hk_root_mark_dirty(cs_desc);
+
+   return !vk_command_buffer_has_error(&cmd->vk);
 }
