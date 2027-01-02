@@ -1406,10 +1406,451 @@ test_minmax_border_guard_and_fp16_coords(void)
    }
 }
 
+static nir_shader *
+build_separate_sampled_2d_compute_shader_on_set(unsigned desc_set)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "scoped minmax sep cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
+      "tex");
+   tex->data.descriptor_set = desc_set;
+   tex->data.binding = 0;
+
+   nir_variable *samp = nir_variable_create(
+      b.shader, nir_var_uniform, glsl_bare_sampler_type(), "samp");
+   samp->data.descriptor_set = desc_set;
+   samp->data.binding = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *uv = nir_fmul_imm(&b, nir_u2f32(&b, nir_vec2(&b, tid, tid)), 0.0625f);
+   nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
+   nir_deref_instr *samp_deref = nir_build_deref_var(&b, samp);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &samp_deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_def *out_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                             .base = 0, .range = 8);
+   nir_def *addr = nir_iadd(&b, out_ptr, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+   nir_deref_instr *dst = nir_build_deref_cast_with_alignment(
+      &b, addr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
+   nir_store_deref(&b, dst, nir_f2u32(&b, nir_channel(&b, &txl->def, 0)), 1);
+   return b.shader;
+}
+
+static void
+test_uab_sampler_classification_and_device_minmax_gate(void)
+{
+   struct scoped_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17P);
+   VkDevice vk_dev = hk_device_to_handle(&f->dev);
+   VkCommandBuffer vk_cmd = hk_cmd_buffer_to_handle(&f->cmd);
+
+   const VkSamplerCreateInfo normal_ci = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+   };
+   VkSampler normal_samp = VK_NULL_HANDLE;
+   CHECK(hk_CreateSampler(vk_dev, &normal_ci, NULL, &normal_samp) == VK_SUCCESS);
+
+   const VkSamplerCreateInfo defer_ci = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+   };
+   VkSampler defer_samp = VK_NULL_HANDLE;
+   CHECK(hk_CreateSampler(vk_dev, &defer_ci, NULL, &defer_samp) == VK_SUCCESS);
+   CHECK(hk_sampler_from_handle(defer_samp)->deferred_rgba4_border);
+
+   /* Layout A: UAB SAMPLED_IMAGE + non-UAB SAMPLER + UAB STORAGE_BUFFER ->
+    * has_update_after_bind == true, but neither minmax nor border samplers can
+    * be updated after bind. */
+   const VkDescriptorSetLayoutBinding a_bindings[3] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      },
+      {
+         .binding = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      },
+   };
+   const VkDescriptorBindingFlags a_bflags[3] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      0,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo a_bf_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = 3,
+      .pBindingFlags = a_bflags,
+   };
+   const VkDescriptorSetLayoutCreateInfo a_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &a_bf_ci,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = 3,
+      .pBindings = a_bindings,
+   };
+   VkDescriptorSetLayout layout_a_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateDescriptorSetLayout(vk_dev, &a_ci, NULL, &layout_a_h) ==
+         VK_SUCCESS);
+   struct hk_descriptor_set_layout *layout_a =
+      hk_descriptor_set_layout_from_handle(layout_a_h);
+   CHECK(layout_a->has_update_after_bind);
+   CHECK(layout_a->uab_sampler_classified);
+   CHECK(!layout_a->has_uab_minmax_samplers);
+   CHECK(!layout_a->has_uab_border_samplers);
+   CHECK(!hk_descriptor_set_layout_allows_uab_minmax_samplers(layout_a));
+   CHECK(!hk_descriptor_set_layout_allows_uab_border_samplers(layout_a));
+
+   /* Layout B: UAB COMBINED_IMAGE_SAMPLER with normal immutable sampler ->
+    * neither minmax nor border samplers can change after bind. */
+   VkDescriptorSetLayout layout_b_h = create_set_layout(
+      &f->dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, &normal_samp);
+   struct hk_descriptor_set_layout *layout_b =
+      hk_descriptor_set_layout_from_handle(layout_b_h);
+   CHECK(layout_b->has_update_after_bind && layout_b->uab_sampler_classified);
+   CHECK(!layout_b->has_uab_minmax_samplers);
+   CHECK(!layout_b->has_uab_border_samplers);
+
+   /* Layout C: UAB COMBINED_IMAGE_SAMPLER with immutable deferred-RGBA4 border
+    * sampler -> minmax cannot change, but border MUST remain tracked because a
+    * later RGBA4 image view write activates deferred RGBA4 border emulation. */
+   VkDescriptorSetLayout layout_c_h = create_set_layout(
+      &f->dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, &defer_samp);
+   struct hk_descriptor_set_layout *layout_c =
+      hk_descriptor_set_layout_from_handle(layout_c_h);
+   CHECK(layout_c->has_update_after_bind && layout_c->uab_sampler_classified);
+   CHECK(!layout_c->has_uab_minmax_samplers);
+   CHECK(layout_c->has_uab_border_samplers);
+
+   /* Layout D: UAB MUTABLE_EXT without any sampler type -> neither tracked. */
+   const VkDescriptorType d_types[2] = {
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+   };
+   const VkMutableDescriptorTypeListEXT d_list = {
+      .descriptorTypeCount = 2,
+      .pDescriptorTypes = d_types,
+   };
+   const VkMutableDescriptorTypeCreateInfoEXT d_mut = {
+      .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+      .mutableDescriptorTypeListCount = 1,
+      .pMutableDescriptorTypeLists = &d_list,
+   };
+   const VkDescriptorBindingFlags mut_bf =
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo d_bf_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .pNext = &d_mut,
+      .bindingCount = 1,
+      .pBindingFlags = &mut_bf,
+   };
+   const VkDescriptorSetLayoutBinding mut_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   const VkDescriptorSetLayoutCreateInfo d_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &d_bf_ci,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = 1,
+      .pBindings = &mut_binding,
+   };
+   VkDescriptorSetLayout layout_d_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateDescriptorSetLayout(vk_dev, &d_ci, NULL, &layout_d_h) ==
+         VK_SUCCESS);
+   struct hk_descriptor_set_layout *layout_d =
+      hk_descriptor_set_layout_from_handle(layout_d_h);
+   CHECK(layout_d->has_update_after_bind && layout_d->uab_sampler_classified);
+   CHECK(!layout_d->has_uab_minmax_samplers);
+   CHECK(!layout_d->has_uab_border_samplers);
+
+   /* Layout E: UAB MUTABLE_EXT including SAMPLER -> both tracked. */
+   const VkDescriptorType e_types[2] = {
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_SAMPLER,
+   };
+   const VkMutableDescriptorTypeListEXT e_list = {
+      .descriptorTypeCount = 2,
+      .pDescriptorTypes = e_types,
+   };
+   const VkMutableDescriptorTypeCreateInfoEXT e_mut = {
+      .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+      .mutableDescriptorTypeListCount = 1,
+      .pMutableDescriptorTypeLists = &e_list,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo e_bf_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .pNext = &e_mut,
+      .bindingCount = 1,
+      .pBindingFlags = &mut_bf,
+   };
+   const VkDescriptorSetLayoutCreateInfo e_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &e_bf_ci,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = 1,
+      .pBindings = &mut_binding,
+   };
+   VkDescriptorSetLayout layout_e_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateDescriptorSetLayout(vk_dev, &e_ci, NULL, &layout_e_h) ==
+         VK_SUCCESS);
+   struct hk_descriptor_set_layout *layout_e =
+      hk_descriptor_set_layout_from_handle(layout_e_h);
+   CHECK(layout_e->has_update_after_bind && layout_e->uab_sampler_classified);
+   CHECK(layout_e->has_uab_minmax_samplers);
+   CHECK(layout_e->has_uab_border_samplers);
+
+   /* Layout F: UAB COMBINED_IMAGE_SAMPLER (mutable sampler) -> both tracked. */
+   VkDescriptorSetLayout layout_f_h = create_set_layout(
+      &f->dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, NULL);
+   struct hk_descriptor_set_layout *layout_f =
+      hk_descriptor_set_layout_from_handle(layout_f_h);
+   CHECK(layout_f->has_update_after_bind && layout_f->uab_sampler_classified);
+   CHECK(layout_f->has_uab_minmax_samplers);
+   CHECK(layout_f->has_uab_border_samplers);
+
+   /* Allocate sets for Layout A (UAB SAMPLED_IMAGE + non-UAB SAMPLER) and
+    * Layout F (UAB COMBINED_IMAGE_SAMPLER). */
+   const VkDescriptorPoolSize pool_sizes[4] = {
+      {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 8},
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 8},
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 8},
+      {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8},
+   };
+   const VkDescriptorPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+      .maxSets = 8,
+      .poolSizeCount = ARRAY_SIZE(pool_sizes),
+      .pPoolSizes = pool_sizes,
+   };
+   VkDescriptorPool dpool = VK_NULL_HANDLE;
+   CHECK(hk_CreateDescriptorPool(vk_dev, &pool_ci, NULL, &dpool) == VK_SUCCESS);
+
+   VkDescriptorSetLayout alloc_layouts[2] = {layout_a_h, layout_f_h};
+   VkDescriptorSet sets[2] = {0};
+   const VkDescriptorSetAllocateInfo ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 2,
+      .pSetLayouts = alloc_layouts,
+   };
+   CHECK(hk_AllocateDescriptorSets(vk_dev, &ai, sets) == VK_SUCCESS);
+   const VkDescriptorImageInfo samp_a_info = {.sampler = normal_samp};
+   const VkWriteDescriptorSet w_samp_a = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = sets[0],
+      .dstBinding = 1,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .pImageInfo = &samp_a_info,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_samp_a, 0, NULL);
+   write_sampler_to_set(&f->dev, sets[1],
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, normal_samp);
+
+   VkPipelineLayout pl_a = create_pipeline_layout(&f->dev, 1, &layout_a_h);
+   VkPipelineLayout pl_f = create_pipeline_layout(&f->dev, 1, &layout_f_h);
+   struct vk_descriptor_set_layout *vk_la[1] = {&layout_a->vk};
+   struct vk_descriptor_set_layout *vk_lf[1] = {&layout_f->vk};
+   struct hk_api_shader *cs_a = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_separate_sampled_2d_compute_shader_on_set(0), 1, vk_la);
+   struct hk_api_shader *cs_f = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE, build_sampled_2d_compute_shader_on_set(0),
+      1, vk_lf);
+   CHECK(cs_a->late_desc_lazy_twin && cs_a->border_source != NULL &&
+         cs_a->minmax_source != NULL && cs_f->late_desc_lazy_twin);
+
+   /* 1. Layout A bound: uab_sets_mask is set (because SAMPLED_IMAGE/SSBO are
+    *    UAB), but the SAMPLER binding is non-UAB, so both uab_no_* masks
+    *    suppress late border/minmax tracking and force_full submit patching. */
+   p_atomic_set(&f->pdev.minmax_emulation, 1);
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_cmd_bind_compute_shader(&f->cmd, cs_a);
+   const VkBindDescriptorSetsInfo bind_a = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .layout = pl_a,
+      .firstSet = 0,
+      .descriptorSetCount = 1,
+      .pDescriptorSets = &sets[0],
+   };
+   hk_CmdBindDescriptorSets2KHR(vk_cmd, &bind_a);
+   CHECK(f->cmd.state.cs.descriptors.uab_sets_mask == BITFIELD_BIT(0));
+   CHECK(f->cmd.state.cs.descriptors.uab_no_minmax_sampler_sets_mask ==
+         BITFIELD_BIT(0));
+   CHECK(f->cmd.state.cs.descriptors.uab_no_border_sampler_sets_mask ==
+         BITFIELD_BIT(0));
+   CHECK(!hk_descriptor_state_may_need_late_minmax(
+      &f->cmd.state.cs.descriptors, BITFIELD_BIT(0)));
+   CHECK(!hk_descriptor_state_may_need_late_border(
+      &f->cmd.state.cs.descriptors, BITFIELD_BIT(0)));
+
+   /* Meta save/restore must preserve both uab_no_* masks. */
+   struct hk_meta_save save;
+   hk_meta_begin(&f->cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_meta_end(&f->cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(f->cmd.state.cs.descriptors.uab_sets_mask == BITFIELD_BIT(0));
+   CHECK(f->cmd.state.cs.descriptors.uab_no_minmax_sampler_sets_mask ==
+         BITFIELD_BIT(0));
+   CHECK(f->cmd.state.cs.descriptors.uab_no_border_sampler_sets_mask ==
+         BITFIELD_BIT(0));
+
+   hk_CmdDispatchBase(vk_cmd, 0, 0, 0, 1, 1, 1);
+   CHECK(!f->cmd.lazy_twin_needs_minmax && !f->cmd.lazy_twin_needs_border);
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   const uint32_t gen_b0 = p_atomic_read(&f->cmd.pack_gen);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen_b0);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, true) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_minmax) == 0);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
+   if (util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                  struct hk_lazy_twin_site) > 0) {
+      struct hk_lazy_twin_site *site_a = util_dynarray_element(
+         &f->cmd.lazy_twin_sites, struct hk_lazy_twin_site, 0);
+      CHECK(!site_a->needs_minmax && !site_a->patched_minmax);
+      CHECK(!site_a->needs_border);
+   }
+
+   /* 2. Device without samplerFilterMinmax (disallow_minmax_emulation = true)
+    *    with UAB sampler set (Layout F): minmax tracking and force_full minmax
+    *    patching stay completely disabled while pdev->minmax_emulation == 0. */
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   f->dev.disallow_minmax_emulation = true;
+   CHECK(!hk_device_minmax_emulation_possible(&f->dev,
+                                              &f->pdev.minmax_emulation));
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_cmd_bind_compute_shader(&f->cmd, cs_f);
+   const VkBindDescriptorSetsInfo bind_f = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .layout = pl_f,
+      .firstSet = 0,
+      .descriptorSetCount = 1,
+      .pDescriptorSets = &sets[1],
+   };
+   hk_CmdBindDescriptorSets2KHR(vk_cmd, &bind_f);
+   CHECK(f->cmd.state.cs.descriptors.uab_sets_mask == BITFIELD_BIT(0));
+   CHECK(f->cmd.state.cs.descriptors.uab_no_minmax_sampler_sets_mask == 0);
+   CHECK(f->cmd.state.cs.descriptors.uab_no_border_sampler_sets_mask == 0);
+
+   hk_CmdDispatchBase(vk_cmd, 0, 0, 0, 1, 1, 1);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 1);
+   struct hk_lazy_twin_site *site_dis = util_dynarray_element(
+      &f->cmd.lazy_twin_sites, struct hk_lazy_twin_site, 0);
+   CHECK(!site_dis->needs_minmax && site_dis->minmax_uab_count == 0);
+   CHECK(!f->cmd.lazy_twin_needs_minmax);
+   CHECK(site_dis->needs_border && f->cmd.lazy_twin_needs_border);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, true) ==
+         VK_SUCCESS);
+   CHECK(!site_dis->patched_minmax);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_minmax) == 0);
+
+   /* Contrasting control: if another device on the same physical device enables
+    * minmax and creates a MIN/MAX sampler (pdev->minmax_emulation == 1),
+    * hk_device_minmax_emulation_possible() fails safe to true. */
+   p_atomic_set(&f->pdev.minmax_emulation, 1);
+   CHECK(hk_device_minmax_emulation_possible(&f->dev,
+                                             &f->pdev.minmax_emulation));
+
+   /* 3. Contrasting control: device with samplerFilterMinmax enabled
+    *    (disallow_minmax_emulation = false) + Layout F records needs_minmax
+    *    and patches on force_full. */
+   f->dev.disallow_minmax_emulation = false;
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_CmdBindDescriptorSets2KHR(vk_cmd, &bind_f);
+   hk_CmdDispatchBase(vk_cmd, 0, 0, 0, 1, 1, 1);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 1);
+   struct hk_lazy_twin_site *site_en = util_dynarray_element(
+      &f->cmd.lazy_twin_sites, struct hk_lazy_twin_site, 0);
+   CHECK(site_en->needs_minmax && site_en->minmax_uab_count == 1);
+   CHECK(f->cmd.lazy_twin_needs_minmax);
+   const uint64_t va_before = decode_agx3_cdm_program_va(site_en->record);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, true) ==
+         VK_SUCCESS);
+   CHECK(site_en->patched_minmax);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_minmax) == 1);
+   CHECK(decode_agx3_cdm_program_va(site_en->record) != va_before);
+
+   hk_api_shader_destroy(&f->dev.vk, &cs_a->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &cs_f->vk, &f->dev.vk.alloc);
+   vk_common_DestroyPipelineLayout(vk_dev, pl_a, NULL);
+   vk_common_DestroyPipelineLayout(vk_dev, pl_f, NULL);
+   hk_DestroyDescriptorPool(vk_dev, dpool, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, layout_a_h, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, layout_b_h, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, layout_c_h, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, layout_d_h, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, layout_e_h, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, layout_f_h, NULL);
+   hk_DestroySampler(vk_dev, normal_samp, NULL);
+   hk_DestroySampler(vk_dev, defer_samp, NULL);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
    test_minmax_border_guard_and_fp16_coords();
+   test_uab_sampler_classification_and_device_minmax_gate();
    test_chip_scoped_minmax(AGX_CHIP_G13G);
    test_chip_scoped_minmax(AGX_CHIP_G15S);
    test_chip_scoped_minmax(AGX_CHIP_G16G);

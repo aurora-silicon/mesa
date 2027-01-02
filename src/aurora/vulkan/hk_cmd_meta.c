@@ -275,6 +275,8 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->set_update_seq[0] = 0;
       desc->bound_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       desc->uab_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      desc->uab_no_border_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       desc->root.sets[0] = save->buffer_set0;
       desc->set_sizes[0] = save->buffer_set_size0;
       desc->sets_dirty |= BITFIELD_BIT(0);
@@ -289,10 +291,23 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->set_update_seq[0] = save->desc0_update_seq;
       desc->bound_sets_mask |= (uint16_t)BITFIELD_BIT(0);
       if (unlikely(hk_descriptor_set_layout_allows_update_after_bind(
-              save->desc0->layout)))
+              save->desc0->layout))) {
          desc->uab_sets_mask |= (uint16_t)BITFIELD_BIT(0);
-      else
+         if (!hk_descriptor_set_layout_allows_uab_minmax_samplers(
+                save->desc0->layout))
+            desc->uab_no_minmax_sampler_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+         else
+            desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+         if (!hk_descriptor_set_layout_allows_uab_border_samplers(
+                save->desc0->layout))
+            desc->uab_no_border_sampler_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+         else
+            desc->uab_no_border_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      } else {
          desc->uab_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+         desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+         desc->uab_no_border_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      }
       desc->root.sets[0] = hk_descriptor_set_addr(save->desc0);
       /* The meta push flush also set set_sizes[0], which dispatch reads. */
       desc->set_sizes[0] = save->desc0->size;
@@ -303,6 +318,8 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    } else if (save->has_push_desc0) {
       desc->bound_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       desc->uab_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      desc->uab_no_border_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       hk_copy_push_descriptor_set(desc->push[0],
                                   hk_meta_saved_push_desc0(cmd, save));
       desc->push_dirty |= BITFIELD_BIT(0);
@@ -313,6 +330,8 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    } else {
       desc->bound_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       desc->uab_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      desc->uab_no_border_sampler_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       if (desc->push[0])
          hk_push_descriptor_set_reset_upload(desc->push[0]);
       desc->push_active &= ~BITFIELD_BIT(0);

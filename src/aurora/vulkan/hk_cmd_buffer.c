@@ -971,7 +971,9 @@ hk_cmd_lazy_twin_site_init_border(struct hk_cmd_buffer *cmd,
    site->border_deferred_rgba4 =
       (desc->deferred_rgba4_sets_mask & border_set_mask) != 0;
 
-   const uint16_t uab_mask = desc->uab_sets_mask & border_set_mask;
+   const uint16_t uab_border_sets =
+      desc->uab_sets_mask & (uint16_t)~desc->uab_no_border_sampler_sets_mask;
+   const uint16_t uab_mask = uab_border_sets & border_set_mask;
    if (unlikely(uab_mask)) {
       const uint32_t first = util_dynarray_num_elements(
          &cmd->lazy_twin_border_uab_sets, const struct hk_descriptor_set *);
@@ -1010,7 +1012,10 @@ hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
    site->minmax_uab_count = 0;
    site->minmax_uab_first = 0;
 
-   if (!site->needs_minmax || !minmax_set_mask) {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   if (!site->needs_minmax || !minmax_set_mask ||
+       !hk_device_minmax_emulation_possible(dev, &pdev->minmax_emulation)) {
       site->needs_minmax = false;
       return;
    }
@@ -1020,7 +1025,9 @@ hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
       minmax_set_mask;
    site->minmax_desc_buf = non_embedded_buf != 0;
 
-   const uint16_t uab_mask = desc->uab_sets_mask & minmax_set_mask;
+   const uint16_t uab_minmax_sets =
+      desc->uab_sets_mask & (uint16_t)~desc->uab_no_minmax_sampler_sets_mask;
+   const uint16_t uab_mask = uab_minmax_sets & minmax_set_mask;
    if (unlikely(uab_mask)) {
       const uint32_t first = util_dynarray_num_elements(
          &cmd->lazy_twin_minmax_uab_sets, const struct hk_descriptor_set *);
@@ -1201,7 +1208,9 @@ hk_lazy_twin_site_minmax_triggered(const struct hk_physical_device *pdev,
                                    bool force_full)
 {
    if (!site->needs_minmax ||
-       __atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE))
+       __atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE) ||
+       !hk_device_minmax_emulation_possible(hk_cmd_buffer_device(cmd),
+                                            &pdev->minmax_emulation))
       return false;
    if (force_full)
       return true;
@@ -1271,6 +1280,7 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
    bool need_minmax = false;
    if (cmd->lazy_twin_needs_minmax &&
        !p_atomic_read(&cmd->lazy_twin_patched_minmax) &&
+       hk_device_minmax_emulation_possible(dev, &pdev->minmax_emulation) &&
        (force_full || p_atomic_read_relaxed(&pdev->minmax_emulation) != 0)) {
       if (force_full) {
          need_minmax = true;
@@ -6635,10 +6645,23 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
             desc->set_update_seq[s] = seq;
             desc->bound_sets_mask |= (uint16_t)bit;
             if (unlikely(hk_descriptor_set_layout_allows_update_after_bind(
-                    set->layout)))
+                    set->layout))) {
                desc->uab_sets_mask |= (uint16_t)bit;
-            else
+               if (!hk_descriptor_set_layout_allows_uab_minmax_samplers(
+                      set->layout))
+                  desc->uab_no_minmax_sampler_sets_mask |= (uint16_t)bit;
+               else
+                  desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~bit;
+               if (!hk_descriptor_set_layout_allows_uab_border_samplers(
+                      set->layout))
+                  desc->uab_no_border_sampler_sets_mask |= (uint16_t)bit;
+               else
+                  desc->uab_no_border_sampler_sets_mask &= (uint16_t)~bit;
+            } else {
                desc->uab_sets_mask &= (uint16_t)~bit;
+               desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~bit;
+               desc->uab_no_border_sampler_sets_mask &= (uint16_t)~bit;
+            }
             if (unlikely(__atomic_load_n(&set->has_minmax_sampler,
                                          __ATOMIC_ACQUIRE)))
                desc->minmax_sets_mask |= (uint16_t)bit;
@@ -6661,6 +6684,8 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
             desc->set_update_seq[s] = 0;
             desc->bound_sets_mask &= (uint16_t)~bit;
             desc->uab_sets_mask &= (uint16_t)~bit;
+            desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~bit;
+            desc->uab_no_border_sampler_sets_mask &= (uint16_t)~bit;
             desc->minmax_sets_mask &= (uint16_t)~bit;
             desc->border_sets_mask &= (uint16_t)~bit;
             desc->deferred_rgba4_sets_mask &= (uint16_t)~bit;
@@ -7110,6 +7135,8 @@ hk_bind_buffer_set(struct hk_descriptor_state *desc,
    desc->set_update_seq[s] = 0;
    desc->bound_sets_mask &= (uint16_t)~bit;
    desc->uab_sets_mask &= (uint16_t)~bit;
+   desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~bit;
+   desc->uab_no_border_sampler_sets_mask &= (uint16_t)~bit;
    desc->minmax_sets_mask &= (uint16_t)~bit;
    desc->border_sets_mask &= (uint16_t)~bit;
    desc->deferred_rgba4_sets_mask &= (uint16_t)~bit;
@@ -7345,6 +7372,8 @@ hk_cmd_finish_push_descriptors(struct hk_descriptor_state *desc, uint32_t set,
    desc->set_update_seq[set] = 0;
    desc->bound_sets_mask &= (uint16_t)~bit;
    desc->uab_sets_mask &= (uint16_t)~bit;
+   desc->uab_no_minmax_sampler_sets_mask &= (uint16_t)~bit;
+   desc->uab_no_border_sampler_sets_mask &= (uint16_t)~bit;
    desc->embedded_samplers_mask &= (uint16_t)~bit;
    if (unlikely(push_set->has_minmax_sampler))
       desc->minmax_sets_mask |= (uint16_t)bit;
@@ -14468,6 +14497,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
 static bool
 hk_gfx_fs_late_lazy(struct hk_cmd_buffer *cmd)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_api_shader *api = hk_bound_fs_obj(gfx);
    return !cmd->in_meta && api && api->late_desc_lazy_twin &&
@@ -14475,6 +14505,8 @@ hk_gfx_fs_late_lazy(struct hk_cmd_buffer *cmd)
             hk_descriptor_state_may_need_late_border(&gfx->descriptors,
                                                      api->border_set_mask)) ||
            (api->minmax_source &&
+            hk_device_minmax_emulation_possible(
+               dev, &hk_device_physical(dev)->minmax_emulation) &&
             hk_descriptor_state_may_need_late_minmax(&gfx->descriptors,
                                                      api->minmax_set_mask)) ||
            api->min_lod_source || api->lod_bias_source ||
@@ -14536,6 +14568,8 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
          ((vs_api->border_source &&
            hk_descriptor_state_may_need_late_border(desc, vs_api->border_set_mask)) ||
           (vs_api->minmax_source &&
+           hk_device_minmax_emulation_possible(
+              dev, &hk_device_physical(dev)->minmax_emulation) &&
            hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
           vs_api->min_lod_source || vs_api->lod_bias_source ||
           vs_api->long_texel_source);
@@ -14738,6 +14772,8 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       ((vs_api->border_source &&
         hk_descriptor_state_may_need_late_border(desc, vs_api->border_set_mask)) ||
        (vs_api->minmax_source &&
+        hk_device_minmax_emulation_possible(
+           dev, &hk_device_physical(dev)->minmax_emulation) &&
         hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
        vs_api->min_lod_source || vs_api->lod_bias_source ||
        vs_api->long_texel_source);

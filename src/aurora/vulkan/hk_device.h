@@ -205,6 +205,11 @@ struct hk_device {
     * (hk_device_may_alias_memory()). Left false with host_alias.dynamic,
     * see hk_cdm_alias_scope(). */
    bool may_alias_memory;
+   /* Set at hk_CreateDevice() when the device enabled neither
+    * VkPhysicalDeviceVulkan12Features::samplerFilterMinmax nor
+    * VK_EXT_sampler_filter_minmax. Left false on zero-initialized unit-test
+    * fixtures. */
+   bool disallow_minmax_emulation;
    /* The kernel runs a render's fragment work after the previous render's
     * on a queue, partial renders included
     * (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS): a render that only loads
@@ -996,6 +1001,14 @@ hk_va_tagged_caches(enum agx_chip chip)
  * second address existed, which leave no patch site, and a use through the
  * other address within the same render pass instance.
  */
+static inline bool
+hk_device_minmax_emulation_possible(const struct hk_device *dev,
+                                    const uint32_t *pdev_minmax_emulation)
+{
+   return !dev->disallow_minmax_emulation ||
+          p_atomic_read_relaxed(pdev_minmax_emulation) != 0;
+}
+
 static inline bool
 hk_cdm_alias_scope(const struct hk_device *dev)
 {

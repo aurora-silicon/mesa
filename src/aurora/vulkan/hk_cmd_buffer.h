@@ -946,6 +946,11 @@ struct hk_descriptor_state {
     * descriptors are current in root.dynamic_buffers[]. */
    uint16_t bound_sets_mask;
    uint16_t uab_sets_mask;
+   /* Subset of uab_sets_mask whose bound layout is proven not to permit
+    * late updates to samplers affecting MIN/MAX or border emulation. Left 0
+    * when a caller sets uab_sets_mask directly without a classified layout. */
+   uint16_t uab_no_minmax_sampler_sets_mask;
+   uint16_t uab_no_border_sampler_sets_mask;
    uint16_t dynbuf_valid_mask;
    /* Bitmask of sets currently known at bind/push/embed time to contain a
     * sampler requiring software MIN/MAX emulation, an unconditional custom
@@ -999,7 +1004,9 @@ hk_descriptor_state_border_mask_raw(const uint32_t *border_emulation,
                  active_flags) != 0))
       mask |= non_embedded_buf;
 
-   const uint16_t unchecked_uab = desc->uab_sets_mask & (uint16_t)~mask;
+   const uint16_t uab_border_sets =
+      desc->uab_sets_mask & (uint16_t)~desc->uab_no_border_sampler_sets_mask;
+   const uint16_t unchecked_uab = uab_border_sets & (uint16_t)~mask;
    if (unlikely(unchecked_uab)) {
       u_foreach_bit(s, unchecked_uab) {
          const struct hk_descriptor_set *set = desc->sets[s];
@@ -1025,8 +1032,10 @@ hk_descriptor_state_may_need_late_border(const struct hk_descriptor_state *desc,
 {
    if (!border_set_mask)
       return false;
+   const uint16_t uab_border_sets =
+      desc->uab_sets_mask & (uint16_t)~desc->uab_no_border_sampler_sets_mask;
    const uint16_t late_sets =
-      desc->uab_sets_mask | desc->deferred_rgba4_sets_mask |
+      uab_border_sets | desc->deferred_rgba4_sets_mask |
       ((uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask);
    return (late_sets & border_set_mask) != 0;
 }
@@ -1046,7 +1055,9 @@ hk_descriptor_state_minmax_mask_raw(const uint32_t *minmax_emulation,
                 __atomic_load_n(minmax_desc_buffer_used, __ATOMIC_RELAXED) != 0))
       mask |= non_embedded_buf;
 
-   const uint16_t unchecked_uab = desc->uab_sets_mask & (uint16_t)~mask;
+   const uint16_t uab_minmax_sets =
+      desc->uab_sets_mask & (uint16_t)~desc->uab_no_minmax_sampler_sets_mask;
+   const uint16_t unchecked_uab = uab_minmax_sets & (uint16_t)~mask;
    if (unlikely(unchecked_uab)) {
       u_foreach_bit(s, unchecked_uab) {
          const struct hk_descriptor_set *set = desc->sets[s];
@@ -1070,8 +1081,10 @@ hk_descriptor_state_may_need_late_minmax(const struct hk_descriptor_state *desc,
 {
    if (!minmax_set_mask)
       return false;
+   const uint16_t uab_minmax_sets =
+      desc->uab_sets_mask & (uint16_t)~desc->uab_no_minmax_sampler_sets_mask;
    const uint16_t late_sets =
-      desc->uab_sets_mask |
+      uab_minmax_sets |
       ((uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask);
    return (late_sets & minmax_set_mask) != 0;
 }
