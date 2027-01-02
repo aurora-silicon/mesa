@@ -81,6 +81,16 @@ struct hk_descriptor_set_layout {
    /* Precomputed at layout creation: true if any compute-visible image
     * binding permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
    bool has_uab_cs_images;
+   /* Precomputed at layout creation: true when has_uab_cs_sampled_images and
+    * has_uab_cs_storage_images were populated by binding-level flags (false on
+    * legacy synthetic test layouts that only set has_uab_cs_images). */
+   bool has_uab_cs_images_classified;
+   /* True if any compute-visible sampled/input/mutable image binding permits
+    * UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
+   bool has_uab_cs_sampled_images;
+   /* True if any compute-visible storage/mutable image binding permits
+    * UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
+   bool has_uab_cs_storage_images;
 
    /* Precomputed at layout creation: true if any compute-visible image
     * binding permits UPDATE_UNUSED_WHILE_PENDING (host may update unused
@@ -134,6 +144,29 @@ struct hk_descriptor_set_layout {
    /* Bindings in this descriptor set */
    struct hk_descriptor_set_binding_layout binding[0];
 };
+
+static inline bool
+hk_layout_uab_cs_sampled_images(const struct hk_descriptor_set_layout *layout)
+{
+   return layout->has_uab_cs_images_classified
+             ? layout->has_uab_cs_sampled_images
+             : layout->has_uab_cs_images;
+}
+
+static inline bool
+hk_layout_uab_cs_storage_images(const struct hk_descriptor_set_layout *layout)
+{
+   return layout->has_uab_cs_images_classified
+             ? layout->has_uab_cs_storage_images
+             : layout->has_uab_cs_images;
+}
+
+static inline bool
+hk_layout_uab_cs_any_images(const struct hk_descriptor_set_layout *layout)
+{
+   return hk_layout_uab_cs_sampled_images(layout) ||
+          hk_layout_uab_cs_storage_images(layout);
+}
 
 static inline bool
 hk_descriptor_set_layout_allows_update_after_bind(

@@ -20813,6 +20813,157 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
 #undef G17D_INIT
 }
 
+static void
+test_compute_sampled_vs_storage_uab_and_bloom_isolation(void)
+{
+   const uint64_t bloom_a = hk_sync_image_bloom(0x210000000ULL);
+   uint64_t addr_b = 0x220000000ULL;
+   while (hk_sync_image_bloom(addr_b) & bloom_a)
+      addr_b += 0x10000ULL;
+   const uint64_t bloom_b = hk_sync_image_bloom(addr_b);
+   assert(bloom_a != 0 && bloom_b != 0 && (bloom_a & bloom_b) == 0);
+
+   struct fixture f;
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+
+   /* 1. Mixed UAB-sampled + static-storage layout keeps write_bloom exact and
+    *    keeps access_bloom eligible for submit-time UAB resolution. */
+   struct hk_descriptor_set_layout uab_samp_layout = {
+      .has_uab_cs_images = true,
+      .has_uab_cs_images_classified = true,
+      .has_uab_cs_sampled_images = true,
+      .has_uab_cs_storage_images = false,
+   };
+   struct hk_descriptor_set set_uab_samp = {
+      .layout = &uab_samp_layout,
+      .alloc_id = 11,
+      .uab_cs_img_bloom = bloom_a | bloom_b,
+      .cs_storage_img_bloom = bloom_b,
+      .cs_sampled_img_tracked = true,
+   };
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set_uab_samp;
+
+   struct hk_shader s = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .info.writes_images = true,
+      .info.reads_storage_images = true,
+      .info.img_read_sets_mask = BITFIELD_BIT(0),
+      .info.img_write_sets_mask = BITFIELD_BIT(0),
+   };
+   uint64_t ab = 0, wb = 0, uab_base = 0;
+   bool uab_ok = false;
+   struct hk_sync_uab_set_list uab_sets = {0};
+   hk_cs_compute_image_blooms_uab(&f.cmd, &s, NULL, true, true, &ab, &wb,
+                                  &uab_ok, &uab_base, &uab_sets);
+   assert(ab == UINT64_MAX && wb == bloom_b);
+   assert(uab_ok && uab_base == 0 && uab_sets.count == 1 &&
+          uab_sets.entries[0].set == &set_uab_samp &&
+          uab_sets.entries[0].alloc_id == 11);
+
+   /* 2. Mixed static-sampled + UAB-storage layout lets sampled-only shaders use
+    *    exact cs_sampled_img_bloom without widening to UINT64_MAX, while
+    *    storage-reading, agx_import, writing, and untracked sets fail closed. */
+   struct hk_descriptor_set_layout uab_stor_layout = {
+      .has_uab_cs_images = true,
+      .has_uab_cs_images_classified = true,
+      .has_uab_cs_sampled_images = false,
+      .has_uab_cs_storage_images = true,
+   };
+   struct hk_descriptor_set set_uab_stor = {
+      .layout = &uab_stor_layout,
+      .alloc_id = 12,
+      .uab_cs_img_bloom = bloom_a | bloom_b,
+      .cs_sampled_img_bloom = bloom_a,
+      .cs_sampled_img_tracked = true,
+   };
+   f.cmd.state.cs.descriptors.sets[0] = &set_uab_stor;
+
+   struct hk_shader s_samp = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .info.img_read_sets_mask = BITFIELD_BIT(0),
+   };
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == bloom_a && wb == 0);
+
+   /* Negative: reads_storage_images, agx_import, writes_images, untracked. */
+   s_samp.info.reads_storage_images = true;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == UINT64_MAX && wb == 0);
+   s_samp.info.reads_storage_images = false;
+
+   s_samp.info.agx_import = true;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == UINT64_MAX && wb == 0);
+   s_samp.info.agx_import = false;
+
+   s_samp.info.writes_images = true;
+   s_samp.info.img_write_sets_mask = BITFIELD_BIT(0);
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, true, true, &ab, &wb);
+   assert(ab == UINT64_MAX && wb == UINT64_MAX);
+   s_samp.info.writes_images = false;
+   s_samp.info.img_write_sets_mask = 0;
+
+   set_uab_stor.cs_sampled_img_tracked = false;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == UINT64_MAX && wb == 0);
+
+   /* 3. Non-UAB tracked ordinary and push sets isolate cs_sampled_img_bloom
+    *    from unrelated storage images in the same set for sampled-only CS. */
+   struct hk_descriptor_set_layout static_layout = {
+      .has_uab_cs_images = false,
+      .has_uab_cs_images_classified = true,
+   };
+   struct hk_descriptor_set set_static = {
+      .layout = &static_layout,
+      .cs_img_bloom = bloom_a | bloom_b,
+      .cs_sampled_img_bloom = bloom_a,
+      .cs_storage_img_bloom = bloom_b,
+      .cs_sampled_img_tracked = true,
+   };
+   f.cmd.state.cs.descriptors.sets[0] = &set_static;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == bloom_a && wb == 0);
+   s_samp.info.reads_storage_images = true;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == (bloom_a | bloom_b) && wb == 0);
+   s_samp.info.reads_storage_images = false;
+
+   struct hk_push_descriptor_set push = {
+      .cs_img_bloom = bloom_a | bloom_b,
+      .cs_sampled_img_bloom = bloom_a,
+      .cs_storage_img_bloom = bloom_b,
+      .cs_sampled_img_tracked = true,
+   };
+   f.cmd.state.cs.descriptors.bound_sets_mask = 0;
+   f.cmd.state.cs.descriptors.push_active = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.push[0] = &push;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == bloom_a && wb == 0);
+   s_samp.info.reads_storage_images = true;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == (bloom_a | bloom_b) && wb == 0);
+
+   /* 4. Legacy unclassified UAB layout still fails closed for both. */
+   struct hk_descriptor_set_layout legacy_uab = {
+      .has_uab_cs_images = true,
+   };
+   struct hk_descriptor_set set_legacy = {
+      .layout = &legacy_uab,
+      .cs_sampled_img_bloom = bloom_a,
+      .cs_storage_img_bloom = bloom_b,
+      .cs_sampled_img_tracked = true,
+   };
+   f.cmd.state.cs.descriptors.push_active = 0;
+   f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f.cmd.state.cs.descriptors.sets[0] = &set_legacy;
+   s_samp.info.reads_storage_images = false;
+   hk_cs_compute_image_blooms(&f.cmd, &s_samp, NULL, false, true, &ab, &wb);
+   assert(ab == UINT64_MAX && wb == 0);
+
+   alias_copy_fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -20915,6 +21066,7 @@ main(void)
    test_pre_gfx_weak_end_flush_and_agx2_dgc();
    test_agx3_pure_buffer_xfer_bindless_indirect_and_clean_barriers();
    test_uab_set_isolation_and_coherent_xfer_barriers();
+   test_compute_sampled_vs_storage_uab_and_bloom_isolation();
    test_g18g_pipeline_barrier_host_flush();
    test_g17d_safe_zero_write_and_stream_close_fast_paths();
    printf("hk_cdm_barrier_stream: all checks passed\n");

@@ -5014,10 +5014,13 @@ test_cs_image_bloom_tracking(void)
    };
    hk_UpdateDescriptorSets(dev, 1, &w_cs_samp, 0, NULL);
    assert(set_a.cs_img_bloom == bloom0);
+   assert(set_a.cs_sampled_img_bloom == bloom0);
    assert(set_a.cs_storage_img_bloom == 0);
-   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_sampled_img_unsafe &&
+          !set_a.cs_storage_img_unsafe);
 
-   /* 3. Compute storage image sets both cs_img_bloom and cs_storage_img_bloom. */
+   /* 3. Compute storage image sets both cs_img_bloom and cs_storage_img_bloom,
+    *    leaving cs_sampled_img_bloom isolated to sampled bindings. */
    const VkWriteDescriptorSet w_cs_stor = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = hk_descriptor_set_to_handle(&set_a),
@@ -5028,8 +5031,10 @@ test_cs_image_bloom_tracking(void)
    };
    hk_UpdateDescriptorSets(dev, 1, &w_cs_stor, 0, NULL);
    assert(set_a.cs_img_bloom == (bloom0 | bloom1));
+   assert(set_a.cs_sampled_img_bloom == bloom0);
    assert(set_a.cs_storage_img_bloom == bloom1);
-   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_sampled_img_unsafe &&
+          !set_a.cs_storage_img_unsafe);
 
    /* 4. hk_CopyDescriptorSets propagates blooms cleanly across compute bindings,
     *    and fails closed when copying from a non-compute or UAB source. */
@@ -5118,7 +5123,8 @@ test_cs_image_bloom_tracking(void)
       .pTexelBufferView = &bv,
    };
    hk_UpdateDescriptorSets(dev, 1, &w_utb, 0, NULL);
-   assert(tb_set.cs_img_unsafe && !tb_set.cs_storage_img_unsafe);
+   assert(tb_set.cs_img_unsafe && tb_set.cs_sampled_img_unsafe &&
+          !tb_set.cs_storage_img_unsafe);
 
    const VkWriteDescriptorSet w_stb = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -5129,8 +5135,214 @@ test_cs_image_bloom_tracking(void)
       .pTexelBufferView = &bv,
    };
    hk_UpdateDescriptorSets(dev, 1, &w_stb, 0, NULL);
-   assert(tb_set.cs_img_unsafe && tb_set.cs_storage_img_unsafe);
+   assert(tb_set.cs_img_unsafe && tb_set.cs_sampled_img_unsafe &&
+          tb_set.cs_storage_img_unsafe);
    vk_object_base_finish(&tb_set.base);
+
+   /* 7. Mixed UAB sampled/storage layouts keep non-UAB image blooms exact and
+    *    propagate them cleanly through hk_CopyDescriptorSets. */
+   {
+      const VkDescriptorSetLayoutBinding mixed_bindings[2] = {
+         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      const VkDescriptorBindingFlags uab_samp_flags[2] = {
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+         0,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo uab_samp_ci = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = uab_samp_flags,
+      };
+      struct hk_descriptor_set_layout *uab_samp_layout = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         mixed_bindings, 2, &uab_samp_ci);
+      assert(uab_samp_layout->has_uab_cs_images);
+      assert(uab_samp_layout->has_uab_cs_images_classified);
+      assert(hk_layout_uab_cs_sampled_images(uab_samp_layout));
+      assert(!hk_layout_uab_cs_storage_images(uab_samp_layout));
+
+      const VkDescriptorBindingFlags uab_stor_flags[2] = {
+         0,
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo uab_stor_ci = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = uab_stor_flags,
+      };
+      struct hk_descriptor_set_layout *uab_stor_layout = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         mixed_bindings, 2, &uab_stor_ci);
+      assert(uab_stor_layout->has_uab_cs_images);
+      assert(uab_stor_layout->has_uab_cs_images_classified);
+      assert(!hk_layout_uab_cs_sampled_images(uab_stor_layout));
+      assert(hk_layout_uab_cs_storage_images(uab_stor_layout));
+
+      const VkDescriptorSetLayoutBinding uab_buf_bindings[3] = {
+         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      const VkDescriptorBindingFlags uab_buf_flags[3] = {
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+         0,
+         0,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo uab_buf_ci = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 3,
+         .pBindingFlags = uab_buf_flags,
+      };
+      struct hk_descriptor_set_layout *uab_buf_layout = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         uab_buf_bindings, 3, &uab_buf_ci);
+      assert(uab_buf_layout->has_uab_cs_images);
+      assert(uab_buf_layout->has_uab_cs_images_classified);
+      assert(!hk_layout_uab_cs_sampled_images(uab_buf_layout));
+      assert(!hk_layout_uab_cs_storage_images(uab_buf_layout));
+      assert(!hk_layout_uab_cs_any_images(uab_buf_layout));
+
+      const uint32_t msz =
+         align64(MAX2(uab_samp_layout->non_variable_descriptor_buffer_size,
+                      uab_buf_layout->non_variable_descriptor_buffer_size),
+                 HK_MIN_UBO_ALIGNMENT);
+      uint8_t *mb0 = calloc(1, msz);
+      uint8_t *mb1 = calloc(1, msz);
+      uint8_t *mb2 = calloc(1, msz);
+      uint8_t *mb3 = calloc(1, set_size);
+      assert(mb0 && mb1 && mb2 && mb3);
+
+      struct hk_descriptor_set msamp, mstor, mbuf, mcopy;
+      init_set(&msamp, uab_samp_layout, mb0, msz);
+      msamp.base.device = &e->dev.vk;
+      msamp.cs_sampled_img_tracked = true;
+      init_set(&mstor, uab_stor_layout, mb1, msz);
+      mstor.base.device = &e->dev.vk;
+      mstor.cs_sampled_img_tracked = true;
+      init_set(&mbuf, uab_buf_layout, mb2, msz);
+      mbuf.base.device = &e->dev.vk;
+      mbuf.cs_sampled_img_tracked = true;
+      init_set(&mcopy, cs_layout, mb3, set_size);
+      mcopy.base.device = &e->dev.vk;
+      mcopy.cs_sampled_img_tracked = true;
+
+      /* UAB sampled + static storage: storage write populates cs_storage_img_bloom. */
+      const VkWriteDescriptorSet w_ms[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&msamp),
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .pImageInfo = &img0_info,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&msamp),
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &img1_info,
+         },
+      };
+      hk_UpdateDescriptorSets(dev, 2, w_ms, 0, NULL);
+      assert(msamp.cs_sampled_img_bloom == 0);
+      assert(msamp.cs_storage_img_bloom == bloom1 && !msamp.cs_storage_img_unsafe);
+      assert(msamp.uab_cs_img_bloom == (bloom0 | bloom1));
+
+      /* Static sampled + UAB storage: sampled write populates cs_sampled_img_bloom. */
+      const VkWriteDescriptorSet w_mt[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&mstor),
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .pImageInfo = &img0_info,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&mstor),
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &img1_info,
+         },
+      };
+      hk_UpdateDescriptorSets(dev, 2, w_mt, 0, NULL);
+      assert(mstor.cs_sampled_img_bloom == bloom0 && !mstor.cs_sampled_img_unsafe);
+      assert(mstor.cs_storage_img_bloom == 0);
+      assert(mstor.uab_cs_img_bloom == (bloom0 | bloom1));
+
+      /* UAB buffer-only + static images: all three static blooms stay exact. */
+      const VkWriteDescriptorSet w_mb[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&mbuf),
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .pImageInfo = &img0_info,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&mbuf),
+            .dstBinding = 2,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &img1_info,
+         },
+      };
+      hk_UpdateDescriptorSets(dev, 2, w_mb, 0, NULL);
+      assert(mbuf.cs_img_bloom == (bloom0 | bloom1));
+      assert(mbuf.cs_sampled_img_bloom == bloom0 && !mbuf.cs_sampled_img_unsafe);
+      assert(mbuf.cs_storage_img_bloom == bloom1 && !mbuf.cs_storage_img_unsafe);
+
+      /* Copy static sampled from mstor and static storage from msamp into mcopy. */
+      const VkCopyDescriptorSet copy_mixed[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+            .srcSet = hk_descriptor_set_to_handle(&mstor),
+            .srcBinding = 0,
+            .dstSet = hk_descriptor_set_to_handle(&mcopy),
+            .dstBinding = 0,
+            .descriptorCount = 1,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+            .srcSet = hk_descriptor_set_to_handle(&msamp),
+            .srcBinding = 1,
+            .dstSet = hk_descriptor_set_to_handle(&mcopy),
+            .dstBinding = 1,
+            .descriptorCount = 1,
+         },
+      };
+      hk_UpdateDescriptorSets(dev, 0, NULL, 2, copy_mixed);
+      assert(mcopy.cs_sampled_img_bloom == bloom0 && !mcopy.cs_sampled_img_unsafe);
+      assert(mcopy.cs_storage_img_bloom == bloom1 && !mcopy.cs_storage_img_unsafe);
+
+      vk_object_base_finish(&mcopy.base);
+      vk_object_base_finish(&mbuf.base);
+      vk_object_base_finish(&mstor.base);
+      vk_object_base_finish(&msamp.base);
+      free(mb3);
+      free(mb2);
+      free(mb1);
+      free(mb0);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &uab_buf_layout->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &uab_stor_layout->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &uab_samp_layout->vk);
+   }
 
    vk_object_base_finish(&set_uab.base);
    vk_object_base_finish(&set_b.base);
