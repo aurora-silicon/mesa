@@ -5523,7 +5523,8 @@ hk_queue_wait_timeline_point(struct hk_device *dev, struct hk_queue *queue,
 /* Wait directly on the queue's DRM timeline syncobj at its latest submitted
  * point instead of creating a temporary binary syncobj, issuing an empty
  * transfer submit, waiting on the copy, and destroying it. Threaded,
- * deferred, and emulated queues fall back to the common implementation. */
+ * deferred, emulated, and internally synchronized queues fall back to the
+ * common implementation. */
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_QueueWaitIdle(VkQueue _queue)
 {
@@ -5535,7 +5536,8 @@ hk_QueueWaitIdle(VkQueue _queue)
       return vk_device_check_status_after_wait(&dev->vk);
 
    if (queue->is_video_encode || !vk_queue_has_immediate_submit(&queue->vk) ||
-       vk_queue_is_emulated(&queue->vk) || !queue->drm.syncobj) {
+       vk_queue_is_emulated(&queue->vk) || queue->vk.internally_synchronized ||
+       !queue->drm.syncobj) {
       VkResult res = vk_common_QueueWaitIdle(_queue);
       if (res == VK_SUCCESS && dev->host_qcopy_enabled &&
           !queue->is_video_encode) {
