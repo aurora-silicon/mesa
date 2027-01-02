@@ -28,6 +28,7 @@
 #include "vk_object.h"
 #include "vk_util.h"
 
+#include "util/rwlock.h"
 #include "util/simple_mtx.h"
 
 #include "compiler/shader_enums.h"
@@ -116,7 +117,7 @@ enum vk_meta_buffer_chunk_size_id {
 
 struct vk_meta_device {
    struct hash_table *cache;
-   simple_mtx_t cache_mtx;
+   struct u_rwlock cache_mtx;
 
    VkPipelineCache pipeline_cache;
 

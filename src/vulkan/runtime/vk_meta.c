@@ -91,7 +91,11 @@ vk_meta_device_init(struct vk_device *device,
    if (meta->cache == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   simple_mtx_init(&meta->cache_mtx, mtx_plain);
+   if (u_rwlock_init(&meta->cache_mtx) != 0) {
+      _mesa_hash_table_destroy(meta->cache, NULL);
+      meta->cache = NULL;
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    meta->cmd_draw_rects = vk_meta_draw_rects;
    meta->cmd_draw_volume = vk_meta_draw_volume;
@@ -109,7 +113,7 @@ vk_meta_device_finish(struct vk_device *device,
       vk_meta_destroy_object(device, entry->data);
    }
    _mesa_hash_table_destroy(meta->cache, NULL);
-   simple_mtx_destroy(&meta->cache_mtx);
+   u_rwlock_destroy(&meta->cache_mtx);
 }
 
 uint64_t
@@ -129,15 +133,15 @@ vk_meta_lookup_object(struct vk_meta_device *meta,
 
    uint32_t hash = cache_key_hash(&key);
 
-   simple_mtx_lock(&meta->cache_mtx);
+   u_rwlock_rdlock(&meta->cache_mtx);
    struct hash_entry *entry =
       _mesa_hash_table_search_pre_hashed(meta->cache, hash, &key);
-   simple_mtx_unlock(&meta->cache_mtx);
+   struct vk_object_base *obj = entry != NULL ? entry->data : NULL;
+   u_rwlock_rdunlock(&meta->cache_mtx);
 
-   if (entry == NULL)
+   if (obj == NULL)
       return 0;
 
-   struct vk_object_base *obj = entry->data;
    assert(obj->type == obj_type);
 
    return (uint64_t)(uintptr_t)obj;
@@ -160,18 +164,19 @@ vk_meta_cache_object(struct vk_device *device,
 
    uint32_t hash = cache_key_hash(key);
 
-   simple_mtx_lock(&meta->cache_mtx);
+   u_rwlock_wrlock(&meta->cache_mtx);
    struct hash_entry *entry =
       _mesa_hash_table_search_pre_hashed(meta->cache, hash, key);
+   struct vk_object_base *existing = entry != NULL ? entry->data : NULL;
    if (entry == NULL)
       _mesa_hash_table_insert_pre_hashed(meta->cache, hash, key, obj);
-   simple_mtx_unlock(&meta->cache_mtx);
+   u_rwlock_wrunlock(&meta->cache_mtx);
 
    if (entry != NULL) {
       /* We raced and found that object already in the cache */
       free(key);
       vk_meta_destroy_object(device, obj);
-      return (uint64_t)(uintptr_t)entry->data;
+      return (uint64_t)(uintptr_t)existing;
    } else {
       /* Return the newly inserted object */
       return (uint64_t)(uintptr_t)obj;

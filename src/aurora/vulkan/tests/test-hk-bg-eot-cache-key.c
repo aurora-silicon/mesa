@@ -177,6 +177,153 @@ main(void)
       assert(dev.g17p_bg_eot_dev_cache == NULL);
    }
 
+   /* AGX3B device-lifetime BG/EOT cache saturation:
+    * - 256 multi-RT passes saturate the multi-RT quota (multi_full) without
+    *   blocking single-RT insertions or lock-free hits on existing entries.
+    * - 256 additional single-RT passes saturate the 512-entry capacity (full)
+    *   while existing entries continue to hit. */
+   {
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      cmd.state.gfx.render.agx2_resolve_mask = 0;
+      cmd.state.gfx.render.cr.layers = 1;
+      dev.dev.chip = AGX_CHIP_G16G;
+      hk_g17p_bg_eot_dev_cache_init(&dev);
+      assert(dev.g17p_bg_eot_dev_cache != NULL);
+
+      struct hk_image img = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+         },
+      };
+      struct hk_image_view view0 = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &img.vk,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+         },
+      };
+      struct hk_image_view view1 = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &img.vk,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+         },
+      };
+      VkRenderingAttachmentInfo multi_att[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&view0),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&view1),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      VkRenderingInfo multi_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = multi_att,
+      };
+      cmd.state.gfx.render.color_att[0].iview = &view0;
+      cmd.state.gfx.render.color_att[1].iview = &view1;
+      cmd.state.gfx.render.tilebuffer = agx_build_tilebuffer_layout_resident(
+         (enum pipe_format[]){PIPE_FORMAT_R8G8B8A8_UNORM,
+                              PIPE_FORMAT_R8G8B8A8_UNORM},
+         2, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+
+      struct hk_g17p_bg_eot_dev_entry *first_multi = NULL;
+      for (uint32_t i = 0; i < 256; ++i) {
+         memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+         cmd.g17p_bg_eot_cache_next = 0;
+         cmd.g17p_bg_eot_cache_used = false;
+         multi_att[0].clearValue.color.uint32[0] = i;
+         struct hk_g17p_bg_eot_cache_entry *e =
+            hk_g17p_bg_eot_cache_get(&cmd, &multi_info, false);
+         assert(e != NULL && e->dev_entry != NULL);
+         if (i == 0)
+            first_multi = e->dev_entry;
+      }
+
+      /* 257th multi-RT pass bypasses device insertion once multi_full is set. */
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      multi_att[0].clearValue.color.uint32[0] = 256;
+      struct hk_g17p_bg_eot_cache_entry *multi_overflow =
+         hk_g17p_bg_eot_cache_get(&cmd, &multi_info, false);
+      assert(multi_overflow != NULL && multi_overflow->dev_entry == NULL);
+
+      /* Existing multi-RT entry still hits lock-free. */
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      multi_att[0].clearValue.color.uint32[0] = 0;
+      struct hk_g17p_bg_eot_cache_entry *multi_hit =
+         hk_g17p_bg_eot_cache_get(&cmd, &multi_info, false);
+      assert(multi_hit != NULL && multi_hit->dev_entry == first_multi);
+
+      /* Single-RT passes fill the remaining 256 slots up to 512 total. */
+      VkRenderingAttachmentInfo single_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view0),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo single_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &single_att,
+      };
+      cmd.state.gfx.render.tilebuffer = agx_build_tilebuffer_layout_resident(
+         (enum pipe_format[]){PIPE_FORMAT_R8G8B8A8_UNORM}, 1, 1, false,
+         AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+
+      struct hk_g17p_bg_eot_dev_entry *first_single = NULL;
+      for (uint32_t i = 0; i < 256; ++i) {
+         memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+         cmd.g17p_bg_eot_cache_next = 0;
+         cmd.g17p_bg_eot_cache_used = false;
+         single_att.clearValue.color.uint32[0] = i;
+         struct hk_g17p_bg_eot_cache_entry *e =
+            hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+         assert(e != NULL && e->dev_entry != NULL);
+         if (i == 0)
+            first_single = e->dev_entry;
+      }
+
+      /* 513th total entry bypasses device insertion once full is set. */
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      single_att.clearValue.color.uint32[0] = 256;
+      struct hk_g17p_bg_eot_cache_entry *single_overflow =
+         hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+      assert(single_overflow != NULL && single_overflow->dev_entry == NULL);
+
+      /* Existing single-RT entry still hits lock-free. */
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      single_att.clearValue.color.uint32[0] = 0;
+      struct hk_g17p_bg_eot_cache_entry *single_hit =
+         hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+      assert(single_hit != NULL && single_hit->dev_entry == first_single);
+
+      hk_g17p_bg_eot_dev_cache_finish(&dev);
+      assert(dev.g17p_bg_eot_dev_cache == NULL);
+   }
+
    /* Render-pass template signature matching for consecutive-pass dirty-state
     * elision: identical depth-only cascades and identical color passes match,
     * while every pipeline/FBL-affecting change invalidates the match. */
