@@ -875,9 +875,23 @@ test_sort(struct context *ctx, enum pipe pipe, const char *name, float first, fl
    }
 }
 
+/* No argument keeps the full standalone test. CI uses three disjoint
+ * shards, each containing one fused leaf shader and one sort shader. */
+#define INSTANCE_BOUNDS_SHARDS 3
+
 int
-main(void)
+main(int argc, char **argv)
 {
+   unsigned shard = 0, shards = 1;
+   if (argc == 2 && argv[1][0] >= '0' &&
+       argv[1][0] < '0' + INSTANCE_BOUNDS_SHARDS && !argv[1][1]) {
+      shard = argv[1][0] - '0';
+      shards = INSTANCE_BOUNDS_SHARDS;
+   } else if (argc != 1) {
+      fprintf(stderr, "Usage: %s [shard 0..%u]\n", argv[0], INSTANCE_BOUNDS_SHARDS - 1);
+      return 2;
+   }
+
    struct context ctx = {0};
    if (!init(&ctx)) {
       printf("Skipping: no Vulkan CPU device with the required features\n");
@@ -885,6 +899,8 @@ main(void)
    }
 
    for (enum pipe pipe = 0; pipe < PIPE_COUNT; ++pipe) {
+      if ((unsigned)pipe % shards != shard)
+         continue;
       /* It keeps a slot for each of up to 32 subgroups in a group of 256. */
       if (is_fused(pipe) && ctx.lanes < 8) {
          printf("Skipping %s: not eight lanes\n", shaders[pipe].name);
