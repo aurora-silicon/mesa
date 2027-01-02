@@ -24,6 +24,20 @@ export CCACHE_COMPILERCHECK=content
 export CCACHE_NAMESPACE=mesa-asahi
 ccache --zero-stats
 
+# The Aurora-only build below never compiles Zink. Check its static driver
+# and Linux winsys archives for direct Zink PRs, without building a second
+# complete driver stack or changing the packaged runtime.
+if [[ ${AURORA_CI_COMPILE_ZINK:-false} == true ]]; then
+  meson setup build-zink \
+    -Dgallium-drivers=zink -Dvulkan-drivers= -Dplatforms= \
+    -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dllvm=disabled \
+    -Dbuild-tests=false -Dgallium-rusticl=false -Dgallium-va=disabled \
+    -Dlibunwind=disabled -Dxmlconfig=disabled -Dzstd=disabled \
+    -Dvideo-codecs= -Dtools= -Dwrap_mode=nodownload
+  ninja -C build-zink src/gallium/drivers/zink/libzink.a \
+    src/gallium/winsys/zink/drm/libzinkwinsys.a
+fi
+
 meson setup build \
   -Dgallium-drivers=aurora -Dvulkan-drivers=aurora \
   -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
