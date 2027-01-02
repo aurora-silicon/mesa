@@ -901,13 +901,13 @@ test_dpb_eviction_and_lazy_bs_dma(void)
    for (uint32_t i = 0; i < 1024u; ++i)
       assert(dec->bs_dma.cpu[i] == (uint8_t)(i ^ 0x5au));
 
-   /* Allocate 12 4K surfaces (~30 MiB each -> would be ~360 MiB > 256 MiB budget)
+   /* Allocate enough 4K references to exceed the 256 MiB pool even without NV12
     * while keeping slots {0, 1, 2} pinned in keep_mask. */
    uint64_t keep[2] = { 0u, 0u };
    avd_keep_mask_set(keep, 0u);
    avd_keep_mask_set(keep, 1u);
    avd_keep_mask_set(keep, 2u);
-   for (uint32_t i = 0; i < 12u; ++i) {
+   for (uint32_t i = 0; i < 20u; ++i) {
       uint64_t km[2] = { keep[0], keep[1] };
       avd_keep_mask_set(km, i);
       struct aurora_avd_surface_slot *s =
@@ -1289,6 +1289,9 @@ test_h264_multislice_beta_intra_l1_and_validation(void)
    memcpy(dec->bs_dma.cpu, bs, sizeof(bs));
    dec->bs_size = sizeof(bs);
 
+   /* The I, P and B submissions must target the same scratch-backed linear
+    * planes while retaining separate compressed references and MV buffers. */
+   uint64_t output_y = 0;
    /* Decode 2-slice I-frame into slot 0 with negative beta (-1) & dblk disabled,
     * plus bogus cabac_init_idc=2 (must be zeroed on I-slice!). */
    AURORA_DXVA_Slice_H264_Long slcs[2];
@@ -1313,6 +1316,19 @@ test_h264_multislice_beta_intra_l1_and_validation(void)
 
    assert(avd_decode_h264_frame(NULL, dec) == S_OK);
    assert(dec->surfaces[0].h264_is_intra == true);
+   assert(dec->surfaces[0].comp_off == 0u);
+   for (uint32_t i = 0; i + 5 < g_last_submit_nwords; ++i) {
+      if (g_last_submit_words[i+2] != 256u || g_last_submit_words[i+5] != 256u)
+         continue;
+      uint64_t y = g_last_submit_words[i] | ((uint64_t)g_last_submit_words[i+1] << 32);
+      uint64_t uv = g_last_submit_words[i+3] | ((uint64_t)g_last_submit_words[i+4] << 32);
+      if (uv == y + 256u * 128u) {
+         assert(y >= dec->scratch_dma.iova + 6u * 16384u);
+         assert(uv + 256u * 64u <= dec->scratch_dma.iova + dec->scratch_dma.size);
+         output_y = y;
+      }
+   }
+   assert(output_y);
    assert(g_last_submit_kicks == 2u);
    uint32_t dim_starts = 0u, dblk_cnt = 0u, slref_cnt = 0u;
    for (uint32_t i = 0; i < g_last_submit_nwords; ++i) {
@@ -1368,6 +1384,14 @@ test_h264_multislice_beta_intra_l1_and_validation(void)
    memcpy(dec->slc_buf, &slcs[0], sizeof(slcs[0]));
    memcpy(dec->pic_buf, &pic, sizeof(pic));
    assert(avd_decode_h264_frame(NULL, dec) == S_OK);
+   assert(dec->surfaces[0].dma.handle != dec->surfaces[1].dma.handle);
+   assert(dec->surfaces[1].dma.handle != dec->surfaces[2].dma.handle);
+   bool reused_y = false;
+   for (uint32_t i = 0; i + 1 < g_last_submit_nwords; ++i) {
+      if ((g_last_submit_words[i] | ((uint64_t)g_last_submit_words[i+1] << 32)) == output_y)
+         reused_y = true;
+   }
+   assert(reused_y);
    bool checked_b_intra = false;
    for (uint32_t i = 0; i < g_last_submit_nwords; ++i) {
       uint32_t wd = g_last_submit_words[i];

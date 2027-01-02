@@ -184,6 +184,7 @@ struct aurora_avd_surface_slot {
    struct aurora_avd_comp_layout comp;
    bool hevc_is_intra;
    bool h264_is_intra;
+   bool h264_nonref;
    uint64_t last_used_seq;
    bool valid;
 };
@@ -207,7 +208,8 @@ struct aurora_video_decoder {
    UINT sample_height;
    UINT config_bitstream_raw;
 
-   /* Per-DXVA-surface-index DMA buffers (hold decoded NV12/P010 + compressed ref + MV). */
+   /* Per-DXVA-index references and motion vectors. H.264 keeps linear
+    * output in scratch, other codecs keep it with the reference. */
    struct aurora_avd_surface_slot surfaces[AVD_MAX_SURFACES];
    uint64_t surface_lru_seq;
 
@@ -868,6 +870,47 @@ avd_grow_bs_dma(struct aurora_video_decoder *dec, uint64_t need_bytes)
    return ok;
 }
 
+/* DXVA rotates through output indices even after older pictures leave the
+ * reference map. Move only the backing allocation, never picture metadata.
+ * VP9 and AV1 supply the whole eight-entry map plus the current references.
+ * For H.264 only a completed, explicitly non-reference picture is eligible. */
+static void
+avd_recycle_surface_dma(struct aurora_video_decoder *dec,
+                        struct aurora_avd_surface_slot *dst,
+                        uint32_t w, uint32_t h, uint32_t depth,
+                        const struct avd_surface_layout *layout,
+                        const uint64_t keep_mask[2])
+{
+   if (!keep_mask || dst->dma.handle ||
+       (dec->profile != AURORA_PROF_H264 &&
+        dec->profile != AURORA_PROF_VP9_PROFILE0 &&
+        dec->profile != AURORA_PROF_VP9_PROFILE2 &&
+        dec->profile != AURORA_PROF_AV1_PROFILE0))
+      return;
+
+   uint32_t donor = AVD_MAX_SURFACES;
+   for (uint32_t i = 0; i < AVD_MAX_SURFACES; ++i) {
+      const struct aurora_avd_surface_slot *s = &dec->surfaces[i];
+      if (!s->valid || !s->dma.handle || avd_keep_mask_test(keep_mask, i) ||
+          (dec->profile == AURORA_PROF_H264 && !s->h264_nonref) ||
+          s->coded_w != w || s->coded_h != h || s->bit_depth != depth ||
+          s->mv_off != layout->mv_off || s->dma.size < layout->total)
+         continue;
+      if (donor == AVD_MAX_SURFACES || s->last_used_seq < dec->surfaces[donor].last_used_seq)
+         donor = i;
+   }
+   if (donor == AVD_MAX_SURFACES)
+      return;
+
+   struct aurora_avd_surface_slot *src = &dec->surfaces[donor];
+   dst->dma = src->dma;
+   memset(src, 0, sizeof(*src));
+   if (dec->av1)
+      dec->av1->pictures[donor].valid = false;
+   /* Preserve fresh allocation contents for padding, segment maps and MV. */
+   memset(dst->dma.cpu, 0, (size_t)dst->dma.size);
+}
+
 static struct aurora_avd_surface_slot *
 avd_get_or_alloc_surface_mv(struct aurora_video_decoder *dec, uint32_t idx,
                             uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
@@ -877,6 +920,12 @@ avd_get_or_alloc_surface_mv(struct aurora_video_decoder *dec, uint32_t idx,
       return NULL;
    struct aurora_avd_surface_slot *slot = &dec->surfaces[idx];
    struct avd_surface_layout l = avd_surface_layout(coded_w, coded_h, bit_depth, mv_size);
+   if (dec->profile == AURORA_PROF_H264) {
+      /* Only compressed pixels and motion vectors survive the upload. */
+      l.mv_off -= l.comp_off;
+      l.comp_off = 0;
+      l.total = avd_align_up64(l.mv_off + mv_size + 256u, 4096u);
+   }
 
    if (slot->valid && slot->coded_w == coded_w && slot->coded_h == coded_h &&
        slot->bit_depth == bit_depth && slot->dma.handle != 0u &&
@@ -887,6 +936,7 @@ avd_get_or_alloc_surface_mv(struct aurora_video_decoder *dec, uint32_t idx,
       return slot;
    }
 
+   avd_recycle_surface_dma(dec, slot, coded_w, coded_h, bit_depth, &l, keep_mask);
    uint64_t cur_pool = avd_pool_bytes(dec);
    uint64_t delta = (l.total > slot->dma.size) ? (l.total - slot->dma.size) : 0u;
    if (cur_pool + delta > AVD_DPB_POOL_BUDGET) {
@@ -1790,6 +1840,7 @@ avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *de
       goto out;
    }
    dst->h264_is_intra = all_intra;
+   dst->h264_nonref = false;
 
    /* Scratch regions for H.264 (16 KiB-aligned matching Apple Silicon PAGE_SIZE;
     * T8142 H264_MV_128 doubles per-MB metadata stride so generous sizing avoids
@@ -1806,7 +1857,12 @@ avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *de
    uint64_t off_lf     = off_ip + sz_ip;
    uint64_t off_lf_inf = off_lf + sz_lf;
    uint64_t off_mv_inf = off_lf_inf + sz_lf_inf;
-   uint64_t scratch_total = avd_align_up64(off_mv_inf + sz_mv_inf, 16384u);
+   /* The decoder accepts progressive pictures only. Submission and the
+    * upload below finish synchronously, so every slot can use the same
+    * NV12 planes after the scratch regions. Never retain this mapping. */
+   uint64_t off_y = avd_align_up64(off_mv_inf + sz_mv_inf, 16384u);
+   uint64_t off_uv = off_y + dst->uv_off;
+   uint64_t scratch_total = avd_align_up64(off_uv + dst->uv_off / 2u, 16384u);
    if (!avd_ensure_scratch_dma(dec, scratch_total, keep_mask)) {
       hr = E_OUTOFMEMORY;
       goto out;
@@ -1854,9 +1910,9 @@ avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *de
    pb_pusha(&pb, dec->scratch_dma.iova + off_lf_inf);
    pb_push(&pb, 0u);
    pb_push_comp(&pb, dst->dma.iova + dst->comp_off, dst->comp.offsets);
-   pb_pusha(&pb, dst->dma.iova + dst->y_off);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_y);
    pb_push(&pb, dst->bpl);
-   pb_pusha(&pb, dst->dma.iova + dst->uv_off);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_uv);
    pb_push(&pb, dst->bpl);
    pb_push(&pb, 0u);
    pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
@@ -2095,7 +2151,12 @@ avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *de
    dec->last_field_pic_flag = (uint8_t)pic->field_pic_flag;
    dec->last_status = 0u;
    dec->frames_submitted++;
-   avd_copy_surface_to_output_view(dev, dst, dec->cur_view);
+   struct aurora_avd_surface_slot output = *dst;
+   output.dma = dec->scratch_dma;
+   output.y_off = off_y;
+   output.uv_off = off_uv;
+   avd_copy_surface_to_output_view(dev, &output, dec->cur_view);
+   dst->h264_nonref = !pic->RefPicFlag;
    hr = S_OK;
 
 out:
