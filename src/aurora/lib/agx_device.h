@@ -356,6 +356,14 @@ struct agx_device {
       bool idle_started, idle_stop, idle_pending;
       uint64_t idle_wakes, idle_scans;
 
+      /* One never-published, kernel-zeroed BO, on the LRU only. Reserve
+       * refill_size against the byte limit until the worker finishes.
+       * Protected by lock, except refill_pending under idle_lock. */
+      struct agx_bo *zeroed;
+      size_t refill_size;
+      bool refill_cancelled, refill_pending;
+      bool (*can_prefetch)(size_t size, uint64_t total_ram);
+
       /* First cached object whose purge advice still needs checking. */
       uint32_t next_unadvised;
    } bo_cache;

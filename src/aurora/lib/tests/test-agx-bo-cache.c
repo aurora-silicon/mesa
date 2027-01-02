@@ -552,15 +552,17 @@ test_create_checked_admission_and_purged_miss(void)
    /* Cache hit must succeed without invoking the admission callback. */
    unsigned check_calls = 0;
    unsigned allocs_before = mock.alloc_calls;
-   struct agx_bo *hit = agx_bo_create_checked(&dev, 64 * MIB, 64 * 1024, 0,
-                                              "hit", deny_alloc, &check_calls);
+   struct agx_bo *hit =
+      agx_bo_create_checked(&dev, 64 * MIB, 64 * 1024, 0, "hit", UINT64_MAX,
+                            deny_alloc, &check_calls);
    assert(hit && hit->handle == h);
    assert(check_calls == 0);
    assert(mock.alloc_calls == allocs_before);
 
    /* Cache miss must invoke admission check and stop before bo_alloc(). */
-   struct agx_bo *miss = agx_bo_create_checked(&dev, 16 * MIB, 64 * 1024, 0,
-                                               "miss", deny_alloc, &check_calls);
+   struct agx_bo *miss =
+      agx_bo_create_checked(&dev, 16 * MIB, 64 * 1024, 0, "miss", UINT64_MAX,
+                            deny_alloc, &check_calls);
    assert(miss == NULL);
    assert(check_calls == 1);
    assert(mock.alloc_calls == allocs_before);
@@ -578,7 +580,7 @@ test_create_checked_admission_and_purged_miss(void)
    check_calls = 0;
    allocs_before = mock.alloc_calls;
    struct agx_bo *purged_miss =
-      agx_bo_create_checked(&dev, 64 * MIB, 64 * 1024, 0, "purged",
+      agx_bo_create_checked(&dev, 64 * MIB, 64 * 1024, 0, "purged", UINT64_MAX,
                             deny_alloc, &check_calls);
    assert(purged_miss == NULL);
    /* The idle "poke" BO is still cached, so the refusal evicts it and asks
@@ -630,9 +632,9 @@ test_create_checked_evicts_cache_before_refusing(void)
     * and the BO is allocated. */
    struct cache_gated_admission a = {.dev = &dev};
    unsigned allocs_before = mock.alloc_calls;
-   struct agx_bo *bo = agx_bo_create_checked(&dev, 48 * MIB, 64 * 1024, 0,
-                                             "after-evict",
-                                             admit_when_cache_empty, &a);
+   struct agx_bo *bo =
+      agx_bo_create_checked(&dev, 48 * MIB, 64 * 1024, 0, "after-evict",
+                            UINT64_MAX, admit_when_cache_empty, &a);
    assert(bo && bo->size == 48 * MIB);
    assert(a.calls == 2);
    assert(!a.cache_empty_at_call[0] && a.cache_empty_at_call[1]);
@@ -650,9 +652,9 @@ test_create_checked_evicts_cache_before_refusing(void)
    const unsigned freed_before = mock.freed_count;
    unsigned check_calls = 0;
    allocs_before = mock.alloc_calls;
-   struct agx_bo *refused = agx_bo_create_checked(&dev, 48 * MIB, 64 * 1024, 0,
-                                                  "refused", deny_alloc,
-                                                  &check_calls);
+   struct agx_bo *refused =
+      agx_bo_create_checked(&dev, 48 * MIB, 64 * 1024, 0, "refused", UINT64_MAX,
+                            deny_alloc, &check_calls);
    assert(refused == NULL);
    assert(check_calls == 2);
    assert(mock.alloc_calls == allocs_before);
@@ -662,8 +664,9 @@ test_create_checked_evicts_cache_before_refusing(void)
 
    /* With an empty cache there is nothing to free: one check, no retry. */
    check_calls = 0;
-   refused = agx_bo_create_checked(&dev, 48 * MIB, 64 * 1024, 0, "refused-empty",
-                                   deny_alloc, &check_calls);
+   refused =
+      agx_bo_create_checked(&dev, 48 * MIB, 64 * 1024, 0, "refused-empty",
+                            UINT64_MAX, deny_alloc, &check_calls);
    assert(refused == NULL);
    assert(check_calls == 1);
    assert(mock.alloc_calls == allocs_before);

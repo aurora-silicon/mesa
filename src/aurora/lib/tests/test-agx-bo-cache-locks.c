@@ -43,6 +43,12 @@ struct lock_mock_state {
    bool fill_on_dontneed;
    struct agx_bo *fill_bos[4];
    unsigned fill_count;
+   bool model_pages, pressure;
+   int stall_alloc, alloc_entered;
+   uint8_t *pages[24];
+   size_t sizes[24];
+   p_atomic_uint64_t resident;
+   bool model_va;
 };
 
 static struct lock_mock_state mock;
@@ -55,6 +61,19 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    p_atomic_inc(&mock.alloc_calls);
 
    const uint32_t handle = p_atomic_inc_return(&mock.next_handle);
+   if (mock.model_pages && (flags & AGX_BO_GPU_CACHED)) {
+      CHECK(handle < ARRAY_SIZE(mock.pages));
+      CHECK(flags == AGX_BO_GPU_CACHED && align == AGX_VA_HUGE_ALIGN);
+      mock.pages[handle] = calloc(1, size);
+      CHECK(mock.pages[handle]);
+      mock.sizes[handle] = size;
+      p_atomic_add(&mock.resident.value, size);
+      if (p_atomic_read(&mock.stall_alloc)) {
+         p_atomic_set(&mock.alloc_entered, 1);
+         while (p_atomic_read(&mock.stall_alloc))
+            os_time_sleep(100);
+      }
+   }
 
    simple_mtx_lock(&dev->bo_map_lock);
    struct agx_bo *bo = agx_lookup_bo(dev, handle);
@@ -68,13 +87,22 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
+   if (mock.model_va) {
+      bo->va = agx_va_alloc(dev, size, align, 0, 0);
+      CHECK(bo->va);
+   }
    return bo;
 }
 
 static void
 mock_bo_free(struct agx_device *dev, uint32_t handle)
 {
-   (void)handle;
+   if (mock.model_pages) {
+      CHECK(handle < ARRAY_SIZE(mock.pages));
+      p_atomic_add(&mock.resident.value, -(int64_t)mock.sizes[handle]);
+      free(mock.pages[handle]);
+      mock.pages[handle] = NULL;
+   }
    /* bo_cache.lock must never be held across agx_bo_free(). */
    simple_mtx_lock(&dev->bo_cache.lock);
    simple_mtx_unlock(&dev->bo_cache.lock);
@@ -672,6 +700,264 @@ test_idle_trim_oscillating_empty_churn(void)
 #endif
 }
 
+#ifdef HAVE_LIBDRM
+static bool
+mock_can_prefetch(size_t size, uint64_t total_ram)
+{
+   CHECK(total_ram > (16ull << 30));
+   CHECK(size >= 128 * MIB && size <= 192 * MIB);
+   return !mock.pressure;
+}
+
+static uint32_t
+wait_for_refill(struct agx_device *dev)
+{
+   const int64_t deadline = os_time_get_nano() + INT64_C(2000000000);
+   do {
+      simple_mtx_lock(&dev->bo_cache.lock);
+      bool done = !dev->bo_cache.refill_size;
+      struct agx_bo *bo = dev->bo_cache.zeroed;
+      uint32_t handle = bo ? bo->handle : 0;
+      if (bo)
+         CHECK(!bo->refcnt && bo->purgeable && !bo->_map);
+      simple_mtx_unlock(&dev->bo_cache.lock);
+      if (done)
+         return handle;
+      os_time_sleep(100);
+   } while (os_time_get_nano() < deadline);
+   abort();
+}
+
+static void
+test_larger_zeroed_heap(void)
+{
+   struct agx_device dev;
+   p_atomic_uint64_t live = {0}, cached = {0};
+   init_device(&dev, &live, &cached);
+   dev.is_virtio = true;
+   dev.bo_cache.can_prefetch = mock_can_prefetch;
+   dev.total_ram_B = 32ull << 30;
+   dev.guard_size = AIL_PAGESIZE;
+   util_vma_heap_init(&dev.main_heap, UINT64_C(1) << 32, UINT64_C(1) << 32);
+   const uint64_t va_free = dev.main_heap.free_size;
+   mock.model_pages = mock.model_va = true;
+   agx_bo_cache_start_idle_trim(&dev);
+   CHECK(dev.bo_cache.idle_started);
+
+   const unsigned flags =
+      AGX_BO_GPU_CACHED | AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE;
+   const unsigned align = AGX_VA_HUGE_ALIGN;
+   const size_t backing = 176 * MIB, request = 160 * MIB;
+   struct agx_bo *old = agx_bo_create(&dev, backing, align, flags, "old");
+   CHECK(old && old->size == backing);
+   const uint32_t dirty = old->handle;
+   mock.pages[dirty][request] = mock.pages[dirty][backing - 1] = 0xff;
+   agx_bo_unreference(&dev, old);
+   const uint32_t fresh = wait_for_refill(&dev);
+   CHECK(fresh && fresh != dirty && !mock.pages[dirty]);
+   CHECK(p_atomic_read(&cached.value) == backing);
+   CHECK(p_atomic_read(&mock.resident.value) == backing);
+
+   /* Backdate through a long gap, then force a stale scan. A younger
+    * ordinary BO behind the prepared one must still expire normally. */
+   struct agx_bo *page = agx_bo_create(&dev, AIL_PAGESIZE, 0, 0, "page");
+   agx_bo_unreference(&dev, page);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   dev.bo_cache.zeroed->last_used -= 25;
+   page->last_used -= 5;
+   simple_mtx_unlock(&dev.bo_cache.lock);
+   page = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "scan");
+   agx_bo_unreference(&dev, page);
+   CHECK(p_atomic_read(&cached.value) == backing + 4 * AIL_PAGESIZE);
+   CHECK(agx_bo_cache_has(&dev, request, align, flags));
+   CHECK(agx_bo_cache_has(&dev, backing - 32 * MIB, align, flags));
+   CHECK(!agx_bo_cache_has(&dev, backing - 32 * MIB - AIL_PAGESIZE, align,
+                           flags));
+   CHECK(!agx_bo_cache_has(&dev, 192 * MIB, align, flags));
+
+   const unsigned calls = mock.alloc_calls;
+   struct agx_bo *hit = agx_bo_create_checked(
+      &dev, request, align, flags, "hit", backing, NULL, NULL);
+   CHECK(hit && hit->handle == fresh && hit->size == backing);
+   CHECK(mock.alloc_calls == calls && mock.willneed_calls == 1);
+   CHECK(hit->va && hit->va->size_B == backing + dev.guard_size);
+   CHECK((hit->va->addr & (align - 1)) == 0);
+   CHECK(!hit->_map && agx_bo_export(&dev, hit) < 0);
+   CHECK(p_atomic_read(&mock.resident.value) == backing);
+   CHECK(p_atomic_read(&cached.value) == 4 * AIL_PAGESIZE);
+   CHECK(p_atomic_read(&live.value) == 0);
+   /* UNCOUNTED leaves the full backing charge to the Vulkan heap. */
+   CHECK(!hit->live_counted);
+   for (size_t i = 0; i < hit->size; ++i)
+      CHECK(mock.pages[fresh][i] == 0);
+
+   agx_bo_cache_evict_all(&dev);
+   CHECK(!p_atomic_read(&cached.value));
+   agx_bo_unreference(&dev, hit);
+   const uint32_t next = wait_for_refill(&dev);
+   CHECK(next && !mock.pages[fresh]);
+   CHECK(p_atomic_read(&cached.value) == backing);
+   CHECK(p_atomic_read(&mock.resident.value) == backing);
+
+   /* Reject excessive slack, an undersized slot, and a backing that
+    * exceeds the available heap charge. None may consume the slot. */
+   const size_t misses[] = {132 * MIB, 192 * MIB, request};
+   for (unsigned i = 0; i < ARRAY_SIZE(misses); ++i) {
+      const size_t wanted = misses[i];
+      struct agx_bo *exact = agx_bo_create_checked(
+         &dev, wanted, align, flags, "miss",
+         wanted == request ? request : UINT64_MAX, NULL, NULL);
+      CHECK(exact && exact->handle != next && exact->size == wanted);
+      CHECK(p_atomic_read(&mock.resident.value) == backing + wanted);
+      agx_bo_unreference(&dev, exact);
+      CHECK(wait_for_refill(&dev) == next);
+      CHECK(p_atomic_read(&mock.resident.value) == backing);
+      CHECK(p_atomic_read(&cached.value) == backing);
+   }
+   simple_mtx_lock(&dev.bo_cache.lock);
+   dev.bo_cache.zeroed->last_used -= 31;
+   simple_mtx_unlock(&dev.bo_cache.lock);
+   page = agx_bo_create(&dev, 16 * AIL_PAGESIZE, 0, 0, "expire");
+   agx_bo_unreference(&dev, page);
+   CHECK(!wait_for_refill(&dev));
+   agx_bo_cache_stop_idle_trim(&dev);
+   agx_bo_cache_evict_all(&dev);
+   CHECK(p_atomic_read(&mock.resident.value) == 0);
+   CHECK(!p_atomic_read(&cached.value) && !p_atomic_read(&live.value));
+   CHECK(dev.main_heap.free_size == va_free);
+   util_vma_heap_finish(&dev.main_heap);
+   finish_device(&dev);
+}
+
+static void
+test_zeroed_heap_refill(void)
+{
+   struct agx_device dev;
+   p_atomic_uint64_t live = {0}, cached = {0};
+   init_device(&dev, &live, &cached);
+   dev.is_virtio = true; /* Enable the real idle worker with mock ops. */
+   dev.bo_cache.can_prefetch = mock_can_prefetch;
+   dev.total_ram_B = 32ull << 30;
+   mock.model_pages = true;
+   mock.assert_dontneed_unlocked = true;
+   agx_bo_cache_start_idle_trim(&dev);
+   CHECK(dev.bo_cache.idle_started);
+
+   const size_t size = 160 * MIB;
+   const unsigned align = AGX_VA_HUGE_ALIGN;
+   const unsigned flags =
+      AGX_BO_GPU_CACHED | AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE;
+   CHECK(flags == 0xa40);
+   struct agx_bo *old = agx_bo_create(&dev, size, align, flags, "old");
+   CHECK(old);
+   const uint32_t dirty = old->handle;
+   /* Model an outstanding GPU user writing to the old backing. */
+   agx_bo_reference(old);
+   agx_bo_unreference(&dev, old);
+   CHECK(!wait_for_refill(&dev) && mock.alloc_calls == 1);
+   mock.pages[dirty][0] = mock.pages[dirty][size - 1] = 0xa5;
+   agx_bo_unreference(&dev, old);
+   const uint32_t fresh = wait_for_refill(&dev);
+   CHECK(fresh && fresh != dirty && !mock.pages[dirty]);
+   CHECK(mock.alloc_calls == 2 && mock.free_calls == 1);
+   CHECK(p_atomic_read(&cached.value) == size);
+   CHECK(agx_bo_cache_has(&dev, size, align, flags));
+   CHECK(!agx_bo_cache_has(&dev, size, align, AGX_BO_GPU_CACHED));
+   CHECK(agx_bo_cache_has(&dev, size - AIL_PAGESIZE, align, flags));
+   CHECK(!agx_bo_cache_has(&dev, size + AIL_PAGESIZE, align, flags));
+   CHECK(agx_bo_cache_has(&dev, 128 * MIB, align, flags));
+   CHECK(!agx_bo_cache_has(&dev, 128 * MIB - AIL_PAGESIZE, align, flags));
+   CHECK(!agx_bo_cache_has(&dev, size, align * 2, flags));
+   CHECK(!agx_bo_cache_has(&dev, size, align, flags | AGX_BO_NO_CACHE));
+
+   struct agx_bo *hit = agx_bo_create(&dev, size, align, flags, "hit");
+   CHECK(hit && hit->handle == fresh && mock.alloc_calls == 2);
+   CHECK(mock.willneed_calls == 1 && !hit->_map);
+   CHECK(p_atomic_read(&cached.value) == 0 && p_atomic_read(&live.value) == 0);
+   for (size_t i = 0; i < size; i++)
+      CHECK(mock.pages[fresh][i] == 0);
+
+   /* The slot is single-use, even when the application asks twice. */
+   mock.pages[fresh][size / 2] = 0xff;
+   struct agx_bo *other = agx_bo_create(&dev, size, align, flags, "miss");
+   CHECK(other && other->handle != fresh && mock.alloc_calls == 3);
+   agx_bo_unreference(&dev, hit);
+   const uint32_t next = wait_for_refill(&dev);
+   CHECK(next && next != fresh);
+   agx_bo_unreference(&dev, other);
+   CHECK(wait_for_refill(&dev) == next && mock.alloc_calls == 4);
+
+   /* 160 + 96 fills the existing budget. One more page evicts the oldest. */
+   struct agx_bo *small = agx_bo_create(&dev, 96 * MIB, 0, 0, "small");
+   agx_bo_unreference(&dev, small);
+   CHECK(p_atomic_read(&cached.value) == 256 * MIB);
+   small = agx_bo_create(&dev, AIL_PAGESIZE, 0, 0, "page");
+   agx_bo_unreference(&dev, small);
+   CHECK(!wait_for_refill(&dev) && !mock.pages[next]);
+   CHECK(p_atomic_read(&cached.value) == 96 * MIB + AIL_PAGESIZE);
+   agx_bo_cache_evict_all(&dev);
+
+   /* Kernel purge must discard the prepared BO and allocate afresh. */
+   old = agx_bo_create(&dev, size, align, flags, "purge");
+   agx_bo_unreference(&dev, old);
+   const uint32_t purged = wait_for_refill(&dev);
+   CHECK(purged);
+   mock.madvise_retain = false;
+   old = agx_bo_create(&dev, size, align, flags, "after purge");
+   CHECK(old && old->handle != purged && !mock.pages[purged]);
+   mock.madvise_retain = true;
+
+   /* Eviction racing the unlocked backend allocation must win. */
+   p_atomic_set(&mock.stall_alloc, 1);
+   agx_bo_unreference(&dev, old);
+   const int64_t deadline = os_time_get_nano() + INT64_C(2000000000);
+   while (!p_atomic_read(&mock.alloc_entered) && os_time_get_nano() < deadline)
+      os_time_sleep(100);
+   CHECK(p_atomic_read(&mock.alloc_entered));
+   CHECK(!agx_bo_cache_has(&dev, size, align, flags));
+   CHECK(p_atomic_read(&cached.value) == size);
+   /* A foreground put cannot consume the reservation or evict past
+    * an empty LRU while GEM_CREATE is in progress. */
+   small = agx_bo_create(&dev, 128 * MIB, 0, 0, "oversubscribed");
+   agx_bo_unreference(&dev, small);
+   CHECK(p_atomic_read(&cached.value) == size);
+   agx_bo_cache_evict_all(&dev);
+   p_atomic_set(&mock.stall_alloc, 0);
+   CHECK(!wait_for_refill(&dev));
+
+   CHECK(p_atomic_read(&cached.value) == 0);
+
+   /* Explicit eviction also drops a ready replacement. */
+   old = agx_bo_create(&dev, size, align, flags, "ready");
+   agx_bo_unreference(&dev, old);
+   const uint32_t ready = wait_for_refill(&dev);
+   CHECK(ready);
+   agx_bo_cache_evict_all(&dev);
+   CHECK(!mock.pages[ready] && !agx_bo_cache_has(&dev, size, align, flags));
+   CHECK(p_atomic_read(&cached.value) == 0);
+
+   mock.pressure = true;
+   old = agx_bo_create(&dev, size, align, flags, "pressure");
+   unsigned calls = mock.alloc_calls;
+   agx_bo_unreference(&dev, old);
+   CHECK(!wait_for_refill(&dev) && mock.alloc_calls == calls);
+   mock.pressure = false;
+   dev.total_ram_B = 8ull << 30;
+   old = agx_bo_create(&dev, size, align, flags, "low RAM");
+   agx_bo_unreference(&dev, old);
+   CHECK(!wait_for_refill(&dev) && mock.alloc_calls == calls + 1);
+   dev.total_ram_B = 32ull << 30;
+   mock.dontneed_ret = -ENOTTY;
+   old = agx_bo_create(&dev, size, align, flags, "no advice");
+   agx_bo_unreference(&dev, old);
+   CHECK(!wait_for_refill(&dev));
+   agx_bo_cache_stop_idle_trim(&dev);
+   CHECK(p_atomic_read(&cached.value) == 0);
+   CHECK(p_atomic_read(&dev.bo_cache.madvise) < 0);
+   finish_device(&dev);
+}
+#endif
+
 int
 main(void)
 {
@@ -682,6 +968,10 @@ main(void)
    test_idle_trim_empty_start_and_bo_map_lock_discipline();
    test_idle_trim_oscillating_empty_churn();
    test_concurrent_multithread_stress();
+#ifdef HAVE_LIBDRM
+   test_zeroed_heap_refill();
+   test_larger_zeroed_heap();
+#endif
 
    printf("agx bo cache locks: ok\n");
    return 0;

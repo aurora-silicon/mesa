@@ -23,6 +23,7 @@
 #include "hk_entrypoints.h"
 #include "hk_event.h"
 #include "hk_instance.h"
+#include "hk_memory_budget.h"
 #include "hk_native_sampler.h"
 #include "hk_nir_lower_mesh.h"
 #include "hk_ray_tracing_pipeline.h"
@@ -1717,6 +1718,22 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
            dev->may_alias_memory, n ? reasons : " none");
 }
 
+/* Speculative BOs must fit without swap or cached MemAvailable credit.
+ * Leave extra room for foreground allocations, including in a cgroup. */
+static bool
+hk_can_prefetch_bo(size_t size, uint64_t total_ram)
+{
+   uint64_t available, cgroup;
+   if (!os_get_available_system_memory(&available))
+      return false;
+
+   if (hk_get_cgroup_memory_available("/proc/self/cgroup", "/proc/self/mountinfo",
+                                      &cgroup))
+      available = MIN2(available, cgroup);
+
+   return available >= size + 2 * hk_memory_reserve_for_total(total_ram);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -1909,6 +1926,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * include both across every logical device. */
    assert(pdev->mem_heap_count == 1);
    dev->dev.bo_cache.size_counter = pdev->mem_heaps[0].cached;
+   dev->dev.bo_cache.can_prefetch = hk_can_prefetch_bo;
    dev->dev.live_bo_size_counter = pdev->mem_heaps[0].internal;
    bool succ = agx_open_device(NULL, &dev->dev);
    drmFreeDevice(&drm_device);

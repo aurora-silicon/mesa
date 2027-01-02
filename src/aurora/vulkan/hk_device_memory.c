@@ -828,6 +828,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             mem_rejected = !hk_system_memory_fits(aligned_size);
          }
       } else {
+         /* A prepared zeroed BO may be larger than allocationSize. Its
+          * whole backing counts against the heap, so prefer an exact new
+          * allocation when only the requested size fits. The atomic charge
+          * below still checks for concurrent allocations. */
+         const uint64_t zeroed_limit = MIN2(heap->size, limit - used);
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
             /* Nor may idle command-pool memory, which it does not see. */
             if (attempt && !hk_device_evict_cmd_large_bos(dev))
@@ -835,12 +840,14 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             errno = 0;
             mem->bo = agx_bo_create_checked(
                &dev->dev, aligned_size, va_align, flags, "App memory",
-               kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+               zeroed_limit, kernel_reclaims ? NULL : hk_allow_bo_alloc,
+               &mem_rejected);
             if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
                 errno == ENOSPC) {
                mem->bo = agx_bo_create_checked(
                   &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
-                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+                  zeroed_limit, kernel_reclaims ? NULL : hk_allow_bo_alloc,
+                  &mem_rejected);
             }
          }
       }

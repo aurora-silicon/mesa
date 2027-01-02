@@ -157,6 +157,9 @@ struct agx_bo {
    /* True while this BO's size is accounted in dev->live_bo_size_counter. */
    bool live_counted;
 
+   /* Request a fresh replacement after the final reference is dropped. */
+   bool replace_on_free;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;
@@ -262,7 +265,7 @@ typedef bool (*agx_bo_alloc_check_fn)(size_t size, void *data);
 
 struct agx_bo *agx_bo_create_checked(struct agx_device *dev, size_t size,
                                      unsigned align, enum agx_bo_flags flags,
-                                     const char *label,
+                                     const char *label, uint64_t zeroed_limit,
                                      agx_bo_alloc_check_fn can_alloc,
                                      void *can_alloc_data);
 
