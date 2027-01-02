@@ -374,6 +374,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_memory_budget = agx_chip_has_memory_budget(dev->chip),
       .EXT_memory_priority = agx_has_residency_control(dev),
       .EXT_multi_draw = true,
+      .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
       /* Shared secondary command-buffer replay in hk_CmdExecuteCommands(). */
       .EXT_nested_command_buffer = true,
@@ -994,6 +995,9 @@ hk_get_device_features(
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
+
+      /* VK_EXT_multisampled_render_to_single_sampled */
+      .multisampledRenderToSingleSampled = true,
 
       /* VK_EXT_mutable_descriptor_type */
       .mutableDescriptorType = true,

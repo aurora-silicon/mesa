@@ -197,6 +197,18 @@ hk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                                                    &props3);
          break;
 
+      case VK_STRUCTURE_TYPE_SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT: {
+         VkSubpassResolvePerformanceQueryEXT *perf = ext;
+         const enum pipe_format pfmt = hk_format_to_pipe_format(format);
+         perf->optimal =
+            ((optimal2 & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) &&
+             vk_format_is_color(format) && !vk_format_is_int(format) &&
+             pfmt != PIPE_FORMAT_NONE && util_format_get_blocksize(pfmt) <= 8)
+               ? VK_TRUE
+               : VK_FALSE;
+         break;
+      }
+
       default:
          vk_debug_ignored_stype(sType);
          break;

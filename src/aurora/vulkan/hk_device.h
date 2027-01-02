@@ -650,6 +650,13 @@ struct hk_device {
    struct hk_texel_windows *texel_windows;
 
    struct vk_meta_device meta;
+
+   /* Shared transient MSAA memory backing suspended/resumed
+    * VK_EXT_multisampled_render_to_single_sampled passes. */
+   struct {
+      simple_mtx_t lock;
+      struct util_dynarray shared_mem;
+   } msrtss;
    /* G17P PBE buffer fills recorded so far, atomic. Their sweep direction
     * alternates, see hk_g17p_fill_buffer_pbe(). */
    uint32_t g17p_fills;

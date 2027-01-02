@@ -14128,11 +14128,553 @@ hk_finish_carried_fs2cs_clear(struct hk_cmd_buffer *cmd,
    hk_cmd_clear_attachments_emit(cmd, 1, &carried->att, 1, &carried->rect);
 }
 
+struct hk_msrtss_shared_mem {
+   const struct vk_image *src_image;
+   VkFormat format;
+   uint32_t base_mip_level;
+   uint32_t base_array_layer;
+   uint32_t layer_count;
+   VkSampleCountFlagBits samples;
+   VkDeviceSize size;
+   VkDeviceMemory memory;
+   uint32_t refcount;
+};
+
+struct hk_msrtss_transient {
+   struct list_head link;
+   VkImage image;
+   VkImageView iview;
+   VkDeviceMemory memory;
+   struct hk_msrtss_shared_mem *shared_mem;
+};
+
+static VkResult
+hk_get_msrtss_shared_mem(struct hk_device *dev,
+                         const struct hk_image_view *orig,
+                         VkSampleCountFlagBits samples,
+                         const VkMemoryAllocateInfo *alloc_info,
+                         struct hk_msrtss_transient *t)
+{
+   struct hk_msrtss_shared_mem *m = NULL;
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&dev->msrtss.lock);
+   util_dynarray_foreach(&dev->msrtss.shared_mem,
+                         struct hk_msrtss_shared_mem *, it) {
+      if ((*it)->src_image == orig->vk.image &&
+          (*it)->format == orig->vk.image->format &&
+          (*it)->base_mip_level == orig->vk.base_mip_level &&
+          (*it)->base_array_layer == orig->vk.base_array_layer &&
+          (*it)->layer_count == orig->vk.layer_count &&
+          (*it)->samples == samples &&
+          (*it)->size == alloc_info->allocationSize) {
+         m = *it;
+         break;
+      }
+   }
+
+   if (!m) {
+      m = calloc(1, sizeof(*m));
+      if (!m) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      } else {
+         result = hk_AllocateMemory(hk_device_to_handle(dev), alloc_info, NULL,
+                                    &m->memory);
+         if (result == VK_SUCCESS) {
+            struct hk_msrtss_shared_mem **slot = util_dynarray_grow(
+               &dev->msrtss.shared_mem, struct hk_msrtss_shared_mem *, 1);
+            if (!slot) {
+               hk_FreeMemory(hk_device_to_handle(dev), m->memory, NULL);
+               result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            } else {
+               m->src_image = orig->vk.image;
+               m->format = orig->vk.image->format;
+               m->base_mip_level = orig->vk.base_mip_level;
+               m->base_array_layer = orig->vk.base_array_layer;
+               m->layer_count = orig->vk.layer_count;
+               m->samples = samples;
+               m->size = alloc_info->allocationSize;
+               *slot = m;
+            }
+         }
+         if (result != VK_SUCCESS) {
+            free(m);
+            m = NULL;
+         }
+      }
+   }
+
+   if (m) {
+      m->refcount++;
+      t->shared_mem = m;
+      t->memory = m->memory;
+   }
+   simple_mtx_unlock(&dev->msrtss.lock);
+   return result;
+}
+
+static void
+hk_put_msrtss_shared_mem(struct hk_device *dev, struct hk_msrtss_shared_mem *m)
+{
+   simple_mtx_lock(&dev->msrtss.lock);
+   const bool last = --m->refcount == 0;
+   if (last) {
+      util_dynarray_delete_unordered(&dev->msrtss.shared_mem,
+                                     struct hk_msrtss_shared_mem *, m);
+   }
+   simple_mtx_unlock(&dev->msrtss.lock);
+
+   if (last) {
+      hk_FreeMemory(hk_device_to_handle(dev), m->memory, NULL);
+      free(m);
+   }
+}
+
+void
+hk_destroy_msrtss_transients(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->msrtss_transients.next || list_is_empty(&cmd->msrtss_transients))
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkDevice dev_h = hk_device_to_handle(dev);
+
+   list_for_each_entry_safe(struct hk_msrtss_transient, t,
+                            &cmd->msrtss_transients, link) {
+      if (t->iview != VK_NULL_HANDLE)
+         hk_DestroyImageView(dev_h, t->iview, NULL);
+      if (t->image != VK_NULL_HANDLE)
+         hk_DestroyImage(dev_h, t->image, NULL);
+      if (t->shared_mem)
+         hk_put_msrtss_shared_mem(dev, t->shared_mem);
+      else if (t->memory != VK_NULL_HANDLE)
+         hk_FreeMemory(dev_h, t->memory, NULL);
+      list_del(&t->link);
+      free(t);
+   }
+}
+
+static bool
+hk_should_enable_msrtss(const VkRenderingAttachmentInfo *att)
+{
+   if (!att || att->imageView == VK_NULL_HANDLE ||
+       att->resolveImageView != VK_NULL_HANDLE)
+      return false;
+
+   VK_FROM_HANDLE(hk_image_view, iview, att->imageView);
+   return iview->vk.image->samples == VK_SAMPLE_COUNT_1_BIT;
+}
+
+static struct hk_msrtss_transient *
+hk_create_msrtss_transient(struct hk_cmd_buffer *cmd,
+                           struct hk_image_view *orig,
+                           VkSampleCountFlagBits samples,
+                           VkRenderingFlags flags,
+                           struct hk_msrtss_transient *reuse_image_from)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   VkDevice dev_h = hk_device_to_handle(dev);
+   const struct vk_image *src_img = orig->vk.image;
+   const bool shared =
+      (flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) != 0;
+
+   struct hk_msrtss_transient *t = calloc(1, sizeof(*t));
+   if (!t) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   list_inithead(&t->link);
+
+   VkImage target_image = VK_NULL_HANDLE;
+   VkResult result = VK_SUCCESS;
+
+   if (reuse_image_from) {
+      target_image = reuse_image_from->image;
+   } else {
+      const bool is_ds = vk_format_is_depth_or_stencil(src_img->format);
+      const VkExtent3D mip_extent =
+         vk_image_mip_level_extent(src_img, orig->vk.base_mip_level);
+      const VkImageCreateFlags allowed_src_flags =
+         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+         VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+         VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+      const VkImageCompressionControlEXT compr_ctrl = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT,
+         .flags = VK_IMAGE_COMPRESSION_DISABLED_EXT,
+      };
+      const VkImageCreateInfo img_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &compr_ctrl,
+         .flags =
+            (src_img->create_flags & allowed_src_flags) |
+            (orig->vk.format != src_img->format
+                ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+                : 0) |
+            (shared ? VK_IMAGE_CREATE_ALIAS_BIT : 0),
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = src_img->format,
+         .extent = {mip_extent.width, mip_extent.height, 1},
+         .mipLevels = 1,
+         .arrayLayers = orig->vk.layer_count,
+         .samples = samples,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = is_ds ? (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_SAMPLED_BIT)
+                        : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      result = hk_CreateImage(dev_h, &img_info, NULL, &t->image);
+      if (result != VK_SUCCESS)
+         goto fail;
+      target_image = t->image;
+
+      const VkImageMemoryRequirementsInfo2 req_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+         .image = t->image,
+      };
+      VkMemoryRequirements2 reqs = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+      };
+      hk_GetImageMemoryRequirements2(dev_h, &req_info, &reqs);
+
+      uint32_t mem_type_index = UINT32_MAX;
+      u_foreach_bit(i, reqs.memoryRequirements.memoryTypeBits) {
+         if (pdev->mem_types[i].propertyFlags &
+             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            mem_type_index = i;
+            break;
+         }
+      }
+      if (mem_type_index == UINT32_MAX) {
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto fail;
+      }
+
+      const VkMemoryAllocateInfo alloc_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = reqs.memoryRequirements.size,
+         .memoryTypeIndex = mem_type_index,
+      };
+      if (shared)
+         result = hk_get_msrtss_shared_mem(dev, orig, samples, &alloc_info, t);
+      else
+         result = hk_AllocateMemory(dev_h, &alloc_info, NULL, &t->memory);
+      if (result != VK_SUCCESS)
+         goto fail;
+
+      const VkBindImageMemoryInfo bind_info = {
+         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+         .image = t->image,
+         .memory = t->memory,
+         .memoryOffset = 0,
+      };
+      result = hk_BindImageMemory2(dev_h, 1, &bind_info);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
+
+   const VkImageViewType view_type =
+      (orig->vk.layer_count > 1 ||
+       orig->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+       orig->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+       orig->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+         ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+         : VK_IMAGE_VIEW_TYPE_2D;
+   const VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = target_image,
+      .viewType = view_type,
+      .format = orig->vk.format,
+      .subresourceRange = {
+         .aspectMask = orig->vk.aspects,
+         .baseMipLevel = 0,
+         .levelCount = 1,
+         .baseArrayLayer = 0,
+         .layerCount = orig->vk.layer_count,
+      },
+   };
+   result = hk_CreateImageView(dev_h, &view_info, NULL, &t->iview);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   if (!cmd->msrtss_transients.next)
+      list_inithead(&cmd->msrtss_transients);
+   list_addtail(&t->link, &cmd->msrtss_transients);
+   return t;
+
+fail:
+   vk_command_buffer_set_error(&cmd->vk, result);
+   if (t->iview != VK_NULL_HANDLE)
+      hk_DestroyImageView(dev_h, t->iview, NULL);
+   if (t->image != VK_NULL_HANDLE)
+      hk_DestroyImage(dev_h, t->image, NULL);
+   if (t->shared_mem)
+      hk_put_msrtss_shared_mem(dev, t->shared_mem);
+   else if (t->memory != VK_NULL_HANDLE)
+      hk_FreeMemory(dev_h, t->memory, NULL);
+   free(t);
+   return NULL;
+}
+
+static bool
+hk_msrtss_needs_replicate(const VkRenderingAttachmentInfo *att,
+                          VkRenderingFlags flags)
+{
+   if (flags & VK_RENDERING_RESUMING_BIT)
+      return false;
+   return att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
+           att->storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+}
+
+static void
+hk_msrtss_rewrite_att(VkRenderingAttachmentInfo *dst,
+                      const VkRenderingAttachmentInfo *orig,
+                      VkImageView ms_iview, VkRenderingFlags flags,
+                      bool is_ds, VkFormat format)
+{
+   *dst = *orig;
+   dst->imageView = ms_iview;
+   dst->imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+
+   if (flags & VK_RENDERING_RESUMING_BIT) {
+      dst->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   } else if (hk_msrtss_needs_replicate(orig, flags)) {
+      dst->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   } else if (orig->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      dst->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   } else {
+      dst->loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   }
+
+   if (flags & VK_RENDERING_SUSPENDING_BIT) {
+      dst->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      dst->resolveMode = VK_RESOLVE_MODE_NONE;
+      dst->resolveImageView = VK_NULL_HANDLE;
+   } else if (orig->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+      dst->storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      dst->resolveImageView = orig->imageView;
+      dst->resolveImageLayout = orig->imageLayout;
+      if (dst->resolveMode == VK_RESOLVE_MODE_NONE) {
+         if (is_ds || vk_format_is_int(format))
+            dst->resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+         else
+            dst->resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      }
+   } else {
+      dst->storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      dst->resolveMode = VK_RESOLVE_MODE_NONE;
+      dst->resolveImageView = VK_NULL_HANDLE;
+   }
+}
+
+static const VkRenderingInfo *
+hk_msrtss_prepare_rendering(struct hk_cmd_buffer *cmd,
+                            const VkRenderingInfo *info,
+                            VkRenderingInfo *mod_info,
+                            VkRenderingAttachmentInfo mod_color[HK_MAX_RTS],
+                            VkRenderingAttachmentInfo *mod_depth,
+                            VkRenderingAttachmentInfo *mod_stencil)
+{
+   const VkMultisampledRenderToSingleSampledInfoEXT *msrtss_info =
+      vk_find_struct_const(info->pNext,
+                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
+   if (!msrtss_info || !msrtss_info->multisampledRenderToSingleSampledEnable ||
+       msrtss_info->rasterizationSamples <= VK_SAMPLE_COUNT_1_BIT)
+      return info;
+
+   bool any_msrtss = false;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i)
+      any_msrtss |= hk_should_enable_msrtss(&info->pColorAttachments[i]);
+   any_msrtss |= hk_should_enable_msrtss(info->pDepthAttachment);
+   any_msrtss |= hk_should_enable_msrtss(info->pStencilAttachment);
+   if (!any_msrtss)
+      return info;
+
+   /* Flush any held FS2CS end-of-pass (passing NULL next-pass so clears are
+    * retired into the 1x attachment instead of carried into the MS transient)
+    * and any queued buffer/image copies before replication reads the 1x
+    * attachment. */
+   if (unlikely(cmd->state.fs2cs.end_held))
+      hk_fs2cs_release_end_slow(cmd, NULL, false);
+   assert(!cmd->state.fs2cs.carried_clear);
+   hk_copy_pending_drain_keep_markers(cmd);
+
+   const VkSampleCountFlagBits samples = msrtss_info->rasterizationSamples;
+   const VkRenderingFlags flags = info->flags;
+   const uint32_t layer_count =
+      info->viewMask ? util_last_bit(info->viewMask) : info->layerCount;
+
+   *mod_info = *info;
+   struct hk_image_view *rep_color_src[HK_MAX_RTS] = {0};
+   struct hk_image_view *rep_color_dst[HK_MAX_RTS] = {0};
+   struct hk_image_view *rep_depth_src = NULL, *rep_depth_dst = NULL;
+   struct hk_image_view *rep_stencil_src = NULL, *rep_stencil_dst = NULL;
+   bool any_replicate = false;
+
+   if (info->colorAttachmentCount > 0) {
+      mod_info->pColorAttachments = mod_color;
+      for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+         const VkRenderingAttachmentInfo *orig = &info->pColorAttachments[i];
+         if (!hk_should_enable_msrtss(orig)) {
+            mod_color[i] = *orig;
+            continue;
+         }
+         VK_FROM_HANDLE(hk_image_view, orig_iview, orig->imageView);
+         struct hk_msrtss_transient *t =
+            hk_create_msrtss_transient(cmd, orig_iview, samples, flags, NULL);
+         if (!t)
+            return info;
+         hk_msrtss_rewrite_att(&mod_color[i], orig, t->iview, flags, false,
+                               orig_iview->vk.format);
+         if (hk_msrtss_needs_replicate(orig, flags)) {
+            rep_color_src[i] = orig_iview;
+            rep_color_dst[i] = hk_image_view_from_handle(t->iview);
+            any_replicate = true;
+         }
+      }
+   }
+
+   struct hk_msrtss_transient *depth_t = NULL;
+   struct hk_image_view *depth_orig_iview = NULL;
+   if (info->pDepthAttachment) {
+      *mod_depth = *info->pDepthAttachment;
+      mod_info->pDepthAttachment = mod_depth;
+      if (hk_should_enable_msrtss(info->pDepthAttachment)) {
+         depth_orig_iview =
+            hk_image_view_from_handle(info->pDepthAttachment->imageView);
+         depth_t = hk_create_msrtss_transient(cmd, depth_orig_iview, samples,
+                                              flags, NULL);
+         if (!depth_t)
+            return info;
+         hk_msrtss_rewrite_att(mod_depth, info->pDepthAttachment,
+                               depth_t->iview, flags, true,
+                               depth_orig_iview->vk.format);
+         if (hk_msrtss_needs_replicate(info->pDepthAttachment, flags)) {
+            rep_depth_src = depth_orig_iview;
+            rep_depth_dst = hk_image_view_from_handle(depth_t->iview);
+            any_replicate = true;
+         }
+      }
+   }
+
+   if (info->pStencilAttachment) {
+      *mod_stencil = *info->pStencilAttachment;
+      mod_info->pStencilAttachment = mod_stencil;
+      if (hk_should_enable_msrtss(info->pStencilAttachment)) {
+         struct hk_image_view *s_orig =
+            hk_image_view_from_handle(info->pStencilAttachment->imageView);
+         VkImageView s_ms_iview = VK_NULL_HANDLE;
+         if (depth_t && depth_orig_iview == s_orig) {
+            s_ms_iview = depth_t->iview;
+         } else {
+            struct hk_msrtss_transient *reuse = NULL;
+            if (depth_t && depth_orig_iview &&
+                depth_orig_iview->vk.image == s_orig->vk.image &&
+                depth_orig_iview->vk.base_mip_level ==
+                   s_orig->vk.base_mip_level &&
+                depth_orig_iview->vk.base_array_layer ==
+                   s_orig->vk.base_array_layer &&
+                depth_orig_iview->vk.layer_count == s_orig->vk.layer_count)
+               reuse = depth_t;
+            struct hk_msrtss_transient *st = hk_create_msrtss_transient(
+               cmd, s_orig, samples, flags, reuse);
+            if (!st)
+               return info;
+            s_ms_iview = st->iview;
+         }
+         hk_msrtss_rewrite_att(mod_stencil, info->pStencilAttachment,
+                               s_ms_iview, flags, true, s_orig->vk.format);
+         if (hk_msrtss_needs_replicate(info->pStencilAttachment, flags)) {
+            rep_stencil_src = s_orig;
+            rep_stencil_dst = hk_image_view_from_handle(s_ms_iview);
+            any_replicate = true;
+         }
+      }
+   }
+
+   if (any_replicate) {
+      VkCommandBuffer cmd_h = hk_cmd_buffer_to_handle(cmd);
+      const VkMemoryBarrier2 pre_barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      };
+      const VkDependencyInfo pre_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &pre_barrier,
+      };
+      hk_CmdPipelineBarrier2(cmd_h, &pre_dep);
+
+      for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+         if (rep_color_src[i]) {
+            hk_meta_msrtss_replicate_attachment(
+               cmd, rep_color_src[i], rep_color_dst[i],
+               VK_IMAGE_ASPECT_COLOR_BIT, &info->renderArea, layer_count,
+               info->viewMask);
+         }
+      }
+      if (rep_depth_src) {
+         hk_meta_msrtss_replicate_attachment(
+            cmd, rep_depth_src, rep_depth_dst, VK_IMAGE_ASPECT_DEPTH_BIT,
+            &info->renderArea, layer_count, info->viewMask);
+      }
+      if (rep_stencil_src) {
+         hk_meta_msrtss_replicate_attachment(
+            cmd, rep_stencil_src, rep_stencil_dst, VK_IMAGE_ASPECT_STENCIL_BIT,
+            &info->renderArea, layer_count, info->viewMask);
+      }
+
+      const VkMemoryBarrier2 post_barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      };
+      const VkDependencyInfo post_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &post_barrier,
+      };
+      hk_CmdPipelineBarrier2(cmd_h, &post_dep);
+   }
+
+   return mod_info;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VkRenderingInfo msrtss_rendering_info;
+   VkRenderingAttachmentInfo msrtss_color_atts[HK_MAX_RTS];
+   VkRenderingAttachmentInfo msrtss_depth_att;
+   VkRenderingAttachmentInfo msrtss_stencil_att;
+   if (!cmd->in_meta && !cmd->state.coalescing_clear_vdm) {
+      pRenderingInfo = hk_msrtss_prepare_rendering(
+         cmd, pRenderingInfo, &msrtss_rendering_info, msrtss_color_atts,
+         &msrtss_depth_att, &msrtss_stencil_att);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
    struct hk_carried_fs2cs_clear carried_clear = {0};
    if (!cmd->state.coalescing_clear_vdm) {
       if (unlikely(cmd->state.fs2cs.end_held))
