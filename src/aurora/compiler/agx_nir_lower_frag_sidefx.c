@@ -277,6 +277,52 @@ lower_helper_writes_once(nir_shader *s, bool lower_plain_stores)
 }
 
 static bool
+is_depth_never_demote(const nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_demote_if)
+      return false;
+
+   nir_instr *cond = nir_def_instr(intr->src[0].ssa);
+   if (cond->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(cond);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      nir_instr *src = nir_def_instr(alu->src[i].src.ssa);
+      if (src->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(src)->intrinsic ==
+             nir_intrinsic_load_depth_never_agx)
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+has_api_demote(nir_shader *s)
+{
+   if (!s->info.fs.uses_discard)
+      return false;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_demote ||
+                (intr->intrinsic == nir_intrinsic_demote_if &&
+                 !is_depth_never_demote(intr)))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
 legacy_frag_sidefx(nir_shader *s)
 {
    assert(s->info.stage == MESA_SHADER_FRAGMENT);
@@ -286,11 +332,16 @@ legacy_frag_sidefx(nir_shader *s)
       return false;
 
    /* Lower writes from helper invocations with the common legacy_pass. The hardware
-    * will predicate simple writes for us, but that fails with sample shading so
-    * we do that in software too.
+    * will predicate simple writes for us, but that fails with sample shading and
+    * when a shader demotes lanes (which remain running as helpers for quad
+    * derivatives and still execute unguarded plain stores on AGX3B/deferred
+    * sample-mask paths), so guard plain stores in software too. Exclude the
+    * synthetic end-of-shader depth-NEVER demote emitted below so repeated runs
+    * remain idempotent.
     */
    bool progress =
-      lower_helper_writes_once(s, s->info.fs.uses_sample_shading);
+      lower_helper_writes_once(s, s->info.fs.uses_sample_shading ||
+                                  has_api_demote(s));
 
    bool writes_zs =
       s->info.outputs_written &
