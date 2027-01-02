@@ -27735,6 +27735,34 @@ after_schedule:
             hoist_max_dist_out, attempt, snap, pack_gate);
       }
 
+      /* If the AGX3B software atomic64 register cap exhausted RA_MEM (for
+       * example a graphics shader whose own local arrays already fill nearly
+       * the entire 4 KiB frame), retry once without the cap so a shader that
+       * fits in registers is not refused. Keep out->uses_sw_atomic64 set so
+       * compute shaders still get the 32 KiB threadgroup fallback. */
+      if (ctx->sw_atomic64_cap_applied && ctx->ra_mem_exhausted) {
+         ralloc_free(ctx);
+         binary->size = initial_binary_size;
+         *out = initial_out;
+         *key = initial_key;
+         struct agx_shader_key fallback_key = initial_key;
+         fallback_key.uses_sw_atomic64 = false;
+         bool ok = agx_compile_function_nir_impl(
+            nir, impl, &fallback_key, binary, out, offset_out, 0, false,
+            AGX_SAMPLED_CAP_OFF, m5_rt_budget, frag_register_budget,
+            opt_select_shifted_half,
+            did_select_shifted_half, occupancy_remat_cap,
+            compute_split_remat, sample_sched_mode, m5_hoist_window,
+            m5_hoist_ra_cap, m5_load_width_budget, m5_load_width_target,
+            m5_dense_sample_cap, hoist_max_dist_out, attempt, NULL,
+            pack_gate);
+         if (ok) {
+            fallback_key.uses_sw_atomic64 = initial_key.uses_sw_atomic64;
+            *key = fallback_key;
+         }
+         return ok;
+      }
+
       /* Attempt 0 omits the 8-half spill parallel-copy prefix and borrows
        * per-edge scratch instead. If RA failed after spilling (e.g. 16-bit
        * values occupying half of every pair across a phi edge), retry once at
@@ -42980,6 +43008,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 struct agx_pre_unroll_state {
    bool valid;
    bool uses_scs;
+   bool uses_sw_atomic64;
    bool source_iadd64;
    bool source_imul64;
    bool shared_sort_opt;
@@ -43084,8 +43113,11 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
    /* Lower 64-bit shared atomics before scanning source 64-bit arithmetic and
     * before nir_lower_mem_access_bit_sizes() splits 64-bit shared accesses. */
-   if (!pre_preamble_optimized)
-      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64);
+   if (!pre_preamble_optimized) {
+      bool lowered_shared_a64 = false;
+      NIR_PASS(lowered_shared_a64, nir, agx_nir_lower_shared_atomic64);
+      state->uses_sw_atomic64 = lowered_shared_a64;
+   }
 
    /* Record API/source arithmetic before backend lowering introduces its own
     * 64-bit address and invocation-ID calculations. */
@@ -43626,6 +43658,10 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
 
    const bool uses_scs = state.uses_scs;
    const bool source_imul64 = state.source_imul64;
+   if (state.uses_sw_atomic64)
+      key->uses_sw_atomic64 = true;
+   if (key->uses_sw_atomic64)
+      info->uses_sw_atomic64 = true;
 
    /* If required, tag writes will be enabled by instruction selection */
    if (nir->info.stage == MESA_SHADER_FRAGMENT)

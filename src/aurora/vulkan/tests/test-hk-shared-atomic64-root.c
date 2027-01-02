@@ -25,7 +25,7 @@ struct fake_code_bo {
    uint8_t *data;
 };
 
-static struct fake_code_bo fake_code_storage[64];
+static struct fake_code_bo fake_code_storage[128];
 static unsigned fake_code_next;
 
 static void
@@ -462,6 +462,193 @@ check_m5_sparse_bda_atomic64_case(void)
    free(instance);
 }
 
+static void
+clear_linked_fake_bos(struct hk_linked_shader *linked)
+{
+   if (!linked)
+      return;
+   linked->b.bo = NULL;
+   if (linked->g17p_layout)
+      linked->g17p_layout->bo = NULL;
+   if (linked->variant_source)
+      linked->variant_source->bo = NULL;
+}
+
+static void
+clear_shader_fake_bos(struct hk_shader *s)
+{
+   if (!s)
+      return;
+   s->bo = NULL;
+   clear_linked_fake_bos(s->only_linked);
+   if (s->uvs_linked) {
+      hash_table_foreach(s->uvs_linked, entry)
+         clear_linked_fake_bos(entry->data);
+   }
+   if (s->linked.ht) {
+      hash_table_foreach(s->linked.ht, entry)
+         clear_linked_fake_bos(entry->data);
+   }
+   clear_shader_fake_bos(s->preamble_cs);
+}
+
+/* Build a triangle mesh shader with a small shared-memory 64-bit atomic (uses
+ * an in-shared lock word, not the overflow root lock buffer) and 20 live
+ * 32-bit values across the atomic so uncapped register usage exceeds 24
+ * half-GPRs. Compiling with EXT_conservative_rasterization enabled also builds
+ * the software mesh compute variant (mesh_sw_nir), which must inherit
+ * uses_sw_atomic64 and the AGX3B 24-half-GPR cap. */
+static nir_shader *
+build_sw_mesh_shared_atomic64_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
+                                                  &agx_nir_options,
+                                                  "sw_mesh_shared_atomic64");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = 3;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+
+   nir_variable *sarr = nir_variable_create(
+      b.shader, nir_var_mem_shared,
+      glsl_array_type(glsl_uint64_t_type(), 8u, 8u), "sdata");
+
+   nir_variable *pos = nir_variable_create(
+      b.shader, nir_var_shader_out,
+      glsl_array_type(glsl_vec4_type(), 3, 0), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+
+   nir_variable *idx = nir_variable_create(
+      b.shader, nir_var_shader_out,
+      glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), 1, 0),
+      "gl_PrimitiveTriangleIndicesEXT");
+   idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+   idx->data.per_primitive = true;
+
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 3),
+                                      nir_imm_int(&b, 1),
+                                      nir_imm_int(&b, 0));
+
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_imm_int64(&b, UINT64_C(0x200000000));
+   nir_def *lane_off = nir_u2u64(&b, nir_ishl_imm(&b, lid, 2));
+
+   nir_def *vals[20];
+   for (unsigned i = 0; i < 20; ++i) {
+      nir_def *p = nir_iadd(&b, nir_iadd_imm(&b, base, 0x1000 + i * 128),
+                            lane_off);
+      vals[i] = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+   }
+
+   nir_deref_instr *elem =
+      nir_build_deref_array(&b, nir_build_deref_var(&b, sarr),
+                            nir_iand_imm(&b, lid, 7));
+   nir_def *old = nir_deref_atomic(&b, 64, &elem->def, nir_u2u64(&b, lid),
+                                   .atomic_op = nir_atomic_op_iadd);
+
+   nir_def *acc = nir_unpack_64_2x32_split_x(&b, old);
+   for (unsigned i = 0; i < 20; ++i)
+      acc = nir_ixor(&b, acc, vals[i]);
+
+   nir_store_global(&b, acc,
+                    nir_iadd(&b, nir_iadd_imm(&b, base, 0x8000), lane_off),
+                    .align_mul = 4, .write_mask = 1);
+
+   nir_push_if(&b, nir_ult_imm(&b, lid, 3));
+   {
+      nir_def *f = nir_u2f32(&b, acc);
+      nir_def *v4 = nir_vec4(&b, f, nir_imm_float(&b, 0.0f),
+                             nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+      nir_store_deref(&b,
+                      nir_build_deref_array(&b, nir_build_deref_var(&b, pos),
+                                            lid),
+                      v4, 0xf);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+   {
+      nir_store_deref(
+         &b,
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, idx), 0),
+         nir_imm_ivec3(&b, 0, 1, 2), 0x7);
+   }
+   nir_pop_if(&b, NULL);
+
+   b.shader->info.writes_memory = true;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+check_sw_mesh_shared_atomic64_case(enum agx_chip chip, bool expect_reg_cap)
+{
+   fake_code_next = 0;
+
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.enabled_extensions.EXT_conservative_rasterization = true;
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_MESH,
+      .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .flags = VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT,
+      .nir = build_sw_mesh_shared_atomic64_shader(),
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 0,
+      .set_layouts = NULL,
+   };
+   hk_device_shader_ops.preprocess_nir(&pdev->vk, info.nir, NULL);
+   struct vk_features vk_feats = {0};
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_device_shader_ops.compile(
+      &dev->vk, 1, &info, NULL, &vk_feats, &dev->vk.alloc, &vk_shader);
+   CHECK(res == VK_SUCCESS && vk_shader != NULL);
+
+   struct hk_api_shader *api_shader =
+      container_of(vk_shader, struct hk_api_shader, vk);
+
+   struct hk_shader *mesh_hw = &api_shader->variants[HK_MESH_VARIANT_MAIN];
+   struct hk_shader *mesh_sw = hk_sw_mesh_variant(api_shader);
+   CHECK(mesh_hw->compiled);
+   CHECK(mesh_sw->compiled);
+   CHECK(mesh_hw->info.uses_sw_atomic64);
+   CHECK(mesh_hw->b.info.uses_sw_atomic64);
+   CHECK(mesh_sw->info.uses_sw_atomic64);
+   CHECK(mesh_sw->b.info.uses_sw_atomic64);
+   if (expect_reg_cap) {
+      CHECK(mesh_hw->b.info.nr_gprs <= 24u);
+      CHECK(mesh_sw->b.info.nr_gprs <= 24u);
+      CHECK(mesh_sw->b.info.scratch_size > 0u);
+   } else {
+      CHECK(mesh_sw->b.info.nr_gprs > 24u);
+   }
+
+   for (unsigned v = 0; v < HK_MESH_VARIANTS; ++v)
+      clear_shader_fake_bos(&api_shader->variants[v]);
+   hk_api_shader_destroy(&dev->vk, &api_shader->vk, &dev->vk.alloc);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 int
 main(void)
 {
@@ -501,6 +688,9 @@ main(void)
    check_gs_float64_case(AGX_CHIP_G17P);
    check_gs_float64_case(AGX_CHIP_G17S);
    check_m5_sparse_bda_atomic64_case();
+   check_sw_mesh_shared_atomic64_case(AGX_CHIP_G16G, true);
+   check_sw_mesh_shared_atomic64_case(AGX_CHIP_G17P, true);
+   check_sw_mesh_shared_atomic64_case(AGX_CHIP_G17S, false);
 
    glsl_type_singleton_decref();
    printf("hk_shared_atomic64_root: OK\n");
