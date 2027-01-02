@@ -27,6 +27,7 @@
 #include "git_sha1.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device_memory.h"
 #include "hk_image_view.h"
@@ -333,6 +334,7 @@ hk_get_device_extensions(const struct agx_device *dev,
        * additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
+      .EXT_descriptor_heap = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
       .EXT_device_generated_commands = true,
       .EXT_discard_rectangles = true,
@@ -887,6 +889,10 @@ hk_get_device_features(
          supported_extensions->EXT_descriptor_buffer,
       .descriptorBufferPushDescriptors =
          supported_extensions->EXT_descriptor_buffer,
+
+      /* VK_EXT_descriptor_heap */
+      .descriptorHeap = supported_extensions->EXT_descriptor_heap,
+      .descriptorHeapCaptureReplay = supported_extensions->EXT_descriptor_heap,
 
       /* VK_EXT_device_generated_commands */
       .deviceGeneratedCommands = true,
@@ -1886,6 +1892,29 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->main_heap_size + dev->extra_heap_size,
       .descriptorBufferAddressSpaceSize =
          dev->main_heap_size + dev->extra_heap_size,
+
+      /* VK_EXT_descriptor_heap */
+      .samplerHeapAlignment = HK_HEAP_ALIGNMENT,
+      .resourceHeapAlignment = HK_HEAP_ALIGNMENT,
+      .maxSamplerHeapSize = HK_MAX_DESCRIPTOR_SET_SIZE,
+      .maxResourceHeapSize =
+         (uint64_t)HK_MAX_DESCRIPTORS * HK_HEAP_IMAGE_DESCRIPTOR_SIZE,
+      .minSamplerHeapReservedRange = 0,
+      .minSamplerHeapReservedRangeWithEmbedded = 0,
+      .minResourceHeapReservedRange = 0,
+      .samplerDescriptorSize = HK_HEAP_SAMPLER_DESCRIPTOR_SIZE,
+      .imageDescriptorSize = HK_HEAP_IMAGE_DESCRIPTOR_SIZE,
+      .bufferDescriptorSize = HK_HEAP_BUFFER_DESCRIPTOR_SIZE,
+      .samplerDescriptorAlignment = HK_HEAP_SAMPLER_DESCRIPTOR_ALIGN,
+      .imageDescriptorAlignment = HK_HEAP_IMAGE_DESCRIPTOR_ALIGN,
+      .bufferDescriptorAlignment = HK_HEAP_BUFFER_DESCRIPTOR_ALIGN,
+      .maxPushDataSize = HK_MAX_PUSH_SIZE,
+      .imageCaptureReplayOpaqueDataSize = sizeof(struct hk_image_capture),
+      .maxDescriptorHeapEmbeddedSamplers =
+         MAX2(2032u, hk_sampler_heap_usable_capacity(dev->chip)),
+      .samplerYcbcrConversionCount = 3,
+      .sparseDescriptorHeaps = true,
+      .protectedDescriptorHeaps = false,
 
       /* VK_EXT_device_generated_commands */
       .maxIndirectPipelineCount = 4096,

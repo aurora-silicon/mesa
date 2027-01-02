@@ -19,6 +19,7 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_compute_kick.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_table.h"
 #include "hk_entrypoints.h"
 #include "hk_event.h"
@@ -550,6 +551,70 @@ hk_sampler_heap_add_at(struct hk_device *dev,
       head->next_same_key = rc;
    }
    *out = rc;
+
+   simple_mtx_unlock(&h->lock);
+   return VK_SUCCESS;
+}
+
+/* VK_EXT_descriptor_heap: pin a deduplicated hardware sampler slot permanently
+ * for vkWriteSamplerDescriptorsEXT(), which writes stateless descriptor bytes
+ * with no destroy call. Repeat writes of an identical hardware state reuse the
+ * same slot without incrementing refcount. */
+VkResult
+hk_sampler_heap_add_permanent(struct hk_device *dev,
+                              const struct hk_native_sampler_descriptor *desc,
+                              uint16_t *index_out)
+{
+   struct hk_sampler_heap *h = &dev->samplers;
+   VkResult valid = hk_sampler_desc_tail_valid(dev, h, desc);
+   if (valid != VK_SUCCESS)
+      return valid;
+
+   struct agx_sampler_packed key;
+   memcpy(&key, desc, sizeof(key));
+
+   simple_mtx_lock(&h->lock);
+   struct hash_entry *ent = _mesa_hash_table_search(h->ht, &key);
+   if (ent != NULL) {
+      struct hk_rc_sampler *rc = ent->data;
+
+      assert(rc->refcount != 0);
+      if (!rc->permanent) {
+         if (unlikely(rc->refcount == UINT32_MAX)) {
+            simple_mtx_unlock(&h->lock);
+            return vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);
+         }
+         rc->refcount++;
+         rc->permanent = true;
+      }
+      *index_out = rc->index;
+      simple_mtx_unlock(&h->lock);
+      return VK_SUCCESS;
+   }
+
+   struct hk_rc_sampler *rc = ralloc(h->ht, struct hk_rc_sampler);
+   if (!rc) {
+      simple_mtx_unlock(&h->lock);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   uint32_t index;
+   VkResult result = hk_descriptor_table_add(dev, &h->table, desc,
+                                             h->table.desc_size, &index);
+   if (result != VK_SUCCESS) {
+      ralloc_free(rc);
+      simple_mtx_unlock(&h->lock);
+      return result;
+   }
+
+   *rc = (struct hk_rc_sampler){
+      .key = key,
+      .refcount = 1,
+      .index = index,
+      .permanent = true,
+   };
+   _mesa_hash_table_insert(h->ht, &rc->key, rc);
+   *index_out = rc->index;
 
    simple_mtx_unlock(&h->lock);
    return VK_SUCCESS;
@@ -1905,7 +1970,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->dev.reserve_capture_replay =
       dev->vk.enabled_features.bufferDeviceAddressCaptureReplay ||
       dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT ||
-      dev->vk.enabled_features.descriptorBufferCaptureReplay;
+      dev->vk.enabled_features.descriptorBufferCaptureReplay ||
+      dev->vk.enabled_features.descriptorHeapCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
     * vkFreeMemory, and driver-internal live BOs consume the same heap, so
@@ -2060,6 +2126,45 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    result = hk_init_sampler_heap(dev, &dev->samplers);
    if (result != VK_SUCCESS)
       goto fail_dev;
+
+   if (dev->vk.enabled_features.descriptorHeap) {
+      dev->custom_border_colors =
+         calloc(1, sizeof(*dev->custom_border_colors));
+      if (!dev->custom_border_colors) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto fail_samplers;
+      }
+      result = hk_descriptor_table_init(
+         dev, dev->custom_border_colors, sizeof(VkClearColorValue),
+         HK_DESCRIPTOR_TABLE_CHUNK_B / sizeof(VkClearColorValue),
+         1u << 21);
+      if (result != VK_SUCCESS) {
+         free(dev->custom_border_colors);
+         dev->custom_border_colors = NULL;
+         goto fail_samplers;
+      }
+
+      static const VkClearColorValue builtin_borders[HK_BORDER_COLOR_IDX_APP_BASE] = {
+         [HK_BORDER_COLOR_IDX_FLOAT_OPAQUE_BLACK] = {
+            .uint32 = { 0x00000000u, 0x00000000u, 0x00000000u, 0x3f800000u },
+         },
+         [HK_BORDER_COLOR_IDX_INT_OPAQUE_BLACK] = {
+            .uint32 = { 0u, 0u, 0u, 1u },
+         },
+         [HK_BORDER_COLOR_IDX_INT_OPAQUE_WHITE] = {
+            .uint32 = { 1u, 1u, 1u, 1u },
+         },
+      };
+      for (uint32_t b = 0; b < HK_BORDER_COLOR_IDX_APP_BASE; b++) {
+         uint32_t idx = UINT32_MAX;
+         result = hk_descriptor_table_add(dev, dev->custom_border_colors,
+                                          &builtin_borders[b],
+                                          sizeof(builtin_borders[b]), &idx);
+         if (result != VK_SUCCESS)
+            goto fail_custom_border_colors;
+         assert(idx == b);
+      }
+   }
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       /* Capacity stays HK_MAX_DESCRIPTORS, but memory is added a chunk at a
@@ -2375,6 +2480,12 @@ fail_sampled_images:
    hk_texel_windows_finish(dev);
    if (agx_chip_agx3_path(dev->dev.chip))
       hk_descriptor_table_finish(dev, &dev->sampled_images);
+fail_custom_border_colors:
+   if (dev->custom_border_colors) {
+      hk_descriptor_table_finish(dev, dev->custom_border_colors);
+      free(dev->custom_border_colors);
+      dev->custom_border_colors = NULL;
+   }
 fail_samplers:
    hk_destroy_sampler_heap(dev, &dev->samplers);
 fail_dev:
@@ -2610,6 +2721,11 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_destroy_g17p_grid_helpers(dev, pAllocator);
 
    hk_destroy_sampler_heap(dev, &dev->samplers);
+   if (dev->custom_border_colors) {
+      hk_descriptor_table_finish(dev, dev->custom_border_colors);
+      free(dev->custom_border_colors);
+      dev->custom_border_colors = NULL;
+   }
    hk_texel_windows_finish(dev);
    if (agx_chip_agx3_path(dev->dev.chip))
       hk_descriptor_table_finish(dev, &dev->sampled_images);

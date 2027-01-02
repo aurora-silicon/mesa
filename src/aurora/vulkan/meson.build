@@ -43,6 +43,8 @@ hk_files = files(
   'hk_cmd_trace_rays.c',
   'hk_cmd_pool.c',
   'hk_cmd_pool.h',
+  'hk_descriptor_heap.c',
+  'hk_descriptor_heap.h',
   'hk_descriptor_set.h',
   'hk_descriptor_set.c',
   'hk_descriptor_set_layout.c',
@@ -5391,5 +5393,15 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_descriptor_heap', executable('hk_descriptor_heap_test',
+    files('tests/test-hk-descriptor-heap.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=__vk_errorf']),
     timeout : 30, suite : ['asahi'])
 endif

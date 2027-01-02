@@ -1503,6 +1503,8 @@ barrier_has_cdm_fetch(VkPipelineStageFlags2 dst_stages,
 {
    const VkAccessFlags2 fetch_access =
       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+      VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT |
+      VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
       VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
       VK_ACCESS_2_MEMORY_READ_BIT;
@@ -4199,7 +4201,9 @@ memory_barrier_may_sync_vtx_images(const VkMemoryBarrier2 *b)
       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
       VK_ACCESS_2_MEMORY_READ_BIT |
       VK_ACCESS_2_MEMORY_WRITE_BIT |
-      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+      VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT |
+      VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT;
    return (b->dstAccessMask & img_dst_access) != 0;
 }
 
@@ -4786,9 +4790,13 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
       bool entry_skipped_img = false;
       const bool buf_no_img =
          no_linear_img_alias &&
-         !(dev && dev->vk.enabled_extensions.EXT_descriptor_buffer &&
+         !(dev &&
+           (dev->vk.enabled_extensions.EXT_descriptor_buffer ||
+            dev->vk.enabled_extensions.EXT_descriptor_heap) &&
            (b->dstAccessMask & (VK_ACCESS_2_MEMORY_READ_BIT |
-                                VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT)));
+                                VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+                                VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT |
+                                VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT)));
       uint16_t d = brl_sync_mem_barrier_dst_kinds(
          b->dstStageMask, b->dstAccessMask, same_qf, image_class, buf_no_img,
          vtx_indirect_src_out ? &entry_vtx_ind : NULL,

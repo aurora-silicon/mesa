@@ -862,6 +862,8 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
    /* Replay data does not affect the layout of non-sparse images. */
    const VkStructureType replay_type =
       VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
+   const VkStructureType heap_replay_type =
+      VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DATA_CREATE_INFO_EXT;
    const VkImageFormatListCreateInfo *format_list = NULL;
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
@@ -876,7 +878,7 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
          memcpy(&external, next, sizeof(external));
          if (external.handleTypes)
             return false;
-      } else if (type != replay_type) {
+      } else if (type != replay_type && type != heap_replay_type) {
          return false;
       }
       next = following;

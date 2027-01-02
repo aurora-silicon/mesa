@@ -3098,7 +3098,8 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool cache_eligible =
       !internal_graphics && !s->b.info.uses_ray_traversal &&
       kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
-      cmd->state.cs.descriptors.push_dirty == 0;
+      (cmd->state.cs.descriptors.push_dirty == 0 ||
+       cmd->state.cs.descriptors.heap_root_active);
    if (cache_eligible) {
       hk_g17p_cs_cache_promote(cmd, s, linked, (uint8_t)kind, texture_pointers);
    }
@@ -3842,7 +3843,8 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
       if (p_atomic_read(&dev->had_linear_shader_image) ||
           dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
           dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
-          dev->vk.enabled_extensions.EXT_descriptor_buffer)
+          dev->vk.enabled_extensions.EXT_descriptor_buffer ||
+          dev->vk.enabled_extensions.EXT_descriptor_heap)
          return true;
       return false;
    }
@@ -5271,8 +5273,12 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_buffer_upload_compute_root(cmd, s);
    if (!root)
       return;
-   const uint64_t texture_pointers = s->info.agx3_indexed_sampler_valid
-      ? dev->rodata.indexed_heap_pointers : 0;
+   const uint64_t texture_pointers =
+      s->info.agx3_indexed_sampler_valid
+         ? (s->info.uses_descriptor_heap
+               ? hk_cmd_get_agx3_heap_pointers_va(cmd)
+               : dev->rodata.indexed_heap_pointers)
+         : 0;
    if (s->info.agx3_indexed_sampler_valid && !texture_pointers)
       goto refused;
    const uint32_t scratch_size = MAX3(s->b.info.scratch_size,
@@ -7006,13 +7012,20 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          : &cmd->state.cs.descriptors;
 
       if (s->info.agx3_indexed_sampler_valid) {
-         if (!dev->sampled_images.base_va ||
+         if ((!s->info.uses_descriptor_heap && !dev->sampled_images.base_va) ||
              !dev->samplers.table.bo || !dev->samplers.table.bo->va) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         if (dev->rodata.indexed_heap_pointers) {
+         if (s->info.uses_descriptor_heap) {
+            texture_pointers = hk_cmd_get_agx3_heap_pointers_va(cmd);
+            if (!texture_pointers) {
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               return;
+            }
+         } else if (dev->rodata.indexed_heap_pointers) {
             texture_pointers = dev->rodata.indexed_heap_pointers;
          } else {
             uint64_t pointers[2] = {
@@ -7823,12 +7836,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * device-global indexed_heap_pointers table when initialized so
        * sampled-image compute dispatches avoid per-dispatch pool uploads and
        * can hit g18_fast_hit. */
-      if (!dev->sampled_images.base_va ||
+      if ((!s->info.uses_descriptor_heap && !dev->sampled_images.base_va) ||
           !dev->samplers.table.bo || !dev->samplers.table.bo->va) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      if (dev->rodata.indexed_heap_pointers) {
+      if (s->info.uses_descriptor_heap) {
+         texture_pointers = hk_cmd_get_agx3_heap_pointers_va(cmd);
+      } else if (dev->rodata.indexed_heap_pointers) {
          texture_pointers = dev->rodata.indexed_heap_pointers;
          if (dev->rodata.indexed_heap_pointers_bo)
             hk_cmd_buffer_retain_bo(cmd, dev->rodata.indexed_heap_pointers_bo);
@@ -7839,7 +7854,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          };
          texture_pointers = hk_pool_upload(cmd, pointers, sizeof(pointers), 8);
       }
-      if (dev->sampled_images.bo)
+      if (!s->info.uses_descriptor_heap && dev->sampled_images.bo)
          hk_cmd_buffer_retain_bo(cmd, dev->sampled_images.bo);
       hk_cmd_buffer_retain_bo(cmd, dev->samplers.table.bo);
    }
@@ -8025,6 +8040,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool g18_const_tex_ptrs =
       !texture_pointers ||
       (s->info.agx3_indexed_sampler_valid &&
+       !s->info.uses_descriptor_heap &&
        !s->info.agx3_storage_image_valid &&
        dev->rodata.indexed_heap_pointers != 0 &&
        texture_pointers == dev->rodata.indexed_heap_pointers);
@@ -12222,8 +12238,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             hk_agx3_fast_direct_dispatch_prepare_template(
                dev, fast, cache, s, linked, false, late_lazy);
          }
-         fast->valid = true;
-         cmd->g17p_cs_cache_used = true;
+         if (!s->info.uses_descriptor_heap) {
+            fast->valid = true;
+            cmd->g17p_cs_cache_used = true;
+         }
       }
    }
 }
@@ -12265,6 +12283,7 @@ hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t invocations_x,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
 
+   hk_cmd_flush_descriptor_heap_compute(cmd, desc, cmd->state.cs.shader);
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
@@ -13308,7 +13327,10 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    struct hk_cs *cs = cmd->current_cs.cs;
 
-   if (unlikely(!fast->valid || (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
+   if (unlikely(!fast->valid || desc->heap_root_active ||
+                (cmd->state.cs.shader &&
+                 cmd->state.cs.shader->uses_descriptor_heap) ||
+                (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
                 cmd->in_meta || cmd->copy_pending.batch.count ||
                 cmd->marker_pending.count ||
                 (fast->uses_storage_images &&
@@ -13669,9 +13691,12 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          .root_cpu = fast->last_root_cpu,
          .root_size = fast->last_root_size,
          .comp = {
-            .texture_pointers = fast->s->info.agx3_indexed_sampler_valid
-                                   ? dev->rodata.indexed_heap_pointers
-                                   : 0,
+            .texture_pointers =
+               fast->s->info.agx3_indexed_sampler_valid
+                  ? (fast->s->info.uses_descriptor_heap
+                        ? hk_cmd_get_agx3_heap_pointers_va(cmd)
+                        : dev->rodata.indexed_heap_pointers)
+                  : 0,
             .global_size = {global_size[0], global_size[1], global_size[2]},
             .local_size = {fast->api_local[0], fast->api_local[1],
                            fast->api_local[2]},
@@ -13843,6 +13868,7 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    hk_copy_pending_drain(cmd);
    hk_cmd_split_query_access_cs(cmd);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   hk_cmd_flush_descriptor_heap_compute(cmd, desc, cmd->state.cs.shader);
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
@@ -13981,6 +14007,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
 {
    struct hk_descriptor_state *rt = &cmd->rt.descriptors;
 
+   hk_cmd_flush_descriptor_heap_compute(cmd, rt, shader);
    if (rt->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, rt);
 
@@ -14063,6 +14090,7 @@ hk_cmd_dispatch_driver_grid(VkCommandBuffer command_buffer, struct agx_grid grid
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, command_buffer);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    assert(grid.ptr && !(grid.ptr & 3));
+   hk_cmd_flush_descriptor_heap_compute(cmd, desc, cmd->state.cs.shader);
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
    desc->root.cs.base_group[0] = 0;
@@ -14092,6 +14120,7 @@ hk_dispatch_indirect(struct hk_cmd_buffer *cmd, uint64_t dispatch_addr,
                      uint64_t sparse_map_addr)
 {
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   hk_cmd_flush_descriptor_heap_compute(cmd, desc, cmd->state.cs.shader);
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
@@ -14343,7 +14372,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
    const uint64_t texture_pointers =
       texture_pointers_in
          ? texture_pointers_in
-         : (s->info.agx3_indexed_sampler_valid
+         : (s->info.agx3_indexed_sampler_valid && !s->info.uses_descriptor_heap
                ? dev->rodata.indexed_heap_pointers
                : 0);
    if (s->info.agx3_indexed_sampler_valid && !texture_pointers)

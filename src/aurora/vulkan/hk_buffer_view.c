@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_buffer_view.h"
+#include "hk_descriptor_heap.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_nir_lower_vbo.h"
@@ -24,6 +25,7 @@
 #include "agx_pack.h"
 #include "hk_buffer.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
@@ -1045,4 +1047,137 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");
    memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, &metadata,
           sizeof(metadata));
+}
+
+void
+hk_texel_buffer_write_heap_descriptor(
+   struct hk_device *dev, const VkTexelBufferDescriptorInfoEXT *info,
+   bool storage, void *out)
+{
+   if (!dev || !out)
+      return;
+
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   const uint64_t address = info ? info->addressRange.address : 0;
+   const uint64_t range = info ? info->addressRange.size : 0;
+   const VkFormat vk_format = info ? info->format : VK_FORMAT_UNDEFINED;
+
+   if (address != 0 && range != 0)
+      hk_device_memory_note_qcopy_gpu_bound_addr(dev, address);
+   if (storage && address != 0 && range != 0)
+      hk_cover_address_write(dev, address, range);
+
+   if (!agx_chip_agx3_path(dev->dev.chip)) {
+      memset(out, 0, HK_HEAP_IMAGE_DESCRIPTOR_SIZE);
+      const VkDescriptorAddressInfoEXT addr_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = address,
+         .range = range,
+         .format = vk_format,
+      };
+      hk_texel_buffer_descriptor(dev, info ? &addr_info : NULL, storage, out);
+      return;
+   }
+
+   const enum pipe_format raw_format =
+      address && range ? hk_format_to_pipe_format(vk_format) : PIPE_FORMAT_NONE;
+   const enum pipe_format format =
+      hk_texel_buffer_format_supported(raw_format) &&
+      (storage || !hk_format_is_r64_int(raw_format))
+         ? hk_hw_texel_format(raw_format)
+         : PIPE_FORMAT_NONE;
+
+   bool valid = false;
+   struct hk_native_texture_descriptor tex = {0};
+   uint64_t elements = 0;
+   uint64_t rw_base = 0;
+   uint32_t tail_offset_B = 0;
+   uint32_t tail_offset_el = 0;
+   uint32_t raw_kind = 0;
+   uint32_t height = 1;
+   unsigned blocksize_B = 0;
+   bool rgb32 = false;
+
+   if (format != PIPE_FORMAT_NONE) {
+      blocksize_B = util_format_get_blocksize(format);
+      rgb32 = hk_texel_rgb32(format);
+      elements = likely(util_is_power_of_two_nonzero(blocksize_B))
+                    ? (range >> util_logbase2(blocksize_B))
+                    : (range / blocksize_B);
+      if (elements > AGX_TEXTURE_BUFFER_MAX_SIZE - AGX_TEXTURE_BUFFER_WIDTH)
+         raw_kind = agx_texel_buffer_long_kind(format);
+
+      rw_base = address & ~UINT64_C(0xf);
+      tail_offset_B = (uint32_t)(address & 0xfu);
+      const bool aligned = rgb32 ? (tail_offset_B % 4 == 0)
+                                 : (tail_offset_B % blocksize_B == 0);
+      tail_offset_el = (rgb32 || raw_kind) ? 0 : (tail_offset_B / blocksize_B);
+
+      if (aligned && hk_texel_view_fits(elements, raw_kind != 0,
+                                        tail_offset_el)) {
+         height = MIN2(MAX2(DIV_ROUND_UP(elements + tail_offset_el,
+                                         AGX_TEXTURE_BUFFER_WIDTH),
+                            1u),
+                       raw_kind ? AGX_TEXTURE_BUFFER_MAX_HEIGHT : UINT32_MAX);
+         valid = hk_pack_texel_window(dev, format, rw_base, height, &tex);
+      }
+   }
+
+   if (!valid) {
+      if (storage) {
+         struct hk_heap_storage_texel_descriptor d = {0};
+         hk_set_null_native_texture(generation, &d.tex);
+         hk_set_null_native_pbe(generation, &d.pbe);
+         memcpy(out, &d, sizeof(d));
+      } else {
+         struct hk_heap_uniform_texel_descriptor d = {0};
+         hk_set_null_native_texture(generation, &d.tex);
+         memcpy(out, &d, sizeof(d));
+      }
+      return;
+   }
+
+   /* Store element count in Texture.Software word (bytes 28..31, ignored by
+    * AGX3 hardware). */
+   const uint32_t elements_u32 = (uint32_t)elements;
+   memcpy((uint8_t *)&tex + 28, &elements_u32, sizeof(elements_u32));
+
+   if (raw_kind)
+      hk_note_long_texel_descriptor(hk_device_physical(dev), storage);
+
+   const uint32_t sparse = hk_sparse_texel_word_at(dev, address, blocksize_B);
+   const uint32_t raw_mode =
+      raw_kind ? raw_kind
+      : (storage && rgb32) ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+                           : hk_texel_raw_mode(raw_format, sparse);
+
+   if (!storage) {
+      struct hk_heap_uniform_texel_descriptor d = {0};
+      d.tex = tex;
+      d.meta = (struct hk_g17p_buffer_texture_metadata){
+         .elements = elements_u32,
+         .offset_el = tail_offset_el,
+         .address = address,
+         .rgb32 = raw_mode,
+         .sparse = sparse,
+      };
+      memcpy(out, &d, sizeof(d));
+   } else {
+      struct hk_heap_storage_texel_descriptor d = {0};
+      d.tex = tex;
+      if (!rgb32) {
+         hk_pack_texel_window_pbe(dev, format, rw_base, height, &d.pbe);
+      } else {
+         hk_set_null_native_pbe(generation, &d.pbe);
+      }
+
+      const uint32_t meta_word = (tail_offset_B & 0xfu) |
+                                 ((tail_offset_el & 0xfu) << 4) |
+                                 ((raw_mode & 0xffu) << 8);
+      memcpy((uint8_t *)&d.pbe + AGX_GEN10_IMAGE_ATOMIC_SW_OFFSET, &meta_word,
+             sizeof(meta_word));
+      memcpy((uint8_t *)&d.pbe + AGX_GEN10_IMAGE_ATOMIC_SW_OFFSET + 4, &sparse,
+             sizeof(sparse));
+      memcpy(out, &d, sizeof(d));
+   }
 }

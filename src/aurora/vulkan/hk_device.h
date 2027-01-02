@@ -114,6 +114,11 @@ struct hk_rc_sampler {
    /* A VK_EXT_descriptor_buffer capture/replay sampler uses it: the index
     * goes back to the replay pool (hk_descriptor_table_remove_replay()). */
    bool replay;
+
+   /* Pinned permanently for VK_EXT_descriptor_heap vkWriteSamplerDescriptorsEXT
+    * (which has no destroy entrypoint). Repeat writes deduplicate without
+    * incrementing refcount. */
+   bool permanent;
 };
 
 #define HK_SAMPLER_HEAP_MAX_SLOTS 4096u
@@ -643,6 +648,13 @@ struct hk_device {
 
    struct hk_descriptor_table occlusion_queries;
    struct hk_sampler_heap samplers;
+
+   /* VK_EXT_descriptor_heap custom border color table (16 bytes per entry).
+    * Slots 0..2 hold built-in emulated borders (FLOAT_OPAQUE_BLACK,
+    * INT_OPAQUE_BLACK, INT_OPAQUE_WHITE); application-registered indices start
+    * at HK_BORDER_COLOR_IDX_APP_BASE. Allocated only when descriptorHeap is
+    * enabled so non-heap devices pay no struct footprint. */
+   struct hk_descriptor_table *custom_border_colors;
 
    /* Native sampled-image indices are stable for an image-view lifetime.
     * G17P shaders dereference this table on the GPU, including descriptors
@@ -1532,6 +1544,10 @@ hk_sampler_heap_add_capture(struct hk_device *dev,
 VkResult hk_sampler_heap_add_at(struct hk_device *dev,
                                 const struct hk_native_sampler_descriptor *desc,
                                 uint32_t index, struct hk_rc_sampler **out);
+VkResult
+hk_sampler_heap_add_permanent(struct hk_device *dev,
+                              const struct hk_native_sampler_descriptor *desc,
+                              uint16_t *index_out);
 void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
 void hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
                                          struct hk_rc_sampler *rc, bool safe,

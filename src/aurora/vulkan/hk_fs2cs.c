@@ -766,7 +766,8 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
 
    struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
    struct hk_shader *fs = hk_fs_variant(fs_api, 1);
-   if (!vs || !fs || !vs->fs2cs_nir || !fs->fs2cs_nir)
+   if (!vs || !fs || !vs->fs2cs_nir || !fs->fs2cs_nir ||
+       vs_api->uses_descriptor_heap || fs_api->uses_descriptor_heap)
       return false;
 
    /* AGX3B lazy storage-image decompression runs in hk_cmd_draw.c via

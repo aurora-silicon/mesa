@@ -18,6 +18,7 @@
 #include "hk_private.h"
 #include "hk_ray_tracing_core.h"
 
+#include "vk_nir_lower_descriptor_heaps.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
 
@@ -36,6 +37,7 @@ struct nir_shader;
 struct hk_rt_stage_nir {
    uint32_t ref_cnt;
    struct nir_shader *nir;
+   struct vk_sampler_state_array embedded_samplers;
    mesa_shader_stage stage;
    uint32_t bcsel_exp;
    uint32_t used_hit_fields;

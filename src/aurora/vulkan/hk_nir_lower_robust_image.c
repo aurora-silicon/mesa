@@ -21,16 +21,20 @@ should_lower_robust_image(const nir_intrinsic_instr *intr, const void *data)
     * multisampled stores, which address raw samples. */
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_heap_load:
       if ((nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
           intr->def.bit_size == 64)
          return true;
       return *gen9_bounds &&
              nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS;
    case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
       return (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
              nir_src_bit_size(intr->src[3]) == 64;
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
       return true;
    default:
       return false;
@@ -184,7 +188,8 @@ static bool
 saturate_store_layer(nir_builder *b, nir_intrinsic_instr *intr,
                      UNUSED void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_image_deref_store ||
+   if ((intr->intrinsic != nir_intrinsic_image_deref_store &&
+        intr->intrinsic != nir_intrinsic_image_heap_store) ||
        (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
       return false;
 

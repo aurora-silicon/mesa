@@ -167,7 +167,10 @@ min_lod_cache_key(const nir_tex_instr *tex, unsigned descriptor_generation)
       return NULL;
 
    int deref = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   return deref >= 0 ? tex->src[deref].src.ssa : NULL;
+   if (deref >= 0)
+      return tex->src[deref].src.ssa;
+   int heap = nir_tex_instr_src_index(tex, nir_tex_src_texture_heap_offset);
+   return heap >= 0 ? tex->src[heap].src.ssa : NULL;
 }
 
 static bool

@@ -7033,7 +7033,7 @@ hk_xfer_match_descriptors(const struct hk_cmd_buffer *cmd, struct hk_cs *best)
    if (!latest || (best && hk_sync_later(best, latest) == best))
       return best;
 
-   if (desc->push_active || desc->buffer_active)
+   if (desc->push_active || desc->buffer_active || cmd->descriptor_heap != NULL)
       return hk_sync_xfer_match_all(cmd, best);
 
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
@@ -7179,13 +7179,15 @@ hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd, uint64_t extra_lo,
    const bool desc_clean =
       st->xfer_clean.desc_valid &&
       st->xfer_clean.desc_version == st->xfer_version &&
+      cmd->descriptor_heap == NULL &&
       !gfx->descriptors.push_dirty &&
       st->xfer_clean.descriptors == gfx->descriptors.non_push_generation;
    if (!desc_clean) {
       hk_upload_stat(cmd, xfer_desc_walks, 1);
       struct hk_cs *desc_match = hk_xfer_match_descriptors(cmd, NULL);
       st->xfer_clean.desc_valid =
-         desc_match == NULL && !gfx->descriptors.push_dirty;
+         desc_match == NULL && cmd->descriptor_heap == NULL &&
+         !gfx->descriptors.push_dirty;
       st->xfer_clean.desc_version = st->xfer_version;
       st->xfer_clean.descriptors = gfx->descriptors.non_push_generation;
       best = hk_sync_later(best, desc_match);
@@ -7982,7 +7984,8 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    const char *why = hk_pass_merge_ordered_subset_refusal_ex(
       chip, prev_desc, next_desc, subset, att_available, set_bound,
-      desc->buffer_active != 0, layout_proof_out);
+      desc->buffer_active != 0 || cmd->descriptor_heap != NULL,
+      layout_proof_out);
    if (why)
       return why;
 
@@ -8794,7 +8797,8 @@ hk_m5_superset_check_added_image_hazard(
            cs->m5_read_img_view_bloom == UINT64_MAX ||
            (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
            (!att_only_layout &&
-            cmd->state.gfx.descriptors.buffer_active != 0)))
+            (cmd->state.gfx.descriptors.buffer_active != 0 ||
+             cmd->descriptor_heap != NULL))))
          return false;
    } else if ((ordered || non_local_src) &&
               (hk_m5_attachment_image_aliasable(iview) || shares_memory)) {
@@ -9701,7 +9705,8 @@ retry_eval:
                 cs->m5_read_img_view_bloom == UINT64_MAX ||
                 (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
                 (!att_only_layout &&
-                 cmd->state.gfx.descriptors.buffer_active != 0)) {
+                 (cmd->state.gfx.descriptors.buffer_active != 0 ||
+                  cmd->descriptor_heap != NULL))) {
                hk_frame_anatomy_note(dev, "pass-merge end: color-add layout");
                return false;
             }
@@ -35977,6 +35982,7 @@ hk_next_draw_may_split_for_input(struct hk_cmd_buffer *cmd,
       return true;
 
    struct hk_descriptor_state *desc = &gfx->descriptors;
+   hk_cmd_flush_descriptor_heap_graphics(cmd);
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
@@ -36351,6 +36357,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    const bool g17p_transformed_path =
       agx_chip_agx3_path(dev->dev.chip) &&
       (geom || tess || adj);
+   hk_cmd_flush_descriptor_heap_graphics(cmd);
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
@@ -38146,8 +38153,9 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->uses_base_param = uses_base_param;
    fast->last_base_vertex = draw.indexed ? draw.index_bias : draw.start;
    fast->last_base_instance = draw.start_instance;
-   if (unlikely(gfx->render.deferred_color_mask &&
-                hk_draw_needs_deferred_color_materialize(cmd)))
+   if (unlikely(desc->heap_root_active ||
+                (gfx->render.deferred_color_mask &&
+                 hk_draw_needs_deferred_color_materialize(cmd))))
       return;
 
    desc->fast_sets_dirty = 0;
@@ -44288,6 +44296,7 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   hk_cmd_flush_descriptor_heap_graphics(cmd);
    if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
       hk_flush_gfx_late_emulation_slow(cmd);
    if (hk_mesh_sw_active(cmd)) {

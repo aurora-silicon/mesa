@@ -1172,6 +1172,11 @@ struct hk_descriptor_state {
 
    /* Bitmask of 32-bit push-constant DWORDs written in this command buffer. */
    uint64_t push_written_dwords;
+
+   /* VK_EXT_descriptor_heap: when true, root.sets[] and root.push[] currently
+    * mirror cmd->descriptor_heap + per-stage embedded samplers, and the
+    * pre-heap legacy bindings are saved inside cmd->descriptor_heap. */
+   bool heap_root_active;
 };
 
 static inline uint16_t
@@ -1716,6 +1721,21 @@ hk_root_mark_fs_bypass_launched(struct hk_descriptor_state *desc)
 }
 
 /* Root was uploaded as it is. */
+static inline void
+hk_root_mark_clean(struct hk_descriptor_state *desc);
+
+void hk_descriptor_state_exit_heap_mode_slow(struct hk_cmd_buffer *cmd,
+                                             struct hk_descriptor_state *desc);
+
+static inline void
+hk_descriptor_state_exit_heap_mode(struct hk_cmd_buffer *cmd,
+                                   struct hk_descriptor_state *desc)
+{
+   if (likely(!desc->heap_root_active))
+      return;
+   hk_descriptor_state_exit_heap_mode_slow(cmd, desc);
+}
+
 static inline void
 hk_root_mark_clean(struct hk_descriptor_state *desc)
 {
@@ -7512,6 +7532,10 @@ struct hk_cmd_buffer {
     * resets (freed on destroy / RELEASE_RESOURCES reset), so graphics-only and
     * single-shader command buffers pay zero extra footprint or zeroing. */
    struct hk_g17p_compute_launch_cache *g17p_cs_cache_extra;
+   /* Lazily heap-allocated VK_EXT_descriptor_heap state (bound heaps, push
+    * data, and saved pre-heap legacy descriptor bindings), so non-heap
+    * command buffers pay only an 8-byte pointer. */
+   struct hk_descriptor_heap_cmd_state *descriptor_heap;
    /* Permutation of [0..HK_G17P_CS_CACHE_SLOTS-1] in MRU..LRU order so
     * promoting/demoting never copies 1.5 KiB compute launch cache entries. */
    uint8_t g17p_cs_order[HK_G17P_CS_CACHE_SLOTS];
@@ -7668,6 +7692,7 @@ struct hk_cmd_buffer {
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
       /* Where the VkBuffer at that address ends, 0 if unknown. */
       uint64_t descriptor_buffer_ends[HK_MAX_DESCRIPTOR_BUFFERS];
+
       struct hk_conditional_render_state conditional;
 
       /* How the subpass being recorded gets its commands. The runtime begins
@@ -9267,6 +9292,9 @@ struct hk_lazy_twin_site {
    /* The uniform block that recording uploaded for a program with Gen1 native
     * ray queries, or empty. The twin's program loads the same one. */
    struct agx3_ioto_uniform_range rq_range;
+   /* Captured hk_cmd_get_agx3_heap_pointers_va() when a descriptor heap was
+    * bound at record time, for submit-time graphics lazy-twin patching. */
+   uint64_t heap_pointers_va;
 
    union {
       struct {
@@ -13143,6 +13171,12 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
 void hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
                                           struct hk_descriptor_state *desc);
 
+uint64_t hk_cmd_get_agx3_heap_pointers_va(struct hk_cmd_buffer *cmd);
+void hk_cmd_flush_descriptor_heap_graphics(struct hk_cmd_buffer *cmd);
+void hk_cmd_flush_descriptor_heap_compute(struct hk_cmd_buffer *cmd,
+                                          struct hk_descriptor_state *desc,
+                                          struct hk_api_shader *api);
+
 static inline bool
 hk_agx3_push_dirty_flushable(const struct hk_descriptor_state *desc)
 {
@@ -14088,7 +14122,8 @@ hk_cmd_no_linear_image_alias(const struct hk_device *dev)
                 .descriptorBindingSampledImageUpdateAfterBind ||
              dev->vk.enabled_features
                 .descriptorBindingStorageImageUpdateAfterBind ||
-             dev->vk.enabled_extensions.EXT_descriptor_buffer));
+             dev->vk.enabled_extensions.EXT_descriptor_buffer ||
+             dev->vk.enabled_extensions.EXT_descriptor_heap));
 }
 
 /* Ensure space before hk_cdm_visibility_flush() / hk_cdm_cache_flush() /
@@ -14213,6 +14248,9 @@ struct hk_meta_save {
    uint32_t desc0_update_seq;
    /* Nested meta must retain the outer query/conditional-rendering scope. */
    bool in_meta;
+   /* Whether desc was in VK_EXT_descriptor_heap mode on entry (e.g., when a
+    * deferred flush such as tiled_upload_pending runs mid-dispatch/draw). */
+   bool heap_root_active;
    bool has_push_desc0;
    bool push_active0;
    /* Set 0 bound from a descriptor buffer */

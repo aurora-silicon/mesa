@@ -152,6 +152,8 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
               VkPipelineBindPoint bind_point)
 {
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
+   save->heap_root_active = desc->heap_root_active;
+   hk_descriptor_state_exit_heap_mode(cmd, desc);
    save->in_meta = cmd->in_meta;
    save->pipeline_shader_stages = cmd->vk.pipeline_shader_stages;
 
@@ -415,6 +417,17 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
     * even of only the task and mesh stages, unbinds the "pipeline" and with
     * it every graphics shader object restored here. */
    cmd->vk.pipeline_shader_stages = save->pipeline_shader_stages;
+
+   /* Restore descriptor-heap root mode if the caller was already in it when
+    * meta began (for instance a deferred tiled-upload flush triggered inside
+    * dispatch/draw after hk_cmd_flush_descriptor_heap_*). */
+   if (unlikely(save->heap_root_active)) {
+      if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+         hk_cmd_flush_descriptor_heap_graphics(cmd);
+      } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+         hk_cmd_flush_descriptor_heap_compute(cmd, desc, cmd->state.cs.shader);
+      }
+   }
 }
 
 void

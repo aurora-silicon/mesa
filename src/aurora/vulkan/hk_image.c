@@ -746,7 +746,8 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
       if (stype == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
          format_list = true;
       else if (stype ==
-               VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
+                  VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT ||
+               stype == VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DATA_CREATE_INFO_EXT)
          continue;
       else if (stype != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO ||
                ((const VkExternalMemoryImageCreateInfo *)ext)->handleTypes)
@@ -2576,14 +2577,28 @@ hk_image_finish_init(struct hk_device *dev, struct hk_image *image,
          ? vk_find_struct_const(pCreateInfo->pNext,
                                 OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
          : NULL;
+   const VkOpaqueCaptureDataCreateInfoEXT *heap_replay_info =
+      (pCreateInfo->flags &
+       VK_IMAGE_CREATE_DESCRIPTOR_HEAP_CAPTURE_REPLAY_BIT_EXT)
+         ? vk_find_struct_const(pCreateInfo->pNext,
+                                OPAQUE_CAPTURE_DATA_CREATE_INFO_EXT)
+         : NULL;
    struct hk_image_capture replay;
-   if (replay_info)
+   bool has_replay = false;
+   if (replay_info && replay_info->opaqueCaptureDescriptorData) {
       memcpy(&replay, replay_info->opaqueCaptureDescriptorData, sizeof(replay));
+      has_replay = true;
+   } else if (heap_replay_info && heap_replay_info->pData &&
+              heap_replay_info->pData->address &&
+              heap_replay_info->pData->size >= sizeof(replay)) {
+      memcpy(&replay, heap_replay_info->pData->address, sizeof(replay));
+      has_replay = true;
+   }
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       result = hk_image_plane_alloc_vma(dev, image, &image->planes[plane],
                                         image->vk.create_flags,
-                                        replay_info ? &replay : NULL, plane);
+                                        has_replay ? &replay : NULL, plane);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -3784,5 +3799,25 @@ hk_GetImageOpaqueCaptureDescriptorDataEXT(
          plane->sparse_map_va ? plane->sparse_map_va->addr : 0;
    }
    memcpy(pData, &capture, sizeof(capture));
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetImageOpaqueCaptureDataEXT(VkDevice device, uint32_t imageCount,
+                                const VkImage *pImages,
+                                VkHostAddressRangeEXT *pDatas)
+{
+   for (uint32_t i = 0; i < imageCount; i++) {
+      VK_FROM_HANDLE(hk_image, image, pImages[i]);
+      struct hk_image_capture capture = {0};
+      for (unsigned p = 0; p < image->plane_count; ++p) {
+         const struct hk_image_plane *plane = &image->planes[p];
+         capture.plane_va[p] = plane->va ? plane->va->addr : 0;
+         capture.sparse_map_va[p] =
+            plane->sparse_map_va ? plane->sparse_map_va->addr : 0;
+      }
+      if (pDatas[i].address && pDatas[i].size >= sizeof(capture))
+         memcpy(pDatas[i].address, &capture, sizeof(capture));
+   }
    return VK_SUCCESS;
 }
