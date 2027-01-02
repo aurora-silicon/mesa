@@ -9,6 +9,9 @@
 #define HK_TEXTURE_FLAG_CLAMP_TO_1_ALT (1u << 6)
 #define HK_TEXTURE_FLAG_NO_MINMAX      (1u << 7)
 #define HK_TEXTURE_FLAG_NO_SCALED      (1u << 11)
+#define HK_TEXTURE_FLAG_NPOT_OFFSET      (1u << 12)
+#define HK_TEXTURE_FLAG_NPOT_OFFSET_TXF  (1u << 13)
+#define HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG (1u << 14)
 
 /* A sample's sampler, when the shader's pipeline layout fixes it (an
  * immutable sampler). */

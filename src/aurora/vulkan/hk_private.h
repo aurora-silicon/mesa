@@ -333,3 +333,17 @@ hk_dev_has_zls_precise(const struct agx_device *dev)
 #define HK_STORE_WINDOW_TILED (1u << 1)
 #define HK_STORE_WINDOW_MASK \
    (HK_STORE_WINDOW_2D | HK_STORE_WINDOW_TILED)
+
+/* Bitmask tracking which NPOT small-mip texel-offset emulation modes are
+ * active on a physical device:
+ * - HK_NPOT_OFFSET_BASIC: at least one sampled NPOT image view whose mip range
+ *   hits [2, 7] and at least one repeat/mirror sampler have been created.
+ *   Enables shared explicit-LOD txl/tg4 offset lowering.
+ * - HK_NPOT_OFFSET_FRAC_LOD: a linear-mipmap repeat/mirror sampler with
+ *   fractional minLod or maxLod has also been created alongside an affected
+ *   NPOT view. Enables the guarded txf fallback when hardware [minLod, maxLod]
+ *   would clamp an explicit integer level tap. */
+#define HK_NPOT_OFFSET_BASIC    (1u << 0)
+#define HK_NPOT_OFFSET_FRAC_LOD (1u << 1)
+#define HK_NPOT_OFFSET_MASK \
+   (HK_NPOT_OFFSET_BASIC | HK_NPOT_OFFSET_FRAC_LOD)

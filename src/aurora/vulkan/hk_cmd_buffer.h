@@ -2744,10 +2744,12 @@ struct hk_agx3_direct_draw_fast {
    uint32_t lod_bias_free_stages;
    uint32_t long_texel_free_stages;
    uint32_t store_window_free_stages;
+   uint32_t npot_offset_free_stages;
    uint32_t min_lod_unemulated_mask;
    uint8_t lod_bias_trigger_mask;
    uint8_t long_texel_trigger_mask;
    uint8_t store_window_unemulated_mask;
+   uint8_t npot_offset_unemulated_mask;
    uint32_t bind_tail_compact;
    const struct hk_ioto_gfx_loader *loader;
    const struct hk_ioto_gfx_loader *arm_loader;
@@ -3079,6 +3081,12 @@ struct hk_graphics_state {
     * once a matching view is packed, and the union of un-emulated mode bits. */
    uint32_t store_window_free_stages;
    uint8_t store_window_unemulated_mask;
+
+   /* Stages bound to a shader with un-emulated NPOT texel-offset modes that
+    * has a twin to switch to once matching views/samplers exist, and the union
+    * of un-emulated mode bits. */
+   uint32_t npot_offset_free_stages;
+   uint8_t npot_offset_unemulated_mask;
 
    /* The hardware cannot take one of the viewports (hk_viewports_fit()). */
    bool viewport_misfit;
@@ -8348,6 +8356,7 @@ struct hk_cmd_buffer {
    uint8_t lazy_twin_lod_bias_mask;
    uint8_t lazy_twin_long_texel_mask;
    uint8_t lazy_twin_store_window_mask;
+   uint8_t lazy_twin_npot_offset_mask;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_border_checked_gen;
@@ -8356,6 +8365,7 @@ struct hk_cmd_buffer {
    uint32_t lazy_twin_patched_lod_bias_mask;
    uint32_t lazy_twin_patched_long_texel_mask;
    uint32_t lazy_twin_patched_store_window_mask;
+   uint32_t lazy_twin_patched_npot_offset_mask;
    uint32_t lazy_twin_patched_min_lod_mask;
 
    /* Recorded video encode operations (VK_QUEUE_VIDEO_ENCODE_BIT_KHR). */
@@ -9233,6 +9243,7 @@ struct hk_lazy_twin_site {
    uint8_t lod_bias_trigger_mask;
    uint8_t long_texel_trigger_mask;
    uint8_t store_window_unemulated_mask;
+   uint8_t npot_offset_unemulated_mask;
    bool border_scoped;
    bool border_desc_buf;
    bool border_deferred_rgba4;

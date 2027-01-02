@@ -1302,6 +1302,15 @@ struct hk_api_shader {
     * sparse_bda twin applies store-window lowering too. */
    bool sparse_bda_deferred_store_window;
 
+   /* Non-NULL for a shader with dynamic-sampler constant texel offsets that
+    * still has at least one unlowered mode in
+    * npot_offset_candidate_mask & ~npot_offset_emulated_mask: what its NPOT
+    * offset twin compiles from, and the twin once built (hk_npot_offset_twin). */
+   struct hk_border_source *npot_offset_source;
+   uint8_t npot_offset_candidate_mask;
+   uint8_t npot_offset_emulated_mask;
+   bool sparse_bda_deferred_npot_offset;
+
    /* Serialized compatibility with depthClipControl for position exporters.
     * True for a remapped shader or a pipeline fixed to zero-to-one. */
    bool clip_m1_1;
@@ -1393,6 +1402,7 @@ hk_api_shader_update_fast_bind(struct hk_api_shader *obj)
       !obj->lod_bias_source &&
       !obj->long_texel_source &&
       !obj->store_window_source &&
+      !obj->npot_offset_source &&
       !obj->min_lod_source &&
       !obj->minmax_source &&
       !obj->border_source;
@@ -1755,6 +1765,53 @@ hk_api_shader_needs_store_window_twin_for_mask(
    hk_api_shader_needs_store_window_twin_for_mask(               \
       (obj), hk_physical_device_store_window_mask_relaxed(pdev))
 
+static inline uint8_t
+hk_npot_offset_effective_mask(uint8_t dev_mask)
+{
+   return (dev_mask & HK_NPOT_OFFSET_FRAC_LOD) ? HK_NPOT_OFFSET_MASK
+                                               : (dev_mask & HK_NPOT_OFFSET_MASK);
+}
+
+static inline uint8_t
+hk_npot_offset_target_mask(uint8_t dev_mask, uint8_t cand_mask)
+{
+   return cand_mask & hk_npot_offset_effective_mask(dev_mask);
+}
+
+static inline uint8_t
+hk_api_shader_npot_offset_unemulated_mask(const struct hk_api_shader *obj)
+{
+   return (obj && obj->npot_offset_source)
+             ? (obj->npot_offset_candidate_mask &
+                ~obj->npot_offset_emulated_mask)
+             : 0;
+}
+
+static inline bool
+hk_api_shader_needs_npot_offset_twin_for_mask(
+   const struct hk_api_shader *obj, uint8_t dev_mask)
+{
+   if (!obj || !obj->npot_offset_source)
+      return false;
+   const uint8_t target =
+      hk_npot_offset_target_mask(dev_mask, obj->npot_offset_candidate_mask);
+   return (target & ~obj->npot_offset_emulated_mask) != 0;
+}
+
+#define hk_physical_device_npot_offset_mask(pdev) \
+   ((uint8_t)p_atomic_read(&(pdev)->npot_offset_emulation))
+
+#define hk_physical_device_npot_offset_mask_relaxed(pdev) \
+   ((uint8_t)p_atomic_read_relaxed(&(pdev)->npot_offset_emulation))
+
+#define hk_api_shader_needs_npot_offset_twin(pdev, obj) \
+   hk_api_shader_needs_npot_offset_twin_for_mask(       \
+      (obj), hk_physical_device_npot_offset_mask(pdev))
+
+#define hk_api_shader_needs_npot_offset_twin_relaxed(pdev, obj) \
+   hk_api_shader_needs_npot_offset_twin_for_mask(               \
+      (obj), hk_physical_device_npot_offset_mask_relaxed(pdev))
+
 /* The image-view-minLod-emulating twin of a shader with a min_lod source,
  * built on first use (and refreshed if new active classes appear).
  * Thread-safe; NULL if it cannot be built. */
@@ -1822,6 +1879,11 @@ struct hk_api_shader *hk_long_texel_twin(struct hk_device *dev,
  * Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_store_window_twin(struct hk_device *dev,
                                               struct hk_api_shader *obj);
+
+/* The NPOT small-mip texel-offset twin of a shader with dynamic-sampler
+ * constant offsets, escalating lazily NONE -> BASIC -> BASIC|FRAC_LOD. */
+struct hk_api_shader *hk_npot_offset_twin(struct hk_device *dev,
+                                          struct hk_api_shader *obj);
 
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it
@@ -2013,7 +2075,7 @@ hk_api_shader_is_late_lazy(const struct hk_api_shader *api)
    return api && api->late_desc_lazy_twin &&
           (api->border_source || api->minmax_source || api->min_lod_source ||
            api->lod_bias_source || api->long_texel_source ||
-           api->store_window_source);
+           api->store_window_source || api->npot_offset_source);
 }
 
 static struct hk_shader *
@@ -2779,6 +2841,9 @@ hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
 
 bool
 hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask);
+
+uint8_t hk_nir_npot_offset_candidate_mask(const nir_shader *nir);
+bool hk_nir_prune_npot_offset(nir_shader *nir, uint8_t keep_mask);
 
 VkResult hk_compile_shader(struct hk_device *dev,
                            struct vk_shader_compile_info *info,

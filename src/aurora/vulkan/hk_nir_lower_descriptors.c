@@ -74,6 +74,10 @@ struct lower_descriptors_ctx {
     * ACCESS_BUFFER_DESCRIPTOR_AGX for speculative preamble hoisting guarded by
     * guard_speculative_load(). */
    bool soft_fault;
+   /* True when agx_nir_lower_*texture_early() already folded Gen4 sampler LOD
+    * bias into texture operands via nir_texop_lod_bias (which does not stamp
+    * AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED). */
+   bool has_eager_gen4_lod_bias;
    mesa_shader_stage stage;
 };
 
@@ -2750,7 +2754,7 @@ lower_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
 static bool
 lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
                const struct lower_descriptors_ctx *ctx,
-               bool allow_shadow_gather_border);
+               bool allow_shadow_gather_border, bool allow_npot_offset);
 
 static nir_tex_instr *
 clone_shadow_gather_tex(nir_builder *b, nir_tex_instr *tex, bool compare)
@@ -2778,7 +2782,7 @@ clone_shadow_gather_tex(nir_builder *b, nir_tex_instr *tex, bool compare)
  * For border texels, compare Dref directly against the custom border using the
  * sampler's compare_func from its sampler heap entry, clamping both for
  * fixed-point depth formats (Texture Gen10 Type != FLOAT) per Vulkan 16.3.6. */
-static bool
+static nir_def *
 lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
                                        const struct lower_descriptors_ctx *ctx)
 {
@@ -2788,13 +2792,13 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
    const int samp_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    if (comparator < 0 || tex_idx < 0 || samp_idx < 0 ||
        tex->def.num_components != 4)
-      return false;
+      return NULL;
 
    nir_deref_instr *texture = nir_src_as_deref(tex->src[tex_idx].src);
    nir_deref_instr *sampler = nir_src_as_deref(tex->src[samp_idx].src);
    if (hk_sampler_deref_known_no_custom_border(sampler, ctx->set_layouts, NULL,
                                                HK_MAX_SETS))
-      return false;
+      return NULL;
    const int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
    const uint32_t plane =
       plane_idx >= 0 ? nir_src_as_uint(tex->src[plane_idx].src) : 0;
@@ -2809,19 +2813,19 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
    nir_def *has_custom = nir_ige_imm(b, clamp_0, 0);
 
    nir_tex_instr *ordinary_tex = clone_shadow_gather_tex(b, tex, true);
-   lower_tex_impl(b, ordinary_tex, ctx, false);
+   lower_tex_impl(b, ordinary_tex, ctx, false, false);
    b->cursor = nir_after_instr(&ordinary_tex->instr);
 
    nir_push_if(b, has_custom);
    nir_def *replaced;
    {
       nir_tex_instr *raw_one = clone_shadow_gather_tex(b, tex, false);
-      lower_tex_impl(b, raw_one, ctx, false);
+      lower_tex_impl(b, raw_one, ctx, false, false);
       b->cursor = nir_after_instr(&raw_one->instr);
 
       nir_tex_instr *raw_zero = clone_shadow_gather_tex(b, tex, false);
       raw_zero->backend_flags |= AGX_TEXTURE_FLAG_CLAMP_TO_0;
-      lower_tex_impl(b, raw_zero, ctx, false);
+      lower_tex_impl(b, raw_zero, ctx, false, false);
       b->cursor = nir_after_instr(&raw_zero->instr);
 
       nir_def *border = load_resource_deref_desc(
@@ -2883,18 +2887,2130 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *result = nir_if_phi(b, replaced, &ordinary_tex->def);
    nir_def_replace(&tex->def, result);
+   return result;
+}
+
+static nir_def *
+lower_tex_get_def(nir_builder *b, nir_tex_instr *tex,
+                  const struct lower_descriptors_ctx *ctx,
+                  bool allow_shadow_gather_border)
+{
+   if (allow_shadow_gather_border && ctx->gen5_shadow_gather_border &&
+       ctx->descriptor_generation == 10 && tex->is_shadow &&
+       tex->op == nir_texop_tg4) {
+      nir_def *res = lower_gen5_custom_border_shadow_gather(b, tex, ctx);
+      if (res)
+         return res;
+   }
+   lower_tex_impl(b, tex, ctx, false, false);
+   return &tex->def;
+}
+
+/* Wrap modes affected by the Apple GPU hardware bug where 4-bit signed texel
+ * offsets are ignored on an axis whose image level-0 extent is not a power of
+ * two and whose sampled mip extent is in [2, 7]. */
+#define HK_NPOT_OFFSET_WRAP_MASK                                               \
+   (BITFIELD_BIT(AGX_WRAP_REPEAT) | BITFIELD_BIT(AGX_WRAP_MIRRORED_REPEAT) |   \
+    BITFIELD_BIT(AGX_WRAP_MIRRORED_CLAMP_TO_EDGE))
+
+static bool
+immutable_sampler_word_no_repeat_mirror(const struct hk_sampler *s,
+                                        uint8_t active_mask)
+{
+   if (s == NULL)
+      return false;
+
+   const uint32_t *w =
+      s->minmax_flags ? s->minmax_orig_word.opaque
+                      : (s->planes[0].hw ? s->planes[0].hw->key.opaque : NULL);
+   if (w == NULL)
+      return false;
+
+   const uint32_t pixel_coords = (w[1] >> 6) & 1u;
+   if (pixel_coords)
+      return true;
+
+   const uint32_t wraps[3] = {
+      (w[0] >> 29) & 7u,
+      w[1] & 7u,
+      (w[1] >> 3) & 7u,
+   };
+   for (unsigned a = 0; a < 3; ++a) {
+      if ((active_mask & BITFIELD_BIT(a)) &&
+          ((HK_NPOT_OFFSET_WRAP_MASK >> wraps[a]) & 1u))
+         return false;
+   }
    return true;
+}
+
+static bool
+sampler_deref_known_no_repeat_mirror(const nir_deref_instr *deref,
+                                     uint8_t active_mask,
+                                     const struct lower_descriptors_ctx *ctx)
+{
+   if (!deref)
+      return false;
+
+   bool known_index = true;
+   uint64_t index = 0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (nir_src_is_const(deref->arr.index))
+         index = nir_src_as_uint(deref->arr.index);
+      else
+         known_index = false;
+      deref = nir_deref_instr_parent(deref);
+   }
+   while (deref && deref->deref_type == nir_deref_type_array) {
+      known_index = false;
+      deref = nir_deref_instr_parent(deref);
+   }
+   if (!deref || deref->deref_type != nir_deref_type_var)
+      return false;
+
+   const nir_variable *var = deref->var;
+   const uint32_t set = var->data.descriptor_set;
+   if (set >= HK_MAX_SETS || ctx->set_layouts[set] == NULL)
+      return false;
+
+   const struct hk_descriptor_set_layout *set_layout = ctx->set_layouts[set];
+   if (var->data.binding >= set_layout->binding_count)
+      return false;
+
+   const struct hk_descriptor_set_binding_layout *bl =
+      &set_layout->binding[var->data.binding];
+   if (bl->immutable_samplers == NULL || bl->array_size == 0)
+      return false;
+
+   if (known_index) {
+      if (index >= bl->array_size)
+         return false;
+      return immutable_sampler_word_no_repeat_mirror(
+         bl->immutable_samplers[index], active_mask);
+   }
+
+   for (uint32_t i = 0; i < bl->array_size; ++i) {
+      if (!immutable_sampler_word_no_repeat_mirror(bl->immutable_samplers[i],
+                                                   active_mask))
+         return false;
+   }
+   return true;
+}
+
+static bool
+tex_has_npot_offset_candidate(const nir_tex_instr *tex,
+                              const struct lower_descriptors_ctx *ctx,
+                              uint8_t *active_mask_out,
+                              unsigned *naxes_out)
+{
+   if (!hk_descriptor_generation_is_agx2(ctx->descriptor_generation) &&
+       ctx->descriptor_generation != 9 && ctx->descriptor_generation != 10)
+      return false;
+
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_tg4:
+      break;
+   default:
+      return false;
+   }
+
+   unsigned naxes;
+   switch (tex->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      naxes = 1;
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+      naxes = 2;
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      naxes = 3;
+      break;
+   default:
+      return false;
+   }
+
+   const int off_idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   const int tex_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   const int samp_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (off_idx < 0 || tex_idx < 0 || samp_idx < 0 || coord_idx < 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0)
+      return false;
+
+   if (tex->op == nir_texop_txd &&
+       (nir_tex_instr_src_index(tex, nir_tex_src_ddx) < 0 ||
+        nir_tex_instr_src_index(tex, nir_tex_src_ddy) < 0))
+      return false;
+
+   nir_def *off = tex->src[off_idx].src.ssa;
+   if (off->num_components < naxes)
+      return false;
+
+   uint8_t active_mask = 0;
+   for (unsigned a = 0; a < naxes; ++a) {
+      if (!nir_scalar_is_zero(nir_scalar_resolved(off, a)))
+         active_mask |= BITFIELD_BIT(a);
+   }
+   if (!active_mask)
+      return false;
+
+   nir_deref_instr *sampler = nir_src_as_deref(tex->src[samp_idx].src);
+   if (sampler_deref_known_no_repeat_mirror(sampler, active_mask, ctx))
+      return false;
+
+   if (active_mask_out)
+      *active_mask_out = active_mask;
+   if (naxes_out)
+      *naxes_out = naxes;
+   return true;
+}
+
+static bool
+shader_scan_npot_offset_state(const nir_shader *nir,
+                              struct lower_descriptors_ctx *ctx)
+{
+   bool has_candidate = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op == nir_texop_lod_bias &&
+                !(tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS))
+               ctx->has_eager_gen4_lod_bias = true;
+            if (!has_candidate &&
+                tex_has_npot_offset_candidate(tex, ctx, NULL, NULL))
+               has_candidate = true;
+         }
+      }
+   }
+   return has_candidate;
+}
+
+static void
+npot_offset_load_tex_dims(nir_builder *b, nir_deref_instr *texture,
+                          uint64_t plane_offset_B,
+                          const struct hk_sampled_image_descriptor_layout *native,
+                          unsigned naxes,
+                          const struct lower_descriptors_ctx *ctx,
+                          nir_def *img_size[3], nir_def **first_level_out,
+                          nir_def **last_level_out, nir_def **tw0_out)
+{
+   const uint64_t tex_off = plane_offset_B + native->texture;
+   nir_def *tw01 = load_resource_deref_desc(b, 2, 32, texture, tex_off, ctx);
+   nir_def *tw0 = nir_channel(b, tw01, 0);
+   nir_def *tw1 = nir_channel(b, tw01, 1);
+   *tw0_out = tw0;
+
+   if (ctx->descriptor_generation == 10) {
+      nir_def *w_lo = nir_ushr_imm(b, tw0, 28);
+      nir_def *w_hi = nir_ishl_imm(b, nir_iand_imm(b, tw1, 0x7ffu), 4);
+      img_size[0] = nir_iadd_imm(b, nir_ior(b, w_lo, w_hi), 1);
+      img_size[1] =
+         nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, tw1, 11), 0x7fffu), 1);
+      nir_def *tw5 =
+         load_resource_deref_desc(b, 1, 32, texture, tex_off + 20, ctx);
+      *first_level_out = nir_iand_imm(b, nir_ushr_imm(b, tw5, 12), 0xfu);
+      *last_level_out = nir_iand_imm(b, nir_ushr_imm(b, tw5, 16), 0xfu);
+   } else {
+      nir_def *w_lo = nir_ushr_imm(b, tw0, 28);
+      nir_def *w_hi = nir_ishl_imm(b, nir_iand_imm(b, tw1, 0x3ffu), 4);
+      img_size[0] = nir_iadd_imm(b, nir_ior(b, w_lo, w_hi), 1);
+      img_size[1] =
+         nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, tw1, 10), 0x3fffu), 1);
+      if (ctx->descriptor_generation == 9) {
+         nir_def *tw5 =
+            load_resource_deref_desc(b, 1, 32, texture, tex_off + 20, ctx);
+         *first_level_out = nir_iand_imm(b, nir_ushr_imm(b, tw5, 12), 0xfu);
+         *last_level_out = nir_iand_imm(b, nir_ushr_imm(b, tw5, 16), 0xfu);
+      } else {
+         *first_level_out = nir_iand_imm(b, nir_ushr_imm(b, tw1, 24), 0xfu);
+         *last_level_out = nir_ushr_imm(b, tw1, 28);
+      }
+   }
+
+   if (naxes == 3) {
+      nir_def *tw3 =
+         load_resource_deref_desc(b, 1, 32, texture, tex_off + 12, ctx);
+      img_size[2] =
+         nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, tw3, 14), 0xffffu), 1);
+   } else {
+      img_size[2] = nir_imm_int(b, 1);
+   }
+}
+
+static void
+npot_offset_load_sampler_words(nir_builder *b, nir_deref_instr *sampler,
+                               uint64_t plane_offset_B,
+                               const struct hk_sampled_image_descriptor_layout *native,
+                               const struct lower_descriptors_ctx *ctx,
+                               nir_def **sw0_out, nir_def **sw1_out)
+{
+   nir_def *words;
+   if (hk_descriptor_generation_is_agx2(ctx->descriptor_generation)) {
+      words = load_resource_deref_desc(
+         b, 2, 32, sampler, plane_offset_B + native->sampler, ctx);
+   } else {
+      static_assert(AGX_SAMPLER_GEN5_LENGTH <= HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE,
+                    "Gen5 sampler fits in native heap slot");
+      nir_def *index = load_resource_deref_desc(
+         b, 1, 16, sampler, plane_offset_B + native->sampler_index, ctx);
+      nir_def *addr =
+         sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
+      words = nir_load_global_constant(b, 2, 32, addr, .align_mul = 8);
+   }
+   *sw0_out = nir_channel(b, words, 0);
+   *sw1_out = nir_channel(b, words, 1);
+}
+
+static nir_def *
+npot_offset_shift_coord_rcp(nir_builder *b, nir_def *orig_coord,
+                            nir_def *offset, nir_def *const rcp_size[3],
+                            unsigned naxes, uint8_t active_mask)
+{
+   nir_def *coord32 = nir_f2f32(b, orig_coord);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < coord32->num_components; ++c) {
+      nir_def *val = nir_channel(b, coord32, c);
+      if (c < naxes && (active_mask & BITFIELD_BIT(c))) {
+         val = nir_ffma(b, nir_i2f32(b, nir_channel(b, offset, c)),
+                        rcp_size[c], val);
+      }
+      comps[c] = val;
+   }
+   return nir_vec(b, comps, coord32->num_components);
+}
+
+static nir_tex_instr *
+npot_offset_emit_txl(nir_builder *b, nir_tex_instr *orig, nir_def *coord,
+                     nir_def *lod, bool strip_offset,
+                     const struct lower_descriptors_ctx *ctx)
+{
+   nir_tex_instr *clone =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &orig->instr));
+   nir_builder_instr_insert(b, &clone->instr);
+
+   clone->op = nir_texop_txl;
+   if (strip_offset) {
+      const int idx = nir_tex_instr_src_index(clone, nir_tex_src_offset);
+      if (idx >= 0)
+         nir_tex_instr_remove_src(clone, idx);
+   }
+   static const nir_tex_src_type drop_srcs[] = {
+      nir_tex_src_bias,
+      nir_tex_src_lod,
+      nir_tex_src_ddx,
+      nir_tex_src_ddy,
+      nir_tex_src_min_lod,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(drop_srcs); ++i) {
+      const int idx = nir_tex_instr_src_index(clone, drop_srcs[i]);
+      if (idx >= 0)
+         nir_tex_instr_remove_src(clone, idx);
+   }
+
+   if (coord) {
+      const int c_idx = nir_tex_instr_src_index(clone, nir_tex_src_coord);
+      assert(c_idx >= 0);
+      nir_src_rewrite(&clone->src[c_idx].src, coord);
+   }
+   nir_tex_instr_add_src(clone, nir_tex_src_lod, lod);
+
+   clone->backend_flags |=
+      AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED | HK_TEXTURE_FLAG_NPOT_OFFSET;
+   if (ctx->sampler_has_lod_bias)
+      clone->backend_flags |= HK_TEXTURE_FLAG_COMBINED_BIAS;
+
+   lower_tex_impl(b, clone, ctx, false, false);
+   b->cursor = nir_after_instr(&clone->instr);
+   return clone;
+}
+
+static nir_tex_instr *
+npot_offset_emit_txd(nir_builder *b, nir_tex_instr *orig, nir_def *scaled_dx,
+                     nir_def *scaled_dy,
+                     const struct lower_descriptors_ctx *ctx)
+{
+   nir_tex_instr *clone =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &orig->instr));
+   nir_builder_instr_insert(b, &clone->instr);
+
+   clone->op = nir_texop_txd;
+   const int bias_idx = nir_tex_instr_src_index(clone, nir_tex_src_bias);
+   if (bias_idx >= 0)
+      nir_tex_instr_remove_src(clone, bias_idx);
+
+   nir_tex_instr_add_src(clone, nir_tex_src_ddx, scaled_dx);
+   nir_tex_instr_add_src(clone, nir_tex_src_ddy, scaled_dy);
+
+   clone->backend_flags |=
+      AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED | HK_TEXTURE_FLAG_NPOT_OFFSET;
+   if (ctx->sampler_has_lod_bias)
+      clone->backend_flags |= HK_TEXTURE_FLAG_COMBINED_BIAS;
+
+   lower_tex_impl(b, clone, ctx, false, false);
+   b->cursor = nir_after_instr(&clone->instr);
+   return clone;
+}
+
+static nir_def *
+npot_offset_wrap_coord(nir_builder *b, nir_def *i, nir_def *N, nir_def *wrap,
+                       nir_def **oob_out)
+{
+   /* REPEAT: Euclidean modulo N. */
+   nir_def *rem = nir_irem(b, i, N);
+   nir_def *rep = nir_bcsel(b, nir_ilt_imm(b, rem, 0), nir_iadd(b, rem, N), rem);
+
+   /* MIRRORED_REPEAT: Euclidean modulo 2N, folded at N. */
+   nir_def *two_n = nir_ishl_imm(b, N, 1);
+   nir_def *mrem = nir_irem(b, i, two_n);
+   mrem = nir_bcsel(b, nir_ilt_imm(b, mrem, 0), nir_iadd(b, mrem, two_n), mrem);
+   nir_def *mrep = nir_bcsel(
+      b, nir_ige(b, mrem, N), nir_isub(b, nir_iadd_imm(b, two_n, -1), mrem),
+      mrem);
+
+   /* MIRRORED_CLAMP_TO_EDGE: mirror(n) = n >= 0 ? n : -(1 + n), clamped. */
+   nir_def *last = nir_iadd_imm(b, N, -1);
+   nir_def *mir = nir_bcsel(b, nir_ilt_imm(b, i, 0), nir_inot(b, i), i);
+   nir_def *mclamp = nir_imin(b, mir, last);
+
+   /* CLAMP_TO_EDGE / CLAMP_TO_BORDER (keep fetched coordinate in bounds). */
+   nir_def *clamp = nir_iclamp(b, i, nir_imm_int(b, 0), last);
+
+   *oob_out = nir_iand(b, nir_ieq_imm(b, wrap, AGX_WRAP_CLAMP_TO_BORDER),
+                       nir_uge(b, i, N));
+
+   return nir_bcsel(
+      b, nir_ieq_imm(b, wrap, AGX_WRAP_REPEAT), rep,
+      nir_bcsel(
+         b, nir_ieq_imm(b, wrap, AGX_WRAP_MIRRORED_REPEAT), mrep,
+         nir_bcsel(b, nir_ieq_imm(b, wrap, AGX_WRAP_MIRRORED_CLAMP_TO_EDGE),
+                   mclamp, clamp)));
+}
+
+static nir_def *
+npot_offset_shadow_compare(nir_builder *b, nir_def *dref, nir_def *d,
+                           nir_def *cmp_func)
+{
+   nir_def *pass = nir_bcsel(
+      b, nir_ieq_imm(b, cmp_func, AGX_COMPARE_FUNC_LEQUAL),
+      nir_fge(b, d, dref),
+      nir_bcsel(
+         b, nir_ieq_imm(b, cmp_func, AGX_COMPARE_FUNC_GEQUAL),
+         nir_fge(b, dref, d),
+         nir_bcsel(
+            b, nir_ieq_imm(b, cmp_func, AGX_COMPARE_FUNC_LESS),
+            nir_flt(b, dref, d),
+            nir_bcsel(
+               b, nir_ieq_imm(b, cmp_func, AGX_COMPARE_FUNC_GREATER),
+               nir_flt(b, d, dref),
+               nir_bcsel(
+                  b, nir_ieq_imm(b, cmp_func, AGX_COMPARE_FUNC_EQUAL),
+                  nir_feq(b, dref, d),
+                  nir_bcsel(
+                     b, nir_ieq_imm(b, cmp_func, AGX_COMPARE_FUNC_NOT_EQUAL),
+                     nir_fneu(b, dref, d),
+                     nir_ieq_imm(b, cmp_func, AGX_COMPARE_FUNC_ALWAYS)))))));
+   return nir_b2f32(b, pass);
+}
+
+static void
+npot_offset_txf_tap(nir_builder *b, const nir_tex_instr *orig,
+                    nir_def *const coords[3], nir_def *layer, nir_def *L_u32,
+                    nir_def *any_oob, nir_def *border_color, nir_def *dref,
+                    nir_def *cmp_func, unsigned naxes,
+                    const struct lower_descriptors_ctx *ctx,
+                    nir_def **val_out, nir_def **residency_out)
+{
+   const int tex_idx = nir_tex_instr_src_index(orig, nir_tex_src_texture_deref);
+   const int plane_idx = nir_tex_instr_src_index(orig, nir_tex_src_plane);
+   assert(tex_idx >= 0);
+
+   const unsigned num_srcs = 3 + (plane_idx >= 0 ? 1 : 0);
+   nir_tex_instr *txf = nir_tex_instr_create(b->shader, num_srcs);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = orig->sampler_dim;
+   txf->is_array = orig->is_array;
+   txf->is_shadow = false;
+   txf->is_sparse = orig->is_sparse;
+   txf->texture_non_uniform = orig->texture_non_uniform;
+   txf->dest_type =
+      orig->is_shadow
+         ? nir_type_float32
+         : (nir_alu_type_get_base_type(orig->dest_type) | 32);
+   txf->coord_components = naxes + (orig->is_array ? 1 : 0);
+   txf->backend_flags =
+      AGX_TEXTURE_FLAG_NO_CLAMP | HK_TEXTURE_FLAG_NPOT_OFFSET_TXF;
+
+   nir_def *cvec[4];
+   for (unsigned a = 0; a < naxes; ++a)
+      cvec[a] = coords[a];
+   if (orig->is_array)
+      cvec[naxes] = layer;
+
+   unsigned s = 0;
+   txf->src[s++] =
+      nir_tex_src_for_ssa(nir_tex_src_texture_deref, orig->src[tex_idx].src.ssa);
+   if (plane_idx >= 0) {
+      txf->src[s++] =
+         nir_tex_src_for_ssa(nir_tex_src_plane, orig->src[plane_idx].src.ssa);
+   }
+   txf->src[s++] =
+      nir_tex_src_for_ssa(nir_tex_src_coord,
+                          nir_vec(b, cvec, txf->coord_components));
+   txf->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, L_u32);
+
+   nir_def_init(&txf->instr, &txf->def, 4 + (orig->is_sparse ? 1 : 0), 32);
+   nir_builder_instr_insert(b, &txf->instr);
+   lower_tex_impl(b, txf, ctx, false, false);
+   b->cursor = nir_after_instr(&txf->instr);
+
+   nir_def *raw_color = nir_trim_vector(b, &txf->def, 4);
+   nir_def *color = nir_bcsel(b, any_oob, border_color, raw_color);
+   if (orig->is_shadow) {
+      *val_out =
+         npot_offset_shadow_compare(b, dref, nir_channel(b, color, 0), cmp_func);
+   } else {
+      const unsigned color_comps =
+         orig->is_sparse ? orig->def.num_components - 1
+                         : orig->def.num_components;
+      *val_out = nir_trim_vector(b, color, color_comps);
+   }
+   if (orig->is_sparse) {
+      nir_def *raw_res = nir_channel(b, &txf->def, 4);
+      *residency_out = nir_bcsel(b, any_oob, nir_imm_int(b, 0), raw_res);
+   } else {
+      *residency_out = NULL;
+   }
+}
+
+/* Sample a single exact integer mip level via txf when hardware [minLod,
+ * maxLod] clamping would alter an explicit-LOD txl tap (for example,
+ * fractional sampler minLod/maxLod with linear mip filtering). */
+static nir_def *
+npot_offset_txf_level(nir_builder *b, const nir_tex_instr *orig,
+                      nir_def *orig_coord, nir_def *offset,
+                      nir_def *const size_L[3], nir_def *L_u32,
+                      nir_def *clamped_lod, nir_def *const wraps[3],
+                      nir_def *sw0, nir_def *sw1, nir_def *tw0,
+                      nir_def *red_mode, nir_def *has_gen10_clamp_1_alt,
+                      unsigned naxes, uint8_t active_mask,
+                      bool force_clamp_to_0_border,
+                      const struct lower_descriptors_ctx *ctx)
+{
+   const bool is_float_dest =
+      orig->is_shadow ||
+      nir_alu_type_get_base_type(orig->dest_type) == nir_type_float;
+   const unsigned total_comps = orig->def.num_components;
+   const unsigned color_comps = orig->is_sparse ? total_comps - 1 : total_comps;
+
+   nir_def *layer = NULL;
+   if (orig->is_array) {
+      const int tex_idx =
+         nir_tex_instr_src_index(orig, nir_tex_src_texture_deref);
+      const int plane_idx = nir_tex_instr_src_index(orig, nir_tex_src_plane);
+      const unsigned txs_srcs = 2 + (plane_idx >= 0 ? 1 : 0);
+      nir_tex_instr *txs = nir_tex_instr_create(b->shader, txs_srcs);
+      txs->op = nir_texop_txs;
+      txs->sampler_dim = orig->sampler_dim;
+      txs->is_array = true;
+      txs->texture_non_uniform = orig->texture_non_uniform;
+      txs->dest_type = nir_type_int32;
+      unsigned s = 0;
+      txs->src[s++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                          orig->src[tex_idx].src.ssa);
+      if (plane_idx >= 0) {
+         txs->src[s++] = nir_tex_src_for_ssa(nir_tex_src_plane,
+                                             orig->src[plane_idx].src.ssa);
+      }
+      txs->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+      nir_def_init(&txs->instr, &txs->def, naxes + 1, 32);
+      nir_builder_instr_insert(b, &txs->instr);
+      lower_tex_impl(b, txs, ctx, false, false);
+      b->cursor = nir_after_instr(&txs->instr);
+
+      nir_def *layers = nir_channel(b, &txs->def, naxes);
+      nir_def *layer_f = nir_f2f32(b, nir_channel(b, orig_coord, naxes));
+      nir_def *layer_i = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, layer_f, 0.5f)));
+      layer = nir_iclamp(b, layer_i, nir_imm_int(b, 0),
+                         nir_iadd_imm(b, layers, -1));
+   }
+
+   nir_def *border_code;
+   if (force_clamp_to_0_border) {
+      border_code = nir_imm_int(b, AGX_BORDER_COLOUR_TRANSPARENT_BLACK);
+   } else {
+      border_code = nir_iand_imm(
+         b, nir_ushr_imm(b, sw1, ctx->sampler_has_lod_bias ? 29 : 23), 3u);
+      if (ctx->gen10_alt_border &&
+          (orig->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT) &&
+          has_gen10_clamp_1_alt) {
+         border_code = nir_bcsel(
+            b, has_gen10_clamp_1_alt,
+            nir_imm_int(b, AGX_BORDER_COLOUR_OPAQUE_WHITE), border_code);
+      }
+   }
+   nir_def *is_white =
+      nir_ieq_imm(b, border_code, AGX_BORDER_COLOUR_OPAQUE_WHITE);
+   nir_def *is_trans =
+      nir_ieq_imm(b, border_code, AGX_BORDER_COLOUR_TRANSPARENT_BLACK);
+   nir_def *zero = is_float_dest ? nir_imm_float(b, 0.0f) : nir_imm_int(b, 0);
+   nir_def *one = is_float_dest ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   nir_def *border_rgb = nir_bcsel(b, is_white, one, zero);
+   nir_def *border_a = nir_bcsel(b, is_trans, zero, one);
+   /* Apply the texture descriptor's channel swizzle (tw0[16:27], identical
+    * bit layout across AGX2, Gen9, and Gen10) to OOB border texels. */
+   nir_def *swz_comps[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_def *ch = nir_iand_imm(b, nir_ushr_imm(b, tw0, 16 + 3 * c), 7u);
+      swz_comps[c] = nir_bcsel(
+         b, nir_ieq_imm(b, ch, AGX_CHANNEL_0), zero,
+         nir_bcsel(b, nir_ieq_imm(b, ch, AGX_CHANNEL_1), one,
+                   nir_bcsel(b, nir_ieq_imm(b, ch, AGX_CHANNEL_A), border_a,
+                             border_rgb)));
+   }
+   nir_def *border_color = nir_vec(b, swz_comps, 4);
+
+   nir_def *dref = NULL;
+   nir_def *cmp_func = NULL;
+   if (orig->is_shadow) {
+      const int cmp_idx = nir_tex_instr_src_index(orig, nir_tex_src_comparator);
+      assert(cmp_idx >= 0);
+      dref = nir_f2f32(b, orig->src[cmp_idx].src.ssa);
+      nir_def *tex_type = nir_iand_imm(b, nir_ushr_imm(b, tw0, 13), 7u);
+      nir_def *is_fixed = nir_ine_imm(b, tex_type, AGX_TEXTURE_TYPE_FLOAT);
+      dref = nir_bcsel(b, is_fixed, nir_fsat(b, dref), dref);
+      cmp_func = nir_iand_imm(b, nir_ushr_imm(b, sw1, 7), 7u);
+   }
+
+   nir_def *eff_red_mode = (!orig->is_shadow && is_float_dest) ? red_mode : NULL;
+
+   nir_def *i_near[3], *oob_near[3];
+   nir_def *i0_lin[3], *i1_lin[3], *oob0_lin[3], *oob1_lin[3], *alpha[3];
+   for (unsigned a = 0; a < naxes; ++a) {
+      nir_def *s = nir_f2f32(b, nir_channel(b, orig_coord, a));
+      nir_def *Nf = nir_u2f32(b, size_L[a]);
+      nir_def *u_rep = nir_fmul(b, nir_ffract(b, s), Nf);
+      nir_def *s_mir =
+         nir_fsub(b, s, nir_fmul_imm(b, nir_ffloor(b, nir_fmul_imm(b, s, 0.5f)), 2.0f));
+      nir_def *u_mir = nir_fmul(b, s_mir, Nf);
+      nir_def *u_clamp =
+         nir_fclamp(b, nir_fmul(b, s, Nf), nir_imm_float(b, -16384.0f),
+                    nir_imm_float(b, 32768.0f));
+      nir_def *u_base = nir_bcsel(
+         b, nir_ieq_imm(b, wraps[a], AGX_WRAP_REPEAT), u_rep,
+         nir_bcsel(b, nir_ieq_imm(b, wraps[a], AGX_WRAP_MIRRORED_REPEAT),
+                   u_mir, u_clamp));
+
+      nir_def *off_i = (active_mask & BITFIELD_BIT(a))
+                          ? nir_i2i32(b, nir_channel(b, offset, a))
+                          : nir_imm_int(b, 0);
+      nir_def *in = nir_iadd(b, nir_f2i32(b, nir_ffloor(b, u_base)), off_i);
+      i_near[a] = npot_offset_wrap_coord(b, in, size_L[a], wraps[a], &oob_near[a]);
+
+      if (is_float_dest) {
+         nir_def *u_lin = nir_fadd_imm(b, u_base, -0.5f);
+         nir_def *fl = nir_ffloor(b, u_lin);
+         alpha[a] = nir_fsub(b, u_lin, fl);
+         nir_def *i0 = nir_iadd(b, nir_f2i32(b, fl), off_i);
+         nir_def *i1 = nir_iadd_imm(b, i0, 1);
+         i0_lin[a] =
+            npot_offset_wrap_coord(b, i0, size_L[a], wraps[a], &oob0_lin[a]);
+         i1_lin[a] =
+            npot_offset_wrap_coord(b, i1, size_L[a], wraps[a], &oob1_lin[a]);
+      }
+   }
+
+   nir_def *color_res;
+   nir_def *residency_res = NULL;
+   if (!is_float_dest) {
+      nir_def *any_oob = nir_imm_false(b);
+      for (unsigned a = 0; a < naxes; ++a)
+         any_oob = nir_ior(b, any_oob, oob_near[a]);
+      npot_offset_txf_tap(b, orig, i_near, layer, L_u32, any_oob, border_color,
+                          dref, cmp_func, naxes, ctx, &color_res,
+                          &residency_res);
+   } else {
+      nir_def *mag_lin = nir_ieq_imm(
+         b, nir_iand_imm(b, nir_ushr_imm(b, sw0, 23), 3u), AGX_FILTER_LINEAR);
+      nir_def *min_lin = nir_ieq_imm(
+         b, nir_iand_imm(b, nir_ushr_imm(b, sw0, 25), 3u), AGX_FILTER_LINEAR);
+      nir_def *is_linear =
+         nir_bcsel(b, nir_fle_imm(b, clamped_lod, 0.0f), mag_lin, min_lin);
+
+      /* Keep a single txf inside a dont_unroll loop (1 iteration for
+       * NEAREST, 2^naxes for LINEAR) so cold fractional-clamp code does not
+       * inflate instruction count or register pressure on the hot path. */
+      nir_def *c0[3], *o0[3];
+      for (unsigned a = 0; a < naxes; ++a) {
+         c0[a] = nir_bcsel(b, is_linear, i0_lin[a], i_near[a]);
+         o0[a] = nir_bcsel(b, is_linear, oob0_lin[a], oob_near[a]);
+      }
+      nir_def *ntaps =
+         nir_bcsel(b, is_linear, nir_imm_int(b, 1u << naxes),
+                   nir_imm_int(b, 1));
+      nir_variable *idx_var = nir_local_variable_create(
+         b->impl, glsl_uint_type(), "npot_txf_idx");
+      nir_variable *acc_var = nir_local_variable_create(
+         b->impl, glsl_vec_type(color_comps), "npot_txf_acc");
+      nir_variable *res_var =
+         orig->is_sparse
+            ? nir_local_variable_create(b->impl, glsl_uint_type(),
+                                        "npot_txf_res")
+            : NULL;
+      nir_store_var(b, idx_var, nir_imm_int(b, 0), 1);
+      nir_store_var(b, acc_var, nir_imm_zero(b, color_comps, 32),
+                    BITFIELD_MASK(color_comps));
+      if (res_var)
+         nir_store_var(b, res_var, nir_imm_int(b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(b);
+      loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *t = nir_load_var(b, idx_var);
+         nir_def *tc[3];
+         nir_def *oob = nir_imm_false(b);
+         nir_def *weight = nir_imm_float(b, 1.0f);
+         for (unsigned a = 0; a < naxes; ++a) {
+            nir_def *hi =
+               nir_ine_imm(b, nir_iand_imm(b, t, BITFIELD_BIT(a)), 0);
+            tc[a] = nir_bcsel(b, hi, i1_lin[a], c0[a]);
+            oob = nir_ior(b, oob, nir_bcsel(b, hi, oob1_lin[a], o0[a]));
+            nir_def *aw = nir_bcsel(
+               b, is_linear,
+               nir_bcsel(b, hi, alpha[a],
+                         nir_fsub_imm(b, 1.0f, alpha[a])),
+               nir_imm_float(b, 1.0f));
+            weight = nir_fmul(b, weight, aw);
+         }
+
+         nir_def *tap_val = NULL, *tap_res = NULL;
+         npot_offset_txf_tap(b, orig, tc, layer, L_u32, oob, border_color,
+                             dref, cmp_func, naxes, ctx, &tap_val, &tap_res);
+
+         nir_def *prev = nir_load_var(b, acc_var);
+         nir_def *first = nir_ieq_imm(b, t, 0);
+         nir_def *wsum = nir_ffma(b, tap_val, weight, prev);
+         nir_def *next_acc = wsum;
+         if (eff_red_mode) {
+            nir_def *acc_min =
+               nir_bcsel(b, first, tap_val, nir_fmin(b, prev, tap_val));
+            nir_def *acc_max =
+               nir_bcsel(b, first, tap_val, nir_fmax(b, prev, tap_val));
+            next_acc = nir_bcsel(
+               b, nir_ieq_imm(b, eff_red_mode, AGX_SAMPLER_REDUCTION_MODE_MINIMUM),
+               acc_min,
+               nir_bcsel(
+                  b,
+                  nir_ieq_imm(b, eff_red_mode, AGX_SAMPLER_REDUCTION_MODE_MAXIMUM),
+                  acc_max, wsum));
+         }
+         nir_store_var(b, acc_var, next_acc, BITFIELD_MASK(color_comps));
+         if (res_var) {
+            nir_def *prev_res = nir_load_var(b, res_var);
+            nir_store_var(b, res_var, nir_ior(b, prev_res, tap_res), 1);
+         }
+
+         nir_def *next_t = nir_iadd_imm(b, t, 1);
+         nir_store_var(b, idx_var, next_t, 1);
+         nir_push_if(b, nir_uge(b, next_t, ntaps));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_loop(b, loop);
+
+      color_res = nir_load_var(b, acc_var);
+      if (res_var)
+         residency_res = nir_load_var(b, res_var);
+   }
+
+   if (orig->def.bit_size != 32) {
+      if (is_float_dest)
+         color_res = nir_f2fN(b, color_res, orig->def.bit_size);
+      else if (nir_alu_type_get_base_type(orig->dest_type) == nir_type_int)
+         color_res = nir_i2iN(b, color_res, orig->def.bit_size);
+      else
+         color_res = nir_u2uN(b, color_res, orig->def.bit_size);
+   }
+   if (!orig->is_sparse)
+      return color_res;
+
+   if (orig->def.bit_size != 32)
+      residency_res = nir_u2uN(b, residency_res, orig->def.bit_size);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < color_comps; ++i)
+      comps[i] = nir_channel(b, color_res, i);
+   comps[color_comps] = residency_res;
+   return nir_vec(b, comps, total_comps);
+}
+
+static nir_def *
+npot_offset_sample_level_ploop_tap(nir_builder *b, nir_tex_instr *orig,
+                                   nir_def *orig_coord, nir_def *shifted_coord,
+                                   nir_def *offset, nir_def *const size_L[3],
+                                   nir_def *L_u32, nir_def *txl_lod,
+                                   nir_def *clamped_lod, nir_def *hw_clamps_L,
+                                   nir_def *const wraps[3], nir_def *sw0,
+                                   nir_def *sw1, nir_def *tw0,
+                                   nir_def *red_mode,
+                                   nir_def *has_gen10_clamp_1_alt,
+                                   unsigned naxes, uint8_t active_mask,
+                                   const struct lower_descriptors_ctx *ctx)
+{
+   nir_if *clamp_if = nir_push_if(b, hw_clamps_L);
+   clamp_if->control = nir_selection_control_dont_flatten;
+   nir_def *txf_res = npot_offset_txf_level(
+      b, orig, orig_coord, offset, size_L, L_u32, clamped_lod, wraps, sw0, sw1,
+      tw0, red_mode, has_gen10_clamp_1_alt, naxes, active_mask, false, ctx);
+
+   nir_push_else(b, clamp_if);
+   nir_tex_instr *t =
+      npot_offset_emit_txl(b, orig, shifted_coord, txl_lod, true, ctx);
+   t->backend_flags =
+      (t->backend_flags & ~HK_TEXTURE_FLAG_NPOT_OFFSET) |
+      HK_TEXTURE_FLAG_NPOT_OFFSET_TXF;
+   nir_def *txl_res = &t->def;
+
+   nir_pop_if(b, clamp_if);
+   return nir_if_phi(b, txf_res, txl_res);
+}
+
+static nir_def *
+npot_offset_blend_levels(nir_builder *b, const nir_tex_instr *tex, nir_def *r0,
+                         nir_def *r1, nir_def *frac_dl, nir_def *is_red_min,
+                         nir_def *is_red_max,
+                         const struct lower_descriptors_ctx *ctx)
+{
+   const unsigned total_comps = tex->def.num_components;
+   const unsigned color_comps = tex->is_sparse ? total_comps - 1 : total_comps;
+
+   nir_def *c0 = nir_f2f32(b, nir_trim_vector(b, r0, color_comps));
+   nir_def *c1 = nir_f2f32(b, nir_trim_vector(b, r1, color_comps));
+   nir_def *blended =
+      nir_fadd(b, c0, nir_fmul(b, nir_fsub(b, c1, c0), frac_dl));
+
+   if (!tex->is_shadow && is_red_min) {
+      blended = nir_bcsel(
+         b, is_red_min, nir_fmin(b, c0, c1),
+         nir_bcsel(b, is_red_max, nir_fmax(b, c0, c1), blended));
+   }
+
+   if (tex->def.bit_size != 32)
+      blended = nir_f2fN(b, blended, tex->def.bit_size);
+
+   if (!tex->is_sparse)
+      return blended;
+
+   /* AGX_RESIDENT is 0 (bit 0 clear); OR across both taps so any non-resident
+    * tap marks the blended result non-resident. */
+   nir_def *residency =
+      nir_ior(b, nir_channel(b, r0, color_comps),
+              nir_channel(b, r1, color_comps));
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < color_comps; ++i)
+      comps[i] = nir_channel(b, blended, i);
+   comps[color_comps] = residency;
+   return nir_vec(b, comps, total_comps);
+}
+
+static bool
+npot_offset_deref_is_uniform(nir_builder *b, nir_deref_instr *deref)
+{
+   uint32_t set, binding;
+   nir_def *index;
+   get_resource_deref_binding(b, deref, &set, &binding, &index);
+   return is_uniform_desc_index(nir_get_scalar(index, 0), 8);
+}
+
+struct npot_desc_group {
+   nir_deref_instr *texture;
+   nir_deref_instr *sampler;
+   uint32_t plane;
+   unsigned naxes;
+   uint8_t union_mask_mip;
+   uint8_t union_mask_tg4;
+   nir_tex_instr *first_tex;
+   nir_cf_node *first_anchor_if;
+
+   struct hk_sampled_image_descriptor_layout native;
+   uint64_t plane_offset_B;
+   nir_def *img_size[3];
+   nir_def *first_level;
+   nir_def *last_level;
+   nir_def *tw0;
+   nir_def *sw0;
+   nir_def *sw1;
+   nir_def *red_mode;
+   nir_def *is_red_min;
+   nir_def *is_red_max;
+   nir_def *has_gen10_clamp_1_alt;
+   nir_def *wraps[3];
+   nir_def *view_size0[3];
+   nir_def *rcp_view_size0[3];
+   nir_def *axis_npot_wrap[3];
+   nir_def *needs_fix_mip;
+   nir_def *needs_fix_tg4;
+};
+
+struct npot_lod_vals {
+   nir_def *scaled_dx;
+   nir_def *scaled_dy;
+   nir_def *clamped;
+   nir_def *L0;
+   nir_def *L1;
+   nir_def *frac_dl;
+   nir_def *need_L1;
+   nir_def *size_L0[3];
+   nir_def *size_L1[3];
+   nir_def *rcp_L0[3];
+   nir_def *rcp_L1[3];
+   nir_def *any_bug;
+   nir_def *single_lod;
+   nir_def *hw_clamps_L0;
+   nir_def *hw_clamps_L1;
+   nir_def *hw_clamps_any;
+};
+
+struct npot_lookup_group {
+   unsigned desc_idx;
+   nir_texop op;
+   enum glsl_sampler_dim sampler_dim;
+   bool is_array;
+   bool bias_already_applied;
+   bool any_float_dest;
+   bool any_non_uniform;
+   bool any_clamp_0;
+   bool any_normal;
+   uint8_t union_mask;
+   unsigned tap_count;
+   nir_def *orig_coord;
+   nir_def *lod_or_bias;
+   nir_def *ddx;
+   nir_def *ddy;
+   nir_def *min_lod;
+   nir_tex_instr *first_tex;
+   nir_cf_node *first_anchor_if;
+
+   bool header_emitted;
+   struct npot_lod_vals vals;
+};
+
+struct npot_candidate {
+   nir_tex_instr *tex;
+   nir_cf_node *anchor_if;
+   bool is_clamp_0;
+   uint8_t active_mask;
+   unsigned naxes;
+   unsigned desc_idx;
+   unsigned lookup_idx;
+};
+
+static nir_def *
+tex_src_ssa_or_null(const nir_tex_instr *tex, nir_tex_src_type type)
+{
+   const int idx = nir_tex_instr_src_index(tex, type);
+   return idx >= 0 ? tex->src[idx].src.ssa : NULL;
+}
+
+static bool
+npot_deref_same(const nir_deref_instr *a, const nir_deref_instr *b)
+{
+   return a == b || (a->deref_type == nir_deref_type_var &&
+                     b->deref_type == nir_deref_type_var && a->var == b->var);
+}
+
+static bool
+npot_def_in_if(const nir_def *def, nir_if *nif)
+{
+   if (!def)
+      return false;
+   const nir_block *blk = nir_def_instr(def)->block;
+   return blk == nir_if_first_then_block(nif) ||
+          blk == nir_if_first_else_block(nif);
+}
+
+static void
+npot_emit_desc_group(nir_builder *b, struct npot_desc_group *d,
+                     const struct lower_descriptors_ctx *ctx)
+{
+   b->cursor = d->first_anchor_if ? nir_before_cf_node(d->first_anchor_if)
+                                  : nir_before_instr(&d->first_tex->instr);
+   if (d->first_anchor_if) {
+      nir_if *nif = nir_cf_node_as_if(d->first_anchor_if);
+      if (npot_def_in_if(&d->texture->def, nif)) {
+         assert(d->texture->deref_type == nir_deref_type_var);
+         d->texture = nir_build_deref_var(b, d->texture->var);
+      }
+      if (npot_def_in_if(&d->sampler->def, nif)) {
+         assert(d->sampler->deref_type == nir_deref_type_var);
+         d->sampler = nir_build_deref_var(b, d->sampler->var);
+      }
+   }
+   d->native = hk_sampled_image_descriptor_layout(ctx->descriptor_generation);
+   assert(d->native.stride);
+   d->plane_offset_B = d->plane * d->native.stride;
+
+   npot_offset_load_tex_dims(b, d->texture, d->plane_offset_B, &d->native,
+                             d->naxes, ctx, d->img_size, &d->first_level,
+                             &d->last_level, &d->tw0);
+   npot_offset_load_sampler_words(b, d->sampler, d->plane_offset_B, &d->native,
+                                  ctx, &d->sw0, &d->sw1);
+
+   if (ctx->descriptor_generation == 10) {
+      d->red_mode = nir_iand_imm(b, nir_ushr_imm(b, d->sw1, 7), 3u);
+   } else {
+      /* Descriptor generations 7-9 emulate VK_EXT_sampler_filter_minmax via
+       * sw.scaled_conversion bits 12..13. Read as the upper half of the aligned
+       * 32-bit word at min_lod_uint16 to avoid the narrow 16-bit load hazard
+       * on G17P (matching hk_nir_lower_sampler_minmax.c). */
+      static_assert(
+         offsetof(struct hk_sampled_image_descriptor_sw, scaled_conversion) ==
+            offsetof(struct hk_sampled_image_descriptor_sw, min_lod_uint16) + 2,
+         "min_lod_uint16 and scaled_conversion must be adjacent");
+      static_assert((HK_SAMPLER_REDUCTION_MODE_MIN >>
+                     HK_SAMPLER_REDUCTION_MODE_SHIFT) ==
+                       AGX_SAMPLER_REDUCTION_MODE_MINIMUM &&
+                    (HK_SAMPLER_REDUCTION_MODE_MAX >>
+                     HK_SAMPLER_REDUCTION_MODE_SHIFT) ==
+                       AGX_SAMPLER_REDUCTION_MODE_MAXIMUM,
+                    "emulated reduction mode values match AGX enum");
+      nir_def *sc_pair = load_resource_deref_desc(
+         b, 1, 32, d->sampler, d->plane_offset_B + d->native.min_lod_uint, ctx);
+      d->red_mode = nir_iand_imm(
+         b, nir_ushr_imm(b, sc_pair, 16 + HK_SAMPLER_REDUCTION_MODE_SHIFT), 3u);
+   }
+   d->is_red_min =
+      nir_ieq_imm(b, d->red_mode, AGX_SAMPLER_REDUCTION_MODE_MINIMUM);
+   d->is_red_max =
+      nir_ieq_imm(b, d->red_mode, AGX_SAMPLER_REDUCTION_MODE_MAXIMUM);
+
+   if (ctx->gen10_alt_border) {
+      nir_def *alt_flags = load_resource_deref_desc(
+         b, 1, 16, d->sampler,
+         d->plane_offset_B + d->native.clamp_0_sampler_index, ctx);
+      d->has_gen10_clamp_1_alt = nir_ieq_imm(
+         b, nir_iand_imm(b, alt_flags, 0x8000u | HK_BORDER_CLAMP_1_ALT_BIT),
+         HK_BORDER_CLAMP_1_ALT_BIT);
+   }
+
+   d->wraps[0] = nir_ushr_imm(b, d->sw0, 29);
+   d->wraps[1] = nir_iand_imm(b, d->sw1, 7u);
+   d->wraps[2] = nir_iand_imm(b, nir_ushr_imm(b, d->sw1, 3), 7u);
+   nir_def *not_pixel_coords =
+      nir_ieq_imm(b, nir_iand_imm(b, d->sw1, BITFIELD_BIT(6)), 0);
+
+   const uint8_t all_axes = d->union_mask_mip | d->union_mask_tg4;
+   d->needs_fix_mip = nir_imm_false(b);
+   d->needs_fix_tg4 = nir_imm_false(b);
+   for (unsigned a = 0; a < d->naxes; ++a) {
+      d->view_size0[a] = nir_umax(b, nir_ushr(b, d->img_size[a], d->first_level),
+                                  nir_imm_int(b, 1));
+      if (d->union_mask_tg4 & BITFIELD_BIT(a))
+         d->rcp_view_size0[a] = nir_frcp(b, nir_u2f32(b, d->view_size0[a]));
+      if (!(all_axes & BITFIELD_BIT(a))) {
+         d->axis_npot_wrap[a] = nir_imm_false(b);
+         continue;
+      }
+
+      nir_def *is_npot = nir_ine_imm(
+         b, nir_iand(b, d->img_size[a], nir_iadd_imm(b, d->img_size[a], -1)), 0);
+      nir_def *wrap_hit = nir_ine_imm(
+         b,
+         nir_iand_imm(
+            b, nir_ushr(b, nir_imm_int(b, HK_NPOT_OFFSET_WRAP_MASK), d->wraps[a]),
+            1u),
+         0);
+      d->axis_npot_wrap[a] =
+         nir_iand(b, not_pixel_coords, nir_iand(b, is_npot, wrap_hit));
+
+      if (d->union_mask_tg4 & BITFIELD_BIT(a)) {
+         nir_def *range_tg4 =
+            nir_ult_imm(b, nir_iadd_imm(b, d->view_size0[a], -2), 6u);
+         d->needs_fix_tg4 =
+            nir_ior(b, d->needs_fix_tg4,
+                    nir_iand(b, d->axis_npot_wrap[a], range_tg4));
+      }
+      if (d->union_mask_mip & BITFIELD_BIT(a)) {
+         nir_def *view_size_last = nir_umax(
+            b, nir_ushr(b, d->img_size[a], d->last_level), nir_imm_int(b, 1));
+         nir_def *range_mip =
+            nir_iand(b, nir_uge_imm(b, d->view_size0[a], 2u),
+                     nir_ule_imm(b, view_size_last, 7u));
+         d->needs_fix_mip =
+            nir_ior(b, d->needs_fix_mip,
+                    nir_iand(b, d->axis_npot_wrap[a], range_mip));
+      }
+   }
+}
+
+static void
+npot_compute_lod_vals(nir_builder *b, const struct npot_desc_group *d,
+                      const struct npot_lookup_group *g, nir_def *hoisted_dx,
+                      nir_def *hoisted_dy,
+                      const struct lower_descriptors_ctx *ctx,
+                      struct npot_lod_vals *v)
+{
+   memset(v, 0, sizeof(*v));
+   const unsigned naxes = d->naxes;
+   const bool frag_deriv = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+   const bool compute_deriv =
+      mesa_shader_stage_uses_workgroup(b->shader->info.stage) &&
+      b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE;
+
+   nir_def *vs0[3] = {d->view_size0[0], d->view_size0[1], d->view_size0[2]};
+   nir_def *view_size0_f = nir_u2f32(b, nir_vec(b, vs0, naxes));
+   nir_def *log2_max_aniso =
+      nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, d->sw0, 20), 7u));
+   nir_def *lambda;
+
+   nir_def *deriv_dx = NULL, *deriv_dy = NULL, *total_bias = NULL;
+   if (g->op == nir_texop_txl) {
+      lambda = g->lod_or_bias ? nir_f2f32(b, g->lod_or_bias)
+                              : nir_imm_float(b, 0.0f);
+   } else if (g->op == nir_texop_txd) {
+      nir_def *dx = nir_f2f32(b, nir_trim_vector(b, g->ddx, naxes));
+      nir_def *dy = nir_f2f32(b, nir_trim_vector(b, g->ddy, naxes));
+      nir_def *sx = nir_fmul(b, dx, view_size0_f);
+      nir_def *sy = nir_fmul(b, dy, view_size0_f);
+      nir_def *len2_x = nir_fdot(b, sx, sx);
+      nir_def *len2_y = nir_fdot(b, sy, sy);
+      nir_def *lambda_max =
+         nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, len2_x, len2_y)), 0.5f);
+      nir_def *lambda_min =
+         nir_fmul_imm(b, nir_flog2(b, nir_fmin(b, len2_x, len2_y)), 0.5f);
+      lambda = nir_fmax(b, lambda_min, nir_fsub(b, lambda_max, log2_max_aniso));
+   } else {
+      if (frag_deriv || compute_deriv) {
+         deriv_dx = hoisted_dx;
+         deriv_dy = hoisted_dy;
+         if (!deriv_dx) {
+            nir_def *c_spatial =
+               nir_f2f32(b, nir_trim_vector(b, g->orig_coord, naxes));
+            deriv_dx = frag_deriv ? nir_ddx(b, c_spatial)
+                                  : agx_nir_quad_ddx(b, c_spatial);
+            deriv_dy = frag_deriv ? nir_ddy(b, c_spatial)
+                                  : agx_nir_quad_ddy(b, c_spatial);
+         }
+         nir_def *sx = nir_fmul(b, deriv_dx, view_size0_f);
+         nir_def *sy = nir_fmul(b, deriv_dy, view_size0_f);
+         nir_def *len2_x = nir_fdot(b, sx, sx);
+         nir_def *len2_y = nir_fdot(b, sy, sy);
+         nir_def *lambda_max =
+            nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, len2_x, len2_y)), 0.5f);
+         nir_def *lambda_min =
+            nir_fmul_imm(b, nir_flog2(b, nir_fmin(b, len2_x, len2_y)), 0.5f);
+         lambda =
+            nir_fmax(b, lambda_min, nir_fsub(b, lambda_max, log2_max_aniso));
+      } else {
+         lambda = nir_imm_float(b, 0.0f);
+      }
+
+      if (g->op == nir_texop_txb && g->lod_or_bias) {
+         nir_def *sbias = nir_f2f32(b, g->lod_or_bias);
+         lambda = nir_fadd(b, lambda, sbias);
+         total_bias = sbias;
+      }
+   }
+
+   if (!g->bias_already_applied) {
+      nir_def *api_bias;
+      if (ctx->sampler_has_lod_bias &&
+          (ctx->descriptor_generation == 9 ||
+           ctx->descriptor_generation == 10)) {
+         api_bias = load_resource_deref_desc(
+            b, 1, 32, d->sampler,
+            d->plane_offset_B + d->native.sampler +
+               offsetof(struct hk_sampled_image_descriptor_sw, g17p.lod_bias),
+            ctx);
+      } else {
+         api_bias = nir_f2f32(
+            b, load_resource_deref_desc(
+                  b, 1, 16, d->sampler, d->plane_offset_B + d->native.lod_bias,
+                  ctx));
+      }
+      lambda = nir_fadd(b, lambda, api_bias);
+      total_bias = total_bias ? nir_fadd(b, total_bias, api_bias) : api_bias;
+   }
+
+   if (deriv_dx) {
+      if (total_bias) {
+         nir_def *scale = nir_fexp2(
+            b, nir_fclamp(b, total_bias, nir_imm_float(b, -16.0f),
+                          nir_imm_float(b, 16.0f)));
+         v->scaled_dx = nir_fmul(b, deriv_dx, scale);
+         v->scaled_dy = nir_fmul(b, deriv_dy, scale);
+      } else {
+         v->scaled_dx = deriv_dx;
+         v->scaled_dy = deriv_dy;
+      }
+   }
+
+   nir_def *min_lod_raw = nir_iand_imm(b, d->sw0, 0x3ffu);
+   nir_def *max_lod_raw = nir_iand_imm(b, nir_ushr_imm(b, d->sw0, 10), 0x3ffu);
+   nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, min_lod_raw), 1.0 / 64.0);
+   nir_def *max_lod = nir_fmul_imm(b, nir_u2f32(b, max_lod_raw), 1.0 / 64.0);
+   nir_def *mip_filter = nir_iand_imm(b, nir_ushr_imm(b, d->sw0, 27), 3u);
+
+   nir_def *clamped = nir_fclamp(b, lambda, min_lod, max_lod);
+   if (g->min_lod)
+      clamped = nir_fmax(b, clamped, nir_f2f32(b, g->min_lod));
+   nir_def *view_min_lod = nir_f2f32(
+      b, load_resource_deref_desc(
+            b, 1, 16, d->texture, d->plane_offset_B + d->native.min_lod, ctx));
+   clamped = nir_fmax(b, clamped, view_min_lod);
+   v->clamped = clamped;
+
+   nir_def *max_level_i = nir_bcsel(
+      b, nir_uge(b, d->last_level, d->first_level),
+      nir_isub(b, d->last_level, d->first_level), nir_imm_int(b, 0));
+   nir_def *max_level_f = nir_u2f32(b, max_level_i);
+
+   nir_def *is_mip_none = nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_NONE);
+   nir_def *is_mip_linear = nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_LINEAR);
+
+   nir_def *dl = nir_fclamp(b, clamped, nir_imm_float(b, 0.0f), max_level_f);
+   nir_def *fl = nir_ffloor(b, dl);
+   nir_def *L0_lin = nir_f2u32(b, fl);
+   v->frac_dl = nir_fsub(b, dl, fl);
+
+   nir_def *nearest =
+      nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, clamped, 0.5f)), -1.0f);
+   nir_def *L0_near = nir_f2u32(
+      b, nir_fclamp(b, nearest, nir_imm_float(b, 0.0f), max_level_f));
+
+   v->L0 = nir_bcsel(b, is_mip_none, nir_imm_int(b, 0),
+                     nir_bcsel(b, is_mip_linear, L0_lin, L0_near));
+   v->L1 = nir_umin(b, nir_iadd_imm(b, v->L0, 1), max_level_i);
+   v->need_L1 =
+      g->any_float_dest
+         ? nir_iand(b, is_mip_linear,
+                    nir_iand(b, nir_ult(b, v->L0, max_level_i),
+                             nir_fgt_imm(b, v->frac_dl, 0.0f)))
+         : nir_imm_false(b);
+
+   nir_def *any_bug_L0 = nir_imm_false(b);
+   nir_def *any_bug_L1 = nir_imm_false(b);
+   for (unsigned a = 0; a < naxes; ++a) {
+      v->size_L0[a] =
+         nir_umax(b, nir_ushr(b, d->view_size0[a], v->L0), nir_imm_int(b, 1));
+      v->size_L1[a] =
+         nir_umax(b, nir_ushr(b, d->view_size0[a], v->L1), nir_imm_int(b, 1));
+      if (g->union_mask & BITFIELD_BIT(a)) {
+         v->rcp_L0[a] = nir_frcp(b, nir_u2f32(b, v->size_L0[a]));
+         if (g->any_float_dest)
+            v->rcp_L1[a] = nir_frcp(b, nir_u2f32(b, v->size_L1[a]));
+         nir_def *b0 = nir_iand(
+            b, d->axis_npot_wrap[a],
+            nir_ult_imm(b, nir_iadd_imm(b, v->size_L0[a], -2), 6u));
+         nir_def *b1 = nir_iand(
+            b, d->axis_npot_wrap[a],
+            nir_ult_imm(b, nir_iadd_imm(b, v->size_L1[a], -2), 6u));
+         any_bug_L0 = nir_ior(b, any_bug_L0, b0);
+         any_bug_L1 = nir_ior(b, any_bug_L1, b1);
+      }
+   }
+   v->any_bug = nir_ior(b, any_bug_L0, nir_iand(b, v->need_L1, any_bug_L1));
+
+   /* Pass clamped directly for magnification or level 0 so mag/min filter
+    * switchover is preserved; pass exact integer L0 above level 0 so 5:6 LOD
+    * quantization at half-integers cannot disagree with size_L0. */
+   v->single_lod = nir_bcsel(
+      b, nir_ior(b, nir_fle_imm(b, clamped, 0.0f), nir_ieq_imm(b, v->L0, 0)),
+      clamped, nir_u2f32(b, v->L0));
+
+   nir_def *L0_fixed = nir_ishl_imm(b, v->L0, 6);
+   nir_def *L1_fixed = nir_ishl_imm(b, v->L1, 6);
+   nir_def *not_mip_none = nir_inot(b, is_mip_none);
+   v->hw_clamps_L0 = nir_iand(
+      b, not_mip_none,
+      nir_ior(b, nir_ult(b, L0_fixed, min_lod_raw),
+              nir_ult(b, max_lod_raw, L0_fixed)));
+   v->hw_clamps_L1 = nir_iand(
+      b, not_mip_none,
+      nir_ior(b, nir_ult(b, L1_fixed, min_lod_raw),
+              nir_ult(b, max_lod_raw, L1_fixed)));
+   v->hw_clamps_any =
+      nir_ior(b, v->hw_clamps_L0, nir_iand(b, v->need_L1, v->hw_clamps_L1));
+}
+
+static nir_def *
+npot_fallback_like(nir_builder *b, const nir_def *val, bool safe_zero)
+{
+   if (!val)
+      return NULL;
+   return safe_zero ? nir_imm_zero(b, val->num_components, val->bit_size)
+                    : nir_undef(b, val->num_components, val->bit_size);
+}
+
+static nir_def *
+npot_if_phi_opt(nir_builder *b, nir_def *then_val, nir_def *else_val)
+{
+   return then_val ? nir_if_phi(b, then_val, else_val) : NULL;
+}
+
+static void
+npot_emit_shared_lookup_header(nir_builder *b, const struct npot_desc_group *d,
+                               struct npot_lookup_group *g,
+                               const struct lower_descriptors_ctx *ctx)
+{
+   b->cursor = g->first_anchor_if ? nir_before_cf_node(g->first_anchor_if)
+                                  : nir_before_instr(&g->first_tex->instr);
+   const bool implicit_deriv =
+      g->op == nir_texop_tex || g->op == nir_texop_txb;
+   const bool frag_deriv = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+   const bool compute_deriv =
+      mesa_shader_stage_uses_workgroup(b->shader->info.stage) &&
+      b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE;
+   const bool branchless_only = g->any_clamp_0 && !g->any_normal;
+   const bool hoist_deriv =
+      implicit_deriv && (frag_deriv || compute_deriv) &&
+      (branchless_only || g->any_non_uniform ||
+       !npot_offset_deref_is_uniform(b, d->texture) ||
+       !npot_offset_deref_is_uniform(b, d->sampler));
+
+   nir_def *hoisted_dx = NULL, *hoisted_dy = NULL;
+   if (hoist_deriv) {
+      nir_def *c_spatial =
+         nir_f2f32(b, nir_trim_vector(b, g->orig_coord, d->naxes));
+      hoisted_dx =
+         frag_deriv ? nir_ddx(b, c_spatial) : agx_nir_quad_ddx(b, c_spatial);
+      hoisted_dy =
+         frag_deriv ? nir_ddy(b, c_spatial) : agx_nir_quad_ddy(b, c_spatial);
+   }
+
+   if (branchless_only) {
+      npot_compute_lod_vals(b, d, g, hoisted_dx, hoisted_dy, ctx, &g->vals);
+      g->header_emitted = true;
+      return;
+   }
+
+   nir_if *hdr_if = nir_push_if(b, d->needs_fix_mip);
+   hdr_if->control = nir_selection_control_dont_flatten;
+   struct npot_lod_vals tv;
+   npot_compute_lod_vals(b, d, g, hoisted_dx, hoisted_dy, ctx, &tv);
+
+   nir_push_else(b, hdr_if);
+   const bool z = g->any_clamp_0;
+   struct npot_lod_vals ev = {
+      .scaled_dx = npot_fallback_like(b, tv.scaled_dx, z),
+      .scaled_dy = npot_fallback_like(b, tv.scaled_dy, z),
+      .clamped = npot_fallback_like(b, tv.clamped, z),
+      .L0 = npot_fallback_like(b, tv.L0, z),
+      .L1 = npot_fallback_like(b, tv.L1, z),
+      .frac_dl = npot_fallback_like(b, tv.frac_dl, z),
+      .need_L1 = z ? nir_imm_false(b) : nir_undef(b, 1, 1),
+      .any_bug = nir_imm_false(b),
+      .single_lod = npot_fallback_like(b, tv.single_lod, z),
+      .hw_clamps_L0 = z ? nir_imm_false(b) : nir_undef(b, 1, 1),
+      .hw_clamps_L1 = z ? nir_imm_false(b) : nir_undef(b, 1, 1),
+      .hw_clamps_any = z ? nir_imm_false(b) : nir_undef(b, 1, 1),
+   };
+   for (unsigned a = 0; a < d->naxes; ++a) {
+      ev.size_L0[a] = npot_fallback_like(b, tv.size_L0[a], z);
+      ev.size_L1[a] = npot_fallback_like(b, tv.size_L1[a], z);
+      ev.rcp_L0[a] = npot_fallback_like(b, tv.rcp_L0[a], z);
+      ev.rcp_L1[a] = npot_fallback_like(b, tv.rcp_L1[a], z);
+   }
+   nir_pop_if(b, hdr_if);
+
+   struct npot_lod_vals *v = &g->vals;
+   v->scaled_dx = npot_if_phi_opt(b, tv.scaled_dx, ev.scaled_dx);
+   v->scaled_dy = npot_if_phi_opt(b, tv.scaled_dy, ev.scaled_dy);
+   v->clamped = npot_if_phi_opt(b, tv.clamped, ev.clamped);
+   v->L0 = npot_if_phi_opt(b, tv.L0, ev.L0);
+   v->L1 = npot_if_phi_opt(b, tv.L1, ev.L1);
+   v->frac_dl = npot_if_phi_opt(b, tv.frac_dl, ev.frac_dl);
+   v->need_L1 = npot_if_phi_opt(b, tv.need_L1, ev.need_L1);
+   for (unsigned a = 0; a < d->naxes; ++a) {
+      v->size_L0[a] = npot_if_phi_opt(b, tv.size_L0[a], ev.size_L0[a]);
+      v->size_L1[a] = npot_if_phi_opt(b, tv.size_L1[a], ev.size_L1[a]);
+      v->rcp_L0[a] = npot_if_phi_opt(b, tv.rcp_L0[a], ev.rcp_L0[a]);
+      v->rcp_L1[a] = npot_if_phi_opt(b, tv.rcp_L1[a], ev.rcp_L1[a]);
+   }
+   v->any_bug = nir_if_phi(b, tv.any_bug, ev.any_bug);
+   v->single_lod = npot_if_phi_opt(b, tv.single_lod, ev.single_lod);
+   v->hw_clamps_L0 = npot_if_phi_opt(b, tv.hw_clamps_L0, ev.hw_clamps_L0);
+   v->hw_clamps_L1 = npot_if_phi_opt(b, tv.hw_clamps_L1, ev.hw_clamps_L1);
+   v->hw_clamps_any = npot_if_phi_opt(b, tv.hw_clamps_any, ev.hw_clamps_any);
+   g->header_emitted = true;
+}
+
+static nir_def *
+npot_emit_frac_lod_ploop(nir_builder *b, nir_tex_instr *tex,
+                         const struct npot_desc_group *d,
+                         const struct npot_lod_vals *v, nir_def *orig_coord,
+                         nir_def *offset, uint8_t active_mask,
+                         const struct lower_descriptors_ctx *ctx)
+{
+   const bool is_float_dest =
+      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+   if (!is_float_dest) {
+      return npot_offset_txf_level(
+         b, tex, orig_coord, offset, v->size_L0, v->L0, v->clamped, d->wraps,
+         d->sw0, d->sw1, d->tw0, d->red_mode, d->has_gen10_clamp_1_alt,
+         d->naxes, active_mask, false, ctx);
+   }
+
+   const unsigned total_comps = tex->def.num_components;
+   const unsigned color_comps = tex->is_sparse ? total_comps - 1 : total_comps;
+   nir_def *pass_count =
+      nir_bcsel(b, v->need_L1, nir_imm_int(b, 2), nir_imm_int(b, 1));
+   nir_def *lod0_txl =
+      nir_bcsel(b, v->need_L1, nir_u2f32(b, v->L0), v->single_lod);
+
+   nir_variable *pass_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "npot_pass");
+   nir_variable *r0_col_var = nir_local_variable_create(
+      b->impl, glsl_vec_type(color_comps), "npot_r0_col");
+   nir_variable *r1_col_var = nir_local_variable_create(
+      b->impl, glsl_vec_type(color_comps), "npot_r1_col");
+   nir_variable *r0_res_var =
+      tex->is_sparse
+         ? nir_local_variable_create(b->impl, glsl_uint_type(), "npot_r0_res")
+         : NULL;
+   nir_variable *r1_res_var =
+      tex->is_sparse
+         ? nir_local_variable_create(b->impl, glsl_uint_type(), "npot_r1_res")
+         : NULL;
+   nir_store_var(b, pass_var, nir_imm_int(b, 0), 1);
+   nir_store_var(b, r0_col_var, nir_imm_zero(b, color_comps, 32),
+                 BITFIELD_MASK(color_comps));
+   nir_store_var(b, r1_col_var, nir_imm_zero(b, color_comps, 32),
+                 BITFIELD_MASK(color_comps));
+   if (tex->is_sparse) {
+      nir_store_var(b, r0_res_var, nir_imm_int(b, 0), 1);
+      nir_store_var(b, r1_res_var, nir_imm_int(b, 0), 1);
+   }
+
+   nir_loop *ploop = nir_push_loop(b);
+   ploop->control = nir_loop_control_dont_unroll;
+   {
+      nir_def *p = nir_load_var(b, pass_var);
+      nir_def *is_p1 = nir_ine_imm(b, p, 0);
+      nir_def *cur_L = nir_bcsel(b, is_p1, v->L1, v->L0);
+      nir_def *cur_txl_lod = nir_bcsel(b, is_p1, nir_u2f32(b, v->L1), lod0_txl);
+      nir_def *cur_hw_clamps =
+         nir_bcsel(b, is_p1, v->hw_clamps_L1, v->hw_clamps_L0);
+      nir_def *cur_size[3], *cur_rcp[3];
+      for (unsigned a = 0; a < d->naxes; ++a) {
+         cur_size[a] = nir_bcsel(b, is_p1, v->size_L1[a], v->size_L0[a]);
+         if (active_mask & BITFIELD_BIT(a))
+            cur_rcp[a] = nir_bcsel(b, is_p1, v->rcp_L1[a], v->rcp_L0[a]);
+      }
+      nir_def *cur_coord = npot_offset_shift_coord_rcp(
+         b, orig_coord, offset, cur_rcp, d->naxes, active_mask);
+
+      nir_def *cur_val = npot_offset_sample_level_ploop_tap(
+         b, tex, orig_coord, cur_coord, offset, cur_size, cur_L, cur_txl_lod,
+         v->clamped, cur_hw_clamps, d->wraps, d->sw0, d->sw1, d->tw0,
+         d->red_mode, d->has_gen10_clamp_1_alt, d->naxes, active_mask, ctx);
+      nir_def *cur_col =
+         nir_f2f32(b, nir_trim_vector(b, cur_val, color_comps));
+      nir_def *prev_r0 = nir_load_var(b, r0_col_var);
+      nir_def *prev_r1 = nir_load_var(b, r1_col_var);
+      nir_store_var(b, r0_col_var, nir_bcsel(b, is_p1, prev_r0, cur_col),
+                    BITFIELD_MASK(color_comps));
+      nir_store_var(b, r1_col_var, nir_bcsel(b, is_p1, cur_col, prev_r1),
+                    BITFIELD_MASK(color_comps));
+      if (tex->is_sparse) {
+         nir_def *cur_res = nir_u2u32(b, nir_channel(b, cur_val, color_comps));
+         nir_def *prev_res0 = nir_load_var(b, r0_res_var);
+         nir_def *prev_res1 = nir_load_var(b, r1_res_var);
+         nir_store_var(b, r0_res_var, nir_bcsel(b, is_p1, prev_res0, cur_res),
+                       1);
+         nir_store_var(b, r1_res_var, nir_bcsel(b, is_p1, cur_res, prev_res1),
+                       1);
+      }
+
+      nir_def *next_p = nir_iadd_imm(b, p, 1);
+      nir_store_var(b, pass_var, next_p, 1);
+      nir_push_if(b, nir_uge(b, next_p, pass_count));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, ploop);
+
+   nir_def *c0 = nir_load_var(b, r0_col_var);
+   nir_def *c1 = nir_load_var(b, r1_col_var);
+   nir_def *blended =
+      nir_fadd(b, c0, nir_fmul(b, nir_fsub(b, c1, c0), v->frac_dl));
+   if (!tex->is_shadow && d->is_red_min) {
+      blended = nir_bcsel(
+         b, d->is_red_min, nir_fmin(b, c0, c1),
+         nir_bcsel(b, d->is_red_max, nir_fmax(b, c0, c1), blended));
+   }
+   nir_def *col = nir_bcsel(b, v->need_L1, blended, c0);
+   if (tex->def.bit_size != 32)
+      col = nir_f2fN(b, col, tex->def.bit_size);
+   if (!tex->is_sparse)
+      return col;
+
+   nir_def *res0 = nir_load_var(b, r0_res_var);
+   nir_def *res1 = nir_load_var(b, r1_res_var);
+   nir_def *res = nir_bcsel(b, v->need_L1, nir_ior(b, res0, res1), res0);
+   if (tex->def.bit_size != 32)
+      res = nir_u2uN(b, res, tex->def.bit_size);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < color_comps; ++i)
+      comps[i] = nir_channel(b, col, i);
+   comps[color_comps] = res;
+   return nir_vec(b, comps, total_comps);
+}
+
+static nir_def *
+npot_emit_fast_txl_body(nir_builder *b, nir_tex_instr *tex,
+                        const struct npot_desc_group *d,
+                        const struct npot_lod_vals *v, nir_def *orig_coord,
+                        nir_def *offset, uint8_t active_mask,
+                        const struct lower_descriptors_ctx *ctx)
+{
+   const bool is_float_dest =
+      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+   nir_def *coord0 = npot_offset_shift_coord_rcp(b, orig_coord, offset,
+                                                 v->rcp_L0, d->naxes,
+                                                 active_mask);
+   nir_def *lod0 =
+      is_float_dest ? nir_bcsel(b, v->need_L1, nir_u2f32(b, v->L0),
+                                v->single_lod)
+                    : v->single_lod;
+   nir_tex_instr *t0 = npot_offset_emit_txl(b, tex, coord0, lod0, true, ctx);
+   if (!is_float_dest)
+      return &t0->def;
+
+   nir_if *l1_if = nir_push_if(b, v->need_L1);
+   l1_if->control = nir_selection_control_dont_flatten;
+   nir_def *coord1 = npot_offset_shift_coord_rcp(b, orig_coord, offset,
+                                                 v->rcp_L1, d->naxes,
+                                                 active_mask);
+   nir_tex_instr *t1 =
+      npot_offset_emit_txl(b, tex, coord1, nir_u2f32(b, v->L1), true, ctx);
+   nir_def *blended =
+      npot_offset_blend_levels(b, tex, &t0->def, &t1->def, v->frac_dl,
+                               d->is_red_min, d->is_red_max, ctx);
+   nir_pop_if(b, l1_if);
+   return nir_if_phi(b, blended, &t0->def);
+}
+
+static nir_def *
+npot_emit_fixed_mip_tap(nir_builder *b, nir_tex_instr *tex,
+                        const struct npot_desc_group *d,
+                        const struct npot_lod_vals *v, nir_def *orig_coord,
+                        nir_def *offset, uint8_t active_mask,
+                        const struct lower_descriptors_ctx *ctx)
+{
+   /* Separate the cold fractional-minLod/maxLod txf fallback cleanly from the
+    * loop-free txl path so hk_nir_prune_npot_offset() can drop txf in one step
+    * when no fractional-LOD linear repeat sampler exists on the device. */
+   nir_if *clamp_if = nir_push_if(b, v->hw_clamps_any);
+   clamp_if->control = nir_selection_control_dont_flatten;
+   nir_def *frac_res = npot_emit_frac_lod_ploop(b, tex, d, v, orig_coord,
+                                                offset, active_mask, ctx);
+
+   nir_push_else(b, clamp_if);
+   nir_def *fast_res = npot_emit_fast_txl_body(b, tex, d, v, orig_coord, offset,
+                                               active_mask, ctx);
+
+   nir_pop_if(b, clamp_if);
+   return nir_if_phi(b, frac_res, fast_res);
+}
+
+static void
+npot_lower_candidate(nir_builder *b, const struct npot_candidate *cand,
+                     const struct npot_desc_group *d,
+                     struct npot_lookup_group *g,
+                     const struct lower_descriptors_ctx *ctx)
+{
+   nir_tex_instr *tex = cand->tex;
+   const uint8_t active_mask = cand->active_mask;
+   const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int off_idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   nir_def *orig_coord = tex->src[coord_idx].src.ssa;
+   nir_def *offset = tex->src[off_idx].src.ssa;
+
+   b->cursor = nir_after_instr(&tex->instr);
+
+   /* Fast path for tg4: level 0 only, so needs_fix_tg4 is exact. */
+   if (tex->op == nir_texop_tg4) {
+      if (cand->is_clamp_0) {
+         nir_tex_instr *orig =
+            nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+         orig->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG;
+         nir_builder_instr_insert(b, &orig->instr);
+         nir_def *orig_res = lower_tex_get_def(b, orig, ctx, true);
+         b->cursor = nir_after_instr(nir_def_instr(orig_res));
+
+         nir_def *shifted = npot_offset_shift_coord_rcp(
+            b, orig_coord, offset, d->rcp_view_size0, d->naxes, active_mask);
+         nir_tex_instr *fixed =
+            nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+         fixed->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET;
+         nir_builder_instr_insert(b, &fixed->instr);
+         nir_tex_instr_remove_src(
+            fixed, nir_tex_instr_src_index(fixed, nir_tex_src_offset));
+         nir_src_rewrite(
+            &fixed->src[nir_tex_instr_src_index(fixed, nir_tex_src_coord)].src,
+            shifted);
+         nir_def *fixed_res = lower_tex_get_def(b, fixed, ctx, true);
+         b->cursor = nir_after_instr(nir_def_instr(fixed_res));
+
+         nir_def_replace(&tex->def,
+                         nir_bcsel(b, d->needs_fix_tg4, fixed_res, orig_res));
+         return;
+      }
+
+      nir_if *fix_if = nir_push_if(b, d->needs_fix_tg4);
+      fix_if->control = nir_selection_control_dont_flatten;
+      nir_def *shifted = npot_offset_shift_coord_rcp(
+         b, orig_coord, offset, d->rcp_view_size0, d->naxes, active_mask);
+      nir_tex_instr *fixed =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      fixed->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET;
+      nir_builder_instr_insert(b, &fixed->instr);
+      nir_tex_instr_remove_src(
+         fixed, nir_tex_instr_src_index(fixed, nir_tex_src_offset));
+      nir_src_rewrite(
+         &fixed->src[nir_tex_instr_src_index(fixed, nir_tex_src_coord)].src,
+         shifted);
+      nir_def *fixed_res = lower_tex_get_def(b, fixed, ctx, true);
+
+      nir_push_else(b, fix_if);
+      nir_tex_instr *orig =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      orig->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG;
+      nir_builder_instr_insert(b, &orig->instr);
+      nir_def *orig_res = lower_tex_get_def(b, orig, ctx, true);
+
+      nir_pop_if(b, fix_if);
+      nir_def_replace(&tex->def, nir_if_phi(b, fixed_res, orig_res));
+      return;
+   }
+
+   if (cand->is_clamp_0) {
+      /* Keep AGX_TEXTURE_FLAG_CLAMP_TO_0 tex ops directly in the enclosing
+       * custom-border then-block so hk_find_border_emulation() still prunes
+       * custom borders; only the sampler-free txf fallback sits in clamp_if. */
+      const struct npot_lod_vals *v = &g->vals;
+      const bool is_float_dest =
+         nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+
+      nir_tex_instr *orig =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      orig->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG;
+      nir_builder_instr_insert(b, &orig->instr);
+      lower_tex_impl(b, orig, ctx, false, false);
+      b->cursor = nir_after_instr(&orig->instr);
+
+      nir_def *coord0 = npot_offset_shift_coord_rcp(
+         b, orig_coord, offset, v->rcp_L0, d->naxes, active_mask);
+      nir_def *lod0 =
+         is_float_dest ? nir_bcsel(b, v->need_L1, nir_u2f32(b, v->L0),
+                                   v->single_lod)
+                       : v->single_lod;
+      nir_tex_instr *t0 = npot_offset_emit_txl(b, tex, coord0, lod0, true, ctx);
+      nir_tex_instr *t1 = NULL;
+      nir_def *txl_res = &t0->def;
+      if (is_float_dest) {
+         nir_def *coord1 = npot_offset_shift_coord_rcp(
+            b, orig_coord, offset, v->rcp_L1, d->naxes, active_mask);
+         t1 = npot_offset_emit_txl(b, tex, coord1, nir_u2f32(b, v->L1), true,
+                                   ctx);
+         nir_def *blended =
+            npot_offset_blend_levels(b, tex, &t0->def, &t1->def, v->frac_dl,
+                                     d->is_red_min, d->is_red_max, ctx);
+         txl_res = nir_bcsel(b, v->need_L1, blended, &t0->def);
+      }
+
+      nir_if *clamp_if = nir_push_if(b, v->hw_clamps_any);
+      clamp_if->control = nir_selection_control_dont_flatten;
+      nir_def *txf_r0 = npot_offset_txf_level(
+         b, tex, orig_coord, offset, v->size_L0, v->L0, v->clamped, d->wraps,
+         d->sw0, d->sw1, d->tw0, d->red_mode, d->has_gen10_clamp_1_alt,
+         d->naxes, active_mask, true, ctx);
+      nir_def *frac_res = nir_bcsel(b, v->hw_clamps_L0, txf_r0, &t0->def);
+      if (is_float_dest) {
+         nir_def *txf_r1 = npot_offset_txf_level(
+            b, tex, orig_coord, offset, v->size_L1, v->L1, v->clamped, d->wraps,
+            d->sw0, d->sw1, d->tw0, d->red_mode, d->has_gen10_clamp_1_alt,
+            d->naxes, active_mask, true, ctx);
+         nir_def *r1_pick = nir_bcsel(b, v->hw_clamps_L1, txf_r1, &t1->def);
+         nir_def *blended =
+            npot_offset_blend_levels(b, tex, frac_res, r1_pick, v->frac_dl,
+                                     d->is_red_min, d->is_red_max, ctx);
+         frac_res = nir_bcsel(b, v->need_L1, blended, frac_res);
+      }
+      nir_pop_if(b, clamp_if);
+      nir_def *fixed_res = nir_if_phi(b, frac_res, txl_res);
+
+      nir_def *use_fixed = nir_iand(b, d->needs_fix_mip, v->any_bug);
+      nir_def_replace(&tex->def,
+                      nir_bcsel(b, use_fixed, fixed_res, &orig->def));
+      return;
+   }
+
+   /* Single-tap lookup group: compute LOD inline inside the tap's fix_if to
+    * avoid a second sequential branch and extra phis when N == 1. */
+   if (!g->header_emitted) {
+      const bool implicit_deriv =
+         tex->op == nir_texop_tex || tex->op == nir_texop_txb;
+      const bool frag_deriv = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+      const bool compute_deriv =
+         mesa_shader_stage_uses_workgroup(b->shader->info.stage) &&
+         b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE;
+      const bool hoist_deriv =
+         implicit_deriv && (frag_deriv || compute_deriv) &&
+         (tex->texture_non_uniform || tex->sampler_non_uniform ||
+          !npot_offset_deref_is_uniform(b, d->texture) ||
+          !npot_offset_deref_is_uniform(b, d->sampler));
+
+      nir_def *hoisted_dx = NULL, *hoisted_dy = NULL;
+      if (hoist_deriv) {
+         nir_def *c_spatial =
+            nir_f2f32(b, nir_trim_vector(b, orig_coord, d->naxes));
+         hoisted_dx =
+            frag_deriv ? nir_ddx(b, c_spatial) : agx_nir_quad_ddx(b, c_spatial);
+         hoisted_dy =
+            frag_deriv ? nir_ddy(b, c_spatial) : agx_nir_quad_ddy(b, c_spatial);
+      }
+
+      nir_if *fix_if = nir_push_if(b, d->needs_fix_mip);
+      fix_if->control = nir_selection_control_dont_flatten;
+
+      struct npot_lod_vals v;
+      npot_compute_lod_vals(b, d, g, hoisted_dx, hoisted_dy, ctx, &v);
+
+      nir_if *bug_if = nir_push_if(b, v.any_bug);
+      nir_def *fixed_res = npot_emit_fixed_mip_tap(b, tex, d, &v, orig_coord,
+                                                   offset, active_mask, ctx);
+
+      nir_push_else(b, bug_if);
+      nir_def *unbugged_res;
+      if (tex->op == nir_texop_txl || tex->op == nir_texop_txd) {
+         nir_tex_instr *clone =
+            nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+         clone->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET;
+         nir_builder_instr_insert(b, &clone->instr);
+         lower_tex_impl(b, clone, ctx, false, false);
+         unbugged_res = &clone->def;
+      } else if (v.scaled_dx != NULL) {
+         nir_tex_instr *clone =
+            npot_offset_emit_txd(b, tex, v.scaled_dx, v.scaled_dy, ctx);
+         unbugged_res = &clone->def;
+      } else {
+         nir_tex_instr *clone =
+            npot_offset_emit_txl(b, tex, NULL, v.clamped, false, ctx);
+         unbugged_res = &clone->def;
+      }
+
+      nir_pop_if(b, bug_if);
+      nir_def *cold_res = nir_if_phi(b, fixed_res, unbugged_res);
+
+      nir_push_else(b, fix_if);
+      nir_tex_instr *orig =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      orig->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG;
+      nir_builder_instr_insert(b, &orig->instr);
+      lower_tex_impl(b, orig, ctx, false, false);
+      nir_def *orig_res = &orig->def;
+
+      nir_pop_if(b, fix_if);
+      nir_def_replace(&tex->def, nir_if_phi(b, cold_res, orig_res));
+      return;
+   }
+
+   /* Multi-tap shared lookup group: reuse header's LOD/rcp/any_bug values. */
+   const struct npot_lod_vals *v = &g->vals;
+   if (tex->op == nir_texop_txl || tex->op == nir_texop_txd) {
+      /* Non-implicit-derivative ops only need one branch per tap (any_bug is
+       * already false whenever needs_fix_mip is false). */
+      nir_if *bug_if = nir_push_if(b, v->any_bug);
+      bug_if->control = nir_selection_control_dont_flatten;
+      nir_def *fixed_res = npot_emit_fixed_mip_tap(b, tex, d, v, orig_coord,
+                                                   offset, active_mask, ctx);
+
+      nir_push_else(b, bug_if);
+      nir_tex_instr *orig =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      orig->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG;
+      nir_builder_instr_insert(b, &orig->instr);
+      lower_tex_impl(b, orig, ctx, false, false);
+      nir_def *orig_res = &orig->def;
+
+      nir_pop_if(b, bug_if);
+      nir_def_replace(&tex->def, nir_if_phi(b, fixed_res, orig_res));
+      return;
+   }
+
+   nir_if *fix_if = nir_push_if(b, d->needs_fix_mip);
+   fix_if->control = nir_selection_control_dont_flatten;
+
+   nir_if *bug_if = nir_push_if(b, v->any_bug);
+   nir_def *fixed_res = npot_emit_fixed_mip_tap(b, tex, d, v, orig_coord,
+                                                offset, active_mask, ctx);
+
+   nir_push_else(b, bug_if);
+   nir_def *unbugged_res;
+   if (v->scaled_dx != NULL) {
+      nir_tex_instr *clone =
+         npot_offset_emit_txd(b, tex, v->scaled_dx, v->scaled_dy, ctx);
+      unbugged_res = &clone->def;
+   } else {
+      nir_tex_instr *clone =
+         npot_offset_emit_txl(b, tex, NULL, v->clamped, false, ctx);
+      unbugged_res = &clone->def;
+   }
+
+   nir_pop_if(b, bug_if);
+   nir_def *cold_res = nir_if_phi(b, fixed_res, unbugged_res);
+
+   nir_push_else(b, fix_if);
+   nir_tex_instr *orig =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   orig->backend_flags |= HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG;
+   nir_builder_instr_insert(b, &orig->instr);
+   lower_tex_impl(b, orig, ctx, false, false);
+   nir_def *orig_res = &orig->def;
+
+   nir_pop_if(b, fix_if);
+   nir_def_replace(&tex->def, nir_if_phi(b, cold_res, orig_res));
+}
+
+static bool
+npot_lower_block_segment(nir_builder *b, struct util_dynarray *cands,
+                         const struct lower_descriptors_ctx *ctx)
+{
+   const unsigned ncands =
+      util_dynarray_num_elements(cands, struct npot_candidate);
+   if (!ncands)
+      return false;
+
+   struct util_dynarray descs = UTIL_DYNARRAY_INIT;
+   struct util_dynarray lookups = UTIL_DYNARRAY_INIT;
+
+   util_dynarray_foreach(cands, struct npot_candidate, c) {
+      nir_tex_instr *tex = c->tex;
+      const int tex_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      const int samp_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+      const int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+      nir_deref_instr *texture = nir_src_as_deref(tex->src[tex_idx].src);
+      nir_deref_instr *sampler = nir_src_as_deref(tex->src[samp_idx].src);
+      const uint32_t plane =
+         plane_idx >= 0 ? nir_src_as_uint(tex->src[plane_idx].src) : 0;
+      const bool is_clamp_0 =
+         (tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) != 0;
+
+      unsigned desc_idx = UINT32_MAX;
+      unsigned di = 0;
+      util_dynarray_foreach(&descs, struct npot_desc_group, dg) {
+         if (npot_deref_same(dg->texture, texture) &&
+             npot_deref_same(dg->sampler, sampler) &&
+             dg->plane == plane && dg->naxes == c->naxes) {
+            desc_idx = di;
+            break;
+         }
+         di++;
+      }
+      if (desc_idx == UINT32_MAX) {
+         desc_idx = util_dynarray_num_elements(&descs, struct npot_desc_group);
+         struct npot_desc_group dg = {
+            .texture = texture,
+            .sampler = sampler,
+            .plane = plane,
+            .naxes = c->naxes,
+            .first_tex = tex,
+            .first_anchor_if = c->anchor_if,
+         };
+         util_dynarray_append(&descs, dg);
+      }
+      struct npot_desc_group *dg =
+         util_dynarray_element(&descs, struct npot_desc_group, desc_idx);
+      if (tex->op == nir_texop_tg4)
+         dg->union_mask_tg4 |= c->active_mask;
+      else
+         dg->union_mask_mip |= c->active_mask;
+      c->desc_idx = desc_idx;
+
+      if (tex->op == nir_texop_tg4) {
+         c->lookup_idx = UINT32_MAX;
+         continue;
+      }
+
+      const bool bias_already_applied =
+         (tex->backend_flags &
+          (HK_TEXTURE_FLAG_COMBINED_BIAS | AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED)) ||
+         (!ctx->sampler_has_lod_bias && ctx->has_eager_gen4_lod_bias);
+      nir_def *orig_coord = tex_src_ssa_or_null(tex, nir_tex_src_coord);
+      nir_def *lod_or_bias =
+         tex->op == nir_texop_txl ? tex_src_ssa_or_null(tex, nir_tex_src_lod)
+         : tex->op == nir_texop_txb ? tex_src_ssa_or_null(tex, nir_tex_src_bias)
+                                    : NULL;
+      nir_def *ddx = tex_src_ssa_or_null(tex, nir_tex_src_ddx);
+      nir_def *ddy = tex_src_ssa_or_null(tex, nir_tex_src_ddy);
+      nir_def *min_lod = tex_src_ssa_or_null(tex, nir_tex_src_min_lod);
+
+      unsigned lookup_idx = UINT32_MAX;
+      unsigned li = 0;
+      util_dynarray_foreach(&lookups, struct npot_lookup_group, lg) {
+         if (lg->desc_idx == desc_idx && lg->op == tex->op &&
+             lg->sampler_dim == tex->sampler_dim &&
+             lg->is_array == tex->is_array &&
+             lg->bias_already_applied == bias_already_applied &&
+             lg->orig_coord == orig_coord && lg->lod_or_bias == lod_or_bias &&
+             lg->ddx == ddx && lg->ddy == ddy && lg->min_lod == min_lod) {
+            lookup_idx = li;
+            break;
+         }
+         li++;
+      }
+      if (lookup_idx == UINT32_MAX) {
+         lookup_idx =
+            util_dynarray_num_elements(&lookups, struct npot_lookup_group);
+         struct npot_lookup_group lg = {
+            .desc_idx = desc_idx,
+            .op = tex->op,
+            .sampler_dim = tex->sampler_dim,
+            .is_array = tex->is_array,
+            .bias_already_applied = bias_already_applied,
+            .orig_coord = orig_coord,
+            .lod_or_bias = lod_or_bias,
+            .ddx = ddx,
+            .ddy = ddy,
+            .min_lod = min_lod,
+            .first_tex = tex,
+            .first_anchor_if = c->anchor_if,
+         };
+         util_dynarray_append(&lookups, lg);
+      }
+      struct npot_lookup_group *lg =
+         util_dynarray_element(&lookups, struct npot_lookup_group, lookup_idx);
+      lg->union_mask |= c->active_mask;
+      lg->tap_count++;
+      if (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float)
+         lg->any_float_dest = true;
+      if (tex->texture_non_uniform || tex->sampler_non_uniform)
+         lg->any_non_uniform = true;
+      if (is_clamp_0)
+         lg->any_clamp_0 = true;
+      else
+         lg->any_normal = true;
+      c->lookup_idx = lookup_idx;
+   }
+
+   util_dynarray_foreach(&descs, struct npot_desc_group, dg)
+      npot_emit_desc_group(b, dg, ctx);
+
+   util_dynarray_foreach(&lookups, struct npot_lookup_group, lg) {
+      const struct npot_desc_group *dg =
+         util_dynarray_element(&descs, struct npot_desc_group, lg->desc_idx);
+      if (lg->any_clamp_0 || lg->tap_count > 1)
+         npot_emit_shared_lookup_header(b, dg, lg, ctx);
+   }
+
+   util_dynarray_foreach(cands, struct npot_candidate, c) {
+      const struct npot_desc_group *dg =
+         util_dynarray_element(&descs, struct npot_desc_group, c->desc_idx);
+      struct npot_lookup_group *lg =
+         c->lookup_idx != UINT32_MAX
+            ? util_dynarray_element(&lookups, struct npot_lookup_group,
+                                    c->lookup_idx)
+            : NULL;
+      npot_lower_candidate(b, c, dg, lg, ctx);
+   }
+
+   util_dynarray_fini(&lookups);
+   util_dynarray_fini(&descs);
+   return true;
+}
+
+static bool
+npot_block_has_barrier_or_call(const nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_call ||
+          (instr->type == nir_instr_type_intrinsic &&
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier))
+         return true;
+   }
+   return false;
+}
+
+/* Check whether a simple single-block if (such as agx_nir_lower_custom_border's
+ * per-tap if (has_custom_border)) can share descriptor and LOD headers hoisted
+ * before it in the enclosing CF list. */
+static bool
+npot_if_can_join_parent(nir_if *nif,
+                        const struct lower_descriptors_ctx *ctx)
+{
+   if (!exec_list_is_singular(&nif->then_list) ||
+       !exec_list_is_singular(&nif->else_list))
+      return false;
+
+   const nir_block *blocks[2] = {
+      nir_if_first_then_block(nif),
+      nir_if_first_else_block(nif),
+   };
+   bool any_cand = false;
+   for (unsigned bi = 0; bi < 2; ++bi) {
+      if (npot_block_has_barrier_or_call(blocks[bi]))
+         return false;
+      nir_foreach_instr(instr, blocks[bi]) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         const nir_tex_instr *tex = nir_instr_as_tex(instr);
+         uint8_t active_mask = 0;
+         unsigned naxes = 0;
+         if (!tex_has_npot_offset_candidate(tex, ctx, &active_mask, &naxes))
+            continue;
+         any_cand = true;
+         const int tex_idx =
+            nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+         const int samp_idx =
+            nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+         const nir_deref_instr *td = nir_src_as_deref(tex->src[tex_idx].src);
+         const nir_deref_instr *sd = nir_src_as_deref(tex->src[samp_idx].src);
+         if ((npot_def_in_if(&td->def, nif) &&
+              td->deref_type != nir_deref_type_var) ||
+             (npot_def_in_if(&sd->def, nif) &&
+              sd->deref_type != nir_deref_type_var))
+            return false;
+         if (npot_def_in_if(tex_src_ssa_or_null(tex, nir_tex_src_coord), nif) ||
+             npot_def_in_if(tex_src_ssa_or_null(tex, nir_tex_src_lod), nif) ||
+             npot_def_in_if(tex_src_ssa_or_null(tex, nir_tex_src_bias), nif) ||
+             npot_def_in_if(tex_src_ssa_or_null(tex, nir_tex_src_ddx), nif) ||
+             npot_def_in_if(tex_src_ssa_or_null(tex, nir_tex_src_ddy), nif) ||
+             npot_def_in_if(tex_src_ssa_or_null(tex, nir_tex_src_min_lod), nif))
+            return false;
+      }
+   }
+   return any_cand;
+}
+
+static bool
+lower_npot_cf_list(nir_builder *b, struct exec_list *cf_list,
+                   const struct lower_descriptors_ctx *ctx)
+{
+   struct util_dynarray nodes = UTIL_DYNARRAY_INIT;
+   foreach_list_typed(nir_cf_node, node, node, cf_list)
+      util_dynarray_append(&nodes, node);
+
+   bool progress = false;
+   struct util_dynarray cur = UTIL_DYNARRAY_INIT;
+
+   util_dynarray_foreach(&nodes, nir_cf_node *, np) {
+      nir_cf_node *node = *np;
+      if (node->type == nir_cf_node_block) {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call ||
+                (instr->type == nir_instr_type_intrinsic &&
+                 nir_instr_as_intrinsic(instr)->intrinsic ==
+                    nir_intrinsic_barrier)) {
+               if (cur.size) {
+                  progress |= npot_lower_block_segment(b, &cur, ctx);
+                  util_dynarray_clear(&cur);
+               }
+               continue;
+            }
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            uint8_t active_mask = 0;
+            unsigned naxes = 0;
+            if (!tex_has_npot_offset_candidate(tex, ctx, &active_mask, &naxes))
+               continue;
+            struct npot_candidate c = {
+               .tex = tex,
+               .anchor_if = NULL,
+               .is_clamp_0 =
+                  (tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) != 0,
+               .active_mask = active_mask,
+               .naxes = naxes,
+            };
+            util_dynarray_append(&cur, c);
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (npot_if_can_join_parent(nif, ctx)) {
+            nir_block *blocks[2] = {
+               nir_if_first_then_block(nif),
+               nir_if_first_else_block(nif),
+            };
+            for (unsigned bi = 0; bi < 2; ++bi) {
+               nir_foreach_instr(instr, blocks[bi]) {
+                  if (instr->type != nir_instr_type_tex)
+                     continue;
+                  nir_tex_instr *tex = nir_instr_as_tex(instr);
+                  uint8_t active_mask = 0;
+                  unsigned naxes = 0;
+                  if (!tex_has_npot_offset_candidate(tex, ctx, &active_mask,
+                                                     &naxes))
+                     continue;
+                  struct npot_candidate c = {
+                     .tex = tex,
+                     .anchor_if = &nif->cf_node,
+                     .is_clamp_0 =
+                        (tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) != 0,
+                     .active_mask = active_mask,
+                     .naxes = naxes,
+                  };
+                  util_dynarray_append(&cur, c);
+               }
+            }
+         } else {
+            if (cur.size) {
+               progress |= npot_lower_block_segment(b, &cur, ctx);
+               util_dynarray_clear(&cur);
+            }
+            progress |= lower_npot_cf_list(b, &nif->then_list, ctx);
+            progress |= lower_npot_cf_list(b, &nif->else_list, ctx);
+         }
+      } else if (node->type == nir_cf_node_loop) {
+         if (cur.size) {
+            progress |= npot_lower_block_segment(b, &cur, ctx);
+            util_dynarray_clear(&cur);
+         }
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= lower_npot_cf_list(b, &loop->body, ctx);
+         if (nir_loop_has_continue_construct(loop))
+            progress |= lower_npot_cf_list(b, &loop->continue_list, ctx);
+      }
+   }
+
+   if (cur.size)
+      progress |= npot_lower_block_segment(b, &cur, ctx);
+
+   util_dynarray_fini(&cur);
+   util_dynarray_fini(&nodes);
+   return progress;
+}
+
+static bool
+lower_npot_texel_offset_shader(nir_shader *nir,
+                               const struct lower_descriptors_ctx *ctx)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      const bool impl_progress = lower_npot_cf_list(&b, &impl->body, ctx);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+   return progress;
 }
 
 static bool
 lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
                const struct lower_descriptors_ctx *ctx,
-               bool allow_shadow_gather_border)
+               bool allow_shadow_gather_border, bool allow_npot_offset)
 {
+   (void)allow_npot_offset;
+
    if (allow_shadow_gather_border && ctx->gen5_shadow_gather_border &&
        ctx->descriptor_generation == 10 && tex->is_shadow &&
        tex->op == nir_texop_tg4 &&
-       lower_gen5_custom_border_shadow_gather(b, tex, ctx))
+       lower_gen5_custom_border_shadow_gather(b, tex, ctx) != NULL)
       return true;
 
    if (lower_compute_lod_query(b, tex, ctx))
@@ -3180,7 +5296,7 @@ static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex,
           const struct lower_descriptors_ctx *ctx)
 {
-   return lower_tex_impl(b, tex, ctx, true);
+   return lower_tex_impl(b, tex, ctx, true, true);
 }
 
 static bool
@@ -3964,9 +6080,10 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
     * TODO: See if we can unify this, not sure if the fast path matters on
     * Apple. This is inherited from NVK.
     */
+   const bool has_npot_offset = shader_scan_npot_offset_state(nir, &ctx);
    const nir_metadata preserved =
       ctx.coherent_images_in_memory || ctx.m5_store_window ||
-      ctx.gen5_shadow_gather_border
+      ctx.gen5_shadow_gather_border || has_npot_offset
          ? nir_metadata_none : nir_metadata_control_flow;
    const bool lower_sparse =
       ctx.sparse_buffer_residency && !defer_sparse_ssbo &&
@@ -3983,8 +6100,14 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       collect_sparse_guarded_stores(nir, ctx.sparse_guarded_stores);
    }
 
+   bool pass_npot_offset = false;
+   if (has_npot_offset)
+      pass_npot_offset = lower_npot_texel_offset_shader(nir, &ctx);
+
    bool pass_lower_descriptors = nir_shader_instructions_pass(
       nir, try_lower_descriptors_instr, preserved, &ctx);
+   if (pass_npot_offset)
+      nir_lower_vars_to_ssa(nir);
 
    bool pass_lower_ssbo = nir_shader_intrinsics_pass(
       nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
@@ -3997,8 +6120,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
    if (ctx.sparse_guarded_stores)
       _mesa_set_destroy(ctx.sparse_guarded_stores, NULL);
 
-   return pass_sparse_opt || pass_lower_descriptors || pass_lower_ssbo ||
-          pass_sparse_buffers;
+   return pass_sparse_opt || pass_npot_offset || pass_lower_descriptors ||
+          pass_lower_ssbo || pass_sparse_buffers;
 }
 
 bool
@@ -4140,6 +6263,218 @@ hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask)
 
       util_dynarray_fini(&targets);
       progress |= nir_progress(true, impl, nir_metadata_none);
+   }
+
+   return progress;
+}
+
+uint8_t
+hk_nir_npot_offset_candidate_mask(const nir_shader *nir)
+{
+   uint8_t mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->backend_flags & HK_TEXTURE_FLAG_NPOT_OFFSET)
+               mask |= HK_NPOT_OFFSET_BASIC;
+            if (tex->backend_flags & HK_TEXTURE_FLAG_NPOT_OFFSET_TXF)
+               mask |= HK_NPOT_OFFSET_BASIC | HK_NPOT_OFFSET_FRAC_LOD;
+            if (mask == HK_NPOT_OFFSET_MASK)
+               return mask;
+         }
+      }
+   }
+   return mask;
+}
+
+static uint32_t
+npot_cf_list_flags(const struct exec_list *list)
+{
+   uint32_t flags = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               flags |= nir_instr_as_tex(instr)->backend_flags &
+                        (HK_TEXTURE_FLAG_NPOT_OFFSET |
+                         HK_TEXTURE_FLAG_NPOT_OFFSET_TXF |
+                         HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG);
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         flags |= npot_cf_list_flags(&nif->then_list);
+         flags |= npot_cf_list_flags(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         flags |= npot_cf_list_flags(&loop->body);
+         if (nir_loop_has_continue_construct(loop))
+            flags |= npot_cf_list_flags(&loop->continue_list);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return flags;
+}
+
+static bool
+npot_def_uses_flag(const nir_def *def, uint32_t flag, unsigned depth)
+{
+   if (!def || depth == 0)
+      return false;
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_tex)
+      return (nir_instr_as_tex(instr)->backend_flags & flag) != 0;
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (npot_def_uses_flag(alu->src[i].src.ssa, flag, depth - 1))
+            return true;
+      }
+   } else if (instr->type == nir_instr_type_phi) {
+      const nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(src, phi) {
+         if (npot_def_uses_flag(src->src.ssa, flag, depth - 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+static void
+npot_collect_prune_ifs(struct exec_list *list, uint32_t drop_flags,
+                       uint32_t keep_flags, uint32_t require_else_flags,
+                       struct util_dynarray *out)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const uint32_t then_f = npot_cf_list_flags(&nif->then_list);
+         const uint32_t else_f = npot_cf_list_flags(&nif->else_list);
+         if ((then_f & drop_flags) && !(then_f & keep_flags) &&
+             !(else_f & drop_flags) &&
+             (!require_else_flags || (else_f & require_else_flags))) {
+            util_dynarray_append(out, nif);
+         } else {
+            npot_collect_prune_ifs(&nif->then_list, drop_flags, keep_flags,
+                                   require_else_flags, out);
+            npot_collect_prune_ifs(&nif->else_list, drop_flags, keep_flags,
+                                   require_else_flags, out);
+         }
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         npot_collect_prune_ifs(&loop->body, drop_flags, keep_flags,
+                                require_else_flags, out);
+         if (nir_loop_has_continue_construct(loop))
+            npot_collect_prune_ifs(&loop->continue_list, drop_flags, keep_flags,
+                                   require_else_flags, out);
+      }
+   }
+}
+
+bool
+hk_nir_prune_npot_offset(nir_shader *nir, uint8_t keep_mask)
+{
+   keep_mask &= HK_NPOT_OFFSET_MASK;
+   bool progress = false;
+
+   if (!(keep_mask & HK_NPOT_OFFSET_FRAC_LOD)) {
+      nir_foreach_function_impl(impl, nir) {
+         struct util_dynarray ifs = UTIL_DYNARRAY_INIT;
+         npot_collect_prune_ifs(&impl->body, HK_TEXTURE_FLAG_NPOT_OFFSET_TXF,
+                                HK_TEXTURE_FLAG_NPOT_OFFSET |
+                                   HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG,
+                                0u, &ifs);
+         if (ifs.size) {
+            util_dynarray_foreach(&ifs, nir_if *, np) {
+               nir_builder b = nir_builder_at(nir_before_cf_node(&(*np)->cf_node));
+               nir_src_rewrite(&(*np)->condition, nir_imm_false(&b));
+            }
+            progress |= nir_progress(true, impl, nir_metadata_control_flow);
+         }
+         util_dynarray_fini(&ifs);
+      }
+   }
+
+   if (!(keep_mask & HK_NPOT_OFFSET_BASIC)) {
+      nir_foreach_function_impl(impl, nir) {
+         struct util_dynarray ifs = UTIL_DYNARRAY_INIT;
+         npot_collect_prune_ifs(&impl->body,
+                                HK_TEXTURE_FLAG_NPOT_OFFSET |
+                                   HK_TEXTURE_FLAG_NPOT_OFFSET_TXF,
+                                HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG,
+                                HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG, &ifs);
+         bool impl_progress = false;
+         if (ifs.size) {
+            util_dynarray_foreach(&ifs, nir_if *, np) {
+               nir_builder b = nir_builder_at(nir_before_cf_node(&(*np)->cf_node));
+               nir_src_rewrite(&(*np)->condition, nir_imm_false(&b));
+            }
+            impl_progress = true;
+         }
+         util_dynarray_fini(&ifs);
+
+         /* Also fold branchless AGX_TEXTURE_FLAG_CLAMP_TO_0 selects back to
+          * their untouched orig sample when BASIC lowering is disabled. */
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op != nir_op_bcsel)
+                  continue;
+               nir_def *orig_def = alu->src[2].src.ssa;
+               nir_instr *orig_instr = nir_def_instr(orig_def);
+               if (orig_instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *orig_tex = nir_instr_as_tex(orig_instr);
+               if (!(orig_tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) ||
+                   (orig_tex->backend_flags & HK_TEXTURE_FLAG_NPOT_OFFSET))
+                  continue;
+               if (!npot_def_uses_flag(alu->src[1].src.ssa,
+                                       HK_TEXTURE_FLAG_NPOT_OFFSET, 8))
+                  continue;
+               nir_def_replace(&alu->def, orig_def);
+               impl_progress = true;
+            }
+         }
+
+         if (impl_progress)
+            progress |= nir_progress(true, impl, nir_metadata_control_flow);
+      }
+   }
+
+   if (progress) {
+      bool cf_prog;
+      do {
+         cf_prog = false;
+         cf_prog |= nir_opt_dead_cf(nir);
+         cf_prog |= nir_opt_dce(nir);
+      } while (cf_prog);
+   }
+
+   /* Clear transient marker bits so downstream passes see plain tex ops. */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_instr_as_tex(instr)->backend_flags &=
+                  ~(HK_TEXTURE_FLAG_NPOT_OFFSET |
+                    HK_TEXTURE_FLAG_NPOT_OFFSET_TXF |
+                    HK_TEXTURE_FLAG_NPOT_OFFSET_ORIG);
+            }
+         }
+      }
    }
 
    return progress;

@@ -1445,6 +1445,51 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       }
    }
 
+   /* Track sampled views of NPOT images whose mip range hits [2, 7] on an NPOT
+    * axis so dynamic-sampler texel-offset shaders promote lazily once a
+    * repeat/mirror sampler also exists on this physical device. */
+   if ((image->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+       image->vk.samples == 1 &&
+       (view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
+        view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D ||
+        view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ||
+        view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
+        view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
+      const unsigned naxes =
+         view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ? 3 :
+         (view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
+          view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) ? 1 : 2;
+      const uint32_t dims[3] = {
+         image->vk.extent.width,
+         image->vk.extent.height,
+         image->vk.extent.depth,
+      };
+      const uint32_t base = view->vk.base_mip_level;
+      const uint32_t last = base + view->vk.level_count - 1;
+      bool hits_npot_small_mip = false;
+      for (unsigned a = 0; a < naxes && !hits_npot_small_mip; ++a) {
+         if (dims[a] <= 1 || util_is_power_of_two_nonzero(dims[a]))
+            continue;
+         const uint32_t sz_base = u_minify(dims[a], base);
+         const uint32_t sz_last = u_minify(dims[a], last);
+         if (sz_base >= 2 && sz_last <= 7)
+            hits_npot_small_mip = true;
+      }
+      if (hits_npot_small_mip) {
+         struct hk_physical_device *pdev = hk_device_physical(dev);
+         __atomic_store_n(&pdev->has_npot_small_mip_view, 1u, __ATOMIC_SEQ_CST);
+         if (__atomic_load_n(&pdev->has_repeat_mirror_sampler,
+                             __ATOMIC_SEQ_CST)) {
+            uint32_t bits = HK_NPOT_OFFSET_BASIC;
+            if (__atomic_load_n(&pdev->has_frac_lod_repeat_sampler,
+                                __ATOMIC_SEQ_CST))
+               bits |= HK_NPOT_OFFSET_FRAC_LOD;
+            if ((p_atomic_read(&pdev->npot_offset_emulation) & bits) != bits)
+               hk_note_npot_offset_emulation(pdev, bits);
+         }
+      }
+   }
+
    {
       const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
       const enum pipe_format integer = hk_scaled_texture_format(logical);

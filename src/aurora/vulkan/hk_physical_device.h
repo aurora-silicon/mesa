@@ -234,10 +234,23 @@ struct hk_physical_device {
     * lowering and promote lazily (NONE -> 2D_ONLY -> FULL) on first use. */
    uint32_t store_window;
 
+   /* Lazy NPOT small-mip texel-offset workaround state (HK_NPOT_OFFSET_*).
+    * Shaders with dynamic-sampler constant texel offsets compile with zero
+    * workaround overhead until both an affected NPOT image view (whose mip
+    * range hits [2, 7] on a non-POT axis) and a repeat/mirror sampler exist
+    * (HK_NPOT_OFFSET_BASIC), and keep the cold txf fallback pruned unless a
+    * fractional-minLod/maxLod repeat/mirror sampler also exists
+    * (HK_NPOT_OFFSET_FRAC_LOD). */
+   uint32_t has_npot_small_mip_view;
+   uint32_t has_repeat_mirror_sampler;
+   uint32_t has_frac_lod_repeat_sampler;
+   uint32_t npot_offset_emulation;
+
    /* Which of min_lod_emulation_mask, sparse_bda_residency,
-    * lod_bias_emulation, long_texel_buffer and store_window earlier runs of
-    * this program set. Unlike vk.disk_cache, it does not depend on the driver
-    * build. NULL without a disk cache. */
+    * lod_bias_emulation, long_texel_buffer, store_window and
+    * npot_offset_emulation earlier runs of this program set. Unlike
+    * vk.disk_cache, it does not depend on the driver build. NULL without a
+    * disk cache. */
    struct disk_cache *hints_disk_cache;
 };
 
@@ -290,6 +303,10 @@ void hk_long_texel_buffer_remember(struct hk_physical_device *pdev);
 void hk_store_window_recall(struct hk_physical_device *pdev);
 void hk_store_window_remember(struct hk_physical_device *pdev);
 void hk_note_store_window(struct hk_physical_device *pdev, uint32_t bits);
+void hk_npot_offset_emulation_recall(struct hk_physical_device *pdev);
+void hk_npot_offset_emulation_remember(struct hk_physical_device *pdev);
+void hk_note_npot_offset_emulation(struct hk_physical_device *pdev,
+                                   uint32_t bits);
 
 void hk_get_device_extensions(const struct agx_device *dev,
                               const struct hk_instance *instance,

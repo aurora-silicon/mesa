@@ -2302,6 +2302,7 @@ static const char hk_lod_bias_hint[] = "lod_bias";
 /* Was "long_texel", whose bit 0 stood for a long view of any type. */
 static const char hk_long_texel_hint[] = "long_texel_types";
 static const char hk_store_window_hint[] = "store_window";
+static const char hk_npot_offset_hint[] = "npot_offset";
 
 void
 hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
@@ -2395,6 +2396,35 @@ hk_note_store_window(struct hk_physical_device *pdev, uint32_t bits)
       hk_store_window_remember(pdev);
 }
 
+void
+hk_npot_offset_emulation_recall(struct hk_physical_device *pdev)
+{
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_npot_offset_hint, HK_NPOT_OFFSET_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->npot_offset_emulation, mask, __ATOMIC_RELEASE);
+}
+
+void
+hk_npot_offset_emulation_remember(struct hk_physical_device *pdev)
+{
+   hk_hint_remember(pdev, hk_npot_offset_hint,
+                    p_atomic_read(&pdev->npot_offset_emulation) &
+                       HK_NPOT_OFFSET_MASK);
+}
+
+void
+hk_note_npot_offset_emulation(struct hk_physical_device *pdev, uint32_t bits)
+{
+   bits &= HK_NPOT_OFFSET_MASK;
+   if (!bits || (p_atomic_read(&pdev->npot_offset_emulation) & bits) == bits)
+      return;
+   const uint32_t prev =
+      __atomic_fetch_or(&pdev->npot_offset_emulation, bits, __ATOMIC_ACQ_REL);
+   if ((prev & bits) != bits)
+      hk_npot_offset_emulation_remember(pdev);
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2452,6 +2482,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    hk_lod_bias_emulation_recall(pdev);
    hk_long_texel_buffer_recall(pdev);
    hk_store_window_recall(pdev);
+   hk_npot_offset_emulation_recall(pdev);
 #endif
 }
 
