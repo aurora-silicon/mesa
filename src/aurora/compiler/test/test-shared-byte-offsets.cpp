@@ -5401,3 +5401,186 @@ TEST(SharedByteOffsets, ExactDivideUshrMaskedNegativeControls)
       ralloc_free(b.shader);
    }
 }
+
+
+TEST(SharedByteOffsets, StripAlignedBitfieldAddendsPositiveAndLicm)
+{
+   /* Positive scalar cases: ubfe / ubitfield_extract / ibitfield_extract /
+    * iand / u2u8 / ishl drop addends whose trailing zeros cover all needed
+    * low bits, and fold all-zero low bits directly to 0. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strip-aligned-pos");
+      nir_def *id = nir_load_global_invocation_id(&b, 32);
+      nir_def *a = nir_channel(&b, id, 0);
+      nir_def *iv = nir_channel(&b, id, 1);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_def *iv_sh9 = nir_ishl_imm(&b, iv, 9);
+      nir_def *iv_sh9_p512 = nir_iadd_imm(&b, iv_sh9, 0x200);
+      nir_def *ubfe_res = nir_ubfe(&b, nir_iadd(&b, a, iv_sh9_p512),
+                                   nir_imm_int(&b, 5), nir_imm_int(&b, 3));
+      nir_def *sub_sh8 = nir_isub(&b, a, nir_ishl_imm(&b, iv, 8));
+      nir_def *ibfe_res = nir_ibitfield_extract(&b, sub_sh8,
+                                                nir_imm_int(&b, 4),
+                                                nir_imm_int(&b, 4));
+      nir_def *and_res =
+         nir_iand_imm(&b, nir_iadd(&b, a, nir_imul_imm(&b, iv, 256)), 0xff);
+      nir_def *trunc_res =
+         nir_u2u32(&b, nir_u2u8(&b, nir_iadd(&b, a, nir_ishl_imm(&b, iv, 8))));
+      nir_def *shl_res =
+         nir_ishl_imm(&b, nir_iadd(&b, a, nir_ishl_imm(&b, iv, 24)), 8);
+      nir_def *zero_res =
+         nir_ubfe(&b, iv_sh9_p512, nir_imm_int(&b, 5), nir_imm_int(&b, 3));
+
+      nir_intrinsic_instr *st[6] = {
+         nir_store_global(&b, ubfe_res, ptr, .align_mul = 4),
+         nir_store_global(&b, ibfe_res, nir_iadd_imm(&b, ptr, 4), .align_mul = 4),
+         nir_store_global(&b, and_res, nir_iadd_imm(&b, ptr, 8), .align_mul = 4),
+         nir_store_global(&b, trunc_res, nir_iadd_imm(&b, ptr, 12), .align_mul = 4),
+         nir_store_global(&b, shl_res, nir_iadd_imm(&b, ptr, 16), .align_mul = 4),
+         nir_store_global(&b, zero_res, nir_iadd_imm(&b, ptr, 20), .align_mul = 4),
+      };
+
+      EXPECT_TRUE(agx_nir_strip_aligned_bitfield_addends(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "strip-aligned-pos");
+
+      nir_scalar expect_a = nir_get_scalar(id, 0);
+      EXPECT_TRUE(nir_scalar_equal(
+         nir_scalar_resolved(nir_def_as_alu(st[0]->src[0].ssa)->src[0].src.ssa,
+                             nir_def_as_alu(st[0]->src[0].ssa)->src[0].swizzle[0]),
+         expect_a));
+      EXPECT_TRUE(nir_scalar_equal(
+         nir_scalar_resolved(nir_def_as_alu(st[1]->src[0].ssa)->src[0].src.ssa,
+                             nir_def_as_alu(st[1]->src[0].ssa)->src[0].swizzle[0]),
+         expect_a));
+      EXPECT_TRUE(nir_scalar_equal(
+         nir_scalar_resolved(nir_def_as_alu(st[2]->src[0].ssa)->src[0].src.ssa,
+                             nir_def_as_alu(st[2]->src[0].ssa)->src[0].swizzle[0]),
+         expect_a));
+      nir_alu_instr *u2u8 =
+         nir_def_as_alu(nir_def_as_alu(st[3]->src[0].ssa)->src[0].src.ssa);
+      EXPECT_TRUE(nir_scalar_equal(
+         nir_scalar_resolved(u2u8->src[0].src.ssa, u2u8->src[0].swizzle[0]),
+         expect_a));
+      EXPECT_TRUE(nir_scalar_equal(
+         nir_scalar_resolved(nir_def_as_alu(st[4]->src[0].ssa)->src[0].src.ssa,
+                             nir_def_as_alu(st[4]->src[0].ssa)->src[0].swizzle[0]),
+         expect_a));
+      EXPECT_TRUE(nir_src_is_const(st[5]->src[0]));
+      EXPECT_EQ(nir_src_as_uint(st[5]->src[0]), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Unrolled K-quant loop pattern: two unrolls compute
+    * ubfe(inv + ((iv << 9) + 0x200 * u), 5, 3). Stripping + CSE + LICM must
+    * collapse both into a single ubfe(inv, 5, 3) hoisted before the loop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strip-aligned-licm");
+      nir_def *id = nir_load_global_invocation_id(&b, 32);
+      nir_def *inv = nir_channel(&b, id, 0);
+      nir_def *trip = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_cursor_current_block(b.cursor);
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+      nir_def *iv = &iv_phi->def;
+      nir_def *sh9 = nir_ishl_imm(&b, iv, 9);
+      nir_def *u0 = nir_ubfe(&b, nir_iadd(&b, inv, sh9),
+                             nir_imm_int(&b, 5), nir_imm_int(&b, 3));
+      nir_def *u1 = nir_ubfe(&b, nir_iadd(&b, inv, nir_iadd_imm(&b, sh9, 0x200)),
+                             nir_imm_int(&b, 5), nir_imm_int(&b, 3));
+      nir_def *next_acc = nir_iadd(&b, &acc_phi->def, nir_iadd(&b, u0, u1));
+      nir_def *next_iv = nir_iadd_imm(&b, iv, 4);
+      nir_push_if(&b, nir_uge(&b, next_iv, trip));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_pop_loop(&b, loop);
+
+      nir_phi_instr_add_src(iv_phi, pre, zero);
+      nir_phi_instr_add_src(iv_phi, latch, next_iv);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_phi_instr_add_src(acc_phi, latch, next_acc);
+      b.cursor = nir_before_block(hdr);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+      nir_builder_instr_insert(&b, &acc_phi->instr);
+
+      b.cursor = nir_after_cf_node(&loop->cf_node);
+      nir_store_global(&b, next_acc, ptr, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_licm_for_encoding(b.shader,
+                                                AGX_ISA_ENCODING_AGX3C, 128,
+                                                false));
+      nir_validate_shader(b.shader, "strip-aligned-licm");
+
+      unsigned ubfe_in_loop = 0, ubfe_in_pre = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_ubfe) {
+               if (blk == hdr || blk == latch)
+                  ubfe_in_loop++;
+               else if (blk == pre)
+                  ubfe_in_pre++;
+            }
+         }
+      }
+      EXPECT_EQ(ubfe_in_loop, 0u);
+      EXPECT_EQ(ubfe_in_pre, 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(SharedByteOffsets, StripAlignedBitfieldAddendsNegativeControls)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "strip-aligned-neg");
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *a = nir_channel(&b, id, 0);
+   nir_def *iv = nir_channel(&b, id, 1);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   /* 1. Insufficient alignment: trailing_zeros(iv << 7) == 7 < 5 + 3 == 8. */
+   nir_def *sum_sh7 = nir_iadd(&b, a, nir_ishl_imm(&b, iv, 7));
+   nir_def *bad_align =
+      nir_ubfe(&b, sum_sh7, nir_imm_int(&b, 5), nir_imm_int(&b, 3));
+
+   /* 2. Extraction reaches bit 31 (off + bits == 32): high bits matter. */
+   nir_def *sum_sh9 = nir_iadd(&b, a, nir_ishl_imm(&b, iv, 9));
+   nir_def *bad_top =
+      nir_ubfe(&b, sum_sh9, nir_imm_int(&b, 24), nir_imm_int(&b, 8));
+
+   /* 3. isub(aligned, a) != a in low bits (computes -a mod 2^k, not +a). */
+   nir_def *sub_lhs = nir_isub(&b, nir_ishl_imm(&b, iv, 9), a);
+   nir_def *bad_sub =
+      nir_ubfe(&b, sub_lhs, nir_imm_int(&b, 5), nir_imm_int(&b, 3));
+
+   /* 4. Out-of-range / zero-width ubitfield_extract must be left untouched. */
+   nir_def *bad_oob = nir_ubitfield_extract(&b, sum_sh9, nir_imm_int(&b, -1),
+                                            nir_imm_int(&b, 4));
+   nir_def *bad_zero = nir_ubitfield_extract(&b, sum_sh9, nir_imm_int(&b, 5),
+                                             nir_imm_int(&b, 0));
+
+   nir_store_global(&b, bad_align, ptr, .align_mul = 4);
+   nir_store_global(&b, bad_top, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+   nir_store_global(&b, bad_sub, nir_iadd_imm(&b, ptr, 8), .align_mul = 4);
+   nir_store_global(&b, bad_oob, nir_iadd_imm(&b, ptr, 12), .align_mul = 4);
+   nir_store_global(&b, bad_zero, nir_iadd_imm(&b, ptr, 16), .align_mul = 4);
+
+   EXPECT_FALSE(agx_nir_strip_aligned_bitfield_addends(b.shader));
+   nir_validate_shader(b.shader, "strip-aligned-neg");
+   ralloc_free(b.shader);
+}

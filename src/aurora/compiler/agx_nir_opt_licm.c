@@ -4179,6 +4179,11 @@ agx_nir_opt_licm_for_encoding(nir_shader *shader, enum agx_isa_encoding encoding
 {
    bool any_hoist = false;
    bool progress = false;
+   if (agx_nir_strip_aligned_bitfield_addends(shader)) {
+      progress = true;
+      nir_opt_cse(shader);
+      nir_opt_dce(shader);
+   }
    if (simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
                             LICM_SPEC_ALL, &any_hoist)) {
       if (any_hoist)

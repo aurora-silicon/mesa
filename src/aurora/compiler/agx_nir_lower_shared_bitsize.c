@@ -2884,11 +2884,220 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    return false;
 }
 
+/* Strip addends (or bitwise operands) whose trailing zeros cover all low
+ * `need_bits` bits (1 <= need_bits < 32). Modulo 2^k (k <= 32) commutes with
+ * modulo 2^32, so stripping any multiple of 2^k from iadd/isub/ior/ixor/
+ * imadshl_agx preserves bits [0, need_bits) unconditionally for every 32-bit
+ * input without any overflow or range assumption. */
+static nir_scalar
+strip_aligned_addends_u32(nir_scalar s, unsigned need_bits, unsigned depth)
+{
+   if (depth == 0 || need_bits == 0 || need_bits >= 32u ||
+       s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+      return s;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_mov:
+      return strip_aligned_addends_u32(nir_scalar_chase_alu_src(s, 0),
+                                       need_bits, depth - 1);
+   case nir_op_iadd:
+   case nir_op_ior:
+   case nir_op_ixor: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (trailing_zeros_u32(b, 6) >= need_bits)
+         return strip_aligned_addends_u32(a, need_bits, depth - 1);
+      if (trailing_zeros_u32(a, 6) >= need_bits)
+         return strip_aligned_addends_u32(b, need_bits, depth - 1);
+      return s;
+   }
+   case nir_op_isub: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (trailing_zeros_u32(b, 6) >= need_bits)
+         return strip_aligned_addends_u32(a, need_bits, depth - 1);
+      return s;
+   }
+   case nir_op_imadshl_agx: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 3);
+      if (!nir_scalar_is_const(sh))
+         return s;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & 31u);
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar c = nir_scalar_chase_alu_src(s, 2);
+      if (k >= need_bits || trailing_zeros_u32(c, 6) + k >= need_bits) {
+         if (nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 1)
+            return strip_aligned_addends_u32(b, need_bits, depth - 1);
+         if (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 1)
+            return strip_aligned_addends_u32(a, need_bits, depth - 1);
+      }
+      if (k == 0 &&
+          trailing_zeros_u32(a, 6) + trailing_zeros_u32(b, 6) >= need_bits)
+         return strip_aligned_addends_u32(c, need_bits, depth - 1);
+      return s;
+   }
+   default:
+      return s;
+   }
+}
+
+static bool
+strip_aligned_bitfield_addends_instr(nir_builder *b, nir_alu_instr *alu,
+                                     UNUSED void *data)
+{
+   if (alu->def.num_components != 1)
+      return false;
+
+   unsigned src_idx = 0;
+   unsigned need_bits = 0;
+
+   switch (alu->op) {
+   case nir_op_ubfe: {
+      if (alu->def.bit_size != 32)
+         return false;
+      nir_scalar off_s =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      nir_scalar bits_s =
+         nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+      if (!nir_scalar_is_const(off_s) || !nir_scalar_is_const(bits_s))
+         return false;
+      unsigned off = (unsigned)(nir_scalar_as_uint(off_s) & 31u);
+      unsigned bits = (unsigned)(nir_scalar_as_uint(bits_s) & 31u);
+      if (bits == 0 || off + bits >= 32u)
+         return false;
+      need_bits = off + bits;
+      break;
+   }
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract: {
+      if (alu->def.bit_size != 32)
+         return false;
+      nir_scalar off_s =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      nir_scalar bits_s =
+         nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+      if (!nir_scalar_is_const(off_s) || !nir_scalar_is_const(bits_s))
+         return false;
+      int64_t off = nir_scalar_as_int(off_s);
+      int64_t bits = nir_scalar_as_int(bits_s);
+      if (off < 0 || bits <= 0 || off + bits >= 32)
+         return false;
+      need_bits = (unsigned)(off + bits);
+      break;
+   }
+   case nir_op_iand: {
+      if (alu->def.bit_size != 32)
+         return false;
+      nir_scalar s0 =
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      nir_scalar s1 =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      nir_scalar cm;
+      if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
+         src_idx = 0;
+         cm = s1;
+      } else if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1)) {
+         src_idx = 1;
+         cm = s0;
+      } else {
+         return false;
+      }
+      uint32_t mask = (uint32_t)nir_scalar_as_uint(cm);
+      if (mask == 0 || mask == UINT32_MAX)
+         return false;
+      unsigned top = util_last_bit(mask);
+      if (top >= 32u)
+         return false;
+      need_bits = top;
+      break;
+   }
+   case nir_op_u2u8:
+   case nir_op_i2i8:
+      if (alu->src[0].src.ssa->bit_size != 32)
+         return false;
+      need_bits = 8u;
+      break;
+   case nir_op_u2u16:
+   case nir_op_i2i16:
+      if (alu->src[0].src.ssa->bit_size != 32)
+         return false;
+      need_bits = 16u;
+      break;
+   case nir_op_extract_u8:
+   case nir_op_extract_i8: {
+      if (alu->src[0].src.ssa->bit_size != 32)
+         return false;
+      nir_scalar idx_s =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (!nir_scalar_is_const(idx_s))
+         return false;
+      uint64_t idx = nir_scalar_as_uint(idx_s);
+      if (idx >= 3u)
+         return false;
+      need_bits = (unsigned)(idx + 1u) * 8u;
+      break;
+   }
+   case nir_op_extract_u16:
+   case nir_op_extract_i16: {
+      if (alu->src[0].src.ssa->bit_size != 32)
+         return false;
+      nir_scalar idx_s =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (!nir_scalar_is_const(idx_s) || nir_scalar_as_uint(idx_s) != 0)
+         return false;
+      need_bits = 16u;
+      break;
+   }
+   case nir_op_ishl: {
+      if (alu->def.bit_size != 32)
+         return false;
+      nir_scalar sh_s =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (!nir_scalar_is_const(sh_s))
+         return false;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh_s) & 31u);
+      if (k == 0 || k >= 32u)
+         return false;
+      need_bits = 32u - k;
+      break;
+   }
+   default:
+      return false;
+   }
+
+   nir_scalar orig =
+      nir_scalar_resolved(alu->src[src_idx].src.ssa, alu->src[src_idx].swizzle[0]);
+   if (orig.def->bit_size != 32)
+      return false;
+
+   if (trailing_zeros_u32(orig, 6) >= need_bits) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_replace(&alu->def, nir_imm_intN_t(b, 0, alu->def.bit_size));
+      return true;
+   }
+
+   nir_scalar stripped = strip_aligned_addends_u32(orig, need_bits, 8);
+   if (stripped.def == orig.def && stripped.comp == orig.comp)
+      return false;
+
+   nir_src_rewrite(&alu->src[src_idx].src, stripped.def);
+   alu->src[src_idx].swizzle[0] = stripped.comp;
+   return true;
+}
+
+bool
+agx_nir_strip_aligned_bitfield_addends(nir_shader *shader)
+{
+   return nir_shader_alu_pass(shader, strip_aligned_bitfield_addends_instr,
+                              nir_metadata_control_flow, NULL);
+}
+
 bool
 agx_nir_opt_bitfield_slices(nir_shader *shader)
 {
    struct bitfield_slice_state state = {0};
-   bool progress = false;
+   bool progress = agx_nir_strip_aligned_bitfield_addends(shader);
    for (unsigned pass = 0; pass < 2; pass++) {
       bool p = nir_shader_alu_pass(shader, opt_bitfield_slice_instr,
                                    nir_metadata_control_flow, &state);

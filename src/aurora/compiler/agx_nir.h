@@ -232,6 +232,7 @@ bool agx_nir_opt_shared_index_reassoc(struct nir_shader *s);
  * elements per unit). */
 #define AGX_I32_SHARED_INDEX_UNIT_B 16
 bool agx_nir_opt_shared_offsets(struct nir_shader *s);
+bool agx_nir_strip_aligned_bitfield_addends(struct nir_shader *s);
 bool agx_nir_opt_bitfield_slices(struct nir_shader *s);
 bool agx_nir_opt_redundant_shift_masks(struct nir_shader *shader);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
