@@ -930,9 +930,14 @@ main(void)
       CHECK(hk_device_shader_ops.deserialize(&ctx.dev->vk, &r1, ver,
                                              &ctx.dev->vk.alloc, &vk_c1) ==
             VK_SUCCESS);
+      const struct hk_nir_blob_stats first = hk_nir_blob_get_stats();
       CHECK(hk_device_shader_ops.deserialize(&ctx.dev->vk, &r2, ver,
                                              &ctx.dev->vk.alloc, &vk_c2) ==
             VK_SUCCESS);
+      const struct hk_nir_blob_stats second = hk_nir_blob_get_stats();
+      CHECK(second.live_blobs == first.live_blobs);
+      CHECK(second.allocated_bytes == first.allocated_bytes);
+      CHECK(second.referenced_bytes > first.referenced_bytes);
       CHECK(p_atomic_read(&fs_compiles) == 0);
 
       struct hk_api_shader *c1 = container_of(vk_c1, struct hk_api_shader, vk);
@@ -976,6 +981,11 @@ main(void)
       CHECK(p_atomic_read(&fs_compiles) == 0);
       struct hk_api_shader *c3 = container_of(vk_c3, struct hk_api_shader, vk);
       CHECK(c3->variants[0].first_fan_variant != NULL);
+      const struct hk_shader *fan = c1->variants[0].first_fan_variant;
+      CHECK(c2->variants[0].first_fan_variant->g17p_mono_nir ==
+            fan->g17p_mono_nir);
+      CHECK(c3->variants[0].first_fan_variant->g17p_mono_nir ==
+            fan->g17p_mono_nir);
 
       /* Corrupt the ZNIR payload inside the first_fan_source trailer (first
        * ZNIR magic in the serialized blob) and verify deserialize rejects it. */

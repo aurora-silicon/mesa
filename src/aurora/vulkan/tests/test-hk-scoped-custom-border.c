@@ -489,6 +489,7 @@ fixture_init(struct scoped_fixture *f, enum agx_chip chip)
    agx_scratch_init(&f->dev.dev, &f->dev.scratch.fs);
    agx_scratch_init(&f->dev.dev, &f->dev.scratch.cs);
    simple_mtx_init(&f->dev.lazy_twin_patch_lock, mtx_plain);
+   u_rwlock_init(&f->dev.shader_binary_cache.lock);
    u_rwlock_init(&f->dev.host_alias.patch_lock);
    u_rwlock_init(&f->dev.descriptor_buffers.lock);
    list_inithead(&f->dev.descriptor_buffers.list);
@@ -608,6 +609,7 @@ fixture_finish(struct scoped_fixture *f)
    }
    util_dynarray_fini(&f->cs.compute_resources);
    util_dynarray_fini(&f->cs.pending_indirect);
+   hk_shader_binary_cache_finish(&f->dev);
    hk_fs2cs_cache_finish(&f->dev);
    hk_cmd_pending_finish(&f->dev);
    hk_destroy_internal_shaders(&f->dev, &f->dev.prolog_epilog, true);
@@ -1415,7 +1417,33 @@ test_chip_scoped_custom_border(enum agx_chip chip)
       CHECK(cs_deser->border_source != NULL);
       CHECK(cs_deser->border_set_mask == BITFIELD_BIT(1));
       CHECK(cs_instrs(cs_deser) == lean_cs_instrs);
+
+      /* The full disk record must round-trip byte for byte, even when the
+       * imported shader and the original share their nested source bytes.
+       */
+      struct blob roundtrip;
+      blob_init(&roundtrip);
+      CHECK(vk_deser->ops->serialize(&f->dev.vk, vk_deser, &roundtrip));
+      CHECK(!roundtrip.out_of_memory && roundtrip.size == b.size);
+      CHECK(!memcmp(roundtrip.data, b.data, b.size));
+      blob_finish(&roundtrip);
       hk_api_shader_destroy(&f->dev.vk, &cs_deser->vk, &f->dev.vk.alloc);
+
+      /* Lose the final physical-access flags after the source records.
+       * The partial shader must drop all refs, including on a cache probe.
+       */
+      const struct hk_nir_blob_stats before = hk_nir_blob_get_stats();
+      blob_reader_init(&r, b.data, b.size - 1);
+      vk_deser = NULL;
+      CHECK(hk_device_shader_ops.deserialize(&f->dev.vk, &r,
+                                             hk_shader_binary_version(chip),
+                                             &f->dev.vk.alloc, &vk_deser) ==
+            VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      CHECK(!vk_deser);
+      const struct hk_nir_blob_stats after = hk_nir_blob_get_stats();
+      CHECK(after.live_blobs == before.live_blobs);
+      CHECK(after.allocated_bytes == before.allocated_bytes);
+      CHECK(after.referenced_bytes == before.referenced_bytes);
 
       /* Locate serialized border_set_mask field and verify invalid headers fail
        * deserialization cleanly. */

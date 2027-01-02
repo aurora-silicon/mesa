@@ -663,7 +663,7 @@ check_g18g_frag_mono_round_trip(void)
    CHECK(shader->variants[0].g17p_mono_preoptimized);
 
    struct hk_api_shader *copy = round_trip(&f, shader);
-   CHECK(copy->variants[0].g17p_mono_nir != NULL);
+   CHECK(copy->variants[0].g17p_mono_nir == shader->variants[0].g17p_mono_nir);
    CHECK(copy->variants[0].g17p_mono_preoptimized);
    CHECK(copy->variants[0].g17p_mono_nir_size ==
          shader->variants[0].g17p_mono_nir_size);
@@ -674,7 +674,7 @@ check_g18g_frag_mono_round_trip(void)
 }
 
 /* The worker consumes its snapshot before publishing the optimized twin.
- * Both shaders must still own usable, independent FS2CS snapshots.
+ * Both shaders retain the same bytes with independent eviction identities.
  */
 static void
 check_tier1_fs2cs_snapshots(void)
@@ -719,7 +719,9 @@ check_tier1_fs2cs_snapshots(void)
       __atomic_load_n(&base->tier1_twin, __ATOMIC_ACQUIRE);
    CHECK(twin);
    struct hk_shader *shaders[] = {&base->variants[0], &twin->variants[0]};
-   CHECK(shaders[0]->fs2cs_nir != shaders[1]->fs2cs_nir);
+   CHECK(shaders[0]->fs2cs_nir == shaders[1]->fs2cs_nir);
+   CHECK(shaders[0]->fs2cs_nir_size == shaders[1]->fs2cs_nir_size);
+   CHECK(shaders[0]->fs2cs_id != shaders[1]->fs2cs_id);
    for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
       const struct hk_shader *shader = shaders[i];
       CHECK(shader->fs2cs_nir && shader->fs2cs_nir_size);

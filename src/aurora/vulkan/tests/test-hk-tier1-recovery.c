@@ -76,6 +76,7 @@ static unsigned app_compiles, other_compiles;
 /* Those of app_compiles that built Tier 1 of an application's shader. */
 static unsigned app_full_compiles;
 static bool refuse_tier1;
+static bool refuse_fast_vs;
 /* While set, no background compile of a compute shader gets any further. */
 static bool hold_compute;
 /* Cooperative-preemption test hooks: first N background compute compiles
@@ -111,6 +112,12 @@ begin_compile(const nir_shader *nir, const struct agx_shader_key *key,
               struct agx_shader_part *out)
 {
    p_atomic_inc(app_thread ? &app_compiles : &other_compiles);
+   if (app_thread && refuse_fast_vs && key->fast_compile &&
+       nir->info.stage == MESA_SHADER_VERTEX) {
+      refuse_fast_vs = false;
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
    if (app_thread && !key->fast_compile && !nir->info.internal)
       p_atomic_inc(&app_full_compiles);
    while (!app_thread && nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -395,6 +402,13 @@ end_run(void)
    ((PFN_vkDestroyInstance)gipa(run.instance, "vkDestroyInstance"))(run.instance,
                                                                     NULL);
    memset(&run, 0, sizeof(run));
+
+   /* Each run owns the only device. Device teardown has joined the workers,
+    * drained pending jobs and released the binary cache, even on cancellation.
+    */
+   const struct hk_nir_blob_stats stats = hk_nir_blob_get_stats();
+   CHECK(!stats.live_blobs && !stats.allocated_bytes && !stats.referenced_bytes);
+   CHECK(!stats.compressed_bytes && !stats.compressed_referenced_bytes);
 }
 
 static void
@@ -2679,6 +2693,106 @@ bg_compile_cancelled_high_wakes_low(void)
    end_run();
 }
 
+/* Keep a VS large enough for Tier 0 and read an attribute so the FS2CS
+ * snapshot precedes prolog lowering while the worker snapshot follows it.
+ */
+static struct hk_api_shader *
+compile_large_vs(float salt)
+{
+   const nir_shader_compiler_options *opts = hk_get_nir_options(
+      run.dev->vk.physical, MESA_SHADER_VERTEX, &vk_robustness_disabled);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, opts, "tier1 input ownership");
+   b.shader->info.internal = false;
+   nir_def *v = nir_load_input(
+      &b, 4, 32, nir_imm_int(&b, 0), .base = 0,
+      .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1},
+      .dest_type = nir_type_float32);
+   for (unsigned i = 0; i < 280; ++i)
+      v = nir_ffma(&b, v, v, nir_imm_float(&b, salt + 0.0001f * i));
+   nir_store_output(&b, v, nir_imm_int(&b, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_VERTEX,
+      .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *vs = NULL;
+   CHECK(hk_compile_shader(run.dev, &info, NULL, &run.dev->vk.enabled_features,
+                           &run.dev->vk.alloc, &vs) == VK_SUCCESS);
+   CHECK(vs && vs->variants[0].fs2cs_nir);
+   CHECK(vs->variants[0].fs2cs_id > UINT32_MAX);
+   return vs;
+}
+
+static void
+vs_snapshot_ownership(void)
+{
+   step = "VS snapshot reservation, retry, load and publication";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+   if (!agx_chip_agx3_path(run.dev->dev.chip)) {
+      end_run();
+      return;
+   }
+
+   /* A nonzero limit passes the preliminary check but rejects the packed job. */
+   struct hk_device *dev = run.dev;
+   p_atomic_set(&dev->fs2cs.next_shader_id, UINT64_C(1) << 32);
+   const uint64_t budget = dev->reopt.max_bytes;
+   dev->reopt.max_bytes = 1;
+   struct hk_api_shader *refused = compile_large_vs(0.1f);
+   CHECK(!refused->is_tier0 && !refused->tier1_source);
+   CHECK(!dev->reopt.pending_bytes && !dev->reopt.pending_jobs);
+   hk_api_shader_destroy(&dev->vk, &refused->vk, &dev->vk.alloc);
+   dev->reopt.max_bytes = budget;
+
+   /* The synchronous retry keeps its original FS2CS pin and 64-bit ID.
+    * Repeating the same shader exercises the direct Tier 1 cache load.
+    */
+   refuse_fast_vs = true;
+   struct hk_api_shader *retry = compile_large_vs(0.2f);
+   CHECK(!refuse_fast_vs && !retry->is_tier0 && !retry->tier1_source);
+   CHECK(!dev->reopt.pending_bytes && !dev->reopt.pending_jobs);
+   disk_cache_wait_for_idle(dev->vk.physical->disk_cache);
+   p_atomic_set(&app_compiles, 0);
+   struct hk_api_shader *cached = compile_large_vs(0.2f);
+   CHECK(!p_atomic_read(&app_compiles) && !cached->is_tier0);
+   CHECK(cached->variants[0].fs2cs_nir == retry->variants[0].fs2cs_nir);
+   CHECK(cached->variants[0].fs2cs_id != retry->variants[0].fs2cs_id);
+   CHECK(cached->variants[0].preamble_nir == retry->variants[0].preamble_nir);
+   hk_api_shader_destroy(&dev->vk, &retry->vk, &dev->vk.alloc);
+   const struct hk_shader *hw = &cached->variants[0];
+   nir_shader *copy = hk_deserialize_nested_nir(
+      NULL, hw->fs2cs_nir, hw->fs2cs_nir_size, MESA_SHADER_VERTEX);
+   CHECK(copy);
+   bool has_input = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(copy)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input)
+            has_input = true;
+      }
+   }
+   CHECK(has_input);
+   ralloc_free(copy);
+   hk_api_shader_destroy(&dev->vk, &cached->vk, &dev->vk.alloc);
+
+   struct hk_api_shader *base = compile_large_vs(0.3f);
+   finish_background();
+   struct hk_api_shader *twin = p_atomic_read(&base->tier1_twin);
+   CHECK(base->is_tier0 && twin && !base->tier1_source);
+   CHECK(twin->variants[0].fs2cs_nir == base->variants[0].fs2cs_nir);
+   CHECK(twin->variants[0].fs2cs_id != base->variants[0].fs2cs_id);
+   CHECK(twin->variants[0].fs2cs_id > UINT32_MAX);
+   hk_api_shader_destroy(&dev->vk, &base->vk, &dev->vk.alloc);
+   end_run();
+}
+
 /* Large dynamic-sample-count GPL fragment shaders (state == NULL with discard)
  * must take Tier-0 fast compile for their 1x variant, publish a Tier-1 twin
  * with an independent cloned sample_source for lazy MSAA builds, and round-trip
@@ -3183,6 +3297,7 @@ main(void)
    started_hot_not_aborted_when_epoch_advances();
    bg_compile_active_render_cap_and_idle_resume();
    bg_compile_cancelled_high_wakes_low();
+   vs_snapshot_ownership();
    sample_variants_gpl_tier0_reopt();
    agx3c_compute_texture_loop_tier0_reopt();
    gpl_link_prelinks_promoted_shaders();

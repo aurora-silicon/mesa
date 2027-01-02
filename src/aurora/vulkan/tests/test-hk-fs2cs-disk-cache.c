@@ -226,8 +226,11 @@ check_lifecycle(struct hk_device *dev)
    hk_fs2cs_cache_init(dev);
    nir_shader *v = make_fullscreen_vs(), *f = make_test_fs(TEST_FS_UINT_SOLID);
    struct hk_shader vs = {0}, fs = {0};
-   CHECK(hk_serialize_nested_nir(v, &vs.fs2cs_nir, &vs.fs2cs_nir_size));
-   CHECK(hk_serialize_nested_nir(f, &fs.fs2cs_nir, &fs.fs2cs_nir_size));
+   void *vbytes, *fbytes;
+   CHECK(hk_serialize_nested_nir(v, &vbytes, &vs.fs2cs_nir_size));
+   CHECK(hk_serialize_nested_nir(f, &fbytes, &fs.fs2cs_nir_size));
+   vs.fs2cs_nir = vbytes;
+   fs.fs2cs_nir = fbytes;
    ralloc_free(v);
    ralloc_free(f);
 
@@ -243,8 +246,8 @@ check_lifecycle(struct hk_device *dev)
    CHECK(hk_fs2cs_get_or_compile(dev, &vs, &fs, &key, &txd) && !txd);
    CHECK(reads + 1 == lookups && before == compiles);
    hk_fs2cs_cache_finish(dev);
-   free(vs.fs2cs_nir);
-   free(fs.fs2cs_nir);
+   free(vbytes);
+   free(fbytes);
 }
 
 static nir_shader *

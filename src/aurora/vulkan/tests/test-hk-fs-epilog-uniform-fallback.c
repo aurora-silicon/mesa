@@ -740,7 +740,7 @@ test_native_spills_saturated_uniforms(enum agx_chip chip, unsigned samples)
       CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
       /* 1b. Split-epilog fallback when g17p_mono_nir == NULL (e.g. GPL). */
-      void *saved_mono_nir = fs->g17p_mono_nir;
+      const void *saved_mono_nir = fs->g17p_mono_nir;
       fs->g17p_mono_nir = NULL;
       clear_linked_cache(fs);
       struct hk_linked_shader *split = hk_get_fast_linked(&f->dev, fs, &key);
@@ -981,7 +981,7 @@ test_sampler_saturated_blend_constants(enum agx_chip chip, unsigned rt_count,
       CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
       /* 3b. Split fallback when g17p_mono_nir == NULL. */
-      void *saved_mono_nir = fs->g17p_mono_nir;
+      const void *saved_mono_nir = fs->g17p_mono_nir;
       fs->g17p_mono_nir = NULL;
       clear_linked_cache(fs);
       struct hk_linked_shader *split = hk_get_fast_linked(&f->dev, fs, &key);

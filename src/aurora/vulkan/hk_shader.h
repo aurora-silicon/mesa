@@ -749,7 +749,7 @@ struct hk_shader {
     * right before preamble formation when g17p_mono_preoptimized is set)
     * and that compile's key, so fast-link can build one program with the
     * draw's colour epilog inlined. NULL when the shape is not eligible. */
-   void *g17p_mono_nir;
+   const void *g17p_mono_nir;
    size_t g17p_mono_nir_size;
    struct nir_shader *g17p_mono_postopt_nir;
    struct agx_shader_key g17p_mono_key;
@@ -763,7 +763,7 @@ struct hk_shader {
    /* Fragment NIR with eligible color subpass input attachments lowered to
     * fb_fetch_output load_output intrinsics, so fast-link can inline the
     * colour epilog and read on-chip tile memory directly. NULL if ineligible. */
-   void *local_read_nir;
+   const void *local_read_nir;
    size_t local_read_nir_size;
    struct agx_shader_key local_read_key;
    struct hk_local_read_info local_read;
@@ -771,13 +771,13 @@ struct hk_shader {
 
    /* Extracted 1-thread compute NIR for a hoistable AGX3 vertex preamble, and
     * the lazily compiled compute shader built from it under linked.lock. */
-   void *preamble_nir;
+   const void *preamble_nir;
    size_t preamble_nir_size;
    struct hk_shader *preamble_cs;
    bool preamble_cs_attempted;
 
    /* Lowered VS/FS NIR retained for lazy M5 1-draw render-to-compute fusion. */
-   void *fs2cs_nir;
+   const void *fs2cs_nir;
    size_t fs2cs_nir_size;
    uint64_t fs2cs_id;
    /* Lock-free cache of block-store pass signatures whose compiled CS failed
@@ -1419,6 +1419,30 @@ hk_api_shader_get_lazy_twin_ref(struct hk_api_shader *obj)
    }
    return created;
 }
+
+/* All retained nested NIR fields own one reference to immutable bytes.
+ * Intern accepts borrowed bytes. Ref requires a live owner, unref drops it.
+ * Neither ref nor unref accepts a standalone malloc buffer.
+ */
+const void *hk_nir_blob_intern(const void *data, size_t size);
+const void *hk_nir_blob_ref(const void *data);
+void hk_nir_blob_unref(const void *data);
+
+/* Process-wide packed payload bytes, including raw fallback. Counters are
+ * individually atomic. Compare them at quiescence for an exact snapshot.
+ */
+struct hk_nir_blob_stats {
+   uint64_t live_blobs;
+   uint64_t allocated_bytes;
+   uint64_t referenced_bytes;
+   uint64_t peak_bytes;
+   /* Subset carrying the compressed nested NIR wire header. */
+   uint64_t compressed_bytes;
+   uint64_t compressed_referenced_bytes;
+   uint64_t peak_compressed_bytes;
+};
+
+struct hk_nir_blob_stats hk_nir_blob_get_stats(void);
 
 /* Serialize NIR that a shader keeps in a blob of its own, compressing when
  * smaller. Caller owns *out_data (free()). */
