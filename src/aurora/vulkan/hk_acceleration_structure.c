@@ -38,6 +38,7 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
@@ -49,6 +50,7 @@
 
 #include "bvh/hk_build_interface.h"
 
+#include "util/os_time.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_math.h"
 
@@ -1127,6 +1129,33 @@ hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
    return ok;
 }
 
+void
+hk_as_stats_max(uint64_t *dst, uint64_t val)
+{
+   uint64_t cur = p_atomic_read_relaxed(dst);
+   while (val > cur) {
+      const uint64_t old = p_atomic_cmpxchg(dst, cur, val);
+      if (old == cur)
+         break;
+      cur = old;
+   }
+}
+
+static inline void
+hk_as_stats_on_create(struct hk_device *dev, VkDeviceSize size)
+{
+   p_atomic_inc(&dev->as_stats.live_count);
+   const uint64_t live = p_atomic_add_return(&dev->as_stats.live_bytes, size);
+   hk_as_stats_max(&dev->as_stats.peak_live_bytes, live);
+}
+
+static inline void
+hk_as_stats_on_destroy(struct hk_device *dev, VkDeviceSize size)
+{
+   p_atomic_dec(&dev->as_stats.live_count);
+   p_atomic_add(&dev->as_stats.live_bytes, -(int64_t)size);
+}
+
 static VkResult hk_gen1_register_as(VkDevice device,
                                     const VkAllocationCallbacks *alloc,
                                     VkAccelerationStructureKHR *out,
@@ -1138,8 +1167,12 @@ hk_CreateAccelerationStructureKHR(VkDevice device,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
 {
    VK_FROM_HANDLE(hk_device, m5_dispatch_dev, device);
-   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_CreateAccelerationStructureKHR(device, info, alloc, out);
+   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
+      VkResult res = hk_m5_backend_CreateAccelerationStructureKHR(device, info, alloc, out);
+      if (res == VK_SUCCESS)
+         hk_as_stats_on_create(m5_dispatch_dev, info->size);
+      return res;
+   }
 
    VK_FROM_HANDLE(hk_device, dev, device);
    VkAccelerationStructureCreateInfoKHR native_info;
@@ -1152,7 +1185,10 @@ hk_CreateAccelerationStructureKHR(VkDevice device,
    VkResult result = vk_common_CreateAccelerationStructureKHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_gen1_register_as(device, alloc, out, replay_address);
+   result = hk_gen1_register_as(device, alloc, out, replay_address);
+   if (result == VK_SUCCESS)
+      hk_as_stats_on_create(dev, info->size);
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1161,9 +1197,14 @@ hk_CreateAccelerationStructure2KHR(
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_CreateAccelerationStructure2KHR(device, info, alloc,
-                                                           out);
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
+      VkResult res = hk_m5_backend_CreateAccelerationStructure2KHR(device, info, alloc, out);
+      if (res == VK_SUCCESS) {
+         VK_FROM_HANDLE(vk_acceleration_structure, created_as, *out);
+         hk_as_stats_on_create(dev, created_as->size);
+      }
+      return res;
+   }
 
    /* The structure lives at the given address; capture/replay of it is the
     * replay of that memory, so there is no address to check here. */
@@ -1171,7 +1212,12 @@ hk_CreateAccelerationStructure2KHR(
       vk_common_CreateAccelerationStructure2KHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_gen1_register_as(device, alloc, out, 0);
+   result = hk_gen1_register_as(device, alloc, out, 0);
+   if (result == VK_SUCCESS) {
+      VK_FROM_HANDLE(vk_acceleration_structure, created_as, *out);
+      hk_as_stats_on_create(dev, created_as->size);
+   }
+   return result;
 }
 
 /* Gives a new structure its native slot; destroys it on failure. */
@@ -1246,6 +1292,9 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
                                    const VkAllocationCallbacks *alloc)
 {
    VK_FROM_HANDLE(hk_device, m5_dispatch_dev, device);
+   VK_FROM_HANDLE(vk_acceleration_structure, as_for_stats, handle);
+   if (as_for_stats)
+      hk_as_stats_on_destroy(m5_dispatch_dev, as_for_stats->size);
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_DestroyAccelerationStructureKHR(device, handle, alloc);
       return;
@@ -2712,6 +2761,41 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             .envelope_status = encode + native.envelope_status,
             .slot_bias = slot_bias,
          };
+
+         const uint64_t total_scratch =
+            (encode - scratch) + native.encode_bytes;
+         const int64_t now_ns = os_time_get_nano();
+         p_atomic_inc(&dev->as_stats.build_count);
+         p_atomic_set(&dev->as_stats.last_build_ns, now_ns);
+         p_atomic_set(&dev->as_stats.last_scratch_bytes, total_scratch);
+         p_atomic_set(&dev->as_stats.last_dst_bytes, dst->size);
+         p_atomic_set(&dev->as_stats.last_leaves, state->leaf_node_count);
+         hk_as_stats_max(&dev->as_stats.peak_scratch_bytes, total_scratch);
+
+         if (unlikely(dev->dev.debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE))) {
+            uint32_t bo_handle = 0;
+            uint64_t bo_size = 0;
+            if (dst->buffer != NULL) {
+               const struct hk_buffer *buf =
+                  container_of(dst->buffer, struct hk_buffer, vk);
+               if (buf->bound_mem && buf->bound_mem->bo) {
+                  bo_handle = buf->bound_mem->bo->uapi_handle;
+                  bo_size = buf->bound_mem->bo->size;
+               }
+            }
+            fprintf(stderr,
+                    "hk-as-build: t_ns=%" PRId64 " type=%u geom=%u leaves=%u "
+                    "flags=%#x dst_va=%#" PRIx64 " dst_B=%" PRIu64
+                    " dst_bo=%u dst_bo_B=%" PRIu64 " scratch_va=%#" PRIx64
+                    " scratch_B=%" PRIu64 " live_as=%" PRIu64
+                    " live_as_B=%" PRIu64 "\n",
+                    now_ns, state->build_info->type, geom_type,
+                    state->leaf_node_count, state->build_info->flags,
+                    hk_as_native_va(dst), (uint64_t)dst->size, bo_handle,
+                    bo_size, scratch, total_scratch,
+                    p_atomic_read_relaxed(&dev->as_stats.live_count),
+                    p_atomic_read_relaxed(&dev->as_stats.live_bytes));
+         }
       }
       if (dev->gen1_as_lock_ready)
          simple_mtx_unlock(&dev->gen1_as_lock);

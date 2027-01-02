@@ -354,10 +354,21 @@ struct agx_device {
       struct u_cnd_monotonic idle_cond;
       thrd_t idle_thread;
       bool idle_started, idle_stop, idle_pending;
+      /* Protected by idle_lock: interrupt a pending timed sleep to rescan. */
+      bool idle_rearm;
+      /* Monotonic deadline of the current idle_trim sleep (0 if disarmed). */
+      int64_t idle_deadline_ns;
       uint64_t idle_wakes, idle_scans;
 
       /* First cached object whose purge advice still needs checking. */
       uint32_t next_unadvised;
+      /* Protected by bo_cache.lock; bound automatic retries of failed advice. */
+      int64_t advice_retry_after_ns;
+
+      /* Rate-limited physical MemAvailable sample for dynamic BO-cache
+       * pressure trimming on low-RAM UMA systems (protected by bo_cache.lock). */
+      int64_t pressure_sample_ns;
+      uint64_t pressure_avail_B;
    } bo_cache;
 
    /* Optional frontend-wide counter of live (published, non-imported) BO

@@ -15,7 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "c11/threads.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "agx_device_aurora.h"
@@ -51,6 +53,10 @@ struct mock_state {
    unsigned willneed_calls;
    uint32_t last_dontneed_handle;
    uint32_t last_willneed_handle;
+   int dontneed_ret;
+   uint32_t dontneed_handles[64];
+   int64_t dontneed_times_ns[64];
+   unsigned dontneed_log_count;
    unsigned mmap_offset_queries;
    unsigned mmap_calls;
    unsigned munmap_calls;
@@ -76,11 +82,11 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
               enum agx_bo_flags flags, struct agx_va *va)
 {
    assert(va == NULL);
-   mock.alloc_calls++;
+   p_atomic_inc(&mock.alloc_calls);
    if (mock.alloc_fail)
       return NULL;
 
-   const uint32_t handle = ++mock.next_handle;
+   const uint32_t handle = p_atomic_inc_return(&mock.next_handle);
 
    simple_mtx_lock(&dev->bo_map_lock);
    struct agx_bo *bo = agx_lookup_bo(dev, handle);
@@ -222,11 +228,13 @@ mock_bo_free(struct agx_device *dev, uint32_t handle)
       mock.va_alive_checks++;
    }
 
-   mock.total_freed++;
-   if (mock.freed_count < ARRAY_SIZE(mock.freed_handles)) {
-      mock.freed_handles[mock.freed_count++] = handle;
+   p_atomic_inc(&mock.total_freed);
+   const unsigned freed_idx = p_atomic_fetch_add(&mock.freed_count, 1);
+   if (freed_idx < ARRAY_SIZE(mock.freed_handles)) {
+      mock.freed_handles[freed_idx] = handle;
    } else {
       assert(mock.ignore_freed_overflow);
+      p_atomic_set(&mock.freed_count, ARRAY_SIZE(mock.freed_handles));
    }
 }
 
@@ -235,16 +243,25 @@ mock_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
                 bool *retained)
 {
    if (dontneed) {
-      mock.dontneed_calls++;
-      mock.last_dontneed_handle = handle;
+      const int64_t now_ns = os_time_get_nano();
+      const unsigned idx = p_atomic_fetch_add(&mock.dontneed_log_count, 1);
+      if (idx < ARRAY_SIZE(mock.dontneed_handles)) {
+         mock.dontneed_handles[idx] = handle;
+         mock.dontneed_times_ns[idx] = now_ns;
+      }
+      p_atomic_set(&mock.last_dontneed_handle, handle);
+      p_atomic_inc(&mock.dontneed_calls);
+      const int ret = p_atomic_read(&mock.dontneed_ret);
+      if (ret != 0)
+         return ret;
       *retained = true;
    } else {
       if (mock.expect_willneed_unlocked) {
          simple_mtx_lock(&dev->bo_cache.lock);
          simple_mtx_unlock(&dev->bo_cache.lock);
       }
-      mock.willneed_calls++;
-      mock.last_willneed_handle = handle;
+      p_atomic_inc(&mock.willneed_calls);
+      p_atomic_set(&mock.last_willneed_handle, handle);
       *retained = mock.madvise_retain;
    }
    return 0;
@@ -2640,11 +2657,14 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    assert(dev.bo_cache.size == 128 * MIB);
    agx_bo_cache_evict_all(&dev);
 
-   /* Purgeable (bo_madvise != NULL) on 8 GiB keeps 256 MiB / 128 MiB cap,
-    * which caches 4K compressed RGBA8 targets (64 MiB + 512 KiB = 64.5 MiB)
-    * while still rejecting > 128 MiB allocations. */
+   /* Purgeable (bo_madvise != NULL) on 8 GiB keeps 256 MiB / 128 MiB cap
+    * when physical RAM has comfortable headroom (>= 2 * reserve), which caches
+    * 4K compressed RGBA8 targets (64 MiB + 512 KiB = 64.5 MiB) while still
+    * rejecting > 128 MiB allocations. */
    dev.ops.bo_madvise = mock_bo_madvise;
    dev.total_ram_B = 8ull * 1024 * MIB;
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 4ull * 1024 * MIB;
    const size_t rt_4k_compressed = 64 * MIB + 512 * 1024;
    struct agx_bo *b4k =
       agx_bo_create(&dev, rt_4k_compressed, 64 * 1024, 0, "64.5m-madv");
@@ -2683,6 +2703,577 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    assert(!agx_bo_cache_has(&dev, 1024 * 1024, 64 * 1024, 0));
    agx_bo_cache_evict_all(&dev);
 
+   finish_mock_device(&dev);
+}
+
+static void
+test_bo_cache_pressure_cap_and_idle_dontneed(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   dev.ops.bo_madvise = mock_bo_madvise;
+   dev.total_ram_B = 8ull * 1024 * MIB;
+
+   /* Reserve on 8 GiB is 1 GiB. At 3 GiB available (>= 2 * reserve), full
+    * 256 MiB / 128 MiB cache ceiling applies and two 48 MiB retired BOs (96 MiB
+    * total) cache without immediate DONTNEED. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 3ull * 1024 * MIB;
+   struct agx_bo *b48_a =
+      agx_bo_create(&dev, 48 * MIB, 64 * 1024, 0, "48m-a");
+   struct agx_bo *b48_b =
+      agx_bo_create(&dev, 48 * MIB, 64 * 1024, 0, "48m-b");
+   agx_bo_unreference(&dev, b48_a);
+   agx_bo_unreference(&dev, b48_b);
+   assert(dev.bo_cache.size == 96 * MIB);
+   assert(mock.dontneed_calls == 0);
+
+   /* Tier 1 (reserve <= avail < 2 * reserve, e.g. 1.5 GiB): ceiling drops to
+    * 64 MiB (32 MiB max single BO). Returning a 72 MiB BO bypasses the cache
+    * AND trims the previously cached 96 MiB down to <= 64 MiB (48 MiB left). */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 1536ull * MIB;
+   struct agx_bo *b72_tight =
+      agx_bo_create(&dev, 72 * MIB, 64 * 1024, 0, "72m-tight");
+   agx_bo_unreference(&dev, b72_tight);
+   assert(dev.bo_cache.size == 48 * MIB);
+
+   /* Under tier 1, a 16 MiB BO still caches (<= 32 MiB, total 64 MiB) and is
+    * advised DONTNEED immediately (>= 4 MiB) instead of waiting 250 ms. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 1536ull * MIB;
+   const unsigned dn_before = mock.dontneed_calls;
+   struct agx_bo *b16 =
+      agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "16m-tight");
+   agx_bo_unreference(&dev, b16);
+   assert(dev.bo_cache.size == 64 * MIB);
+   assert(mock.dontneed_calls == dn_before + 1);
+
+   /* Tier 2 (reserve/2 <= avail < reserve, e.g. 768 MiB): ceiling drops to
+    * 16 MiB (8 MiB max BO), so returning an 8 MiB BO trims older cached BOs
+    * down to fit and marks the 8 MiB BO DONTNEED immediately. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 768ull * MIB;
+   struct agx_bo *b8 =
+      agx_bo_create(&dev, 8 * MIB, 64 * 1024, 0, "8m-pressure");
+   agx_bo_unreference(&dev, b8);
+   assert(dev.bo_cache.size == 8 * MIB);
+
+   /* Tier 3 (avail < reserve/2, e.g. 256 MiB): cap drops to 0, evicting
+    * existing cached BOs and refusing to cache the incoming >= 1 MiB BO. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 256ull * MIB;
+   struct agx_bo *b2 =
+      agx_bo_create(&dev, 2 * MIB, 64 * 1024, 0, "2m-critical");
+   agx_bo_unreference(&dev, b2);
+   assert(dev.bo_cache.size == 0);
+
+   /* Idle trim thread must mark a retired BO DONTNEED at the 250 ms boundary
+    * even when no further puts arrive (instead of leaving it WILLNEED for
+    * 3-4 seconds until stale eviction). */
+   dev.total_ram_B = 0;
+   dev.is_virtio = true;
+   agx_bo_cache_start_idle_trim(&dev);
+   assert(dev.bo_cache.idle_started);
+
+   const unsigned dn_idle_before = p_atomic_read(&mock.dontneed_calls);
+   struct agx_bo *b_idle =
+      agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "16m-idle-dontneed");
+   agx_bo_unreference(&dev, b_idle);
+   assert(dev.bo_cache.size == 16 * MIB);
+   assert(p_atomic_read(&mock.dontneed_calls) == dn_idle_before);
+
+   bool advised = false;
+   for (unsigned i = 0; i < 40; ++i) {
+      struct timespec ts = { .tv_sec = 0, .tv_nsec = 25 * 1000 * 1000 };
+      nanosleep(&ts, NULL);
+      if (p_atomic_read(&mock.dontneed_calls) > dn_idle_before) {
+         advised = true;
+         break;
+      }
+   }
+   assert(advised);
+   assert(dev.bo_cache.size == 16 * MIB);
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   agx_bo_cache_evict_all(&dev);
+   finish_mock_device(&dev);
+}
+
+static void
+sleep_ms(unsigned ms)
+{
+   struct timespec ts = {
+      .tv_sec = ms / 1000u,
+      .tv_nsec = (long)(ms % 1000u) * 1000000l,
+   };
+   nanosleep(&ts, NULL);
+}
+
+static bool
+wait_for_dontneed_count(unsigned target, unsigned timeout_ms)
+{
+   const int64_t deadline =
+      os_time_get_nano() + (int64_t)timeout_ms * INT64_C(1000000);
+   while (os_time_get_nano() < deadline) {
+      if (p_atomic_read(&mock.dontneed_calls) >= target)
+         return true;
+      sleep_ms(10);
+   }
+   return p_atomic_read(&mock.dontneed_calls) >= target;
+}
+
+static bool
+wait_for_idle_parked(struct agx_device *dev, unsigned timeout_ms)
+{
+   const int64_t deadline =
+      os_time_get_nano() + (int64_t)timeout_ms * INT64_C(1000000);
+   while (os_time_get_nano() < deadline) {
+      mtx_lock(&dev->bo_cache.idle_lock);
+      const bool parked =
+         p_atomic_read(&dev->bo_cache.idle_pending) && !dev->bo_cache.idle_rearm;
+      mtx_unlock(&dev->bo_cache.idle_lock);
+      if (parked)
+         return true;
+      sleep_ms(5);
+   }
+   return false;
+}
+
+/* (a) Start idle worker, return first BO, wait for DONTNEED on it and
+ * idle_pending == true; then return second BO with no further puts and assert
+ * it is advised at the 250 ms boundary (< 1 s, well before 3 s stale). */
+static void
+test_idle_trim_rearm_second_bo_deadline(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   dev.ops.bo_madvise = mock_bo_madvise;
+   dev.total_ram_B = 0;
+   dev.is_virtio = true;
+
+   agx_bo_cache_start_idle_trim(&dev);
+   assert(dev.bo_cache.idle_started);
+
+   struct agx_bo *b1 = agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "rearm-b1");
+   const uint32_t h1 = b1->handle;
+   agx_bo_unreference(&dev, b1);
+
+   assert(wait_for_dontneed_count(1, 1000));
+   assert(p_atomic_read(&mock.last_dontneed_handle) == h1);
+   assert(wait_for_idle_parked(&dev, 500));
+
+   simple_mtx_lock(&dev.bo_cache.lock);
+   assert(b1->purgeable);
+   assert(dev.bo_cache.next_unadvised == 0);
+   assert(dev.bo_cache.size == 16 * MIB);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   /* Second BO arrives while idle worker is parked with idle_pending == true
+    * on b1's 3 s stale deadline. With no further puts, b2 must rearm the
+    * timedwait and receive DONTNEED within 250 ms + scheduling tolerance. */
+   const uint64_t wakes_before = p_atomic_read(&dev.bo_cache.idle_wakes);
+   const unsigned dn_before = p_atomic_read(&mock.dontneed_calls);
+   struct agx_bo *b2 = agx_bo_create(&dev, 8 * MIB, 64 * 1024, 0, "rearm-b2");
+   const uint32_t h2 = b2->handle;
+   const int64_t put2_ns = os_time_get_nano();
+   agx_bo_unreference(&dev, b2);
+
+   assert(p_atomic_read(&mock.dontneed_calls) == dn_before);
+   assert(p_atomic_read(&dev.bo_cache.idle_wakes) == wakes_before + 1);
+
+   assert(wait_for_dontneed_count(dn_before + 1, 1000));
+   assert(p_atomic_read(&mock.last_dontneed_handle) == h2);
+   const int64_t advised_ns = mock.dontneed_times_ns[dn_before];
+   const int64_t elapsed_ns = advised_ns - put2_ns;
+   assert(elapsed_ns >= INT64_C(250) * 1000 * 1000);
+   assert(elapsed_ns < INT64_C(1000) * 1000 * 1000);
+
+   simple_mtx_lock(&dev.bo_cache.lock);
+   assert(b2->purgeable);
+   assert(dev.bo_cache.size == 24 * MIB);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   /* Reclaiming b2 must invoke WILLNEED and retain the cached BO. */
+   struct agx_bo *got = agx_bo_create(&dev, 8 * MIB, 64 * 1024, 0, "rearm-b2-get");
+   assert(got == b2);
+   assert(!got->purgeable);
+   assert(p_atomic_read(&mock.willneed_calls) == 1);
+   assert(p_atomic_read(&mock.last_willneed_handle) == h2);
+   agx_bo_unreference(&dev, got);
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   agx_bo_cache_evict_all(&dev);
+   finish_mock_device(&dev);
+}
+
+/* (b) Idle worker parked in empty-grace timedwait (both 250 ms madvise grace
+ * and 3 s long empty-grace) must advise the first eligible unadvised BO
+ * DONTNEED at the 250 ms boundary (< 1 s) with no further puts. */
+static void
+test_idle_trim_empty_grace_rearm_on_first_unadvised(void)
+{
+   /* b1. Natural empty-grace with bo_madvise enabled: bounce BO so idle_trim
+    * parks in empty-grace timedwait, then put a new BO and verify 250 ms
+    * DONTNEED without any further puts. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      dev.ops.bo_madvise = mock_bo_madvise;
+      dev.total_ram_B = 0;
+      dev.is_virtio = true;
+
+      agx_bo_cache_start_idle_trim(&dev);
+      assert(dev.bo_cache.idle_started);
+
+      struct agx_bo *bounce =
+         agx_bo_create(&dev, 4 * MIB, 64 * 1024, 0, "empty-grace-bounce");
+      agx_bo_unreference(&dev, bounce);
+      struct agx_bo *held =
+         agx_bo_create(&dev, 4 * MIB, 64 * 1024, 0, "empty-grace-hold");
+      assert(held == bounce);
+
+      const int64_t wait_dl = os_time_get_nano() + INT64_C(500) * 1000 * 1000;
+      while (p_atomic_read(&dev.bo_cache.idle_scans) < 1 &&
+             os_time_get_nano() < wait_dl)
+         sleep_ms(5);
+      assert(p_atomic_read(&dev.bo_cache.idle_scans) >= 1);
+      assert(wait_for_idle_parked(&dev, 500));
+
+      simple_mtx_lock(&dev.bo_cache.lock);
+      assert(dev.bo_cache.size == 0);
+      assert(dev.bo_cache.next_unadvised == 0);
+      simple_mtx_unlock(&dev.bo_cache.lock);
+      assert(p_atomic_read(&mock.dontneed_calls) == 0);
+
+      struct agx_bo *b_new =
+         agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "empty-grace-new");
+      const uint32_t h_new = b_new->handle;
+      const int64_t put_ns = os_time_get_nano();
+      agx_bo_unreference(&dev, b_new);
+
+      assert(wait_for_dontneed_count(1, 1000));
+      assert(p_atomic_read(&mock.last_dontneed_handle) == h_new);
+      const int64_t elapsed_ns = mock.dontneed_times_ns[0] - put_ns;
+      assert(elapsed_ns >= INT64_C(250) * 1000 * 1000);
+      assert(elapsed_ns < INT64_C(1000) * 1000 * 1000);
+
+      simple_mtx_lock(&dev.bo_cache.lock);
+      assert(b_new->purgeable);
+      assert(dev.bo_cache.size == 16 * MIB);
+      simple_mtx_unlock(&dev.bo_cache.lock);
+
+      agx_bo_unreference(&dev, held);
+      agx_bo_cache_stop_idle_trim(&dev);
+      agx_bo_cache_evict_all(&dev);
+      finish_mock_device(&dev);
+   }
+
+   /* b2. Explicit 3 s empty-grace timedwait interruption: park idle_trim in
+    * 3 s empty_grace, then put a first eligible unadvised BO and verify
+    * idle_rearm interrupts the 3 s timedwait immediately and advises at 250 ms. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      dev.ops.bo_madvise = NULL;
+      dev.total_ram_B = 0;
+      dev.is_virtio = true;
+
+      agx_bo_cache_start_idle_trim(&dev);
+      assert(dev.bo_cache.idle_started);
+
+      struct agx_bo *bounce =
+         agx_bo_create(&dev, 4 * MIB, 64 * 1024, 0, "empty-grace-3s-bounce");
+      agx_bo_unreference(&dev, bounce);
+      struct agx_bo *held =
+         agx_bo_create(&dev, 4 * MIB, 64 * 1024, 0, "empty-grace-3s-hold");
+      assert(held == bounce);
+
+      const int64_t wait_dl = os_time_get_nano() + INT64_C(500) * 1000 * 1000;
+      while (p_atomic_read(&dev.bo_cache.idle_scans) < 1 &&
+             os_time_get_nano() < wait_dl)
+         sleep_ms(5);
+      assert(p_atomic_read(&dev.bo_cache.idle_scans) >= 1);
+      assert(wait_for_idle_parked(&dev, 500));
+      assert(p_atomic_read(&dev.bo_cache.idle_deadline_ns) >
+             os_time_get_nano() + INT64_C(1500) * 1000 * 1000);
+
+      dev.ops.bo_madvise = mock_bo_madvise;
+      const uint64_t wakes_before = p_atomic_read(&dev.bo_cache.idle_wakes);
+      struct agx_bo *b_new =
+         agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "empty-grace-3s-new");
+      const uint32_t h_new = b_new->handle;
+      const int64_t put_ns = os_time_get_nano();
+      agx_bo_unreference(&dev, b_new);
+
+      assert(p_atomic_read(&dev.bo_cache.idle_wakes) == wakes_before + 1);
+      assert(wait_for_dontneed_count(1, 1000));
+      assert(p_atomic_read(&mock.last_dontneed_handle) == h_new);
+      const int64_t elapsed_ns = mock.dontneed_times_ns[0] - put_ns;
+      assert(elapsed_ns >= INT64_C(250) * 1000 * 1000);
+      assert(elapsed_ns < INT64_C(1000) * 1000 * 1000);
+
+      simple_mtx_lock(&dev.bo_cache.lock);
+      assert(b_new->purgeable);
+      assert(dev.bo_cache.size == 16 * MIB);
+      simple_mtx_unlock(&dev.bo_cache.lock);
+
+      agx_bo_unreference(&dev, held);
+      agx_bo_cache_stop_idle_trim(&dev);
+      agx_bo_cache_evict_all(&dev);
+      finish_mock_device(&dev);
+   }
+}
+
+/* (c) Mocked transient -EBUSY on DONTNEED must bound subsequent autonomous
+ * retries to >= 50 ms intervals (no 1 ms spin loop), recompute deadline after
+ * reinsertion, and eventually succeed and retain the BO once cleared. */
+static void
+test_idle_trim_ebusy_transient_retry_bounded_50ms(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   dev.ops.bo_madvise = mock_bo_madvise;
+   dev.total_ram_B = 0;
+   dev.is_virtio = true;
+   p_atomic_set(&mock.dontneed_ret, -EBUSY);
+
+   agx_bo_cache_start_idle_trim(&dev);
+   assert(dev.bo_cache.idle_started);
+
+   struct agx_bo *b1 = agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "ebusy-bo");
+   const uint32_t h1 = b1->handle;
+   const int64_t put_ns = os_time_get_nano();
+   agx_bo_unreference(&dev, b1);
+
+   /* Expect initial attempt at >= 250 ms and >= 3 autonomous retries spaced by
+    * >= 50 ms (so 4 attempts take ~400 ms total, nowhere near a 1 ms spin). */
+   assert(wait_for_dontneed_count(4, 1500));
+   const unsigned count_during_ebusy = p_atomic_read(&mock.dontneed_calls);
+   assert(count_during_ebusy >= 4 && count_during_ebusy <= 12);
+   assert(mock.dontneed_handles[0] == h1);
+   assert(mock.dontneed_times_ns[0] - put_ns >= INT64_C(250) * 1000 * 1000);
+   for (unsigned i = 1; i < count_during_ebusy && i < ARRAY_SIZE(mock.dontneed_times_ns); ++i) {
+      assert(mock.dontneed_handles[i] == h1);
+      const int64_t gap_ns =
+         mock.dontneed_times_ns[i] - mock.dontneed_times_ns[i - 1];
+      assert(gap_ns >= INT64_C(45) * 1000 * 1000);
+   }
+
+   simple_mtx_lock(&dev.bo_cache.lock);
+   assert(!b1->purgeable);
+   assert(dev.bo_cache.next_unadvised == h1);
+   assert(dev.bo_cache.size == 16 * MIB);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+   assert(p_atomic_read(&dev.bo_cache.madvise) >= 0);
+
+   /* Clear transient fault with no further puts: next autonomous retry must
+    * mark b1 purgeable promptly and leave it reclaimable with WILLNEED. */
+   const int64_t clear_ns = os_time_get_nano();
+   p_atomic_set(&mock.dontneed_ret, 0);
+
+   bool became_purgeable = false;
+   const int64_t clear_deadline = clear_ns + INT64_C(1000) * 1000 * 1000;
+   while (os_time_get_nano() < clear_deadline) {
+      simple_mtx_lock(&dev.bo_cache.lock);
+      became_purgeable = b1->purgeable;
+      simple_mtx_unlock(&dev.bo_cache.lock);
+      if (became_purgeable)
+         break;
+      sleep_ms(10);
+   }
+   assert(became_purgeable);
+   assert(os_time_get_nano() - clear_ns < INT64_C(1000) * 1000 * 1000);
+
+   struct agx_bo *reclaimed =
+      agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "ebusy-reclaim");
+   assert(reclaimed == b1);
+   assert(!reclaimed->purgeable);
+   assert(p_atomic_read(&mock.willneed_calls) == 1);
+   assert(p_atomic_read(&mock.last_willneed_handle) == h1);
+   agx_bo_unreference(&dev, reclaimed);
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   agx_bo_cache_evict_all(&dev);
+   finish_mock_device(&dev);
+}
+
+struct concurrent_bo_stress_ctx {
+   struct agx_device *dev;
+   int stop;
+};
+
+static int
+concurrent_bo_stress_worker(void *arg)
+{
+   struct concurrent_bo_stress_ctx *ctx = arg;
+   for (unsigned i = 0; i < 64 && !p_atomic_read(&ctx->stop); ++i) {
+      struct agx_bo *bo =
+         agx_bo_create(ctx->dev, (1 + (i % 4)) * MIB, 64 * 1024, 0, "conc");
+      assert(bo != NULL);
+      agx_bo_reference(bo);
+      agx_bo_unreference(ctx->dev, bo);
+      agx_bo_unreference(ctx->dev, bo);
+      if ((i % 16) == 15)
+         agx_bo_cache_evict_all(ctx->dev);
+      sleep_ms(5);
+   }
+   return 0;
+}
+
+/* (d) Controls: no-madvise (ops.bo_madvise == NULL), unsupported (-ENOTTY),
+ * and concurrent fetch/ref/eviction while the idle rearm worker runs. */
+static void
+test_idle_trim_no_madvise_unsupported_and_concurrent_controls(void)
+{
+   /* 1. bo_madvise == NULL: second put must not rearm or schedule 250 ms wakes. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      dev.ops.bo_madvise = NULL;
+      dev.total_ram_B = 0;
+      dev.is_virtio = true;
+
+      agx_bo_cache_start_idle_trim(&dev);
+      assert(dev.bo_cache.idle_started);
+
+      struct agx_bo *b1 = agx_bo_create(&dev, 4 * MIB, 64 * 1024, 0, "nomadv-1");
+      agx_bo_unreference(&dev, b1);
+      sleep_ms(40);
+      assert(wait_for_idle_parked(&dev, 500));
+
+      const uint64_t wakes_before = p_atomic_read(&dev.bo_cache.idle_wakes);
+      const uint64_t scans_before = p_atomic_read(&dev.bo_cache.idle_scans);
+      struct agx_bo *b2 = agx_bo_create(&dev, 8 * MIB, 64 * 1024, 0, "nomadv-2");
+      agx_bo_unreference(&dev, b2);
+      assert(p_atomic_read(&dev.bo_cache.idle_wakes) == wakes_before);
+      sleep_ms(350);
+      assert(p_atomic_read(&dev.bo_cache.idle_scans) == scans_before);
+      assert(p_atomic_read(&mock.dontneed_calls) == 0);
+
+      agx_bo_cache_stop_idle_trim(&dev);
+      agx_bo_cache_evict_all(&dev);
+      finish_mock_device(&dev);
+   }
+
+   /* 2. -ENOTTY disables madvise permanently; subsequent puts do not rearm. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      dev.ops.bo_madvise = mock_bo_madvise;
+      dev.total_ram_B = 0;
+      dev.is_virtio = true;
+      p_atomic_set(&mock.dontneed_ret, -ENOTTY);
+
+      agx_bo_cache_start_idle_trim(&dev);
+      assert(dev.bo_cache.idle_started);
+
+      struct agx_bo *b1 = agx_bo_create(&dev, 4 * MIB, 64 * 1024, 0, "enotty-1");
+      agx_bo_unreference(&dev, b1);
+      assert(wait_for_dontneed_count(1, 1000));
+      assert(wait_for_idle_parked(&dev, 500));
+      assert(p_atomic_read(&dev.bo_cache.madvise) == -1);
+      assert(p_atomic_read(&mock.dontneed_calls) == 1);
+
+      const uint64_t wakes_before = p_atomic_read(&dev.bo_cache.idle_wakes);
+      struct agx_bo *b2 = agx_bo_create(&dev, 8 * MIB, 64 * 1024, 0, "enotty-2");
+      agx_bo_unreference(&dev, b2);
+      assert(p_atomic_read(&dev.bo_cache.idle_wakes) == wakes_before);
+      sleep_ms(350);
+      assert(p_atomic_read(&mock.dontneed_calls) == 1);
+
+      agx_bo_cache_stop_idle_trim(&dev);
+      agx_bo_cache_evict_all(&dev);
+      finish_mock_device(&dev);
+   }
+
+   /* 3. Concurrent fetch/ref/eviction while idle worker is active and rearming. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      dev.ops.bo_madvise = mock_bo_madvise;
+      dev.total_ram_B = 0;
+      dev.is_virtio = true;
+      mock.ignore_freed_overflow = true;
+
+      agx_bo_cache_start_idle_trim(&dev);
+      assert(dev.bo_cache.idle_started);
+
+      struct concurrent_bo_stress_ctx ctx = { .dev = &dev, .stop = 0 };
+      thrd_t thr;
+      assert(thrd_create(&thr, concurrent_bo_stress_worker, &ctx) == thrd_success);
+
+      for (unsigned i = 0; i < 40; ++i) {
+         struct agx_bo *bo =
+            agx_bo_create(&dev, (1 + (i % 4)) * MIB, 64 * 1024, 0, "main-conc");
+         assert(bo != NULL);
+         agx_bo_unreference(&dev, bo);
+         sleep_ms(10);
+      }
+      thrd_join(thr, NULL);
+
+      agx_bo_cache_stop_idle_trim(&dev);
+      agx_bo_cache_evict_all(&dev);
+      assert(p_atomic_read(&mock.total_freed) == p_atomic_read(&mock.alloc_calls));
+      finish_mock_device(&dev);
+   }
+}
+
+/* (e) Nonzero in-flight references must never be entered into the BO cache or
+ * advised DONTNEED by the idle worker until their final reference drops. */
+static void
+test_idle_trim_nonzero_inflight_refs_untouched(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   dev.ops.bo_madvise = mock_bo_madvise;
+   dev.total_ram_B = 0;
+   dev.is_virtio = true;
+
+   agx_bo_cache_start_idle_trim(&dev);
+   assert(dev.bo_cache.idle_started);
+
+   struct agx_bo *b_live =
+      agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "inflight-live");
+   const uint32_t h_live = b_live->handle;
+   agx_bo_reference(b_live);
+   assert(p_atomic_read(&b_live->refcnt) == 2);
+   agx_bo_unreference(&dev, b_live);
+   assert(p_atomic_read(&b_live->refcnt) == 1);
+   assert(dev.bo_cache.size == 0);
+
+   struct agx_bo *b_ret =
+      agx_bo_create(&dev, 8 * MIB, 64 * 1024, 0, "inflight-retired");
+   const uint32_t h_ret = b_ret->handle;
+   agx_bo_unreference(&dev, b_ret);
+
+   assert(wait_for_dontneed_count(1, 1000));
+   sleep_ms(150);
+   assert(p_atomic_read(&mock.dontneed_calls) == 1);
+   assert(p_atomic_read(&mock.last_dontneed_handle) == h_ret);
+   assert(p_atomic_read(&b_live->refcnt) == 1);
+   assert(!b_live->purgeable);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   assert(b_ret->purgeable);
+   assert(dev.bo_cache.size == 8 * MIB);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   /* Dropping the final reference puts b_live into the cache and rearms the
+    * idle worker for its 250 ms DONTNEED deadline. */
+   const int64_t drop_ns = os_time_get_nano();
+   agx_bo_unreference(&dev, b_live);
+   assert(wait_for_dontneed_count(2, 1000));
+   assert(p_atomic_read(&mock.last_dontneed_handle) == h_live);
+   const int64_t elapsed_ns = mock.dontneed_times_ns[1] - drop_ns;
+   assert(elapsed_ns >= INT64_C(250) * 1000 * 1000);
+   assert(elapsed_ns < INT64_C(1000) * 1000 * 1000);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   assert(b_live->purgeable);
+   assert(dev.bo_cache.size == 24 * MIB);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   agx_bo_cache_evict_all(&dev);
    finish_mock_device(&dev);
 }
 
@@ -3550,6 +4141,12 @@ main(int argc, char **argv)
    test_create_checked_evicts_cache_before_refusing();
    test_large_buckets_flag_isolation_and_cross_pot_reuse();
    test_ram_scaled_unpurgeable_cap_and_oversize_policy();
+   test_bo_cache_pressure_cap_and_idle_dontneed();
+   test_idle_trim_rearm_second_bo_deadline();
+   test_idle_trim_empty_grace_rearm_on_first_unadvised();
+   test_idle_trim_ebusy_transient_retry_bounded_50ms();
+   test_idle_trim_no_madvise_unsupported_and_concurrent_controls();
+   test_idle_trim_nonzero_inflight_refs_untouched();
    test_mmap_offset_cache_propagation();
    test_pool_alloc_failure();
    test_scratch_map_failure();

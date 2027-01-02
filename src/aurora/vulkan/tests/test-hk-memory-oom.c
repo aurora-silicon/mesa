@@ -18,9 +18,11 @@
 #include "vk_alloc.h"
 #include "wsi_common_private.h"
 #include "wsi_common_entrypoints.h"
+#include "c11/threads.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 
 #include <assert.h>
 #include <stdarg.h>
@@ -779,6 +781,106 @@ test_cgroup_memory_budget(struct hk_device *dev)
    limited = true;
 }
 
+struct as_stats_cas_race_ctx {
+   uint64_t peak;
+   uint32_t round;
+   uint32_t done;
+   uint32_t stop;
+};
+
+static int
+as_stats_cas_race_worker(void *arg)
+{
+   struct as_stats_cas_race_ctx *ctx = arg;
+   uint32_t seen = 0;
+   while (true) {
+      uint32_t r;
+      while ((r = p_atomic_read(&ctx->round)) == seen) {
+         if (p_atomic_read(&ctx->stop))
+            return 0;
+      }
+      seen = r;
+      hk_as_stats_max(&ctx->peak, (r & 1u) ? 150u : 200u);
+      p_atomic_set(&ctx->done, r);
+   }
+}
+
+struct as_stats_stress_ctx {
+   uint64_t *peak;
+   uint32_t tid;
+   uint32_t start;
+};
+
+static int
+as_stats_stress_worker(void *arg)
+{
+   struct as_stats_stress_ctx *ctx = arg;
+   while (!p_atomic_read(&ctx->start)) {}
+   for (uint64_t i = 1; i <= 25000; ++i)
+      hk_as_stats_max(ctx->peak, i * 4u + ctx->tid);
+   return 0;
+}
+
+/* Verify hk_as_stats_max() retries with the observed old value when a
+ * concurrent writer wins the CAS (expected 100, concurrent writer 150,
+ * intended 200 -> peak 200) and stays exact under multi-thread contention. */
+static void
+test_hk_as_stats_max_cas_race(void)
+{
+   uint64_t val = 0;
+   hk_as_stats_max(&val, 100);
+   assert(val == 100);
+   hk_as_stats_max(&val, 50);
+   assert(val == 100);
+   hk_as_stats_max(&val, 150);
+   assert(val == 150);
+   hk_as_stats_max(&val, 200);
+   assert(val == 200);
+   hk_as_stats_max(&val, 199);
+   assert(val == 200);
+
+   /* Confirm p_atomic_cmpxchg returns observed old value (nonzero 150 != 100),
+    * which would make an inverted !p_atomic_cmpxchg loop drop 200. */
+   val = 150;
+   const uint64_t obs = p_atomic_cmpxchg(&val, 100, 200);
+   assert(obs == 150 && val == 150);
+   hk_as_stats_max(&val, 200);
+   assert(val == 200);
+
+   /* 2-thread tight barrier race: peak starts at 100, concurrent threads race
+    * 150 vs 200 for 200,000 rounds; peak must reach 200 on every round. */
+   struct as_stats_cas_race_ctx race = { 0 };
+   thrd_t worker;
+   assert(thrd_create(&worker, as_stats_cas_race_worker, &race) == thrd_success);
+   for (uint32_t r = 1; r <= 200000; ++r) {
+      p_atomic_set(&race.peak, 100);
+      p_atomic_set(&race.round, r);
+      hk_as_stats_max(&race.peak, (r & 1u) ? 200u : 150u);
+      while (p_atomic_read(&race.done) != r) {}
+      assert(p_atomic_read(&race.peak) == 200);
+   }
+   p_atomic_set(&race.stop, 1);
+   thrd_join(worker, NULL);
+
+   /* 4-thread concurrent stress test across 100,000 updates. */
+   uint64_t stress_peak = 0;
+   struct as_stats_stress_ctx sctx[4];
+   thrd_t sthr[4];
+   for (uint32_t t = 0; t < 4; ++t) {
+      sctx[t] = (struct as_stats_stress_ctx){
+         .peak = &stress_peak,
+         .tid = t,
+         .start = 0,
+      };
+      assert(thrd_create(&sthr[t], as_stats_stress_worker, &sctx[t]) == thrd_success);
+   }
+   for (uint32_t t = 0; t < 4; ++t)
+      p_atomic_set(&sctx[t].start, 1);
+   for (uint32_t t = 0; t < 4; ++t)
+      thrd_join(sthr[t], NULL);
+   assert(stress_peak == 25000ull * 4u + 3u);
+}
+
 
 /* When Linux swap/zram is active, hk_init_sysmem_heap() advertises full UMA
  * capacity rather than half RAM. Admission (hk_system_memory_fits) and
@@ -906,6 +1008,18 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
    free_returns_available = false;
+
+   /* Swap-credit admission must evict idle cached BOs proactively before
+    * allocating new backing so dead BOs do not force live pages into zram. */
+   set_fake_available(64 * 1024 * MIB);
+   cache_bo(dev, 32 * MIB);
+   assert(dev->dev.bo_cache.size == 32 * MIB);
+   fake_swap_free = 2474 * MIB;
+   set_fake_available(12 * MIB);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
+   assert(dev->dev.bo_cache.size == 0);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
 
    fake_total = 16 * gib;
    heap->capacity = heap->size = heap->allocation_limit = 13 * gib;
@@ -2330,6 +2444,7 @@ main(void)
    test_budget_admission(dev);
    test_cgroup_memory_budget(dev);
    test_swap_zram_budget_admission(dev);
+   test_hk_as_stats_max_cas_race();
 
    assert(!pinned && !host_live && !kernel_oom_attempts);
    wsi_headless_finish_wsi(&pdev->wsi_device, vk_default_allocator());
