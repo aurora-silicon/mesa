@@ -399,6 +399,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_shader_atomic_float2 = true,
       .EXT_shader_image_atomic_int64 = true,
       .EXT_shader_demote_to_helper_invocation = true,
+      .EXT_shader_long_vector = true,
       .EXT_shader_module_identifier = true,
       .EXT_shader_object = true,
       .EXT_shader_replicated_composites = true,
@@ -1094,6 +1095,9 @@ hk_get_device_features(
       .shaderImageInt64Atomics = supported_extensions->EXT_shader_image_atomic_int64,
       .sparseImageInt64Atomics =
          supported_extensions->EXT_shader_image_atomic_int64 && sparse,
+
+      /* VK_EXT_shader_long_vector */
+      .longVector = supported_extensions->EXT_shader_long_vector,
 
       /* VK_EXT_shader_module_identifier */
       .shaderModuleIdentifier = true,
@@ -2019,6 +2023,9 @@ hk_get_device_properties(const struct agx_device *dev,
       /* On G18G only with a kernel that advertises
        * DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS. */
       .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
+
+      /* VK_EXT_shader_long_vector */
+      .maxVectorComponents = 1024,
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),
