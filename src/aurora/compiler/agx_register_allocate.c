@@ -3838,19 +3838,56 @@ kill_source(struct ra_ctx *rctx, const agx_instr *I, unsigned s)
    }
 }
 
-/* Apple G13/G14 simd_matrix_fmadd reads A and B after partial writes to D, or
- * zeroes D when D aliases A or B; D == C is allowed, so keep A and B live
- * until D is placed. */
 static bool
-early_killable(const agx_instr *I, unsigned s)
+early_killable(const struct ra_ctx *rctx, const agx_instr *I, unsigned s)
 {
-   if (!I->src[s].kill || I->src[s].memory)
+   if (I->src[s].type != AGX_INDEX_NORMAL || !I->src[s].kill ||
+       I->src[s].memory)
       return false;
 
+   /* Apple G13/G14 simd_matrix_fmadd reads A and B after partial writes to D,
+    * or zeroes D when D aliases A or B; D == C is allowed, so keep A and B
+    * live until D is placed. */
    if ((I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32 ||
         I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16) &&
        s < 2)
       return false;
+
+   if (rctx->shader->key && agx_isa_is_agx3(rctx->shader->key->dev.encoding)) {
+      /* A G17P register-boundary SRL may overwrite its value when that value
+       * dies, as in Apple's native tied witness, but it must not overwrite
+       * the boundary operand itself. Keep a killed boundary allocated until
+       * the destination has been placed. */
+      if (I->op == AGX_OPCODE_BFEIL && I->nr_srcs == 3 &&
+          (s == 2 ||
+           (I->src[2].type == AGX_INDEX_NORMAL && !I->src[2].memory &&
+            I->src[2].value == I->src[s].value)))
+         return false;
+
+      /* The same destructive restriction applies to G17P's register AND.
+       * The failing compact form reused src1 (the mask) for the destination;
+       * both the fully staged shader (distinct from both) and the keepalive
+       * discriminator (tied only to src0) are exact on hardware.
+       * On AGX3C mixed-width (f32 = h16 & r32), the packer places the 16-bit
+       * source in hardware operand 1, so protect whichever IR source maps to
+       * hardware src1. */
+      if (I->op == AGX_OPCODE_BITOP && I->nr_srcs == 2 &&
+          (I->truth_table & 0xfu) == 0x8u &&
+          I->src[0].type == AGX_INDEX_NORMAL &&
+          I->src[1].type == AGX_INDEX_NORMAL) {
+         const unsigned mask_src =
+            (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+             I->dest[0].size == AGX_SIZE_32 &&
+             I->src[0].size == AGX_SIZE_16 &&
+             I->src[1].size == AGX_SIZE_32)
+               ? 0u
+               : 1u;
+         if (s == mask_src ||
+             (!I->src[mask_src].memory &&
+              I->src[mask_src].value == I->src[s].value))
+            return false;
+      }
+   }
 
    return true;
 }
@@ -3876,7 +3913,7 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
       return;
 
    for (unsigned s = first_source; s <= last_source; ++s) {
-      if (early_killable(I, s)) {
+      if (early_killable(rctx, I, s)) {
          kill_source(rctx, I, s);
          rctx->early_killed = true;
          I->src[s].kill = false;
@@ -4116,17 +4153,19 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
       if (proxy.nr_dests == 1 && proxy.dest[0].type == AGX_INDEX_NORMAL) {
          unsigned first_source = 0, end = 0, base = 0;
          agx_foreach_ssa_src(proxy_ptr, q) {
-            if (!proxy.src[q].kill)
+            if (!early_killable(&model, &proxy, q))
                continue;
             unsigned current = source_regs[q];
             if (base == end || current != end) {
-               try_kill_early_sources(&model, &proxy, first_source, q, end, base);
+               if (base != end)
+                  try_kill_early_sources(&model, &proxy, first_source, q - 1,
+                                         end, base);
                first_source = q;
                base = current;
             }
             end = current + model.ncomps[proxy.src[q].value];
          }
-         if (proxy.nr_srcs)
+         if (base != end)
             try_kill_early_sources(&model, &proxy, first_source,
                                    proxy.nr_srcs - 1, end, base);
       }
@@ -4868,15 +4907,6 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          agx_isa_is_agx3(rctx->shader->key->dev.encoding) &&
          I->op == AGX_OPCODE_FFS;
 
-      /* A G17P register-boundary SRL may overwrite its value when that value
-       * dies, as in Apple's native tied witness, but it must not overwrite
-       * the boundary operand itself. Keep a killed boundary allocated until
-       * the destination has been placed. */
-      const bool g17p_srl_boundary =
-         agx_isa_is_agx3(rctx->shader->key->dev.encoding) &&
-         I->op == AGX_OPCODE_BFEIL && I->nr_srcs == 3 &&
-         I->src[2].type == AGX_INDEX_NORMAL && I->src[2].kill;
-
       /* Apple's G17P register-subtract witnesses and both exact passing SWAR
        * shaders keep the destination distinct from their inputs. The compact
        * tied shape has not been independently qualified, so allocate the
@@ -4896,36 +4926,25 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          I->src[1].type == AGX_INDEX_NORMAL && !I->src[0].abs &&
          !I->src[0].neg && !I->src[1].abs && I->src[1].neg;
 
-      /* The same destructive restriction applies to G17P's register AND.
-       * The failing compact form reused src1 (the mask) for the destination;
-       * both the fully staged shader (distinct from both) and the keepalive
-       * discriminator (tied only to src0) are exact on hardware. */
-      const bool g17p_reg_and =
-         agx_isa_is_agx3(rctx->shader->key->dev.encoding) &&
-         I->op == AGX_OPCODE_BITOP && I->nr_srcs == 2 &&
-         (I->truth_table & 0xfu) == 0x8u &&
-         I->src[0].type == AGX_INDEX_NORMAL &&
-         I->src[1].type == AGX_INDEX_NORMAL;
-
       const bool matmad_zero_accum =
          (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
           I->op == AGX_OPCODE_MATMAD8_AGX3) &&
          (I->matrix_type & AGX3_MATRIX_ZERO_ACCUM);
 
       if (I->nr_dests == 1 && !agx_is_null(I->dest[0]) && !I->dest[0].memory &&
-          !matmad_zero_accum &&
-          !g17p_ft1 && !g17p_srl_boundary &&
-          !g17p_reg_isub && !g17p_reg_and) {
+          !matmad_zero_accum && !g17p_ft1 && !g17p_reg_isub) {
          unsigned first_src = 0;
          unsigned end = 0;
          unsigned start = 0;
 
          agx_foreach_ssa_src(I, s) {
-            if (early_killable(I, s)) {
+            if (early_killable(rctx, I, s)) {
                unsigned reg = rctx->ssa_to_reg[I->src[s].value];
 
                if (start == end || end != reg) {
-                  try_kill_early_sources(rctx, I, first_src, s, end, start);
+                  if (start != end)
+                     try_kill_early_sources(rctx, I, first_src, s - 1, end,
+                                            start);
                   first_src = s;
                   start = reg;
                }
@@ -4934,7 +4953,9 @@ agx_ra_assign_local(struct ra_ctx *rctx)
             }
          }
 
-         try_kill_early_sources(rctx, I, first_src, I->nr_srcs - 1, end, start);
+         if (start != end)
+            try_kill_early_sources(rctx, I, first_src, I->nr_srcs - 1, end,
+                                   start);
       }
 
       /* Next, assign destinations one at a time. This is always legal

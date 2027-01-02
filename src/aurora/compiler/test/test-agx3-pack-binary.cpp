@@ -4179,6 +4179,9 @@ TEST_F(AGX3PackBinary, G17POptimizerKeepsImmediateMinuendInRegister)
 
 TEST_F(AGX3PackBinary, RegisterAndDestinationDoesNotAliasInputs)
 {
+   /* On AGX3, register-register BITOP AND must not reuse src[1] (the mask) as
+    * the destination, whereas tying the destination to a killed src[0] is
+    * hardware-verified exact (matching Apple's native bit_and specimens). */
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
    b->shader->stage = MESA_SHADER_VERTEX;
    b->shader->nir = rzalloc(mem_ctx, nir_shader);
@@ -4199,10 +4202,11 @@ TEST_F(AGX3PackBinary, RegisterAndDestinationDoesNotAliasInputs)
          continue;
 
       ++ands;
-      EXPECT_NE(I->dest[0].value, I->src[0].value);
+      EXPECT_EQ(I->dest[0].value, I->src[0].value);
       EXPECT_NE(I->dest[0].value, I->src[1].value);
    }
    EXPECT_EQ(ands, 1u);
+   EXPECT_FALSE(pack(b).empty());
 }
 
 TEST_F(AGX3PackBinary, DeviceAtomicFoldsElementOffsetToBytes)

@@ -1131,3 +1131,360 @@ TEST(RAEarlyKill, Matmad16TwoSlotCooldownFallbackAvoidsCurrentWAR)
    }
    ralloc_free(mem);
 }
+
+/* When a later killed source is not contiguous with the current early-kill
+ * run, flushing the prior run must stop at s - 1 instead of s. Passing s
+ * killed the non-contiguous source without validating its alignment or bounds,
+ * allowing an export-preferred 32-bit destination at r2 (halves 4..5) to
+ * overlap an unaligned 16-bit source at h5.
+ */
+TEST(RAEarlyKill, OffByOneDoesNotClobberNonContiguousSource)
+{
+   struct target {
+      agx_isa_encoding encoding;
+      agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const target &t : targets) {
+      SCOPED_TRACE(::testing::Message()
+                   << "chip=" << t.chip << " agx3d=" << t.emit_agx3d);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = t.encoding;
+      key.dev.chip = t.chip;
+      key.dev.emit_agx3d = t.emit_agx3d;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      /* src0 is aligned at r0 (halves 0..1); src1 is an unaligned 16-bit half
+       * at h5 (leaving h4 free). Export affinity pulls the 32-bit destination
+       * toward r2 (halves 4..5), which must remain blocked by h5. */
+      agx_index src0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index src1 = agx_preload(b, agx_register(5, AGX_SIZE_16));
+
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_iadd_to(b, dst, src0, src1, 0);
+      agx_export(b, dst, 4);
+      agx_stop(b);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+
+      unsigned adds = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_IADD) {
+            ++adds;
+            ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+            ASSERT_EQ(I->src[1].type, AGX_INDEX_REGISTER);
+            EXPECT_EQ(I->src[1].value, 5u);
+            EXPECT_EQ(I->dest[0].value, 0u);
+            EXPECT_TRUE(I->dest[0].value + 2u <= I->src[1].value ||
+                        I->dest[0].value >= I->src[1].value + 1u);
+         }
+      }
+      EXPECT_EQ(adds, 1u);
+      ralloc_free(mem);
+   }
+}
+
+/* On AGX3, register-register BITOP AND forbids reusing src[1] (the mask) as
+ * the destination, while tying the destination to src[0] is valid. Verify
+ * src[0] coalesces in place and src[1] is never overwritten (including when
+ * both operands reference the same SSA value).
+ */
+TEST(RAEarlyKill, Agx3BitopAndEarlyKillsSrc0NotSrc1)
+{
+   struct target {
+      agx_isa_encoding encoding;
+      agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const target &t : targets) {
+      SCOPED_TRACE(::testing::Message()
+                   << "chip=" << t.chip << " agx3d=" << t.emit_agx3d);
+
+      /* 1. Both src[0] and src[1] killed: dest coalesces into src[0]. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index mask = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index y = agx_and(b, x, mask);
+         agx_unit_test(b, y);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned ands = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BITOP &&
+                (I->truth_table & 0xfu) == 0x8u) {
+               ++ands;
+               EXPECT_EQ(I->dest[0].value, 0u);
+               EXPECT_EQ(I->dest[0].value, I->src[0].value);
+               EXPECT_NE(I->dest[0].value, I->src[1].value);
+            }
+         }
+         EXPECT_EQ(ands, 1u);
+         ralloc_free(mem);
+      }
+
+      /* 2. Only src[1] (mask, at r0) killed while src[0] stays live: dest
+       *    must not overwrite src[1]. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index mask = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index y = agx_and(b, x, mask);
+         agx_unit_test(b, x);
+         agx_unit_test(b, y);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned ands = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BITOP &&
+                (I->truth_table & 0xfu) == 0x8u) {
+               ++ands;
+               EXPECT_NE(I->dest[0].value, I->src[1].value);
+               EXPECT_NE(I->dest[0].value, I->src[0].value);
+            }
+         }
+         EXPECT_EQ(ands, 1u);
+         ralloc_free(mem);
+      }
+
+      /* 3. Duplicate killed operand and(x, x): x is also src[1], so dest must
+       *    not overwrite it. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index y = agx_and(b, x, x);
+         agx_unit_test(b, y);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned ands = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BITOP &&
+                (I->truth_table & 0xfu) == 0x8u) {
+               ++ands;
+               EXPECT_NE(I->dest[0].value, I->src[1].value);
+            }
+         }
+         EXPECT_EQ(ands, 1u);
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* On AGX3, BFEIL forbids overwriting its boundary/shift operand (src[2]),
+ * while coalescing the destination with src[0] (base) or src[1] (value) is
+ * legal. Verify src[0]/src[1] early-kill and coalesce while src[2] is never
+ * clobbered.
+ */
+TEST(RAEarlyKill, Agx3BfeilEarlyKillsValueAndBaseNotBoundary)
+{
+   struct target {
+      agx_isa_encoding encoding;
+      agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const target &t : targets) {
+      SCOPED_TRACE(::testing::Message()
+                   << "chip=" << t.chip << " agx3d=" << t.emit_agx3d);
+
+      /* 1. SRL form bfeil(0, val, shift) with both val and shift killed: dest
+       *    coalesces into val (src[1]) and keeps shift (src[2]) distinct. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index val = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index shift = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, y, agx_zero(), val, shift, 0);
+         agx_unit_test(b, y);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned shifts = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BFEIL) {
+               ++shifts;
+               EXPECT_EQ(I->dest[0].value, 0u);
+               EXPECT_EQ(I->dest[0].value, I->src[1].value);
+               EXPECT_NE(I->dest[0].value, I->src[2].value);
+            }
+         }
+         EXPECT_EQ(shifts, 1u);
+         ralloc_free(mem);
+      }
+
+      /* 2. 3-register bfeil(base, val, shift) with base (src[0]) and shift
+       *    (src[2]) killed and val live: dest coalesces into src[0]. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index val = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index shift = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, y, base, val, shift, 0);
+         agx_unit_test(b, val);
+         agx_unit_test(b, y);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned shifts = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BFEIL) {
+               ++shifts;
+               EXPECT_EQ(I->dest[0].value, 0u);
+               EXPECT_EQ(I->dest[0].value, I->src[0].value);
+               EXPECT_NE(I->dest[0].value, I->src[2].value);
+            }
+         }
+         EXPECT_EQ(shifts, 1u);
+         ralloc_free(mem);
+      }
+
+      /* 3. Only shift (src[2], at r0) killed while val stays live: dest must
+       *    not overwrite src[2]. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index shift = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index val = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, y, agx_zero(), val, shift, 0);
+         agx_unit_test(b, val);
+         agx_unit_test(b, y);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned shifts = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BFEIL) {
+               ++shifts;
+               EXPECT_NE(I->dest[0].value, I->src[2].value);
+               EXPECT_NE(I->dest[0].value, I->src[1].value);
+            }
+         }
+         EXPECT_EQ(shifts, 1u);
+         ralloc_free(mem);
+      }
+
+      /* 4. Duplicate killed operand bfeil(0, x, x): x is also src[2], so dest
+       *    must not overwrite it. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, y, agx_zero(), x, x, 0);
+         agx_unit_test(b, y);
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned shifts = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BFEIL) {
+               ++shifts;
+               EXPECT_NE(I->dest[0].value, I->src[2].value);
+            }
+         }
+         EXPECT_EQ(shifts, 1u);
+         ralloc_free(mem);
+      }
+   }
+}
