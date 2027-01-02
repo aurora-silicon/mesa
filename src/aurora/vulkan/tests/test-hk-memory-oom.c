@@ -14,8 +14,10 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_memory_budget.h"
+#include "hk_shader.h"
 #include "hk_wsi.h"
 #include "vk_alloc.h"
+#include "vk_pipeline_cache.h"
 #include "wsi_common_private.h"
 #include "wsi_common_entrypoints.h"
 #include "drm-uapi/drm_fourcc.h"
@@ -1138,6 +1140,287 @@ test_bind_buffer_memory2_status(struct hk_device *dev)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
    dev->dev.sparse_ro_offset = saved_ro_offset;
+}
+
+static void
+mock_get_physical_device_properties(VkPhysicalDevice physicalDevice,
+                                    VkPhysicalDeviceProperties *pProperties)
+{
+   (void)physicalDevice;
+   memset(pProperties, 0, sizeof(*pProperties));
+   pProperties->vendorID = 0x106b;
+   pProperties->deviceID = 0x1;
+   memset(pProperties->pipelineCacheUUID, 0x42,
+          sizeof(pProperties->pipelineCacheUUID));
+}
+
+static struct hk_api_shader *
+make_fake_binary_cache_shader(struct hk_device *dev)
+{
+   struct vk_shader *vk = vk_shader_zalloc(
+      &dev->vk, &hk_shader_ops, MESA_SHADER_VERTEX, NULL,
+      hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   assert(vk != NULL);
+   struct hk_api_shader *obj = container_of(vk, struct hk_api_shader, vk);
+   hk_foreach_variant(obj, shader) {
+      simple_mtx_init(&shader->linked.lock, mtx_plain);
+   }
+   return obj;
+}
+
+/* Lock the unchanged max(1 GiB, 2% of RAM) reserve and verify decision-time
+ * OOM reclaim: driver caches, idle standard cmd BOs before BO-cache eviction,
+ * idle shader binary templates, non-waiting glibc malloc_trim(0) with errno
+ * preservation, and single retry strictly gated on reclaimed memory. */
+static void
+test_oom_reclaim_and_reserve_lock(struct hk_device *dev)
+{
+   const uint64_t gib = 1024 * MIB;
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+
+   /* 1. Lock the 1 GiB reserve invariant across UMA memory sizes. */
+   assert(HK_MEMORY_RESERVE_MIN == gib);
+   assert(hk_memory_reserve_for_total(18 * gib) == gib);
+   assert(hk_memory_reserve_for_total(36 * gib) == gib);
+   assert(hk_memory_reserve_for_total(128 * gib) == (128 * gib) / 50);
+
+   passing = 1024;
+   limited = false;
+   free_returns_available = false;
+   fake_swap_free = 0;
+   swap_readable = true;
+   fake_total = 18 * gib;
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* 2. Exact swapless 18 GiB refusal point (avail = 1027.8 MiB vs 1024 MiB
+    * reserve, request = 16 MiB, cached = 0): with nothing reclaimable, refuse
+    * without any blind retry and without weakening the 1 GiB reserve. */
+   const uint64_t m3_refusal_avail = 1027 * MIB + 819 * 1024;
+   set_fake_available(m3_refusal_avail);
+   meminfo_reads = 0;
+   unsigned before_bo = bo_calls;
+#ifdef __GLIBC__
+   malloc_trim_calls = 0;
+   fake_malloc_trim_ret = 0;
+   fake_malloc_trim_release_B = 0;
+   fake_malloc_trim_errno = 0;
+#endif
+   assert(alloc(dev, 16 * MIB, &mem) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 1);
+   assert(bo_calls == before_bo);
+#ifdef __GLIBC__
+   assert(malloc_trim_calls == 1);
+
+   /* 3a. When glibc malloc_trim(0) actually releases freed pages back to the
+    * OS, retry identical admission once against the unchanged 1 GiB reserve
+    * and recover the 16 MiB allocation. */
+   set_fake_available(m3_refusal_avail);
+   meminfo_reads = 0;
+   before_bo = bo_calls;
+   malloc_trim_calls = 0;
+   fake_malloc_trim_ret = 1;
+   fake_malloc_trim_release_B = 128 * MIB;
+   fake_malloc_trim_errno = EAGAIN;
+   assert(alloc(dev, 16 * MIB, &mem) == VK_SUCCESS);
+   assert(malloc_trim_calls == 1);
+   assert(meminfo_reads == 2);
+   assert(bo_calls == before_bo + 1);
+   hk_FreeMemory(hk_device_to_handle(dev), mem, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* 3b. Capture/replay path uses the same reclaim + single retry. */
+   set_fake_available(m3_refusal_avail);
+   meminfo_reads = 0;
+   before_bo = bo_calls;
+   malloc_trim_calls = 0;
+   assert(alloc_capture_replay(dev, 16 * MIB, &mem) == VK_SUCCESS);
+   assert(malloc_trim_calls == 1);
+   assert(meminfo_reads == 2);
+   assert(bo_calls == before_bo + 1);
+   hk_FreeMemory(hk_device_to_handle(dev), mem, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* 3c. If malloc_trim(0) releases some memory but post-trim MemAvailable is
+    * still below request + 1 GiB reserve (1039 - 16 = 1023 < 1024 MiB), the
+    * retry must still refuse: the 1 GiB reserve is never weakened. */
+   set_fake_available(1027 * MIB);
+   meminfo_reads = 0;
+   before_bo = bo_calls;
+   malloc_trim_calls = 0;
+   fake_malloc_trim_ret = 1;
+   fake_malloc_trim_release_B = 12 * MIB;
+   assert(alloc(dev, 16 * MIB, &mem) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(malloc_trim_calls == 1);
+   assert(meminfo_reads == 2);
+   assert(bo_calls == before_bo);
+
+   /* 3d. Non-waiting process-wide CAS prevents concurrent waits/re-entrancy
+    * and strictly preserves caller errno across malloc_trim(0). */
+   malloc_trim_calls = 0;
+   fake_malloc_trim_ret = 1;
+   fake_malloc_trim_release_B = 0;
+   fake_malloc_trim_errno = ENOMEM;
+   fake_malloc_trim_reenter = true;
+   fake_malloc_trim_reenter_result = true;
+   errno = EBUSY;
+   assert(hk_trim_host_heap_on_admission_failure());
+   assert(!fake_malloc_trim_reenter_result);
+   assert(malloc_trim_calls == 1);
+   assert(errno == EBUSY);
+
+   fake_malloc_trim_ret = 0;
+   fake_malloc_trim_release_B = 0;
+   fake_malloc_trim_errno = 0;
+#endif
+
+   /* 4. Trimming dev->vk.mem_cache LRU entries releases unpinned raw cache
+    * blobs and reports exact before/after LRU bytes in reclaim stats. */
+   {
+      struct vk_physical_device *vk_pdev = dev->vk.physical;
+      if (!vk_pdev->dispatch_table.GetPhysicalDeviceProperties)
+         vk_pdev->dispatch_table.GetPhysicalDeviceProperties =
+            mock_get_physical_device_properties;
+      assert(dev->vk.mem_cache == NULL);
+      dev->vk.mem_cache = vk_pipeline_cache_create(
+         &dev->vk,
+         &(struct vk_pipeline_cache_create_info){
+            .force_enable = true,
+            .skip_disk_cache = true,
+            .weak_ref = true,
+            .lru_bytes = 4 * MIB,
+         },
+         NULL);
+      assert(dev->vk.mem_cache != NULL);
+
+      const uint8_t key[16] = {1, 2, 3, 4};
+      uint8_t *payload = calloc(1, 64 * 1024);
+      assert(payload != NULL);
+      struct vk_raw_data_cache_object *raw = vk_raw_data_cache_object_create(
+         &dev->vk, key, sizeof(key), payload, 64 * 1024);
+      free(payload);
+      assert(raw != NULL);
+      struct vk_pipeline_cache_object *inserted =
+         vk_pipeline_cache_add_object(dev->vk.mem_cache, &raw->base);
+      vk_pipeline_cache_object_unref(&dev->vk, inserted);
+      assert(dev->vk.mem_cache->lru_bytes == 64 * 1024);
+
+      struct hk_reclaim_stats stats = {0};
+      assert(hk_device_reclaim_memory_stats(dev, false, &stats));
+      assert(stats.mem_cache_lru_before_B == 64 * 1024);
+      assert(stats.mem_cache_lru_after_B == 0);
+      assert(dev->vk.mem_cache->lru_bytes == 0);
+      assert(vk_pipeline_cache_lookup_object(dev->vk.mem_cache, key,
+                                             sizeof(key),
+                                             &vk_raw_data_cache_object_ops,
+                                             NULL) == NULL);
+
+      vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+      dev->vk.mem_cache = NULL;
+   }
+
+   /* 5. Trimming dev->shader_binary_cache evicts idle (refcount == 1) entries
+    * while preserving live (refcount > 1) entries in the same hash bucket. */
+   {
+      u_rwlock_init(&dev->shader_binary_cache.lock);
+      dev->shader_binary_cache.count = 0;
+      dev->shader_binary_cache.clock_hand = 0;
+      dev->shader_binary_cache.initialized = true;
+
+      const uint64_t bin_idle[2] = {0x1111, 0x2222};
+      const uint64_t bin_live[2] = {0x3333, 0x4444};
+      const uint64_t hash_same_bucket = 0x5500;
+      struct hk_shader_binary_cache_entry *idle_e =
+         hk_shader_binary_cache_insert(dev, bin_idle, sizeof(bin_idle),
+                                       hash_same_bucket, 1,
+                                       make_fake_binary_cache_shader(dev));
+      struct hk_shader_binary_cache_entry *live_e =
+         hk_shader_binary_cache_insert(dev, bin_live, sizeof(bin_live),
+                                       hash_same_bucket, 1,
+                                       make_fake_binary_cache_shader(dev));
+      assert(idle_e && live_e);
+      /* Drop caller ref on idle_e (refcount 2 -> 1); keep caller ref on live_e
+       * (refcount stays 2). */
+      hk_shader_binary_cache_entry_unref(dev, idle_e);
+      assert(dev->shader_binary_cache.count == 2);
+
+      struct hk_reclaim_stats stats = {0};
+      assert(hk_device_reclaim_memory_stats(dev, false, &stats));
+      assert(stats.binary_cache_evicted == 1);
+      assert(dev->shader_binary_cache.count == 1);
+      assert(hk_shader_binary_cache_lookup(dev, bin_idle, sizeof(bin_idle),
+                                           hash_same_bucket, 1) == NULL);
+      struct hk_shader_binary_cache_entry *found =
+         hk_shader_binary_cache_lookup(dev, bin_live, sizeof(bin_live),
+                                       hash_same_bucket, 1);
+      assert(found == live_e);
+      hk_shader_binary_cache_entry_unref(dev, found);
+      hk_shader_binary_cache_entry_unref(dev, live_e);
+      hk_shader_binary_cache_finish(dev);
+   }
+
+   /* 6. Idle standard command-pool BOs must be drained even when large_lru is
+    * empty, and evicted from the AGX BO cache AFTER draining so their pages
+    * return to the system before retrying admission. */
+   {
+      hk_device_init_cmd_bos(dev);
+      struct agx_bo *raw_bo = agx_bo_create_checked(
+         &dev->dev, 16 * MIB, 64 * 1024, 0, "idle cmd bo", NULL, NULL);
+      assert(raw_bo != NULL);
+      struct hk_cmd_bo *cmd_bo = vk_zalloc(
+         &dev->vk.alloc, sizeof(*cmd_bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      assert(cmd_bo != NULL);
+      cmd_bo->bo = raw_bo;
+      cmd_bo->size = 16 * MIB;
+      list_addtail(&cmd_bo->link, &dev->cmd_bos.free_bos[HK_CMD_BO_MAIN]);
+      dev->cmd_bos.num_free_bos[HK_CMD_BO_MAIN] = 1;
+      assert(list_is_empty(&dev->cmd_bos.large_lru));
+      assert(dev->dev.bo_cache.size == 0);
+
+      free_returns_available = true;
+      set_fake_available(1027 * MIB);
+      meminfo_reads = 0;
+      before_bo = bo_calls;
+      assert(alloc(dev, 16 * MIB, &mem) == VK_SUCCESS);
+      assert(meminfo_reads == 2);
+      assert(bo_calls == before_bo + 1);
+      assert(dev->cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+      assert(dev->dev.bo_cache.size == 0);
+
+      hk_FreeMemory(hk_device_to_handle(dev), mem, &allocator);
+      agx_bo_cache_evict_all(&dev->dev);
+      hk_device_finish_cmd_bos(dev);
+      free_returns_available = false;
+   }
+
+   /* 7. Capture/replay inner kernel-ENOMEM retry must re-sample non-kernel
+    * admission after reclaim and refuse without a second BO call if headroom
+    * dropped below request + 1 GiB reserve. */
+#ifdef __GLIBC__
+   {
+      set_fake_available(2048 * MIB);
+      meminfo_reads = 0;
+      before_bo = bo_calls;
+      bo_fails = true;
+      malloc_trim_calls = 0;
+      fake_malloc_trim_ret = 1;
+      fake_malloc_trim_release_B = 0;
+      fake_malloc_trim_override_avail = true;
+      fake_malloc_trim_override_avail_B = 1039 * MIB;
+      assert(alloc_capture_replay(dev, 16 * MIB, &mem) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(malloc_trim_calls == 1);
+      assert(meminfo_reads == 2);
+      assert(bo_calls == before_bo + 1);
+      bo_fails = false;
+      fake_malloc_trim_ret = 0;
+      fake_malloc_trim_override_avail = false;
+      fake_malloc_trim_override_avail_B = 0;
+   }
+#endif
+
+   fake_total = 32 * gib;
+   set_fake_available(64 * gib);
+   limited = true;
 }
 
 int
@@ -2371,6 +2654,7 @@ main(void)
    test_budget_admission(dev);
    test_cgroup_memory_budget(dev);
    test_swap_zram_budget_admission(dev);
+   test_oom_reclaim_and_reserve_lock(dev);
 
    assert(!pinned && !host_live && !kernel_oom_attempts);
    wsi_headless_finish_wsi(&pdev->wsi_device, vk_default_allocator());
