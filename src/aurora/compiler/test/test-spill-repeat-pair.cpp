@@ -4132,3 +4132,98 @@ TEST_F(SpillRepeatPair, InLoopReverseConsumedRematAluChainClearsPcopyReserved)
       ralloc_free(mem);
    }
 }
+
+/*
+ * When actively spilling outside loops, a reorderable non-coherent DEVICE_LOAD
+ * whose live SSA base address stays resident in W is evicted and re-issued by
+ * reload_by_repeat instead of round-tripping through thread-private scratch.
+ * Non-reorderable (potentially aliased by a store) or coherent loads must NOT
+ * be repeated and instead spill to scratch.
+ */
+TEST_F(SpillRepeatPair, RepeatsLiveSourceReorderableDeviceLoadInsteadOfScratch)
+{
+   struct load_case {
+      enum agx_chip chip;
+      bool can_reorder;
+      bool coherent;
+      bool expect_repeat;
+   };
+   const load_case cases[] = {
+      {AGX_CHIP_G15S, true, false, true},
+      {AGX_CHIP_G17S, true, false, true},
+      {AGX_CHIP_G15S, false, false, false},
+      {AGX_CHIP_G15S, true, true, false},
+   };
+
+   for (const load_case &tc : cases) {
+      SCOPED_TRACE(tc.chip);
+      SCOPED_TRACE(tc.can_reorder);
+      SCOPED_TRACE(tc.coherent);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, tc.chip);
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      /* Live 64-bit SSA address (4h) derived from a non-remat op, so the
+       * DEVICE_LOAD has 1 live non-remat SSA source in W. */
+      agx_index base = agx_dfdx(b, agx_uniform(0, AGX_SIZE_64));
+      agx_index ld_val = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld = agx_device_load_to(b, ld_val, base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 0x1, 0, false);
+      ld->memory_can_reorder = tc.can_reorder;
+      ld->coherent = tc.coherent;
+
+      agx_index live_a = agx_dfdx(b, agx_uniform(4, AGX_SIZE_32));
+      agx_index live_b = agx_dfdx(b, agx_uniform(6, AGX_SIZE_32));
+      agx_index live_c = agx_dfdx(b, agx_uniform(8, AGX_SIZE_32));
+      agx_unit_test(b, ld_val);
+
+      /* Pressure spike: base(4h) + live_a/b/c(6h) + ld_val(2h) + peak[3](6h) =
+       * 18h > k=16h. `ld_val` has the furthest next use among non-peak values
+       * while `base` is used sooner and stays resident in W. */
+      agx_index peak[3] = {
+         agx_dfdx(b, agx_uniform(20, AGX_SIZE_32)),
+         agx_dfdx(b, agx_uniform(22, AGX_SIZE_32)),
+         agx_dfdx(b, agx_uniform(24, AGX_SIZE_32)),
+      };
+      for (agx_index p : peak)
+         agx_unit_test(b, p);
+      agx_unit_test(b, base);
+      agx_unit_test(b, live_a);
+      agx_unit_test(b, live_b);
+      agx_unit_test(b, live_c);
+      agx_unit_test(b, ld_val);
+      agx_unit_test(b, base);
+      agx_unit_test(b, live_a);
+      agx_unit_test(b, live_b);
+      agx_unit_test(b, live_c);
+
+      agx_compute_liveness(b->shader);
+      agx_test_spill(b->shader, 16);
+      agx_compute_liveness(b->shader);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false), 16u);
+
+      unsigned stores = 0, fills = 0, dloads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+            stores++;
+         if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+            fills++;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            dloads++;
+      }
+
+      if (tc.expect_repeat) {
+         EXPECT_EQ(stores, 0u);
+         EXPECT_EQ(fills, 0u);
+         EXPECT_GE(dloads, 2u);
+      } else {
+         EXPECT_EQ(dloads, 1u);
+         EXPECT_GT(stores + fills, 0u);
+      }
+      ralloc_free(mem);
+   }
+}

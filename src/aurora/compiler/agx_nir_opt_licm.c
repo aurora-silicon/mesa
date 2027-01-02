@@ -4398,6 +4398,9 @@ is_zero_reg_remat_leaf(const nir_instr *instr, bool aggressive)
    case nir_intrinsic_load_preamble:
    case nir_intrinsic_load_push_constant:
    case nir_intrinsic_load_kernel_input:
+   case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
       return true;
    case nir_intrinsic_load_global_invocation_id:
    case nir_intrinsic_load_workgroup_size:
@@ -9847,6 +9850,185 @@ sink_conv_if_const_loads(nir_shader *shader, nir_block *blk,
 }
 
 static bool
+is_split_remat_scs_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_scs_agx:
+      return true;
+   case nir_intrinsic_load_scs_indexed_agx:
+   case nir_intrinsic_load_scs_base_agx:
+   case nir_intrinsic_load_scs_register_agx:
+      return nir_intrinsic_flags(intr) == 0;
+   default:
+      return false;
+   }
+}
+
+/* Fail-closed check for any instruction that may mutate Shader Core Storage
+ * (SCS) or synchronize/reorder against SCS writes. Private per-thread SCS
+ * SRAM is disjoint from device global/SSBO/image/shared/scratch/output memory,
+ * so plain stores/atomics to those disjoint spaces cannot mutate SCS; all
+ * SCS stores, touch/fence-flagged SCS loads, RT traversal intrinsics,
+ * barriers/fences, calls, and unknown non-eliminable intrinsics fail closed.
+ */
+static bool
+instr_may_mutate_scs(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   if (is_split_remat_scs_load(instr) || is_zero_reg_remat_leaf(instr, true))
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_scs_agx:
+   case nir_intrinsic_store_scs_indexed_agx:
+   case nir_intrinsic_store_scs_uniform_agx:
+   case nir_intrinsic_store_scs_base_agx:
+   case nir_intrinsic_load_scs_indexed_agx:
+   case nir_intrinsic_load_scs_base_agx:
+   case nir_intrinsic_load_scs_register_agx:
+   case nir_intrinsic_load_scs_uniform_agx:
+   case nir_intrinsic_intersect_ray_gen1_agx:
+   case nir_intrinsic_continue_ray_gen1_agx:
+   case nir_intrinsic_intersect_ray_agx:
+   case nir_intrinsic_continue_ray_agx:
+   case nir_intrinsic_enter_query_agx:
+   case nir_intrinsic_barrier:
+   case nir_intrinsic_rt_scs_barrier_agx:
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+   case nir_intrinsic_fence_pbe_to_tex_agx:
+   case nir_intrinsic_fence_mem_to_tex_agx:
+   case nir_intrinsic_fence_pbe_to_tex_pixel_agx:
+   case nir_intrinsic_fence_helper_exit_agx:
+   case nir_intrinsic_fence_mesh_uvb_agx:
+   case nir_intrinsic_mesh_payload_entry_barrier_agx:
+   case nir_intrinsic_object_payload_exit_barrier_agx:
+      return true;
+   default:
+      break;
+   }
+
+   if (nir_intrinsic_infos[intr->intrinsic].flags &
+       NIR_INTRINSIC_CAN_ELIMINATE) {
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+         return true;
+      return false;
+   }
+
+   /* Disjoint non-SCS memory stores and atomics cannot mutate SCS SRAM. */
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_global_atomic_agx:
+   case nir_intrinsic_global_atomic_swap_agx:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+      return false;
+   default:
+      return true;
+   }
+}
+
+/* Exact reverse-BFS CFG proof that no SCS-mutating or synchronizing
+ * instruction can execute on any path from `instr` in `blk` to any remote
+ * insertion point `first_in_remote[r]` in `remote_blks[r]`. Because `blk`
+ * dominates every `remote_blks[r]`, walking predecessors backward from every
+ * `remote_blks[r]` while stopping at `blk` covers every intermediate block on
+ * every CFG path between `blk` and any remote use (including backedges into a
+ * remote block or paths through one remote block into another).
+ */
+static bool
+scs_mutated_between(nir_block *blk, nir_instr *instr,
+                    nir_block *const *remote_blks,
+                    nir_instr *const *first_in_remote, unsigned nr_remote,
+                    const bool *block_has_scs_hazard, unsigned num_blocks,
+                    BITSET_WORD *visited, nir_block **queue)
+{
+   for (nir_instr *u = nir_instr_next(instr); u != NULL; u = nir_instr_next(u)) {
+      if (instr_may_mutate_scs(u))
+         return true;
+   }
+
+   memset(visited, 0, BITSET_BYTES(num_blocks));
+   unsigned qhead = 0, qtail = 0;
+
+   for (unsigned r = 0; r < nr_remote; ++r) {
+      nir_block *ub = remote_blks[r];
+      nir_foreach_instr(u, ub) {
+         if (u == first_in_remote[r])
+            break;
+         if (instr_may_mutate_scs(u))
+            return true;
+      }
+      util_dynarray_foreach(&ub->predecessors, nir_block *, predp) {
+         nir_block *pred = *predp;
+         if (!pred || pred == blk || nir_block_is_unreachable(pred))
+            continue;
+         if (!BITSET_TEST(visited, pred->index)) {
+            BITSET_SET(visited, pred->index);
+            queue[qtail++] = pred;
+         }
+      }
+   }
+
+   while (qhead < qtail) {
+      nir_block *cur = queue[qhead++];
+      if (block_has_scs_hazard[cur->index])
+         return true;
+      util_dynarray_foreach(&cur->predecessors, nir_block *, predp) {
+         nir_block *pred = *predp;
+         if (!pred || pred == blk || nir_block_is_unreachable(pred))
+            continue;
+         if (!BITSET_TEST(visited, pred->index)) {
+            BITSET_SET(visited, pred->index);
+            queue[qtail++] = pred;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
 is_split_remat_readonly_load(const nir_instr *instr)
 {
    if (instr->type != nir_instr_type_intrinsic)
@@ -9907,11 +10089,13 @@ split_remat_src_matches_cb(nir_src *src, void *data)
    return true;
 }
 
-#define SPLIT_PACK64_MAX_CONE 8
+#define SPLIT_REMAT_MAX_CONE 8
 
-struct split_pack64_cone {
-   nir_instr *instrs[SPLIT_PACK64_MAX_CONE];
+struct split_remat_cone {
+   nir_instr *instrs[SPLIT_REMAT_MAX_CONE];
    unsigned count;
+   unsigned loads;
+   unsigned max_loads;
    nir_def *added_defs[4];
    unsigned num_added;
    unsigned added_halves;
@@ -9922,22 +10106,33 @@ struct split_pack64_cone {
 };
 
 static bool
-collect_split_pack64_src(nir_src *src, void *data)
+collect_split_remat_src(nir_src *src, void *data)
 {
-   struct split_pack64_cone *c = data;
+   struct split_remat_cone *c = data;
    if (!c->ok)
       return false;
 
    nir_def *sd = src->ssa;
    nir_instr *prod = nir_def_instr(sd);
    if (prod->type == nir_instr_type_load_const ||
-       prod->type == nir_instr_type_undef ||
-       is_zero_reg_remat_leaf(prod, false))
+       prod->type == nir_instr_type_undef)
       return true;
 
    for (unsigned i = 0; i < c->count; ++i) {
       if (c->instrs[i] == prod)
          return true;
+   }
+
+   if (is_zero_reg_remat_leaf(prod, false)) {
+      if (prod->block == c->blk && prod->type == nir_instr_type_intrinsic &&
+          sd->index < c->est->ssa_alloc &&
+          !BITSET_TEST(c->blk_live_out, sd->index) &&
+          c->count < SPLIT_REMAT_MAX_CONE) {
+         c->instrs[c->count++] = prod;
+         nir_foreach_src(prod, collect_split_remat_src, c);
+         return c->ok;
+      }
+      return true;
    }
 
    if (sd->index >= c->est->ssa_alloc) {
@@ -9948,15 +10143,26 @@ collect_split_pack64_src(nir_src *src, void *data)
    if (BITSET_TEST(c->blk_live_out, sd->index))
       return true;
 
-   if (prod->block == c->blk && prod->type == nir_instr_type_alu &&
-       sink_lca_eligible(prod, false)) {
-      if (c->count >= SPLIT_PACK64_MAX_CONE) {
-         c->ok = false;
-         return false;
+   if (prod->block == c->blk) {
+      if (prod->type == nir_instr_type_alu && sink_lca_eligible(prod, false)) {
+         if (c->count >= SPLIT_REMAT_MAX_CONE) {
+            c->ok = false;
+            return false;
+         }
+         c->instrs[c->count++] = prod;
+         nir_foreach_src(prod, collect_split_remat_src, c);
+         return c->ok;
       }
-      c->instrs[c->count++] = prod;
-      nir_foreach_src(prod, collect_split_pack64_src, c);
-      return c->ok;
+      if (c->loads < c->max_loads && is_split_remat_readonly_load(prod)) {
+         if (c->count >= SPLIT_REMAT_MAX_CONE) {
+            c->ok = false;
+            return false;
+         }
+         c->loads++;
+         c->instrs[c->count++] = prod;
+         nir_foreach_src(prod, collect_split_remat_src, c);
+         return c->ok;
+      }
    }
 
    for (unsigned i = 0; i < c->num_added; ++i) {
@@ -10054,6 +10260,8 @@ sink_split_hot_readonly_loads(nir_shader *shader,
       }
 
       unsigned *block_peaks = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+      bool *block_has_scs_hazard =
+         rzalloc_array(mem_ctx, bool, impl->num_blocks);
       nir_block **blocks = rzalloc_array(mem_ctx, nir_block *, impl->num_blocks);
       struct util_dynarray tmp_instrs = UTIL_DYNARRAY_INIT;
       nir_foreach_block(block, impl) {
@@ -10062,6 +10270,8 @@ sink_split_hot_readonly_loads(nir_shader *shader,
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_phi)
                util_dynarray_append(&tmp_instrs, instr);
+            if (instr_may_mutate_scs(instr))
+               block_has_scs_hazard[block->index] = true;
          }
          block_peaks[block->index] = block_peak_instrs(
             &est, block, &block->live_out, NULL,
@@ -10071,6 +10281,9 @@ sink_split_hot_readonly_loads(nir_shader *shader,
       util_dynarray_fini(&tmp_instrs);
 
       BITSET_WORD *blk_live_out = BITSET_RZALLOC(mem_ctx, est.ssa_alloc);
+      BITSET_WORD *scs_visited = BITSET_RZALLOC(mem_ctx, impl->num_blocks);
+      nir_block **scs_queue =
+         ralloc_array(mem_ctx, nir_block *, impl->num_blocks);
       bool impl_progress = false;
 
       for (unsigned bi = impl->num_blocks; bi-- > 0;) {
@@ -10102,33 +10315,40 @@ sink_split_hot_readonly_loads(nir_shader *shader,
             const bool is_load =
                loop_const_only ? is_uniform_const_load(instr)
                                : is_split_remat_readonly_load(instr);
+            const bool is_scs_load =
+               !loop_const_only && !is_load && is_split_remat_scs_load(instr);
             bool is_zero_mov = false;
             bool is_pack64 = false;
-            if (!is_load && split_loop_consts &&
-                instr->type == nir_instr_type_alu) {
+            if (!is_load && !is_scs_load && instr->type == nir_instr_type_alu) {
                nir_alu_instr *alu = nir_instr_as_alu(instr);
-               if (alu->op == nir_op_mov) {
+               if (split_loop_consts && alu->op == nir_op_mov) {
                   nir_instr *prod = nir_def_instr(alu->src[0].src.ssa);
                   is_zero_mov = prod->type == nir_instr_type_load_const ||
                                 prod->type == nir_instr_type_undef ||
                                 is_zero_reg_remat_leaf(prod, false);
-               } else if (alu->op == nir_op_pack_64_2x32_split) {
+               } else if ((!loop_const_only || split_loop_consts) &&
+                          alu->op == nir_op_pack_64_2x32_split) {
                   is_pack64 = true;
                }
             }
-            if (!is_load && !is_zero_mov && !is_pack64)
+            if (!is_load && !is_scs_load && !is_zero_mov && !is_pack64)
                continue;
 
             const bool is_const_split =
                split_loop_consts &&
                (is_uniform_const_load(instr) || is_zero_mov || is_pack64);
-            const unsigned instr_max_remote = is_const_split ? 16u : 6u;
+            const unsigned instr_max_remote =
+               (is_const_split || is_scs_load) ? 16u
+                                               : (is_pack64 ? 12u : 6u);
 
             nir_def *def = nir_instr_def(instr);
             if (!def || def->index >= est.ssa_alloc)
                continue;
 
-            const unsigned min_def_halves = is_zero_mov ? 2u : 4u;
+            const unsigned min_def_halves =
+               (is_zero_mov || (!loop_const_only && (is_load || is_scs_load)))
+                  ? 2u
+                  : 4u;
             if (est.halves[def->index] < min_def_halves)
                continue;
 
@@ -10139,58 +10359,23 @@ sink_split_hot_readonly_loads(nir_shader *shader,
             nir_def *added_defs[4];
             unsigned num_added = 0;
             unsigned added_halves = 0;
-            struct split_pack64_cone p64 = {0};
+            struct split_remat_cone cone = {0};
 
-            if (is_load) {
-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               const unsigned num_srcs =
-                  nir_intrinsic_infos[intr->intrinsic].num_srcs;
-               bool srcs_ok = true;
-               for (unsigned s = 0; s < num_srcs; ++s) {
-                  nir_def *sd = intr->src[s].ssa;
-                  nir_instr *prod = nir_def_instr(sd);
-                  if (prod->type == nir_instr_type_load_const ||
-                      prod->type == nir_instr_type_undef ||
-                      is_zero_reg_remat_leaf(prod, false))
-                     continue;
-                  if (sd->index >= est.ssa_alloc) {
-                     srcs_ok = false;
-                     break;
-                  }
-                  if (BITSET_TEST(blk_live_out, sd->index))
-                     continue;
-                  bool dup = false;
-                  for (unsigned j = 0; j < num_added; ++j) {
-                     if (added_defs[j] == sd) {
-                        dup = true;
-                        break;
-                     }
-                  }
-                  if (dup)
-                     continue;
-                  if (num_added >= ARRAY_SIZE(added_defs)) {
-                     srcs_ok = false;
-                     break;
-                  }
-                  added_defs[num_added++] = sd;
-                  added_halves += est.halves[sd->index];
-               }
-               if (!srcs_ok)
+            if (is_load || is_scs_load || is_pack64) {
+               cone.instrs[0] = instr;
+               cone.count = 1;
+               cone.max_loads = is_pack64 ? 1u : 0u;
+               cone.blk = blk;
+               cone.blk_live_out = blk_live_out;
+               cone.est = &est;
+               cone.ok = true;
+               nir_foreach_src(instr, collect_split_remat_src, &cone);
+               if (!cone.ok)
                   continue;
-            } else if (is_pack64) {
-               p64.instrs[0] = instr;
-               p64.count = 1;
-               p64.blk = blk;
-               p64.blk_live_out = blk_live_out;
-               p64.est = &est;
-               p64.ok = true;
-               nir_foreach_src(instr, collect_split_pack64_src, &p64);
-               if (!p64.ok)
-                  continue;
-               num_added = p64.num_added;
-               added_halves = p64.added_halves;
+               num_added = cone.num_added;
+               added_halves = cone.added_halves;
                for (unsigned j = 0; j < num_added; ++j)
-                  added_defs[j] = p64.added_defs[j];
+                  added_defs[j] = cone.added_defs[j];
             }
 
             nir_alu_instr *wrappers[16];
@@ -10241,8 +10426,10 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                nir_block *ub = src_use_block_for_dom(use);
                if (!ub || nir_block_is_unreachable(ub) ||
                    !nir_block_dominates(blk, ub) ||
-                   !loop_is_same_or_enclosing(block_loop[blk->index],
-                                              block_loop[ub->index])) {
+                   (is_scs_load
+                       ? block_loop[ub->index] != block_loop[blk->index]
+                       : !loop_is_same_or_enclosing(block_loop[blk->index],
+                                                    block_loop[ub->index]))) {
                   uses_ok = false;
                   break;
                }
@@ -10317,6 +10504,18 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                 max_remote_idx <= blk->index)
                continue;
 
+            /* Narrow (2-half) loads are only worth splitting when cloning
+             * adds zero live-out halves across a small set of remote blocks. */
+            if (!is_zero_mov && live_out_halves < 4u &&
+                (added_halves > 0 || nr_remote > 4u))
+               continue;
+
+            /* Load-backed pack_64 cones on non-const-split shaders must add
+             * zero live-out halves and stay within a modest remote fanout. */
+            if (is_pack64 && !is_const_split && cone.loads > 0 &&
+                (added_halves > 0 || nr_remote > 10u))
+               continue;
+
             bool spans_hot = false;
             bool spans_loop = false;
             for (unsigned k = blk->index + 1; k < max_remote_idx; ++k) {
@@ -10336,36 +10535,30 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                }
             }
             const bool used_const_split_ext =
-               nr_remote > 6u || nr_wrappers > 0u || has_phi_use ||
-               (!used_in_blk && nr_remote < 2u);
+               nr_wrappers > 0u || has_phi_use ||
+               (!used_in_blk && nr_remote < 2u) ||
+               (is_load && nr_remote > 6u);
             const bool need_loop =
-               loop_const_only || !is_load || used_const_split_ext;
+               loop_const_only || is_zero_mov ||
+               (is_const_split && used_const_split_ext) ||
+               (is_pack64 && is_const_split && nr_remote > 12u);
             if (need_loop) {
                if (!spans_loop)
                   continue;
             } else if (!spans_hot &&
-                       !(block_peaks[blk->index] >= 112 &&
+                       !(live_out_halves >= 4u &&
+                         block_peaks[blk->index] >= 112 &&
                          last_blk_idx > instr->index + 24u)) {
                continue;
             }
 
-            if (is_pack64) {
-               /* Sort cone in original instruction order within `blk`. */
-               for (unsigned i = 1; i < p64.count; ++i) {
-                  nir_instr *key = p64.instrs[i];
-                  unsigned j = i;
-                  while (j > 0 && p64.instrs[j - 1]->index > key->index) {
-                     p64.instrs[j] = p64.instrs[j - 1];
-                     j--;
-                  }
-                  p64.instrs[j] = key;
-               }
-               assert(p64.instrs[p64.count - 1] == instr);
-            }
+            /* Never trade a dead-in-blk value for extra live-out sources across
+             * an intervening loop when not in explicit loop-const split mode. */
+            if (!is_const_split && !used_in_blk && added_halves > 0 &&
+                spans_loop)
+               continue;
 
-            nir_def *clones[16];
-            nir_def *wclones[16][16];
-            memset(wclones, 0, sizeof(wclones));
+            nir_instr *first_in_remote[16];
             for (unsigned r = 0; r < nr_remote; ++r) {
                nir_block *ub = remote_blks[r];
                struct split_remat_src_match m = {0};
@@ -10386,14 +10579,43 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                      break;
                   }
                }
+               first_in_remote[r] = first_in_ub;
+            }
+
+            if (is_scs_load &&
+                scs_mutated_between(blk, instr, remote_blks, first_in_remote,
+                                    nr_remote, block_has_scs_hazard,
+                                    impl->num_blocks, scs_visited, scs_queue))
+               continue;
+
+            if (cone.count > 1) {
+               /* Sort cone in original instruction order within `blk`. */
+               for (unsigned i = 1; i < cone.count; ++i) {
+                  nir_instr *key = cone.instrs[i];
+                  unsigned j = i;
+                  while (j > 0 && cone.instrs[j - 1]->index > key->index) {
+                     cone.instrs[j] = cone.instrs[j - 1];
+                     j--;
+                  }
+                  cone.instrs[j] = key;
+               }
+               assert(cone.instrs[cone.count - 1] == instr);
+            }
+
+            nir_def *clones[16];
+            nir_def *wclones[16][16];
+            memset(wclones, 0, sizeof(wclones));
+            for (unsigned r = 0; r < nr_remote; ++r) {
+               nir_block *ub = remote_blks[r];
+               nir_instr *first_in_ub = first_in_remote[r];
                nir_cursor cur = first_in_ub ? nir_before_instr(first_in_ub)
                                             : nir_after_block_before_jump(ub);
-               if (is_pack64) {
-                  nir_def *orig_defs[SPLIT_PACK64_MAX_CONE];
-                  nir_def *clone_defs[SPLIT_PACK64_MAX_CONE];
-                  for (unsigned ci = 0; ci < p64.count; ++ci) {
-                     orig_defs[ci] = nir_instr_def(p64.instrs[ci]);
-                     nir_instr *c = nir_instr_clone(shader, p64.instrs[ci]);
+               if (cone.count > 1) {
+                  nir_def *orig_defs[SPLIT_REMAT_MAX_CONE];
+                  nir_def *clone_defs[SPLIT_REMAT_MAX_CONE];
+                  for (unsigned ci = 0; ci < cone.count; ++ci) {
+                     orig_defs[ci] = nir_instr_def(cone.instrs[ci]);
+                     nir_instr *c = nir_instr_clone(shader, cone.instrs[ci]);
                      nir_instr_insert(cur, c);
                      struct split_cone_rewrite rw = {
                         .orig_defs = orig_defs,
@@ -10404,24 +10626,24 @@ sink_split_hot_readonly_loads(nir_shader *shader,
                      cur = nir_after_instr(c);
                      clone_defs[ci] = nir_instr_def(c);
                   }
-                  clones[r] = clone_defs[p64.count - 1];
+                  clones[r] = clone_defs[cone.count - 1];
                } else {
                   nir_instr *clone = nir_instr_clone(shader, instr);
                   nir_instr_insert(cur, clone);
                   cur = nir_after_instr(clone);
                   clones[r] = nir_instr_def(clone);
+               }
 
-                  for (unsigned wi = 0; wi < nr_wrappers; ++wi) {
-                     if (!(wrapper_remote_mask[wi] & (1u << r)))
-                        continue;
-                     nir_instr *wclone =
-                        nir_instr_clone(shader, &wrappers[wi]->instr);
-                     nir_instr_insert(cur, wclone);
-                     nir_src_rewrite(&nir_instr_as_alu(wclone)->src[0].src,
-                                     clones[r]);
-                     cur = nir_after_instr(wclone);
-                     wclones[wi][r] = nir_instr_def(wclone);
-                  }
+               for (unsigned wi = 0; wi < nr_wrappers; ++wi) {
+                  if (!(wrapper_remote_mask[wi] & (1u << r)))
+                     continue;
+                  nir_instr *wclone =
+                     nir_instr_clone(shader, &wrappers[wi]->instr);
+                  nir_instr_insert(cur, wclone);
+                  nir_src_rewrite(&nir_instr_as_alu(wclone)->src[0].src,
+                                  clones[r]);
+                  cur = nir_after_instr(wclone);
+                  wclones[wi][r] = nir_instr_def(wclone);
                }
             }
 
@@ -10807,8 +11029,7 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
             iter_progress = true;
             split_progress = true;
             moved_loop_load = true;
-            if (split_loop_consts)
-               nir_opt_dce(shader);
+            nir_opt_dce(shader);
          }
       }
 

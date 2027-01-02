@@ -2274,8 +2274,21 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
       non_remat_srcs++;
    }
 
-   if (is_load && non_remat_srcs > 0)
-      return false;
+   if (is_load) {
+      if (I->coherent)
+         return false;
+      if (non_remat_srcs > 0) {
+         /* When actively spilling outside loops, allow evicting a reorderable
+          * non-coherent DEVICE_LOAD whose live SSA address sources stay
+          * resident in W (at most 2, e.g. 64-bit base + offset) so
+          * reload_by_repeat can re-issue the read-only load instead of
+          * round-tripping through thread-private scratch memory. */
+         if (ctx->remat_only || in_loop || I->op != AGX_OPCODE_DEVICE_LOAD ||
+             non_remat_srcs > 2 || remat_srcs > 1)
+            return false;
+         return true;
+      }
+   }
 
    /* can_reload_by_repeat supports at most one repeated ALU operand; a binary
     * ALU op may combine two live register sources when both stay live through

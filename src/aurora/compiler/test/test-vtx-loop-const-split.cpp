@@ -784,4 +784,280 @@ TEST_F(VtxLoopConstSplit, SpillingLoopingVsConstSplitBeforeLoadSink)
    }
 }
 
+/* Helper to emit a >= 112-half high-pressure region inside the current block so
+ * sink_split_hot_readonly_loads() sees intervening high register pressure. */
+static nir_def *
+emit_high_pressure_span(nir_builder *b, nir_def *buf, nir_def *tid)
+{
+   nir_def *vals[14];
+   nir_def *base_off = nir_imul_imm(b, tid, 256);
+   for (unsigned k = 0; k < 14; ++k) {
+      nir_def *addr =
+         nir_iadd(b, buf, nir_u2u64(b, nir_iadd_imm(b, base_off, k * 16)));
+      vals[k] = nir_load_global(b, 4, 32, addr, .align_mul = 16);
+   }
+   nir_def *sum = vals[0];
+   for (unsigned k = 1; k < 14; ++k)
+      sum = nir_fadd(b, sum, vals[k]);
+   return sum;
+}
+
+TEST_F(VtxLoopConstSplit, SplitsReadonlyAddressConeAndPack64InCompute)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cs_split_ro_cone_pack64");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_load_local_invocation_index(&b);
+   nir_def *ro_base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *desc_base = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *work_buf = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *out_buf = nir_load_preamble(&b, 1, 64, .base = 12);
+   nir_def *cond0 = nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0);
+   nir_def *cond1 = nir_ine_imm(&b, nir_iand_imm(&b, tid, 2), 0);
+
+   /* 4-op address cone rooted in zero-reg load_local_invocation_index feeding
+    * a vec4 constant load (mirrors the buffer-descriptor load pattern). */
+   nir_def *a0 = nir_ishl_imm(&b, tid, 2);
+   nir_def *a1 = nir_iadd_imm(&b, a0, 16);
+   nir_def *a2 = nir_umin(&b, a1, nir_imm_int(&b, 1024));
+   nir_def *const_vec = mk_const_load(
+      &b, 4, desc_base, a2, 0,
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE));
+
+   /* Readonly reorderable load_agx vec4 + load-backed pack_64_2x32_split. */
+   nir_def *ro_vec = nir_load_agx(
+      &b, 4, 32, ro_base, nir_imm_int(&b, 0),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_def *desc_words = mk_const_load(
+      &b, 4, desc_base, nir_imm_int(&b, 0), 0,
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE));
+   nir_def *ptr64 = nir_pack_64_2x32_split(&b, nir_channel(&b, desc_words, 2),
+                                           nir_channel(&b, desc_words, 3));
+
+   /* Early use of ro_vec, const_vec, and ptr64 in b0 so single-LCA sinking
+    * cannot move them across the high-pressure region. */
+   nir_def *early = nir_fadd(&b, nir_fadd(&b, ro_vec, const_vec),
+                             nir_vec4(&b, nir_channel(&b, desc_words, 0),
+                                      nir_channel(&b, desc_words, 1),
+                                      nir_imm_float(&b, 1.0f),
+                                      nir_imm_float(&b, 2.0f)));
+   nir_def *early_ld = nir_load_global(&b, 4, 32, ptr64, .align_mul = 16);
+   nir_store_global(&b, nir_fadd(&b, early, early_ld), out_buf, .align_mul = 16);
+
+   /* Intervening high-pressure block (>= 112 halves). */
+   nir_push_if(&b, cond0);
+   nir_def *hp = emit_high_pressure_span(&b, work_buf, tid);
+   nir_store_global(&b, hp, nir_iadd_imm(&b, out_buf, 16), .align_mul = 16);
+   nir_pop_if(&b, NULL);
+
+   /* Two remote consumer blocks in the same loop depth. */
+   nir_if *nif1 = nir_push_if(&b, cond1);
+   nir_block *r1 = nir_cursor_current_block(b.cursor);
+   nir_def *r1_ld = nir_load_global(&b, 4, 32, ptr64, .align_mul = 16);
+   nir_def *r1_v = nir_fadd(&b, nir_fadd(&b, ro_vec, const_vec), r1_ld);
+   nir_store_global(&b, r1_v, nir_iadd_imm(&b, out_buf, 32), .align_mul = 16);
+   nir_push_else(&b, nif1);
+   nir_block *r2 = nir_cursor_current_block(b.cursor);
+   nir_def *r2_ld = nir_load_global(&b, 4, 32, ptr64, .align_mul = 16);
+   nir_def *r2_v = nir_fmul(&b, nir_fadd(&b, ro_vec, const_vec), r2_ld);
+   nir_store_global(&b, r2_v, nir_iadd_imm(&b, out_buf, 48), .align_mul = 16);
+   nir_pop_if(&b, nif1);
+
+   nir_validate_shader(b.shader, "before compute cone split");
+   ASSERT_TRUE(agx_nir_opt_sink_to_lca_split(
+      b.shader, AGX_ISA_ENCODING_AGX3B, /*sink_loads=*/true,
+      /*split_loop_consts=*/false));
+   nir_validate_shader(b.shader, "after compute cone split");
+
+   /* All three (readonly load_agx, address-cone load_constant_agx, and
+    * load-backed pack_64_2x32_split) must be cloned into both remote blocks. */
+   EXPECT_GE(count_block_intrinsics(r1, nir_intrinsic_load_agx), 1u);
+   EXPECT_GE(count_block_intrinsics(r2, nir_intrinsic_load_agx), 1u);
+   EXPECT_GE(count_block_intrinsics(r1, nir_intrinsic_load_constant_agx), 2u);
+   EXPECT_GE(count_block_intrinsics(r2, nir_intrinsic_load_constant_agx), 2u);
+   EXPECT_GE(count_block_alu(r1, nir_op_pack_64_2x32_split), 1u);
+   EXPECT_GE(count_block_alu(r2, nir_op_pack_64_2x32_split), 1u);
+   EXPECT_GE(count_block_alu(r1, nir_op_umin), 1u);
+   EXPECT_GE(count_block_alu(r2, nir_op_umin), 1u);
+
+   ralloc_free(b.shader);
+}
+
+TEST_F(VtxLoopConstSplit, DoesNotSplitNonReadonlyOrCoherentLoads)
+{
+   const enum gl_access_qualifier bad_accesses[] = {
+      /* Writable (missing ACCESS_NON_WRITEABLE) — aliasing store may mutate. */
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE),
+      /* Non-reorderable (missing ACCESS_CAN_REORDER). */
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE),
+      /* Coherent / barrier-ordered load. */
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                 ACCESS_COHERENT),
+   };
+
+   for (unsigned case_i = 0; case_i < ARRAY_SIZE(bad_accesses); ++case_i) {
+      SCOPED_TRACE(case_i);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs_guard_bad_load_agx");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *work_buf = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *out_buf = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *cond0 = nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0);
+      nir_def *cond1 = nir_ine_imm(&b, nir_iand_imm(&b, tid, 2), 0);
+
+      nir_def *ld = nir_load_agx(&b, 4, 32, buf, nir_imm_int(&b, 0),
+                                 .access = bad_accesses[case_i],
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_store_global(&b, ld, out_buf, .align_mul = 16);
+
+      nir_push_if(&b, cond0);
+      /* Intervening aliasing store + high pressure. */
+      nir_store_agx(&b, nir_imm_vec4(&b, 1.0f, 2.0f, 3.0f, 4.0f), buf,
+                    nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+      nir_def *hp = emit_high_pressure_span(&b, work_buf, tid);
+      nir_store_global(&b, hp, nir_iadd_imm(&b, out_buf, 16), .align_mul = 16);
+      nir_pop_if(&b, NULL);
+
+      nir_if *nif1 = nir_push_if(&b, cond1);
+      nir_block *r1 = nir_cursor_current_block(b.cursor);
+      nir_store_global(&b, ld, nir_iadd_imm(&b, out_buf, 32), .align_mul = 16);
+      nir_push_else(&b, nif1);
+      nir_block *r2 = nir_cursor_current_block(b.cursor);
+      nir_store_global(&b, nir_fadd(&b, ld, ld), nir_iadd_imm(&b, out_buf, 48),
+                       .align_mul = 16);
+      nir_pop_if(&b, nif1);
+
+      nir_validate_shader(b.shader, "before bad load guard");
+      agx_nir_opt_sink_to_lca_split(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                    /*sink_loads=*/true,
+                                    /*split_loop_consts=*/false);
+      nir_validate_shader(b.shader, "after bad load guard");
+
+      EXPECT_EQ(count_block_intrinsics(r1, nir_intrinsic_load_agx), 0u);
+      EXPECT_EQ(count_block_intrinsics(r2, nir_intrinsic_load_agx), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(VtxLoopConstSplit, SplitsPureScsIndexedLoadAndGuardsMutations)
+{
+   enum scs_case {
+      SCS_PURE_WITH_DISJOINT_ATOMIC,
+      SCS_MUTATED_BY_STORE_IN_BRANCH,
+      SCS_MUTATED_BY_BARRIER,
+      SCS_MUTATED_BY_RAY_TRAVERSAL,
+      SCS_TOUCH_FLAGGED,
+      SCS_REMOTE_IN_DEEPER_LOOP,
+   };
+
+   for (int tc = SCS_PURE_WITH_DISJOINT_ATOMIC; tc <= SCS_REMOTE_IN_DEEPER_LOOP;
+        ++tc) {
+      SCOPED_TRACE(tc);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs_scs_split_guard");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *work_buf = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_buf = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *cond0 = nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0);
+      nir_def *cond1 = nir_ine_imm(&b, nir_iand_imm(&b, tid, 2), 0);
+
+      nir_def *scs_tid = nir_load_scs_thread_index_agx(&b);
+      nir_def *lane = nir_iand_imm(&b, scs_tid, 31);
+      nir_def *grp = nir_ushr_imm(&b, scs_tid, 5);
+      nir_def *qbase = nir_iadd_imm(&b, nir_imul_imm(&b, grp, 8192), 0x2f8000);
+      const unsigned scs_flags =
+         (tc == SCS_TOUCH_FLAGGED) ? AGX_NIR_SCS_TOUCH : 0u;
+      nir_def *scs_val = nir_load_scs_indexed_agx(
+         &b, 2, 32, qbase, lane, .base = 512, .component = 3,
+         .flags = scs_flags);
+      nir_store_global(&b, scs_val, out_buf, .align_mul = 8);
+
+      nir_push_if(&b, cond0);
+      if (tc == SCS_PURE_WITH_DISJOINT_ATOMIC) {
+         nir_global_atomic_agx(&b, 32, out_buf, nir_imm_int(&b, 0),
+                               nir_imm_int(&b, 1),
+                               .access = ACCESS_COHERENT,
+                               .atomic_op = nir_atomic_op_iadd);
+      } else if (tc == SCS_MUTATED_BY_STORE_IN_BRANCH) {
+         nir_store_scs_indexed_agx(&b, nir_imm_ivec2(&b, 0, 0), qbase, lane,
+                                   .base = 512, .component = 3);
+      } else if (tc == SCS_MUTATED_BY_BARRIER) {
+         nir_rt_scs_barrier_agx(&b);
+      } else if (tc == SCS_MUTATED_BY_RAY_TRAVERSAL) {
+         nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                    nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 0), .base = 0);
+      }
+      nir_def *hp = emit_high_pressure_span(&b, work_buf, tid);
+      nir_store_global(&b, hp, nir_iadd_imm(&b, out_buf, 16), .align_mul = 16);
+      nir_pop_if(&b, NULL);
+
+      nir_block *r1 = NULL;
+      nir_block *r2 = NULL;
+      if (tc == SCS_REMOTE_IN_DEEPER_LOOP) {
+         nir_loop *lp = nir_push_loop(&b);
+         r1 = nir_cursor_current_block(b.cursor);
+         nir_store_global(&b, scs_val, nir_iadd_imm(&b, out_buf, 32),
+                          .align_mul = 8);
+         nir_push_if(&b, cond1);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_pop_loop(&b, lp);
+      } else {
+         nir_if *nif1 = nir_push_if(&b, cond1);
+         r1 = nir_cursor_current_block(b.cursor);
+         nir_store_global(&b, scs_val, nir_iadd_imm(&b, out_buf, 32),
+                          .align_mul = 8);
+         nir_push_else(&b, nif1);
+         r2 = nir_cursor_current_block(b.cursor);
+         nir_store_global(&b, nir_fadd(&b, scs_val, scs_val),
+                          nir_iadd_imm(&b, out_buf, 48), .align_mul = 8);
+         nir_pop_if(&b, nif1);
+      }
+
+      nir_validate_shader(b.shader, "before scs split");
+      agx_nir_opt_sink_to_lca_split(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                    /*sink_loads=*/true,
+                                    /*split_loop_consts=*/false);
+      nir_validate_shader(b.shader, "after scs split");
+
+      if (tc == SCS_PURE_WITH_DISJOINT_ATOMIC) {
+         EXPECT_EQ(count_block_intrinsics(r1, nir_intrinsic_load_scs_indexed_agx),
+                   1u);
+         EXPECT_EQ(count_block_intrinsics(r2, nir_intrinsic_load_scs_indexed_agx),
+                   1u);
+         EXPECT_GE(
+            count_block_intrinsics(r1, nir_intrinsic_load_scs_thread_index_agx),
+            1u);
+         EXPECT_GE(
+            count_block_intrinsics(r2, nir_intrinsic_load_scs_thread_index_agx),
+            1u);
+      } else {
+         EXPECT_EQ(count_block_intrinsics(r1, nir_intrinsic_load_scs_indexed_agx),
+                   0u);
+         if (r2) {
+            EXPECT_EQ(
+               count_block_intrinsics(r2, nir_intrinsic_load_scs_indexed_agx),
+               0u);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */
