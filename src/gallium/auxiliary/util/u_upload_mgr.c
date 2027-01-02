@@ -334,7 +334,9 @@ u_upload_alloc(struct u_upload_mgr *upload,
       buffer_size = u_upload_alloc_buffer(upload, offset + size, releasebuf);
 
       if (unlikely(!buffer_size)) {
+         pipe_resource_release(upload->pipe, *releasebuf);
          *out_offset = ~0;
+         *outbuf = NULL;
          *ptr = NULL;
          *releasebuf = NULL;
          return;
@@ -350,8 +352,10 @@ u_upload_alloc(struct u_upload_mgr *upload,
                                           upload->map_flags,
                                           &upload->transfer);
       if (unlikely(!upload->map)) {
+         pipe_resource_release(upload->pipe, *releasebuf);
          upload->transfer = NULL;
          *out_offset = ~0;
+         *outbuf = NULL;
          *ptr = NULL;
          *releasebuf = NULL;
          return;
