@@ -798,8 +798,12 @@ hk_code_heap_sweep_dead(struct hk_device *dev, bool full)
 {
    struct hk_code_heap *heap = &dev->code_heap;
    struct hk_code_dedup *dedup = heap->dedup;
-   if (full && dev->prolog_epilog.linked_cache)
-      hk_fs_linked_cache_clear(dev, dev->prolog_epilog.linked_cache);
+   if (full) {
+      struct hk_fs_linked_cache *linked_cache =
+         p_atomic_read(&dev->prolog_epilog.linked_cache);
+      if (linked_cache)
+         hk_fs_linked_cache_clear(dev, linked_cache);
+   }
    if (!dedup)
       return false;
 

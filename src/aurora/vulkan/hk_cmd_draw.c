@@ -23173,28 +23173,26 @@ hk_fs_linked_cache_clear(struct hk_device *dev,
    if (!cache)
       return;
 
-   struct hk_fs_linked_cache_entry **old = NULL;
-   uint32_t old_count = 0;
+   struct hk_fs_linked_cache_entry *old = NULL;
 
+   /* A full USC sweep may run after allocation failure. Detach the entries
+    * without allocating, then release BO references outside the cache lock. */
    u_rwlock_wrlock(&cache->lock);
-   old_count = cache->count;
-   if (old_count) {
-      old = malloc(old_count * sizeof(*old));
-      if (old) {
-         memcpy(old, cache->entries, old_count * sizeof(*old));
-         memset(cache->entries, 0, old_count * sizeof(*old));
-         memset(cache->buckets, 0, sizeof(cache->buckets));
-         cache->count = 0;
-         cache->clock_hand = 0;
-      } else {
-         old_count = 0;
-      }
+   for (uint32_t i = 0; i < cache->count; ++i) {
+      struct hk_fs_linked_cache_entry *e = cache->entries[i];
+      e->next = old;
+      old = e;
    }
+   memset(cache->entries, 0, cache->count * sizeof(cache->entries[0]));
+   memset(cache->buckets, 0, sizeof(cache->buckets));
+   cache->count = 0;
+   cache->clock_hand = 0;
    u_rwlock_wrunlock(&cache->lock);
 
-   if (old) {
-      hk_fs_linked_cache_release_entries(dev, old, old_count);
-      free(old);
+   while (old) {
+      struct hk_fs_linked_cache_entry *next = old->next;
+      hk_fs_linked_cache_release_entries(dev, &old, 1);
+      old = next;
    }
 }
 

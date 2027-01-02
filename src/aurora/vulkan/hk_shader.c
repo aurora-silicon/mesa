@@ -22914,8 +22914,10 @@ hk_fs_finalize_reads_external(struct hk_shader *shader,
 static bool
 hk_shader_aux_matches(const struct hk_shader *api, const struct hk_shader *s)
 {
-   if (!api->bo || p_atomic_read(&api->bo->refcnt) <= 0 || !api->code_ptr ||
-       api->code_size != api->b.info.binary_size || !s->b.binary)
+   /* Offsets in a full-binary BO follow that shader's original layout.
+    * Only compact aux BOs can be reused across different binary offsets. */
+   if (!api->bo || !api->bo_size || p_atomic_read(&api->bo->refcnt) <= 0 ||
+       !api->code_ptr || api->code_size != api->b.info.binary_size || !s->b.binary)
       return false;
 
    const bool s_rodata = s->b.info.rodata.size_16 != 0;
