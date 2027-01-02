@@ -82,6 +82,8 @@ enum hk_video_cmd_type {
    HK_VIDEO_CMD_END_CODING,
    HK_VIDEO_CMD_RESET_QUERY_POOL,
    HK_VIDEO_CMD_COPY_QUERY_POOL_RESULTS,
+   HK_VIDEO_CMD_SET_EVENT,
+   HK_VIDEO_CMD_RESET_EVENT,
 };
 
 struct hk_video_decode_payload {
@@ -199,6 +201,7 @@ struct hk_video_cmd {
          uint64_t stride;
          VkQueryResultFlags flags;
       } copy_query;
+      struct hk_event *event;
    };
 };
 
@@ -248,6 +251,10 @@ void hk_video_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
                                           VkDeviceSize dst_offset,
                                           VkDeviceSize stride,
                                           VkQueryResultFlags flags);
+
+void hk_video_cmd_set_event(struct hk_cmd_buffer *cmd, struct hk_event *event);
+void hk_video_cmd_reset_event(struct hk_cmd_buffer *cmd,
+                              struct hk_event *event);
 
 VkResult hk_video_execute_cmd_buffer(struct hk_device *dev,
                                      struct hk_cmd_buffer *cmd);

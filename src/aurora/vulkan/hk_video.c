@@ -21,6 +21,7 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
@@ -622,7 +623,8 @@ hk_GetPhysicalDeviceVideoCapabilitiesKHR(
    VkVideoEncodeH264CapabilitiesKHR *h264_caps =
       vk_find_struct(pCapabilities->pNext, VIDEO_ENCODE_H264_CAPABILITIES_KHR);
    if (h264_caps) {
-      h264_caps->flags = 0;
+      h264_caps->flags =
+         VK_VIDEO_ENCODE_H264_CAPABILITY_PER_SLICE_CONSTANT_QP_BIT_KHR;
       h264_caps->maxLevelIdc = caps->h264_max_level_idc;
       h264_caps->maxSliceCount = 1;
       h264_caps->maxPPictureL0ReferenceCount = 1;
@@ -640,7 +642,8 @@ hk_GetPhysicalDeviceVideoCapabilitiesKHR(
    VkVideoEncodeH265CapabilitiesKHR *h265_caps =
       vk_find_struct(pCapabilities->pNext, VIDEO_ENCODE_H265_CAPABILITIES_KHR);
    if (h265_caps) {
-      h265_caps->flags = 0;
+      h265_caps->flags =
+         VK_VIDEO_ENCODE_H265_CAPABILITY_PER_SLICE_SEGMENT_CONSTANT_QP_BIT_KHR;
       h265_caps->maxLevelIdc = caps->max_level_idc;
       h265_caps->maxSliceSegmentCount = 1;
       h265_caps->maxTiles = (VkExtent2D){ 1, 1 };
@@ -3038,6 +3041,26 @@ hk_video_exec_copy_query(const struct hk_video_cmd *op)
    }
 }
 
+void
+hk_video_cmd_set_event(struct hk_cmd_buffer *cmd, struct hk_event *event)
+{
+   struct hk_video_cmd op = {
+      .type = HK_VIDEO_CMD_SET_EVENT,
+      .event = event,
+   };
+   hk_video_push_cmd(cmd, &op);
+}
+
+void
+hk_video_cmd_reset_event(struct hk_cmd_buffer *cmd, struct hk_event *event)
+{
+   struct hk_video_cmd op = {
+      .type = HK_VIDEO_CMD_RESET_EVENT,
+      .event = event,
+   };
+   hk_video_push_cmd(cmd, &op);
+}
+
 VkResult
 hk_video_execute_cmd_buffer(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 {
@@ -3092,6 +3115,16 @@ hk_video_execute_cmd_buffer(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 
       case HK_VIDEO_CMD_COPY_QUERY_POOL_RESULTS:
          hk_video_exec_copy_query(op);
+         break;
+
+      case HK_VIDEO_CMD_SET_EVENT:
+         if (op->event)
+            hk_event_host_write(dev, op->event, true);
+         break;
+
+      case HK_VIDEO_CMD_RESET_EVENT:
+         if (op->event)
+            hk_event_host_write(dev, op->event, false);
          break;
       }
    }

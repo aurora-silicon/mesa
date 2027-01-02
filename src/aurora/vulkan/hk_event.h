@@ -79,3 +79,7 @@ void hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
 void hk_event_forget_submit(struct hk_queue *queue,
                             struct vk_command_buffer *const *cmds,
                             unsigned count, uint64_t point);
+
+/* Host/video-queue synchronous event state update. */
+void hk_event_host_write(struct hk_device *dev, struct hk_event *event,
+                         bool set);

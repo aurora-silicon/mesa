@@ -36,6 +36,7 @@
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_device_memory.h"
 #include "aurora/vulkan/hk_entrypoints.h"
+#include "aurora/vulkan/hk_event.h"
 #include "aurora/vulkan/hk_image.h"
 #include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_physical_device.h"
@@ -1080,6 +1081,8 @@ test_h265_caps_formats_quality_and_param_sets(void)
           VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR |
           VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR));
    CHECK(enc_caps.maxQualityLevels == 2);
+   CHECK(h265_caps.flags ==
+         VK_VIDEO_ENCODE_H265_CAPABILITY_PER_SLICE_SEGMENT_CONSTANT_QP_BIT_KHR);
    CHECK(h265_caps.maxLevelIdc == STD_VIDEO_H265_LEVEL_IDC_5_1);
    CHECK(h265_caps.ctbSizes ==
          (VK_VIDEO_ENCODE_H265_CTB_SIZE_16_BIT_KHR |
@@ -2011,6 +2014,8 @@ test_h264_encode_caps_and_param_sets(void)
             hk_physical_device_to_handle(&pdev), &prof, &caps) == VK_SUCCESS);
    CHECK(strcmp(caps.stdHeaderVersion.extensionName,
                 VK_STD_VULKAN_VIDEO_CODEC_H264_ENCODE_EXTENSION_NAME) == 0);
+   CHECK(h264_caps.flags ==
+         VK_VIDEO_ENCODE_H264_CAPABILITY_PER_SLICE_CONSTANT_QP_BIT_KHR);
    CHECK(h264_caps.maxLevelIdc == STD_VIDEO_H264_LEVEL_IDC_5_2);
    CHECK(h264_caps.maxSliceCount == 1);
 
@@ -4550,6 +4555,81 @@ test_video_maintenance2_inline_params(void)
    vk_object_base_finish(&dev.vk.base);
 }
 
+static void
+test_video_events(void)
+{
+   struct hk_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.queue_family_count = 2;
+   pdev.queue_families[0].queue_flags =
+      VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+   pdev.queue_families[1].queue_flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR;
+
+   struct hk_device dev;
+   memset(&dev, 0, sizeof(dev));
+   dev.vk.physical = &pdev.vk;
+   dev.vk.alloc = *vk_default_allocator();
+   dev.dev.chip = AGX_CHIP_G17P;
+   vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
+   VkDevice dev_h = hk_device_to_handle(&dev);
+
+   VkCommandPool cpool_h = VK_NULL_HANDLE;
+   VkCommandPoolCreateInfo cpi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 1,
+   };
+   CHECK(hk_CreateCommandPool(dev_h, &cpi, NULL, &cpool_h) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_pool, cpool, cpool_h);
+
+   struct vk_command_buffer *vk_cmd = NULL;
+   CHECK(hk_cmd_buffer_ops.create(&cpool->vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                  &vk_cmd) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+   VkCommandBuffer cmd_h = hk_cmd_buffer_to_handle(cmd);
+
+   uint64_t status_words[2] = { 0, 0 };
+   struct hk_event ev;
+   memset(&ev, 0, sizeof(ev));
+   vk_object_base_init(&dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+   ev.status = status_words;
+   ev.last_value = HK_EVENT_SET;
+   simple_mtx_init(&ev.lock, mtx_plain);
+   util_dynarray_init(&ev.ops, NULL);
+   VkEvent ev_h = hk_event_to_handle(&ev);
+
+   CHECK(hk_GetEventStatus(dev_h, ev_h) == VK_EVENT_RESET);
+
+   VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+   CHECK(hk_BeginCommandBuffer(cmd_h, &bi) == VK_SUCCESS);
+   hk_CmdSetEvent2(cmd_h, ev_h, &dep);
+   hk_CmdWaitEvents2(cmd_h, 1, &ev_h, &dep);
+   CHECK(hk_EndCommandBuffer(cmd_h) == VK_SUCCESS);
+   CHECK(list_is_empty(&cmd->control_streams));
+   CHECK(hk_video_execute_cmd_buffer(&dev, cmd) == VK_SUCCESS);
+   CHECK(hk_GetEventStatus(dev_h, ev_h) == VK_EVENT_SET);
+
+   hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   CHECK(hk_BeginCommandBuffer(cmd_h, &bi) == VK_SUCCESS);
+   hk_CmdResetEvent2(cmd_h, ev_h, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+   CHECK(hk_EndCommandBuffer(cmd_h) == VK_SUCCESS);
+   CHECK(list_is_empty(&cmd->control_streams));
+   CHECK(hk_video_execute_cmd_buffer(&dev, cmd) == VK_SUCCESS);
+   CHECK(hk_GetEventStatus(dev_h, ev_h) == VK_EVENT_RESET);
+
+   util_dynarray_fini(&ev.ops);
+   simple_mtx_destroy(&ev.lock);
+   vk_object_base_finish(&ev.base);
+   hk_cmd_buffer_ops.destroy(vk_cmd);
+   hk_DestroyCommandPool(dev_h, cpool_h, NULL);
+   vk_object_base_finish(&dev.vk.base);
+}
+
 int
 main(void)
 {
@@ -4567,6 +4647,7 @@ main(void)
    test_video_encode_and_query_hardening();
    test_video_followup_defense_in_depth();
    test_video_maintenance2_inline_params();
+   test_video_events();
    printf("PASS hk_video_test\n");
    return 0;
 }

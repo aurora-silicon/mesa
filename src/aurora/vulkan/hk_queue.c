@@ -5317,7 +5317,7 @@ hk_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
     * on this PE before handing the submission off to the queue/kernel. */
    hk_desc_drain_flush_fence();
 
-   if (hk_queue_admits_at_entry(dev)) {
+   if (!queue->is_video_encode && hk_queue_admits_at_entry(dev)) {
       if (vk_device_is_lost(&dev->vk))
          return VK_ERROR_DEVICE_LOST;
 
@@ -5368,7 +5368,7 @@ hk_QueueBindSparse(VkQueue _queue, uint32_t bindInfoCount,
     * sparse bind semaphores that may release waiting GPU submissions. */
    hk_desc_drain_flush_fence();
 
-   if (hk_queue_admits_at_entry(dev)) {
+   if (!queue->is_video_encode && hk_queue_admits_at_entry(dev)) {
       if (vk_device_is_lost(&dev->vk))
          return VK_ERROR_DEVICE_LOST;
 
