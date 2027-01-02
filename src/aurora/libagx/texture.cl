@@ -720,17 +720,48 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
    return is_null ? (uint3)(0) : size;
 }
 
+/* Unlike OpImageQuery*, a fetch through a null texture already returns
+ * zero via its swizzles. Read just the bounds used to redirect invalid
+ * indices, without testing the address. Gen9 and Gen10 share the mip fields.
+ */
+uint
+libagx_txf_max_lod_gen9(constant struct agx_texture_gen9_packed *ptr)
+{
+   agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
+   return d.last_level - d.first_level;
+}
+
+uint
+libagx_txf_layers_gen9(constant struct agx_texture_gen9_packed *ptr, bool is_2d)
+{
+   agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
+   /* Match libagx_txs_gen9: only linear 2D arrays use depth_linear. */
+   return (is_2d & (d.layout == AGX_LAYOUT_LINEAR)) ? d.depth_linear : d.depth;
+}
+
+static uint
+texture_sample_count_gen10(uint dimension, uint samples)
+{
+   /* Single-sampled views use an ordinary 2D dimension; the sample field
+    * encodes 2/4/8 only for multisampled dimensions. */
+   const bool multisampled =
+      dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
+      dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
+   return multisampled ? (2u << samples) : 1u;
+}
+
+uint
+libagx_txf_samples_gen10(constant struct agx_texture_gen10_packed *ptr)
+{
+   agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
+   return texture_sample_count_gen10(d.dimension, d.samples);
+}
+
 uint
 libagx_texture_samples_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
-
-   /* Single-sampled views use an ordinary 2D dimension; the sample field
-    * encodes 2/4/8 only for multisampled dimensions. */
-   const bool multisampled =
-      d.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
-      d.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-   const uint samples = multisampled ? (2u << d.samples) : 1u;
+   const uint samples = texture_sample_count_gen10(d.dimension, d.samples);
    return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS)) ? 0u : samples;
 }
 

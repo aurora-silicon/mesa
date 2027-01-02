@@ -1044,6 +1044,7 @@ if with_tests
          'test/test-agx3-fm-wave2.cpp',
          'test/test-buffer-format-groups.cpp',
          'test/test-txf-bbox-versioning.cpp',
+         'test/test-txf-hw-bounds.cpp',
          'test/test-scalarize-int64.cpp',
          'test/test-lower-divmod64.cpp',
          'test/test-gen1-rq-overlap.cpp',

@@ -4191,9 +4191,17 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
 
    /* Apply txf workaround, see libagx_lower_txf_robustness */
    bool is_txf = ((tex->op == nir_texop_txf) || (tex->op == nir_texop_txf_ms));
+   /* Gen9 MS clamps spatial coordinates. Sparse fetches also return a
+    * residency code, so retain their original fetch and result predicate.
+    * A redirected read gets alpha from hardware, but integer minLod must
+    * still zero *all* channels. Leave that separate select in place.
+    */
+   const bool redirect =
+      hw_txf_bounds && native_bounds && !tex->is_sparse &&
+      (tex->op == nir_texop_txf || (tex->op == nir_texop_txf_ms && !gen9));
    nir_def *g17p_txf_oob = NULL;
    nir_alu_instr *g17p_txf_zero_oob_alu =
-      is_txf ? match_txf_zero_oob_bcsel(tex) : NULL;
+      is_txf && !redirect ? match_txf_zero_oob_bcsel(tex) : NULL;
    nir_def *g17p_txf_zero_oob =
       g17p_txf_zero_oob_alu ? g17p_txf_zero_oob_alu->src[0].src.ssa : NULL;
    bool g17p_txf_handled = false;
@@ -4208,7 +4216,8 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
     * access explicitly, fetch texel (0,0) of level 0 for an invalid one so the
     * hardware access itself stays inside the view, and select the
     * robustImageAccess2 value after the fetch. */
-   if (native_bounds && robust_texel_fetch && tex->op == nir_texop_txf &&
+   if (native_bounds && robust_texel_fetch && !redirect &&
+       tex->op == nir_texop_txf &&
        (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
         tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
        nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0 &&
@@ -4275,22 +4284,35 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
          gen9 && tex->is_array &&
          !nir_scalar_is_zero(
             nir_scalar_resolved(coord, tex->coord_components - 1));
+      const bool check_lod = has_nonzero_lod(tex);
+      nir_def *desc = redirect && (check_layer || check_lod)
+                         ? texture_descriptor_ptr(b, tex)
+                         : NULL;
       if (check_layer) {
          const unsigned lc = tex->coord_components - 1;
-         nir_def *size = txf_texture_size(b, tex);
-         g17p_txf_oob =
-            nir_uge(b, nir_channel(b, coord, lc), nir_channel(b, size, lc));
+         nir_def *layers =
+            redirect
+               ? libagx_txf_layers_gen9(
+                    b, desc,
+                    nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D))
+               : nir_channel(b, txf_texture_size(b, tex), lc);
+         g17p_txf_oob = nir_uge(b, nir_channel(b, coord, lc), layers);
       }
-      if (has_nonzero_lod(tex)) {
+      if (check_lod) {
          /* Out-of-range LOD (including 65536/-65536 saturated to 0xFFFF before
           * 16-bit narrowing) must be checked against the view's mip count and
           * clamped to a safe hardware level. */
          nir_src *lod_src =
             &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src;
          nir_def *lod = nir_u2u32(b, lod_src->ssa);
-         nir_def *levels = nir_build_texture_query(
-            b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
-         nir_def *oob_lod = nir_uge(b, lod, levels);
+         nir_def *oob_lod;
+         if (redirect) {
+            oob_lod = nir_ult(b, libagx_txf_max_lod_gen9(b, desc), lod);
+         } else {
+            nir_def *levels = nir_build_texture_query(
+               b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
+            oob_lod = nir_uge(b, lod, levels);
+         }
          g17p_txf_oob =
             g17p_txf_oob ? nir_ior(b, g17p_txf_oob, oob_lod) : oob_lod;
          if (g17p_txf_zero_oob)
@@ -4317,8 +4339,10 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
        * robustImageAccess2 returns zero / alpha one. */
       g17p_txf_handled = true;
       nir_def *sample = nir_u2u32(b, ms_idx);
-      nir_def *samples = nir_build_texture_query(
-         b, tex, nir_texop_texture_samples, 1, nir_type_int32, false, false);
+      nir_def *samples =
+         redirect ? libagx_txf_samples_gen10(b, texture_descriptor_ptr(b, tex))
+                  : nir_build_texture_query(b, tex, nir_texop_texture_samples,
+                                            1, nir_type_int32, false, false);
       g17p_txf_oob = nir_uge(b, sample, samples);
       const bool check_layer =
          gen9 && tex->is_array &&
@@ -4349,6 +4373,18 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
                       nir_channel(b, coord, lc)),
             lc);
       }
+   }
+
+   if (redirect && g17p_txf_oob) {
+      /* The checked level, layer or sample is now safe. Even with a
+       * [-8, 7] texel offset, 0xfff0 stays outside the widest Gen10 view
+       * without wrapping. Let spatial bounds supply the robust texel.
+       */
+      nir_def *x =
+         nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0xfff0, coord->bit_size),
+                   nir_channel(b, coord, 0));
+      coord = nir_vector_insert_imm(b, coord, x, 0);
+      g17p_txf_oob = NULL;
    }
 
    /* Without image robustness an out-of-range layer only has to stay memory
