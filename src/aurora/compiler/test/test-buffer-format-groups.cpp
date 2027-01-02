@@ -5727,6 +5727,61 @@ TEST(StorageTexelBufferRaw, DynamicHandlesAndInterleavedAlu)
    }
 }
 
+TEST(StorageTexelBufferRaw, DependentUpdateBounds)
+{
+   for (bool no_long : {false, true}) {
+      for (nir_alu_type type : {nir_type_uint32, nir_type_float32}) {
+         SCOPED_TRACE(::testing::Message() << "no_long=" << no_long
+                                           << " type=" << type);
+         const auto format = type == nir_type_uint32 ? PIPE_FORMAT_R32_UINT
+                                                     : PIPE_FORMAT_NONE;
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "rwbuf dependent update");
+         nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_def *tex = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+         nir_def *coord = nir_vec4(&b, idx, zero, zero, zero);
+         nir_def *v = nir_bindless_image_load(
+            &b, 4, 32, tex, coord, zero, zero, .image_dim = GLSL_SAMPLER_DIM_BUF,
+            .format = format, .dest_type = type);
+         /* Increment the raw bits for either view type. */
+         nir_def *next = nir_iadd_imm(&b, v, 1);
+         nir_def *pbe = nir_bindless_image_agx(
+            &b, nir_imm_int(&b, AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET),
+            .desc_set = 0);
+         nir_bindless_image_store(
+            &b, pbe, coord, zero, next, zero, .image_dim = GLSL_SAMPLER_DIM_BUF,
+            .format = format, .src_type = type);
+
+         lower_buffer_shader(b.shader, false, no_long);
+         EXPECT_EQ(count_top_level_ifs(b.shader), 2u);
+         for (uint32_t i : {5u, 16u, UINT32_MAX}) {
+            BufferGraphEvaluator eval;
+            eval.use_handle_offset = true;
+            eval.index = i;
+            eval.elements = 16;
+            eval.tail = 0;
+            eval.rgb32 = type == nir_type_uint32
+                            ? AGX_G17P_BUFFER_TEXTURE_RAW_R32
+                            : AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT;
+            eval.raw_mem[15] = 0xdeadbeefu;
+            eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+            const bool valid = i < eval.elements;
+            EXPECT_EQ(eval.storage_raw_reads, valid ? 1u : 0u);
+            EXPECT_EQ(eval.storage_raw_writes, valid ? 1u : 0u);
+            EXPECT_EQ(eval.texture_reads, 0u);
+            EXPECT_EQ(eval.pbe_stores, 0u);
+            EXPECT_EQ(eval.raw_mem[15], 0xdeadbeefu);
+            if (valid) {
+               EXPECT_EQ(eval.raw_mem[i],
+                         BufferGraphEvaluator::raw_word(i) + 1u);
+            }
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 /* Exercise the generic long branch on OOB accesses without interpreting a
  * libagx call. Use the 32-bit long fast path for in-bounds byte addresses
  * above 4 GiB and for the sparse store residency check.

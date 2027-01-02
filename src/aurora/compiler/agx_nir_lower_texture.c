@@ -1951,7 +1951,7 @@ emit_group_raw_format_op(nir_builder *b, nir_intrinsic_instr *op,
 static unsigned
 lower_buffer_image_format_group(
    nir_intrinsic_instr *first,
-   const struct buffer_image_raw_info *first_info,
+   struct buffer_image_raw_info *first_info,
    const struct agx_texture_lower_options *options,
    struct agx_raw_buffer_fence_info *fence_info,
    struct hash_table *fallbacks, struct set *handled)
@@ -1985,8 +1985,21 @@ lower_buffer_image_format_group(
          nir_intrinsic_instr *cur = nir_instr_as_intrinsic(instr);
          if (cur->intrinsic == nir_intrinsic_bindless_image_load ||
              cur->intrinsic == nir_intrinsic_bindless_image_store) {
-            if (scan.hit)
+            if (scan.hit) {
+               /* A dependent store ends the group. For a single load at
+                * the same coordinate, keep the bounds guard like the store
+                * instead of speculatively reading the last texel. This also
+                * keeps the lazy and long-capable update paths in sync.
+                */
+               if (op_count == 1 && first_info->uniform_clamped_raw &&
+                   cur->intrinsic == nir_intrinsic_bindless_image_store &&
+                   nir_intrinsic_image_dim(cur) == GLSL_SAMPLER_DIM_BUF &&
+                   nir_scalar_equal(nir_scalar_resolved(first->src[1].ssa, 0),
+                                    nir_scalar_resolved(cur->src[1].ssa, 0)))
+                  first_info->uniform_clamped_raw = false;
+
                break;
+            }
             struct buffer_image_raw_info cur_info;
             if (cur == first) {
                cur_info = *first_info;
