@@ -5546,6 +5546,515 @@ hk_rt_shared_site_build(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_pop_if(b, NULL);
 }
 
+/* Share a traversal between sequential SkipClosestHitShader sites in
+ * different nodes of one structured list. Each phase runs up to one trace.
+ * A later phase resumes that trace before it executes the next prefix.
+ */
+#define HK_RT_SEQ_MAX_SITES         16
+#define HK_RT_SEQ_MAX_DEPTH         16
+#define HK_RT_SEQ_MIN_KERNEL_INSTRS 4096
+#define HK_RT_SEQ_MIN_NET_SAVING    200
+
+static const struct glsl_type *
+hk_rt_seq_temp_type(uint8_t num_components, uint8_t bit_size)
+{
+   if (num_components < 1 || num_components > 4)
+      return NULL;
+   enum glsl_base_type base;
+   switch (bit_size) {
+   case 1:
+      base = GLSL_TYPE_BOOL;
+      break;
+   case 8:
+      base = GLSL_TYPE_UINT8;
+      break;
+   case 16:
+      base = GLSL_TYPE_UINT16;
+      break;
+   case 32:
+      base = GLSL_TYPE_UINT;
+      break;
+   case 64:
+      base = GLSL_TYPE_UINT64;
+      break;
+   default:
+      return NULL;
+   }
+   return glsl_vector_type(base, num_components);
+}
+
+static bool
+hk_rt_seq_check_range_safe(nir_cf_node *first, nir_cf_node *last)
+{
+   nir_block *end = nir_cf_node_cf_tree_next(last);
+   for (nir_block *block = nir_cf_node_cf_tree_first(first); block != end;
+        block = nir_block_cf_tree_next(block)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_jump) {
+            /* Break and continue stay inside their original loop. Sites
+             * themselves cannot be in a loop, so we move that loop whole.
+             */
+            nir_jump_type type = nir_instr_as_jump(instr)->type;
+            if (type != nir_jump_break && type != nir_jump_continue)
+               return false;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_barrier &&
+                nir_intrinsic_execution_scope(intr) != SCOPE_NONE)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+/* The join moves away from one of its predecessors. Make its outgoing
+ * values part of the corresponding arm before extracting any suffix.
+ */
+static bool
+hk_rt_seq_demote_block_phis(nir_function_impl *impl, nir_block *blk)
+{
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_phi_safe(phi, blk) {
+      const struct glsl_type *type =
+         hk_rt_seq_temp_type(phi->def.num_components, phi->def.bit_size);
+      if (!type)
+         return false;
+      nir_variable *var = nir_local_variable_create(impl, type, "rt.seq.phi");
+      nir_foreach_phi_src(src, phi) {
+         b.cursor = nir_after_block_before_jump(src->pred);
+         nir_store_var(&b, var, src->src.ssa,
+                       BITFIELD_MASK(phi->def.num_components));
+      }
+      b.cursor = nir_after_phis(blk);
+      nir_def *val = nir_load_var(&b, var);
+      nir_def_rewrite_uses(&phi->def, val);
+      nir_instr_remove(&phi->instr);
+   }
+   return true;
+}
+
+static nir_cf_node *
+hk_rt_seq_child(nir_block *block, nir_cf_node *parent)
+{
+   nir_cf_node *child = &block->cf_node;
+   while (child->parent != parent)
+      child = child->parent;
+   return child;
+}
+
+static struct exec_list *
+hk_rt_seq_arm(nir_cf_node *child)
+{
+   nir_if *nif = nir_cf_node_as_if(child->parent);
+   while (!nir_cf_node_is_first(child))
+      child = nir_cf_node_prev(child);
+   return child == &nir_if_first_then_block(nif)->cf_node ? &nif->then_list
+                                                          : &nif->else_list;
+}
+
+struct hk_rt_seq_phase {
+   nir_cf_list prefix;
+   nir_cursor end;
+   unsigned tails;
+   struct {
+      nir_variable *taken;
+      nir_cf_list body;
+   } tail[HK_RT_SEQ_MAX_DEPTH];
+};
+
+/* Keep a direct site's boundary on its last instruction. The suffix is
+ * already in the next phase (or after the loop for the final site).
+ *
+ * Inside an if, take the entire remainder of the arm in one extraction,
+ * including subsequent siblings. Splitting inside a block may detach the
+ * original block, so only keep the enclosing if across the extraction.
+ */
+static void
+hk_rt_seq_split(nir_builder *b, struct hk_rt_seq_phase *phase,
+                nir_intrinsic_instr *site, nir_cf_node *top)
+{
+   nir_cf_node *child = &site->instr.block->cf_node;
+   nir_cursor start = nir_instr_remove(&site->instr);
+   if (child == top) {
+      phase->end = start;
+      return;
+   }
+
+   while (child != top) {
+      nir_cf_node *parent = child->parent;
+      struct exec_list *arm = hk_rt_seq_arm(child);
+      nir_cursor end = nir_after_cf_list(arm);
+      if (!nir_cursors_equal(start, end)) {
+         assert(phase->tails < HK_RT_SEQ_MAX_DEPTH);
+         unsigned i = phase->tails++;
+         nir_cf_extract(&phase->tail[i].body, start, end);
+
+         /* Clear outside the outermost if, including for an inner arm
+          * that this invocation never visits. This lets each tail replay
+          * independently, from the innermost to the outermost arm.
+          */
+         nir_variable *taken = nir_local_variable_create(
+            b->impl, glsl_bool_type(), "rt.seq.taken");
+         phase->tail[i].taken = taken;
+         b->cursor = nir_before_cf_node(top);
+         nir_store_var(b, taken, nir_imm_false(b), 1);
+         b->cursor = nir_before_block_after_phis(nir_before_cf_list(arm).block);
+         nir_store_var(b, taken, nir_imm_true(b), 1);
+      }
+      child = parent;
+      start = nir_after_cf_node(child);
+   }
+   phase->end = start;
+}
+
+static void
+hk_rt_seq_resume(nir_builder *b, struct hk_rt_seq_phase *phase)
+{
+   for (unsigned i = 0; i < phase->tails; ++i) {
+      nir_push_if(b, nir_load_var(b, phase->tail[i].taken));
+      b->cursor = nir_cf_reinsert(&phase->tail[i].body, b->cursor);
+      nir_pop_if(b, NULL);
+   }
+}
+
+static nir_shader *
+hk_rt_fold_sequential_skip_chit_traces(struct hk_rt_compiler *compiler,
+                                       void *mem_ctx, nir_shader *raygen)
+{
+   if (!compiler->native_agx || compiler->continuation || compiler->shared_site)
+      return NULL;
+
+   nir_function_impl *orig_impl = nir_shader_get_entrypoint(raygen);
+   if (!orig_impl->structured || hk_rt_stage_calls_out(raygen, true))
+      return NULL;
+   nir_foreach_function_temp_variable(var, orig_impl) {
+      if (var->data.ray_query || var->data.hit_object)
+         return NULL;
+   }
+
+   struct hk_ray_tracing_pipeline *pipeline = compiler->pipeline;
+   uint64_t ahit_instrs = 0, chit_instrs = 0, miss_instrs = 0;
+   bool has_isec = false;
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   bool callee_calls_out = false;
+   for (uint32_t i = 0; i < pipeline->group_count; ++i) {
+      const struct hk_ray_tracing_group *g = &pipeline->groups[i];
+      const uint32_t indices[] = {g->recursive_index, g->ahit_index,
+                                  g->isec_index};
+      for (unsigned j = 0; j < ARRAY_SIZE(indices); ++j) {
+         if (indices[j] == VK_SHADER_UNUSED_KHR)
+            continue;
+         nir_shader *st = pipeline->stages[indices[j]]->nir;
+         if (_mesa_set_search(seen, st))
+            continue;
+         _mesa_set_add(seen, st);
+         switch (st->info.stage) {
+         case MESA_SHADER_ANY_HIT:
+            ahit_instrs += hk_rt_stage_instrs(st);
+            callee_calls_out |= hk_rt_stage_calls_out(st, false);
+            break;
+         case MESA_SHADER_INTERSECTION:
+            has_isec = true;
+            ahit_instrs += hk_rt_stage_instrs(st);
+            callee_calls_out |= hk_rt_stage_calls_out(st, false);
+            break;
+         case MESA_SHADER_MISS:
+            miss_instrs += hk_rt_stage_instrs(st);
+            callee_calls_out |= hk_rt_stage_calls_out(st, false);
+            break;
+         case MESA_SHADER_CLOSEST_HIT:
+            chit_instrs += hk_rt_stage_instrs(st);
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   _mesa_set_destroy(seen, NULL);
+   if (callee_calls_out)
+      return NULL;
+
+   uint64_t all_inlined_est = 0;
+   unsigned cand_count = 0;
+   bool all_cand_no_ahit = true;
+   nir_foreach_block(blk, orig_impl) {
+      bool in_loop = false;
+      for (nir_cf_node *n = blk->cf_node.parent; n; n = n->parent) {
+         if (n->type == nir_cf_node_loop) {
+            in_loop = true;
+            break;
+         }
+      }
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_trace_ray)
+            continue;
+         const struct hk_m5_rt_flag_bits bits =
+            hk_m5_rt_analyze_flags(nir_get_scalar(intr->src[1].ssa, 0));
+         const bool no_ahit = (bits.zeros & SpvRayFlagsNoOpaqueKHRMask) &&
+                              (bits.ones & (SpvRayFlagsOpaqueKHRMask |
+                                            SpvRayFlagsCullNoOpaqueKHRMask));
+         const bool skip_chit =
+            (bits.ones & SpvRayFlagsSkipClosestHitShaderKHRMask) != 0;
+         const uint64_t trav_est = (no_ahit && !has_isec) ? 140 : 320;
+         all_inlined_est += trav_est + (no_ahit ? 0 : ahit_instrs) +
+                            (skip_chit ? 0 : chit_instrs) + miss_instrs;
+         if (!in_loop && skip_chit && nir_src_is_const(intr->src[10]) &&
+             (nir_src_as_uint(intr->src[10]) & 3) == 0) {
+            cand_count++;
+            all_cand_no_ahit &= no_ahit;
+         }
+      }
+   }
+   const uint64_t total_inlined = hk_rt_stage_instrs(raygen) + all_inlined_est;
+   if (cand_count < 2 || total_inlined < HK_RT_SEQ_MIN_KERNEL_INSTRS)
+      return NULL;
+
+   nir_shader *folded = nir_shader_clone(mem_ctx, raygen);
+   if (compiler->payload_use &&
+       hk_rt_payload_remove_dead_stores(folded, compiler->payload_use))
+      NIR_PASS(_, folded, nir_opt_dce);
+   nir_function_impl *impl = nir_shader_get_entrypoint(folded);
+
+   nir_intrinsic_instr *raw_sites[HK_RT_SEQ_MAX_SITES];
+   unsigned raw_count = 0;
+   nir_foreach_block(blk, impl) {
+      bool in_loop = false;
+      for (nir_cf_node *n = blk->cf_node.parent; n; n = n->parent) {
+         if (n->type == nir_cf_node_loop) {
+            in_loop = true;
+            break;
+         }
+      }
+      if (in_loop)
+         continue;
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_trace_ray)
+            continue;
+         const struct hk_m5_rt_flag_bits bits =
+            hk_m5_rt_analyze_flags(nir_get_scalar(intr->src[1].ssa, 0));
+         if (!(bits.ones & SpvRayFlagsSkipClosestHitShaderKHRMask))
+            continue;
+         if (!nir_src_is_const(intr->src[10]) ||
+             (nir_src_as_uint(intr->src[10]) & 3) != 0)
+            continue;
+         if (raw_count < HK_RT_SEQ_MAX_SITES)
+            raw_sites[raw_count++] = intr;
+      }
+   }
+   /* Keep only the largest group with one payload offset and compatible
+    * known traversal bits. Never copy between payloads.
+    */
+   uint64_t keys[HK_RT_SEQ_MAX_SITES];
+   const uint32_t mask = SpvRayFlagsTerminateOnFirstHitKHRMask |
+                         SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsOpaqueKHRMask |
+                         SpvRayFlagsCullNoOpaqueKHRMask;
+   for (unsigned j = 0; j < raw_count; ++j) {
+      const struct hk_m5_rt_flag_bits bits =
+         hk_m5_rt_analyze_flags(nir_get_scalar(raw_sites[j]->src[1].ssa, 0));
+      keys[j] = ((uint64_t)nir_src_as_uint(raw_sites[j]->src[10]) << 32) |
+                ((uint64_t)(bits.ones & mask) << 16) | (bits.zeros & mask);
+   }
+   unsigned best_count = 0;
+   uint64_t best_key = 0;
+   for (unsigned j = 0; j < raw_count; ++j) {
+      unsigned matches = 0;
+      for (unsigned k = 0; k < raw_count; ++k)
+         matches += keys[k] == keys[j];
+      if (matches > best_count) {
+         best_count = matches;
+         best_key = keys[j];
+      }
+   }
+   unsigned out = 0;
+   for (unsigned j = 0; j < raw_count; ++j) {
+      if (keys[j] == best_key)
+         raw_sites[out++] = raw_sites[j];
+   }
+   raw_count = out;
+   if (raw_count < 2)
+      goto reject;
+
+   /* Descend only when all sites belong to the same arm. */
+   nir_cf_node *common_parent = &impl->cf_node;
+   for (;;) {
+      nir_cf_node *top =
+         hk_rt_seq_child(raw_sites[0]->instr.block, common_parent);
+      if (top->type != nir_cf_node_if)
+         break;
+      struct exec_list *arm =
+         hk_rt_seq_arm(hk_rt_seq_child(raw_sites[0]->instr.block, top));
+      bool same_arm = true;
+      for (unsigned j = 1; j < raw_count; ++j) {
+         nir_block *block = raw_sites[j]->instr.block;
+         if (hk_rt_seq_child(block, common_parent) != top ||
+             hk_rt_seq_arm(hk_rt_seq_child(block, top)) != arm) {
+            same_arm = false;
+            break;
+         }
+      }
+      if (!same_arm)
+         break;
+      common_parent = top;
+   }
+
+   nir_intrinsic_instr *sites[HK_RT_SEQ_MAX_SITES];
+   nir_cf_node *top_nodes[HK_RT_SEQ_MAX_SITES];
+   unsigned count = 0;
+   for (unsigned j = 0; j < raw_count; ++j) {
+      nir_cf_node *top = &raw_sites[j]->instr.block->cf_node;
+      unsigned depth = 0;
+      while (top->parent != common_parent) {
+         ++depth;
+         top = top->parent;
+      }
+      if (depth > HK_RT_SEQ_MAX_DEPTH || (count && top == top_nodes[count - 1]))
+         continue;
+      sites[count] = raw_sites[j];
+      top_nodes[count++] = top;
+   }
+   if (count < 2 ||
+       !hk_rt_seq_check_range_safe(top_nodes[0], top_nodes[count - 1]))
+      goto reject;
+
+   struct hk_rt_site_args args = {0};
+   for (unsigned j = 0; j < count; ++j)
+      hk_rt_merge_trace_site(&args, sites[j], j == 0);
+   if (!(args.constant & BITFIELD_BIT(10)))
+      goto reject;
+
+   const uint64_t saved_per_dup =
+      ((all_cand_no_ahit && !has_isec) ? 140 : 320) +
+      (all_cand_no_ahit ? 0 : ahit_instrs) + miss_instrs;
+   const int64_t net_saving =
+      (int64_t)(count - 1) * (int64_t)saved_per_dup - (int64_t)count * 24;
+   if (net_saving < HK_RT_SEQ_MIN_NET_SAVING ||
+       net_saving * 60 < (int64_t)total_inlined)
+      goto reject;
+
+   /* Demote only joins we split. Intervening loops retain their own phis. */
+   for (unsigned j = 0; j < count; ++j) {
+      nir_cf_node *n = sites[j]->instr.block->cf_node.parent;
+      for (; n != common_parent; n = n->parent) {
+         if (!hk_rt_seq_demote_block_phis(impl, nir_cf_node_cf_tree_next(n)))
+            goto reject;
+      }
+   }
+
+   for (unsigned i = 0; i < HK_RT_TRACE_RAY_ARGS; ++i) {
+      if (args.constant & BITFIELD_BIT(i))
+         continue;
+
+      nir_def *arg = sites[0]->src[i].ssa;
+      const struct glsl_type *type =
+         hk_rt_seq_temp_type(arg->num_components, arg->bit_size);
+      if (!type)
+         goto reject;
+      args.vars[i] = nir_local_variable_create(impl, type, "rt.seq.arg");
+   }
+   nir_variable *phase =
+      nir_local_variable_create(impl, glsl_uint_type(), "rt.seq.phase");
+   nir_variable *called =
+      nir_local_variable_create(impl, glsl_bool_type(), "rt.seq.called");
+
+   nir_builder b = nir_builder_create(impl);
+   b.cursor = top_nodes[0]->type == nir_cf_node_block
+                 ? nir_before_block_after_phis(sites[0]->instr.block)
+                 : nir_before_cf_node(top_nodes[0]);
+   nir_store_var(&b, phase, nir_imm_int(&b, 0), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   loop->control = nir_loop_control_dont_unroll;
+   nir_pop_loop(&b, loop);
+
+   struct hk_rt_seq_phase *phases =
+      rzalloc_array(folded, struct hk_rt_seq_phase, count);
+   if (!phases)
+      goto reject;
+   for (unsigned j = 0; j < count; ++j) {
+      nir_intrinsic_instr *site = sites[j];
+      b.cursor = nir_before_instr(&site->instr);
+      for (unsigned i = 0; i < HK_RT_TRACE_RAY_ARGS; ++i) {
+         if (args.vars[i]) {
+            nir_def *arg = site->src[i].ssa;
+            nir_store_var(&b, args.vars[i], arg,
+                          BITFIELD_MASK(arg->num_components));
+         }
+      }
+      nir_store_var(&b, called, nir_imm_true(&b), 1);
+      hk_rt_seq_split(&b, &phases[j], site, top_nodes[j]);
+   }
+
+   /* Each extraction can replace the boundary block. Carry the live
+    * cursor returned by NIR into the next extraction.
+    */
+   nir_cursor end = phases[count - 1].end;
+   for (int j = (int)count - 1; j >= 0; --j) {
+      nir_cursor start =
+         j ? phases[j - 1].end : nir_after_cf_node(&loop->cf_node);
+      end = nir_cf_extract(&phases[j].prefix, start, end);
+   }
+
+   b.cursor = nir_before_cf_list(&loop->body);
+   nir_store_var(&b, called, nir_imm_false(&b), 1);
+   nir_def *p = nir_load_var(&b, phase);
+   for (unsigned j = 0; j < count; ++j) {
+      if (j + 1 < count)
+         nir_push_if(&b, nir_ieq_imm(&b, p, j));
+      if (j)
+         hk_rt_seq_resume(&b, &phases[j - 1]);
+      b.cursor = nir_cf_reinsert(&phases[j].prefix, b.cursor);
+      if (j + 1 < count)
+         nir_push_else(&b, NULL);
+   }
+   for (unsigned j = 1; j < count; ++j)
+      nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, nir_load_var(&b, called));
+   {
+      nir_def *src[HK_RT_TRACE_RAY_ARGS];
+      for (unsigned i = 0; i < ARRAY_SIZE(src); ++i) {
+         src[i] = args.vars[i] ? nir_load_var(&b, args.vars[i])
+                               : nir_imm_int(&b, args.values[i]);
+      }
+      nir_def *flags = hk_rt_site_flags(&b, &args, src[1]);
+      nir_trace_ray(&b, src[0], flags, src[2], src[3], src[4], src[5], src[6],
+                    src[7], src[8], src[9], nir_imm_int(&b, args.values[10]));
+   }
+   nir_pop_if(&b, NULL);
+   nir_break_if(&b, nir_ieq_imm(&b, p, count - 1));
+   nir_store_var(&b, phase, nir_iadd_imm(&b, p, 1), 1);
+   nir_pop_loop(&b, loop);
+
+   /* Emit the final guards and their loads together, before the original
+    * continuation. No extra iteration or detached wrapper is needed.
+    */
+   hk_rt_seq_resume(&b, &phases[count - 1]);
+   ralloc_free(phases);
+
+   /* As in nir_lower_returns, materialize derefs at their new uses before
+    * repairing values carried between phases, including branch conditions.
+    */
+   nir_progress(true, impl, nir_metadata_none);
+   nir_rematerialize_derefs_in_use_blocks_impl(impl);
+   nir_repair_ssa_impl(impl);
+   nir_validate_shader(folded, "after sequential trace reconstruction");
+   NIR_PASS(_, folded, nir_lower_vars_to_ssa);
+   NIR_PASS(_, folded, nir_opt_copy_prop);
+   NIR_PASS(_, folded, nir_opt_dce);
+   nir_validate_shader(folded, "after hk_rt_fold_sequential_skip_chit_traces");
+   return folded;
+
+reject:
+   ralloc_free(folded);
+   return NULL;
+}
+
 /* The scratch frame of the stage being lowered. */
 static nir_def *
 hk_rt_frame(nir_builder *b, struct hk_rt_compiler *compiler)
@@ -7222,6 +7731,10 @@ hk_compile_rt_kernel_as(
    } else if (raygen_group) {
       nir_shader *stage = pipeline->stages[raygen_group->recursive_index]->nir;
       assert(stage->info.stage == MESA_SHADER_RAYGEN);
+      nir_shader *folded =
+         hk_rt_fold_sequential_skip_chit_traces(&compiler, b->shader, stage);
+      if (folded)
+         stage = folded;
 
       nir_push_if(b, nir_ieq_imm(b, raygen_entry.value,
                                  raygen_group->handle.index));

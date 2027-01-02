@@ -47,7 +47,20 @@ static struct vk_pipeline_layout *layout;
 /* The pipeline, in NIR and in C                                             */
 /* ------------------------------------------------------------------------ */
 
+enum seq_case {
+   SEQ_NONE,
+   SEQ_NESTED,
+   SEQ_POST_GUARD,
+   SEQ_DIRECT_FIRST,
+   SEQ_DIRECT_LAST,
+   SEQ_PHI,
+   SEQ_INNER_THEN,
+   SEQ_INNER_ELSE,
+   SEQ_SAME_BLOCK,
+};
+
 static struct {
+   enum seq_case seq;
    /* Length of the closest-hit shaders and of the loop in raygen. */
    unsigned callee_length, raygen_length;
    /* Every trace uses the same payload variable. */
@@ -870,6 +883,159 @@ emit_deep_callables(nir_builder *b, mesa_shader_stage stage, unsigned which)
    }
 }
 
+/* Log traces and stores together. Observing only the final value would
+ * miss an early store overwritten later in the same invocation.
+ */
+struct seq_log {
+   unsigned count;
+   uint32_t events[12];
+};
+
+static struct seq_log observed;
+
+static void
+seq_append(struct seq_log *log, uint32_t event)
+{
+   CHECK(log->count < ARRAY_SIZE(log->events));
+   log->events[log->count++] = event;
+}
+
+static void
+seq_store(nir_builder *b, nir_def *value)
+{
+   nir_store_global(b, value, nir_imm_int64(b, (uintptr_t)&result),
+                    .align_mul = 4, .access = ACCESS_VOLATILE);
+}
+
+static void
+seq_trace(nir_builder *b, nir_variable *payload, float origin)
+{
+   nir_trace_ray(b, nir_imm_int64(b, 0x100000000ull),
+                 nir_imm_int(b, SpvRayFlagsOpaqueKHRMask |
+                                   SpvRayFlagsSkipClosestHitShaderKHRMask),
+                 nir_imm_int(b, 0xff), nir_imm_int(b, 0), nir_imm_int(b, 0),
+                 nir_imm_int(b, 0), nir_imm_vec3(b, origin, 0.f, 0.f),
+                 nir_imm_float(b, 0.001f), nir_imm_vec3(b, 0.f, 0.f, 1.f),
+                 nir_imm_float(b, 100.f),
+                 &nir_build_deref_var(b, payload)->def);
+}
+
+static void
+emit_sequential(nir_builder *b, mesa_shader_stage stage)
+{
+   if (stage == MESA_SHADER_CLOSEST_HIT)
+      return;
+   if (stage == MESA_SHADER_MISS) {
+      nir_variable *in = nir_variable_create(
+         b->shader, nir_var_shader_call_data_in, glsl_uint_type(), "in");
+      nir_def *v = nir_load_var(b, in);
+      nir_store_var(b, in, emit_long_code(b, v, v, 0x777, test.callee_length),
+                    1);
+      return;
+   }
+
+   CHECK(stage == MESA_SHADER_RAYGEN);
+   nir_variable *out = nir_variable_create(
+      b->shader, nir_var_shader_call_data_out, glsl_uint_type(), "out");
+   nir_def *x = nir_channel(b, nir_load_ray_launch_id(b), 0);
+   nir_def *a = nir_ine_imm(b, nir_iand_imm(b, x, 1), 0);
+   nir_def *second = nir_ine_imm(b, nir_iand_imm(b, x, 2), 0);
+   nir_def *q = nir_ine_imm(b, nir_iand_imm(b, x, 4), 0);
+   nir_store_var(b, out, nir_iadd_imm(b, x, 11), 1);
+
+   const bool inner = test.seq == SEQ_INNER_THEN || test.seq == SEQ_INNER_ELSE;
+   const bool direct =
+      test.seq == SEQ_DIRECT_FIRST || test.seq == SEQ_SAME_BLOCK;
+   if (!direct)
+      nir_push_if(b, a);
+   if (inner) {
+      nir_push_if(b, q);
+      if (test.seq == SEQ_INNER_ELSE)
+         nir_push_else(b, NULL);
+   }
+   seq_trace(b, out, 1.f);
+   seq_store(b, nir_imm_int(b, 1));
+   if (inner) {
+      nir_pop_if(b, NULL);
+      seq_store(b, nir_imm_int(b, 2));
+   } else if (test.seq == SEQ_NESTED || test.seq == SEQ_POST_GUARD) {
+      if (test.seq == SEQ_POST_GUARD)
+         q = nir_ine_imm(b, nir_iand_imm(b, nir_load_var(b, out), 2), 0);
+      nir_push_if(b, q);
+      seq_store(b, nir_imm_int(b, 2));
+      nir_pop_if(b, NULL);
+   }
+   if (!direct)
+      nir_pop_if(b, NULL);
+
+   if (test.seq == SEQ_INNER_ELSE) {
+      /* An intervening loop carries i through two back edges. */
+      nir_variable *i =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+      nir_store_var(b, i, nir_imm_int(b, 0), 1);
+      nir_push_loop(b);
+      nir_def *n = nir_load_var(b, i);
+      nir_break_if(b, nir_uge_imm(b, n, 2));
+      nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
+      nir_push_if(b, nir_ieq_imm(b, n, 0));
+      nir_jump(b, nir_jump_continue);
+      nir_pop_if(b, NULL);
+      seq_store(b, nir_iadd_imm(b, n, 7));
+      nir_pop_loop(b, NULL);
+   }
+
+   /* For SEQ_PHI the only suffix is created by demoting the join. */
+   nir_def *yes = nir_imm_int(b, 5);
+   nir_def *no = nir_imm_int(b, 6);
+   bool conditional = test.seq != SEQ_SAME_BLOCK && test.seq != SEQ_DIRECT_LAST;
+   if (conditional)
+      nir_push_if(b, second);
+   seq_trace(b, out, 4.f);
+   if (test.seq != SEQ_PHI)
+      seq_store(b, nir_imm_int(b, 4));
+   if (conditional)
+      nir_pop_if(b, NULL);
+   if (test.seq == SEQ_PHI)
+      seq_store(b, nir_if_phi(b, yes, no));
+   seq_store(b, nir_load_var(b, out));
+}
+
+static void
+check_sequential_log(unsigned x)
+{
+   struct seq_log expected = {0};
+   uint32_t payload = x + 11;
+   const bool inner = test.seq == SEQ_INNER_THEN || test.seq == SEQ_INNER_ELSE;
+   const bool q = x & 4;
+   /* Both origins miss in the test scene, updating the same payload. */
+   CHECK(!(scene(0x3f800000) & 1) && !(scene(0x40800000) & 1));
+   if (test.seq == SEQ_DIRECT_FIRST || test.seq == SEQ_SAME_BLOCK || (x & 1)) {
+      if (!inner || q == (test.seq == SEQ_INNER_THEN)) {
+         seq_append(&expected, 0x3f800000);
+         payload = long_code(payload, payload, 0x777, test.callee_length);
+         seq_append(&expected, 1);
+      }
+      if (inner || (test.seq == SEQ_NESTED && q) ||
+          (test.seq == SEQ_POST_GUARD && (payload & 2)))
+         seq_append(&expected, 2);
+   }
+   if (test.seq == SEQ_INNER_ELSE)
+      seq_append(&expected, 8);
+   if (test.seq == SEQ_DIRECT_LAST || test.seq == SEQ_SAME_BLOCK || (x & 2)) {
+      seq_append(&expected, 0x40800000);
+      payload = long_code(payload, payload, 0x777, test.callee_length);
+      if (test.seq != SEQ_PHI)
+         seq_append(&expected, 4);
+   }
+   if (test.seq == SEQ_PHI)
+      seq_append(&expected, (x & 2) ? 5 : 6);
+   seq_append(&expected, payload);
+   CHECK(observed.count == expected.count);
+   CHECK(!memcmp(observed.events, expected.events,
+                 expected.count * sizeof(uint32_t)));
+   CHECK(result == payload);
+}
+
 static void
 emit_narrow_shared(nir_builder *b, mesa_shader_stage stage, unsigned which)
 {
@@ -1078,7 +1244,9 @@ __wrap_vk_pipeline_shader_stage_to_nir(
 {
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->stage);
    nir_builder b = nir_builder_init_simple_shader(stage, nir_options, "stage");
-   if (test.narrow_shared)
+   if (test.seq)
+      emit_sequential(&b, stage);
+   else if (test.narrow_shared)
       emit_narrow_shared(&b, stage, info->pName[0] - '0');
    else if (test.recursive_bary)
       emit_recursive_bary(&b, stage);
@@ -1147,6 +1315,8 @@ run_ray_query(struct interp *s, nir_intrinsic_instr *intr, nir_const_value *dest
 {
    switch (intr->intrinsic) {
    case nir_intrinsic_rq_initialize: {
+      if (test.seq)
+         seq_append(&observed, value(s, intr->src[4])[0].u32);
       s->opaque = as_uint(s, intr->src[2]) & SpvRayFlagsOpaqueKHRMask;
       s->scene = scene(value(s, intr->src[4])[0].u32);
       s->boxes = as_uint(s, intr->src[3]) == 0x7f;
@@ -1230,6 +1400,8 @@ run_intrinsic(struct interp *s, nir_intrinsic_instr *intr)
            comps, false);
       break;
    case nir_intrinsic_store_global:
+      if (test.seq && as_uint(s, intr->src[1]) == (uintptr_t)&result)
+         seq_append(&observed, as_uint(s, intr->src[0]));
       move((void *)(uintptr_t)as_uint(s, intr->src[1]), value(s, intr->src[0]),
            intr->src[0].ssa->bit_size, nir_intrinsic_write_mask(intr), true);
       break;
@@ -1879,16 +2051,16 @@ check_shared_boxes(void)
    }
 }
 
-/* Verify shared-site payload window narrowing, conditional copy-back
- * soundness, and zero-scratch SSA triangle barycentrics end-to-end. */
+/* Exercise both shared-site strategies with the same triangle pipeline. */
 static void
-check_narrow_shared_site(void)
+check_triangle_sites(enum seq_case seq)
 {
    static const uint32_t code[5] = {SpvMagicNumber, 0x00010400, 0, 1, 0};
 
    memset(&test, 0, sizeof(test));
-   test.narrow_shared = true;
-   test.callee_length = 12000;
+   test.seq = seq;
+   test.narrow_shared = seq == SEQ_NONE;
+   test.callee_length = seq ? 1200 : 12000;
 
    VkShaderModule module;
    const VkShaderModuleCreateInfo module_info = {
@@ -1919,10 +2091,11 @@ check_narrow_shared_site(void)
                                          VK_NULL_HANDLE, 1, &info, NULL,
                                          &handle) == VK_SUCCESS);
    CHECK(kernel);
-   nir_validate_shader(kernel, "narrow shared site");
+   nir_validate_shader(kernel, "triangle trace sites");
 
-   /* Shared site must activate (1 trace), barycentrics must NEVER be written
-    * to scratch, and window must NOT duplicate the 64 B trailing local array. */
+   /* Same-block sites are deliberately ineligible. All other fixtures
+    * must actually share one traversal, even on a release build.
+    */
    unsigned traces = 0, bary_stores = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(kernel)) {
       nir_foreach_instr(instr, block) {
@@ -1944,14 +2117,15 @@ check_narrow_shared_site(void)
          }
       }
    }
-   CHECK(traces == 1);
+   CHECK(traces == (seq == SEQ_SAME_BLOCK ? 2 : 1));
    CHECK(bary_stores == 0);
 
    struct hk_ray_tracing_pipeline *pipeline =
       hk_ray_tracing_pipeline_from_handle(handle);
    /* Without narrowing, window alone is 96 B (two payloads + 64 B trailing
     * array, stack_size >= 240 B); narrowed window is 16 B (stack_size <= 160 B). */
-   CHECK(pipeline->stack_size <= 160);
+   if (!seq)
+      CHECK(pipeline->stack_size <= 160);
 
    uint8_t records[ARRAY_SIZE(groups)][64] = {0};
    for (unsigned i = 0; i < ARRAY_SIZE(groups); ++i)
@@ -1970,7 +2144,13 @@ check_narrow_shared_site(void)
    };
 
    struct interp *s = create_interp();
-   for (unsigned x = 0; x < 64; ++x) {
+   for (unsigned x = 0; x < (seq ? 8 : 64); ++x) {
+      if (seq) {
+         observed.count = 0;
+         run_launch(s, &command, x);
+         check_sequential_log(x);
+         continue;
+      }
       const uint32_t expected = run_narrow_shared_reference(x);
       run_launch(s, &command, x);
       if (result != expected) {
@@ -2130,7 +2310,8 @@ main(void)
 
       check_locals();
       check_shared_boxes();
-      check_narrow_shared_site();
+      for (enum seq_case seq = SEQ_NONE; seq <= SEQ_SAME_BLOCK; ++seq)
+         check_triangle_sites(seq);
       check_recursive_barycentrics();
 
       for (unsigned null_record = 0; null_record < 2; ++null_record) {
