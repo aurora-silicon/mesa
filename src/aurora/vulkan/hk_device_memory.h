@@ -777,8 +777,37 @@ bool hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
                                           bool shaders);
 bool hk_zclear_device_enabled(const struct hk_device *dev);
 
+/* What one reclaim released, for the log. */
+struct hk_reclaim_stats {
+   uint64_t mem_cache_lru_before_B;
+   uint64_t mem_cache_lru_after_B;
+   uint32_t binary_cache_evicted;
+   uint32_t cmd_bos_drained;
+   bool cmd_large_bos_evicted;
+   uint64_t bo_cache_before_B;
+   uint64_t bo_cache_after_B;
+   bool malloc_trimmed;
+};
+
 /* The free system memory vkAllocateMemory keeps, max(1 GiB, 2% of RAM). */
 uint64_t hk_memory_reserve(void);
+
+/* Make the next admission check read MemAvailable again. */
+void hk_system_memory_cache_invalidate(void);
+
+/* Return free glibc heap pages to the system. Keeps errno. False if another
+ * thread is already trimming or malloc_trim(0) returned 0 (on glibc,
+ * malloc_trim(0) returns 1 whenever a free chunk spans a page, even if already
+ * advised back). */
+bool hk_trim_host_heap_on_admission_failure(void);
+
+/* Release cached shaders, idle command BOs, the AGX BO cache and, with
+ * trim_host_heap, free heap pages, for an allocation that failed. The caller
+ * then asks again against the same reserve. Returns whether any reclaim step
+ * reported progress (including malloc_trim(0) returning 1). */
+bool hk_device_reclaim_memory_stats(struct hk_device *dev, bool trim_host_heap,
+                                    struct hk_reclaim_stats *stats_out);
+bool hk_device_reclaim_memory(struct hk_device *dev);
 
 extern const VkExternalMemoryProperties hk_opaque_fd_mem_props;
 extern const VkExternalMemoryProperties hk_dma_buf_mem_props;

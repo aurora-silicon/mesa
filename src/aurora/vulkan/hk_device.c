@@ -2224,6 +2224,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    u_rwlock_init(&dev->shader_binary_cache.lock);
    dev->shader_binary_cache.count = 0;
    dev->shader_binary_cache.clock_hand = 0;
+   dev->shader_binary_cache.initialized = true;
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
    agx_scratch_init(&dev->dev, &dev->scratch.cs);

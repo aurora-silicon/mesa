@@ -1630,6 +1630,7 @@ void hk_tier1_reopt_note_shader_use(struct hk_device *dev,
                                     uint32_t weight);
 void hk_device_reopt_note_submit(struct hk_device *dev);
 void hk_device_reopt_drain_pending(struct hk_device *dev);
+uint32_t hk_shader_binary_cache_trim(struct hk_device *dev);
 
 /* The custom-border-emulating twin of a shader with a border source, built
  * on first use. Thread-safe; NULL if it cannot be built. */

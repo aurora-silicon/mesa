@@ -851,6 +851,7 @@ struct hk_device {
     * Every API create still gets a distinct vk_shader wrapper and distinct
     * mutable link caches. */
    struct {
+      bool initialized;
       struct u_rwlock lock;
       uint32_t count;
       uint32_t clock_hand;

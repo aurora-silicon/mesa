@@ -29,6 +29,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -55,6 +58,17 @@ __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
+#ifdef __GLIBC__
+__typeof__(malloc_trim) __wrap_malloc_trim;
+static unsigned malloc_trim_calls;
+static int fake_malloc_trim_ret;
+static uint64_t fake_malloc_trim_release_B;
+static bool fake_malloc_trim_override_avail;
+static uint64_t fake_malloc_trim_override_avail_B;
+static int fake_malloc_trim_errno;
+static bool fake_malloc_trim_reenter;
+static bool fake_malloc_trim_reenter_result;
+#endif
 
 /* The reserve check reads real RAM in production. Fixed values keep this test
  * independent of the machine it runs on. */
@@ -75,6 +89,31 @@ __wrap_os_time_get_nano(void)
 {
    return fake_now_ns;
 }
+
+#ifdef __GLIBC__
+/* Keep glibc host-heap trimming deterministic in unit tests rather than
+ * depending on ambient test-process arena fragmentation. */
+int
+__wrap_malloc_trim(size_t pad)
+{
+   assert(pad == 0);
+   ++malloc_trim_calls;
+   if (fake_malloc_trim_reenter) {
+      fake_malloc_trim_reenter = false;
+      fake_malloc_trim_reenter_result =
+         hk_trim_host_heap_on_admission_failure();
+   }
+   if (fake_malloc_trim_errno)
+      errno = fake_malloc_trim_errno;
+   if (fake_malloc_trim_override_avail) {
+      fake_available = fake_malloc_trim_override_avail_B;
+      fake_malloc_trim_override_avail = false;
+   } else if (fake_malloc_trim_ret) {
+      fake_available += fake_malloc_trim_release_B;
+   }
+   return fake_malloc_trim_ret;
+}
+#endif
 
 static void
 set_fake_available(uint64_t available)
@@ -122,6 +161,8 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
          ++kernel_oom_attempts;
       if (va)
          agx_va_free(dev, va, false);
+      if (bo_fails)
+         errno = ENOMEM;
       return NULL;
    }
    struct agx_bo *bo = calloc(1, sizeof(*bo));

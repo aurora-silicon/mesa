@@ -2117,20 +2117,34 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_import']),
     env : hk_memory_types_env, suite : ['asahi'])
+  hk_memory_oom_wrap_args = [
+    '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=agx_bo_cache_evict_all',
+    '-Wl,--wrap=agx_bo_export', '-Wl,--wrap=agx_bo_import',
+    '-Wl,--wrap=agx_bo_import_host_ptr',
+    '-Wl,--wrap=hk_get_cgroup_memory_available',
+    '-Wl,--wrap=hk_get_free_memory', '-Wl,--wrap=__vk_errorf',
+    '-Wl,--wrap=os_get_available_system_memory',
+    '-Wl,--wrap=os_get_total_physical_memory',
+    '-Wl,--wrap=os_time_get_nano',
+  ]
+  if cc.compiles('''
+      #include <stdlib.h>
+      #ifdef __GLIBC__
+      #include <malloc.h>
+      int (*f)(size_t) = malloc_trim;
+      #else
+      #error not glibc
+      #endif
+    ''', name : 'glibc malloc_trim')
+    hk_memory_oom_wrap_args += ['-Wl,--wrap=malloc_trim']
+  endif
   test('hk_memory_oom', executable('hk_memory_oom_test',
     files('tests/test-hk-memory-oom.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
-    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=agx_bo_cache_evict_all',
-      '-Wl,--wrap=agx_bo_export', '-Wl,--wrap=agx_bo_import',
-      '-Wl,--wrap=agx_bo_import_host_ptr',
-      '-Wl,--wrap=hk_get_cgroup_memory_available',
-      '-Wl,--wrap=hk_get_free_memory', '-Wl,--wrap=__vk_errorf',
-      '-Wl,--wrap=os_get_available_system_memory',
-      '-Wl,--wrap=os_get_total_physical_memory',
-      '-Wl,--wrap=os_time_get_nano']),
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args] +
+                hk_memory_oom_wrap_args),
     suite : ['asahi'])
   test('hk_compiler_id', prog_python,
     args : [files('tests/test-hk-compiler-id.py')], suite : ['asahi'])
