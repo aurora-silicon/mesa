@@ -630,3 +630,91 @@ TEST_F(PhiLoads, LeavesSmallDominatingGroupAlone)
    use_later(phis);
    EXPECT_FALSE(run());
 }
+
+/* On AGX2 (no immediate memory_byte_offset on device_load), moved loads must
+ * leave AGX_NIR_MEMORY_BYTE_OFFSET_MASK zero and encode aligned non-negative
+ * field displacements in the scaled index operand. */
+TEST_F(PhiLoads, Agx2EncodesOffsetsWithoutByteOffset)
+{
+   const Side a = {0x1000000000, -16, 0, false, -64};
+   const Side c = {0x2000000000, 0, 0, false, 32};
+   nir_block *user = use_later(structure(a, c, 12, 32));
+
+   nir_metadata_require(b.impl, nir_metadata_all);
+   ASSERT_TRUE(agx_nir_opt_phi_loads_for_encoding(b.shader,
+                                                  AGX_ISA_ENCODING_AGX2));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "agx2-phi-loads");
+
+   auto moved = loads(user);
+   ASSERT_EQ(moved.size(), 3u);
+   for (unsigned k = 0; k < 3; ++k) {
+      EXPECT_EQ(nir_intrinsic_base(moved[k]) & AGX_NIR_MEMORY_BYTE_OFFSET_MASK,
+                0u);
+      EXPECT_EQ(moved[k]->def.num_components, 4u);
+      ASSERT_TRUE(nir_src_is_const(moved[k]->src[1]));
+      /* Side c has base offset +32B (8 * 4B); fields are +32B, +48B, +64B. */
+      EXPECT_EQ(nir_src_as_uint(moved[k]->src[1]), 8u + k * 4u);
+   }
+}
+
+/* When every candidate side has negative offsets on AGX2, origin_B shifts to
+ * the minimum offset so every moved load gets a non-negative scaled index and
+ * zero memory_byte_offset. */
+TEST_F(PhiLoads, Agx2ShiftsNegativeOffsetsWithoutByteOffset)
+{
+   const Side a = {0x1000000000, -16, 0, false, -64};
+   const Side c = {0x2000000000, 0, 0, false, -32};
+   nir_block *user = use_later(structure(a, c, 12, 32));
+
+   nir_metadata_require(b.impl, nir_metadata_all);
+   ASSERT_TRUE(agx_nir_opt_phi_loads_for_encoding(b.shader,
+                                                  AGX_ISA_ENCODING_AGX2));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "agx2-phi-loads-neg");
+
+   auto moved = loads(user);
+   ASSERT_EQ(moved.size(), 3u);
+   for (unsigned k = 0; k < 3; ++k) {
+      EXPECT_EQ(nir_intrinsic_base(moved[k]) & AGX_NIR_MEMORY_BYTE_OFFSET_MASK,
+                0u);
+      EXPECT_EQ(moved[k]->def.num_components, 4u);
+      ASSERT_TRUE(nir_src_is_const(moved[k]->src[1]));
+      EXPECT_EQ(nir_src_as_uint(moved[k]->src[1]), k * 4u);
+   }
+}
+
+/* When AGX2 falls back to 64-bit base-address arithmetic without an index phi
+ * (e.g. unaligned rel_B != 0) and before_first_use() inserts before an
+ * existing instruction in the target block, every newly emitted address op and
+ * the moved load must inherit the base address's divergence. */
+TEST_F(PhiLoads, Agx2BaseAddrFallbackPreservesDivergenceWithoutIndexPhi)
+{
+   /* Divergent branch condition makes the merged address phi divergent, while
+    * unaligned rel_B = +2B on 32-bit loads forces the 64-bit base-address
+    * addition fallback with index_phi == NULL. */
+   cond = nir_ine_imm(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0),
+                      0);
+   const Side a = {0x1000000000, -16, 0, false, -64};
+   const Side c = {0x2000000000, 0, 0, false, 2};
+   nir_block *user = use_later(structure(a, c, 12, 32));
+
+   nir_metadata_require(b.impl, nir_metadata_all);
+   nir_divergence_analysis(b.shader);
+   ASSERT_TRUE(agx_nir_opt_phi_loads_for_encoding(b.shader,
+                                                  AGX_ISA_ENCODING_AGX2));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "agx2-phi-loads-div");
+
+   auto moved = loads(user);
+   ASSERT_EQ(moved.size(), 3u);
+   for (unsigned k = 0; k < 3; ++k) {
+      EXPECT_EQ(nir_intrinsic_base(moved[k]) & AGX_NIR_MEMORY_BYTE_OFFSET_MASK,
+                0u);
+      EXPECT_EQ(nir_def_instr(moved[k]->src[0].ssa)->type, nir_instr_type_alu);
+      EXPECT_TRUE(moved[k]->src[0].ssa->divergent);
+      EXPECT_TRUE(moved[k]->def.divergent);
+      ASSERT_TRUE(nir_src_is_const(moved[k]->src[1]));
+      EXPECT_EQ(nir_src_as_uint(moved[k]->src[1]), 0u);
+   }
+}
