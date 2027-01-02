@@ -54,6 +54,7 @@
 #include "vulkan/wsi/wsi_common.h"
 #include "vk_android.h"
 #include "vk_drm_syncobj.h"
+#include "vk_graphics_state.h"
 #include "vk_physical_device.h"
 #include "vk_shader_module.h"
 
@@ -254,6 +255,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_maintenance9 = true,
       .KHR_maintenance10 = true,
       .KHR_maintenance11 = true,
+      .KHR_maintenance12 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_binary = true,
@@ -747,6 +749,9 @@ hk_get_device_features(
 
       /* VK_KHR_maintenance11 */
       .maintenance11 = true,
+
+      /* VK_KHR_maintenance12 */
+      .maintenance12 = true,
 
       /* VK_KHR_pipeline_binary */
       .pipelineBinaries = true,
@@ -1973,6 +1978,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .rgba4OpaqueBlackSwizzled = true,
       .resolveSrgbFormatAppliesTransferFunction = true,
       .resolveSrgbFormatSupportsTransferFunctionControl = true,
+
+      /* VK_KHR_maintenance12: vk_input_attachment_location_state stores
+       * remapped input attachment indices in uint8_t with
+       * MESA_VK_ATTACHMENT_NO_INDEX (0xfe) and MESA_VK_ATTACHMENT_UNUSED (0xff)
+       * reserved as sentinels. */
+      .maxInputAttachmentIndex = MESA_VK_ATTACHMENT_NO_INDEX - 1,
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = os_page_size,
