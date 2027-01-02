@@ -155,7 +155,10 @@ vk_common_ResetCommandBuffer(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
 
-   if (cmd_buffer->state != MESA_VK_COMMAND_BUFFER_STATE_INITIAL)
+   /* An earlier reset without RELEASE_RESOURCES may have retained memory
+    * even though the command buffer is already in the initial state. */
+   if (cmd_buffer->state != MESA_VK_COMMAND_BUFFER_STATE_INITIAL ||
+       (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
       cmd_buffer->ops->reset(cmd_buffer, flags);
 
    return VK_SUCCESS;

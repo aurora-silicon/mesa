@@ -166,6 +166,11 @@ vk_common_ResetCommandPool(VkDevice device,
          return result;
    }
 
+   /* Recycled buffers no longer have application handles, but the pool
+    * still owns their allocation. An explicit release must drain them. */
+   if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)
+      destroy_free_command_buffers(pool);
+
    return VK_SUCCESS;
 }
 

@@ -541,6 +541,18 @@ if with_tests
     endforeach
   endif
   test(
+    'vk_command_pool_release',
+    executable(
+      'vk_command_pool_release_test',
+      'tests/vk_command_pool_release_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    ),
+    suite : ['vulkan'],
+    timeout : 10,
+  )
+  test(
     'vk_queue_signal_destroy',
     executable(
       'vk_queue_signal_destroy_test',
