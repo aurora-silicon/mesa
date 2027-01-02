@@ -328,47 +328,62 @@ fixture_fini(struct fixture *f)
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
 }
 
+static struct fixture *
+fixture_create(void)
+{
+   struct fixture *f = calloc(1, sizeof(*f));
+   assert(f != NULL);
+   fixture_init(f);
+   return f;
+}
+
+static void
+fixture_destroy(struct fixture *f)
+{
+   fixture_fini(f);
+   free(f);
+}
+
 /* 1. Retired BOs, burned BOs, and current BOs flush exact written bytes;
  *    recycling clears used_size / dirty / stream flags. */
 static void
 test_retired_and_burned_bo_bounds(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
    /* First allocation > HK_CMD_SPAN_SIZE (16 KiB) takes a full 128 KiB BO. */
-   struct agx_ptr p1 = hk_pool_alloc(&f.cmd, 20000, 16);
+   struct agx_ptr p1 = hk_pool_alloc(&f->cmd, 20000, 16);
    assert(p1.cpu);
-   struct hk_cmd_bo *bo1 = f.cmd.uploader.main.current_bo;
+   struct hk_cmd_bo *bo1 = f->cmd.uploader.main.current_bo;
    assert(bo1 && bo1->size == HK_CMD_BO_SIZE);
 
    /* Large allocation (112 KiB): remaining in bo1 is ~108 KiB > (128 KiB - 112 KiB = 16 KiB),
     * so bo2 is burned for this single upload while bo1 stays current. */
    const uint32_t burned_size = 112 * 1024;
-   struct agx_ptr p2 = hk_pool_alloc(&f.cmd, burned_size, 16);
+   struct agx_ptr p2 = hk_pool_alloc(&f->cmd, burned_size, 16);
    assert(p2.cpu);
-   assert(f.cmd.uploader.main.current_bo == bo1);
+   assert(f->cmd.uploader.main.current_bo == bo1);
    struct hk_cmd_bo *bo2 =
-      list_last_entry(&f.cmd.uploader.main.bos, struct hk_cmd_bo, link);
+      list_last_entry(&f->cmd.uploader.main.bos, struct hk_cmd_bo, link);
    assert(bo2 != bo1 && bo2->map == p2.cpu && bo2->used_size == burned_size);
 
    /* Bump bo1 to 40 KiB, then allocate 96 KiB -> doesn't fit in bo1 (~88 KiB left),
     * and new bo3 has 32 KiB left < 88 KiB? Wait: 96 KiB > 88 KiB, so first bump
     * bo1 past 64 KiB (to 70 KiB) so bo1 has ~58 KiB left, then alloc 60 KiB:
     * bo3 has 68 KiB left > 58 KiB, retiring bo1 and making bo3 current. */
-   assert(hk_pool_alloc(&f.cmd, 50000, 16).cpu);
-   const uint32_t bo1_written = f.cmd.uploader.main.offset;
+   assert(hk_pool_alloc(&f->cmd, 50000, 16).cpu);
+   const uint32_t bo1_written = f->cmd.uploader.main.offset;
    assert(bo1_written == 70000);
 
    const uint32_t bo3_written = 62000;
-   struct agx_ptr p3 = hk_pool_alloc(&f.cmd, bo3_written, 16);
+   struct agx_ptr p3 = hk_pool_alloc(&f->cmd, bo3_written, 16);
    assert(p3.cpu);
-   struct hk_cmd_bo *bo3 = f.cmd.uploader.main.current_bo;
+   struct hk_cmd_bo *bo3 = f->cmd.uploader.main.current_bo;
    assert(bo3 != bo1 && bo3 != bo2);
    assert(bo1->used_size == bo1_written);
 
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(flush_count == 3);
    assert(find_flush(bo1->map, bo1_written));
@@ -376,17 +391,17 @@ test_retired_and_burned_bo_bounds(void)
    assert(find_flush(bo3->map, bo3_written));
 
    /* Recycle all three BOs and confirm used_size/flags reset to 0. */
-   hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &f.cmd.uploader.main.bos);
+   hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_MAIN, &f->cmd.uploader.main.bos);
    for (unsigned i = 0; i < 3; ++i) {
       struct hk_cmd_bo *recycled = NULL;
-      assert(hk_cmd_pool_alloc_bo(&f.pool, HK_CMD_BO_MAIN, &recycled) ==
+      assert(hk_cmd_pool_alloc_bo(&f->pool, HK_CMD_BO_MAIN, &recycled) ==
              VK_SUCCESS);
       assert(recycled->used_size == 0);
       assert(!recycled->stream_only && !recycled->stream_linked);
-      list_addtail(&recycled->link, &f.cmd.uploader.main.bos);
+      list_addtail(&recycled->link, &f->cmd.uploader.main.bos);
    }
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_retired_and_burned_bo_bounds\n");
 }
 
@@ -395,27 +410,26 @@ test_retired_and_burned_bo_bounds(void)
 static void
 test_retired_vdm_span_bounds(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
-   struct agx_ptr v1 = hk_pool_vdm_primary_alloc(&f.cmd, 512, 16);
+   struct agx_ptr v1 = hk_pool_vdm_primary_alloc(&f->cmd, 512, 16);
    assert(v1.cpu);
-   struct hk_vdm_allocation *alloc1 = f.cmd.uploader.vdm.current_vdm;
+   struct hk_vdm_allocation *alloc1 = f->cmd.uploader.vdm.current_vdm;
    assert(alloc1 && alloc1->size == HK_G17P_VDM_UPLOAD_CHUNK_SIZE);
 
    /* Request 4000 B -> does not fit in remaining 3584 B of alloc1; retires alloc1
     * at used_size = 512 and opens alloc2 with offset = 4000. */
-   struct agx_ptr v2 = hk_pool_vdm_primary_alloc(&f.cmd, 4000, 16);
+   struct agx_ptr v2 = hk_pool_vdm_primary_alloc(&f->cmd, 4000, 16);
    assert(v2.cpu);
-   struct hk_vdm_allocation *alloc2 = f.cmd.uploader.vdm.current_vdm;
+   struct hk_vdm_allocation *alloc2 = f->cmd.uploader.vdm.current_vdm;
    assert(alloc2 && alloc2 != alloc1);
    assert(alloc1->used_size == 512);
 
    /* Simulate hk_g17p_vdm_alias() shifting g17p_vdm_last_allocation back to alloc1. */
-   f.cmd.g17p_vdm_last_allocation = alloc1;
+   f->cmd.g17p_vdm_last_allocation = alloc1;
 
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(flush_count == 2);
    assert(find_flush(v1.cpu, 512));
@@ -423,17 +437,17 @@ test_retired_vdm_span_bounds(void)
 
    /* Recycle VDM spans and confirm used_size resets to 0. */
    list_del(&alloc1->link);
-   hk_cmd_pool_free_vdm_span(&f.pool, alloc1);
+   hk_cmd_pool_free_vdm_span(&f->pool, alloc1);
    struct agx_ptr r_ptr = {0};
    struct hk_vdm_allocation *recycled = NULL;
-   assert(hk_cmd_pool_alloc_vdm_span(&f.pool, HK_G17P_VDM_UPLOAD_CHUNK_SIZE,
+   assert(hk_cmd_pool_alloc_vdm_span(&f->pool, HK_G17P_VDM_UPLOAD_CHUNK_SIZE,
                                      HK_G17P_VDM_UPLOAD_CHUNK_SIZE, &r_ptr,
                                      &recycled) == VK_SUCCESS);
    assert(recycled == alloc1);
    assert(recycled->used_size == 0);
-   list_addtail(&recycled->link, &f.cmd.vdm_allocations);
+   list_addtail(&recycled->link, &f->cmd.vdm_allocations);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_retired_vdm_span_bounds\n");
 }
 
@@ -443,8 +457,7 @@ test_retired_vdm_span_bounds(void)
 static void
 test_per_bo_stream_linked_isolation(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
    /* Stream BO A (64 KiB stream span): allocate a 16 KiB CDM stream root
     * and fill remaining slots so s2 lands in stream_only BO B. */
@@ -452,46 +465,46 @@ test_per_bo_stream_linked_isolation(void)
    assert(root_sz == HK_M5_CDM_ROOT_SIZE);
    assert(hk_cs_root_size(AGX_CHIP_G16G, true) == HK_M5_CDM_ROOT_SIZE);
    assert(hk_cs_space_fits(root_sz, HK_GFX_DRAW_RESERVATION, 16));
-   struct agx_ptr s1_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   struct agx_ptr s1_ptr = hk_pool_cs_alloc(&f->cmd, root_sz, 1024);
    assert(s1_ptr.cpu);
-   struct hk_cmd_bo *bo_a = f.cmd.uploader.streams.current_bo;
+   struct hk_cmd_bo *bo_a = f->cmd.uploader.streams.current_bo;
    assert(bo_a && bo_a->stream_only && !bo_a->stream_linked);
-   struct hk_cs *cs1 = hk_cs_create_at(&f.cmd, true, s1_ptr);
+   struct hk_cs *cs1 = hk_cs_create_at(&f->cmd, true, s1_ptr);
    assert(cs1);
-   list_addtail(&cs1->node, &f.cmd.control_streams);
+   list_addtail(&cs1->node, &f->cmd.control_streams);
    cs1->current = (uint8_t *)cs1->start + 128;
-   while (f.cmd.uploader.streams.capacity - f.cmd.uploader.streams.offset >= root_sz) {
-      struct agx_ptr filler = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   while (f->cmd.uploader.streams.capacity - f->cmd.uploader.streams.offset >= root_sz) {
+      struct agx_ptr filler = hk_pool_cs_alloc(&f->cmd, root_sz, 1024);
       assert(filler.cpu);
    }
-   const uint32_t bo_a_used = f.cmd.uploader.streams.offset;
+   const uint32_t bo_a_used = f->cmd.uploader.streams.offset;
 
    /* Allocate a stream root in a second stream_only BO B. */
-   struct agx_ptr s2_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   struct agx_ptr s2_ptr = hk_pool_cs_alloc(&f->cmd, root_sz, 1024);
    assert(s2_ptr.cpu);
-   struct hk_cmd_bo *bo_b = f.cmd.uploader.streams.current_bo;
+   struct hk_cmd_bo *bo_b = f->cmd.uploader.streams.current_bo;
    assert(bo_b && bo_b != bo_a && bo_b->stream_only && !bo_b->stream_linked);
-   struct hk_cs *cs2 = hk_cs_create_at(&f.cmd, true, s2_ptr);
+   struct hk_cs *cs2 = hk_cs_create_at(&f->cmd, true, s2_ptr);
    assert(cs2);
-   list_addtail(&cs2->node, &f.cmd.control_streams);
+   list_addtail(&cs2->node, &f->cmd.control_streams);
    cs2->current = (uint8_t *)cs2->start + 256;
 
    /* Fill remaining slots of BO B naturally, then allocate a third stream_only
     * BO C to act as a cross-BO CDM jump target whose hk_cs is removed from
     * control_streams (simulating a linked hk_cs_merge_cdm_until). */
-   while (f.cmd.uploader.streams.capacity - f.cmd.uploader.streams.offset >= root_sz) {
-      struct agx_ptr filler = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   while (f->cmd.uploader.streams.capacity - f->cmd.uploader.streams.offset >= root_sz) {
+      struct agx_ptr filler = hk_pool_cs_alloc(&f->cmd, root_sz, 1024);
       assert(filler.cpu);
    }
-   const uint32_t bo_b_used = f.cmd.uploader.streams.offset;
-   struct agx_ptr s3_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   const uint32_t bo_b_used = f->cmd.uploader.streams.offset;
+   struct agx_ptr s3_ptr = hk_pool_cs_alloc(&f->cmd, root_sz, 1024);
    assert(s3_ptr.cpu);
-   struct hk_cmd_bo *bo_c = f.cmd.uploader.streams.current_bo;
+   struct hk_cmd_bo *bo_c = f->cmd.uploader.streams.current_bo;
    assert(bo_c && bo_c != bo_b && bo_c->stream_only && !bo_c->stream_linked);
    assert(bo_b->used_size == bo_b_used);
 
    /* Emit a real CDM jump from cs1 (in BO A) to s3_ptr.gpu (in BO C). */
-   void *jump_end = hk_cmd_buffer_emit_cs_jump(&f.cmd, cs1->current, s3_ptr.gpu,
+   void *jump_end = hk_cmd_buffer_emit_cs_jump(&f->cmd, cs1->current, s3_ptr.gpu,
                                                false);
    assert(jump_end != cs1->current);
    cs1->current = jump_end;
@@ -501,7 +514,7 @@ test_per_bo_stream_linked_isolation(void)
    assert(!bo_b->stream_linked);
 
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    /* BO A (linked) flushes its used_size (bo_a_used);
     * BO B (unlinked!) flushes ONLY 256 bytes (exact written extent);
@@ -511,7 +524,7 @@ test_per_bo_stream_linked_isolation(void)
    assert(find_flush(cs2->start, 256));
    assert(find_flush(bo_c->map, root_sz));
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_per_bo_stream_linked_isolation\n");
 }
 
@@ -553,12 +566,11 @@ upload_checked_compute_root(struct fixture *f, const struct hk_shader *cs)
 static void
 test_root_bos_are_cleaned_to_written_extent(enum agx_chip chip)
 {
-   struct fixture f;
-   fixture_init(&f);
-   f.dev.dev.chip = chip;
-   assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
+   struct fixture *f = fixture_create();
+   f->dev.dev.chip = chip;
+   assert(hk_g17p_cached_cmd_memory(&f->dev.dev));
 
-   struct hk_descriptor_state *desc = &f.cmd.state.cs.descriptors;
+   struct hk_descriptor_state *desc = &f->cmd.state.cs.descriptors;
    struct hk_shader small_cs = {0}, push_cs = {0};
    small_cs.root_descriptor_size = 128;
    push_cs.root_descriptor_size = hk_root_descriptor_offset(push) + 32;
@@ -582,20 +594,20 @@ test_root_bos_are_cleaned_to_written_extent(enum agx_chip chip)
          desc->generation++;
          desc->dynamic_buffer_end = shapes[i].dynamic_buffer_end;
          desc->root.push[0] = 0x11 + round * 0x10 + i;
-         upload_checked_compute_root(&f, shapes[i].cs);
+         upload_checked_compute_root(f, shapes[i].cs);
       }
-      assert(f.cmd.uploader.root.cpu_cached);
+      assert(f->cmd.uploader.root.cpu_cached);
       if (round == 0) {
-         first_bo = f.cmd.uploader.root.current_bo;
-         f.cmd.uploader.root.offset = f.cmd.uploader.root.capacity;
+         first_bo = f->cmd.uploader.root.current_bo;
+         f->cmd.uploader.root.offset = f->cmd.uploader.root.capacity;
       }
    }
-   struct hk_cmd_bo *second_bo = f.cmd.uploader.root.current_bo;
-   const uint32_t second_used = f.cmd.uploader.root.offset;
+   struct hk_cmd_bo *second_bo = f->cmd.uploader.root.current_bo;
+   const uint32_t second_used = f->cmd.uploader.root.offset;
    assert(second_bo != first_bo && second_used > 0 && second_used < second_bo->size);
    assert(flush_count == 0 && fence_count == 0);
 
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(flush_count == 2);
    assert(find_flush(first_bo->map, first_bo->used_size));
    assert(find_flush(second_bo->map, second_used));
@@ -603,20 +615,20 @@ test_root_bos_are_cleaned_to_written_extent(enum agx_chip chip)
 
    /* Data next to the roots is cleaned together with the root BOs behind one
     * completion fence. */
-   struct agx_ptr data = hk_pool_alloc(&f.cmd, 256, 16);
+   struct agx_ptr data = hk_pool_alloc(&f->cmd, 256, 16);
    assert(data.cpu);
    desc->generation++;
-   upload_checked_compute_root(&f, NULL);
-   const uint32_t updated_root_used = f.cmd.uploader.root.offset;
+   upload_checked_compute_root(f, NULL);
+   const uint32_t updated_root_used = f->cmd.uploader.root.offset;
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(flush_count == 3);
    assert(find_flush(data.cpu, 256));
    assert(find_flush(first_bo->map, first_bo->used_size));
    assert(find_flush(second_bo->map, updated_root_used));
    assert(fence_count == 1);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_root_bos_are_cleaned_to_written_extent chip=%u\n", chip);
 }
 
@@ -627,9 +639,8 @@ test_root_bos_are_cleaned_to_written_extent(enum agx_chip chip)
 static void
 test_flush_mapped_memory_ranges(void)
 {
-   struct fixture f;
-   fixture_init(&f);
-   VkDevice dev = hk_device_to_handle(&f.dev);
+   struct fixture *f = fixture_create();
+   VkDevice dev = hk_device_to_handle(&f->dev);
 
    uint8_t wb_buf[4096] = {0};
    uint8_t wc_buf[4096] = {0};
@@ -645,7 +656,7 @@ test_flush_mapped_memory_ranges(void)
       ._map_size = sizeof(wb_buf),
    };
    struct hk_device_memory wb_mem = {0};
-   vk_object_base_init(&f.dev.vk, &wb_mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   vk_object_base_init(&f->dev.vk, &wb_mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
    wb_mem.vk.size = 2048;
    wb_mem.bo = &wb_bo;
    wb_mem.map = wb_buf;
@@ -657,7 +668,7 @@ test_flush_mapped_memory_ranges(void)
       ._map_size = sizeof(wc_buf),
    };
    struct hk_device_memory wc_mem = {0};
-   vk_object_base_init(&f.dev.vk, &wc_mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   vk_object_base_init(&f->dev.vk, &wc_mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
    wc_mem.vk.size = sizeof(wc_buf);
    wc_mem.bo = &wc_bo;
    wc_mem.map = wc_buf;
@@ -669,7 +680,7 @@ test_flush_mapped_memory_ranges(void)
       ._map_size = sizeof(host_rw_buf),
    };
    struct hk_device_memory host_rw_mem = {0};
-   vk_object_base_init(&f.dev.vk, &host_rw_mem.vk.base,
+   vk_object_base_init(&f->dev.vk, &host_rw_mem.vk.base,
                        VK_OBJECT_TYPE_DEVICE_MEMORY);
    host_rw_mem.vk.size = sizeof(host_rw_buf);
    host_rw_mem.bo = &host_rw_bo;
@@ -682,7 +693,7 @@ test_flush_mapped_memory_ranges(void)
       ._map_size = sizeof(host_ro_buf),
    };
    struct hk_device_memory host_ro_mem = {0};
-   vk_object_base_init(&f.dev.vk, &host_ro_mem.vk.base,
+   vk_object_base_init(&f->dev.vk, &host_ro_mem.vk.base,
                        VK_OBJECT_TYPE_DEVICE_MEMORY);
    host_ro_mem.vk.size = sizeof(host_ro_buf);
    host_ro_mem.bo = &host_ro_bo;
@@ -759,7 +770,7 @@ test_flush_mapped_memory_ranges(void)
    vk_object_base_finish(&host_rw_mem.vk.base);
    vk_object_base_finish(&wc_mem.vk.base);
    vk_object_base_finish(&wb_mem.vk.base);
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_flush_mapped_memory_ranges\n");
 }
 
@@ -768,10 +779,9 @@ test_flush_mapped_memory_ranges(void)
 static void
 test_compute_root_reuse_ignores_draw_gap(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
-   struct hk_descriptor_state *desc = &f.cmd.state.cs.descriptors;
+   struct hk_descriptor_state *desc = &f->cmd.state.cs.descriptors;
    const size_t cs_end_B =
       hk_root_descriptor_offset(cs) + sizeof(desc->root.cs);
    assert(cs_end_B < hk_root_descriptor_offset(push));
@@ -781,17 +791,17 @@ test_compute_root_reuse_ignores_draw_gap(void)
 
    desc->root.push[0] = 0x11;
    desc->generation = 1;
-   const uint64_t r1 = upload_checked_compute_root(&f, &push_cs);
-   const struct hk_cmd_bo *root_bo = f.cmd.uploader.root.current_bo;
+   const uint64_t r1 = upload_checked_compute_root(f, &push_cs);
+   const struct hk_cmd_bo *root_bo = f->cmd.uploader.root.current_bo;
    ((uint8_t *)root_bo->map)[r1 - root_bo->addr + cs_end_B] ^= 0xff;
-   assert(upload_checked_compute_root(&f, &push_cs) == r1);
+   assert(upload_checked_compute_root(f, &push_cs) == r1);
 
    desc->root.push[0] = 0x22;
    desc->generation = 2;
-   const uint64_t r2 = upload_checked_compute_root(&f, &push_cs);
+   const uint64_t r2 = upload_checked_compute_root(f, &push_cs);
    assert(r2 >= r1 + push_cs.root_descriptor_size);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_compute_root_reuse_ignores_draw_gap\n");
 }
 
@@ -802,28 +812,27 @@ test_compute_root_reuse_ignores_draw_gap(void)
 static void
 test_stack_vdm_jump_marks_patch_bo_linked(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
    const uint32_t root_sz = hk_cs_root_size(AGX_CHIP_G17P, false);
-   struct agx_ptr s1_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   struct agx_ptr s1_ptr = hk_pool_cs_alloc(&f->cmd, root_sz, 1024);
    assert(s1_ptr.cpu);
-   struct hk_cmd_bo *bo_patch = f.cmd.uploader.streams.current_bo;
+   struct hk_cmd_bo *bo_patch = f->cmd.uploader.streams.current_bo;
    assert(bo_patch && bo_patch->stream_only && !bo_patch->stream_linked);
 
-   struct hk_cs *cs = hk_cs_create_at(&f.cmd, false, s1_ptr);
+   struct hk_cs *cs = hk_cs_create_at(&f->cmd, false, s1_ptr);
    assert(cs);
-   list_addtail(&cs->node, &f.cmd.control_streams);
+   list_addtail(&cs->node, &f->cmd.control_streams);
    cs->current = (uint8_t *)cs->start + 512;
 
    /* Allocate a second non-stream_only target in uploader.main so
     * hk_cmd_buffer_emit_cs_jump() on a stack buffer cannot mark bo_patch
     * through either current or raw_target. */
-   struct agx_ptr target = hk_pool_alloc(&f.cmd, 256, 64);
+   struct agx_ptr target = hk_pool_alloc(&f->cmd, 256, 64);
    assert(target.cpu);
 
    uint32_t skip_words[2] = {0, 0};
-   void *end = hk_cmd_buffer_emit_cs_jump(&f.cmd, skip_words, target.gpu, true);
+   void *end = hk_cmd_buffer_emit_cs_jump(&f->cmd, skip_words, target.gpu, true);
    assert((uint8_t *)end == (uint8_t *)skip_words + sizeof(skip_words));
    assert(!bo_patch->stream_linked);
 
@@ -832,32 +841,31 @@ test_stack_vdm_jump_marks_patch_bo_linked(void)
     */
    assert(!cs->stream_linked);
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(find_flush(cs->start, 512));
    assert(!find_flush(bo_patch->map, root_sz));
 
-   hk_cmd_buffer_mark_stream_linked_gpu(&f.cmd, s1_ptr.gpu + 128);
+   hk_cmd_buffer_mark_stream_linked_gpu(&f->cmd, s1_ptr.gpu + 128);
    assert(bo_patch->stream_linked);
 
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(find_flush(bo_patch->map, root_sz));
    assert(!find_flush(cs->start, 512));
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_stack_vdm_jump_marks_patch_bo_linked\n");
 }
 
 static void
 test_g18g_cached_cmd_memory_and_uploaders(void)
 {
-   struct fixture f;
-   fixture_init(&f);
-   f.dev.dev.chip = AGX_CHIP_G18G;
+   struct fixture *f = fixture_create();
+   f->dev.dev.chip = AGX_CHIP_G18G;
 
-   assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
+   assert(hk_g17p_cached_cmd_memory(&f->dev.dev));
 
    /* G18G VDM roots match M5 (32 KiB) and G18G CDM roots shrink from 64 KiB
     * to 32 KiB (HK_G18_CDM_ROOT_SIZE) while fitting a full 256-launch batch
@@ -871,24 +879,24 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
                            0x2000u, AGX_CDM_STREAM_LINK_LENGTH));
 
    /* Two 32 KiB G18G roots share one 64 KiB stream_only BO. */
-   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, cdm_root_sz, 1024);
+   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f->cmd, cdm_root_sz, 1024);
    assert(s_ptr.cpu != NULL && s_ptr.gpu != 0);
-   struct hk_cmd_bo *s_bo = f.cmd.uploader.streams.current_bo;
+   struct hk_cmd_bo *s_bo = f->cmd.uploader.streams.current_bo;
    assert(s_bo && s_bo->stream_only && !s_bo->stream_linked);
-   struct agx_ptr s_ptr2 = hk_pool_cs_alloc(&f.cmd, vdm_root_sz, 1024);
+   struct agx_ptr s_ptr2 = hk_pool_cs_alloc(&f->cmd, vdm_root_sz, 1024);
    assert(s_ptr2.cpu != NULL && s_ptr2.gpu != 0);
-   assert(f.cmd.uploader.streams.current_bo == s_bo);
-   assert(f.cmd.uploader.main.current_bo == NULL);
+   assert(f->cmd.uploader.streams.current_bo == s_bo);
+   assert(f->cmd.uploader.main.current_bo == NULL);
 
    /* Root descriptor tables allocate from CPU-cached uploader.root and reuse
     * identical uploads without allocating a second root. */
-   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS;
-   f.cmd.state.cs.descriptors.generation = 1;
-   const uint64_t r1 = upload_checked_compute_root(&f, NULL);
-   assert(f.cmd.uploader.root.cpu_cached);
-   assert(upload_checked_compute_root(&f, NULL) == r1);
+   f->cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS;
+   f->cmd.state.cs.descriptors.generation = 1;
+   const uint64_t r1 = upload_checked_compute_root(f, NULL);
+   assert(f->cmd.uploader.root.cpu_cached);
+   assert(upload_checked_compute_root(f, NULL) == r1);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_g18g_cached_cmd_memory_and_uploaders\n");
 }
 
@@ -900,21 +908,21 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
 static void
 test_agx2_wc_cmd_spans_for_chip(enum agx_chip chip)
 {
-   struct fixture f;
-   fixture_init(&f);
-   f.pdev.dev.chip = chip;
-   f.dev.dev.chip = chip;
-   assert(!hk_g17p_cached_cmd_memory(&f.dev.dev));
+   struct fixture *f = fixture_create();
+   f->pdev.dev.chip = chip;
+   f->dev.dev.chip = chip;
+   assert(!hk_g17p_cached_cmd_memory(&f->dev.dev));
 
    const unsigned live_before = bo_live_count;
    bo_create_count = 0;
    bo_create_bytes = 0;
 
-   struct hk_cmd_buffer cmds[16];
-   memset(cmds, 0, sizeof(cmds));
-   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
-      cmds[i].vk.base.device = &f.dev.vk;
-      cmds[i].vk.pool = &f.pool.vk;
+   const unsigned cmd_count = 16;
+   struct hk_cmd_buffer *cmds = calloc(cmd_count, sizeof(*cmds));
+   assert(cmds != NULL);
+   for (unsigned i = 0; i < cmd_count; ++i) {
+      cmds[i].vk.base.device = &f->dev.vk;
+      cmds[i].vk.pool = &f->pool.vk;
       list_inithead(&cmds[i].uploader.main.bos);
       list_inithead(&cmds[i].uploader.usc.bos);
       list_inithead(&cmds[i].uploader.root.bos);
@@ -965,18 +973,18 @@ test_agx2_wc_cmd_spans_for_chip(enum agx_chip chip)
    assert((ov_bo->bo->flags & AGX_BO_WRITEBACK) == 0);
 
    /* Return all recordings to pool and verify zero-alloc span reuse. */
-   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
-      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
-      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
+   for (unsigned i = 0; i < cmd_count; ++i) {
+      hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
+      hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
    }
-   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
-   assert(f.pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
-   assert(f.pool.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   assert(f->pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f->pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f->pool.num_free_bos[HK_CMD_BO_MAIN] == 1);
 
    /* First allocation > 16 KiB on an empty uploader takes a full 128 KiB BO. */
-   struct agx_ptr big = hk_pool_alloc(&f.cmd, 20000, 16);
-   assert(big.cpu && f.cmd.uploader.main.current_bo->span == NULL);
-   assert(f.cmd.uploader.main.current_bo->size == HK_CMD_BO_SIZE);
+   struct agx_ptr big = hk_pool_alloc(&f->cmd, 20000, 16);
+   assert(big.cpu && f->cmd.uploader.main.current_bo->span == NULL);
+   assert(f->cmd.uploader.main.current_bo->size == HK_CMD_BO_SIZE);
 
    /* Recycled spans satisfy new small recordings with zero new BOs. */
    const unsigned creates_before_reuse = bo_create_count;
@@ -989,20 +997,21 @@ test_agx2_wc_cmd_spans_for_chip(enum agx_chip chip)
    assert(bo_create_count == creates_before_reuse);
    assert(cmds[0].uploader.main.current_bo->span != NULL);
    assert(cmds[0].uploader.usc.current_bo->span != NULL);
-   hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[0].uploader.main.bos);
-   hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[0].uploader.usc.bos);
+   hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_MAIN, &cmds[0].uploader.main.bos);
+   hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_USC, &cmds[0].uploader.usc.bos);
 
    /* HK_CMD_BO_ROOT always requires AGX_BO_WRITEBACK and must not sub-allocate
     * from an uncached HK_CMD_SLAB_MAIN slab. */
    bool root_cached = false;
    struct agx_ptr pr = hk_pool_alloc_from_cached(
-      &f.cmd, &f.cmd.uploader.root, 256, 16, HK_CMD_BO_ROOT, &root_cached);
+      &f->cmd, &f->cmd.uploader.root, 256, 16, HK_CMD_BO_ROOT, &root_cached);
    assert(pr.cpu && pr.gpu && root_cached);
-   struct hk_cmd_bo *rbo = f.cmd.uploader.root.current_bo;
+   struct hk_cmd_bo *rbo = f->cmd.uploader.root.current_bo;
    assert(rbo && rbo->span == NULL && rbo->size == HK_CMD_BO_SIZE);
    assert((rbo->bo->flags & AGX_BO_WRITEBACK) != 0);
 
-   fixture_fini(&f);
+   free(cmds);
+   fixture_destroy(f);
    assert(bo_live_count == live_before);
 }
 
@@ -1021,10 +1030,9 @@ test_agx2_wc_cmd_spans(void)
 static void
 test_agx2_stream_spans_for_chip(enum agx_chip chip)
 {
-   struct fixture f;
-   fixture_init(&f);
-   f.pdev.dev.chip = chip;
-   f.dev.dev.chip = chip;
+   struct fixture *f = fixture_create();
+   f->pdev.dev.chip = chip;
+   f->dev.dev.chip = chip;
 
    assert(hk_cs_root_size(chip, false) == HK_AGX2_CS_ROOT_SIZE);
    assert(hk_cs_root_size(chip, true) == HK_AGX2_CS_ROOT_SIZE);
@@ -1037,12 +1045,13 @@ test_agx2_stream_spans_for_chip(enum agx_chip chip)
    bo_create_count = 0;
    bo_create_bytes = 0;
 
-   struct hk_cmd_buffer cmds[16];
-   memset(cmds, 0, sizeof(cmds));
+   const unsigned cmd_count = 16;
+   struct hk_cmd_buffer *cmds = calloc(cmd_count, sizeof(*cmds));
+   assert(cmds != NULL);
    struct hk_cs *first_vdm = NULL;
-   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
-      cmds[i].vk.base.device = &f.dev.vk;
-      cmds[i].vk.pool = &f.pool.vk;
+   for (unsigned i = 0; i < cmd_count; ++i) {
+      cmds[i].vk.base.device = &f->dev.vk;
+      cmds[i].vk.pool = &f->pool.vk;
       list_inithead(&cmds[i].uploader.main.bos);
       list_inithead(&cmds[i].uploader.usc.bos);
       list_inithead(&cmds[i].uploader.root.bos);
@@ -1087,7 +1096,7 @@ test_agx2_stream_spans_for_chip(enum agx_chip chip)
 
    /* Zero whole 128 KiB BOs were allocated for any of the 16 recordings:
     * every MAIN BO on every cmd is a slab span (1 SMALL + 1 STREAM = 2). */
-   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+   for (unsigned i = 0; i < cmd_count; ++i) {
       unsigned n_small = 0, n_stream = 0;
       list_for_each_entry(struct hk_cmd_bo, bo, &cmds[i].uploader.main.bos,
                           link) {
@@ -1112,19 +1121,20 @@ test_agx2_stream_spans_for_chip(enum agx_chip chip)
    assert((size_t)((uint8_t *)first_vdm->end - (uint8_t *)first_vdm->current) ==
           65536u);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+   for (unsigned i = 0; i < cmd_count; ++i) {
       list_for_each_entry_safe(struct hk_cs, cs, &cmds[i].control_streams, node) {
          list_del(&cs->node);
          hk_cs_destroy(cs);
       }
-      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
-      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
+      hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
+      hk_cmd_pool_free_bo_list(&f->pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
    }
-   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
-   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_STREAM] == 16);
-   assert(f.pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f->pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f->pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_STREAM] == 16);
+   assert(f->pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
 
-   fixture_fini(&f);
+   free(cmds);
+   fixture_destroy(f);
    assert(bo_live_count == live_before);
 }
 
@@ -1145,17 +1155,16 @@ test_agx2_stream_spans(void)
 static void
 test_chunk_only_linked_stream_flush_bounds(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
    /* Keep uploader.main untouched so we verify continuation chunks never
     * spill into or evict uploader.main. */
-   struct hk_cs *cs = hk_cs_create(&f.cmd, false);
+   struct hk_cs *cs = hk_cs_create(&f->cmd, false);
    assert(cs != NULL);
-   list_addtail(&cs->node, &f.cmd.control_streams);
-   struct hk_cmd_bo *bo0 = f.cmd.uploader.streams.current_bo;
+   list_addtail(&cs->node, &f->cmd.control_streams);
+   struct hk_cmd_bo *bo0 = f->cmd.uploader.streams.current_bo;
    assert(bo0 && bo0->stream_only && !bo0->stream_linked);
-   assert(f.cmd.uploader.main.current_bo == NULL);
+   assert(f->cmd.uploader.main.current_bo == NULL);
 
    /* Simulate a render-start VDM barrier word in chunk 0 and fill chunk 0 to
     * the jump threshold. */
@@ -1166,14 +1175,14 @@ test_chunk_only_linked_stream_flush_bounds(void)
    cs->current = (uint8_t *)cs->start + pre_jump;
 
    reset_flushes();
-   hk_ensure_cs_has_space(&f.cmd, cs, HK_GFX_DRAW_RESERVATION);
-   assert(!vk_command_buffer_has_error(&f.cmd.vk));
-   struct hk_cmd_bo *bo1 = f.cmd.uploader.streams.current_bo;
+   hk_ensure_cs_has_space(&f->cmd, cs, HK_GFX_DRAW_RESERVATION);
+   assert(!vk_command_buffer_has_error(&f->cmd.vk));
+   struct hk_cmd_bo *bo1 = f->cmd.uploader.streams.current_bo;
    assert(bo1 && bo1 != bo0 && bo1->stream_only && !bo1->stream_linked);
    assert(!bo0->stream_linked);
-   assert(f.cmd.uploader.main.current_bo == NULL);
+   assert(f->cmd.uploader.main.current_bo == NULL);
    assert(cs->stream_linked && cs->chunk_only_linked);
-   assert(f.cmd.uploader.streams.needs_clean);
+   assert(f->cmd.uploader.streams.needs_clean);
    /* Finished chunk 0 was cleaned on jump with exact [start, link_end) length,
     * without a synchronous fence. */
    assert(fence_count == 0);
@@ -1185,28 +1194,28 @@ test_chunk_only_linked_stream_flush_bounds(void)
     * agx3_vdm_barrier_ptr + 192 bytes of chunk 1 (not 64 KiB of either BO). */
    cs->current = (uint8_t *)cs->chunk.cpu + 192;
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(flush_count == 2);
    assert(find_flush(cs->agx3_vdm_barrier_ptr, sizeof(uint32_t)));
    assert(find_flush(cs->chunk.cpu, 192));
    assert(!find_flush(bo0->map, bo0->size));
    assert(!find_flush(bo1->map, bo1->size));
-   assert(!f.cmd.uploader.streams.needs_clean);
+   assert(!f->cmd.uploader.streams.needs_clean);
 
    /* Even with 0 bytes written in a continuation chunk and no barrier pointer,
     * streams.needs_clean guarantees publish_cached_uploads() still fences the
     * jump-time clean. */
    cs->agx3_vdm_barrier_ptr = NULL;
    cs->current = cs->chunk.cpu;
-   f.cmd.uploader.streams.needs_clean = true;
+   f->cmd.uploader.streams.needs_clean = true;
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(flush_count == 0);
-   assert(!f.cmd.uploader.streams.needs_clean);
+   assert(!f->cmd.uploader.streams.needs_clean);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_chunk_only_linked_stream_flush_bounds\n");
 }
 
@@ -1218,10 +1227,9 @@ test_chunk_only_linked_stream_flush_bounds(void)
 static void
 test_g18_indirect_stream_padding_cleaned(void)
 {
-   struct fixture f;
-   fixture_init(&f);
-   f.dev.dev.chip = AGX_CHIP_G18G;
-   assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
+   struct fixture *f = fixture_create();
+   f->dev.dev.chip = AGX_CHIP_G18G;
+   assert(hk_g17p_cached_cmd_memory(&f->dev.dev));
 
    uint32_t noop_tmpl[12];
    memset(noop_tmpl, 0x5a, sizeof(noop_tmpl));
@@ -1230,59 +1238,58 @@ test_g18_indirect_stream_padding_cleaned(void)
     * sealed after its one launch. */
    reset_flushes();
    struct agx_ptr root =
-      hk_g18_indirect_stream_alloc(&f.cmd, noop_tmpl, sizeof(noop_tmpl));
-   assert(f.cmd.uploader.streams.needs_clean);
+      hk_g18_indirect_stream_alloc(&f->cmd, noop_tmpl, sizeof(noop_tmpl));
+   assert(f->cmd.uploader.streams.needs_clean);
    assert(root.cpu != NULL && root.gpu != 0);
    assert(memcmp(root.cpu, noop_tmpl, sizeof(noop_tmpl)) == 0);
-   struct hk_cmd_bo *bo = f.cmd.uploader.streams.current_bo;
+   struct hk_cmd_bo *bo = f->cmd.uploader.streams.current_bo;
    assert(bo && bo->stream_only && !bo->stream_linked);
-   struct hk_cs *cs = hk_cs_create_at(&f.cmd, true, root);
+   struct hk_cs *cs = hk_cs_create_at(&f->cmd, true, root);
    assert(cs != NULL);
-   list_addtail(&cs->node, &f.cmd.control_streams);
+   list_addtail(&cs->node, &f->cmd.control_streams);
    cs->current = (uint8_t *)cs->current + sizeof(noop_tmpl);
    cs->stats.cmds = 1;
    cs->g18_dispatch_sealed = true;
    assert(fence_count == 0);
 
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(flushes_cover(root.cpu, sizeof(noop_tmpl) + HK_CS_SPACE_PADDING));
    /* The stream BO stays on the exact-extent path. */
    assert(!find_flush(bo->map, bo->size));
-   assert(!f.cmd.uploader.streams.needs_clean);
+   assert(!f->cmd.uploader.streams.needs_clean);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_g18_indirect_stream_padding_cleaned\n");
 }
 
 static void
 test_rt_launch_slot_read_ahead(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
    /* Leave one aligned slot and the required read-ahead in the first BO. */
    const uint32_t tail = HK_CMD_BO_SIZE - HK_CS_SPACE_PADDING - 64;
-   assert(hk_pool_alloc(&f.cmd, tail, 64).cpu);
-   struct hk_uploader *u = &f.cmd.uploader.main;
+   assert(hk_pool_alloc(&f->cmd, tail, 64).cpu);
+   struct hk_uploader *u = &f->cmd.uploader.main;
    struct hk_cmd_bo *first = u->current_bo;
-   struct agx_ptr slot = hk_pool_alloc_rt_launch(&f.cmd);
+   struct agx_ptr slot = hk_pool_alloc_rt_launch(&f->cmd);
    assert(slot.cpu && slot.gpu == first->addr + tail);
    assert(u->offset == tail + HK_RT_LAUNCH_SLOT_B);
 
    /* Ordinary uploads can reuse the tail. The next launch would fit in
     * the last cache line, but its command fetch would cross the mapping.
     */
-   assert(hk_pool_alloc(&f.cmd, HK_CS_SPACE_PADDING - 64, 64).cpu);
+   assert(hk_pool_alloc(&f->cmd, HK_CS_SPACE_PADDING - 64, 64).cpu);
    assert(u->offset == HK_CMD_BO_SIZE - 64);
-   slot = hk_pool_alloc_rt_launch(&f.cmd);
+   slot = hk_pool_alloc_rt_launch(&f->cmd);
    assert(slot.cpu && u->current_bo != first);
    assert(slot.gpu == u->base && !(slot.gpu & 63));
    assert(u->offset == HK_RT_LAUNCH_SLOT_B);
    assert(u->capacity - u->offset >= HK_CS_SPACE_PADDING);
    assert(first->used_size == HK_CMD_BO_SIZE - 64);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
 }
 
 /* 14. agx_bo_sync_for_device() cleans and invalidates (dc civac) mapped
@@ -1293,8 +1300,7 @@ test_rt_launch_slot_read_ahead(void)
 static void
 test_bo_sync_for_device_and_physical_sparse_map(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
    uint8_t wb_buf[4096] = {0};
    uint8_t wc_buf[4096] = {0};
@@ -1302,37 +1308,37 @@ test_bo_sync_for_device_and_physical_sparse_map(void)
    uint8_t host_ro_buf[4096] = {0};
 
    struct agx_bo wb_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(wb_buf),
       .flags = AGX_BO_WRITEBACK,
       ._map = wb_buf,
       ._map_size = 2048,
    };
    struct agx_bo wb_gpu_ro_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(wb_buf),
       .flags = AGX_BO_WRITEBACK | AGX_BO_READONLY,
       ._map = wb_buf,
    };
    struct agx_bo wb_unmapped_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(wb_buf),
       .flags = AGX_BO_WRITEBACK,
    };
    struct agx_bo wc_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(wc_buf),
       .flags = 0,
       ._map = wc_buf,
    };
    struct agx_bo host_rw_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(host_rw_buf),
       .flags = AGX_BO_HOST_PTR,
       ._map = host_rw_buf,
    };
    struct agx_bo host_ro_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(host_ro_buf),
       .flags = AGX_BO_HOST_PTR | AGX_BO_READONLY,
       ._map = host_ro_buf,
@@ -1361,18 +1367,18 @@ test_bo_sync_for_device_and_physical_sparse_map(void)
    /* hk_update_physical_sparse_map() updates bitmap + header and flushes both. */
    uint32_t sparse_map_mem[AIL_PAGESIZE / sizeof(uint32_t)] = {0};
    struct agx_bo sparse_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(sparse_map_mem),
       .flags = AGX_BO_WRITEBACK | AGX_BO_ZERO_ON_REUSE,
       ._map = sparse_map_mem,
    };
-   f.dev.dev.main_heap_base = UINT64_C(0x100000000);
-   f.dev.dev.main_heap_size = UINT64_C(1024) * AIL_PAGESIZE;
-   f.dev.physical_sparse_map = &sparse_bo;
+   f->dev.dev.main_heap_base = UINT64_C(0x100000000);
+   f->dev.dev.main_heap_size = UINT64_C(1024) * AIL_PAGESIZE;
+   f->dev.physical_sparse_map = &sparse_bo;
 
    reset_flushes();
    assert(hk_update_physical_sparse_map(
-             &f.dev, f.dev.dev.main_heap_base + 33 * AIL_PAGESIZE,
+             &f->dev, f->dev.dev.main_heap_base + 33 * AIL_PAGESIZE,
              4 * AIL_PAGESIZE, true) == VK_SUCCESS);
    assert(sparse_map_mem[0] == 4);
    assert(sparse_map_mem[4 + 1] == (0xfu << 1));
@@ -1380,9 +1386,9 @@ test_bo_sync_for_device_and_physical_sparse_map(void)
    assert(find_init_flush((const uint8_t *)sparse_map_mem + 16 + sizeof(uint32_t),
                           sizeof(uint32_t)));
    assert(find_init_flush(sparse_map_mem, 16));
-   f.dev.physical_sparse_map = NULL;
+   f->dev.physical_sparse_map = NULL;
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_bo_sync_for_device_and_physical_sparse_map\n");
 }
 
@@ -1394,33 +1400,32 @@ test_bo_sync_for_device_and_physical_sparse_map(void)
 static void
 test_desc_flush_fence_hoist_into_cb_publish(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
 
    /* 1. Empty CB + no pending descriptor flush -> 0 fences. */
    hk_desc_clear_unfence_flush();
    reset_flushes();
-   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 0 && !hk_desc_flush_fence_pending);
 
    /* 2. Empty CB + pending descriptor flush -> drains 1 fence and clears flag. */
    hk_desc_note_unfence_flush();
    reset_flushes();
-   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1 && !hk_desc_flush_fence_pending);
 
    /* 3. Dirty CB + pending descriptor flush -> shares the single CB fence. */
-   struct agx_ptr p = hk_pool_alloc(&f.cmd, 256, 64);
+   struct agx_ptr p = hk_pool_alloc(&f->cmd, 256, 64);
    assert(p.cpu != NULL);
    hk_desc_note_unfence_flush();
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1 && !hk_desc_flush_fence_pending);
 
    /* 4. hk_FlushMappedMemoryRanges() also clears pending descriptor fence. */
    uint8_t mem_buf[4096] = {0};
    struct agx_bo mem_bo = {
-      .dev = &f.dev.dev,
+      .dev = &f->dev.dev,
       .size = sizeof(mem_buf),
       .flags = AGX_BO_WRITEBACK,
       ._map = mem_buf,
@@ -1430,7 +1435,7 @@ test_desc_flush_fence_hoist_into_cb_publish(void)
       .bo = &mem_bo,
       .map = mem_buf,
    };
-   vk_object_base_init(&f.dev.vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   vk_object_base_init(&f->dev.vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
    const VkMappedMemoryRange r = {
       .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
       .memory = hk_device_memory_to_handle(&mem),
@@ -1439,24 +1444,24 @@ test_desc_flush_fence_hoist_into_cb_publish(void)
    };
    hk_desc_note_unfence_flush();
    reset_flushes();
-   assert(hk_FlushMappedMemoryRanges(hk_device_to_handle(&f.dev), 1, &r) ==
+   assert(hk_FlushMappedMemoryRanges(hk_device_to_handle(&f->dev), 1, &r) ==
           VK_SUCCESS);
    assert(fence_count == 1 && !hk_desc_flush_fence_pending);
 
    /* 5. Direct hk_CmdBindDescriptorSets() flushes a never-updated set's
     *    deferred uncleaned_span and notes the pending fence for CB end. */
-   vk_object_base_init(&f.dev.vk, &f.cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   vk_object_base_init(&f->dev.vk, &f->cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
    uint8_t set_buf[256] = {0};
    struct hk_descriptor_set_layout bind_layout = {0};
-   vk_object_base_init(&f.dev.vk, &bind_layout.vk.base,
+   vk_object_base_init(&f->dev.vk, &bind_layout.vk.base,
                        VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
    struct vk_pipeline_layout pipe_layout = {0};
-   vk_object_base_init(&f.dev.vk, &pipe_layout.base,
+   vk_object_base_init(&f->dev.vk, &pipe_layout.base,
                        VK_OBJECT_TYPE_PIPELINE_LAYOUT);
    pipe_layout.set_count = 1;
    pipe_layout.set_layouts[0] = &bind_layout.vk;
    struct hk_descriptor_set bind_set = {0};
-   vk_object_base_init(&f.dev.vk, &bind_set.base,
+   vk_object_base_init(&f->dev.vk, &bind_set.base,
                        VK_OBJECT_TYPE_DESCRIPTOR_SET);
    bind_set.layout = &bind_layout;
    bind_set.mapped_ptr = set_buf;
@@ -1468,14 +1473,14 @@ test_desc_flush_fence_hoist_into_cb_publish(void)
    VkDescriptorSet bind_ds = hk_descriptor_set_to_handle(&bind_set);
    hk_desc_clear_unfence_flush();
    reset_flushes();
-   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(&f.cmd),
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(&f->cmd),
                             VK_PIPELINE_BIND_POINT_COMPUTE,
                             vk_pipeline_layout_to_handle(&pipe_layout), 0, 1,
                             &bind_ds, 0, NULL);
    assert(bind_set.uncleaned_span == 0);
    assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
    assert(find_flush(set_buf, sizeof(set_buf)));
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1 && !hk_desc_flush_fence_pending);
    vk_object_base_finish(&bind_set.base);
    vk_object_base_finish(&pipe_layout.base);
@@ -1485,13 +1490,13 @@ test_desc_flush_fence_hoist_into_cb_publish(void)
     *    the event word visible to waiting GPU work. */
    uint64_t ev_status[2] = {0, 0};
    struct hk_event ev = {0};
-   vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+   vk_object_base_init(&f->dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
    simple_mtx_init(&ev.lock, mtx_plain);
    util_dynarray_init(&ev.ops, NULL);
    ev.status = ev_status;
    hk_desc_note_unfence_flush();
    reset_flushes();
-   assert(hk_SetEvent(hk_device_to_handle(&f.dev), hk_event_to_handle(&ev)) ==
+   assert(hk_SetEvent(hk_device_to_handle(&f->dev), hk_event_to_handle(&ev)) ==
           VK_SUCCESS);
    assert(fence_count == 1 && !hk_desc_flush_fence_pending);
    assert(ev_status[0] == HK_EVENT_SET);
@@ -1499,7 +1504,7 @@ test_desc_flush_fence_hoist_into_cb_publish(void)
    simple_mtx_destroy(&ev.lock);
    vk_object_base_finish(&ev.base);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    printf("PASS test_desc_flush_fence_hoist_into_cb_publish\n");
 }
 
@@ -1511,44 +1516,43 @@ test_desc_flush_fence_hoist_into_cb_publish(void)
 static void
 test_ioto_arena_deferred_clean_and_bucketed_spans(void)
 {
-   struct fixture f;
-   fixture_init(&f);
+   struct fixture *f = fixture_create();
    const unsigned bos_before = bo_live_count;
 
    reset_flushes();
 
    /* 1. Initial reservation starts at 16 KiB span with zero mid-draw flushes. */
    struct hk_ioto_reservation r1 = {0};
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, 4096, "prog1", &r1));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r1, 3000) == r1.va);
-   assert(f.cmd.ioto.span && f.cmd.ioto.capacity == HK_CMD_SPAN_SIZE);
-   assert(f.cmd.ioto.cursor == 3000);
-   uint8_t *span1_map = f.cmd.ioto.map;
-   struct hk_vdm_allocation *span1 = f.cmd.ioto.span;
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, 4096, "prog1", &r1));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r1, 3000) == r1.va);
+   assert(f->cmd.ioto.span && f->cmd.ioto.capacity == HK_CMD_SPAN_SIZE);
+   assert(f->cmd.ioto.cursor == 3000);
+   uint8_t *span1_map = f->cmd.ioto.map;
+   struct hk_vdm_allocation *span1 = f->cmd.ioto.span;
    assert(flush_count == 0 && fence_count == 0);
 
    /* 2. Overflow 16 KiB -> grows to 64 KiB stream span, ZERO mid-draw flushes. */
    struct hk_ioto_reservation r2 = {0};
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, 15000, "prog2", &r2));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r2, 14000) == r2.va);
-   assert(f.cmd.ioto.span && f.cmd.ioto.capacity == HK_CMD_STREAM_SPAN_SIZE);
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, 15000, "prog2", &r2));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r2, 14000) == r2.va);
+   assert(f->cmd.ioto.span && f->cmd.ioto.capacity == HK_CMD_STREAM_SPAN_SIZE);
    assert(span1->used_size == 3000);
-   uint8_t *span2_map = f.cmd.ioto.map;
-   struct hk_vdm_allocation *span2 = f.cmd.ioto.span;
+   uint8_t *span2_map = f->cmd.ioto.map;
+   struct hk_vdm_allocation *span2 = f->cmd.ioto.span;
    assert(flush_count == 0 && fence_count == 0);
 
    /* 3. Overflow 64 KiB -> grows to 128 KiB chunk span, ZERO mid-draw flushes. */
    struct hk_ioto_reservation r3 = {0};
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, 60000, "prog3", &r3));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r3, 55000) == r3.va);
-   assert(f.cmd.ioto.span && f.cmd.ioto.capacity == HK_CMD_BO_SIZE);
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, 60000, "prog3", &r3));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r3, 55000) == r3.va);
+   assert(f->cmd.ioto.span && f->cmd.ioto.capacity == HK_CMD_BO_SIZE);
    assert(span2->used_size == 14000);
-   uint8_t *span3_map = f.cmd.ioto.map;
-   struct hk_vdm_allocation *span3 = f.cmd.ioto.span;
+   uint8_t *span3_map = f->cmd.ioto.map;
+   struct hk_vdm_allocation *span3 = f->cmd.ioto.span;
    assert(flush_count == 0 && fence_count == 0);
 
    /* 4. Publication cleans all 3 spans to their exact written bounds behind 1 fence. */
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
    assert(flush_count == 3);
    assert(find_flush(span1_map, 3000));
@@ -1558,23 +1562,23 @@ test_ioto_arena_deferred_clean_and_bucketed_spans(void)
    /* 5. Finishing the arena returns all 3 spans into their distinct O(1) buckets
     *    with used_size cleared, and the next recording reuses the exact same spans
     *    without allocating any new slab BOs. */
-   hk_ioto_arena_finish(&f.cmd);
-   assert(f.pool.num_free_ioto_spans == 1);
-   assert(f.pool.num_free_ioto_stream_spans == 1);
-   assert(f.pool.num_free_ioto_chunk_spans == 1);
+   hk_ioto_arena_finish(&f->cmd);
+   assert(f->pool.num_free_ioto_spans == 1);
+   assert(f->pool.num_free_ioto_stream_spans == 1);
+   assert(f->pool.num_free_ioto_chunk_spans == 1);
    assert(span1->used_size == 0 && span2->used_size == 0 && span3->used_size == 0);
 
    const unsigned bo_creates_before = bo_create_count;
    reset_flushes();
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, 1024, "reuse1", &r1));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r1, 512) == r1.va);
-   assert(f.cmd.ioto.span == span1 && f.pool.num_free_ioto_spans == 0);
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, 16000, "reuse2", &r2));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r2, 16000) == r2.va);
-   assert(f.cmd.ioto.span == span2 && f.pool.num_free_ioto_stream_spans == 0);
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, 50000, "reuse3", &r3));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r3, 40000) == r3.va);
-   assert(f.cmd.ioto.span == span3 && f.pool.num_free_ioto_chunk_spans == 0);
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, 1024, "reuse1", &r1));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r1, 512) == r1.va);
+   assert(f->cmd.ioto.span == span1 && f->pool.num_free_ioto_spans == 0);
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, 16000, "reuse2", &r2));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r2, 16000) == r2.va);
+   assert(f->cmd.ioto.span == span2 && f->pool.num_free_ioto_stream_spans == 0);
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, 50000, "reuse3", &r3));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r3, 40000) == r3.va);
+   assert(f->cmd.ioto.span == span3 && f->pool.num_free_ioto_chunk_spans == 0);
    assert(bo_create_count == bo_creates_before);
    assert(flush_count == 0 && fence_count == 0);
 
@@ -1582,41 +1586,41 @@ test_ioto_arena_deferred_clean_and_bucketed_spans(void)
     *    retired BO is cleaned at retirement and publication still emits the fence! */
    struct hk_ioto_reservation r_big = {0};
    const size_t big_sz = HK_CMD_BO_SIZE + 4096;
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, big_sz, "big", &r_big));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r_big, big_sz) == r_big.va);
-   assert(!f.cmd.ioto.span && f.cmd.ioto.bo != NULL);
-   uint8_t *big_map = f.cmd.ioto.map;
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, big_sz, "big", &r_big));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r_big, big_sz) == r_big.va);
+   assert(!f->cmd.ioto.span && f->cmd.ioto.bo != NULL);
+   uint8_t *big_map = f->cmd.ioto.map;
    assert(flush_count == 0);
 
    /* Grow into a fresh span while leaving the new active chunk empty (cursor == 0). */
-   assert(hk_ioto_arena_try_grow(&f.cmd, 256));
-   assert(f.cmd.ioto.span != NULL && f.cmd.ioto.cursor == 0);
-   assert(f.cmd.ioto.cleaned_retired_bo);
+   assert(hk_ioto_arena_try_grow(&f->cmd, 256));
+   assert(f->cmd.ioto.span != NULL && f->cmd.ioto.cursor == 0);
+   assert(f->cmd.ioto.cleaned_retired_bo);
    assert(flush_count == 1 && find_flush(big_map, big_sz));
 
    /* Clear retired_spans' used_size? No, test that even a fresh CB with only
     * cleaned_retired_bo (no retired_spans, cursor == 0) still emits 1 fence! */
    reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
    assert(fence_count == 1);
-   assert(!f.cmd.ioto.cleaned_retired_bo);
+   assert(!f->cmd.ioto.cleaned_retired_bo);
    /* All 3 earlier slab spans were also cleaned at publish. */
    assert(find_flush(span1_map, 512));
    assert(find_flush(span2_map, 16000));
    assert(find_flush(span3_map, 40000));
 
    /* Isolated fence test: retired non-span BO followed by empty active span only. */
-   hk_ioto_arena_finish(&f.cmd);
+   hk_ioto_arena_finish(&f->cmd);
    reset_flushes();
-   assert(hk_cmd_reserve_ioto_program(&f.cmd, big_sz, "big2", &r_big));
-   assert(hk_cmd_publish_ioto_program(&f.cmd, &r_big, big_sz) == r_big.va);
-   assert(hk_ioto_arena_try_grow(&f.cmd, 256));
-   assert(f.cmd.ioto.cursor == 0 && f.cmd.ioto.cleaned_retired_bo);
+   assert(hk_cmd_reserve_ioto_program(&f->cmd, big_sz, "big2", &r_big));
+   assert(hk_cmd_publish_ioto_program(&f->cmd, &r_big, big_sz) == r_big.va);
+   assert(hk_ioto_arena_try_grow(&f->cmd, 256));
+   assert(f->cmd.ioto.cursor == 0 && f->cmd.ioto.cleaned_retired_bo);
    assert(flush_count == 1 && fence_count == 0);
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
-   assert(fence_count == 1 && !f.cmd.ioto.cleaned_retired_bo);
+   assert(hk_cmd_buffer_publish_cached_uploads(&f->cmd));
+   assert(fence_count == 1 && !f->cmd.ioto.cleaned_retired_bo);
 
-   fixture_fini(&f);
+   fixture_destroy(f);
    assert(bo_live_count == bos_before);
    printf("PASS test_ioto_arena_deferred_clean_and_bucketed_spans\n");
 }
