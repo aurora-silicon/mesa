@@ -594,7 +594,11 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
             disk_cache_compute_key(disk_cache, object->key_data,
                                    object->key_size, cache_key);
 
-            disk_cache_put(disk_cache, cache_key, blob.data, blob.size, NULL);
+            void *data = NULL;
+            size_t size = 0;
+            blob_finish_get_buffer(&blob, &data, &size);
+            if (data || size == 0)
+               disk_cache_put_nocopy(disk_cache, cache_key, data, size, NULL);
          }
 
          blob_finish(&blob);

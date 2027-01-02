@@ -2260,4 +2260,167 @@ TEST_F(CacheMultiFile, IndexMappingHasGuardPages)
                                    cache->index_reserve_size - 1));
 }
 
+TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
+{
+   const uint64_t MiB = UINT64_C(1024) * 1024;
+   const uint64_t GiB = UINT64_C(1024) * MiB;
+
+   /* Budget formula: CLAMP(ram / 64, 32 MiB, 128 MiB). */
+   EXPECT_EQ(disk_cache_pending_bytes_budget(0), 32 * MiB);
+   EXPECT_EQ(disk_cache_pending_bytes_budget(1 * GiB), 32 * MiB);
+   EXPECT_EQ(disk_cache_pending_bytes_budget(2 * GiB), 32 * MiB);
+   EXPECT_EQ(disk_cache_pending_bytes_budget(4 * GiB), 64 * MiB);
+   EXPECT_EQ(disk_cache_pending_bytes_budget(8 * GiB), 128 * MiB);
+   EXPECT_EQ(disk_cache_pending_bytes_budget(16 * GiB), 128 * MiB);
+   EXPECT_EQ(disk_cache_pending_bytes_budget(64 * GiB), 128 * MiB);
+
+   EXPECT_GE(cache->max_pending_bytes, DISK_CACHE_MIN_PENDING_BYTES);
+   EXPECT_LE(cache->max_pending_bytes, DISK_CACHE_MAX_PENDING_BYTES);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+
+   util_queue_adjust_num_threads(&cache->cache_queue,
+                                 cache->cache_queue.max_threads);
+   const unsigned nthreads = cache->cache_queue.num_threads;
+   ASSERT_GT(nthreads, 0u);
+
+   constexpr size_t item_size = 4096;
+   const uint64_t per_job =
+      (uint64_t)sizeof(struct disk_cache_put_job) + item_size;
+   const uint64_t saved_budget = cache->max_pending_bytes;
+   cache->max_pending_bytes = 2 * per_job;
+
+   uint8_t buf1[item_size];
+   uint8_t buf2[item_size];
+   uint8_t buf3[item_size];
+   uint8_t buf4[item_size];
+   uint8_t buf_after[item_size];
+   memset(buf1, 0x11, sizeof(buf1));
+   memset(buf2, 0x22, sizeof(buf2));
+   memset(buf3, 0x33, sizeof(buf3));
+   memset(buf4, 0x44, sizeof(buf4));
+   memset(buf_after, 0x55, sizeof(buf_after));
+
+   cache_key key1, key2, key3, key4, key_big, key_after;
+   disk_cache_compute_key(cache, buf1, sizeof(buf1), key1);
+   disk_cache_compute_key(cache, buf2, sizeof(buf2), key2);
+   disk_cache_compute_key(cache, buf3, sizeof(buf3), key3);
+   disk_cache_compute_key(cache, buf4, sizeof(buf4), key4);
+   disk_cache_compute_key(cache, buf_after, sizeof(buf_after), key_after);
+
+   {
+      struct in_flight_blocker blocker = {};
+      mtx_init(&blocker.lock, mtx_plain);
+      cnd_init(&blocker.entered_cnd);
+      cnd_init(&blocker.release_cnd);
+      struct util_queue_fence *fences =
+         (struct util_queue_fence *)calloc(nthreads, sizeof(*fences));
+      ASSERT_NE(fences, nullptr);
+
+      for (unsigned i = 0; i < nthreads; i++) {
+         util_queue_fence_init(&fences[i]);
+         util_queue_add_job(&cache->cache_queue, &blocker, &fences[i],
+                            in_flight_blocker_execute, NULL, 0);
+      }
+      mtx_lock(&blocker.lock);
+      while (blocker.entered < nthreads)
+         cnd_wait(&blocker.entered_cnd, &blocker.lock);
+      mtx_unlock(&blocker.lock);
+
+      /* First two puts (copy + nocopy) fit in the 2-job byte budget. */
+      disk_cache_put(cache, key1, buf1, sizeof(buf1), NULL);
+      EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), per_job);
+
+      void *nocopy2 = malloc(sizeof(buf2));
+      ASSERT_NE(nocopy2, nullptr);
+      memcpy(nocopy2, buf2, sizeof(buf2));
+      disk_cache_put_nocopy(cache, key2, nocopy2, sizeof(buf2), NULL);
+      EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 2 * per_job);
+
+      /* Subsequent puts exceed budget and are dropped cleanly (nocopy frees). */
+      disk_cache_put(cache, key3, buf3, sizeof(buf3), NULL);
+      void *nocopy4 = malloc(sizeof(buf4));
+      ASSERT_NE(nocopy4, nullptr);
+      memcpy(nocopy4, buf4, sizeof(buf4));
+      disk_cache_put_nocopy(cache, key4, nocopy4, sizeof(buf4), NULL);
+      EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 2 * per_job);
+
+      /* Accepted items are visible in flight; dropped items are absent. */
+      size_t got_size = 0;
+      void *got = disk_cache_get(cache, key1, &got_size);
+      ASSERT_NE(got, nullptr);
+      EXPECT_EQ(got_size, sizeof(buf1));
+      EXPECT_EQ(memcmp(got, buf1, sizeof(buf1)), 0);
+      free(got);
+
+      got_size = 0;
+      got = disk_cache_get(cache, key2, &got_size);
+      ASSERT_NE(got, nullptr);
+      EXPECT_EQ(got_size, sizeof(buf2));
+      EXPECT_EQ(memcmp(got, buf2, sizeof(buf2)), 0);
+      free(got);
+
+      EXPECT_EQ(disk_cache_get(cache, key3, &got_size), nullptr);
+      EXPECT_EQ(disk_cache_get(cache, key4, &got_size), nullptr);
+
+      mtx_lock(&blocker.lock);
+      blocker.release = true;
+      cnd_broadcast(&blocker.release_cnd);
+      mtx_unlock(&blocker.lock);
+      for (unsigned i = 0; i < nthreads; i++) {
+         util_queue_fence_wait(&fences[i]);
+         util_queue_fence_destroy(&fences[i]);
+      }
+      free(fences);
+      cnd_destroy(&blocker.release_cnd);
+      cnd_destroy(&blocker.entered_cnd);
+      mtx_destroy(&blocker.lock);
+   }
+
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+
+   /* Oversized single entry > max_pending_bytes is dropped without leaking. */
+   const size_t big_size = (size_t)(cache->max_pending_bytes + 64);
+   uint8_t *big_buf = (uint8_t *)malloc(big_size);
+   ASSERT_NE(big_buf, nullptr);
+   memset(big_buf, 0x77, big_size);
+   disk_cache_compute_key(cache, big_buf, big_size, key_big);
+   disk_cache_put_nocopy(cache, key_big, big_buf, big_size, NULL);
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+
+   size_t got_size = 0;
+   EXPECT_EQ(disk_cache_get(cache, key_big, &got_size), nullptr);
+   EXPECT_EQ(disk_cache_get(cache, key3, &got_size), nullptr);
+   EXPECT_EQ(disk_cache_get(cache, key4, &got_size), nullptr);
+
+   /* Persisted entries survive after idle, and new puts succeed once drained. */
+   void *got1 = disk_cache_get(cache, key1, &got_size);
+   ASSERT_NE(got1, nullptr);
+   EXPECT_EQ(got_size, sizeof(buf1));
+   EXPECT_EQ(memcmp(got1, buf1, sizeof(buf1)), 0);
+   free(got1);
+
+   void *got2 = disk_cache_get(cache, key2, &got_size);
+   ASSERT_NE(got2, nullptr);
+   EXPECT_EQ(got_size, sizeof(buf2));
+   EXPECT_EQ(memcmp(got2, buf2, sizeof(buf2)), 0);
+   free(got2);
+
+   void *nocopy_after = malloc(sizeof(buf_after));
+   ASSERT_NE(nocopy_after, nullptr);
+   memcpy(nocopy_after, buf_after, sizeof(buf_after));
+   disk_cache_put_nocopy(cache, key_after, nocopy_after, sizeof(buf_after), NULL);
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+
+   void *got_after = disk_cache_get(cache, key_after, &got_size);
+   ASSERT_NE(got_after, nullptr);
+   EXPECT_EQ(got_size, sizeof(buf_after));
+   EXPECT_EQ(memcmp(got_after, buf_after, sizeof(buf_after)), 0);
+   free(got_after);
+
+   cache->max_pending_bytes = saved_budget;
+}
+
 #endif /* ENABLE_SHADER_CACHE && !DETECT_OS_ANDROID */

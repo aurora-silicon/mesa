@@ -32,6 +32,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include "util/mesa-blake3.h"
 #include "util/detect_os.h"
@@ -316,6 +317,7 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
                       void *data, size_t size,
                       struct cache_item_metadata *cache_item_metadata)
 {
+   free(data);
 }
 
 static inline void

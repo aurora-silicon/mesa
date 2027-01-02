@@ -41,6 +41,8 @@
 #include "util/crc32.h"
 #include "util/hash_table.h"
 #include "util/u_debug.h"
+#include "util/u_math.h"
+#include "util/os_misc.h"
 #include "util/rand_xor.h"
 #include "util/u_atomic.h"
 #include "util/mesa-blake3.h"
@@ -197,11 +199,75 @@ disk_cache_in_flight_get(struct disk_cache *cache, const cache_key key,
    return buf;
 }
 
+uint64_t
+disk_cache_pending_bytes_budget(uint64_t total_ram_bytes)
+{
+   return CLAMP(total_ram_bytes / 64,
+                DISK_CACHE_MIN_PENDING_BYTES,
+                DISK_CACHE_MAX_PENDING_BYTES);
+}
+
+static uint64_t
+disk_cache_put_job_bytes(size_t size,
+                         const struct cache_item_metadata *cache_item_metadata)
+{
+   uint64_t bytes = sizeof(struct disk_cache_put_job);
+   if (size > UINT64_MAX - bytes)
+      return UINT64_MAX;
+   bytes += size;
+
+   if (cache_item_metadata &&
+       cache_item_metadata->type == CACHE_ITEM_TYPE_GLSL) {
+      const uint64_t meta_bytes =
+         (uint64_t)cache_item_metadata->num_keys * sizeof(cache_key);
+      if (meta_bytes > UINT64_MAX - bytes)
+         return UINT64_MAX;
+      bytes += meta_bytes;
+   }
+
+   return bytes;
+}
+
+static bool
+disk_cache_try_reserve_pending(struct disk_cache *cache, uint64_t bytes)
+{
+   const uint64_t limit = cache->max_pending_bytes;
+   if (!limit)
+      return true;
+   if (bytes > limit)
+      return false;
+
+   uint64_t cur = p_atomic_read(&cache->pending_bytes.value);
+   for (;;) {
+      if (cur > limit || bytes > limit - cur)
+         return false;
+      const uint64_t prev =
+         p_atomic_cmpxchg(&cache->pending_bytes.value, cur, cur + bytes);
+      if (prev == cur)
+         return true;
+      cur = prev;
+   }
+}
+
+static void
+disk_cache_release_pending(struct disk_cache *cache, uint64_t bytes)
+{
+   if (!bytes)
+      return;
+   p_atomic_add(&cache->pending_bytes.value, -(uint64_t)bytes);
+}
+
 static bool
 disk_cache_init_queue(struct disk_cache *cache)
 {
    if (util_queue_is_initialized(&cache->cache_queue))
       return true;
+
+   if (!cache->max_pending_bytes) {
+      uint64_t total_ram = 0;
+      os_get_total_physical_memory(&total_ram);
+      cache->max_pending_bytes = disk_cache_pending_bytes_budget(total_ram);
+   }
 
    /* 4 threads were chosen below because just about all modern CPUs currently
     * available that run Mesa have *at least* 4 cores. For these CPUs allowing
@@ -518,7 +584,7 @@ static struct disk_cache_put_job *
 create_put_job(struct disk_cache *cache, const cache_key key,
                void *data, size_t size,
                struct cache_item_metadata *cache_item_metadata,
-               bool take_ownership)
+               bool take_ownership, uint64_t reserved_bytes)
 {
    struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *)
       malloc(sizeof(struct disk_cache_put_job) + (take_ownership ? 0 : size));
@@ -533,6 +599,7 @@ create_put_job(struct disk_cache *cache, const cache_key key,
          memcpy(dc_job->data, data, size);
       }
       dc_job->size = size;
+      dc_job->reserved_bytes = reserved_bytes;
       dc_job->cancelled = false;
 
       /* Copy the cache item metadata */
@@ -571,6 +638,7 @@ destroy_put_job(void *job, void *gdata, int thread_index)
    if (job) {
       struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
       disk_cache_in_flight_remove_job(dc_job->cache, dc_job);
+      disk_cache_release_pending(dc_job->cache, dc_job->reserved_bytes);
       free(dc_job->cache_item_metadata.keys);
       free(job);
    }
@@ -722,14 +790,22 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
    if (!util_queue_is_initialized(&cache->cache_queue))
       return;
 
+   const uint64_t reserved_bytes =
+      disk_cache_put_job_bytes(size, cache_item_metadata);
+   if (!disk_cache_try_reserve_pending(cache, reserved_bytes))
+      return;
+
    struct disk_cache_put_job *dc_job =
-      create_put_job(cache, key, (void*)data, size, cache_item_metadata, false);
+      create_put_job(cache, key, (void*)data, size, cache_item_metadata,
+                     false, reserved_bytes);
 
    if (dc_job) {
       disk_cache_in_flight_add(cache, dc_job);
       util_queue_fence_init(&dc_job->fence);
       util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
                          cache_put, destroy_put_job, dc_job->size);
+   } else {
+      disk_cache_release_pending(cache, reserved_bytes);
    }
 }
 
@@ -743,8 +819,16 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
       return;
    }
 
+   const uint64_t reserved_bytes =
+      disk_cache_put_job_bytes(size, cache_item_metadata);
+   if (!disk_cache_try_reserve_pending(cache, reserved_bytes)) {
+      free(data);
+      return;
+   }
+
    struct disk_cache_put_job *dc_job =
-      create_put_job(cache, key, data, size, cache_item_metadata, true);
+      create_put_job(cache, key, data, size, cache_item_metadata,
+                     true, reserved_bytes);
 
    if (dc_job) {
       disk_cache_in_flight_add(cache, dc_job);
@@ -752,6 +836,7 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
       util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
                          cache_put, destroy_put_job_nocopy, dc_job->size);
    } else {
+      disk_cache_release_pending(cache, reserved_bytes);
       free(data);
    }
 }

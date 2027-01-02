@@ -53,6 +53,10 @@ extern "C" {
 /* The number of keys that can be stored in the index. */
 #define CACHE_INDEX_MAX_KEYS (1 << CACHE_INDEX_KEY_BITS)
 
+/* Bounds on total queued async put job bytes (CLAMP(ram / 64, 32 MiB, 128 MiB)). */
+#define DISK_CACHE_MIN_PENDING_BYTES (UINT64_C(32) * 1024 * 1024)
+#define DISK_CACHE_MAX_PENDING_BYTES (UINT64_C(128) * 1024 * 1024)
+
 enum disk_cache_type {
    DISK_CACHE_NONE,
    DISK_CACHE_MULTI_FILE,
@@ -118,6 +122,12 @@ struct disk_cache {
    simple_mtx_t in_flight_lock;
    bool in_flight_lock_initialized;
    struct hash_table *in_flight_table;
+
+   /* Atomic byte budget for queued async put jobs so the minimum-priority
+    * "disk$" queue cannot grow without bound during cold shader storms.
+    */
+   p_atomic_uint64_t pending_bytes;
+   uint64_t max_pending_bytes;
 };
 
 struct cache_entry_file_data {
@@ -138,11 +148,17 @@ struct disk_cache_put_job {
    /* Size of data to be compressed and written. */
    size_t size;
 
+   /* Bytes reserved against cache->pending_bytes for this job. */
+   uint64_t reserved_bytes;
+
    /* Set when removed or superseded before the worker writes to disk. */
    bool cancelled;
 
    struct cache_item_metadata cache_item_metadata;
 };
+
+uint64_t
+disk_cache_pending_bytes_budget(uint64_t total_ram_bytes);
 
 const char *
 disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
