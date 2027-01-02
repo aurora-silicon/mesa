@@ -40,7 +40,9 @@ static bool
 submit_compute(struct hk_cs *cs)
 {
    struct drm_asahi_cmd_compute cmd;
-   hk_queue_fill_cdm_command(&dev, &queue, cs, &cmd);
+   bool no_query_access =
+      !hk_query_stamps_conflict(&dev, &queue, queue.drm.timeline_value, cs);
+   assert(hk_queue_fill_cdm_command(&dev, &queue, cs, no_query_access, &cmd));
    return cmd.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS;
 }
 
@@ -51,6 +53,48 @@ init_copy(struct hk_cs *cs, uint32_t handle, uint64_t offset_B)
    init_cs(cs, HK_CS_CDM);
    cs->query_access = true;
    hk_cs_note_query_range(cs, handle, offset_B, sizeof(uint64_t));
+}
+
+/* R1 writes a timestamp. C1 waits for R1 without accessing its query.
+ * C2 waits for both. Only a disjoint C2 may drop the direct R1 prior.
+ */
+static void
+test_query_witness(struct hk_cs *plain, struct hk_cs *copy, struct hk_cs *other)
+{
+   const uint16_t none = DRM_ASAHI_BARRIER_NONE;
+   const uint64_t base[HK_SYNC_NUM_SQ] = {0};
+   struct hk_sync_resolved c1 = {
+      .barrier = {1, none}, .barrier_ta = {1, none},
+   };
+   bool skip = submit_compute(plain);
+   assert(skip);
+   hk_queue_reduce_priors(&dev, &queue, base, plain, 1, skip, &c1);
+
+   struct hk_cs unknown;
+   init_cs(&unknown, HK_CS_CDM);
+   unknown.query_access_untracked = true;
+   struct hk_cs *streams[] = {copy, other, &unknown};
+   for (unsigned i = 0; i < ARRAY_SIZE(streams); ++i) {
+      struct hk_cs *cs = streams[i];
+      bool no_query_access = submit_compute(cs);
+      assert(no_query_access == (cs == other));
+      struct hk_sync_resolved c2 = {
+         .barrier = {1, 1}, .barrier_ta = {1, 1},
+      };
+      hk_queue_reduce_priors(&dev, &queue, base, cs, 2, no_query_access, &c2);
+      assert(c2.barrier[HK_SYNC_VDM] == (cs == other ? none : 1));
+      assert(c2.barrier[HK_SYNC_CDM] == 1);
+
+      const uint64_t next[HK_SYNC_NUM_SQ] = {1, 1};
+      struct hk_sync_resolved historical = {
+         .barrier = {none, none}, .prior = {1, 1},
+         .barrier_ta = {none, none}, .prior_ta = {1, 1},
+      };
+      hk_queue_reduce_priors(&dev, &queue, next, cs, 1, no_query_access,
+                             &historical);
+      assert(historical.prior[HK_SYNC_VDM] == (cs == other ? 0 : 1));
+      assert(historical.prior[HK_SYNC_CDM] == 1);
+   }
 }
 
 int
@@ -82,6 +126,7 @@ main(void)
    /* A stream touching no query word. */
    init_cs(&plain, HK_CS_CDM);
    assert(submit_compute(&plain));
+   test_query_witness(&plain, &copy, &other);
 
    /* A compute stamp earlier in the submission conflicts too, and the
     * producer itself (which touches no recorded word) keeps the flag. */

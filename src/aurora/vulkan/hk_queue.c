@@ -1632,6 +1632,25 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
    return true;
 }
 
+/* A compute that skipped the host timestamp wait can prove render
+ * execution, but not publication of its query words. The kernel uses a
+ * nonzero render prior to wait for publication. Keep that prior on a
+ * conflict, using the same decision as the command flag. Without the flag
+ * all compute witnesses already wait for publication.
+ */
+static void
+hk_queue_reduce_priors(struct hk_device *dev, struct hk_queue *queue,
+                       const uint64_t base[HK_SYNC_NUM_SQ], const struct hk_cs *cs,
+                       unsigned index, bool no_query_access,
+                       struct hk_sync_resolved *sync)
+{
+   if (cs->type == HK_CS_CDM && !no_query_access &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
+      return;
+
+   hk_sync_dag_reduce(&queue->sync, base, cs, index, sync);
+}
+
 /* Fill a compute command of the submission at queue->drm.timeline_value and
  * record the timestamps the kernel will publish for it. NO_QUERY_ACCESS is
  * decided by the query words the stream touches, against the stamps still
@@ -1639,12 +1658,11 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
  * submission included), not by query_access. */
 static bool
 hk_queue_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
-                          struct hk_cs *cs, struct drm_asahi_cmd_compute *cmd)
+                          struct hk_cs *cs, bool no_query_access,
+                          struct drm_asahi_cmd_compute *cmd)
 {
    const uint64_t point = queue->drm.timeline_value;
-   if (!asahi_fill_cdm_command(dev, cs,
-                               !hk_query_stamps_conflict(dev, queue, point, cs),
-                               cmd))
+   if (!asahi_fill_cdm_command(dev, cs, no_query_access, cmd))
       return false;
    hk_query_stamps_note_cs(dev, queue, point, cs);
    return true;
@@ -9251,7 +9269,10 @@ hk_queue_emit_deferred_heap_reset(
                                  dcs->compute_resources.size);
    }
    struct drm_asahi_cmd_compute_with_prior cmd = {0};
-   if (!hk_queue_fill_cdm_command(dev, queue, dcs, &cmd.legacy)) {
+   const bool no_query_access =
+      !hk_query_stamps_conflict(dev, queue, queue->drm.timeline_value, dcs);
+   if (!hk_queue_fill_cdm_command(dev, queue, dcs, no_query_access,
+                                  &cmd.legacy)) {
       hk_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -12325,11 +12346,15 @@ check_ts_aliases:
           * clears and fused renders have been removed, and deferred heap
           * resets have found their positions. Work on a per-occurrence copy.
           * A sibling queue has its own physical prefixes. */
+         const bool no_query_access =
+            cs->type == HK_CS_CDM &&
+            !hk_query_stamps_conflict(dev, queue, queue->drm.timeline_value, cs);
          struct hk_sync_resolved reduced;
          if (queue->sync.exact_prior && !queue->sync.serialize && !sib_rewrite) {
             reduced = *sync;
             const unsigned index = (cs->type == HK_CS_CDM ? nr_cdm : nr_vdm) + 1;
-            hk_sync_dag_reduce(&queue->sync, prior_base, cs, index, &reduced);
+            hk_queue_reduce_priors(dev, queue, prior_base, cs, index,
+                                   no_query_access, &reduced);
             sync = &reduced;
          }
 
@@ -12456,7 +12481,8 @@ check_ts_aliases:
                                          cs->compute_resources.size);
             }
             struct drm_asahi_cmd_compute_with_prior cmd = {0};
-            if (!hk_queue_fill_cdm_command(dev, queue, cs, &cmd.legacy)) {
+            if (!hk_queue_fill_cdm_command(dev, queue, cs, no_query_access,
+                                           &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
