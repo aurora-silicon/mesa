@@ -8332,11 +8332,18 @@ hk_sync_maybe_split_image_buf_cs(struct hk_cmd_buffer *cmd,
          hk_cmd_buffer_end_compute(cmd);
       }
    } else if (cs_imgs && !incoming_accesses_imgs && cs_has_vdm &&
-              incoming_is_compute) {
+              incoming_is_compute &&
+              ((cs->sync.kind & HK_SYNC_COMPUTE) ||
+               (!cs->has_unflushed_xfer_write &&
+                !cs->pending_xfer_visibility_flush))) {
       /* Split an open VDM-waiting image-accessing stream before pure-buffer
        * compute work (not transfer-only copies such as vkCmdCopyBuffer) so
        * the pure-buffer compute can rewind past the image compute and its
-       * render waits without trapping a preceding UBO/buffer copy inside it. */
+       * render waits without trapping a preceding UBO/buffer copy inside it.
+       * Keep a transfer-only image upload stream open while it still holds
+       * unflushed/deferred transfer writes: closing it ahead of an unbarriered
+       * pure-buffer compute dispatch would force hk_cdm_end_stream_flush() to
+       * synthesize an extra mid-CB visibility flush. */
       hk_cmd_buffer_end_compute(cmd);
    }
 }

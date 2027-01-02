@@ -4046,6 +4046,28 @@ test_image_buf_cdm_split_and_merge(void)
    cmd->state.xfer_upload_recording = false;
    CHECK(cmd->current_cs.cs == NULL);
 
+   /* Do NOT split a transfer-only image upload stream while it still holds
+    * unflushed/deferred transfer writes (closing it early would force a
+    * spurious mid-CB visibility flush via hk_cdm_end_stream_flush()); once
+    * flushed, splitting before pure-buffer compute is allowed. */
+   {
+      struct hk_cmd_buffer *cmd_xfer = cmd_new();
+      struct hk_cs *c_xfer_img = tracked_dispatch(cmd_xfer, 0, 0x32000, 8, 1);
+      c_xfer_img->sync.kind = HK_SYNC_XFER | HK_SYNC_GFX_MEM;
+      c_xfer_img->sync.dep[vdm].prior = HK_SYNC_GFX;
+      c_xfer_img->has_unflushed_xfer_write = true;
+      cmd_xfer->current_cs.cs = c_xfer_img;
+      hk_sync_maybe_split_image_buf_cs(cmd_xfer, false, true);
+      CHECK(cmd_xfer->current_cs.cs == c_xfer_img);
+      c_xfer_img->has_unflushed_xfer_write = false;
+      c_xfer_img->pending_xfer_visibility_flush = true;
+      hk_sync_maybe_split_image_buf_cs(cmd_xfer, false, true);
+      CHECK(cmd_xfer->current_cs.cs == c_xfer_img);
+      c_xfer_img->pending_xfer_visibility_flush = false;
+      hk_sync_maybe_split_image_buf_cs(cmd_xfer, false, true);
+      CHECK(cmd_xfer->current_cs.cs == NULL);
+   }
+
    /* EndCommandBuffer merge gate preserves the split in both directions for
     * exact-tracked pure-buffer compute streams, and allows merge when no VDM
     * wait or when the pure-buffer side is untracked. */
