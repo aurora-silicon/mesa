@@ -110,10 +110,63 @@ check_native_minmax(void)
    }
 }
 
+static void
+check_bicubic(void)
+{
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G14G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+   };
+   static const struct {
+      enum agx_filter mag, min;
+   } pairs[] = {
+      {AGX_FILTER_BICUBIC, AGX_FILTER_BICUBIC},
+      {AGX_FILTER_BICUBIC, AGX_FILTER_LINEAR},
+      {AGX_FILTER_NEAREST, AGX_FILTER_BICUBIC},
+   };
+
+   for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
+      for (unsigned j = 0; j < sizeof(pairs) / sizeof(pairs[0]); ++j) {
+         struct hk_native_sampler_state state = base;
+         state.compare_enable = false;
+         state.magnify = pairs[j].mag;
+         state.minify = pairs[j].min;
+
+         struct hk_native_sampler_descriptor out;
+         assert(hk_pack_native_sampler(chips[i], &out, &state));
+         assert(((out.opaque[0] >> 23) & 3u) == (uint32_t)pairs[j].mag);
+         assert(((out.opaque[0] >> 25) & 3u) == (uint32_t)pairs[j].min);
+
+         if (chips[i] == AGX_CHIP_G14G) {
+            struct AGX_SAMPLER legacy = {
+               .minimum_lod = state.minimum_lod,
+               .maximum_lod = state.maximum_lod,
+               .maximum_anisotropy = state.maximum_anisotropy,
+               .magnify = state.magnify,
+               .minify = state.minify,
+               .mip_filter = state.mip_filter,
+               .wrap_s = state.wrap_s,
+               .wrap_t = state.wrap_t,
+               .wrap_r = state.wrap_r,
+               .pixel_coordinates = state.pixel_coordinates,
+               .border_colour = state.border_colour,
+               .seamful_cube_maps = state.seamful_cube_maps,
+            };
+            uint32_t legacy_packed[AGX_SAMPLER_LENGTH / sizeof(uint32_t)] = {0};
+            AGX_SAMPLER_pack(legacy_packed, &legacy);
+            assert(memcmp(&out, legacy_packed, sizeof(legacy_packed)) == 0);
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
    check_native_minmax();
+   check_bicubic();
    check_chip(AGX_CHIP_G13G, AGX_SAMPLER_GENERATION_GEN4, 8);
    check_chip(AGX_CHIP_G13X, AGX_SAMPLER_GENERATION_GEN4, 8);
    check_chip(AGX_CHIP_G14G, AGX_SAMPLER_GENERATION_GEN4, 8);
