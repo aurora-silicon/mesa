@@ -1211,6 +1211,10 @@ typedef struct {
     * the prefix before cutting the register budget. */
    bool force_spill_pcopy_prefix;
 
+   /* Local to a speculative allocation. Never part of the shader key. */
+   bool try_spill_chains;
+   bool placed_spill_chains;
+
    /* M5 CEM owns halves 8..15, beyond CF/shuffle/parallel-copy scratch. */
    bool agx3_cem_low_scratch;
 
@@ -2394,6 +2398,7 @@ unsigned agx_readonly_local_load_remat_halves(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_spill_sink_fills(agx_context *ctx);
+uint8_t *agx_compute_loop_depths(const agx_context *ctx, unsigned *nr_blocks_out);
 void agx_repair_ssa(agx_context *ctx);
 void agx_repair_ssa_with_idf_threshold(agx_context *ctx,
                                        unsigned idf_threshold);

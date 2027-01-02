@@ -5354,6 +5354,215 @@ agx_spill_sink_fills(agx_context *ctx)
    ralloc_free(memctx);
 }
 
+/* After repair, walk backwards from the store at the end of each tree
+ * of single-use register phis. Follow both phi -> phi and the spiller's
+ * phi -> store -> fill -> phi. A real read ends a tree.
+ */
+struct spill_link {
+   agx_instr *def, *user;
+   agx_block *block;
+   unsigned uses;
+   bool interior;
+   bool preloaded;
+};
+
+static bool
+spill_scalar(agx_index x)
+{
+   return x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
+          agx_channels(x) == 1 && !x.has_reg && !x.abs && !x.neg;
+}
+
+static bool
+spill_transfer(const agx_instr *I, bool store)
+{
+   return I && I->op == AGX_OPCODE_MOV && I->nr_srcs == 1 &&
+          I->nr_dests == 1 && spill_scalar(I->dest[0]) &&
+          spill_scalar(I->src[0]) && I->dest[0].memory == store &&
+          I->src[0].memory != store && !I->saturate && !I->shift &&
+          !I->invert_cond && !I->agx3_tex_coord_stage &&
+          !I->agx3_tex_coord_component && !I->agx3_tex_coord_start &&
+          !I->agx3_inline_stage;
+}
+
+static bool
+spill_chain_phi(const struct spill_link *v)
+{
+   return v->uses == 1 && v->def && v->def->op == AGX_OPCODE_PHI &&
+          spill_scalar(v->def->dest[0]) && !v->def->dest[0].memory;
+}
+
+static unsigned
+spill_weight(const uint8_t *depth, const agx_block *block)
+{
+   return 1u << (3u * depth[block->index]);
+}
+
+static bool
+place_spill_chains(agx_context *ctx)
+{
+   unsigned nr;
+   uint8_t *depth = agx_compute_loop_depths(ctx, &nr);
+   struct spill_link *link = calloc(ctx->alloc, sizeof(*link));
+   unsigned *work = malloc(sizeof(*work) * ctx->alloc);
+   bool *pinned = calloc(nr, sizeof(*pinned));
+   bool progress = false;
+   if (!depth || !link || !work || !pinned)
+      goto out;
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            struct spill_link *v = &link[I->dest[d].value];
+            v->def = I;
+            v->block = block;
+            /* Splits can retain the original preload registers, including
+             * the parallel-copy scratch prefix. Propagate through chains.
+             */
+            v->preloaded = I->op == AGX_OPCODE_PRELOAD ||
+               (I->op == AGX_OPCODE_SPLIT && !I->dest[d].memory &&
+                I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+                link[I->src[0].value].preloaded);
+         }
+         agx_foreach_ssa_src(I, s) {
+            struct spill_link *v = &link[I->src[s].value];
+            v->uses++;
+            v->user = I;
+         }
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_phi_in_block(block, phi) {
+         /* No new parallel memory copies beside an ABI preload. */
+         agx_foreach_ssa_src(phi, s) {
+            struct spill_link *v = &link[phi->src[s].value];
+            if (!v->def || v->preloaded)
+               pinned[block->index] = true;
+         }
+      }
+
+      /* A later phi can pin the whole block. Only suppress a lower root
+       * when its consumer can itself participate in a chain.
+       */
+      if (pinned[block->index])
+         continue;
+      agx_foreach_phi_in_block(block, phi) {
+         if (!spill_scalar(phi->dest[0]) ||
+             !spill_chain_phi(&link[phi->dest[0].value]) ||
+             phi->nr_srcs < 2 || phi->nr_srcs != agx_num_predecessors(block))
+            continue;
+
+         agx_foreach_ssa_src(phi, s) {
+            struct spill_link *v = &link[phi->src[s].value];
+            if (v->uses != 1 || !spill_transfer(v->def, false))
+               continue;
+            struct spill_link *mem = &link[v->def->src[0].value];
+            if (mem->uses == 1 && spill_transfer(mem->def, true))
+               link[mem->def->src[0].value].interior = true;
+         }
+      }
+   }
+
+   for (unsigned root = 0; root < ctx->alloc; ++root) {
+      if (link[root].interior || !spill_chain_phi(&link[root]) ||
+          !spill_transfer(link[root].user, true))
+         continue;
+
+      /* Single-use links give each internal phi exactly one parent.
+       * A cycle cannot reach a terminal store through single-use links.
+       * Don't mutate anything until every edge of the tree is legal.
+       */
+      unsigned count = 1;
+      work[0] = root;
+      uint64_t saved = 0, added = 0;
+      bool valid = true, loop_fill = false;
+      for (unsigned i = 0; valid && i < count; ++i) {
+         struct spill_link *v = &link[work[i]];
+         agx_instr *phi = v->def;
+         agx_block *block = v->block;
+         if (pinned[block->index] || phi->nr_srcs < 2 ||
+             phi->nr_srcs != agx_num_predecessors(block)) {
+            valid = false;
+            break;
+         }
+
+         if (v->user->op != AGX_OPCODE_PHI) {
+            if (!spill_transfer(v->user, true) ||
+                link[v->user->dest[0].value].block != block) {
+               valid = false;
+               break;
+            }
+            saved += spill_weight(depth, block);
+         }
+
+         agx_foreach_src(phi, s) {
+            agx_index src = phi->src[s];
+            agx_block *pred =
+               *util_dynarray_element(&block->predecessors, agx_block *, s);
+            if (!spill_scalar(src) || src.memory ||
+                agx_num_successors(pred) != 1) {
+               valid = false;
+               break;
+            }
+
+            struct spill_link *in = &link[src.value];
+            if (spill_chain_phi(in)) {
+               work[count++] = src.value;
+            } else if (in->uses == 1 && spill_transfer(in->def, false)) {
+               saved += spill_weight(depth, in->block);
+               loop_fill |= depth[in->block->index] != 0;
+               struct spill_link *mem = &link[in->def->src[0].value];
+               if (mem->uses == 1 && spill_transfer(mem->def, true)) {
+                  unsigned p = mem->def->src[0].value;
+                  if (spill_chain_phi(&link[p]))
+                     work[count++] = p;
+               }
+            } else {
+               /* An existing register source stays live to the same edge. */
+               added += spill_weight(depth, pred);
+            }
+         }
+      }
+
+      /* Memory edges are potentially free. Check actual copies, saves and
+       * frame extent on the completed trial before keeping the program. */
+      if (!valid || !loop_fill || saved <= added)
+         continue;
+
+      for (unsigned i = 0; i < count; ++i) {
+         struct spill_link *v = &link[work[i]];
+         agx_instr *phi = v->def;
+         agx_foreach_ssa_src(phi, s) {
+            struct spill_link *in = &link[phi->src[s].value];
+            if (in->uses == 1 && spill_transfer(in->def, false)) {
+               phi->src[s] = in->def->src[0];
+               phi->src[s].kill = false;
+            } else if (spill_chain_phi(in)) {
+               phi->src[s].memory = true;
+            }
+         }
+
+         if (v->user->op == AGX_OPCODE_PHI) {
+            phi->dest[0].memory = true;
+         } else {
+            /* The earlier definition in the same block still dominates
+             * every old use. Keep the store's SSA name and its users. */
+            phi->dest[0] = v->user->dest[0];
+            agx_remove_instruction(v->user);
+         }
+      }
+      progress = true;
+   }
+
+out:
+   free(pinned);
+   free(work);
+   free(link);
+   free(depth);
+   return progress;
+}
+
 /*
  * Reachability-based dead code elimination after spilling.
  *
@@ -8291,6 +8500,11 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    /* Remat and constant-PHI folding can leave dead spill stores and dead
     * loop-header PHIs whose backedge reloads are also dead. */
    agx_spill_dce(ctx);
+   if (!remat_only && ctx->try_spill_chains && place_spill_chains(ctx)) {
+      ctx->placed_spill_chains = true;
+      agx_spill_dce(ctx);
+      agx_reindex_ssa(ctx);
+   }
    if (!remat_only)
       agx_spill_sink_fills(ctx);
    agx_validate(ctx, "Spilling");

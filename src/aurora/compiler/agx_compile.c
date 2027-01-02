@@ -13817,7 +13817,8 @@ agx_count_loop_copies(agx_context *ctx)
    ralloc_free(in_loop);
 }
 
-static void
+/* Return whether the allocator loop counters are complete. */
+static bool
 agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
                unsigned offset, struct agx2_stats *stats)
 {
@@ -13862,6 +13863,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    unsigned nr_blocks = 0;
    bool *in_innermost_loop = NULL;
    bool *in_loop = NULL;
+   bool complete = !ctx->loop_count || !ctx->out->ra_spill_bytes;
    if (ctx->loop_count > 0) {
       agx_foreach_block(ctx, block)
          nr_blocks = MAX2(nr_blocks, block->index + 1);
@@ -13875,6 +13877,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       unsigned *loop_last = rzalloc_array(ctx, unsigned, nr_blocks);
       bool *has_loop_backedge = rzalloc_array(ctx, bool, nr_blocks);
       if (loop_last && has_loop_backedge) {
+         complete |= in_innermost_loop != NULL;
          agx_foreach_block(ctx, header) {
             if (!header->loop_header)
                continue;
@@ -13982,6 +13985,8 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
          MIN2(ctx->agx3_loop_folded_war_waits + ctx->agx3_loop_folded_cf_drains,
               UINT16_MAX);
    }
+
+   return complete;
 }
 
 static bool
@@ -25936,6 +25941,7 @@ struct agx_pack_gate {
    const struct agx_shader_info *subpeak_base;
 
    bool ray_trial;
+   bool try_spill_chains;
 
    /* Compile with agx3_split_image_writes(), failing if it does nothing. */
    bool split_image_writes;
@@ -27454,8 +27460,12 @@ after_schedule:
       ctx->ra_gate_require_zero_spills = false;
       ctx->ra_gate_allow_192_cut = false;
    }
+   ctx->try_spill_chains = pack_gate && pack_gate->try_spill_chains;
    agx_ra_with_liveness(ctx, post_hoist_liveness_valid);
-   if (ctx->ra_gate_rejected) {
+   if (ctx->ra_gate_rejected ||
+       (ctx->try_spill_chains &&
+        (ctx->ra_failed ? !ctx->sampled_cap_applied
+                        : !ctx->placed_spill_chains))) {
       pack_gate->rejected = true;
       if (hoist_max_dist_out)
          *hoist_max_dist_out = ctx->m5_hoist_max_dist;
@@ -28100,7 +28110,12 @@ after_schedule:
 
       ctx->out->stats.preamble_inst = instrs;
    } else {
-      agx_calc_stats(ctx, binary, offset, &ctx->out->stats);
+      if (!agx_calc_stats(ctx, binary, offset, &ctx->out->stats) &&
+          ctx->try_spill_chains) {
+         binary->size = initial_binary_size;
+         ralloc_free(ctx);
+         return false;
+      }
    }
 
    /*
@@ -42179,6 +42194,7 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
+   bool split_writes = false;
    /* Rebuild the selected program with its image writes reading scalars and
     * uniforms in place. The choices above compare programs by ratio, so
     * making their inputs shorter moves shaders across those thresholds and
@@ -42209,6 +42225,54 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
          selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0, 0,
          selected_dense_cap, NULL, NULL, &snap, &gate);
       if (ok && agx3_image_write_split_better(out, &info)) {
+         split_writes = true;
+         util_dynarray_fini(binary);
+         *binary = trial;
+         *key = trial_key;
+         *out = info;
+         *offset_out = offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = shifted;
+      } else {
+         agx_drop_trial(&trial, refusal);
+      }
+   }
+
+   /* Retry the selected compute schedule once. Only the finished program
+    * accounts for slot conflicts, parallel copies and edge saves. */
+   if (m5_compute && retry_remat && can_retry && out->nr_gprs &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+       out->loop_ra_spill_ops >= AGX_RT_HOPELESS_SPILL_OPS &&
+       out->ra_spill_bytes && !agx_compile_should_abort()) {
+      struct util_dynarray trial = {0};
+      char refusal[AGX_REFUSAL_SIZE];
+      struct agx_shader_info info = initial_out;
+      struct agx_shader_key trial_key = initial_key;
+      unsigned offset = 0;
+      bool shifted = false;
+      struct agx_pack_gate gate = {
+         .try_spill_chains = true,
+         .split_image_writes = split_writes,
+         .ray_trial = selected_ray,
+         .max_gprs = out->nr_gprs,
+      };
+      bool ok = agx_begin_trial(&trial, binary, prefix, refusal) &&
+         agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            selected_sampled_cap, selected_budget, opt_select_shifted_half,
+            &shifted, selected_remat_cap, selected_split_remat,
+            selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0, 0,
+            selected_dense_cap, NULL, NULL, &snap, &gate);
+
+      if (ok && info.nr_gprs && info.nr_gprs <= out->nr_gprs &&
+          info.spill_base_B == out->spill_base_B &&
+          info.ra_spill_bytes <= out->ra_spill_bytes &&
+          info.stats.scratch <= out->stats.scratch &&
+          info.scratch_size <= out->scratch_size &&
+          info.agx3_spectpr_scratch_size <= out->agx3_spectpr_scratch_size &&
+          info.ra_spill_ops <= out->ra_spill_ops &&
+          info.innermost_loop_ra_spill_ops <= out->innermost_loop_ra_spill_ops &&
+          info.loop_ra_spill_ops < out->loop_ra_spill_ops) {
          util_dynarray_fini(binary);
          *binary = trial;
          *key = trial_key;

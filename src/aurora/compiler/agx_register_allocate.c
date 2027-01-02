@@ -5867,9 +5867,6 @@ agx_licm_demand_bound(agx_context *ctx, unsigned demand,
 #define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
 #define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
 
-static uint8_t *agx_compute_loop_depths(const agx_context *ctx,
-                                        unsigned *nr_blocks_out);
-
 void
 agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
 {
@@ -6379,6 +6376,10 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
        */
       if (effective_demand > max_possible_regs &&
           agx_trial_coalesces_killed_split(ctx)) {
+         ctx->ra_failed = true;
+         return;
+      }
+      if (ctx->placed_spill_chains && effective_demand > max_possible_regs) {
          ctx->ra_failed = true;
          return;
       }
@@ -8168,7 +8169,7 @@ agx_ra(agx_context *ctx)
  * when spill/fill traffic outpaces loop-weighted texture ops.
  */
 
-static uint8_t *
+uint8_t *
 agx_compute_loop_depths(const agx_context *ctx, unsigned *nr_blocks_out)
 {
    unsigned nr_blocks = 0;
