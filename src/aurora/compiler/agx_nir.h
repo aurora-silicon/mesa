@@ -418,6 +418,13 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * buffer stores and atomics still guard unmapped pages so dropped writes
  * cannot linger in cache for subsequent reads. */
 #define AGX_NIR_TEXTURE_SPARSE_BUFFER_STORES (1u << 13)
+/* VK_EXT_descriptor_heap compact 64-byte image and texel-buffer descriptors:
+ * storage image atomics read their addressing word from PBE reserved word 3
+ * (AGX_GEN10_IMAGE_ATOMIC_SW_OFFSET) on both Gen9 and Gen10; uniform texel
+ * buffers keep their 24-byte metadata at +32..+55; storage texel buffers keep
+ * elements in Texture.Software word (+28), compact tail/raw metadata at +56,
+ * and sparse residency word at +60. */
+#define AGX_NIR_TEXTURE_DESCRIPTOR_HEAP (1u << 14)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
 /* robust_texel_fetch: texel fetches must be bounded to the view, in software
  * unless AGX_NIR_TEXTURE_HW_TXF_BOUNDS says the hardware does it. */
@@ -509,7 +516,9 @@ agx_g17p_pack_image_atomic_sw(uint64_t level_offset_B, unsigned tile_width_px,
 /* Declines without changing the shader, so callers need no copy. g17p
  * admits the shapes only G17P's backend encodes (agx_optimizer_inline_imm). */
 bool agx_nir_lower_g17p_indexed_samplers(struct nir_shader *s, bool g17p);
+bool agx_nir_lower_g17p_indexed_samplers_heap(struct nir_shader *s, bool g17p);
 bool agx_nir_lower_g17g_indexed_reads(struct nir_shader *s);
+bool agx_nir_lower_g17g_indexed_reads_heap(struct nir_shader *s);
 
 struct agx_g17p_combined_sampler_binding {
    uint32_t texture_offset_B;
