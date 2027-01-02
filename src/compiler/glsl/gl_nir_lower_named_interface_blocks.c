@@ -290,7 +290,8 @@ lower_named_interface_blocks(struct gl_linked_shader *sh)
             new_var->data.centroid = field_data->centroid;
             new_var->data.sample = field_data->sample;
             new_var->data.patch = field_data->patch;
-            new_var->data.per_primitive = field_data->per_primitive;
+            new_var->data.per_primitive =
+               var->data.per_primitive || field_data->per_primitive;
             new_var->data.invariant =
                field_data->invariant || var->data.invariant;
             new_var->data.explicit_invariant =
@@ -350,7 +351,8 @@ lower_named_interface_blocks(struct gl_linked_shader *sh)
                glsl_type_is_scalar(glsl_without_array(var->type));
          }
 
-         if (sh->Program->nir->info.stage <= MESA_SHADER_GEOMETRY &&
+         if ((sh->Program->nir->info.stage <= MESA_SHADER_GEOMETRY ||
+              sh->Program->nir->info.stage == MESA_SHADER_MESH) &&
              var->data.location >= VARYING_SLOT_CLIP_DIST0 &&
              var->data.location <= VARYING_SLOT_CULL_DIST1) {
             var->data.compact =
