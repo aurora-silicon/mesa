@@ -7268,6 +7268,199 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
 }
 
 static bool
+ilp_schedule_agx3_cs_straight_sample_block(
+   agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
+   unsigned alu_latency, signed peak, unsigned sample_halves, unsigned samples,
+   const uint8_t *size16, const uint8_t *dense_ra_sizes, signed program_peak,
+   signed eff_prog, signed eff_budget, signed max_growth, bool allow_full_wave,
+   struct sched_dag_state *dag_state)
+{
+   if (!size16 || !dense_ra_sizes || eff_prog < 0 || eff_budget <= 4 ||
+       ilp_block_has_ray_traversal(block))
+      return false;
+
+   const signed ra_peak =
+      ilp_block_ra_demand(ctx, block, dense_ra_sizes, memctx);
+   if (ra_peak <= 0)
+      return false;
+
+   const signed max_occ_regs =
+      (signed)agx_occupancy_for_register_count(0).max_registers;
+   const bool in_max_occ_tier =
+      program_peak >= 0 && program_peak <= max_occ_regs;
+   const signed cur_top = in_max_occ_tier
+      ? MIN2(max_occ_regs, eff_budget)
+      : MIN2((signed)agx_occupancy_for_register_count(
+                MIN2(eff_prog, eff_budget))
+                .max_registers,
+             eff_budget);
+   signed unaligned_cap = cur_top;
+   if (ctx->occupancy_remat_cap > 0 &&
+       unaligned_cap > (signed)ctx->occupancy_remat_cap)
+      unaligned_cap = (signed)ctx->occupancy_remat_cap;
+
+   /* Step 1: If the legacy full-wave sample schedule (loads_in_flight = false)
+    * already stays within the shader's current occupancy tier (cur_top), keep
+    * it unchanged so non-bloating shaders preserve 100% of their sample overlap
+    * with zero regression. Blocks that would hoist samples past cur_top fail
+    * this check and fall into live-in-aware bounded wave batching below. */
+   if (allow_full_wave && max_growth > 0 && unaligned_cap > peak) {
+      const signed full_growth = MIN2(max_growth, unaligned_cap - peak);
+      if (ilp_schedule_block(ctx, block, memctx, native_uniforms, alu_latency,
+                             16 * alu_latency, full_growth, unaligned_cap,
+                             size16, false, true, AGX_ILP_FS_SAMPLE_HALVES,
+                             AGX_ILP_FS_HOIST_SAMPLES, false, false, false,
+                             false, false, false, false, false, false, false,
+                             false, dag_state))
+         return true;
+   }
+
+   signed tier_cap = cur_top > 4 ? cur_top - 4 : 0;
+   if (ctx->occupancy_remat_cap > 4 &&
+       tier_cap > (signed)ctx->occupancy_remat_cap - 4)
+      tier_cap = (signed)ctx->occupancy_remat_cap - 4;
+
+   signed next_cap = 0;
+   /* Never step a shader that already fits the maximum-occupancy tier (<=104h,
+    * 1,024 threads) down into a lower occupancy tier. */
+   if (!in_max_occ_tier && cur_top > max_occ_regs && cur_top < eff_budget) {
+      const signed next_top = MIN2(
+         (signed)agx_occupancy_for_register_count(cur_top + 1).max_registers,
+         eff_budget);
+      next_cap = next_top > 4 ? next_top - 4 : 0;
+      if (ctx->occupancy_remat_cap > 4 &&
+          next_cap > (signed)ctx->occupancy_remat_cap - 4)
+         next_cap = (signed)ctx->occupancy_remat_cap - 4;
+   }
+
+   /* Pick the occupancy-tier ceiling: stay in the shader's current occupancy
+    * tier whenever at least one vec4 sample (8 halves) of headroom remains
+    * above this block's alignment-aware RA demand; if the block already sits
+    * against the current tier ceiling, allow at most one adjacent tier for
+    * multi-sample blocks so wide texture waves overlap without blowing 3-5
+    * tiers. */
+   signed cap = tier_cap;
+   if (samples >= AGX_ILP_FS_MIN_SAMPLES && next_cap > tier_cap &&
+       tier_cap < ra_peak + 8)
+      cap = next_cap;
+   if (cap <= 0)
+      return false;
+
+   signed live_in_unaligned = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+      if (v < ctx->alloc)
+         live_in_unaligned += size16[v];
+   }
+
+   signed sample_growth = 0;
+   signed eff_cap = cap;
+   if (cap > ra_peak && cap > peak) {
+      sample_growth = MIN2(
+         MIN2(cap - peak, cap - ra_peak),
+         (signed)(MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
+                  AGX_ILP_FS_SAMPLE_SLACK));
+   } else {
+      eff_cap = ra_peak;
+      sample_growth = 0;
+   }
+
+   /* Step 2: Live-in-aware bounded in-flight sample wave batching strictly
+    * inside eff_cap. Because ilp_schedule_block() tracks only in-block live
+    * halves against fwd_cap (excluding live_in), start fwd_cap at
+    * (eff_cap - live_in) and try non-drain wide windows first to maximize
+    * issue-to-use latency hiding, falling back to drain scheduling only when
+    * non-drain waves cannot fit the tier ceiling. */
+   signed fwd_caps[6];
+   unsigned nr_fwds = 0;
+   const signed room =
+      CLAMP(eff_cap - live_in_unaligned, 16, AGX_ILP_FS_SAMPLE_HALVES);
+   fwd_caps[nr_fwds++] = room;
+   if (room > 16)
+      fwd_caps[nr_fwds++] = MAX2(room - 8, 16);
+   if (room > 24 && fwd_caps[nr_fwds - 1] > 24)
+      fwd_caps[nr_fwds++] = MAX2(room - 16, 24);
+   if (fwd_caps[nr_fwds - 1] > 24)
+      fwd_caps[nr_fwds++] = 24;
+   if (fwd_caps[nr_fwds - 1] > 16)
+      fwd_caps[nr_fwds++] = 16;
+
+   static const unsigned sample_windows[] = { 16, 12, 8, 6, 4, 3, 2 };
+   bool scheduled = false;
+   for (unsigned fi = 0; fi < nr_fwds && !scheduled; ++fi) {
+      for (unsigned w = 0; w < ARRAY_SIZE(sample_windows) && !scheduled; ++w) {
+         scheduled = ilp_schedule_block(
+            ctx, block, memctx, native_uniforms, alu_latency, 16 * alu_latency,
+            sample_growth, eff_cap, dense_ra_sizes, false, true, fwd_caps[fi],
+            sample_windows[w], false, false, true, false, false, false, false,
+            false, false, true, false, dag_state);
+      }
+   }
+   if (!scheduled && allow_full_wave && sample_growth > 0) {
+      for (unsigned fi = 0; fi < nr_fwds && !scheduled; ++fi) {
+         scheduled = ilp_schedule_block_drain(
+            ctx, block, memctx, native_uniforms, alu_latency, 16 * alu_latency,
+            sample_growth, eff_cap, dense_ra_sizes, false, true, fwd_caps[fi],
+            AGX_ILP_FS_HOIST_SAMPLES, false, false, false, false, false, false,
+            false, false, false, true, false, dag_state);
+      }
+   }
+   for (unsigned fi = 0; fi < nr_fwds && !scheduled; ++fi) {
+      for (unsigned w = 0; w < ARRAY_SIZE(sample_windows) && !scheduled; ++w) {
+         scheduled = ilp_schedule_block_drain(
+            ctx, block, memctx, native_uniforms, alu_latency, 16 * alu_latency,
+            sample_growth, eff_cap, dense_ra_sizes, false, true, fwd_caps[fi],
+            sample_windows[w], false, false, true, false, false, true, false,
+            false, false, true, false, dag_state);
+         if (!scheduled) {
+            scheduled = ilp_schedule_block_drain(
+               ctx, block, memctx, native_uniforms, alu_latency,
+               16 * alu_latency, sample_growth, eff_cap, dense_ra_sizes, false,
+               true, fwd_caps[fi], sample_windows[w], false, false, true, false,
+               false, false, false, false, false, true, false, dag_state);
+         }
+      }
+   }
+   if (!scheduled && cap == tier_cap && next_cap > tier_cap) {
+      const signed next_growth =
+         (next_cap > ra_peak && next_cap > peak)
+            ? MIN2(MIN2(next_cap - peak, next_cap - ra_peak),
+                   (signed)(MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
+                            AGX_ILP_FS_SAMPLE_SLACK))
+            : 0;
+      const signed next_room =
+         CLAMP(next_cap - live_in_unaligned, 16, AGX_ILP_FS_SAMPLE_HALVES);
+      signed nfwd[3];
+      unsigned nnfwd = 0;
+      nfwd[nnfwd++] = next_room;
+      if (next_room > 24)
+         nfwd[nnfwd++] = 24;
+      if (nfwd[nnfwd - 1] > 16)
+         nfwd[nnfwd++] = 16;
+      for (unsigned fi = 0; fi < nnfwd && !scheduled; ++fi) {
+         for (unsigned w = 0; w < ARRAY_SIZE(sample_windows) && !scheduled;
+              ++w) {
+            scheduled = ilp_schedule_block(
+               ctx, block, memctx, native_uniforms, alu_latency,
+               16 * alu_latency, next_growth, next_cap, dense_ra_sizes, false,
+               true, nfwd[fi], sample_windows[w], false, false, true, false,
+               false, false, false, false, false, true, false, dag_state);
+         }
+         for (unsigned w = 0; w < ARRAY_SIZE(sample_windows) && !scheduled;
+              ++w) {
+            scheduled = ilp_schedule_block_drain(
+               ctx, block, memctx, native_uniforms, alu_latency,
+               16 * alu_latency, next_growth, next_cap, dense_ra_sizes, false,
+               true, nfwd[fi], sample_windows[w], false, false, true, false,
+               false, true, false, false, false, true, false, dag_state);
+         }
+      }
+   }
+   if (scheduled)
+      block->no_hoist_loads = true;
+   return scheduled;
+}
+
+static bool
 ilp_schedule_agx3_frag_dense_sample_block(
    agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
    unsigned alu_latency, signed peak, unsigned samples, unsigned sample_halves,
@@ -9084,7 +9277,33 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                          samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
                          agx3_cs_step_ra_cap > 0 && ra_size16))) {
                bool scheduled = false;
-               if (!agx3_small_compute_samples && (!dynamic || growth > 0)) {
+               const bool cs_straight_dense_samples =
+                  (m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
+                  !copy && !in_loop[block->index] && !ctx->ra_budget_cut &&
+                  samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16 &&
+                  ((dynamic && growth > 0) || m5_dense_sample_trial);
+               if (cs_straight_dense_samples && m5_dense_sample_trial) {
+                  const uint8_t *dense_ra_sizes =
+                     frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                  scheduled = ilp_schedule_m5_dense_sample_block(
+                     ctx, block, memctx, native_uniforms, alu_latency, peak,
+                     sample_halves, loads, dense_ra_sizes,
+                     &compute_file_budget, &dag_state);
+               } else if (cs_straight_dense_samples && dynamic) {
+                  const uint8_t *dense_ra_sizes =
+                     frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                  const signed eff_prog = MAX2(
+                     program_peak,
+                     program_step_ra_peak ? program_step_ra_peak
+                                          : program_ra_peak);
+                  scheduled = ilp_schedule_agx3_cs_straight_sample_block(
+                     ctx, block, memctx, native_uniforms, alu_latency, peak,
+                     sample_halves, samples, size16, dense_ra_sizes,
+                     program_peak, eff_prog, (signed)load_budget, growth,
+                     !agx3_small_compute_samples, &dag_state);
+               }
+               if (!scheduled && !cs_straight_dense_samples &&
+                   !agx3_small_compute_samples && (!dynamic || growth > 0)) {
                   scheduled = ilp_schedule_block(
                      ctx, block, memctx, native_uniforms, alu_latency,
                      16 * alu_latency, growth, 0, NULL, false, true,
@@ -9094,7 +9313,10 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      false, false, false, false,
                      false, false, false, &dag_state);
                }
-               if (!scheduled && !copy && (dynamic || m5_dense_sample_trial) &&
+               if (!scheduled && !copy &&
+                   !(cs_straight_dense_samples && dynamic &&
+                     !m5_dense_sample_trial) &&
+                   (dynamic || m5_dense_sample_trial) &&
                    (m5_compute || agx3b_compute) &&
                    (!ctx->key->dev.emit_agx3d || m5_dense_sample_trial) &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {

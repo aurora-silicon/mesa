@@ -5442,3 +5442,283 @@ TEST_F(Agx3bComputeOccupancySchedule,
    agx_validate(ctx, "after K_DIST_SINGLE ILP schedule");
    EXPECT_LE(block_peak_halves(ctx, loop), 248);
 }
+
+/* Straight-line dynamic-caching multi-sample compute blocks (such as NRD/TAA
+ * spatial filters) must bound hoisted texture waves to the shader's occupancy
+ * tier instead of letting loads_in_flight=false drag dozens of samples live
+ * across 4-5 occupancy tiers. */
+TEST_F(Agx3bComputeOccupancySchedule, StraightLineDenseSamplesStayInOccupancyTier)
+{
+   for (unsigned ci = 0; ci < 2; ++ci) {
+      const enum agx_isa_encoding enc =
+         ci == 0 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+      const enum agx_chip chip = ci == 0 ? AGX_CHIP_G15G : AGX_CHIP_G17G;
+      SCOPED_TRACE(agx_chip_name(chip));
+
+      agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, enc, chip, 64);
+      agx_context *ctx = b->shader;
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *work = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, work);
+      agx_block_add_successor(work, exit);
+
+      /* Hold 22 live-in f32s (44 halves) across the sample block so pre-ILP
+       * pressure sits firmly inside the 104-half (1,024-thread) occupancy tier. */
+      b->cursor = agx_after_block(entry);
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 22; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+      agx_index u = agx_mov_imm(b, 32, 0x3f000000u);
+      agx_index v = agx_mov_imm(b, 32, 0x3e800000u);
+      agx_index tex_h = agx_mov_imm(b, 32, 1);
+      agx_index smp_h = agx_mov_imm(b, 32, 2);
+
+      b->cursor = agx_after_block(work);
+      agx_index acc0 = agx_mov_imm(b, 32, 0);
+      agx_index acc1 = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 24; ++i) {
+         agx_index du = agx_fadd(b, u, agx_mov_imm(b, 32, 0x3c000000u + i));
+         agx_index dv = agx_fadd(b, v, agx_mov_imm(b, 32, 0x3d000000u + i));
+         agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coord, 2);
+         col->src[0] = du;
+         col->src[1] = dv;
+         agx_index t = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_texture_sample_to(b, t, coord, agx_immediate(0), agx_immediate(0),
+                               tex_h, smp_h, agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                               AGX_GATHER_NONE, false);
+         agx_instr *sp = agx_split(b, 4, t);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         acc0 = agx_fadd(b, acc0, agx_fadd(b, sp->dest[0], sp->dest[1]));
+         acc1 = agx_fadd(b, acc1, agx_fadd(b, sp->dest[2], sp->dest[3]));
+      }
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, acc0);
+      agx_unit_test(b, acc1);
+      for (agx_index h : held)
+         agx_unit_test(b, h);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after pressure schedule");
+      const int pre_ilp_peak = block_peak_halves(ctx, work);
+      ASSERT_LE(pre_ilp_peak, 80);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after ILP schedule");
+      const int post_ilp_peak = block_peak_halves(ctx, work);
+      EXPECT_LE(post_ilp_peak, 104)
+         << "pre=" << pre_ilp_peak << " post=" << post_ilp_peak;
+
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(ctx, &ov);
+      EXPECT_GE(ov.nonloop_overlaps, 36u);
+      EXPECT_GT(ov.nonloop_issue_dist, 200u);
+   }
+}
+
+/* When a straight-line multi-sample compute block sits right against its
+ * current occupancy-tier ceiling (leaving < 8 halves for in-flight waves),
+ * allow at most one adjacent occupancy tier so sample waves still overlap
+ * without exploding into the 160-168 half tiers. */
+TEST_F(Agx3bComputeOccupancySchedule, StraightLineDenseSamplesTightTierAllowsAtMostOneStep)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *work = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, work);
+   agx_block_add_successor(work, exit);
+
+   /* Hold 46 live-in f32s (92 halves) across the block so pre-ILP peak lands
+    * right against the 112-half tier ceiling (~106-112h). */
+   b->cursor = agx_after_block(entry);
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 46; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+   agx_index u = agx_mov_imm(b, 32, 0x3f000000u);
+   agx_index v = agx_mov_imm(b, 32, 0x3e800000u);
+   agx_index tex_h = agx_mov_imm(b, 32, 1);
+   agx_index smp_h = agx_mov_imm(b, 32, 2);
+
+   b->cursor = agx_after_block(work);
+   agx_index acc0 = agx_mov_imm(b, 32, 0);
+   agx_index acc1 = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 20; ++i) {
+      agx_index du = agx_fadd(b, u, agx_mov_imm(b, 32, 0x3c000000u + i));
+      agx_index dv = agx_fadd(b, v, agx_mov_imm(b, 32, 0x3d000000u + i));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = du;
+      col->src[1] = dv;
+      agx_index t = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, t, coord, agx_immediate(0), agx_immediate(0),
+                            tex_h, smp_h, agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, t);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc0 = agx_fadd(b, acc0, agx_fadd(b, sp->dest[0], sp->dest[1]));
+      acc1 = agx_fadd(b, acc1, agx_fadd(b, sp->dest[2], sp->dest[3]));
+   }
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, acc0);
+   agx_unit_test(b, acc1);
+   for (agx_index h : held)
+      agx_unit_test(b, h);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after tight-tier pressure schedule");
+   const int pre_ilp_peak = block_peak_halves(ctx, work);
+   ASSERT_GT(pre_ilp_peak, 100);
+   ASSERT_LE(pre_ilp_peak, 114);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after tight-tier ILP schedule");
+   const int post_ilp_peak = block_peak_halves(ctx, work);
+   EXPECT_LE(post_ilp_peak, 128)
+      << "pre=" << pre_ilp_peak << " post=" << post_ilp_peak;
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(ctx, &ov);
+   EXPECT_GE(ov.nonloop_overlaps, 18u);
+}
+
+/* Blocks whose full-wave sample schedule already fits inside the shader's
+ * current occupancy tier must preserve full sample overlap with zero
+ * regression. */
+TEST_F(Agx3bComputeOccupancySchedule, StraightLineSamplesAlreadyInTierKeepFullOverlap)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *work = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, work);
+   agx_block_add_successor(work, exit);
+
+   b->cursor = agx_after_block(entry);
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 12; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+   agx_index u = agx_mov_imm(b, 32, 0x3f000000u);
+   agx_index v = agx_mov_imm(b, 32, 0x3e800000u);
+   agx_index tex_h = agx_mov_imm(b, 32, 1);
+   agx_index smp_h = agx_mov_imm(b, 32, 2);
+
+   b->cursor = agx_after_block(work);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index du = agx_fadd(b, u, agx_mov_imm(b, 32, 0x3c000000u + i));
+      agx_index dv = agx_fadd(b, v, agx_mov_imm(b, 32, 0x3d000000u + i));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = du;
+      col->src[1] = dv;
+      agx_index t = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, t, coord, agx_immediate(0), agx_immediate(0),
+                            tex_h, smp_h, agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, t);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, agx_fadd(b, sp->dest[0], sp->dest[1]));
+      acc = agx_fadd(b, acc, agx_fadd(b, sp->dest[2], sp->dest[3]));
+   }
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, acc);
+   for (agx_index h : held)
+      agx_unit_test(b, h);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after in-tier pressure schedule");
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after in-tier ILP schedule");
+   EXPECT_LE(block_peak_halves(ctx, work), 104);
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(ctx, &ov);
+   /* All 6 samples overlap fully (0+1+2+3+4+5 = 15) inside the 104h tier. */
+   EXPECT_EQ(ov.nonloop_overlaps, 15u);
+}
+
+/* Even when a straight-line multi-sample compute block sits tightly against the
+ * 104-half (1,024-thread) maximum-occupancy ceiling, never step it down into
+ * 112/128-half lower-occupancy tiers. */
+TEST_F(Agx3bComputeOccupancySchedule, StraightLineDenseSamplesNeverLeaveMaxOccupancyTier)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *work = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, work);
+   agx_block_add_successor(work, exit);
+
+   /* Hold 40 live-in f32s (80 halves) so pre-ILP peak lands tightly in the
+    * 96..104-half band of the 1,024-thread tier. */
+   b->cursor = agx_after_block(entry);
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 40; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+   agx_index u = agx_mov_imm(b, 32, 0x3f000000u);
+   agx_index v = agx_mov_imm(b, 32, 0x3e800000u);
+   agx_index tex_h = agx_mov_imm(b, 32, 1);
+   agx_index smp_h = agx_mov_imm(b, 32, 2);
+
+   b->cursor = agx_after_block(work);
+   agx_index acc0 = agx_mov_imm(b, 32, 0);
+   agx_index acc1 = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 16; ++i) {
+      agx_index du = agx_fadd(b, u, agx_mov_imm(b, 32, 0x3c000000u + i));
+      agx_index dv = agx_fadd(b, v, agx_mov_imm(b, 32, 0x3d000000u + i));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = du;
+      col->src[1] = dv;
+      agx_index t = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, t, coord, agx_immediate(0), agx_immediate(0),
+                            tex_h, smp_h, agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, t);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc0 = agx_fadd(b, acc0, agx_fadd(b, sp->dest[0], sp->dest[1]));
+      acc1 = agx_fadd(b, acc1, agx_fadd(b, sp->dest[2], sp->dest[3]));
+   }
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, acc0);
+   agx_unit_test(b, acc1);
+   for (agx_index h : held)
+      agx_unit_test(b, h);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after tight-104h pressure schedule");
+   const int pre_ilp_peak = block_peak_halves(ctx, work);
+   ASSERT_GE(pre_ilp_peak, 92);
+   ASSERT_LE(pre_ilp_peak, 104);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after tight-104h ILP schedule");
+   const int post_ilp_peak = block_peak_halves(ctx, work);
+   EXPECT_LE(post_ilp_peak, 104)
+      << "pre=" << pre_ilp_peak << " post=" << post_ilp_peak;
+}
