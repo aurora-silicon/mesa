@@ -51,10 +51,12 @@ RO_TYPE(vk_bvh_geometry_data, 8);
 layout(local_size_x = 8 * JOBS) in;
 layout(constant_id = HK_AGX3_REFIT_TINY_ID) const bool tiny = false;
 
+#if !HK_AGX3_RECORDS_FIRST
 /* Each invocation owns its entries. Keeping the root fit and upper bounds in
  * shared memory lets vertex coordinates and QTB state die before root_word(). */
 shared uint root_fit_axis[8 * JOBS];
 shared vec3 bounds_hi[8 * JOBS];
+#endif
 
 layout(push_constant) uniform CONSTS
 {
@@ -71,6 +73,26 @@ vk_aabb
 read_refit_child_bounds(uint64_t address)
 {
    return refit_bounds(address).value;
+}
+
+/* Each child has a distinct position in [first, first + count). Charge
+ * the first child 1 - count and every other child 1. In any arrival order
+ * the sum modulo 2^32 returns to zero only for the complete set. This
+ * folds the reset into the last arrival without a second device release.
+ * Failed children arrive too, so the next update always starts at zero.
+ */
+bool
+last_child(uint64_t records, uint64_t arrivals, uint parent, uint position)
+{
+   RO_REF(hk_agx3_retained_job) job = RO_INDEX(hk_agx3_retained_job, records, parent);
+   uint count = DEREF(job).kind_count & 15u;
+   uint delta = position == DEREF(job).first ? 1u - count : 1u;
+   uint prev = atomicAdd(DEREF(INDEX(uint32_t, arrivals, parent)), delta,
+                         gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                         gl_SemanticsAcquireRelease |
+                            gl_SemanticsMakeAvailable |
+                            gl_SemanticsMakeVisible);
+   return prev + delta == 0u;
 }
 
 void
@@ -588,8 +610,6 @@ main()
       vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
       vec3 node_lo = min(block_lo, subgroupShuffleXor(block_lo, 4u));
       vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
-      if (mine)
-         bounds_hi[tid] = my_hi;
 
       uint root_axis_fit = 0u;
       if (live && loaded_bad == 0u && lane < 3u) {
@@ -604,8 +624,14 @@ main()
       uvec3 qexp = uvec3(0u);
       if (mine && loaded_bad == 0u && !fit_qtb(block_lo, block_hi, qbase, qexp))
          my_bad |= HK_AGX3_LEAF_RANGE;
-#endif
+      if (mine)
+         bounds_hi[tid] = my_hi;
       root_fit_axis[tid] = root_axis_fit | (my_type << 8);
+#else
+      /* Without QTB encoding there is no intervening pressure peak.
+       * Keep both the fit and the upper bound local to the lane. */
+      root_axis_fit |= my_type << 8;
+#endif
 
       uint quad_node_bad = subgroupClusteredOr(my_bad, 4u);
       uint node_bad = quad_node_bad | subgroupShuffleXor(quad_node_bad, 4u);
@@ -662,7 +688,11 @@ main()
       }
 
       /* Finish the leaf root after the geometry and QTB state die. */
+#if !HK_AGX3_RECORDS_FIRST
       root_axis_fit = root_fit_axis[tid];
+      if (mine)
+         my_hi = bounds_hi[tid];
+#endif
       uvec3 root_fit = uvec3(subgroupShuffle(root_axis_fit, group_lane),
                              subgroupShuffle(root_axis_fit, group_lane + 1u),
                              subgroupShuffle(root_axis_fit, group_lane + 2u));
@@ -670,11 +700,10 @@ main()
       bool root_ok = true;
       uint64_t my_root = 0ul;
       if (live && node_bad == 0u) {
-         vec3 leaf_hi = lane < count ? bounds_hi[tid] : vec3(0.0);
          my_root = direct_root_word(lane, count, HK_AGX3_NODE_LEAF,
                                     (root_fit.x >> 8) & 255u,
                                     record.child_slot, slot_bias, root_fit,
-                                    my_lo, leaf_hi, root_ok);
+                                    my_lo, my_hi, root_ok);
       }
       uint qroot_bad = subgroupClusteredOr(root_ok ? 0u : 1u, 4u);
       bool leaf_root_bad = (qroot_bad | subgroupShuffleXor(qroot_bad, 4u)) != 0u;
@@ -702,14 +731,7 @@ main()
          if (parent == 0xffffffffu) {
             write_tail = true;
          } else if (parent < jobs) {
-            uint prev = atomicAdd(DEREF(INDEX(uint32_t, arrivals, parent)), 1u,
-                                  gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
-                                  gl_SemanticsAcquireRelease |
-                                     gl_SemanticsMakeAvailable |
-                                     gl_SemanticsMakeVisible);
-            uint pcount =
-               DEREF(RO_INDEX(hk_agx3_retained_job, records, parent)).kind_count & 15u;
-            if (prev + 1u == pcount)
+            if (last_child(records, arrivals, parent, record.position))
                climb = parent;
          }
       }
@@ -806,20 +828,10 @@ main()
                }
             }
             if (lane == 0u) {
-               atomicStore(DEREF(INDEX(uint32_t, arrivals, climb)), 0u,
-                           gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
-                           gl_SemanticsRelease | gl_SemanticsMakeAvailable);
                if (ijob.parent == 0xffffffffu) {
                   write_tail = true;
                } else if (ijob.parent < jobs) {
-                  uint prev = atomicAdd(DEREF(INDEX(uint32_t, arrivals, ijob.parent)), 1u,
-                                        gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
-                                        gl_SemanticsAcquireRelease |
-                                           gl_SemanticsMakeAvailable |
-                                           gl_SemanticsMakeVisible);
-                  uint pcount =
-                     DEREF(RO_INDEX(hk_agx3_retained_job, records, ijob.parent)).kind_count & 15u;
-                  if (prev + 1u == pcount)
+                  if (last_child(records, arrivals, ijob.parent, ijob.position))
                      next_climb = ijob.parent;
                }
             }

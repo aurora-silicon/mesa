@@ -62,6 +62,10 @@ void main()
       return;
 
    args = DEREF(task).leaf;
+#ifdef VK_LEAF_FIXED_GEOMETRY_TYPE
+   /* hk_gen1_build_leaves_batched selects these only for direct builds. */
+   args.indirect = REF(vk_build_range_info)(0ul);
+#endif
    batch_global_id = uvec3(idx, 0, 0);
    build_leaf_body();
 }

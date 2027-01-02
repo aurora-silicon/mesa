@@ -4316,6 +4316,12 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
           states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
+      /* The fixed-geometry shaders consume host ranges. Route the whole
+       * stage through the general shader if any range comes from the GPU. */
+      if (states[i].indirect_addr) {
+         all_triangles = all_instances = false;
+         break;
+      }
       const VkAccelerationStructureBuildGeometryInfoKHR *info =
          states[i].build_info;
       for (unsigned j = 0; j < info->geometryCount; ++j) {
