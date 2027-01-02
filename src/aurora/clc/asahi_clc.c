@@ -29,8 +29,8 @@
 #include "util/u_atomic.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_dynarray.h"
-#include <sys/mman.h>
-#include <sys/wait.h>
+
+
 
 #define MAX_WORKERS 64
 
@@ -906,55 +906,10 @@ compile_variants(FILE *fp_c, nir_shader *nir,
                  const struct variant_job *jobs, unsigned nr_jobs,
                  struct shared_state *shared)
 {
-   unsigned nr_workers = CLAMP(util_get_cpu_caps()->nr_cpus, 1, MAX_WORKERS);
-   nr_workers = MIN2(nr_workers, MAX2(nr_jobs, 1));
-
-   FILE *out[MAX_WORKERS] = {NULL};
-   pid_t pids[MAX_WORKERS];
-   unsigned nr_started = 0;
-   bool ok = true;
-
-   /* Or each worker would write the parent's buffered output again. */
-   fflush(NULL);
-
-   for (unsigned w = 0; w < nr_workers; ++w) {
-      out[w] = tmpfile();
-      pids[w] = out[w] ? fork() : -1;
-      if (pids[w] < 0) {
-         perror("asahi_clc: failed to start a worker");
-         p_atomic_set(&shared->failed, 1);
-         if (out[w])
-            fclose(out[w]);
-         ok = false;
-         break;
-      }
-      if (pids[w] == 0) {
-         bool worker_ok =
-            run_worker(out[w], w, nir, opt, jobs, nr_jobs, shared);
-         if (!worker_ok)
-            p_atomic_set(&shared->failed, 1);
-         fflush(stderr);
-         _exit(worker_ok ? 0 : 1);
-      }
-      nr_started++;
-   }
-
-   for (unsigned w = 0; w < nr_started; ++w) {
-      int status;
-      pid_t pid;
-      do {
-         pid = waitpid(pids[w], &status, 0);
-      } while (pid < 0 && errno == EINTR);
-
-      if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
-         if (pid >= 0 && WIFSIGNALED(status))
-            fprintf(stderr, "asahi_clc: a worker died with signal %d\n",
-                    WTERMSIG(status));
-         p_atomic_set(&shared->failed, 1);
-         ok = false;
-      }
-   }
-
+   FILE *out[1] = {tmpfile()};
+   unsigned nr_started = 1;
+   if (!out[0]) return false;
+   bool ok = run_worker(out[0], 0, nir, opt, jobs, nr_jobs, shared);
    for (unsigned i = 0; ok && i < nr_jobs; ++i) {
       const struct variant_result *res = &shared->results[i];
       ok = copy_range(fp_c, out[res->worker], res->offset, res->size);
@@ -992,7 +947,7 @@ main(int argc, char **argv)
 
    void *mem_ctx = ralloc_context(NULL);
 
-   int fd = open(infile, O_RDONLY);
+   int fd = open(infile, O_RDONLY | O_BINARY);
    if (fd < 0) {
       fprintf(stderr, "Failed to open %s\n", infile);
       ralloc_free(mem_ctx);
@@ -1000,17 +955,12 @@ main(int argc, char **argv)
    }
 
    off_t spirv_len = lseek(fd, 0, SEEK_END);
-   const void *spirv_map = mmap(NULL, spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
+   if (spirv_len<=0 || lseek(fd,0,SEEK_SET)<0) return 1;
+   void *spirv_map=malloc(spirv_len);
+   if(!spirv_map || read(fd,spirv_map,spirv_len)!=spirv_len) return 1;
    close(fd);
-   if (spirv_map == MAP_FAILED) {
-      fprintf(stderr, "Failed to mmap the file: errno=%d, %s\n", errno,
-              strerror(errno));
-      ralloc_free(mem_ctx);
-      return 1;
-   }
-
    FILE *fp_h = fopen(outh_file, "w");
-   FILE *fp_c = fopen(outc_file, "w");
+   FILE *fp_c = fopen(outc_file, "wb");
    glsl_type_singleton_init_or_ref();
 
    nir_precomp_print_header(fp_c, fp_h, "The Asahi Linux Contributors",
@@ -1051,9 +1001,8 @@ main(int argc, char **argv)
    size_t shared_size = sizeof(struct shared_state) +
                         nr_jobs * sizeof(struct variant_result);
    struct shared_state *shared =
-      mmap(NULL, shared_size, PROT_READ | PROT_WRITE,
-           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-   if (shared == MAP_FAILED) {
+      calloc(1,shared_size);
+   if (!shared) {
       perror("asahi_clc: mmap");
       return 1;
    }
@@ -1076,7 +1025,7 @@ main(int argc, char **argv)
                                                 targets[t]));
       }
    }
-   munmap(shared, shared_size);
+   free(shared);
 
    nir_precomp_print_program_enum(fp_h, nir, "libagx");
    nir_precomp_print_dispatch_macros(fp_h, &opt, nir);

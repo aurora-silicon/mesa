@@ -1452,8 +1452,10 @@ aurora_zero_init_render_target_locked(struct aurora_device *dev,
                                       struct aurora_resource *res)
 {
    if (!dev || !dev->pctx || !res || !res->prsrc ||
-       res->dim == D3D10DDIRESOURCE_BUFFER || res->is_shared ||
-       res->is_primary || res->yuv_uv_prsrc ||
+       res->dim == D3D10DDIRESOURCE_BUFFER ||
+       ((res->is_shared || res->is_primary) &&
+        res->dxgi_format != DXGI_FORMAT_A8_UNORM) ||
+       res->yuv_uv_prsrc ||
        aurora_is_planar_yuv_format(res->dxgi_format) ||
        util_format_is_depth_or_stencil(res->prsrc->format) ||
        util_format_is_compressed(res->prsrc->format))

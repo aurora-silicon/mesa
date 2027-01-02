@@ -86,14 +86,21 @@ if dep_clc.found()
   endif
 endif
 
-has_spirv_link_workaround = cpp.has_member(
-  'spvtools::LinkerOptions',
-  'SetAllowPtrTypeMismatch(true)',
-  prefix : [
-    '#include <spirv-tools/linker.hpp>',
-  ],
-  dependencies : dep_spirv_tools,
-)
+# Local Windows cross build: the x64 SPIRV-Tools headers in clang64/include
+# cannot be included by the arm64ec cross compiler (C runtime headers conflict),
+# so assume the configured SPIRV-Tools 2026.5.1 provides the PR 5534 member.
+if host_machine.cpu() == 'arm64ec'
+  has_spirv_link_workaround = true
+else
+  has_spirv_link_workaround = cpp.has_member(
+    'spvtools::LinkerOptions',
+    'SetAllowPtrTypeMismatch(true)',
+    prefix : [
+      '#include <spirv-tools/linker.hpp>',
+    ],
+    dependencies : dep_spirv_tools,
+  )
+endif
 if dep_llvm.version().version_compare('>= 17.0') and not has_spirv_link_workaround
   error('SPIRV-Tools doesn\'t contain https://github.com/KhronosGroup/SPIRV-Tools/pull/5534\n')
 endif

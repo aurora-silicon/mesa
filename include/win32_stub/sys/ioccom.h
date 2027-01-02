@@ -36,6 +36,11 @@
 #define IOC_INOUT (IOC_IN | IOC_OUT)
 #define IOC_DIRMASK (IOC_VOID | IOC_OUT | IOC_IN)
 
+/* Linux <ioctl.h> direction constants, for code that builds _IOC() words from
+ * raw directions.  Keep them aligned with this stub's _IOR/_IOW encoding. */
+#define _IOC_WRITE IOC_IN
+#define _IOC_READ  IOC_OUT
+
 #define _IOC(inout, group, num, len)                                           \
    ((unsigned long)((inout) | (((len) & IOCPARM_MASK) << 16) |                 \
                     ((group) << 8) | (num)))
