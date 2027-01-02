@@ -45,6 +45,7 @@
 #include "util/mesa-blake3.h"
 #include "util/os_file.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
 #include "util/u_call_once.h"
@@ -64,6 +65,7 @@
 #include "vk_enum_to_str.h"
 #include "vk_pipeline_cache.h"
 #include "vk_shader.h"
+#include "vk_util.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -1299,6 +1301,223 @@ hk_check_status(struct vk_device *device)
    return vk_check_printf_status(&dev->vk, &dev->dev.printf);
 }
 
+static const char *
+hk_strerror_r(int errnum, char *buf, size_t size)
+{
+#if defined(_GNU_SOURCE) && defined(__GLIBC__)
+   return strerror_r(errnum, buf, size);
+#else
+   return strerror_r(errnum, buf, size) == 0 ? buf : "unknown";
+#endif
+}
+
+static bool
+hk_query_vm_fault_state(struct hk_device *dev, uint32_t *status_code_out,
+                        int32_t *vm_error_out, char *desc, size_t desc_size)
+{
+   uint32_t status_code = 0;
+   int32_t vm_error = 0;
+   uint32_t virtio_errors = 0;
+
+   if (dev->dev.aurora_v2 && dev->dev.aurora_v2->vm_status &&
+       dev->dev.aurora_v2->vm_status_vm_id == dev->dev.vm_id) {
+      status_code = __atomic_load_n(&dev->dev.aurora_v2->vm_status->status,
+                                    __ATOMIC_ACQUIRE);
+      vm_error = __atomic_load_n(&dev->dev.aurora_v2->vm_status->error,
+                                 __ATOMIC_ACQUIRE);
+      if (!vm_error && status_code != DRM_AURORA_VM_STATUS_OK)
+         vm_error = status_code == DRM_AURORA_VM_STATUS_LOST ? -ENODEV : -EIO;
+   } else if (dev->vm_status_mirror.word) {
+      vm_error = __atomic_load_n(dev->vm_status_mirror.word, __ATOMIC_ACQUIRE);
+   } else if (dev->dev.async_errors) {
+      uint32_t errors = p_atomic_read(dev->dev.async_errors);
+      if (errors != dev->async_errors_base)
+         virtio_errors = errors - dev->async_errors_base;
+   } else if (!dev->dev.is_virtio &&
+              (dev->dev.params.features & DRM_ASAHI_FEATURE_VM_STATUS) &&
+              dev->dev.ops.simple_ioctl) {
+      struct drm_asahi_vm_status status = {.vm_id = dev->dev.vm_id};
+      struct drm_asahi_get_params query = {
+         .param_group = DRM_ASAHI_PARAM_GROUP_VM_STATUS,
+         .pointer = (uintptr_t)&status,
+         .size = sizeof(status),
+      };
+      if (dev->dev.ops.simple_ioctl(&dev->dev, DRM_IOCTL_ASAHI_GET_PARAMS,
+                                    &query) == 0)
+         vm_error = status.error;
+   }
+
+   if (status_code_out)
+      *status_code_out = status_code;
+   if (vm_error_out)
+      *vm_error_out = vm_error;
+
+   const bool has_vm_fault =
+      status_code != 0 || vm_error != 0 || virtio_errors != 0;
+
+   if (desc && desc_size > 0) {
+      if (status_code != 0 || vm_error != 0) {
+         const char *kind = status_code == DRM_AURORA_VM_STATUS_FAULT  ? "fault"
+                            : status_code == DRM_AURORA_VM_STATUS_LOST ? "lost"
+                                                                       : "error";
+         char err_buf[128];
+         const char *err_str =
+            vm_error < 0 ? hk_strerror_r(-vm_error, err_buf, sizeof(err_buf))
+                         : "unknown";
+         snprintf(desc, desc_size, "GPU VM %u %s: %s", dev->dev.vm_id, kind,
+                  err_str);
+      } else if (virtio_errors != 0) {
+         snprintf(desc, desc_size, "Host rejected %u virtio commands",
+                  virtio_errors);
+      } else if (vk_device_is_lost_no_report(&dev->vk)) {
+         snprintf(desc, desc_size, "Device lost");
+      } else {
+         snprintf(desc, desc_size, "No device fault observed");
+      }
+   }
+
+   return has_vm_fault;
+}
+
+static bool
+hk_has_unreported_device_fault(struct hk_device *dev)
+{
+   if (!vk_device_is_lost_no_report(&dev->vk))
+      hk_check_status(&dev->vk);
+
+   if (!vk_device_is_lost_no_report(&dev->vk))
+      return false;
+
+   simple_mtx_lock(&dev->fault.lock);
+   const bool unreported = !dev->fault.device_lost_reported;
+   simple_mtx_unlock(&dev->fault.lock);
+   return unreported;
+}
+
+/* VK_EXT_device_fault: neither drm_aurora nor drm_asahi exposes GPU page-fault
+ * virtual addresses or binary crash dumps, so addressInfoCount and
+ * vendorBinarySize stay zero while kernel VM status/errno errors are surfaced
+ * through description and vendorInfo. */
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetDeviceFaultInfoEXT(VkDevice _device,
+                         VkDeviceFaultCountsEXT *pFaultCounts,
+                         VkDeviceFaultInfoEXT *pFaultInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_OUTARRAY_MAKE_TYPED(VkDeviceFaultVendorInfoEXT, vendor_out,
+                          pFaultInfo ? pFaultInfo->pVendorInfos : NULL,
+                          &pFaultCounts->vendorInfoCount);
+
+   if (!vk_device_is_lost_no_report(&dev->vk))
+      hk_check_status(&dev->vk);
+
+   pFaultCounts->addressInfoCount = 0;
+   pFaultCounts->vendorBinarySize = 0;
+
+   uint32_t status_code = 0;
+   int32_t vm_error = 0;
+   char desc[VK_MAX_DESCRIPTION_SIZE];
+   const bool has_vm_fault =
+      hk_query_vm_fault_state(dev, &status_code, &vm_error, desc, sizeof(desc));
+
+   if (pFaultInfo)
+      snprintf(pFaultInfo->description, sizeof(pFaultInfo->description), "%s",
+               desc);
+
+   if (has_vm_fault) {
+      vk_outarray_append_typed(VkDeviceFaultVendorInfoEXT, &vendor_out, elem) {
+         memset(elem, 0, sizeof(*elem));
+         snprintf(elem->description, sizeof(elem->description), "%s", desc);
+         elem->vendorFaultCode =
+            vm_error < 0 ? (uint64_t)(-(int64_t)vm_error) : 0;
+         elem->vendorFaultData = status_code;
+      }
+   }
+
+   return vk_outarray_status(&vendor_out);
+}
+
+/* VK_KHR_device_fault */
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetDeviceFaultDebugInfoKHR(VkDevice _device,
+                              VkDeviceFaultDebugInfoKHR *pDebugInfo)
+{
+   pDebugInfo->vendorBinarySize = 0;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetDeviceFaultReportsKHR(VkDevice _device, uint64_t timeout,
+                            uint32_t *pFaultCounts,
+                            VkDeviceFaultInfoKHR *pFaultInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+
+   const uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+   bool has_fault = hk_has_unreported_device_fault(dev);
+   while (!has_fault && timeout > 0) {
+      const uint64_t now = (uint64_t)os_time_get_nano();
+      if (now >= abs_timeout)
+         break;
+      const uint64_t rem_ns = abs_timeout - now;
+      if (rem_ns >= 1000)
+         os_time_sleep((int64_t)MIN2(rem_ns / 1000, 1000u));
+      has_fault = hk_has_unreported_device_fault(dev);
+   }
+
+   if (!has_fault) {
+      *pFaultCounts = 0;
+      return VK_TIMEOUT;
+   }
+
+   simple_mtx_lock(&dev->fault.lock);
+   if (dev->fault.device_lost_reported) {
+      simple_mtx_unlock(&dev->fault.lock);
+      *pFaultCounts = 0;
+      return VK_TIMEOUT;
+   }
+
+   if (pFaultInfo == NULL) {
+      *pFaultCounts = 1;
+      simple_mtx_unlock(&dev->fault.lock);
+      return VK_SUCCESS;
+   }
+
+   if (*pFaultCounts == 0) {
+      simple_mtx_unlock(&dev->fault.lock);
+      return VK_INCOMPLETE;
+   }
+
+   uint32_t status_code = 0;
+   int32_t vm_error = 0;
+   char desc[VK_MAX_DESCRIPTION_SIZE];
+   const bool has_vm_fault =
+      hk_query_vm_fault_state(dev, &status_code, &vm_error, desc, sizeof(desc));
+
+   void *pNext = pFaultInfo[0].pNext;
+   memset(&pFaultInfo[0], 0, sizeof(pFaultInfo[0]));
+   pFaultInfo[0].sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR;
+   pFaultInfo[0].pNext = pNext;
+   pFaultInfo[0].flags = VK_DEVICE_FAULT_FLAG_DEVICE_LOST_KHR;
+   snprintf(pFaultInfo[0].description, sizeof(pFaultInfo[0].description), "%s",
+            desc);
+   if (has_vm_fault) {
+      pFaultInfo[0].flags |= VK_DEVICE_FAULT_FLAG_VENDOR_KHR;
+      if (vm_error == -ETIMEDOUT)
+         pFaultInfo[0].flags |= VK_DEVICE_FAULT_FLAG_WATCHDOG_TIMEOUT_KHR;
+      snprintf(pFaultInfo[0].vendorInfo.description,
+               sizeof(pFaultInfo[0].vendorInfo.description), "%s", desc);
+      pFaultInfo[0].vendorInfo.vendorFaultCode =
+         vm_error < 0 ? (uint64_t)(-(int64_t)vm_error) : 0;
+      pFaultInfo[0].vendorInfo.vendorFaultData = status_code;
+   }
+
+   *pFaultCounts = 1;
+   dev->fault.device_lost_reported = true;
+   simple_mtx_unlock(&dev->fault.lock);
+   return VK_SUCCESS;
+}
+
 /* The common wait entrypoints already invoke check_status. Their polling
  * counterparts only inspect the syncobj, so cover those two paths here too.
  * Older kernels perform no additional ioctl; known-lost devices short circuit.
@@ -1957,6 +2176,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->ts_alias_pack_enabled =
       hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
+   simple_mtx_init(&dev->fault.lock, mtx_plain);
    simple_mtx_init(&dev->host_seq.lock, mtx_plain);
    simple_mtx_init(&dev->qcopy_dst_bind_lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
@@ -2390,6 +2610,7 @@ fail_dev:
    hk_gpu_waits_finish(dev);
    simple_mtx_destroy(&dev->qcopy_dst_bind_lock);
    simple_mtx_destroy(&dev->host_seq.lock);
+   simple_mtx_destroy(&dev->fault.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
 fail_fd:
@@ -2542,6 +2763,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_gpu_waits_finish(dev);
    simple_mtx_destroy(&dev->qcopy_dst_bind_lock);
    simple_mtx_destroy(&dev->host_seq.lock);
+   simple_mtx_destroy(&dev->fault.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
 
    /* All submit workers/queues are gone. No command bytes can be handed to

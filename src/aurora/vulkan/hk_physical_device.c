@@ -219,6 +219,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_address_commands = true,
+      .KHR_device_fault = true,
       .KHR_device_group = true,
       .KHR_draw_indirect_count = true,
       .KHR_driver_properties = true,
@@ -335,6 +336,7 @@ hk_get_device_extensions(const struct agx_device *dev,
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
+      .EXT_device_fault = true,
       .EXT_device_generated_commands = true,
       .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
@@ -707,6 +709,16 @@ hk_get_device_features(
 
       /* VK_KHR_device_address_commands */
       .deviceAddressCommands = true,
+
+      /* VK_KHR_device_fault */
+      .deviceFault = true,
+      .deviceFaultVendorBinary = false,
+      .deviceFaultReportMasked = false,
+      .deviceFaultDeviceLostOnMasked = false,
+
+      /* VK_EXT_device_fault */
+      .deviceFaultEXT = true,
+      .deviceFaultVendorBinaryEXT = false,
 
       /* VK_KHR_dynamic_rendering_local_read */
       .dynamicRenderingLocalRead = true,
@@ -1897,6 +1909,9 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->main_heap_size + dev->extra_heap_size,
       .descriptorBufferAddressSpaceSize =
          dev->main_heap_size + dev->extra_heap_size,
+
+      /* VK_KHR_device_fault */
+      .maxDeviceFaultCount = 1,
 
       /* VK_EXT_device_generated_commands */
       .maxIndirectPipelineCount = 4096,
