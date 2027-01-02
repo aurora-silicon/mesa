@@ -10,6 +10,7 @@
 #include <math.h>
 
 #include "hk_device.h"
+#include "hk_descriptor_heap.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_image.h"
@@ -982,4 +983,558 @@ hk_GetSamplerOpaqueCaptureDescriptorDataEXT(
    }
    memcpy(pData, &capture, sizeof(capture));
    return VK_SUCCESS;
+}
+
+static inline uint16_t
+hk_heap_sampler_encode_index(struct hk_device *dev, uint16_t heap_index)
+{
+   return heap_index + (agx_chip_agx3_path(dev->dev.chip) ? 0u : 28u);
+}
+
+static VkResult
+hk_heap_sampler_add_slot(struct hk_device *dev,
+                         const struct hk_native_sampler_descriptor *desc,
+                         struct hk_embedded_sampler_refs *refs_out,
+                         uint16_t *index_out)
+{
+   if (refs_out) {
+      assert(refs_out->rc_count < ARRAY_SIZE(refs_out->rc));
+      struct hk_rc_sampler *rc = NULL;
+      VkResult result = hk_sampler_heap_add(dev, desc, &rc);
+      if (result != VK_SUCCESS)
+         return result;
+      refs_out->rc[refs_out->rc_count++] = rc;
+      *index_out = rc->index;
+      return VK_SUCCESS;
+   }
+   return hk_sampler_heap_add_permanent(dev, desc, index_out);
+}
+
+void
+hk_embedded_sampler_refs_finish(struct hk_device *dev,
+                                struct hk_embedded_sampler_refs *refs)
+{
+   if (!dev || !refs)
+      return;
+   for (unsigned i = 0; i < refs->rc_count; ++i) {
+      if (refs->rc[i])
+         hk_sampler_heap_remove(dev, refs->rc[i]);
+   }
+   if (refs->owned_border_index && dev->custom_border_colors)
+      hk_descriptor_table_remove(dev, dev->custom_border_colors,
+                                 refs->owned_border_index);
+   memset(refs, 0, sizeof(*refs));
+}
+
+static uint16_t
+hk_heap_sampler_swizzle_flags(const VkComponentMapping *swizzle)
+{
+   const VkComponentSwizzle s[4] = {
+      swizzle->r, swizzle->g, swizzle->b, swizzle->a,
+   };
+   uint16_t flags = HK_HEAP_SAMPLER_FLAG_HAS_SWIZZLE;
+   for (unsigned c = 0; c < 4; ++c) {
+      const unsigned code =
+         s[c] == VK_COMPONENT_SWIZZLE_IDENTITY ? c
+         : s[c] == VK_COMPONENT_SWIZZLE_ZERO   ? 4
+         : s[c] == VK_COMPONENT_SWIZZLE_ONE    ? 5
+                                               : s[c] - VK_COMPONENT_SWIZZLE_R;
+      flags |= (uint16_t)(code << (3 * c));
+   }
+   return flags;
+}
+
+VkResult
+hk_sampler_write_heap_descriptor_from_state(
+   struct hk_device *dev, const struct vk_sampler_state *state,
+   bool has_border_swizzle, bool has_inline_custom_border,
+   unsigned max_planes, struct hk_heap_sampler_descriptor *out_descs,
+   struct hk_embedded_sampler_refs *refs_out)
+{
+   assert(max_planes >= 1 && max_planes <= 2);
+   if (refs_out)
+      memset(refs_out, 0, sizeof(*refs_out));
+   memset(out_descs, 0, max_planes * sizeof(*out_descs));
+
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   const float api_mip_lod_bias = state->mip_lod_bias;
+   const bool d3d_nearest_mip =
+      hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
+      state->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !state->unnormalized_coordinates;
+
+   VkSamplerCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .flags = state->flags,
+      .magFilter = state->mag_filter,
+      .minFilter = state->min_filter,
+      .mipmapMode = state->mipmap_mode,
+      .addressModeU = state->address_mode_u,
+      .addressModeV = state->address_mode_v,
+      .addressModeW = state->address_mode_w,
+      .mipLodBias =
+         api_mip_lod_bias + (d3d_nearest_mip ? HK_D3D_NEAREST_MIP_BIAS : 0.0f),
+      .anisotropyEnable = state->anisotropy_enable,
+      .maxAnisotropy = state->max_anisotropy,
+      .compareEnable = state->compare_enable,
+      .compareOp = state->compare_op,
+      .minLod = state->min_lod,
+      .maxLod = state->max_lod,
+      .borderColor = state->border_color,
+      .unnormalizedCoordinates = state->unnormalized_coordinates,
+   };
+
+   const bool uses_registered_border =
+      vk_border_color_is_custom(state->border_color) &&
+      state->border_color_index != MESA_VK_MAX_CUSTOM_BORDER_COLOR;
+
+   /* Only fold inline custom borders (embedded samplers with
+    * VkSamplerCustomBorderColorCreateInfoEXT and no registered index).
+    * Registered custom border indices point into dev->custom_border_colors
+    * and cannot be folded because the border value is stored in the table. */
+   if (has_inline_custom_border && !uses_registered_border &&
+       vk_border_color_is_custom(state->border_color)) {
+      VkSamplerCustomBorderColorCreateInfoEXT cbc = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+         .customBorderColor = state->border_color_value,
+         .format = state->format,
+      };
+      VkSamplerBorderColorComponentMappingCreateInfoEXT swiz = {
+         .sType =
+            VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT,
+         .components = state->border_color_component_mapping,
+         .srgb = state->image_view_is_srgb,
+      };
+      info.pNext = &cbc;
+      if (has_border_swizzle)
+         cbc.pNext = &swiz;
+      info.borderColor =
+         hk_fold_custom_border_color(dev->dev.chip, pdev->scaled_sampling, &info);
+      info.pNext = NULL;
+   }
+
+   const VkSamplerReductionMode reduction_mode = state->reduction_mode;
+   const bool d3d_nearest_mip_noop_at_zero =
+      d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
+      info.magFilter == info.minFilter &&
+      translate_max_anisotropy(info.anisotropyEnable, info.maxAnisotropy) ==
+         1 &&
+      !info.unnormalizedCoordinates && !state->has_ycbcr_conversion;
+
+   const bool is_native_agx3 = agx_chip_native_agx3(dev->dev.chip);
+   bool workaround_rgba4 =
+      dev->vk.enabled_features.customBorderColors || is_native_agx3;
+   bool int_border_custom = pdev->scaled_sampling;
+   if (info.compareEnable)
+      workaround_rgba4 = false;
+   if (state->format != VK_FORMAT_UNDEFINED && !state->has_ycbcr_conversion) {
+      const enum pipe_format cbc_pf = hk_format_to_pipe_format(state->format);
+      if (!hk_format_needs_opaque_black_emulation(cbc_pf))
+         workaround_rgba4 = false;
+      if (hk_scaled_texture_format(cbc_pf) == PIPE_FORMAT_NONE)
+         int_border_custom = false;
+   }
+
+   const bool is_minmax_reduction =
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN ||
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_MAX;
+   const bool is_point_sampler =
+      info.magFilter == VK_FILTER_NEAREST &&
+      info.minFilter == VK_FILTER_NEAREST &&
+      info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !info.anisotropyEnable && !info.compareEnable;
+   const bool needs_minmax_emu =
+      is_minmax_reduction && !is_point_sampler &&
+      !hk_chip_has_native_sampler_minmax(pdev->dev.chip);
+   const uint16_t minmax_flags =
+      needs_minmax_emu
+         ? (reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN
+               ? HK_SAMPLER_REDUCTION_MODE_MIN
+               : HK_SAMPLER_REDUCTION_MODE_MAX)
+         : 0u;
+   if (needs_minmax_emu) {
+      if (!p_atomic_read(&pdev->minmax_emulation))
+         p_atomic_set(&pdev->minmax_emulation, 1);
+      if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
+                               __ATOMIC_ACQ_REL)) {
+         __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
+   }
+
+   bool deferred_rgba4_border = false;
+   const bool defer_gen10 =
+      agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
+      workaround_rgba4 && !info.compareEnable && !HK_PERF(dev, NOBORDER);
+   if ((is_native_agx3 || defer_gen10) && workaround_rgba4 &&
+       uses_border(&info) &&
+       info.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
+       !state->has_ycbcr_conversion && !needs_minmax_emu) {
+      p_atomic_xchg(&pdev->has_rgba4_border_sampler, 1);
+      if (!p_atomic_read(&pdev->has_rgba4_image)) {
+         deferred_rgba4_border = true;
+         workaround_rgba4 = false;
+      }
+   }
+
+   const bool custom_border =
+      uses_border(&info) &&
+      is_border_color_custom(info.borderColor, workaround_rgba4,
+                             int_border_custom);
+   const bool has_border = custom_border || deferred_rgba4_border;
+
+   if (custom_border && !HK_PERF(dev, NOBORDER) &&
+       !p_atomic_read(&pdev->border_emulation)) {
+      p_atomic_set(&pdev->border_emulation, 1);
+      hk_twin_prebuild_start(dev);
+   }
+   if (has_border) {
+      const uint8_t bflags = deferred_rgba4_border
+                                ? HK_BORDER_SAMPLER_DEFERRED_RGBA4
+                                : HK_BORDER_SAMPLER_CUSTOM;
+      const uint32_t prev = __atomic_fetch_or(&pdev->border_desc_buffer_used,
+                                              bflags, __ATOMIC_ACQ_REL);
+      if ((prev & bflags) != bflags) {
+         __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
+   }
+
+   if (!(info.mipLodBias == 0.0f)) {
+      uint32_t lod_bias_bit = 0;
+      if (agx_chip_sampler_generation(pdev->dev.chip) ==
+             AGX_SAMPLER_GENERATION_GEN4 ||
+          (agx_chip_agx3_path(pdev->dev.chip) &&
+           agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
+           !info.compareEnable)) {
+         lod_bias_bit = d3d_nearest_mip_noop_at_zero
+                           ? HK_LOD_BIAS_EMU_NONZERO_ONLY
+                           : HK_LOD_BIAS_EMU_ALL;
+      }
+      if (lod_bias_bit &&
+          (p_atomic_read(&pdev->lod_bias_emulation) & lod_bias_bit) == 0) {
+         const uint32_t prev = __atomic_fetch_or(&pdev->lod_bias_emulation,
+                                                 lod_bias_bit,
+                                                 __ATOMIC_RELEASE);
+         if ((prev & lod_bias_bit) == 0)
+            hk_lod_bias_emulation_remember(pdev);
+      }
+      if (lod_bias_bit)
+         hk_twin_prebuild_start(dev);
+   }
+
+   const bool is_agx2_desc =
+      hk_descriptor_generation_is_agx2(
+         agx_chip_descriptor_generation(pdev->dev.chip));
+   VkSamplerCreateInfo minmax_point_info = info;
+   if (needs_minmax_emu) {
+      minmax_point_info.magFilter = VK_FILTER_NEAREST;
+      minmax_point_info.minFilter = VK_FILTER_NEAREST;
+      minmax_point_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      minmax_point_info.anisotropyEnable = VK_FALSE;
+      minmax_point_info.maxAnisotropy = 1.0f;
+      minmax_point_info.minLod = 0.0f;
+      minmax_point_info.maxLod = VK_LOD_CLAMP_NONE;
+      minmax_point_info.mipLodBias = 0.0f;
+   }
+   const VkSamplerCreateInfo *hw_info =
+      (needs_minmax_emu && is_agx2_desc) ? &minmax_point_info : &info;
+
+   struct hk_native_sampler_descriptor samp = {0};
+   struct agx_sampler_packed orig_word = {0};
+   if (needs_minmax_emu && is_agx2_desc) {
+      if (!pack_sampler(pdev, &info, true, workaround_rgba4, int_border_custom,
+                        reduction_mode, &samp)) {
+         hk_embedded_sampler_refs_finish(dev, refs_out);
+         return hk_sampler_pack_error(dev, &info, reduction_mode,
+                                      "heap minmax original state");
+      }
+      memcpy(&orig_word, samp.opaque, sizeof(orig_word));
+   }
+
+   if (!pack_sampler(pdev, hw_info, true, workaround_rgba4, int_border_custom,
+                     reduction_mode, &samp)) {
+      hk_embedded_sampler_refs_finish(dev, refs_out);
+      return hk_sampler_pack_error(dev, hw_info, reduction_mode,
+                                   "heap base plane");
+   }
+   if (!(needs_minmax_emu && is_agx2_desc))
+      memcpy(&orig_word, samp.opaque, sizeof(orig_word));
+
+   uint16_t base_hw_idx = 0;
+   VkResult result = hk_heap_sampler_add_slot(dev, &samp, refs_out, &base_hw_idx);
+   if (result != VK_SUCCESS) {
+      hk_embedded_sampler_refs_finish(dev, refs_out);
+      return result;
+   }
+
+   const uint16_t lod_bias_fp16 =
+      agx_chip_sampler_generation(pdev->dev.chip) == AGX_SAMPLER_GENERATION_GEN4
+         ? _mesa_float_to_half(info.mipLodBias)
+         : _mesa_float_to_half(0.0f);
+
+   uint16_t flags = minmax_flags;
+   if (has_border && has_border_swizzle &&
+       !agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip)) {
+      flags |= hk_heap_sampler_swizzle_flags(
+         &state->border_color_component_mapping);
+   }
+
+   struct hk_heap_sampler_descriptor d0 = {
+      .sampler_index = hk_heap_sampler_encode_index(dev, base_hw_idx),
+      .clamp_0_sampler_index_or_negative = -1,
+      .unbiased_sampler_index = base_hw_idx,
+      .unbiased_clamp_0_sampler_index = 0,
+      .lod_bias = info.mipLodBias,
+      .lod_bias_fp16 = lod_bias_fp16,
+      .alt_clamp_1_sampler_index = 0,
+      .flags = flags,
+      .alt_unbiased_clamp_1_sampler_index = 0,
+      .border_color_index = 0,
+      .hw_word = orig_word,
+   };
+
+   uint16_t clamp0_hw_idx = 0;
+   uint16_t alt_clamp1_hw_idx = 0;
+   if (has_border) {
+      const bool border_rgba4 = workaround_rgba4 || deferred_rgba4_border;
+      if (!pack_sampler(pdev, hw_info, false, border_rgba4, int_border_custom,
+                        reduction_mode, &samp)) {
+         hk_embedded_sampler_refs_finish(dev, refs_out);
+         return hk_sampler_pack_error(dev, hw_info, reduction_mode,
+                                      "heap custom border clamp-to-0");
+      }
+      result = hk_heap_sampler_add_slot(dev, &samp, refs_out, &clamp0_hw_idx);
+      if (result != VK_SUCCESS) {
+         hk_embedded_sampler_refs_finish(dev, refs_out);
+         return result;
+      }
+
+      if (deferred_rgba4_border) {
+         if (!pack_sampler(pdev, &info, true, true, int_border_custom,
+                           reduction_mode, &samp)) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return hk_sampler_pack_error(dev, &info, reduction_mode,
+                                         "heap deferred rgba4 clamp-to-1");
+         }
+         result = hk_heap_sampler_add_slot(dev, &samp, refs_out,
+                                           &alt_clamp1_hw_idx);
+         if (result != VK_SUCCESS) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return result;
+         }
+         d0.alt_clamp_1_sampler_index =
+            hk_heap_sampler_encode_index(dev, alt_clamp1_hw_idx);
+         d0.alt_unbiased_clamp_1_sampler_index = alt_clamp1_hw_idx;
+      }
+
+      const bool border_is_int = vk_border_color_is_int(info.borderColor);
+      d0.clamp_0_sampler_index_or_negative =
+         (int16_t)(hk_heap_sampler_encode_index(dev, clamp0_hw_idx) |
+                   (border_is_int ? HK_BORDER_IS_INT_BIT : 0) |
+                   (deferred_rgba4_border ? HK_BORDER_CLAMP_1_ALT_BIT : 0));
+      d0.unbiased_clamp_0_sampler_index = clamp0_hw_idx;
+
+      if (uses_registered_border) {
+         d0.border_color_index =
+            state->border_color_index + HK_BORDER_COLOR_IDX_APP_BASE;
+      } else if (vk_border_color_is_custom(info.borderColor)) {
+         /* Inline custom border color on an embedded sampler: allocate an
+          * owned slot in dev->custom_border_colors (freed with the shader). */
+         VkClearColorValue bc = state->border_color_value;
+         if (has_border_swizzle &&
+             !agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip)) {
+            bc = vk_swizzle_color_value(
+               bc, state->border_color_component_mapping, border_is_int);
+            /* Already pre-swizzled into the table entry. */
+            d0.flags &= ~(HK_HEAP_SAMPLER_FLAG_HAS_SWIZZLE | 0x0fffu);
+         }
+         uint32_t table_idx = 0;
+         if (!dev->custom_border_colors) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+         }
+         result = hk_descriptor_table_add(dev, dev->custom_border_colors,
+                                          bc.uint32, sizeof(bc), &table_idx);
+         if (result != VK_SUCCESS) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return result;
+         }
+         if (refs_out)
+            refs_out->owned_border_index = table_idx;
+         d0.border_color_index = table_idx;
+      } else if (info.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) {
+         d0.border_color_index = HK_BORDER_COLOR_IDX_FLOAT_OPAQUE_BLACK;
+      } else if (info.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK) {
+         d0.border_color_index = HK_BORDER_COLOR_IDX_INT_OPAQUE_BLACK;
+      } else if (info.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE) {
+         d0.border_color_index = HK_BORDER_COLOR_IDX_INT_OPAQUE_WHITE;
+      }
+   }
+
+   if (needs_minmax_emu && !is_agx2_desc) {
+      if (!pack_sampler(pdev, &minmax_point_info, true, workaround_rgba4,
+                        int_border_custom, reduction_mode, &samp)) {
+         hk_embedded_sampler_refs_finish(dev, refs_out);
+         return hk_sampler_pack_error(dev, &minmax_point_info, reduction_mode,
+                                      "heap minmax point-tap plane 0");
+      }
+      uint16_t pt0 = 0;
+      result = hk_heap_sampler_add_slot(dev, &samp, refs_out, &pt0);
+      if (result != VK_SUCCESS) {
+         hk_embedded_sampler_refs_finish(dev, refs_out);
+         return result;
+      }
+      d0.unbiased_sampler_index = pt0;
+
+      if (has_border) {
+         if (!pack_sampler(pdev, &minmax_point_info, false, workaround_rgba4,
+                           int_border_custom, reduction_mode, &samp)) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return hk_sampler_pack_error(dev, &minmax_point_info,
+                                         reduction_mode,
+                                         "heap minmax point-tap plane 1");
+         }
+         uint16_t pt1 = 0;
+         result = hk_heap_sampler_add_slot(dev, &samp, refs_out, &pt1);
+         if (result != VK_SUCCESS) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return result;
+         }
+         d0.unbiased_clamp_0_sampler_index = pt1;
+      }
+   } else if (agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
+              info.mipLodBias != 0.0f) {
+      VkSamplerCreateInfo unbiased_info = info;
+      unbiased_info.mipLodBias = 0.0f;
+
+      if (!pack_sampler(pdev, &unbiased_info, true, workaround_rgba4,
+                        int_border_custom, reduction_mode, &samp)) {
+         hk_embedded_sampler_refs_finish(dev, refs_out);
+         return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
+                                      "heap unbiased plane 0");
+      }
+      uint16_t ub0 = 0;
+      result = hk_heap_sampler_add_slot(dev, &samp, refs_out, &ub0);
+      if (result != VK_SUCCESS) {
+         hk_embedded_sampler_refs_finish(dev, refs_out);
+         return result;
+      }
+      d0.unbiased_sampler_index = ub0;
+
+      if (has_border) {
+         const bool border_rgba4 = workaround_rgba4 || deferred_rgba4_border;
+         if (!pack_sampler(pdev, &unbiased_info, false, border_rgba4,
+                           int_border_custom, reduction_mode, &samp)) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
+                                         "heap unbiased clamp-to-0");
+         }
+         uint16_t ub1 = 0;
+         result = hk_heap_sampler_add_slot(dev, &samp, refs_out, &ub1);
+         if (result != VK_SUCCESS) {
+            hk_embedded_sampler_refs_finish(dev, refs_out);
+            return result;
+         }
+         d0.unbiased_clamp_0_sampler_index = ub1;
+
+         if (deferred_rgba4_border) {
+            if (!pack_sampler(pdev, &unbiased_info, true, true,
+                              int_border_custom, reduction_mode, &samp)) {
+               hk_embedded_sampler_refs_finish(dev, refs_out);
+               return hk_sampler_pack_error(
+                  dev, &unbiased_info, reduction_mode,
+                  "heap deferred rgba4 unbiased clamp-to-1");
+            }
+            uint16_t ub_alt = 0;
+            result = hk_heap_sampler_add_slot(dev, &samp, refs_out, &ub_alt);
+            if (result != VK_SUCCESS) {
+               hk_embedded_sampler_refs_finish(dev, refs_out);
+               return result;
+            }
+            d0.alt_unbiased_clamp_1_sampler_index = ub_alt;
+         }
+      }
+   }
+
+   out_descs[0] = d0;
+
+   /* Optional second plane for embedded YCbCr samplers with a distinct chroma
+    * reconstruction filter; otherwise mirror plane 0 into slot 1 so shaders
+    * can index (plane > 0 ? 1 : 0) unconditionally. */
+   if (max_planes > 1) {
+      out_descs[1] = d0;
+      if (state->has_ycbcr_conversion &&
+          !(agx_chip_has_packed_ycbcr(dev->dev.chip) &&
+            hk_packed_ycbcr_bits(state->ycbcr_conversion.format))) {
+         const VkFilter chroma_filter = state->ycbcr_conversion.chroma_filter;
+         if (info.magFilter != chroma_filter ||
+             info.minFilter != chroma_filter) {
+            VkSamplerCreateInfo plane2_info = info;
+            plane2_info.magFilter = chroma_filter;
+            plane2_info.minFilter = chroma_filter;
+
+            if (!pack_sampler(pdev, &plane2_info, false, workaround_rgba4,
+                              int_border_custom, reduction_mode, &samp)) {
+               hk_embedded_sampler_refs_finish(dev, refs_out);
+               return hk_sampler_pack_error(dev, &plane2_info, reduction_mode,
+                                            "heap chroma plane");
+            }
+            uint16_t chroma_idx = 0;
+            result =
+               hk_heap_sampler_add_slot(dev, &samp, refs_out, &chroma_idx);
+            if (result != VK_SUCCESS) {
+               hk_embedded_sampler_refs_finish(dev, refs_out);
+               return result;
+            }
+            out_descs[1].sampler_index =
+               hk_heap_sampler_encode_index(dev, chroma_idx);
+            out_descs[1].unbiased_sampler_index = chroma_idx;
+            memcpy(&out_descs[1].hw_word, samp.opaque,
+                   sizeof(out_descs[1].hw_word));
+
+            if (agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
+                plane2_info.mipLodBias != 0.0f) {
+               VkSamplerCreateInfo ub_plane2 = plane2_info;
+               ub_plane2.mipLodBias = 0.0f;
+               if (!pack_sampler(pdev, &ub_plane2, false, workaround_rgba4,
+                                 int_border_custom, reduction_mode, &samp)) {
+                  hk_embedded_sampler_refs_finish(dev, refs_out);
+                  return hk_sampler_pack_error(dev, &ub_plane2, reduction_mode,
+                                               "heap unbiased chroma plane");
+               }
+               uint16_t ub_chroma = 0;
+               result =
+                  hk_heap_sampler_add_slot(dev, &samp, refs_out, &ub_chroma);
+               if (result != VK_SUCCESS) {
+                  hk_embedded_sampler_refs_finish(dev, refs_out);
+                  return result;
+               }
+               out_descs[1].unbiased_sampler_index = ub_chroma;
+            }
+         }
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_sampler_write_heap_descriptor(struct hk_device *dev,
+                                 const VkSamplerCreateInfo *info,
+                                 struct hk_heap_sampler_descriptor *out)
+{
+   struct vk_sampler_state state;
+   vk_sampler_state_init(&state, info);
+
+   const bool has_border_swizzle =
+      vk_find_struct_const(
+         info->pNext,
+         SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT) != NULL;
+   const bool has_inline_custom_border =
+      vk_find_struct_const(
+         info->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) != NULL;
+
+   return hk_sampler_write_heap_descriptor_from_state(
+      dev, &state, has_border_swizzle, has_inline_custom_border, 1, out, NULL);
 }

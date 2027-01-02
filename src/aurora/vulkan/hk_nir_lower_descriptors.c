@@ -14,6 +14,7 @@
 #include "agx_nir_texture.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_sampler.h"
@@ -74,6 +75,7 @@ struct lower_descriptors_ctx {
     * ACCESS_BUFFER_DESCRIPTOR_AGX for speculative preamble hoisting guarded by
     * guard_speculative_load(). */
    bool soft_fault;
+   bool descriptor_heap;
    mesa_shader_stage stage;
 };
 
@@ -2126,6 +2128,191 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static nir_def *
+load_resource_heap_field(nir_builder *b, unsigned num_components,
+                         unsigned bit_size, nir_def *heap_offset,
+                         unsigned field_offset_B, unsigned align_mul,
+                         const struct lower_descriptors_ctx *ctx)
+{
+   nir_def *base = nir_load_descriptor_set_agx(b, HK_DESC_HEAP_RESOURCE_SET);
+   nir_def *off =
+      field_offset_B ? nir_iadd_imm(b, heap_offset, field_offset_B) : heap_offset;
+   return nir_load_global_constant_offset(
+      b, num_components, bit_size, base, off, .align_mul = align_mul,
+      .align_offset = field_offset_B % align_mul,
+      .access = (ctx->soft_fault ? ACCESS_CAN_SPECULATE : 0));
+}
+
+static nir_def *
+load_heap_sampler_field(nir_builder *b, unsigned num_components,
+                        unsigned bit_size, nir_def *sampler_heap_off,
+                        bool embedded_sampler, uint32_t sampler_index,
+                        uint32_t plane, unsigned field_offset_B,
+                        unsigned align_mul,
+                        const struct lower_descriptors_ctx *ctx)
+{
+   if (embedded_sampler) {
+      const unsigned set = hk_desc_heap_embedded_set_for_stage(ctx->stage);
+      nir_def *base = nir_load_descriptor_set_agx(b, set);
+      const uint32_t off =
+         sampler_index * HK_HEAP_EMBEDDED_SAMPLER_STRIDE +
+         (plane > 0 ? HK_HEAP_SAMPLER_DESCRIPTOR_SIZE : 0u) + field_offset_B;
+      return nir_load_global_constant_offset(
+         b, num_components, bit_size, base, nir_imm_int(b, off),
+         .align_mul = align_mul, .align_offset = off % align_mul,
+         .access = ACCESS_CAN_SPECULATE);
+   }
+
+   nir_def *base = nir_load_descriptor_set_agx(b, HK_DESC_HEAP_SAMPLER_SET);
+   nir_def *off = field_offset_B
+                     ? nir_iadd_imm(b, sampler_heap_off, field_offset_B)
+                     : sampler_heap_off;
+   return nir_load_global_constant_offset(
+      b, num_components, bit_size, base, off, .align_mul = align_mul,
+      .align_offset = field_offset_B % align_mul,
+      .access = (ctx->soft_fault ? ACCESS_CAN_SPECULATE : 0));
+}
+
+static nir_def *
+load_heap_custom_border(nir_builder *b, nir_def *border_color_index,
+                        const struct lower_descriptors_ctx *ctx)
+{
+   nir_def *table = nir_load_descriptor_set_agx(b, HK_DESC_HEAP_BORDER_SET);
+   nir_def *byte_off = nir_ishl_imm(b, border_color_index, 4);
+   return nir_load_global_constant_offset(
+      b, 4, 32, table, byte_off, .align_mul = 16, .align_offset = 0,
+      .access = (ctx->soft_fault ? ACCESS_CAN_SPECULATE : 0));
+}
+
+static nir_def *
+load_heap_image_handle(nir_builder *b, nir_def *heap_offset, unsigned offset_B)
+{
+   nir_def *off =
+      offset_B ? nir_iadd_imm(b, heap_offset, offset_B) : heap_offset;
+   return nir_bindless_image_agx(b, off, .desc_set = HK_DESC_HEAP_RESOURCE_SET);
+}
+
+static bool
+lower_image_heap_intrin(nir_builder *b, nir_intrinsic_instr *intr,
+                        const struct lower_descriptors_ctx *ctx)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+
+   const struct hk_storage_image_descriptor_layout native =
+      hk_storage_image_descriptor_layout(ctx->descriptor_generation);
+   assert(native.stride);
+
+   const bool atomic_load64 =
+      intr->intrinsic == nir_intrinsic_image_heap_load &&
+      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+      intr->def.bit_size == 64;
+   unsigned offs;
+   if (atomic_load64 ||
+       (intr->intrinsic != nir_intrinsic_image_heap_load &&
+        intr->intrinsic != nir_intrinsic_image_heap_sparse_load &&
+        intr->intrinsic != nir_intrinsic_image_heap_size &&
+        intr->intrinsic != nir_intrinsic_image_heap_samples)) {
+      offs = native.pbe;
+   } else {
+      offs = native.texture;
+
+      if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 &&
+          (intr->intrinsic == nir_intrinsic_image_heap_load ||
+           intr->intrinsic == nir_intrinsic_image_heap_sparse_load))
+         load_2d_image_as_array(b, intr);
+   }
+
+   nir_rewrite_image_intrinsic(
+      intr, load_heap_image_handle(b, intr->src[0].ssa, offs),
+      nir_image_intrinsic_type_bindless);
+   return true;
+}
+
+static bool
+lower_load_resource_heap_data(nir_builder *b, nir_intrinsic_instr *intrin,
+                              const struct lower_descriptors_ctx *ctx)
+{
+   b->cursor = nir_instr_remove(&intrin->instr);
+   nir_def *base = nir_load_descriptor_set_agx(b, HK_DESC_HEAP_RESOURCE_SET);
+   nir_def *val = nir_load_global_constant_offset(
+      b, intrin->def.num_components, intrin->def.bit_size, base,
+      intrin->src[0].ssa, .align_mul = nir_intrinsic_align_mul(intrin),
+      .align_offset = nir_intrinsic_align_offset(intrin),
+      .access = (ctx->soft_fault ? ACCESS_CAN_SPECULATE : 0));
+   nir_def_rewrite_uses(&intrin->def, val);
+   return true;
+}
+
+static bool
+lower_load_heap_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
+                           const struct lower_descriptors_ctx *ctx)
+{
+   b->cursor = nir_instr_remove(&intrin->instr);
+
+   const nir_resource_type resource_type = nir_intrinsic_resource_type(intrin);
+   nir_def *heap_off = intrin->src[0].ssa;
+   nir_def *base = nir_load_descriptor_set_agx(b, HK_DESC_HEAP_RESOURCE_SET);
+   const enum gl_access_qualifier acc =
+      (ctx->soft_fault ? ACCESS_CAN_SPECULATE : 0) | ACCESS_BUFFER_BINDING_AGX;
+
+   if (resource_type == nir_resource_type_acceleration_structure) {
+      nir_def *val = nir_load_global_constant_offset(
+         b, 1, 64, base, heap_off, .align_mul = 8, .align_offset = 0,
+         .access = ctx->soft_fault ? ACCESS_CAN_SPECULATE : 0);
+      nir_def_rewrite_uses(&intrin->def, val);
+      return true;
+   }
+
+   if (resource_type == nir_resource_type_uniform_buffer) {
+      if (ctx->ubo_addr_format == nir_address_format_64bit_global) {
+         assert(intrin->def.num_components == 1 && intrin->def.bit_size == 64);
+         nir_def *val = nir_load_global_constant_offset(
+            b, 1, 64, base, heap_off, .align_mul = 16, .align_offset = 0,
+            .access = acc);
+         nir_def_rewrite_uses(&intrin->def, val);
+         return true;
+      }
+
+      nir_def *desc = nir_load_global_constant_offset(
+         b, 4, 32, base, heap_off, .align_mul = 16, .align_offset = 0,
+         .access = acc);
+      desc = nir_vector_insert_imm(b, desc, nir_imm_int(b, 0), 3);
+      nir_def_rewrite_uses(&intrin->def, desc);
+      return true;
+   }
+
+   /* Storage buffer (and any remaining buffer descriptor type). */
+   if (ctx->ssbo_addr_format == nir_address_format_64bit_global) {
+      nir_def *val = nir_load_global_constant_offset(
+         b, 1, 64, base, heap_off, .align_mul = 16, .align_offset = 0,
+         .access = acc);
+      nir_def_rewrite_uses(&intrin->def, val);
+      return true;
+   }
+
+   nir_def *desc = nir_load_global_constant_offset(
+      b, 4, 32, base, heap_off, .align_mul = 16, .align_offset = 0,
+      .access = acc);
+
+   if (storage_address_is_64bit(ctx)) {
+      nir_def *size64 = nir_load_global_constant_offset(
+         b, 1, 64, base,
+         nir_iadd_imm(b, heap_off,
+                      offsetof(struct hk_storage_buffer_address, size64)),
+         .align_mul = 8, .align_offset = 0, .access = acc);
+      desc = storage_address_64bit(b, desc, size64, ctx);
+   } else if (storage_address_has_map(ctx)) {
+      desc = storage_address(b, desc, ctx);
+   } else if (!(ctx->sparse_buffer_residency &&
+                (ctx->descriptor_generation == 9 ||
+                 ctx->descriptor_generation == 10))) {
+      desc = nir_vector_insert_imm(b, desc, nir_imm_int(b, 0), 3);
+   }
+
+   nir_def_rewrite_uses(&intrin->def, desc);
+   return true;
+}
+
 static VkQueryPipelineStatisticFlagBits
 translate_pipeline_stat_bit(enum pipe_statistics_query_index pipe)
 {
@@ -2427,6 +2614,12 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_load_vulkan_descriptor:
       return try_lower_load_vulkan_descriptor(b, intrin, ctx);
 
+   case nir_intrinsic_load_resource_heap_data:
+      return lower_load_resource_heap_data(b, intrin, ctx);
+
+   case nir_intrinsic_load_heap_descriptor:
+      return lower_load_heap_descriptor(b, intrin, ctx);
+
    case nir_intrinsic_load_workgroup_size:
       UNREACHABLE("Should have been lowered by nir_lower_cs_intrinsics()");
 
@@ -2452,12 +2645,25 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_image_deref_store_block_agx:
       return lower_image_intrin(b, intrin, ctx);
 
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_image_heap_size:
+   case nir_intrinsic_image_heap_samples:
+   case nir_intrinsic_image_heap_store_block_agx:
+      return lower_image_heap_intrin(b, intrin, ctx);
+
    case nir_intrinsic_load_image_descriptor_word_agx: {
       b->cursor = nir_instr_remove(&intrin->instr);
       const struct hk_storage_image_descriptor_layout native =
          hk_storage_image_descriptor_layout(ctx->descriptor_generation);
-      nir_def *word = load_resource_deref_desc(
-         b, 1, 32, nir_src_as_deref(intrin->src[0]), native.texture, ctx);
+      nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+      nir_def *word =
+         deref ? load_resource_deref_desc(b, 1, 32, deref, native.texture, ctx)
+               : load_resource_heap_field(b, 1, 32, intrin->src[0].ssa,
+                                          native.texture, 4, ctx);
       nir_def_rewrite_uses(&intrin->def, word);
       return true;
    }
@@ -2467,8 +2673,11 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
       b->cursor = nir_instr_remove(&intrin->instr);
       const struct hk_sampled_image_descriptor_layout native =
          hk_sampled_image_descriptor_layout(ctx->descriptor_generation);
-      nir_def *word = load_resource_deref_desc(
-         b, 1, 32, nir_src_as_deref(intrin->src[0]), native.texture, ctx);
+      nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+      nir_def *word =
+         deref ? load_resource_deref_desc(b, 1, 32, deref, native.texture, ctx)
+               : load_resource_heap_field(b, 1, 32, intrin->src[0].ssa,
+                                          native.texture, 4, ctx);
       nir_def_rewrite_uses(&intrin->def, word);
       return true;
    }
@@ -3177,9 +3386,548 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
 }
 
 static bool
+lower_heap_tex_impl(nir_builder *b, nir_tex_instr *tex,
+                    const struct lower_descriptors_ctx *ctx,
+                    bool allow_shadow_gather_border);
+
+static bool
+lower_heap_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
+                             const struct lower_descriptors_ctx *ctx)
+{
+   const bool compute_like =
+      mesa_shader_stage_uses_workgroup(b->shader->info.stage) &&
+      b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE;
+   const bool frag_array_cube =
+      b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+      ctx->lower_array_cube_lod_query &&
+      (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE);
+   if (tex->op != nir_texop_lod ||
+       (!hk_descriptor_generation_is_agx2(ctx->descriptor_generation) &&
+        ctx->descriptor_generation != 9 && ctx->descriptor_generation != 10) ||
+       (!compute_like && !frag_array_cube))
+      return false;
+
+   const int sampler_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_heap_offset);
+   const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if ((sampler_idx < 0 && !tex->embedded_sampler) || coord_idx < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   const unsigned size_comps =
+      (tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1
+       : tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2) +
+      (tex->is_array ? 1 : 0);
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, size_comps,
+                                           nir_type_int32, false, true);
+   nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                             nir_type_int32, false, false);
+   lower_tex(b, nir_instr_as_tex(nir_def_instr(size)), ctx);
+   lower_tex(b, nir_instr_as_tex(nir_def_instr(levels)), ctx);
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *samp_off =
+      sampler_idx >= 0 ? tex->src[sampler_idx].src.ssa : NULL;
+   const int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   const uint32_t plane =
+      plane_idx >= 0 ? nir_src_as_uint(tex->src[plane_idx].src) : 0;
+
+   nir_def *word, *api_bias;
+   if (hk_descriptor_generation_is_agx2(ctx->descriptor_generation)) {
+      api_bias = nir_f2f32(
+         b, load_heap_sampler_field(
+               b, 1, 16, samp_off, tex->embedded_sampler, tex->sampler_index,
+               plane, offsetof(struct hk_heap_sampler_descriptor, lod_bias_fp16),
+               2, ctx));
+      word = load_heap_sampler_field(
+         b, 1, 32, samp_off, tex->embedded_sampler, tex->sampler_index, plane,
+         offsetof(struct hk_heap_sampler_descriptor, hw_word), 4, ctx);
+   } else {
+      nir_def *index = load_heap_sampler_field(
+         b, 1, 16, samp_off, tex->embedded_sampler, tex->sampler_index, plane,
+         offsetof(struct hk_heap_sampler_descriptor, sampler_index), 2, ctx);
+      api_bias = load_heap_sampler_field(
+         b, 1, 32, samp_off, tex->embedded_sampler, tex->sampler_index, plane,
+         offsetof(struct hk_heap_sampler_descriptor, lod_bias), 4, ctx);
+      nir_def *addr =
+         sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
+      word = load_speculatable(b, 1, 32, addr, 8);
+   }
+
+   nir_def *min_lod =
+      nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, word, 0x3ff)), 1.0 / 64.0);
+   nir_def *max_lod = nir_fmul_imm(
+      b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, word, 10), 0x3ff)),
+      1.0 / 64.0);
+   nir_def *mip_filter = nir_iand_imm(b, nir_ushr_imm(b, word, 27), 3);
+
+   nir_def *lambda = nir_fadd(
+      b, compute_lod_lambda(b, tex, nir_i2f32(b, size), frag_array_cube),
+      api_bias);
+   nir_def *clamped = nir_fclamp(b, lambda, min_lod, max_lod);
+   nir_def *nearest =
+      nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, clamped, 0.5)), -1.0);
+   nir_def *level = nir_bcsel(
+      b, nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_NEAREST), nearest,
+      nir_bcsel(b, nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_LINEAR), clamped,
+                nir_imm_float(b, 0.0)));
+   nir_def *last = nir_i2f32(b, nir_iadd_imm(b, levels, -1));
+   level = nir_fclamp(b, level, nir_imm_float(b, 0.0), last);
+
+   if (ctx->d3d_nearest_mip) {
+      lambda = nir_bcsel(b, nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_NEAREST),
+                         nir_fadd_imm(b, lambda, -HK_D3D_NEAREST_MIP_BIAS),
+                         lambda);
+   }
+
+   nir_def *result = nir_bcsel(b, nir_ieq_imm(b, levels, 0),
+                               nir_imm_zero(b, 2, 32),
+                               nir_vec2(b, level, lambda));
+   if (tex->def.bit_size != 32)
+      result = nir_f2fN(b, result, tex->def.bit_size);
+   nir_def_replace(&tex->def, result);
+   return true;
+}
+
+static void
+lower_heap_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
+                                 const struct lower_descriptors_ctx *ctx)
+{
+   const int sampler_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_heap_offset);
+   if (tex->op != nir_texop_lod || ctx->descriptor_generation != 9 ||
+       ctx->sampler_has_lod_bias ||
+       nir_tex_instr_src_index(tex, nir_tex_src_bias) < 0 ||
+       (sampler_idx < 0 && !tex->embedded_sampler))
+      return;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *bias = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_bias));
+
+   nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                             nir_type_int32, false, false);
+   lower_tex(b, nir_instr_as_tex(nir_def_instr(levels)), ctx);
+   b->cursor = nir_before_instr(&tex->instr);
+
+   const int cur_samp_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_heap_offset);
+   nir_def *samp_off =
+      cur_samp_idx >= 0 ? tex->src[cur_samp_idx].src.ssa : NULL;
+   const int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   const uint32_t plane =
+      plane_idx >= 0 ? nir_src_as_uint(tex->src[plane_idx].src) : 0;
+
+   nir_def *index = load_heap_sampler_field(
+      b, 1, 16, samp_off, tex->embedded_sampler, tex->sampler_index, plane,
+      offsetof(struct hk_heap_sampler_descriptor, sampler_index), 2, ctx);
+   nir_def *addr =
+      sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
+   nir_def *word = load_speculatable(b, 1, 32, addr, 8);
+   nir_def *min_lod =
+      nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, word, 0x3ff)), 1.0 / 64.0);
+   nir_def *max_lod = nir_fmul_imm(
+      b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, word, 10), 0x3ff)),
+      1.0 / 64.0);
+   nir_def *mip_filter = nir_iand_imm(b, nir_ushr_imm(b, word, 27), 3);
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *lambda =
+      nir_fadd(b, nir_f2f32(b, nir_channel(b, &tex->def, 1)), bias);
+   nir_def *clamped = nir_fclamp(b, lambda, min_lod, max_lod);
+   nir_def *nearest =
+      nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, clamped, 0.5)), -1.0);
+   nir_def *level = nir_bcsel(
+      b, nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_NEAREST), nearest,
+      nir_bcsel(b, nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_LINEAR), clamped,
+                nir_imm_float(b, 0.0)));
+   nir_def *last = nir_i2f32(b, nir_iadd_imm(b, levels, -1));
+   level = nir_fclamp(b, level, nir_imm_float(b, 0.0), last);
+
+   nir_def *result = nir_bcsel(b, nir_ieq_imm(b, levels, 0),
+                               nir_imm_zero(b, 2, 32),
+                               nir_vec2(b, level, lambda));
+   if (tex->def.bit_size != 32)
+      result = nir_f2fN(b, result, tex->def.bit_size);
+   nir_def_rewrite_uses_after(&tex->def, result);
+}
+
+static bool
+lower_heap_gen5_custom_border_shadow_gather(
+   nir_builder *b, nir_tex_instr *tex, const struct lower_descriptors_ctx *ctx)
+{
+   const int comparator =
+      nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   const int tex_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_texture_heap_offset);
+   const int samp_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_heap_offset);
+   if (comparator < 0 || tex_idx < 0 ||
+       (samp_idx < 0 && !tex->embedded_sampler) ||
+       tex->def.num_components != 4)
+      return false;
+
+   nir_def *tex_off = tex->src[tex_idx].src.ssa;
+   nir_def *samp_off = samp_idx >= 0 ? tex->src[samp_idx].src.ssa : NULL;
+   const int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   const uint32_t plane =
+      plane_idx >= 0 ? nir_src_as_uint(tex->src[plane_idx].src) : 0;
+   nir_def *plane_tex_off =
+      plane ? nir_iadd_imm(b, tex_off, plane * HK_HEAP_IMAGE_DESCRIPTOR_SIZE)
+            : tex_off;
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *clamp_0 = load_heap_sampler_field(
+      b, 1, 16, samp_off, tex->embedded_sampler, tex->sampler_index, plane,
+      offsetof(struct hk_heap_sampler_descriptor,
+               clamp_0_sampler_index_or_negative),
+      2, ctx);
+   nir_def *has_custom = nir_ige_imm(b, clamp_0, 0);
+
+   nir_tex_instr *ordinary_tex = clone_shadow_gather_tex(b, tex, true);
+   lower_heap_tex_impl(b, ordinary_tex, ctx, false);
+   b->cursor = nir_after_instr(&ordinary_tex->instr);
+
+   nir_push_if(b, has_custom);
+   nir_def *replaced;
+   {
+      nir_tex_instr *raw_one = clone_shadow_gather_tex(b, tex, false);
+      lower_heap_tex_impl(b, raw_one, ctx, false);
+      b->cursor = nir_after_instr(&raw_one->instr);
+
+      nir_tex_instr *raw_zero = clone_shadow_gather_tex(b, tex, false);
+      raw_zero->backend_flags |= AGX_TEXTURE_FLAG_CLAMP_TO_0;
+      lower_heap_tex_impl(b, raw_zero, ctx, false);
+      b->cursor = nir_after_instr(&raw_zero->instr);
+
+      nir_def *border_idx = load_heap_sampler_field(
+         b, 1, 32, samp_off, tex->embedded_sampler, tex->sampler_index, plane,
+         offsetof(struct hk_heap_sampler_descriptor, border_color_index), 4,
+         ctx);
+      nir_def *border =
+         nir_channel(b, load_heap_custom_border(b, border_idx, ctx), 0);
+      nir_def *tex_word0 =
+         load_resource_heap_field(b, 1, 32, plane_tex_off, 0, 4, ctx);
+      nir_def *tex_type = nir_iand_imm(b, nir_ushr_imm(b, tex_word0, 13), 7);
+      nir_def *is_fixed = nir_ine_imm(b, tex_type, AGX_TEXTURE_TYPE_FLOAT);
+
+      nir_def *index = load_heap_sampler_field(
+         b, 1, 16, samp_off, tex->embedded_sampler, tex->sampler_index, plane,
+         offsetof(struct hk_heap_sampler_descriptor, sampler_index), 2, ctx);
+      nir_def *entry =
+         sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
+      nir_def *samp_word1 = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, entry, 4), .align_mul = 8,
+         .align_offset = 4);
+      nir_def *func = nir_iand_imm(b, nir_ushr_imm(b, samp_word1, 7), 7);
+
+      nir_def *ref = nir_f2f32(b, tex->src[comparator].src.ssa);
+      ref = nir_bcsel(b, is_fixed, nir_fsat(b, ref), ref);
+      border = nir_bcsel(b, is_fixed, nir_fsat(b, border), border);
+
+      nir_def *compared = nir_ieq_imm(b, func, AGX_COMPARE_FUNC_ALWAYS);
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_LEQUAL),
+                  nir_fge(b, border, ref)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_GEQUAL),
+                  nir_fge(b, ref, border)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_LESS),
+                  nir_flt(b, ref, border)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_GREATER),
+                  nir_flt(b, border, ref)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_EQUAL),
+                  nir_feq(b, ref, border)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_NOT_EQUAL),
+                  nir_fneu(b, ref, border)));
+
+      nir_def *border_val = nir_b2fN(b, compared, tex->def.bit_size);
+      nir_def *is_interior = nir_ieq(b, &raw_zero->def, &raw_one->def);
+      replaced = nir_bcsel(b, is_interior, &ordinary_tex->def,
+                           nir_replicate(b, border_val, 4));
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def *result = nir_if_phi(b, replaced, &ordinary_tex->def);
+   nir_def_replace(&tex->def, result);
+   return true;
+}
+
+static bool
+lower_heap_tex_impl(nir_builder *b, nir_tex_instr *tex,
+                    const struct lower_descriptors_ctx *ctx,
+                    bool allow_shadow_gather_border)
+{
+   if (allow_shadow_gather_border && ctx->gen5_shadow_gather_border &&
+       ctx->descriptor_generation == 10 && tex->is_shadow &&
+       tex->op == nir_texop_tg4 &&
+       lower_heap_gen5_custom_border_shadow_gather(b, tex, ctx))
+      return true;
+
+   if (lower_heap_compute_lod_query(b, tex, ctx))
+      return true;
+
+   lower_heap_gen4_biased_lod_query(b, tex, ctx);
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   if (tex->input_attachment_index) {
+      nir_steal_tex_src(tex, nir_tex_src_texture_offset);
+      tex->texture_index = 0;
+   }
+
+   nir_def *tex_off = nir_steal_tex_src(tex, nir_tex_src_texture_heap_offset);
+   nir_def *samp_off = nir_steal_tex_src(tex, nir_tex_src_sampler_heap_offset);
+   if (!tex_off)
+      return false;
+
+   const bool embedded = tex->embedded_sampler;
+   const uint32_t emb_idx = tex->sampler_index;
+   const bool has_sampler = (samp_off != NULL || embedded);
+   tex->embedded_sampler = false;
+   tex->sampler_index = 0;
+
+   nir_def *plane_ssa = nir_steal_tex_src(tex, nir_tex_src_plane);
+   const uint32_t plane =
+      plane_ssa ? nir_src_as_uint(nir_src_for_ssa(plane_ssa)) : 0;
+   nir_def *plane_tex_off =
+      plane ? nir_iadd_imm(b, tex_off, plane * HK_HEAP_IMAGE_DESCRIPTOR_SIZE)
+            : tex_off;
+
+   if (tex->op == nir_texop_lod_bias) {
+      if ((ctx->descriptor_generation == 9 ||
+           ctx->descriptor_generation == 10) &&
+          ctx->sampler_has_lod_bias &&
+          !(tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS)) {
+         nir_def_replace(&tex->def, nir_imm_float16(b, 0.0));
+         return true;
+      }
+      const bool combined =
+         (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS) != 0;
+      nir_def *bias = load_heap_sampler_field(
+         b, 1, combined ? 32 : 16, samp_off, embedded, emb_idx, plane,
+         combined ? offsetof(struct hk_heap_sampler_descriptor, lod_bias)
+                  : offsetof(struct hk_heap_sampler_descriptor, lod_bias_fp16),
+         combined ? 4 : 2, ctx);
+      nir_def_replace(&tex->def, bias);
+      return true;
+   }
+
+   if (tex->op == nir_texop_image_min_lod_agx) {
+      assert(tex->dest_type == nir_type_float16 ||
+             tex->dest_type == nir_type_uint16);
+      const unsigned offs =
+         tex->dest_type == nir_type_float16
+            ? offsetof(struct hk_heap_sampled_image_descriptor, min_lod_fp16)
+            : offsetof(struct hk_heap_sampled_image_descriptor, min_lod_uint16);
+      nir_def *min =
+         load_resource_heap_field(b, 1, 16, plane_tex_off, offs, 2, ctx);
+      nir_def_replace(&tex->def, min);
+      return true;
+   }
+
+   if (tex->op == nir_texop_has_custom_border_color_agx) {
+      nir_def *res = load_heap_sampler_field(
+         b, 1, 16, samp_off, embedded, emb_idx, plane,
+         offsetof(struct hk_heap_sampler_descriptor,
+                  clamp_0_sampler_index_or_negative),
+         2, ctx);
+      if (tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT) {
+         nir_def_replace(
+            &tex->def,
+            nir_ine_imm(b, nir_iand_imm(b, res, HK_BORDER_CLAMP_1_ALT_BIT), 0));
+      } else {
+         nir_def_replace(&tex->def, nir_ige_imm(b, res, 0));
+      }
+      return true;
+   }
+
+   if (tex->op == nir_texop_custom_border_color_agx) {
+      nir_def *border_idx = load_heap_sampler_field(
+         b, 1, 32, samp_off, embedded, emb_idx, plane,
+         offsetof(struct hk_heap_sampler_descriptor, border_color_index), 4,
+         ctx);
+      nir_def *border = load_heap_custom_border(b, border_idx, ctx);
+
+      nir_alu_type T = nir_alu_type_get_base_type(tex->dest_type);
+      if (ctx->descriptor_generation == 9 && ctx->scaled_sampling &&
+          T == nir_type_float) {
+         nir_def *clamp_0 = load_heap_sampler_field(
+            b, 1, 16, samp_off, embedded, emb_idx, plane,
+            offsetof(struct hk_heap_sampler_descriptor,
+                     clamp_0_sampler_index_or_negative),
+            2, ctx);
+         nir_def *is_int =
+            nir_ine_imm(b, nir_iand_imm(b, clamp_0, HK_BORDER_IS_INT_BIT), 0);
+         nir_def *as_int = nir_u2f32(b, border);
+         nir_def *kind = load_resource_heap_field(
+            b, 1, 16, plane_tex_off,
+            offsetof(struct hk_heap_sampled_image_descriptor,
+                     scaled_conversion),
+            2, ctx);
+         as_int = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, kind, 3), 1),
+                            nir_i2f32(b, border), as_int);
+         border = nir_bcsel(b, is_int, as_int, border);
+      }
+
+      if (ctx->descriptor_generation == 9 || ctx->border_swizzle_from_image) {
+         nir_def *word = load_resource_heap_field(
+            b, 1, 32, plane_tex_off,
+            offsetof(struct hk_heap_sampled_image_descriptor,
+                     border_swizzle_word),
+            4, ctx);
+         nir_def *known =
+            nir_ine_imm(b, nir_iand_imm(b, word, BITFIELD_BIT(31)), 0);
+         nir_def *one =
+            T == nir_type_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+         nir_def *channels[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *code = nir_iand_imm(b, nir_ushr_imm(b, word, 3 * c), 7);
+            nir_def *value =
+               nir_bcsel(b, nir_ieq_imm(b, code, 5), one, nir_imm_int(b, 0));
+            for (unsigned i = 0; i < 4; ++i) {
+               value = nir_bcsel(b, nir_ieq_imm(b, code, i),
+                                 nir_channel(b, border, i), value);
+            }
+            channels[c] =
+               nir_bcsel(b, known, value, nir_channel(b, border, c));
+         }
+         border = nir_vec(b, channels, 4);
+      } else {
+         nir_def *flags = load_heap_sampler_field(
+            b, 1, 16, samp_off, embedded, emb_idx, plane,
+            offsetof(struct hk_heap_sampler_descriptor, flags), 2, ctx);
+         nir_def *known = nir_ine_imm(
+            b, nir_iand_imm(b, flags, HK_HEAP_SAMPLER_FLAG_HAS_SWIZZLE), 0);
+         nir_def *one =
+            T == nir_type_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+         nir_def *word = nir_u2u32(b, flags);
+         nir_def *channels[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *code = nir_iand_imm(b, nir_ushr_imm(b, word, 3 * c), 7);
+            nir_def *value =
+               nir_bcsel(b, nir_ieq_imm(b, code, 5), one, nir_imm_int(b, 0));
+            for (unsigned i = 0; i < 4; ++i) {
+               value = nir_bcsel(b, nir_ieq_imm(b, code, i),
+                                 nir_channel(b, border, i), value);
+            }
+            channels[c] =
+               nir_bcsel(b, known, value, nir_channel(b, border, c));
+         }
+         border = nir_vec(b, channels, 4);
+      }
+
+      border = nir_convert_to_bit_size(b, border, T, tex->def.bit_size);
+      nir_def_replace(&tex->def, border);
+      return true;
+   }
+
+   nir_def *handle = load_heap_image_handle(b, plane_tex_off, 0);
+   nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, handle);
+
+   if (has_sampler) {
+      const bool clamp_to_0 =
+         (tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) != 0;
+      const bool marked =
+         (tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT) != 0;
+      const bool clamp_to_1_alt = marked && !ctx->gen10_alt_border;
+      const bool combined_bias =
+         (ctx->descriptor_generation == 9 ||
+          ctx->descriptor_generation == 10) &&
+         (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS) != 0;
+
+      unsigned offs;
+      if (combined_bias) {
+         if (clamp_to_1_alt)
+            offs = offsetof(struct hk_heap_sampler_descriptor,
+                            alt_unbiased_clamp_1_sampler_index);
+         else if (clamp_to_0)
+            offs = offsetof(struct hk_heap_sampler_descriptor,
+                            unbiased_clamp_0_sampler_index);
+         else
+            offs = offsetof(struct hk_heap_sampler_descriptor,
+                            unbiased_sampler_index);
+      } else {
+         if (clamp_to_1_alt)
+            offs = offsetof(struct hk_heap_sampler_descriptor,
+                            alt_clamp_1_sampler_index);
+         else if (clamp_to_0)
+            offs = offsetof(struct hk_heap_sampler_descriptor,
+                            clamp_0_sampler_index_or_negative);
+         else
+            offs = offsetof(struct hk_heap_sampler_descriptor, sampler_index);
+      }
+
+      nir_def *index = load_heap_sampler_field(
+         b, 1, 16, samp_off, embedded, emb_idx, plane, offs, 2, ctx);
+      if (clamp_to_0 && !combined_bias) {
+         const uint32_t mask =
+            (ctx->descriptor_generation == 9 || ctx->gen10_alt_border)
+               ? HK_BORDER_INDEX_MASK
+               : HK_BORDER_IS_INT_BIT - 1;
+         index = nir_iand_imm(b, index, mask);
+      }
+
+      if (!clamp_to_0) {
+         if (ctx->gen10_alt_border && marked) {
+            nir_def *flags = load_heap_sampler_field(
+               b, 1, 16, samp_off, embedded, emb_idx, plane,
+               offsetof(struct hk_heap_sampler_descriptor,
+                        clamp_0_sampler_index_or_negative),
+               2, ctx);
+            const unsigned alt_off =
+               combined_bias
+                  ? offsetof(struct hk_heap_sampler_descriptor,
+                             alt_unbiased_clamp_1_sampler_index)
+                  : offsetof(struct hk_heap_sampler_descriptor,
+                             alt_clamp_1_sampler_index);
+            nir_def *white = load_heap_sampler_field(
+               b, 1, 16, samp_off, embedded, emb_idx, plane, alt_off, 2, ctx);
+            index = nir_hk_border_sampler_agx(b, index, flags, white);
+         }
+
+         const unsigned samp_set =
+            embedded ? hk_desc_heap_embedded_set_for_stage(ctx->stage)
+                     : HK_DESC_HEAP_SAMPLER_SET;
+         nir_def *desc_offs_B =
+            embedded
+               ? nir_imm_int(
+                    b, emb_idx * HK_HEAP_EMBEDDED_SAMPLER_STRIDE +
+                          (plane > 0 ? HK_HEAP_SAMPLER_DESCRIPTOR_SIZE : 0u) +
+                          offsetof(struct hk_heap_sampler_descriptor, hw_word))
+               : nir_iadd_imm(
+                    b, samp_off,
+                    offsetof(struct hk_heap_sampler_descriptor, hw_word));
+         index = nir_bindless_sampler_agx(b, desc_offs_B, index,
+                                          .desc_set = samp_set);
+      }
+
+      nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, index);
+   }
+
+   if (!ctx->defer_g17p_lod_bias) {
+      tex->backend_flags &=
+         ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT);
+   }
+   return true;
+}
+
+static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex,
           const struct lower_descriptors_ctx *ctx)
 {
+   if (nir_tex_instr_src_index(tex, nir_tex_src_texture_heap_offset) >= 0)
+      return lower_heap_tex_impl(b, tex, ctx, true);
    return lower_tex_impl(b, tex, ctx, true);
 }
 
@@ -3592,6 +4340,10 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
                   case nir_intrinsic_bindless_image_sparse_load:
                   case nir_intrinsic_bindless_image_atomic:
                   case nir_intrinsic_bindless_image_atomic_swap:
+                  case nir_intrinsic_image_heap_load:
+                  case nir_intrinsic_image_heap_sparse_load:
+                  case nir_intrinsic_image_heap_atomic:
+                  case nir_intrinsic_image_heap_atomic_swap:
                      if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
                         read_unknown = true;
                      continue;
@@ -3898,6 +4650,59 @@ hk_desc_index_clamped(const struct vk_pipeline_robustness_state *rs)
           rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
 }
 
+static bool
+lower_descriptors_run(nir_shader *nir, struct lower_descriptors_ctx *ctx,
+                      const struct vk_pipeline_robustness_state *rs,
+                      bool defer_sparse_ssbo, bool ssbo_addr_has_map)
+{
+   ctx->ssbo_addr_format = hk_buffer_addr_format(
+      rs->storage_buffers, rs->null_storage_buffer_descriptor,
+      ssbo_addr_has_map ||
+      ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10,
+      rs->shader_64bit_indexing || nir->info.shader_64bit_indexing);
+
+   /* First lower everything but complex SSBOs, then lower complex SSBOs.
+    *
+    * TODO: See if we can unify this, not sure if the fast path matters on
+    * Apple. This is inherited from NVK.
+    */
+   const nir_metadata preserved =
+      ctx->coherent_images_in_memory || ctx->m5_store_window ||
+      ctx->gen5_shadow_gather_border
+         ? nir_metadata_none : nir_metadata_control_flow;
+   const bool lower_sparse =
+      ctx->sparse_buffer_residency && !defer_sparse_ssbo &&
+      (ctx->descriptor_generation == 9 || ctx->descriptor_generation == 10);
+   bool pass_sparse_opt = false;
+   if (lower_sparse && ctx->sparse_soft_unmapped) {
+      /* Loads that only feed a partial store back, and dead loads, must not
+       * make their binding look read. */
+      pass_sparse_opt |= nir_opt_copy_prop_vars(nir);
+      pass_sparse_opt |= nir_opt_dead_write_vars(nir);
+      pass_sparse_opt |= nir_opt_copy_prop(nir);
+      pass_sparse_opt |= nir_opt_dce(nir);
+      ctx->sparse_guarded_stores = _mesa_pointer_set_create(NULL);
+      collect_sparse_guarded_stores(nir, ctx->sparse_guarded_stores);
+   }
+
+   bool pass_lower_descriptors = nir_shader_instructions_pass(
+      nir, try_lower_descriptors_instr, preserved, ctx);
+
+   bool pass_lower_ssbo = nir_shader_intrinsics_pass(
+      nir, lower_ssbo_descriptor, nir_metadata_control_flow, ctx);
+
+   bool pass_sparse_buffers = false;
+   if (lower_sparse) {
+      pass_sparse_buffers = nir_shader_intrinsics_pass(
+         nir, lower_sparse_buffer_deref, nir_metadata_none, ctx);
+   }
+   if (ctx->sparse_guarded_stores)
+      _mesa_set_destroy(ctx->sparse_guarded_stores, NULL);
+
+   return pass_sparse_opt || pass_lower_descriptors || pass_lower_ssbo ||
+          pass_sparse_buffers;
+}
+
 bool
 hk_nir_lower_descriptors_ex(nir_shader *nir,
                             const struct vk_pipeline_robustness_state *rs,
@@ -3953,52 +4758,54 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       }
    }
 
-   ctx.ssbo_addr_format = hk_buffer_addr_format(
-      rs->storage_buffers, rs->null_storage_buffer_descriptor,
-      ssbo_addr_has_map ||
-      ctx.descriptor_generation == AGX_DESCRIPTOR_GENERATION_10,
-      rs->shader_64bit_indexing || nir->info.shader_64bit_indexing);
+   return lower_descriptors_run(nir, &ctx, rs, defer_sparse_ssbo,
+                                ssbo_addr_has_map);
+}
 
-   /* First lower everything but complex SSBOs, then lower complex SSBOs.
-    *
-    * TODO: See if we can unify this, not sure if the fast path matters on
-    * Apple. This is inherited from NVK.
-    */
-   const nir_metadata preserved =
-      ctx.coherent_images_in_memory || ctx.m5_store_window ||
-      ctx.gen5_shadow_gather_border
-         ? nir_metadata_none : nir_metadata_control_flow;
-   const bool lower_sparse =
-      ctx.sparse_buffer_residency && !defer_sparse_ssbo &&
-      (ctx.descriptor_generation == 9 || ctx.descriptor_generation == 10);
-   bool pass_sparse_opt = false;
-   if (lower_sparse && ctx.sparse_soft_unmapped) {
-      /* Loads that only feed a partial store back, and dead loads, must not
-       * make their binding look read. */
-      pass_sparse_opt |= nir_opt_copy_prop_vars(nir);
-      pass_sparse_opt |= nir_opt_dead_write_vars(nir);
-      pass_sparse_opt |= nir_opt_copy_prop(nir);
-      pass_sparse_opt |= nir_opt_dce(nir);
-      ctx.sparse_guarded_stores = _mesa_pointer_set_create(NULL);
-      collect_sparse_guarded_stores(nir, ctx.sparse_guarded_stores);
-   }
+bool
+hk_nir_lower_descriptors_heap(nir_shader *nir,
+                              const struct vk_pipeline_robustness_state *rs,
+                              unsigned descriptor_generation,
+                              bool border_swizzle_from_image,
+                              bool sparse_buffer_residency,
+                              bool sparse_soft_unmapped,
+                              bool defer_sparse_ssbo,
+                              bool ssbo_addr_has_map,
+                              uint64_t sparse_ro_offset, bool scaled_sampling,
+                              bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                              bool coherent_images_in_memory,
+                              bool lower_array_cube_lod_query,
+                              bool gen5_shadow_gather_border,
+                              bool soft_fault, bool gen10_alt_border,
+                              bool defer_g17p_lod_bias)
+{
+   struct lower_descriptors_ctx ctx = {
+      .stage = nir->info.stage,
+      .descriptor_generation = descriptor_generation,
+      .border_swizzle_from_image = border_swizzle_from_image,
+      .descriptor_heap = true,
+      .coherent_images_in_memory = coherent_images_in_memory,
+      .lower_array_cube_lod_query = lower_array_cube_lod_query,
+      .gen5_shadow_gather_border = gen5_shadow_gather_border,
+      .gen10_alt_border = gen10_alt_border,
+      .defer_g17p_lod_bias = defer_g17p_lod_bias,
+      .soft_fault = soft_fault,
+      .scaled_sampling = scaled_sampling,
+      .sampler_has_lod_bias = sampler_has_lod_bias,
+      .d3d_nearest_mip = d3d_nearest_mip,
+      .sparse_buffer_residency = sparse_buffer_residency,
+      .sparse_soft_unmapped = sparse_soft_unmapped,
+      .sparse_ro_offset = sparse_ro_offset,
+      .clamp_desc_array_bounds = hk_desc_index_clamped(rs),
 
-   bool pass_lower_descriptors = nir_shader_instructions_pass(
-      nir, try_lower_descriptors_instr, preserved, &ctx);
+      .ssbo_addr_format = hk_buffer_addr_format(
+         rs->storage_buffers, rs->null_storage_buffer_descriptor, false,
+         rs->shader_64bit_indexing || nir->info.shader_64bit_indexing),
+      .ubo_addr_format = hk_ubo_addr_format(rs->uniform_buffers),
+   };
 
-   bool pass_lower_ssbo = nir_shader_intrinsics_pass(
-      nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
-
-   bool pass_sparse_buffers = false;
-   if (lower_sparse) {
-      pass_sparse_buffers = nir_shader_intrinsics_pass(
-         nir, lower_sparse_buffer_deref, nir_metadata_none, &ctx);
-   }
-   if (ctx.sparse_guarded_stores)
-      _mesa_set_destroy(ctx.sparse_guarded_stores, NULL);
-
-   return pass_sparse_opt || pass_lower_descriptors || pass_lower_ssbo ||
-          pass_sparse_buffers;
+   return lower_descriptors_run(nir, &ctx, rs, defer_sparse_ssbo,
+                                ssbo_addr_has_map);
 }
 
 bool

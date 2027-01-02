@@ -874,11 +874,14 @@ hk_CmdExecuteGeneratedCommandsEXT(
                      : info->indirectAddressSize;
 
    if (graphics) {
+      hk_cmd_flush_descriptor_heap_graphics(cmd);
       hk_cmd_begin_generated_draws(cmd, info->indirectAddress, seq_size_B,
                                    info->sequenceCountAddress);
    } else {
       hk_copy_pending_drain(cmd);
       hk_cmd_split_query_access_cs(cmd);
+      hk_cmd_flush_descriptor_heap_compute(cmd, &cmd->state.cs.descriptors,
+                                           cmd->state.cs.shader);
    }
 
    if (action.only && (action.action == HK_GENERATED_DRAW ||

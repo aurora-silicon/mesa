@@ -481,9 +481,9 @@ libagx_image_texel_address_gen9(
  * therefore cannot describe the source image's tile geometry. The private
  * eMRT sideband carries the original geometry and aligned pixel width. */
 uint64_t
-libagx_emrt_ms_index_gen9(constant const uint64_t *sw_ptr,
-                         constant const uint *width_ptr, uint4 coord,
-                         uint sample, uint bytes_per_sample)
+libagx_emrt_ms_index_gen9_val(constant const uint64_t *sw_ptr,
+                              uint aligned_width, uint4 coord,
+                              uint sample, uint bytes_per_sample)
 {
    const uint64_t sw = *sw_ptr;
    const uint tile_width = 1u << ((sw >> 27) & 0xfu);
@@ -491,12 +491,21 @@ libagx_emrt_ms_index_gen9(constant const uint64_t *sw_ptr,
    const uint64_t layer_stride_B = ((sw >> 35) & 0x7ffffffUL) << 7;
    const uint samples_log2 = (uint)(sw >> 62);
    const uint64_t pixel = libagx_twiddle_coordinates_gen9(
-      convert_ushort2(coord.xy), tile_width, tile_height, *width_ptr);
+      convert_ushort2(coord.xy), tile_width, tile_height, aligned_width);
    const uint64_t layer_offset_sa =
       coord.z ? (uint64_t)coord.z *
                    (layer_stride_B >> __builtin_ctz(bytes_per_sample))
               : 0;
    return (pixel << samples_log2) + sample + layer_offset_sa;
+}
+
+uint64_t
+libagx_emrt_ms_index_gen9(constant const uint64_t *sw_ptr,
+                         constant const uint *width_ptr, uint4 coord,
+                         uint sample, uint bytes_per_sample)
+{
+   return libagx_emrt_ms_index_gen9_val(sw_ptr, *width_ptr, coord, sample,
+                                        bytes_per_sample);
 }
 
 uint64_t

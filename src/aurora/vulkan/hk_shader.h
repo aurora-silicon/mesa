@@ -57,12 +57,14 @@ hk_local_read_tilebuffer(enum agx_chip chip)
 struct hk_physical_device;
 struct hk_compute_pair_info;
 struct hk_compute_pair_producer;
+struct hk_embedded_sampler_refs;
 struct hk_pipeline_compilation_ctx;
 struct vk_descriptor_set_layout;
 struct vk_graphics_pipeline_state;
 struct vk_pipeline_cache;
 struct vk_pipeline_layout;
 struct vk_pipeline_robustness_state;
+struct vk_sampler_state;
 struct vk_shader_module;
 
 struct hk_tess_info {
@@ -489,6 +491,7 @@ struct hk_shader_info {
    bool g18_unlowered_image;
    bool agx3_sampled_storage_valid;
    bool agx3_indexed_sampler_valid;
+   bool uses_descriptor_heap;
    struct agx_g17p_combined_sampler_binding agx3_combined_sampler;
    struct agx_g17p_txf_binding agx3_txf_texture;
    struct agx_g17p_storage_image_binding agx3_storage_image;
@@ -579,6 +582,7 @@ struct hk_local_read_shader_meta {
    bool agx3_storage_image_valid;
    bool agx3_sampled_storage_valid;
    bool agx3_indexed_sampler_valid;
+   bool uses_descriptor_heap;
    unsigned agx3_root_uniform;
    struct agx_g17p_combined_sampler_binding agx3_combined_sampler;
    struct agx_g17p_txf_binding agx3_txf_texture;
@@ -1141,6 +1145,16 @@ struct hk_api_shader {
     * (no folded_passthrough_gs, tier0_origin, tier1_reopt, or lazy-emulation
     * *_source pointers). Defaults to false on zero-initialized test structs. */
    bool fast_bind_only;
+
+   /* VK_EXT_descriptor_heap: shader compiled with
+    * VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT and its materialized per-stage
+    * embedded sampler table (if any). */
+   bool uses_descriptor_heap;
+   uint32_t embedded_sampler_count;
+   struct vk_sampler_state *embedded_samplers;
+   struct hk_embedded_sampler_refs *embedded_sampler_refs;
+   struct agx_bo *embedded_samplers_bo;
+   uint64_t embedded_samplers_va;
 
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
@@ -2747,6 +2761,23 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool gen5_shadow_gather_border,
                             bool soft_fault, bool gen10_alt_border,
                             bool defer_g17p_lod_bias);
+
+bool
+hk_nir_lower_descriptors_heap(nir_shader *nir,
+                              const struct vk_pipeline_robustness_state *rs,
+                              unsigned descriptor_generation,
+                              bool border_swizzle_from_image,
+                              bool sparse_buffer_residency,
+                              bool sparse_soft_unmapped,
+                              bool defer_sparse_ssbo,
+                              bool ssbo_addr_has_map,
+                              uint64_t sparse_ro_offset, bool scaled_sampling,
+                              bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                              bool coherent_images_in_memory,
+                              bool lower_array_cube_lod_query,
+                              bool gen5_shadow_gather_border,
+                              bool soft_fault, bool gen10_alt_border,
+                              bool defer_g17p_lod_bias);
 
 /* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
  * binding. Code that relies on a handle staying inside its binding checks

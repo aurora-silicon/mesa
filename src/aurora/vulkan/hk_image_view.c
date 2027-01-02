@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_image_view.h"
+#include "hk_descriptor_heap.h"
 #include "hk_nir_lower_image_view_min_lod.h"
 #include <math.h>
 #include "util/u_debug.h"
@@ -1796,5 +1797,158 @@ hk_GetImageViewOpaqueCaptureDescriptorDataEXT(
          view->planes[p].emrt_read_heap_index;
    }
    memcpy(pData, &capture, sizeof(capture));
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_image_view_write_heap_descriptor(struct hk_device *dev,
+                                    VkDescriptorType type,
+                                    const VkImageDescriptorInfoEXT *desc_info,
+                                    size_t out_size, void *out)
+{
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   const bool is_storage = (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+   if (!desc_info || !desc_info->pView ||
+       desc_info->pView->image == VK_NULL_HANDLE) {
+      if (out_size < HK_HEAP_IMAGE_DESCRIPTOR_SIZE)
+         return VK_SUCCESS;
+      if (is_storage) {
+         struct hk_heap_storage_image_descriptor d = {0};
+         hk_set_null_native_texture(generation, &d.tex);
+         hk_set_null_native_pbe(generation, &d.pbe);
+         memcpy(out, &d, sizeof(d));
+      } else {
+         struct hk_heap_sampled_image_descriptor d = {0};
+         hk_set_null_native_texture(generation, &d.tex);
+         memcpy(out, &d, sizeof(d));
+      }
+      return VK_SUCCESS;
+   }
+
+   const VkImageViewCreateInfo *pCreateInfo = desc_info->pView;
+   VK_FROM_HANDLE(hk_image, image, pCreateInfo->image);
+
+   struct hk_image_view view;
+   memset(&view, 0, sizeof(view));
+   vk_image_view_init(&dev->vk, &view.vk, pCreateInfo);
+
+   float min_lod = view.vk.min_lod - (float)view.vk.base_mip_level;
+   if (!isfinite(min_lod) || min_lod < 0.0f)
+      min_lod = 0.0f;
+   view.sampled_min_lod_fp16 = _mesa_float_to_half(min_lod);
+   view.sampled_min_lod_uint16 =
+      min_lod >= (float)UINT16_MAX ? UINT16_MAX : (uint16_t)min_lod;
+   if (unlikely(min_lod > 0.0f)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      const uint32_t bits = hk_image_view_min_lod_class_mask(
+         view.vk.view_type, view.vk.format, view.vk.aspects,
+         image->vk.samples);
+      if ((hk_physical_device_min_lod_mask(pdev) & bits) != bits) {
+         const uint32_t prev = __atomic_fetch_or(
+            &pdev->min_lod_emulation_mask, bits, __ATOMIC_RELEASE);
+         if ((prev & bits) != bits)
+            hk_min_lod_emulation_remember(pdev);
+      }
+   }
+
+   const enum pipe_format logical = hk_format_to_pipe_format(view.vk.format);
+   const enum pipe_format integer = hk_scaled_texture_format(logical);
+   view.g17p_scaled_conversion =
+      integer == PIPE_FORMAT_NONE ? 0
+      : util_format_is_pure_sint(integer) ? 1 : 2;
+   view.is_rgba4 = hk_format_needs_opaque_black_emulation(logical);
+   if (unlikely(view.is_rgba4) &&
+       (agx_chip_native_agx3(dev->dev.chip) ||
+        agx_chip_gen10_deferred_border_sampler(dev->dev.chip))) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!__atomic_exchange_n(&pdev->has_rgba4_image, 1u, __ATOMIC_ACQ_REL)) {
+         __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
+      if (p_atomic_read(&pdev->has_rgba4_border_sampler) &&
+          !HK_PERF(dev, NOBORDER) && !p_atomic_read(&pdev->border_emulation))
+         p_atomic_set(&pdev->border_emulation, 1);
+   }
+   view.border_swizzle_word = hk_compute_border_swizzle_word(&view.vk.swizzle);
+
+   if (view.vk.aspects == 0) {
+      vk_image_view_finish(&view.vk);
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   }
+
+   if (image->vk.aspects &
+       (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      view.plane_count = 1;
+      view.planes[0].image_plane =
+         hk_image_aspects_to_plane(image, view.vk.aspects);
+   } else {
+      if (util_bitcount(view.vk.aspects) > ARRAY_SIZE(view.planes)) {
+         vk_image_view_finish(&view.vk);
+         return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      }
+      view.plane_count = 0;
+      u_foreach_bit(aspect_bit, view.vk.aspects) {
+         view.planes[view.plane_count++].image_plane =
+            hk_image_aspects_to_plane(image, 1u << aspect_bit);
+      }
+   }
+
+   if (unlikely(image->alias_fd))
+      hk_image_promote_alias_fd(dev, image);
+
+   if (is_storage) {
+      if (image->g17p_storage_decomp)
+         hk_g17p_storage_note_storage_view(dev, image);
+      if (unlikely(image->sparse_lazy_storage_ro &&
+                   __atomic_load_n(&image->sparse_ro_only,
+                                   __ATOMIC_ACQUIRE) != 0)) {
+         hk_sparse_alias_promote_image_rw(dev, image);
+      }
+
+      if (out_size >= HK_HEAP_IMAGE_DESCRIPTOR_SIZE) {
+         struct hk_heap_storage_image_descriptor d = {0};
+         if (!pack_texture(dev, &view, 0, HK_DESC_USAGE_STORAGE, &d.tex))
+            hk_set_null_native_texture(generation, &d.tex);
+
+         uint64_t atomic_sw = 0;
+         if (pack_pbe(dev, &view, 0, HK_DESC_USAGE_STORAGE, &d.pbe, &atomic_sw,
+                      NULL, false)) {
+            if ((generation == 9 || generation == 10) && atomic_sw != 0) {
+               memcpy((uint8_t *)&d.pbe + AGX_GEN10_IMAGE_ATOMIC_SW_OFFSET,
+                      &atomic_sw, sizeof(atomic_sw));
+            }
+         } else {
+            hk_set_null_native_pbe(generation, &d.pbe);
+         }
+         memcpy(out, &d, sizeof(d));
+      }
+   } else {
+      const enum hk_desc_usage usage =
+         type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ? HK_DESC_USAGE_INPUT
+                                                     : HK_DESC_USAGE_SAMPLED;
+      const bool has_border_swizzle =
+         generation == 9 ||
+         agx_chip_has_border_color_swizzle_from_image(dev->dev.chip);
+
+      for (unsigned p = 0; p < view.plane_count; ++p) {
+         if ((size_t)(p + 1) * HK_HEAP_IMAGE_DESCRIPTOR_SIZE > out_size)
+            break;
+
+         struct hk_heap_sampled_image_descriptor d = {0};
+         if (!pack_texture(dev, &view, p, usage, &d.tex))
+            hk_set_null_native_texture(generation, &d.tex);
+         d.min_lod_fp16 = view.sampled_min_lod_fp16;
+         d.min_lod_uint16 = view.sampled_min_lod_uint16;
+         d.scaled_conversion =
+            generation == 9 ? view.g17p_scaled_conversion : 0;
+         d.border_swizzle_word =
+            has_border_swizzle ? view.border_swizzle_word : 0;
+         memcpy((uint8_t *)out + (size_t)p * HK_HEAP_IMAGE_DESCRIPTOR_SIZE, &d,
+                sizeof(d));
+      }
+   }
+
+   vk_image_view_finish(&view.vk);
    return VK_SUCCESS;
 }

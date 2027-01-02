@@ -842,7 +842,8 @@ heap_index_access(const nir_intrinsic_instr *image)
  * after command recording and dynamically selected array elements are visible.
  */
 static bool
-lower_indexed_samplers(nir_shader *shader, bool m5, bool g17p)
+lower_indexed_samplers(nir_shader *shader, bool m5, bool g17p,
+                       bool descriptor_heap)
 {
    if (!shader || (!g17p_explicit_lod_stage(shader->info.stage) &&
                    shader->info.stage != MESA_SHADER_FRAGMENT &&
@@ -936,17 +937,23 @@ lower_indexed_samplers(nir_shader *shader, bool m5, bool g17p)
                   nir_src_as_intrinsic(intr->src[0]);
                assert(image &&
                       image->intrinsic == nir_intrinsic_bindless_image_agx);
-               nir_def *set = nir_load_descriptor_set_agx(
-                  &b, nir_intrinsic_desc_set(image));
-               nir_def *offset = nir_iadd_imm(
-                  &b, image->src[0].ssa,
-                  AGX_G17P_STORAGE_HEAP_INDEX_OFFSET);
-               nir_def *address =
-                  nir_iadd(&b, set, nir_u2u64(&b, offset));
-               nir_def *texture_index = nir_load_global_constant(
-                  &b, 1, 32, address, .align_mul = 4,
-                  .access = heap_index_access(image));
-               texture_index = nir_u2u64(&b, texture_index);
+               nir_def *texture_index;
+               if (descriptor_heap) {
+                  texture_index =
+                     nir_u2u64(&b, nir_ushr_imm(&b, image->src[0].ssa, 5));
+               } else {
+                  nir_def *set = nir_load_descriptor_set_agx(
+                     &b, nir_intrinsic_desc_set(image));
+                  nir_def *offset = nir_iadd_imm(
+                     &b, image->src[0].ssa,
+                     AGX_G17P_STORAGE_HEAP_INDEX_OFFSET);
+                  nir_def *address =
+                     nir_iadd(&b, set, nir_u2u64(&b, offset));
+                  texture_index = nir_load_global_constant(
+                     &b, 1, 32, address, .align_mul = 4,
+                     .access = heap_index_access(image));
+                  texture_index = nir_u2u64(&b, texture_index);
+               }
                nir_def *native_handle = nir_bindless_image_agx(
                   &b, texture_index, .desc_set = 0);
                nir_src_rewrite(&intr->src[0], native_handle);
@@ -984,20 +991,27 @@ lower_indexed_samplers(nir_shader *shader, bool m5, bool g17p)
                }
             }
 
-            nir_def *set = nir_load_descriptor_set_agx(&b, nir_intrinsic_desc_set(image));
-            /* Descriptor offsets are 32-bit and valid sets fit far below
-             * 4GiB. Add the field offset before widening so native LDDEV can
-             * consume base+byte-index without a separate 64-bit base add. */
-            nir_def *offset = nir_iadd_imm(&b, image->src[0].ssa,
-                                          AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET);
-            nir_def *address = nir_iadd(&b, set, nir_u2u64(&b, offset));
-            nir_def *texture_index = nir_load_global_constant(
-               &b, 1, 32, address, .align_mul = 4,
-               .access = heap_index_access(image));
-            /* G17P Vulkan descriptors already name the native zero-based
-             * sampler heap. Untouched/null descriptors select reserved entry
-             * zero. */
-            texture_index = nir_u2u64(&b, texture_index);
+            nir_def *texture_index;
+            if (descriptor_heap) {
+               texture_index =
+                  nir_u2u64(&b, nir_ushr_imm(&b, image->src[0].ssa, 5));
+            } else {
+               nir_def *set = nir_load_descriptor_set_agx(
+                  &b, nir_intrinsic_desc_set(image));
+               /* Descriptor offsets are 32-bit and valid sets fit far below
+                * 4GiB. Add the field offset before widening so native LDDEV can
+                * consume base+byte-index without a separate 64-bit base add. */
+               nir_def *offset = nir_iadd_imm(
+                  &b, image->src[0].ssa, AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET);
+               nir_def *address = nir_iadd(&b, set, nir_u2u64(&b, offset));
+               texture_index = nir_load_global_constant(
+                  &b, 1, 32, address, .align_mul = 4,
+                  .access = heap_index_access(image));
+               /* G17P Vulkan descriptors already name the native zero-based
+                * sampler heap. Untouched/null descriptors select reserved entry
+                * zero. */
+               texture_index = nir_u2u64(&b, texture_index);
+            }
             nir_steal_tex_src(tex, nir_tex_src_texture_handle);
             nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, texture_index);
             if (!fetch) {
@@ -1018,17 +1032,17 @@ lower_indexed_samplers(nir_shader *shader, bool m5, bool g17p)
 bool
 agx_nir_lower_g17p_indexed_samplers(nir_shader *shader, bool g17p)
 {
-   return lower_indexed_samplers(shader, false, g17p);
+   return lower_indexed_samplers(shader, false, g17p, false);
 }
 
-
-/* G17G multisample texel fetches run on every stage admitted by
- * agx_nir_lower_g17g_indexed_reads(): fragment (sampler selector 1), compute
- * and Poly's CDM-dispatched tessellation-control / geometry / sw-TES stages,
- * hardware vertex / TES, and TA mesh / task (all sampler selector 0,
- * port/vmswit v_ms_f, v_ms_u, v_msa_f, v_ms_k against f_ms_f). */
 bool
-agx_nir_lower_g17g_indexed_reads(nir_shader *shader)
+agx_nir_lower_g17p_indexed_samplers_heap(nir_shader *shader, bool g17p)
+{
+   return lower_indexed_samplers(shader, false, g17p, true);
+}
+
+static bool
+lower_g17g_indexed_reads_impl(nir_shader *shader, bool descriptor_heap)
 {
    if (!shader || (!g17p_explicit_lod_stage(shader->info.stage) &&
                    shader->info.stage != MESA_SHADER_FRAGMENT &&
@@ -1140,7 +1154,19 @@ agx_nir_lower_g17g_indexed_reads(nir_shader *shader)
          }
       }
    }
-   return reads > 0 && lower_indexed_samplers(shader, true, false);
+   return reads > 0 && lower_indexed_samplers(shader, true, false, descriptor_heap);
+}
+
+bool
+agx_nir_lower_g17g_indexed_reads(nir_shader *shader)
+{
+   return lower_g17g_indexed_reads_impl(shader, false);
+}
+
+bool
+agx_nir_lower_g17g_indexed_reads_heap(nir_shader *shader)
+{
+   return lower_g17g_indexed_reads_impl(shader, true);
 }
 
 static bool

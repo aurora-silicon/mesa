@@ -58,9 +58,11 @@
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_nir.h"
+#include "vk_nir_lower_descriptor_heaps.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_cache.h"
 #include "vk_pipeline_layout.h"
+#include "vk_sampler.h"
 #include "vk_shader_module.h"
 
 #include "aurora/compiler/agx_nir.h"
@@ -154,6 +156,7 @@ hk_rt_stage_nir_unref(struct hk_rt_stage_nir *stage)
       return;
 
    if (p_atomic_dec_zero(&stage->ref_cnt)) {
+      vk_sampler_state_array_finish(&stage->embedded_samplers);
       ralloc_free(stage->nir);
       free(stage);
    }
@@ -494,6 +497,8 @@ struct hk_rt_compiler {
    bool callable_dispatch;
    bool has_hit_object_frame;
    bool global_stack;
+   struct hash_table *stage_embedded_sampler_bases;
+   struct util_dynarray merged_embedded_samplers;
    bool const_data_oom;
    bool has_chit;
    bool has_miss;
@@ -1157,9 +1162,49 @@ hk_rt_call_function(nir_builder *b, struct hk_rt_compiler *compiler,
       struct hash_table *var_remap = _mesa_pointer_hash_table_create(NULL);
       bool merged_constants = false;
       uint32_t const_offset = 0;
+      uint32_t embedded_sampler_base = 0;
+      if (compiler->stage_embedded_sampler_bases) {
+         struct hash_entry *es_entry = _mesa_hash_table_search(
+            compiler->stage_embedded_sampler_bases, stage);
+         if (es_entry) {
+            embedded_sampler_base = (uint32_t)(uintptr_t)es_entry->data;
+         } else {
+            for (uint32_t si = 0; si < compiler->pipeline->stage_count; ++si) {
+               const struct hk_rt_stage_nir *s = compiler->pipeline->stages[si];
+               if (s && s->nir == stage) {
+                  embedded_sampler_base = util_dynarray_num_elements(
+                     &compiler->merged_embedded_samplers,
+                     struct vk_sampler_state);
+                  if (s->embedded_samplers.sampler_count > 0) {
+                     void *dst = util_dynarray_grow(
+                        &compiler->merged_embedded_samplers,
+                        struct vk_sampler_state,
+                        s->embedded_samplers.sampler_count);
+                     if (dst) {
+                        memcpy(dst, s->embedded_samplers.samplers,
+                               s->embedded_samplers.sampler_count *
+                                  sizeof(struct vk_sampler_state));
+                     } else {
+                        compiler->const_data_oom = true;
+                     }
+                  }
+                  _mesa_hash_table_insert(
+                     compiler->stage_embedded_sampler_bases, stage,
+                     (void *)(uintptr_t)embedded_sampler_base);
+                  break;
+               }
+            }
+         }
+      }
 
       nir_foreach_block (block, copy) {
          nir_foreach_instr_safe (instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->embedded_sampler && embedded_sampler_base > 0)
+                  tex->sampler_index += embedded_sampler_base;
+               continue;
+            }
             if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                if (intr->intrinsic == nir_intrinsic_load_constant &&
@@ -6096,7 +6141,8 @@ static VkResult
 hk_rt_stage_to_nir(struct hk_device *dev,
                    VkPipelineCreateFlags2KHR pipeline_flags, const void *pNext,
                    const VkPipelineShaderStageCreateInfo *stage_info,
-                   nir_shader **nir_out)
+                   nir_shader **nir_out,
+                   struct vk_sampler_state_array *embedded_samplers_out)
 {
    if (pipeline_flags &
        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
@@ -6121,6 +6167,29 @@ hk_rt_stage_to_nir(struct hk_device *dev,
                                       nir_out);
    if (result != VK_SUCCESS)
       return result;
+
+   if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
+      const VkShaderDescriptorSetAndBindingMappingInfoEXT *desc_map =
+         vk_find_struct_const(
+            stage_info->pNext,
+            SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+      if (!desc_map) {
+         desc_map = vk_find_struct_const(
+            pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+      }
+      const vk_nir_lower_descriptor_heaps_options heap_options = {
+         .max_push_data_size = dev->vk.physical->properties.maxPushDataSize,
+         .lower_shader_record_index_to_non_uniform = true,
+      };
+      bool heaps_progress = false;
+      NIR_PASS(heaps_progress, *nir_out, vk_nir_lower_descriptor_heaps,
+               desc_map, &heap_options, embedded_samplers_out);
+      if (heaps_progress) {
+         NIR_PASS(_, *nir_out, nir_remove_dead_variables,
+                  nir_var_uniform | nir_var_image, NULL);
+         NIR_PASS(_, *nir_out, nir_opt_dce);
+      }
+   }
 
    /* spirv_to_nir puts outgoing ray and callable payloads
     * (SpvStorageClassRayPayloadKHR / CallableDataKHR) in
@@ -6305,11 +6374,15 @@ hk_compile_ray_tracing_stages(
          return VK_PIPELINE_COMPILE_REQUIRED;
 
       nir_shader *nir;
+      struct vk_sampler_state_array stage_embedded_samplers = {0};
       VkResult result = hk_rt_stage_to_nir(dev, pipeline_flags,
                                            create_info->pNext,
-                                           create_info->pStages + i, &nir);
-      if (result != VK_SUCCESS)
+                                           create_info->pStages + i, &nir,
+                                           &stage_embedded_samplers);
+      if (result != VK_SUCCESS) {
+         vk_sampler_state_array_finish(&stage_embedded_samplers);
          return result;
+      }
 
       /* Every stage's private storage is its frame of the megakernel's
        * scratch stack, so nothing may already be claiming scratch. */
@@ -6456,9 +6529,11 @@ hk_compile_ray_tracing_stages(
 
       pipeline->stages[i] = hk_rt_stage_nir_create(nir);
       if (!pipeline->stages[i]) {
+         vk_sampler_state_array_finish(&stage_embedded_samplers);
          ralloc_free(nir);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
+      pipeline->stages[i]->embedded_samplers = stage_embedded_samplers;
       pipeline->stages[i]->bcsel_exp = stage_bcsel_exp;
       pipeline->stages[i]->used_hit_fields = stage_hit_fields;
       pipeline->stages[i]->used_hit_fields_valid = true;
@@ -6897,6 +6972,7 @@ struct hk_rt_compile_job {
    struct util_queue_fence fence;
    struct vk_shader_compile_info info;
    struct vk_pipeline_robustness_state robustness;
+   struct vk_sampler_state *embedded_samplers;
    struct hk_rt_kernel *kernel;
    uint32_t max_depth;
    uint32_t stage_bcsel_exp;
@@ -6999,6 +7075,8 @@ hk_rt_compile_execute(void *data, void *global, int thread_index)
                              job->keep_end);
    job->result = hk_compile_shader(dev, &job->info, NULL,
                                    &dev->vk.enabled_features, NULL, &shader);
+   free(job->embedded_samplers);
+   job->embedded_samplers = NULL;
    if (job->result == VK_SUCCESS)
       job->kernel->shader = shader;
 }
@@ -7082,6 +7160,10 @@ hk_compile_rt_kernel_as(
    compiler.barycentrics_functions = _mesa_pointer_set_create(b->shader);
    compiler.stage_const_offsets = _mesa_pointer_hash_table_create(b->shader);
    util_dynarray_init(&compiler.const_slices, b->shader);
+   if (compiler.flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT)
+      compiler.stage_embedded_sampler_bases =
+         _mesa_pointer_hash_table_create(b->shader);
+   util_dynarray_init(&compiler.merged_embedded_samplers, b->shader);
    hk_rt_gather_kernel_payload_use(&compiler, raygen_group, b->shader);
 
    /* Deeper pipelines, and those whose inlined megakernel would copy 64-bit
@@ -7387,6 +7469,20 @@ hk_compile_rt_kernel_as(
    nir_remove_non_entrypoints(b->shader);
    hk_rt_reconcile_binding_access(b->shader, compiler.binding_vars);
 
+   const uint32_t merged_es_count = util_dynarray_num_elements(
+      &compiler.merged_embedded_samplers, struct vk_sampler_state);
+   struct vk_sampler_state *merged_es = NULL;
+   bool merged_es_oom = false;
+   if (merged_es_count > 0) {
+      merged_es = malloc(merged_es_count * sizeof(*merged_es));
+      if (!merged_es) {
+         merged_es_oom = true;
+      } else {
+         memcpy(merged_es, compiler.merged_embedded_samplers.data,
+                merged_es_count * sizeof(*merged_es));
+      }
+   }
+
    /* Destroy compiler-owned hash tables/sets before nir_sweep(b->shader), since
     * they are ralloc-parented to b->shader and no longer referenced below. */
    for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
@@ -7398,6 +7494,15 @@ hk_compile_rt_kernel_as(
    _mesa_set_destroy(compiler.barycentrics_functions, NULL);
    _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
    util_dynarray_fini(&compiler.const_slices);
+   if (compiler.stage_embedded_sampler_bases)
+      _mesa_hash_table_destroy(compiler.stage_embedded_sampler_bases, NULL);
+   util_dynarray_fini(&compiler.merged_embedded_samplers);
+
+   if (merged_es_oom) {
+      ralloc_free(b->shader);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    nir_sweep(b->shader);
 
    const struct nir_lower_compute_system_values_options compute_system_values = {
@@ -7436,6 +7541,7 @@ hk_compile_rt_kernel_as(
                                  &stack_base,
                                  &total_scratch)) {
       const uint32_t own_scratch = b->shader->scratch_size;
+      free(merged_es);
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "RT pipeline scratch (%u) + stack (%u) exceeds 32-bit limit",
@@ -7497,13 +7603,17 @@ hk_compile_rt_kernel_as(
     * the pipeline path does not have this hazard.) */
    struct vk_shader_compile_info info = {
       .stage = MESA_SHADER_COMPUTE,
-      .flags = 0,
+      .flags = (compiler.flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT)
+                  ? VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT
+                  : 0,
       .rt_flags = compiler.flags & MESA_VK_PIPELINE_RAY_TRACING_FLAGS,
       .next_stage_mask = 0,
       .nir = b->shader,
       .robustness = &rstate,
       .set_layout_count = pipeline->layout ? pipeline->layout->set_count : 0,
       .set_layouts = pipeline->layout ? pipeline->layout->set_layouts : NULL,
+      .embedded_sampler_count = merged_es_count,
+      .embedded_samplers = merged_es,
       .push_constant_range_count = 0,
       .push_constant_ranges = NULL,
    };
@@ -7513,6 +7623,8 @@ hk_compile_rt_kernel_as(
       job->info = info;
       job->robustness = rstate;
       job->info.robustness = &job->robustness;
+      job->embedded_samplers = merged_es;
+      job->info.embedded_samplers = job->embedded_samplers;
       job->max_depth = compiler.max_depth;
       job->stage_bcsel_exp = stage_bcsel_exp;
       job->continuation = compiler.continuation;
@@ -7529,8 +7641,10 @@ hk_compile_rt_kernel_as(
    hk_rt_finalize_kernel_nir(dev, b->shader, compiler.continuation,
                              compiler.global_stack, compiler.max_depth,
                              stage_bcsel_exp, keep_start, keep_end);
-   return hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
-                            pAllocator, &kernel->shader);
+   VkResult res = hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
+                                    pAllocator, &kernel->shader);
+   free(merged_es);
+   return res;
 }
 
 static VkResult
@@ -7939,6 +8053,16 @@ hk_rt_pipeline_key(struct hk_device *dev,
       _mesa_blake3_update(
          &hash, &info->pLibraryInterface->maxPipelineRayHitAttributeSize,
          sizeof(uint32_t));
+   }
+   if (flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
+      const VkShaderDescriptorSetAndBindingMappingInfoEXT *pipe_map =
+         vk_find_struct_const(
+            info->pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+      if (pipe_map) {
+         blake3_hash map_hash;
+         vk_hash_descriptor_heap_mappings(pipe_map, map_hash);
+         _mesa_blake3_update(&hash, map_hash, sizeof(map_hash));
+      }
    }
    _mesa_blake3_update(&hash, &info->stageCount, sizeof(uint32_t));
    for (uint32_t i = 0; i < info->stageCount; ++i) {

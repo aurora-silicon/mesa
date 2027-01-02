@@ -81,8 +81,10 @@
 #include "agx_bo.h"
 #include "hk_cmd_buffer.h"
 #include "pipe/p_defines.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
+#include "util/cache_ops.h"
 #include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -1474,6 +1476,9 @@ enum hk_feature_key {
     * writes no point size gets no default one, because hk_viewport_twin() has
     * it and draws the points. */
    HK_FEAT_POINT_TWIN = BITFIELD_BIT(17),
+
+   /* Shader compiled with VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT. */
+   HK_FEAT_DESCRIPTOR_HEAP = BITFIELD_BIT(18),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -12012,8 +12017,20 @@ hk_nir_share_bound_limits(nir_shader *nir)
 
 struct lower_ycbcr_state {
    bool select_border_sampler;
+   bool d3d_nearest_mip;
+   bool has_packed_ycbcr;
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *const *set_layouts;
+   uint32_t embedded_sampler_count;
+   const struct vk_sampler_state *embedded_samplers;
+};
+
+struct hk_ycbcr_tex_info {
+   const struct vk_ycbcr_conversion_state *conversion;
+   VkFilter min_filter;
+   VkFilter mag_filter;
+   float mip_lod_bias;
+   bool is_descriptor_buffer_or_heap;
 };
 
 static const struct hk_sampler *
@@ -12021,6 +12038,8 @@ lookup_ycbcr_sampler(const void *_state, uint32_t set, uint32_t binding,
                      uint32_t array_index)
 {
    const struct lower_ycbcr_state *state = _state;
+   if (set == VK_NIR_YCBCR_SET_IMMUTABLE_SAMPLERS)
+      return NULL;
    assert(set < state->set_layout_count);
    assert(state->set_layouts[set] != NULL);
    const struct hk_descriptor_set_layout *set_layout =
@@ -12041,22 +12060,53 @@ lookup_ycbcr_sampler(const void *_state, uint32_t set, uint32_t binding,
    return sampler && sampler->vk.ycbcr_conversion ? sampler : NULL;
 }
 
-static const struct hk_sampler *
-tex_ycbcr_sampler(nir_tex_instr *tex, const void *state)
+static bool
+tex_ycbcr_info(const nir_tex_instr *tex, const void *_state,
+               struct hk_ycbcr_tex_info *out)
 {
+   const struct lower_ycbcr_state *state = _state;
+   if (tex->embedded_sampler) {
+      if (tex->sampler_index >= state->embedded_sampler_count)
+         return false;
+      const struct vk_sampler_state *es =
+         &state->embedded_samplers[tex->sampler_index];
+      if (!es->has_ycbcr_conversion)
+         return false;
+      *out = (struct hk_ycbcr_tex_info){
+         .conversion = &es->ycbcr_conversion,
+         .min_filter = es->min_filter,
+         .mag_filter = es->mag_filter,
+         .mip_lod_bias = es->mip_lod_bias,
+         .is_descriptor_buffer_or_heap = true,
+      };
+      return true;
+   }
+
    int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    if (handle < 0)
-      return NULL;
+      return false;
    nir_deref_instr *deref = nir_src_as_deref(tex->src[handle].src);
    nir_variable *var = nir_deref_instr_get_variable(deref);
    unsigned index = 0;
    if (deref->deref_type == nir_deref_type_array) {
       if (!nir_src_is_const(deref->arr.index))
-         return NULL;
+         return false;
       index = nir_src_as_uint(deref->arr.index);
    }
-   return lookup_ycbcr_sampler(state, var->data.descriptor_set,
-                               var->data.binding, index);
+   const struct hk_sampler *sampler = lookup_ycbcr_sampler(
+      state, var->data.descriptor_set, var->data.binding, index);
+   if (!sampler)
+      return false;
+   *out = (struct hk_ycbcr_tex_info){
+      .conversion = &sampler->ycbcr,
+      .min_filter = sampler->min_filter,
+      .mag_filter = sampler->mag_filter,
+      .mip_lod_bias = sampler->mip_lod_bias,
+      .is_descriptor_buffer_or_heap =
+         (state->set_layouts[var->data.descriptor_set]->flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) != 0,
+   };
+   return true;
 }
 
 /* The LOD bias of a sample's immutable sampler, for
@@ -12069,6 +12119,24 @@ hk_immutable_sampler_bias(const nir_tex_instr *tex, const void *_state,
                           struct hk_known_sampler_bias *out)
 {
    const struct lower_ycbcr_state *state = _state;
+   if (tex->embedded_sampler) {
+      if (tex->sampler_index >= state->embedded_sampler_count)
+         return false;
+      const struct vk_sampler_state *es =
+         &state->embedded_samplers[tex->sampler_index];
+      if (es->has_ycbcr_conversion)
+         return false;
+      const bool d3d_noop =
+         state->d3d_nearest_mip &&
+         es->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+         es->mip_lod_bias == 0.0f && !es->anisotropy_enable;
+      *out = (struct hk_known_sampler_bias){
+         .bias = es->mip_lod_bias,
+         .nearest_mip_adjustment_only = d3d_noop,
+      };
+      return true;
+   }
+
    const int src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    if (src < 0)
       return false;
@@ -12114,11 +12182,12 @@ hk_immutable_sampler_bias(const nir_tex_instr *tex, const void *_state,
    return true;
 }
 
-static const struct hk_sampler *
-lookup_packed_ycbcr_sampler(nir_tex_instr *tex, const void *state)
+static bool
+lookup_packed_ycbcr_info(const nir_tex_instr *tex, const void *state,
+                         struct hk_ycbcr_tex_info *out)
 {
-   const struct hk_sampler *sampler = tex_ycbcr_sampler(tex, state);
-   return sampler && hk_packed_ycbcr_bits(sampler->ycbcr.format) ? sampler : NULL;
+   return tex_ycbcr_info(tex, state, out) &&
+          hk_packed_ycbcr_bits(out->conversion->format) != 0;
 }
 
 /* A null converted image occupies just the first descriptor-buffer record.
@@ -12128,15 +12197,9 @@ lookup_packed_ycbcr_sampler(nir_tex_instr *tex, const void *state)
 static bool
 guard_null_ycbcr_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 {
-   if (nir_tex_instr_is_query(tex) || !tex_ycbcr_sampler(tex, data))
-      return false;
-
-   const struct lower_ycbcr_state *state = data;
-   int src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   nir_variable *var =
-      nir_deref_instr_get_variable(nir_src_as_deref(tex->src[src].src));
-   if (!(state->set_layouts[var->data.descriptor_set]->flags &
-         VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT))
+   struct hk_ycbcr_tex_info info;
+   if (nir_tex_instr_is_query(tex) || !tex_ycbcr_info(tex, data, &info) ||
+       !info.is_descriptor_buffer_or_heap)
       return false;
 
    b->cursor = nir_before_instr(&tex->instr);
@@ -12156,7 +12219,8 @@ guard_null_ycbcr_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 static bool
 lower_packed_ycbcr_size(nir_builder *b, nir_tex_instr *tex, void *state)
 {
-   if (tex->op != nir_texop_txs || !lookup_packed_ycbcr_sampler(tex, state))
+   struct hk_ycbcr_tex_info info;
+   if (tex->op != nir_texop_txs || !lookup_packed_ycbcr_info(tex, state, &info))
       return false;
    b->cursor = nir_after_instr(&tex->instr);
    nir_def *size = nir_vector_insert_imm(b, &tex->def,
@@ -12178,8 +12242,16 @@ packed_ycbcr_word(nir_builder *b, nir_tex_instr *orig, nir_def *x,
    fetch->is_array = orig->is_array;
    fetch->dest_type = nir_type_float32;
    fetch->coord_components = coord->num_components;
-   fetch->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
-      orig->src[nir_tex_instr_src_index(orig, nir_tex_src_texture_deref)].src.ssa);
+   int tex_src_idx = nir_tex_instr_src_index(orig, nir_tex_src_texture_deref);
+   nir_tex_src_type tex_src_type = nir_tex_src_texture_deref;
+   if (tex_src_idx < 0) {
+      tex_src_idx =
+         nir_tex_instr_src_index(orig, nir_tex_src_texture_heap_offset);
+      tex_src_type = nir_tex_src_texture_heap_offset;
+   }
+   assert(tex_src_idx >= 0);
+   fetch->src[0] =
+      nir_tex_src_for_ssa(tex_src_type, orig->src[tex_src_idx].src.ssa);
    fetch->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
    fetch->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
    nir_def_init(&fetch->instr, &fetch->def, 4, 32);
@@ -12194,10 +12266,10 @@ lower_packed_ycbcr_center(nir_builder *b, nir_tex_instr *tex, void *state)
 {
    if (tex->op != nir_texop_txl)
       return false;
-   const struct hk_sampler *sampler = lookup_packed_ycbcr_sampler(tex, state);
-   if (!sampler)
+   struct hk_ycbcr_tex_info info;
+   if (!lookup_packed_ycbcr_info(tex, state, &info))
       return false;
-   const struct vk_ycbcr_conversion_state *conversion = &sampler->ycbcr;
+   const struct vk_ycbcr_conversion_state *conversion = info.conversion;
    unsigned bits = hk_packed_ycbcr_bits(conversion->format);
    bool first = hk_packed_ycbcr_luma_first(conversion->format);
    b->cursor = nir_before_instr(&tex->instr);
@@ -12255,9 +12327,19 @@ lower_packed_ycbcr_center(nir_builder *b, nir_tex_instr *tex, void *state)
 }
 
 static const struct vk_ycbcr_conversion_state *
-lookup_ycbcr_conversion(const void *state, uint32_t set, uint32_t binding,
+lookup_ycbcr_conversion(const void *_state, uint32_t set, uint32_t binding,
                         uint32_t array_index)
 {
+   const struct lower_ycbcr_state *state = _state;
+   if (set == VK_NIR_YCBCR_SET_IMMUTABLE_SAMPLERS) {
+      if (binding >= state->embedded_sampler_count)
+         return NULL;
+      const struct vk_sampler_state *es = &state->embedded_samplers[binding];
+      return (es->has_ycbcr_conversion &&
+              !hk_packed_ycbcr_bits(es->ycbcr_conversion.format))
+                ? &es->ycbcr_conversion
+                : NULL;
+   }
    const struct hk_sampler *sampler =
       lookup_ycbcr_sampler(state, set, binding, array_index);
    /* Packed images were reconstructed by the native word-sampling pass. */
@@ -12279,27 +12361,19 @@ lower_ycbcr_explicit(nir_builder *b, nir_tex_instr *tex, void *state)
    default:
       return false;
    }
-   const int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   if (handle < 0)
-      return false;
-   nir_deref_instr *deref = nir_src_as_deref(tex->src[handle].src);
-   nir_variable *var = nir_deref_instr_get_variable(deref);
-   unsigned index = 0;
-   if (deref->deref_type == nir_deref_type_array) {
-      if (!nir_src_is_const(deref->arr.index))
-         return false;
-      index = nir_src_as_uint(deref->arr.index);
-   }
-   const struct hk_sampler *sampler = lookup_ycbcr_sampler(
-      state, var->data.descriptor_set, var->data.binding, index);
-   if (!sampler || !sampler->ycbcr.force_explicit_reconstruction)
+   const struct lower_ycbcr_state *ycbcr_state = state;
+   struct hk_ycbcr_tex_info yinfo;
+   if (!tex_ycbcr_info(tex, state, &yinfo) ||
+       !(yinfo.conversion->force_explicit_reconstruction ||
+         (ycbcr_state->has_packed_ycbcr &&
+          hk_packed_ycbcr_bits(yinfo.conversion->format))))
       return false;
 
    assert(tex->sampler_dim == GLSL_SAMPLER_DIM_2D);
    b->cursor = nir_before_instr(&tex->instr);
    nir_def *size =
       nir_u2f32(b, nir_channels(b, nir_get_texture_size(b, tex), 3));
-   if (hk_packed_ycbcr_bits(sampler->ycbcr.format))
+   if (hk_packed_ycbcr_bits(yinfo.conversion->format))
       size = nir_fmul(b, size, nir_imm_vec2(b, 2, 1));
    nir_def *coord =
       tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
@@ -12309,13 +12383,13 @@ lower_ycbcr_explicit(nir_builder *b, nir_tex_instr *tex, void *state)
       uv = nir_fadd(b, uv, nir_i2f32(b, tex->src[offset].src.ssa));
 
    nir_def *linear;
-   if (sampler->min_filter == sampler->mag_filter) {
-      linear = nir_imm_bool(b, sampler->min_filter == VK_FILTER_LINEAR);
+   if (yinfo.min_filter == yinfo.mag_filter) {
+      linear = nir_imm_bool(b, yinfo.min_filter == VK_FILTER_LINEAR);
    } else {
       nir_def *lod;
       if (tex->op == nir_texop_txl) {
          lod = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src.ssa;
-         lod = nir_fadd_imm(b, lod, sampler->mip_lod_bias);
+         lod = nir_fadd_imm(b, lod, yinfo.mip_lod_bias);
       } else if (tex->op == nir_texop_txd) {
          nir_def *dx = nir_fmul(
             b, size,
@@ -12327,7 +12401,7 @@ lower_ycbcr_explicit(nir_builder *b, nir_tex_instr *tex, void *state)
             nir_flog2(b, nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy)));
          lod = nir_ffma(b, log2_rho,
                         nir_imm_floatN_t(b, 0.5, log2_rho->bit_size),
-                        nir_imm_floatN_t(b, sampler->mip_lod_bias,
+                        nir_imm_floatN_t(b, yinfo.mip_lod_bias,
                                          log2_rho->bit_size));
       } else {
          lod = nir_get_texture_lod(b, tex);
@@ -12338,8 +12412,8 @@ lower_ycbcr_explicit(nir_builder *b, nir_tex_instr *tex, void *state)
       }
       linear =
          nir_bcsel(b, nir_fle_imm(b, lod, 0.0),
-                   nir_imm_bool(b, sampler->mag_filter == VK_FILTER_LINEAR),
-                   nir_imm_bool(b, sampler->min_filter == VK_FILTER_LINEAR));
+                   nir_imm_bool(b, yinfo.mag_filter == VK_FILTER_LINEAR),
+                   nir_imm_bool(b, yinfo.min_filter == VK_FILTER_LINEAR));
    }
 
    nir_def *pos = nir_bcsel(b, linear, nir_fadd_imm(b, uv, -0.5), uv);
@@ -12395,8 +12469,17 @@ static const struct vk_ycbcr_conversion_state *
 plane_tex_conversion(nir_tex_instr *tex, const void *state, unsigned *plane)
 {
    const int plane_src = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   if (plane_src < 0 || !nir_src_is_const(tex->src[plane_src].src))
+      return NULL;
+
+   *plane = nir_src_as_uint(tex->src[plane_src].src);
+   if (tex->embedded_sampler) {
+      return lookup_ycbcr_conversion(state, VK_NIR_YCBCR_SET_IMMUTABLE_SAMPLERS,
+                                     tex->sampler_index, 0);
+   }
+
    const int deref_src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   if (plane_src < 0 || deref_src < 0 || !nir_src_is_const(tex->src[plane_src].src))
+   if (deref_src < 0)
       return NULL;
 
    nir_deref_instr *deref = nir_src_as_deref(tex->src[deref_src].src);
@@ -12408,7 +12491,6 @@ plane_tex_conversion(nir_tex_instr *tex, const void *state, unsigned *plane)
          return NULL;
       array_index = nir_src_as_uint(deref->arr.index);
    }
-   *plane = nir_src_as_uint(tex->src[plane_src].src);
    return lookup_ycbcr_conversion(state, var->data.descriptor_set,
                                   var->data.binding, array_index);
 }
@@ -12454,8 +12536,16 @@ lower_ycbcr_chroma_blend(nir_builder *b, nir_tex_instr *tex, void *state)
       return false;
    }
 
-   const int deref_src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   nir_def *texture = tex->src[deref_src].src.ssa;
+   int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   nir_tex_src_type tex_src_type = nir_tex_src_texture_deref;
+   if (tex_src_idx < 0) {
+      tex_src_idx =
+         nir_tex_instr_src_index(tex, nir_tex_src_texture_heap_offset);
+      tex_src_type = nir_tex_src_texture_heap_offset;
+   }
+   if (tex_src_idx < 0)
+      return false;
+   nir_def *texture = tex->src[tex_src_idx].src.ssa;
    b->cursor = nir_before_instr(&tex->instr);
 
    nir_tex_instr *txs = nir_tex_instr_create(b->shader, 2);
@@ -12463,7 +12553,7 @@ lower_ycbcr_chroma_blend(nir_builder *b, nir_tex_instr *tex, void *state)
    txs->sampler_dim = tex->sampler_dim;
    txs->is_array = tex->is_array;
    txs->dest_type = nir_type_int32;
-   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture);
+   txs->src[0] = nir_tex_src_for_ssa(tex_src_type, texture);
    txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_plane, nir_imm_int(b, plane));
    nir_def_init(&txs->instr, &txs->def, nir_tex_instr_dest_size(txs), 32);
    nir_builder_instr_insert(b, &txs->instr);
@@ -12506,7 +12596,7 @@ lower_ycbcr_chroma_blend(nir_builder *b, nir_tex_instr *tex, void *state)
       fetch->is_array = tex->is_array;
       fetch->dest_type = tex->dest_type;
       fetch->coord_components = texel->num_components;
-      fetch->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture);
+      fetch->src[0] = nir_tex_src_for_ssa(tex_src_type, texture);
       fetch->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, texel);
       fetch->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
       fetch->src[3] = nir_tex_src_for_ssa(nir_tex_src_plane, nir_imm_int(b, plane));
@@ -12535,31 +12625,18 @@ lower_ycbcr_chroma_blend(nir_builder *b, nir_tex_instr *tex, void *state)
 static bool
 lower_ycbcr_plane_range(nir_builder *b, nir_tex_instr *tex, void *data)
 {
-   const int plane_src = nir_tex_instr_src_index(tex, nir_tex_src_plane);
-   const int deref_src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   if (plane_src < 0 || deref_src < 0 || tex->op == nir_texop_txs ||
+   if (tex->op == nir_texop_txs ||
        tex->op == nir_texop_query_levels || tex->op == nir_texop_lod)
       return false;
 
-   nir_deref_instr *deref = nir_src_as_deref(tex->src[deref_src].src);
-   nir_variable *var = nir_deref_instr_get_variable(deref);
-   unsigned array_index = 0;
-   if (deref->deref_type != nir_deref_type_var) {
-      if (deref->deref_type != nir_deref_type_array ||
-          !nir_src_is_const(deref->arr.index))
-         return false;
-      array_index = nir_src_as_uint(deref->arr.index);
-   }
-
+   unsigned plane;
    const struct vk_ycbcr_conversion_state *conversion =
-      lookup_ycbcr_conversion(data, var->data.descriptor_set,
-                              var->data.binding, array_index);
+      plane_tex_conversion(tex, data, &plane);
    if (!conversion)
       return false;
 
    const struct vk_format_ycbcr_info *info =
       vk_format_get_ycbcr_info(conversion->format);
-   const unsigned plane = nir_src_as_uint(tex->src[plane_src].src);
    if (!info || plane >= info->n_planes)
       return false;
 
@@ -12832,7 +12909,19 @@ static bool
 hk_tex_known_no_custom_border(const nir_tex_instr *tex,
                               const struct lower_ycbcr_state *state)
 {
-   if (!state || !state->set_layouts)
+   if (!state)
+      return false;
+
+   if (tex->embedded_sampler &&
+       tex->sampler_index < state->embedded_sampler_count) {
+      const struct vk_sampler_state *es =
+         &state->embedded_samplers[tex->sampler_index];
+      return es->address_mode_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
+             es->address_mode_v != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
+             es->address_mode_w != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+   }
+
+   if (!state->set_layouts)
       return false;
 
    return hk_sampler_deref_known_no_custom_border(
@@ -13657,12 +13746,18 @@ hk_scaled_sample_guard(const nir_shader *nir)
    return nir->info.internal;
 }
 
+struct hk_scaled_sample_ctx {
+   const struct hk_physical_device *pdev;
+   bool descriptor_heap;
+};
+
 /* Image-view formats are dynamic descriptor state. Recover scaled samples
  * from the integer descriptor result without changing ordinary float samples. */
 static bool
 lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 {
-   const struct hk_physical_device *pdev = data;
+   const struct hk_scaled_sample_ctx *ctx = data;
+   const struct hk_physical_device *pdev = ctx ? ctx->pdev : NULL;
    if (tex->backend_flags & HK_TEXTURE_FLAG_NO_SCALED)
       return false;
    /* No scaled format is sampleable on this device, so no valid application
@@ -13688,35 +13783,47 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
       return false;
    b->cursor = nir_before_instr(&tex->instr);
    nir_def *desc = nir_load_from_texture_handle_agx(b, tex->src[handle].src.ssa);
-   /* Read scaled_conversion through an aligned 32-bit load.
-    *
-    * MEASURED on G17P: as a 16-bit load at descriptor offset 50 this returned
-    * the offset-40 word -- sampler_index, the application sampler heap index
-    * plus its +28 bias, so kind came back as 29 instead of 0 -- on a subset of
-    * waves. A non-zero kind sends an already-float sample through u2f32(), and
-    * the affected lanes returned exactly u2f32(bits(value)).
-    *
-    * The 16-bit form lowers to a load_constant_agx whose offset cannot fold
-    * into the scaled index, so the offset is added to the descriptor-set base
-    * and the load issues against a general-register base rather than the
-    * uniform-register one the other descriptor reads use. Reading the field as
-    * the upper half of the aligned 32-bit word at offset 48 (min_lod_uint16
-    * occupies 48..49, scaled_conversion 50..51) restores the folded, uniform
-    * base form and fixes it.
-    *
-    * Note this does not fully explain the hardware behaviour: sampled_heap_index
-    * at offset 68 is likewise not eight-byte aligned and reads correctly, so
-    * alignment alone is not the discriminator. The fix is justified by
-    * measurement, not by a complete model, and other narrow descriptor reads
-    * (clamp_0 at 42, the lod fields at 44/46) have not been audited for this.
-    */
-   nir_def *pair = nir_load_global_constant(b, 1, 32,
-      nir_iadd_imm(b, desc,
-                   32 + offsetof(struct hk_sampled_image_descriptor_sw,
-                                 min_lod_uint16)),
-      .align_mul = 4);
-   nir_def *kind = nir_iand_imm(b, nir_u2u16(b, nir_ushr_imm(b, pair, 16)),
-                                ~HK_SAMPLER_REDUCTION_MODE_MASK & 0xffffu);
+   nir_def *kind;
+   if (ctx && ctx->descriptor_heap) {
+      nir_def *word = nir_load_global_constant(
+         b, 1, 32,
+         nir_iadd_imm(
+            b, desc,
+            offsetof(struct hk_heap_sampled_image_descriptor, scaled_conversion)),
+         .align_mul = 4);
+      kind = nir_iand_imm(b, nir_u2u16(b, word),
+                          ~HK_SAMPLER_REDUCTION_MODE_MASK & 0xffffu);
+   } else {
+      /* Read scaled_conversion through an aligned 32-bit load.
+       *
+       * MEASURED on G17P: as a 16-bit load at descriptor offset 50 this returned
+       * the offset-40 word -- sampler_index, the application sampler heap index
+       * plus its +28 bias, so kind came back as 29 instead of 0 -- on a subset of
+       * waves. A non-zero kind sends an already-float sample through u2f32(), and
+       * the affected lanes returned exactly u2f32(bits(value)).
+       *
+       * The 16-bit form lowers to a load_constant_agx whose offset cannot fold
+       * into the scaled index, so the offset is added to the descriptor-set base
+       * and the load issues against a general-register base rather than the
+       * uniform-register one the other descriptor reads use. Reading the field as
+       * the upper half of the aligned 32-bit word at offset 48 (min_lod_uint16
+       * occupies 48..49, scaled_conversion 50..51) restores the folded, uniform
+       * base form and fixes it.
+       *
+       * Note this does not fully explain the hardware behaviour: sampled_heap_index
+       * at offset 68 is likewise not eight-byte aligned and reads correctly, so
+       * alignment alone is not the discriminator. The fix is justified by
+       * measurement, not by a complete model, and other narrow descriptor reads
+       * (clamp_0 at 42, the lod fields at 44/46) have not been audited for this.
+       */
+      nir_def *pair = nir_load_global_constant(b, 1, 32,
+         nir_iadd_imm(b, desc,
+                      32 + offsetof(struct hk_sampled_image_descriptor_sw,
+                                    min_lod_uint16)),
+         .align_mul = 4);
+      kind = nir_iand_imm(b, nir_u2u16(b, nir_ushr_imm(b, pair, 16)),
+                          ~HK_SAMPLER_REDUCTION_MODE_MASK & 0xffffu);
+   }
    b->cursor = nir_after_instr(&tex->instr);
    nir_def *value = &tex->def;
 
@@ -15565,7 +15672,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       bool lower_minmax, bool minmax_border_active,
                       bool lower_sparse_texel, bool allow_long_texel,
                       uint8_t store_window_mask, bool can_post_lower,
-                      bool *added_loop_out)
+                      bool descriptor_heap, bool *added_loop_out)
 {
    struct vk_pipeline_robustness_state norobust_rs_pre;
    if (HK_PERF(dev, NOROBUST)) {
@@ -15624,10 +15731,14 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
                lower_scaled_storage, nir_metadata_none,
                hk_device_physical(dev));
+      struct hk_scaled_sample_ctx scaled_ctx = {
+         .pdev = hk_device_physical(dev),
+         .descriptor_heap = descriptor_heap,
+      };
       NIR_PASS(lowered_complex, nir, nir_shader_tex_pass, lower_scaled_sample,
                hk_scaled_sample_guard(nir) ? nir_metadata_none
                                            : nir_metadata_control_flow,
-               hk_device_physical(dev));
+               &scaled_ctx);
    }
    NIR_PASS(_, nir, nir_shader_tex_pass, clear_no_scaled_flag_tex,
             nir_metadata_all, NULL);
@@ -15662,6 +15773,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       unsigned tex_gen = agx_chip_descriptor_generation(dev->dev.chip);
+      if (descriptor_heap)
+         tex_gen |= AGX_NIR_TEXTURE_DESCRIPTOR_HEAP;
       if (agx_chip_is_agx3d(dev->dev.chip))
          tex_gen |= AGX_NIR_TEXTURE_GENERATION_G18G |
                     AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
@@ -15691,14 +15804,18 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                   (void *)dev);
       }
 
-      NIR_PASS(_, nir, agx_nir_lower_texture_for_generation,
-               agx_chip_descriptor_generation(dev->dev.chip));
+      unsigned tex_gen = agx_chip_descriptor_generation(dev->dev.chip);
+      if (descriptor_heap)
+         tex_gen |= AGX_NIR_TEXTURE_DESCRIPTOR_HEAP;
+      NIR_PASS(_, nir, agx_nir_lower_texture_for_generation, tex_gen);
    }
    if (agx_chip_agx3_path(dev->dev.chip) &&
        agx_chip_has_storage_image_multisample(dev->dev.chip)) {
       unsigned ms_gen = agx_chip_descriptor_generation(dev->dev.chip);
       if (ms_gen == 10)
          ms_gen |= AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
+      if (descriptor_heap)
+         ms_gen |= AGX_NIR_TEXTURE_DESCRIPTOR_HEAP;
       NIR_PASS(lowered_complex, nir,
                agx_nir_lower_multisampled_image_store_for_generation, ms_gen);
    } else {
@@ -15855,6 +15972,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 bool is_multiview, VkShaderStageFlags next_stage_mask,
                 uint32_t set_layout_count,
                 struct vk_descriptor_set_layout *const *set_layouts,
+                uint32_t embedded_sampler_count,
+                const struct vk_sampler_state *embedded_samplers,
                 enum hk_feature_key features, bool defer_min_lod,
                 bool defer_minmax, bool defer_sparse_bda, bool defer_lod_bias,
                 bool defer_long_texel, bool defer_store_window,
@@ -15926,9 +16045,15 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                nir->info.tess.tcs_vertices_out, NULL);
    }
 
+   struct hk_instance *instance = hk_physical_device_instance(
+      (struct hk_physical_device *)dev->vk.physical);
    const struct lower_ycbcr_state ycbcr_state = {
+      .d3d_nearest_mip = instance->drirc.misc.d3d_nearest_mip,
+      .has_packed_ycbcr = agx_chip_has_packed_ycbcr(dev->dev.chip),
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
+      .embedded_sampler_count = embedded_sampler_count,
+      .embedded_samplers = embedded_samplers,
    };
    NIR_PASS(lowered_complex, nir, nir_shader_tex_pass, guard_null_ycbcr_sample,
             nir_metadata_none, (void *)&ycbcr_state);
@@ -16055,8 +16180,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const struct lower_ycbcr_state layouts = {
       .select_border_sampler =
          agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+      .d3d_nearest_mip = instance->drirc.misc.d3d_nearest_mip,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
+      .embedded_sampler_count = embedded_sampler_count,
+      .embedded_samplers = embedded_samplers,
    };
    /* An immutable sampler's bias is known here, so only the other samplers
     * load theirs, below or in a twin compiled once a biased sampler exists.
@@ -16110,9 +16238,6 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                hk_lower_g17p_sampler_bias, nir_metadata_control_flow,
                (void *)&lookup);
    }
-
-   struct hk_instance *instance = hk_physical_device_instance(
-      (struct hk_physical_device *)dev->vk.physical);
 
    if (!defer_min_lod && !defer_lod_bias &&
        !(defer_long_texel &&
@@ -16204,20 +16329,39 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       hk_nir_compute_pack_loop_bound(nir, NULL, 0, pack_loop_bound);
 
    bool lowered_desc = false;
-   NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_ex, rs,
-            set_layout_count, set_layouts, sparse_store_guards,
-            sparse_store_guards, defer_sparse_bda,
-            hk_device_ssbo_addr_has_map(&dev->dev), dev->dev.sparse_ro_offset,
-            hk_device_physical(dev)->scaled_sampling,
-            agx_chip_sampler_has_lod_bias(dev->dev.chip),
-            instance->drirc.misc.d3d_nearest_mip,
-            hk_coherent_images_in_memory(&dev->dev),
-            false,
-            agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
-            gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev),
-            agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
-            defer_lod_bias && agx_chip_agx3_path(dev->dev.chip) &&
-               agx_chip_sampler_has_lod_bias(dev->dev.chip));
+   if (features & HK_FEAT_DESCRIPTOR_HEAP) {
+      NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_heap, rs,
+               agx_chip_descriptor_generation(dev->dev.chip),
+               agx_chip_has_border_color_swizzle_from_image(dev->dev.chip),
+               sparse_store_guards, sparse_store_guards, defer_sparse_bda,
+               hk_device_ssbo_addr_has_map(&dev->dev),
+               dev->dev.sparse_ro_offset,
+               hk_device_physical(dev)->scaled_sampling,
+               agx_chip_sampler_has_lod_bias(dev->dev.chip),
+               instance->drirc.misc.d3d_nearest_mip,
+               hk_coherent_images_in_memory(&dev->dev),
+               agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
+               gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev),
+               agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+               defer_lod_bias && agx_chip_agx3_path(dev->dev.chip) &&
+                  agx_chip_sampler_has_lod_bias(dev->dev.chip));
+   } else {
+      NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_ex, rs,
+               set_layout_count, set_layouts, sparse_store_guards,
+               sparse_store_guards, defer_sparse_bda,
+               hk_device_ssbo_addr_has_map(&dev->dev),
+               dev->dev.sparse_ro_offset,
+               hk_device_physical(dev)->scaled_sampling,
+               agx_chip_sampler_has_lod_bias(dev->dev.chip),
+               instance->drirc.misc.d3d_nearest_mip,
+               hk_coherent_images_in_memory(&dev->dev),
+               false,
+               agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
+               gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev),
+               agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+               defer_lod_bias && agx_chip_agx3_path(dev->dev.chip) &&
+                  agx_chip_sampler_has_lod_bias(dev->dev.chip));
+   }
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
@@ -16597,7 +16741,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const bool post_lower =
       hk_lower_nir_post_tex(dev, nir, rs, false, 0u, lower_minmax,
                             lower_custom_border, true, true, sw_mask,
-                            can_post_lower, NULL);
+                            can_post_lower,
+                            (features & HK_FEAT_DESCRIPTOR_HEAP) != 0, NULL);
    if (can_post_lower_out)
       *can_post_lower_out = post_lower;
 }
@@ -16607,10 +16752,13 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
              const struct vk_pipeline_robustness_state *rs, bool is_multiview,
              VkShaderStageFlags next_stage_mask, uint32_t set_layout_count,
              struct vk_descriptor_set_layout *const *set_layouts,
+             uint32_t embedded_sampler_count,
+             const struct vk_sampler_state *embedded_samplers,
              enum hk_feature_key features)
 {
    hk_lower_nir_ex(dev, nir, rs, is_multiview, next_stage_mask,
-                   set_layout_count, set_layouts, features, false, false, false,
+                   set_layout_count, set_layouts, embedded_sampler_count,
+                   embedded_samplers, features, false, false, false,
                    false, false, false, true, false, NULL, NULL, NULL, NULL);
 }
 
@@ -18545,6 +18693,8 @@ hk_nir_function_reads_external_memory(nir_function_impl *impl)
          case nir_intrinsic_deref_atomic:
          case nir_intrinsic_deref_atomic_swap:
          case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_resource_heap_data:
+         case nir_intrinsic_load_heap_descriptor:
          case nir_intrinsic_load_global:
          case nir_intrinsic_load_global_constant:
          case nir_intrinsic_load_global_bounded:
@@ -18641,6 +18791,8 @@ hk_nir_function_reads_ubo(nir_function_impl *impl)
          }
          case nir_intrinsic_load_ubo:
          case nir_intrinsic_load_ubo_vec4:
+         case nir_intrinsic_load_resource_heap_data:
+         case nir_intrinsic_load_heap_descriptor:
             return true;
          default: {
             const char *name = nir_intrinsic_infos[intr->intrinsic].name;
@@ -18710,6 +18862,8 @@ hk_nir_function_reads_global_memory(nir_function_impl *impl)
          }
          case nir_intrinsic_deref_atomic:
          case nir_intrinsic_deref_atomic_swap:
+         case nir_intrinsic_load_resource_heap_data:
+         case nir_intrinsic_load_heap_descriptor:
          case nir_intrinsic_load_global:
          case nir_intrinsic_load_global_constant:
          case nir_intrinsic_load_global_bounded:
@@ -19363,6 +19517,8 @@ hk_nir_function_reads_buffer_memory(nir_function_impl *impl)
          case nir_intrinsic_deref_atomic:
          case nir_intrinsic_deref_atomic_swap:
          case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_resource_heap_data:
+         case nir_intrinsic_load_heap_descriptor:
          case nir_intrinsic_load_global:
          case nir_intrinsic_load_global_constant:
          case nir_intrinsic_load_global_bounded:
@@ -21105,6 +21261,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       return VK_NOT_READY;
    }
 
+   const bool descriptor_heap = (features & HK_FEAT_DESCRIPTOR_HEAP) != 0;
+   shader->info.uses_descriptor_heap = descriptor_heap;
+   if (descriptor_heap) {
+      static_set_mask = 0;
+      set_count = MAX2(set_count, hk_desc_heap_embedded_set_for_stage(sw_stage) + 1);
+   }
+
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
    const struct hk_nir_image_access img = hk_shader_image_access(nir);
    const uint8_t reads_img_dims = img.read_dims;
@@ -21219,7 +21382,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * as hardware VS variants; legacy descriptor-base/index operands do
        * not encode as native G17P texture fetches. Lower before changing the
        * NIR stage so both variants retain the vertex preamble convention. */
-      if (agx_nir_lower_g17p_indexed_samplers(nir, native_agx3)) {
+      if (descriptor_heap
+             ? agx_nir_lower_g17p_indexed_samplers_heap(nir, native_agx3)
+             : agx_nir_lower_g17p_indexed_samplers(nir, native_agx3)) {
          shader->info.agx3_indexed_sampler_valid = true;
 
          /* Native G17P publishes texture/sampler heap pointers in halves
@@ -21254,7 +21419,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * the same register-operand SMP form selected after this rewrite. The
        * VDM-launched mesh program takes the heaps in uniform halves 0..7 like
        * the vertex program (hk_g17p_graphics_uniform_ranges()). */
-      if (agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
+      if (descriptor_heap
+             ? agx_nir_lower_g17p_indexed_samplers_heap(nir, native_agx3)
+             : agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
          shader->info.agx3_indexed_sampler_valid = true;
    } else if (agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
               nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -21292,7 +21459,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          set_count = 0;
       } else {
          ralloc_free(candidate);
-         if (agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
+         if (descriptor_heap
+                ? agx_nir_lower_g17p_indexed_samplers_heap(nir, native_agx3)
+                : agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
             shader->info.agx3_indexed_sampler_valid = true;
       }
    } else if (agx_chip_is_agx3d(dev->dev.chip) &&
@@ -21354,7 +21523,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          } else if (ops.has_tex || ops.has_bindless_image_read) {
             nir_shader *c = nir_shader_clone(NULL, nir);
             shader->info.agx3_indexed_sampler_valid = hk_g18g_keep_lowered(
-               &nir, c, c && agx_nir_lower_g17p_indexed_samplers(c, native_agx3));
+               &nir, c,
+               c && (descriptor_heap
+                        ? agx_nir_lower_g17p_indexed_samplers_heap(c, native_agx3)
+                        : agx_nir_lower_g17p_indexed_samplers(c, native_agx3)));
          }
       }
       shader->info.g18_unlowered_image =
@@ -21426,7 +21598,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (!lowered && (ops.has_tex || ops.has_bindless_image_read)) {
          nir_shader *candidate = nir_shader_clone(NULL, nir);
          if (candidate &&
-             agx_nir_lower_g17p_indexed_samplers(candidate, native_agx3)) {
+             (descriptor_heap
+                 ? agx_nir_lower_g17p_indexed_samplers_heap(candidate, native_agx3)
+                 : agx_nir_lower_g17p_indexed_samplers(candidate, native_agx3))) {
             /* Keep the storage image BINDLESS alongside indexed samplers.
              *
              * Do not turn its store into the immediate-slot form: an
@@ -21478,7 +21652,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    }
 
    if (agx_chip_g17_m5(dev->dev.chip) &&
-       agx_nir_lower_g17g_indexed_reads(nir)) {
+       (descriptor_heap
+           ? agx_nir_lower_g17g_indexed_reads_heap(nir)
+           : agx_nir_lower_g17g_indexed_reads(nir))) {
       shader->info.agx3_indexed_sampler_valid = true;
       if (nir->info.stage == MESA_SHADER_VERTEX) {
          /* Both native AGX3 shader ABIs reserve halves 0..7 for the texture
@@ -21948,7 +22124,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * Dynamic descriptors use the root directly and need no set pointer. */
    const bool vs_dma = sw_stage == MESA_SHADER_VERTEX && hw &&
                        nir->info.stage == MESA_SHADER_VERTEX;
-   if (vs_dma && hk_chip_gfx_uniform_dma(dev->dev.chip))
+   if (descriptor_heap)
+      set_count = layout.used_sets;
+   else if (vs_dma && hk_chip_gfx_uniform_dma(dev->dev.chip))
       set_count = MIN2(set_count, layout.used_sets);
    shader->info.set_count = set_count;
 
@@ -21991,7 +22169,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool fs_reads_descriptors =
       nir->info.stage == MESA_SHADER_FRAGMENT &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
-       nir->info.num_images || hk_nir_has_tex(nir));
+       nir->info.num_images || hk_nir_has_tex(nir) ||
+       (descriptor_heap && layout.used_sets > 0));
    const bool m5_fs_cprog = agx_chip_g17_m5(dev->dev.chip) &&
       sw_stage == MESA_SHADER_FRAGMENT && fs_reads_descriptors &&
       !shader->info.fs.inline_sample_shading &&
@@ -23278,6 +23457,15 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       free(obj->tensor_op_secondary);
    }
 
+   if (obj->embedded_sampler_refs) {
+      for (uint32_t i = 0; i < obj->embedded_sampler_count; i++)
+         hk_embedded_sampler_refs_finish(dev, &obj->embedded_sampler_refs[i]);
+      free(obj->embedded_sampler_refs);
+   }
+   free(obj->embedded_samplers);
+   if (obj->embedded_samplers_bo)
+      agx_bo_unreference(&dev->dev, obj->embedded_samplers_bo);
+
    if (obj->binary_cache_entry)
       hk_shader_binary_cache_entry_unref(dev, obj->binary_cache_entry);
 
@@ -23389,6 +23577,13 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
+         case nir_intrinsic_image_heap_input_attachment_load:
+         case nir_intrinsic_image_heap_depth_input_attachment_load:
+         case nir_intrinsic_image_heap_stencil_input_attachment_load:
+            *has_any = true;
+            eligible = false;
+            mask_known = false;
+            continue;
          case nir_intrinsic_image_deref_input_attachment_load:
          case nir_intrinsic_image_deref_depth_input_attachment_load:
          case nir_intrinsic_image_deref_stencil_input_attachment_load:
@@ -23720,6 +23915,8 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    if (agx_nir_per_vertex_inputs(nir))
       hk_lower_fs_per_vertex_inputs(nir);
 
+   const bool lr_descriptor_heap = (features & HK_FEAT_DESCRIPTOR_HEAP) != 0;
+   meta.uses_descriptor_heap = lr_descriptor_heap;
    if (agx_chip_uses_indexed_sampler_path(dev->dev.chip)) {
       const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
       nir_shader *candidate =
@@ -23739,11 +23936,15 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
          set_count = 0;
       } else {
          ralloc_free(candidate);
-         if (agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
+         if (lr_descriptor_heap
+                ? agx_nir_lower_g17p_indexed_samplers_heap(nir, native_agx3)
+                : agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
             meta.agx3_indexed_sampler_valid = true;
       }
    } else if (agx_chip_g17_m5(dev->dev.chip) &&
-              agx_nir_lower_g17g_indexed_reads(nir)) {
+              (lr_descriptor_heap
+                  ? agx_nir_lower_g17g_indexed_reads_heap(nir)
+                  : agx_nir_lower_g17g_indexed_reads(nir))) {
       meta.agx3_indexed_sampler_valid = true;
    }
 
@@ -29355,6 +29556,9 @@ hk_decide_lazy_emulation(struct hk_device *dev, nir_shader *nir,
                          enum hk_feature_key features, bool allow_late_twin,
                          struct hk_lazy_emulation *lazy)
 {
+   if (features & HK_FEAT_DESCRIPTOR_HEAP)
+      return;
+
    const uint32_t cand_mask =
       hk_lazy_min_lod_enabled(dev, nir, features, info->next_stage_mask,
                               info->set_layout_count, info->set_layouts,
@@ -29448,7 +29652,8 @@ hk_clone_local_read_nir(struct hk_device *dev, const nir_shader *nir,
    hk_nir_lower_input_attachments_to_outputs(lr_nir);
    hk_lower_nir_ex(dev, lr_nir, info->robustness, is_multiview,
                    info->next_stage_mask, info->set_layout_count,
-                   info->set_layouts, features, lazy->deferred_min_lod,
+                   info->set_layouts, info->embedded_sampler_count,
+                   info->embedded_samplers, features, lazy->deferred_min_lod,
                    lazy->deferred_minmax, lazy->deferred_sparse_bda,
                    lazy->deferred_lod_bias, lazy->deferred_long_texel,
                    lazy->deferred_store_window, false, false, NULL,
@@ -29481,12 +29686,68 @@ hk_clone_local_read_nir(struct hk_device *dev, const nir_shader *nir,
             ? lazy->min_lod_emulated_mask
             : 0u,
          lower_minmax, lower_border, !lazy->deferred_sparse_bda,
-         !lazy->deferred_long_texel, sw_mask, can_post_lower, NULL);
+         !lazy->deferred_long_texel, sw_mask, can_post_lower,
+         (features & HK_FEAT_DESCRIPTOR_HEAP) != 0, NULL);
    }
    NIR_PASS(_, lr_nir, hk_nir_widen_16bit_varyings, HK_NIR_WIDEN_16BIT_INPUTS);
    NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass, hk_widen_integer_io,
             nir_metadata_control_flow, NULL);
    return lr_nir;
+}
+
+static VkResult
+hk_api_shader_init_embedded_samplers(struct hk_device *dev,
+                                     struct hk_api_shader *obj,
+                                     const struct vk_sampler_state *samplers,
+                                     uint32_t count)
+{
+   if (count == 0)
+      return VK_SUCCESS;
+
+   obj->embedded_samplers = calloc(count, sizeof(*obj->embedded_samplers));
+   obj->embedded_sampler_refs =
+      calloc(count, sizeof(*obj->embedded_sampler_refs));
+   if (!obj->embedded_samplers || !obj->embedded_sampler_refs)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   memcpy(obj->embedded_samplers, samplers,
+          count * sizeof(*obj->embedded_samplers));
+   obj->embedded_sampler_count = count;
+
+   const size_t data_size = (size_t)count * HK_HEAP_EMBEDDED_SAMPLER_STRIDE;
+   const size_t bo_size = align64(data_size, AIL_PAGESIZE);
+   struct agx_bo *bo = agx_bo_create(
+      &dev->dev, bo_size, HK_MIN_UBO_ALIGNMENT,
+      AGX_BO_READONLY | AGX_BO_WRITEBACK, "Embedded heap samplers");
+   if (!bo)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   struct hk_heap_sampler_descriptor *descs = agx_bo_map(bo);
+   if (!descs) {
+      agx_bo_unreference(&dev->dev, bo);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   memset(descs, 0, data_size);
+
+   for (uint32_t i = 0; i < count; i++) {
+      VkResult res = hk_sampler_write_heap_descriptor_from_state(
+         dev, &obj->embedded_samplers[i],
+         /*has_border_swizzle=*/true,
+         /*has_inline_custom_border=*/true,
+         /*max_planes=*/2,
+         &descs[i * 2], &obj->embedded_sampler_refs[i]);
+      if (res != VK_SUCCESS) {
+         agx_bo_unreference(&dev->dev, bo);
+         return res;
+      }
+   }
+
+   if (util_has_cache_ops())
+      util_flush_inval_range(descs, data_size);
+   agx_bo_assert_range(bo, 0, data_size);
+   obj->embedded_samplers_bo = bo;
+   obj->embedded_samplers_va = bo->va->addr;
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -29563,6 +29824,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       nir->info.internal = false;
 
    if (!twin_of && !nir->info.io_lowered &&
+       !(info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT) &&
        !hk_nir_layout_has_descriptors(nir, info->set_layout_count,
                                       info->set_layouts)) {
       const mesa_shader_stage stage = nir->info.stage;
@@ -29585,7 +29847,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
            : (struct hk_vs_cover_info){0};
    struct hk_fs_copy_1to1 fs_copy =
       fs_copy_in ? *fs_copy_in
-      : (!twin_of && info->stage == MESA_SHADER_FRAGMENT)
+      : (!twin_of && info->stage == MESA_SHADER_FRAGMENT &&
+         !(info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT))
            ? hk_fs_analyze_pixel_copy(info->nir)
            : (struct hk_fs_copy_1to1){0};
    if (fs_copy.kind != HK_FS_COPY_NONE && !twin_of) {
@@ -29606,8 +29869,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (!twin_of && !vk_features && info->stage == MESA_SHADER_MESH &&
        !dev->vk.enabled_features.depthClipControl)
       features &= ~HK_FEAT_DEPTH_CLIP_CONTROL;
-   if (!twin_of &&
-       hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts))
+   if (!twin_of && (info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT))
+      features |= HK_FEAT_DESCRIPTOR_BUFFER | HK_FEAT_DESCRIPTOR_HEAP;
+   else if (!twin_of &&
+            hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts))
       features |= HK_FEAT_DESCRIPTOR_BUFFER;
    const uint8_t static_set_mask =
       twin_of ? twin_of->static_set_mask
@@ -29711,8 +29976,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          lr_nir =
             hk_clone_local_read_nir(dev, nir, info, false, features, &lazy);
       hk_lower_nir_ex(dev, nir, info->robustness, false, info->next_stage_mask,
-                      info->set_layout_count, info->set_layouts, features,
-                      lazy.deferred_min_lod, lazy.deferred_minmax,
+                      info->set_layout_count, info->set_layouts,
+                      info->embedded_sampler_count, info->embedded_samplers,
+                      features, lazy.deferred_min_lod, lazy.deferred_minmax,
                       lazy.deferred_sparse_bda, lazy.deferred_lod_bias,
                       lazy.deferred_long_texel, lazy.deferred_store_window,
                       allow_late_twin, false, &local_pack_lb, &can_post_lower,
@@ -30415,6 +30681,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                                              post_allow_long_texel,
                                              post_store_window_target,
                                              can_post_lower,
+                                             (features & HK_FEAT_DESCRIPTOR_HEAP) != 0,
                                              &post_tex_added_loop);
       if (post_tex_added_loop)
          memset(&local_pack_lb, 0, sizeof(local_pack_lb));
@@ -30934,6 +31201,28 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    obj->g17p_sample_variants = sample_variant_count;
+   obj->uses_descriptor_heap = (features & HK_FEAT_DESCRIPTOR_HEAP) != 0;
+   if (info->embedded_sampler_count > 0) {
+      result = hk_api_shader_init_embedded_samplers(
+         dev, obj, info->embedded_samplers, info->embedded_sampler_count);
+      if (result != VK_SUCCESS) {
+         free(border_nir);
+         free(sparse_bda_nir);
+         free(lod_bias_nir);
+         free(long_texel_nir);
+         free(store_window_nir);
+         free(min_lod_nir);
+         free(minmax_nir);
+         free(mesh_nir);
+         free(fbl_nir);
+         free(sw_vs_nir);
+         free(viewport_nir);
+         ralloc_free(lr_nir);
+         ralloc_free(nir);
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return result;
+      }
+   }
    obj->cover_no_physical_writes = cover_no_physical_writes;
    obj->no_physical_access = no_physical_access;
    obj->border_emulating = border_emulating;
@@ -31539,7 +31828,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             hk_lower_nir(dev, mesh_sw_nir, info->robustness,
                          state && state->mv->view_mask != 0,
                          info->next_stage_mask, info->set_layout_count,
-                         info->set_layouts, features);
+                         info->set_layouts, info->embedded_sampler_count,
+                         info->embedded_samplers, features);
             if (agx_chip_has_storage_input_output_16(dev->dev.chip)) {
                NIR_PASS(_, mesh_sw_nir, hk_nir_widen_16bit_varyings,
                         HK_NIR_WIDEN_16BIT_OUTPUTS);
@@ -32574,8 +32864,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             bs->plan = bs_cand->plan;
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
-                            info->set_layouts, features, false, false, false,
-                            false, false, false, true, false,
+                            info->set_layouts, 0, NULL, features, false, false,
+                            false, false, false, false, true, false,
                             &bs->shader.pack_loop_bound, NULL, NULL, NULL);
             VkResult bs_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
@@ -32603,8 +32893,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             s2d->plan = s2d_cand->plan;
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
-                            info->set_layouts, features, false, false, false,
-                            false, false, false, true, false,
+                            info->set_layouts, 0, NULL, features, false, false,
+                            false, false, false, false, true, false,
                             &s2d->shader.pack_loop_bound, NULL, NULL, NULL);
             VkResult s2d_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
@@ -32620,7 +32910,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                if (producer) {
                   hk_lower_nir(dev, sobel_nms_nir, info->robustness, false,
                                info->next_stage_mask, info->set_layout_count,
-                               info->set_layouts, features);
+                               info->set_layouts, 0, NULL, features);
                   VkResult fused_res = hk_compile_nir(
                      dev, pAllocator, sobel_nms_nir, info->flags,
                      info->robustness, key, features, producer->variants[0].shader,
@@ -32649,8 +32939,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             co->plan = co_cand->plan;
             hk_lower_nir_ex(dev, opt_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
-                            info->set_layouts, features, false, false, false,
-                            false, false, false, true, false,
+                            info->set_layouts, 0, NULL, features, false, false,
+                            false, false, false, false, true, false,
                             &co->shader.pack_loop_bound, NULL, NULL, NULL);
             VkResult co_res = hk_compile_nir(
                dev, pAllocator, opt_nir, info->flags, info->robustness, key,
@@ -33123,7 +33413,9 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                obj->sparse_bda_source == NULL,
                                obj->long_texel_source == NULL ||
                                   apply_long_texel,
-                               sw_mask, false, &fallback_added_loop);
+                               sw_mask, false,
+                               (src->features & HK_FEAT_DESCRIPTOR_HEAP) != 0,
+                               &fallback_added_loop);
       }
    }
    if (!nir)
@@ -34960,7 +35252,7 @@ hk_compile_compute_alt_nir(struct hk_device *dev,
       alternate->pack_loop_bound = *loop_bound;
 
    hk_lower_nir(dev, nir, info->robustness, false, info->next_stage_mask,
-                info->set_layout_count, info->set_layouts, features);
+                info->set_layout_count, info->set_layouts, 0, NULL, features);
    const VkResult result =
       hk_compile_nir(dev, allocator, nir, info->flags, info->robustness, NULL,
                      features, alternate, MESA_SHADER_COMPUTE, true, NULL,
@@ -35788,7 +36080,8 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
       hk_m5_no_grid_record(dev, shader_count, infos);
 
    for (uint32_t i = 0; i < shader_count; i++) {
-      if (hk_nir_layout_has_descriptors(infos[i].nir, infos[i].set_layout_count,
+      if ((infos[i].flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT) ||
+          hk_nir_layout_has_descriptors(infos[i].nir, infos[i].set_layout_count,
                                         infos[i].set_layouts))
          continue;
 
@@ -35811,6 +36104,13 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
       enum hk_feature_key hk_features = hk_make_feature_key(
          dev->dev.chip, features, state, mesa_to_vk_shader_stage(info->stage),
          info->hash_hints);
+      const bool stage_desc_heap =
+         (info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT) != 0;
+      if (stage_desc_heap)
+         hk_features |= HK_FEAT_DESCRIPTOR_BUFFER | HK_FEAT_DESCRIPTOR_HEAP;
+      else if (hk_set_layouts_use_buffers(info->set_layout_count,
+                                          info->set_layouts))
+         hk_features |= HK_FEAT_DESCRIPTOR_BUFFER;
       nir_shader *nir = info->nir;
 
       if (nir->info.stage == MESA_SHADER_MESH)
@@ -35831,7 +36131,7 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
              (agx_chip_agx3_path(dev->dev.chip) ||
               agx_chip_is_agx2(dev->dev.chip)))
             vs_covers[i] = hk_vs_analyze_coverage(nir, dev->cover_notes);
-         if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         if (nir->info.stage == MESA_SHADER_FRAGMENT && !stage_desc_heap)
             fs_copies[i] = hk_fs_analyze_pixel_copy(nir);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_buffer_memory[i] = hk_shader_reads_buffer_memory(nir);
@@ -35888,7 +36188,7 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
          return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                           "cooperative matrix size or operation not supported");
       }
-      if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      if (nir->info.stage == MESA_SHADER_COMPUTE && !stage_desc_heap) {
          if (!hk_maybe_build_byte_stencil(dev, nir, info, &bs_cands[i]) &&
              !hk_maybe_build_2d_stencil(dev, nir, info, &s2d_cands[i]))
             hk_maybe_build_compute_opt(dev, nir, info, &co_cands[i]);
@@ -35911,17 +36211,18 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
             any_lr = true;
       }
 
-      if (shader_count == 1)
+      if (shader_count == 1 && !stage_desc_heap)
          identity_copy4 = hk_compile_identity_copy4(dev, info, pAllocator,
                                                     hk_features, &identity_copy4_info,
                                                     &im2col_vec4, &fadd_dual);
 
-      if (shader_count == 1 && !identity_copy4)
+      if (shader_count == 1 && !stage_desc_heap && !identity_copy4)
          tensor_op_primary = hk_compile_tensor_op(dev, info, pAllocator,
                                                   hk_features, &tensor_op_info,
                                                   &tensor_op_secondary);
 
-      if (shader_count == 1 && info->stage == MESA_SHADER_COMPUTE &&
+      if (shader_count == 1 && !stage_desc_heap &&
+          info->stage == MESA_SHADER_COMPUTE &&
           !nir->info.internal && hk_compute_alt_chip(dev->dev.chip)) {
          /* The queue fuses pairs wherever it can launch the fused shader
           * (hk_emit_fused_compute_dispatch()), AGX2 and G18G included. */
@@ -35990,9 +36291,11 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
 
       hk_lower_nir_ex(dev, nir, info->robustness, is_multiview,
                       info->next_stage_mask, info->set_layout_count,
-                      info->set_layouts, hk_features, lazy[i].deferred_min_lod,
-                      lazy[i].deferred_minmax, lazy[i].deferred_sparse_bda,
-                      lazy[i].deferred_lod_bias, lazy[i].deferred_long_texel,
+                      info->set_layouts, info->embedded_sampler_count,
+                      info->embedded_samplers, hk_features,
+                      lazy[i].deferred_min_lod, lazy[i].deferred_minmax,
+                      lazy[i].deferred_sparse_bda, lazy[i].deferred_lod_bias,
+                      lazy[i].deferred_long_texel,
                       lazy[i].deferred_store_window, allow_late_twin, linked,
                       &pack_loop_bounds[i], &can_post_lower[i],
                       &lazy[i].border_set_mask, &lazy[i].minmax_set_mask);
@@ -36001,7 +36304,8 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
             hk_lower_mesh_sw_task_record(mesh_sw_nirs[i]);
          hk_lower_nir(dev, mesh_sw_nirs[i], info->robustness, is_multiview,
                       info->next_stage_mask, info->set_layout_count,
-                      info->set_layouts, hk_features);
+                      info->set_layouts, info->embedded_sampler_count,
+                      info->embedded_samplers, hk_features);
       }
       if (nir->info.stage == MESA_SHADER_FRAGMENT && has_mesh)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
@@ -37738,6 +38042,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool viewport_remap = (variant_flags6 & 2) != 0;
    const bool has_store_window_source = (variant_flags6 & 4) != 0;
    const bool store_window_emulating = (variant_flags6 & 8) != 0;
+   const bool uses_descriptor_heap = (variant_flags6 & 16) != 0;
+   const bool has_embedded_samplers = (variant_flags6 & 32) != 0;
    uint32_t min_lod_candidate_mask = 0;
    uint32_t min_lod_emulated_mask = 0;
    if (has_min_lod_source || min_lod_emulating) {
@@ -37761,6 +38067,16 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    if (has_store_window_source || store_window_emulating) {
       store_window_candidate_mask = blob_read_uint8(blob);
       store_window_emulated_mask = blob_read_uint8(blob);
+   }
+   uint32_t embedded_sampler_count = 0;
+   const struct vk_sampler_state *embedded_samplers = NULL;
+   if (has_embedded_samplers) {
+      embedded_sampler_count = blob_read_uint32(blob);
+      if (blob->overrun || embedded_sampler_count == 0 ||
+          embedded_sampler_count > 65536u)
+         return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      embedded_samplers = blob_read_bytes(
+         blob, embedded_sampler_count * sizeof(*embedded_samplers));
    }
    /* Graphics, compute, task and mesh stages. */
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
@@ -37950,7 +38266,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       promote_long_texel || promote_store_window;
    if (cache_candidate && (need_promote || has_identity_copy4 ||
                            has_compute_pair || has_tensor_op ||
-                           has_static_tests_variant || has_tier1_cache_key))
+                           has_static_tests_variant || has_tier1_cache_key ||
+                           has_embedded_samplers))
       return VK_NOT_READY;
 
    /* When promoting a deferred-twin blob, keep the temporary unpromoted shell
@@ -37988,6 +38305,15 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    obj->store_window_emulated_mask = store_window_emulated_mask;
    obj->clip_m1_1 = clip_z;
    obj->viewport_remap = viewport_remap;
+   obj->uses_descriptor_heap = uses_descriptor_heap;
+   if (embedded_sampler_count > 0) {
+      VkResult es_res = hk_api_shader_init_embedded_samplers(
+         dev, obj, embedded_samplers, embedded_sampler_count);
+      if (es_res != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return es_res;
+      }
+   }
 
    if (has_compute_pair) {
       struct hk_compute_pair_info pair;
@@ -38995,6 +39321,8 @@ hk_shader_binary_payload_cacheable(struct hk_api_shader *obj)
 {
    /* A cached payload is immutable CPU code/data only.  Hardware allocations
     * and eager linked variants keep their existing per-object ownership. */
+   if (obj->embedded_sampler_count > 0)
+      return false;
    hk_foreach_variant(obj, shader) {
       /* A never-compiled variant carries nothing to share. */
       if (!shader->compiled)
@@ -39105,6 +39433,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->store_window_emulated_mask = src_obj->store_window_emulated_mask;
    obj->clip_m1_1 = src_obj->clip_m1_1;
    obj->viewport_remap = src_obj->viewport_remap;
+   obj->uses_descriptor_heap = src_obj->uses_descriptor_heap;
    /* From here on, hk_api_shader_destroy() also releases the entry. */
    obj->binary_cache_entry = entry;
 
@@ -39614,7 +39943,9 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
    blob_write_uint8(blob, (obj->viewport_source ? 1 : 0) |
                              (obj->viewport_remap ? 2 : 0) |
                              (obj->store_window_source ? 4 : 0) |
-                             (obj->store_window_emulated_mask ? 8 : 0));
+                             (obj->store_window_emulated_mask ? 8 : 0) |
+                             (obj->uses_descriptor_heap ? 16 : 0) |
+                             (obj->embedded_sampler_count > 0 ? 32 : 0));
    if (obj->min_lod_source || obj->min_lod_emulating) {
       blob_write_uint32(blob, obj->min_lod_candidate_mask);
       blob_write_uint32(blob, obj->min_lod_emulated_mask);
@@ -39630,6 +39961,12 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
    if (obj->store_window_source || obj->store_window_emulated_mask) {
       blob_write_uint8(blob, obj->store_window_candidate_mask);
       blob_write_uint8(blob, obj->store_window_emulated_mask);
+   }
+   if (obj->embedded_sampler_count > 0) {
+      blob_write_uint32(blob, obj->embedded_sampler_count);
+      blob_write_bytes(blob, obj->embedded_samplers,
+                       obj->embedded_sampler_count *
+                          sizeof(*obj->embedded_samplers));
    }
    if (obj->compute_pair) {
       hk_compute_pair_info_serialize(blob, obj->compute_pair);

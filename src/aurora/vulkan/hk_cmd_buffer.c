@@ -39,6 +39,7 @@
 #include "hk_buffer.h"
 #include "hk_acceleration_structure.h"
 #include "hk_cmd_pool.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
@@ -92,6 +93,74 @@
 #include "util/macros.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
+
+struct hk_descriptor_heap_saved_legacy {
+   uint32_t buffer_active;
+   uint64_t sets[HK_MAX_SETS];
+   uint8_t push[HK_MAX_PUSH_SIZE];
+};
+
+struct hk_descriptor_heap_cmd_state {
+   VkBindHeapInfoEXT resource_heap;
+   VkBindHeapInfoEXT sampler_heap;
+   bool resource_heap_bound;
+   bool sampler_heap_bound;
+   bool has_inherited_resource_heap;
+   bool has_inherited_sampler_heap;
+   VkBindHeapInfoEXT inherited_resource_heap;
+   VkBindHeapInfoEXT inherited_sampler_heap;
+   /* Cached 16B GPU upload of {resource_heap_va, dev->samplers.table.bo->va->addr}
+    * for AGX3 indexed texture/sampler heap base pointers. */
+   uint64_t agx3_heap_pointers_src;
+   uint64_t agx3_heap_pointers_va;
+   uint8_t push_data[HK_MAX_PUSH_SIZE];
+   /* Pre-heap legacy bindings per bind point (0=gfx, 1=cs, 2=rt). */
+   struct hk_descriptor_heap_saved_legacy saved_legacy[3];
+};
+
+static inline unsigned
+hk_descriptor_state_saved_slot(const struct hk_cmd_buffer *cmd,
+                               const struct hk_descriptor_state *desc)
+{
+   if (desc == &cmd->state.gfx.descriptors)
+      return 0;
+   if (desc == &cmd->state.cs.descriptors)
+      return 1;
+   assert(desc == &cmd->rt.descriptors);
+   return 2;
+}
+
+static struct hk_descriptor_heap_cmd_state *
+hk_cmd_ensure_descriptor_heap(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(!cmd->descriptor_heap)) {
+      cmd->descriptor_heap = calloc(1, sizeof(*cmd->descriptor_heap));
+      if (!cmd->descriptor_heap)
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   return cmd->descriptor_heap;
+}
+
+void
+hk_descriptor_state_exit_heap_mode_slow(struct hk_cmd_buffer *cmd,
+                                        struct hk_descriptor_state *desc)
+{
+   if (!desc->heap_root_active)
+      return;
+   if (likely(cmd->descriptor_heap != NULL)) {
+      const struct hk_descriptor_heap_saved_legacy *saved =
+         &cmd->descriptor_heap
+             ->saved_legacy[hk_descriptor_state_saved_slot(cmd, desc)];
+      memcpy(desc->root.sets, saved->sets, sizeof(desc->root.sets));
+      memcpy(desc->root.push, saved->push, sizeof(desc->root.push));
+      desc->buffer_active = saved->buffer_active;
+   }
+   desc->heap_root_active = false;
+   hk_root_mark_dirty(desc);
+   desc->generation++;
+   desc->non_push_generation++;
+   desc->non_dynbuf_generation++;
+}
 
 static inline void
 hk_g17p_vdm_cache_insert_alloc(struct hk_cmd_buffer *cmd,
@@ -1355,6 +1424,9 @@ hk_cmd_buffer_commit_lazy_twin_site(struct hk_cmd_buffer *cmd,
          return 0;
       }
    }
+   if (unlikely(cmd->descriptor_heap != NULL &&
+                cmd->descriptor_heap->resource_heap_bound))
+      dst->heap_pointers_va = hk_cmd_get_agx3_heap_pointers_va(cmd);
    if (dst->needs_border)
       cmd->lazy_twin_needs_border = true;
    if (dst->needs_minmax)
@@ -1408,6 +1480,9 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
          return 0;
       }
    }
+   if (unlikely(cmd->descriptor_heap != NULL &&
+                cmd->descriptor_heap->resource_heap_bound))
+      dst->heap_pointers_va = hk_cmd_get_agx3_heap_pointers_va(cmd);
    if (dst->needs_border)
       cmd->lazy_twin_needs_border = true;
    if (dst->needs_minmax)
@@ -2260,6 +2335,8 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    free(cmd->state.fs2cs.multidraw);
    hk_gfx_free_caches(&cmd->state.gfx);
    hk_g17p_cs_cache_free(cmd);
+   free(cmd->descriptor_heap);
+   cmd->descriptor_heap = NULL;
    free(cmd->tiled_upload_regions);
    free(cmd->tiled_upload_attach);
    hk_as_build_pending_fini(&cmd->as_build_pending);
@@ -2652,6 +2729,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
       hk_gfx_free_caches(&cmd->state.gfx);
       hk_g17p_cs_cache_free(cmd);
+      free(cmd->descriptor_heap);
+      cmd->descriptor_heap = NULL;
+   } else if (cmd->descriptor_heap) {
+      memset(cmd->descriptor_heap, 0, sizeof(*cmd->descriptor_heap));
    }
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
@@ -2822,6 +2903,18 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
       cmd->state.conditional = hk_conditional_render_replay_state(
          &primary_conditional, secondary->state.conditional.inherited);
+      if (secondary->descriptor_heap &&
+          secondary->descriptor_heap->has_inherited_sampler_heap) {
+         hk_CmdBindSamplerHeapEXT(
+            commandBuffer,
+            &secondary->descriptor_heap->inherited_sampler_heap);
+      }
+      if (secondary->descriptor_heap &&
+          secondary->descriptor_heap->has_inherited_resource_heap) {
+         hk_CmdBindResourceHeapEXT(
+            commandBuffer,
+            &secondary->descriptor_heap->inherited_resource_heap);
+      }
       vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
       hk_fs2cs_release_end(cmd);
       /* Copies and deferred FS2CS draws queued by the secondary end with it,
@@ -3360,6 +3453,27 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
          cmd->state.conditional.inherited =
             conditional && conditional->conditionalRenderingEnable;
+
+         const VkCommandBufferInheritanceDescriptorHeapInfoEXT *heap_info =
+            vk_find_struct_const(
+               pBeginInfo->pInheritanceInfo->pNext,
+               COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT);
+         if (heap_info && (heap_info->pSamplerHeapBindInfo ||
+                           heap_info->pResourceHeapBindInfo)) {
+            struct hk_descriptor_heap_cmd_state *dh =
+               hk_cmd_ensure_descriptor_heap(cmd);
+            if (dh) {
+               if (heap_info->pSamplerHeapBindInfo) {
+                  dh->has_inherited_sampler_heap = true;
+                  dh->inherited_sampler_heap = *heap_info->pSamplerHeapBindInfo;
+               }
+               if (heap_info->pResourceHeapBindInfo) {
+                  dh->has_inherited_resource_heap = true;
+                  dh->inherited_resource_heap =
+                     *heap_info->pResourceHeapBindInfo;
+               }
+            }
+         }
       }
       return VK_SUCCESS;
    }
@@ -5359,6 +5473,8 @@ hk_barrier_compute_fetch(VkPipelineStageFlags2 dst_stages,
 {
    return (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
           (dst_access & (VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+                         VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT |
+                         VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT |
                          VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
                          VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
                          VK_ACCESS_2_MEMORY_READ_BIT));
@@ -7153,6 +7269,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
 {
    static_assert(HK_MAX_SETS <= 16,
                  "bound_sets_mask/uab_sets_mask require HK_MAX_SETS <= 16");
+   hk_descriptor_state_exit_heap_mode(cmd, desc);
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, _layout);
 
    /* From the Vulkan 1.3.275 spec:
@@ -7680,6 +7797,7 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
                       struct hk_descriptor_state *desc, uint32_t offset,
                       uint32_t size, const void *values, bool is_cs)
 {
+   hk_descriptor_state_exit_heap_mode(cmd, desc);
    const uint32_t first_dw = offset >> 2;
    const uint32_t dw_count = size >> 2;
    if (likely(first_dw < 64 && dw_count > 0)) {
@@ -7822,7 +7940,7 @@ hk_cmd_push_constants_fast(struct hk_cmd_buffer *cmd,
                                          VK_SHADER_STAGE_TASK_BIT_EXT |
                                          VK_SHADER_STAGE_MESH_BIT_EXT;
    if (unlikely((stageFlags & ~gfx_stages) != 0 || stageFlags == 0 ||
-                !cmd->used_gfx ||
+                !cmd->used_gfx || cmd->state.gfx.descriptors.heap_root_active ||
                 (cmd->state.fs2cs.pending && !cmd->state.fs2cs.end_held) ||
                 offset >= HK_MAX_PUSH_SIZE ||
                 size > HK_MAX_PUSH_SIZE - offset ||
@@ -8120,6 +8238,7 @@ hk_set_descriptor_buffer_offsets(struct hk_cmd_buffer *cmd,
                                  struct hk_descriptor_state *desc,
                                  const VkSetDescriptorBufferOffsetsInfoEXT *info)
 {
+   hk_descriptor_state_exit_heap_mode(cmd, desc);
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
    bool changed = false;
 
@@ -8198,6 +8317,7 @@ hk_bind_embedded_samplers(struct hk_cmd_buffer *cmd,
                           struct hk_descriptor_state *desc,
                           const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *info)
 {
+   hk_descriptor_state_exit_heap_mode(cmd, desc);
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
    const struct hk_descriptor_set_layout *set_layout =
       vk_to_hk_descriptor_set_layout(pipeline_layout->set_layouts[info->set]);
@@ -8276,6 +8396,217 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
       cmd->used_rt = true;
       hk_bind_embedded_samplers(cmd, &cmd->rt.descriptors, pInfo);
    }
+}
+
+uint64_t
+hk_cmd_get_agx3_heap_pointers_va(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->samplers.table.bo || !dev->samplers.table.bo->va)
+      return 0;
+
+   struct hk_descriptor_heap_cmd_state *dh = cmd->descriptor_heap;
+   const uint64_t res_va =
+      (dh && dh->resource_heap_bound) ? dh->resource_heap.heapRange.address : 0;
+   if (!res_va)
+      return dev->rodata.indexed_heap_pointers;
+
+   if (dh->agx3_heap_pointers_va && dh->agx3_heap_pointers_src == res_va)
+      return dh->agx3_heap_pointers_va;
+
+   const uint64_t pointers[2] = {
+      res_va,
+      dev->samplers.table.bo->va->addr,
+   };
+   const uint64_t va = hk_pool_upload(cmd, pointers, sizeof(pointers), 8);
+   if (va) {
+      dh->agx3_heap_pointers_src = res_va;
+      dh->agx3_heap_pointers_va = va;
+   }
+   return va;
+}
+
+static void
+hk_cmd_flush_descriptor_heap_common(struct hk_cmd_buffer *cmd,
+                                    struct hk_descriptor_state *desc,
+                                    const uint64_t embedded_vas[8],
+                                    struct agx_bo *const embedded_bos[8],
+                                    bool uses_heap)
+{
+   if (!uses_heap) {
+      hk_descriptor_state_exit_heap_mode(cmd, desc);
+      return;
+   }
+
+   struct hk_descriptor_heap_cmd_state *dh =
+      hk_cmd_ensure_descriptor_heap(cmd);
+   if (!dh)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   bool transitioned = false;
+   if (!desc->heap_root_active) {
+      struct hk_descriptor_heap_saved_legacy *saved =
+         &dh->saved_legacy[hk_descriptor_state_saved_slot(cmd, desc)];
+      memcpy(saved->sets, desc->root.sets, sizeof(saved->sets));
+      memcpy(saved->push, desc->root.push, sizeof(saved->push));
+      saved->buffer_active = desc->buffer_active;
+      desc->heap_root_active = true;
+      desc->buffer_active = BITFIELD_MASK(8);
+      transitioned = true;
+   }
+
+   uint64_t desired_sets[8] = {0};
+   desired_sets[HK_DESC_HEAP_RESOURCE_SET] =
+      dh->resource_heap_bound ? dh->resource_heap.heapRange.address : 0;
+   desired_sets[HK_DESC_HEAP_SAMPLER_SET] =
+      dh->sampler_heap_bound ? dh->sampler_heap.heapRange.address : 0;
+   desired_sets[HK_DESC_HEAP_BORDER_SET] =
+      dev->custom_border_colors ? dev->custom_border_colors->base_va : 0;
+   for (unsigned s = HK_DESC_HEAP_EMBEDDED_SET_BASE; s < 8; s++) {
+      desired_sets[s] = embedded_vas[s];
+      if (embedded_bos[s])
+         hk_cmd_buffer_retain_bo(cmd, embedded_bos[s]);
+   }
+   if (dev->samplers.table.bo)
+      hk_cmd_buffer_retain_bo(cmd, dev->samplers.table.bo);
+   if (dev->custom_border_colors && dev->custom_border_colors->bo)
+      hk_cmd_buffer_retain_bo(cmd, dev->custom_border_colors->bo);
+
+   bool sets_changed = false;
+   for (unsigned s = 0; s < 8; s++) {
+      if (desc->root.sets[s] != desired_sets[s]) {
+         desc->root.sets[s] = desired_sets[s];
+         desc->set_sizes[s] = 0;
+         sets_changed = true;
+      }
+   }
+
+   bool push_changed = false;
+   if (memcmp(desc->root.push, dh->push_data, HK_MAX_PUSH_SIZE) != 0) {
+      memcpy(desc->root.push, dh->push_data, HK_MAX_PUSH_SIZE);
+      desc->push_written_dwords = UINT64_MAX;
+      push_changed = true;
+   }
+
+   if (transitioned || sets_changed) {
+      hk_root_mark_dirty(desc);
+      desc->generation++;
+      desc->non_push_generation++;
+      desc->non_dynbuf_generation++;
+   } else if (push_changed) {
+      hk_root_mark_push_dirty(desc);
+      desc->generation++;
+      desc->root_value_gen++;
+   }
+}
+
+void
+hk_cmd_flush_descriptor_heap_graphics(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   uint64_t embedded_vas[8] = {0};
+   struct agx_bo *embedded_bos[8] = {0};
+   bool uses_heap = false;
+
+   if (!cmd->in_meta) {
+      for (unsigned st = 0; st < ARRAY_SIZE(gfx->shaders); st++) {
+         struct hk_api_shader *api = gfx->shaders[st];
+         if (api && api->uses_descriptor_heap) {
+            uses_heap = true;
+            if (api->embedded_samplers_va) {
+               const unsigned set =
+                  hk_desc_heap_embedded_set_for_stage((mesa_shader_stage)st);
+               embedded_vas[set] = api->embedded_samplers_va;
+               embedded_bos[set] = api->embedded_samplers_bo;
+            }
+         }
+      }
+   }
+
+   hk_cmd_flush_descriptor_heap_common(cmd, &gfx->descriptors, embedded_vas,
+                                       embedded_bos, uses_heap);
+}
+
+void
+hk_cmd_flush_descriptor_heap_compute(struct hk_cmd_buffer *cmd,
+                                     struct hk_descriptor_state *desc,
+                                     struct hk_api_shader *api)
+{
+   uint64_t embedded_vas[8] = {0};
+   struct agx_bo *embedded_bos[8] = {0};
+   const bool uses_heap = !cmd->in_meta && api && api->uses_descriptor_heap;
+
+   if (uses_heap && api->embedded_samplers_va) {
+      const unsigned set =
+         hk_desc_heap_embedded_set_for_stage(MESA_SHADER_COMPUTE);
+      embedded_vas[set] = api->embedded_samplers_va;
+      embedded_bos[set] = api->embedded_samplers_bo;
+   }
+
+   hk_cmd_flush_descriptor_heap_common(cmd, desc, embedded_vas, embedded_bos,
+                                       uses_heap);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindResourceHeapEXT(VkCommandBuffer commandBuffer,
+                          const VkBindHeapInfoEXT *pBindInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_before_state_change(cmd);
+   struct hk_descriptor_heap_cmd_state *dh =
+      hk_cmd_ensure_descriptor_heap(cmd);
+   if (!dh)
+      return;
+   dh->resource_heap = *pBindInfo;
+   dh->resource_heap_bound = true;
+   cmd->state.gfx.direct_draw_fast.valid = false;
+   cmd->g17p_cs_fast.valid = false;
+   if (cmd->used_gfx)
+      cmd->state.gfx.descriptors.non_push_generation++;
+   if (cmd->used_cs)
+      cmd->state.cs.descriptors.non_push_generation++;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindSamplerHeapEXT(VkCommandBuffer commandBuffer,
+                         const VkBindHeapInfoEXT *pBindInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_before_state_change(cmd);
+   struct hk_descriptor_heap_cmd_state *dh =
+      hk_cmd_ensure_descriptor_heap(cmd);
+   if (!dh)
+      return;
+   dh->sampler_heap = *pBindInfo;
+   dh->sampler_heap_bound = true;
+   cmd->state.gfx.direct_draw_fast.valid = false;
+   cmd->g17p_cs_fast.valid = false;
+   if (cmd->used_gfx)
+      cmd->state.gfx.descriptors.non_push_generation++;
+   if (cmd->used_cs)
+      cmd->state.cs.descriptors.non_push_generation++;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdPushDataEXT(VkCommandBuffer commandBuffer,
+                  const VkPushDataInfoEXT *pPushDataInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_before_state_change(cmd);
+   if (unlikely(pPushDataInfo->offset >= HK_MAX_PUSH_SIZE ||
+                pPushDataInfo->data.size == 0))
+      return;
+   struct hk_descriptor_heap_cmd_state *dh =
+      hk_cmd_ensure_descriptor_heap(cmd);
+   if (!dh)
+      return;
+   const size_t copy_size =
+      MIN2(pPushDataInfo->data.size, HK_MAX_PUSH_SIZE - pPushDataInfo->offset);
+   memcpy(dh->push_data + pPushDataInfo->offset, pPushDataInfo->data.address,
+          copy_size);
+   cmd->state.gfx.direct_draw_fast.valid = false;
+   cmd->g17p_cs_fast.valid = false;
 }
 
 static struct hk_push_descriptor_set *
@@ -8414,6 +8745,7 @@ hk_push_descriptor_set(struct hk_cmd_buffer *cmd,
                        struct hk_descriptor_state *desc,
                        const VkPushDescriptorSetInfoKHR *info)
 {
+   hk_descriptor_state_exit_heap_mode(cmd, desc);
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
 
    if (desc == &cmd->state.gfx.descriptors)
@@ -8473,6 +8805,11 @@ void
 hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
                                      struct hk_descriptor_state *desc)
 {
+   /* Descriptor-heap draws/dispatches own root.sets[0..7]; defer legacy push
+    * descriptor flushes until heap mode is exited. */
+   if (unlikely(desc->heap_root_active))
+      return;
+
    bool root_changed = false;
 
    u_foreach_bit(set_idx, desc->push_dirty) {
@@ -8548,6 +8885,7 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
 
    struct hk_descriptor_state *desc =
       hk_get_descriptors_state(cmd, template->bind_point);
+   hk_descriptor_state_exit_heap_mode(cmd, desc);
    struct hk_push_descriptor_set *push_set = hk_cmd_push_descriptors(
       cmd, desc, pPushDescriptorSetWithTemplateInfo->set);
    if (unlikely(push_set == NULL))
@@ -9914,16 +10252,23 @@ hk_g17p_graphics_uniform_ranges(
       return hk_g17p_graphics_ranges_refused(range_count, count);
 
    if (s->info.agx3_indexed_sampler_valid || native_spills) {
+      const bool heap_ptrs =
+         s->info.uses_descriptor_heap && s->info.agx3_indexed_sampler_valid;
       if ((s->b.info.stage != MESA_SHADER_FRAGMENT &&
            s->b.info.stage != MESA_SHADER_VERTEX &&
            s->b.info.stage != MESA_SHADER_MESH &&
            !(agx_chip_g17_m5(dev->dev.chip) &&
              s->b.info.stage == MESA_SHADER_TASK)) ||
-          !dev->sampled_images.base_va || !dev->samplers.table.bo ||
-          !dev->rodata.indexed_heap_pointers)
+          (!heap_ptrs && !dev->sampled_images.base_va) ||
+          !dev->samplers.table.bo || !dev->rodata.indexed_heap_pointers)
          return hk_g17p_graphics_ranges_refused(range_count, count);
-      const uint64_t pointers_va = dev->rodata.indexed_heap_pointers;
-      sources[count] = HK_IOTO_RANGE_SOURCE_CONSTANT;
+      const uint64_t pointers_va =
+         heap_ptrs ? hk_cmd_get_agx3_heap_pointers_va(cmd)
+                   : dev->rodata.indexed_heap_pointers;
+      if (!pointers_va)
+         return hk_g17p_graphics_ranges_refused(range_count, count);
+      sources[count] = heap_ptrs ? HK_IOTO_RANGE_SOURCE_UPLOADED
+                                 : HK_IOTO_RANGE_SOURCE_CONSTANT;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = texture_uniform_base, .size_halfs = 8, .address = pointers_va,
       };
@@ -10824,6 +11169,7 @@ hk_ioto_gfx_loader_create_ex(struct hk_device *dev, const struct hk_shader *s,
    const bool indexed_heap_valid =
       s && s->info.agx3_indexed_sampler_valid &&
       !s->info.agx3_combined_sampler_valid &&
+      !s->info.uses_descriptor_heap &&
       dev->rodata.indexed_heap_pointers != 0;
 
    uint64_t immutable_mask = 0;
@@ -16822,8 +17168,8 @@ hk_lazy_twin_dgc_fs_ioto_prepare(
    }
 
    if (s->info.agx3_indexed_sampler_valid || native_spills) {
-      if (!dev->sampled_images.base_va || !dev->samplers.table.bo ||
-          !dev->rodata.indexed_heap_pointers ||
+      if (s->info.uses_descriptor_heap || !dev->sampled_images.base_va ||
+          !dev->samplers.table.bo || !dev->rodata.indexed_heap_pointers ||
           count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
          return false;
       sources[count] = HK_IOTO_RANGE_SOURCE_CONSTANT;
@@ -18561,14 +18907,18 @@ hk_lazy_twin_upload_agx3_graphics_program(
    }
 
    if (s->info.agx3_indexed_sampler_valid || native_spills) {
-      if (!dev->sampled_images.base_va || !dev->samplers.table.bo ||
-          !dev->rodata.indexed_heap_pointers ||
+      const bool heap_ptrs =
+         s->info.uses_descriptor_heap && s->info.agx3_indexed_sampler_valid;
+      const uint64_t pointers_va =
+         heap_ptrs ? site->heap_pointers_va : dev->rodata.indexed_heap_pointers;
+      if ((!heap_ptrs && !dev->sampled_images.base_va) ||
+          !dev->samplers.table.bo || !pointers_va ||
           count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
          return 0;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = texture_uniform_base,
          .size_halfs = 8,
-         .address = dev->rodata.indexed_heap_pointers,
+         .address = pointers_va,
       };
    }
 
