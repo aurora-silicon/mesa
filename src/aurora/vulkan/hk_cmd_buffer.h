@@ -1888,6 +1888,7 @@ struct hk_attachment {
    bool initial_transition;
 
    VkResolveModeFlagBits resolve_mode;
+   VkImageLayout resolve_layout;
    struct hk_image_view *resolve_iview;
 
    bool clear;
@@ -8209,6 +8210,10 @@ struct hk_cmd_buffer {
     * its layout, stacked in the order nested meta operations begin. */
    struct util_dynarray meta_push_saves;
 
+   /* Transient multisampled attachments created for
+    * VK_EXT_multisampled_render_to_single_sampled passes in this recording. */
+   struct list_head msrtss_transients;
+
    /* Buffer copy regions recorded but not yet dispatched, so consecutive
     * vkCmdCopyBuffer2 calls share one copy dispatch (hk_cmd_meta.c). */
    struct hk_copy_pending copy_pending;
@@ -13157,6 +13162,14 @@ void hk_release_oq_segments(struct hk_cmd_buffer *cmd);
 
 void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
+void hk_meta_msrtss_replicate_attachment(struct hk_cmd_buffer *cmd,
+                                         struct hk_image_view *src_iview,
+                                         struct hk_image_view *dst_iview,
+                                         VkImageAspectFlagBits aspect,
+                                         const VkRect2D *area,
+                                         uint32_t layer_count,
+                                         uint32_t view_mask);
+void hk_destroy_msrtss_transients(struct hk_cmd_buffer *cmd);
 
 void hk_cmd_upload_draw_params(struct hk_cmd_buffer *cmd, uint32_t first,
                                uint32_t first_instance);

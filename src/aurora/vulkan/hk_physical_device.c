@@ -35,6 +35,7 @@
 #include "hk_entrypoints.h"
 #include "hk_generated_commands_core.h"
 #include "hk_image.h"
+#include "hk_image_layout_core.h"
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
 #include "hk_agx3c_acceleration_structure.h"
@@ -322,6 +323,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_color_write_enable = true,
       .EXT_conservative_rasterization = true,
       .EXT_custom_border_color = true,
+      .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clamp_control = true,
@@ -343,6 +345,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
+      .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_external_memory_host = agx_has_host_import(dev),
       .EXT_fragment_shader_interlock = true,
@@ -353,6 +356,10 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_host_query_reset = true,
       .EXT_host_image_copy = true,
       .EXT_image_2d_view_of_3d = true,
+      .EXT_image_compression_control = true,
+#ifdef HK_USE_WSI_PLATFORM
+      .EXT_image_compression_control_swapchain = true,
+#endif
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = true,
@@ -367,6 +374,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_memory_budget = agx_chip_has_memory_budget(dev->chip),
       .EXT_memory_priority = agx_has_residency_control(dev),
       .EXT_multi_draw = true,
+      .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
       /* Shared secondary command-buffer replay in hk_CmdExecuteCommands(). */
       .EXT_nested_command_buffer = true,
@@ -435,6 +443,7 @@ hk_get_device_extensions(const struct agx_device *dev,
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .MESA_image_alignment_control = true,
       .NV_raw_access_chains = true,
       .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
@@ -843,6 +852,9 @@ hk_get_device_features(
       .inheritedConditionalRendering =
          supported_extensions->EXT_conditional_rendering,
 
+      /* VK_EXT_custom_resolve */
+      .customResolve = true,
+
       /* VK_EXT_fragment_shader_interlock */
       .fragmentShaderSampleInterlock =
          supported_extensions->EXT_fragment_shader_interlock,
@@ -949,6 +961,13 @@ hk_get_device_features(
       .image2DViewOf3D = true,
       .sampler2DViewOf3D = true,
 
+      /* VK_EXT_image_compression_control */
+      .imageCompressionControl = true,
+#ifdef HK_USE_WSI_PLATFORM
+      /* VK_EXT_image_compression_control_swapchain */
+      .imageCompressionControlSwapchain = true,
+#endif
+
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,
 
@@ -976,6 +995,9 @@ hk_get_device_features(
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
+
+      /* VK_EXT_multisampled_render_to_single_sampled */
+      .multisampledRenderToSingleSampled = true,
 
       /* VK_EXT_mutable_descriptor_type */
       .mutableDescriptorType = true,
@@ -1147,6 +1169,9 @@ hk_get_device_features(
 
       /* VK_VALVE_shader_mixed_float_dot_product */
       .shaderMixedFloatDotProductFloat16AccFloat32 = true,
+
+      /* VK_MESA_image_alignment_control */
+      .imageAlignmentControl = true,
 
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */
@@ -1691,10 +1716,12 @@ hk_get_device_properties(const struct agx_device *dev,
       /* Vulkan 1.2 properties */
       .supportedDepthResolveModes =
          VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
-         VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+         VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT |
+         VK_RESOLVE_MODE_CUSTOM_BIT_EXT,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
                                       VK_RESOLVE_MODE_MIN_BIT |
-                                      VK_RESOLVE_MODE_MAX_BIT,
+                                      VK_RESOLVE_MODE_MAX_BIT |
+                                      VK_RESOLVE_MODE_CUSTOM_BIT_EXT,
       .independentResolveNone = true,
       .independentResolve = true,
       .driverID = instance->drirc.misc.report_honeykrisp_driver_id
@@ -2072,6 +2099,14 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_AMD_shader_core_properties2 */
       .shaderCoreFeatures = 0,
       .activeComputeUnitCount = agx_get_num_cores(dev),
+
+      /* VK_MESA_image_alignment_control: non-sparse optimal images always
+       * require 128-byte plane alignment (HK_IMAGE_PLANE_ALIGN_B) and sparse
+       * images require 64 KiB (HK_SPARSE_ALIGN_B), so every listed alignment
+       * is satisfied without inflating memory requirements. */
+      .supportedImageAlignmentMask =
+         HK_IMAGE_PLANE_ALIGN_B | (4u * 1024u) | AIL_PAGESIZE |
+         HK_SPARSE_ALIGN_B,
    };
 
    /* Strict residency relies on soft faults with unmapped writable aliases

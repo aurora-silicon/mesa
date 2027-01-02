@@ -121,12 +121,17 @@ hk_device_init_meta(struct hk_device *dev)
       dev->meta.buffer_access.optimal_wg_size[i] = 64;
    }
 
+   simple_mtx_init(&dev->msrtss.lock, mtx_plain);
+   dev->msrtss.shared_mem = UTIL_DYNARRAY_INIT;
+
    return VK_SUCCESS;
 }
 
 void
 hk_device_finish_meta(struct hk_device *dev)
 {
+   util_dynarray_fini(&dev->msrtss.shared_mem);
+   simple_mtx_destroy(&dev->msrtss.lock);
    vk_meta_device_finish(&dev->vk, &dev->meta);
 }
 
@@ -574,6 +579,7 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_G17P_BLOCK_COPY_IMAGE,
    HK_META_OBJECT_KEY_G17P_BLOCK_RESOLVE_IMAGE,
    HK_META_OBJECT_KEY_G17P_BLOCK_BLIT_IMAGE,
+   HK_META_OBJECT_KEY_MSRTSS_REPLICATE,
 };
 
 enum hk_meta_sparse_buffer_flags {
@@ -8897,6 +8903,337 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
       vk_meta_resolve_rendering(&cmd->vk, &dev->meta, &stencil_info);
    } else {
       vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
+   }
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+}
+
+struct hk_meta_msrtss_replicate_key {
+   enum hk_meta_object_key_type key_type;
+   VkFormat format;
+   VkImageAspectFlagBits aspect;
+   VkSampleCountFlagBits samples;
+};
+
+static nir_shader *
+hk_build_msrtss_replicate_fs(const struct hk_meta_msrtss_replicate_key *key)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "hk-meta-msrtss-replicate");
+
+   enum glsl_base_type base_type;
+   switch (key->aspect) {
+   case VK_IMAGE_ASPECT_COLOR_BIT:
+      if (vk_format_is_sint(key->format))
+         base_type = GLSL_TYPE_INT;
+      else if (vk_format_is_uint(key->format))
+         base_type = GLSL_TYPE_UINT;
+      else
+         base_type = GLSL_TYPE_FLOAT;
+      break;
+   case VK_IMAGE_ASPECT_DEPTH_BIT:
+      base_type = GLSL_TYPE_FLOAT;
+      break;
+   case VK_IMAGE_ASPECT_STENCIL_BIT:
+      base_type = GLSL_TYPE_UINT;
+      break;
+   default:
+      UNREACHABLE("invalid aspect");
+   }
+
+   const struct glsl_type *tex_type =
+      glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, base_type);
+   nir_variable *tex_var =
+      nir_variable_create(b.shader, nir_var_uniform, tex_type, "src_tex");
+   tex_var->data.descriptor_set = 0;
+   tex_var->data.binding = 0;
+
+   nir_def *coord =
+      nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_get_nir_type_for_glsl_base_type(base_type) | 32;
+   tex->src[0] = (nir_tex_src){
+      .src_type = nir_tex_src_texture_deref,
+      .src = nir_src_for_ssa(&nir_build_deref_var(&b, tex_var)->def),
+   };
+   tex->src[1] = (nir_tex_src){
+      .src_type = nir_tex_src_coord,
+      .src = nir_src_for_ssa(coord),
+   };
+   tex->src[2] = (nir_tex_src){
+      .src_type = nir_tex_src_lod,
+      .src = nir_src_for_ssa(nir_imm_int(&b, 0)),
+   };
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   switch (key->aspect) {
+   case VK_IMAGE_ASPECT_COLOR_BIT: {
+      nir_variable *out = nir_create_variable_with_location(
+         b.shader, nir_var_shader_out, FRAG_RESULT_DATA0,
+         glsl_vector_type(base_type, 4));
+      nir_store_var(&b, out, &tex->def, 0xf);
+      break;
+   }
+   case VK_IMAGE_ASPECT_DEPTH_BIT: {
+      nir_variable *out = nir_create_variable_with_location(
+         b.shader, nir_var_shader_out, FRAG_RESULT_DEPTH, glsl_float_type());
+      nir_store_var(&b, out, nir_channel(&b, &tex->def, 0), 0x1);
+      break;
+   }
+   case VK_IMAGE_ASPECT_STENCIL_BIT: {
+      nir_variable *out = nir_create_variable_with_location(
+         b.shader, nir_var_shader_out, FRAG_RESULT_STENCIL, glsl_uint_type());
+      nir_store_var(&b, out, nir_channel(&b, &tex->def, 0), 0x1);
+      break;
+   }
+   default:
+      UNREACHABLE("invalid aspect");
+   }
+
+   return b.shader;
+}
+
+static VkResult
+hk_get_msrtss_replicate_pipeline(
+   struct hk_device *dev, const struct hk_meta_msrtss_replicate_key *key,
+   VkPipelineLayout *layout_out, VkPipeline *pipeline_out)
+{
+   const enum hk_meta_object_key_type layout_key =
+      HK_META_OBJECT_KEY_MSRTSS_REPLICATE;
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo desc_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, &desc_info, NULL, &layout_key, sizeof(layout_key),
+      layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkPipeline from_cache =
+      vk_meta_lookup_pipeline(&dev->meta, key, sizeof(*key));
+   if (from_cache != VK_NULL_HANDLE) {
+      *pipeline_out = from_cache;
+      return VK_SUCCESS;
+   }
+
+   const VkPipelineShaderStageNirCreateInfoMESA fs_nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = hk_build_msrtss_replicate_fs(key),
+   };
+   const VkPipelineShaderStageCreateInfo fs_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .pNext = &fs_nir_info,
+      .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .pName = "main",
+   };
+   VkPipelineDepthStencilStateCreateInfo ds_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+   };
+   struct vk_meta_rendering_info render = {
+      .samples = key->samples,
+   };
+
+   switch (key->aspect) {
+   case VK_IMAGE_ASPECT_COLOR_BIT:
+      render.color_attachment_count = 1;
+      render.color_attachment_formats[0] = key->format;
+      render.color_attachment_write_masks[0] =
+         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      break;
+   case VK_IMAGE_ASPECT_DEPTH_BIT:
+      ds_info.depthTestEnable = VK_TRUE;
+      ds_info.depthWriteEnable = VK_TRUE;
+      ds_info.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+      render.depth_attachment_format = key->format;
+      break;
+   case VK_IMAGE_ASPECT_STENCIL_BIT:
+      ds_info.stencilTestEnable = VK_TRUE;
+      ds_info.front.compareOp = VK_COMPARE_OP_ALWAYS;
+      ds_info.front.passOp = VK_STENCIL_OP_REPLACE;
+      ds_info.front.compareMask = ~0u;
+      ds_info.front.writeMask = ~0u;
+      ds_info.front.reference = ~0;
+      ds_info.back = ds_info.front;
+      render.stencil_attachment_format = key->format;
+      break;
+   default:
+      UNREACHABLE("invalid aspect");
+   }
+
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 1,
+      .pStages = &fs_info,
+      .pDepthStencilState = &ds_info,
+      .layout = *layout_out,
+   };
+
+   result = vk_meta_create_graphics_pipeline(
+      &dev->vk, &dev->meta, &info, &render, key, sizeof(*key), pipeline_out);
+   ralloc_free(fs_nir_info.nir);
+   return result;
+}
+
+void
+hk_meta_msrtss_replicate_attachment(struct hk_cmd_buffer *cmd,
+                                    struct hk_image_view *src_iview,
+                                    struct hk_image_view *dst_iview,
+                                    VkImageAspectFlagBits aspect,
+                                    const VkRect2D *area,
+                                    uint32_t layer_count,
+                                    uint32_t view_mask)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cmd_h = hk_cmd_buffer_to_handle(cmd);
+
+   if (!layer_count || !area->extent.width || !area->extent.height)
+      return;
+
+   struct hk_meta_msrtss_replicate_key key;
+   memset(&key, 0, sizeof(key));
+   key.key_type = HK_META_OBJECT_KEY_MSRTSS_REPLICATE;
+   key.format = dst_iview->vk.format;
+   key.aspect = aspect;
+   key.samples = dst_iview->vk.image->samples;
+
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkResult result =
+      hk_get_msrtss_replicate_pipeline(dev, &key, &layout, &pipeline);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   const struct vk_meta_rect rect = {
+      .x0 = area->offset.x,
+      .y0 = area->offset.y,
+      .x1 = area->offset.x + area->extent.width,
+      .y1 = area->offset.y + area->extent.height,
+      .layer = 0,
+   };
+
+   for (uint32_t layer = 0; layer < layer_count; ++layer) {
+      if (view_mask && !(view_mask & BITFIELD_BIT(layer)))
+         continue;
+
+      const VkImageViewUsageCreateInfo src_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      const VkImageViewCreateInfo src_view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .pNext = &src_usage,
+         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+         .image = vk_image_to_handle(src_iview->vk.image),
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = src_iview->vk.format,
+         .subresourceRange = {
+            .aspectMask = aspect,
+            .baseMipLevel = src_iview->vk.base_mip_level,
+            .levelCount = 1,
+            .baseArrayLayer = src_iview->vk.base_array_layer + layer,
+            .layerCount = 1,
+         },
+      };
+      VkImageView src_slice = VK_NULL_HANDLE;
+      result = vk_meta_create_image_view(&cmd->vk, &dev->meta, &src_view_info,
+                                         &src_slice);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         break;
+      }
+
+      const VkImageViewUsageCreateInfo dst_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                     ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                     : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      const VkImageViewCreateInfo dst_view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .pNext = &dst_usage,
+         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+         .image = vk_image_to_handle(dst_iview->vk.image),
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = dst_iview->vk.format,
+         .subresourceRange = {
+            .aspectMask = aspect,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = layer,
+            .layerCount = 1,
+         },
+      };
+      VkImageView dst_slice = VK_NULL_HANDLE;
+      result = vk_meta_create_image_view(&cmd->vk, &dev->meta, &dst_view_info,
+                                         &dst_slice);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         break;
+      }
+
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = dst_slice,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo render_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = *area,
+         .layerCount = 1,
+         .colorAttachmentCount = aspect == VK_IMAGE_ASPECT_COLOR_BIT ? 1 : 0,
+         .pColorAttachments = aspect == VK_IMAGE_ASPECT_COLOR_BIT ? &att : NULL,
+         .pDepthAttachment = aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? &att : NULL,
+         .pStencilAttachment =
+            aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? &att : NULL,
+      };
+
+      hk_CmdBeginRendering(cmd_h, &render_info);
+      disp->CmdBindPipeline(cmd_h, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
+      const VkDescriptorImageInfo desc_img = {
+         .imageView = src_slice,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &desc_img,
+      };
+      disp->CmdPushDescriptorSet(cmd_h, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                 0, 1, &write);
+
+      vk_meta_draw_rects(&cmd->vk, &dev->meta, 1, &rect);
+
+      const VkRenderingEndInfoKHR end_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+      };
+      hk_CmdEndRendering2KHR(cmd_h, &end_info);
    }
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);

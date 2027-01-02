@@ -15,6 +15,9 @@ extern "C" {
 /* Keep image-plane bases representable by every texture/PBE path. */
 #define HK_IMAGE_PLANE_ALIGN_B 128u
 
+/* Exposing standard sparse block sizes requires 64 KiB alignment. */
+#define HK_SPARSE_ALIGN_B 65536u
+
 /* Linear texture descriptors encode bytes-per-row in 16-byte units. */
 #define HK_IMAGE_LINEAR_STRIDE_ALIGN_B 16u
 

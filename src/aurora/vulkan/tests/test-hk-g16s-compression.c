@@ -170,6 +170,7 @@ check_shape(VkFormat format, bool is_zs)
              (1u << bit) == VK_IMAGE_CREATE_EXTENDED_USAGE_BIT ||
              (1u << bit) == VK_IMAGE_CREATE_ALIAS_BIT ||
              (1u << bit) == VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT ||
+             (1u << bit) == VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT ||
              (is_depth && (1u << bit) ==
                           VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT)));
    }
@@ -726,7 +727,8 @@ check_shared(void)
       CHECK(SHARED(i) == ((1u << bit) == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT ||
                           (1u << bit) == VK_IMAGE_CREATE_EXTENDED_USAGE_BIT ||
                           (1u << bit) == VK_IMAGE_CREATE_ALIAS_BIT ||
-                          (1u << bit) == VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT));
+                          (1u << bit) == VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT ||
+                          (1u << bit) == VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT));
    }
 
    /* One level, one layer, one sample, 2D, at least 16x16. */

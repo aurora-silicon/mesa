@@ -2220,6 +2220,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_ioto_arena_finish(cmd);
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, false);
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
+   hk_destroy_msrtss_transients(cmd);
    util_dynarray_clear(&cmd->meta_push_saves);
    hk_as_build_pending_clear(&cmd->as_build_pending);
    cmd->rt_stack_replay_size = 0;
@@ -2336,6 +2337,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    list_inithead(&cmd->uploader.root.bos);
    list_inithead(&cmd->vdm_allocations);
    list_inithead(&cmd->control_streams);
+   list_inithead(&cmd->msrtss_transients);
    /* Freshly zalloc'd command buffers already match post-reset state. */
    cmd->g17p_pristine = true;
    cmd->sync_pass_records_monotonic = true;

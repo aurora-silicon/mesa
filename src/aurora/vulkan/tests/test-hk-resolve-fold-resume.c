@@ -607,6 +607,8 @@ test_in_cb_resume_forbids_direct_resolve(void)
       CHECK(with_sec == VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
       CHECK(hk_render_forbids_direct_resolve(with_sec, true));
       CHECK(!hk_render_forbids_direct_resolve(with_sec, false));
+      CHECK(hk_render_forbids_direct_resolve(
+         VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT, false));
    }
 
    return 0;
