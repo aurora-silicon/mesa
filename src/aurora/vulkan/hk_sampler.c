@@ -252,18 +252,6 @@ translate_reduction_mode(VkSamplerReductionMode mode)
    }
 }
 
-static uint32_t
-translate_max_anisotropy(bool enable, float max_anisotropy)
-{
-   if (!enable)
-      return 1;
-   if (!isfinite(max_anisotropy) || max_anisotropy > 16.0f)
-      return 0;
-   if (max_anisotropy <= 1.0f)
-      return 1;
-   return util_next_power_of_two((unsigned)max_anisotropy);
-}
-
 static bool
 pack_sampler(struct hk_physical_device *pdev,
              const struct VkSamplerCreateInfo *info, bool custom_to_1,
@@ -276,7 +264,7 @@ pack_sampler(struct hk_physical_device *pdev,
       .maximum_lod = info->maxLod,
       .lod_bias = info->mipLodBias,
       .maximum_anisotropy =
-         translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy),
+         hk_sampler_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy),
       .magnify = translate_filter(info->magFilter),
       .minify = translate_filter(info->minFilter),
       .mip_filter =
@@ -486,7 +474,7 @@ hk_CreateSampler(VkDevice device,
    sampler->d3d_nearest_mip_noop_at_zero =
       d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
       info->magFilter == info->minFilter &&
-      translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy) ==
+      hk_sampler_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy) ==
          1 &&
       !info->unnormalizedCoordinates &&
       sampler->vk.ycbcr_conversion == NULL;

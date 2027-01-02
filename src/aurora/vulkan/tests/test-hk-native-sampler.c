@@ -32,6 +32,34 @@ static const struct hk_native_sampler_state base = {
 };
 
 static void
+check_anisotropy(enum agx_chip chip)
+{
+   static const struct {
+      float request;
+      unsigned expected;
+   } cases[] = {
+      {1, 1}, {1.5f, 1}, {2, 2}, {2.9f, 2}, {3, 2}, {4, 4},
+      {5, 4}, {6, 4}, {7.9f, 4}, {8, 8}, {9, 8}, {12, 8},
+      {15.9f, 8}, {16, 16},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_native_sampler_state state = base;
+      state.maximum_anisotropy = hk_sampler_max_anisotropy(true, cases[i].request);
+      struct hk_native_sampler_descriptor packed;
+      assert(hk_pack_native_sampler(chip, &packed, &state));
+      const unsigned ratio = 1u << ((packed.opaque[0] >> 20) & 7);
+      assert(ratio == cases[i].expected);
+      assert((float)ratio <= cases[i].request);
+   }
+
+   const float invalid[] = {NAN, INFINITY, -INFINITY, 32.0f, 2147483904.0f};
+   for (unsigned i = 0; i < ARRAY_SIZE(invalid); ++i) {
+      assert(hk_sampler_max_anisotropy(true, invalid[i]) == 0);
+      assert(hk_sampler_max_anisotropy(false, invalid[i]) == 1);
+   }
+}
+
+static void
 check_chip(enum agx_chip chip, enum agx_sampler_generation generation,
            unsigned stride)
 {
@@ -47,6 +75,7 @@ check_chip(enum agx_chip chip, enum agx_sampler_generation generation,
       return;
    }
 
+   check_anisotropy(chip);
    for (unsigned i = stride; i < sizeof(packed); ++i)
       assert(((const uint8_t *)&packed)[i] == 0);
    if (stride == 32) {
