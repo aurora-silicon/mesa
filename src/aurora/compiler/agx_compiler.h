@@ -1283,6 +1283,10 @@ typedef struct {
 #define AGX_DENSE_CAP_DRAIN (1u << 29)
 #define AGX_DENSE_CAP_FLAGS (AGX_DENSE_CAP_SUBPEAK | AGX_DENSE_CAP_DRAIN)
    unsigned m5_dense_sample_cap;
+
+   /* Lowest AGX3B sub-peak cap known to repeat this schedule, or zero. */
+   unsigned subpeak_min_cap;
+
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
     * backstop for memory values that other paths create; when set, register

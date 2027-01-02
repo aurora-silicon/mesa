@@ -301,6 +301,45 @@ TEST(Agx3BFragDenseSampleSchedule, AcceptanceGateRejectsRegressionsAndSmallCarri
    EXPECT_TRUE(agx3b_frag_dense_sample_sched_better(&base, &dist_clean, 128));
 }
 
+TEST(Agx3BFragDenseSampleSchedule, ReuseOnlyEquivalentSubpeakCaps)
+{
+   auto schedule = [](frag_dense_shader *s, unsigned cap) {
+      frag_dense_init(s, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true);
+      emit_serialized_scalar_samples(s, 6, 18, false, false, false);
+      s->b->shader->m5_dense_sample_cap = cap;
+      agx_ilp_schedule(s->b->shader);
+   };
+
+   frag_dense_shader dense;
+   schedule(&dense, 72);
+   const unsigned first = dense.b->shader->subpeak_min_cap;
+   ASSERT_GT(first, 32u);
+   ASSERT_LE(first, 72u);
+
+   /* Rebuild at every cap in the reported range. Include caps above
+    * the ordinary trial as well as the exact lower boundary.
+    */
+   for (unsigned cap = first; cap <= 104; ++cap) {
+      frag_dense_shader trial;
+      schedule(&trial, cap | AGX_DENSE_CAP_AGX3B_SUBPEAK);
+      EXPECT_TRUE(agx_shader_equal(dense.b->shader, trial.b->shader)) << cap;
+      EXPECT_EQ(dense.body->no_hoist_loads, trial.body->no_hoist_loads);
+      EXPECT_EQ(dense.body->no_hoist_tex, trial.body->no_hoist_tex);
+      ralloc_free(trial.mem);
+   }
+
+   /* Below the original block demand the flagged trial skips the block.
+    * Still tighter caps must not reschedule it.
+    */
+   frag_dense_shader tight;
+   schedule(&tight, 32u | AGX_DENSE_CAP_AGX3B_SUBPEAK);
+   EXPECT_FALSE(agx_shader_equal(dense.b->shader, tight.b->shader));
+   EXPECT_FALSE(tight.body->no_hoist_loads);
+   EXPECT_EQ(tight.b->shader->subpeak_min_cap, 1u);
+   ralloc_free(tight.mem);
+   ralloc_free(dense.mem);
+}
+
 TEST(Agx3BFragDenseSampleSchedule, Batches16TapShadowPcfBlockInside128hTier)
 {
    frag_dense_shader s;
@@ -2049,6 +2088,33 @@ emit_2d_array_gather_pcf_taps(frag_dense_shader *s, unsigned n,
    for (unsigned i = 0; i < live_in_scalars; ++i)
       acc = agx_fadd(b, acc, live[i]);
    agx_unit_test(b, acc);
+}
+
+TEST(Agx3bFragDenseSampleSchedule, ArrayAndLoopTrialsKeepTheirOwnCaps)
+{
+   for (bool loop : {false, true}) {
+      frag_dense_shader s;
+      frag_dense_init(&s, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, loop, !loop);
+      emit_2d_array_gather_pcf_taps(&s, 4, 14);
+      if (!loop) {
+         /* Only the flagged trial can move this register descriptor.
+          * The other three samples still qualify for dense scheduling.
+          */
+         s.b->cursor = agx_before_block(s.entry);
+         agx_index desc = agx_preload(s.b, agx_register(10, AGX_SIZE_32));
+         agx_foreach_instr_in_block(s.body, I) {
+            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+               I->src[3] = desc;
+               break;
+            }
+         }
+      }
+      s.b->shader->m5_dense_sample_cap =
+         loop ? 128u | AGX_DENSE_CAP_AGX3B_SUBPEAK : 128u;
+      agx_ilp_schedule(s.b->shader);
+      EXPECT_EQ(s.b->shader->subpeak_min_cap, 0u);
+      ralloc_free(s.mem);
+   }
 }
 
 TEST(Agx3bFragDenseSampleSchedule, Gather2DArrayDrainAndMidPressureSubpeak)

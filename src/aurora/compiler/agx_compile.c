@@ -26195,6 +26195,7 @@ struct agx_pack_gate {
 
    /* Result: agx_context::skipped_texture_cliff of the trial. */
    bool skipped_texture_cliff;
+   unsigned subpeak_min_cap;
 
    /* If allocation fails, a trial falls back to pressure-first scheduling and
     * then to smaller register budgets. With this set, the fallback is packed
@@ -26887,6 +26888,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       pack_gate->hoist_ra_failed = false;
       pack_gate->rejected_gprs = 0;
       pack_gate->skipped_texture_cliff = false;
+      pack_gate->subpeak_min_cap = 0;
    }
    if (did_select_shifted_half)
       *did_select_shifted_half = false;
@@ -27459,8 +27461,12 @@ after_pre_ilp:
       agx_save_sched_snapshot(snap, &sched_params, ctx, nir);
 
 after_schedule:
-   if (pack_gate)
+   if (pack_gate) {
       pack_gate->skipped_texture_cliff = ctx->skipped_texture_cliff;
+      if (can_use_snap && snap->ctx && !force_spill_pcopy_prefix &&
+          !ra_budget_cut)
+         pack_gate->subpeak_min_cap = ctx->subpeak_min_cap;
+   }
 
    if (m5_hoist_ra_cap)
       ctx->m5_hoist_ra_cap = m5_hoist_ra_cap;
@@ -42117,6 +42123,7 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
              (out->stats.texture_operations >= 2u ||
               out->device_loads >= 4u)))) ||
           under_overlapped_vertex);
+      unsigned dense_min_cap = 0;
       if (run_dense_gfx) {
          const unsigned max_sched_cap =
             agx3b_main ? AGX_ILP_AGX3B_MAX_HALVES : AGX3C_NUM_REGS;
@@ -42170,6 +42177,8 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
                ok && info.nr_gprs > 0 && info.nr_gprs <= dense_tier_limit &&
                agx_spill_ops(&info.stats) == 0 &&
                agx_effective_scratch_B(&info) == 0;
+            if (trial_fit)
+               dense_min_cap = dense_gate.subpeak_min_cap;
             if (trial_fit &&
                 (m5_vertex
                     ? agx3_vertex_latency_recovery_better(out, &info,
@@ -42318,7 +42327,18 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
                break;
             const enum agx_m5_sample_sched_mode try_mode =
                phase == 0u ? AGX_M5_SAMPLE_SCHED_DEFAULT : init_mode;
+            /* Only the cap changes within a phase. The ordinary dense
+             * trial used the initial mode and a weaker acceptance gate.
+             * Never reuse its result across a tier or mode change.
+             */
+            unsigned min_cap =
+               try_mode == init_mode && dense_tier_limit == agx3b_mid_subpeak_tier
+                  ? dense_min_cap
+                  : 0;
             for (unsigned ci = 0; ci < ncaps && !accepted; ++ci) {
+               if (min_cap && caps[ci] >= min_cap)
+                  continue;
+
                const unsigned dense_cap =
                   caps[ci] | AGX_DENSE_CAP_AGX3B_SUBPEAK;
                struct util_dynarray trial = {0};
@@ -42341,6 +42361,7 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
                   selected_split_remat, try_mode, hoist_window,
                   selected_hoist_ra_cap, 0, 0, dense_cap, &trial_hoist_dist,
                   NULL, &snap, &dense_gate);
+               min_cap = dense_gate.subpeak_min_cap;
                const bool trial_fit =
                   ok && info.nr_gprs > 0 &&
                   info.nr_gprs <= agx3b_mid_subpeak_tier &&
