@@ -153,6 +153,7 @@ struct disk_cache_put_job {
 
    /* Set when removed or superseded before the worker writes to disk. */
    bool cancelled;
+   bool owns_data; /* Separate allocation transferred by the caller. */
 
    struct cache_item_metadata cache_item_metadata;
 };

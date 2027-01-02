@@ -232,8 +232,6 @@ static bool
 disk_cache_try_reserve_pending(struct disk_cache *cache, uint64_t bytes)
 {
    const uint64_t limit = cache->max_pending_bytes;
-   if (!limit)
-      return true;
    if (bytes > limit)
       return false;
 
@@ -601,8 +599,10 @@ create_put_job(struct disk_cache *cache, const cache_key key,
       dc_job->size = size;
       dc_job->reserved_bytes = reserved_bytes;
       dc_job->cancelled = false;
+      dc_job->owns_data = take_ownership;
 
       /* Copy the cache item metadata */
+      dc_job->cache_item_metadata.keys = NULL;
       if (cache_item_metadata) {
          dc_job->cache_item_metadata.type = cache_item_metadata->type;
          if (cache_item_metadata->type == CACHE_ITEM_TYPE_GLSL) {
@@ -620,7 +620,6 @@ create_put_job(struct disk_cache *cache, const cache_key key,
          }
       } else {
          dc_job->cache_item_metadata.type = CACHE_ITEM_TYPE_UNKNOWN;
-         dc_job->cache_item_metadata.keys = NULL;
       }
    }
 
@@ -635,24 +634,17 @@ fail:
 static void
 destroy_put_job(void *job, void *gdata, int thread_index)
 {
-   if (job) {
-      struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
-      disk_cache_in_flight_remove_job(dc_job->cache, dc_job);
-      disk_cache_release_pending(dc_job->cache, dc_job->reserved_bytes);
-      free(dc_job->cache_item_metadata.keys);
-      free(job);
-   }
-}
+   struct disk_cache_put_job *dc_job = job;
+   struct disk_cache *cache = dc_job->cache;
+   const uint64_t reserved_bytes = dc_job->reserved_bytes;
 
-static void
-destroy_put_job_nocopy(void *job, void *gdata, int thread_index)
-{
-   if (job) {
-      struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
-      void *data = dc_job->data;
-      destroy_put_job(job, gdata, thread_index);
-      free(data);
-   }
+   disk_cache_in_flight_remove_job(cache, dc_job);
+   util_queue_fence_destroy(&dc_job->fence);
+   free(dc_job->cache_item_metadata.keys);
+   if (dc_job->owns_data)
+      free(dc_job->data);
+   free(dc_job);
+   disk_cache_release_pending(cache, reserved_bytes);
 }
 
 static void
@@ -803,7 +795,7 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
       disk_cache_in_flight_add(cache, dc_job);
       util_queue_fence_init(&dc_job->fence);
       util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
-                         cache_put, destroy_put_job, dc_job->size);
+                         cache_put, destroy_put_job, reserved_bytes);
    } else {
       disk_cache_release_pending(cache, reserved_bytes);
    }
@@ -811,16 +803,17 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
 
 void
 disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
-                      void *data, size_t size,
+                      void *data, size_t size, size_t capacity,
                       struct cache_item_metadata *cache_item_metadata)
 {
-   if (!util_queue_is_initialized(&cache->cache_queue)) {
+   if (!util_queue_is_initialized(&cache->cache_queue) ||
+       !data || !size || size > capacity) {
       free(data);
       return;
    }
 
    const uint64_t reserved_bytes =
-      disk_cache_put_job_bytes(size, cache_item_metadata);
+      disk_cache_put_job_bytes(capacity, cache_item_metadata);
    if (!disk_cache_try_reserve_pending(cache, reserved_bytes)) {
       free(data);
       return;
@@ -834,10 +827,10 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
       disk_cache_in_flight_add(cache, dc_job);
       util_queue_fence_init(&dc_job->fence);
       util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
-                         cache_put, destroy_put_job_nocopy, dc_job->size);
+                         cache_put, destroy_put_job, reserved_bytes);
    } else {
-      disk_cache_release_pending(cache, reserved_bytes);
       free(data);
+      disk_cache_release_pending(cache, reserved_bytes);
    }
 }
 

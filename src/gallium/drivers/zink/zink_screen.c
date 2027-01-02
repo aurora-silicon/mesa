@@ -403,7 +403,8 @@ cache_put_job(void *data, void *gdata, int thread_index)
       u_rwlock_rdunlock(&pg->pipeline_cache_lock);
       return;
    }
-   void *pipeline_data = malloc(size);
+   const size_t capacity = size;
+   void *pipeline_data = malloc(capacity);
    if (!pipeline_data) {
       u_rwlock_rdunlock(&pg->pipeline_cache_lock);
       return;
@@ -415,8 +416,10 @@ cache_put_job(void *data, void *gdata, int thread_index)
 
       cache_key key;
       disk_cache_compute_key(screen->disk_cache, pg->blake3, sizeof(pg->blake3), key);
-      disk_cache_put_nocopy(screen->disk_cache, key, pipeline_data, size, NULL);
+      disk_cache_put_nocopy(screen->disk_cache, key, pipeline_data, size,
+                            capacity, NULL);
    } else {
+      free(pipeline_data);
       mesa_loge("ZINK: vkGetPipelineCacheData failed (%s)", vk_Result_to_str(result));
    }
 }

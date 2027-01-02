@@ -217,11 +217,13 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
  * Any call to disk_cache_put() may cause an existing, random item to be
  * evicted from the cache.
  *
- * @p data will be freed
+ * @p size is the number of bytes to store, @p capacity is the full size
+ * of the allocation retained until the worker finishes. Ownership of @p data
+ * always transfers, even if the queue is disabled or over budget.
  */
 void
 disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
-                      void *data, size_t size,
+                      void *data, size_t size, size_t capacity,
                       struct cache_item_metadata *cache_item_metadata);
 
 /**
@@ -314,7 +316,7 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
 
 static inline void
 disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
-                      void *data, size_t size,
+                      void *data, size_t size, size_t capacity,
                       struct cache_item_metadata *cache_item_metadata)
 {
    free(data);

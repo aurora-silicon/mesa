@@ -1654,6 +1654,54 @@ in_flight_blocker_execute(void *job, void *gdata, int thread_index)
    mtx_unlock(&b->lock);
 }
 
+struct InFlightBlockerGuard {
+   struct in_flight_blocker blocker = {};
+   struct util_queue_fence *fences = nullptr;
+   unsigned nthreads = 0;
+   bool released = false;
+
+   InFlightBlockerGuard(struct util_queue *q, unsigned n) : nthreads(n) {
+      mtx_init(&blocker.lock, mtx_plain);
+      cnd_init(&blocker.entered_cnd);
+      cnd_init(&blocker.release_cnd);
+      fences = (struct util_queue_fence *)calloc(n, sizeof(*fences));
+      if (fences) {
+         for (unsigned i = 0; i < n; i++) {
+            util_queue_fence_init(&fences[i]);
+            util_queue_add_job(q, &blocker, &fences[i],
+                               in_flight_blocker_execute, NULL, 0);
+         }
+         mtx_lock(&blocker.lock);
+         while (blocker.entered < n)
+            cnd_wait(&blocker.entered_cnd, &blocker.lock);
+         mtx_unlock(&blocker.lock);
+      }
+   }
+
+   void release() {
+      if (released)
+         return;
+      released = true;
+      if (fences) {
+         mtx_lock(&blocker.lock);
+         blocker.release = true;
+         cnd_broadcast(&blocker.release_cnd);
+         mtx_unlock(&blocker.lock);
+         for (unsigned i = 0; i < nthreads; i++) {
+            util_queue_fence_wait(&fences[i]);
+            util_queue_fence_destroy(&fences[i]);
+         }
+         free(fences);
+         fences = nullptr;
+      }
+      cnd_destroy(&blocker.release_cnd);
+      cnd_destroy(&blocker.entered_cnd);
+      mtx_destroy(&blocker.lock);
+   }
+
+   ~InFlightBlockerGuard() { release(); }
+};
+
 static uint32_t
 in_flight_entry_count(struct disk_cache *cache)
 {
@@ -1693,54 +1741,6 @@ TEST_F(Cache, InFlightPutAndGet)
                                  cache->cache_queue.max_threads);
    const unsigned nthreads = cache->cache_queue.num_threads;
    ASSERT_GT(nthreads, 0u);
-
-   struct InFlightBlockerGuard {
-      struct in_flight_blocker blocker = {};
-      struct util_queue_fence *fences = nullptr;
-      unsigned nthreads = 0;
-      bool released = false;
-
-      InFlightBlockerGuard(struct util_queue *q, unsigned n) : nthreads(n) {
-         mtx_init(&blocker.lock, mtx_plain);
-         cnd_init(&blocker.entered_cnd);
-         cnd_init(&blocker.release_cnd);
-         fences = (struct util_queue_fence *)calloc(n, sizeof(*fences));
-         if (fences) {
-            for (unsigned i = 0; i < n; i++) {
-               util_queue_fence_init(&fences[i]);
-               util_queue_add_job(q, &blocker, &fences[i],
-                                  in_flight_blocker_execute, NULL, 0);
-            }
-            mtx_lock(&blocker.lock);
-            while (blocker.entered < n)
-               cnd_wait(&blocker.entered_cnd, &blocker.lock);
-            mtx_unlock(&blocker.lock);
-         }
-      }
-
-      void release() {
-         if (released)
-            return;
-         released = true;
-         if (fences) {
-            mtx_lock(&blocker.lock);
-            blocker.release = true;
-            cnd_broadcast(&blocker.release_cnd);
-            mtx_unlock(&blocker.lock);
-            for (unsigned i = 0; i < nthreads; i++) {
-               util_queue_fence_wait(&fences[i]);
-               util_queue_fence_destroy(&fences[i]);
-            }
-            free(fences);
-            fences = nullptr;
-         }
-         cnd_destroy(&blocker.release_cnd);
-         cnd_destroy(&blocker.entered_cnd);
-         mtx_destroy(&blocker.lock);
-      }
-
-      ~InFlightBlockerGuard() { release(); }
-   };
 
    const char blob1[] = "in-flight put payload one";
    const char blob2[] = "in-flight nocopy payload two";
@@ -1783,7 +1783,8 @@ TEST_F(Cache, InFlightPutAndGet)
       char *nocopy_buf = (char *)malloc(sizeof(blob2));
       ASSERT_NE(nocopy_buf, nullptr);
       memcpy(nocopy_buf, blob2, sizeof(blob2));
-      disk_cache_put_nocopy(cache, key2, nocopy_buf, sizeof(blob2), NULL);
+      disk_cache_put_nocopy(cache, key2, nocopy_buf, sizeof(blob2),
+                            sizeof(blob2), NULL);
       EXPECT_NE(stat(filename2, &st), 0) << "file should not exist before worker runs";
 
       size = 0;
@@ -1874,7 +1875,8 @@ TEST_F(Cache, InFlightPutAndGet)
          char *copy = (char *)malloc((size_t)len + 1);
          ASSERT_NE(copy, nullptr);
          memcpy(copy, payload, (size_t)len + 1);
-         disk_cache_put_nocopy(cache, k, copy, (size_t)len + 1, NULL);
+         disk_cache_put_nocopy(cache, k, copy, (size_t)len + 1,
+                               (size_t)len + 1, NULL);
       }
       size = 0;
       result = (char *)disk_cache_get(cache, k, &size);
@@ -2308,23 +2310,8 @@ TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
    disk_cache_compute_key(cache, buf_after, sizeof(buf_after), key_after);
 
    {
-      struct in_flight_blocker blocker = {};
-      mtx_init(&blocker.lock, mtx_plain);
-      cnd_init(&blocker.entered_cnd);
-      cnd_init(&blocker.release_cnd);
-      struct util_queue_fence *fences =
-         (struct util_queue_fence *)calloc(nthreads, sizeof(*fences));
-      ASSERT_NE(fences, nullptr);
-
-      for (unsigned i = 0; i < nthreads; i++) {
-         util_queue_fence_init(&fences[i]);
-         util_queue_add_job(&cache->cache_queue, &blocker, &fences[i],
-                            in_flight_blocker_execute, NULL, 0);
-      }
-      mtx_lock(&blocker.lock);
-      while (blocker.entered < nthreads)
-         cnd_wait(&blocker.entered_cnd, &blocker.lock);
-      mtx_unlock(&blocker.lock);
+      InFlightBlockerGuard guard(&cache->cache_queue, nthreads);
+      ASSERT_NE(guard.fences, nullptr);
 
       /* First two puts (copy + nocopy) fit in the 2-job byte budget. */
       disk_cache_put(cache, key1, buf1, sizeof(buf1), NULL);
@@ -2333,7 +2320,8 @@ TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
       void *nocopy2 = malloc(sizeof(buf2));
       ASSERT_NE(nocopy2, nullptr);
       memcpy(nocopy2, buf2, sizeof(buf2));
-      disk_cache_put_nocopy(cache, key2, nocopy2, sizeof(buf2), NULL);
+      disk_cache_put_nocopy(cache, key2, nocopy2, sizeof(buf2),
+                            sizeof(buf2), NULL);
       EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 2 * per_job);
 
       /* Subsequent puts exceed budget and are dropped cleanly (nocopy frees). */
@@ -2341,7 +2329,8 @@ TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
       void *nocopy4 = malloc(sizeof(buf4));
       ASSERT_NE(nocopy4, nullptr);
       memcpy(nocopy4, buf4, sizeof(buf4));
-      disk_cache_put_nocopy(cache, key4, nocopy4, sizeof(buf4), NULL);
+      disk_cache_put_nocopy(cache, key4, nocopy4, sizeof(buf4),
+                            sizeof(buf4), NULL);
       EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 2 * per_job);
 
       /* Accepted items are visible in flight; dropped items are absent. */
@@ -2361,19 +2350,6 @@ TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
 
       EXPECT_EQ(disk_cache_get(cache, key3, &got_size), nullptr);
       EXPECT_EQ(disk_cache_get(cache, key4, &got_size), nullptr);
-
-      mtx_lock(&blocker.lock);
-      blocker.release = true;
-      cnd_broadcast(&blocker.release_cnd);
-      mtx_unlock(&blocker.lock);
-      for (unsigned i = 0; i < nthreads; i++) {
-         util_queue_fence_wait(&fences[i]);
-         util_queue_fence_destroy(&fences[i]);
-      }
-      free(fences);
-      cnd_destroy(&blocker.release_cnd);
-      cnd_destroy(&blocker.entered_cnd);
-      mtx_destroy(&blocker.lock);
    }
 
    disk_cache_wait_for_idle(cache);
@@ -2385,7 +2361,8 @@ TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
    ASSERT_NE(big_buf, nullptr);
    memset(big_buf, 0x77, big_size);
    disk_cache_compute_key(cache, big_buf, big_size, key_big);
-   disk_cache_put_nocopy(cache, key_big, big_buf, big_size, NULL);
+   disk_cache_put_nocopy(cache, key_big, big_buf, big_size,
+                         big_size, NULL);
    disk_cache_wait_for_idle(cache);
    EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
 
@@ -2410,7 +2387,8 @@ TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
    void *nocopy_after = malloc(sizeof(buf_after));
    ASSERT_NE(nocopy_after, nullptr);
    memcpy(nocopy_after, buf_after, sizeof(buf_after));
-   disk_cache_put_nocopy(cache, key_after, nocopy_after, sizeof(buf_after), NULL);
+   disk_cache_put_nocopy(cache, key_after, nocopy_after, sizeof(buf_after),
+                         sizeof(buf_after), NULL);
    disk_cache_wait_for_idle(cache);
    EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
 
@@ -2421,6 +2399,105 @@ TEST_F(CacheMultiFile, PendingBytesBudgetAndBackpressure)
    free(got_after);
 
    cache->max_pending_bytes = saved_budget;
+}
+
+TEST_F(CacheMultiFile, PendingBytesTracksAllocationUntilCleanup)
+{
+   constexpr size_t capacity = 4096;
+   const char payload[] = "small";
+   cache_key key;
+   disk_cache_compute_key(cache, payload, sizeof(payload), key);
+   cache_key keys[2] = {};
+   struct cache_item_metadata meta = { CACHE_ITEM_TYPE_GLSL, keys, 2 };
+   const uint64_t charge = sizeof(struct disk_cache_put_job) + capacity +
+                           sizeof(keys);
+
+   util_queue_adjust_num_threads(&cache->cache_queue,
+                                 cache->cache_queue.max_threads);
+   const unsigned nthreads = cache->cache_queue.num_threads;
+   ASSERT_GT(nthreads, 0u);
+   InFlightBlockerGuard guard(&cache->cache_queue, nthreads);
+   ASSERT_NE(guard.fences, nullptr);
+
+   auto submit = [&]() {
+      void *data = malloc(capacity);
+      ASSERT_NE(data, nullptr);
+      memcpy(data, payload, sizeof(payload));
+      disk_cache_put_nocopy(cache, key, data, sizeof(payload), capacity, &meta);
+   };
+
+   cache->max_pending_bytes = charge - 1;
+   ASSERT_NO_FATAL_FAILURE(submit());
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+
+   cache->max_pending_bytes = charge;
+   ASSERT_NO_FATAL_FAILURE(submit());
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), charge);
+   mtx_lock(&cache->cache_queue.lock);
+   EXPECT_EQ(cache->cache_queue.total_jobs_size, charge);
+   mtx_unlock(&cache->cache_queue.lock);
+   size_t size = 0;
+   void *got = disk_cache_get(cache, key, &size);
+   ASSERT_NE(got, nullptr);
+   EXPECT_EQ(size, sizeof(payload));
+   if (size == sizeof(payload))
+      EXPECT_EQ(memcmp(got, payload, size), 0);
+   free(got);
+
+   /* Cancellation hides the item immediately but the queued job is live. */
+   disk_cache_remove(cache, key);
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), charge);
+   guard.release();
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+   mtx_lock(&cache->cache_queue.lock);
+   EXPECT_EQ(cache->cache_queue.total_jobs_size, 0u);
+   mtx_unlock(&cache->cache_queue.lock);
+   EXPECT_FALSE(does_cache_contain(cache, key));
+}
+
+TEST_F(CacheMultiFile, PendingBytesCallbackOnly)
+{
+   close_cache();
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "true", true);
+   cache = disk_cache_create("test", "make_check", 0);
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_FALSE(util_queue_is_initialized(&cache->cache_queue));
+
+   constexpr size_t capacity = 4096;
+   const char payload[] = "callback";
+   cache_key key;
+   disk_cache_compute_key(cache, payload, sizeof(payload), key);
+   auto submit = [&]() {
+      void *data = malloc(capacity);
+      ASSERT_NE(data, nullptr);
+      memcpy(data, payload, sizeof(payload));
+      disk_cache_put_nocopy(cache, key, data, sizeof(payload), capacity, NULL);
+   };
+   ASSERT_NO_FATAL_FAILURE(submit());
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+
+   static unsigned calls;
+   p_atomic_set(&calls, 0);
+   disk_cache_set_callbacks(cache, [](const void *, long, const void *, long) {
+      p_atomic_inc(&calls);
+   }, nullptr);
+   ASSERT_TRUE(util_queue_is_initialized(&cache->cache_queue));
+   EXPECT_GE(cache->max_pending_bytes, DISK_CACHE_MIN_PENDING_BYTES);
+   cache->max_pending_bytes = sizeof(struct disk_cache_put_job) + capacity - 1;
+   ASSERT_NO_FATAL_FAILURE(submit());
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(p_atomic_read(&calls), 0u);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
+
+   cache->max_pending_bytes++;
+   ASSERT_NO_FATAL_FAILURE(submit());
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(p_atomic_read(&calls), 1u);
+   EXPECT_EQ(p_atomic_read(&cache->pending_bytes.value), 0u);
 }
 
 #endif /* ENABLE_SHADER_CACHE && !DETECT_OS_ANDROID */
