@@ -1336,12 +1336,16 @@ agx_resource_create_with_modifiers_opt_bo(struct pipe_screen *screen,
    agx_resource_setup(dev, nresource);
 
    if (bo_attach) {
-      /* Match Borealis Vulkan (hk_image.c) and agx_resource_from_handle():
+      /* Match Borealis (hk_image.c) and agx_resource_from_handle():
        * an imported BO cannot be reallocated uncompressed later, and setting
        * writeable_image = !compressed ensures matching ail_layout geometry
-       * (including layered/3D textures).
+       * (including layered/3D textures). Borealis also leaves layout.g18g
+       * false on all chips (hk_agx3b_zls.h requires page-aligned Z/S layers),
+       * so clear g18g here to match single-mip layered depth/stencil strides
+       * on G18G.
        */
       nresource->layout.writeable_image = !nresource->layout.compressed;
+      nresource->layout.g18g = false;
       nresource->bo_offset = offset;
    }
 
