@@ -182,6 +182,74 @@ TEST(NormfltDotScale, FactorExp1DotProductPreservesModifiers)
    ralloc_free(mem);
 }
 
+/* Sums of bytes times whole numbers are exact. They have to stay that way: with
+ * the 255 applied to the finished sum, int(300.0) can become 299. */
+TEST(NormfltDotScale, KeepsExactSums)
+{
+   enum {
+      LOADED_FACTORS, /* control: the sum is rounded anyway, so 255 may move */
+      WHOLE_FACTORS,
+      BYTE_TIMES_BYTE,
+      SUM_TIMES_WHOLE,
+      ONLY_SUM,
+      NR_CASES,
+   };
+   const agx_chip chips[] = {AGX_CHIP_G17C, AGX_CHIP_G18G};
+   for (agx_chip chip : chips) {
+      for (unsigned tc = 0; tc < NR_CASES; ++tc) {
+         SCOPED_TRACE(testing::Message() << "chip " << chip << " case " << tc);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         b->shader->key = &key;
+         b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+         agx_index h[4], x[4], lanes[8], w[8];
+         for (unsigned i = 0; i < 4; ++i) {
+            h[i] = agx_preload(b, agx_register(i, AGX_SIZE_16));
+            x[i] = agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32));
+         }
+         for (unsigned i = 0; i < 4; ++i) {
+            emit_u8_pair(b, h[i], &lanes[2 * i]);
+            if (tc != LOADED_FACTORS) {
+               agx_index raw = x[i];
+               x[i] = agx_temp(b->shader, AGX_SIZE_32);
+               agx_convert_to(b, x[i], agx_immediate(AGX_CONVERT_U32_TO_F), raw,
+                              AGX_ROUND_RTE);
+            }
+         }
+
+         agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+         const unsigned n = tc == BYTE_TIMES_BYTE ? 8 : 4;
+         for (unsigned i = 0; i < n; ++i)
+            w[i] = agx_fmul(b, lanes[i], k255);
+
+         agx_index sum;
+         if (tc == SUM_TIMES_WHOLE || tc == ONLY_SUM) {
+            sum = agx_fadd(b, agx_fadd(b, w[0], w[1]), agx_fadd(b, w[2], w[3]));
+            if (tc == SUM_TIMES_WHOLE)
+               sum = agx_fmul(b, sum, x[0]);
+         } else {
+            agx_index *y = tc == BYTE_TIMES_BYTE ? &w[4] : x;
+            sum = agx_fmul(b, w[0], y[0]);
+            for (unsigned i = 1; i < 4; ++i)
+               sum = agx_ffma(b, w[i], y[i], sum);
+         }
+         agx_index res = agx_temp(b->shader, AGX_SIZE_32);
+         agx_convert_to(b, res, agx_immediate(AGX_CONVERT_F_TO_S32), sum,
+                        AGX_ROUND_RTZ);
+         agx_unit_test(b, res);
+
+         agx_opt_agx3_normflt_dot_scale(b->shader);
+         agx_validate(b->shader, "after exact sums");
+         EXPECT_EQ(count_fmul_const(b->shader, 255.0f),
+                   tc == LOADED_FACTORS ? 1u : n);
+         ralloc_free(mem);
+      }
+   }
+}
+
 TEST(NormfltDotScale, FactorExp2TwoLevelFoldsF16ScaleInF32)
 {
    /* Test both GPR and uniform f16 block scale `d`, with and without neg/abs,
