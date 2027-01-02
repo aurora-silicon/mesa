@@ -2654,6 +2654,7 @@ hk_device_bg_compile_init(struct hk_device *dev)
    dev->bg_compile.active_limit = 1u;
    dev->bg_compile.active = 0;
    dev->bg_compile.high_waiters = 0;
+   dev->bg_compile.active_fg_compiles = 0;
    dev->bg_compile.stopping = 0;
    dev->bg_compile.last_submit_ns = 0;
    memset(dev->bg_compile.waiters, 0, sizeof(dev->bg_compile.waiters));
@@ -2697,10 +2698,48 @@ hk_device_bg_compile_wake(struct hk_device *dev)
    mtx_unlock(&dev->bg_compile.lock);
 }
 
+void
+hk_device_bg_compile_fg_begin(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   __atomic_add_fetch(&dev->bg_compile.active_fg_compiles, 1,
+                      __ATOMIC_ACQ_REL);
+}
+
+void
+hk_device_bg_compile_fg_end(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   const uint32_t prev = __atomic_fetch_sub(
+      &dev->bg_compile.active_fg_compiles, 1, __ATOMIC_ACQ_REL);
+   assert(prev > 0);
+   if (prev == 1) {
+      mtx_lock(&dev->bg_compile.lock);
+      bool any_waiters = false;
+      for (unsigned p = 0; p < HK_BG_COMPILE_PRIO_COUNT; ++p) {
+         if (dev->bg_compile.waiters[p] > 0) {
+            any_waiters = true;
+            break;
+         }
+      }
+      if (any_waiters)
+         u_cnd_monotonic_broadcast(&dev->bg_compile.cnd);
+      mtx_unlock(&dev->bg_compile.lock);
+   }
+}
+
 static uint32_t
 hk_bg_compile_budget_locked(const struct hk_device *dev, uint64_t now,
                             uint64_t *next_idle_ns)
 {
+   if (__atomic_load_n(&dev->bg_compile.active_fg_compiles,
+                       __ATOMIC_ACQUIRE) > 0) {
+      if (next_idle_ns)
+         *next_idle_ns = 0;
+      return 0u;
+   }
    const uint64_t last =
       __atomic_load_n(&dev->bg_compile.last_submit_ns, __ATOMIC_RELAXED);
    if (last != 0 && now >= last && now - last < HK_BG_COMPILE_ACTIVE_WINDOW_NS) {

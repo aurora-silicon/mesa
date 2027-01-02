@@ -2816,11 +2816,15 @@ struct agx_pre_ilp_snapshot {
     * the copies. */
    bool keep_schedules;
    unsigned sched_next_evict;
+   /* Effective slot count allocated in sched (0 means unbudgeted legacy test
+    * caller that allocated AGX_SCHED_SNAPSHOTS slots directly). */
+   unsigned sched_limit;
 
-   /* AGX_SCHED_SNAPSHOTS scheduled programs derived from ctx, which owns them
-    * and this array. Kept off the stack: several snapshots are live at once
-    * in agx_compile_function_core, and each slot copies the shader info and
-    * key, too much for the small stacks of some GL client threads. */
+   /* Up to sched_limit (<= AGX_SCHED_SNAPSHOTS) scheduled programs derived
+    * from ctx, which owns them and this array. Kept off the stack: several
+    * snapshots are live at once in agx_compile_function_core, and each slot
+    * copies the shader info and key, too much for the small stacks of some GL
+    * client threads. */
    struct agx_sched_snapshot *sched;
 };
 
@@ -2833,6 +2837,8 @@ struct agx_sched_params agx_make_sched_params(
    bool early_vertex_outputs);
 bool agx_sched_params_equal(const struct agx_sched_params *a,
                             const struct agx_sched_params *b);
+unsigned agx_sched_snapshot_budget(unsigned instr_count,
+                                   uint64_t total_ram_bytes);
 const struct agx_sched_snapshot *
 agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params);
