@@ -3907,6 +3907,8 @@ nir_slot_num_components(gl_varying_slot slot, mesa_shader_stage stage) {
    case VARYING_SLOT_BOUNDING_BOX0:
       if (stage == MESA_SHADER_TASK)
          return 1; /* VARYING_SLOT_TASK_COUNT */
+      else if (stage == MESA_SHADER_MESH)
+         return 1; /* VARYING_SLOT_CULL_PRIMITIVE */
       else if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL ||
                stage == MESA_SHADER_GEOMETRY)
          return 1; /* VARYING_SLOT_GS_HEADER_IR3 */
@@ -3915,9 +3917,7 @@ nir_slot_num_components(gl_varying_slot slot, mesa_shader_stage stage) {
       assert(stage == MESA_SHADER_TESS_CTRL);
       return 4;
    case VARYING_SLOT_BOUNDING_BOX1:
-      if (stage == MESA_SHADER_MESH)
-         return 1; /* VARYING_SLOT_CULL_PRIMITIVE */
-      else if (stage == MESA_SHADER_GEOMETRY)
+      if (stage == MESA_SHADER_GEOMETRY)
          return 1; /* VARYING_SLOT_GS_VERTEX_FLAGS_IR3 */
       assert(stage == MESA_SHADER_TESS_CTRL);
       return 4;
