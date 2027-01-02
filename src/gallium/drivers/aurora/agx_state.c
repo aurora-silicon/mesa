@@ -2700,11 +2700,8 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
    struct agx_resource *tex = agx_resource(view->resource);
    const struct util_format_description *desc =
       util_format_description(view->format);
-   enum pipe_texture_target target = tex->base.b.target;
+   enum pipe_texture_target target = util_image_view_target(view);
    bool is_buffer = (target == PIPE_BUFFER);
-
-   if (!is_buffer && view->u.tex.single_layer_view)
-      target = PIPE_TEXTURE_2D;
 
    arrays_as_2d |= (view->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL);
 
