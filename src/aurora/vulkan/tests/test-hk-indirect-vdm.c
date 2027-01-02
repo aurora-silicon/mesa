@@ -1316,12 +1316,374 @@ test_gpu_vdm_builder_raw32(void)
    }
 }
 
+static void
+run_coalesce_dedup_case(enum agx_chip chip, bool indexed, bool check_fv,
+                        bool check_bi, bool uses_draw_id, bool dedup_flag,
+                        uint32_t max_draws,
+                        const struct libagx_indirect_cmd_u32 *cmds,
+                        uint32_t expected_total_states)
+{
+   STATIC_ASSERT(AGX_VDM_STATE_UPDATE_LENGTH ==
+                 LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS * 4u);
+   const uint32_t cmd_size = indexed ? 20u : 16u;
+   const uint32_t param_off = indexed ? 12u : 8u;
+   const uint64_t index_va = UINT64_C(0x1100000000);
+   const uint64_t return_compact = UINT64_C(0x0087654320);
+
+   uint8_t *in_buf = calloc(max_draws, cmd_size);
+   uint32_t *out_cmds = calloc(max_draws * 5u, sizeof(uint32_t));
+   uint32_t *draw_ids = calloc(max_draws, sizeof(uint32_t));
+   CHECK(in_buf && out_cmds && draw_ids);
+
+   for (uint32_t i = 0; i < max_draws; ++i) {
+      uint32_t *w = (uint32_t *)(in_buf + (size_t)i * cmd_size);
+      w[0] = cmds[i].count;
+      w[1] = cmds[i].instance_count;
+      w[2] = cmds[i].first;
+      if (indexed) {
+         w[3] = cmds[i].bias;
+         w[4] = cmds[i].first_instance;
+      } else {
+         w[3] = cmds[i].first_instance;
+      }
+   }
+
+   uint8_t vdm_tmpl[160] __attribute__((aligned(16)));
+   memset(vdm_tmpl, 0, sizeof(vdm_tmpl));
+   uint32_t pos = 0;
+   const uint32_t raw_template = 0x2a8u;
+   struct agx_vdm_state_vertex_pipeline_pair pair;
+   CHECK(agx_vdm_state_vertex_pipeline_pair_pack(chip, UINT64_C(0x1000040000),
+                                                 raw_template, &pair));
+   for (unsigned i = 0; i < AGX_VDM_STATE_UPDATE_LENGTH; ++i)
+      vdm_tmpl[i] = (uint8_t)(0xa0u + i);
+   memcpy(vdm_tmpl + 8, pair.bytes, sizeof(pair.bytes));
+   pos = AGX_VDM_STATE_UPDATE_LENGTH;
+   const uint32_t body_off = pos;
+
+   const uint64_t dummy_in_va = UINT64_C(0x1400001000);
+   if (indexed) {
+      struct agx_vdm_index_list_indirect_indexed pkt;
+      const struct agx_vdm_index_list_indirect_indexed_info info = {
+         .primitive = AGX_PRIMITIVE_TRIANGLES,
+         .restart_enable = false,
+         .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U32,
+         .index_buffer = index_va,
+         .indirect_buffer = dummy_in_va,
+         .restart_index = 0,
+         .index_buffer_size_word = 0x3ffu,
+      };
+      CHECK(agx_vdm_index_list_indirect_indexed_pack(chip, &info, &pkt));
+      memcpy(vdm_tmpl + pos, pkt.bytes, pkt.length);
+      pos += pkt.length;
+   } else {
+      struct agx_vdm_index_list_indirect_nonindexed pkt;
+      const struct agx_vdm_index_list_indirect_nonindexed_info info = {
+         .primitive = AGX_PRIMITIVE_TRIANGLES,
+         .indirect_buffer = dummy_in_va,
+      };
+      CHECK(agx_vdm_index_list_indirect_nonindexed_pack(chip, &info, &pkt));
+      memcpy(vdm_tmpl + pos, pkt.bytes, pkt.length);
+      pos += pkt.length;
+   }
+   CHECK((pos % 4u) == 0u);
+   const uint32_t vdm_record_dwords = pos / 4u;
+   const uint32_t state_dwords = LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS;
+   const uint32_t draw_dwords = vdm_record_dwords - state_dwords;
+   const uint32_t vdm_indirect_word_off = body_off / 4u + (indexed ? 4u : 1u);
+
+   uint8_t ioto_tmpl[96] __attribute__((aligned(16)));
+   memset(ioto_tmpl, 0x55, sizeof(ioto_tmpl));
+   struct hk_ioto_patch_plan plan = {
+      .range_count = 3,
+      .reloc_count = uses_draw_id ? 2u : 1u,
+      .relocs = {
+         {
+            .dest = {agx_ioto_load_ldimm_long_dest(12),
+                     agx_ioto_load_ldimm_long_dest(14)},
+            .delta = 0u,
+            .offset = 32u,
+            .range = 1,
+            .short_mask = 0u,
+         },
+         {
+            .dest = {agx_ioto_load_ldimm_long_dest(8),
+                     agx_ioto_load_ldimm_long_dest(10)},
+            .delta = 0u,
+            .offset = 64u,
+            .range = 2,
+            .short_mask = 0u,
+         },
+      },
+   };
+   const uint32_t ioto_len = 82u;
+   const uint32_t ioto_copy_dwords = ALIGN_POT(ioto_len, 16u) / 4u;
+   const uint32_t ioto_stride_B = 128u;
+
+   const uint32_t num_wgs =
+      DIV_ROUND_UP(max_draws, LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE);
+   const uint32_t chunk_draws =
+      MIN2(max_draws, LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE);
+   const uint32_t chunk_vdm_stride_B =
+      (uint32_t)ALIGN_POT((size_t)chunk_draws * pos +
+                             AGX_VDM_STREAM_LINK_CORE_LENGTH,
+                          16u);
+   const uint64_t sub_vdm_compact_base = UINT64_C(0x0050000000);
+   uint8_t *ioto_out = aligned_alloc(64, (size_t)max_draws * ioto_stride_B);
+   uint8_t *sub_vdm = aligned_alloc(16, (size_t)num_wgs * chunk_vdm_stride_B);
+   CHECK(ioto_out && sub_vdm);
+   memset(ioto_out, 0xcc, (size_t)max_draws * ioto_stride_B);
+   memset(sub_vdm, 0xaa, (size_t)num_wgs * chunk_vdm_stride_B);
+
+   uint32_t flags = (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
+                    (dedup_flag ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_DEDUP_STATE : 0u) |
+                    (check_fv ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_FIRST_VTX : 0u) |
+                    (check_bi ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_BASE_INST : 0u);
+   struct libagx_indirect_vdm_coalesce_desc desc = {
+      .base = {
+         .sub_vdm = (uintptr_t)sub_vdm,
+         .vdm_template = (uintptr_t)vdm_tmpl,
+         .in_buffer = (uintptr_t)in_buf,
+         .return_link_compact = return_compact,
+         .ioto_out = (uintptr_t)ioto_out,
+         .ioto_template = (uintptr_t)ioto_tmpl,
+         .draw_ids_out = uses_draw_id ? (uintptr_t)draw_ids : 0,
+         .max_draw_count = max_draws,
+         .in_stride_B = cmd_size,
+         .vdm_record_dwords = vdm_record_dwords,
+         .vdm_indirect_word_off = vdm_indirect_word_off,
+         .vdm_pipeline_word_off = 2u,
+         .vdm_pipeline_raw_template = raw_template,
+         .param_offset_B = param_off,
+         .ioto_copy_dwords = ioto_copy_dwords,
+         .ioto_stride_B = ioto_stride_B,
+         .reloc_count = uses_draw_id ? 2u : 1u,
+      },
+      .coalesced_cmds_out = (uintptr_t)out_cmds,
+      .sub_vdm_compact = sub_vdm_compact_base,
+      .chunk_vdm_stride_B = chunk_vdm_stride_B,
+      .indexed = flags,
+   };
+   for (unsigned r = 0; r < desc.base.reloc_count; ++r) {
+      desc.base.relocs[r] = (struct libagx_indirect_ioto_reloc){
+         .dest_lo = plan.relocs[r].dest[0],
+         .dest_hi = plan.relocs[r].dest[1],
+         .delta = plan.relocs[r].delta,
+         .offset = plan.relocs[r].offset,
+         .kind = plan.relocs[r].range == 1 ? 0u : 1u,
+         .short_mask = plan.relocs[r].short_mask,
+      };
+   }
+
+   uint32_t total_states = 0u;
+   for (uint32_t wg = 0; wg < num_wgs; ++wg) {
+      struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint16_t sh_orig_lid[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint16_t sh_run_start[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint16_t sh_run_end[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint16_t sh_state_slot[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint8_t sh_needs_state[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint32_t num_nonempty = 0u;
+
+      for (uint32_t lid = 0; lid < LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE; ++lid) {
+         struct libagx_indirect_cmd_u32 c = {0};
+         if (libagx_indirect_vdm_coalesce_chunk_load(&desc, wg, lid, max_draws,
+                                                     &c)) {
+            sh_cmd[num_nonempty] = c;
+            sh_orig_lid[num_nonempty] = (uint16_t)lid;
+            sh_run_start[num_nonempty] = (uint16_t)num_nonempty;
+            sh_run_end[num_nonempty] = (uint16_t)num_nonempty;
+            num_nonempty++;
+         }
+      }
+
+      uint32_t num_states = 0u;
+      for (uint32_t lid = 0; lid < num_nonempty; ++lid) {
+         const uint32_t ns = libagx_indirect_vdm_coalesce_run_needs_state(
+            &desc, sh_cmd, sh_run_start, lid, num_nonempty);
+         sh_state_slot[lid] = (uint16_t)num_states;
+         sh_needs_state[lid] = (uint8_t)ns;
+         num_states += ns;
+      }
+      total_states += num_states;
+
+      for (uint32_t lid = 0; lid < LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE; ++lid) {
+         libagx_indirect_vdm_coalesce_chunk_emit_dedup(
+            &desc, wg, lid, max_draws, num_nonempty, num_states, sh_cmd,
+            sh_orig_lid, sh_run_start, sh_run_end, sh_state_slot,
+            sh_needs_state);
+      }
+
+      /* Walk variable-length VDM records inside this chunk. */
+      const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
+      const uint8_t *chunk_vdm = sub_vdm + (size_t)wg * chunk_vdm_stride_B;
+      const uint8_t *cursor = chunk_vdm;
+      uint32_t active_fv = 0u, active_bi = 0u;
+      for (uint32_t r = 0; r < num_nonempty; ++r) {
+         const uint32_t global_slot = wg_start + r;
+         const uint64_t expected_draw_va =
+            (uintptr_t)out_cmds + (uint64_t)global_slot * cmd_size;
+         const uint32_t cur_fv = indexed ? sh_cmd[r].bias : sh_cmd[r].first;
+         const uint32_t cur_bi = sh_cmd[r].first_instance;
+
+         if (sh_needs_state[r]) {
+            const uint32_t slot = sh_state_slot[r];
+            const uint64_t expected_prog_va =
+               (uintptr_t)ioto_out +
+               (uint64_t)(wg_start + slot) * ioto_stride_B;
+            uint64_t decoded_prog = 0;
+            uint32_t decoded_tmpl = 0;
+            CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+               chip, cursor + 8, 8, &decoded_prog, &decoded_tmpl));
+            CHECK(decoded_prog == expected_prog_va);
+            CHECK(decoded_tmpl == raw_template);
+
+            uint8_t expected_ioto[96];
+            memcpy(expected_ioto, ioto_tmpl, ioto_len);
+            struct agx3_ioto_uniform_range ranges[3] = {
+               {.address = 0},
+               {.address = expected_draw_va + param_off},
+               {.address = (uintptr_t)draw_ids + (uint64_t)global_slot * 4u},
+            };
+            hk_ioto_patch_plan_apply(&plan, ranges, expected_ioto);
+            CHECK(!memcmp(ioto_out + (size_t)(wg_start + slot) * ioto_stride_B,
+                          expected_ioto, ioto_len));
+
+            active_fv = cur_fv;
+            active_bi = cur_bi;
+            cursor += AGX_VDM_STATE_UPDATE_LENGTH;
+         } else {
+            CHECK(r > 0u && !uses_draw_id && dedup_flag);
+            if (check_fv)
+               CHECK(cur_fv == active_fv);
+            if (check_bi)
+               CHECK(cur_bi == active_bi);
+         }
+
+         const size_t body_len = draw_dwords * 4u;
+         if (indexed) {
+            struct agx_vdm_index_list_indirect_indexed_info unpacked;
+            CHECK(agx_vdm_index_list_indirect_indexed_unpack(
+               chip, cursor, body_len, &unpacked));
+            CHECK(unpacked.indirect_buffer == expected_draw_va);
+            CHECK(unpacked.index_buffer == index_va);
+         } else {
+            struct agx_vdm_index_list_indirect_nonindexed_info unpacked;
+            CHECK(agx_vdm_index_list_indirect_nonindexed_unpack(
+               chip, cursor, body_len, &unpacked));
+            CHECK(unpacked.indirect_buffer == expected_draw_va);
+         }
+         cursor += body_len;
+      }
+
+      /* Verify terminating STREAM_LINK at exact compressed offset. */
+      CHECK(cursor == chunk_vdm +
+                         (size_t)(num_nonempty * draw_dwords +
+                                  num_states * state_dwords) * 4u);
+      uint64_t decoded_target = 0;
+      CHECK(agx_vdm_stream_link_core_unpack(chip, cursor, 8, &decoded_target));
+      const uint64_t exp_link =
+         (wg + 1u == num_wgs)
+            ? return_compact
+            : (sub_vdm_compact_base + (uint64_t)(wg + 1u) * chunk_vdm_stride_B);
+      CHECK(decoded_target == exp_link);
+
+      /* Unused Ioto slots past num_states must remain untouched (0xcc). */
+      for (uint32_t s = num_states; s < num_nonempty; ++s) {
+         const uint8_t *unused =
+            ioto_out + (size_t)(wg_start + s) * ioto_stride_B;
+         CHECK(unused[0] == 0xcc && unused[ioto_len - 1u] == 0xcc);
+      }
+   }
+
+   CHECK(total_states == expected_total_states);
+
+   free(sub_vdm);
+   free(ioto_out);
+   free(draw_ids);
+   free(out_cmds);
+   free(in_buf);
+}
+
+static void
+test_gpu_vdm_coalescer_state_dedup(void)
+{
+   /* 300 distinct meshes (different indexCount/firstIndex so run merging does
+    * not merge them) crossing the 256-draw chunk boundary. */
+   struct libagx_indirect_cmd_u32 cmds[300];
+   for (uint32_t i = 0; i < 300u; ++i) {
+      cmds[i] = (struct libagx_indirect_cmd_u32){
+         .count = 3u + (i % 7u) * 3u,
+         .instance_count = 1u,
+         .first = i * 3u,
+         .bias = (i / 64u) * 100u, /* 0..63 -> 0, 64..127 -> 100, 128..191 -> 200, 192..255 -> 300, 256..299 -> 400 */
+         .first_instance = i < 100u ? 0u : (i < 200u ? 5u : 9u),
+      };
+   }
+
+   /* Indexed, checking both bias and first_instance:
+    * Chunk 0 (0..255): state changes at 0, 64 (bias), 100 (bi), 128 (bias),
+    *                   192 (bias), 200 (bi) => 6 states.
+    * Chunk 1 (256..299): run 0 (idx 256) MUST emit state; all 256..299 share
+    *                     (bias=400, bi=9) => 1 state. Total = 7 (vs 300!). */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, true, true, true, false, true, 300u,
+                           cmds, 7u);
+   run_coalesce_dedup_case(AGX_CHIP_G17P, true, true, true, false, true, 300u,
+                           cmds, 7u);
+   run_coalesce_dedup_case(AGX_CHIP_G17S, true, true, true, false, true, 300u,
+                           cmds, 7u);
+
+   /* Indexed, FIRST_VTX (bias) only: ignores first_instance changes at 100, 200.
+    * Chunk 0: 0, 64, 128, 192 => 4 states. Chunk 1: 256 => 1 state. Total = 5. */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, true, true, false, false, true, 300u,
+                           cmds, 5u);
+
+   /* Indexed, BASE_INST only: ignores bias changes at 64, 128, 192.
+    * Chunk 0: 0, 100, 200 => 3 states. Chunk 1: 256 => 1 state. Total = 4. */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, true, false, true, false, true, 300u,
+                           cmds, 4u);
+
+   /* Non-indexed, BASE_INST only: ignores varying firstVertex (`first`).
+    * Chunk 0: 0, 100, 200 => 3 states. Chunk 1: 256 => 1 state. Total = 4. */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, false, false, true, false, true, 300u,
+                           cmds, 4u);
+
+   /* Non-indexed, FIRST_VTX only: every draw has unique `first` => 300 states. */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, false, true, false, false, true, 300u,
+                           cmds, 300u);
+
+   /* Multi-chunk boundary re-emission when chunk 1 starts with identical
+    * params to chunk 0's last draw (bias=0, first_instance=0 everywhere). */
+   struct libagx_indirect_cmd_u32 uniform_params[300];
+   for (uint32_t i = 0; i < 300u; ++i) {
+      uniform_params[i] = (struct libagx_indirect_cmd_u32){
+         .count = 3u + (i % 5u) * 3u,
+         .instance_count = 1u,
+         .first = i * 3u,
+         .bias = 0u,
+         .first_instance = 0u,
+      };
+   }
+   /* 1 state for chunk 0 + 1 state for chunk 1 = 2 states (vs 300!). */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, true, true, true, false, true, 300u,
+                           uniform_params, 2u);
+
+   /* Negative: uses_draw_id MUST disable dedup even if DEDUP_STATE is set. */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, true, true, true, true, true, 300u,
+                           uniform_params, 300u);
+
+   /* Negative: DEDUP_STATE cleared MUST emit state on every run. */
+   run_coalesce_dedup_case(AGX_CHIP_G16G, true, true, true, false, false, 300u,
+                           uniform_params, 300u);
+}
+
 int
 main(void)
 {
    test_ldimm_encoding();
    test_chip_gating();
    test_gpu_vdm_coalescer();
+   test_gpu_vdm_coalescer_state_dedup();
    test_gpu_vdm_builder_conditional();
    test_gpu_vdm_builder_raw32();
 

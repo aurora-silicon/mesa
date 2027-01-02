@@ -363,8 +363,11 @@ struct agx_shader_info {
    /* Reads draw ID system value */
    bool uses_draw_id;
 
-   /* Reads base vertex/instance */
+   /* Reads base vertex/instance (and individual words for indirect VDM
+    * state-update deduplication). */
    bool uses_base_param;
+   bool uses_first_vertex;
+   bool uses_base_instance;
 
    /* Uses txf and hence needs a txf sampler mapped */
    bool uses_txf;

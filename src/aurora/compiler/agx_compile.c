@@ -45091,7 +45091,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                 out_min <= UINT16_MAX - out_size) {
                if (have_in) {
                   unsigned in_size = in_max - in_min;
-                  if (in_size > 0 && in_size <= 4 &&
+                  unsigned root_max =
+                     key->g17p_dma_root +
+                     4u * (1u + util_last_bit(key->g17p_dma_set_mask));
+                  bool in_root_prefix =
+                     key->preamble_root_size_B > 0 &&
+                     in_min >= key->g17p_dma_root && in_max <= root_max &&
+                     (in_max - key->g17p_dma_root) * 2u <=
+                        key->preamble_root_size_B;
+                  if (in_size > 0 && (in_size <= 4 || in_root_prefix) &&
                       in_min <= UINT16_MAX - in_size &&
                       (out_min >= in_max || out_min + out_size <= in_min)) {
                      hoistable_preamble.in_base_half = in_min;
@@ -45344,10 +45352,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    info->uses_draw_id =
       BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_DRAW_ID);
 
-   info->uses_base_param =
+   info->uses_first_vertex =
       BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX) ||
-      BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_VERTEX) ||
+      BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_VERTEX);
+
+   info->uses_base_instance =
       BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE);
+
+   info->uses_base_param =
+      info->uses_first_vertex || info->uses_base_instance;
 
    if (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_TESS_EVAL) {

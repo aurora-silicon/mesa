@@ -20541,6 +20541,7 @@ hk_get_fast_linked_locked_vs(struct hk_device *dev, struct hk_shader *shader,
    linked->sw_indexing = !key->prolog.hw || key->prolog.adjacency;
    linked->sw_indexing_hw_vs = key->prolog.hw && key->prolog.adjacency;
    linked->b.uses_base_param |= linked->sw_indexing;
+   linked->b.uses_first_vertex |= linked->sw_indexing;
 
    hk_shader_fast_link_publish_locked_hashed(shader, linked, key, sizeof(*key),
                                              key_hash, promote_fast);
@@ -20710,6 +20711,8 @@ resources:
    HK_MONO_FIELD(g17p_sampled_fragment)
    HK_MONO_FIELD(uses_draw_id)
    HK_MONO_FIELD(uses_base_param)
+   HK_MONO_FIELD(uses_first_vertex)
+   HK_MONO_FIELD(uses_base_instance)
    HK_MONO_FIELD(early_fragment_tests)
 #undef HK_MONO_FIELD
    if (memcmp(&a->info.varyings.fs, &m->info.varyings.fs,
@@ -30319,7 +30322,6 @@ hk_maybe_hoist_vertex_preamble(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        hw_vs->agx3_vdm_state_update_no_cprog.source_layout !=
           AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT ||
        !(linked_vs->b.uses_base_param || sw_vs->b.info.uses_draw_id) ||
-       cs->m5_shader_writes_memory || gfx->shaders_write_memory ||
        gfx->xfb_enabled)
       return;
 
@@ -48234,7 +48236,8 @@ hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
    const struct vk_vertex_input_state *vi = dyn->vi;
    if (vi) {
       u_foreach_bit(b, vi->bindings_valid) {
-         if (vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE)
+         if (vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
+             vi->bindings[b].divisor != 1u)
             return;
       }
    }
@@ -48771,15 +48774,36 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
          memcpy(desc.relocs, relocs, reloc_count * sizeof(relocs[0]));
 
       if (coalesce) {
+         STATIC_ASSERT(AGX_VDM_STATE_UPDATE_LENGTH ==
+                       LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS * 4u);
+         uint32_t coalesce_flags =
+            (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
+            (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u);
+         if (republishes && !uses_draw_id &&
+             body_off == AGX_VDM_STATE_UPDATE_LENGTH) {
+            bool uses_fv = sw_vs->b.info.uses_first_vertex ||
+                           linked_vs->b.uses_first_vertex;
+            bool uses_bi = sw_vs->b.info.uses_base_instance ||
+                           linked_vs->b.uses_base_instance;
+            if (!uses_fv && !uses_bi) {
+               uses_fv = true;
+               uses_bi = true;
+            }
+            coalesce_flags |= LIBAGX_INDIRECT_VDM_COALESCE_FLAG_DEDUP_STATE;
+            if (uses_fv)
+               coalesce_flags |=
+                  LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_FIRST_VTX;
+            if (uses_bi)
+               coalesce_flags |=
+                  LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_BASE_INST;
+         }
          struct libagx_indirect_vdm_coalesce_desc cdesc = {
             .base = desc,
             .coalesced_cmds_out =
                coalesced_cmds_gpu + (uint64_t)draw_base * cmd_size,
             .sub_vdm_compact = slices[s].sub_vdm_compact,
             .chunk_vdm_stride_B = slices[s].chunk_vdm_stride_B,
-            .indexed =
-               (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
-               (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u),
+            .indexed = coalesce_flags,
          };
          slices[s].desc_gpu = hk_pool_upload(cmd, &cdesc, sizeof(cdesc), 8);
       } else {

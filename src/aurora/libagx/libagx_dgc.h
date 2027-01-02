@@ -1465,41 +1465,26 @@ libagx_store_u32x4(GLOBAL uint32_t *dst, const uint32_t w[4])
 }
 
 static inline void
-libagx_build_indirect_vdm_sublane_slice(
-   CONST struct libagx_indirect_vdm_desc *desc, uint32_t tid, uint32_t count,
-   uint64_t sub_vdm_base, uint64_t ioto_out_base, uint64_t src_buffer,
-   uint32_t src_stride_B, uint64_t draw_ids_base, bool write_draw_ids,
-   uint64_t end_link_compact)
+libagx_build_indirect_vdm_sublane_run(
+   CONST struct libagx_indirect_vdm_desc *desc, uint32_t draw, uint32_t sublane,
+   uint32_t vdm_dword_off, uint32_t ioto_slot, bool emit_state,
+   uint32_t state_dwords, uint64_t sub_vdm_base, uint64_t ioto_out_base,
+   uint64_t src_buffer, uint32_t src_stride_B, uint64_t draw_ids_base,
+   bool write_draw_ids)
 {
-   const uint32_t draw = tid / LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
-   const uint32_t sublane = tid % LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
-
-   if (draw > count)
-      return;
-
-   GLOBAL uint32_t *vdm_out = (GLOBAL uint32_t *)(uintptr_t)(
-      sub_vdm_base + (uint64_t)draw * desc->vdm_record_dwords * 4u);
-
-   if (draw == count) {
-      if (sublane == 0) {
-         uint64_t target = end_link_compact;
-         vdm_out[0] = 0x80000000u | (uint32_t)(target >> 32);
-         vdm_out[1] = (uint32_t)target;
-      }
-      return;
-   }
-
+   GLOBAL uint32_t *vdm_out =
+      (GLOBAL uint32_t *)(uintptr_t)(sub_vdm_base + (uint64_t)vdm_dword_off * 4u);
    const uint64_t draw_va = src_buffer + (uint64_t)draw * src_stride_B;
    uint64_t prog_va = 0;
 
-   if (ioto_out_base) {
+   if (ioto_out_base && emit_state) {
       if (write_draw_ids && draw_ids_base && sublane == 0) {
          GLOBAL uint32_t *draw_ids =
             (GLOBAL uint32_t *)(uintptr_t)draw_ids_base;
          draw_ids[draw] = desc->draw_id_base + draw;
       }
 
-      prog_va = ioto_out_base + (uint64_t)draw * desc->ioto_stride_B;
+      prog_va = ioto_out_base + (uint64_t)ioto_slot * desc->ioto_stride_B;
       GLOBAL uint32_t *ioto_dst = (GLOBAL uint32_t *)(uintptr_t)prog_va;
       CONST uint32_t *ioto_src =
          (CONST uint32_t *)(uintptr_t)desc->ioto_template;
@@ -1607,18 +1592,23 @@ libagx_build_indirect_vdm_sublane_slice(
       }
    }
 
-   CONST uint32_t *vdm_src = (CONST uint32_t *)(uintptr_t)desc->vdm_template;
-   const uint32_t pipe_off = desc->vdm_pipeline_word_off;
+   const uint32_t skip_dwords = (ioto_out_base && !emit_state) ? state_dwords : 0u;
+   CONST uint32_t *vdm_src =
+      (CONST uint32_t *)(uintptr_t)desc->vdm_template + skip_dwords;
+   const uint32_t rec_dwords = desc->vdm_record_dwords - skip_dwords;
+   const uint32_t pipe_off =
+      skip_dwords ? 0xffffffffu : desc->vdm_pipeline_word_off;
    const uint32_t pipe_w0 =
       desc->vdm_pipeline_raw_template |
       (uint32_t)(((prog_va >> 38) & 0x3ffu) << 22);
    const uint32_t pipe_w1 = (uint32_t)(prog_va >> 6);
-   const uint32_t ind_off = desc->vdm_indirect_word_off;
+   const uint32_t ind_off = desc->vdm_indirect_word_off - skip_dwords;
    const uint32_t ind_w0 = (uint32_t)((draw_va >> 32) & 0xffffu);
    const uint32_t ind_w1 = (uint32_t)draw_va & 0xfffffffcu;
 
-   if ((desc->vdm_record_dwords & 3u) == 0u) {
-      const uint32_t vdm_quads = desc->vdm_record_dwords >> 2;
+   if (skip_dwords == 0u && (vdm_dword_off & 3u) == 0u &&
+       (rec_dwords & 3u) == 0u) {
+      const uint32_t vdm_quads = rec_dwords >> 2;
       for (uint32_t q = sublane; q < vdm_quads;
            q += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
          uint32_t w[4];
@@ -1640,7 +1630,7 @@ libagx_build_indirect_vdm_sublane_slice(
          libagx_store_u32x4(vdm_out + q * 4u, w);
       }
    } else {
-      for (uint32_t k = sublane; k < desc->vdm_record_dwords;
+      for (uint32_t k = sublane; k < rec_dwords;
            k += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
          uint32_t w = vdm_src[k];
          if (pipe_off != 0xffffffffu) {
@@ -1656,6 +1646,36 @@ libagx_build_indirect_vdm_sublane_slice(
          vdm_out[k] = w;
       }
    }
+}
+
+static inline void
+libagx_build_indirect_vdm_sublane_slice(
+   CONST struct libagx_indirect_vdm_desc *desc, uint32_t tid, uint32_t count,
+   uint64_t sub_vdm_base, uint64_t ioto_out_base, uint64_t src_buffer,
+   uint32_t src_stride_B, uint64_t draw_ids_base, bool write_draw_ids,
+   uint64_t end_link_compact)
+{
+   const uint32_t draw = tid / LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+   const uint32_t sublane = tid % LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+
+   if (draw > count)
+      return;
+
+   if (draw == count) {
+      if (sublane == 0) {
+         GLOBAL uint32_t *vdm_out = (GLOBAL uint32_t *)(uintptr_t)(
+            sub_vdm_base + (uint64_t)draw * desc->vdm_record_dwords * 4u);
+         uint64_t target = end_link_compact;
+         vdm_out[0] = 0x80000000u | (uint32_t)(target >> 32);
+         vdm_out[1] = (uint32_t)target;
+      }
+      return;
+   }
+
+   libagx_build_indirect_vdm_sublane_run(
+      desc, draw, sublane, draw * desc->vdm_record_dwords, draw,
+      ioto_out_base != 0u, 0u, sub_vdm_base, ioto_out_base, src_buffer,
+      src_stride_B, draw_ids_base, write_draw_ids);
 }
 
 /* How many of `max` records, the first of them record `first` of a multi-draw,
@@ -1727,6 +1747,8 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
 #define LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE       256u
 #define LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS     131072u
 #define LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS 32u
+/* Size of AGX_VDM_STATE_UPDATE_LENGTH (28 B) in dwords. */
+#define LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS    7u
 
 #ifdef __OPENCL_VERSION__
 #define LIBAGX_LOCAL local
@@ -1734,8 +1756,14 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
 #define LIBAGX_LOCAL
 #endif
 
-#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED     (1u << 0)
-#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE (1u << 1)
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED         (1u << 0)
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE     (1u << 1)
+/* Deduplicate consecutive per-run VDM_STATE_UPDATE + Ioto programs within a
+ * chunk whenever the shader's live draw parameters (firstVertex/vertexOffset
+ * and/or firstInstance) match the previous run. Never set when uses_draw_id. */
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_DEDUP_STATE     (1u << 2)
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_FIRST_VTX (1u << 3)
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_BASE_INST (1u << 4)
 
 struct libagx_indirect_vdm_coalesce_desc {
    struct libagx_indirect_vdm_desc base;
@@ -1882,19 +1910,58 @@ libagx_indirect_vdm_coalesce_chunk_classify(
          : 0u;
 }
 
-/* Step 3: emit coalesced indirect commands for workgroup `wg` into its slice of
- * coalesced_cmds_out and stamp its VDM chunk + per-run Ioto vertex programs,
- * terminating with a VDM Stream Link to the next active chunk or return target.
- * Works identically for num_runs == 0 (writes a single VDM Stream Link at
- * offset 0 of the chunk slice). */
+/* Step 2b: determine whether run `lid` needs a VDM_STATE_UPDATE + per-run Ioto
+ * program. Run 0 of every non-empty chunk always establishes state because the
+ * previous chunk's ending state is unknown; later runs within the chunk can
+ * elide VDM_STATE_UPDATE + Ioto whenever the live draw parameters match run
+ * `lid - 1` (inductively matching the active latched state). */
+static inline uint32_t
+libagx_indirect_vdm_coalesce_run_needs_state(
+   CONST struct libagx_indirect_vdm_coalesce_desc *desc,
+   LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd,
+   LIBAGX_LOCAL const uint16_t *sh_run_start, uint32_t lid, uint32_t num_runs)
+{
+   if (lid >= num_runs || desc->base.ioto_out == 0u)
+      return 0u;
+   if (lid == 0u || desc->base.draw_ids_out != 0u ||
+       (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_DEDUP_STATE) == 0u ||
+       desc->base.vdm_pipeline_word_off == 0xffffffffu ||
+       desc->base.vdm_record_dwords <= LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS ||
+       desc->base.vdm_indirect_word_off < LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS)
+      return 1u;
+
+   const struct libagx_indirect_cmd_u32 prev = sh_cmd[sh_run_start[lid - 1u]];
+   const struct libagx_indirect_cmd_u32 cur = sh_cmd[sh_run_start[lid]];
+   const bool indexed =
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u;
+   const bool check_fv =
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_FIRST_VTX) != 0u;
+   const bool check_bi =
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_PARAM_BASE_INST) != 0u;
+   const uint32_t prev_fv = indexed ? prev.bias : prev.first;
+   const uint32_t cur_fv = indexed ? cur.bias : cur.first;
+
+   if ((check_fv && cur_fv != prev_fv) ||
+       (check_bi && cur.first_instance != prev.first_instance))
+      return 1u;
+   return 0u;
+}
+
+/* Step 3 (variable-length state-deduped variant): emit coalesced indirect
+ * commands for workgroup `wg` into its slice of coalesced_cmds_out, stamp its
+ * chunk VDM slice (eliding VDM_STATE_UPDATE + Ioto copy on runs with
+ * sh_needs_state[r] == 0), and terminate with a VDM Stream Link to the next
+ * active chunk or return target. */
 static inline void
-libagx_indirect_vdm_coalesce_chunk_emit(
+libagx_indirect_vdm_coalesce_chunk_emit_dedup(
    CONST struct libagx_indirect_vdm_coalesce_desc *desc, uint32_t wg,
-   uint32_t lid, uint32_t count, uint32_t num_runs,
+   uint32_t lid, uint32_t count, uint32_t num_runs, uint32_t num_states,
    LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd,
    LIBAGX_LOCAL const uint16_t *sh_orig_lid,
    LIBAGX_LOCAL const uint16_t *sh_run_start,
-   LIBAGX_LOCAL const uint16_t *sh_run_end)
+   LIBAGX_LOCAL const uint16_t *sh_run_end,
+   LIBAGX_LOCAL const uint16_t *sh_state_slot,
+   LIBAGX_LOCAL const uint8_t *sh_needs_state)
 {
    const bool indexed =
       (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u;
@@ -1934,15 +2001,62 @@ libagx_indirect_vdm_coalesce_chunk_emit(
       desc->coalesced_cmds_out + (uint64_t)wg_start * cmd_stride_B;
    const uint64_t end_link =
       libagx_indirect_vdm_coalesce_chunk_next_link(desc, wg, count);
+   const bool dedup_active =
+      sh_state_slot != 0 && sh_needs_state != 0 &&
+      wg_ioto_out != 0u &&
+      desc->base.vdm_pipeline_word_off != 0xffffffffu &&
+      desc->base.vdm_record_dwords > LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS &&
+      desc->base.vdm_indirect_word_off >= LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS;
+   const uint32_t state_dwords =
+      dedup_active ? LIBAGX_INDIRECT_VDM_STATE_UPDATE_DWORDS : 0u;
+   const uint32_t draw_dwords = desc->base.vdm_record_dwords - state_dwords;
    const uint32_t total_lanes =
       (num_runs + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
 
    for (uint32_t tid = lid; tid < total_lanes;
         tid += LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE) {
-      libagx_build_indirect_vdm_sublane_slice(
-         &desc->base, tid, num_runs, wg_sub_vdm, wg_ioto_out, wg_cmds_va,
-         cmd_stride_B, wg_draw_ids_out, false, end_link);
+      const uint32_t run = tid / LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+      const uint32_t sublane = tid % LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+      if (run == num_runs) {
+         if (sublane == 0u) {
+            const uint32_t end_dword_off =
+               dedup_active ? (num_runs * draw_dwords + num_states * state_dwords)
+                            : (num_runs * desc->base.vdm_record_dwords);
+            GLOBAL uint32_t *vdm_out = (GLOBAL uint32_t *)(uintptr_t)(
+               wg_sub_vdm + (uint64_t)end_dword_off * 4u);
+            vdm_out[0] = 0x80000000u | (uint32_t)(end_link >> 32);
+            vdm_out[1] = (uint32_t)end_link;
+         }
+         continue;
+      }
+
+      const bool emit_state =
+         dedup_active ? (sh_needs_state[run] != 0u) : (wg_ioto_out != 0u);
+      const uint32_t state_slot =
+         dedup_active ? (uint32_t)sh_state_slot[run] : run;
+      const uint32_t vdm_dword_off =
+         dedup_active ? (run * draw_dwords + state_slot * state_dwords)
+                      : (run * desc->base.vdm_record_dwords);
+      libagx_build_indirect_vdm_sublane_run(
+         &desc->base, run, sublane, vdm_dword_off, state_slot, emit_state,
+         state_dwords, wg_sub_vdm, wg_ioto_out, wg_cmds_va, cmd_stride_B,
+         wg_draw_ids_out, false);
    }
+}
+
+/* Step 3 (fixed-stride wrapper for callers without state deduplication). */
+static inline void
+libagx_indirect_vdm_coalesce_chunk_emit(
+   CONST struct libagx_indirect_vdm_coalesce_desc *desc, uint32_t wg,
+   uint32_t lid, uint32_t count, uint32_t num_runs,
+   LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd,
+   LIBAGX_LOCAL const uint16_t *sh_orig_lid,
+   LIBAGX_LOCAL const uint16_t *sh_run_start,
+   LIBAGX_LOCAL const uint16_t *sh_run_end)
+{
+   libagx_indirect_vdm_coalesce_chunk_emit_dedup(
+      desc, wg, lid, count, num_runs, num_runs, sh_cmd, sh_orig_lid,
+      sh_run_start, sh_run_end, 0, 0);
 }
 
 /* Software task stage (G17P): one record per task draw. The task kernel

@@ -237,6 +237,10 @@ import_stage(struct hk_device *dev, struct hk_shader *s,
          i->uses_base_param |= p->pointers[j] == HK_AGX_IMPORT_SRC_DRAW_PARAMS;
       for (unsigned j = 0; j < p->load_count; j++)
          i->uses_base_param |= p->loads[j].source == HK_AGX_IMPORT_SRC_DRAW_PARAMS;
+      if (i->uses_base_param) {
+         i->uses_first_vertex = true;
+         i->uses_base_instance = true;
+      }
       struct hk_agx3_g17p_vertex_compile_info info;
       hk_g17p_vertex_compile_info_init(s, i->has_preamble, &info);
       if (!hk_agx3_g17p_vertex_program_info(dev->dev.chip, &info,

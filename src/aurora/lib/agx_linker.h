@@ -84,6 +84,8 @@ struct agx_linked_shader {
     * this needs to be aggregated in the linker.
     */
    bool uses_base_param;
+   bool uses_first_vertex;
+   bool uses_base_instance;
 
    /* Set if the linked shader uses txf. The epilog may even if the main shader
     * does not, in the case of spilled render targets.

@@ -529,6 +529,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       disable_tri_merging |= part->info.disable_tri_merging;
       msaa_tri_merge_safe &= part->info.msaa_tri_merge_safe;
       linked->uses_base_param |= part->info.uses_base_param;
+      linked->uses_first_vertex |= part->info.uses_first_vertex;
+      linked->uses_base_instance |= part->info.uses_base_instance;
       linked->uses_txf |= part->info.uses_txf;
       sampled_fragment |= part->info.g17p_sampled_fragment;
       tag_write_disable &= part->info.tag_write_disable;

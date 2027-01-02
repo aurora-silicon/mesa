@@ -17475,10 +17475,65 @@ hk_nir_is_base_instance_load(const nir_intrinsic_instr *intr,
 }
 
 static bool
-hk_nir_is_instance_index_add(nir_def *def, bool expect_instance_id,
-                             unsigned base_instance_uniform)
+hk_nir_def_is_instance_id(const nir_def *def)
 {
+   const nir_instr *instr = nir_def_instr(def);
+   return instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_instance_id;
+}
+
+static bool
+hk_nir_def_is_base_instance(const nir_def *def, unsigned base_instance_uniform)
+{
+   const nir_instr *instr = nir_def_instr(def);
+   return instr->type == nir_instr_type_intrinsic &&
+          hk_nir_is_base_instance_load(nir_instr_as_intrinsic(instr),
+                                       base_instance_uniform);
+}
+
+static bool
+hk_nir_def_is_counterpart(const nir_def *def, bool expect_instance_id,
+                          unsigned base_instance_uniform)
+{
+   return expect_instance_id
+             ? hk_nir_def_is_instance_id(def)
+             : hk_nir_def_is_base_instance(def, base_instance_uniform);
+}
+
+static bool
+hk_nir_def_is_instance_sysval(const nir_def *def,
+                              unsigned base_instance_uniform)
+{
+   return hk_nir_def_is_instance_id(def) ||
+          hk_nir_def_is_base_instance(def, base_instance_uniform);
+}
+
+static bool
+hk_nir_same_u32_factor(const nir_def *a, const nir_def *b)
+{
+   if (a == b)
+      return true;
+   if (a->num_components != 1 || b->num_components != 1 ||
+       a->bit_size != 32 || b->bit_size != 32)
+      return false;
+   if (nir_src_is_const(nir_src_for_ssa((nir_def *)a)) &&
+       nir_src_is_const(nir_src_for_ssa((nir_def *)b))) {
+      return nir_src_as_uint(nir_src_for_ssa((nir_def *)a)) ==
+             nir_src_as_uint(nir_src_for_ssa((nir_def *)b));
+   }
+   return false;
+}
+
+/* Check whether every use of `def` is a 32-bit scalar iadd with the expected
+ * counterpart sysval (instance_id or base_instance). */
+static bool
+hk_nir_all_uses_add_counterpart(nir_def *def, bool expect_instance_id,
+                                unsigned base_instance_uniform)
+{
+   bool has_use = false;
    nir_foreach_use_including_if(src, def) {
+      has_use = true;
       if (nir_src_is_if(src))
          return false;
 
@@ -17496,20 +17551,145 @@ hk_nir_is_instance_index_add(nir_def *def, bool expect_instance_id,
       if (idx >= 2u)
          return false;
 
-      const nir_alu_src *other = &alu->src[1u - idx];
-      const nir_instr *other_parent = nir_def_instr(other->src.ssa);
-      if (other_parent->type != nir_instr_type_intrinsic)
+      if (!hk_nir_def_is_counterpart(alu->src[1u - idx].src.ssa,
+                                     expect_instance_id, base_instance_uniform))
+         return false;
+   }
+   return has_use;
+}
+
+static bool
+hk_nir_is_instance_index_add(nir_def *def, bool expect_instance_id,
+                             unsigned base_instance_uniform)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
          return false;
 
-      const nir_intrinsic_instr *other_intr =
-         nir_instr_as_intrinsic(other_parent);
-      if (expect_instance_id) {
-         if (other_intr->intrinsic != nir_intrinsic_load_instance_id)
-            return false;
-      } else {
-         if (!hk_nir_is_base_instance_load(other_intr, base_instance_uniform))
-            return false;
+      const nir_instr *parent = nir_src_use_instr(src);
+      if (parent->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+         return false;
+
+      const unsigned idx =
+         src == &alu->src[0].src ? 0u : (src == &alu->src[1].src ? 1u : 2u);
+      if (idx >= 2u)
+         return false;
+
+      nir_def *other_def = alu->src[1u - idx].src.ssa;
+      if (alu->op == nir_op_iadd) {
+         /* 1. Direct iadd(instance_id, base_instance). */
+         if (hk_nir_def_is_counterpart(other_def, expect_instance_id,
+                                       base_instance_uniform))
+            continue;
+
+         /* 2. Inner of reassociated 32-bit iadd(iadd(def, X), counterpart). */
+         if (!hk_nir_def_is_instance_sysval(other_def, base_instance_uniform) &&
+             hk_nir_all_uses_add_counterpart(&alu->def, expect_instance_id,
+                                             base_instance_uniform))
+            continue;
+
+         /* 3. Outer of reassociated 32-bit iadd(iadd(counterpart, X), def). */
+         const nir_instr *other_instr = nir_def_instr(other_def);
+         if (other_instr->type == nir_instr_type_alu) {
+            nir_alu_instr *other_alu = nir_instr_as_alu(other_instr);
+            if (other_alu->op == nir_op_iadd &&
+                other_alu->def.num_components == 1 &&
+                other_alu->def.bit_size == 32) {
+               const nir_def *o0 = other_alu->src[0].src.ssa;
+               const nir_def *o1 = other_alu->src[1].src.ssa;
+               const bool pair_ok =
+                  (hk_nir_def_is_counterpart(o0, expect_instance_id,
+                                             base_instance_uniform) &&
+                   !hk_nir_def_is_instance_sysval(o1, base_instance_uniform)) ||
+                  (hk_nir_def_is_counterpart(o1, expect_instance_id,
+                                             base_instance_uniform) &&
+                   !hk_nir_def_is_instance_sysval(o0, base_instance_uniform));
+               if (pair_ok &&
+                   hk_nir_all_uses_add_counterpart(other_def,
+                                                   !expect_instance_id,
+                                                   base_instance_uniform))
+                  continue;
+            }
+         }
+
+         return false;
       }
+
+      /* 4. Distributed 32-bit shift or multiply:
+       *    iadd(ishl(a, k), ishl(b, k)) == ishl(iadd(a, b), k)
+       *    iadd(imul(a, s), imul(b, s)) == imul(iadd(a, b), s)
+       */
+      if ((alu->op == nir_op_ishl && idx == 0u) || alu->op == nir_op_imul) {
+         if (hk_nir_def_is_instance_sysval(other_def, base_instance_uniform))
+            return false;
+
+         bool has_use = false;
+         bool dist_ok = true;
+         nir_foreach_use_including_if(msrc, &alu->def) {
+            has_use = true;
+            if (nir_src_is_if(msrc)) {
+               dist_ok = false;
+               break;
+            }
+            const nir_instr *mp = nir_src_use_instr(msrc);
+            if (mp->type != nir_instr_type_alu) {
+               dist_ok = false;
+               break;
+            }
+            const nir_alu_instr *add = nir_instr_as_alu(mp);
+            if (add->op != nir_op_iadd || add->def.num_components != 1 ||
+                add->def.bit_size != 32) {
+               dist_ok = false;
+               break;
+            }
+            const unsigned aidx =
+               msrc == &add->src[0].src ? 0u
+                                        : (msrc == &add->src[1].src ? 1u : 2u);
+            if (aidx >= 2u) {
+               dist_ok = false;
+               break;
+            }
+            const nir_def *peer_def = add->src[1u - aidx].src.ssa;
+            const nir_instr *peer_instr = nir_def_instr(peer_def);
+            if (peer_instr->type != nir_instr_type_alu) {
+               dist_ok = false;
+               break;
+            }
+            const nir_alu_instr *peer = nir_instr_as_alu(peer_instr);
+            if (peer->op != alu->op || peer->def.num_components != 1 ||
+                peer->def.bit_size != 32) {
+               dist_ok = false;
+               break;
+            }
+            const nir_def *p0 = peer->src[0].src.ssa;
+            const nir_def *p1 = peer->src[1].src.ssa;
+            bool match = false;
+            if (alu->op == nir_op_ishl) {
+               match = hk_nir_def_is_counterpart(p0, expect_instance_id,
+                                                 base_instance_uniform) &&
+                       hk_nir_same_u32_factor(other_def, p1);
+            } else {
+               match = (hk_nir_def_is_counterpart(p0, expect_instance_id,
+                                                  base_instance_uniform) &&
+                        hk_nir_same_u32_factor(other_def, p1)) ||
+                       (hk_nir_def_is_counterpart(p1, expect_instance_id,
+                                                  base_instance_uniform) &&
+                        hk_nir_same_u32_factor(other_def, p0));
+            }
+            if (!match) {
+               dist_ok = false;
+               break;
+            }
+         }
+         if (has_use && dist_ok)
+            continue;
+      }
+
+      return false;
    }
 
    return true;
@@ -17854,7 +18034,11 @@ hk_shader_save_preamble_nir(struct hk_shader *shader, nir_shader *vs_nir)
                ok = false;
                break;
             }
+            STATIC_ASSERT(offsetof(struct hk_root_descriptor_table, sets) == 8);
             unsigned off = base - root_uniform;
+            const unsigned bytes = comps * (bit_size / 8u);
+            const unsigned max_halfs =
+               4u * (1u + MIN2((unsigned)shader->info.set_count, HK_MAX_SETS));
             b.cursor = nir_before_instr(instr);
             nir_def *repl = NULL;
             if (off == 0 && bit_size == 64 && comps == 1) {
@@ -17865,6 +18049,16 @@ hk_shader_save_preamble_nir(struct hk_shader *shader, nir_shader *vs_nir)
                repl = nir_unpack_64_2x32_split_y(&b, root_ptr);
             } else if (off == 0 && bit_size == 32 && comps == 2) {
                repl = nir_unpack_64_2x32(&b, root_ptr);
+            } else if (off >= 4 && off + (bytes / 2u) <= max_halfs &&
+                       off * 2u + bytes <= hk_shader_root_size(shader) &&
+                       ((bit_size == 64 && comps == 1) ||
+                        (bit_size == 32 && (comps == 1 || comps == 2)))) {
+               const unsigned off_B = off * 2u;
+               const unsigned align_mul =
+                  (bit_size == 64 && (off_B % 8u) == 0u) ? 8u : 4u;
+               nir_def *addr = nir_iadd_imm(&b, root_ptr, off_B);
+               repl = nir_load_global_constant(&b, comps, bit_size, addr,
+                                               .align_mul = align_mul);
             } else {
                ok = false;
                break;
@@ -22502,6 +22696,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          hk_agx3_g17p_vertex_program_info(dev->dev.chip, &compiler_info,
                                           &shader->agx3_vdm_state_update);
 
+      const unsigned hoist_root_max_halfs =
+         4u * (1u + MIN2((unsigned)shader->info.set_count, HK_MAX_SETS));
       const bool hoist_in_ok =
          shader->b.info.agx3_preamble_in_size_halfs == 0 ||
          (shader->info.agx3_uses_root &&
@@ -22509,7 +22705,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
              shader->info.agx3_root_uniform &&
           shader->b.info.agx3_preamble_in_base_half +
              shader->b.info.agx3_preamble_in_size_halfs <=
-             shader->info.agx3_root_uniform + 4u);
+             shader->info.agx3_root_uniform + hoist_root_max_halfs &&
+          (shader->b.info.agx3_preamble_in_base_half +
+           shader->b.info.agx3_preamble_in_size_halfs -
+           shader->info.agx3_root_uniform) * 2u <= hk_shader_root_size(shader));
       if (vs_cprog &&
           shader->b.info.has_preamble &&
           shader->b.info.agx3_preamble_hoistable && hoist_in_ok &&

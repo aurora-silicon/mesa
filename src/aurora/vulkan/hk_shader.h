@@ -227,10 +227,11 @@ struct hk_shader_vs_info {
    bool has_vertex_robustness;
    /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
     * gl_InstanceID separately: any instance read enters solely through
-    * gl_InstanceIndex (base_instance + instance_id). Consecutive
+    * gl_InstanceIndex (base_instance + instance_id, including reassociated
+    * 32-bit additions and distributed 32-bit shifts/multiplies). Consecutive
     * indirect draws with identical vertex/index parameters and
     * contiguous firstInstance can then coalesce into one instanced draw
-    * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
+    * when every VK_VERTEX_INPUT_RATE_INSTANCE binding has divisor == 1. */
    bool instance_index_only;
    /* Detailed clip-space coverage shapes, independence flags and
     * per-shape clip-space winding (struct hk_vs_cover_info). */

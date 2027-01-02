@@ -194,3 +194,119 @@ TEST_F(PreambleHoistTest, RejectsNonHoistableOpInPreamble)
    free(out.binary);
    ralloc_free(b.shader);
 }
+
+TEST_F(PreambleHoistTest, RootSetPointerPreambleIsHoistable)
+{
+   nir_builder b = make_vs("hoist_root_set_ptr");
+
+   nir_def *root = nir_load_preamble(&b, 1, 64, .base = 60);
+   nir_def *set0 = nir_load_preamble(&b, 1, 64, .base = 64);
+   nir_def *push = nir_load_global_constant(&b, 2, 32,
+                                            nir_iadd_imm(&b, root, 64),
+                                            .align_mul = 8);
+   /* Derive a uniform descriptor address from set0 + push without
+    * dereferencing set0 (safe even on an empty indirect draw). */
+   nir_def *desc_addr = nir_iadd(&b, set0, nir_u2u64(&b, nir_channel(&b, push, 0)));
+   nir_def *lo = nir_u2f32(&b, nir_unpack_64_2x32_split_x(&b, desc_addr));
+   nir_def *hi = nir_u2f32(&b, nir_unpack_64_2x32_split_y(&b, desc_addr));
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+   emit_pos_store(&b, nir_vec4(&b, nir_fadd(&b, lo, vid), hi, vid,
+                               nir_imm_float(&b, 1.0f)));
+
+   struct agx_shader_key key = make_agx3_vs_key();
+   key.reserved_preamble = 72;
+   key.g17p_dma_set_mask = 0x3;
+   struct agx_shader_part out = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+
+   EXPECT_TRUE(out.info.has_preamble);
+   EXPECT_TRUE(out.info.agx3_preamble_hoistable);
+   EXPECT_EQ(out.info.agx3_preamble_in_base_half, 60u);
+   EXPECT_EQ(out.info.agx3_preamble_in_size_halfs, 8u);
+
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(PreambleHoistTest, RootSetPointerOutOfMaskIsNotHoistable)
+{
+   nir_builder b = make_vs("hoist_reject_oob_set_ptr");
+
+   nir_def *root = nir_load_preamble(&b, 1, 64, .base = 60);
+   nir_def *set1 = nir_load_preamble(&b, 1, 64, .base = 68);
+   nir_def *push = nir_load_global_constant(&b, 1, 32,
+                                            nir_iadd_imm(&b, root, 64),
+                                            .align_mul = 4);
+   nir_def *addr = nir_iadd(&b, set1, nir_u2u64(&b, push));
+   nir_def *lo = nir_u2f32(&b, nir_unpack_64_2x32_split_x(&b, addr));
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+   emit_pos_store(&b, nir_vec4(&b, nir_fadd(&b, lo, vid), vid, vid,
+                               nir_imm_float(&b, 1.0f)));
+
+   struct agx_shader_key key = make_agx3_vs_key();
+   key.reserved_preamble = 76;
+   /* Only set 0 (halfs 64..67) is in mask; base 68 (set 1) is out of range. */
+   key.g17p_dma_set_mask = 0x1;
+   struct agx_shader_part out = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+
+   EXPECT_TRUE(out.info.has_preamble);
+   EXPECT_FALSE(out.info.agx3_preamble_hoistable);
+
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(PreambleHoistTest, FineGrainedBaseParamMetadata)
+{
+   /* 1. first_vertex only (system value lowered to preamble uniform, matching
+    *    hk_lower_uvs_index + agx_compile_shader_nir contract). */
+   {
+      nir_builder b = make_vs("base_param_fv_only");
+      BITSET_SET(b.shader->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX);
+      nir_def *fv = nir_u2f32(&b, nir_load_preamble(&b, 1, 32, .base = 44));
+      emit_pos_store(&b, nir_vec4(&b, fv, fv, fv, nir_imm_float(&b, 1.0f)));
+      struct agx_shader_key key = make_agx3_vs_key();
+      struct agx_shader_part out = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+      EXPECT_TRUE(out.info.uses_base_param);
+      EXPECT_TRUE(out.info.uses_first_vertex);
+      EXPECT_FALSE(out.info.uses_base_instance);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. base_instance only. */
+   {
+      nir_builder b = make_vs("base_param_bi_only");
+      BITSET_SET(b.shader->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE);
+      nir_def *bi = nir_u2f32(&b, nir_load_preamble(&b, 1, 32, .base = 46));
+      emit_pos_store(&b, nir_vec4(&b, bi, bi, bi, nir_imm_float(&b, 1.0f)));
+      struct agx_shader_key key = make_agx3_vs_key();
+      struct agx_shader_part out = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+      EXPECT_TRUE(out.info.uses_base_param);
+      EXPECT_FALSE(out.info.uses_first_vertex);
+      EXPECT_TRUE(out.info.uses_base_instance);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Both first_vertex and base_instance. */
+   {
+      nir_builder b = make_vs("base_param_both");
+      BITSET_SET(b.shader->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX);
+      BITSET_SET(b.shader->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE);
+      nir_def *fv = nir_u2f32(&b, nir_load_preamble(&b, 1, 32, .base = 44));
+      nir_def *bi = nir_u2f32(&b, nir_load_preamble(&b, 1, 32, .base = 46));
+      emit_pos_store(&b, nir_vec4(&b, fv, bi, fv, nir_imm_float(&b, 1.0f)));
+      struct agx_shader_key key = make_agx3_vs_key();
+      struct agx_shader_part out = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+      EXPECT_TRUE(out.info.uses_base_param);
+      EXPECT_TRUE(out.info.uses_first_vertex);
+      EXPECT_TRUE(out.info.uses_base_instance);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}

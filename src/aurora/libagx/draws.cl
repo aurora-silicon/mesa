@@ -91,6 +91,8 @@ libagx_build_indirect_vdm_coalesce(
    local uint16_t sh_orig_lid[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint16_t sh_run_start[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint16_t sh_run_end[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint16_t sh_state_slot[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint8_t sh_needs_state[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint32_t sh_sg_sums[LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS];
    local uint32_t sh_total;
 
@@ -146,9 +148,22 @@ libagx_build_indirect_vdm_coalesce(
       sh_run_end[(run_id + is_start) - 1u] = (uint16_t)lid;
    barrier(CLK_LOCAL_MEM_FENCE);
 
-   libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, num_runs,
-                                           sh_cmd, sh_orig_lid, sh_run_start,
-                                           sh_run_end);
+   const uint32_t needs_state =
+      libagx_indirect_vdm_coalesce_run_needs_state(desc, sh_cmd, sh_run_start,
+                                                   lid, num_runs);
+   uint32_t num_states = 0u;
+   const uint32_t state_slot =
+      libagx_wg_scan_exclusive_u32(needs_state, sh_sg_sums, &sh_total,
+                                   &num_states);
+   if (lid < num_runs) {
+      sh_state_slot[lid] = (uint16_t)state_slot;
+      sh_needs_state[lid] = (uint8_t)needs_state;
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   libagx_indirect_vdm_coalesce_chunk_emit_dedup(
+      desc, wg, lid, count, num_runs, num_states, sh_cmd, sh_orig_lid,
+      sh_run_start, sh_run_end, sh_state_slot, sh_needs_state);
 }
 
 /*

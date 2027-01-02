@@ -1493,6 +1493,107 @@ check_chip(enum agx_chip chip)
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
    }
 
+   /* 11. VS instance_index_only recognizes direct, reassociated 32-bit iadd,
+    *     and distributed 32-bit ishl/imul of gl_InstanceIndex while rejecting
+    *     standalone or mismatched instance/base_instance expressions; also
+    *     verify fine-grained uses_first_vertex / uses_base_instance flags. */
+   {
+      const nir_shader_compiler_options *vs_opts = hk_get_nir_options(
+         &f.pdev->vk, MESA_SHADER_VERTEX, &vk_robustness_disabled);
+
+      enum inst_case {
+         INST_DIRECT,
+         INST_REASSOC_BASE_CONST,
+         INST_REASSOC_ID_CONST,
+         INST_DIST_SHL,
+         INST_DIST_MUL,
+         INST_NEG_STANDALONE_BASE,
+         INST_NEG_MISMATCH_SHL,
+         INST_NEG_DOUBLE_BASE,
+         INST_NEG_EXTRA_USE,
+      };
+      static const struct {
+         enum inst_case kind;
+         bool expect_ok;
+      } cases[] = {
+         {INST_DIRECT, true},
+         {INST_REASSOC_BASE_CONST, true},
+         {INST_REASSOC_ID_CONST, true},
+         {INST_DIST_SHL, true},
+         {INST_DIST_MUL, true},
+         {INST_NEG_STANDALONE_BASE, false},
+         {INST_NEG_MISMATCH_SHL, false},
+         {INST_NEG_DOUBLE_BASE, false},
+         {INST_NEG_EXTRA_USE, false},
+      };
+
+      for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, vs_opts, "inst_idx_case_%u", c);
+         nir_def *inst_id = nir_load_instance_id(&b);
+         nir_def *base_inst = nir_load_base_instance(&b);
+         nir_def *expr = NULL;
+         nir_def *extra = nir_imm_int(&b, 0);
+
+         switch (cases[c].kind) {
+         case INST_DIRECT:
+            expr = nir_iadd(&b, base_inst, inst_id);
+            break;
+         case INST_REASSOC_BASE_CONST:
+            expr = nir_iadd(&b, nir_iadd_imm(&b, base_inst, 17), inst_id);
+            break;
+         case INST_REASSOC_ID_CONST:
+            expr = nir_iadd(&b, nir_iadd_imm(&b, inst_id, 17), base_inst);
+            break;
+         case INST_DIST_SHL:
+            expr = nir_iadd(&b, nir_ishl_imm(&b, base_inst, 4),
+                            nir_ishl_imm(&b, inst_id, 4));
+            break;
+         case INST_DIST_MUL:
+            expr = nir_iadd(&b, nir_imul_imm(&b, base_inst, 12),
+                            nir_imul_imm(&b, inst_id, 12));
+            break;
+         case INST_NEG_STANDALONE_BASE:
+            expr = base_inst;
+            break;
+         case INST_NEG_MISMATCH_SHL:
+            expr = nir_iadd(&b, nir_ishl_imm(&b, base_inst, 4),
+                            nir_ishl_imm(&b, inst_id, 3));
+            break;
+         case INST_NEG_DOUBLE_BASE:
+            expr = nir_iadd(&b, nir_iadd(&b, base_inst, base_inst), inst_id);
+            break;
+         case INST_NEG_EXTRA_USE: {
+            nir_def *t = nir_iadd_imm(&b, base_inst, 17);
+            expr = nir_iadd(&b, t, inst_id);
+            extra = t;
+            break;
+         }
+         }
+
+         nir_def *fx = nir_u2f32(&b, expr);
+         nir_def *fy = nir_u2f32(&b, extra);
+         nir_variable *pos =
+            nir_variable_create(b.shader, nir_var_shader_out,
+                                glsl_vec4_type(), "gl_Position");
+         pos->data.location = VARYING_SLOT_POS;
+         nir_store_var(&b, pos,
+                       nir_vec4(&b, fx, fy, nir_imm_float(&b, 0.0f),
+                                nir_imm_float(&b, 1.0f)),
+                       0xf);
+
+         struct hk_api_shader *vs = compile_stage_via_ops(
+            &f, MESA_SHADER_VERTEX, b.shader, VK_SHADER_STAGE_FRAGMENT_BIT,
+            NULL, NULL);
+         CHECK(vs->variants[0].info.vs.instance_index_only ==
+               cases[c].expect_ok);
+         CHECK(vs->variants[0].b.info.uses_base_param);
+         CHECK(vs->variants[0].b.info.uses_base_instance);
+         CHECK(!vs->variants[0].b.info.uses_first_vertex);
+         hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+      }
+   }
+
    fixture_fini(&f);
 }
 
