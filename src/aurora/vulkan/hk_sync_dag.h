@@ -11,6 +11,14 @@
  * engine. A legacy queue maps all previous submissions to ordinal 1. */
 typedef uint64_t hk_sync_frontier[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
 
+/* The general walk needs a private frontier across command buffers and
+ * history for compute producers within one command buffer. */
+struct hk_sync_dag_storage {
+   hk_sync_frontier last, tail;
+   uint64_t heap[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
+   struct hk_sync_cdm_rec local_cdm[HK_SYNC_RECENT_CDM];
+};
+
 struct hk_sync_dag {
    const struct hk_sync_queue *q;
    struct hk_sync_resolved *resolved;
@@ -19,24 +27,24 @@ struct hk_sync_dag {
 
    /* At a command buffer boundary, last names producers and tail names
     * prerequisites of future consumers. Neither is a queue ordering rule. */
-   hk_sync_frontier last, tail;
+   uint64_t (*last)[HK_SYNC_NUM_SQ], (*tail)[HK_SYNC_NUM_SQ];
    uint64_t indirect[HK_SYNC_NUM_SQ], linear[HK_SYNC_NUM_SQ];
    uint64_t compute_ta, cdm_images;
-   uint64_t heap[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
+   uint64_t (*heap)[HK_SYNC_NUM_SQ];
    uint8_t heap_mask[HK_SYNC_NUM_SQ];
 
    /* Stale or absent evidence never proves a resource disjoint. */
    bool stale_memory, stale_images, linear_alias, type_alias, compat_3d;
    uint64_t cur_alias_gen;
    uint64_t cdm_start;
-   struct hk_sync_cdm_rec local_cdm[HK_SYNC_RECENT_CDM];
+   struct hk_sync_cdm_rec *local_cdm;
 };
 
 struct hk_cmd_submit_summary;
 void hk_sync_dag_summarize(const struct hk_cmd_buffer *cmd,
                            struct hk_cmd_submit_summary *summary);
-void hk_sync_dag_init(struct hk_sync_dag *dag, const struct hk_sync_queue *q,
-                      bool flush);
+void hk_sync_dag_init(struct hk_sync_dag *dag, struct hk_sync_queue *q,
+                      bool flush, struct hk_sync_dag_storage *storage);
 void hk_sync_dag_node(struct hk_sync_dag *dag, struct hk_cmd_buffer *cmd,
                       struct hk_cs *cs, uint16_t kind,
                       struct hk_sync_resolved *result);

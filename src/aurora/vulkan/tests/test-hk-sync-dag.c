@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "util/ralloc.h"
+#include "util/u_math.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_drm_prior_core.h"
@@ -109,6 +110,183 @@ static void
 submit(struct hk_queue *q, struct hk_cmd_buffer *cmd)
 {
    CHECK(hk_sync_resolve_submit(q, &cmd, 1, false, false, 0, NULL));
+}
+
+/* An empty second CB forces the general walk without adding any edges.
+ * Compare both the packet and the frontier seen by the next submission. */
+static struct hk_sync_resolved
+compare_single_stream(struct hk_queue *one, struct hk_queue *many,
+                      struct hk_cmd_buffer *cmd, uint64_t completed)
+{
+   CHECK(list_is_singular(&cmd->control_streams));
+   const struct hk_cs *cs =
+      list_first_entry(&cmd->control_streams, struct hk_cs, node);
+   struct hk_cmd_buffer *pair[] = {cmd, cmd_new()};
+   struct hk_sync_resolved a = {0}, b = {0};
+   bool raised_a, raised_b;
+   CHECK(hk_sync_resolve_submit_ex(one, pair, 1, false, true, completed, &a,
+                                   &raised_a));
+   CHECK(hk_sync_resolve_submit_ex(many, pair, 2, false, true, completed, &b,
+                                   &raised_b));
+   CHECK(a.index == 1 && b.index == 1 && a.ta_split == b.ta_split);
+   CHECK(raised_a == raised_b);
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      CHECK(cs->sync.resolved.index == 0);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      CHECK(one->sync.heap_slot_ever[sq] == many->sync.heap_slot_ever[sq]);
+      CHECK(one->sync.submitted[sq] == many->sync.submitted[sq]);
+      CHECK(one->sync.retired_ord[sq] == many->sync.retired_ord[sq]);
+      CHECK(one->sync.tail_vtx_indirect[sq] ==
+            many->sync.tail_vtx_indirect[sq]);
+      CHECK(one->sync.tail_buf_mem_linear_img[sq] ==
+            many->sync.tail_buf_mem_linear_img[sq]);
+      CHECK(a.barrier[sq] == b.barrier[sq] && a.prior[sq] == b.prior[sq]);
+      CHECK(a.barrier_ta[sq] == b.barrier_ta[sq] &&
+            a.prior_ta[sq] == b.prior_ta[sq]);
+   }
+   /* Compare initialized arrays, never struct padding. */
+   CHECK(!memcmp(one->sync.last_absolute, many->sync.last_absolute,
+                 sizeof(one->sync.last_absolute)));
+   CHECK(!memcmp(one->sync.tail, many->sync.tail, sizeof(one->sync.tail)));
+   CHECK(!memcmp(one->sync.last_heap_slot, many->sync.last_heap_slot,
+                 sizeof(one->sync.last_heap_slot)));
+   CHECK(one->sync.tail_cdm_img_bloom == many->sync.tail_cdm_img_bloom);
+   CHECK(one->sync.tail_cdm_vdm_ta == many->sync.tail_cdm_vdm_ta);
+   CHECK(one->sync.recent_cdm_count == many->sync.recent_cdm_count);
+   CHECK(one->sync.recent_vdm_att_count == many->sync.recent_vdm_att_count);
+   return a;
+}
+
+static void
+test_single_stream(void)
+{
+   struct hk_queue *one = queue_new(), *many = queue_new();
+   for (unsigned i = 0; i < 16; ++i) {
+      const bool compute = i & 1;
+      const bool simultaneous = i & 2;
+      struct hk_cmd_buffer *cmd = cmd_new();
+      if (simultaneous)
+         cmd->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      struct hk_cs *cs = node(cmd, compute);
+      if (i & 4) {
+         cs->sync.heap_slot = 1;
+         barrier(cmd, compute ? comp : vs, write_access, compute ? fs : comp,
+                 read_access);
+      } else if (i & 2) {
+         barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                 VK_ACCESS_2_MEMORY_READ_BIT);
+      }
+      hk_sync_assign_submit_slots(cmd);
+      if (i & 8) {
+         hk_sync_dag_summarize(cmd, &cmd->submit_summary);
+         cmd->submit_flags |= HK_CMD_SUBMIT_FLAGS_VALID;
+      }
+
+      one->drm.timeline_value = many->drm.timeline_value = i + 1;
+      compare_single_stream(one, many, cmd, i > 8 ? i - 8 : 0);
+   }
+
+   /* A deferred reset receives its ordinal after the boundary. */
+   one = queue_new();
+   many = queue_new();
+   struct hk_cmd_buffer *reset = cmd_new();
+   struct hk_cs *post = rzalloc(ctx, struct hk_cs);
+   post->type = HK_CS_CDM;
+   list_addtail(&post->node, &reset->control_streams);
+   reset->sync.heap_reset_recording = true;
+   reset->sync.pass_heap_slot = 1;
+   hk_sync_stream_created(reset, post, &reset->current_cs.post_gfx, true);
+   CHECK(hk_sync_cs_is_deferrable_heap_reset(one, post));
+   compare_single_stream(one, many, reset, 0);
+   CHECK(one->sync.last_heap_slot[0][cdm] == 1);
+   CHECK(one->sync.recent_cdm_count == 1 &&
+         one->sync.recent_cdm[0].ordinal == 1);
+
+   /* First carry a linear-image requirement, then advance only indirect.
+    * An empty per-kind summary must preserve the existing linear prefix. */
+   struct hk_cmd_buffer *linear = cmd_new();
+   struct hk_cs *writer = node(linear, true);
+   linear->sync.req[util_logbase2(HK_SYNC_GFX_VTX_MEM)][cdm].cut = writer;
+   linear->sync.buf_barrier_skipped_gfx_img = true;
+   one->drm.timeline_value = many->drm.timeline_value = 2;
+   compare_single_stream(one, many, linear, 0);
+   CHECK(one->sync.tail_buf_mem_linear_img[cdm] == 2);
+
+   struct hk_cmd_buffer *indirect = cmd_new();
+   indirect->sync.req_vtx_indirect[cdm].cut = node(indirect, true);
+   indirect->sync.buf_barrier_skipped_gfx_img = true;
+   hk_sync_dag_summarize(indirect, &indirect->submit_summary);
+   indirect->submit_flags |= HK_CMD_SUBMIT_FLAGS_VALID;
+   CHECK(!indirect->submit_summary.req_mask[vdm] &&
+         !indirect->submit_summary.req_mask[cdm] &&
+         !indirect->sync.req_cdm_vdm_ta.cut &&
+         !indirect->sync.req_cdm_vdm_ta.prior);
+   one->drm.timeline_value = many->drm.timeline_value = 3;
+   compare_single_stream(one, many, indirect, 0);
+   CHECK(one->sync.tail_vtx_indirect[cdm] == 3);
+   CHECK(one->sync.tail_buf_mem_linear_img[cdm] == 2);
+
+   /* A stale alias adds a memory writer without changing the recording. */
+   struct hk_cmd_buffer *alias = cmd_new();
+   alias->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   alias->sync.has_alias_image_render = true;
+   alias->sync.buffer_alias_mem_gen = dev->buffer_alias_mem_gen ^ 1u;
+   alias->state.gfx.render.m5_attachments_alias_image = true;
+   struct hk_cs *image = node(alias, false);
+   CHECK(image->sync.alias_image_render &&
+         !(image->sync.kind & HK_SYNC_GFX_MEM));
+   hk_sync_assign_submit_slots(alias);
+   one->drm.timeline_value = many->drm.timeline_value = 4;
+   compare_single_stream(one, many, alias, 0);
+   CHECK(!(image->sync.kind & HK_SYNC_GFX_MEM));
+   CHECK(one->sync.last_absolute[util_logbase2(HK_SYNC_GFX_MEM)][vdm] == 1);
+
+   /* An isolated TA edge must update compute even without a per-kind mask. */
+   struct hk_cmd_buffer *ta = cmd_new();
+   ta->sync.req_cdm_vdm_ta.cut = node(ta, false);
+   hk_sync_dag_summarize(ta, &ta->submit_summary);
+   ta->submit_flags |= HK_CMD_SUBMIT_FLAGS_VALID;
+   CHECK(!ta->submit_summary.req_mask[vdm] &&
+         !ta->submit_summary.req_mask[cdm]);
+   one->drm.timeline_value = many->drm.timeline_value = 5;
+   compare_single_stream(one, many, ta, 0);
+   CHECK(one->sync.tail_cdm_vdm_ta == 2);
+
+   /* Reuse an attachment while its previous store is still live. */
+   one = queue_new();
+   many = queue_new();
+   one->sync.direct_single_footprints = many->sync.direct_single_footprints =
+      true;
+   int attachment = 0;
+   for (unsigned i = 0; i < 2; ++i) {
+      struct hk_cmd_buffer *pass = cmd_new();
+      render(pass, &attachment, 0x100000, true);
+      CHECK(pass->sync_pass_records.size);
+      one->drm.timeline_value = many->drm.timeline_value = i + 1;
+      struct hk_sync_resolved r = compare_single_stream(one, many, pass, 0);
+      if (i)
+         CHECK(r.prior[vdm] == 1 && !r.prior_ta[vdm] && r.ta_split);
+   }
+
+   /* Refusing a submit must also undo in-place updates to the frontier. */
+   struct hk_queue *q = queue_new();
+   struct hk_cmd_buffer *cmd = cmd_new();
+   struct hk_cs *cs = node(cmd, true);
+   cs->sync.heap_slot = 1;
+   barrier(cmd, comp, write_access, comp, read_access);
+   hk_sync_queue_undo_begin(&q->sync, &q->sync_undo);
+   submit(q, cmd);
+   hk_sync_queue_undo_end(&q->sync);
+   CHECK(q->sync.last_heap_slot[0][cdm] == 1 && q->sync.recent_cdm_count == 1);
+   CHECK(q->sync.last_absolute[util_logbase2(HK_SYNC_COMPUTE)][cdm] == 1);
+   CHECK(q->sync.tail[util_logbase2(HK_SYNC_COMPUTE)][cdm] == 1);
+   hk_sync_queue_undo_rollback(&q->sync, &q->sync_undo);
+   CHECK(!q->sync.last_heap_slot[0][cdm] && !q->sync.recent_cdm_count);
+   CHECK(!q->sync.last_absolute[util_logbase2(HK_SYNC_COMPUTE)][cdm]);
+   CHECK(!q->sync.tail[util_logbase2(HK_SYNC_COMPUTE)][cdm]);
+   CHECK(!q->sync.submitted[cdm] && !q->sync.recent_cdm[0].ordinal);
 }
 
 static void
@@ -1051,6 +1229,7 @@ main(int argc, char **argv)
    dev->dev.chip = AGX_CHIP_G17C;
    dev->dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    dev->load_hazard_frag = true;
+   test_single_stream();
    test_domains();
    test_mixed_transfer();
    test_compute_to_copy();

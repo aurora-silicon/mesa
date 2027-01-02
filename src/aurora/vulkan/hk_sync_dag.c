@@ -54,29 +54,27 @@ latest_memory_writer(const struct hk_sync_queue *q, uint64_t cap)
  * render in the chain that wrote memory, as memory_cut() does within a command
  * buffer. Waits are prefixes, so it covers every such render in the chain. */
 static inline uint64_t
-chain_writers(const struct hk_sync_queue *q,
-              const uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
-              const uint64_t last[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
-              uint64_t tail_cdm_vdm_ta, uint16_t prior, unsigned sq)
+chain_writers(const struct hk_sync_dag *d, uint64_t tail_cdm_vdm_ta,
+              uint16_t prior, unsigned sq)
 {
    if (likely(!(prior & (HK_SYNC_XFER_MEM | HK_SYNC_CHAIN_COMPUTE_MEM))) ||
        sq != HK_SYNC_VDM)
       return 0;
    uint64_t chain = 0;
    if (prior & HK_SYNC_XFER_MEM)
-      chain = tail[util_logbase2(HK_SYNC_XFER)][sq];
+      chain = d->tail[util_logbase2(HK_SYNC_XFER)][sq];
    if (prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
-      chain = MAX3(chain, tail[util_logbase2(HK_SYNC_COMPUTE)][sq],
-                   tail[util_logbase2(HK_SYNC_CHAIN_COMPUTE)][sq]);
+      chain = MAX3(chain, d->tail[util_logbase2(HK_SYNC_COMPUTE)][sq],
+                   d->tail[util_logbase2(HK_SYNC_CHAIN_COMPUTE)][sq]);
       chain = MAX2(chain, tail_cdm_vdm_ta);
    }
    if (!chain)
       return 0;
    /* The latest of all is not in the chain if it came after its end. */
-   const uint64_t writer = last[util_logbase2(HK_SYNC_GFX_MEM)][sq];
-   if (!q->exact_prior)
+   const uint64_t writer = d->last[util_logbase2(HK_SYNC_GFX_MEM)][sq];
+   if (!d->q->exact_prior)
       return MIN2(chain, writer);
-   return writer <= chain ? writer : latest_memory_writer(q, chain);
+   return writer <= chain ? writer : latest_memory_writer(d->q, chain);
 }
 
 static uint64_t
@@ -190,16 +188,36 @@ encode(const struct hk_sync_dag *d, unsigned sq, uint64_t value,
 }
 
 void
-hk_sync_dag_init(struct hk_sync_dag *d, const struct hk_sync_queue *q,
-                 bool flush)
+hk_sync_dag_init(struct hk_sync_dag *d, struct hk_sync_queue *q, bool flush,
+                 struct hk_sync_dag_storage *storage)
 {
-   memset(d, 0, sizeof(*d));
-   d->q = q;
+   *d = (struct hk_sync_dag){.q = q};
+   if (storage) {
+      d->last = storage->last;
+      d->tail = storage->tail;
+      d->heap = storage->heap;
+      if (q->exact_prior) {
+         memcpy(d->last, q->last_absolute, sizeof(storage->last));
+         memcpy(d->tail, q->tail, sizeof(storage->tail));
+         memcpy(d->heap, q->last_heap_slot, sizeof(storage->heap));
+         memset(storage->local_cdm, 0, sizeof(storage->local_cdm));
+         d->local_cdm = storage->local_cdm;
+      } else {
+         memset(storage->last, 0, sizeof(storage->last));
+         memset(storage->tail, 0, sizeof(storage->tail));
+         memset(storage->heap, 0, sizeof(storage->heap));
+      }
+   } else {
+      /* One exact packet reads the old frontier, then updates it once at
+       * the boundary. There is no later node that needs local CDM history. */
+      assert(q->exact_prior && !flush);
+      d->last = q->last_absolute;
+      d->tail = q->tail;
+      d->heap = q->last_heap_slot;
+   }
+
    if (q->exact_prior) {
       memcpy(d->base, q->submitted, sizeof(d->base));
-      memcpy(d->last, q->last_absolute, sizeof(d->last));
-      memcpy(d->tail, q->tail, sizeof(d->tail));
-      memcpy(d->heap, q->last_heap_slot, sizeof(d->heap));
       memcpy(d->indirect, q->tail_vtx_indirect, sizeof(d->indirect));
       memcpy(d->linear, q->tail_buf_mem_linear_img, sizeof(d->linear));
       d->compute_ta = q->tail_cdm_vdm_ta;
@@ -229,9 +247,11 @@ hk_sync_dag_commit(const struct hk_sync_dag *d, struct hk_sync_queue *q)
    if (!q->exact_prior)
       return;
 
-   memcpy(q->last_absolute, d->last, sizeof(d->last));
-   memcpy(q->tail, d->tail, sizeof(d->tail));
-   memcpy(q->last_heap_slot, d->heap, sizeof(d->heap));
+   if (d->last != q->last_absolute) {
+      memcpy(q->last_absolute, d->last, sizeof(q->last_absolute));
+      memcpy(q->tail, d->tail, sizeof(q->tail));
+      memcpy(q->last_heap_slot, d->heap, sizeof(q->last_heap_slot));
+   }
    memcpy(q->tail_vtx_indirect, d->indirect, sizeof(d->indirect));
    memcpy(q->tail_buf_mem_linear_img, d->linear, sizeof(d->linear));
    q->tail_cdm_vdm_ta = d->compute_ta;
@@ -268,7 +288,7 @@ inherited(const struct hk_sync_dag *d, unsigned sq, uint16_t prior,
           uint16_t classes, bool include_ta)
 {
    const uint64_t ta = include_ta ? d->compute_ta : 0;
-   uint64_t v = chain_writers(d->q, d->tail, d->last, ta, prior, sq);
+   uint64_t v = chain_writers(d, ta, prior, sq);
    u_foreach_bit(k, classes)
       v = MAX2(v, d->tail[k][sq]);
    if (sq == HK_SYNC_VDM && (classes & HK_SYNC_COMPUTE))
@@ -312,26 +332,14 @@ hk_sync_dag_boundary(struct hk_sync_dag *d, const struct hk_cmd_buffer *cmd)
    /* All outgoing edges observe the SAME incoming frontier. In-place ORs
     * would incorrectly chain two independent barriers in the same CB. */
    const bool summary = cmd->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID;
-   hk_sync_frontier next;
-   memcpy(next, d->tail, sizeof(next));
-   const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
+   const struct hk_sync_dep ta = cmd->sync.req_cdm_vdm_ta;
+   const bool update_tail =
+      !summary || cmd->submit_summary.req_mask[HK_SYNC_VDM] ||
+      cmd->submit_summary.req_mask[HK_SYNC_CDM] || ta.cut || ta.prior;
+
+   /* These also consume the incoming frontier. Indirect requirements
+    * are independent of the per-kind summary masks. */
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      const uint16_t req_mask = summary ? cmd->submit_summary.req_mask[sq]
-                                        : BITFIELD_MASK(HK_SYNC_NUM_KINDS);
-      u_foreach_bit(k, req_mask) {
-         struct hk_sync_dep req = hk_sync_carried_requirement(cmd, k, sq);
-         if (!req.cut && !req.prior)
-            continue;
-         if (BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG)
-            req.rpack_vdm_img_bloom = UINT64_MAX;
-         const uint64_t v = tail_edge(d, sq, req, k != compute);
-         if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG && v) {
-            const uint64_t bloom =
-               d->stale_images ? UINT64_MAX : hk_sync_carried_cdm_img_bloom(cmd);
-            d->cdm_images = d->tail[k][sq] ? d->cdm_images | bloom : bloom;
-         }
-         next[k][sq] = MAX2(next[k][sq], v);
-      }
       struct hk_sync_dep req = hk_sync_carried_indirect(cmd, sq);
       if (req.cut || req.prior)
          d->indirect[sq] = MAX2(d->indirect[sq], tail_edge(d, sq, req, true));
@@ -342,19 +350,44 @@ hk_sync_dag_boundary(struct hk_sync_dag *d, const struct hk_cmd_buffer *cmd)
       }
    }
 
-   /* Only the direct producer of a TA -> compute edge is TA-only.
-    * Dependencies that reached it through other stages retain their scope. */
-   const struct hk_sync_dep ta = cmd->sync.req_cdm_vdm_ta;
-   if (ta.cut || ta.prior) {
-      const uint64_t direct = producer(d, HK_SYNC_VDM, ta);
-      const uint64_t chain = inherited(d, HK_SYNC_VDM, ta.prior,
-                                       hk_sync_chain_kinds(ta.prior), false);
-      d->compute_ta = MAX2(d->compute_ta, direct);
-      next[compute][HK_SYNC_VDM] = MAX2(next[compute][HK_SYNC_VDM], chain);
-      if (!d->q->exact_prior)
-         next[compute][HK_SYNC_VDM] = MAX2(next[compute][HK_SYNC_VDM], direct);
+   if (update_tail) {
+      hk_sync_frontier next;
+      memcpy(next, d->tail, sizeof(next));
+      const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         const uint16_t req_mask = summary ? cmd->submit_summary.req_mask[sq]
+                                           : BITFIELD_MASK(HK_SYNC_NUM_KINDS);
+         u_foreach_bit(k, req_mask) {
+            struct hk_sync_dep req = hk_sync_carried_requirement(cmd, k, sq);
+            if (!req.cut && !req.prior)
+               continue;
+            if (BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG)
+               req.rpack_vdm_img_bloom = UINT64_MAX;
+            const uint64_t v = tail_edge(d, sq, req, k != compute);
+            if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG && v) {
+               const uint64_t bloom = d->stale_images
+                                         ? UINT64_MAX
+                                         : hk_sync_carried_cdm_img_bloom(cmd);
+               d->cdm_images = d->tail[k][sq] ? d->cdm_images | bloom : bloom;
+            }
+            next[k][sq] = MAX2(next[k][sq], v);
+         }
+      }
+
+      /* Only the direct producer of a TA -> compute edge is TA-only.
+       * Dependencies that reached it through other stages retain their scope. */
+      if (ta.cut || ta.prior) {
+         const uint64_t direct = producer(d, HK_SYNC_VDM, ta);
+         const uint64_t chain = inherited(d, HK_SYNC_VDM, ta.prior,
+                                          hk_sync_chain_kinds(ta.prior), false);
+         d->compute_ta = MAX2(d->compute_ta, direct);
+         next[compute][HK_SYNC_VDM] = MAX2(next[compute][HK_SYNC_VDM], chain);
+         if (!d->q->exact_prior)
+            next[compute][HK_SYNC_VDM] =
+               MAX2(next[compute][HK_SYNC_VDM], direct);
+      }
+      memcpy(d->tail, next, sizeof(next));
    }
-   memcpy(d->tail, next, sizeof(next));
 
    if (list_is_empty(&cmd->control_streams))
       return;
@@ -430,6 +463,8 @@ static const struct hk_sync_cdm_rec *
 compute_at(const struct hk_sync_dag *d, uint64_t ord)
 {
    if (ord > d->cdm_start) {
+      if (!d->local_cdm)
+         return NULL;
       const struct hk_sync_cdm_rec *e = &d->local_cdm[ord % HK_SYNC_RECENT_CDM];
       return e->ordinal == ord ? e : NULL;
    }
@@ -546,8 +581,7 @@ wait_for(const struct hk_sync_dag *d, const struct hk_sync_stream *s,
     * writer reached through a memory chain must remain a full dependency. */
    v = MAX2(v, inherited(d, sq, edge.prior, classes, include_ta));
    if (!include_ta && (edge.prior & HK_SYNC_CHAIN_COMPUTE_MEM))
-      v = MAX2(v, chain_writers(d->q, d->tail, d->last, d->compute_ta,
-                                edge.prior, sq));
+      v = MAX2(v, chain_writers(d, d->compute_ta, edge.prior, sq));
    if (d->q->exact_prior) {
       v = MAX2(v, d->q->wait_floor[sq]);
       if (s->brl_transition)
@@ -676,7 +710,7 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
       encode(d, sq, ta[sq], &r->barrier_ta[sq], &r->prior_ta[sq]);
    }
    r->ta_split = false; /* Set after tile and first-command dependencies. */
-   if (compute && r->index && d->q->exact_prior) {
+   if (compute && r->index && d->local_cdm) {
       const uint64_t ord = d->base[HK_SYNC_CDM] + r->index;
       const bool pure =
          !d->stale_images && hk_sync_pure_image_compute(cs, kind);

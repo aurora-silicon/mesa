@@ -13511,8 +13511,16 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
                               &recent_has_live);
    }
 
+   /* Resolve a single exact stream against the queue in place. Keep the
+    * normal walk for alias repair, tile hazards, simultaneous use, heap
+    * resets and retirement. No second packet can observe a partial update. */
+   const bool single = queue->sync.exact_prior && !first_cdm_is_flush &&
+                       count == 1 &&
+                       list_is_singular(&cmdbufs[0]->control_streams);
+   struct hk_sync_dag_storage storage;
    struct hk_sync_dag ss;
-   hk_sync_dag_init(&ss, &queue->sync, first_cdm_is_flush);
+   hk_sync_dag_init(&ss, &queue->sync, first_cdm_is_flush,
+                    single ? NULL : &storage);
    const uint64_t stamp_before[HK_SYNC_NUM_SQ] = {
       stamp_tail(&queue->sync, HK_SYNC_VDM),
       stamp_tail(&queue->sync, HK_SYNC_CDM),
