@@ -13892,6 +13892,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
             }
          }
          if (in_innermost_loop) {
+            ctx->counted_loop_spills = true;
             /* In structured AGX CF each loop spans [h, last]; it is innermost
              * iff the next loop header after h lies past last (O(nr_blocks)).
              */
@@ -25849,6 +25850,8 @@ agx_opt_fuse_imad_add(agx_context *ctx)
 struct agx_compile_attempt {
    unsigned folded_strides;
    unsigned ra_file_alignment;
+   unsigned ra_file_limit;
+   bool counted_loop_spills;
    struct agx_vs_schedule vs;
 };
 
@@ -27463,8 +27466,10 @@ after_schedule:
       ralloc_free(ctx);
       return false;
    }
-   if (attempt)
+   if (attempt) {
       attempt->ra_file_alignment = ctx->ra_file_alignment;
+      attempt->ra_file_limit = ctx->ra_file_limit;
+   }
 
    /* A failed allocation is refused and retried below; its AIR is not a
     * program to validate (agx_validate exits on it). */
@@ -28157,6 +28162,12 @@ after_schedule:
          fclose(fp);
       }
    }
+
+   /* An allocation failure in the loop maps must not look like a
+    * spill-free loop. No maps are needed when there are no RA ops. */
+   if (attempt)
+      attempt->counted_loop_spills =
+         ctx->counted_loop_spills || !out->ra_spill_ops;
 
    if (vs.count) {
       ralloc_steal(nir, vs.events);
@@ -35478,6 +35489,32 @@ agx_rt_budget_hopeless(const struct agx_shader_info *info)
           info->ra_spill_ops >= AGX_RT_HOPELESS_SPILL_OPS;
 }
 
+/* A provisional compile gets at most one wider trial. Require a strict
+ * drop in allocator loop traffic per resident thread, including any loss
+ * of occupancy. Use the packed program's launch count, not the request.
+ */
+static bool
+agx_wider_loop_budget_wins(const struct agx_shader_info *cur,
+                           const struct agx_shader_info *trial)
+{
+   if (!cur->nr_gprs || trial->nr_gprs <= cur->nr_gprs ||
+       trial->spill_base_B != cur->spill_base_B ||
+       trial->ra_spill_bytes > cur->ra_spill_bytes ||
+       trial->stats.scratch > cur->stats.scratch ||
+       trial->scratch_size > cur->scratch_size ||
+       trial->agx3_spectpr_scratch_size > cur->agx3_spectpr_scratch_size ||
+       trial->ra_spill_ops > cur->ra_spill_ops ||
+       trial->innermost_loop_ra_spill_ops > cur->innermost_loop_ra_spill_ops)
+      return false;
+
+   const unsigned before =
+      agx_occupancy_for_register_count(cur->nr_gprs).max_threads;
+   const unsigned after =
+      agx_occupancy_for_register_count(trial->nr_gprs).max_threads;
+   return (uint64_t)trial->loop_ra_spill_ops * before <
+          (uint64_t)cur->loop_ra_spill_ops * after;
+}
+
 static bool
 agx_compile_function_with_rt_budget_retries(
    nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
@@ -35496,6 +35533,8 @@ agx_compile_function_with_rt_budget_retries(
          ? AGX3B_NUM_REGS
          : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
    static const unsigned tiers[] = { 160, 176, 184, 192, 208 };
+   const bool fast = key->fast_compile;
+   const unsigned cap = fast ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
 
    /* Every budget costs a giant kernel a whole back end. Ask the largest one
     * first: if even that spills a lot, a smaller one hardly ever wins. */
@@ -35504,7 +35543,7 @@ agx_compile_function_with_rt_budget_retries(
       if (tiers[i] > budget && tiers[i] <= max_regs)
          top_tier = tiers[i];
    }
-   if (retry_rt_budgets && top_tier &&
+   if (!fast && retry_rt_budgets && top_tier &&
        agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS)) {
       const bool initial_shifted =
          did_select_shifted_half ? *did_select_shifted_half : false;
@@ -35530,7 +35569,7 @@ agx_compile_function_with_rt_budget_retries(
    }
 
    bool compiled = agx_compile_function_nir_ex(
-      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+      nir, impl, key, binary, out, offset_out, 0, cap,
       budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
       AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0, hoist_max_dist_out,
       attempt, snap, NULL);
@@ -35539,9 +35578,28 @@ agx_compile_function_with_rt_budget_retries(
    unsigned ra_file_align = attempt->ra_file_alignment;
    unsigned selected_budget = budget;
 
+   /* Keep the normal fast failure fallback. On success, intersect the
+    * existing ladder with the actual workgroup, scratch and vector limits.
+    */
+   if (fast) {
+      if (!compiled || !ra_file_align || !attempt->counted_loop_spills ||
+          !out->ra_spill_bytes ||
+          out->loop_ra_spill_ops < AGX_RT_HOPELESS_SPILL_OPS ||
+          out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
+          agx_compile_should_abort())
+         return compiled;
+
+      top_tier = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(tiers); ++i) {
+         if (tiers[i] > budget && tiers[i] <= attempt->ra_file_limit &&
+             tiers[i] % ra_file_align == 0)
+            top_tier = tiers[i];
+      }
+   }
+
    for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
       const unsigned tier = tiers[i];
-      if (tier <= budget || tier > max_regs)
+      if (tier <= budget || tier > max_regs || (fast && tier != top_tier))
          continue;
       if (ra_file_align > 0 && (tier % ra_file_align) != 0)
          continue;
@@ -35561,14 +35619,22 @@ agx_compile_function_with_rt_budget_retries(
       struct agx_compile_attempt retry;
       bool ok = agx_compile_function_nir_ex(
          nir, impl, &trial_key, &trial, &info, &offset, 0,
-         AGX_SAMPLED_CAP_DENSE, tier, opt_select_shifted_half, &shifted, 0,
-         false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
+         cap, tier, opt_select_shifted_half, &shifted, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
          &trial_hoist_dist, &retry, snap, NULL);
       unsigned trial_file_align = retry.ra_file_alignment;
       if (trial_file_align > 0 && ra_file_align == 0)
          ra_file_align = trial_file_align;
 
-      if (ok && agx_m5_compute_retry_worthwhile(true, tier, current, &info)) {
+      if (ok && fast) {
+         ok = retry.counted_loop_spills && trial_file_align &&
+              tier % trial_file_align == 0 && tier <= retry.ra_file_limit &&
+              agx_wider_loop_budget_wins(current, &info);
+      } else if (ok) {
+         ok = agx_m5_compute_retry_worthwhile(true, tier, current, &info);
+      }
+
+      if (ok) {
          util_dynarray_fini(binary);
          *binary = trial;
          *key = trial_key;
@@ -37909,10 +37975,16 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
       const unsigned saved_size = binary->size;
       const bool saved_shifted =
          did_select_shifted_half ? *did_select_shifted_half : false;
-      bool r = agx_compile_function_nir(
-         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_OFF,
-         rt_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
+      struct agx_compile_attempt attempt;
+      bool r = retry_rt_budgets
+         ? agx_compile_function_with_rt_budget_retries(
+              nir, impl, key, binary, out, offset_out, opt_select_shifted_half,
+              did_select_shifted_half, 0, NULL, true, rt_budget, NULL, &attempt,
+              NULL)
+         : agx_compile_function_nir(
+              nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_OFF,
+              rt_budget, opt_select_shifted_half, did_select_shifted_half, 0,
+              false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL);
       if (!r && rt_budget != 0) {
          *out = saved_out;
          *key = saved_key;

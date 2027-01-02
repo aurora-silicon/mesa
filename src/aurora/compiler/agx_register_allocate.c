@@ -5999,6 +5999,8 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    if (agx_isa_is_agx3(ctx->key->dev.encoding))
       max_possible_regs = MIN2(max_possible_regs, agx3_register_budget(ctx));
 
+   ctx->ra_file_limit = ROUND_DOWN_TO(max_possible_regs, file_align);
+
    /* Large native-query kernels benefit from leaving registers available for
     * more resident work, even when this introduces ordinary scratch spills.
     * AGX3C caps at 160 halves (640 threads); AGX3B caps at 144 halves (704

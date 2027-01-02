@@ -1200,6 +1200,8 @@ typedef struct {
    unsigned m5_rt_register_budget;
    unsigned frag_register_budget;
    unsigned ra_file_alignment;
+   unsigned ra_file_limit; /* Before optional occupancy budgets */
+   bool counted_loop_spills;
 
    /* The program has spill slots. On AGX2 (and on AGX3 retries after a failed
     * allocation), RA also reserves a register prefix for memory parallel
