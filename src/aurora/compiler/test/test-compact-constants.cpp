@@ -1182,3 +1182,228 @@ TEST_F(CompactConstants, Agx3dHalfMulKeepsWordConstant)
       EXPECT_EQ(mul->src[1].size, AGX_SIZE_16);
    }
 }
+
+TEST_F(CompactConstants, Int32ZextCompactsToU16OnAgx2)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+   agx_device_key_set_target(&key->dev, AGX_CHIP_G14G);
+   b->shader->key = key;
+
+   agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index c_add = agx_mov_imm(b, 32, 0x1234u);
+   agx_index c_mad = agx_mov_imm(b, 32, 0xabcdU);
+   agx_index c_and = agx_mov_imm(b, 32, 0xffffu);
+   agx_index c_ucmp = agx_mov_imm(b, 32, 0x8001u);
+
+   agx_instr *add =
+      agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_add, 0);
+   agx_instr *mad = agx_imad_to(b, agx_temp(b->shader, AGX_SIZE_32), x32,
+                                c_mad, agx_zero(), 0);
+   agx_instr *bit = agx_bitop_to(b, agx_temp(b->shader, AGX_SIZE_32), x32,
+                                 c_and, UTIL_LUT2(a & b));
+   agx_instr *ucmp = agx_icmp_to(b, agx_temp(b->shader, AGX_SIZE_16), x32,
+                                 c_ucmp, AGX_ICOND_ULT, false);
+
+   agx_unit_test(b, add->dest[0]);
+   agx_unit_test(b, mad->dest[0]);
+   agx_unit_test(b, bit->dest[0]);
+   agx_unit_test(b, ucmp->dest[0]);
+
+   agx_opt_compact_constants(b->shader);
+   agx_validate(b->shader, "after agx2 int32 compact constants");
+
+   EXPECT_EQ(add->src[1].size, AGX_SIZE_16);
+   EXPECT_TRUE(add->src[1].abs);
+   EXPECT_EQ(mad->src[1].size, AGX_SIZE_16);
+   EXPECT_TRUE(mad->src[1].abs);
+   EXPECT_EQ(bit->src[1].size, AGX_SIZE_16);
+   EXPECT_FALSE(bit->src[1].abs);
+   EXPECT_EQ(ucmp->src[1].size, AGX_SIZE_16);
+}
+
+TEST_F(CompactConstants, Int32CompactsOnAgx3IaddAndImadOnly)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+      agx_device_key_set_target(&key->dev, chip);
+      b->shader->key = key;
+
+      agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index c_add = agx_mov_imm(b, 32, 0x8000u);
+      agx_index c_mad = agx_mov_imm(b, 32, 0xffffu);
+      agx_index c_shift = agx_mov_imm(b, 32, 0x1000u);
+      agx_index c_sat = agx_mov_imm(b, 32, 0x2000u);
+      agx_index c_mad_addend = agx_mov_imm(b, 32, 0x3000u);
+      agx_index c_bit = agx_mov_imm(b, 32, 0x4000u);
+      agx_index c_ucmp = agx_mov_imm(b, 32, 0x5000u);
+
+      agx_instr *add =
+         agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_add, 0);
+      agx_instr *mad = agx_imad_to(b, agx_temp(b->shader, AGX_SIZE_32), x32,
+                                   c_mad, x32, 0);
+      agx_instr *add_shift =
+         agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_shift, 1);
+      agx_instr *add_sat =
+         agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_sat, 0);
+      add_sat->saturate = true;
+      agx_instr *mad_addend = agx_imad_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                          x32, x32, c_mad_addend, 0);
+      agx_instr *bit = agx_bitop_to(b, agx_temp(b->shader, AGX_SIZE_32), x32,
+                                    c_bit, UTIL_LUT2(a & b));
+      agx_instr *ucmp = agx_icmp_to(b, agx_temp(b->shader, AGX_SIZE_16), x32,
+                                    c_ucmp, AGX_ICOND_ULT, false);
+
+      agx_unit_test(b, add->dest[0]);
+      agx_unit_test(b, mad->dest[0]);
+      agx_unit_test(b, add_shift->dest[0]);
+      agx_unit_test(b, add_sat->dest[0]);
+      agx_unit_test(b, mad_addend->dest[0]);
+      agx_unit_test(b, bit->dest[0]);
+      agx_unit_test(b, ucmp->dest[0]);
+
+      agx_opt_compact_constants(b->shader);
+      agx_validate(b->shader, "after agx3 int32 compact constants");
+
+      /* Native widening-GPR forms compact high-bit u16 values with .abs = true
+       * so hardware zero-extends rather than sign-extending. */
+      EXPECT_EQ(add->src[1].size, AGX_SIZE_16);
+      EXPECT_TRUE(add->src[1].abs);
+      EXPECT_EQ(mad->src[1].size, AGX_SIZE_16);
+      EXPECT_TRUE(mad->src[1].abs);
+
+      /* AGX3 shifted/saturating IADD, IMAD addend, BITOP, and ICMP must stay
+       * 32-bit so legalization and packing never widen them back. */
+      EXPECT_EQ(add_shift->src[1].size, AGX_SIZE_32);
+      EXPECT_FALSE(add_shift->src[1].abs);
+      EXPECT_EQ(add_sat->src[1].size, AGX_SIZE_32);
+      EXPECT_FALSE(add_sat->src[1].abs);
+      EXPECT_EQ(mad_addend->src[2].size, AGX_SIZE_32);
+      EXPECT_FALSE(mad_addend->src[2].abs);
+      EXPECT_EQ(bit->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(ucmp->src[1].size, AGX_SIZE_32);
+   }
+}
+
+TEST_F(CompactConstants, Int32NegativeBoundariesStay32Bit)
+{
+   /* Verify negative boundaries on AGX2: out-of-range (>0xffff), signed
+    * compares (SLT), saturating IADD, ICMPSEL select arm (s >= 2), and
+    * mixed float+int uses must all stay 32-bit. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+   agx_device_key_set_target(&key->dev, AGX_CHIP_G14G);
+   b->shader->key = key;
+
+   agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index c_wide = agx_mov_imm(b, 32, 0x10000u);
+   agx_index c_small = agx_mov_imm(b, 32, 0xffu);
+   agx_index c_scmp = agx_mov_imm(b, 32, 0x8000u);
+   agx_index c_sat = agx_mov_imm(b, 32, 0x1234u);
+   agx_index c_selarm = agx_mov_imm(b, 32, 0x2345u);
+   agx_index c_mixed = agx_mov_imm(b, 32, 0x3f800000u);
+
+   agx_instr *add_wide =
+      agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_wide, 0);
+   agx_instr *add_small =
+      agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_small, 0);
+   agx_instr *scmp = agx_icmp_to(b, agx_temp(b->shader, AGX_SIZE_16), x32,
+                                 c_scmp, AGX_ICOND_SLT, false);
+   agx_instr *sat =
+      agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_sat, 0);
+   sat->saturate = true;
+   agx_instr *sel = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32), x32,
+                                   agx_zero(), c_selarm, x32, AGX_ICOND_UEQ);
+   agx_instr *fadd =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_mixed);
+   agx_instr *iadd_mix =
+      agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_mixed, 0);
+
+   agx_unit_test(b, add_wide->dest[0]);
+   agx_unit_test(b, add_small->dest[0]);
+   agx_unit_test(b, scmp->dest[0]);
+   agx_unit_test(b, sat->dest[0]);
+   agx_unit_test(b, sel->dest[0]);
+   agx_unit_test(b, fadd->dest[0]);
+   agx_unit_test(b, iadd_mix->dest[0]);
+
+   agx_opt_compact_constants(b->shader);
+   agx_validate(b->shader, "after negative int32 compact constants");
+
+   EXPECT_EQ(add_wide->src[1].size, AGX_SIZE_32);
+   EXPECT_EQ(add_small->src[1].size, AGX_SIZE_32);
+   EXPECT_EQ(scmp->src[1].size, AGX_SIZE_32);
+   EXPECT_EQ(sat->src[1].size, AGX_SIZE_32);
+   EXPECT_FALSE(sat->src[1].abs);
+   EXPECT_EQ(sel->src[2].size, AGX_SIZE_32);
+   EXPECT_EQ(fadd->src[1].size, AGX_SIZE_32);
+   EXPECT_EQ(iadd_mix->src[1].size, AGX_SIZE_32);
+}
+
+TEST_F(CompactConstants, Agx3CompactedInt32PromotesAndPacksCleanly)
+{
+   /* Verify that compacting [0x100..0xffff] integer constants (including
+    * high-bit 0x8000 / 0xffff) to u16.abs on AGX3B/AGX3C/AGX3D (G18G):
+    * 1) still promotes cleanly to an unsigned 32-bit uniform when slots are
+    *    available (zero-extended, NOT sign-extended), and
+    * 2) packs cleanly through RA and agx3_pack_program() both with and without
+    *    uniform promotion. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (uint32_t val : {0x1234u, 0x8000u, 0xffffu}) {
+         for (bool promote : {false, true}) {
+            SCOPED_TRACE(chip);
+            SCOPED_TRACE(val);
+            SCOPED_TRACE(promote);
+            agx_builder *b = agx_test_builder(mem_ctx);
+            agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+            agx_device_key_set_target(&key->dev, chip);
+            struct agx_shader_info info = {};
+            info.push_count = 4;
+            b->shader->key = key;
+            b->shader->out = &info;
+            b->shader->stage = MESA_SHADER_COMPUTE;
+            b->shader->nir = rzalloc(mem_ctx, nir_shader);
+            b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+            agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+            agx_index c = agx_mov_imm(b, 32, val);
+            agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *add = agx_iadd_to(b, dst, x32, c, 0);
+            agx_device_store(b, dst, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                             AGX_FORMAT_I32, 0x1, 0, false);
+            agx_stop(b);
+
+            agx_opt_compact_constants(b->shader);
+            ASSERT_EQ(add->src[1].size, AGX_SIZE_16);
+            ASSERT_TRUE(add->src[1].abs);
+
+            if (promote) {
+               agx_opt_promote_constants(b->shader);
+               EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+               EXPECT_EQ(add->src[1].size, AGX_SIZE_32);
+               EXPECT_FALSE(add->src[1].abs);
+               uint32_t promoted = 0;
+               ASSERT_GE(info.rodata.size_16, 2u);
+               memcpy(&promoted, &b->shader->rodata[0], sizeof(promoted));
+               EXPECT_EQ(promoted, val);
+            }
+
+            agx_dce(b->shader, true);
+            agx_lower_uniform_sources(b->shader);
+            agx_materialize_agx3_alu_constants(b->shader);
+            agx_ra(b->shader);
+            ASSERT_FALSE(b->shader->ra_failed);
+            agx_lower_pseudo(b->shader);
+            agx_opt_register_cache(b->shader);
+            struct util_dynarray bin;
+            util_dynarray_init(&bin, mem_ctx);
+            ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+               << agx3_last_pack_refusal();
+            EXPECT_GT(bin.size, 0u);
+            util_dynarray_fini(&bin);
+         }
+      }
+   }
+}

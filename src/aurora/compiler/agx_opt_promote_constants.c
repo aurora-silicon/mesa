@@ -937,10 +937,9 @@ agx3_constant_mad_pair(agx_context *ctx, const agx_instr *I,
  * widens or strips modifiers when a uniform slot is actually assigned, leaving
  * unpromoted constants untouched in their shared mov_imm. */
 static bool
-agx3_effective_float_const(const agx_context *ctx, const agx_instr *I,
-                           unsigned s, uint64_t raw_imm, bool block_in_loop,
-                           uint64_t *val_out, enum agx_size *size_out,
-                           bool *clear_mod_out)
+agx3_effective_const(const agx_context *ctx, const agx_instr *I, unsigned s,
+                     uint64_t raw_imm, bool block_in_loop, uint64_t *val_out,
+                     enum agx_size *size_out, bool *clear_mod_out)
 {
    *val_out = raw_imm;
    *size_out = I->src[s].size;
@@ -950,16 +949,29 @@ agx3_effective_float_const(const agx_context *ctx, const agx_instr *I,
        I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1)
       return false;
 
+   const agx_index op = I->src[s];
+   const bool is_h16 = op.size == AGX_SIZE_16;
+   const bool has_mod = op.abs || op.neg;
+
+   /* Compacted unsigned 16-bit integer constants on 32-bit IADD/IMAD carry
+    * .abs for zero-extension, which AGX3 uniform integer forms reject. Widen
+    * on demand to u32 when a uniform slot is assigned so uniform promotion is
+    * never blocked, while unpromoted constants stay compact 16-bit GPRs. */
+   if (is_h16 && op.abs && !op.neg && !I->saturate && I->shift == 0 &&
+       ((I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && s < 2) ||
+        (I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 && s < 2))) {
+      *val_out = (uint32_t)(uint16_t)raw_imm;
+      *size_out = AGX_SIZE_32;
+      *clear_mod_out = true;
+      return true;
+   }
+
    const bool falu = I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
                      I->op == AGX_OPCODE_FFMA;
    const bool fcmp = I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
                      s < 2 && !agx_fcmpsel_is_tied_minmax(I);
    if (!falu && !fcmp)
       return false;
-
-   const agx_index op = I->src[s];
-   const bool is_h16 = op.size == AGX_SIZE_16;
-   const bool has_mod = op.abs || op.neg;
 
    const bool widen_m5 =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && is_h16 &&
@@ -2026,9 +2038,8 @@ pass(agx_context *ctx, bool late_m5_float)
                   constants.entries[ssa_to_entry[v]].ordinary_only |=
                      !late_round_takes_use(ctx, I, s, use_probe,
                                            block_in_loop);
-               } else if (agx3_effective_float_const(ctx, I, s, val,
-                                                     block_in_loop, &val, &sz,
-                                                     &clear_mod)) {
+               } else if (agx3_effective_const(ctx, I, s, val, block_in_loop,
+                                               &val, &sz, &clear_mod)) {
                   const unsigned eff_probe =
                      ALIGN_POT(probe_uniform, agx_size_align_16(sz));
                   if (constant_use_accepts_uniform_effective(
@@ -2437,8 +2448,8 @@ pass(agx_context *ctx, bool late_m5_float)
             uint64_t eff_val;
             enum agx_size eff_sz;
             bool clear_mod;
-            if (agx3_effective_float_const(ctx, I, s, raw_val, block_in_loop,
-                                           &eff_val, &eff_sz, &clear_mod)) {
+            if (agx3_effective_const(ctx, I, s, raw_val, block_in_loop,
+                                     &eff_val, &eff_sz, &clear_mod)) {
                struct constant_info *einfo =
                   const_table_find(&constants, eff_val);
                if (const_info_valid_for_size(einfo, eff_sz) &&

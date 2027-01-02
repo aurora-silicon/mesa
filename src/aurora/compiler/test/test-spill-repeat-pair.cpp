@@ -4132,3 +4132,267 @@ TEST_F(SpillRepeatPair, InLoopReverseConsumedRematAluChainClearsPcopyReserved)
       ralloc_free(mem);
    }
 }
+
+TEST_F(SpillRepeatPair, RepeatsTernaryImadWithThreeLiveSources)
+{
+   /* Pure ternary IMAD combining three live GPR sources already in W reloads
+    * by repeat with 0 temp register cost instead of spilling to scratch.
+    * Live demand at peak: a,s,c (6h) + q[3] (6h) + peak[2] (4h) = 16h <= 16h
+    * without v; 18h > 16h with v, forcing v to be evicted and repeated. */
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index a = leaf(0), s = leaf(1), c = leaf(2);
+   agx_index v = agx_imad(b, a, s, c, 0);
+   agx_index q[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      q[i] = leaf(4 + i);
+
+   agx_index peak[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(peak); ++i)
+      peak[i] = leaf(30 + i);
+   agx_instr *peak_end = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(peak); ++i)
+      peak_end = agx_unit_test(b, peak[i]);
+
+   agx_unit_test(b, a);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      agx_unit_test(b, q[i]);
+
+   agx_unit_test(b, v);
+
+   agx_unit_test(b, a);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      agx_unit_test(b, q[i]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 16u);
+
+   unsigned imad_after_peak = 0;
+   bool past_peak = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (past_peak && I->op == AGX_OPCODE_IMAD)
+         imad_after_peak++;
+      if (I == peak_end)
+         past_peak = true;
+   }
+   EXPECT_EQ(imad_after_peak, 1u);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+}
+
+TEST_F(SpillRepeatPair, RepeatsVec4CollectWhenAllFourScalarsLive)
+{
+   /* A 4-channel COLLECT whose four scalar inputs remain live in W across the
+    * pressure spike is rematerialized at the consumer instead of spilling an
+    * 8-half vector to scratch. */
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index ch[4];
+   for (unsigned i = 0; i < 4; ++i)
+      ch[i] = leaf(i);
+
+   agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *col = agx_collect_to(b, vec, 4);
+   for (unsigned i = 0; i < 4; ++i)
+      col->src[i] = ch[i];
+
+   /* 4 live scalars (8h) + vec (8h) + 2 peak leaves (4h) = 20h > k = 16h,
+    * forcing vec to be evicted while ch[0..3] stay resident in W (12h peak,
+    * 16h at reload). */
+   agx_index peak[2] = {leaf(20), leaf(21)};
+   agx_unit_test(b, peak[0]);
+   agx_instr *peak_end = agx_unit_test(b, peak[1]);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, ch[i]);
+
+   agx_unit_test(b, vec);
+
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, ch[i]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 16u);
+
+   unsigned collect_after_peak = 0;
+   bool past_peak = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (past_peak && I->op == AGX_OPCODE_COLLECT)
+         collect_after_peak++;
+      if (I == peak_end)
+         past_peak = true;
+   }
+   EXPECT_EQ(collect_after_peak, 1u);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+}
+
+TEST_F(SpillRepeatPair, RepeatsBf16FmaWithThreeLiveSources)
+{
+   /* AGX3 ternary FFMA_BF16_AGX3 (1h dest) with three live sources in W:
+    * a,s,c (6h) + q[3] (6h) + peak[2] (4h) = 16h <= 16h without v; 17h > 16h
+    * with v, forcing v to be evicted and repeated with zero scratch traffic. */
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index a = leaf(0), s = leaf(1), c = leaf(2);
+   agx_index v = agx_temp(b->shader, AGX_SIZE_16);
+   agx_ffma_bf16_agx3_to(b, v, a, s, c);
+   agx_index q[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      q[i] = leaf(4 + i);
+
+   agx_index peak[2] = {leaf(40), leaf(41)};
+   agx_unit_test(b, peak[0]);
+   agx_instr *peak_end = agx_unit_test(b, peak[1]);
+   agx_unit_test(b, a);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      agx_unit_test(b, q[i]);
+
+   agx_unit_test(b, v);
+
+   agx_unit_test(b, a);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      agx_unit_test(b, q[i]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 16u);
+
+   unsigned bf16_after_peak = 0;
+   bool past_peak = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (past_peak && I->op == AGX_OPCODE_FFMA_BF16_AGX3)
+         bf16_after_peak++;
+      if (I == peak_end)
+         past_peak = true;
+   }
+   EXPECT_EQ(bf16_after_peak, 1u);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+}
+
+TEST_F(SpillRepeatPair, RepeatsPerspMulInFragmentShader)
+{
+   /* AGX3 PERSP_MUL_AGX3 is eligible for replay in a fragment shader with
+    * derivatives (may_repeat_interp). Live demand at peak: a,s (4h) + q[4]
+    * (8h) + peak[2] (4h) = 16h <= 16h without p; 18h > 16h with p. */
+   void *lmem = ralloc_context(NULL);
+   agx_builder *lb = agx_test_builder(lmem);
+   agx_shader_key lkey = {};
+   lkey.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   lkey.dev.chip = AGX_CHIP_G17S;
+   lkey.has_scratch = true;
+   struct agx_shader_info out_info = {};
+   lb->shader->key = &lkey;
+   lb->shader->out = &out_info;
+   lb->shader->stage = MESA_SHADER_FRAGMENT;
+   lb->shader->nir = rzalloc(lmem, nir_shader);
+   lb->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+   agx_index a = agx_dfdx(lb, agx_uniform(0, AGX_SIZE_32));
+   agx_index s = agx_dfdx(lb, agx_uniform(2, AGX_SIZE_32));
+   agx_index p = agx_persp_mul_agx3(lb, a, s, 4);
+   agx_index q[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      q[i] = agx_dfdx(lb, agx_uniform(8 + 2 * i, AGX_SIZE_32));
+
+   agx_index peak[2] = {
+      agx_dfdx(lb, agx_uniform(40, AGX_SIZE_32)),
+      agx_dfdx(lb, agx_uniform(42, AGX_SIZE_32)),
+   };
+   agx_unit_test(lb, peak[0]);
+   agx_instr *peak_end = agx_unit_test(lb, peak[1]);
+   agx_unit_test(lb, a);
+   agx_unit_test(lb, s);
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      agx_unit_test(lb, q[i]);
+
+   agx_unit_test(lb, p);
+
+   agx_unit_test(lb, a);
+   agx_unit_test(lb, s);
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      agx_unit_test(lb, q[i]);
+
+   agx_compute_liveness(lb->shader);
+   agx_test_spill(lb->shader, 16);
+   agx_compute_liveness(lb->shader);
+
+   unsigned stores = 0, fills = 0, persp_after_peak = 0;
+   bool past_peak = false;
+   agx_foreach_instr_global(lb->shader, I) {
+      stores += I->op == AGX_OPCODE_MOV && I->dest[0].memory;
+      fills += I->op == AGX_OPCODE_MOV && I->src[0].memory;
+      if (past_peak && I->op == AGX_OPCODE_PERSP_MUL_AGX3)
+         persp_after_peak++;
+      if (I == peak_end)
+         past_peak = true;
+   }
+   EXPECT_EQ(stores, 0u);
+   EXPECT_EQ(fills, 0u);
+   EXPECT_FALSE(lb->shader->ra_failed);
+   EXPECT_LE(agx_calc_register_demand(lb->shader, false), 16u);
+   EXPECT_EQ(persp_after_peak, 1u);
+
+   agx_ra(lb->shader);
+   EXPECT_FALSE(lb->shader->ra_failed);
+   ralloc_free(lmem);
+}
+
+TEST_F(SpillRepeatPair, NonRepeatableLeafSpillsToScratch)
+{
+   /* Negative boundary: side-effecting / non-repeatable leaf (dfdx) must still
+    * spill to scratch instead of being rematerialized. */
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index keep[6];
+   for (unsigned i = 0; i < ARRAY_SIZE(keep); ++i)
+      keep[i] = leaf(i);
+   agx_index victim = leaf(10);
+   agx_index peak[2] = {leaf(20), leaf(21)};
+   for (unsigned i = 0; i < ARRAY_SIZE(peak); ++i)
+      agx_unit_test(b, peak[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(keep); ++i)
+      agx_unit_test(b, keep[i]);
+   agx_unit_test(b, victim);
+   for (unsigned i = 0; i < ARRAY_SIZE(keep); ++i)
+      agx_unit_test(b, keep[i]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_GT(n.stores, 0u);
+   EXPECT_GT(n.fills, 0u);
+   EXPECT_FALSE(b->shader->ra_failed);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+}
