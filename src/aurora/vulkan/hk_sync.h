@@ -1123,6 +1123,49 @@ struct hk_sync_uab_buf_cache {
    struct hk_sync_uab_buf_cache_slot slots[HK_SYNC_UAB_BUF_CACHE_SLOTS];
 };
 
+struct hk_sync_stream;
+
+/* Resolve a stream's buffer VA ranges at submit time by folding any deferred
+ * UAB / large-array descriptor sets without mutating the recorded stream.
+ * Returns base directly when deferred is empty; returns scratch on success
+ * when deferred entries were merged; returns NULL (fail closed) on any invalid
+ * set, concurrent writer, alias_fd, unsafe buffer, or poisoned base. */
+const struct hk_sync_va_ranges *hk_sync_resolve_cs_buf_ranges(
+   struct hk_sync_uab_buf_cache *cache, const struct hk_sync_va_ranges *base,
+   const struct hk_sync_deferred_buf_sets *deferred,
+   struct hk_sync_va_ranges *scratch);
+
+/* Re-validate deferred UAB buffer descriptor sets directly against `against`
+ * (bypassing coarsened cache entries) to test 128-byte cache-line disjointness.
+ * Returns true iff every deferred set is valid and every element is provably
+ * disjoint from `against`; returns false (fail closed) on any overlap,
+ * concurrent writer, stale alloc_id, unsafe buffer, or invalid descriptor. */
+bool hk_sync_deferred_buf_sets_disjoint_cl(
+   const struct hk_sync_deferred_buf_sets *deferred,
+   const struct hk_sync_va_ranges *against);
+
+/* Resolve a CDM stream's written storage-image bloom at submit time by folding
+ * any deferred UAB descriptor sets without mutating the recorded stream.
+ * Returns false (fail closed) on any invalid/unwritten/unsafe/contended set. */
+bool hk_sync_resolve_cs_write_img_bloom(
+   uint64_t base_bloom, const struct hk_sync_deferred_img_sets *uab_sets,
+   uint64_t *bloom_out);
+
+/* Resolve a VDM stream's vertex image bloom at submit time. Returns 0 (fail
+ * closed) when there is no usable proof (missing/empty bloom, concurrent
+ * writer, stale alloc_id, unsafe/aliased image, or UPDATE_UNUSED_WHILE_PENDING
+ * binding). */
+uint64_t hk_sync_resolve_vtx_img_bloom(const struct hk_sync_stream *s);
+
+/* Disambiguate a Bloom collision between late UAB vertex image reads on `r`
+ * and late UAB compute storage-image writes by comparing per-plane GPU VAs
+ * collected under each set's writer/generation guard. Never subtracts bits
+ * originating from static (push/meta) blooms. */
+bool hk_sync_late_images_disjoint(
+   const struct hk_sync_stream *r, uint64_t cdm_static_write_bloom,
+   const struct hk_sync_deferred_img_sets *cdm_uab_sets, uint64_t reads,
+   uint64_t writes);
+
 struct hk_sync_vdm_att {
    uint64_t ordinal;
    uint64_t att_bloom;
