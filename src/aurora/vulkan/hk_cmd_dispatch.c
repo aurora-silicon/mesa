@@ -1134,11 +1134,17 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             pure_ssbo ? agx2_cdm_barrier_ssbo_word(
                            dev->cdm_barrier_default_mask)
                       : dev->cdm_barrier_default_mask;
-         const uint32_t mask = agx2_cdm_barrier_emit_word(
+         uint32_t mask = agx2_cdm_barrier_emit_word(
             base_word, hk_agx2_cdm_alias_active(dev),
             HK_PERF(dev, FULLCDMBARRIER));
 
+         /* Aliases can appear after recording. A reduced word that cannot be
+          * patched at submit must take the full flush here instead. */
          uint32_t *word = cs->current;
+         if (mask != AGX_CDM_BARRIER_FULL_WORD &&
+             !hk_cdm_note_sparse_site(cs, word))
+            mask = AGX_CDM_BARRIER_FULL_WORD;
+
          *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
          cs->current = word + 1;
          if (!pure_ssbo || mask == dev->cdm_barrier_default_mask ||
@@ -1188,11 +1194,6 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                cs->cmd->state.cs.cdm_barrier_war_only = false;
             }
          }
-
-         /* A sparse or VA-aliasing resource created between recording and
-          * submission still upgrades this record at submit. */
-         if (mask != AGX_CDM_BARRIER_FULL_WORD)
-            hk_cdm_note_sparse_site(cs, word);
       }
       break;
 
@@ -2374,9 +2375,12 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
 }
 
 void
-hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
-                     struct agx_shader_info *info, uint32_t usc,
-                     struct agx_grid grid, struct agx_workgroup local_size)
+hk_dispatch_with_usc_barrier(struct hk_device *dev, struct hk_cs *cs,
+                             struct agx_shader_info *info, uint32_t usc,
+                             struct agx_grid grid,
+                             struct agx_workgroup local_size,
+                             bool force_full_barrier, bool needs_full_barrier,
+                             bool writes_images)
 {
    struct agx_cdm_launch_word_0_packed launch;
    agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
@@ -2387,14 +2391,12 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
-   const bool non_compute = info->stage != MESA_SHADER_COMPUTE;
-   const bool uses_images =
-      non_compute || info->texture_state_count != 0 ||
-      info->sampler_state_count != 0 || info->uses_sampler_heap ||
-      info->uses_txf || info->uses_ray_traversal;
-   const bool needs_full_barrier = uses_images || agx_is_indirect(grid);
    if (cs == cs->cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER)) {
-      if (non_compute) {
+      if (force_full_barrier) {
+         if (cs->pending_ssbo_image_flush ||
+             cs->pending_gfx_visibility_flush ||
+             cs->pending_xfer_visibility_flush)
+            cs->cmd->state.cs.cdm_barrier_pending = true;
          cs->cmd->state.cs.cdm_barrier_full_needed = true;
          cs->cmd->state.cs.cdm_barrier_war_only = false;
       } else if (needs_full_barrier &&
@@ -2411,9 +2413,24 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
    }
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size,
                                info->stage == MESA_SHADER_COMPUTE);
-   if (uses_images && cs == cs->cmd->current_cs.cs &&
+   if (writes_images && cs == cs->cmd->current_cs.cs &&
        cs->current != cs->strong_flush_end)
       hk_cdm_note_image_write(cs->cmd, cs, true);
+}
+
+void
+hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
+                     struct agx_shader_info *info, uint32_t usc,
+                     struct agx_grid grid, struct agx_workgroup local_size)
+{
+   const bool non_compute = info->stage != MESA_SHADER_COMPUTE;
+   const bool uses_images =
+      non_compute || info->texture_state_count != 0 ||
+      info->sampler_state_count != 0 || info->uses_sampler_heap ||
+      info->uses_txf || info->uses_ray_traversal;
+   const bool needs_full_barrier = uses_images || agx_is_indirect(grid);
+   hk_dispatch_with_usc_barrier(dev, cs, info, usc, grid, local_size,
+                                non_compute, needs_full_barrier, uses_images);
 }
 
 static bool

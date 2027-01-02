@@ -56,11 +56,15 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 void
-hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
-                     struct agx_shader_info *info, uint32_t usc,
-                     struct agx_grid grid, struct agx_workgroup local_size)
+hk_dispatch_with_usc_barrier(struct hk_device *dev, struct hk_cs *cs,
+                             struct agx_shader_info *info, uint32_t usc,
+                             struct agx_grid grid,
+                             struct agx_workgroup local_size,
+                             bool force_full_barrier, bool needs_full_barrier,
+                             bool writes_images)
 {
    (void)dev, (void)cs, (void)info, (void)usc, (void)grid, (void)local_size;
+   (void)force_full_barrier, (void)needs_full_barrier, (void)writes_images;
    note('U');
 }
 
