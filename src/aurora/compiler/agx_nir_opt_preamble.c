@@ -406,6 +406,21 @@ cf_list_is_single_empty_block(struct exec_list *list)
    return exec_list_is_empty(&nir_cf_node_as_block(node)->instr_list);
 }
 
+/* Structured early exits are often wrapped in a loop that can only run
+ * once. Check the CFG instead of the number of header predecessors since
+ * the preheader may itself end in a jump. Keep continue constructs
+ * conservative until they have been lowered.
+ */
+static bool
+repeating_loop(const nir_cf_node *node)
+{
+   if (node->type != nir_cf_node_loop)
+      return false;
+
+   nir_loop *loop = nir_cf_node_as_loop(node);
+   return nir_loop_has_continue_construct(loop) || nir_loop_has_back_edge(loop);
+}
+
 /* Detect a dominant top-level bounds or early-out guard (e.g. compute
  * `if (gid < dims)` or fragment `if (visible) { main_body }`) wrapping > 80%
  * of main's blocks, plus any nested early-return guard chain
@@ -429,6 +444,25 @@ find_dominant_early_out_guards(nir_shader *nir,
       return;
 
    struct exec_list *cur_list = &impl->body;
+
+   /* A small setup if may precede a dominant single-trip wrapper.
+    * Include setup and sibling blocks in the threshold. Look through
+    * at most one wrapper and never through a repeating loop.
+    */
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_loop)
+         continue;
+      if (repeating_loop(node))
+         return;
+
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      if (nir_block_ends_in_jump(nir_loop_predecessor_block(loop)))
+         return;
+      if (count_cf_blocks(&loop->body) * 5u > count_cf_blocks(cur_list) * 4u)
+         cur_list = &loop->body;
+      break;
+   }
+
    for (unsigned depth = 0; depth < MAX_DOMINANT_EARLY_OUT_GUARDS; ++depth) {
       const unsigned total = count_cf_blocks(cur_list);
       if (total == 0)
@@ -437,7 +471,7 @@ find_dominant_early_out_guards(nir_shader *nir,
       nir_if *guard = NULL;
       unsigned best_blocks = 0;
       foreach_list_typed(nir_cf_node, node, node, cur_list) {
-         if (node->type == nir_cf_node_loop)
+         if (repeating_loop(node))
             return;
          if (node->type == nir_cf_node_if) {
             nir_if *nif = nir_cf_node_as_if(node);
@@ -506,7 +540,7 @@ execution_weight(nir_block *block, const void *data)
       return weight;
    bool in_loop = false;
    for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
-      if (n->type == nir_cf_node_loop) {
+      if (repeating_loop(n)) {
          in_loop = true;
          break;
       }
@@ -515,7 +549,7 @@ execution_weight(nir_block *block, const void *data)
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
       if (is_dominant_early_out_guard(wctx, node))
          continue;
-      if (node->type == nir_cf_node_loop) {
+      if (repeating_loop(node)) {
          weight *= 8.0f;
          past_loop = true;
       } else if (is_branch(wctx->branches, node)) {
@@ -797,7 +831,7 @@ static const nir_cf_node *
 enclosing_loop(const nir_block *block)
 {
    for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
-      if (n->type == nir_cf_node_loop)
+      if (repeating_loop(n))
          return n;
    }
    return NULL;
@@ -1210,7 +1244,7 @@ block_loop_depth(const nir_block *block)
 {
    unsigned d = 0;
    for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
-      if (n->type == nir_cf_node_loop)
+      if (repeating_loop(n))
          d++;
    }
    return d;
@@ -1551,11 +1585,7 @@ avoid_instr(const nir_instr *instr, const void *data)
 static bool
 in_loop(const nir_block *block)
 {
-   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
-      if (n->type == nir_cf_node_loop)
-         return true;
-   }
-   return false;
+   return enclosing_loop(block) != NULL;
 }
 
 /*

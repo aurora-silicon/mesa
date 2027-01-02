@@ -20,8 +20,9 @@ class PreambleHalfLoopOperands : public testing::Test {
    }
 
    /* h = f2f16(push constant); in_loop: for (i < n) acc = fma(acc, h, acc)
-    * in 16 bits, else acc = fma(acc, h, acc) once with no loop. */
-   static nir_shader *build(bool in_loop)
+    * in 16 bits, else acc = fma(acc, h, acc) once, optionally in a
+    * break-only wrapper. */
+   static nir_shader *build(bool in_loop, bool wrapper = false)
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options,
@@ -51,8 +52,14 @@ class PreambleHalfLoopOperands : public testing::Test {
          }
          nir_pop_loop(&b, loop);
       } else {
+         if (wrapper)
+            nir_push_loop(&b);
          nir_def *x = nir_load_var(&b, acc);
          nir_store_var(&b, acc, nir_ffma(&b, x, h, x), 1);
+         if (wrapper) {
+            nir_jump(&b, nir_jump_break);
+            nir_pop_loop(&b, NULL);
+         }
       }
       nir_store_global(&b, nir_f2f32(&b, nir_load_var(&b, acc)),
                        nir_imm_int64(&b, 0x1000), .align_mul = 4);
@@ -99,6 +106,15 @@ TEST_F(PreambleHalfLoopOperands, Agx3bHoistsOperandOutsideLoops)
    nir_shader *s = build(false);
    run(s, true, false);
    nir_validate_shader(s, "half operand, no loop");
+   EXPECT_FALSE(main_converts(s));
+   ralloc_free(s);
+}
+
+TEST_F(PreambleHalfLoopOperands, Agx3bHoistsOperandInBreakOnlyWrapper)
+{
+   nir_shader *s = build(false, true);
+   run(s, true, false);
+   nir_validate_shader(s, "half operand in break-only wrapper");
    EXPECT_FALSE(main_converts(s));
    ralloc_free(s);
 }

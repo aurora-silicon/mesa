@@ -231,7 +231,7 @@ TEST_F(PreamblePriority, LoopBeatsTopLevelOnAGX3B)
                                 .align_mul = 4, .range = 1 << 16);
       consume(&b, v);
    }
-   nir_jump(&b, nir_jump_break);
+   nir_break_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 2048), 0));
    nir_pop_loop(&b, NULL);
 
    unsigned sizes[] = {0, 1000, 1000};
@@ -741,7 +741,7 @@ TEST_F(PreamblePriority, SaturatedPreambleFavorsCrossBlockUboOverSingleUseUnifor
    nir_def *fa = nir_fadd(&b, u0, u1);
    loop_acc = nir_fadd(&b, loop_acc, fa);
    consume(&b, loop_acc);
-   nir_jump(&b, nir_jump_break);
+   nir_break_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 2048), 0));
    nir_pop_loop(&b, NULL);
 
    unsigned sizes[] = {16, 1000, 1000};
@@ -755,7 +755,8 @@ TEST_F(PreamblePriority, SaturatedPreambleFavorsCrossBlockUboOverSingleUseUnifor
  * of main's blocks must not incur the /8 cold-branch penalty: its loads keep
  * full weight against entry-block loads while speculative inner branches still
  * lose priority. */
-TEST_F(PreamblePriority, TopLevelComputeGuardNotPenalizedOnAGX3B)
+static void
+check_compute_guard(bool wrapper)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "compute_guard");
@@ -770,6 +771,8 @@ TEST_F(PreamblePriority, TopLevelComputeGuardNotPenalizedOnAGX3B)
 
    /* Single top-level bounds guard wrapping > 80% of main's blocks (5 inner
     * branches = 15 blocks inside then_list vs 3 outside -> 88.9% wrapped). */
+   if (wrapper)
+      nir_push_loop(&b);
    nir_push_if(&b, nir_ult(&b, gid, dims));
    nir_def *hot_vecs[4];
    for (unsigned i = 0; i < 4; ++i) {
@@ -797,11 +800,28 @@ TEST_F(PreamblePriority, TopLevelComputeGuardNotPenalizedOnAGX3B)
    }
    nir_pop_if(&b, NULL);
 
+   if (wrapper) {
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+
+   nir_validate_shader(b.shader, "before compute guard prioritization");
    unsigned sizes[] = {0, 1000, 1000};
    ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+   nir_validate_shader(b.shader, "after compute guard prioritization");
    EXPECT_EQ(main_loads(b.shader, 4), 0u);
    EXPECT_GT(main_loads(b.shader, 1), 0u);
    ralloc_free(b.shader);
+}
+
+TEST_F(PreamblePriority, TopLevelComputeGuardNotPenalizedOnAGX3B)
+{
+   check_compute_guard(false);
+}
+
+TEST_F(PreamblePriority, WrappedComputeGuardNotPenalizedOnAGX3B)
+{
+   check_compute_guard(true);
 }
 
 /* Verify the clone-skipping fast-path in surviving_branches() preserves exact
@@ -1014,7 +1034,7 @@ TEST_F(PreamblePriority, SurvivingBranchInsideLoopBeatsOuterColdAndPreLoop)
       for (unsigned i = 0; i < 8; ++i)
          consume(&b, spec_ubo(&b, 4, 16 * (i + 1)));
       nir_pop_if(&b, NULL);
-      nir_jump(&b, nir_jump_break);
+      nir_break_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 2048), 0));
       nir_pop_loop(&b, NULL);
 
       unsigned sizes[] = {0, 1000, 1000};
@@ -1038,7 +1058,7 @@ TEST_F(PreamblePriority, SurvivingBranchInsideLoopBeatsOuterColdAndPreLoop)
       nir_pop_if(&b, NULL);
       for (unsigned i = 0; i < 8; ++i)
          consume(&b, spec_ubo(&b, 2, 16 + 8 * i));
-      nir_jump(&b, nir_jump_break);
+      nir_break_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 2048), 0));
       nir_pop_loop(&b, NULL);
 
       unsigned sizes[] = {0, 1000, 1000};
@@ -1062,15 +1082,23 @@ TEST_F(PreamblePriority, SurvivingBranchInsideLoopBeatsOuterColdAndPreLoop)
 }
 
 /* A loop in nested ifs repeats its loads once it runs, so those outbid loads
- * that run once at the top level. The same loads in the same ifs without the
- * loop do not. */
+ * that run once at the top level. A wrapper with only breaks should cost
+ * the same as straight-line code in the same ifs. */
 TEST_F(PreamblePriority, LoopInNestedIfsBeatsTopLevel)
 {
    for (auto stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
       for (bool agx3c : {false, true}) {
-         for (bool loop : {false, true}) {
+         enum LoopKind {
+            NoLoop, Wrapper, Repeated, WithContinue,
+            WrapperInRepeated, RepeatedInWrapper,
+         };
+         for (LoopKind kind : {NoLoop, Wrapper, Repeated, WithContinue,
+                               WrapperInRepeated, RepeatedInWrapper}) {
+            const bool nested =
+               kind == WrapperInRepeated || kind == RepeatedInWrapper;
+            const bool repeats = kind != NoLoop && kind != Wrapper;
             SCOPED_TRACE(testing::Message() << "stage " << stage << " agx3c "
-                                            << agx3c << " loop " << loop);
+                                            << agx3c << " kind " << kind);
             nir_builder b = nir_builder_init_simple_shader(
                stage, &agx_nir_options, "loop_in_ifs");
             nir_def *conds = ubo_load(&b, 4, 0);
@@ -1085,8 +1113,11 @@ TEST_F(PreamblePriority, LoopInNestedIfsBeatsTopLevel)
                            nir_ine_imm(&b, nir_channel(&b, conds, depth), 0));
                consume(&b, nir_imm_int(&b, depth));
             }
-            if (loop)
-               nir_push_loop(&b);
+            nir_loop *outer = nested ? nir_push_loop(&b) : NULL;
+            nir_loop *loop = kind == NoLoop ? NULL : nir_push_loop(&b);
+            if (kind == WithContinue)
+               nir_loop_add_continue_construct(loop);
+
             for (unsigned i = 0; i < 8; ++i) {
                consume(&b, nir_load_ubo(&b, 3, 32, nir_imm_int(&b, 0),
                                         nir_imm_int(&b, 16 * (i + 1)),
@@ -1094,16 +1125,58 @@ TEST_F(PreamblePriority, LoopInNestedIfsBeatsTopLevel)
                                         .align_mul = 4, .range = 1 << 16));
             }
             if (loop) {
-               nir_jump(&b, nir_jump_break);
-               nir_pop_loop(&b, NULL);
+               if (kind == Repeated || kind == RepeatedInWrapper) {
+                  nir_break_if(&b,
+                               nir_ine_imm(&b, nir_channel(&b, conds, 2), 0));
+               } else {
+                  if (kind == WithContinue) {
+                     nir_push_if(&b,
+                                 nir_ine_imm(&b, nir_channel(&b, conds, 2), 0));
+                     nir_jump(&b, nir_jump_continue);
+                     nir_pop_if(&b, NULL);
+                  }
+                  nir_jump(&b, nir_jump_break);
+               }
+               nir_pop_loop(&b, loop);
+            }
+            if (outer) {
+               if (kind == WrapperInRepeated)
+                  nir_break_if(&b,
+                               nir_ine_imm(&b, nir_channel(&b, conds, 2), 0));
+               else
+                  nir_jump(&b, nir_jump_break);
+               nir_pop_loop(&b, outer);
             }
             for (unsigned depth = 0; depth < 2; ++depth)
                nir_pop_if(&b, NULL);
 
+            /* Explicit continues need a target during construction. The
+             * divergence analysis in the preamble pass requires lowered
+             * continues and still needs to see a real back edge.
+             */
+            if (kind == WithContinue) {
+               ASSERT_TRUE(nir_loop_has_continue_construct(loop));
+               nir_validate_shader(b.shader, "before lowering continue");
+               ASSERT_TRUE(nir_lower_continue_constructs(b.shader));
+               ASSERT_FALSE(nir_loop_has_continue_construct(loop));
+            }
+            if (loop) {
+               ASSERT_EQ(nir_loop_has_back_edge(loop),
+                         repeats && kind != WrapperInRepeated);
+            }
+            if (outer) {
+               ASSERT_EQ(nir_loop_has_back_edge(outer),
+                         kind == WrapperInRepeated);
+            }
+
+            nir_validate_shader(b.shader, "before loop prioritization");
             unsigned sizes[] = {0, 1000, 1000};
             ASSERT_TRUE(
                agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
-            EXPECT_EQ(main_loads(b.shader, 3), loop ? 0u : 8u);
+            nir_validate_shader(b.shader, "after loop prioritization");
+            EXPECT_LE(sizes[0], stage == MESA_SHADER_COMPUTE
+                                   ? 504u : AGX3B_FRAGMENT_PREAMBLE_LIMIT);
+            EXPECT_EQ(main_loads(b.shader, 3), repeats ? 0u : 8u);
             EXPECT_GT(main_loads(b.shader, 2), 0u);
             ralloc_free(b.shader);
          }
@@ -1523,7 +1596,8 @@ TEST_F(PreamblePriority, Agx3cFragmentExpandsTo500AndRespectsCap)
  * guard wrapping > 80% of main's blocks must not cause the dominant guard to
  * incur the /8 cold-branch penalty. */
 static void
-check_top_level_compute_guard_tolerates_setup_if(bool agx3c)
+check_top_level_compute_guard_tolerates_setup_if(bool agx3c, bool wrapper,
+                                                bool sibling = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "agx3_compute_guard");
@@ -1543,6 +1617,8 @@ check_top_level_compute_guard_tolerates_setup_if(bool agx3c)
       consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
 
    /* Dominant bounds guard wrapping > 80% of main's blocks. */
+   if (wrapper)
+      nir_push_loop(&b);
    nir_push_if(&b, nir_ult(&b, gid, dims));
    nir_def *hot_vecs[4];
    for (unsigned i = 0; i < 4; ++i) {
@@ -1560,8 +1636,25 @@ check_top_level_compute_guard_tolerates_setup_if(bool agx3c)
    }
    nir_pop_if(&b, NULL);
 
+   if (sibling) {
+      /* A second, tiny single-trip body after the guard contributes to
+       * its block count but must not veto guard recognition.
+       */
+      nir_push_loop(&b);
+      consume(&b, gid);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+   if (wrapper) {
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+
+   nir_validate_shader(b.shader, "before setup and compute guard");
    unsigned sizes[] = {0, 1000, 1000};
    ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+   nir_validate_shader(b.shader, "after setup and compute guard");
+   EXPECT_LE(sizes[0], 504u);
    EXPECT_EQ(main_loads(b.shader, 4), 0u);
    EXPECT_GT(main_loads(b.shader, 2), 0u);
    ralloc_free(b.shader);
@@ -1569,12 +1662,21 @@ check_top_level_compute_guard_tolerates_setup_if(bool agx3c)
 
 TEST_F(PreamblePriority, Agx3bTopLevelComputeGuardToleratesSetupIf)
 {
-   check_top_level_compute_guard_tolerates_setup_if(false);
+   check_top_level_compute_guard_tolerates_setup_if(false, false);
 }
 
 TEST_F(PreamblePriority, Agx3cTopLevelComputeGuardToleratesSetupIf)
 {
-   check_top_level_compute_guard_tolerates_setup_if(true);
+   check_top_level_compute_guard_tolerates_setup_if(true, false);
+}
+
+TEST_F(PreamblePriority, WrappedComputeGuardToleratesSetupIf)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      check_top_level_compute_guard_tolerates_setup_if(agx3c, true);
+      check_top_level_compute_guard_tolerates_setup_if(agx3c, true, true);
+   }
 }
 
 /* Under a saturated AGX3C preamble, pre-loop loads consumed inside a loop and
@@ -1608,7 +1710,7 @@ TEST_F(PreamblePriority, Agx3cSaturatedPreambleFavorsLoopUsedLoadAndAddrPack)
       &b, 1, 32, addr, gid, .base = 2, .format = PIPE_FORMAT_R32_UINT);
    consume(&b, nir_iadd(&b, dyn, nir_channel(&b, pre_vec, 0)));
    consume(&b, pre_vec);
-   nir_jump(&b, nir_jump_break);
+   nir_break_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 2048), 0));
    nir_pop_loop(&b, NULL);
 
    unsigned sizes[] = {8, 1000, 1000};
@@ -1944,7 +2046,7 @@ TEST_F(PreamblePriority, SaturatedAgx3PreambleFavorsLoadsOverSingleUseCheapAlu)
       loop_acc = nir_fmul(&b, loop_acc, neg);
       loop_acc = nir_fadd(&b, loop_acc, ab);
       consume(&b, loop_acc);
-      nir_jump(&b, nir_jump_break);
+      nir_break_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 2048), 0));
       nir_pop_loop(&b, NULL);
 
       unsigned sizes[] = {16, 1000, 1000};
