@@ -7821,6 +7821,145 @@ test_lazy_twin_sites_foreach_break(void)
    free(f);
 }
 
+/* Sampled-texture late_desc_lazy_twin VS (border/minLod) must preserve exact
+ * vtx_read_buf_ranges during draw recording (tracking VB/IB/UBO/SSBO VA ranges
+ * for cross-CB pre-gfx hoist), while long_texel_source, store_window_source,
+ * BDA (reads_global_memory), and descriptor buffers still fail closed. */
+static void
+test_late_lazy_vs_preserves_vtx_read_buf_ranges(enum agx_chip chip)
+{
+   enum {
+      CASE_SAMPLED_OK,
+      CASE_LONG_TEXEL,
+      CASE_STORE_WINDOW,
+      CASE_BDA,
+      CASE_DESC_BUF,
+   };
+
+   for (unsigned mode = CASE_SAMPLED_OK; mode <= CASE_DESC_BUF; ++mode) {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+
+      const bool is_texel = mode == CASE_LONG_TEXEL;
+      struct hk_descriptor_set_layout *late_layout =
+         is_texel
+            ? create_late_layout(&f->pdev,
+                                 VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 0,
+                                 VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)
+            : create_late_sampler_layout(
+                 &f->pdev, 0, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
+      struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+      f->inst.drirc.performance.assume_border_emulation = false;
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+      p_atomic_set(&f->pdev.long_texel_buffer, 0);
+      struct hk_api_shader *vs_api = compile_stage(
+         &f->dev, MESA_SHADER_VERTEX,
+         is_texel ? build_texel_buffer_vertex_shader(GLSL_TYPE_UINT)
+                  : build_sampled_2d_vertex_shader(),
+         1, layouts);
+      CHECK(vs_api->late_desc_lazy_twin);
+      if (is_texel)
+         CHECK(vs_api->long_texel_source != NULL);
+      else
+         CHECK(vs_api->border_source && vs_api->min_lod_source);
+
+      struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
+      if (mode == CASE_STORE_WINDOW) {
+         vs_api->store_window_source = vs_api->border_source;
+      } else if (mode == CASE_BDA) {
+         vs_api->variant_flags_valid = false;
+         hw_vs->info.reads_global_memory = true;
+      }
+
+      struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+      struct hk_cs *cs = &f->gfx_cs;
+      gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+      gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+      gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+      f->cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+      const uint64_t vb_addr = UINT64_C(0x50000000);
+      const uint64_t ib_addr = UINT64_C(0x51000000);
+      gfx->bound_vb_mask = BITFIELD_BIT(0);
+      gfx->vb[0] = (struct hk_addr_range){.addr = vb_addr, .range = 256};
+      gfx->vertex_buffer_generation = 1;
+      gfx->index.buffer = (struct hk_addr_range){.addr = ib_addr, .range = 128};
+      gfx->index.size = AGX_INDEX_SIZE_U16;
+      if (mode == CASE_DESC_BUF)
+         gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+
+      cs->stats.cmds = 1;
+      cs->pass_merge_buf_reads_unsafe = true;
+      cs->sync.vtx_read_buf_tracked_cmds = 1;
+      cs->sync.fs_read_buf_tracked_cmds = 1;
+      cs->sync.fs_write_buf_tracked_cmds = 1;
+      hk_sync_va_ranges_init_exact(&cs->sync.vtx_read_buf_ranges);
+      hk_sync_va_ranges_init_exact(&cs->sync.fs_read_buf_ranges);
+      hk_sync_va_ranges_init_exact(&cs->sync.fs_write_buf_ranges);
+      cs->restart_index_set = true;
+      cs->restart_index = agx_primitive_restart_index(AGX_INDEX_SIZE_U16);
+
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      cs->g17p_bind_tail.valid = true;
+      cs->m5_ppp_emitted_valid = true;
+      fast->cs = cs;
+      fast->cs_chunk_gpu = cs->chunk.gpu;
+      fast->hw_vs = hw_vs;
+      fast->dyn_generation = f->cmd.vk.dynamic_graphics_state.generation;
+      fast->non_dynbuf_generation = gfx->descriptors.non_dynbuf_generation;
+      fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+      fast->root = gfx->root;
+      fast->sync_epoch = f->cmd.sync.epoch;
+      fast->bind_tail_compact = cs->g17p_bind_tail.state_compact;
+      fast->draw_header_word = UINT32_C(0x61f00000) |
+                               ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8) |
+                               ((uint32_t)AGX_INDEX_SIZE_U16 << 17);
+      fast->index_buffer = gfx->index.buffer;
+      fast->index_size = AGX_INDEX_SIZE_U16;
+      fast->restart_index = cs->restart_index;
+      fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+      fast->indexed = true;
+      fast->is_native_agx3 = agx_chip_native_agx3(chip);
+      fast->vdm_raw_template = 0x10;
+      fast->valid = true;
+
+      hk_CmdDrawIndexed(hk_cmd_buffer_to_handle(&f->cmd), 6, 1, 0, 0, 0);
+      CHECK(fast->arm_state == HK_AGX3_ARM_USED);
+      CHECK(cs->stats.cmds == 2);
+      CHECK(cs->sync.vtx_read_buf_tracked_cmds == cs->stats.cmds);
+
+      if (mode == CASE_SAMPLED_OK) {
+         CHECK(cs->sync.vtx_read_buf_ranges.exact);
+         struct hk_sync_va_ranges probe;
+         hk_sync_va_ranges_init_exact(&probe);
+         CHECK(hk_sync_va_ranges_add_size(&probe, vb_addr, 4));
+         CHECK(hk_sync_va_ranges_overlap_cl(&cs->sync.vtx_read_buf_ranges,
+                                            &probe));
+         hk_sync_va_ranges_init_exact(&probe);
+         CHECK(hk_sync_va_ranges_add_size(&probe, ib_addr, 4));
+         CHECK(hk_sync_va_ranges_overlap_cl(&cs->sync.vtx_read_buf_ranges,
+                                            &probe));
+         hk_sync_va_ranges_init_exact(&probe);
+         CHECK(hk_sync_va_ranges_add_size(&probe, UINT64_C(0x60000000), 64));
+         CHECK(!hk_sync_va_ranges_overlap_cl(&cs->sync.vtx_read_buf_ranges,
+                                             &probe));
+      } else {
+         CHECK(!cs->sync.vtx_read_buf_ranges.exact);
+      }
+
+      if (mode == CASE_STORE_WINDOW)
+         vs_api->store_window_source = NULL;
+      hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+      free(late_layout);
+      fixture_finish(f);
+      free(f);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -7977,6 +8116,8 @@ main(int argc, char **argv)
    test_g18g_combined_tables_rejects_uab_pool_layout();
    test_lazy_twin_sites_chunked_pool_recycling();
    test_lazy_twin_sites_foreach_break();
+   test_late_lazy_vs_preserves_vtx_read_buf_ranges(AGX_CHIP_G17P);
+   test_late_lazy_vs_preserves_vtx_read_buf_ranges(AGX_CHIP_G17S);
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

@@ -2082,7 +2082,8 @@ render_pack_fold_bridge_reqs(
       suffix ? suffix->vtx_indirect : cs->sync.vtx_indirect;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
-      hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
+      hk_sync_note_alias_att_bloom_ex(packet, source->sync.alias_att_bloom_gen,
+                                      source->sync.alias_buf_img_gen);
    struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(left, packet->sync.req, sizeof(left));
    const struct hk_sync_dep left_cdm_vdm_ta = packet->sync.req_cdm_vdm_ta;
@@ -2463,6 +2464,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint8_t vtx_img_dims = 0;
    bool vtx_img_full = false;
    bool has_fs = false;
+   bool alias_image_render = false;
    bool atts_exact = true;
    bool any_atts = false;
    struct hk_sync_att_list written_atts = {0};
@@ -2487,6 +2489,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       vtx_ubo |= item->sync.vtx_ubo;
       vtx_indirect |= item->sync.vtx_indirect;
       has_fs |= item->sync.has_fs;
+      alias_image_render |= item->sync.alias_image_render;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
       zls_elided_all &= item->render_pack_zls_elided_aspects;
@@ -2606,9 +2609,12 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.vtx_img_dims = vtx_img_dims;
    cs->sync.vtx_img_full = vtx_img_full;
    cs->sync.has_fs = has_fs;
+   cs->sync.alias_image_render = alias_image_render;
    cs->sync.atts_exact = atts_exact;
    cs->sync.written_atts = written_atts;
    cs->sync.excl_atts = excl_atts;
+   hk_sync_va_ranges_init_exact(&cs->sync.fs_read_buf_ranges);
+   hk_sync_va_ranges_init_exact(&cs->sync.vtx_read_buf_ranges);
 
    /* Summed or joined over the members by hk_render_pack_add(). */
    memset(&cs->stats, 0, sizeof(cs->stats));
@@ -2807,6 +2813,52 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       packet->qcopy_xfer_mem_barrier_gen++;
    if (source->qcopy_xfer_exec_barrier_gen)
       packet->qcopy_xfer_exec_barrier_gen++;
+   if (!item->sync.fs_read_buf_ranges.exact ||
+       !cs->sync.fs_read_buf_ranges.exact ||
+       item->sync.fs_read_buf_tracked_cmds != item->stats.cmds ||
+       cs->sync.fs_read_buf_tracked_cmds != cs->stats.cmds) {
+      hk_sync_va_ranges_poison(&cs->sync.fs_read_buf_ranges);
+      cs->sync.fs_read_buf_tracked_cmds = 0;
+      cs->sync.fs_uab_buf_sets.count = 0;
+   } else {
+      hk_sync_va_ranges_merge(&cs->sync.fs_read_buf_ranges,
+                              &item->sync.fs_read_buf_ranges);
+      if (!cs->sync.fs_read_buf_ranges.exact ||
+          !hk_sync_deferred_buf_sets_merge(&cs->sync.fs_uab_buf_sets,
+                                           &item->sync.fs_uab_buf_sets)) {
+         hk_sync_va_ranges_poison(&cs->sync.fs_read_buf_ranges);
+         cs->sync.fs_read_buf_tracked_cmds = 0;
+         cs->sync.fs_uab_buf_sets.count = 0;
+      } else {
+         cs->sync.fs_read_buf_tracked_cmds +=
+            item->sync.fs_read_buf_tracked_cmds;
+      }
+   }
+   cs->sync.fs_read_buf_memo_valid = false;
+   if (!item->sync.vtx_read_buf_ranges.exact ||
+       !cs->sync.vtx_read_buf_ranges.exact ||
+       item->sync.vtx_read_buf_tracked_cmds != item->stats.cmds ||
+       cs->sync.vtx_read_buf_tracked_cmds != cs->stats.cmds) {
+      hk_sync_va_ranges_poison(&cs->sync.vtx_read_buf_ranges);
+      cs->sync.vtx_read_buf_tracked_cmds = 0;
+      cs->sync.vtx_uab_buf_sets.count = 0;
+   } else {
+      hk_sync_va_ranges_merge(&cs->sync.vtx_read_buf_ranges,
+                              &item->sync.vtx_read_buf_ranges);
+      if (!cs->sync.vtx_read_buf_ranges.exact ||
+          !hk_sync_deferred_buf_sets_merge(&cs->sync.vtx_uab_buf_sets,
+                                           &item->sync.vtx_uab_buf_sets)) {
+         hk_sync_va_ranges_poison(&cs->sync.vtx_read_buf_ranges);
+         cs->sync.vtx_read_buf_tracked_cmds = 0;
+         cs->sync.vtx_uab_buf_sets.count = 0;
+      } else {
+         cs->sync.vtx_read_buf_tracked_cmds +=
+            item->sync.vtx_read_buf_tracked_cmds;
+      }
+   }
+   cs->sync.vtx_read_buf_memo_valid = false;
+   cs->sync.alias_image_render |= item->sync.alias_image_render;
+   cs->cr.whole_attachments &= item->cr.whole_attachments;
    cs->stats.cmds += item->stats.cmds;
    cs->stats.flushes += item->stats.flushes;
    cs->stats.merged += item->stats.merged + !first;
@@ -3069,7 +3121,8 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
-      hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
+      hk_sync_note_alias_att_bloom_ex(packet, source->sync.alias_att_bloom_gen,
+                                      source->sync.alias_buf_img_gen);
    uint16_t prefix_last_kind[HK_SYNC_NUM_SQ] = {0};
    if (first && has_prefix && !last) {
       list_for_each_entry(const struct hk_cs, it, &source->control_streams,
@@ -3511,6 +3564,7 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
    slice->sync.used_alias_att_bloom = source->sync.used_alias_att_bloom;
    slice->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
+   slice->sync.alias_buf_img_gen = source->sync.alias_buf_img_gen;
    slice->sync.has_usc_inval_elided = source->sync.has_usc_inval_elided;
    slice->sync.buf_barrier_skipped_gfx_img =
       source->sync.buf_barrier_skipped_gfx_img;
@@ -4488,12 +4542,14 @@ hk_render_pack_pre_cs_coalesce(
             if (m == 0)
                continue;
 
+            const uint32_t merged_cmds_before = merged.stats.cmds;
             merged.stats.cmds += s->stats.cmds;
             merged.stats.flushes += s->stats.flushes;
             merged.anatomy_strong_tails += s->anatomy_strong_tails;
             merged.scratch.cs.main |= s->scratch.cs.main;
             merged.scratch.cs.preamble |= s->scratch.cs.preamble;
             merged.uses_sampler_heap |= s->uses_sampler_heap;
+            merged.uses_indirect_ioto_block |= s->uses_indirect_ioto_block;
             merged.m5_matrix_ops |= s->m5_matrix_ops;
             merged.pre_gfx_writes_preamble |= s->pre_gfx_writes_preamble;
             merged.pre_gfx_needs_end_flush |= s->pre_gfx_needs_end_flush;
@@ -4528,11 +4584,115 @@ hk_render_pack_pre_cs_coalesce(
                merged.compute_resources = s->compute_resources;
             rpack_merge_precomp_anatomy(&merged, s);
 
+            const bool either_special_pre_gfx =
+               merged.sync.indirect_vdm_pre_gfx ||
+               s->sync.indirect_vdm_pre_gfx ||
+               merged.sync.robust_index_pre_gfx ||
+               s->sync.robust_index_pre_gfx;
             merged.sync.kind |= s->sync.kind;
             merged.sync.depth_only_pre_gfx &= s->sync.depth_only_pre_gfx;
             merged.sync.robust_index_pre_gfx &= s->sync.robust_index_pre_gfx;
             merged.sync.indirect_vdm_pre_gfx &= s->sync.indirect_vdm_pre_gfx;
+            merged.sync.has_non_indirect_vdm_gfx |=
+               s->sync.has_non_indirect_vdm_gfx;
+            merged.sync.has_untracked_gfx_cdm |= s->sync.has_untracked_gfx_cdm;
+            if (either_special_pre_gfx && !merged.sync.indirect_vdm_pre_gfx)
+               merged.sync.has_untracked_gfx_cdm = true;
             merged.sync.pre_gfx_no_img_sync &= s->sync.pre_gfx_no_img_sync;
+            if (merged.sync.indirect_vdm_pre_gfx &&
+                merged.sync.indirect_buf_ranges.exact &&
+                s->sync.indirect_buf_ranges.exact &&
+                merged.sync.indirect_buf_tracked_cmds == merged_cmds_before &&
+                s->sync.indirect_buf_tracked_cmds == s->stats.cmds) {
+               hk_sync_va_ranges_merge(&merged.sync.indirect_buf_ranges,
+                                       &s->sync.indirect_buf_ranges);
+               if (!merged.sync.indirect_buf_ranges.exact)
+                  merged.sync.indirect_buf_tracked_cmds = 0;
+               else
+                  merged.sync.indirect_buf_tracked_cmds +=
+                     s->sync.indirect_buf_tracked_cmds;
+            } else {
+               hk_sync_va_ranges_poison(&merged.sync.indirect_buf_ranges);
+               merged.sync.indirect_buf_tracked_cmds = 0;
+            }
+            if (s->sync.cdm_pure_opt_img_poisoned ||
+                merged.sync.cdm_pure_opt_img_poisoned ||
+                s->sync.cdm_pure_opt_img_cmds != s->stats.cmds ||
+                merged.sync.cdm_pure_opt_img_cmds != merged_cmds_before) {
+               merged.sync.cdm_pure_opt_img_poisoned = true;
+               merged.sync.cdm_pure_opt_img_cmds = 0;
+            } else {
+               merged.sync.cdm_pure_opt_img_cmds +=
+                  s->sync.cdm_pure_opt_img_cmds;
+               merged.sync.cdm_write_img_dims |= s->sync.cdm_write_img_dims;
+            }
+            if (s->sync.cdm_img_access_cmds != s->stats.cmds ||
+                merged.sync.cdm_img_access_cmds != merged_cmds_before) {
+               merged.sync.cdm_img_access_bloom = UINT64_MAX;
+               merged.sync.cdm_img_access_cmds = 0;
+            } else {
+               merged.sync.cdm_img_access_cmds += s->sync.cdm_img_access_cmds;
+               merged.sync.cdm_img_access_bloom |= s->sync.cdm_img_access_bloom;
+            }
+            if (s->sync.cdm_write_img_cmds != s->stats.cmds ||
+                merged.sync.cdm_write_img_cmds != merged_cmds_before ||
+                s->sync.cdm_tracked_write_bloom == UINT64_MAX ||
+                merged.sync.cdm_tracked_write_bloom == UINT64_MAX ||
+                !hk_sync_deferred_img_sets_merge(
+                   &merged.sync.cdm_write_uab_img_sets,
+                   &s->sync.cdm_write_uab_img_sets)) {
+               merged.sync.cdm_tracked_write_bloom = UINT64_MAX;
+               merged.sync.cdm_write_img_cmds = 0;
+               merged.sync.cdm_write_uab_img_sets.count = 0;
+               merged.sync.cdm_write_img_partial_bloom = UINT64_MAX;
+               merged.sync.cdm_write_img_tile_tracked_cmds = 0;
+            } else {
+               merged.sync.cdm_write_img_cmds += s->sync.cdm_write_img_cmds;
+               merged.sync.cdm_tracked_write_bloom |= s->sync.cdm_tracked_write_bloom;
+            }
+            if (s->sync.cdm_write_img_tile_tracked_cmds != s->stats.cmds ||
+                merged.sync.cdm_write_img_tile_tracked_cmds !=
+                   merged_cmds_before ||
+                s->sync.cdm_write_img_partial_bloom == UINT64_MAX ||
+                merged.sync.cdm_write_img_partial_bloom == UINT64_MAX) {
+               merged.sync.cdm_write_img_partial_bloom = UINT64_MAX;
+               merged.sync.cdm_write_img_tile_tracked_cmds = 0;
+            } else {
+               merged.sync.cdm_write_img_tile_tracked_cmds +=
+                  s->sync.cdm_write_img_tile_tracked_cmds;
+               merged.sync.cdm_write_img_partial_bloom |=
+                  s->sync.cdm_write_img_partial_bloom;
+            }
+            if (s->sync.cdm_write_buf_poisoned ||
+                merged.sync.cdm_write_buf_poisoned ||
+                !s->sync.cdm_write_buf_ranges.exact ||
+                !merged.sync.cdm_write_buf_ranges.exact ||
+                s->sync.cdm_write_buf_tracked_cmds != s->stats.cmds ||
+                merged.sync.cdm_write_buf_tracked_cmds != merged_cmds_before) {
+               merged.sync.cdm_write_buf_poisoned = true;
+               hk_sync_va_ranges_poison(&merged.sync.cdm_write_buf_ranges);
+               merged.sync.cdm_write_buf_tracked_cmds = 0;
+               merged.sync.cdm_write_uab_buf_sets.count = 0;
+            } else {
+               hk_sync_va_ranges_merge(&merged.sync.cdm_write_buf_ranges,
+                                       &s->sync.cdm_write_buf_ranges);
+               if (!merged.sync.cdm_write_buf_ranges.exact ||
+                   !hk_sync_deferred_buf_sets_merge(
+                      &merged.sync.cdm_write_uab_buf_sets,
+                      &s->sync.cdm_write_uab_buf_sets)) {
+                  merged.sync.cdm_write_buf_poisoned = true;
+                  hk_sync_va_ranges_poison(&merged.sync.cdm_write_buf_ranges);
+                  merged.sync.cdm_write_buf_tracked_cmds = 0;
+                  merged.sync.cdm_write_uab_buf_sets.count = 0;
+               } else {
+                  merged.sync.cdm_write_buf_tracked_cmds +=
+                     s->sync.cdm_write_buf_tracked_cmds;
+               }
+            }
+            merged.sync.cdm_read_buf_poisoned = true;
+            hk_sync_va_ranges_poison(&merged.sync.cdm_read_buf_ranges);
+            merged.sync.cdm_read_buf_tracked_cmds = 0;
+            merged.sync.cdm_dst_only_img_cmds = 0;
             merged.sync.vtx_images |= s->sync.vtx_images;
             merged.sync.vtx_exec |= s->sync.vtx_exec;
             merged.sync.vtx_mem |= s->sync.vtx_mem;

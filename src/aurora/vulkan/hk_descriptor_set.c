@@ -1535,6 +1535,8 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
             container_of(view->vk.image, struct hk_image, vk);
          if (late_vs)
             note_uab_image(&set->uab_vs_img_vas, image);
+         if (need_uab_cs)
+            note_uab_image(&set->uab_cs_img_vas, image);
          if (unlikely(image->alias_fd))
             hk_descriptor_set_note_alias_fd_image(set, view->vk.image);
       }
@@ -1858,8 +1860,12 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
             container_of(view->vk.image, struct hk_image, vk);
          if (late_vs)
             note_uab_image(&set->uab_vs_img_vas, image);
+         if (need_uab_cs)
+            note_uab_image(&set->uab_cs_img_vas, image);
          if (track_uab_cs_storage)
             note_uab_image(&set->uab_cs_storage_img_vas, image);
+         if (need_uab_cs)
+            note_uab_image(&set->uab_cs_img_vas, image);
          if (unlikely(image->alias_fd))
             hk_descriptor_set_note_alias_fd_image(set, view->vk.image);
          if (unlikely(!(view->vk.create_flags &
@@ -3089,6 +3095,9 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
          }
 
          if (dst_uab_cs_img) {
+            if (src != dst)
+               __atomic_store_n(&dst->uab_cs_img_vas.incomplete, true,
+                                __ATOMIC_RELEASE);
             const bool copy_bad =
                dst_overflows || src_overflows ||
                !(src_binding_layout->stage_flags & VK_SHADER_STAGE_COMPUTE_BIT) ||

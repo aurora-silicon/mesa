@@ -37514,6 +37514,9 @@ hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (!count)
       return;
 
+   const struct libagx_vdm_truncate_job *job_cpu =
+      cs->vdm_truncate_pending.jobs.cpu;
+   const uint32_t cmds_before = cs->stats.cmds;
    const uint64_t jobs = cs->vdm_truncate_pending.jobs.gpu;
    const size_t used_B =
       (size_t)count * sizeof(struct libagx_vdm_truncate_job);
@@ -37543,6 +37546,21 @@ hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    libagx_patch_vdm_indirect_count_batch(cmd, agx_1d(count), barrier, jobs,
                                          count);
    hk_zclear_internal_end(cmd);
+   if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.pre_gfx == cs) {
+      const uint32_t cmds_added = cs->stats.cmds - cmds_before;
+      if (cmds_added && cs->sync.indirect_buf_ranges.exact) {
+         bool ok = !hk_cmd_alias_scope(cmd);
+         for (uint32_t i = 0; ok && i < count; ++i) {
+            ok = hk_sync_va_ranges_add_size(&cs->sync.indirect_buf_ranges,
+                                            job_cpu[i].draw_count,
+                                            sizeof(uint32_t));
+         }
+         if (ok)
+            cs->sync.indirect_buf_tracked_cmds += cmds_added;
+         else
+            hk_sync_va_ranges_poison(&cs->sync.indirect_buf_ranges);
+      }
+   }
    cmd->state.dgc_prep_recording = saved_dgc_prep;
    cmd->state.vdm_truncate_recording = prev_recording;
    if (overlap && !vk_command_buffer_has_error(&cmd->vk) &&
@@ -42051,6 +42069,225 @@ hk_note_pass_merge_buf_reads_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_note_pass_merge_buf_reads_slow(cmd, cs, indexed);
 }
 
+static void
+hk_sync_note_draw_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                 bool indexed, bool need_fs, bool need_vtx)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *fs_api =
+      gfx->fbl_fs ? gfx->fbl_fs
+      : (gfx->mesh_fs ? gfx->mesh_fs : gfx->shaders[MESA_SHADER_FRAGMENT]);
+   const bool pure_meta = cmd->in_meta && cmd->state.pure_img_meta_draw;
+
+   if (need_fs && (cs->sync.fs_read_buf_ranges.exact ||
+                   cs->sync.fs_write_buf_ranges.exact)) {
+      const struct hk_shader *fs = hk_bound_fs(cmd);
+      const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+      if ((cmd->in_meta && !pure_meta) || hk_cmd_alias_scope(cmd)) {
+         hk_sync_va_ranges_poison(&cs->sync.fs_read_buf_ranges);
+         hk_sync_va_ranges_poison(&cs->sync.fs_write_buf_ranges);
+      } else if (fs && fs_api != dev->null_fs) {
+         if (fs->info.fs.writes_memory) {
+            const bool ssbo_only_fs =
+               !cmd->in_meta && !gfx->render.m5_attachments_reach_memory &&
+               fs_api && fs_api->no_physical_access &&
+               fs_api->cover_no_physical_writes && !fs->info.writes_images &&
+               !fs->info.writes_texel_buffers &&
+               !fs->info.reads_texel_buffers &&
+               !fs->b.info.uses_ray_traversal && !gfx->xfb_enabled &&
+               !gfx->shaders[MESA_SHADER_TESS_CTRL] &&
+               !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
+               !gfx->shaders[MESA_SHADER_GEOMETRY] &&
+               !gfx->shaders[MESA_SHADER_TASK] &&
+               !gfx->shaders[MESA_SHADER_MESH] &&
+               !(hw_vs && hw_vs->info.writes_external_memory);
+            if (!ssbo_only_fs ||
+                !hk_sync_note_desc_buf_ranges_ex(
+                   cmd, desc, VK_SHADER_STAGE_FRAGMENT_BIT,
+                   hk_shader_ubo_sets_mask(fs),
+                   hk_shader_ssbo_read_sets_mask(fs) |
+                      hk_shader_ssbo_write_sets_mask(fs),
+                   hk_shader_ssbo_read_set0_bindings_mask(fs) |
+                      hk_shader_ssbo_write_set0_bindings_mask(fs),
+                   &cs->sync.fs_read_buf_ranges, &cs->sync.fs_uab_buf_sets, cs) ||
+                !hk_sync_note_desc_buf_ranges(
+                   cmd, desc, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                   hk_shader_ssbo_write_sets_mask(fs),
+                   hk_shader_ssbo_write_set0_bindings_mask(fs),
+                   &cs->sync.fs_write_buf_ranges,
+                   &cs->sync.fs_write_uab_buf_sets)) {
+               hk_sync_va_ranges_poison(&cs->sync.fs_read_buf_ranges);
+               hk_sync_va_ranges_poison(&cs->sync.fs_write_buf_ranges);
+            }
+         } else if (hk_pass_merge_shader_buf_reads_unsafe(fs_api, fs) ||
+                    !hk_sync_note_desc_buf_ranges_ex(
+                       cmd, desc, VK_SHADER_STAGE_FRAGMENT_BIT,
+                       hk_shader_ubo_sets_mask(fs),
+                       hk_shader_ssbo_read_sets_mask(fs) |
+                          hk_shader_ssbo_write_sets_mask(fs),
+                       hk_shader_ssbo_read_set0_bindings_mask(fs) |
+                          hk_shader_ssbo_write_set0_bindings_mask(fs),
+                       &cs->sync.fs_read_buf_ranges,
+                       &cs->sync.fs_uab_buf_sets, cs)) {
+            hk_sync_va_ranges_poison(&cs->sync.fs_read_buf_ranges);
+            hk_sync_va_ranges_poison(&cs->sync.fs_write_buf_ranges);
+         }
+      }
+      if (cs->sync.fs_read_buf_ranges.exact &&
+          cs->sync.fs_write_buf_ranges.exact) {
+         cs->sync.fs_read_buf_memo_valid = true;
+         cs->sync.fs_read_buf_memo_desc_gen = desc->non_push_generation;
+         cs->sync.fs_read_buf_memo_fs = fs_api;
+      }
+   }
+
+   if (need_vtx && cs->sync.vtx_read_buf_ranges.exact) {
+      const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+      /* Sampled-texture late-desc lazy VS twins (border/minmax/min_lod/
+       * lod_bias) only patch sampler/texture descriptor handling and inherit
+       * the identical NIR buffer-set metadata recorded before twin
+       * serialization; they cannot introduce new application VkBuffer reads
+       * beyond hw_vs and vtx_uab_buf_sets. Long-texel and store-window twins
+       * (texel buffers / storage writes) are rejected both below and by
+       * hk_pass_merge_shader_buf_reads_unsafe(). */
+      if ((cmd->in_meta && !pure_meta) || hk_cmd_alias_scope(cmd) ||
+          gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+          gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+          gfx->shaders[MESA_SHADER_GEOMETRY] ||
+          gfx->shaders[MESA_SHADER_TASK] ||
+          gfx->shaders[MESA_SHADER_MESH] || gfx->xfb_enabled ||
+          (vs_api && (vs_api->long_texel_source ||
+                      vs_api->store_window_source)) ||
+          hk_pass_merge_shader_buf_reads_unsafe(vs_api, hw_vs)) {
+         hk_sync_va_ranges_poison(&cs->sync.vtx_read_buf_ranges);
+         return;
+      }
+
+      const bool memo = cs->sync.vtx_read_buf_memo_valid;
+      const bool do_vb =
+         !memo || cs->sync.vtx_read_buf_memo_vb_gen !=
+                     gfx->vertex_buffer_generation;
+      const bool do_ib =
+         indexed &&
+         (!memo || !cs->sync.vtx_read_buf_memo_indexed ||
+          cs->sync.vtx_read_buf_memo_ib_addr != gfx->index.buffer.addr ||
+          cs->sync.vtx_read_buf_memo_ib_range != gfx->index.buffer.range);
+      const bool do_desc =
+         !memo ||
+         cs->sync.vtx_read_buf_memo_desc_gen != desc->non_push_generation ||
+         cs->sync.vtx_read_buf_memo_vs != vs_api;
+
+      if (do_vb) {
+         u_foreach_bit(i, gfx->bound_vb_mask) {
+            if (!hk_sync_draw_range_add(cs, &cs->sync.vtx_read_buf_ranges,
+                                        gfx->vb[i].addr, gfx->vb[i].range))
+               return;
+         }
+      }
+      if (do_ib) {
+         if (!hk_sync_draw_range_add(cs, &cs->sync.vtx_read_buf_ranges,
+                                     gfx->index.buffer.addr,
+                                     gfx->index.buffer.range))
+            return;
+      }
+      if (do_desc) {
+         if (!hk_sync_note_desc_buf_ranges_ex(
+                cmd, desc, VK_SHADER_STAGE_VERTEX_BIT,
+                hk_shader_ubo_sets_mask(hw_vs),
+                hk_shader_ssbo_read_sets_mask(hw_vs) |
+                   hk_shader_ssbo_write_sets_mask(hw_vs),
+                hk_shader_ssbo_read_set0_bindings_mask(hw_vs) |
+                   hk_shader_ssbo_write_set0_bindings_mask(hw_vs),
+                &cs->sync.vtx_read_buf_ranges, &cs->sync.vtx_uab_buf_sets, cs))
+            return;
+      }
+
+      cs->sync.vtx_read_buf_memo_valid = true;
+      cs->sync.vtx_read_buf_memo_desc_gen = desc->non_push_generation;
+      cs->sync.vtx_read_buf_memo_vb_gen = gfx->vertex_buffer_generation;
+      cs->sync.vtx_read_buf_memo_vs = vs_api;
+      if (do_ib) {
+         cs->sync.vtx_read_buf_memo_indexed = true;
+         cs->sync.vtx_read_buf_memo_ib_addr = gfx->index.buffer.addr;
+         cs->sync.vtx_read_buf_memo_ib_range = gfx->index.buffer.range;
+      } else if (!memo) {
+         cs->sync.vtx_read_buf_memo_indexed = false;
+      }
+   }
+}
+
+static ALWAYS_INLINE void
+hk_sync_note_draw_buf_reads(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            bool indexed, uint64_t ind_lo, uint64_t ind_hi,
+                            uint64_t count_addr, uint32_t draws)
+{
+   cs->sync.fs_read_buf_tracked_cmds += draws;
+   cs->sync.fs_write_buf_tracked_cmds += draws;
+   cs->sync.vtx_read_buf_tracked_cmds += draws;
+   if (unlikely(cmd->in_meta && cmd->state.pure_img_meta_draw))
+      cs->sync.read_img_bloom |= cmd->state.pure_img_meta_src_bloom;
+   if (unlikely(cs->sync.att_swapchain_only))
+      cs->sync.att_swapchain_only = cmd->in_meta &&
+                                    cmd->state.pure_img_meta_swapchain_dst;
+   if (unlikely(cmd->in_begin_rendering_clear))
+      return;
+   if (unlikely(!cs->sync.fs_read_buf_ranges.exact &&
+                !cs->sync.fs_write_buf_ranges.exact &&
+                !cs->sync.vtx_read_buf_ranges.exact))
+      return;
+
+   if (cs->sync.vtx_read_buf_ranges.exact) {
+      if (unlikely(ind_lo > ind_hi)) {
+         hk_sync_va_ranges_poison(&cs->sync.vtx_read_buf_ranges);
+      } else if (unlikely(ind_lo < ind_hi)) {
+         hk_sync_draw_range_add(cs, &cs->sync.vtx_read_buf_ranges, ind_lo,
+                                ind_hi - ind_lo);
+      }
+      if (unlikely(count_addr) && cs->sync.vtx_read_buf_ranges.exact) {
+         hk_sync_draw_range_add(cs, &cs->sync.vtx_read_buf_ranges, count_addr,
+                                sizeof(uint32_t));
+      }
+      if (unlikely(hk_conditional_render_is_active(&cmd->state.conditional,
+                                                   cmd->in_meta,
+                                                   cmd->conditional_meta)) &&
+          cs->sync.vtx_read_buf_ranges.exact) {
+         hk_sync_draw_range_add(cs, &cs->sync.vtx_read_buf_ranges,
+                                cmd->state.conditional.address,
+                                sizeof(uint32_t));
+      }
+   }
+
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_api_shader *fs_api =
+      gfx->fbl_fs ? gfx->fbl_fs
+      : (gfx->mesh_fs ? gfx->mesh_fs : gfx->shaders[MESA_SHADER_FRAGMENT]);
+
+   const bool need_fs =
+      (cs->sync.fs_read_buf_ranges.exact ||
+       cs->sync.fs_write_buf_ranges.exact) &&
+      (!cs->sync.fs_read_buf_memo_valid ||
+       cs->sync.fs_read_buf_memo_desc_gen != desc->non_push_generation ||
+       cs->sync.fs_read_buf_memo_fs != fs_api || cmd->in_meta);
+   const bool need_vtx =
+      cs->sync.vtx_read_buf_ranges.exact &&
+      (!cs->sync.vtx_read_buf_memo_valid ||
+       cs->sync.vtx_read_buf_memo_desc_gen != desc->non_push_generation ||
+       cs->sync.vtx_read_buf_memo_vb_gen != gfx->vertex_buffer_generation ||
+       cs->sync.vtx_read_buf_memo_vs != vs_api || cmd->in_meta ||
+       (indexed &&
+        (!cs->sync.vtx_read_buf_memo_indexed ||
+         cs->sync.vtx_read_buf_memo_ib_addr != gfx->index.buffer.addr ||
+         cs->sync.vtx_read_buf_memo_ib_range != gfx->index.buffer.range)));
+   if (unlikely(need_fs || need_vtx))
+      hk_sync_note_draw_buf_reads_slow(cmd, cs, indexed, need_fs, need_vtx);
+}
+
 static ALWAYS_INLINE bool
 hk_note_pass_merge_buf_reads_needs_slow(const struct hk_cmd_buffer *cmd,
                                         const struct hk_cs *cs, bool indexed)
@@ -42141,6 +42378,7 @@ hk_agx3_fast_direct_draw_finish_leaf(struct hk_cmd_buffer *cmd,
    cs->stats.calls += 1;
    cs->stats.cmds += 1;
    cs->pass_merge_buf_tracked_cmds += 1;
+   hk_sync_note_draw_buf_reads(cmd, cs, indexed, 0, 0, 0, 1);
    if (unlikely(fast->arm_state != HK_AGX3_ARM_USED))
       fast->arm_state = HK_AGX3_ARM_USED;
    hk_upload_stat(cmd, draws, 1);
@@ -42171,6 +42409,7 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_sync_vertex_vb_ranges(cmd, cs, indexed);
    }
    hk_note_pass_merge_buf_reads_fast(cmd, cs, indexed, draws);
+   hk_sync_note_draw_buf_reads(cmd, cs, indexed, 0, 0, 0, draws);
    if (unlikely(cmd->state.gfx.physical_access_stages))
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    if (unlikely(fast->arm_state != HK_AGX3_ARM_USED))
@@ -43115,6 +43354,8 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
          }
          hk_note_pass_merge_buf_reads(cmd, cs, draw.indexed, indirect_lo,
                                       indirect_hi, 1);
+         hk_sync_note_draw_buf_reads(cmd, cs, draw.indexed, indirect_lo,
+                                     indirect_hi, 0, 1);
       }
       hk_m5_superset_note_draw(cmd, cs);
 
@@ -47335,6 +47576,8 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       }
       hk_note_pass_merge_buf_reads(cmd, cs, draw.indexed, indirect_lo,
                                    indirect_hi, 1);
+      hk_sync_note_draw_buf_reads(cmd, cs, draw.indexed, indirect_lo,
+                                  indirect_hi, 0, 1);
    }
    hk_m5_superset_note_draw(cmd, cs);
 }
@@ -47942,6 +48185,8 @@ hk_agx3_emit_indirect_multi_spans(struct hk_cmd_buffer *cmd,
          }
          hk_note_pass_merge_buf_reads(cmd, cs, template_draw->indexed,
                                       indirect_lo, indirect_hi, emitted);
+         hk_sync_note_draw_buf_reads(cmd, cs, template_draw->indexed,
+                                     indirect_lo, indirect_hi, 0, emitted);
          hk_sync_vertex_indirect_range_checked(
             cmd, cs, indirect_hi > indirect_lo ? indirect_lo : 0,
             indirect_hi > indirect_lo ? indirect_hi - indirect_lo : 0);
@@ -48787,15 +49032,21 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       const uint64_t elem_sz = indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                        : sizeof(VkDrawIndirectCommand);
       uint64_t ind_span = 0;
+      uint64_t ind_lo = 1, ind_hi = 0;
       if (max_draw_count > 0 &&
           !__builtin_add_overflow((uint64_t)stride * (max_draw_count - 1),
-                                  elem_sz, &ind_span))
+                                  elem_sz, &ind_span)) {
          hk_sync_vertex_indirect_range_checked(cmd, cs, in, ind_span);
-      else
+         if (in && !__builtin_add_overflow(in, ind_span, &ind_hi))
+            ind_lo = in;
+      } else {
          hk_sync_vertex_indirect(cmd, cs);
+      }
       if (count_addr)
          hk_sync_vertex_indirect_range_checked(cmd, cs, count_addr,
                                                sizeof(uint32_t));
+      hk_sync_note_draw_buf_reads(cmd, cs, indexed, ind_lo, ind_hi, count_addr,
+                                  1);
    }
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
@@ -48807,6 +49058,29 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    if (counts_statistics) {
       hk_indirect_count_statistics(cmd, in, count_addr, first_record,
                                    max_draw_count, stride);
+   }
+
+   struct hk_sync_va_ranges ind_ranges;
+   hk_sync_va_ranges_init_exact(&ind_ranges);
+   {
+      const uint64_t elem_sz = indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                       : sizeof(VkDrawIndirectCommand);
+      uint64_t ind_span = 0;
+      bool ok = !hk_cmd_alias_scope(cmd) && max_draw_count > 0 &&
+                !__builtin_add_overflow((uint64_t)stride * (max_draw_count - 1),
+                                        elem_sz, &ind_span) &&
+                hk_sync_va_ranges_add_size(&ind_ranges, in, ind_span);
+      if (ok && count_addr)
+         ok = hk_sync_va_ranges_add_size(&ind_ranges, count_addr,
+                                         sizeof(uint32_t));
+      if (ok && hk_conditional_render_is_active(&cmd->state.conditional,
+                                                cmd->in_meta,
+                                                cmd->conditional_meta)) {
+         ok = hk_sync_va_ranges_add_size(
+            &ind_ranges, cmd->state.conditional.address, sizeof(uint32_t));
+      }
+      if (!ok)
+         hk_sync_va_ranges_poison(&ind_ranges);
    }
 
    const bool overlap = hk_pre_gfx_can_overlap(dev);
@@ -48822,6 +49096,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
          (!overlap || s + 1u == num_slices)
             ? barrier
             : (AGX_PREGFX | AGX_BARRIER_OVERLAP);
+      struct hk_cs *pre_before = cmd->current_cs.pre_gfx;
+      const uint32_t pre_cmds_before = pre_before ? pre_before->stats.cmds : 0;
       if (coalesce) {
          libagx_build_indirect_vdm_coalesce(
             cmd,
@@ -48836,6 +49112,82 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       }
 
       struct hk_cs *pre_gfx = cmd->current_cs.pre_gfx;
+      if (pre_gfx && !vk_command_buffer_has_error(&cmd->vk)) {
+         const bool same_pre = (pre_gfx == pre_before);
+         if (!same_pre && pre_before != NULL) {
+            if (pre_before->type == HK_CS_CDM &&
+                pre_before->stats.cmds != pre_cmds_before) {
+               pre_before->sync.cdm_write_buf_poisoned = true;
+               hk_sync_va_ranges_poison(&pre_before->sync.cdm_write_buf_ranges);
+               pre_before->sync.cdm_read_buf_poisoned = true;
+               hk_sync_va_ranges_poison(&pre_before->sync.cdm_read_buf_ranges);
+               hk_sync_va_ranges_poison(&pre_before->sync.indirect_buf_ranges);
+               pre_before->sync.cdm_tracked_write_bloom = UINT64_MAX;
+               pre_before->sync.cdm_write_img_partial_bloom = UINT64_MAX;
+               pre_before->sync.cdm_img_access_bloom = UINT64_MAX;
+            }
+            if (pre_gfx->sync.cdm_write_buf_tracked_cmds != 0 ||
+                pre_gfx->sync.cdm_read_buf_tracked_cmds != 0 ||
+                pre_gfx->sync.cdm_write_img_cmds != 0 ||
+                pre_gfx->sync.cdm_img_access_cmds != 0 ||
+                pre_gfx->sync.indirect_buf_tracked_cmds != 0) {
+               pre_gfx->sync.cdm_write_buf_poisoned = true;
+               hk_sync_va_ranges_poison(&pre_gfx->sync.cdm_write_buf_ranges);
+               pre_gfx->sync.cdm_read_buf_poisoned = true;
+               hk_sync_va_ranges_poison(&pre_gfx->sync.cdm_read_buf_ranges);
+               hk_sync_va_ranges_poison(&pre_gfx->sync.indirect_buf_ranges);
+               pre_gfx->sync.cdm_tracked_write_bloom = UINT64_MAX;
+               pre_gfx->sync.cdm_write_img_partial_bloom = UINT64_MAX;
+               pre_gfx->sync.cdm_img_access_bloom = UINT64_MAX;
+            }
+         }
+         const uint32_t pre_cmds_added =
+            same_pre ? (pre_gfx->stats.cmds - pre_cmds_before)
+                     : pre_gfx->stats.cmds;
+         if (pre_cmds_added) {
+            if (ind_ranges.exact && pre_gfx->sync.indirect_buf_ranges.exact) {
+               hk_sync_va_ranges_merge(&pre_gfx->sync.indirect_buf_ranges,
+                                       &ind_ranges);
+               if (pre_gfx->sync.indirect_buf_ranges.exact)
+                  pre_gfx->sync.indirect_buf_tracked_cmds += pre_cmds_added;
+            } else {
+               hk_sync_va_ranges_poison(&pre_gfx->sync.indirect_buf_ranges);
+            }
+            /* libagx_build_indirect_vdm* reads only indirect/count buffers and
+             * writes only driver-owned VDM memory (zero VkImages, zero
+             * VkBuffers). */
+            if (pre_gfx->sync.indirect_vdm_pre_gfx &&
+                !pre_gfx->sync.has_non_indirect_vdm_gfx &&
+                !hk_sync_cmd_alias_scope(cmd)) {
+               pre_gfx->sync.cdm_img_access_cmds += pre_cmds_added;
+               pre_gfx->sync.cdm_write_img_cmds += pre_cmds_added;
+               pre_gfx->sync.cdm_write_img_tile_tracked_cmds += pre_cmds_added;
+               if (!pre_gfx->sync.cdm_write_buf_poisoned &&
+                   pre_gfx->sync.cdm_write_buf_ranges.exact)
+                  pre_gfx->sync.cdm_write_buf_tracked_cmds += pre_cmds_added;
+               if (!pre_gfx->sync.cdm_read_buf_poisoned &&
+                   pre_gfx->sync.cdm_read_buf_ranges.exact) {
+                  if (ind_ranges.exact) {
+                     hk_sync_va_ranges_merge(&pre_gfx->sync.cdm_read_buf_ranges,
+                                             &ind_ranges);
+                     if (pre_gfx->sync.cdm_read_buf_ranges.exact)
+                        pre_gfx->sync.cdm_read_buf_tracked_cmds +=
+                           pre_cmds_added;
+                     else
+                        pre_gfx->sync.cdm_read_buf_poisoned = true;
+                  } else {
+                     pre_gfx->sync.cdm_read_buf_poisoned = true;
+                     hk_sync_va_ranges_poison(
+                        &pre_gfx->sync.cdm_read_buf_ranges);
+                  }
+               }
+            } else {
+               pre_gfx->sync.cdm_read_buf_poisoned = true;
+               hk_sync_va_ranges_poison(&pre_gfx->sync.cdm_read_buf_ranges);
+            }
+         }
+      }
+
       if (in_ioto_block && ioto_block->recycled && pre_gfx &&
           !pre_gfx->uses_indirect_ioto_block) {
          hk_sync_pre_gfx_overwrites_programs(cmd, pre_gfx);
@@ -49602,6 +49954,8 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       hk_note_pass_merge_buf_reads(cmd, cs, draw.indexed, indirect_lo,
                                    indirect_hi, count);
+      hk_sync_note_draw_buf_reads(cmd, cs, draw.indexed, indirect_lo,
+                                  indirect_hi, 0, count);
       hk_sync_vertex_indirect_range_checked(
          cmd, cs, indirect_hi > indirect_lo ? indirect_lo : 0,
          indirect_hi > indirect_lo ? indirect_hi - indirect_lo : 0);
@@ -49922,15 +50276,21 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          hk_note_pre_raster_images_ex(cmd, cs, indexed);
          {
             uint64_t ind_span = 0;
+            uint64_t ind_lo = 1, ind_hi = 0;
             if (!__builtin_add_overflow(
                    (uint64_t)stride * (maxDrawCount - 1), (uint64_t)out_stride,
-                   &ind_span))
+                   &ind_span)) {
                hk_sync_vertex_indirect_range_checked(cmd, cs, in, ind_span);
-            else
+               if (in && !__builtin_add_overflow(in, ind_span, &ind_hi))
+                  ind_lo = in;
+            } else {
                hk_sync_vertex_indirect(cmd, cs);
+            }
             if (count_addr)
                hk_sync_vertex_indirect_range_checked(cmd, cs, count_addr,
                                                      sizeof(uint32_t));
+            hk_sync_note_draw_buf_reads(cmd, cs, indexed, ind_lo, ind_hi,
+                                        count_addr, remaining);
          }
          hk_m5_note_render_resources(cmd, cs);
          if (unlikely(dev->frame_anatomy)) {

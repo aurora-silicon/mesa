@@ -10956,8 +10956,11 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       return;
 
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
-   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
-                                        cmd->conditional_meta)) {
+   const bool cond_active = hk_conditional_render_is_active(
+      &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
+   const bool indirect = agx_is_indirect(grid);
+   const uint64_t orig_ind_addr = indirect ? grid.ptr : 0;
+   if (cond_active) {
       const struct hk_device *dev = hk_cmd_buffer_device(cmd);
       /* libagx_conditional_render writes three u32 group counts to a freshly
        * allocated pool address via global stores, immediately consumed in this
@@ -11240,6 +11243,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    hk_dispatch_with_local_size(cmd, cs, selected, grid, local_size);
    const uint32_t cmds_added = cs->stats.cmds - cmds_before;
    uint64_t wb = 0;
+   bool write_img_bloom_valid = false;
+   uint64_t write_img_bloom = 0;
    if (!cmd->in_meta && !cmd->m5_rt_capture && !invocation_stat &&
        !selected->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr) {
       const bool accesses_imgs =
@@ -11267,11 +11272,25 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          } else {
             cs->sync.cdm_access_uab_poisoned = true;
          }
+         write_img_bloom = selected->info.writes_images ? wb : 0;
       }
+      write_img_bloom_valid = true;
       cs->sync.cdm_img_access_cmds += cmds_added;
    } else if (cmds_added > 0) {
       cs->sync.cdm_access_uab_poisoned = true;
    }
+   uint64_t ind_lo = orig_ind_addr, ind_hi = 0;
+   /* The conditional helper reads the predicate and may replace the original
+    * indirect grid. Neither an unknown predicate nor a wrapped range is empty. */
+   if (cond_active || (indirect && (!ind_lo || __builtin_add_overflow(
+                                      ind_lo, sizeof(VkDispatchIndirectCommand),
+                                      &ind_hi)))) {
+      ind_lo = 1;
+      ind_hi = 0;
+   }
+   hk_sync_note_cdm_dispatch_writes(cmd, cs, api, selected, invocation_stat,
+                                    cmds_added, write_img_bloom_valid,
+                                    write_img_bloom, ind_lo, ind_hi);
    if (!cmd->in_meta && !cmd->m5_rt_capture && !invocation_stat &&
        !selected->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr &&
        selected->info.writes_optimal_images_only &&
@@ -13316,6 +13335,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    cs->stats.cmds++;
    hk_sync_note_cdm_shader_images(cmd, cs, fast->s, fast->linked);
    uint64_t wb = 0;
+   bool write_img_bloom_valid = false;
+   uint64_t write_img_bloom = 0;
    if (!cmd->m5_rt_capture) {
       const bool accesses_imgs =
          fast->s->info.writes_images ||
@@ -13342,11 +13363,16 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          } else {
             cs->sync.cdm_access_uab_poisoned = true;
          }
+         write_img_bloom = fast->s->info.writes_images ? wb : 0;
       }
+      write_img_bloom_valid = true;
       cs->sync.cdm_img_access_cmds++;
    } else {
       cs->sync.cdm_access_uab_poisoned = true;
    }
+   hk_sync_note_cdm_dispatch_writes(cmd, cs, fast->api_shader, fast->s, false,
+                                    1, write_img_bloom_valid,
+                                    write_img_bloom, 0, 0);
    if (!cmd->m5_rt_capture && fast->writes_optimal_images_only &&
        fast->writes_img_dims != 0) {
       cs->sync.cdm_pure_opt_img_cmds++;

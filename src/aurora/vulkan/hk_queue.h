@@ -470,6 +470,11 @@ struct hk_queue {
    struct util_dynarray dead_clear_pet_mask;
    struct util_dynarray dead_clear_skip_mask;
    struct util_dynarray dead_clear_vdm_remap;
+   /* Scratch for submit-time pre-graphics CDM hoisting. */
+   struct util_dynarray hoist_order;
+   struct util_dynarray hoist_streams;
+   struct util_dynarray hoist_cb_idx;
+   struct util_dynarray hoist_skip_mask;
    /* Scratch for submit-time Gen17+ render-store drain cut indices. */
    struct util_dynarray render_store_drain_cuts;
 
