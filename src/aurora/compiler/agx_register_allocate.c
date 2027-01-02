@@ -3335,9 +3335,11 @@ collect_base_available(const struct ra_ctx *rctx, const agx_instr *I,
        base < reserved_size(rctx->shader))
       return false;
 
-   for (unsigned h = base; h < base + count; ++h) {
-      if (!BITSET_TEST(rctx->used_regs[RA_GPR], h))
+   for (unsigned h = base; h < base + count;) {
+      if (!BITSET_TEST(rctx->used_regs[RA_GPR], h)) {
+         ++h;
          continue;
+      }
 
       const unsigned owner = rctx->reg_to_ssa[h];
       if (owner == UINT32_MAX)
@@ -3359,6 +3361,9 @@ collect_base_available(const struct ra_ctx *rctx, const agx_instr *I,
 
       if (!is_killed || !in_place)
          return false;
+
+      assert(rctx->ncomps[owner] >= 1);
+      h += rctx->ncomps[owner];
    }
 
    return true;
