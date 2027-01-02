@@ -2948,54 +2948,202 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    }
    assert(our_source < collect->nr_srcs);
 
-   if (rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) {
-      const bool check_cool = cls == RA_GPR && rctx->has_late_read_cool;
-      agx_foreach_ssa_src(collect, s) {
-         if (!BITSET_TEST(rctx->visited, collect->src[s].value))
-            continue;
-         unsigned base = affinity_base_of_collect(rctx, collect, s);
-         if (base >= rctx->bound[cls])
-            continue;
-         unsigned reg = base + our_source * align;
-         if (reg < minimum || reg + count > limit || reg % align)
-            continue;
-         if (check_cool && g17p_late_read_recency(rctx, reg, count))
-            continue;
-         if (cls == RA_GPR &&
-             BITSET_TEST_COUNT(rctx->matrix_reserved, reg, count))
-            continue;
-         if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
-            *out = reg;
-            return true;
-         }
-      }
-      unsigned collect_align = rctx->ncomps[collect->dest[0].value];
-      unsigned collect_span = collect->nr_srcs * align;
-      unsigned offset = our_source * align;
-      const unsigned res_last =
-         cls == RA_GPR ? (unsigned)BITSET_LAST_BIT(rctx->matrix_reserved) : 0;
-      const unsigned res_cap =
-         res_last
-            ? MIN2(limit, agx_isa_is_agx3(rctx->shader->key->dev.encoding)
+   /* Real COLLECT instructions are linked into a basic block and carry exact
+    * .kill flags from liveness; pseudo-collects from collect_split_hints are
+    * unlinked (link.next == NULL). For a real collect, a source that stays
+    * live past the collect (!kill) remains occupied in used_regs when the
+    * collect is allocated, so the collect can never coalesce onto its slot.
+    * Do not let such a live-across source (e.g. a shared shadow array layer
+    * across a PCF cascade) anchor its killed coordinate siblings onto an
+    * uncoalescable base. */
+   const bool real_collect = collect->link.next != NULL;
+   const bool our_killed = real_collect && collect->src[our_source].kill;
+
+   const unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+   if (!collect_align || ra_class_for_index(collect->dest[0]) != cls)
+      return false;
+   const unsigned base_step =
+      util_is_power_of_two_nonzero(collect_align)
+         ? collect_align
+         : MIN2(collect_align, 2u);
+   const unsigned collect_span = collect->nr_srcs * align;
+   const unsigned collect_min =
+      real_collect ? dest_minimum(rctx, collect, 0) : 0;
+   const unsigned collect_lim =
+      real_collect ? MIN2(dest_limit(rctx, collect, 0), rctx->bound[cls])
+                   : MIN2(limit, rctx->bound[cls]);
+   /* Cap affinity placement to the current GPR occupancy bucket ceiling so
+    * searching for a wide aligned collect hole never jumps into a higher
+    * occupancy tier when lower registers are tight; fall back to find_regs()
+    * instead. */
+   const unsigned occ_cap =
+      cls == RA_GPR
+         ? agx_occupancy_for_register_count(
+              MIN2(*rctx->count[RA_GPR], (unsigned)AGX_NUM_REGS))
+              .max_registers
+         : rctx->bound[cls];
+   const unsigned scan_lim = MIN2(collect_lim, occ_cap);
+   const unsigned fallback_lim = MIN2(limit, occ_cap);
+   const bool check_cool = cls == RA_GPR && rctx->has_late_read_cool;
+   const bool avoid_agx3c_cool = check_cool && rctx->agx3c_late_read != NULL;
+   const unsigned res_last =
+      cls == RA_GPR ? (unsigned)BITSET_LAST_BIT(rctx->matrix_reserved) : 0;
+   const unsigned res_cap =
+      res_last
+         ? MIN2(scan_lim, agx_isa_is_agx3(rctx->shader->key->dev.encoding)
                              ? agx3_occupancy_tier_cap(
                                   rctx->shader->key->dev.encoding,
                                   MAX2(*rctx->count[RA_GPR], res_last),
                                   rctx->g17p_tier_cap)
                              : agx_round_registers(
                                   MAX2(*rctx->count[RA_GPR], res_last)))
-            : limit;
-      unsigned reserved_fallback = ~0u;
-      unsigned best_reg = ~0u;
-      uint32_t best_cool = UINT32_MAX;
-      unsigned cool_limit = limit;
-      for (unsigned base = 0; base + collect_span <= limit;
-           base += collect_align) {
+         : scan_lim;
+
+   unsigned best_sib_reg = ~0u;
+   unsigned best_sib_matches = 0;
+   agx_foreach_ssa_src(collect, s) {
+      if (ra_class_for_index(collect->src[s]) != cls ||
+          !BITSET_TEST(rctx->visited, collect->src[s].value))
+         continue;
+      if (our_killed && !collect->src[s].kill)
+         continue;
+      unsigned base = affinity_base_of_collect(rctx, collect, s);
+      if (base == ~0u || base < collect_min ||
+          base + collect_align > collect_lim ||
+          (real_collect && (base % base_step) != 0))
+         continue;
+      /* Reject a base whose collect footprint is already blocked by a
+       * live-across sibling source of the same collect. */
+      bool blocked_by_live_sibling = false;
+      if (our_killed) {
+         agx_foreach_ssa_src(collect, t) {
+            if (collect->src[t].kill ||
+                ra_class_for_index(collect->src[t]) != cls ||
+                !BITSET_TEST(rctx->visited, collect->src[t].value))
+               continue;
+            unsigned treg = rctx->ssa_to_reg[collect->src[t].value];
+            unsigned tcnt = rctx->ncomps[collect->src[t].value];
+            if (treg < base + collect_align && base < treg + tcnt) {
+               blocked_by_live_sibling = true;
+               break;
+            }
+         }
+      }
+      if (blocked_by_live_sibling)
+         continue;
+      unsigned reg = base + our_source * align;
+      if (reg < minimum || reg + count > fallback_lim || reg % align)
+         continue;
+      if (avoid_agx3c_cool && g17p_late_read_recency(rctx, reg, count))
+         continue;
+      if (res_last && BITSET_TEST_COUNT(rctx->matrix_reserved, reg, count))
+         continue;
+      if (BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count))
+         continue;
+
+      unsigned matches = 0;
+      agx_foreach_ssa_src(collect, k) {
+         if (ra_class_for_index(collect->src[k]) != cls ||
+             !BITSET_TEST(rctx->visited, collect->src[k].value))
+            continue;
+         if (our_killed && !collect->src[k].kill)
+            continue;
+         unsigned k_align = agx_size_align_16(collect->src[k].size);
+         if (rctx->ssa_to_reg[collect->src[k].value] == base + k * k_align)
+            matches++;
+      }
+      if (matches > best_sib_matches ||
+          (matches == best_sib_matches && reg < best_sib_reg)) {
+         best_sib_matches = matches;
+         best_sib_reg = reg;
+      }
+   }
+   if (best_sib_reg != ~0u) {
+      *out = best_sib_reg;
+      return true;
+   }
+
+   const unsigned base_start = ALIGN_POT(collect_min, base_step);
+   const unsigned offset = our_source * align;
+   /* First search for a base where the collect's full aligned allocation
+    * footprint (collect_align, e.g. 8 halves for a 3-channel f32 tuple) is
+    * free inside both our limits, the collect's own bank limits, and the
+    * current occupancy bucket. */
+   unsigned reserved_fallback = ~0u;
+   unsigned best_reg = ~0u;
+   uint32_t best_cool = UINT32_MAX;
+   unsigned cool_limit = scan_lim;
+   for (unsigned base = base_start; base + collect_align <= scan_lim;
+        base += base_step) {
+      if (best_reg != ~0u && base + collect_align > cool_limit)
+         break;
+      if (res_last && best_reg == ~0u && reserved_fallback != ~0u &&
+          base + collect_align > res_cap)
+         break;
+      if (base + offset >= minimum && base + offset + count <= fallback_lim &&
+          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_align)) {
+         unsigned cand = base + offset;
+         if (res_last &&
+             BITSET_TEST_COUNT(rctx->matrix_reserved, base, collect_align)) {
+            if (reserved_fallback == ~0u)
+               reserved_fallback = cand;
+            continue;
+         }
+         if (!check_cool) {
+            *out = cand;
+            return true;
+         }
+         uint32_t sp = avoid_agx3c_cool
+                          ? g17p_late_read_recency(rctx, base, collect_align)
+                          : g17p_late_read_recency(rctx, cand, count);
+         if (best_reg == ~0u) {
+            if (avoid_agx3c_cool) {
+               const unsigned cur_hwm =
+                  MAX2(*rctx->count[RA_GPR], base + collect_align);
+               const unsigned dyn_tier_cap = agx3_occupancy_tier_cap(
+                  rctx->shader->key->dev.encoding, cur_hwm,
+                  rctx->g17p_tier_cap);
+               const unsigned step_room = 2u * MAX2(collect_align, 2u);
+               cool_limit =
+                  MIN2(scan_lim, MIN2(dyn_tier_cap, cur_hwm + step_room));
+            }
+            best_reg = cand;
+            best_cool = sp;
+            if (!sp) {
+               *out = cand;
+               return true;
+            }
+         } else if (sp < best_cool) {
+            best_cool = sp;
+            best_reg = cand;
+            if (!sp) {
+               *out = cand;
+               return true;
+            }
+         }
+      }
+   }
+   if (best_reg != ~0u) {
+      *out = best_reg;
+      return true;
+   }
+   if (reserved_fallback != ~0u) {
+      *out = reserved_fallback;
+      return true;
+   }
+   if (collect_span < collect_align) {
+      best_reg = ~0u;
+      best_cool = UINT32_MAX;
+      cool_limit = scan_lim;
+      for (unsigned base = base_start; base + collect_span <= scan_lim;
+           base += base_step) {
          if (best_reg != ~0u && base + collect_span > cool_limit)
             break;
          if (res_last && best_reg == ~0u && reserved_fallback != ~0u &&
              base + collect_span > res_cap)
             break;
          if (base + offset >= minimum &&
+             base + offset + count <= fallback_lim &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_span)) {
             unsigned cand = base + offset;
             if (res_last &&
@@ -3008,16 +3156,20 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                *out = cand;
                return true;
             }
-            uint32_t sp = g17p_late_read_recency(rctx, base, collect_span);
+            uint32_t sp = avoid_agx3c_cool
+                             ? g17p_late_read_recency(rctx, base, collect_span)
+                             : g17p_late_read_recency(rctx, cand, count);
             if (best_reg == ~0u) {
-               const unsigned cur_hwm =
-                  MAX2(*rctx->count[RA_GPR], base + collect_span);
-               const unsigned dyn_tier_cap = agx3_occupancy_tier_cap(
-                  rctx->shader->key->dev.encoding, cur_hwm,
-                  rctx->g17p_tier_cap);
-               const unsigned step_room = 2u * MAX2(collect_align, 2u);
-               cool_limit =
-                  MIN2(limit, MIN2(dyn_tier_cap, cur_hwm + step_room));
+               if (avoid_agx3c_cool) {
+                  const unsigned cur_hwm =
+                     MAX2(*rctx->count[RA_GPR], base + collect_span);
+                  const unsigned dyn_tier_cap = agx3_occupancy_tier_cap(
+                     rctx->shader->key->dev.encoding, cur_hwm,
+                     rctx->g17p_tier_cap);
+                  const unsigned step_room = 2u * MAX2(collect_align, 2u);
+                  cool_limit =
+                     MIN2(scan_lim, MIN2(dyn_tier_cap, cur_hwm + step_room));
+               }
                best_reg = cand;
                best_cool = sp;
                if (!sp) {
@@ -3042,22 +3194,27 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
          *out = reserved_fallback;
          return true;
       }
-      if (collect_align > align) {
-         best_reg = ~0u;
-         best_cool = UINT32_MAX;
-         cool_limit = limit;
-         for (unsigned reg = offset; reg + collect_align <= limit;
-              reg += collect_align) {
-            if (best_reg != ~0u && reg + count > cool_limit)
-               break;
-            if (reg >= minimum && reg + count <= limit &&
-                !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
-               if (!check_cool) {
-                  *out = reg;
-                  return true;
-               }
-               uint32_t sp = g17p_late_read_recency(rctx, reg, count);
-               if (best_reg == ~0u) {
+   }
+   if (collect_align > align) {
+      best_reg = ~0u;
+      best_cool = UINT32_MAX;
+      cool_limit = scan_lim;
+      for (unsigned base = base_start; base + collect_align <= scan_lim;
+           base += base_step) {
+         unsigned reg = base + offset;
+         if (best_reg != ~0u && reg + count > cool_limit)
+            break;
+         if (reg >= minimum && reg + count <= fallback_lim &&
+             !(res_last &&
+               BITSET_TEST_COUNT(rctx->matrix_reserved, reg, count)) &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+            if (!check_cool) {
+               *out = reg;
+               return true;
+            }
+            uint32_t sp = g17p_late_read_recency(rctx, reg, count);
+            if (best_reg == ~0u) {
+               if (avoid_agx3c_cool) {
                   const unsigned cur_hwm =
                      MAX2(*rctx->count[RA_GPR], reg + count);
                   const unsigned dyn_tier_cap = agx3_occupancy_tier_cap(
@@ -3065,168 +3222,21 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                      rctx->g17p_tier_cap);
                   const unsigned step_room = 2u * MAX2(collect_align, 2u);
                   cool_limit =
-                     MIN2(limit, MIN2(dyn_tier_cap, cur_hwm + step_room));
-                  best_reg = reg;
-                  best_cool = sp;
-                  if (!sp) {
-                     *out = reg;
-                     return true;
-                  }
-               } else if (sp < best_cool) {
-                  best_cool = sp;
-                  best_reg = reg;
-                  if (!sp) {
-                     *out = reg;
-                     return true;
-                  }
+                     MIN2(scan_lim, MIN2(dyn_tier_cap, cur_hwm + step_room));
                }
-            }
-         }
-         if (best_reg != ~0u) {
-            *out = best_reg;
-            return true;
-         }
-      }
-      return false;
-   }
-
-   /* Real COLLECT instructions are linked into a basic block and carry exact
-    * .kill flags from liveness; pseudo-collects from collect_split_hints are
-    * unlinked (link.next == NULL). For a real collect, a source that stays
-    * live past the collect (!kill) remains occupied in used_regs when the
-    * collect is allocated, so the collect can never coalesce onto its slot.
-    * Do not let such a live-across source (e.g. a shared shadow array layer
-    * across a PCF cascade) anchor its killed coordinate siblings onto an
-    * uncoalescable base. */
-   const bool real_collect = collect->link.next != NULL;
-   const bool our_killed = real_collect && collect->src[our_source].kill;
-
-   const unsigned collect_align = rctx->ncomps[collect->dest[0].value];
-   if (!collect_align)
-      return false;
-   const unsigned collect_span = collect->nr_srcs * align;
-   const unsigned collect_min =
-      real_collect ? dest_minimum(rctx, collect, 0) : 0;
-   const unsigned collect_lim =
-      real_collect ? MIN2(dest_limit(rctx, collect, 0), rctx->bound[cls])
-                   : MIN2(limit, rctx->bound[cls]);
-   /* Cap affinity placement to the current GPR occupancy bucket ceiling so
-    * searching for a wide aligned collect hole never jumps into a higher
-    * occupancy tier when lower registers are tight; fall back to find_regs()
-    * instead. */
-   const unsigned occ_cap =
-      cls == RA_GPR
-         ? agx_occupancy_for_register_count(
-              MIN2(*rctx->count[RA_GPR], (unsigned)AGX_NUM_REGS))
-              .max_registers
-         : rctx->bound[cls];
-   const unsigned scan_lim = MIN2(collect_lim, occ_cap);
-   const unsigned fallback_lim = MIN2(limit, occ_cap);
-
-   agx_foreach_ssa_src(collect, s) {
-      if (!BITSET_TEST(rctx->visited, collect->src[s].value))
-         continue;
-      if (our_killed && !collect->src[s].kill)
-         continue;
-      unsigned base = affinity_base_of_collect(rctx, collect, s);
-      if (base == ~0u || base < collect_min ||
-          base + collect_align > collect_lim ||
-          (real_collect && (base % collect_align) != 0))
-         continue;
-      /* Reject a base whose collect footprint is already blocked by a
-       * live-across sibling source of the same collect. */
-      bool blocked_by_live_sibling = false;
-      if (our_killed) {
-         agx_foreach_ssa_src(collect, t) {
-            if (collect->src[t].kill ||
-                !BITSET_TEST(rctx->visited, collect->src[t].value))
-               continue;
-            unsigned treg = rctx->ssa_to_reg[collect->src[t].value];
-            unsigned tcnt = rctx->ncomps[collect->src[t].value];
-            if (treg < base + collect_align && base < treg + tcnt) {
-               blocked_by_live_sibling = true;
-               break;
-            }
-         }
-      }
-      if (blocked_by_live_sibling)
-         continue;
-      unsigned reg = base + our_source * align;
-      if (reg < minimum || reg + count > fallback_lim || reg % align)
-         continue;
-      if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
-         *out = reg;
-         return true;
-      }
-   }
-
-   const unsigned base_start = ALIGN_POT(collect_min, collect_align);
-   unsigned offset = our_source * align;
-   /* First search for a base where the collect's full aligned allocation
-    * footprint (collect_align, e.g. 8 halves for a 3-channel f32 tuple) is
-    * free inside both our limits, the collect's own bank limits, and the
-    * current occupancy bucket. */
-   unsigned best_reg = ~0u;
-   uint32_t best_spill = UINT32_MAX;
-   for (unsigned base = base_start;
-        base + collect_align <= scan_lim; base += collect_align) {
-      if (base + offset >= minimum && base + offset + count <= fallback_lim &&
-          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_align)) {
-         unsigned cand = base + offset;
-         uint32_t sp =
-            cls == RA_GPR ? g17p_late_read_recency(rctx, cand, count) : 0;
-         if (!sp) {
-            *out = cand;
-            return true;
-         }
-         if (sp < best_spill) {
-            best_spill = sp;
-            best_reg = cand;
-         }
-      }
-   }
-   if (best_reg != ~0u) {
-      *out = best_reg;
-      return true;
-   }
-   if (collect_span < collect_align) {
-      for (unsigned base = base_start;
-           base + collect_span <= scan_lim; base += collect_align) {
-         if (base + offset >= minimum &&
-             base + offset + count <= fallback_lim &&
-             !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_span)) {
-            unsigned cand = base + offset;
-            uint32_t sp =
-               cls == RA_GPR ? g17p_late_read_recency(rctx, cand, count) : 0;
-            if (!sp) {
-               *out = cand;
-               return true;
-            }
-            if (sp < best_spill) {
-               best_spill = sp;
-               best_reg = cand;
-            }
-         }
-      }
-      if (best_reg != ~0u) {
-         *out = best_reg;
-         return true;
-      }
-   }
-   if (collect_align > align) {
-      for (unsigned reg = offset; reg + collect_align <= fallback_lim;
-           reg += collect_align) {
-         if (reg >= minimum && reg + count <= fallback_lim &&
-             !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
-            uint32_t sp =
-               cls == RA_GPR ? g17p_late_read_recency(rctx, reg, count) : 0;
-            if (!sp) {
-               *out = reg;
-               return true;
-            }
-            if (sp < best_spill) {
-               best_spill = sp;
                best_reg = reg;
+               best_cool = sp;
+               if (!sp) {
+                  *out = reg;
+                  return true;
+               }
+            } else if (sp < best_cool) {
+               best_cool = sp;
+               best_reg = reg;
+               if (!sp) {
+                  *out = reg;
+                  return true;
+               }
             }
          }
       }
@@ -3236,6 +3246,95 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       }
    }
    return false;
+}
+
+static void
+kill_source(struct ra_ctx *rctx, const agx_instr *I, unsigned s);
+
+static unsigned
+collect_base_matches(const struct ra_ctx *rctx, const agx_instr *I,
+                     enum ra_class cls, unsigned base)
+{
+   unsigned matches = 0;
+   agx_foreach_ssa_src(I, k) {
+      if (ra_class_for_index(I->src[k]) != cls ||
+          !BITSET_TEST(rctx->visited, I->src[k].value))
+         continue;
+      unsigned width = agx_size_align_16(I->src[k].size);
+      if (rctx->ssa_to_reg[I->src[k].value] == base + k * width)
+         matches++;
+   }
+   return matches;
+}
+
+/* Check whether a COLLECT destination [base, base + count) is either already
+ * free or occupied solely by killed GPR sources that already sit in place at
+ * their exact destination lane (so releasing them never clobbers a live value
+ * and never requires shuffling or breaking parallel-copy cycles). */
+static bool
+collect_base_available(const struct ra_ctx *rctx, const agx_instr *I,
+                       enum ra_class cls, unsigned base, unsigned count)
+{
+   if (!BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+      return true;
+
+   if (cls != RA_GPR || I->op != AGX_OPCODE_COLLECT ||
+       base < reserved_size(rctx->shader))
+      return false;
+
+   for (unsigned h = base; h < base + count; ++h) {
+      if (!BITSET_TEST(rctx->used_regs[RA_GPR], h))
+         continue;
+
+      const unsigned owner = rctx->reg_to_ssa[h];
+      if (owner == UINT32_MAX)
+         return false;
+
+      bool is_killed = false;
+      bool in_place = false;
+      agx_foreach_ssa_src(I, k) {
+         if (I->src[k].memory || I->src[k].value != owner)
+            continue;
+         if (I->src[k].kill)
+            is_killed = true;
+         const unsigned width = agx_size_align_16(I->src[k].size);
+         if (rctx->ssa_to_reg[owner] == base + k * width &&
+             rctx->ncomps[owner] == width &&
+             base + (k + 1) * width <= base + count)
+            in_place = true;
+      }
+
+      if (!is_killed || !in_place)
+         return false;
+   }
+
+   return true;
+}
+
+/* Release any still-live in-place killed GPR sources inside [base, base +
+ * count) once a COLLECT destination has been committed to `base`. Only called
+ * immediately before returning `base` to assign_regs(), never before
+ * find_regs(). */
+static void
+collect_release_inplace_killed(struct ra_ctx *rctx, agx_instr *I,
+                               enum ra_class cls, unsigned base,
+                               unsigned count)
+{
+   if (cls != RA_GPR || I->op != AGX_OPCODE_COLLECT ||
+       !BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], base, count))
+      return;
+
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].memory || !I->src[s].kill)
+         continue;
+      const unsigned reg = rctx->ssa_to_reg[I->src[s].value];
+      const unsigned nr = rctx->ncomps[I->src[s].value];
+      if (reg >= base && reg + nr <= base + count) {
+         kill_source(rctx, I, s);
+         rctx->early_killed = true;
+         I->src[s].kill = false;
+      }
+   }
 }
 
 /*
@@ -3265,6 +3364,8 @@ pick_bank_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    const unsigned limit = dest_limit(rctx, I, d);
 
    if (I->op == AGX_OPCODE_COLLECT && d == 0) {
+      unsigned best_base = ~0u;
+      unsigned best_matches = 0;
       agx_foreach_ssa_src(I, s) {
          if (ra_class_for_index(I->src[s]) != cls ||
              !BITSET_TEST(rctx->visited, I->src[s].value))
@@ -3275,10 +3376,20 @@ pick_bank_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
              base + count > limit || base + count > rctx->bound[cls])
             continue;
 
-         if (!BITSET_TEST_COUNT(rctx->used_regs[cls], base, count)) {
-            *out = base;
-            return true;
+         if (!collect_base_available(rctx, I, cls, base, count))
+            continue;
+
+         unsigned matches = collect_base_matches(rctx, I, cls, base);
+         if (matches > best_matches ||
+             (matches == best_matches && base < best_base)) {
+            best_matches = matches;
+            best_base = base;
          }
+      }
+      if (best_base != ~0u) {
+         collect_release_inplace_killed(rctx, I, cls, best_base, count);
+         *out = best_base;
+         return true;
       }
    }
 
@@ -3650,10 +3761,15 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
 
    /* Try to allocate collects compatibly with their sources */
    if (I->op == AGX_OPCODE_COLLECT) {
+      unsigned best_base = ~0u;
+      unsigned best_matches = 0;
       agx_foreach_ssa_src(I, s) {
          assert(BITSET_TEST(rctx->visited, I->src[s].value) &&
                 "registers assigned in an order compatible with dominance "
                 "and this is not a phi node, so we have assigned a register");
+
+         if (ra_class_for_index(I->src[s]) != cls)
+            continue;
 
          unsigned base = affinity_base_of_collect(rctx, I, s);
          if (base >= rctx->bound[cls] || (base + count) > rctx->bound[cls])
@@ -3663,16 +3779,16 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
          if (base % align)
             continue;
 
-         if (BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+         if (!collect_base_available(rctx, I, cls, base, count))
             continue;
 
          if (avoid_agx3c_cool && I->nr_srcs >= 1) {
-            unsigned width = agx_size_align_16(I->src[0].size);
             bool clobbers_cool = false;
             agx_foreach_src(I, k) {
                if (agx_is_null(I->src[k]) ||
                    I->src[k].type == AGX_INDEX_UNDEF)
                   continue;
+               unsigned width = agx_size_align_16(I->src[k].size);
                if (I->src[k].type == AGX_INDEX_NORMAL && !I->src[k].memory &&
                    rctx->ssa_to_reg[I->src[k].value] == base + k * width)
                   continue;
@@ -3685,7 +3801,16 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
                continue;
          }
 
-         return base;
+         unsigned matches = collect_base_matches(rctx, I, cls, base);
+         if (matches > best_matches ||
+             (matches == best_matches && base < best_base)) {
+            best_matches = matches;
+            best_base = base;
+         }
+      }
+      if (best_base != ~0u) {
+         collect_release_inplace_killed(rctx, I, cls, best_base, count);
+         return best_base;
       }
    }
 
@@ -5893,6 +6018,24 @@ agx_licm_demand_bound(agx_context *ctx, unsigned demand,
 #define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
 #define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
 
+static uint8_t
+ra_affinity_priority(const agx_instr *I, unsigned s, unsigned depth)
+{
+   unsigned d = MIN2(depth, 4u);
+   switch (I->op) {
+   case AGX_OPCODE_EXPORT:
+      return 60u;
+   case AGX_OPCODE_PHI:
+      return (uint8_t)(40u + d);
+   case AGX_OPCODE_COLLECT:
+      return (uint8_t)((I->src[s].kill ? 25u : 10u) + d);
+   case AGX_OPCODE_SPLIT:
+      return (uint8_t)(20u + d);
+   default:
+      return 0u;
+   }
+}
+
 static uint8_t *agx_compute_loop_depths(const agx_context *ctx,
                                         unsigned *nr_blocks_out);
 
@@ -6539,6 +6682,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
       ALIGN_POT((size_t)alloc * sizeof(uint16_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       11u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
    uint64_t ra_stack_slab[2048 / sizeof(uint64_t)];
    uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
@@ -6562,6 +6706,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    uint16_t *ssa_to_reg = RA_SLAB_TAKE(uint16_t, alloc);
    uint8_t *ncomps = RA_SLAB_TAKE(uint8_t, alloc);
    uint8_t *ncomps_unrounded = RA_SLAB_TAKE(uint8_t, alloc);
+   uint8_t *affinity_prio = RA_SLAB_TAKE(uint8_t, alloc);
    BITSET_WORD *visited = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *low_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *texture_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
@@ -7075,7 +7220,22 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
 
    const unsigned tile_gpr_limit = agx3_tile_store_bank(ctx);
 
-   agx_foreach_instr_global(ctx, I) {
+   uint8_t *affinity_loop_depth = NULL;
+   unsigned affinity_ld_nr = 0;
+   if (!list_is_singular(&ctx->blocks)) {
+      bool has_loop = false;
+      agx_foreach_block(ctx, b) {
+         if (b->loop_header) {
+            has_loop = true;
+            break;
+         }
+      }
+      if (has_loop)
+         affinity_loop_depth = agx_compute_loop_depths(ctx, &affinity_ld_nr);
+   }
+
+   agx_foreach_block(ctx, block)
+      agx_foreach_instr_in_block(block, I) {
       instruction_order++;
       if (I->op == AGX_OPCODE_ENTER_QUERY_M5)
          any_enter_query_m5 = true;
@@ -7460,11 +7620,20 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
       /* Record collects/phis so we can coalesce when assigning */
       if (I->op == AGX_OPCODE_COLLECT || I->op == AGX_OPCODE_PHI ||
           I->op == AGX_OPCODE_EXPORT || I->op == AGX_OPCODE_SPLIT) {
+         const unsigned depth =
+            (affinity_loop_depth && block->index < affinity_ld_nr)
+               ? affinity_loop_depth[block->index]
+               : 0u;
          agx_foreach_ssa_src(I, s) {
             if (I->op == AGX_OPCODE_PHI &&
                 I->src[s].memory != I->dest[0].memory)
                continue;
-            src_to_collect_phi[I->src[s].value] = I;
+            const unsigned v = I->src[s].value;
+            const uint8_t prio = ra_affinity_priority(I, s, depth);
+            if (prio > affinity_prio[v]) {
+               affinity_prio[v] = prio;
+               src_to_collect_phi[v] = I;
+            }
          }
       }
 
@@ -7539,12 +7708,15 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                       pair_peer_publication_consumed_early(
                          ctx, collect->src[0].value)))))
                   BITSET_SET(early_scalar_export, value);
-            } else if (!affinity || affinity->op == AGX_OPCODE_COLLECT) {
+            } else if (!affinity ||
+                       (affinity->op == AGX_OPCODE_COLLECT &&
+                        affinity_prio[value] <= 14u)) {
                src_to_collect_phi[value] = collect;
             }
          }
       }
    }
+   free(affinity_loop_depth);
 
    /* A split channel inherits its source vector's register, so any bank
     * constraint placed on a split result (including split texture coordinates
