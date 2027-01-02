@@ -1162,6 +1162,16 @@ static uint64_t
 agx_select_modifier_from_list(const struct agx_resource *pres,
                               const uint64_t *modifiers, int count)
 {
+   /* Apple DCP cannot scan out GPU-tiled layouts; when the caller requests
+    * SCANOUT and passes a mixed modifier list (e.g. GBM_BO_USE_SCANOUT with
+    * the full Wayland dmabuf modifier set), prefer compressed Interchange over
+    * GPU_TILED* so the buffer is directly scannable without falling back to
+    * LINEAR or forcing compositing. */
+   if ((pres->base.b.bind & PIPE_BIND_SCANOUT) &&
+       agx_interchange_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_APPLE_INTERCHANGE, modifiers, count))
+      return DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+
    const bool has_fallback =
       (agx_twiddled_allowed(pres) &&
        drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED, modifiers, count)) ||
@@ -1180,7 +1190,7 @@ agx_select_modifier_from_list(const struct agx_resource *pres,
        drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED, modifiers, count))
       return DRM_FORMAT_MOD_APPLE_GPU_TILED;
 
-   /* Only wins against LINEAR, in a display list that cannot take GPU tiling. */
+   /* Otherwise only wins against LINEAR, in a display list without GPU tiling. */
    if (agx_interchange_allowed(pres) &&
        drm_find_modifier(DRM_FORMAT_MOD_APPLE_INTERCHANGE, modifiers,
                          count))
