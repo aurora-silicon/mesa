@@ -66,4 +66,17 @@ bool hk_nir_lower_g17p_sampler_bias_post_desc(nir_shader *nir,
                                               bool gen10_alt_border);
 bool hk_nir_clear_combined_bias_flags(nir_shader *nir);
 
+struct hk_lod_bias_clamp {
+   /* maxSamplerLodBias */
+   float max_bias;
+   /* agx_chip_sampler_has_lod_bias() */
+   bool sampler_has_lod_bias;
+};
+
+bool hk_nir_mark_shader_lod_bias(nir_shader *nir,
+                                 const struct hk_lod_bias_clamp *clamp);
+bool hk_nir_clamp_lod_bias(nir_shader *nir, float max_bias);
+bool hk_nir_clamp_gradient_lod_bias(nir_shader *nir,
+                                    const struct hk_lod_bias_clamp *clamp);
+
 #endif

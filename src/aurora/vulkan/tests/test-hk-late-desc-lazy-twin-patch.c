@@ -629,6 +629,8 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
    }
    if (agx_chip_native_g15(chip))
       f->pdev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+   f->pdev.vk.properties.maxSamplerLodBias =
+      agx_chip_sampler_has_lod_bias(chip) ? 15.0f : 16.0f;
    f->pdev.vk.properties.subgroupSize = 32;
    f->pdev.vk.properties.minSubgroupSize = 32;
    f->pdev.vk.properties.maxSubgroupSize = 32;

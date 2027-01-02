@@ -167,6 +167,7 @@ TEST_F(AGX3BLevelWord, ConstantProgramStoresTheWordTheSamplerReads)
       {nir_texop_txl, -1.0f, 0},
       {nir_texop_txl, 100.0f, 2047u << 16},
       {nir_texop_txb, 1.5f, 96u << 16},
+      {nir_texop_txb, 16.0f, 1024u << 16},
       {nir_texop_txb, -1.0f, (uint32_t)(-64 & 0xfff) << 16},
       {nir_texop_txb, -100.0f, (uint32_t)(-2048 & 0xfff) << 16},
    };

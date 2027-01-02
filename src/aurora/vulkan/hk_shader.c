@@ -1069,8 +1069,17 @@ hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
       csv_options.shuffle_local_ids_for_quad_derivatives = true;
    }
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
-   if (lower_compute_derivatives)
+   if (lower_compute_derivatives) {
+      /* The lowering folds a shader bias into the gradients, where
+       * hk_lower_nir_ex() no longer finds it. */
+      const struct hk_lod_bias_clamp clamp = {
+         .max_bias = vk_pdev->properties.maxSamplerLodBias,
+         .sampler_has_lod_bias = agx_chip_sampler_has_lod_bias(
+            ((struct hk_physical_device *)vk_pdev)->dev.chip),
+      };
+      NIR_PASS(_, nir, hk_nir_clamp_gradient_lod_bias, &clamp);
       NIR_PASS(_, nir, agx_nir_lower_compute_derivatives);
+   }
 }
 
 static void
@@ -12114,6 +12123,27 @@ hk_immutable_sampler_bias(const nir_tex_instr *tex, const void *_state,
    return true;
 }
 
+/* Resolve the queries of hk_nir_clamp_gradient_lod_bias() whose sampler is
+ * immutable. */
+static bool
+fold_known_lod_bias_query(nir_builder *b, nir_tex_instr *tex, void *state)
+{
+   if (tex->op != nir_texop_lod_bias)
+      return false;
+
+   struct hk_known_sampler_bias known;
+   const struct hk_sampler *ycbcr = tex_ycbcr_sampler(tex, state);
+   if (ycbcr)
+      known.bias = ycbcr->mip_lod_bias;
+   else if (!hk_immutable_sampler_bias(tex, state, &known))
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def_replace(&tex->def,
+                   nir_imm_floatN_t(b, known.bias, tex->def.bit_size));
+   return true;
+}
+
 static const struct hk_sampler *
 lookup_packed_ycbcr_sampler(nir_tex_instr *tex, const void *state)
 {
@@ -15590,6 +15620,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                   agx_chip_descriptor_generation(dev->dev.chip));
       }
    }
+   NIR_PASS(_, nir, hk_nir_clamp_lod_bias,
+            hk_device_physical(dev)->vk.properties.maxSamplerLodBias);
    NIR_PASS(_, nir, hk_nir_clear_combined_bias_flags);
    if (min_lod_mask) {
       NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod_post_desc_masked,
@@ -15930,6 +15962,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
+   /* Before the YCbCr lowerings, which would take a query for a sample. */
+   NIR_PASS(_, nir, nir_shader_tex_pass, fold_known_lod_bias_query,
+            nir_metadata_control_flow, (void *)&ycbcr_state);
    NIR_PASS(lowered_complex, nir, nir_shader_tex_pass, guard_null_ycbcr_sample,
             nir_metadata_none, (void *)&ycbcr_state);
    NIR_PASS(lowered_complex, nir, nir_shader_tex_pass, lower_packed_ycbcr_size,
@@ -16058,6 +16093,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
+   const struct hk_lod_bias_clamp bias_clamp = {
+      .max_bias = hk_device_physical(dev)->vk.properties.maxSamplerLodBias,
+      .sampler_has_lod_bias = agx_chip_sampler_has_lod_bias(dev->dev.chip),
+   };
+   NIR_PASS(_, nir, hk_nir_mark_shader_lod_bias, &bias_clamp);
+
    /* An immutable sampler's bias is known here, so only the other samplers
     * load theirs, below or in a twin compiled once a biased sampler exists.
     * hk_nir_lod_bias_trigger_mask() uses the same lookup. */
