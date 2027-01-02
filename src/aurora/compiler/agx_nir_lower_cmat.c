@@ -399,6 +399,33 @@ layout_coord(nir_builder *b, const struct cmat_layout *l, nir_def *lane,
    return imm ? nir_iadd_imm(b, coord, imm) : coord;
 }
 
+/* The row (or column) of a lane's dynamic element index `element` */
+static nir_def *
+layout_coord_dyn(nir_builder *b, const struct cmat_layout *l, nir_def *lane,
+                 nir_def *element, bool col)
+{
+   nir_def *coord = NULL;
+   for (unsigned i = 0; i < l->element_bits; ++i) {
+      if ((l->element[i] >= COL(0)) != col)
+         continue;
+      nir_def *bit = nir_iand_imm(b, element, 1u << i);
+      unsigned to = COORD_BIT(l->element[i]);
+      bit = to >= i ? nir_ishl_imm(b, bit, to - i)
+                    : nir_ushr_imm(b, bit, i - to);
+      coord = coord ? nir_ior(b, coord, bit) : bit;
+   }
+   for (unsigned j = 0; j < 5; ++j) {
+      if ((l->lane[j] >= COL(0)) != col)
+         continue;
+      nir_def *bit = nir_iand_imm(b, lane, 1u << j);
+      unsigned to = COORD_BIT(l->lane[j]);
+      bit = to >= j ? nir_ishl_imm(b, bit, to - j)
+                    : nir_ushr_imm(b, bit, j - to);
+      coord = coord ? nir_ior(b, coord, bit) : bit;
+   }
+   return coord ? coord : nir_imm_int(b, 0);
+}
+
 /* out[i] = subgroupShuffleXor(in[i], mask). The 16-bit values go two to a
  * 32-bit shuffle, which is one instruction for a constant mask.
  */
@@ -800,6 +827,12 @@ k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_col_out)
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_cmat_get_coordinate &&
+                   k_relabel_candidate(nir_intrinsic_cmat_desc(intr), sizes))
+                  return false;
+            }
             struct k_candidate_search search = {.sizes = sizes};
             if (instr->type == nir_instr_type_deref)
                continue;
@@ -887,6 +920,12 @@ fp8_pack_legal(nir_shader *nir, bool robust_ssbo)
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_cmat_get_coordinate &&
+                   fp8_pack_candidate(nir_intrinsic_cmat_desc(intr)))
+                  return false;
+            }
             if (instr->type == nir_instr_type_deref)
                continue;
             bool found = false;
@@ -1733,6 +1772,11 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_get_coordinate &&
+             cmat_m_candidate(nir_intrinsic_cmat_desc(intr))) {
+            ralloc_free(memctx);
+            return;
+         }
          if (intr->intrinsic == nir_intrinsic_cmat_load) {
             struct glsl_cmat_description d = matrix_desc(intr->src[0]);
             const enum glsl_matrix_layout lay =
@@ -2343,6 +2387,16 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       nir_def_replace(&intr->def,
                       nir_imm_int(b, lane_elements(nir_intrinsic_cmat_desc(intr))));
       return true;
+   case nir_intrinsic_cmat_get_coordinate: {
+      struct glsl_cmat_description desc = nir_intrinsic_cmat_desc(intr);
+      const struct cmat_layout *l = matrix_layout(desc);
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *idx = intr->src[0].ssa;
+      nir_def *row = layout_coord_dyn(b, l, lane, idx, false);
+      nir_def *col = layout_coord_dyn(b, l, lane, idx, true);
+      nir_def_replace(&intr->def, nir_vec2(b, row, col));
+      return true;
+   }
    case nir_intrinsic_cmat_muladd: {
       const nir_cmat_signed signed_mask = nir_intrinsic_cmat_signed_mask(intr);
       enum glsl_base_type input = glsl_apply_signedness_to_base_type(
@@ -3007,6 +3061,16 @@ agx_nir_cmat_supported(nir_shader *nir)
             if (instr->type == nir_instr_type_deref &&
                 !type_is_supported(nir_instr_as_deref(instr)->type))
                return false;
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_cmat_get_coordinate ||
+                   intr->intrinsic == nir_intrinsic_cmat_length) {
+                  struct glsl_cmat_description d = nir_intrinsic_cmat_desc(intr);
+                  if (d.scope != SCOPE_SUBGROUP ||
+                      (d.rows != 8 && d.rows != 16) || d.cols != d.rows)
+                     return false;
+               }
+            }
             if (instr->type == nir_instr_type_cmat_call)
                return false;
          }
@@ -5060,6 +5124,14 @@ k_order_visible(nir_shader *nir)
                   if (matrix_desc(intr->src[0]).use != matrix_desc(intr->src[1]).use)
                      nir_foreach_src(instr, src_pairs_k, &visible);
                   break;
+               case nir_intrinsic_cmat_get_coordinate: {
+                  struct glsl_cmat_description d = nir_intrinsic_cmat_desc(intr);
+                  if (d.scope == SCOPE_SUBGROUP &&
+                      ((d.use == GLSL_CMAT_USE_A && d.cols % 64 == 0) ||
+                       (d.use == GLSL_CMAT_USE_B && d.rows % 64 == 0)))
+                     visible = true;
+                  break;
+               }
                case nir_intrinsic_cmat_construct:
                case nir_intrinsic_cmat_copy:
                case nir_intrinsic_cmat_length:
