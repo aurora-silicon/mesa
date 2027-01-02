@@ -346,6 +346,7 @@ if with_tests
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
+    c_args : ['-DHK_MEMORY_BUDGET_TEST_READ_OBSERVER'],
     include_directories : [include_directories('.'), inc_src],
     dependencies : [dep_thread]),
     suite : ['asahi'])
