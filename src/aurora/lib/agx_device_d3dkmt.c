@@ -3047,7 +3047,7 @@ d3dkmt_uop_touches_fixed_alias(const struct agx_device *dev,
 static uint64_t
 d3dkmt_expected_usc_size(const struct agx_device *dev)
 {
-   if (dev->chip == AGX_CHIP_G15G) {
+   if (agx_chip_d3dkmt_t8122_layout(dev->chip)) {
       if (dev->shader_base >= AGX_T8122_RUNTIME_WINDOW_HIGH)
          return 0;
       return AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base;
@@ -9676,14 +9676,14 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
        agx_chip_g17_m5(dev->chip) || agx_chip_is_agx3d(dev->chip)) {
       struct agx_d3dkmt_vm_plan plan;
       const bool native_agx3 = agx_chip_native_agx3(dev->chip);
-      const bool is_g15g = (dev->chip == AGX_CHIP_G15G);
+      const bool reserve_t8122_holes = agx_chip_d3dkmt_t8122_layout(dev->chip);
       const uint64_t usc_size = d3dkmt_expected_usc_size(dev);
       const int plan_rc = native_agx3
          ? agx_d3dkmt_plan_native_agx3_vm_ex(&ws->policy.layout,
                                              dev->params.vm_start,
                                              dev->params.vm_end,
                                              dev->shader_base, usc_size,
-                                             is_g15g, vm->kernel_start,
+                                             reserve_t8122_holes, vm->kernel_start,
                                              vm->kernel_end, &plan)
          : agx_d3dkmt_plan_m5_vm(&ws->policy.layout, dev->params.vm_start,
                                  dev->params.vm_end,

@@ -1006,6 +1006,23 @@ agx_chip_native_g15(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_G15;
 }
 
+/* D3DKMT's T8122 layout narrows the USC window to 2 GiB and excludes
+ * [0x70_0000_0000, 0x80_0000_0000). AppleAgxWddm's 26B123 G15 backend puts
+ * driver ranges at [0x10_0200_0000, 0x10_8000_0000) and does not map the
+ * 64 KiB client context store at 0x10_0000_0000, so all native G15 parts
+ * (G15G, G15S, G15C) reserve and bind that context store from userspace. */
+static inline bool
+agx_chip_d3dkmt_t8122_layout(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G15G;
+}
+
+static inline bool
+agx_chip_d3dkmt_needs_g15_context_store(enum agx_chip chip)
+{
+   return agx_chip_native_g15(chip);
+}
+
 /* Whether the kernel presents the T8140 native render context: a fixed Bind0
  * and seven low context views at 0x1000000000 that every render job needs.
  * This is a HAL200 firmware construct; the G15 firmware has none. */

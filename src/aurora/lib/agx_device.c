@@ -2603,11 +2603,12 @@ agx_open_device(void *memctx, struct agx_device *dev)
       initialized |= AGX_INIT_CONTEXT_SLOTS;
    }
 #ifdef _WIN32
-   else if (agx_chip_native_g15(dev->chip)) {
-      /* Match 26B123 g16/vm.rs: every G15C/G16 client VM owns a zeroed 64 KiB
-       * WC context store at G15_COMPACT_BASE (0x10_0000_0000). Without it,
-       * dVDM_SSD takes unmapped reads at 0x10_0000_0100/0x10_0000_0340 under
-       * heavy 3D mesh/render workloads. */
+   else if (agx_chip_d3dkmt_needs_g15_context_store(dev->chip)) {
+      /* Match 26B123 g16/vm.rs and AppleAgxWddm agxw_g15_job.c: every native
+       * G15 (G15G/G15S/G15C) client VM owns a zeroed 64 KiB WC context store
+       * at G15_COMPACT_BASE (0x10_0000_0000). Without it, dVDM_SSD takes
+       * unmapped reads at 0x10_0000_0100/0x10_0000_0340 under heavy 3D
+       * mesh/render workloads. */
       const size_t g15_ctx_size = 0x10000u;
       struct agx_bo *context = agx_bo_create(
          dev, g15_ctx_size, 0, fixed_wb_flag | fixed_private_sync_flag,
