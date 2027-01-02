@@ -42,9 +42,11 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
  * are never parsed by the VDM.
  */
 KERNEL(128)
-libagx_build_indirect_vdm(constant struct libagx_indirect_vdm_desc *desc)
+libagx_build_indirect_vdm(constant struct libagx_indirect_vdm_desc *desc,
+                          constant struct libagx_indirect_vdm_job *singles,
+                          uint32_t single_count)
 {
-   libagx_build_indirect_vdm_sublane(desc, cl_global_id.x);
+   libagx_indirect_vdm_build_lane(desc, singles, single_count, cl_global_id.x);
 }
 
 static inline uint32_t
@@ -85,7 +87,8 @@ libagx_wg_scan_exclusive_u32(uint32_t val, local uint32_t *sh_sg_sums,
  */
 KERNEL(256)
 libagx_build_indirect_vdm_coalesce(
-   constant struct libagx_indirect_vdm_coalesce_desc *desc)
+   constant struct libagx_indirect_vdm_coalesce_desc *direct,
+   constant struct libagx_indirect_vdm_job *chunks)
 {
    local struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint16_t sh_orig_lid[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
@@ -95,7 +98,9 @@ libagx_build_indirect_vdm_coalesce(
    local uint32_t sh_total;
 
    const uint32_t lid = cl_local_id.x;
-   const uint32_t wg = cl_group_id.x;
+   uint32_t wg = cl_group_id.x;
+   constant struct libagx_indirect_vdm_coalesce_desc *desc =
+      libagx_indirect_vdm_chunk(direct, chunks, &wg);
    const uint32_t count = libagx_indirect_vdm_coalesce_count(desc);
    const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
 

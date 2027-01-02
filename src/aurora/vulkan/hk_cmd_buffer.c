@@ -6102,6 +6102,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          end_cs && host_flush && unlikely(cmd->state.host_dep) && cs &&
          cs->stats.cmds > 0 && !cs->g18_dispatch_sealed &&
          !cs->imm_writes.size && !cs->query_reset_pending &&
+         !hk_cs_has_indirect_vdm_pending(cs) &&
          !cs->robust_index_pending.count &&
          !cs->g17p_mesh_skip_pending.count &&
          !hk_cs_has_dgc_pending(cs) &&

@@ -1752,6 +1752,49 @@ struct libagx_indirect_vdm_coalesce_desc {
 static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 336,
               "coalesced indirect VDM builder host/device ABI");
 
+/* A coalescing workgroup always processes one whole chunk of a single
+ * descriptor. Its chunk index is relative to that slice, not to the grid.
+ * A plain one-draw job takes eight lanes (one record and its link).
+ */
+struct libagx_indirect_vdm_job {
+   uint64_t desc;
+   uint32_t chunk;
+   uint32_t pad;
+};
+static_assert(sizeof(struct libagx_indirect_vdm_job) == 16,
+              "indirect VDM job host/device ABI");
+
+#define LIBAGX_INDIRECT_VDM_SINGLE_LANES (2u * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW)
+
+static inline void
+libagx_indirect_vdm_build_lane(CONST struct libagx_indirect_vdm_desc *desc,
+                               CONST struct libagx_indirect_vdm_job *singles,
+                               uint32_t single_count, uint32_t tid)
+{
+   if (singles) {
+      const uint32_t i = tid / LIBAGX_INDIRECT_VDM_SINGLE_LANES;
+      if (i >= single_count)
+         return;
+
+      desc = (CONST struct libagx_indirect_vdm_desc *)(uintptr_t)singles[i].desc;
+      tid %= LIBAGX_INDIRECT_VDM_SINGLE_LANES;
+   }
+   libagx_build_indirect_vdm_sublane(desc, tid);
+}
+
+static inline CONST struct libagx_indirect_vdm_coalesce_desc *
+libagx_indirect_vdm_chunk(CONST struct libagx_indirect_vdm_coalesce_desc *desc,
+                          CONST struct libagx_indirect_vdm_job *chunks,
+                          uint32_t *wg)
+{
+   if (!chunks)
+      return desc;
+
+   const struct libagx_indirect_vdm_job job = chunks[*wg];
+   *wg = job.chunk;
+   return (CONST struct libagx_indirect_vdm_coalesce_desc *)(uintptr_t)job.desc;
+}
+
 struct libagx_indirect_cmd_u32 {
    uint32_t count;          /* vertexCount or indexCount */
    uint32_t instance_count; /* instanceCount */

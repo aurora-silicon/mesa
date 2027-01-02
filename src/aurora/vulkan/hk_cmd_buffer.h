@@ -4309,6 +4309,16 @@ enum hk_pre_gfx_overlap_class {
    HK_PRE_GFX_OVERLAP_DGC_PREP,
 };
 
+/* The first slice needs no indirection. Once another joins it, chunks
+ * grow from the front of the upload and single draws from the back. */
+struct hk_indirect_vdm_batch {
+   struct agx_ptr jobs;
+   uint64_t direct;
+   uint32_t capacity;
+   uint32_t chunks;
+   uint32_t singles;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -5098,6 +5108,10 @@ struct hk_cs {
    /* Consecutive GPU query resets share one strong flush, at the first
     * consumer or the end of the stream. G13 never sets this. */
    bool query_reset_pending;
+
+   /* Independent GPU-built draw sub-streams, drained before any other
+    * pre-graphics work or stream close. */
+   struct hk_indirect_vdm_batch indirect_vdm;
 
    /* Pre-graphics stream: robust-index repairs of consecutive indirect draws
     * that are recorded and not launched yet (hk_emit_robust_index()). One
@@ -6656,6 +6670,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
     * hk_tess_batch_flush() merges tess/GS stages into cmd->current_cs.pre_gfx;
     * they remain on a and launch before the stream ends. b is discarded after
     * the merge, so pending jobs on b would be lost. */
+   assert(!b->indirect_vdm.chunks && !b->indirect_vdm.singles);
    assert(!b->robust_index_pending.count);
    assert(!b->g17p_mesh_skip_pending.count);
    assert(!b->dgc_patch_pending.count);
@@ -10711,6 +10726,16 @@ hk_commit_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd)
 }
 
 void hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_queue_indirect_vdm(struct hk_cmd_buffer *cmd, uint64_t desc,
+                           uint32_t draws, uint32_t chunks, bool recycled);
+void hk_flush_indirect_vdm_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
+static inline bool
+hk_cs_has_indirect_vdm_pending(const struct hk_cs *cs)
+{
+   return cs->indirect_vdm.chunks || cs->indirect_vdm.singles;
+}
+
 void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs);
 void hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd,
@@ -10974,12 +10999,18 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
-   /* Other work for a pre-graphics stream follows the robust-index repairs
-    * recorded before it. Launched here, before this call can decide to end
-    * the stream, so the launch never runs inside the stream's own end.
+   /* Drain earlier pre-graphics builders and repairs before other work
+    * acquires this stream. Do this before deciding to end the stream so
+    * the launch never runs inside the stream's own end.
     * Clear any active caller overlap class around recursive drains so the
     * drained work never inherits an unrelated producer class. */
    const uint8_t saved_overlap_class = cmd->state.pre_gfx_overlap_class;
+   if (compute && *ptr && !cmd->state.indirect_vdm_recording &&
+       unlikely(hk_cs_has_indirect_vdm_pending(*ptr))) {
+      hk_flush_indirect_vdm_pending(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
    if (compute && *ptr && !cmd->state.robust_index_recording) {
       if (unlikely((*ptr)->robust_index_pending.count)) {
          cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
@@ -11048,7 +11079,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    if (*ptr && (*ptr)->g18_dispatch_sealed) {
       cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
-      if (unlikely(hk_cs_has_dgc_pending(*ptr)))
+      if (unlikely(hk_cs_has_indirect_vdm_pending(*ptr)))
+         hk_flush_indirect_vdm_pending(cmd, *ptr);
+      if (*ptr && unlikely(hk_cs_has_dgc_pending(*ptr)))
          hk_flush_dgc_patch_pending(cmd, *ptr);
       if (*ptr && unlikely((*ptr)->vdm_truncate_pending.count))
          hk_flush_vdm_truncate_pending(cmd, *ptr);
@@ -12209,6 +12242,13 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
 {
    if (*ptr) {
       struct hk_cs *cs = *ptr;
+      if (unlikely(hk_cs_has_indirect_vdm_pending(cs))) {
+         hk_flush_indirect_vdm_pending(cmd, cs);
+         if (*ptr != cs) {
+            hk_cmd_buffer_end_compute_internal(cmd, ptr);
+            return;
+         }
+      }
       if (unlikely(cs->robust_index_pending.count)) {
          hk_flush_robust_index_pending(cmd, cs);
          if (*ptr != cs) {
@@ -12611,6 +12651,9 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
 {
    hk_fs2cs_flush_pending(cmd);
    hk_tess_batch_flush(cmd);
+   if (cmd->current_cs.pre_gfx &&
+       unlikely(hk_cs_has_indirect_vdm_pending(cmd->current_cs.pre_gfx)))
+      hk_flush_indirect_vdm_pending(cmd, cmd->current_cs.pre_gfx);
    if (cmd->current_cs.pre_gfx &&
        unlikely(cmd->current_cs.pre_gfx->robust_index_pending.count))
       hk_flush_robust_index_pending(cmd, cmd->current_cs.pre_gfx);

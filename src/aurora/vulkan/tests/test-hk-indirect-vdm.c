@@ -242,7 +242,7 @@ test_gpu_vdm_builder(enum agx_chip chip, bool indexed, bool republishes,
 
    for (uint32_t tid = 0;
         tid < (max_draws + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW; ++tid)
-      libagx_build_indirect_vdm_sublane(&desc, tid);
+      libagx_indirect_vdm_build_lane(&desc, NULL, 0, tid);
 
    const uint32_t rem_count =
       runtime_count > draw_id_base ? runtime_count - draw_id_base : 0u;
@@ -1316,6 +1316,65 @@ test_gpu_vdm_builder_raw32(void)
    }
 }
 
+/* Repeat a table across different runtime counts and predicates. Compare
+ * every byte, including unexecuted records and padding, to individual grids. */
+static void
+test_indirect_vdm_jobs(void)
+{
+   enum { N = 17 };
+   uint32_t vdm[N][8], reference[N][8], count[N], pred[N];
+   const uint32_t tmpl[4] = {0x1234, 0, 0, 0xabcd};
+   struct libagx_indirect_vdm_desc desc[N];
+   struct libagx_indirect_vdm_job singles[N + 1] = {0};
+   for (unsigned i = 0; i < N; ++i) {
+      desc[i] = (struct libagx_indirect_vdm_desc){
+         .sub_vdm = (uintptr_t)vdm[i],
+         .vdm_template = (uintptr_t)tmpl,
+         .in_buffer = UINT64_C(0x1400001000) + 32 * i,
+         .count_buffer = (uintptr_t)&count[i],
+         .predicate_buffer = (uintptr_t)&pred[i],
+         .predicate_inverted = i & 1,
+         .return_link_compact = UINT64_C(0x123456000) + 8 * i,
+         .max_draw_count = 1,
+         .in_stride_B = 16,
+         .vdm_record_dwords = 4,
+         .vdm_indirect_word_off = 1,
+         .vdm_pipeline_word_off = UINT32_MAX,
+      };
+      singles[N - 1 - i].desc = (uintptr_t)&desc[i];
+   }
+
+   memset(vdm, 0xaa, sizeof(vdm));
+   memset(reference, 0xaa, sizeof(reference));
+   for (unsigned pass = 0; pass < 4; ++pass) {
+      for (unsigned i = 0; i < N; ++i) {
+         count[i] = (i + pass) % 3 ? UINT32_MAX : 0;
+         pred[i] = (i + pass) & 1;
+         struct libagx_indirect_vdm_desc ref = desc[i];
+         ref.sub_vdm = (uintptr_t)reference[i];
+         for (unsigned t = 0; t < LIBAGX_INDIRECT_VDM_SINGLE_LANES; ++t)
+            libagx_build_indirect_vdm_sublane(&ref, t);
+      }
+      /* Include a padded final workgroup. No lane may read the null job. */
+      for (unsigned t = 0; t < 256; ++t)
+         libagx_indirect_vdm_build_lane(NULL, singles, N, t);
+      CHECK(!memcmp(vdm, reference, sizeof(vdm)));
+   }
+
+   struct libagx_indirect_vdm_coalesce_desc a = {0}, b = {0};
+   const struct libagx_indirect_vdm_job chunks[] = {
+      {.desc = (uintptr_t)&a, .chunk = 0},
+      {.desc = (uintptr_t)&a, .chunk = 1},
+      {.desc = (uintptr_t)&b, .chunk = 0},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(chunks); ++i) {
+      uint32_t wg = i;
+      CHECK(libagx_indirect_vdm_chunk(&a, NULL, &wg) == &a && wg == i);
+      CHECK(libagx_indirect_vdm_chunk(NULL, chunks, &wg) == (i < 2 ? &a : &b));
+      CHECK(wg == (i == 1 ? 1 : 0));
+   }
+}
+
 int
 main(void)
 {
@@ -1323,6 +1382,7 @@ main(void)
    test_chip_gating();
    test_gpu_vdm_coalescer();
    test_gpu_vdm_builder_conditional();
+   test_indirect_vdm_jobs();
    test_gpu_vdm_builder_raw32();
 
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G17S};
