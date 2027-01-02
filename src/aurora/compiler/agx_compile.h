@@ -749,6 +749,11 @@ struct agx_shader_key {
     */
    bool is_helper;
 
+   /* A precompiled kernel of the driver. Command processors read what some of
+    * them write, such as indirect arguments and generated commands.
+    */
+   bool driver_kernel;
+
    /* Whether the driver supports uploading constants for this shader. If
     * false, constants will not be promoted to uniforms.
     */

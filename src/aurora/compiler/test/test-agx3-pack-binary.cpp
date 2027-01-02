@@ -27922,6 +27922,61 @@ TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
    }
 }
 
+/* memory_read_back clears f75 of an AGX3B compute store and nothing else. An
+ * explicitly coherent store and a GPU of more than one die keep it. */
+TEST_F(AGX3PackBinary, ReadBackComputeStoreClearsOnlyCoherentField)
+{
+   const struct {
+      enum agx_format format;
+      enum agx3_mem_width width;
+      enum agx_size size;
+      unsigned mask;
+   } shapes[] = {
+      {AGX_FORMAT_I8, AGX3_MEM_W8, AGX_SIZE_16, 0x1},
+      {AGX_FORMAT_I16, AGX3_MEM_W16, AGX_SIZE_16, 0x1},
+      {AGX_FORMAT_I32, AGX3_MEM_W32, AGX_SIZE_32, 0x1},
+      {AGX_FORMAT_I32, AGX3_MEM_W32, AGX_SIZE_32, 0xf},
+   };
+   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
+
+   for (const auto &s : shapes) {
+      for (unsigned i = 0; i < 8; ++i) {
+         const bool read_back = i & 1, coherent = i & 2, multi_die = i & 4;
+         SCOPED_TRACE(testing::Message()
+                      << "format " << (int)s.format << " mask " << s.mask
+                      << " read_back " << read_back << " coherent " << coherent
+                      << " multi_die " << multi_die);
+         agx_builder *b = builder(enc);
+         key.dev.chip = AGX_CHIP_G17P;
+         key.dev.needs_g13x_coherency = u_tristate_make(multi_die);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_index data = agx_register(0, s.size);
+         data.channels_m1 = util_bitcount(s.mask) - 1;
+         agx_instr *I = agx_device_store(b, data, agx_uniform(0, AGX_SIZE_64),
+                                         agx_immediate(0), s.format, s.mask, 0,
+                                         coherent);
+         I->memory_read_back = read_back;
+         agx_stop(b);
+
+         struct agx3_mem_desc d = {};
+         d.width = s.width;
+         d.mask = s.mask;
+         d.base_is_uniform = true;
+         d.idx_kind = AGX3_MEM_IDX_IMM;
+         d.coherent = !read_back || coherent || multi_die;
+
+         uint8_t st[AGX3_MEM_MAX_LENGTH], st_len = 0;
+         ASSERT_TRUE(agx3_mem_encode_store(enc, &d, st, &st_len));
+         struct agx3_encoded_end end;
+         ASSERT_TRUE(agx3_pack_end(enc, &end));
+         std::vector<uint8_t> want;
+         append(want, st, st_len);
+         append(want, end.bytes, end.length);
+         EXPECT_EQ(pack(b), want);
+      }
+   }
+}
+
 /* On an AGX3C GPU of more than one die, plain device stores of fragment and
  * compute/kernel shaders are coherent. The multi-die property
  * (needs_g13x_coherency) decides, not chip identity; vertex stages, single-die

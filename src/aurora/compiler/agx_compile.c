@@ -3099,6 +3099,130 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    agx_emit_cached_split(b, dest, instr->def.num_components);
 }
 
+/* Names a base address: the uniform a preamble left it in, which every block
+ * loads anew, or else the SSA def. */
+static uint64_t
+agx_memory_base_key(nir_def *base)
+{
+   nir_instr *parent = nir_def_instr(base);
+   if (parent->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(parent)->intrinsic == nir_intrinsic_load_preamble)
+      return BITFIELD64_BIT(32) |
+             nir_intrinsic_base(nir_instr_as_intrinsic(parent));
+
+   return base->index + 1ull;
+}
+
+static void
+agx_gather_loaded_bases(agx_context *ctx, nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->intrinsic != nir_intrinsic_load_agx || nir_is_coherent(load))
+            continue;
+
+         if (!ctx->loaded_bases)
+            ctx->loaded_bases = _mesa_hash_table_u64_create(ctx);
+
+         _mesa_hash_table_u64_insert(ctx->loaded_bases,
+                                     agx_memory_base_key(load->src[0].ssa), ctx);
+      }
+   }
+}
+
+/* How many bytes a load reads. The SSA def does not tell: its lanes are wider
+ * than memory where the load unpacks a format or widens subwords, and one lane
+ * holds several elements of a packed load. */
+static unsigned
+agx_load_size_B(nir_intrinsic_instr *load)
+{
+   const enum pipe_format format = nir_intrinsic_format(load);
+   if (!ail_isa_format_supports_mask((enum ail_isa_format)format))
+      return util_format_get_blocksize(format);
+
+   const unsigned packed_count =
+      (nir_intrinsic_base(load) & AGX_NIR_MEMORY_PACKED_COUNT_MASK) >>
+      AGX_NIR_MEMORY_PACKED_COUNT_SHIFT;
+   const unsigned count = packed_count ? packed_count : load->def.num_components;
+
+   return count * util_format_get_max_channel_size(format) / 8;
+}
+
+/* Whether a store starts inside what a plain load that dominates it read: the
+ * update of an element in place. Bounds checks split the store of a vector, so
+ * the two may differ in their byte offset. */
+static bool
+agx_store_updates_loaded_element(nir_intrinsic_instr *store)
+{
+   const uint32_t index_mask = ~(AGX_NIR_MEMORY_BYTE_OFFSET_MASK |
+                                 AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                                 AGX_NIR_MEMORY_UNPACK_W8_WORD);
+   const uint32_t store_base = nir_intrinsic_base(store);
+   const int store_B = (int16_t)(store_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+
+   nir_foreach_use(use, store->src[2].ssa) {
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+      if (load->intrinsic != nir_intrinsic_load_agx || use != &load->src[1] ||
+          nir_is_coherent(load))
+         continue;
+
+      /* The index counts elements of the format, unless it counts bytes. */
+      const uint32_t load_base = nir_intrinsic_base(load);
+      if ((load_base & index_mask) != (store_base & index_mask) ||
+          (!(load_base & AGX_NIR_MEMORY_INDEX_BYTES) &&
+           nir_intrinsic_format(load) != nir_intrinsic_format(store)) ||
+          nir_intrinsic_sign_extend(load) != nir_intrinsic_sign_extend(store) ||
+          agx_memory_base_key(load->src[0].ssa) !=
+             agx_memory_base_key(store->src[1].ssa))
+         continue;
+
+      const int load_B = (int16_t)(load_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+      if (store_B < load_B || store_B >= load_B + (int)agx_load_size_B(load))
+         continue;
+
+      if (instr->block == store->instr.block
+             ? instr->index < store->instr.index
+             : nir_block_dominates(instr->block, store->instr.block))
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether a plain store writes memory that this shader also reads with plain
+ * loads. AGX3B compute stores otherwise write around L1 (stdev f75=1), which
+ * suits output nobody reads back but makes the loads fetch it from L2 again.
+ * An LZ77 decoder copies its matches out of the bytes it just wrote.
+ *
+ * For a sub-word store, any load with the same base will do. A wider store
+ * with the same base commonly streams to another part of one buffer, so it has
+ * to update an element that was loaded, and so is in L1.
+ */
+static bool
+agx_store_is_read_back(agx_context *ctx, nir_intrinsic_instr *store)
+{
+   const enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(store));
+
+   if (!ctx->loaded_bases || nir_is_coherent(store))
+      return false;
+
+   if ((fmt == AGX_FORMAT_I8 || fmt == AGX_FORMAT_I16 ||
+        fmt == AGX_FORMAT_F16) &&
+       _mesa_hash_table_u64_search(ctx->loaded_bases,
+                                   agx_memory_base_key(store->src[1].ssa)))
+      return true;
+
+   return agx_store_updates_loaded_element(store);
+}
+
 static void
 agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
 {
@@ -3236,6 +3360,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       fmt == AGX_FORMAT_I8 && nir_src_num_components(instr->src[0]) > 1;
+   store->memory_read_back = agx_store_is_read_back(b->shader, instr);
 }
 
 /*
@@ -26865,8 +26990,17 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       }
       if (moved_cond)
          nir_index_instrs(impl);
+
+      /* Only for the application's own compute shaders: command processors and
+       * fixed function read the output of the others, and they do not see L1.
+       * agx_store_is_read_back() needs the dominance and indices from above. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
+          !key->driver_kernel && !key->graphics_kernel && !nir->info.internal)
+         agx_gather_loaded_bases(ctx, impl);
    }
    agx_nir_mark_unobserved_phi_srcs(impl);
+
    emit_cf_list(ctx, &impl->body);
    if (ctx->unsupported_instruction) {
       agx_set_refusal(ctx, "unsupported instruction", __LINE__);

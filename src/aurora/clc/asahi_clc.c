@@ -742,6 +742,7 @@ compile_variant(FILE *fp_c, const nir_shader *kernel,
 
          .reserved_preamble = layout.size_B / 2,
          .is_helper = is_helper,
+         .driver_kernel = true,
          .no_preamble = target_is_agx3(*target),
 
          /* AGX3 has a smaller register file than AGX2, so the largest

@@ -786,6 +786,9 @@ typedef struct {
    /* Raw subword memory elements use packed payloads (device loads use
     * 32-bit SSA words; byte stores and shared loads use 16-bit halves). */
    bool memory_is_packed : 1;
+   /* Compute device store to memory this shader has in L1 anyway, as it reads
+    * it back with plain loads: writing around L1 only costs those loads. */
+   bool memory_read_back : 1;
    /* AGX3C device memory: signed byte offset added after scaling the index. */
    int16_t memory_byte_offset;
 
@@ -1172,6 +1175,10 @@ typedef struct {
    /* During instruction selection, map from vector agx_index to its scalar
     * components, populated by a split. */
    struct hash_table_u64 *allocated_vec;
+
+   /* Base addresses that plain device loads of this shader use. NULL if it has
+    * none, or if its stores do not ask (see agx_store_is_read_back()). */
+   struct hash_table_u64 *loaded_bases;
 
    /* During instruction selection, preloaded values or NULL if it hasn't been
     * preloaded.

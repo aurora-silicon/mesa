@@ -24876,12 +24876,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (!agx3_translate_mem(enc, I, is_store, slot, wait, &d))
                AGX3_REFUSE(I);
             if (is_store && ctx->stage == MESA_SHADER_COMPUTE &&
-                agx_chip_native_agx3(ctx->key->dev.chip)) {
+                agx_chip_native_agx3(ctx->key->dev.chip) &&
+                (!I->memory_read_back ||
+                 ctx->key->dev.needs_g13x_coherency == U_TRISTATE_YES)) {
                /* Promote non-coherent compute device stores to stdev f75=1 on
                 * AGX3B: writes bypass per-core L1 write-allocation directly
                 * into the shared L2 domain, preserving L1 capacity for
                 * streaming reads while maintaining strictly stronger store
-                * visibility for same-core and post-barrier consumers. */
+                * visibility for same-core and post-barrier consumers. Stores
+                * to memory the shader reads back stay in L1 for it. */
                d.coherent = true;
             }
             if (is_store &&
