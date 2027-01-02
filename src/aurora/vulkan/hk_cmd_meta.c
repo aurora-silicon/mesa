@@ -4375,6 +4375,30 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
 #define HK_GEN10_MIP_WG_SIZE 16
 
 static bool
+hk_meta_images_may_alias(const struct hk_image *src, uint64_t src_base,
+                         uint64_t src_size, const struct hk_image *dst,
+                         uint64_t dst_base, uint64_t dst_size)
+{
+   if (src == dst) {
+      return __atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 &&
+             !src->va_bind_tracked;
+   }
+   if (hk_g17p_va_ranges_overlap(src_base, src_size, dst_base, dst_size))
+      return true;
+   const bool src_alias =
+      __atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0;
+   const bool dst_alias =
+      __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0;
+   if (!src_alias && !dst_alias)
+      return false;
+   /* When both images are intra-device VA-bind tracked (private non-external,
+    * non-host-ptr, non-sparse, optimal tiling), disjoint GPU VA ranges prove
+    * disjoint physical backing even if either image shares a placed transient
+    * heap with an unrelated third resource. */
+   return !(src->va_bind_tracked && dst->va_bind_tracked);
+}
+
+static bool
 hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
                                  const struct hk_image *src,
                                  const struct hk_image *dst,
@@ -4390,10 +4414,14 @@ hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
        (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
       return false;
 
-   if (src != dst &&
-       (__atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0))
-      return false;
+   if (src != dst) {
+      const uint64_t src_base = hk_image_base_address(src, 0);
+      const uint64_t dst_base = hk_image_base_address(dst, 0);
+      if (!src_base || !dst_base ||
+          hk_meta_images_may_alias(src, src_base, src->planes[0].layout.size_B,
+                                   dst, dst_base, dst->planes[0].layout.size_B))
+         return false;
+   }
 
    const struct ail_layout *dst_layout = &dst->planes[0].layout;
    if (dst_layout->compressed) {
@@ -5871,11 +5899,8 @@ hk_1to1_rgba8_blit_supported(const struct hk_cmd_buffer *cmd,
    const uint64_t dst_base = hk_image_base_address(dst, 0);
    if (!src_base || !dst_base)
       return false;
-   if (src != dst &&
-       (__atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
-                                  dst_base, dst_layout->size_B)))
+   if (hk_meta_images_may_alias(src, src_base, src_layout->size_B, dst,
+                                dst_base, dst_layout->size_B))
       return false;
 
    const bool queue_has_graphics = hk_cmd_queue_has_graphics(cmd);
@@ -7002,10 +7027,8 @@ hk_g17p_block_resolve_image_supported(const struct hk_device *dev,
         ((src_base + src_layout->metadata_offset_B) & 0xfu) != 0) ||
        (dst_base & 0xfu) != 0 ||
        ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0 ||
-       __atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-       __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-       hk_g17p_va_ranges_overlap(src_base, src_layout->size_B, dst_base,
-                                 dst_layout->size_B))
+       hk_meta_images_may_alias(src, src_base, src_layout->size_B, dst,
+                                dst_base, dst_layout->size_B))
       return false;
 
    const uint32_t max_gx =
@@ -7623,11 +7646,8 @@ hk_g17p_block_blit_image_supported(const struct hk_device *dev,
         ((src_base + src_layout->metadata_offset_B) & 0xfu) != 0) ||
        (dst_base & 0xfu) != 0 ||
        ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0 ||
-       __atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-       __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0)
-      return false;
-   if (src != dst && hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
-                                               dst_base, dst_layout->size_B))
+       hk_meta_images_may_alias(src, src_base, src_layout->size_B, dst,
+                                dst_base, dst_layout->size_B))
       return false;
 
    const uint32_t max_gx =
@@ -8192,11 +8212,8 @@ hk_agx3_gen10_blit_image_supported(const struct hk_cmd_buffer *cmd,
        (dst_layout->compressed &&
         ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0))
       return false;
-   if (src != dst &&
-       (__atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        hk_g17p_va_ranges_overlap(src_base, src_layout->size_B, dst_base,
-                                  dst_layout->size_B)))
+   if (hk_meta_images_may_alias(src, src_base, src_layout->size_B, dst,
+                                dst_base, dst_layout->size_B))
       return false;
 
    const uint32_t max_gx =
@@ -14132,11 +14149,8 @@ hk_agx3_gen10_copy_compressed_image_supported(const struct hk_cmd_buffer *cmd,
        (dst_base & 0x3fu) != 0 ||
        ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0)
       return false;
-   if (src != dst &&
-       (__atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
-                                  dst_base, dst_layout->size_B)))
+   if (hk_meta_images_may_alias(src, src_base, src_layout->size_B, dst,
+                                dst_base, dst_layout->size_B))
       return false;
 
    const uint32_t max_gx =
@@ -14927,11 +14941,8 @@ hk_g17p_block_copy_image_supported(const struct hk_device *dev,
         ((src_base + src_layout->metadata_offset_B) & 0xfu) != 0) ||
        (dst_base & 0xfu) != 0 ||
        ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0 ||
-       __atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-       __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0)
-      return false;
-   if (src != dst && hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
-                                               dst_base, dst_layout->size_B))
+       hk_meta_images_may_alias(src, src_base, src_layout->size_B, dst,
+                                dst_base, dst_layout->size_B))
       return false;
 
    const uint32_t max_gx =
@@ -19080,8 +19091,9 @@ hk_hoist_image_overlaps_va(const struct hk_image *image, uint64_t lo,
                            uint64_t hi)
 {
    if (!image || hk_image_va_unknown_or_external(image) ||
-       (image->vk.create_flags &
-        (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)))
+       (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+        !hk_image_is_tracked_unaliased(image)))
       return true;
    for (unsigned p = 0; p < image->plane_count; ++p) {
       const uint64_t base = image->planes[p].addr;

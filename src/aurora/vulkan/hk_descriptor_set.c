@@ -636,14 +636,17 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
       }
    }
    const bool is_alias = (vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
-   if (gfx && is_alias)
-      accum->gfx_view_unsafe = true;
    uint64_t alias_gen = 0;
    if (is_alias) {
       /* Preserve gfx_img_unsafe for callers that do not validate
        * gfx_img_alias_state; track VA-bind generations for VS, graphics
        * read-blooms, and compute CDM blooms on non-overlapping ALIAS_BIT
-       * optimal images. */
+       * optimal images. Tracked optimal ALIAS_BIT images are registered in
+       * dev->image_va_binds (and attachment-capable views already recorded
+       * their plane bloom above), so they only poison gfx_img_view_unsafe
+       * when untracked/unbound/disjoint/multi-plane; every attachment-level
+       * consumer of gfx_img_view_bloom validates has_va_alias == 0 on its
+       * target attachment. */
       if (gfx)
          accum->gfx_unsafe = true;
       if (!vs && !gfx && !cs)
@@ -657,14 +660,18 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
           !image->va_bind_tracked) {
          if (vs)
             accum->vs_unsafe = true;
-         if (gfx)
+         if (gfx) {
             accum->gfx_alias_unsafe = true;
+            accum->gfx_view_unsafe = true;
+         }
          if (cs)
             accum->cs_unsafe = true;
          if (cs_storage)
             accum->cs_storage_unsafe = true;
          return;
       }
+      if (gfx && missing_addr)
+         accum->gfx_view_unsafe = true;
       alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
    }
    /* gfx_img_view_bloom/unsafe intentionally excludes non-attachment images

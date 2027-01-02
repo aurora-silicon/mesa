@@ -3421,12 +3421,39 @@ test_lazy_general_deferred_clear_vdm(void)
       assert(cmd.state.deferred_clear_count == 0);
       assert(lazy.count == 1 && lazy.vdms[0] == vdm);
 
-      /* 3. Negative: ALIAS_BIT, has_va_alias, untracked, feedback-loop layout,
-       * feedback flags, suspending pass, and timestamped VDM all stay DC_KEEP. */
+      /* 2b. Tracked unaliased ALIAS_BIT (D3D12 placed resource) is admitted. */
+      zs_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      z_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      s_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      cmd.state.deferred_clear_count = 1;
+      cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+         .image = &zs_img,
+         .aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .value = {.depthStencil = {.depth = 1.0f, .stencil = 7}},
+         .from_gfx = true,
+         .non_att_visible = true,
+         .vdm_cs = vdm,
+      };
+      taken = hk_take_deferred_clears_ex(&cmd, &rp, &copy, copy_col, &copy_z,
+                                         &copy_s, &lazy);
+      assert(taken == &copy);
+      assert(copy.pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      assert(copy.pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(lazy.count == 1 && lazy.vdms[0] == vdm);
+      zs_img.vk.create_flags = 0;
+
+      /* 3. Negative: SPARSE_BINDING_BIT, has_va_alias, untracked,
+       * feedback-loop layout, feedback flags, suspending pass, and
+       * timestamped VDM all stay DC_KEEP. */
       z_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       s_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       for (unsigned neg = 0; neg < 7; ++neg) {
-         zs_img.vk.create_flags = (neg == 0) ? VK_IMAGE_CREATE_ALIAS_BIT : 0;
+         zs_img.vk.create_flags =
+            (neg == 0)
+               ? (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+               : 0;
          zs_img.has_va_alias = (neg == 1) ? 1u : 0u;
          zs_img.va_bind_tracked = (neg != 2);
          z_att.imageLayout =
@@ -4029,13 +4056,37 @@ test_lazy_general_non_vdm_deferred_clear(void)
    assert(!lazy.any_store);
    assert(lazy.zls_store_aspects == 0);
 
-   /* 3. Negative checks: pending_start_ts, ALIAS_BIT, has_va_alias, untracked,
-    * feedback-loop layout, MAY_ALIAS flag, suspending pass all stay DC_KEEP. */
+   /* 2b. Tracked unaliased ALIAS_BIT (D3D12 placed resource) is admitted. */
+   z_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   z_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   z_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &z_img,
+      .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .value = {.depthStencil = {.depth = 1.0f}},
+      .non_att_visible = true,
+   };
+   taken = hk_take_deferred_clears_full(&cmd, &rp, &copy, copy_col, &copy_z,
+                                        &copy_s, &lazy, lazy_fills,
+                                        &lazy_fill_count);
+   assert(taken == &copy);
+   assert(copy.pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(lazy_fill_count == 1);
+   z_img.vk.create_flags = 0;
+
+   /* 3. Negative checks: pending_start_ts, SPARSE_BINDING_BIT, has_va_alias,
+    * untracked, feedback-loop layout, MAY_ALIAS flag, suspending pass all stay
+    * DC_KEEP. */
    z_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
    z_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
    for (unsigned neg = 0; neg < 7; ++neg) {
       cmd.sync.pending_start_ts.handle = (neg == 0) ? 1u : 0u;
-      z_img.vk.create_flags = (neg == 1) ? VK_IMAGE_CREATE_ALIAS_BIT : 0;
+      z_img.vk.create_flags =
+         (neg == 1)
+            ? (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+            : 0;
       z_img.has_va_alias = (neg == 2) ? 1u : 0u;
       z_img.va_bind_tracked = (neg != 3);
       z_att.imageLayout =
@@ -6766,7 +6817,30 @@ test_carry_non_att_visible_deferred_clears(void)
    assert(!carried);
    assert(cmd.state.deferred_clear_count == 0);
 
+   /* Tracked unaliased ALIAS_BIT (D3D12 placed RT) IS carried; aliased or
+    * buffer-aliased ALIAS_BIT fails closed and flushes. */
    img_a.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &img_a,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = vdm_ab,
+      .from_gfx = true,
+      .non_att_visible = true,
+   };
+   carried = false;
+   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_c, &carried, true);
+   assert(carried);
+   assert(cmd.state.deferred_clear_count == 1);
+
+   img_a.has_va_alias = 1;
+   carried = true;
+   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_c, &carried, true);
+   assert(!carried);
+   assert(cmd.state.deferred_clear_count == 0);
+   img_a.has_va_alias = 0;
+
+   img_a.has_buf_va_alias = 1;
    cmd.state.deferred_clear_count = 1;
    cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
       .image = &img_a,
@@ -6779,6 +6853,8 @@ test_carry_non_att_visible_deferred_clears(void)
    hk_flush_deferred_clears_for_render_ex(&cmd, &rp_c, &carried, true);
    assert(!carried);
    assert(cmd.state.deferred_clear_count == 0);
+   img_a.has_buf_va_alias = 0;
+   img_a.vk.create_flags = 0;
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
       list_del(&cs->node);
@@ -8115,6 +8191,10 @@ test_deferred_clear_retain_non_att_visible_across_disjoint_compute(void)
    cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 
    img_a.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   assert(hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                            bloom_ao));
+   img_a.vk.create_flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
    assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
                                                              bloom_ao));
    img_a.vk.create_flags = 0;

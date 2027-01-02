@@ -874,6 +874,37 @@ test_boundary(void)
    b->render_pack.head_pass.att[0].aliasable = false;
    T("tail att_available + head ordered (srcAccess=0) packs when layout proof holds",
      !boundary(a, b));
+
+   /* Submit-time re-validation of tracked ALIAS_BIT attachments: admits when
+    * tracked and unaliased, and fails closed if post-record aliasing flips
+    * has_va_alias / has_buf_va_alias / !va_bind_tracked before submit. */
+   {
+      struct hk_image placed_att = {0};
+      placed_att.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      placed_att.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      placed_att.vk.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+      placed_att.plane_count = 1;
+      placed_att.planes[0].addr = 0x90000000ull;
+      placed_att.va_bind_tracked = true;
+      const struct vk_image *saved_img = b->render_pack.head_pass.att[0].image;
+      b->render_pack.head_pass.att[0].image = &placed_att.vk;
+      b->render_pack.head_pass.att[0].alias_bit = true;
+      T("ordered att_visible packs tracked unaliased ALIAS_BIT attachment",
+        !boundary(a, b));
+      placed_att.has_va_alias = 1;
+      T("ordered att_visible refuses ALIAS_BIT attachment aliased post-record",
+        !strcmp(boundary(a, b) ?: "", "ordered with an aliasable image"));
+      placed_att.has_va_alias = 0;
+      placed_att.has_buf_va_alias = 1;
+      T("ordered att_visible refuses ALIAS_BIT attachment buf-aliased post-record",
+        !strcmp(boundary(a, b) ?: "", "ordered with an aliasable image"));
+      placed_att.has_buf_va_alias = 0;
+      placed_att.va_bind_tracked = false;
+      T("ordered att_visible refuses untracked ALIAS_BIT attachment at submit",
+        !strcmp(boundary(a, b) ?: "", "ordered with an aliasable image"));
+      b->render_pack.head_pass.att[0].alias_bit = false;
+      b->render_pack.head_pass.att[0].image = saved_img;
+   }
    a->render_pack.tail_att_available = false;
 
    /* Same chain from an earlier in-buffer LOCAL availability barrier on A. */

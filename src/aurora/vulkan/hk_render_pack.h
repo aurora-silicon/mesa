@@ -108,8 +108,11 @@ struct hk_render_pack_att {
    /* VkAttachmentFeedbackLoopInfoEXT::feedbackLoopEnable (head only). */
    bool feedback_loop;
    /* The image may hold its contents through another resource
-    * (VK_IMAGE_CREATE_ALIAS_BIT, sparse binding). */
+    * (untracked or currently aliased VK_IMAGE_CREATE_ALIAS_BIT, sparse). */
    bool aliasable;
+   /* True when the attachment image was created with VK_IMAGE_CREATE_ALIAS_BIT
+    * so submit-time validation re-checks live VA-bind aliasing. */
+   bool alias_bit;
    /* True when the pass covers the full 2D mip level of this attachment with
     * no multiview viewMask (required to treat LOAD_OP_CLEAR/DONT_CARE as a
     * complete overwrite of the attachment view). */

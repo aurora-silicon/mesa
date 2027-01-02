@@ -5135,7 +5135,7 @@ hk_dual_store_image_eligible(const struct hk_image *image)
       return false;
 
    const VkImageCreateFlags unsafe_flags =
-      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    return image->plane_count == 1 && !image->disjoint && !image->ax03 &&
@@ -5145,6 +5145,8 @@ hk_dual_store_image_eligible(const struct hk_image *image)
           image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
           image->planes[0].layout.tiling != AIL_TILING_LINEAR &&
           !(image->vk.create_flags & unsafe_flags) &&
+          (!(image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+           hk_image_is_tracked_unaliased(image)) &&
           image->planes[0].addr != 0 &&
           image->planes[0].layout.size_B != 0 &&
           !__atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST);
@@ -5186,14 +5188,17 @@ hk_eot_fold_war_safe(struct hk_cmd_buffer *cmd, const struct hk_cs *cs_prod,
    const VkImageCreateFlags view_bloom_unsafe_flags =
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
-      VK_IMAGE_CREATE_ALIAS_BIT;
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if (src_image->disjoint || src_image->ax03 || src_image->alias_fd ||
        src_image->vk.external_handle_types || src_image->plane_count != 1 ||
        (src_image->vk.create_flags & view_bloom_unsafe_flags) ||
+       ((src_image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+        !src_image->va_bind_tracked) ||
        dst_image->disjoint || dst_image->ax03 || dst_image->alias_fd ||
        dst_image->plane_count != 1 ||
        (dst_image->vk.create_flags & view_bloom_unsafe_flags) ||
+       ((dst_image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+        !dst_image->va_bind_tracked) ||
        (!swapchain_no_reads &&
         (dst_image->vk.external_handle_types ||
          dst_image->vk.tiling != VK_IMAGE_TILING_OPTIMAL)) ||
@@ -5231,6 +5236,8 @@ hk_eot_fold_war_safe(struct hk_cmd_buffer *cmd, const struct hk_cs *cs_prod,
       (dst_image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0 &&
       !(dst_image->vk.create_flags & view_bloom_unsafe_flags) &&
+      (!(dst_image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+       dst_image->va_bind_tracked) &&
       !dst_image->vk.external_handle_types &&
       dst_image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
       !dst_image->swapchain_memory && !dst_image->ax03 &&
@@ -7614,14 +7621,70 @@ hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
 }
 
 /* Whether the image of an attachment view may hold the attachment's contents
- * through a different resource: an aliased image (only defined across
- * VK_IMAGE_CREATE_ALIAS_BIT) or sparse bindings. */
+ * through a different resource: an untracked or currently VA-aliased
+ * VK_IMAGE_CREATE_ALIAS_BIT image, or sparse bindings. */
 static bool
 hk_m5_attachment_image_aliasable(const struct hk_image_view *iview)
 {
-   return iview && (iview->vk.image->create_flags &
-                    (VK_IMAGE_CREATE_ALIAS_BIT |
-                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT));
+   if (!iview || !iview->vk.image)
+      return false;
+   const VkImageCreateFlags flags = iview->vk.image->create_flags;
+   if (flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+      return true;
+   if (!(flags & VK_IMAGE_CREATE_ALIAS_BIT))
+      return false;
+   const struct hk_image *hk_img =
+      container_of(iview->vk.image, struct hk_image, vk);
+   return !hk_image_is_tracked_unaliased(hk_img);
+}
+
+static bool
+hk_m5_pass_has_alias_bit_att(const struct hk_rendering_state *prev,
+                             const VkRenderingInfo *info)
+{
+   if (prev) {
+      if (prev->depth_att.iview && prev->depth_att.iview->vk.image &&
+          (prev->depth_att.iview->vk.image->create_flags &
+           VK_IMAGE_CREATE_ALIAS_BIT))
+         return true;
+      if (prev->stencil_att.iview && prev->stencil_att.iview->vk.image &&
+          (prev->stencil_att.iview->vk.image->create_flags &
+           VK_IMAGE_CREATE_ALIAS_BIT))
+         return true;
+      for (uint32_t i = 0; i < prev->color_att_count; ++i) {
+         if (prev->color_att[i].iview && prev->color_att[i].iview->vk.image &&
+             (prev->color_att[i].iview->vk.image->create_flags &
+              VK_IMAGE_CREATE_ALIAS_BIT))
+            return true;
+      }
+   }
+   if (info) {
+      if (info->pDepthAttachment &&
+          info->pDepthAttachment->imageView != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_image_view, iview, info->pDepthAttachment->imageView);
+         if (iview && iview->vk.image &&
+             (iview->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+            return true;
+      }
+      if (info->pStencilAttachment &&
+          info->pStencilAttachment->imageView != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_image_view, iview,
+                        info->pStencilAttachment->imageView);
+         if (iview && iview->vk.image &&
+             (iview->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+            return true;
+      }
+      for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+         if (info->pColorAttachments[i].imageView == VK_NULL_HANDLE)
+            continue;
+         VK_FROM_HANDLE(hk_image_view, iview,
+                        info->pColorAttachments[i].imageView);
+         if (iview && iview->vk.image &&
+             (iview->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+            return true;
+      }
+   }
+   return false;
 }
 
 /* Whether an image may be one of the attachments of the open instance. */
@@ -7816,8 +7879,10 @@ hk_m5_non_aliased_att_bloom(struct hk_cmd_buffer *cmd,
    if (!vk_img)
       return UINT64_MAX;
    const struct hk_image *hk_img = container_of(vk_img, struct hk_image, vk);
-   if (!hk_img->va_bind_tracked ||
-       (vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+   if (!hk_img->va_bind_tracked)
+      return UINT64_MAX;
+   if ((vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       !hk_image_is_tracked_unaliased(hk_img))
       return UINT64_MAX;
    return hk_image_att_bloom_cmd(cmd, vk_img);
 }
@@ -9044,8 +9109,14 @@ retry_eval:
       hk_m5_pass_desc_from_render(&prev_desc, prev);
       prev_desc.multiple_areas = cs->multiple_render_areas;
       prev_desc.owned_full_clear = after_clear;
+      /* Tracked non-overlapping ALIAS_BIT attachments are not currently
+       * aliased, but a post-record vkBindImageMemory() + UAB/descriptor-buffer
+       * read could alias them if layout_proof bypassed descriptor validation.
+       * Force descriptor_reachable so ordered continuations with att_available
+       * still enforce no UAB sets, no descriptor buffers, and alias_gen checks. */
       prev_desc.descriptor_reachable =
-         m->att_descriptor_reachable || cs->m5_att_descriptor_reachable;
+         m->att_descriptor_reachable || cs->m5_att_descriptor_reachable ||
+         hk_m5_pass_has_alias_bit_att(prev, info);
       hk_m5_pass_desc_from_info(&next_desc, info);
       why = hk_pass_merge_eval_subset_ex(dev->dev.chip, &prev_desc, &next_desc,
                                          allow_upgrade, &subset);
@@ -9202,7 +9273,7 @@ retry_eval:
             return false;
          }
          const struct vk_image *image = iview->vk.image;
-         if ((image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+         if (hk_m5_attachment_image_aliasable(iview) ||
              hk_m5_image_is_attachment(prev, image) ||
              hk_m5_image_aliases_attachment(prev, image)) {
             hk_frame_anatomy_note(dev, "pass-merge end: deferred-color aliases");
@@ -11255,6 +11326,8 @@ hk_render_pack_att_from_info(struct hk_render_pack_att *out,
    out->flags = vk_get_rendering_attachment_flags(info);
    out->samples = iview->vk.image->samples;
    out->aliasable = hk_m5_attachment_image_aliasable(iview);
+   out->alias_bit = iview->vk.image &&
+      (iview->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    out->whole_attachment = hk_render_pack_att_whole_level(
       iview, area, view_mask, layer_count, covered_aspects);
    if (iview->vk.image) {
@@ -11289,6 +11362,8 @@ hk_render_pack_att_from_render(struct hk_render_pack_att *out,
    out->flags = att->flags;
    out->samples = att->iview->vk.image->samples;
    out->aliasable = hk_m5_attachment_image_aliasable(att->iview);
+   out->alias_bit = att->iview->vk.image &&
+      (att->iview->vk.image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    out->whole_attachment = hk_render_pack_att_whole_level(
       att->iview, area, view_mask, layer_count, covered_aspects);
    if (att->iview->vk.image) {
@@ -11806,7 +11881,8 @@ hk_vdm_intra_pack_note_att(const struct hk_render_pack_att *att, bool is_color,
        hk_img->disjoint || hk_img->ax03 ||
        (!hk_img->swapchain_memory &&
         (!hk_img->va_bind_tracked ||
-         __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0))) {
+         __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+         __atomic_load_n(&hk_img->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0))) {
       *all_non_aliased = false;
       return;
    }
@@ -15098,7 +15174,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          };
          struct hk_device *dev = hk_cmd_buffer_device(cmd);
          const VkImageCreateFlags unsafe_carry_flags =
-            VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+            VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
          if (dev && cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
@@ -15115,7 +15191,9 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
             const uint64_t alias_gen =
                __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&zs_image->has_va_alias, __ATOMIC_SEQ_CST) ==
-                0) {
+                   0 &&
+                __atomic_load_n(&zs_image->has_buf_va_alias,
+                                __ATOMIC_SEQ_CST) == 0) {
                uint64_t d_bloom = 0, s_bloom = 0;
                if (zs_image->plane_count == 2 &&
                    hk_split_depth_stencil(zs_image->vk.format)) {
@@ -15168,7 +15246,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          const struct hk_image *src_image =
             container_of(iview->vk.image, struct hk_image, vk);
          const VkImageCreateFlags unsafe_flags =
-            VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+            VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
          if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
              att->resolve_mode == VK_RESOLVE_MODE_NONE &&
@@ -15177,7 +15255,9 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
              src_image->vk.image_type == VK_IMAGE_TYPE_2D &&
              src_image->vk.samples == render->tilebuffer.nr_samples &&
              iview->vk.format == src_image->vk.format &&
-             !(src_image->vk.create_flags & unsafe_flags)) {
+             !(src_image->vk.create_flags & unsafe_flags) &&
+             (!(src_image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+              hk_image_is_tracked_unaliased(src_image))) {
             struct agx_tilebuffer_layout compact_tib = render->tilebuffer;
             if (agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip))
                compact_tib.layered = false;
@@ -15383,7 +15463,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                       : NULL;
          struct hk_device *dev = hk_cmd_buffer_device(cmd);
          const VkImageCreateFlags unsafe_flags =
-            VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+            VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
          if (dst_image && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
@@ -15411,6 +15491,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
              !vk_format_is_int(prev_mr.src_format) &&
              vk_format_is_color(prev_mr.src_format) &&
              !(dst_image->vk.create_flags & unsafe_flags) &&
+             (!(dst_image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+              hk_image_is_tracked_unaliased(dst_image)) &&
              (!cmd->state.deferred_clear_count ||
               !hk_deferred_clears_overlap_image(cmd, dst_image))) {
             const uint32_t dst_level = dst_iview->vk.base_mip_level;
@@ -15853,7 +15935,9 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       if (dev &&
           __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST) ==
              cand.alias_gen &&
-          __atomic_load_n(&cand.image->has_va_alias, __ATOMIC_SEQ_CST) == 0) {
+          __atomic_load_n(&cand.image->has_va_alias, __ATOMIC_SEQ_CST) == 0 &&
+          __atomic_load_n(&cand.image->has_buf_va_alias, __ATOMIC_SEQ_CST) ==
+             0) {
          if ((cand.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
              (cs->m5_read_img_view_bloom & cand.depth_bloom) != 0)
             cand.aspects &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -16540,7 +16624,7 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
        hk_deferred_clears_overlap_image(cmd, dst_image))
       return false;
    const VkImageCreateFlags unsafe_flags =
-      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if (src_image != p.src_image || dst_image == src_image ||
@@ -16551,7 +16635,9 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
        dst_image->vk.format != p.src_format ||
        vk_format_is_int(p.src_format) ||
        !vk_format_is_color(p.src_format) ||
-       (dst_image->vk.create_flags & unsafe_flags))
+       (dst_image->vk.create_flags & unsafe_flags) ||
+       ((dst_image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+        !hk_image_is_tracked_unaliased(dst_image)))
       return false;
 
    if (!hk_eot_fold_war_safe(cmd, cs, p.src_image, p.z_image, p.s_image,
