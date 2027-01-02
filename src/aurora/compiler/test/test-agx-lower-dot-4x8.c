@@ -375,6 +375,320 @@ check_chains(void)
    return bad;
 }
 
+static unsigned
+check_nonneg_strength_reduction(void)
+{
+   unsigned bad = 0;
+   const nir_shader_compiler_options opts = {0};
+
+   /* 1. 8-term sdot_4x8_iadd chain with MMQ-style masked/shifted nibbles
+    *    ((w >> 4) & 0x0f0f0f0f) must lower as a single-shift sudot chain and
+    *    fold the outer mask + shift directly inside split_unsigned(). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &opts, "dot_4x8_nonneg_mmq_chain");
+      nir_def *zero = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+      nir_def *acc = nir_imm_int(&b, 0);
+      uint32_t want = 0;
+      uint32_t seed = 0x13579bdfu;
+
+      for (unsigned i = 0; i < 8; ++i) {
+         uint32_t raw = (i < 4) ? edge_word(i * 173 + 7) : xorshift(&seed);
+         uint32_t yv = (i < 4) ? edge_word(i * 211 + 31) : xorshift(&seed);
+         nir_def *w = nir_iadd_imm(&b, zero, raw);
+         nir_def *q = (i & 1) ? nir_iand_imm(&b, nir_ushr_imm(&b, w, 4), 0x0f0f0f0fu)
+                              : nir_iand_imm(&b, w, 0x0f0f0f0fu);
+         nir_def *y = nir_iadd_imm(&b, zero, yv);
+         acc = nir_sdot_4x8_iadd(&b, q, y, acc);
+         uint32_t qv = ((i & 1) ? (raw >> 4) : raw) & 0x0f0f0f0fu;
+         want = reference(nir_op_sdot_4x8_iadd, qv, yv, want);
+      }
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0));
+
+      if (!agx_nir_lower_dot_4x8(b.shader, true)) {
+         fprintf(stderr, "FAIL: nonneg mmq chain not lowered\n");
+         exit(1);
+      }
+      nir_validate_shader(b.shader, "after nonneg mmq chain");
+      nir_opt_dce(b.shader);
+
+      unsigned ishrs = count_alu_op(b.shader, nir_op_ishr);
+      if (ishrs != 1) {
+         fprintf(stderr, "FAIL: nonneg mmq chain emitted %u ishr (want 1)\n",
+                 ishrs);
+         ++bad;
+      }
+
+      /* Fold and verify exact bit equality. */
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_push_constant) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&nir_instr_as_intrinsic(instr)->def,
+                               nir_imm_int(&b, 0));
+            }
+         }
+      }
+      bool progress;
+      do {
+         progress = nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_store_global) {
+               uint32_t got = nir_src_as_uint(nir_instr_as_intrinsic(instr)->src[0]);
+               if (got != want) {
+                  fprintf(stderr,
+                          "FAIL: nonneg mmq chain got 0x%08x want 0x%08x\n",
+                          got, want);
+                  ++bad;
+               }
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Both operands known non-negative (& 0x7f7f7f7f) -> shift-free udot
+    *    lowering (0 ishr), including sdot_4x8_iadd_sat and sudot_4x8_iadd_sat. */
+   {
+      static const nir_op both_ops[] = {
+         nir_op_sdot_4x8_iadd,
+         nir_op_sdot_4x8_iadd_sat,
+         nir_op_sudot_4x8_iadd,
+         nir_op_sudot_4x8_iadd_sat,
+      };
+      for (unsigned oi = 0; oi < ARRAY_SIZE(both_ops); ++oi) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &opts, "dot_4x8_both_nonneg");
+         nir_def *zero = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+         uint32_t xs[] = {0x7f7f7f7fu, 0x01020304u, 0x7f007f00u, 0x00000000u};
+         uint32_t ys[] = {0x7f7f7f7fu, 0x05060708u, 0x007f007fu, 0x7f7f7f7fu};
+         uint32_t zs[] = {0u, 0x7ffffff0u, 0x80000000u, 42u};
+         uint32_t wants[4];
+         for (unsigned i = 0; i < 4; ++i) {
+            nir_def *x = nir_iand_imm(&b, nir_iadd_imm(&b, zero, xs[i]), 0x7f7f7f7fu);
+            nir_def *y = nir_iand_imm(&b, nir_iadd_imm(&b, zero, ys[i]), 0x7f7f7f7fu);
+            nir_def *z = nir_iadd_imm(&b, zero, zs[i]);
+            nir_def *r = nir_build_alu(&b, both_ops[oi], x, y, z, NULL);
+            nir_store_global(&b, r, nir_imm_int64(&b, 4 * i));
+            wants[i] = reference(both_ops[oi], xs[i], ys[i], zs[i]);
+         }
+         if (!agx_nir_lower_dot_4x8(b.shader, true))
+            exit(1);
+         nir_validate_shader(b.shader, "after both nonneg");
+         if (count_alu_op(b.shader, nir_op_ishr) != 0) {
+            fprintf(stderr, "FAIL: both-nonneg %s emitted ishr\n",
+                    nir_op_infos[both_ops[oi]].name);
+            ++bad;
+         }
+         nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_push_constant) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def_replace(&nir_instr_as_intrinsic(instr)->def,
+                                  nir_imm_int(&b, 0));
+               }
+            }
+         }
+         bool progress;
+         do {
+            progress = nir_opt_constant_folding(b.shader);
+            progress |= nir_opt_dce(b.shader);
+         } while (progress);
+         unsigned idx = 0;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_store_global) {
+                  uint32_t got = nir_src_as_uint(nir_instr_as_intrinsic(instr)->src[0]);
+                  if (got != wants[idx]) {
+                     fprintf(stderr, "FAIL: both-nonneg %s[%u] got 0x%08x want 0x%08x\n",
+                             nir_op_infos[both_ops[oi]].name, idx, got, wants[idx]);
+                     ++bad;
+                  }
+                  ++idx;
+               }
+            }
+         }
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 3. Byte-splat ((u8 >> 4) * 0x01010101, as in MMQ Q2_K scale_m) must fold
+    *    to sudot + bfi-pair without keeping imul 0x01010101, while an
+    *    unrestricted u8 * 0x01010101 (can have bit 7 set = 0x80) must NOT
+    *    miscompile as unsigned! */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &opts, "dot_4x8_byte_splat");
+      nir_def *zero = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+
+      /* Safe: (0xf0 >> 4) = 0x0f in [0..15], bit 7 guaranteed 0 */
+      nir_def *s_safe_u8 = nir_u2u8(&b, nir_iadd_imm(&b, zero, 0xf0u));
+      nir_def *s_safe = nir_imul_imm(&b, nir_u2u32(&b, nir_ushr_imm(&b, s_safe_u8, 4)), 0x01010101u);
+      nir_def *y0 = nir_iadd_imm(&b, zero, 0x80ff7f01u);
+      nir_def *r0 = nir_sdot_4x8_iadd(&b, s_safe, y0, nir_imm_int(&b, 0));
+      nir_store_global(&b, r0, nir_imm_int64(&b, 0));
+
+      /* Unsafe negative control: u8 = 0x80 -> signed -128 per byte! */
+      nir_def *s_neg_u8 = nir_u2u8(&b, nir_iadd_imm(&b, zero, 0x80u));
+      nir_def *s_neg = nir_imul_imm(&b, nir_u2u32(&b, s_neg_u8), 0x01010101u);
+      nir_def *r1 = nir_sdot_4x8_iadd(&b, s_neg, y0, nir_imm_int(&b, 0));
+      nir_store_global(&b, r1, nir_imm_int64(&b, 4));
+
+      /* Unsafe negative control: mask 0x8f8f8f8f allows bit 7 = 1! */
+      nir_def *s_mask = nir_iand_imm(&b, nir_iadd_imm(&b, zero, 0x8f8180ffu), 0x8f8f8f8fu);
+      nir_def *r2 = nir_sdot_4x8_iadd(&b, s_mask, y0, nir_imm_int(&b, 0));
+      nir_store_global(&b, r2, nir_imm_int64(&b, 8));
+
+      if (!agx_nir_lower_dot_4x8(b.shader, true))
+         exit(1);
+      nir_validate_shader(b.shader, "after byte splat");
+      nir_opt_dce(b.shader);
+
+      /* Exactly 1 ishr (only r0 lowered via sudot; r1 and r2 stayed sdot). */
+      if (count_alu_op(b.shader, nir_op_ishr) != 1) {
+         fprintf(stderr, "FAIL: byte splat test expected 1 ishr, got %u\n",
+                 count_alu_op(b.shader, nir_op_ishr));
+         ++bad;
+      }
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_push_constant) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&nir_instr_as_intrinsic(instr)->def,
+                               nir_imm_int(&b, 0));
+            }
+         }
+      }
+      bool progress;
+      do {
+         progress = nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      uint32_t wants[3] = {
+         reference(nir_op_sdot_4x8_iadd, 0x0f0f0f0fu, 0x80ff7f01u, 0),
+         reference(nir_op_sdot_4x8_iadd, 0x80808080u, 0x80ff7f01u, 0),
+         reference(nir_op_sdot_4x8_iadd, 0x8f8180ffu & 0x8f8f8f8fu, 0x80ff7f01u, 0),
+      };
+      unsigned idx = 0;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_store_global) {
+               uint32_t got = nir_src_as_uint(nir_instr_as_intrinsic(instr)->src[0]);
+               if (got != wants[idx]) {
+                  fprintf(stderr, "FAIL: byte splat[%u] got 0x%08x want 0x%08x\n",
+                          idx, got, wants[idx]);
+                  ++bad;
+               }
+               ++idx;
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Mixed sdot chain crossing 65-term sudot chunk boundary + all 4 kinds
+    *    (DOT_UDOT, DOT_SUDOT_YX, DOT_SUDOT_XY, DOT_SDOT). */
+   for (unsigned const_acc = 0; const_acc < 2; ++const_acc) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &opts, "dot_4x8_mixed_chain");
+      nir_def *zero = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+      uint32_t init = const_acc ? 12345u : 0xffffff00u;
+      nir_def *acc =
+         const_acc ? nir_imm_int(&b, init) : nir_iadd_imm(&b, zero, init);
+      uint32_t want = init;
+      uint32_t seed = 0xdeadbeefu ^ const_acc;
+
+      for (unsigned i = 0; i < 70; ++i) {
+         uint32_t xv = xorshift(&seed);
+         uint32_t yv = xorshift(&seed);
+         nir_def *x = nir_iadd_imm(&b, zero, xv);
+         nir_def *y = nir_iadd_imm(&b, zero, yv);
+         if (i < 2) {
+            /* DOT_UDOT */
+            x = nir_iand_imm(&b, x, 0x7f7f7f7fu);
+            y = nir_iand_imm(&b, y, 0x7f7f7f7fu);
+            xv &= 0x7f7f7f7fu;
+            yv &= 0x7f7f7f7fu;
+         } else if (i < 67) {
+            /* 65-term DOT_SUDOT_YX / DOT_SUDOT_XY run */
+            if (i & 1) {
+               x = nir_iand_imm(&b, x, 0x0f0f0f0fu);
+               xv &= 0x0f0f0f0fu;
+            } else {
+               y = nir_iand_imm(&b, y, 0x0f0f0f0fu);
+               yv &= 0x0f0f0f0fu;
+            }
+         }
+         /* i >= 67: full signed DOT_SDOT */
+         acc = nir_sdot_4x8_iadd(&b, x, y, acc);
+         want = reference(nir_op_sdot_4x8_iadd, xv, yv, want);
+      }
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0));
+
+      if (!agx_nir_lower_dot_4x8(b.shader, true))
+         exit(1);
+      nir_validate_shader(b.shader, "after mixed chain");
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_push_constant) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&nir_instr_as_intrinsic(instr)->def,
+                               nir_imm_int(&b, 0));
+            }
+         }
+      }
+      bool progress;
+      do {
+         progress = nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_store_global) {
+               uint32_t got = nir_src_as_uint(nir_instr_as_intrinsic(instr)->src[0]);
+               if (got != want) {
+                  fprintf(stderr,
+                          "FAIL: mixed chain (const_acc=%u) got 0x%08x want 0x%08x\n",
+                          const_acc, got, want);
+                  ++bad;
+               }
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   return bad;
+}
+
 int
 main(void)
 {
@@ -403,6 +717,7 @@ main(void)
       bad += check(ops[i], cases, false);
    }
    bad += check_chains();
+   bad += check_nonneg_strength_reduction();
 
    free(cases);
    glsl_type_singleton_decref();
