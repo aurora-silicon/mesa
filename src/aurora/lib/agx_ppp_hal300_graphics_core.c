@@ -364,7 +364,7 @@ agx_ppp_hal300_graphics_core_pack(
           !fields->cf_binding_count ||
           fields->cf_binding_count > AGX_PPP_HAL300_MAX_CF_BINDINGS ||
           fields->cf_register_count < fields->cf_binding_count ||
-          fields->cf_register_count > 127 ||
+          fields->cf_register_count > AGX_PPP_HAL300_MAX_CF_REGISTERS ||
           !fields->varying_table || (fields->varying_table & 63) ||
           fields->varying_table >= (UINT64_C(1) << 48))
          return false;
