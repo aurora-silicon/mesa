@@ -424,6 +424,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_gen1_as_deserialize_references") ||
           !strcmp(func->name, "libagx_gen1_as_empty") ||
           !strcmp(func->name, "libagx_gen1_as_patch_table") ||
+          !strncmp(func->name, "libagx_omm_", strlen("libagx_omm_")) ||
           !strcmp(func->name, "libagx_fast_clear") ||
           !strcmp(func->name, "libagx_copy_solid_tiles") ||
           (target_has_spill_decompress(target) &&
