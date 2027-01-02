@@ -4900,50 +4900,22 @@ agx_compile_variant(struct agx_device *dev,
 static void agx_delete_compiled_shader(struct agx_device *dev,
                                        struct agx_compiled_shader *so);
 
+/* Put a variant into the table of the shader, which takes it. Return the one
+ * that is in the table, which another context may have put there first. */
 static struct agx_compiled_shader *
-agx_get_shader_variant(struct agx_screen *screen,
-                       struct util_debug_callback *debug_cb,
+agx_add_shader_variant(struct agx_screen *screen,
                        struct agx_uncompiled_shader *so,
-                       union asahi_shader_key *key)
+                       const union asahi_shader_key *key,
+                       struct agx_compiled_shader *compiled)
 {
    simple_mtx_lock(&so->lock);
    struct hash_entry *he = _mesa_hash_table_search(so->variants, key);
    if (he) {
       struct agx_compiled_shader *existing = he->data;
       simple_mtx_unlock(&so->lock);
-      return existing;
-   }
-   const unsigned variant_num = _mesa_hash_table_num_entries(so->variants);
-   simple_mtx_unlock(&so->lock);
-
-   struct agx_compiled_shader *compiled =
-      agx_disk_cache_retrieve(screen, so, key);
-
-   if (!compiled) {
-      compiled =
-         agx_compile_variant(&screen->dev, debug_cb, so, key, variant_num);
-
-      /* The serialized form carries only the binary and its info, so a
-       * refused variant would come back from the cache indistinguishable
-       * from a legitimately empty one -- and silently, on a later run. Keep
-       * refusals out of it; they are cheap to re-derive and must stay
-       * visible.
-       */
-      if (!compiled->failed)
-         agx_disk_cache_store(screen->disk_cache, so, key, compiled);
-   }
-
-   simple_mtx_lock(&so->lock);
-   he = _mesa_hash_table_search(so->variants, key);
-   if (he) {
-      struct agx_compiled_shader *existing = he->data;
-      simple_mtx_unlock(&so->lock);
       agx_delete_compiled_shader(&screen->dev, compiled);
       return existing;
    }
-
-   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
-      p_atomic_set(&so->info.inlined_variants, so->info.inlined_variants + 1);
 
    /* key may be destroyed after we return, so clone it before using it as a
     * hash table key. The clone is logically owned by the hash table.
@@ -4968,6 +4940,52 @@ agx_get_shader_variant(struct agx_screen *screen,
    simple_mtx_unlock(&so->lock);
 
    return compiled;
+}
+
+/* A variant that needs no compile, or NULL. */
+static struct agx_compiled_shader *
+agx_find_shader_variant(struct agx_screen *screen,
+                        struct agx_uncompiled_shader *so,
+                        const union asahi_shader_key *key)
+{
+   simple_mtx_lock(&so->lock);
+   struct hash_entry *he = _mesa_hash_table_search(so->variants, key);
+   struct agx_compiled_shader *compiled = he ? he->data : NULL;
+   simple_mtx_unlock(&so->lock);
+   if (compiled)
+      return compiled;
+
+   compiled = agx_disk_cache_retrieve(screen, so, key);
+   return compiled ? agx_add_shader_variant(screen, so, key, compiled) : NULL;
+}
+
+static struct agx_compiled_shader *
+agx_get_shader_variant(struct agx_screen *screen,
+                       struct util_debug_callback *debug_cb,
+                       struct agx_uncompiled_shader *so,
+                       union asahi_shader_key *key)
+{
+   struct agx_compiled_shader *compiled =
+      agx_find_shader_variant(screen, so, key);
+   if (compiled)
+      return compiled;
+
+   simple_mtx_lock(&so->lock);
+   const unsigned variant_num = _mesa_hash_table_num_entries(so->variants);
+   simple_mtx_unlock(&so->lock);
+
+   compiled = agx_compile_variant(&screen->dev, debug_cb, so, key, variant_num);
+
+   /* The serialized form carries only the binary and its info, so a
+    * refused variant would come back from the cache indistinguishable
+    * from a legitimately empty one -- and silently, on a later run. Keep
+    * refusals out of it; they are cheap to re-derive and must stay
+    * visible.
+    */
+   if (!compiled->failed)
+      agx_disk_cache_store(screen->disk_cache, so, key, compiled);
+
+   return agx_add_shader_variant(screen, so, key, compiled);
 }
 
 /* Forward declared for the precompile-error path below. */
@@ -8118,7 +8136,177 @@ agx_fs_launch_shader(const struct agx_context *ctx)
    return ctx->fs;
 }
 
-#define AGX_MAX_INLINED_VARIANTS 8
+/* A fragment variant with inlined uniforms on its way through
+ * agx_screen::inlined_variant_queue. */
+struct agx_inlined_variant_job {
+   struct agx_screen *screen;
+   struct agx_uncompiled_shader *so;
+   struct asahi_fs_shader_key key;
+   struct util_queue_fence done;
+};
+
+static void
+agx_compile_inlined_variant(void *data, UNUSED void *gdata,
+                            UNUSED int thread_index)
+{
+   struct agx_inlined_variant_job *job = data;
+   union asahi_shader_key key = {.fs = job->key};
+
+   agx_get_shader_variant(job->screen, NULL, job->so, &key);
+}
+
+static uint32_t
+agx_source_hash(const void *key)
+{
+   return _mesa_hash_data(key, BLAKE3_KEY_LEN);
+}
+
+static bool
+agx_source_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, BLAKE3_KEY_LEN) == 0;
+}
+
+void
+agx_init_inlined_choices(struct agx_screen *screen)
+{
+   simple_mtx_init(&screen->inlined_choices_lock, mtx_plain);
+   screen->inlined_choices =
+      _mesa_hash_table_create(NULL, agx_source_hash, agx_source_equal);
+   screen->inlined_wait_left = AGX_INLINED_WAIT_NS;
+}
+
+void
+agx_destroy_inlined_choices(struct agx_screen *screen)
+{
+   if (!screen->inlined_choices)
+      return;
+
+   hash_table_foreach(screen->inlined_choices, ent) {
+      struct agx_inlined_choices *choices = ent->data;
+      simple_mtx_destroy(&choices->lock);
+      FREE(choices);
+   }
+   _mesa_hash_table_destroy(screen->inlined_choices, NULL);
+   simple_mtx_destroy(&screen->inlined_choices_lock);
+}
+
+static struct agx_inlined_choices *
+agx_get_inlined_choices(struct agx_screen *screen,
+                        struct agx_uncompiled_shader *so)
+{
+   struct agx_inlined_choices *choices =
+      p_atomic_read(&so->inlined_choices);
+   if (choices || !screen->inlined_choices)
+      return choices;
+
+   simple_mtx_lock(&screen->inlined_choices_lock);
+   struct hash_entry *he =
+      _mesa_hash_table_search(screen->inlined_choices, so->nir_blake3);
+   if (he) {
+      choices = he->data;
+   } else {
+      choices = CALLOC_STRUCT(agx_inlined_choices);
+      if (choices) {
+         simple_mtx_init(&choices->lock, mtx_plain);
+         memcpy(choices->nir_blake3, so->nir_blake3, BLAKE3_KEY_LEN);
+         _mesa_hash_table_insert(screen->inlined_choices, choices->nir_blake3,
+                                 choices);
+      }
+   }
+   simple_mtx_unlock(&screen->inlined_choices_lock);
+
+   p_atomic_set(&so->inlined_choices, choices);
+   return choices;
+}
+
+/* Look up what was decided for a set of values. Call it with the lock held. */
+static bool
+agx_find_inlined_choice(const struct agx_inlined_choices *choices,
+                        const struct asahi_fs_shader_key *key, bool *inlined)
+{
+   for (unsigned i = 0; i < choices->nr; ++i) {
+      if (asahi_fs_shader_key_equal(&choices->sets[i].key, key)) {
+         *inlined = choices->sets[i].inlined;
+         return true;
+      }
+   }
+
+   /* No room: this set stays without a variant. */
+   *inlined = false;
+   return choices->nr == ARRAY_SIZE(choices->sets);
+}
+
+/* Take the time that a draw may wait for a compile. */
+static int64_t
+agx_take_inlined_wait(struct agx_screen *screen)
+{
+   simple_mtx_lock(&screen->inlined_choices_lock);
+   const int64_t wait = screen->inlined_wait_left;
+   screen->inlined_wait_left = 0;
+   simple_mtx_unlock(&screen->inlined_choices_lock);
+   return wait;
+}
+
+/* Put back what was not used. */
+static void
+agx_return_inlined_wait(struct agx_screen *screen, int64_t unused)
+{
+   if (unused <= 0)
+      return;
+
+   simple_mtx_lock(&screen->inlined_choices_lock);
+   screen->inlined_wait_left += unused;
+   simple_mtx_unlock(&screen->inlined_choices_lock);
+}
+
+/* Queue the compile of a variant, for this draw if it is done soon, and for the
+ * disk cache. */
+static void
+agx_queue_inlined_variant(struct agx_screen *screen,
+                          struct agx_uncompiled_shader *so,
+                          const struct asahi_fs_shader_key *key)
+{
+   const int64_t wait = agx_take_inlined_wait(screen);
+   if (wait <= 0 && !screen->disk_cache)
+      return;
+
+   struct agx_inlined_variant_job *job = CALLOC_STRUCT(agx_inlined_variant_job);
+   if (!job) {
+      agx_return_inlined_wait(screen, wait);
+      return;
+   }
+
+   job->screen = screen;
+   job->so = so;
+   job->key = *key;
+   util_queue_fence_init(&job->done);
+
+   /* Contexts that draw with the same new set at once may each get here. */
+   simple_mtx_lock(&so->lock);
+   bool queue = so->nr_inlined_jobs < ARRAY_SIZE(so->inlined_jobs);
+   for (unsigned i = 0; i < so->nr_inlined_jobs && queue; ++i)
+      queue = !asahi_fs_shader_key_equal(&so->inlined_jobs[i]->key, key);
+   if (queue)
+      so->inlined_jobs[so->nr_inlined_jobs++] = job;
+   simple_mtx_unlock(&so->lock);
+
+   if (!queue) {
+      agx_return_inlined_wait(screen, wait);
+      util_queue_fence_destroy(&job->done);
+      FREE(job);
+      return;
+   }
+
+   util_queue_add_job(&screen->inlined_variant_queue, job, &job->done,
+                      agx_compile_inlined_variant, NULL, 0);
+
+   if (wait > 0) {
+      const int64_t start = os_time_get_nano();
+      util_queue_fence_wait_timeout(&job->done, start + wait);
+      agx_return_inlined_wait(screen, wait - (os_time_get_nano() - start));
+   }
+}
 
 /*
  * Uber-shaders choose their path with uniforms: Hyprland's colour management
@@ -8129,6 +8317,13 @@ agx_fs_launch_shader(const struct agx_context *ctx)
  * (PIPE_RESOURCE_FLAG_DRV_PRIV, agx_create_context): mesa/st writes every
  * uniform change into a fresh upload and binds it, which raises
  * AGX_STAGE_DIRTY_CONST. Any other buffer can change while it stays bound.
+ *
+ * Compiling such a program takes from milliseconds to seconds, and the first
+ * frames of a scene can need hundreds. So a draw waits for them only as long as
+ * inlined_wait_left allows. A set of values whose program is not there at its
+ * first draw keeps the program that reads the uniforms, which was compiled ahead
+ * (agx_inlined_choices), and the other one goes to the disk cache for the next
+ * start. Debug output stays in the order of the draws.
  */
 static void
 agx_fs_inline_uniforms(struct agx_context *ctx,
@@ -8157,21 +8352,53 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
       memcpy(&values[i], map + offset_B, 4);
    }
 
-   memcpy(key->inlined_uniforms, values, n * 4);
-   key->inline_uniforms = true;
+   union asahi_shader_key inlined = {.fs = *key};
+   memcpy(inlined.fs.inlined_uniforms, values, n * 4);
+   inlined.fs.inline_uniforms = true;
 
-   /* Past the cap, keep using the variants already built but build no more */
-   if (p_atomic_read(&so->info.inlined_variants) >= AGX_MAX_INLINED_VARIANTS) {
-      simple_mtx_lock(&so->lock);
-      const bool over_cap =
-         so->info.inlined_variants >= AGX_MAX_INLINED_VARIANTS &&
-         !_mesa_hash_table_search(so->variants, key);
-      simple_mtx_unlock(&so->lock);
-      if (over_cap) {
-         memset(key->inlined_uniforms, 0, sizeof(key->inlined_uniforms));
-         key->inline_uniforms = false;
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_inlined_choices *choices = agx_get_inlined_choices(screen, so);
+   if (!choices)
+      return;
+
+   bool use;
+   simple_mtx_lock(&choices->lock);
+   const bool decided = agx_find_inlined_choice(choices, &inlined.fs, &use);
+   simple_mtx_unlock(&choices->lock);
+
+   if (!decided) {
+      struct agx_compiled_shader *compiled =
+         agx_find_shader_variant(screen, so, &inlined);
+
+      if (!compiled) {
+         if (agx_shader_compile_sync(screen, &ctx->base, false) ||
+             !util_queue_is_initialized(&screen->inlined_variant_queue)) {
+            compiled =
+               agx_get_shader_variant(screen, &ctx->base.debug, so, &inlined);
+         } else {
+            agx_queue_inlined_variant(screen, so, &inlined.fs);
+
+            simple_mtx_lock(&so->lock);
+            struct hash_entry *he =
+               _mesa_hash_table_search(so->variants, &inlined);
+            compiled = he ? he->data : NULL;
+            simple_mtx_unlock(&so->lock);
+         }
       }
+
+      /* Another context may have decided in the meantime. */
+      simple_mtx_lock(&choices->lock);
+      if (!agx_find_inlined_choice(choices, &inlined.fs, &use)) {
+         use = compiled && !compiled->failed;
+         choices->sets[choices->nr].key = inlined.fs;
+         choices->sets[choices->nr].inlined = use;
+         choices->nr++;
+      }
+      simple_mtx_unlock(&choices->lock);
    }
+
+   if (use)
+      *key = inlined.fs;
 }
 
 /* Whether the draw needs a fragment shader that doesn't notice the samples */
@@ -8779,6 +9006,18 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
    ralloc_free(so->precompile.nir);
    so->precompile.nir = NULL;
    util_queue_fence_destroy(&so->ready);
+
+   for (unsigned i = 0; i < so->nr_inlined_jobs; ++i) {
+      struct agx_inlined_variant_job *job = so->inlined_jobs[i];
+      util_queue_drop_job(&job->screen->inlined_variant_queue, &job->done);
+      util_queue_fence_destroy(&job->done);
+      FREE(job);
+   }
+
+   /* Pairs with the last insertion by one of these jobs: the check of a fence
+    * that has been signalled orders nothing. */
+   simple_mtx_lock(&so->lock);
+   simple_mtx_unlock(&so->lock);
 
    hash_table_foreach(so->variants, ent) {
       agx_delete_compiled_shader(dev, ent->data);

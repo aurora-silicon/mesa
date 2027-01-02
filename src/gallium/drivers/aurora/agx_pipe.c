@@ -5951,6 +5951,9 @@ agx_destroy_screen(struct pipe_screen *pscreen)
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
+   if (util_queue_is_initialized(&screen->inlined_variant_queue))
+      util_queue_destroy(&screen->inlined_variant_queue);
+   agx_destroy_inlined_choices(screen);
 
    const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
    for (unsigned i = 0; i < capacity; ++i) {
@@ -6181,6 +6184,13 @@ agx_screen_create(int fd, struct renderonly *ro,
    util_queue_init(&agx_screen->shader_compiler_queue, "agx_sh", 64,
                    num_threads,
                    UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                      UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
+                   NULL);
+   agx_init_inlined_choices(agx_screen);
+   util_queue_init(&agx_screen->inlined_variant_queue, "agx_in", 64,
+                   DIV_ROUND_UP(num_threads, 4),
+                   UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                      UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
                       UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
                    NULL);
 
