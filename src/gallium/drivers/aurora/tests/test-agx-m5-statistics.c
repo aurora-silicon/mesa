@@ -258,10 +258,16 @@ tess_kernels_count(struct agx_batch *batch)
             return true;
       }
 
-      uint64_t args[3];
+      uint64_t args[4];
       for (size_t i = 0; i + sizeof(args) <= bo->size; i += 4) {
          memcpy(args, map + i, sizeof(args));
-         if (args[0] == params && (args[1] == query || args[2] == query))
+         /* Match libagx_prefix_sum_tess_args {p, c_prims, c_invs, prims_gen}
+          * specifically so an 8-byte libagx_tessellate upload followed by stale
+          * recycled pool BO bytes cannot falsely match. */
+         if (args[0] == params &&
+             ((args[1] == query && args[2] == AGX_SCRATCH_PAGE_ADDRESS) ||
+              (args[1] == AGX_SCRATCH_PAGE_ADDRESS && args[2] == query)) &&
+             args[3] == 0)
             return true;
       }
    }

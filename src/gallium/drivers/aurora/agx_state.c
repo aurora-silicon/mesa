@@ -4267,6 +4267,7 @@ agx_compile_variant(struct agx_device *dev,
    uint64_t outputs = 0;
    struct agx_fs_epilog_link_info epilog_key = {false};
    bool g17g_samples_unrolled = false;
+   bool gs_uses_atomic64_locks = false;
    nir_shader *gs_count = NULL;
    nir_shader *gs_copy = NULL;
    nir_shader *pre_gs = NULL;
@@ -4411,6 +4412,24 @@ agx_compile_variant(struct agx_device *dev,
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       NIR_PASS(_, nir, poly_nir_lower_gs, &gs_count, &gs_copy, &pre_gs,
                &gs_info);
+
+      const uint32_t atomic64_root_off =
+         offsetof(struct agx_draw_uniforms, atomic64_locks);
+      const bool native_minmax64 = agx_chip_agx3_path(dev->chip);
+      NIR_PASS(gs_uses_atomic64_locks, nir, agx_nir_lower_global_atomic64_ex,
+               atomic64_root_off, native_minmax64);
+      if (gs_count)
+         NIR_PASS(gs_uses_atomic64_locks, gs_count,
+                  agx_nir_lower_global_atomic64_ex, atomic64_root_off,
+                  native_minmax64);
+      if (gs_copy)
+         NIR_PASS(gs_uses_atomic64_locks, gs_copy,
+                  agx_nir_lower_global_atomic64_ex, atomic64_root_off,
+                  native_minmax64);
+      if (pre_gs)
+         NIR_PASS(gs_uses_atomic64_locks, pre_gs,
+                  agx_nir_lower_global_atomic64_ex, atomic64_root_off,
+                  native_minmax64);
 
       agx_gallium_preprocess_nir(dev, gs_count);
       agx_gallium_preprocess_nir(dev, gs_copy);
@@ -4777,6 +4796,8 @@ agx_compile_variant(struct agx_device *dev,
    compiled->g17p_custom_border_emulation =
       custom_borders &&
       (!agx_chip_is_agx3d(dev->chip) || custom_border_supported);
+   compiled->uses_atomic64_locks =
+      so->info.uses_atomic64_locks || gs_uses_atomic64_locks;
 
    if (so->type == MESA_SHADER_FRAGMENT) {
       /* XXX: don't replicate this all over the driver */
@@ -4797,12 +4818,14 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_count = agx_compile_nir(
          dev, gs_count, debug, so->type, false, true, false, 0, 0, NULL, NULL);
       compiled->gs_count->so = so;
+      compiled->gs_count->uses_atomic64_locks = compiled->uses_atomic64_locks;
    }
 
    if (pre_gs) {
       compiled->pre_gs =
          agx_compile_nir(dev, pre_gs, debug, MESA_SHADER_COMPUTE, false,
                          true, false, 0, 0, NULL, NULL);
+      compiled->pre_gs->uses_atomic64_locks = compiled->uses_atomic64_locks;
    }
 
    if (gs_copy) {
@@ -4879,6 +4902,7 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_copy->so = so;
       compiled->gs_copy->stage = so->type;
       compiled->gs_copy->uvs = uvs;
+      compiled->gs_copy->uses_atomic64_locks = compiled->uses_atomic64_locks;
    }
 
    compiled->gs = gs_info;
@@ -6468,6 +6492,26 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    if (agx_chip_g17_m5(dev->chip))
       NIR_PASS(_, nir, agx_nir_rebind_g17g_image_loads);
    NIR_PASS(_, nir, nir_lower_ssbo, NULL);
+
+   /* Lower 64-bit global atomics (and >32 KiB shared atomic64 overflow) before
+    * agx_gallium_preprocess_nir() so fragment shaders receive helper guards
+    * while demote intrinsics are intact. Geometry shaders wait until after
+    * poly_nir_lower_gs() in agx_compile_variant(). */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY) {
+      const uint32_t atomic64_root_off =
+         offsetof(struct agx_draw_uniforms, atomic64_locks);
+      bool used_global_atomic64 = false;
+      NIR_PASS(used_global_atomic64, nir, agx_nir_lower_global_atomic64_ex,
+               atomic64_root_off, agx_chip_agx3_path(dev->chip));
+      bool used_shared_overflow = false;
+      if (nir->info.stage == MESA_SHADER_COMPUTE &&
+          ALIGN_POT(nir->info.shared_size, 4) + 4u > 32768u) {
+         NIR_PASS(used_shared_overflow, nir, agx_nir_lower_shared_atomic64_ex,
+                  atomic64_root_off);
+      }
+      so->info.uses_atomic64_locks |=
+         used_global_atomic64 || used_shared_overflow;
+   }
 
    /* Before agx_preprocess_nir: only the shader's own strict FMAs take the
     * explicit-RTE repair (agx_nir_lower_fma_rte()). */
@@ -25235,9 +25279,26 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        (ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory))
       agx_batch_require_vtx_barriers(batch);
 
+   const bool draw_uses_atomic64_locks =
+      (ctx->vs && ctx->vs->uses_atomic64_locks) ||
+      (ctx->fs && ctx->fs->uses_atomic64_locks) ||
+      (ctx->gs && ctx->gs->uses_atomic64_locks);
+   bool dirty_atomic64 = false;
+   if (unlikely(draw_uses_atomic64_locks) && !batch->uniforms.atomic64_locks) {
+      struct agx_bo *locks =
+         agx_screen_get_atomic64_locks(agx_screen(ctx->base.screen));
+      if (unlikely(!locks || !locks->va)) {
+         batch->pool.failed = true;
+         return;
+      }
+      agx_batch_add_bo(batch, locks);
+      batch->uniforms.atomic64_locks = locks->va->addr;
+      dirty_atomic64 = true;
+   }
+
    if (IS_DIRTY(VS) || IS_DIRTY(FS) || ctx->gs || IS_DIRTY(VERTEX) ||
        IS_DIRTY(BLEND_COLOR) || IS_DIRTY(QUERY) || IS_DIRTY(POLY_STIPPLE) ||
-       IS_DIRTY(RS) || IS_DIRTY(PRIM) || ctx->in_tess) {
+       IS_DIRTY(RS) || IS_DIRTY(PRIM) || ctx->in_tess || dirty_atomic64) {
 
       if (IS_DIRTY(VERTEX)) {
          agx_upload_vbos(batch);
@@ -25660,6 +25721,16 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    batch->m5_tess.stage = tess_stage;
    if (batch->native_rejected)
       return;
+   if (unlikely(cs->uses_atomic64_locks) && !batch->uniforms.atomic64_locks) {
+      struct agx_bo *locks =
+         agx_screen_get_atomic64_locks(agx_screen(ctx->base.screen));
+      if (unlikely(!locks || !locks->va)) {
+         batch->pool.failed = true;
+         return;
+      }
+      agx_batch_add_bo(batch, locks);
+      batch->uniforms.atomic64_locks = locks->va->addr;
+   }
    agx_upload_uniforms(batch, NULL);
 
    struct agx_device *dev = agx_device(ctx->base.screen);

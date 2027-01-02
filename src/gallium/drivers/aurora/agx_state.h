@@ -168,6 +168,9 @@ struct PACKED agx_draw_uniforms {
     * for other draws (agx_update_viewport_cut()) */
    uint64_t viewport_cut;
 
+   /* Address of the screen-wide 64-bit atomic spinlock/seqlock table if used */
+   uint64_t atomic64_locks;
+
    /* Blend constant if any */
    float blend_constant[4];
 
@@ -366,6 +369,9 @@ struct agx_compiled_shader {
     * same way; the link adds no external sample loop. */
    bool g17g_samples_unrolled;
 
+   /* The variant uses the screen-wide 64-bit atomic lock table via root VA. */
+   bool uses_atomic64_locks;
+
    /* Uniforms the driver must push */
    unsigned push_range_count;
    struct agx_push_range push[AGX_MAX_PUSH_RANGES];
@@ -484,6 +490,7 @@ struct agx_uncompiled_shader {
       bool needs_sample_count;
       bool uses_buffer_textures;
       bool uses_query_lod;
+      bool uses_atomic64_locks;
       bool writes_memory;
       /* A vertex or tessellation evaluation shader that writes gl_Layer. */
       bool writes_layer;
@@ -2040,6 +2047,10 @@ struct agx_screen {
    uint64_t next_shader_id;
    struct agx_bo *rodata;
 
+   /* Lazily allocated zero-initialized lock table for 64-bit atomics. */
+   struct agx_bo *atomic64_locks;
+   simple_mtx_t atomic64_locks_lock;
+
    /* Empty handles occupy the front and returned handles the back. */
    struct {
       simple_mtx_t lock;
@@ -2492,6 +2503,7 @@ agx_transfer(struct pipe_transfer *p)
 void agx_upload_vbos(struct agx_batch *batch);
 void agx_upload_uniforms(struct agx_batch *batch,
                          struct agx_compiled_shader *hw_vs);
+struct agx_bo *agx_screen_get_atomic64_locks(struct agx_screen *screen);
 
 void agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage);
 

@@ -10,6 +10,7 @@
 #include <xf86drm.h>
 #include <linux/dma-buf.h>
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir.h"
 #include "aurora/layout/layout.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3b_compression.h"
@@ -5375,6 +5376,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->compute = true;
    caps->resource_from_user_memory_compute_only = agx_has_userptr(dev);
    caps->int64 = true;
+   caps->shader_atomic_int64 = true;
    caps->sample_shading = true;
    caps->fs_sample_variables = true;
    caps->start_instance = true;
@@ -5716,6 +5718,47 @@ agx_is_dmabuf_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
    return false;
 }
 
+struct agx_bo *
+agx_screen_get_atomic64_locks(struct agx_screen *screen)
+{
+   struct agx_bo *bo = p_atomic_read(&screen->atomic64_locks);
+   if (likely(bo))
+      return bo;
+
+   simple_mtx_lock(&screen->atomic64_locks_lock);
+   bo = screen->atomic64_locks;
+   if (!bo) {
+      const size_t lock_table_size =
+         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t);
+      static_assert(
+         (AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t)) % AIL_PAGESIZE == 0,
+         "Atomic64 spinlock table must be a whole number of pages");
+      static_assert(
+         AGX_GLOBAL_ATOMIC64_LOCKS >= 1024u,
+         "Atomic64 spinlock table must fit 1024-slot shared overflow locks");
+
+      bo = agx_bo_create(&screen->dev, lock_table_size, 0, 0,
+                         "Atomic64 spinlocks");
+      if (bo) {
+         void *map = agx_bo_map(bo);
+         if (!map) {
+            agx_bo_unreference(&screen->dev, bo);
+            bo = NULL;
+         } else {
+            memset(map, 0, lock_table_size);
+            if (agx_bo_sync_for_device(bo, 0, lock_table_size)) {
+               agx_bo_unreference(&screen->dev, bo);
+               bo = NULL;
+            } else {
+               p_atomic_set(&screen->atomic64_locks, bo);
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&screen->atomic64_locks_lock);
+   return bo;
+}
+
 static void
 agx_destroy_screen(struct pipe_screen *pscreen)
 {
@@ -5743,6 +5786,8 @@ agx_destroy_screen(struct pipe_screen *pscreen)
       screen->dev.ro->destroy(screen->dev.ro);
 
    agx_bo_unreference(&screen->dev, screen->rodata);
+   agx_bo_unreference(&screen->dev, screen->atomic64_locks);
+   simple_mtx_destroy(&screen->atomic64_locks_lock);
    u_transfer_helper_destroy(pscreen->transfer_helper);
    slab_destroy_parent(&screen->transfer_pool);
    agx_close_device(&screen->dev);
@@ -5898,6 +5943,7 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    simple_mtx_init(&agx_screen->submit_syncobjs.lock, mtx_plain);
    simple_mtx_init(&agx_screen->flush_seqid_lock, mtx_plain);
+   simple_mtx_init(&agx_screen->atomic64_locks_lock, mtx_plain);
    slab_create_parent(&agx_screen->transfer_pool, sizeof(struct agx_transfer),
                       16);
 
