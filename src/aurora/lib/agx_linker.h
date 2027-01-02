@@ -483,6 +483,10 @@ struct agx_fs_epilog_key {
     * this epilog before ordinary API blending. */
    bool smooth_line_alpha;
 
+   /* Apply ordered 4x4 Bayer dithering to normalized color outputs before
+    * quantizing into the tilebuffer (VK_EXT_legacy_dithering). */
+   bool legacy_dithering;
+
    /* The main fragment shader applied alpha-to-coverage in the coverage update
     * that tests, so this epilog neither kills nor tests for it. */
    bool a2c_in_main;
@@ -846,6 +850,8 @@ bool agx_nir_widen_d3d_float_rt_blend_inputs(
 bool agx_nir_clamp_d3d_float_rt_outputs(
    struct nir_shader *s, const struct agx_fs_epilog_key *key,
    const struct agx_tilebuffer_layout *tib, bool native_r11g11b10_rtz);
+bool agx_nir_apply_legacy_dithering(struct nir_shader *s,
+                                    const struct agx_fs_epilog_key *key);
 bool agx_nir_lower_g17p_sample_shading(
    nir_shader *nir, struct agx_fs_epilog_link_info *link, unsigned samples);
 bool agx_nir_lower_g17p_sample_shading_file(

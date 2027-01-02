@@ -362,6 +362,7 @@ hk_get_device_extensions(const struct agx_device *dev,
          hk_image_view_min_lod_supported(instance, dev->chip),
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
+      .EXT_legacy_dithering = true,
       .EXT_legacy_vertex_attributes = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
@@ -965,6 +966,9 @@ hk_get_device_features(
 
       /* VK_EXT_image_view_min_lod */
       .minLod = hk_image_view_min_lod_supported(instance, dev->chip),
+
+      /* VK_EXT_legacy_dithering */
+      .legacyDithering = true,
 
       /* VK_EXT_legacy_vertex_attributes */
       .legacyVertexAttributes = true,

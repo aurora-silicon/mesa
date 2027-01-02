@@ -2871,6 +2871,114 @@ test_1x_kept_and_noop_blend(void)
    return true;
 }
 
+static bool
+test_legacy_dithering_masked_and_preserved_fp16(void)
+{
+   /* 1. Partial colormask (R+B written, G+A masked) on a 16-bit (fp16) output
+    *    must only dither written channels and pass masked channels through
+    *    directly without an f16->f32->f16 round-trip. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "legacy-dither-fp16-mask");
+      nir_def *orig = nir_load_exported_agx(&b, 4, 16, .base = 0);
+      nir_intrinsic_instr *store = nir_store_output(
+         &b, orig, nir_imm_int(&b, 0),
+         .io_semantics.location = FRAG_RESULT_DATA0,
+         .src_type = nir_type_float16);
+
+      struct agx_fs_epilog_key key = {
+         .legacy_dithering = true,
+         .link.loc_written = BITFIELD_BIT(0),
+         .rt_formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .blend.rt[0].colormask = 0x5,
+      };
+      memset(key.remap, -1, sizeof(key.remap));
+      key.remap[0] = 0;
+
+      if (!agx_nir_apply_legacy_dithering(b.shader, &key)) {
+         fprintf(stderr, "legacy dithering partial-mask fp16 returned false\n");
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      nir_def *rewritten = store->src[0].ssa;
+      nir_instr *def_instr = nir_def_instr(rewritten);
+      if (def_instr->type != nir_instr_type_alu ||
+          nir_instr_as_alu(def_instr)->op != nir_op_vec4) {
+         fprintf(stderr, "legacy dithering partial-mask fp16 did not build vec4\n");
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      nir_alu_instr *vec = nir_instr_as_alu(def_instr);
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *ch = vec->src[c].src.ssa;
+         nir_instr *ci = nir_def_instr(ch);
+         if (c == 0 || c == 2) {
+            if (ci->type != nir_instr_type_alu ||
+                nir_instr_as_alu(ci)->op != nir_op_f2f16) {
+               fprintf(stderr,
+                       "legacy dithering enabled channel %u was not dithered\n", c);
+               ralloc_free(b.shader);
+               return false;
+            }
+         } else {
+            /* Masked-off channel must come straight from orig (mov/swizzle). */
+            bool untouched = (ch == orig && vec->src[c].swizzle[0] == c);
+            if (!untouched && ci->type == nir_instr_type_alu &&
+                nir_instr_as_alu(ci)->op == nir_op_mov &&
+                nir_instr_as_alu(ci)->src[0].src.ssa == orig &&
+                nir_instr_as_alu(ci)->src[0].swizzle[0] == c)
+               untouched = true;
+            if (!untouched) {
+               fprintf(stderr,
+                       "legacy dithering modified masked-off fp16 channel %u\n", c);
+               ralloc_free(b.shader);
+               return false;
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. preserve_rt, clear_fill_rt, and zero colormask must all leave fp16
+    *    outputs completely untouched. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const unsigned rt = mode == 1 ? 1 : 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "legacy-dither-fp16-skip");
+      nir_def *orig = nir_load_exported_agx(&b, 4, 16, .base = 0);
+      nir_intrinsic_instr *store = nir_store_output(
+         &b, orig, nir_imm_int(&b, 0),
+         .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+         .src_type = nir_type_float16);
+
+      struct agx_fs_epilog_key key = {
+         .legacy_dithering = true,
+         .link.loc_written = BITFIELD_BIT(rt),
+         .preserve_rt = mode == 0 ? BITFIELD_BIT(rt) : 0,
+         .clear_fill_rt =
+            mode == 1 ? (uint16_t)(AGX_EPILOG_CLEAR_FILL_WHITE << (2 * rt)) : 0,
+      };
+      key.rt_formats[rt] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      key.blend.rt[rt].colormask = mode == 2 ? 0 : 0xf;
+      memset(key.remap, -1, sizeof(key.remap));
+      key.remap[rt] = (int8_t)rt;
+
+      if (agx_nir_apply_legacy_dithering(b.shader, &key) ||
+          store->src[0].ssa != orig) {
+         fprintf(stderr,
+                 "legacy dithering modified skipped fp16 output (mode=%u)\n",
+                 mode);
+         ralloc_free(b.shader);
+         return false;
+      }
+      ralloc_free(b.shader);
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
@@ -2904,6 +3012,9 @@ main(void)
       return 1;
 
    if (!test_wboit_background_clear())
+      return 1;
+
+   if (!test_legacy_dithering_masked_and_preserved_fp16())
       return 1;
 
 

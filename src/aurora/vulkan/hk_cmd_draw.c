@@ -4983,7 +4983,9 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                       (hal300 && !hk_m5_color_imageblock_supported(&render->tilebuffer)),
                       "tilebuffer");
    HK_COVER_REJECT_IF(render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                                       VK_RENDERING_RESUMING_BIT), "resume");
+                                       VK_RENDERING_RESUMING_BIT |
+                                       VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT),
+                      "resume");
 
    const bool incomplete_render_area =
       render->area.offset.x > 0 || render->area.offset.y > 0 ||
@@ -5623,6 +5625,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
       DUAL_STORE_MISS("shader_or_query_state");
 
    if (render->active_color_mask != 1u || !render->color_att[0].iview ||
+       (render->flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) ||
        render->tilebuffer.nr_samples != 1 ||
        agx_tilebuffer_spills(&render->tilebuffer) ||
        !render->cr.whole_attachments ||
@@ -20841,7 +20844,7 @@ hk_uniform_blend_key(const struct agx_fs_epilog_key *key)
        key->link.broadcast_rt0 || key->link.write_z || key->link.write_s ||
        key->link.already_ran_zs || key->link.sample_mask_after_force_early ||
        key->native_spills || key->blend_const_from_root ||
-       key->smooth_line_alpha || key->preserve_rt ||
+       key->smooth_line_alpha || key->legacy_dithering || key->preserve_rt ||
        key->clear_fill_rt || key->blend.logicop_enable ||
        key->blend.alpha_to_coverage ||
        key->blend.alpha_to_one || key->defer_api_sample_mask ||
@@ -28280,6 +28283,7 @@ struct hk_fs_link_inputs {
    bool stencil_attachment;
    bool occlusion;
    bool generated_push;
+   bool legacy_dithering;
    /* The flat inputs of the fragment shader that are zero in the draw. */
    uint64_t zero_flat;
 };
@@ -28465,6 +28469,9 @@ hk_cmd_fs_link_inputs(struct hk_cmd_buffer *cmd, const struct hk_shader *hw_vs)
       .occlusion = gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE,
       .generated_push =
          hk_cmd_generated_push(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) != 0,
+      .legacy_dithering =
+         (render->flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) != 0 &&
+         !cmd->in_meta && !cmd->in_clear_attachments,
    };
 }
 
@@ -29042,6 +29049,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       key->prolog.cf_base = fs->b.info.varyings.fs.nr_cf;
 
    key->epilog.link = fs->info.fs.epilog_key;
+   key->epilog.legacy_dithering = in->legacy_dithering;
    key->epilog.colour_unit_range = fs->info.fs.colour_unit_range;
    key->epilog.d3d_clamp_float_rt =
       hk_physical_device_instance(
@@ -30709,6 +30717,12 @@ hk_fast_link_fs_is_valid(struct hk_cmd_buffer *cmd,
 
    if (fs && fs->local_read_nir &&
        gfx->fast_link_fs.desc_gen != desc->generation)
+      return false;
+
+   const bool legacy_dithering =
+      (gfx->render.flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) != 0 &&
+      !cmd->in_meta && !cmd->in_clear_attachments;
+   if (legacy_dithering != gfx->fast_link_fs.key.epilog.legacy_dithering)
       return false;
 
    /* The only root-derived input of the fragment key is whether the

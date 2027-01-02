@@ -400,6 +400,19 @@ check_chip(enum agx_chip chip, bool with_discard)
 
       cmd.state.gfx.dirty |= HK_DIRTY_OCCLUSION;
       CHECK(!hk_fast_link_fs_is_valid(&cmd, &cs, fs, NULL));
+
+      /* Toggling VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT across passes
+       * must also invalidate cached fast_link_fs. */
+      cmd.state.gfx.dirty &= ~HK_DIRTY_OCCLUSION;
+      CHECK(hk_fast_link_fs_is_valid(&cmd, &cs, fs, NULL));
+      cmd.state.gfx.render.flags |=
+         VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
+      CHECK(!hk_fast_link_fs_is_valid(&cmd, &cs, fs, NULL));
+      cmd.state.gfx.fast_link_fs.key.epilog.legacy_dithering = true;
+      CHECK(hk_fast_link_fs_is_valid(&cmd, &cs, fs, NULL));
+      cmd.state.gfx.render.flags &=
+         ~VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
+      CHECK(!hk_fast_link_fs_is_valid(&cmd, &cs, fs, NULL));
    }
 
    /* 4. Pipeline prelink with NULL state->cb (attachmentless pipeline where

@@ -249,6 +249,16 @@ main(void)
          AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
       hk_render_pass_template_build(&r_b, &sig_b);
       assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+
+      /* Toggling VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT changes the FS
+       * epilog key and must invalidate the render-pass template cache. */
+      r_b = r_a;
+      r_b.flags |= VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+      r_a.flags |= VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
+      hk_render_pass_template_build(&r_a, &sig_a);
+      assert(hk_render_pass_template_matches(&sig_a, &sig_b));
    }
    return 0;
 }

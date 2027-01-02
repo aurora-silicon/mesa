@@ -1315,7 +1315,8 @@ fs2cs_try_defer_clear_ex(struct hk_cmd_buffer *cmd, uint32_t attachment_count,
 
    const struct hk_rendering_state *render = &gfx->render;
    if ((render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
+         VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1 ||
        render->color_att_count != 1 || render->color_written != 0 ||
@@ -1484,7 +1485,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
     * deferred after the replay. */
    const struct hk_rendering_state *render = &gfx->render;
    if ((render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
+         VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
@@ -2569,7 +2571,8 @@ fs2cs_pass_a_can_carry_pending_clear(const struct hk_cmd_buffer *cmd)
 
    const struct hk_rendering_state *render = &gfx->render;
    if ((render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
+         VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1 ||
        render->color_att_count != 1 || render->color_written != 0 ||
