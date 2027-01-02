@@ -9,7 +9,9 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "hk_queue.h"
 #include "hk_storage_batch.h"
+#include "vk_command_pool.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -18,6 +20,9 @@
 
 #define LAUNCH_RECORD 0xa5a5a5a5u
 #define WEAK_RECORD   0x60000160u
+/* The strong flushes with device and with memory scope. */
+#define FLUSH_DEVICE_RECORD 0x60001560u
+#define FLUSH_MEMORY_RECORD 0x6000157cu
 
 static struct ail_layout
 make_layout(uint32_t width, uint32_t height, uint32_t layers, unsigned samples,
@@ -207,14 +212,21 @@ void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum libagx_program idx, void *data,
                                 size_t data_size);
 
+/* The stream that opens when a launch finds none. */
+static struct hk_cs *wrapped_open_cs;
+
 void
 __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, enum libagx_program idx,
                            void *data, size_t data_size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct hk_cs *cs = cmd->current_cs.cs;
-   assert(!(barrier & (AGX_PREGFX | AGX_POSTGFX)));
+   assert(!(barrier & AGX_POSTGFX));
+   struct hk_cs **ptr = (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
+                                               : &cmd->current_cs.cs;
+   if (!*ptr)
+      *ptr = wrapped_open_cs;
+   struct hk_cs *cs = *ptr;
 
    const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    uint32_t *words = cs->current;
@@ -233,14 +245,18 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    words[1] = WEAK_RECORD;
    cs->current = &words[2];
    if (g18 || (barrier & AGX_BARRIER_ALL)) {
+      const bool memory =
+         (barrier & AGX_BARRIER_ALL) && hk_cdm_metadata_flush_memory(dev);
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
-      assert(hk_cdm_pack_visibility_flush(dev, false, packed));
+      assert(hk_cdm_pack_visibility_flush(dev, memory, packed));
       memcpy(&words[1], packed, sizeof(packed));
       if (g18) {
          cs->strong_flush_end = cs->current;
          cs->weak_barrier_end = NULL;
       } else {
          hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
+         if (memory)
+            cs->memory_flush_end = cs->current;
       }
    } else {
       cs->weak_barrier_end = cs->current;
@@ -260,6 +276,32 @@ struct stream_fixture {
    uint32_t stream[0x1000];
 };
 
+static void
+stream_fixture_init(struct stream_fixture *f, enum agx_chip chip)
+{
+   static struct vk_command_pool pool;
+
+   memset(f, 0, sizeof(*f));
+   f->dev.dev.chip = chip;
+   f->sampler_va.addr = UINT64_C(0x90000000);
+   f->sampler_bo.va = &f->sampler_va;
+   f->dev.samplers.table.bo = &f->sampler_bo;
+   f->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f->cmd.vk.base.device = &f->dev.vk;
+   f->cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f->cmd.vk.pool = &pool;
+   list_inithead(&f->cmd.control_streams);
+   list_inithead(&f->cmd.uploader.main.bos);
+   f->cmd.uploader.main.map = f->upload_buf;
+   f->cmd.uploader.main.capacity = sizeof(f->upload_buf);
+   f->cmd.uploader.main.base = UINT64_C(0x30000000);
+   hk_g17p_storage_cmd_init(&f->cmd.g17p_storage);
+   f->cs.cmd = &f->cmd;
+   f->cs.type = HK_CS_CDM;
+   f->cs.start = f->cs.current = f->stream;
+   f->cs.end = f->stream + ARRAY_SIZE(f->stream);
+}
+
 /* Resets the metadata of two images in one batch, `again` resetting the second
  * one twice, and compares the stream with `expected`: L for a launch, w and S
  * for the ordering record and the strong flush. */
@@ -268,24 +310,9 @@ check_stream(enum agx_chip chip, uint32_t perftest, bool alias, bool again,
              const char *expected)
 {
    static struct stream_fixture f;
-   memset(&f, 0, sizeof(f));
-   f.dev.dev.chip = chip;
+   stream_fixture_init(&f, chip);
    f.dev.perftest = perftest;
    f.dev.may_alias_memory = alias;
-   f.sampler_va.addr = UINT64_C(0x90000000);
-   f.sampler_bo.va = &f.sampler_va;
-   f.dev.samplers.table.bo = &f.sampler_bo;
-   f.cmd.vk.base.device = &f.dev.vk;
-   list_inithead(&f.cmd.control_streams);
-   list_inithead(&f.cmd.uploader.main.bos);
-   f.cmd.uploader.main.map = f.upload_buf;
-   f.cmd.uploader.main.capacity = sizeof(f.upload_buf);
-   f.cmd.uploader.main.base = UINT64_C(0x30000000);
-   hk_g17p_storage_cmd_init(&f.cmd.g17p_storage);
-   f.cs.cmd = &f.cmd;
-   f.cs.type = HK_CS_CDM;
-   f.cs.start = f.cs.current = f.stream;
-   f.cs.end = f.stream + ARRAY_SIZE(f.stream);
    f.cmd.current_cs.cs = &f.cs;
    assert(hk_cmd_alias_scope(&f.cmd) == alias);
 
@@ -324,6 +351,11 @@ check_stream(enum agx_chip chip, uint32_t perftest, bool alias, bool again,
    hk_g17p_storage_batch_end(&f.cmd, &batch);
    assert(batch.count == 0);
    assert(f.cs.current == f.cs.strong_flush_end);
+   const bool memory = agx_chip_g17_m5(chip);
+   if (memory)
+      assert(f.cs.current == f.cs.memory_flush_end);
+   else if (!perftest && !alias)
+      assert(!f.cs.memory_flush_end);
 
    /* Nothing is left to flush. */
    void *end = f.cs.current;
@@ -333,8 +365,9 @@ check_stream(enum agx_chip chip, uint32_t perftest, bool alias, bool again,
    uint32_t strong;
    uint8_t packed[AGX3_CDM_BARRIER_SIZE];
    static_assert(sizeof(packed) == sizeof(strong), "one-word CDM barrier");
-   assert(hk_cdm_pack_visibility_flush(&f.dev, false, packed));
+   assert(hk_cdm_pack_visibility_flush(&f.dev, memory, packed));
    memcpy(&strong, packed, sizeof(strong));
+   assert(!memory || strong == FLUSH_MEMORY_RECORD);
 
    char records[64];
    unsigned count = 0;
@@ -381,12 +414,404 @@ test_streams(void)
    }
 }
 
+/* Every flush behind launches that rewrote compression metadata has memory
+ * scope on M5, where nothing else makes the metadata visible, and stays a
+ * plain strong flush elsewhere. */
+static const enum agx_chip metadata_chips[] = {
+   AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17G,
+};
+
+static void
+check_metadata_tail(const struct stream_fixture *f, unsigned launches)
+{
+   const bool memory = agx_chip_g17_m5(f->dev.dev.chip);
+   const struct hk_cs *cs = &f->cs;
+
+   assert(cs->stats.cmds == launches);
+   assert(cs->current == cs->strong_flush_end);
+   assert((cs->current == cs->memory_flush_end) == memory);
+   const uint32_t last = ((const uint32_t *)cs->current)[-1];
+   if (last != (memory ? FLUSH_MEMORY_RECORD : FLUSH_DEVICE_RECORD)) {
+      fprintf(stderr, "%s: last record 0x%08x\n",
+              agx_chip_name(f->dev.dev.chip), last);
+      assert(!"wrong flush behind a metadata write");
+   }
+}
+
+static void
+init_storage_image(struct hk_image *image, uint64_t addr, unsigned levels)
+{
+   memset(image, 0, sizeof(*image));
+   image->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   image->vk.image_type = VK_IMAGE_TYPE_2D;
+   image->vk.extent = (VkExtent3D){64, 64, 1};
+   image->vk.array_layers = 1;
+   image->vk.mip_levels = levels;
+   image->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   image->vk.usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT;
+   image->plane_count = 1;
+   image->g17p_storage_decomp = true;
+   image->g17p_storage_view_created = 2;
+   image->planes[0].addr = addr;
+   image->planes[0].layout =
+      make_layout(64, 64, 1, 1, levels, PIPE_FORMAT_R8G8B8A8_UNORM);
+}
+
+/* The device state as native AGX3 has it, so that M5 runs the same paths. */
+static void
+fixture_enable_storage(struct stream_fixture *f)
+{
+   hk_g17p_storage_decomp_device_init(&f->dev, f->dev.dev.chip);
+   f->dev.g17p_storage_decomp.initialized = true;
+   f->dev.g17p_storage_decomp.enabled = true;
+}
+
+/* A layout transition that resets metadata. */
+static void
+check_transition_flush(enum agx_chip chip)
+{
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   fixture_enable_storage(&f);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   wrapped_open_cs = &f.cs;
+
+   struct hk_image image;
+   init_storage_image(&image, UINT64_C(0x1000000000), 7);
+   const VkImageMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = hk_image_to_handle(&image),
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = VK_REMAINING_MIP_LEVELS,
+         .layerCount = VK_REMAINING_ARRAY_LAYERS,
+      },
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&f.cmd, &dep, 0, &dst_kinds));
+   brl_discard_init_record(&f.cmd, &dep, dst_kinds);
+   wrapped_open_cs = NULL;
+
+   /* One launch per compressed level, and one flush behind all of them. */
+   check_metadata_tail(&f, 3);
+   const uint32_t *w = f.stream;
+   for (unsigned i = 0; i < 3; ++i)
+      assert(w[i] == LAUNCH_RECORD);
+   assert((uint32_t *)f.cs.current == &w[4]);
+
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+   hk_g17p_storage_decomp_device_finish(&f.dev);
+}
+
+/* The decompressions before a storage dispatch and before a storage draw. */
+static void
+check_dirty_flush(enum agx_chip chip, bool gfx)
+{
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   fixture_enable_storage(&f);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   wrapped_open_cs = &f.cs;
+
+   struct hk_image image;
+   init_storage_image(&image, UINT64_C(0x1000000000), 7);
+   hk_g17p_storage_cmd_mark_dirty(&f.cmd, &image, 0, 1, 0, 1);
+   if (gfx)
+      hk_g17p_storage_flush_dirty_gfx(&f.cmd);
+   else
+      hk_g17p_storage_flush_dirty_compute(&f.cmd);
+   wrapped_open_cs = NULL;
+   check_metadata_tail(&f, 1);
+
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+   hk_g17p_storage_decomp_device_finish(&f.dev);
+}
+
+static struct stream_fixture *prep_fixture;
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+prep_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *info,
+                       const VkAllocationCallbacks *alloc, VkCommandPool *pool)
+{
+   *pool = (VkCommandPool)(uintptr_t)prep_fixture;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+prep_DestroyCommandPool(VkDevice device, VkCommandPool pool,
+                        const VkAllocationCallbacks *alloc)
+{
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+prep_AllocateCommandBuffers(VkDevice device,
+                            const VkCommandBufferAllocateInfo *info,
+                            VkCommandBuffer *cbs)
+{
+   assert(info->commandBufferCount == 1);
+   cbs[0] = hk_cmd_buffer_to_handle(&prep_fixture->cmd);
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+prep_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *info)
+{
+   wrapped_open_cs = &prep_fixture->cs;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+prep_EndCommandBuffer(VkCommandBuffer cb)
+{
+   wrapped_open_cs = NULL;
+   return VK_SUCCESS;
+}
+
+/* The command buffer that a submission prepends to decompress an image. */
+static void
+check_prep_flush(enum agx_chip chip)
+{
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   fixture_enable_storage(&f);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   prep_fixture = &f;
+   struct vk_device_dispatch_table *disp = &f.dev.vk.dispatch_table;
+   disp->CreateCommandPool = prep_CreateCommandPool;
+   disp->DestroyCommandPool = prep_DestroyCommandPool;
+   disp->AllocateCommandBuffers = prep_AllocateCommandBuffers;
+   disp->BeginCommandBuffer = prep_BeginCommandBuffer;
+   disp->EndCommandBuffer = prep_EndCommandBuffer;
+
+   struct hk_image image;
+   init_storage_image(&image, UINT64_C(0x1000000000), 7);
+
+   struct hk_queue queue = {0};
+   hk_g17p_storage_queue_init(&f.dev, &queue, false);
+
+   /* The first submission leaves the image compressed for the second, which
+    * stores to it. */
+   struct hk_g17p_storage_dev_state *st = &f.dev.g17p_storage_decomp;
+   struct hk_cmd_buffer render = {0}, store = {0};
+   render.vk.base.device = store.vk.base.device = &f.dev.vk;
+   list_inithead(&render.control_streams);
+   list_inithead(&store.control_streams);
+   hk_g17p_storage_cmd_init(&render.g17p_storage);
+   hk_g17p_storage_cmd_init(&store.g17p_storage);
+   hk_g17p_storage_cmd_mark_dirty(&render, &image, 0, 1, 0, 1);
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_dev_apply_cmd_state_full(&f.dev, st, &queue, 1, NULL,
+                                            &render.g17p_storage, &prep, NULL);
+   assert(prep.size == 0 && p_atomic_read(&st->dirty_count) == 1);
+   hk_g17p_storage_stamp_submit_points(st, &queue, 1, 1);
+   store.g17p_storage.uses_storage_shader = true;
+
+   struct vk_command_buffer *cbs[1] = {&store.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   struct hk_g17p_storage_submit_ctx ctx;
+   struct vk_queue_submit *effective = NULL;
+   assert(hk_g17p_storage_submit_prepare(&f.dev, &queue, &submit, &ctx,
+                                         &effective) == VK_SUCCESS);
+   assert(effective->command_buffer_count == 2);
+   assert(effective->command_buffers[0] == &f.cmd.vk);
+   assert(effective->command_buffers[1] == &store.vk);
+   check_metadata_tail(&f, 1);
+   hk_g17p_storage_submit_retire(&f.dev, &queue, &ctx, VK_SUCCESS, 1);
+
+   util_dynarray_fini(&prep);
+   hk_g17p_storage_cmd_fini(&store.g17p_storage);
+   hk_g17p_storage_cmd_fini(&render.g17p_storage);
+   queue.drm.signalled_value = 1;
+   hk_g17p_storage_queue_finish(&f.dev, &queue);
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+   hk_g17p_storage_decomp_device_finish(&f.dev);
+}
+
+/* Decompressions of attachments that overlap in the pre-graphics stream. The
+ * flush comes before the next one that does not, before work of another kind,
+ * at the end of the stream, or with whatever else flushes the stream. */
+static void
+check_pre_gfx_flush(enum agx_chip chip, unsigned how, uint8_t cls)
+{
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cmd.current_cs.pre_gfx = &f.cs;
+   const enum agx_barrier barrier = AGX_BARRIER_OVERLAP | AGX_PREGFX;
+   if (cls == HK_PRE_GFX_OVERLAP_DECOMP) {
+      const struct ail_layout layout =
+         make_layout(64, 64, 1, 1, 1, PIPE_FORMAT_R8G8B8A8_UNORM);
+      assert(hk_agx3_decompress_layout_level(
+         &f.cmd, VK_IMAGE_TYPE_2D, &layout, UINT64_C(0x1000000000), 0, 0, 1,
+         false, barrier));
+      assert(f.cs.has_unflushed_metadata_write == agx_chip_g17_m5(chip));
+   } else {
+      __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), barrier, 0, NULL, 0);
+   }
+   f.cs.pending_pre_gfx_overlap_class = cls;
+
+   switch (how) {
+   case 0:
+      hk_pre_gfx_overlap_flush(&f.cmd, &f.cs);
+      break;
+   case 1:
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_ARG_PREP;
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      break;
+   case 2:
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      break;
+   case 3:
+      /* A device-scoped flush for something else, which clears the class. */
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      break;
+   }
+   assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
+   assert(!f.cs.has_unflushed_metadata_write);
+   if (cls == HK_PRE_GFX_OVERLAP_DECOMP) {
+      check_metadata_tail(&f, 1);
+   } else {
+      /* Nothing else pays for memory scope. */
+      assert(f.cs.current == f.cs.strong_flush_end);
+      assert(!f.cs.memory_flush_end);
+   }
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+}
+
+/* A reset that a transition batches with nothing after it: the flush belongs
+ * to the metadata write alone when no later stage waits (dst_kinds == 0). */
+static void
+check_transition_no_dst(enum agx_chip chip)
+{
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   fixture_enable_storage(&f);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   wrapped_open_cs = &f.cs;
+
+   /* An empty dependency behind a launch that wrote no metadata flushes
+    * nothing. */
+   const VkDependencyInfo none = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+   __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_OVERLAP, 0, NULL,
+                              0);
+   brl_discard_init_record(&f.cmd, &none, 0);
+   assert(!f.cs.strong_flush_end);
+
+   struct hk_image image;
+   init_storage_image(&image, UINT64_C(0x1000000000), 7);
+   const VkImageMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = hk_image_to_handle(&image),
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = VK_REMAINING_MIP_LEVELS,
+         .layerCount = VK_REMAINING_ARRAY_LAYERS,
+      },
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&f.cmd, &dep, 0, &dst_kinds));
+   brl_discard_init_record(&f.cmd, &dep, 0);
+   wrapped_open_cs = NULL;
+   assert(!f.cs.has_unflushed_metadata_write);
+   check_metadata_tail(&f, 4);
+
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+   hk_g17p_storage_decomp_device_finish(&f.dev);
+}
+
+/* Launches after a metadata write, and the weak records between them, keep its
+ * need for memory scope. The first strong flush drains it, so a later one is
+ * plain again. */
+static void
+check_metadata_scope_survives(enum agx_chip chip)
+{
+   const bool memory = agx_chip_g17_m5(chip);
+   static struct stream_fixture f;
+   stream_fixture_init(&f, chip);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cmd.current_cs.cs = &f.cs;
+
+   const struct ail_layout layout =
+      make_layout(64, 64, 1, 1, 1, PIPE_FORMAT_R8G8B8A8_UNORM);
+   assert(hk_agx3_decompress_layout_level(&f.cmd, VK_IMAGE_TYPE_2D, &layout,
+                                          UINT64_C(0x1000000000), 0, 0, 1,
+                                          true, AGX_BARRIER_NONE));
+   assert(f.cs.has_unflushed_metadata_write == memory);
+   for (unsigned i = 0; i < 2; ++i)
+      __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_NONE, 0, NULL,
+                                 0);
+   assert(f.cs.has_unflushed_metadata_write == memory);
+   assert(hk_cs_needs_memory_flush(&f.cs) == memory);
+   assert(hk_cdm_visibility_flush_needed(&f.dev, &f.cs, false));
+   hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+   check_metadata_tail(&f, 3);
+   assert(!hk_cs_needs_memory_flush(&f.cs));
+   assert(!hk_cdm_visibility_flush_needed(&f.dev, &f.cs, false));
+
+   __wrap_hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_NONE, 0, NULL, 0);
+   hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+   assert(((uint32_t *)f.cs.current)[-1] == FLUSH_DEVICE_RECORD);
+
+   /* A launch whose own tail has memory scope leaves nothing to drain. */
+   assert(hk_agx3_decompress_layout_level(&f.cmd, VK_IMAGE_TYPE_2D, &layout,
+                                          UINT64_C(0x1000000000), 0, 0, 1,
+                                          false, AGX_BARRIER_ALL));
+   assert(!f.cs.has_unflushed_metadata_write);
+   assert(f.cs.current == f.cs.strong_flush_end);
+   assert(!memory || f.cs.current == f.cs.memory_flush_end);
+
+   hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
+}
+
+static void
+test_metadata_flush_scope(void)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(metadata_chips); ++i) {
+      const enum agx_chip chip = metadata_chips[i];
+      check_transition_flush(chip);
+      check_dirty_flush(chip, false);
+      check_dirty_flush(chip, true);
+      check_prep_flush(chip);
+      check_transition_no_dst(chip);
+      check_metadata_scope_survives(chip);
+      for (unsigned how = 0; how < 4; ++how) {
+         check_pre_gfx_flush(chip, how, HK_PRE_GFX_OVERLAP_DECOMP);
+         check_pre_gfx_flush(chip, how, HK_PRE_GFX_OVERLAP_VDM);
+      }
+   }
+}
+
 int
 main(void)
 {
    test_footprints();
    test_rules();
    test_streams();
+   test_metadata_flush_scope();
    puts("hk_storage_batch: ok");
    return 0;
 }

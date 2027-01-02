@@ -291,6 +291,7 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                     0, 0);
                }
             }
+            hk_cdm_note_metadata_write(cmd, barrier);
             if (image->g17p_storage_decomp) {
                hk_g17p_storage_cmd_mark_dirty_ex(cmd, image, level, 1,
                                                  base_array_layer, layer_count,
@@ -489,6 +490,7 @@ hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
                      tilesize.width_el, tilesize.height_el, 0, 0,
                      meta_tile_h_log2, blocksize_log2, 0, c[0], c[1], c[2],
                      c[3], word, tile_x_off, tile_y_off);
+   hk_cdm_note_metadata_write(cmd, barrier);
 
    const bool full_level =
       x0 == 0 && y0 == 0 && x1 == level_extent.width &&
