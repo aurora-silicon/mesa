@@ -4102,6 +4102,105 @@ test_fused_array_metadata_and_copy_batch(void)
    assert(mset.gfx_img_view_bloom == expected_bloom9);
    vk_object_base_finish(&mset.base);
 
+   /* Late sampled and storage updates publish a monotonic vertex union,
+    * including bindings that share a set with late descriptors. */
+   const VkDescriptorBindingFlags late_flags[] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo late_info = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(late_flags),
+      .pBindingFlags = late_flags,
+   };
+   VkDescriptorSetLayoutBinding late_bindings[] = {meta_bindings[0], meta_bindings[1]};
+   late_bindings[1].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+   struct hk_descriptor_set_layout *late_layout = create_layout(
+      e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      late_bindings, ARRAY_SIZE(late_flags), &late_info);
+   assert(late_layout->has_uab_vs_images);
+   assert(late_layout->has_uab_cs_images);
+   assert(!late_layout->has_uab_cs_storage_update_unused);
+
+   /* VUID-03047: pool flag without per-binding UAB flags must not mark image
+    * bindings as UAB. */
+   struct hk_descriptor_set_layout *pool_only_layout = create_layout(
+      e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      late_bindings, ARRAY_SIZE(late_flags), NULL);
+   assert(pool_only_layout->has_update_after_bind);
+   assert(!pool_only_layout->has_uab_vs_images);
+   assert(!pool_only_layout->has_uab_gfx_images);
+   assert(!pool_only_layout->has_uab_cs_images);
+   assert(!pool_only_layout->has_uab_cs_storage_update_unused);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &pool_only_layout->vk);
+
+   struct hk_descriptor_set late_set;
+   const uint32_t late_size = late_layout->non_variable_descriptor_buffer_size;
+   uint8_t *late_buf = calloc(1, late_size);
+   assert(late_buf);
+   init_set(&late_set, late_layout, late_buf, late_size);
+   late_set.base.device = &e->dev.vk;
+   VkWriteDescriptorSet late_write = w_bloom8;
+   late_write.dstSet = hk_descriptor_set_to_handle(&late_set);
+   hk_UpdateDescriptorSets(dev, 1, &late_write, 0, NULL);
+   assert(late_set.vs_img_bloom == expected_bloom8);
+   assert(late_set.uab_vs_img_gen == 1 && !late_set.uab_vs_img_writers);
+   VkDescriptorImageInfo late_storage = ninth_info;
+   late_storage.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+   late_write.dstBinding = 1;
+   late_write.descriptorCount = 1;
+   late_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+   late_write.pImageInfo = &late_storage;
+   hk_UpdateDescriptorSets(dev, 1, &late_write, 0, NULL);
+   assert(late_set.vs_img_bloom == expected_bloom9 && !late_set.vs_img_unsafe);
+   assert(late_set.uab_vs_img_gen == 2 && !late_set.uab_vs_img_writers);
+   assert(late_set.uab_cs_storage_img_gen == 1 &&
+          !late_set.uab_cs_storage_img_writers);
+   assert(!late_set.uab_vs_img_vas.incomplete);
+   assert(late_set.uab_vs_img_vas.va[8] == imgs[8].planes[0].addr);
+   assert(!late_set.uab_vs_img_vas.va[9]);
+   assert(!late_set.uab_cs_storage_img_vas.incomplete);
+   assert(late_set.uab_cs_storage_img_vas.va[0] == imgs[8].planes[0].addr);
+   assert(!late_set.uab_cs_storage_img_vas.va[1]);
+
+   /* Self-copy (src == dst) within a CS storage binding must preserve
+    * uab_cs_storage_img_bloom without spuriously poisoning unsafe, while
+    * marking uab_cs_storage_img_vas.incomplete and bumping gen. */
+   const uint64_t expected_cs_bloom =
+      hk_sync_image_bloom(imgs[8].planes[0].addr);
+   assert(late_set.uab_cs_storage_img_bloom == expected_cs_bloom);
+   const VkCopyDescriptorSet cs_self_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&late_set),
+      .srcBinding = 1,
+      .srcArrayElement = 0,
+      .dstSet = hk_descriptor_set_to_handle(&late_set),
+      .dstBinding = 1,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &cs_self_copy);
+   assert(!late_set.uab_cs_storage_img_unsafe);
+   assert(late_set.uab_cs_storage_img_bloom == expected_cs_bloom);
+   assert(late_set.uab_cs_storage_img_vas.incomplete);
+   assert(late_set.uab_cs_storage_img_gen == 2 &&
+          !late_set.uab_cs_storage_img_writers);
+
+   const VkCopyDescriptorSet late_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&late_set),
+      .dstSet = hk_descriptor_set_to_handle(&late_set),
+      .dstArrayElement = 10,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &late_copy);
+   assert(late_set.uab_vs_img_vas.incomplete);
+   assert(late_set.vs_img_unsafe);
+   vk_object_base_finish(&late_set.base);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &late_layout->vk);
+   free(late_buf);
+
    /* 2b. ALIAS_BIT tracking: matching image_va_alias_gen encodes gen + 1 and
     *     keeps vs_img_unsafe false; a subsequent different gen trips
     *     HK_VS_IMG_ALIAS_UNSAFE + vs_img_unsafe. */
@@ -4541,12 +4640,24 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
     * bulk-zeroes/evicts MAX2(used, dirty_offset) with a deferred fence,
     * resetting dirty_offset to 0 so subsequent UAB allocations need 0 flushes. */
    const uint32_t uab_set_size = uab_set->size;
+   const uint64_t uab_aid_before = uab_set->alloc_id;
+   const uint32_t uab_buf_gen_before = uab_set->buf_update_gen;
+   const uint32_t uab_vs_gen_before = uab_set->uab_vs_img_gen;
+   const uint32_t uab_cs_gen_before = uab_set->uab_cs_storage_img_gen;
+   assert(uab_aid_before != 0);
+   assert(uab_set->buf_written_end_valid && uab_set->buf_written_end == 0);
    memset(pool_mem, 0xbb, uab_set_size);
    hk_desc_clear_unfence_flush();
    reset_flushes();
    const uint64_t sg_before = e->dev.uab_sampler_update_gen;
    const uint64_t rg_before = e->dev.uab_resource_update_gen;
    assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   /* Linear pool reset fast-path must still invalidate alloc_id and bump all
+    * deferred UAB seqlock generations before recycling set objects. */
+   assert(uab_set->alloc_id == 0);
+   assert(uab_set->buf_update_gen == uab_buf_gen_before + 1);
+   assert(uab_set->uab_vs_img_gen == uab_vs_gen_before + 1);
+   assert(uab_set->uab_cs_storage_img_gen == uab_cs_gen_before + 1);
    assert(!pool->has_uab_sets);
    assert(pool->dirty_offset == 0);
    assert(e->dev.uab_sampler_update_gen == sg_before + 1);
@@ -4556,12 +4667,18 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    for (uint32_t b = 0; b < uab_set_size; ++b)
       assert(pool_mem[b] == 0);
 
-   /* Subsequent UAB allocation on the clean pool emits zero flushes. */
+   /* Subsequent UAB allocation on the clean pool emits zero flushes and gets a
+    * strictly fresh nonzero alloc_id even when recycling the same pointer. */
    hk_desc_drain_flush_fence();
    reset_flushes();
    assert(hk_AllocateDescriptorSets(dev, &alloc_uab, &ds) == VK_SUCCESS);
+   struct hk_descriptor_set *uab_set2 = hk_descriptor_set_from_handle(ds);
+   assert(uab_set2 == uab_set);
+   assert(uab_set2->alloc_id != 0 && uab_set2->alloc_id != uab_aid_before);
+   assert(uab_set2->buf_update_gen == 0 && uab_set2->buf_update_writers == 0);
    assert(flush_count == 0 && fence_count == 0 && !hk_desc_flush_fence_pending);
    assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   assert(uab_set2->alloc_id == 0);
 
    /* Non-UAB allocation followed by reset must NOT bump UAB gens. */
    assert(hk_AllocateDescriptorSets(dev, &alloc_plain, &ds) == VK_SUCCESS);
