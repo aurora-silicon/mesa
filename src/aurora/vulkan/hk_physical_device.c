@@ -596,6 +596,18 @@ hk_get_device_features(
       .cooperativeMatrixDecodeVector =
          supported_extensions->NV_cooperative_matrix_decode_vector,
 
+      /* VK_EXT_cooperative_matrix_maintenance1 */
+      .cooperativeMatrixProperties2 =
+         supported_extensions->EXT_cooperative_matrix_maintenance1,
+      .cooperativeMatrixReductions =
+         supported_extensions->EXT_cooperative_matrix_maintenance1,
+      .cooperativeMatrixConversions =
+         supported_extensions->EXT_cooperative_matrix_maintenance1,
+      .cooperativeMatrixPerElementOperations =
+         supported_extensions->EXT_cooperative_matrix_maintenance1,
+      .cooperativeMatrixGetCoordinate =
+         supported_extensions->EXT_cooperative_matrix_maintenance1,
+
       .shaderInt8 = true,
       .descriptorIndexing = true,
       .shaderInputAttachmentArrayDynamicIndexing = true,
@@ -2788,12 +2800,17 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    /* VK_NV_cooperative_matrix2 (workgroup scope, flexible dimensions, tensor
     * addressing, block loads, per-element operations, reductions, conversions)
-    * is lowered on M5 (AGX3C) and G18G (AGX3D tiled16); AGX3B stays off until
-    * hardware-verified. */
+    * and VK_EXT_cooperative_matrix_maintenance1 are lowered on all AGX3
+    * cooperative-matrix encodings: M5 (AGX3C GEMM16) and AGX3B / G18G
+    * (tiled16 / GEMM16). */
    supported_extensions.NV_cooperative_matrix2 =
-      m5_cmat || agx_chip_is_agx3d(pdev->dev.chip);
+      agx_encoding_is_agx3(agx_chip_isa_encoding(pdev->dev.chip)) &&
+      agx_chip_cooperative_matrix_supported(pdev->dev.chip);
    supported_extensions.NV_cooperative_matrix_decode_vector =
       supported_extensions.NV_cooperative_matrix2;
+   supported_extensions.EXT_cooperative_matrix_maintenance1 =
+      supported_extensions.NV_cooperative_matrix2;
+   (void)m5_cmat;
 
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
@@ -3437,6 +3454,20 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
       unsigned max_size =
          gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ||
          mm_enc == AGX_ISA_ENCODING_AGX3D ? 16 : 8;
+      if (!gemm16 && max_size == 16) {
+         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+            *p = (VkCooperativeMatrixPropertiesKHR) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+               .MSize = 16, .NSize = 16, .KSize = 16,
+               .AType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .BType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .CType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .saturatingAccumulation = VK_FALSE,
+               .scope = VK_SCOPE_SUBGROUP_KHR,
+            };
+         }
+      }
       if (gemm16) {
          const struct {
             VkComponentTypeKHR a, b, c;
@@ -3475,10 +3506,18 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
             {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
             {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
-            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT},
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR},
          };
          for (unsigned size = max_size; size >= 8; size /= 2) {
+            const bool f16_accum =
+               hk_cmat_has_native_f16_accum(mm_enc, gemm16, size);
             for (unsigned i = 0; i < ARRAY_SIZE(fp8_configs); ++i) {
+               if (fp8_configs[i].c == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                   !f16_accum)
+                  continue;
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
                   *p = (VkCooperativeMatrixPropertiesKHR) {
                      .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
@@ -3521,12 +3560,12 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                }
             }
          }
-         if (size == 16 && pdev->vk.supported_features.shaderBFloat16CooperativeMatrix) {
+         if (pdev->vk.supported_features.shaderBFloat16CooperativeMatrix) {
             for (unsigned swap = 0; swap < 2; ++swap) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
                   *p = (VkCooperativeMatrixPropertiesKHR) {
                      .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
-                     .MSize = 16, .NSize = 16, .KSize = 16,
+                     .MSize = size, .NSize = size, .KSize = size,
                      .AType = swap ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_BFLOAT16_KHR,
                      .BType = swap ? VK_COMPONENT_TYPE_BFLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT16_KHR,
                      .CType = VK_COMPONENT_TYPE_FLOAT32_KHR,
@@ -3540,6 +3579,70 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
       }
    }
    return vk_outarray_status(&out);
+}
+
+struct hk_cmat_flex_config {
+   VkComponentTypeKHR a, b, c;
+   VkBool32 sat;
+};
+
+static const struct hk_cmat_flex_config hk_cmat_flex_configs[] = {
+   {VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
+};
+
+static bool
+hk_cmat_flex_config_supported(const struct hk_cmat_flex_config *cfg,
+                              bool gemm16, bool bf16, bool fp8,
+                              bool workgroup_scope)
+{
+   const bool is_int8 =
+      cfg->a == VK_COMPONENT_TYPE_SINT8_KHR ||
+      cfg->a == VK_COMPONENT_TYPE_UINT8_KHR ||
+      cfg->b == VK_COMPONENT_TYPE_SINT8_KHR ||
+      cfg->b == VK_COMPONENT_TYPE_UINT8_KHR;
+   if (is_int8 && !gemm16)
+      return false;
+   /* FP32 A/B operands lower via tiled 8x8 f32matmad (not hardware GEMM16)
+    * and stay subgroup-only because a 256-wide 4-byte workgroup exchange strip
+    * would exceed AGX_CMAT_WG_SHARED_BYTES (8 KiB). */
+   if (cfg->a == VK_COMPONENT_TYPE_FLOAT32_KHR && (gemm16 || workgroup_scope))
+      return false;
+   if (!bf16 && (cfg->a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+                 cfg->b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
+      return false;
+   const bool is_fp8 =
+      cfg->a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+      cfg->a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
+      cfg->b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+      cfg->b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT;
+   if (is_fp8 && (!fp8 || (gemm16 && cfg->c == VK_COMPONENT_TYPE_FLOAT16_KHR)))
+      return false;
+   if (workgroup_scope && cfg->sat)
+      return false;
+   return true;
 }
 
 /* The 16x16x16 configurations, at subgroup scope, in multiples of 16 in
@@ -3559,79 +3662,38 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       (mm_enc == AGX_ISA_ENCODING_AGX3C ||
        mm_enc == AGX_ISA_ENCODING_AGX3D);
    if (!pdev->vk.supported_features.cooperativeMatrixFlexibleDimensions ||
-       (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3D))
+       (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3B &&
+        mm_enc != AGX_ISA_ENCODING_AGX3D))
       return vk_outarray_status(&out);
 
    const bool bf16 = pdev->vk.supported_features.shaderBFloat16CooperativeMatrix;
    const bool fp8 = pdev->vk.supported_features.shaderFloat8CooperativeMatrix;
-   const struct {
-      VkComponentTypeKHR a, b, c;
-      VkBool32 sat;
-   } configs[] = {
-      {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
-      {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
-      {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
-      {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
-      {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-      if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
-         continue;
-      if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
-                    configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
-         continue;
-      if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                   configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
-                   configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                   configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
+   for (unsigned i = 0; i < ARRAY_SIZE(hk_cmat_flex_configs); ++i) {
+      const struct hk_cmat_flex_config *cfg = &hk_cmat_flex_configs[i];
+      if (!hk_cmat_flex_config_supported(cfg, gemm16, bf16, fp8, false))
          continue;
       vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
          *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
             .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
             .MGranularity = 16, .NGranularity = 16, .KGranularity = 16,
-            .AType = configs[i].a, .BType = configs[i].b,
-            .CType = configs[i].c, .ResultType = configs[i].c,
-            .saturatingAccumulation = configs[i].sat,
+            .AType = cfg->a, .BType = cfg->b,
+            .CType = cfg->c, .ResultType = cfg->c,
+            .saturatingAccumulation = cfg->sat,
             .scope = VK_SCOPE_SUBGROUP_KHR,
             .workgroupInvocations = 0,
          };
       }
    }
    if (pdev->vk.supported_features.cooperativeMatrixWorkgroupScope) {
-      for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-         /* These shapes allow K >= 32. A larger K is split into products of 16,
-          * each of which would saturate, instead of the final sum only.
-          */
-         if (configs[i].sat)
+      for (unsigned i = 0; i < ARRAY_SIZE(hk_cmat_flex_configs); ++i) {
+         const struct hk_cmat_flex_config *cfg = &hk_cmat_flex_configs[i];
+         if (!hk_cmat_flex_config_supported(cfg, gemm16, bf16, fp8, true))
             continue;
          const bool is_int8 =
-            configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-            configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR ||
-            configs[i].b == VK_COMPONENT_TYPE_SINT8_KHR ||
-            configs[i].b == VK_COMPONENT_TYPE_UINT8_KHR;
-         if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
-                       configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
-            continue;
-         if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                      configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
-                      configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                      configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
-            continue;
+            cfg->a == VK_COMPONENT_TYPE_SINT8_KHR ||
+            cfg->a == VK_COMPONENT_TYPE_UINT8_KHR ||
+            cfg->b == VK_COMPONENT_TYPE_SINT8_KHR ||
+            cfg->b == VK_COMPONENT_TYPE_UINT8_KHR;
          unsigned wg_count = 0;
          const struct hk_cmat_wg_shape *wg_shapes =
             hk_cmat_wg_shape_table(gemm16, is_int8, &wg_count);
@@ -3642,11 +3704,91 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
                   .MGranularity = wg_shapes[w].m_gran,
                   .NGranularity = wg_shapes[w].n_gran,
                   .KGranularity = wg_shapes[w].k_gran,
-                  .AType = configs[i].a, .BType = configs[i].b,
-                  .CType = configs[i].c, .ResultType = configs[i].c,
+                  .AType = cfg->a, .BType = cfg->b,
+                  .CType = cfg->c, .ResultType = cfg->c,
                   .saturatingAccumulation = VK_FALSE,
                   .scope = VK_SCOPE_WORKGROUP_KHR,
                   .workgroupInvocations = wg_shapes[w].wg_invocations,
+               };
+            }
+         }
+      }
+   }
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetPhysicalDeviceCooperativeMatrixProperties2EXT(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceCooperativeMatrixInfo2EXT *pInfo,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixProperties2EXT *pProperties)
+{
+   VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixProperties2EXT, out, pProperties,
+                          pPropertyCount);
+   const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+   const bool gemm16 =
+      (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+      (mm_enc == AGX_ISA_ENCODING_AGX3C ||
+       mm_enc == AGX_ISA_ENCODING_AGX3D);
+   if (!pdev->vk.supported_features.cooperativeMatrixProperties2 ||
+       (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3B &&
+        mm_enc != AGX_ISA_ENCODING_AGX3D))
+      return vk_outarray_status(&out);
+
+   if (pInfo->subgroupSize != 0 && pInfo->subgroupSize != 32)
+      return vk_outarray_status(&out);
+   if (pInfo->flags & ~VK_COOPERATIVE_MATRIX_SATURATING_ACCUMULATION_BIT_EXT)
+      return vk_outarray_status(&out);
+
+   const bool sat =
+      (pInfo->flags & VK_COOPERATIVE_MATRIX_SATURATING_ACCUMULATION_BIT_EXT) != 0;
+   const bool bf16 = pdev->vk.supported_features.shaderBFloat16CooperativeMatrix;
+   const bool fp8 = pdev->vk.supported_features.shaderFloat8CooperativeMatrix;
+
+   if (pInfo->scope == VK_SCOPE_SUBGROUP_KHR) {
+      for (unsigned i = 0; i < ARRAY_SIZE(hk_cmat_flex_configs); ++i) {
+         const struct hk_cmat_flex_config *cfg = &hk_cmat_flex_configs[i];
+         if ((bool)cfg->sat != sat)
+            continue;
+         if (!hk_cmat_flex_config_supported(cfg, gemm16, bf16, fp8, false))
+            continue;
+         vk_outarray_append_typed(VkCooperativeMatrixProperties2EXT, &out, p) {
+            *p = (VkCooperativeMatrixProperties2EXT) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT,
+               .MGranularity = 16, .NGranularity = 16, .KGranularity = 16,
+               .AType = cfg->a, .BType = cfg->b,
+               .CType = cfg->c, .ResultType = cfg->c,
+            };
+         }
+      }
+   } else if (pInfo->scope == VK_SCOPE_WORKGROUP_KHR &&
+              pdev->vk.supported_features.cooperativeMatrixWorkgroupScope &&
+              !sat) {
+      for (unsigned i = 0; i < ARRAY_SIZE(hk_cmat_flex_configs); ++i) {
+         const struct hk_cmat_flex_config *cfg = &hk_cmat_flex_configs[i];
+         if (!hk_cmat_flex_config_supported(cfg, gemm16, bf16, fp8, true))
+            continue;
+         const bool is_int8 =
+            cfg->a == VK_COMPONENT_TYPE_SINT8_KHR ||
+            cfg->a == VK_COMPONENT_TYPE_UINT8_KHR ||
+            cfg->b == VK_COMPONENT_TYPE_SINT8_KHR ||
+            cfg->b == VK_COMPONENT_TYPE_UINT8_KHR;
+         unsigned wg_count = 0;
+         const struct hk_cmat_wg_shape *wg_shapes =
+            hk_cmat_wg_shape_table(gemm16, is_int8, &wg_count);
+         for (unsigned w = 0; w < wg_count; ++w) {
+            if (wg_shapes[w].wg_invocations != pInfo->invocations)
+               continue;
+            vk_outarray_append_typed(VkCooperativeMatrixProperties2EXT, &out, p) {
+               *p = (VkCooperativeMatrixProperties2EXT) {
+                  .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT,
+                  .MGranularity = wg_shapes[w].m_gran,
+                  .NGranularity = wg_shapes[w].n_gran,
+                  .KGranularity = wg_shapes[w].k_gran,
+                  .AType = cfg->a, .BType = cfg->b,
+                  .CType = cfg->c, .ResultType = cfg->c,
                };
             }
          }

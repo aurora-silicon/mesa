@@ -797,13 +797,15 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
     * and stores are lowered: they inline the decode functions they call,
     * which the rest of the lowering must then see. On M5 (AGX3C) and G18G
     * (AGX3D with DRM_ASAHI_FEATURE_COMPUTE_MATRIX), hardware 16x16 GEMM lets
-    * matrix pieces pair K 64 deep; without GEMM16, G18G falls back to the
-    * four-8x8-tile layout_16_tiled without K pairing. */
+    * matrix pieces pair K 64 deep; without GEMM16 (AGX3B and AGX3D without
+    * COMPUTE_MATRIX), matrices use the four-8x8-tile layout_16_tiled without
+    * K pairing. */
    const struct hk_physical_device *cmat_pdev =
       (const struct hk_physical_device *)vk_pdev;
    const enum agx_chip cmat_chip = cmat_pdev->dev.chip;
-   if (agx_chip_g17_m5(cmat_chip) || agx_chip_is_agx3d(cmat_chip)) {
-      const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(cmat_chip);
+   const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(cmat_chip);
+   if (agx_encoding_is_agx3(cmat_enc) &&
+       agx_chip_cooperative_matrix_supported(cmat_chip)) {
       const bool cmat_gemm16 =
          cmat_enc == AGX_ISA_ENCODING_AGX3C ||
          (cmat_enc == AGX_ISA_ENCODING_AGX3D &&
