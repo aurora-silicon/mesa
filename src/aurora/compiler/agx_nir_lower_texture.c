@@ -1714,15 +1714,15 @@ buffer_image_raw_classify(nir_intrinsic_instr *intr,
       return false;
 
    const bool known_in_bounds = (intr_access & ACCESS_IN_BOUNDS) != 0;
-   /* Clamp only non-empty, non-sparse fast raw loads. For a uniform
-    * descriptor, the size check and last index can fold into the preamble.
-    * Divergent handles still use each lane's own size. Keep explicit bounds
-    * checks on stores, coherent/volatile loads and potentially sparse long
-    * accesses, and on targets without a shader preamble.
+   /* Clamp non-empty, non-sparse fast raw loads, matching lower_buffer_texture()
+    * so lazy and eager long-texel compilation emit the same main-shader bounds
+    * path. For a uniform descriptor, the size check and last index fold into
+    * the preamble; divergent handles still use each lane's own size. Keep
+    * explicit bounds checks on stores, coherent/volatile loads, non-fast long
+    * loads, and targets without a shader preamble.
     */
    const bool uniform_clamped_raw =
       !store && !sparse && allow_fast_raw && !known_in_bounds &&
-      !long_in_fast_raw &&
       !(intr_access & (ACCESS_COHERENT | ACCESS_VOLATILE)) &&
       !options->g18g;
 

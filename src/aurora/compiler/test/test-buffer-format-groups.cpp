@@ -2584,7 +2584,8 @@ TEST(BufferFormatGroups, FastLongStorageTexelBuffersAvoidSwitchAndHandle64BitCoo
             EXPECT_EQ(eval.outputs[0][c], exp);
          }
       }
-      /* Out-of-bounds: zero writes, OOB load returns (0, 0, 0, RGBA32 ? 0 : one) */
+      /* Out-of-bounds: zero writes, clamped OOB load reads size - 1 with
+       * 64-bit addressing and masks to (0, 0, 0, RGBA32 ? 0 : one). */
       {
          BufferGraphEvaluator eval;
          eval.use_handle_offset = true;
@@ -2594,7 +2595,10 @@ TEST(BufferFormatGroups, FastLongStorageTexelBuffersAvoidSwitchAndHandle64BitCoo
          eval.rgb32 = tc.long_kind;
          eval.list(&nir_shader_get_entrypoint(b.shader)->body);
          EXPECT_EQ(eval.storage_raw_writes, 0u);
-         EXPECT_EQ(eval.storage_raw_reads, 0u);
+         EXPECT_EQ(eval.storage_raw_reads, 1u);
+         ASSERT_EQ(eval.storage_read_words.size(), 1u);
+         EXPECT_EQ(eval.storage_read_words[0],
+                   uint64_t(coord_hi - 1u) * tc.stride);
          ASSERT_EQ(eval.outputs.size(), 1u);
          const uint32_t one = 1u;
          for (unsigned c = 0; c < tc.read_comps; ++c) {
@@ -5771,7 +5775,9 @@ TEST(StorageTexelBufferRaw, GroupedLongBoundsAndResidency)
             eval.rgb32 = kind;
             eval.list(body);
             const bool fast = kind == AGX_G17P_BUFFER_TEXTURE_RAW_R32;
-            const bool clamp = fast && type == nir_type_uint32;
+            const bool clamp =
+               fast || (type == nir_type_float32 &&
+                        kind == AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32);
             const bool fallback = clamp && size == 0;
             EXPECT_EQ(eval.mode_reads, 1u);
             EXPECT_EQ(eval.storage_raw_writes, 0u);
@@ -5809,5 +5815,355 @@ TEST(StorageTexelBufferRaw, GroupedLongBoundsAndResidency)
          }
       }
       ralloc_free(b.shader);
+   }
+}
+
+/* Lazy (no_long_buffer = true) and eager (no_long_buffer = false) lowering of
+ * R32/RG32/RGBA32_UINT and formatless float32 RWBuffer accesses must both keep
+ * uniform_clamped_raw active across standalone loads, grouped loads,
+ * same-descriptor RMW, and cross-descriptor copies, preserving identical
+ * branch/load/store structure, empty-view fallback, and 64-bit long-view
+ * clamping. */
+TEST(StorageTexelBufferRaw, LazyAndEagerLongParityAcrossShapes)
+{
+   enum class Shape {
+      StandaloneLoad,
+      GroupedLoads,
+      SameDescRmw,
+      CrossDescCopy,
+   };
+
+   const struct {
+      Shape shape;
+      enum pipe_format format;
+      nir_alu_type type;
+      unsigned read_mask;
+      unsigned expected_top_ifs;
+      unsigned expected_total_ifs;
+      unsigned expected_load_ops;
+      bool has_store;
+   } cases[] = {
+      {Shape::StandaloneLoad, PIPE_FORMAT_R32_UINT, nir_type_uint32, 0xfu, 1u,
+       1u, 1u, false},
+      {Shape::StandaloneLoad, PIPE_FORMAT_NONE, nir_type_float32, 0x1u, 1u, 1u,
+       1u, false},
+      {Shape::StandaloneLoad, PIPE_FORMAT_NONE, nir_type_float32, 0xfu, 1u, 3u,
+       1u, false},
+      {Shape::GroupedLoads, PIPE_FORMAT_R32_UINT, nir_type_uint32, 0xfu, 1u,
+       1u, 2u, false},
+      {Shape::GroupedLoads, PIPE_FORMAT_NONE, nir_type_float32, 0x1u, 1u, 1u,
+       2u, false},
+      {Shape::GroupedLoads, PIPE_FORMAT_NONE, nir_type_float32, 0xfu, 1u, 3u,
+       2u, false},
+      {Shape::SameDescRmw, PIPE_FORMAT_R32_UINT, nir_type_uint32, 0xfu, 2u, 3u,
+       1u, true},
+      {Shape::SameDescRmw, PIPE_FORMAT_NONE, nir_type_float32, 0xfu, 2u, 7u,
+       1u, true},
+      {Shape::CrossDescCopy, PIPE_FORMAT_R32_UINT, nir_type_uint32, 0xfu, 2u,
+       3u, 1u, true},
+      {Shape::CrossDescCopy, PIPE_FORMAT_NONE, nir_type_float32, 0xfu, 2u, 7u,
+       1u, true},
+   };
+
+   auto build_shape = [](Shape shape, enum pipe_format fmt, nir_alu_type type,
+                         unsigned read_mask) -> nir_shader * {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "rwbuf lazy eager parity");
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *src_h = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *c0 = nir_vec4(&b, idx, zero, zero, zero);
+
+      switch (shape) {
+      case Shape::StandaloneLoad: {
+         nir_def *v = nir_bindless_image_load(
+            &b, 4, 32, src_h, c0, zero, zero,
+            .image_dim = GLSL_SAMPLER_DIM_BUF, .format = fmt,
+            .dest_type = type);
+         nir_store_global(&b, nir_channels(&b, v, read_mask),
+                          nir_imm_int64(&b, 0x200000));
+         break;
+      }
+      case Shape::GroupedLoads: {
+         nir_def *c1 = nir_vec4(&b, nir_iadd_imm(&b, idx, 1), zero, zero, zero);
+         nir_def *v0 = nir_bindless_image_load(
+            &b, 4, 32, src_h, c0, zero, zero,
+            .image_dim = GLSL_SAMPLER_DIM_BUF, .format = fmt,
+            .dest_type = type);
+         nir_def *v1 = nir_bindless_image_load(
+            &b, 4, 32, src_h, c1, zero, zero,
+            .image_dim = GLSL_SAMPLER_DIM_BUF, .format = fmt,
+            .dest_type = type);
+         nir_def *sum = nir_iadd(&b, nir_channels(&b, v0, read_mask),
+                                 nir_channels(&b, v1, read_mask));
+         nir_store_global(&b, sum, nir_imm_int64(&b, 0x200000));
+         break;
+      }
+      case Shape::SameDescRmw:
+      case Shape::CrossDescCopy: {
+         const unsigned dst_set = shape == Shape::CrossDescCopy ? 1u : 0u;
+         nir_def *dst_h = nir_bindless_image_agx(
+            &b, nir_imm_int(&b, AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET),
+            .desc_set = dst_set);
+         nir_def *v = nir_bindless_image_load(
+            &b, 4, 32, src_h, c0, zero, zero,
+            .image_dim = GLSL_SAMPLER_DIM_BUF, .format = fmt,
+            .dest_type = type);
+         nir_def *next = nir_iadd_imm(&b, v, 1);
+         nir_bindless_image_store(&b, dst_h, c0, zero, next, zero,
+                                  .image_dim = GLSL_SAMPLER_DIM_BUF,
+                                  .format = fmt, .src_type = type);
+         nir_store_global(&b, next, nir_imm_int64(&b, 0x200000));
+         break;
+      }
+      }
+      return b.shader;
+   };
+
+   auto count_ops = [](nir_shader *shader, unsigned *gloads, unsigned *gstores,
+                       unsigned *umins) {
+      *gloads = 0;
+      *gstores = 0;
+      *umins = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global)
+                  ++(*gloads);
+               else if (intr->intrinsic == nir_intrinsic_store_global)
+                  ++(*gstores);
+            } else if (instr->type == nir_instr_type_alu &&
+                       nir_instr_as_alu(instr)->op == nir_op_umin) {
+               ++(*umins);
+            }
+         }
+      }
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "shape=" << int(tc.shape) << " fmt=" << tc.format
+                   << " mask=" << tc.read_mask);
+      nir_shader *lazy =
+         build_shape(tc.shape, tc.format, tc.type, tc.read_mask);
+      nir_shader *eager =
+         build_shape(tc.shape, tc.format, tc.type, tc.read_mask);
+
+      lower_buffer_shader(lazy, false, true);
+      lower_buffer_shader(eager, false, false);
+
+      EXPECT_EQ(count_top_level_ifs(lazy), tc.expected_top_ifs);
+      EXPECT_EQ(count_top_level_ifs(eager), tc.expected_top_ifs);
+      EXPECT_EQ(count_ifs_recursive(&nir_shader_get_entrypoint(lazy)->body),
+                tc.expected_total_ifs);
+      EXPECT_EQ(count_ifs_recursive(&nir_shader_get_entrypoint(eager)->body),
+                tc.expected_total_ifs);
+      EXPECT_EQ(count_long_reads(&nir_shader_get_entrypoint(eager)->body), 0u);
+
+      unsigned lazy_loads = 0, lazy_stores = 0, lazy_umins = 0;
+      unsigned eager_loads = 0, eager_stores = 0, eager_umins = 0;
+      count_ops(lazy, &lazy_loads, &lazy_stores, &lazy_umins);
+      count_ops(eager, &eager_loads, &eager_stores, &eager_umins);
+      EXPECT_GT(lazy_loads, 0u);
+      EXPECT_GT(lazy_umins, 0u);
+      EXPECT_EQ(lazy_loads, eager_loads);
+      EXPECT_EQ(lazy_stores, eager_stores);
+      EXPECT_EQ(lazy_umins, eager_umins);
+
+      std::vector<uint32_t> modes = {AGX_G17P_BUFFER_TEXTURE_RAW_R32};
+      if (tc.format == PIPE_FORMAT_NONE)
+         modes.push_back(AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT);
+
+      const std::pair<uint32_t, uint32_t> runs[] = {
+         {0u, 0u},
+         {16u, 5u},
+         {16u, 15u},
+         {16u, 16u},
+      };
+      for (uint32_t mode : modes) {
+         const uint32_t one =
+            mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT ? 0x3f800000u : 1u;
+         for (const auto &[elements, index] : runs) {
+            BufferGraphEvaluator eval_lazy, eval_eager;
+            for (BufferGraphEvaluator *e : {&eval_lazy, &eval_eager}) {
+               e->use_handle_offset = true;
+               e->index = index;
+               e->elements = elements;
+               e->tail = 2;
+               e->rgb32 = mode;
+               if (elements > 0u && index >= elements)
+                  e->raw_mem[elements - 1u] = 0xdeadbeefu;
+            }
+            eval_lazy.list(&nir_shader_get_entrypoint(lazy)->body);
+            eval_eager.list(&nir_shader_get_entrypoint(eager)->body);
+
+            EXPECT_EQ(eval_lazy.storage_raw_reads, eval_eager.storage_raw_reads);
+            EXPECT_EQ(eval_lazy.storage_read_words,
+                      eval_eager.storage_read_words);
+            EXPECT_EQ(eval_lazy.storage_raw_writes,
+                      eval_eager.storage_raw_writes);
+            EXPECT_EQ(eval_lazy.texture_reads, eval_eager.texture_reads);
+            EXPECT_EQ(eval_lazy.pbe_stores, eval_eager.pbe_stores);
+            EXPECT_EQ(eval_lazy.outputs, eval_eager.outputs);
+            EXPECT_EQ(eval_lazy.raw_mem, eval_eager.raw_mem);
+
+            if (elements == 0u) {
+               EXPECT_EQ(eval_eager.storage_raw_reads, 0u);
+               EXPECT_EQ(eval_eager.storage_raw_writes, 0u);
+               EXPECT_EQ(eval_eager.texture_reads, tc.expected_load_ops);
+               EXPECT_EQ(eval_eager.pbe_stores, 0u);
+            } else {
+               const bool in_bounds = index < elements;
+               EXPECT_EQ(eval_eager.texture_reads, 0u);
+               EXPECT_EQ(eval_eager.pbe_stores, 0u);
+               EXPECT_EQ(eval_eager.storage_raw_reads, tc.expected_load_ops);
+               ASSERT_EQ(eval_eager.storage_read_words.size(),
+                         tc.expected_load_ops);
+               for (unsigned l = 0; l < tc.expected_load_ops; ++l) {
+                  EXPECT_EQ(eval_eager.storage_read_words[l],
+                            uint64_t(std::min(index + l, elements - 1u)));
+               }
+               EXPECT_EQ(eval_eager.storage_raw_writes,
+                         (tc.has_store && in_bounds) ? 1u : 0u);
+               if (!in_bounds)
+                  EXPECT_EQ(eval_eager.raw_mem[elements - 1u], 0xdeadbeefu);
+
+               ASSERT_EQ(eval_eager.outputs.size(), 1u);
+               uint32_t exp[4] = {0, 0, 0, 0};
+               if (tc.shape == Shape::StandaloneLoad) {
+                  exp[0] =
+                     in_bounds ? BufferGraphEvaluator::raw_word(index) : 0u;
+                  exp[3] = one;
+               } else if (tc.shape == Shape::GroupedLoads) {
+                  for (unsigned l = 0; l < 2u; ++l) {
+                     exp[0] += (index + l < elements)
+                                  ? BufferGraphEvaluator::raw_word(index + l)
+                                  : 0u;
+                     exp[3] += one;
+                  }
+               } else {
+                  exp[0] =
+                     (in_bounds ? BufferGraphEvaluator::raw_word(index) : 0u) +
+                     1u;
+                  exp[1] = 1u;
+                  exp[2] = 1u;
+                  exp[3] = one + 1u;
+                  if (in_bounds)
+                     EXPECT_EQ(eval_eager.raw_mem[index], exp[0]);
+               }
+               unsigned out_c = 0;
+               for (unsigned c = 0; c < 4; ++c) {
+                  if (tc.read_mask & (1u << c))
+                     EXPECT_EQ(eval_eager.outputs[0][out_c++], exp[c]);
+               }
+            }
+         }
+      }
+
+      /* Verify eager 64-bit long-view clamping (both in-bounds and OOB) and
+       * empty-view fallback, including RGBA32 stride-4 scalar-.x overflow. */
+      std::vector<std::pair<uint32_t, unsigned>> long_modes = {
+         {AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32, 1u},
+      };
+      if (tc.format == PIPE_FORMAT_NONE) {
+         long_modes.push_back({AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32, 4u});
+      }
+      const uint32_t coord_hi = (1u << 30) + 7u;
+      const std::pair<uint32_t, uint32_t> long_runs[] = {
+         {0u, 0u},
+         {coord_hi + 2u, coord_hi},
+         {coord_hi, coord_hi},
+      };
+      for (const auto &[long_mode, stride] : long_modes) {
+         for (const auto &[elements, index] : long_runs) {
+            BufferGraphEvaluator eval;
+            eval.use_handle_offset = true;
+            eval.index = index;
+            eval.elements = elements;
+            eval.tail = 0;
+            eval.rgb32 = long_mode;
+            if (elements > 0u && index >= elements)
+               eval.raw_mem[uint64_t(elements - 1u) * stride] = 0xdeadbeefu;
+            eval.list(&nir_shader_get_entrypoint(eager)->body);
+
+            if (elements == 0u) {
+               EXPECT_EQ(eval.storage_raw_reads, 0u);
+               EXPECT_EQ(eval.storage_raw_writes, 0u);
+               EXPECT_EQ(eval.texture_reads, tc.expected_load_ops);
+               EXPECT_EQ(eval.pbe_stores, 0u);
+            } else {
+               const bool in_bounds = index < elements;
+               EXPECT_EQ(eval.texture_reads, 0u);
+               EXPECT_EQ(eval.pbe_stores, 0u);
+               EXPECT_EQ(eval.storage_raw_reads, tc.expected_load_ops);
+               ASSERT_EQ(eval.storage_read_words.size(), tc.expected_load_ops);
+               for (unsigned l = 0; l < tc.expected_load_ops; ++l) {
+                  const uint32_t clamped = std::min(index + l, elements - 1u);
+                  EXPECT_EQ(eval.storage_read_words[l],
+                            uint64_t(clamped) * stride);
+               }
+               EXPECT_EQ(eval.storage_raw_writes,
+                         (tc.has_store && in_bounds) ? 1u : 0u);
+               if (!in_bounds) {
+                  EXPECT_EQ(eval.raw_mem[uint64_t(elements - 1u) * stride],
+                            0xdeadbeefu);
+               }
+
+               ASSERT_EQ(eval.outputs.size(), 1u);
+               uint32_t exp[4] = {0, 0, 0, 0};
+               if (tc.shape == Shape::StandaloneLoad) {
+                  for (unsigned c = 0; c < 4; ++c) {
+                     if (in_bounds) {
+                        exp[c] = c < stride
+                                    ? BufferGraphEvaluator::raw_word(
+                                         uint64_t(index) * stride + c)
+                                    : (c == 3 ? 1u : 0u);
+                     } else {
+                        exp[c] = (c == 3 && stride < 4) ? 1u : 0u;
+                     }
+                  }
+               } else if (tc.shape == Shape::GroupedLoads) {
+                  for (unsigned l = 0; l < 2u; ++l) {
+                     const bool li_ib = index + l < elements;
+                     for (unsigned c = 0; c < 4; ++c) {
+                        if (li_ib) {
+                           exp[c] += c < stride
+                                        ? BufferGraphEvaluator::raw_word(
+                                             uint64_t(index + l) * stride + c)
+                                        : (c == 3 ? 1u : 0u);
+                        } else if (c == 3 && stride < 4) {
+                           exp[c] += 1u;
+                        }
+                     }
+                  }
+               } else {
+                  for (unsigned c = 0; c < 4; ++c) {
+                     uint32_t base_v;
+                     if (in_bounds) {
+                        base_v = c < stride
+                                    ? BufferGraphEvaluator::raw_word(
+                                         uint64_t(index) * stride + c)
+                                    : (c == 3 ? 1u : 0u);
+                     } else {
+                        base_v = (c == 3 && stride < 4) ? 1u : 0u;
+                     }
+                     exp[c] = base_v + 1u;
+                     if (in_bounds && c < stride)
+                        EXPECT_EQ(eval.raw_mem[uint64_t(index) * stride + c],
+                                  exp[c]);
+                  }
+               }
+               unsigned out_c = 0;
+               for (unsigned c = 0; c < 4; ++c) {
+                  if (tc.read_mask & (1u << c))
+                     EXPECT_EQ(eval.outputs[0][out_c++], exp[c]);
+               }
+            }
+         }
+      }
+
+      ralloc_free(lazy);
+      ralloc_free(eager);
    }
 }
