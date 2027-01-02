@@ -419,11 +419,12 @@ is_uniform_mov(const agx_instr *I)
 }
 
 /*
- * The AGX3B, AGX3C, and AGX3D copy forms read even uniforms into any 16-bit or
- * 32-bit register across the full 256-half file (ep0 below half 128, ep1 at or
- * above half 128 via agx3_copy_encode_uniform_to_reg16/32_wait, transcoded to
- * AGX3D ep1/ep2). Post-RA lowering splits 64-bit copies into two word copies.
- * AGX2 reads uniforms with its own bitop.
+ * The AGX3B, AGX3C, and AGX3D copy forms read any 16-bit uniform half
+ * (even or odd, 0..511) or even 32-bit uniform into any 16-bit or 32-bit
+ * register across the full 256-half file (ep0 below half 128, ep1 at or
+ * above half 128 via agx3_copy_encode_uniform_to_reg16/32_wait, transcoded
+ * to AGX3D ep1/ep2). Post-RA lowering splits 64-bit copies into two word
+ * copies. AGX2 reads any 16-bit or 32-bit uniform with its own bitop.
  */
 bool
 agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
@@ -437,7 +438,7 @@ agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
           (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32 ||
            I->dest[0].size == AGX_SIZE_64) &&
           I->src[0].value <= AGX_NUM_UNIFORMS - agx_size_align_16(I->src[0].size) &&
-          !(I->src[0].value & 1);
+          (I->dest[0].size == AGX_SIZE_16 || !(I->src[0].value & 1));
 }
 
 static void
