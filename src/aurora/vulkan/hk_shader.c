@@ -40135,6 +40135,8 @@ hk_shader_get_preamble_cs(struct hk_device *dev, struct hk_shader *vs)
          };
          if (agx_compile_shader_nir(nir, &cs_key, &cs->b)) {
             cs->info.stage = MESA_SHADER_COMPUTE;
+            cs->b.info.agx3_preamble_out_size_halfs =
+               vs->b.info.agx3_preamble_out_size_halfs;
             cs->code_ptr = cs->b.binary;
             cs->code_size = cs->b.info.binary_size;
             if (hk_init_link_ht(cs, MESA_SHADER_COMPUTE) == VK_SUCCESS) {

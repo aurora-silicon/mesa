@@ -30299,7 +30299,8 @@ hk_maybe_hoist_vertex_preamble(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
    memset(out.cpu, 0, out_bytes);
 
-   if (!hk_dispatch_preamble_cs(cmd, preamble_cs, gfx->root, out.gpu))
+   if (!hk_dispatch_preamble_cs_ex(cmd, preamble_cs, gfx->root, out.gpu,
+                                   out_bytes))
       return;
 
    unsigned slot = cs->preamble_hoist_next++ & (ARRAY_SIZE(cs->preamble_hoist) - 1);
