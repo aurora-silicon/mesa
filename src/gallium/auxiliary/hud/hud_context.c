@@ -106,13 +106,21 @@ hud_draw_colored_prims(struct hud_context *hud, unsigned prim,
    hud->constants.scale[0] = hud_scale;
    hud->constants.scale[1] = yscale * hud_scale;
    struct pipe_resource *cb_releasebuf = NULL;
-   pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &cb_releasebuf);
+   if (!pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &cb_releasebuf)) {
+      pipe_resource_release(hud->pipe, cb_releasebuf);
+      return;
+   }
 
    struct pipe_resource *vb_releasebuf = NULL;
    u_upload_data(hud->pipe->stream_uploader, 0,
                  num_vertices * 2 * sizeof(float), 16, buffer,
                  &vbuffer.buffer_offset, &vbuffer.buffer.resource, &vb_releasebuf);
    u_upload_unmap(hud->pipe->stream_uploader);
+   if (!vbuffer.buffer.resource) {
+      pipe_resource_release(hud->pipe, vb_releasebuf);
+      pipe_resource_release(hud->pipe, cb_releasebuf);
+      return;
+   }
 
    cso_set_vertex_buffers(cso, 1, &vbuffer);
    cso_set_fragment_shader_handle(hud->cso, hud->fs_color);
@@ -583,7 +591,8 @@ hud_draw_results(struct hud_context *hud, struct pipe_resource *tex)
    pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0,
                            &hud->font_sampler_view);
    cso_set_samplers(cso, MESA_SHADER_FRAGMENT, 1, sampler_states);
-   pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[0]);
+   if (!pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[0]))
+      goto done;
 
    /* draw accumulated vertices for background quads */
    cso_set_blend(cso, &hud->alpha_blend);
@@ -599,7 +608,8 @@ hud_draw_results(struct hud_context *hud, struct pipe_resource *tex)
       hud->constants.scale[0] = hud_scale;
       hud->constants.scale[1] = hud_scale;
 
-      pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[1]);
+      if (!pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[1]))
+         goto done;
 
       cso_set_vertex_buffers(cso, 1, &hud->bg.vbuf);
       cso_draw_arrays(cso, MESA_PRIM_QUADS, 0, hud->bg.num_vertices);
@@ -631,7 +641,8 @@ hud_draw_results(struct hud_context *hud, struct pipe_resource *tex)
    hud->constants.translate[1] = 0;
    hud->constants.scale[0] = hud_scale;
    hud->constants.scale[1] = hud_scale;
-   pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[2]);
+   if (!pipe_upload_constant_buffer0(pipe, MESA_SHADER_VERTEX, &hud->constbuf, &releasebuf[2]))
+      goto done;
 
    if (hud->whitelines.num_vertices) {
       cso_set_vertex_shader_handle(cso, hud->vs_color);
@@ -650,6 +661,9 @@ hud_draw_results(struct hud_context *hud, struct pipe_resource *tex)
    }
 
 done:
+   hud->bg.vbuf.buffer.resource = NULL;
+   hud->text.vbuf.buffer.resource = NULL;
+   hud->whitelines.vbuf.buffer.resource = NULL;
    pipe_resource_release(pipe, releasebuf[2]);
    pipe_resource_release(pipe, releasebuf[1]);
    pipe_resource_release(pipe, releasebuf[0]);

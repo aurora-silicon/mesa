@@ -23,6 +23,7 @@
 
 #include "main/enums.h"
 #include "main/context.h"
+#include "main/errors.h"
 
 #include "st_context.h"
 #include "st_nir.h"
@@ -693,7 +694,11 @@ st_draw_hw_select_prepare_common(struct gl_context *ctx,
    cb.buffer_size = sizeof(consts) - (MAX_CLIP_PLANES - num_planes) * 4 * sizeof(float);
 
    struct pipe_context *pipe = st->pipe;
-   pipe_upload_constant_buffer0(pipe, MESA_SHADER_GEOMETRY, &cb, releasebuf);
+   if (!pipe_upload_constant_buffer0(pipe, MESA_SHADER_GEOMETRY, &cb, releasebuf)) {
+      _mesa_error(ctx, GL_OUT_OF_MEMORY, "uploading select constants");
+      ST_SET_STATE(ctx->NewDriverState, ST_NEW_GS_CONSTANTS);
+      return false;
+   }
 
    struct pipe_shader_buffer buffer;
    memset(&buffer, 0, sizeof(buffer));

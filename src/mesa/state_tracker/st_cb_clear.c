@@ -106,7 +106,7 @@ st_destroy_clear(struct st_context *st)
 /**
  * Helper function to set the clear color fragment shader.
  */
-static void
+static bool
 set_clearcolor_fs(struct st_context *st, union pipe_color_union *color,
                   struct pipe_resource **releasebuf)
 {
@@ -114,13 +114,15 @@ set_clearcolor_fs(struct st_context *st, union pipe_color_union *color,
       .user_buffer = color->f,
       .buffer_size = 4 * sizeof(float),
    };
-   pipe_upload_constant_buffer0(st->pipe, MESA_SHADER_FRAGMENT, &cb, releasebuf);
+   if (!pipe_upload_constant_buffer0(st->pipe, MESA_SHADER_FRAGMENT, &cb, releasebuf))
+      return false;
 
    if (!st->clear.fs) {
       st->clear.fs = st_nir_make_clearcolor_shader(st);
    }
 
    cso_set_fragment_shader_handle(st->cso_context, st->clear.fs);
+   return true;
 }
 
 static void *
@@ -288,7 +290,10 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers,
 
    /* Set constant buffer */
    struct pipe_resource *releasebuf = NULL;
-   set_clearcolor_fs(st, (union pipe_color_union*)&ctx->Color.ClearColor, &releasebuf);
+   if (!set_clearcolor_fs(st, (union pipe_color_union*)&ctx->Color.ClearColor, &releasebuf)) {
+      _mesa_error(ctx, GL_OUT_OF_MEMORY, "glClear");
+      goto out;
+   }
    cso_set_tessctrl_shader_handle(cso, NULL);
    cso_set_tesseval_shader_handle(cso, NULL);
    cso_set_mesh_shader_handle(cso, NULL);
@@ -314,6 +319,7 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers,
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glClear");
    }
 
+out:
    pipe_resource_release(cso->pipe, releasebuf);
 
    /* Restore atomless states via CSO. */
