@@ -253,7 +253,8 @@ hk_rt_features_enabled(const struct vk_features *f)
           f->rayTracingPipelineTraceRaysIndirect ||
           f->pipelineLibraryGroupHandles || f->rayTracingMaintenance1 ||
           f->rayTracingPipelineTraceRaysIndirect2 ||
-          f->rayTracingPositionFetch || f->rayTracingInvocationReorder;
+          f->rayTracingPositionFetch || f->rayTracingInvocationReorder ||
+          f->micromapEXT || f->micromap || f->micromapCaptureReplay;
 }
 
 /* G18G custom sample locations require kernel admission support

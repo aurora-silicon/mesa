@@ -14480,6 +14480,7 @@ hk_libagx_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
    case LIBAGX_AGX3_AS_DESERIALIZE_INDIRECT_SETUP:
    case LIBAGX_AGX3_AS_PROPERTY:
    case LIBAGX_GEN1_AS_PROPERTY:
+   case LIBAGX_OMM_PROPERTY:
    case LIBAGX_PREDICATE_INDIRECT_0:
    case LIBAGX_PREDICATE_INDIRECT_1:
    case LIBAGX_BUILD_INDIRECT_VDM:

@@ -15,6 +15,7 @@
  */
 
 #include "hk_acceleration_structure.h"
+#include "hk_micromap.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
 #include "compiler/nir/nir_builder.h"
@@ -4122,6 +4123,10 @@ hk_m5_as_build_pending_try_queue(
 
    uint32_t total_geom_cap = 0;
    for (uint32_t i = 0; i < infoCount; ++i) {
+      if (dev->g17p_native_as &&
+          (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR ||
+           hk_blas_has_omm(&pInfos[i])))
+         return false;
       if (pInfos[i].geometryCount > HK_M5_AS_BATCH_MAX_GEOMS - total_geom_cap)
          return false;
       total_geom_cap += pInfos[i].geometryCount;

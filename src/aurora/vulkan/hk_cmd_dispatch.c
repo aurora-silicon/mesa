@@ -805,6 +805,16 @@ hk_cmd_resolve_compute_emulation_slow(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_physical_device *phys = hk_device_physical(dev);
 
+   if (shader->omm_source && p_atomic_read(&dev->omm_active)) {
+      struct hk_api_shader *twin = hk_omm_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    if (shader->sparse_bda_source && p_atomic_read(&phys->sparse_bda_residency)) {
       struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
       if (twin) {
@@ -924,6 +934,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
    if (shader) {
       const struct hk_physical_device *phys = hk_device_physical(dev);
       if (unlikely(
+             (shader->omm_source && p_atomic_read_relaxed(&dev->omm_active)) ||
              (shader->sparse_bda_source &&
               p_atomic_read_relaxed(&phys->sparse_bda_residency)) ||
              (shader->lod_bias_source &&
@@ -4153,6 +4164,16 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
    case LIBAGX_GEN1_AS_RESTORE_RECORDS:
    case LIBAGX_GEN1_AS_EMPTY:
    case LIBAGX_GEN1_AS_PATCH_TABLE:
+   case LIBAGX_OMM_BUILD_SCAN_BLOCKS:
+   case LIBAGX_OMM_BUILD_SCAN_SUMS:
+   case LIBAGX_OMM_BUILD_FINALIZE_TRIS:
+   case LIBAGX_OMM_BUILD_COPY_DATA:
+   case LIBAGX_OMM_PROPERTY:
+   case LIBAGX_OMM_COPY:
+   case LIBAGX_OMM_SERIALIZE:
+   case LIBAGX_OMM_DESERIALIZE:
+   case LIBAGX_OMM_BUILD_BLAS_TABLE:
+   case LIBAGX_OMM_SCAN_TLAS:
    case LIBAGX_PREDICATE_INDIRECT_0:
    case LIBAGX_PREDICATE_INDIRECT_1:
    case LIBAGX_BUILD_INDIRECT_VDM:

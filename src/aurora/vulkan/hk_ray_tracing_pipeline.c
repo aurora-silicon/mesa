@@ -489,6 +489,7 @@ struct hk_rt_compiler {
    struct hk_ray_tracing_pipeline *pipeline;
    VkPipelineCreateFlags2KHR flags;
    bool position_fetch;
+   bool opacity_micromap;
    bool uses_tri_pos;
    bool native_agx;
    bool callable_dispatch;
@@ -721,6 +722,29 @@ hk_rt_pipeline_uses_tri_pos(const struct hk_ray_tracing_pipeline *pipeline)
                       nir_hit_object_value_triangle_vertex_positions)
                   return true;
             }
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+hk_rt_pipeline_uses_ray_query(const struct hk_ray_tracing_pipeline *pipeline)
+{
+   for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
+      const struct hk_rt_stage_nir *stage = pipeline->stages[i];
+      if (!stage || !stage->nir)
+         continue;
+      if (stage->nir->info.ray_queries > 0)
+         return true;
+      nir_foreach_variable_in_shader(var, stage->nir) {
+         if (var->data.ray_query)
+            return true;
+      }
+      nir_foreach_function_impl(impl, stage->nir) {
+         nir_foreach_function_temp_variable(var, impl) {
+            if (var->data.ray_query)
+               return true;
          }
       }
    }
@@ -3070,7 +3094,7 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
    bool drain_only = false;
    nir_def *query_flags = hk_m5_rt_trace_ray_query_flags(
       b, flags, pipeline_skip_aabbs, pipeline_skip_triangles, &has_isec,
-      &has_ahit, true, &drain_only);
+      &has_ahit, !compiler->opacity_micromap, &drain_only);
 
    /* Without side-effecting candidate shaders, a ray that runs no closest-hit
     * shader only tells whether it hit anything, so the first accepted hit will
@@ -6901,6 +6925,7 @@ struct hk_rt_compile_job {
    uint32_t keep_start, keep_end;
    bool continuation;
    bool global_stack;
+   bool allow_omm;
    bool submitted;
    VkResult result;
 };
@@ -6995,8 +7020,13 @@ hk_rt_compile_execute(void *data, void *global, int thread_index)
                              job->global_stack, job->max_depth,
                              job->stage_bcsel_exp, job->keep_start,
                              job->keep_end);
+   struct vk_features rt_features = dev->vk.enabled_features;
+   if (!job->allow_omm) {
+      rt_features.micromapEXT = false;
+      rt_features.micromap = false;
+   }
    job->result = hk_compile_shader(dev, &job->info, NULL,
-                                   &dev->vk.enabled_features, NULL, &shader);
+                                   &rt_features, NULL, &shader);
    if (job->result == VK_SUCCESS)
       job->kernel->shader = shader;
 }
@@ -7047,10 +7077,21 @@ hk_compile_rt_kernel_as(
    b->shader->info.workgroup_size[1] = HK_RT_WORKGROUP_SIZE_Y;
    b->shader->info.workgroup_size[2] = HK_RT_WORKGROUP_SIZE_Z;
 
+   const VkPipelineCreateFlags2KHR pipeline_flags =
+      vk_rt_pipeline_create_flags(create_info);
+   const bool dev_omm = dev->vk.enabled_features.micromapEXT ||
+                        dev->vk.enabled_features.micromap;
+   const bool pipeline_omm =
+      dev_omm &&
+      (pipeline_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR) != 0;
+   const bool kernel_allow_omm =
+      pipeline_omm || (dev_omm && hk_rt_pipeline_uses_ray_query(pipeline));
+
    struct hk_rt_compiler compiler = {
       .pipeline = pipeline,
-      .flags = vk_rt_pipeline_create_flags(create_info),
+      .flags = pipeline_flags,
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch,
+      .opacity_micromap = pipeline_omm,
       .uses_tri_pos = hk_rt_pipeline_uses_tri_pos(pipeline),
       .native_agx = dev->m5_native_as || dev->gen1_native_rq,
       .callable_dispatch = hk_callable_dispatch_needed(pipeline),
@@ -7518,6 +7559,7 @@ hk_compile_rt_kernel_as(
       job->stage_bcsel_exp = stage_bcsel_exp;
       job->continuation = compiler.continuation;
       job->global_stack = compiler.global_stack;
+      job->allow_omm = kernel_allow_omm;
       job->keep_start = keep_start;
       job->keep_end = keep_end;
       job->submitted = true;
@@ -7530,7 +7572,12 @@ hk_compile_rt_kernel_as(
    hk_rt_finalize_kernel_nir(dev, b->shader, compiler.continuation,
                              compiler.global_stack, compiler.max_depth,
                              stage_bcsel_exp, keep_start, keep_end);
-   return hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
+   struct vk_features rt_features = dev->vk.enabled_features;
+   if (!kernel_allow_omm) {
+      rt_features.micromapEXT = false;
+      rt_features.micromap = false;
+   }
+   return hk_compile_shader(dev, &info, NULL, &rt_features,
                             pAllocator, &kernel->shader);
 }
 
@@ -7871,7 +7918,8 @@ hk_rt_device_feature_bits(const struct hk_device *dev)
           (f->nullDescriptor ? BITFIELD_BIT(10) : 0) |
           (f->depthClipControl ? BITFIELD_BIT(11) : 0) |
           (f->minLod ? BITFIELD_BIT(12) : 0) |
-          (f->cooperativeMatrixRobustBufferAccess ? BITFIELD_BIT(13) : 0);
+          (f->cooperativeMatrixRobustBufferAccess ? BITFIELD_BIT(13) : 0) |
+          ((f->micromapEXT || f->micromap) ? BITFIELD_BIT(14) : 0);
 }
 
 static void
@@ -7884,6 +7932,7 @@ hk_rt_pipeline_key(struct hk_device *dev,
    const VkPipelineCreateFlags2KHR flags = vk_rt_pipeline_create_flags(info);
    const VkPipelineCreateFlags2KHR semantic =
       flags & (MESA_VK_PIPELINE_RAY_TRACING_FLAGS |
+               VK_PIPELINE_CREATE_2_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR |
                VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
    _mesa_blake3_update(&hash, &semantic, sizeof(semantic));
    _mesa_blake3_update(&hash, &info->maxPipelineRayRecursionDepth,

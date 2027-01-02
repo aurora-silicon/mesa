@@ -664,6 +664,10 @@ struct hk_device {
     * (G15, hk_agx3_gen1_records_first()). */
    bool gen1_records_first;
    bool gen1_native_rq;
+   /* Set once the device queries/creates/builds/deserializes any opacity
+    * micromap or OMM-bearing BLAS, triggering lazy compute OMM twin upgrades
+    * and TLAS OMM presence scans. */
+   uint32_t omm_active;
    bool gen1_as_lock_ready;
    simple_mtx_t gen1_as_lock;
    struct util_dynarray gen1_ases; /* struct hk_gen1_as_slot */
