@@ -932,3 +932,155 @@ TEST_F(InsertWaits, MessagesOfEndedThreadsStayInFlight)
 
    EXPECT_EQ(count_waits_before(other, write), 1u);
 }
+
+static agx_instr *
+emit_image_load(agx_builder *b, unsigned reg_16)
+{
+   agx_index dst = agx_register(reg_16, AGX_SIZE_32);
+   agx_index coords = agx_register(0, AGX_SIZE_32);
+   const agx_index zero = agx_immediate(0);
+   dst.channels_m1 = 3;
+   coords.channels_m1 = 1;
+   return agx_image_load_to(b, dst, coords, zero, zero, zero, zero, agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            false, false);
+}
+
+static agx_instr *
+emit_reg_store(agx_builder *b, unsigned reg_16)
+{
+   return agx_device_store(b, agx_register(reg_16, AGX_SIZE_32),
+                           agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                           AGX_FORMAT_I32, 0x1, 0, 0);
+}
+
+/* Writes that can hit the texels of an image load in flight wait for it, also
+ * if they do not use its result: the load could return what is written. */
+TEST_F(InsertWaits, WritesWaitForImageLoadsInFlight)
+{
+   enum { IMAGE_LOAD, IMAGE_LOAD_CAN_REORDER, TEXTURE_LOAD, DEVICE_LOAD };
+   enum { IMAGE_WRITE, DEVICE_STORE, ATOMIC };
+
+   for (unsigned read :
+        {IMAGE_LOAD, IMAGE_LOAD_CAN_REORDER, TEXTURE_LOAD, DEVICE_LOAD}) {
+      for (unsigned write : {IMAGE_WRITE, DEVICE_STORE, ATOMIC}) {
+         SCOPED_TRACE(testing::Message()
+                      << "read " << read << " write " << write);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         agx_block *blk = agx_start_block(b->shader);
+
+         agx_index dst = agx_register(16, AGX_SIZE_32);
+         agx_index coords = agx_register(0, AGX_SIZE_32);
+         agx_index data = agx_register(24, AGX_SIZE_32);
+         agx_index addr = agx_uniform(0, AGX_SIZE_64);
+         const agx_index zero = agx_immediate(0);
+         dst.channels_m1 = data.channels_m1 = 3;
+         coords.channels_m1 = 1;
+
+         if (read == DEVICE_LOAD) {
+            emit_reg_load(b, 16);
+         } else if (read == TEXTURE_LOAD) {
+            agx_texture_load_to(b, dst, coords, zero, zero, zero, zero,
+                                agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD,
+                                0xf, false, false);
+         } else {
+            agx_instr *load = emit_image_load(b, 16);
+            load->memory_can_reorder = read == IMAGE_LOAD_CAN_REORDER;
+         }
+
+         agx_instr *I;
+         if (write == IMAGE_WRITE) {
+            I = agx_image_write(b, data, coords, zero, zero, agx_immediate(1),
+                                AGX_DIM_2D, false);
+         } else if (write == DEVICE_STORE) {
+            I = agx_device_store(b, agx_register(24, AGX_SIZE_32), addr, zero,
+                                 AGX_FORMAT_I32, 0x1, 0, 0);
+         } else {
+            I = agx_atomic_to(b, agx_register(32, AGX_SIZE_32),
+                              agx_register(24, AGX_SIZE_32), addr, zero,
+                              AGX_ATOMIC_OPC_XCHG);
+         }
+
+         agx_insert_waits(b->shader);
+         EXPECT_EQ(count_waits_before(blk, I), read == IMAGE_LOAD ? 1u : 0u);
+      }
+   }
+}
+
+/* The arm that writes waits. The other arm does not, so the write after the
+ * merge has to wait for its lanes. */
+TEST_F(InsertWaits, ImageLoadIsWaitedForByWritesAfterBranch)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *then_b = agx_test_block(ctx), *else_b = agx_test_block(ctx);
+   agx_block *merge = agx_test_block(ctx);
+   agx_block_add_successor(start, then_b);
+   agx_block_add_successor(start, else_b);
+   agx_block_add_successor(then_b, merge);
+   agx_block_add_successor(else_b, merge);
+
+   emit_image_load(b, 16);
+
+   b->cursor = agx_after_block(then_b);
+   agx_instr *then_store = emit_reg_store(b, 24);
+
+   b->cursor = agx_after_block(merge);
+   agx_instr *merge_store = emit_reg_store(b, 24);
+   agx_insert_waits(ctx);
+
+   EXPECT_EQ(count_waits(start), 0u);
+   EXPECT_EQ(count_waits_before(then_b, then_store), 1u);
+   EXPECT_EQ(count_waits(else_b), 0u);
+   EXPECT_EQ(count_waits_before(merge, merge_store), 1u);
+}
+
+/* The write at the top of the loop meets the load of the previous iteration.
+ * The store takes a slot too, so there may be a wait for the other slot. */
+TEST_F(InsertWaits, ImageLoadIsWaitedForByWriteAcrossBackEdge)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx), *exit = agx_test_block(ctx);
+   agx_block_add_successor(start, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(loop);
+   agx_instr *store = emit_reg_store(b, 24);
+   agx_instr *load = emit_image_load(b, 16);
+   agx_insert_waits(ctx);
+
+   unsigned waits = 0;
+   agx_foreach_instr_in_block(loop, I) {
+      if (I == store)
+         break;
+      waits += I->op == AGX_OPCODE_WAIT && I->scoreboard == load->scoreboard;
+   }
+   EXPECT_EQ(waits, 1u);
+}
+
+/* The slot is free of image loads after the wait for the result. A device load
+ * that uses it next does not delay the write. */
+TEST_F(InsertWaits, FinishedImageLoadDoesNotDelayWrites)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_block *blk = agx_start_block(b->shader);
+   struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+   key->dev.chip = AGX_CHIP_G13G;
+   b->shader->key = key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   emit_image_load(b, 16);
+   agx_instr *use =
+      agx_iadd_to(b, agx_register(40, AGX_SIZE_32),
+                  agx_register(16, AGX_SIZE_32), agx_immediate(1), 0);
+   emit_reg_load(b, 30);
+   agx_instr *store = emit_reg_store(b, 24);
+   agx_insert_waits(b->shader);
+
+   EXPECT_EQ(count_waits_before(blk, use), 1u);
+   EXPECT_EQ(count_waits_before(blk, store), 1u);
+}

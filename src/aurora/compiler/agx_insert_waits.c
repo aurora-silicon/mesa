@@ -94,6 +94,15 @@ instr_drains_tg_slots(const agx_instr *I)
           I->op == AGX_OPCODE_SIGNAL_PIX;
 }
 
+/* Image atomics are lowered to device atomics, and a device store can write a
+ * texel buffer. */
+static bool
+instr_may_write_image(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_IMAGE_WRITE || I->op == AGX_OPCODE_DEVICE_STORE ||
+          I->op == AGX_OPCODE_ATOMIC;
+}
+
 struct slot {
    /* Set of registers this slot is currently writing */
    BITSET_DECLARE(writes, AGX_NUM_REGS);
@@ -108,6 +117,11 @@ struct slot {
 
    /* Whether any pending op on this slot is a higher-latency texture/image op. */
    bool has_tex;
+
+   /* Whether any pending op on this slot is an image load that is not marked
+    * memory_can_reorder. AGX2 does not set the mark for image loads.
+    */
+   bool has_image_load;
 };
 
 /* Messages in flight at a block boundary */
@@ -141,6 +155,10 @@ wait_state_merge(struct wait_state *dst, const struct wait_state *src)
       }
       if (s->has_tex && !d->has_tex) {
          d->has_tex = true;
+         changed = true;
+      }
+      if (s->has_image_load && !d->has_image_load) {
+         d->has_image_load = true;
          changed = true;
       }
    }
@@ -324,6 +342,17 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block,
             }
          }
 
+         /* Image loads in flight are not ordered with later writes: the load
+          * could return the value that is written after it. There is no
+          * register dependency unless the write uses the result of the load.
+          */
+         if (instr_may_write_image(I)) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
+               if (slots[slot].nr_pending && slots[slot].has_image_load)
+                  wait_mask |= BITSET_BIT(slot);
+            }
+         }
+
          /* Check for barriers */
          if (instr_drains_tg_slots(I)) {
             for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
@@ -456,6 +485,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block,
          slots[slot].nr_pending = 0;
          slots[slot].drain_on_tg_barrier = false;
          slots[slot].has_tex = false;
+         slots[slot].has_image_load = false;
          slot_min_use[slot] = UINT_MAX;
       }
 
@@ -474,6 +504,8 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block,
             slots[I->scoreboard].drain_on_tg_barrier = true;
          if (async_is_tex_op(I))
             slots[I->scoreboard].has_tex = true;
+         if (I->op == AGX_OPCODE_IMAGE_LOAD && !I->memory_can_reorder)
+            slots[I->scoreboard].has_image_load = true;
 
          slots[I->scoreboard].nr_pending++;
          if (smart_waits && my_use < slot_min_use[I->scoreboard])
