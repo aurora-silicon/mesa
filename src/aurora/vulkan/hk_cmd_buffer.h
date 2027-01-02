@@ -264,11 +264,10 @@ struct hk_g17p_prepared_bind_tail {
    uint64_t vertex_buffer_generation;
    uint64_t root;
    /* The fragment shader variant the tail launches, its published stage
-    * program address, and the uniform-DMA set base its program was built
-    * with (hk_g17p_dma_set_base()). */
+    * program address, and the uniform-DMA set mask/bases its program was built
+    * with (hk_g17p_dma_set_mask() / hk_g17p_dma_set_bases_capture()). */
    const struct hk_shader *fragment_shader;
    uint64_t fragment_program;
-   uint64_t fragment_dma_set_base;
    struct hk_linked_shader *linked_vs;
    struct hk_linked_shader *linked_fs;
    uint32_t cull_word;
@@ -279,9 +278,9 @@ struct hk_g17p_prepared_bind_tail {
    uint8_t render_active_color_mask;
    uint8_t render_samples;
    uint8_t viewport_count;
-   /* Cached set index returned by hk_g17p_dma_set_index(fragment_shader), or
-    * -1 when the fragment shader has no set-sourced uniform DMA span. */
-   int8_t fragment_dma_set_index;
+   /* Cached bitmask returned by hk_g17p_dma_set_mask(fragment_shader), or 0
+    * when the fragment shader has no set-sourced uniform DMA spans. */
+   uint16_t fragment_dma_set_mask;
    bool depth_bias_enable;
    bool in_meta;
    /* Metadata fields above (including fragment_program and cull_word) match
@@ -291,6 +290,7 @@ struct hk_g17p_prepared_bind_tail {
     * fragment_program and cull_word (false after an incremental standalone
     * PPP update until a full bind tail is rebuilt). */
    bool fs_record_in_tail_valid;
+   uint64_t fragment_dma_set_bases[HK_MAX_SETS];
 
    /* Cold state compared only on full bind-tail checks or rebuilds. */
    struct hk_image_view *render_color0;
@@ -13850,27 +13850,49 @@ bool hk_fs2cs_build_uniform_ranges(
    struct agx3_ioto_uniform_range *ranges, size_t max_ranges,
    size_t *count_out);
 
-int8_t hk_g17p_dma_set_index(const struct hk_shader *s);
-uint64_t hk_g17p_dma_set_base(const struct hk_cmd_buffer *cmd,
-                              const struct hk_shader *s);
+uint16_t hk_g17p_dma_set_mask(const struct hk_shader *s);
 
 static inline uint64_t
-hk_g17p_dma_set_base_from_index(const struct hk_cmd_buffer *cmd, int8_t set_idx)
+hk_g17p_dma_set_base_for_set(const struct hk_cmd_buffer *cmd, unsigned set)
 {
-   if (set_idx < 0)
-      return 0;
-
-   const uint64_t base = cmd->state.gfx.descriptors.root.sets[set_idx];
+   assert(set < HK_MAX_SETS);
+   const uint64_t base = cmd->state.gfx.descriptors.root.sets[set];
    return base ? base : AGX_ZERO_PAGE_ADDRESS;
+}
+
+static inline void
+hk_g17p_dma_set_bases_capture(const struct hk_cmd_buffer *cmd, uint16_t mask,
+                              uint64_t bases[HK_MAX_SETS])
+{
+   unsigned m = mask;
+   while (m) {
+      const unsigned set = u_bit_scan(&m);
+      bases[set] = hk_g17p_dma_set_base_for_set(cmd, set);
+   }
+}
+
+static inline bool
+hk_g17p_dma_set_bases_match(const struct hk_cmd_buffer *cmd, uint16_t mask,
+                            const uint64_t bases[HK_MAX_SETS])
+{
+   unsigned m = mask;
+   while (m) {
+      const unsigned set = u_bit_scan(&m);
+      if (bases[set] != hk_g17p_dma_set_base_for_set(cmd, set))
+         return false;
+   }
+   return true;
 }
 
 /* The address an AGX3_UNIFORM_DMA_INDEXED span reads: the element that the push
  * constants select in the set of set_B bytes at set_addr. An application may
  * leave a push constant that a draw does not use undefined, so the element can
  * lie past the end of the set, where nothing may be mapped: read the zero page
- * there. Each span stays within one stride-aligned element (and one 16 KiB
- * page when stride > 16 KiB), so when it starts in the set it cannot straddle
- * a 16 KiB-aligned set_end to zero an in-bounds prefix, and any trailing bytes
+ * there. Each span stays within one (1u << align_shift)-aligned chunk
+ * (using agx3_uniform_dma_index_align_shift), which divides stride and the
+ * 16 KiB page size and, for non-POT strides, also the required set base
+ * alignment, so when it starts in the set it cannot straddle a
+ * 16 KiB-aligned set_end to zero an in-bounds prefix, and any trailing bytes
  * past a non-page-aligned set_end stay within the set's last mapped page. */
 static inline uint64_t
 hk_g17p_dma_indexed_address(const struct agx3_uniform_dma_span *span,
@@ -13897,8 +13919,8 @@ hk_g17p_dma_indexed_address(const struct agx3_uniform_dma_span *span,
 }
 
 /* Whether the push constant and the uniforms an AGX3_UNIFORM_DMA_INDEXED span
- * names exist, and the span stays within one stride-aligned element (and one
- * 16 KiB page when stride > 16 KiB). */
+ * names exist, and the span stays within one (1u << align_shift)-aligned
+ * chunk (dividing both stride and 16 KiB). */
 static inline bool
 hk_g17p_dma_indexed_valid(const struct agx3_uniform_dma_span *span)
 {
@@ -13907,10 +13929,11 @@ hk_g17p_dma_indexed_valid(const struct agx3_uniform_dma_span *span)
        span->descriptor_B + 4u > push_B + HK_MAX_PUSH_SIZE ||
        (span->descriptor_B & 3) || (span->offset_B & 3) ||
        !span->halfs || (span->halfs & 1) ||
-       span->index.shift < 2 || span->index.shift >= 32)
+       span->index.stride < 4u || (span->index.stride & 3u) != 0u)
       return false;
 
-   const unsigned align_shift = MIN2((unsigned)span->index.shift, 14u);
+   const unsigned align_shift =
+      agx3_uniform_dma_index_align_shift(span->index.stride);
    const uint64_t end_B =
       (uint64_t)span->offset_B + 2u * (uint64_t)span->halfs;
    const uint64_t stride_end =

@@ -496,7 +496,7 @@ bind_initial_and_arm(struct test_fixture *f, bool use_descbuf)
    gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
    gfx->g17p_bind_tail.root = gfx->root;
    gfx->g17p_bind_tail.fragment_program = fs_prog;
-   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+   gfx->g17p_bind_tail.fragment_dma_set_mask = 0;
 
    struct agx_draw draw = {
       .b = agx_3d(3, 1, 1),
@@ -1714,7 +1714,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
    gfx->g17p_bind_tail.root = gfx->root;
    gfx->g17p_bind_tail.fragment_shader = fs;
    gfx->g17p_bind_tail.fragment_program = f.cs.g17p_bind_tail.fs_program;
-   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+   gfx->g17p_bind_tail.fragment_dma_set_mask = 0;
    gfx->g17p_bind_tail.linked_vs = gfx->linked[MESA_SHADER_VERTEX];
    gfx->g17p_bind_tail.linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
    gfx->g17p_bind_tail.cull_word = packed0.cull;

@@ -25801,9 +25801,9 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       prepared->root = gfx->root;
       prepared->fragment_shader = fs;
       prepared->fragment_program = fragment_program;
-      prepared->fragment_dma_set_index = hk_g17p_dma_set_index(fs);
-      prepared->fragment_dma_set_base =
-         hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
+      prepared->fragment_dma_set_mask = hk_g17p_dma_set_mask(fs);
+      hk_g17p_dma_set_bases_capture(cmd, prepared->fragment_dma_set_mask,
+                                    prepared->fragment_dma_set_bases);
       prepared->valid = true;
       prepared->fs_record_in_tail_valid = true;
       if (!fs_differs)
@@ -25930,9 +25930,9 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    prepared->root = gfx->root;
    prepared->fragment_shader = fs;
    prepared->fragment_program = fragment_program;
-   prepared->fragment_dma_set_index = hk_g17p_dma_set_index(fs);
-   prepared->fragment_dma_set_base =
-      hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
+   prepared->fragment_dma_set_mask = hk_g17p_dma_set_mask(fs);
+   hk_g17p_dma_set_bases_capture(cmd, prepared->fragment_dma_set_mask,
+                                 prepared->fragment_dma_set_bases);
    prepared->cull_word = packed.cull;
    prepared->stencil_ref = hk_g17p_pack_stencil_ref(dyn);
    prepared->stencil_masks = hk_g17p_pack_stencil_masks(cmd);
@@ -26082,16 +26082,16 @@ hk_g17p_prepared_bind_tail_matches_impl(
       return false;
 
 #if defined(MESA_DEBUG) && MESA_DEBUG
-   assert(prepared->fragment_dma_set_index ==
-          hk_g17p_dma_set_index(prepared->fragment_shader));
+   assert(prepared->fragment_dma_set_mask ==
+          hk_g17p_dma_set_mask(prepared->fragment_shader));
 #endif
 
-   /* The tail launches a fragment program whose UNIFORM_DMA span, when it is
-    * set-sourced, names the set address the root held when the program was
-    * built (hk_g17p_dma_set_base()). Flushing a changed push descriptor set
-    * updates that address and advances descriptor generation; checking
-    * fragment_dma_set_base directly also guards against any cached-root or
-    * descriptor-buffer set-base mismatch. */
+   /* The tail launches a fragment program whose UNIFORM_DMA spans, when they
+    * are set-sourced, name the set addresses the root held when the program
+    * was built (hk_g17p_dma_set_bases_capture()). Flushing a changed push
+    * descriptor set updates that address and advances descriptor generation;
+    * checking fragment_dma_set_bases directly also guards against any
+    * cached-root or descriptor-buffer set-base mismatch. */
    const bool desc_gen_match =
       strict_root
          ? prepared->descriptor_generation == gfx->descriptors.generation
@@ -26109,9 +26109,8 @@ hk_g17p_prepared_bind_tail_matches_impl(
          (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT)));
    return desc_gen_match && vb_gen_match &&
           prepared->root == gfx->root &&
-          prepared->fragment_dma_set_base ==
-             hk_g17p_dma_set_base_from_index(cmd,
-                                             prepared->fragment_dma_set_index) &&
+          hk_g17p_dma_set_bases_match(cmd, prepared->fragment_dma_set_mask,
+                                      prepared->fragment_dma_set_bases) &&
           hk_g17p_bind_tail_state_matches_impl(cmd, prepared, false);
 }
 
@@ -26895,9 +26894,9 @@ hk_g17p_bind_tail_cache_try_emit(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    prepared->root = gfx->root;
    prepared->fragment_shader = fs;
    prepared->fragment_program = fragment_program;
-   prepared->fragment_dma_set_index = hk_g17p_dma_set_index(fs);
-   prepared->fragment_dma_set_base =
-      hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
+   prepared->fragment_dma_set_mask = hk_g17p_dma_set_mask(fs);
+   hk_g17p_dma_set_bases_capture(cmd, prepared->fragment_dma_set_mask,
+                                 prepared->fragment_dma_set_bases);
    const uint16_t effective_stencil_ref =
       exact ? hit->stencil_ref : new_stencil_ref;
    const uint32_t effective_stencil_masks =
@@ -27099,19 +27098,17 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             }
 
             /* Unlike hk_g17p_prepared_bind_tail_matches() (which checks
-             * fragment_dma_set_base directly), when root/descriptor/VB state
+             * fragment_dma_set_bases directly), when root/descriptor/VB state
              * moved we rely on hk_upload_usc_words() returning a fresh program
-             * address whenever the fragment's uniform-DMA / push-descriptor
-             * set base moved. When root/descriptor/VB/dma_set_base all still
-             * match prepared (or only push constants changed for a fragment
-             * shader that does not read push constants), reuse
+             * address whenever any of the fragment's uniform-DMA / push-
+             * descriptor set bases moved. When root/descriptor/VB/dma_set_bases
+             * all still match prepared (or only push constants changed for a
+             * fragment shader that does not read push constants), reuse
              * prepared->fragment_program directly. */
-            const int8_t dma_set_index =
+            const uint16_t dma_set_mask =
                (prepared->valid && prepared->fragment_shader == fs)
-                  ? prepared->fragment_dma_set_index
-                  : hk_g17p_dma_set_index(fs);
-            const uint64_t dma_set_base =
-               hk_g17p_dma_set_base_from_index(cmd, dma_set_index);
+                  ? prepared->fragment_dma_set_mask
+                  : hk_g17p_dma_set_mask(fs);
             const bool bypass_dirty =
                hk_root_bypass_dirty(&gfx->descriptors) &&
                hk_root_reads_ignore_dirty(fs->info.agx3_root_reads,
@@ -27136,7 +27133,8 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (!superset_track && prepared->valid && desc_gen_ok &&
                 vb_gen_ok && prepared->root == gfx->root &&
                 prepared->fragment_shader == fs &&
-                prepared->fragment_dma_set_base == dma_set_base) {
+                hk_g17p_dma_set_bases_match(cmd, dma_set_mask,
+                                            prepared->fragment_dma_set_bases)) {
                fragment_program = prepared->fragment_program;
             } else {
                fragment_program = hk_upload_usc_words(cmd, fs, linked_fs);
@@ -27192,8 +27190,9 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   gfx->root_vertex_buffer_generation;
                prepared->root = gfx->root;
                prepared->fragment_shader = fs;
-               prepared->fragment_dma_set_index = dma_set_index;
-               prepared->fragment_dma_set_base = dma_set_base;
+               prepared->fragment_dma_set_mask = dma_set_mask;
+               hk_g17p_dma_set_bases_capture(cmd, dma_set_mask,
+                                             prepared->fragment_dma_set_bases);
                prepared->valid = true;
                return true;
             }
@@ -27249,8 +27248,9 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                prepared->root = gfx->root;
                prepared->fragment_shader = fs;
                prepared->fragment_program = fragment_program;
-               prepared->fragment_dma_set_index = dma_set_index;
-               prepared->fragment_dma_set_base = dma_set_base;
+               prepared->fragment_dma_set_mask = dma_set_mask;
+               hk_g17p_dma_set_bases_capture(cmd, dma_set_mask,
+                                             prepared->fragment_dma_set_bases);
                prepared->valid = true;
                prepared->fs_record_in_tail_valid =
                   gfx->g17p_bind_tail_memo.viewport_valid &&
@@ -32642,8 +32642,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       prepared->root == gfx->root &&
       prepared->descriptor_generation == desc->generation &&
       prepared->vertex_buffer_generation == gfx->vertex_buffer_generation &&
-      prepared->fragment_dma_set_base ==
-         hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
+      hk_g17p_dma_set_bases_match(cmd, prepared->fragment_dma_set_mask,
+                                  prepared->fragment_dma_set_bases);
 
    if (!root_bypass && hk_root_dirty(desc)) {
       gfx->root =
@@ -32684,8 +32684,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cull_matches_prepared && primary_face_matches_prepared &&
       prepared->valid && desc_gen_match && vb_gen_match &&
       prepared->root == gfx->root &&
-      prepared->fragment_dma_set_base ==
-         hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
+      hk_g17p_dma_set_bases_match(cmd, prepared->fragment_dma_set_mask,
+                                  prepared->fragment_dma_set_bases);
 #if defined(MESA_DEBUG) && MESA_DEBUG
    assert(!tail_known_match ||
           hk_g17p_prepared_bind_tail_matches_impl(cmd, prepared, !root_bypass));
@@ -38362,8 +38362,8 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
          prepared->vertex_buffer_generation =
             gfx->root_vertex_buffer_generation;
          prepared->fragment_program = fs_prog;
-         prepared->fragment_dma_set_base = hk_g17p_dma_set_base_from_index(
-            cmd, prepared->fragment_dma_set_index);
+         hk_g17p_dma_set_bases_capture(cmd, prepared->fragment_dma_set_mask,
+                                       prepared->fragment_dma_set_bases);
          prepared->valid = true;
          prepared->fs_record_in_tail_valid =
             gfx->g17p_bind_tail_memo.viewport_valid &&
