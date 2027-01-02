@@ -3713,7 +3713,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    /* Any sampler view or image already bound to a stage keeps pointing at rsrc,
     * so force descriptor re-upload after the BO/layout swap. */
    struct agx_context *ctx = agx_context(pctx);
-   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s)
+   for (unsigned s = 0; s < MESA_SHADER_MESH_STAGES; ++s)
       ctx->stage[s].dirty |= AGX_STAGE_DIRTY_IMAGE;
 
    /* Free the new resource, which now owns the old BO */
@@ -4126,6 +4126,10 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
        (dev->params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
        !batch->prims_unknown && batch->known_prims <= 4)
       c->flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
+
+   if (batch->g17p_mesh_output &&
+       (dev->params.features & DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT))
+      c->flags |= DRM_ASAHI_RENDER_MESH_OUTPUT;
 
    c->bg.rsrc_spec = (uint32_t)pipeline_clear.rsrc_spec;
    c->eot.rsrc_spec = (uint32_t)pipeline_store.rsrc_spec;
@@ -5538,9 +5542,12 @@ agx_query_memory_info(struct pipe_screen *pscreen,
 static void
 agx_init_shader_caps(struct pipe_screen *pscreen)
 {
-   bool is_no16 = agx_device(pscreen)->debug & AGX_DBG_NO16;
+   struct agx_device *dev = agx_device(pscreen);
+   bool is_no16 = dev->debug & AGX_DBG_NO16;
+   const unsigned max_stage =
+      agx_has_mesh_shader(dev) ? MESA_SHADER_MESH : MESA_SHADER_COMPUTE;
 
-   for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++) {
+   for (unsigned i = 0; i <= max_stage; i++) {
       struct pipe_shader_caps *caps =
          (struct pipe_shader_caps *)&pscreen->shader_caps[i];
 
@@ -5584,9 +5591,10 @@ agx_init_shader_caps(struct pipe_screen *pscreen)
        * texel-fetch entry, so native graphics and compute can expose
        * Gallium's complete API table without the legacy heap. Geometry
        * shaders use the same table through their lowered compute programs. */
-      if (agx_chip_agx3bc_path(agx_device(pscreen)->chip) &&
+      if (agx_chip_agx3bc_path(dev->chip) &&
           (i == MESA_SHADER_VERTEX || i == MESA_SHADER_FRAGMENT ||
-           i == MESA_SHADER_GEOMETRY || i == MESA_SHADER_COMPUTE))
+           i == MESA_SHADER_GEOMETRY || i == MESA_SHADER_COMPUTE ||
+           i == MESA_SHADER_TASK || i == MESA_SHADER_MESH))
          caps->max_texture_samplers = PIPE_MAX_SAMPLERS;
       /* TODO: Enable when fully baked */
       else if (strcmp(util_get_process_name(), "blender") == 0)
@@ -5747,10 +5755,53 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->timer_resolution = agx_gpu_timestamp_to_ns(agx_device(pscreen), 1);
 
    caps->shader_subgroup_size = 32;
-   caps->shader_subgroup_supported_stages = BITFIELD_MASK(MESA_SHADER_STAGES);
+   caps->shader_subgroup_supported_stages =
+      agx_has_mesh_shader(dev) ? BITFIELD_MASK(MESA_SHADER_MESH_STAGES)
+                               : BITFIELD_MASK(MESA_SHADER_STAGES);
    caps->shader_subgroup_supported_features =
       BITFIELD_MASK(PIPE_SHADER_SUBGROUP_FEATURE_MASK);
    caps->shader_subgroup_quad_all_stages = true;
+
+   if (agx_has_mesh_shader(dev)) {
+      caps->mesh_shader = true;
+      caps->mesh.max_task_work_group_total_count = 1u << 22;
+      caps->mesh.max_task_work_group_count[0] = 65535;
+      caps->mesh.max_task_work_group_count[1] = 65535;
+      caps->mesh.max_task_work_group_count[2] = 65535;
+      caps->mesh.max_task_work_group_invocations = 1024;
+      caps->mesh.max_task_work_group_size[0] = 1024;
+      caps->mesh.max_task_work_group_size[1] = 1024;
+      caps->mesh.max_task_work_group_size[2] = 1024;
+      caps->mesh.max_task_payload_size = 16384;
+      caps->mesh.max_task_shared_memory_size = 32768;
+      caps->mesh.max_task_payload_and_shared_memory_size = 32768;
+      caps->mesh.max_mesh_work_group_total_count = 1u << 22;
+      caps->mesh.max_mesh_work_group_count[0] = 65535;
+      caps->mesh.max_mesh_work_group_count[1] = 65535;
+      caps->mesh.max_mesh_work_group_count[2] = 65535;
+      caps->mesh.max_mesh_work_group_invocations = 1024;
+      caps->mesh.max_mesh_work_group_size[0] = 1024;
+      caps->mesh.max_mesh_work_group_size[1] = 1024;
+      caps->mesh.max_mesh_work_group_size[2] = 1024;
+      caps->mesh.max_mesh_shared_memory_size = 28672;
+      caps->mesh.max_mesh_payload_and_shared_memory_size = 28672 + 16384;
+      caps->mesh.max_mesh_output_memory_size = 32768;
+      caps->mesh.max_mesh_payload_and_output_memory_size = 32768 + 16384;
+      caps->mesh.max_mesh_output_vertices = 256;
+      caps->mesh.max_mesh_output_primitives = 256;
+      caps->mesh.max_mesh_output_components = 128;
+      caps->mesh.max_mesh_output_layers = 8;
+      caps->mesh.max_mesh_multiview_view_count = 1;
+      caps->mesh.mesh_output_per_vertex_granularity = 32;
+      caps->mesh.mesh_output_per_primitive_granularity = 32;
+      caps->mesh.max_preferred_task_work_group_invocations = 32;
+      caps->mesh.max_preferred_mesh_work_group_invocations = 32;
+      caps->mesh.mesh_prefers_local_invocation_vertex_output = true;
+      caps->mesh.mesh_prefers_local_invocation_primitive_output = true;
+      caps->mesh.mesh_prefers_compact_vertex_output = true;
+      caps->mesh.mesh_prefers_compact_primitive_output = true;
+      caps->mesh.pipeline_statistic_queries = true;
+   }
 
    caps->sampler_view_target = true;
    caps->texture_swizzle = true;
@@ -6160,6 +6211,7 @@ agx_destroy_screen(struct pipe_screen *pscreen)
       screen->dev.ro->destroy(screen->dev.ro);
 
    agx_bindless_screen_finish(screen);
+   agx_mesh_screen_finish(screen);
    agx_sparse_screen_finish(screen);
    agx_bo_unreference(&screen->dev, screen->rodata);
    u_transfer_helper_destroy(pscreen->transfer_helper);
@@ -6303,6 +6355,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    simple_mtx_init(&agx_screen->submit_syncobjs.lock, mtx_plain);
    simple_mtx_init(&agx_screen->flush_seqid_lock, mtx_plain);
    agx_bindless_screen_init(agx_screen);
+   agx_mesh_screen_init(agx_screen);
    agx_sparse_screen_init(agx_screen);
    slab_create_parent(&agx_screen->transfer_pool, sizeof(struct agx_transfer),
                       16);
@@ -6352,7 +6405,10 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    const enum agx_isa_encoding encoding =
       agx_chip_isa_encoding(agx_screen->dev.chip);
-   for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
+   const unsigned max_nir_stage =
+      agx_has_mesh_shader(&agx_screen->dev) ? MESA_SHADER_MESH
+                                            : MESA_SHADER_COMPUTE;
+   for (unsigned i = 0; i <= max_nir_stage; i++)
       screen->nir_options[i] = agx_get_nir_options(encoding, i);
 
    /* G17G iterates no varying with a register coefficient index. Have

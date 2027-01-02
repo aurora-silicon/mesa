@@ -922,7 +922,8 @@ agx_delete_texture_handle(struct pipe_context *pctx, uint64_t handle)
       if (it->handle == handle) {
          if (it->uses_custom_border && ctx->resident_tex_custom_borders > 0) {
             if (--ctx->resident_tex_custom_borders == 0)
-               ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG;
+               ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG |
+                             AGX_DIRTY_TS_PROG | AGX_DIRTY_MS_PROG;
          }
          struct agx_resident_tex_entry last = util_dynarray_pop(
             &ctx->resident_tex_handles, struct agx_resident_tex_entry);
@@ -1001,7 +1002,8 @@ agx_make_texture_handle_resident(struct pipe_context *pctx, uint64_t handle,
       util_dynarray_append(&ctx->resident_tex_handles, entry);
       if (uses_custom_border) {
          if (ctx->resident_tex_custom_borders++ == 0)
-            ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG;
+            ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG |
+                          AGX_DIRTY_TS_PROG | AGX_DIRTY_MS_PROG;
       }
    } else {
       util_dynarray_foreach(&ctx->resident_tex_handles,
@@ -1009,7 +1011,8 @@ agx_make_texture_handle_resident(struct pipe_context *pctx, uint64_t handle,
          if (it->handle == handle) {
             if (it->uses_custom_border && ctx->resident_tex_custom_borders > 0) {
                if (--ctx->resident_tex_custom_borders == 0)
-                  ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG;
+                  ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG |
+                                AGX_DIRTY_TS_PROG | AGX_DIRTY_MS_PROG;
             }
             struct agx_resident_tex_entry last = util_dynarray_pop(
                &ctx->resident_tex_handles, struct agx_resident_tex_entry);
@@ -1249,7 +1252,8 @@ agx_bindless_prepare_batch(struct agx_batch *batch)
          simple_mtx_unlock(&b->lock);
          if (ent->uses_custom_border && ctx->resident_tex_custom_borders > 0) {
             if (--ctx->resident_tex_custom_borders == 0)
-               ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG;
+               ctx->dirty |= AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG |
+                             AGX_DIRTY_TS_PROG | AGX_DIRTY_MS_PROG;
          }
          struct agx_resident_tex_entry last = util_dynarray_pop(
             &ctx->resident_tex_handles, struct agx_resident_tex_entry);

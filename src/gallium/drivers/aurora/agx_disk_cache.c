@@ -70,6 +70,8 @@ sysval_table_size(uint8_t table)
    case AGX_SYSVAL_TABLE_GS:
    case AGX_SYSVAL_TABLE_FS:
    case AGX_SYSVAL_TABLE_CS:
+   case AGX_SYSVAL_TABLE_TS:
+   case AGX_SYSVAL_TABLE_MS:
       return sizeof(struct agx_stage_uniforms);
    default:
       return 0;
@@ -363,7 +365,9 @@ agx_disk_cache_store(struct disk_cache *cache,
 {
 #ifdef ENABLE_SHADER_CACHE
    if (!cache || !uncompiled || !key || !binary ||
-       (unsigned)uncompiled->type >= MESA_SHADER_STAGES)
+       (unsigned)uncompiled->type >= MESA_SHADER_STAGES ||
+       (uncompiled->type == MESA_SHADER_FRAGMENT &&
+        key->fs.g17p_mesh_prim_layout_id != 0))
       return;
 
    const bool is_root_gs = uncompiled->type == MESA_SHADER_GEOMETRY;
@@ -395,7 +399,9 @@ agx_disk_cache_retrieve(struct agx_screen *screen,
 {
 #ifdef ENABLE_SHADER_CACHE
    if (!screen || !uncompiled || !key ||
-       (unsigned)uncompiled->type >= MESA_SHADER_STAGES)
+       (unsigned)uncompiled->type >= MESA_SHADER_STAGES ||
+       (uncompiled->type == MESA_SHADER_FRAGMENT &&
+        key->fs.g17p_mesh_prim_layout_id != 0))
       return NULL;
 
    struct disk_cache *cache = screen->disk_cache;

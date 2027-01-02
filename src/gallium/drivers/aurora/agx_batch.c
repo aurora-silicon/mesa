@@ -569,6 +569,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->g17p_fragment_shader = NULL;
    batch->g17p_fragment_linked = NULL;
    batch->g17p_bind_tail_latched = false;
+   batch->g17p_mesh_output = false;
    memset(batch->g17p_resource_pair, 0, sizeof(batch->g17p_resource_pair));
    memset(batch->stage_bindless, 0, sizeof(batch->stage_bindless));
    batch->g17p_have_latched_vs = false;
@@ -587,14 +588,14 @@ agx_batch_init(struct agx_context *ctx,
          batch->stage_uniforms = ctx->stage_uniforms_cache;
          ctx->stage_uniforms_cache = NULL;
          memset(batch->stage_uniforms, 0,
-                MESA_SHADER_STAGES * sizeof(*batch->stage_uniforms));
+                MESA_SHADER_MESH_STAGES * sizeof(*batch->stage_uniforms));
       } else {
          batch->stage_uniforms =
-            calloc(MESA_SHADER_STAGES, sizeof(*batch->stage_uniforms));
+            calloc(MESA_SHADER_MESH_STAGES, sizeof(*batch->stage_uniforms));
       }
    } else {
       memset(batch->stage_uniforms, 0,
-             MESA_SHADER_STAGES * sizeof(*batch->stage_uniforms));
+             MESA_SHADER_MESH_STAGES * sizeof(*batch->stage_uniforms));
    }
    if (!batch->stage_uniforms)
       batch->pool.failed = true;

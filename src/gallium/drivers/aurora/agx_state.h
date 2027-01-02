@@ -44,6 +44,7 @@
 #include "agx_helpers.h"
 #include "agx_native_descriptor.h"
 #include "agx_bindless.h"
+#include "agx_mesh.h"
 #include "agx_sparse.h"
 #include "agx_nir_texture.h"
 
@@ -112,6 +113,8 @@ enum agx_sysval_table {
    AGX_SYSVAL_TABLE_GS,
    AGX_SYSVAL_TABLE_FS,
    AGX_SYSVAL_TABLE_CS,
+   AGX_SYSVAL_TABLE_TS,
+   AGX_SYSVAL_TABLE_MS,
    AGX_NUM_SYSVAL_TABLES
 };
 
@@ -129,6 +132,10 @@ static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_FRAGMENT) == AGX_SYSVAL_TABLE_FS,
               "fixed enum orderings");
 static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_COMPUTE) == AGX_SYSVAL_TABLE_CS,
               "fixed enum orderings");
+static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_TASK) == AGX_SYSVAL_TABLE_TS,
+              "fixed enum orderings");
+static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_MESH) == AGX_SYSVAL_TABLE_MS,
+              "fixed enum orderings");
 
 /* Root system value table */
 struct PACKED agx_draw_uniforms {
@@ -144,7 +151,7 @@ struct PACKED agx_draw_uniforms {
    uint32_t attrib_clamp[PIPE_MAX_ATTRIBS];
 
    /* Addresses for the results of pipeline statistics queries */
-   uint64_t pipeline_statistics[PIPE_STAT_QUERY_MS_INVOCATIONS];
+   uint64_t pipeline_statistics[PIPE_STAT_QUERY_COUNT];
 
    /* Mask of outputs flowing VS->TCS, VS->GS, or TES->GS . */
    uint64_t vertex_outputs;
@@ -169,6 +176,13 @@ struct PACKED agx_draw_uniforms {
     * prolog or epilog with that in its key reads it, so it can be an old one
     * for other draws (agx_update_viewport_cut()) */
    uint64_t viewport_cut;
+
+   /* G17P/M5 mesh shader root state (kept naturally aligned before uvs_index). */
+   uint64_t mesh_task_record;
+   uint64_t mesh_prims_query;
+   struct agx_mesh_spill_root mesh_spill;
+   uint32_t mesh_whole;
+   uint32_t mesh_stat_flags;
 
    /* Blend constant if any */
    float blend_constant[4];
@@ -216,6 +230,16 @@ struct PACKED agx_draw_uniforms {
     */
    uint16_t _pad_end;
 };
+static_assert(offsetof(struct agx_draw_uniforms, mesh_task_record) % 8 == 0,
+              "8-byte aligned mesh_task_record");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_prims_query) % 8 == 0,
+              "8-byte aligned mesh_prims_query");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_spill) % 8 == 0,
+              "8-byte aligned mesh_spill");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_whole) % 4 == 0,
+              "4-byte aligned mesh_whole");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_stat_flags) % 4 == 0,
+              "4-byte aligned mesh_stat_flags");
 
 struct PACKED agx_stage_uniforms {
    /* Pointer to binding table for texture descriptor, or 0 if none. This must
@@ -404,8 +428,11 @@ struct agx_compiled_shader {
    /* Auxiliary programs, or NULL if not used */
    struct agx_compiled_shader *gs_count, *pre_gs;
    struct agx_compiled_shader *gs_copy;
+   struct agx_compiled_shader *m5_replay_object;
+   struct agx_linked_shader *m5_replay_object_linked;
 
    struct poly_gs_info gs;
+   struct agx_mesh_shader_info mesh;
 
    /* Logical shader stage used for descriptor access. This may differ from the
     * physical shader stage of the compiled shader, for example when executing a
@@ -503,6 +530,9 @@ struct agx_uncompiled_shader {
       bool writes_point_size;
       /* A fragment shader that reads gl_FrontFacing. */
       bool reads_front_face;
+      /* A fragment shader that reads per-primitive or mesh builtin inputs. */
+      bool reads_mesh_primitive_input;
+      bool reads_per_primitive_input;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
       /* agx_nir_notices_samples */
@@ -630,15 +660,7 @@ struct agx_uncompiled_shader {
    struct {
       struct agx_screen *screen;
       nir_shader *nir;
-      /* Per-context resident GL_ARB_bindless_texture handles. */
-   struct util_dynarray resident_tex_handles; /* struct agx_bindless_tex_handle * */
-   struct util_dynarray resident_img_handles; /* struct agx_resident_img_entry */
-   uint32_t resident_tex_custom_borders;
-
-   /* Last observed screen->sparse.sstt_gen flushed on this context. */
-   uint64_t last_sstt_flush_gen;
-
-   struct util_debug_callback debug;
+      struct util_debug_callback debug;
       mesa_shader_stage next_stage;
       bool support_lod_bias;
       bool robust;
@@ -871,6 +893,7 @@ struct agx_batch {
     * Reset on a new batch and whenever a VDM STREAM_LINK starts a new chunk. */
    bool g17p_bind_tail_latched;
    bool g17p_have_latched_vs;
+   bool g17p_mesh_output;
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
    uint32_t g17p_latched_vs_pipeline_template;
@@ -881,7 +904,7 @@ struct agx_batch {
       uint64_t texture_base;
       uint64_t samplers;
       uint64_t va;
-   } g17p_resource_pair[MESA_SHADER_STAGES];
+   } g17p_resource_pair[MESA_SHADER_MESH_STAGES];
 
    /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
     * replay that draw when at most the vertex constant buffers changed. */
@@ -1047,11 +1070,11 @@ struct agx_batch {
    struct pipe_resource *heap_rsrc;
 
    /* Uploaded descriptors */
-   uint32_t texture_count[MESA_SHADER_STAGES];
-   bool stage_bindless[MESA_SHADER_STAGES];
+   uint32_t texture_count[MESA_SHADER_MESH_STAGES];
+   bool stage_bindless[MESA_SHADER_MESH_STAGES];
 
-   uint64_t samplers[MESA_SHADER_STAGES];
-   uint32_t sampler_count[MESA_SHADER_STAGES];
+   uint64_t samplers[MESA_SHADER_MESH_STAGES];
+   uint32_t sampler_count[MESA_SHADER_MESH_STAGES];
 
    struct agx_sampler_heap sampler_heap;
 
@@ -1294,8 +1317,13 @@ struct asahi_fs_shader_key {
    /* Samplers among agx_uncompiled_shader::info.lod_bias_samplers whose
     * LOD bias is zero, compiled with that bias as a constant. */
    uint32_t zero_lod_bias;
+   /* Interned G17P mesh per-primitive layout ID (0 = non-mesh or no prim page). */
+   uint32_t g17p_mesh_prim_layout_id;
+   /* True when compiled for a mesh pipeline (M5 per-primitive lowering). */
+   bool mesh_fs;
+   uint8_t pad_mesh[3];
 };
-static_assert(sizeof(struct asahi_fs_shader_key) == 56, "no holes");
+static_assert(sizeof(struct asahi_fs_shader_key) == 64, "no holes");
 
 struct asahi_cs_shader_key {
    bool custom_borders;
@@ -1327,6 +1355,8 @@ union asahi_shader_key {
    struct asahi_fs_shader_key fs;
    struct asahi_cs_shader_key cs;
    struct asahi_gs_shader_key gs;
+   struct asahi_ts_shader_key ts;
+   struct asahi_ms_shader_key ms;
 };
 
 enum agx_dirty {
@@ -1353,6 +1383,10 @@ enum agx_dirty {
    AGX_DIRTY_SAMPLE_MASK = BITFIELD_BIT(15),
    AGX_DIRTY_BLEND_COLOR = BITFIELD_BIT(16),
    AGX_DIRTY_POLY_STIPPLE = BITFIELD_BIT(17),
+   AGX_DIRTY_TS = BITFIELD_BIT(18),
+   AGX_DIRTY_MS = BITFIELD_BIT(19),
+   AGX_DIRTY_TS_PROG = BITFIELD_BIT(20),
+   AGX_DIRTY_MS_PROG = BITFIELD_BIT(21),
 };
 
 /* Maximum number of in-progress + under-construction GPU batches.
@@ -1439,9 +1473,10 @@ struct agx_context {
    struct threaded_context *tc;
    struct slab_child_pool transfer_pool;
    struct slab_child_pool transfer_pool_unsync;
-   struct agx_compiled_shader *vs, *fs, *gs, *tcs;
+   struct agx_compiled_shader *vs, *fs, *gs, *tcs, *ts, *ms;
    struct {
       struct agx_linked_shader *vs, *fs;
+      struct agx_linked_shader *ts, *ms;
 
       /* G17P: the geometry copy program linked as the hardware vertex
        * shader of a geometry-assisted draw. NULL on other chips, which run
@@ -1635,7 +1670,7 @@ struct agx_context {
    float default_outer_level[4];
    float default_inner_level[2];
 
-   struct agx_stage stage[MESA_SHADER_STAGES];
+   struct agx_stage stage[MESA_SHADER_MESH_STAGES];
 
    /* Graphics stages whose shader was still compiling on the screen's
     * compiler queue when agx_bind_shader_state() bound it. agx_draw_vbo()
@@ -1679,7 +1714,7 @@ struct agx_context {
    struct agx_query *tf_prims_generated[4];
    struct agx_query *tf_overflow[4];
    struct agx_query *tf_any_overflow;
-   struct agx_query *pipeline_statistics[PIPE_STAT_QUERY_TS_INVOCATIONS];
+   struct agx_query *pipeline_statistics[PIPE_STAT_QUERY_COUNT];
    struct agx_query *time_elapsed;
    bool active_queries;
    bool active_draw_without_restart;
@@ -1696,6 +1731,7 @@ struct agx_context {
    bool is_noop;
 
    bool in_tess;
+   bool in_mesh_draw;
    bool in_texture_subdata;
 
    /* M5: the part of a patch draw being drawn, when one batch cannot hold
@@ -2107,6 +2143,7 @@ struct agx_screen {
    uint64_t next_shader_id;
    struct agx_bo *rodata;
    struct agx_bindless_state bindless;
+   struct agx_mesh_screen mesh;
    struct agx_sparse_screen sparse;
 
    /* Empty handles occupy the front and returned handles the back. */
@@ -2318,11 +2355,12 @@ agx_sync_screen_desc_gen(struct agx_context *ctx)
       return;
 
    ctx->last_screen_desc_gen = gen;
-   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+   for (unsigned s = 0; s < MESA_SHADER_MESH_STAGES; ++s) {
       ctx->stage[s].dirty |=
          AGX_STAGE_DIRTY_IMAGE | AGX_STAGE_DIRTY_CONST | AGX_STAGE_DIRTY_SSBO;
    }
-   ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS;
+   ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS |
+                 AGX_DIRTY_TS | AGX_DIRTY_MS;
 }
 
 static inline void

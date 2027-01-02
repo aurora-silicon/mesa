@@ -308,7 +308,7 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
    if (!batch || !batch->ctx || !batch->ctx->base.screen ||
        !batch->stage_uniforms ||
        (unsigned)stage >= MIN2(ARRAY_SIZE(batch->ctx->stage),
-                               (size_t)MESA_SHADER_STAGES))
+                               (size_t)MESA_SHADER_MESH_STAGES))
       return;
 
    struct agx_context *ctx = batch->ctx;
@@ -441,7 +441,7 @@ agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 {
    if (!batch || !batch->ctx || !batch->stage_uniforms ||
        (unsigned)stage >= MIN2(ARRAY_SIZE(batch->ctx->stage),
-                               (size_t)MESA_SHADER_STAGES))
+                               (size_t)MESA_SHADER_MESH_STAGES))
       return;
 
    struct agx_stage *st = &batch->ctx->stage[stage];
@@ -477,7 +477,7 @@ agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 {
    if (!batch || !batch->ctx || !batch->stage_uniforms ||
        (unsigned)stage >= MIN2(ARRAY_SIZE(batch->ctx->stage),
-                               (size_t)MESA_SHADER_STAGES))
+                               (size_t)MESA_SHADER_MESH_STAGES))
       return;
 
    struct agx_stage *st = &batch->ctx->stage[stage];

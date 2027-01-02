@@ -5,6 +5,7 @@ files_asahi = files(
   'driinfo_asahi.h',
   'agx_batch.c',
   'agx_bindless.c',
+  'agx_mesh.c',
   'agx_sparse.c',
   'agx_blit.c',
   'agx_disk_cache.c',

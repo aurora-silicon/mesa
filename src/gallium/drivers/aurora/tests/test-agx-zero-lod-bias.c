@@ -982,7 +982,7 @@ check_sysval_oob_indices(void)
    nir_def *oob_clamp =
       nir_load_attrib_clamp_agx(&b, nir_imm_int(&b, PIPE_MAX_ATTRIBS + 100));
    nir_def *oob_stat = nir_load_stat_query_address_poly(
-      &b, .base = PIPE_STAT_QUERY_MS_INVOCATIONS + 50);
+      &b, .base = PIPE_STAT_QUERY_COUNT + 50);
    nir_def *oob_uvs = nir_load_uvs_index_agx(
       &b, .io_semantics.location = VARYING_SLOT_MAX + 50);
 
@@ -1049,7 +1049,7 @@ check_sysval_oob_indices(void)
                      saw_vbo_max = true;
                   else if (off == (uintptr_t)&u->attrib_clamp[PIPE_MAX_ATTRIBS - 1])
                      saw_clamp_max = true;
-                  else if (off == (uintptr_t)&u->pipeline_statistics[PIPE_STAT_QUERY_MS_INVOCATIONS - 1])
+                  else if (off == (uintptr_t)&u->pipeline_statistics[PIPE_STAT_QUERY_COUNT - 1])
                      saw_stat_max = true;
                   else if (off == (uintptr_t)&u->uvs_index[VARYING_SLOT_MAX - 1])
                      saw_uvs_max = true;
@@ -1134,11 +1134,11 @@ check_sysval_null_and_stage(void)
    CHECK(!agx_nir_layout_uniforms(b.shader, NULL, &push_size, 0, true));
 
    /* Negative signed enum MESA_SHADER_NONE (-1) and non-Gallium stages
-    * (>= MESA_SHADER_TASK) must be rejected instead of aliasing
+    * (>= MESA_SHADER_MESH_STAGES) must be rejected instead of aliasing
     * AGX_SYSVAL_TABLE_GRID or writing past AGX_NUM_SYSVAL_TABLES. */
    CHECK(!agx_nir_lower_sysvals(b.shader, MESA_SHADER_NONE, true,
                                 AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE));
-   CHECK(!agx_nir_lower_sysvals(b.shader, MESA_SHADER_TASK, true,
+   CHECK(!agx_nir_lower_sysvals(b.shader, MESA_SHADER_MESH_STAGES, true,
                                 AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE));
    CHECK(!agx_nir_lower_sysvals(b.shader, MESA_SHADER_FRAGMENT, true, 16));
    CHECK(b.shader->info.stage == MESA_SHADER_FRAGMENT);

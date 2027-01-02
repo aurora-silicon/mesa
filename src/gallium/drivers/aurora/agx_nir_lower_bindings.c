@@ -30,7 +30,7 @@
 static bool
 shader_stage_valid(const nir_shader *shader)
 {
-   return shader && (unsigned)shader->info.stage < MESA_SHADER_STAGES;
+   return shader && (unsigned)shader->info.stage < MESA_SHADER_MESH_STAGES;
 }
 
 static mesa_shader_stage
@@ -41,7 +41,7 @@ stage_for_descriptors(nir_shader *shader)
    if (stage == MESA_SHADER_VERTEX && shader->info.vs.tes_poly)
       stage = MESA_SHADER_TESS_EVAL;
 
-   assert((unsigned)stage < MESA_SHADER_STAGES);
+   assert((unsigned)stage < MESA_SHADER_MESH_STAGES);
    return stage;
 }
 
