@@ -5371,6 +5371,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_multisample = true;
    caps->image_load_formatted = true;
    caps->image_store_formatted = true;
+   caps->image_atomic_float_add = true;
    caps->compute = true;
    caps->resource_from_user_memory_compute_only = agx_has_userptr(dev);
    caps->int64 = true;
