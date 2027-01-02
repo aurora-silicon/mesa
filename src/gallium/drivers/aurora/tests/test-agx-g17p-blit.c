@@ -1680,6 +1680,65 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
       pipe_resource_reference(&tb, NULL);
    }
 
+   /* Mixed modifier list (GPU_TILED* + INTERCHANGE + LINEAR): PIPE_BIND_SCANOUT
+    * must prefer INTERCHANGE when allowed so GBM_BO_USE_SCANOUT callers get a
+    * DCP-scannable buffer, while non-scanout callers still prefer GPU tiling. */
+   {
+      const uint64_t mixed_mods[] = {
+         DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+         DRM_FORMAT_MOD_APPLE_GPU_TILED,
+         DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+         DRM_FORMAT_MOD_LINEAR,
+      };
+      const uint64_t want_gpu_mod =
+         !want_comp_ext ? DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED
+                        : DRM_FORMAT_MOD_APPLE_GPU_TILED;
+
+      struct pipe_resource *scanout_mixed =
+         screen->resource_create_with_modifiers(
+            screen, &ix_templ, mixed_mods, ARRAY_SIZE(mixed_mods));
+      if (!scanout_mixed) {
+         fprintf(stderr, "failed to allocate mixed-list scanout image on %s\n",
+                 agx_chip_name(dev->chip));
+         ok = false;
+      } else {
+         const uint64_t want_scanout_mod =
+            want_ix ? DRM_FORMAT_MOD_APPLE_INTERCHANGE : want_gpu_mod;
+         if (agx_resource(scanout_mixed)->modifier != want_scanout_mod) {
+            fprintf(stderr,
+                    "mixed-list SCANOUT modifier %#llx on %s (want %#llx)\n",
+                    (unsigned long long)agx_resource(scanout_mixed)->modifier,
+                    agx_chip_name(dev->chip),
+                    (unsigned long long)want_scanout_mod);
+            ok = false;
+         }
+         pipe_resource_reference(&scanout_mixed, NULL);
+      }
+
+      struct pipe_resource non_scanout_templ = ix_templ;
+      non_scanout_templ.bind =
+         PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+      struct pipe_resource *non_scanout_mixed =
+         screen->resource_create_with_modifiers(
+            screen, &non_scanout_templ, mixed_mods, ARRAY_SIZE(mixed_mods));
+      if (!non_scanout_mixed) {
+         fprintf(stderr,
+                 "failed to allocate mixed-list non-scanout image on %s\n",
+                 agx_chip_name(dev->chip));
+         ok = false;
+      } else {
+         if (agx_resource(non_scanout_mixed)->modifier != want_gpu_mod) {
+            fprintf(stderr,
+                    "mixed-list non-SCANOUT modifier %#llx on %s (want %#llx)\n",
+                    (unsigned long long)agx_resource(non_scanout_mixed)->modifier,
+                    agx_chip_name(dev->chip),
+                    (unsigned long long)want_gpu_mod);
+            ok = false;
+         }
+         pipe_resource_reference(&non_scanout_mixed, NULL);
+      }
+   }
+
    /* Gen9 and M5 shared GPU_TILED_COMPRESSED: explicit-modifier Wayland/GBM
     * surfaces get compressed GPU tiling with metadata that decodes (initialized
     * to uncompressed on Gen9, where zero reads as #FF00FF), in-place
