@@ -53,7 +53,16 @@ libagx = custom_target(
   command : [prog_vtn_bindgen2, libagx_spv, '@OUTPUT0@', '@OUTPUT1@'],
 )
 
+libasahi_libagx = static_library(
+  'asahi_libagx',
+  [libagx],
+  dependencies : [idep_nir, idep_mesautil],
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)
+
 idep_libagx = declare_dependency(
-  sources : [libagx],
+  sources : [libagx[1]],
+  link_with : libasahi_libagx,
   include_directories : include_directories('.'),
 )

@@ -179,7 +179,7 @@ libagx_shaders = custom_target(
 )
 
 idep_libagx_shaders_h = declare_dependency(
-  sources : [libagx_shaders],
+  sources : [libagx_shaders[0]],
   include_directories : include_directories('.'),
 )
 

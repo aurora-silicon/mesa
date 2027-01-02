@@ -29,7 +29,16 @@ libpoly_shaders = custom_target(
   command : [prog_vtn_bindgen2, libpoly_shaders_spv, '@OUTPUT0@', '@OUTPUT1@'],
 )
 
+libpoly_cl = static_library(
+  'poly_cl',
+  [libpoly_shaders],
+  dependencies : [idep_nir, idep_mesautil],
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)
+
 idep_libpoly = declare_dependency(
-  sources : [libpoly_shaders],
+  sources : [libpoly_shaders[1]],
+  link_with : libpoly_cl,
   include_directories : include_directories('.'),
 )
