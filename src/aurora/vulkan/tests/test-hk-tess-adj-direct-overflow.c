@@ -125,6 +125,44 @@ fixture_fini(struct direct_overflow_fixture *f)
 }
 
 static void
+test_tess_vertex_output_lifetime(void)
+{
+   struct direct_overflow_fixture f;
+   fixture_init(&f, AGX_CHIP_G14G);
+   struct hk_cs *pre = calloc(1, sizeof(*pre));
+   CHECK(pre);
+   f.cmd.current_cs.pre_gfx = pre;
+   f.cmd.state.gfx.shaders[MESA_SHADER_TESS_EVAL] = f.tcs;
+
+   const uint32_t size = 192 * 1024;
+   const uint64_t first = hk_alloc_vertex_output(&f.cmd, size);
+   CHECK(first == f.main_bo.addr);
+   f.cmd.tess_batch.draws = 1;
+   CHECK(hk_alloc_vertex_output(&f.cmd, size - 16) == first);
+   CHECK(!f.cmd.tess_batch.draws);
+   CHECK(f.cmd.uploader.main.offset == size);
+
+   /* A larger draw must not alias a smaller allocation. */
+   f.cmd.uploader.main.offset = 0;
+   f.cmd.uploader.main.base += f.main_bo.size;
+   CHECK(hk_alloc_vertex_output(&f.cmd, size + 16) == f.cmd.uploader.main.base);
+   CHECK(pre->tess_vs_scratch_B == size + 16);
+
+   /* GS and simultaneous submissions cannot borrow this storage. */
+   f.cmd.uploader.main.offset = 0;
+   f.cmd.uploader.main.base += f.main_bo.size;
+   f.cmd.state.gfx.shaders[MESA_SHADER_GEOMETRY] = f.tcs;
+   CHECK(hk_alloc_vertex_output(&f.cmd, size) == f.cmd.uploader.main.base);
+   f.cmd.state.gfx.shaders[MESA_SHADER_GEOMETRY] = NULL;
+   f.cmd.uploader.main.offset = 0;
+   f.cmd.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   CHECK(hk_alloc_vertex_output(&f.cmd, size) == f.cmd.uploader.main.base);
+   CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+   free(pre);
+   fixture_fini(&f);
+}
+
+static void
 test_direct_tess_blob_layout_helper(void)
 {
    struct hk_direct_tess_blob_layout layout;
@@ -530,6 +568,7 @@ test_lower_direct_adj_draw_overflow(void)
 int
 main(void)
 {
+   test_tess_vertex_output_lifetime();
    test_direct_tess_blob_layout_helper();
    test_upload_tess_params_overflow();
    test_tess_winding();

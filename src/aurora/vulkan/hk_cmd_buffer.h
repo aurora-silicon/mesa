@@ -4368,6 +4368,11 @@ struct hk_cs {
     * launch of a different class (or HK_PRE_GFX_OVERLAP_NONE) or at stream
     * close. */
    uint8_t pending_pre_gfx_overlap_class;
+   /* Direct tessellation: the VS -> TCS handoff is private to this CDM
+    * stream. Unlike the TCS output, the render never reads it. */
+   uint64_t tess_vs_scratch;
+   uint32_t tess_vs_scratch_B;
+
    /* Render stream: a draw runs programs from hk_cmd_buffer::state.
     * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
     * programs its builders overwrite there. */

@@ -17606,6 +17606,42 @@ hk_index_buffer(uint64_t index_buffer, uint size_el, uint offset_el,
       return AGX_ZERO_PAGE_ADDRESS;
 }
 
+/* A direct tessellated draw can write megabytes of VS output. Only its
+ * control shader reads that output. On AGX2 the pre-graphics stream orders
+ * the stages with a CDM cache flush, but within a batch all VS launches run
+ * before any TCS launch. Finish the batch before reusing its storage.
+ * Keep the ordinary upload path for small allocations and for geometry
+ * shaders, whose data can remain live into rasterization.
+ */
+static uint64_t
+hk_alloc_vertex_output(struct hk_cmd_buffer *cmd, uint32_t size_B)
+{
+   struct hk_cs *pre = cmd->current_cs.pre_gfx;
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (size_B <= HK_CMD_BO_SIZE || !pre ||
+       !gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       !agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip))
+      return hk_pool_alloc(cmd, size_B, 4).gpu;
+
+   if (size_B <= pre->tess_vs_scratch_B) {
+      if (cmd->tess_batch.draws)
+         hk_tess_batch_flush(cmd);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return 0;
+
+      return pre->tess_vs_scratch;
+   }
+
+   uint64_t addr = hk_pool_alloc(cmd, size_B, 4).gpu;
+   if (addr) {
+      pre->tess_vs_scratch = addr;
+      pre->tess_vs_scratch_B = size_B;
+   }
+   return addr;
+}
+
 static uint64_t
 hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -17656,7 +17692,7 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
           *    dEQP-VK.pipeline.monolithic.no_position.explicit_declarations.basic.single_view.v0_g1
           */
          if (vb_size) {
-            params.output_buffer = hk_pool_alloc(cmd, vb_size, 4).gpu;
+            params.output_buffer = hk_alloc_vertex_output(cmd, vb_size);
             if (!params.output_buffer)
                return 0;
          } else {
