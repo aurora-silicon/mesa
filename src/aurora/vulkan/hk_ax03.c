@@ -318,6 +318,11 @@ hk_ax03_barrier_acquires(const struct hk_cmd_buffer *cmd,
                          const VkImageMemoryBarrier2 *bar)
 {
    VK_FROM_HANDLE(hk_image, image, bar->image);
+   const VkExternalMemoryAcquireUnmodifiedEXT *unmodified =
+      vk_find_struct_const(bar->pNext, EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXT);
+   if (unmodified && unmodified->acquireUnmodifiedMemory)
+      return false;
+
    return image->ax03 &&
           (bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
            bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL) &&
