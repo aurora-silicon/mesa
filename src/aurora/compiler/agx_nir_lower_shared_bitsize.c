@@ -2735,6 +2735,96 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/* Returns a bitmask of bits in [0, 16) proven to be 0 in a 16-bit scalar. */
+static uint16_t
+known_zero_bits_u16(nir_scalar s, unsigned depth)
+{
+   if (s.def->bit_size != 16)
+      return 0;
+   if (nir_scalar_is_const(s))
+      return (uint16_t)~nir_scalar_as_uint(s);
+   if (depth == 0 || !nir_scalar_is_alu(s))
+      return 0;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_mov:
+      return known_zero_bits_u16(nir_scalar_chase_alu_src(s, 0), depth - 1);
+   case nir_op_iand:
+      return known_zero_bits_u16(nir_scalar_chase_alu_src(s, 0), depth - 1) |
+             known_zero_bits_u16(nir_scalar_chase_alu_src(s, 1), depth - 1);
+   case nir_op_ior:
+   case nir_op_ixor:
+      return known_zero_bits_u16(nir_scalar_chase_alu_src(s, 0), depth - 1) &
+             known_zero_bits_u16(nir_scalar_chase_alu_src(s, 1), depth - 1);
+   case nir_op_bcsel:
+      return known_zero_bits_u16(nir_scalar_chase_alu_src(s, 1), depth - 1) &
+             known_zero_bits_u16(nir_scalar_chase_alu_src(s, 2), depth - 1);
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & 15u);
+      if (k == 0)
+         return known_zero_bits_u16(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint16_t low = (uint16_t)((1u << k) - 1u);
+      return (uint16_t)((known_zero_bits_u16(nir_scalar_chase_alu_src(s, 0),
+                                             depth - 1)
+                         << k) |
+                        low);
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & 15u);
+      if (k == 0)
+         return known_zero_bits_u16(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint16_t high = (uint16_t)~((1u << (16u - k)) - 1u);
+      return (uint16_t)((known_zero_bits_u16(nir_scalar_chase_alu_src(s, 0),
+                                             depth - 1) >>
+                         k) |
+                        high);
+   }
+   case nir_op_u2u16: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      if (src.def->bit_size == 8)
+         return 0xff00u;
+      if (src.def->bit_size == 32)
+         return (uint16_t)(known_zero_bits_u32(src, depth - 1) & 0xffffu);
+      return 0;
+   }
+   case nir_op_unpack_32_2x16_split_x:
+      return (uint16_t)(known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0),
+                                            depth - 1) &
+                        0xffffu);
+   case nir_op_unpack_32_2x16_split_y:
+      return (uint16_t)(known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0),
+                                            depth - 1) >>
+                        16);
+   case nir_op_imadshl_agx: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 3);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (!((nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 0) ||
+            (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 0)))
+         return 0;
+      uint64_t raw_k = nir_scalar_as_uint(sh);
+      if (raw_k >= 16u)
+         return 0;
+      unsigned k = (unsigned)raw_k;
+      nir_scalar c = nir_scalar_chase_alu_src(s, 2);
+      if (k == 0)
+         return known_zero_bits_u16(c, depth - 1);
+      uint16_t low = (uint16_t)((1u << k) - 1u);
+      return (uint16_t)((known_zero_bits_u16(c, depth - 1) << k) | low);
+   }
+   default:
+      return 0;
+   }
+}
+
 /* 3. Fuse disjoint ior(a, b << sh) (1 <= sh <= 4) into a single shifted add
  * imadshl_agx(a, 1, b, sh) when the shifted operand is single-use and the bit
  * positions cannot overlap. Runs after slice merging so inner ior nodes do not
@@ -2742,7 +2832,8 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 static bool
 opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   if (alu->op != nir_op_ior || alu->def.bit_size != 32 ||
+   const unsigned bits = alu->def.bit_size;
+   if (alu->op != nir_op_ior || (bits != 16 && bits != 32) ||
        alu->def.num_components != 1)
       return false;
 
@@ -2765,7 +2856,7 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
        * 1 <= tz <= 4 into imadshl_agx(a, 1, ubfx(x, s + tz, w), tz)
        * when s + tz + w <= 32 is provably non-wrapping (eliminates the
        * separate mask instruction and fuses shift+or into shifted iadd). */
-      if (sop == nir_op_iand) {
+      if (bits == 32 && sop == nir_op_iand) {
          nir_scalar a0 = nir_scalar_chase_alu_src(sh_s, 0);
          nir_scalar a1 = nir_scalar_chase_alu_src(sh_s, 1);
          nir_scalar inner, mc;
@@ -2858,7 +2949,7 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
          nir_scalar ks = nir_scalar_chase_alu_src(sh_s, 1);
          if (!nir_scalar_is_const(ks))
             continue;
-         k = (unsigned)(nir_scalar_as_uint(ks) & 31);
+         k = (unsigned)(nir_scalar_as_uint(ks) & (bits - 1u));
          base = nir_scalar_chase_alu_src(sh_s, 0);
       } else {
          nir_scalar ma, mb;
@@ -2866,17 +2957,25 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
          if (!is_imadshl_add_shift(sh_s, &ma, &mb, &msh) ||
              !nir_scalar_is_const(ma) || nir_scalar_as_uint(ma) != 0)
             continue;
-         k = msh;
+         k = msh & (bits - 1u);
          base = mb;
       }
       if (k < 1 || k > 4)
          continue;
-      uint32_t nz_other = ~known_zero_bits_u32(other, 5);
-      uint32_t nz_shifted = (~known_zero_bits_u32(base, 5)) << k;
-      if ((nz_other & nz_shifted) == 0) {
+      bool disjoint;
+      if (bits == 32) {
+         uint32_t nz_other = ~known_zero_bits_u32(other, 5);
+         uint32_t nz_shifted = (~known_zero_bits_u32(base, 5)) << k;
+         disjoint = (nz_other & nz_shifted) == 0;
+      } else {
+         uint16_t nz_other = (uint16_t)~known_zero_bits_u16(other, 5);
+         uint16_t nz_shifted = (uint16_t)((uint16_t)~known_zero_bits_u16(base, 5) << k);
+         disjoint = (nz_other & nz_shifted) == 0;
+      }
+      if (disjoint) {
          nir_def *rep = nir_imadshl_agx(
-            b, nir_mov_scalar(b, other), nir_imm_int(b, 1),
-            nir_mov_scalar(b, base), nir_imm_int(b, k));
+            b, nir_mov_scalar(b, other), nir_imm_intN_t(b, 1, bits),
+            nir_mov_scalar(b, base), nir_imm_intN_t(b, k, bits));
          nir_def_replace(&alu->def, rep);
          return true;
       }

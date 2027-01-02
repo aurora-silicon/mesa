@@ -5402,7 +5402,6 @@ TEST(SharedByteOffsets, ExactDivideUshrMaskedNegativeControls)
    }
 }
 
-
 TEST(SharedByteOffsets, StripAlignedBitfieldAddendsPositiveAndLicm)
 {
    /* Positive scalar cases: ubfe / ubitfield_extract / ibitfield_extract /
@@ -5583,4 +5582,120 @@ TEST(SharedByteOffsets, StripAlignedBitfieldAddendsNegativeControls)
    EXPECT_FALSE(agx_nir_strip_aligned_bitfield_addends(b.shader));
    nir_validate_shader(b.shader, "strip-aligned-neg");
    ralloc_free(b.shader);
+}
+
+TEST(SharedByteOffsets, DisjointIor16BitShiftedAddFusion)
+{
+   /* Positive: Q3_K (0x0303 | ((x & 0x0101) << 2)) and Q6_K
+    * (0x0f0f | ((x & 0x0303) << 4)) fuse into 16-bit imadshl_agx(a, 1, b, k).
+    * Negative: overlapping bits, shift > 4, and multi-use shift stay ior. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "disjoint-ior-16bit");
+      nir_def *id = nir_load_global_invocation_id(&b, 32);
+      nir_def *x16 = nir_u2u16(&b, nir_channel(&b, id, 0));
+      nir_def *y16 = nir_u2u16(&b, nir_channel(&b, id, 1));
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_def *q3_lo = nir_iand_imm(&b, x16, 0x0303);
+      nir_def *q3_hi = nir_imadshl_agx(&b, nir_imm_intN_t(&b, 0, 16),
+                                       nir_imm_intN_t(&b, 1, 16),
+                                       nir_iand_imm(&b, y16, 0x0101),
+                                       nir_imm_intN_t(&b, 2, 16));
+      nir_def *q3_ok = nir_ior(&b, q3_lo, q3_hi);
+
+      nir_def *q6_lo = nir_iand_imm(&b, x16, 0x0f0f);
+      nir_def *q6_hi = nir_ishl_imm(&b, nir_iand_imm(&b, y16, 0x0303), 4);
+      nir_def *q6_ok = nir_ior(&b, q6_lo, q6_hi);
+
+      /* Overlapping: 0x0707 & (0x0101 << 2) == 0x0404 != 0. */
+      nir_def *bad_ov =
+         nir_ior(&b, nir_iand_imm(&b, x16, 0x0707),
+                 nir_ishl_imm(&b, nir_iand_imm(&b, y16, 0x0101), 2));
+
+      /* Shift > 4 is outside hardware iadd shift range 1..4. */
+      nir_def *bad_sh5 =
+         nir_ior(&b, nir_iand_imm(&b, x16, 0x001f),
+                 nir_ishl_imm(&b, nir_iand_imm(&b, y16, 0x0001), 5));
+
+      /* Multi-use shifted value must not be duplicated. */
+      nir_def *shared_sh = nir_ishl_imm(&b, nir_iand_imm(&b, y16, 0x0101), 2);
+      nir_def *bad_multi =
+         nir_ior(&b, nir_iand_imm(&b, x16, 0x0303), shared_sh);
+
+      nir_intrinsic_instr *st0 =
+         nir_store_global(&b, q3_ok, ptr, .align_mul = 2);
+      nir_intrinsic_instr *st1 =
+         nir_store_global(&b, q6_ok, nir_iadd_imm(&b, ptr, 2), .align_mul = 2);
+      nir_intrinsic_instr *st2 =
+         nir_store_global(&b, bad_ov, nir_iadd_imm(&b, ptr, 4), .align_mul = 2);
+      nir_intrinsic_instr *st3 =
+         nir_store_global(&b, bad_sh5, nir_iadd_imm(&b, ptr, 6), .align_mul = 2);
+      nir_intrinsic_instr *st4 =
+         nir_store_global(&b, bad_multi, nir_iadd_imm(&b, ptr, 8), .align_mul = 2);
+      nir_store_global(&b, shared_sh, nir_iadd_imm(&b, ptr, 10), .align_mul = 2);
+
+      EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "disjoint-ior-16bit");
+
+      nir_alu_instr *a0 = nir_def_as_alu(st0->src[0].ssa);
+      EXPECT_EQ(a0->op, nir_op_imadshl_agx);
+      EXPECT_EQ(a0->def.bit_size, 16u);
+      EXPECT_EQ(nir_src_as_uint(a0->src[3].src), 2u);
+
+      nir_alu_instr *a1 = nir_def_as_alu(st1->src[0].ssa);
+      EXPECT_EQ(a1->op, nir_op_imadshl_agx);
+      EXPECT_EQ(a1->def.bit_size, 16u);
+      EXPECT_EQ(nir_src_as_uint(a1->src[3].src), 4u);
+
+      EXPECT_EQ(nir_def_as_alu(st2->src[0].ssa)->op, nir_op_ior);
+      EXPECT_EQ(nir_def_as_alu(st3->src[0].ssa)->op, nir_op_ior);
+      EXPECT_EQ(nir_def_as_alu(st4->src[0].ssa)->op, nir_op_ior);
+      ralloc_free(b.shader);
+   }
+
+   /* End-to-end compile across G13G (AGX2), G17P (AGX3B), G17G (AGX3C), and
+    * G18G (AGX3D) verifies clean binary packing for fused 16-bit shifted iadd. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "disjoint-ior-16bit-e2e");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *addr = nir_iadd(&b, ptr, nir_u2u64(&b, nir_ishl_imm(&b, id, 2)));
+      nir_def *word = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *lo = nir_unpack_32_2x16_split_x(&b, word);
+      nir_def *hi = nir_unpack_32_2x16_split_y(&b, word);
+      nir_def *q3 = nir_ior(&b, nir_iand_imm(&b, lo, 0x0303),
+                            nir_ishl_imm(&b, nir_iand_imm(&b, hi, 0x0101), 2));
+      nir_def *q6 = nir_ior(&b, nir_iand_imm(&b, lo, 0x0f0f),
+                            nir_ishl_imm(&b, nir_iand_imm(&b, hi, 0x0303), 4));
+      nir_def *out = nir_pack_32_2x16_split(&b, q3, q6);
+      nir_store_global(&b, out, addr, .align_mul = 4);
+
+      if (chips[ci] == AGX_CHIP_G17G || chips[ci] == AGX_CHIP_G18G)
+         agx_preprocess_nir_m5_chip(b.shader, chips[ci]);
+      else
+         agx_preprocess_nir_native(b.shader, chips[ci]);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chips[ci]);
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.stats.instrs, 1u);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
