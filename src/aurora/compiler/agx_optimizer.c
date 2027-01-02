@@ -2936,23 +2936,61 @@ agx_opt_collect_split(agx_context *ctx)
       }
       if (!collect || collect->op != AGX_OPCODE_COLLECT ||
           collect->nr_dests != 1 || collect->saturate ||
-          collect->dest[0].memory ||
-          collect->dest[0].size != I->src[0].size ||
-          collect->nr_srcs != I->nr_dests ||
-          agx_channels(collect->dest[0]) != collect->nr_srcs ||
-          agx_channels(I->src[0]) != I->nr_dests)
+          collect->dest[0].memory || collect->nr_srcs != I->nr_dests ||
+          agx_index_size_16(collect->dest[0]) != agx_index_size_16(I->src[0]))
          continue;
+
+      /* Require exact 1:1 scalar element match (supports both matching-size
+       * vectors and width-retyped exact packs like 2x16->32->2x16 or
+       * 2x32->64->2x32). */
+      enum agx_size elem_sz = AGX_SIZE_16;
+      bool have_elem_sz = false;
+      bool layout_ok = true;
+      agx_foreach_dest(I, d) {
+         if (agx_is_null(I->dest[d]))
+            continue;
+         if (I->dest[d].type != AGX_INDEX_NORMAL || I->dest[d].memory ||
+             agx_channels(I->dest[d]) != 1) {
+            layout_ok = false;
+            break;
+         }
+         if (!have_elem_sz) {
+            elem_sz = I->dest[d].size;
+            have_elem_sz = true;
+         } else if (I->dest[d].size != elem_sz) {
+            layout_ok = false;
+            break;
+         }
+      }
+      if (!layout_ok || !have_elem_sz ||
+          I->nr_dests * agx_size_align_16(elem_sz) !=
+             agx_index_size_16(I->src[0]))
+         continue;
+
+      agx_foreach_src(collect, s) {
+         const agx_index csrc = collect->src[s];
+         if (agx_is_null(csrc) || csrc.type == AGX_INDEX_IMMEDIATE)
+            continue;
+         if (csrc.size != elem_sz || agx_channels(csrc) != 1) {
+            layout_ok = false;
+            break;
+         }
+      }
+      if (!layout_ok)
+         continue;
+
+      const bool can_hint =
+         collect->dest[0].size == elem_sz &&
+         agx_channels(collect->dest[0]) == collect->nr_srcs;
       bool hinted = false;
       agx_foreach_ssa_dest(I, d) {
          const agx_index dest = I->dest[d], src = collect->src[d];
-         if (dest.size != I->src[0].size || dest.memory ||
-             agx_channels(dest) != 1 || src.type != AGX_INDEX_NORMAL ||
-             src.size != dest.size || src.memory || src.abs || src.neg ||
-             agx_channels(src) != 1)
+         if (src.type != AGX_INDEX_NORMAL || src.size != elem_sz ||
+             src.memory || src.abs || src.neg)
             continue;
          aliases[dest.value] = src;
          any_alias = true;
-         if (!hinted) {
+         if (can_hint && !hinted) {
             if (!ctx->collect_split_hints.data)
                util_dynarray_init(&ctx->collect_split_hints, ctx);
             agx_builder b = agx_init_builder(ctx, agx_before_instr(collect));
@@ -3014,7 +3052,7 @@ done:
 
 static void
 agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, const uint8_t *uses,
-                       unsigned nr_uses, agx_instr *I)
+                       unsigned nr_uses, bool uniforms_immutable, agx_instr *I)
 {
    agx_foreach_ssa_src(I, s) {
       agx_index src = I->src[s];
@@ -3105,6 +3143,11 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, const uint8_t *uses,
          }
       }
       if (def->op != AGX_OPCODE_MOV)
+         continue;
+
+      /* Do not forward a uniform read past its SSA snapshot if the shader
+       * writes to the uniform file. */
+      if (def->src[0].type == AGX_INDEX_UNIFORM && !uniforms_immutable)
          continue;
 
       /* At the moment, not all instructions support size conversions. Notably
@@ -3268,25 +3311,70 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, const uint8_t *uses,
           I->op == AGX_OPCODE_IADD && I->saturate)
          continue;
 
-      /* Optimize split(64-bit uniform) so we can get better copyprop of the
-       * 32-bit uniform parts. This helps reduce moves with 64-bit uniforms.
+      /* Optimize split(mov(uniform)) into scalar uniform moves so copyprop can
+       * fold each uniform lane directly into its consumers (64->2x32/4x16,
+       * 32->2x16, and vector uniforms -> N scalar elements). Handle all uniform
+       * splits as a unit so a rejected split never falls through to generic
+       * uniform copy propagation (which would hand an unaligned or vector
+       * uniform directly to SPLIT).
        */
-      if (I->op == AGX_OPCODE_SPLIT && def->src[0].type == AGX_INDEX_UNIFORM &&
-          src.size == AGX_SIZE_64 && I->dest[0].size == AGX_SIZE_32) {
-
-         assert(I->nr_dests == 2 && "decomposing a 64-bit scalar");
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-
-         agx_index lo = def->src[0];
-         lo.size = AGX_SIZE_32;
-
-         agx_index hi = lo;
-         hi.value += 2 /* half of 64-bits = 32-bits = 2 x 16-bits */;
-
-         defs[I->dest[0].value] = agx_mov_to(&b, I->dest[0], lo);
-         defs[I->dest[1].value] = agx_mov_to(&b, I->dest[1], hi);
-
-         agx_remove_instruction(I);
+      if (I->op == AGX_OPCODE_SPLIT && def->src[0].type == AGX_INDEX_UNIFORM) {
+         if (!ctx->is_preamble && !I->saturate && !def->saturate &&
+             !def->src[0].abs && !def->src[0].neg && !def->src[0].memory &&
+             !src.abs && !src.neg && !src.memory &&
+             agx_index_size_16(def->src[0]) == agx_index_size_16(src)) {
+            const unsigned src_halves = agx_index_size_16(src);
+            const unsigned base = def->src[0].value;
+            enum agx_size elem_sz = AGX_SIZE_16;
+            bool have_elem = false;
+            bool split_ok = I->nr_dests > 0 &&
+                            src_halves <= AGX_NUM_UNIFORMS &&
+                            base <= AGX_NUM_UNIFORMS - src_halves;
+            if (split_ok) {
+               agx_foreach_dest(I, d) {
+                  if (agx_is_null(I->dest[d]))
+                     continue;
+                  if (I->dest[d].type != AGX_INDEX_NORMAL ||
+                      I->dest[d].memory || agx_channels(I->dest[d]) != 1 ||
+                      (I->dest[d].size != AGX_SIZE_16 &&
+                       I->dest[d].size != AGX_SIZE_32)) {
+                     split_ok = false;
+                     break;
+                  }
+                  if (!have_elem) {
+                     elem_sz = I->dest[d].size;
+                     have_elem = true;
+                  } else if (I->dest[d].size != elem_sz) {
+                     split_ok = false;
+                     break;
+                  }
+               }
+            }
+            const unsigned elem_halves = agx_size_align_16(elem_sz);
+            if (split_ok && have_elem &&
+                I->nr_dests * elem_halves == src_halves) {
+               agx_foreach_dest(I, d) {
+                  if (agx_is_null(I->dest[d]))
+                     continue;
+                  const unsigned u = base + d * elem_halves;
+                  if (u + elem_halves > AGX_NUM_UNIFORMS ||
+                      (elem_sz != AGX_SIZE_16 && (u & 1u))) {
+                     split_ok = false;
+                     break;
+                  }
+               }
+               if (split_ok) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_foreach_ssa_dest(I, d) {
+                     const unsigned u = base + d * elem_halves;
+                     defs[I->dest[d].value] =
+                        agx_mov_to(&b, I->dest[d], agx_uniform(u, elem_sz));
+                  }
+                  agx_remove_instruction(I);
+                  break;
+               }
+            }
+         }
          continue;
       }
 
@@ -4760,6 +4848,19 @@ agx_optimizer_forward(agx_context *ctx)
       }
    }
 
+   bool uniforms_written = agx_has_uniform_store(ctx);
+   if (!uniforms_written) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_UNIFORM_FADD_AGX3 ||
+             I->op == AGX_OPCODE_UNIFORM_FMUL_AGX3 ||
+             I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3) {
+            uniforms_written = true;
+            break;
+         }
+      }
+   }
+   const bool uniforms_immutable = !uniforms_written;
+
    agx_foreach_instr_global_safe(ctx, I) {
       struct agx_opcode_info info = agx_opcodes_info[I->op];
 
@@ -4769,7 +4870,7 @@ agx_optimizer_forward(agx_context *ctx)
       }
 
       /* Optimize moves */
-      agx_optimizer_copyprop(ctx, defs, uses, nr_uses, I);
+      agx_optimizer_copyprop(ctx, defs, uses, nr_uses, uniforms_immutable, I);
 
       agx_instr *narrow_split = agx_optimizer_narrow_split_zext16(
          ctx, defs, initial_alloc, uses, zext_narrow_uses, nr_uses, I);

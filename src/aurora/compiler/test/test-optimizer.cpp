@@ -7229,3 +7229,282 @@ TEST_F(Optimizer, SplitWordExtractsDynamicWidthZeroAndNarrow)
       }
    }
 }
+
+TEST_F(Optimizer, RetypedCollectSplitFolds)
+{
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+
+   /* 1. 2x16 -> 32 -> 2x16 exact width-retyped collect+split folds cleanly. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index a = agx_preload(b, hx);
+      agx_index c = agx_preload(b, hy);
+      agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *col = agx_collect_to(b, packed, 2);
+      col->src[0] = a;
+      col->src[1] = c;
+
+      agx_instr *sp = agx_split(b, 2, packed);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index sum = agx_hadd(b, sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, sum);
+
+      EXPECT_TRUE(agx_opt_collect_split(b->shader));
+      agx_dce(b->shader, true);
+      agx_validate(b->shader, "after 2x16->32->2x16 collect_split");
+
+      unsigned collects = 0, splits = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         collects += I->op == AGX_OPCODE_COLLECT;
+         splits += I->op == AGX_OPCODE_SPLIT;
+      }
+      EXPECT_EQ(collects, 0u);
+      EXPECT_EQ(splits, 0u);
+      EXPECT_EQ(util_dynarray_num_elements(&b->shader->collect_split_hints,
+                                           agx_instr *),
+                0u);
+   }
+
+   /* 2. 2x32 -> 64 -> 2x32 exact width-retyped collect+split folds cleanly. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index a = agx_preload(b, wx);
+      agx_index c = agx_preload(b, wy);
+      agx_index packed = agx_temp(b->shader, AGX_SIZE_64);
+      agx_instr *col = agx_collect_to(b, packed, 2);
+      col->src[0] = a;
+      col->src[1] = c;
+
+      agx_instr *sp = agx_split(b, 2, packed);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index sum = agx_fadd(b, sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, sum);
+
+      EXPECT_TRUE(agx_opt_collect_split(b->shader));
+      agx_dce(b->shader, true);
+      agx_validate(b->shader, "after 2x32->64->2x32 collect_split");
+
+      unsigned collects = 0, splits = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         collects += I->op == AGX_OPCODE_COLLECT;
+         splits += I->op == AGX_OPCODE_SPLIT;
+      }
+      EXPECT_EQ(collects, 0u);
+      EXPECT_EQ(splits, 0u);
+   }
+
+   /* 3. Negative boundary: mismatched lane count (2x32 -> 64 -> 4x16) must NOT
+    * fold because split extracts sub-elements of each collect source. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index a = agx_preload(b, wx);
+      agx_index c = agx_preload(b, wy);
+      agx_index packed = agx_temp(b->shader, AGX_SIZE_64);
+      agx_instr *col = agx_collect_to(b, packed, 2);
+      col->src[0] = a;
+      col->src[1] = c;
+
+      agx_instr *sp = agx_split(b, 4, packed);
+      for (unsigned i = 0; i < 4; ++i)
+         sp->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_index sum = agx_hadd(b, sp->dest[0], sp->dest[3]);
+      agx_unit_test(b, sum);
+
+      EXPECT_FALSE(agx_opt_collect_split(b->shader));
+      agx_validate(b->shader, "after mismatched 2x32->64->4x16 collect_split");
+   }
+}
+
+TEST_F(Optimizer, CopypropSplitMovedUniformGeneralized)
+{
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+
+   /* 1. 32-bit uniform moved then split into 2x16 folds into u4l / u4h. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index u = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
+      agx_instr *sp = agx_split(b, 2, u);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *add = agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                   sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, add->dest[0]);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after 32->2x16 uniform split copyprop");
+
+      unsigned splits = 0;
+      agx_foreach_instr_global(b->shader, I)
+         splits += I->op == AGX_OPCODE_SPLIT;
+      EXPECT_EQ(splits, 0u);
+      EXPECT_EQ(add->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[0].value, 4u);
+      EXPECT_EQ(add->src[0].size, AGX_SIZE_16);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 5u);
+      EXPECT_EQ(add->src[1].size, AGX_SIZE_16);
+   }
+
+   /* 2. Vector 2x32 uniform moved then split folds into u6 / u8. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index uvec = agx_uniform(6, AGX_SIZE_32);
+      uvec.channels_m1 = 1;
+      agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_mov_to(b, v, uvec);
+      agx_instr *sp = agx_split(b, 2, v);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                   sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, add->dest[0]);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after vec2x32 uniform split copyprop");
+
+      unsigned splits = 0;
+      agx_foreach_instr_global(b->shader, I)
+         splits += I->op == AGX_OPCODE_SPLIT;
+      EXPECT_EQ(splits, 0u);
+      EXPECT_EQ(add->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[0].value, 6u);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 8u);
+   }
+
+   /* 3. Negative boundary: odd-aligned 32-bit uniform slice (u1:16x4 -> 2x32)
+    * must NOT fold and must NOT fall through to direct uniform SPLIT; the
+    * staged SSA source stays intact and RA never emits odd 32-bit uniform
+    * copies. */
+   for (enum agx_chip chip : {AGX_CHIP_G14G, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key ckey = {};
+      struct agx_shader_info out_info = {};
+      agx_device_key_set_target(&ckey.dev, chip);
+      b->shader->key = &ckey;
+      b->shader->out = &out_info;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index uvec = agx_uniform(1, AGX_SIZE_16);
+      uvec.channels_m1 = 3;
+      agx_index v = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_mov_to(b, v, uvec);
+      agx_instr *sp = agx_split(b, 2, v);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index sum = agx_fadd(b, sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, sum);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after odd-aligned 32b uniform split");
+
+      unsigned splits = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT) {
+            splits++;
+            EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
+         }
+      }
+      EXPECT_EQ(splits, 1u);
+
+      agx_ra(b->shader);
+      EXPECT_FALSE(b->shader->ra_failed);
+      agx_foreach_instr_global(b->shader, I) {
+         agx_foreach_src(I, s) {
+            if (I->src[s].type == AGX_INDEX_UNIFORM &&
+                I->src[s].size == AGX_SIZE_32)
+               EXPECT_EQ(I->src[s].value & 1u, 0u);
+         }
+      }
+   }
+
+   /* 4. Range boundary: last legal uniform range (u510:32 -> u510l, u511l)
+    * folds cleanly, while the first illegal range (u510:32x2 -> u510..u513)
+    * stays staged on SSA. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index u = agx_mov(b, agx_uniform(510, AGX_SIZE_32));
+      agx_instr *sp = agx_split(b, 2, u);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *add = agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                   sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, add->dest[0]);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after last legal uniform range split");
+
+      unsigned splits = 0;
+      agx_foreach_instr_global(b->shader, I)
+         splits += I->op == AGX_OPCODE_SPLIT;
+      EXPECT_EQ(splits, 0u);
+      EXPECT_EQ(add->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[0].value, 510u);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 511u);
+   }
+
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index uvec = agx_uniform(510, AGX_SIZE_32);
+      uvec.channels_m1 = 1;
+      agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_mov_to(b, v, uvec);
+      agx_instr *sp = agx_split(b, 2, v);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index sum = agx_fadd(b, sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, sum);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after out-of-range uniform split");
+
+      unsigned splits = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT) {
+            splits++;
+            EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
+         }
+      }
+      EXPECT_EQ(splits, 1u);
+   }
+
+   /* 5. Overlapping UNIFORM_STORE between SPLIT and use must prevent forwarding
+    * the uniform (both through SPLIT scalarization and generic MOV copyprop) so
+    * the consumer keeps the pre-store SSA snapshot. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      agx_index overwrite = agx_preload(b, wx);
+      agx_index w = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
+      agx_instr *sp = agx_split(b, 2, w);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_uniform_store(b, overwrite, agx_immediate(4), 1);
+      agx_instr *add = agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                   sp->dest[0], sp->dest[1]);
+      agx_unit_test(b, add->dest[0]);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after mutable uniform split copyprop");
+
+      EXPECT_EQ(add->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_NORMAL);
+   }
+}
