@@ -5865,9 +5865,7 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
           target != PIPE_BUFFER)
          return false;
 
-      /* XXX: sort out rgb9e5 rendering */
-      if ((usage & PIPE_BIND_RENDER_TARGET) &&
-          (!ent.renderable || (tex_format == PIPE_FORMAT_R9G9B9E5_FLOAT)))
+      if ((usage & PIPE_BIND_RENDER_TARGET) && !ent.renderable)
          return false;
    }
 
