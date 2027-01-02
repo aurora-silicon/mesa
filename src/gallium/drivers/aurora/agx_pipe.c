@@ -5638,6 +5638,14 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->gl_spirv = true;
    caps->polygon_offset_clamp = true;
 
+   /* G18G custom sample locations require kernel admission support
+    * (DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS); older G18G kernels only admit
+    * standard MSAA sample positions and refuse custom positions with ENOTSUPP.
+    */
+   caps->programmable_sample_locations =
+      !agx_chip_is_agx3d(dev->chip) ||
+      (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0;
+
    /* TODO: MSRTT */
    caps->surface_sample_count = false;
 
@@ -6084,6 +6092,14 @@ agx_get_cl_cts_version(struct pipe_screen *pscreen)
    return NULL;
 }
 
+static void
+agx_get_sample_pixel_grid(struct pipe_screen *pscreen, unsigned sample_count,
+                          unsigned *out_width, unsigned *out_height)
+{
+   *out_width = 1;
+   *out_height = 1;
+}
+
 struct pipe_screen *
 agx_screen_create(int fd, struct renderonly *ro,
                   const struct pipe_screen_config *config)
@@ -6152,6 +6168,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->get_device_uuid = agx_screen_get_device_uuid;
    screen->get_driver_uuid = agx_screen_get_driver_uuid;
    screen->is_format_supported = agx_is_format_supported;
+   screen->get_sample_pixel_grid = agx_get_sample_pixel_grid;
    screen->query_dmabuf_modifiers = agx_query_dmabuf_modifiers;
    screen->query_memory_info = agx_query_memory_info;
    screen->is_dmabuf_modifier_supported = agx_is_dmabuf_modifier_supported;

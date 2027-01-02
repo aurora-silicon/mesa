@@ -1007,6 +1007,12 @@ struct agx_batch {
    bool viewport_cuts;
    struct agx_viewport_cut viewport_cut;
 
+   /* Whether ppp_multisamplectl has been committed to a non-meta draw in this
+    * batch. The hardware register is set once per render pass, so a draw with
+    * different sample locations must start a new batch.
+    */
+   bool has_sample_locations;
+
    /* Whether the bound FS needs a primitive ID that is not supplied by the
     * bound hardware VS (software GS)
     */
@@ -1640,6 +1646,8 @@ struct agx_context {
    struct pipe_stencil_ref stencil_ref;
    struct agx_streamout streamout;
    uint16_t sample_mask;
+   bool sample_locations_enabled;
+   uint8_t sample_locations[4];
    struct pipe_framebuffer_state framebuffer;
 
    /* A colourless framebuffer bound while an active render batch uses the same

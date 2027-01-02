@@ -1672,6 +1672,31 @@ agx_set_sample_mask(struct pipe_context *pipe, unsigned sample_mask)
 }
 
 static void
+agx_set_sample_locations(struct pipe_context *pctx, size_t size,
+                         const uint8_t *locations)
+{
+   struct agx_context *ctx = agx_context(pctx);
+
+   if (!locations || !size) {
+      if (ctx->sample_locations_enabled) {
+         ctx->sample_locations_enabled = false;
+         ctx->dirty |= AGX_DIRTY_FS | AGX_DIRTY_SCISSOR_ZBIAS;
+      }
+      return;
+   }
+
+   size = MIN2(size, sizeof(ctx->sample_locations));
+   uint8_t next[sizeof(ctx->sample_locations)] = {0};
+   memcpy(next, locations, size);
+   if (!ctx->sample_locations_enabled ||
+       memcmp(ctx->sample_locations, next, sizeof(next)) != 0) {
+      memcpy(ctx->sample_locations, next, sizeof(next));
+      ctx->sample_locations_enabled = true;
+      ctx->dirty |= AGX_DIRTY_FS | AGX_DIRTY_SCISSOR_ZBIAS;
+   }
+}
+
+static void
 agx_set_scissor_states(struct pipe_context *pctx, unsigned start_slot,
                        unsigned num_scissors,
                        const struct pipe_scissor_state *scissor)
@@ -16512,6 +16537,23 @@ agx_default_sample_positions(unsigned nr_samples)
    }
 }
 
+static uint32_t
+agx_current_sample_positions(const struct agx_context *ctx, unsigned nr_samples)
+{
+   /* AGX hardware applies PPP_MULTISAMPLECTL only for multisampled rendering
+    * (samples > 1, matching Borealis ~VK_SAMPLE_COUNT_1_BIT); single-sampled
+    * framebuffers (GL_SAMPLE_BUFFERS == 0) always sample at pixel center.
+    */
+   if (!ctx->sample_locations_enabled || nr_samples <= 1)
+      return agx_default_sample_positions(nr_samples);
+
+   assert(nr_samples >= 1 && nr_samples <= ARRAY_SIZE(ctx->sample_locations));
+   uint32_t ctrl = 0;
+   for (unsigned i = 0; i < nr_samples; ++i)
+      ctrl |= (uint32_t)ctx->sample_locations[i] << (i * 8);
+   return ctrl;
+}
+
 
 static bool
 agx_batch_is_pure_fast_clear(const struct agx_batch *w)
@@ -17056,9 +17098,9 @@ agx_batch_init_state(struct agx_batch *batch)
       assert(agx_resource_valid(resolve, 0));
    }
 
-   /* Set up standard sample positions */
-   batch->uniforms.ppp_multisamplectl =
-      agx_default_sample_positions(batch->tilebuffer_layout.nr_samples);
+   /* Set up sample positions */
+   batch->uniforms.ppp_multisamplectl = agx_current_sample_positions(
+      batch->ctx, batch->tilebuffer_layout.nr_samples);
 }
 
 static enum agx_object_type
@@ -25019,6 +25061,14 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                                                                draws->count) *
                         info->instance_count;
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (batch && batch->has_sample_locations && !ctx->blitter->running) {
+      const unsigned nr_samples = util_framebuffer_get_num_samples(&batch->key);
+      if (batch->uniforms.ppp_multisamplectl !=
+          agx_current_sample_positions(ctx, nr_samples)) {
+         agx_flush_batch_for_reason(ctx, batch, "Sample locations changed");
+         batch = agx_get_batch(ctx);
+      }
+   }
    if (g17g_budget && batch && batch->g17g_prims &&
        batch->g17g_prims + prims >
           (g17g_small || batch->g17g_small_budget
@@ -25139,6 +25189,16 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 #endif
 
    agx_batch_init_state(batch);
+
+   if (!ctx->blitter->running && batch->initialized) {
+      const uint32_t sample_ctrl = agx_current_sample_positions(
+         ctx, batch->tilebuffer_layout.nr_samples);
+      if (batch->uniforms.ppp_multisamplectl != sample_ctrl) {
+         batch->uniforms.ppp_multisamplectl = sample_ctrl;
+         ctx->dirty |= AGX_DIRTY_SCISSOR_ZBIAS | AGX_DIRTY_FS;
+      }
+      batch->has_sample_locations = true;
+   }
 
    /* Dirty track the reduced prim: lines vs points vs triangles. Happens before
     * agx_update_vs/agx_update_fs, which specialize based on primitive.
@@ -26566,6 +26626,7 @@ agx_init_state_functions(struct pipe_context *ctx)
    ctx->set_polygon_stipple = agx_set_polygon_stipple;
    ctx->set_patch_vertices = agx_set_patch_vertices;
    ctx->set_sample_mask = agx_set_sample_mask;
+   ctx->set_sample_locations = agx_set_sample_locations;
    ctx->set_scissor_states = agx_set_scissor_states;
    ctx->set_stencil_ref = agx_set_stencil_ref;
    ctx->set_vertex_buffers = agx_set_vertex_buffers;
