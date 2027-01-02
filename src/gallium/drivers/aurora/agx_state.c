@@ -1525,6 +1525,41 @@ agx_level_sampleable(struct agx_context *ctx, struct pipe_resource *prsc,
       &texture, rsrc, view.format, &view, no_compress);
 }
 
+static enum pipe_format
+agx_astc_format_for_decode(enum pipe_format format, unsigned decode_format)
+{
+   /* Per GL_EXT_texture_compression_astc_decode_mode, sRGB ASTC textures always
+    * decode to UNORM8 regardless of TEXTURE_ASTC_DECODE_PRECISION_EXT. */
+   if (util_format_is_srgb(format))
+      return format;
+
+   const bool unorm8 = (decode_format == PIPE_ASTC_DECODE_FORMAT_UNORM8);
+#define ASTC_CASE(dim)                                                         \
+   case PIPE_FORMAT_ASTC_##dim:                                                \
+   case PIPE_FORMAT_ASTC_##dim##_FLOAT:                                        \
+      return unorm8 ? PIPE_FORMAT_ASTC_##dim : PIPE_FORMAT_ASTC_##dim##_FLOAT;
+
+   switch (format) {
+      ASTC_CASE(4x4)
+      ASTC_CASE(5x4)
+      ASTC_CASE(5x5)
+      ASTC_CASE(6x5)
+      ASTC_CASE(6x6)
+      ASTC_CASE(8x5)
+      ASTC_CASE(8x6)
+      ASTC_CASE(8x8)
+      ASTC_CASE(10x5)
+      ASTC_CASE(10x6)
+      ASTC_CASE(10x8)
+      ASTC_CASE(10x10)
+      ASTC_CASE(12x10)
+      ASTC_CASE(12x12)
+   default:
+      return format;
+   }
+#undef ASTC_CASE
+}
+
 static struct pipe_sampler_view *
 agx_create_sampler_view(struct pipe_context *pctx,
                         struct pipe_resource *orig_texture,
@@ -1542,7 +1577,8 @@ agx_create_sampler_view(struct pipe_context *pctx,
       return NULL;
 
    struct pipe_resource *texture = orig_texture;
-   enum pipe_format format = state->format;
+   enum pipe_format format =
+      agx_astc_format_for_decode(state->format, state->astc_decode_format);
 
    const struct util_format_description *desc = util_format_description(format);
 

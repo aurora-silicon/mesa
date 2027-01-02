@@ -5393,6 +5393,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->cube_map_array = true;
 
    caps->copy_between_compressed_and_plain_formats = true;
+   caps->astc_decode_mode = agx_chip_has_astc_hdr(dev->chip);
 
    caps->max_stream_output_buffers = PIPE_MAX_SO_BUFFERS;
 
