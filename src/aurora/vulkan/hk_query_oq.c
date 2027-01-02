@@ -258,6 +258,11 @@ hk_drop_oq_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       list_entry(cs->node.prev, struct hk_cs, node)
          ->drain_render_stores_after = true;
    }
+   if (unlikely(cs->sparse_ro_vdm_drain) &&
+       cs->node.prev != &cmd->control_streams) {
+      list_entry(cs->node.prev, struct hk_cs, node)
+         ->sparse_ro_vdm_drain = true;
+   }
    hk_sync_forget_stream(cmd, cs);
    list_del(&cs->node);
    hk_cs_destroy(cs);

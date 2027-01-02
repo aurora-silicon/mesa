@@ -1369,37 +1369,89 @@ names_device_access(VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access)
    return (dst & ~no_access) && (dst_access & ~host);
 }
 
+static bool
+names_ro_shadow_access(VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access)
+{
+   const VkPipelineStageFlags2 ro_stages =
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 ro_access =
+      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_INDEX_READ_BIT |
+      VK_ACCESS_2_MEMORY_READ_BIT;
+
+   return (dst & ro_stages) && (dst_access & ro_access);
+}
+
 bool
-hk_dependency_exposes_render_stores(const VkDependencyInfo *dep,
-                                    uint8_t *stores)
+hk_dependency_exposes_render_stores_scoped(
+   const VkDependencyInfo *dep, uint8_t *stores, uint32_t alias_scope,
+   hk_render_store_buf_alias_fn buf_may_alias,
+   hk_render_store_img_alias_fn img_may_alias)
 {
    const bool before = *stores & HK_RENDER_STORES_AVAILABLE;
+   const bool full = (alias_scope & HK_RENDER_STORES_ALIAS_FULL) != 0;
+   const bool ro_shadow = (alias_scope & HK_RENDER_STORES_ALIAS_RO_SHADOW) != 0;
+   const bool opt_img = (alias_scope & HK_RENDER_STORES_ALIAS_OPT_IMG) != 0;
    bool available = false, exposed = false;
 
-   if (!*stores)
+   if (!*stores || !alias_scope)
       return false;
 
-#define BARRIER(b, transition)                                                 \
-   do {                                                                        \
-      const bool here =                                                        \
-         makes_render_stores_available((b)->srcStageMask, (b)->srcAccessMask); \
-      available |= here;                                                       \
-      exposed |= (before || here) &&                                           \
-                 ((transition) ||                                              \
-                  names_device_access((b)->dstStageMask, (b)->dstAccessMask)); \
-   } while (0)
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      const bool here =
+         makes_render_stores_available(b->srcStageMask, b->srcAccessMask);
+      available |= here;
+      if (before || here) {
+         if (full || opt_img)
+            exposed |= names_device_access(b->dstStageMask, b->dstAccessMask);
+         else if (ro_shadow)
+            exposed |= names_ro_shadow_access(b->dstStageMask, b->dstAccessMask);
+      }
+   }
 
-   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i)
-      BARRIER(&dep->pMemoryBarriers[i], false);
-   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i)
-      BARRIER(&dep->pBufferMemoryBarriers[i], false);
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      const bool here =
+         makes_render_stores_available(b->srcStageMask, b->srcAccessMask);
+      available |= here;
+      if (before || here) {
+         if (full) {
+            exposed |= names_device_access(b->dstStageMask, b->dstAccessMask);
+         } else if (ro_shadow &&
+                    (!buf_may_alias || buf_may_alias(b->buffer))) {
+            exposed |= names_ro_shadow_access(b->dstStageMask, b->dstAccessMask);
+         }
+      }
+   }
+
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
-      BARRIER(b, b->oldLayout != b->newLayout);
+      const bool here =
+         makes_render_stores_available(b->srcStageMask, b->srcAccessMask);
+      available |= here;
+      if (before || here) {
+         if (full ||
+             (opt_img && (!img_may_alias || img_may_alias(b->image)))) {
+            exposed |= (b->oldLayout != b->newLayout) ||
+                       names_device_access(b->dstStageMask, b->dstAccessMask);
+         }
+      }
    }
-#undef BARRIER
 
    if (available)
       *stores |= HK_RENDER_STORES_AVAILABLE;
    return exposed;
+}
+
+bool
+hk_dependency_exposes_render_stores(const VkDependencyInfo *dep,
+                                    uint8_t *stores)
+{
+   return hk_dependency_exposes_render_stores_scoped(
+      dep, stores, HK_RENDER_STORES_ALIAS_FULL, NULL, NULL);
 }

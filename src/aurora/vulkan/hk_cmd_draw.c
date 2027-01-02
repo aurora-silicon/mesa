@@ -12766,6 +12766,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
    hk_sync_begin_rendering(
       cmd, pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT);
+   if (unlikely(cmd->state.sparse_ro_xfer_write))
+      cmd->state.sparse_ro_xfer_vdm_emitted = true;
 
    render->flags = pRenderingInfo->flags;
    /* The preceding suspended instance may have written storage memory. */

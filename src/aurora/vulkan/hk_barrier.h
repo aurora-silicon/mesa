@@ -386,6 +386,23 @@ enum hk_render_stores {
    HK_RENDER_STORES_IMG = 1u << 3,
 };
 
+enum hk_render_stores_alias_scope {
+   /* Unscoped / general VA aliasing (dev->alias_live, host-event wait,
+    * alias_fd, or non-dynamic va_alias_resources). */
+   HK_RENDER_STORES_ALIAS_FULL      = 1u << 0,
+   /* Scoped RO-shadow VA aliasing for sparse residency buffers
+    * (dev->ro_shadow_writable_live). Only fixed-function index/indirect
+    * readers use the secondary RO-shadow VA. */
+   HK_RENDER_STORES_ALIAS_RO_SHADOW = 1u << 1,
+   /* Scoped sparse VK_IMAGE_TILING_OPTIMAL image aliasing
+    * (dev->opt_img_alias_live). Buffer barriers and non-sparse / non-optimal
+    * image barriers cannot expose it. */
+   HK_RENDER_STORES_ALIAS_OPT_IMG   = 1u << 2,
+};
+
+typedef bool (*hk_render_store_buf_alias_fn)(VkBuffer buffer);
+typedef bool (*hk_render_store_img_alias_fn)(VkImage image);
+
 /* Record a dependency after such stores. True if later GPU work may now use
  * their memory: this dependency, or an earlier one, made the stores available,
  * and this one names a device access or performs a layout transition after
@@ -393,6 +410,15 @@ enum hk_render_stores {
  * next barrier. Barriers of one dependency do not chain with each other. */
 bool hk_dependency_exposes_render_stores(const VkDependencyInfo *dep,
                                          uint8_t *stores);
+
+/* Like hk_dependency_exposes_render_stores(), narrowed to the active
+ * hk_render_stores_alias_scope bitmask so scoped ro_shadow_writable_live and
+ * opt_img_alias_live do not flush/drain on unrelated barrier classes while
+ * still advancing HK_RENDER_STORES_AVAILABLE for split barriers. */
+bool hk_dependency_exposes_render_stores_scoped(
+   const VkDependencyInfo *dep, uint8_t *stores, uint32_t alias_scope,
+   hk_render_store_buf_alias_fn buf_may_alias,
+   hk_render_store_img_alias_fn img_may_alias);
 
 const char *hk_barrier_split_reason_name(enum hk_barrier_split_reason reason);
 

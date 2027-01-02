@@ -4728,6 +4728,10 @@ struct hk_cs {
     * finish (via kernel submission completion wait) before subsequent GPU work
     * is submitted (agx_chip_render_stores_need_host_drain()). */
    bool drain_render_stores_after;
+   /* VDM meta transfer targeting a sparse_ro_only image on a host-drain chip:
+    * acts as a drain cut at queue submission only while sparse_ro_img_alias_live
+    * or general VA aliasing is active. */
+   bool sparse_ro_vdm_drain;
    /* The only launch of this stream is the scratch store a timestamp-only
     * command needs in order to complete (stamp_carrier_launch_cs()). */
    bool stamp_carrier_launch;
@@ -7128,6 +7132,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS = BITFIELD_BIT(15),
    HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN = BITFIELD_BIT(16),
+   HK_CMD_SUBMIT_HAS_SPARSE_RO_VDM_DRAIN = BITFIELD_BIT(17),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -7138,7 +7143,8 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
     HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR |                   \
-    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS | HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN)
+    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS | HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN | \
+    HK_CMD_SUBMIT_HAS_SPARSE_RO_VDM_DRAIN)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -7759,6 +7765,10 @@ struct hk_cmd_buffer {
        * while dev->alias_live == 0. Ensures memory-scoped visibility flushes
        * on both sealed G18G dispatches and open CDM/VDM streams. */
       bool sparse_ro_xfer_write;
+      /* Set while sparse_ro_xfer_write is active if the transfer itself
+       * recorded a VDM stream (new or pass-merged), so host-drain chips do
+       * not drain unrelated earlier renders on CDM transfers. */
+      bool sparse_ro_xfer_vdm_emitted;
 
       /* Scoped around imm_writes / query-copy dispatches targeting a sparse
        * residency buffer on a soft-fault unmapped chip so sealing G18G
@@ -10842,6 +10852,8 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
                   : offsetof(struct hk_cs, m5_ppp_emitted));
    cs->cmd = cmd;
    cs->type = compute ? HK_CS_CDM : HK_CS_VDM;
+   if (!compute && unlikely(cmd->state.sparse_ro_xfer_write))
+      cmd->state.sparse_ro_xfer_vdm_emitted = true;
    cs->addr = root.gpu;
    cs->start = root.cpu;
    cs->root_size = initial_size;

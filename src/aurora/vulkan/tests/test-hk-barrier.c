@@ -2370,6 +2370,159 @@ test_render_stores(void)
    }
 }
 
+static bool
+test_buf_is_sparse_handle(VkBuffer buffer)
+{
+   return buffer == (VkBuffer)(uintptr_t)0x1001;
+}
+
+static bool
+test_img_is_sparse_opt_handle(VkImage image)
+{
+   return image == (VkImage)(uintptr_t)0x2001;
+}
+
+static void
+test_render_stores_scoped(void)
+{
+   const VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const uint8_t pending = HK_RENDER_STORES_PENDING;
+   const uint8_t available =
+      HK_RENDER_STORES_PENDING | HK_RENDER_STORES_AVAILABLE;
+   const VkBuffer sparse_buf_h = (VkBuffer)(uintptr_t)0x1001;
+   const VkBuffer plain_buf_h = (VkBuffer)(uintptr_t)0x1002;
+   const VkImage sparse_opt_img_h = (VkImage)(uintptr_t)0x2001;
+   const VkImage plain_img_h = (VkImage)(uintptr_t)0x2002;
+
+   /* RO-shadow scope: compute shader read does NOT expose, but advances
+    * AVAILABLE so a later split barrier to DRAW_INDIRECT DOES expose. */
+   const VkMemoryBarrier2 frag_to_cs =
+      memory(FRAG, SW, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+   const VkMemoryBarrier2 cs_to_ind =
+      memory(compute, 0, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+   const VkDependencyInfo dep1 = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &frag_to_cs,
+   };
+   const VkDependencyInfo dep2 = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_to_ind,
+   };
+   uint8_t stores = pending;
+   check("ro_shadow: frag->compute does not expose",
+         hk_dependency_exposes_render_stores_scoped(
+            &dep1, &stores, HK_RENDER_STORES_ALIAS_RO_SHADOW,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         false);
+   check("ro_shadow: frag->compute marks available", stores, available);
+   check("ro_shadow: split barrier to draw_indirect exposes",
+         hk_dependency_exposes_render_stores_scoped(
+            &dep2, &stores, HK_RENDER_STORES_ALIAS_RO_SHADOW,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         true);
+
+   /* Buffer barrier under ro_shadow: only sparse buffer with index/indirect
+    * read exposes; non-sparse buffer does not. */
+   const VkBufferMemoryBarrier2 bb_plain = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = FRAG,
+      .srcAccessMask = SW,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+      .buffer = plain_buf_h,
+   };
+   const VkBufferMemoryBarrier2 bb_sparse = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = FRAG,
+      .srcAccessMask = SW,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+      .buffer = sparse_buf_h,
+   };
+   const VkDependencyInfo bdep_plain = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bb_plain,
+   };
+   const VkDependencyInfo bdep_sparse = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bb_sparse,
+   };
+   stores = pending;
+   check("ro_shadow: non-sparse buffer barrier does not expose",
+         hk_dependency_exposes_render_stores_scoped(
+            &bdep_plain, &stores, HK_RENDER_STORES_ALIAS_RO_SHADOW,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         false);
+   stores = pending;
+   check("ro_shadow: sparse buffer indirect barrier exposes",
+         hk_dependency_exposes_render_stores_scoped(
+            &bdep_sparse, &stores, HK_RENDER_STORES_ALIAS_RO_SHADOW,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         true);
+
+   /* Image barrier never exposes ro_shadow_writable_live; under opt_img, only
+    * sparse OPTIMAL images expose (plain images and buffer barriers do not). */
+   const VkImageMemoryBarrier2 ib_plain = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = FRAG,
+      .srcAccessMask = SW,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = plain_img_h,
+   };
+   const VkImageMemoryBarrier2 ib_sparse = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = FRAG,
+      .srcAccessMask = SW,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = sparse_opt_img_h,
+   };
+   const VkDependencyInfo idep_plain = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib_plain,
+   };
+   const VkDependencyInfo idep_sparse = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib_sparse,
+   };
+   stores = pending;
+   check("ro_shadow: image barrier does not expose",
+         hk_dependency_exposes_render_stores_scoped(
+            &idep_sparse, &stores, HK_RENDER_STORES_ALIAS_RO_SHADOW,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         false);
+   stores = pending;
+   check("opt_img: buffer barrier does not expose",
+         hk_dependency_exposes_render_stores_scoped(
+            &bdep_sparse, &stores, HK_RENDER_STORES_ALIAS_OPT_IMG,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         false);
+   stores = pending;
+   check("opt_img: plain image barrier does not expose",
+         hk_dependency_exposes_render_stores_scoped(
+            &idep_plain, &stores, HK_RENDER_STORES_ALIAS_OPT_IMG,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         false);
+   stores = pending;
+   check("opt_img: sparse optimal image barrier exposes",
+         hk_dependency_exposes_render_stores_scoped(
+            &idep_sparse, &stores, HK_RENDER_STORES_ALIAS_OPT_IMG,
+            test_buf_is_sparse_handle, test_img_is_sparse_opt_handle),
+         true);
+}
+
 static void
 test_deferrable_xfer_visibility_flags(void)
 {
@@ -3444,6 +3597,7 @@ main(int argc, char **argv)
    test_deferrable_xfer_visibility();
    test_xfer_only();
    test_render_stores();
+   test_render_stores_scoped();
    test_deferrable_xfer_visibility_flags();
    test_preprocess_lowering();
    test_compute_stream_ssbo_layout_and_xfer_dst();

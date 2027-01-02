@@ -1136,6 +1136,16 @@ static VkResult
 hk_queue_wait_timeline_point(struct hk_device *dev, struct hk_queue *queue,
                              uint32_t handle, uint64_t point);
 
+static inline bool
+hk_cmd_sparse_ro_vdm_drain_active(const struct hk_device *dev,
+                                  const struct hk_cmd_buffer *cb)
+{
+   return hk_cdm_alias_scope(dev) ||
+          p_atomic_read(&dev->sparse_ro_img_alias_live) != 0 ||
+          p_atomic_read(&dev->opt_img_alias_live) != 0 ||
+          cb->state.touches_alias_fd || cb->state.alias_host_wait;
+}
+
 static VkResult
 hk_queue_drain_render_stores(struct hk_device *dev, struct hk_queue *queue)
 {
@@ -10396,7 +10406,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          if (unlikely(s->has_fused_copy))
             has_fused_copy_candidates = true;
          if (unlikely(cmdbuf->submit_flags &
-                      HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN))
+                      HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN) ||
+             (unlikely(cmdbuf->submit_flags &
+                       HK_CMD_SUBMIT_HAS_SPARSE_RO_VDM_DRAIN) &&
+              hk_cmd_sparse_ro_vdm_drain_active(dev, cmdbuf)))
             has_render_store_drain = true;
          if (unlikely(check_render_rq)) {
             if (s->has_vertex_rq)
@@ -10419,7 +10432,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
                 cs->timestamp.start.handle)
                uts_cs = cs;
-            if (unlikely(cs->drain_render_stores_after))
+            if (unlikely(cs->drain_render_stores_after) ||
+                (unlikely(cs->sparse_ro_vdm_drain) &&
+                 hk_cmd_sparse_ro_vdm_drain_active(dev, cmdbuf)))
                has_render_store_drain = true;
             if (cs->type == HK_CS_VDM) {
                if (unlikely(check_render_rq)) {
@@ -11380,12 +11395,17 @@ check_ts_aliases:
       for (unsigned ci = 0; ci < submit->command_buffer_count; ++ci) {
          const struct hk_cmd_buffer *cb =
             (const struct hk_cmd_buffer *)submit->command_buffers[ci];
+         const bool cb_sparse_ro_drain =
+            hk_cmd_sparse_ro_vdm_drain_active(dev, cb);
          list_for_each_entry(struct hk_cs, cs, &cb->control_streams, node) {
             const unsigned cur = sidx++;
+            const bool drain_after =
+               unlikely(cs->drain_render_stores_after) ||
+               (unlikely(cs->sparse_ro_vdm_drain) && cb_sparse_ro_drain);
             if ((stripped_total && combined_strip_mask[cur]) ||
                 (fused_vdm_stripped && fused_vdm_mask[cur]) ||
                 (dead_clear_vdm_stripped && dead_clear_vdm_mask[cur])) {
-               if (unlikely(cs->drain_render_stores_after))
+               if (drain_after)
                   pending_drain = true;
                continue;
             }
@@ -11406,7 +11426,7 @@ check_ts_aliases:
                pending_drain = false;
             }
             cmd_idx++;
-            if (unlikely(cs->drain_render_stores_after))
+            if (drain_after)
                pending_drain = true;
          }
       }
@@ -19472,7 +19492,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    bool has_render_store_drain = false;
    bool linked = false;
    for (unsigned i = 0; i < n; ++i) {
-      if (cmds[i]->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN)
+      if ((cmds[i]->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN) ||
+          ((cmds[i]->submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_RO_VDM_DRAIN) &&
+           hk_cmd_sparse_ro_vdm_drain_active(dev, cmds[i])))
          has_render_store_drain = true;
       if (cmds[i]->render_pack.linked != 0 ||
           cmds[i]->render_pack.has_rebased_tables)

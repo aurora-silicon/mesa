@@ -1213,6 +1213,129 @@ check_host_drain_evicted_deferred_clear(bool alias)
    PROC(FreeMemory)(device, clear_mem2, NULL);
 }
 
+/* Verify that on Gen17+ host-drain chips:
+ * 1. A CDM upload (vkCmdCopyBufferToImage2) to a sparse_ro_only image after a
+ *    render pass with shader stores takes ZERO host drains and ZERO submit
+ *    splits when alias_live == 0 (even if sparse_ro_img_alias_live > 0).
+ * 2. A VDM stream tagged with sparse_ro_vdm_drain submits as a single chunk
+ *    when sparse_ro_img_alias_live == 0 and splits/drains only once
+ *    sparse_ro_img_alias_live > 0. */
+static void
+check_host_drain_sparse_ro_xfer(bool alias)
+{
+   if (alias || !agx_chip_render_stores_need_host_drain(dev->dev.chip) ||
+       agx_chip_is_agx3d(dev->dev.chip) || !dev->host_alias.dynamic)
+      return;
+
+   VkQueue vk_q;
+   PROC(GetDeviceQueue)(device, 0, 0, &vk_q);
+   VK_FROM_HANDLE(vk_queue, vq, vk_q);
+   struct hk_queue *q = container_of(vq, struct hk_queue, vk);
+
+   VkImage sparse_ro_img = VK_NULL_HANDLE;
+   const VkImageCreateInfo img_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+               VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = FORMAT,
+      .extent = {SIZE, SIZE, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   CHECK(PROC(CreateImage)(device, &img_info, NULL, &sparse_ro_img) ==
+         VK_SUCCESS);
+   VK_FROM_HANDLE(hk_image, hk_ro_img, sparse_ro_img);
+   CHECK(hk_image_is_sparse_ro_only(hk_ro_img));
+
+   VkFence fence;
+   const VkFenceCreateInfo fence_info = {
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+   };
+   CHECK(PROC(CreateFence)(device, &fence_info, NULL, &fence) == VK_SUCCESS);
+
+   context = "host drain: sparse_ro_only CDM upload after render stores";
+   p_atomic_set(&dev->sparse_ro_img_alias_live, 1);
+   VkCommandBuffer cb = begin();
+   render(cb, FRAG_STORES, 0);
+   const struct hk_cs *vdm = last_render(cb);
+   const VkBufferImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .imageExtent = {16, 16, 1},
+   };
+   const VkCopyBufferToImageInfo2 copy_info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+      .srcBuffer = buffers[BUFFER_A],
+      .dstImage = sparse_ro_img,
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+   PROC(CmdCopyBufferToImage2)(cb, &copy_info);
+   dispatch(cb);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   report(!vdm->drain_render_stores_after && !vdm->sparse_ro_vdm_drain,
+          "sparse_ro_only CDM upload leaves prior render unmarked");
+   report(!(cmd->submit_flags & (HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN |
+                                 HK_CMD_SUBMIT_HAS_SPARSE_RO_VDM_DRAIN)),
+          "sparse_ro_only CDM upload leaves drain submit flags clear");
+
+   const uint64_t pt0 = q->drm.timeline_value;
+   const VkSubmitInfo sub = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cb,
+   };
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub, fence) == VK_SUCCESS);
+   CHECK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
+         VK_SUCCESS);
+   CHECK(PROC(ResetFences)(device, 1, &fence) == VK_SUCCESS);
+   report(q->drm.timeline_value == pt0 + 1,
+          "sparse_ro_only CDM upload submits as one chunk without host drain");
+   p_atomic_set(&dev->sparse_ro_img_alias_live, 0);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+   /* 2. Submit-time gating of sparse_ro_vdm_drain on sparse_ro_img_alias_live. */
+   context = "host drain: sparse_ro_vdm_drain submit-time gating";
+   cb = begin();
+   render(cb, PLAIN, 0);
+   struct hk_cs *ro_vdm = (struct hk_cs *)last_render(cb);
+   ro_vdm->sparse_ro_vdm_drain = true;
+   dispatch(cb);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   cmd = hk_cmd_buffer_from_handle(cb);
+   report((cmd->submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_RO_VDM_DRAIN) != 0 &&
+             (cmd->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN) == 0,
+          "sparse_ro_vdm_drain recorded in dedicated submit flag");
+
+   const uint64_t pt1 = q->drm.timeline_value;
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub, fence) == VK_SUCCESS);
+   CHECK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
+         VK_SUCCESS);
+   CHECK(PROC(ResetFences)(device, 1, &fence) == VK_SUCCESS);
+   report(q->drm.timeline_value == pt1 + 1,
+          "sparse_ro_vdm_drain does not split when sparse_ro_img_alias_live == 0");
+
+   p_atomic_set(&dev->sparse_ro_img_alias_live, 1);
+   const uint64_t pt2 = q->drm.timeline_value;
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub, fence) == VK_SUCCESS);
+   CHECK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
+         VK_SUCCESS);
+   CHECK(PROC(ResetFences)(device, 1, &fence) == VK_SUCCESS);
+   report(q->drm.timeline_value >= pt2 + 2,
+          "sparse_ro_vdm_drain splits and drains when sparse_ro_img_alias_live > 0");
+   p_atomic_set(&dev->sparse_ro_img_alias_live, 0);
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyFence)(device, fence, NULL);
+   PROC(DestroyImage)(device, sparse_ro_img, NULL);
+}
+
 static void
 check_all(bool alias, bool reaches)
 {
@@ -1230,6 +1353,7 @@ check_all(bool alias, bool reaches)
    check_kept(alias, reaches, true);
    check_reset(alias);
    check_host_drain_submit(alias);
+   check_host_drain_sparse_ro_xfer(alias);
    check_host_drain_oq_end(alias);
    check_host_drain_rpack_tail_restore(alias);
    check_host_drain_evicted_deferred_clear(alias);
@@ -1665,6 +1789,14 @@ main(void)
       .dynamicRendering = VK_TRUE,
    };
    const char *const extension = VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+   VkPhysicalDeviceFeatures supported = {0};
+   IPROC(GetPhysicalDeviceFeatures)(pdev, &supported);
+   VkPhysicalDeviceFeatures enabled = {
+      .vertexPipelineStoresAndAtomics = VK_TRUE,
+      .fragmentStoresAndAtomics = VK_TRUE,
+      .sparseBinding = supported.sparseBinding,
+      .sparseResidencyImage2D = supported.sparseResidencyImage2D,
+   };
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f13,
@@ -1672,11 +1804,7 @@ main(void)
       .pQueueCreateInfos = &queue,
       .enabledExtensionCount = 1,
       .ppEnabledExtensionNames = &extension,
-      .pEnabledFeatures =
-         &(VkPhysicalDeviceFeatures){
-            .vertexPipelineStoresAndAtomics = VK_TRUE,
-            .fragmentStoresAndAtomics = VK_TRUE,
-         },
+      .pEnabledFeatures = &enabled,
    };
    CHECK(IPROC(CreateDevice)(pdev, &device_info, NULL, &device) == VK_SUCCESS);
    gdpa = IPROC(GetDeviceProcAddr);
@@ -1728,6 +1856,7 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = BYTES,
       .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
    };

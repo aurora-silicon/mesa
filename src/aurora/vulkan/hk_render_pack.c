@@ -4209,7 +4209,8 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle || cs->g17p_timestamp_query ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
-       cs->drain_render_stores_after || cs->reads_ro_shadow ||
+       cs->drain_render_stores_after || cs->sparse_ro_vdm_drain ||
+       cs->reads_ro_shadow ||
        cs->g17p_storage_no_merge || cs->rt_global_stack_bo ||
        cs->rt_stack_replay || cs->sparse_sites || cs->lazy_twin_sites ||
        cs->sync.brl_transition || cs->uses_global_atomics ||
@@ -4788,7 +4789,7 @@ vdm_stream_base_eligible(const struct hk_cmd_buffer *cmd,
        cs->sync.heap_slot || cs->sync.pre_count || cs->sync.pre_seq)
       return false;
    if (cs->m5_shader_writes_memory || cs->render_pack_unsafe ||
-       cs->drain_render_stores_after ||
+       cs->drain_render_stores_after || cs->sparse_ro_vdm_drain ||
        cs->m5_read_img_view_bloom == UINT64_MAX)
       return false;
    if (cs->timestamp.start.handle || cs->timestamp.end.handle ||

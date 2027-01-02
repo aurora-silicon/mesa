@@ -15808,6 +15808,177 @@ test_sparse_ro_xfer_write_memory_flush(void)
           strcmp(f.cmd.render_pack.tail_why, "render store flush") == 0);
    list_del(&vdm.node);
    alias_copy_fixture_fini(&f);
+
+   /* 3. G17S (agx_chip_render_stores_need_host_drain == true):
+    *    (a) CDM upload to a sparse_ro_only image after an unrelated app VDM
+    *        pass with render_stores != 0 MUST NOT mark drain_render_stores_after
+    *        or sparse_ro_vdm_drain, even when sparse_ro_img_alias_live > 0,
+    *        and must preserve pass_merge and unrelated render_stores.
+    *    (b) An actual VDM meta transfer (sparse_ro_xfer_vdm_emitted == true)
+    *        tags the transfer VDM stream with sparse_ro_vdm_drain (for
+    *        submit-time gating on sparse_ro_img_alias_live / alias_live)
+    *        instead of unconditionally setting drain_render_stores_after.
+    *    (c) Scoped ro_shadow_writable_live and opt_img_alias_live barriers
+    *        do not host-drain unrelated compute/buffer/non-sparse barriers. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 1, 0);
+   assert(agx_chip_render_stores_need_host_drain(f.dev.dev.chip));
+   assert(p_atomic_read(&f.dev.alias_live) == 0);
+   struct hk_cs app_vdm = {
+      .cmd = &f.cmd,
+      .type = HK_CS_VDM,
+      .stats = {.cmds = 1},
+   };
+   list_add(&app_vdm.node, &f.cmd.control_streams);
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF;
+   f.cmd.pass_merge.valid = true;
+   p_atomic_set(&f.dev.sparse_ro_img_alias_live, 1);
+   emit_native_launch(&f);
+   f.cmd.state.sparse_ro_xfer_write = true;
+   f.cmd.state.sparse_ro_xfer_vdm_emitted = false;
+   hk_cmd_finish_sparse_ro_xfer_write(&f.cmd, false);
+   assert(!f.cmd.state.sparse_ro_xfer_write);
+   assert(!f.cmd.state.sparse_ro_xfer_vdm_emitted);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(!app_vdm.drain_render_stores_after);
+   assert(!app_vdm.sparse_ro_vdm_drain);
+   assert(f.cmd.pass_merge.valid);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF));
+   p_atomic_set(&f.dev.sparse_ro_img_alias_live, 0);
+
+   /* 3b. Actual VDM meta transfer to sparse_ro_only sets sparse_ro_vdm_drain. */
+   struct hk_cs xfer_vdm = {
+      .cmd = &f.cmd,
+      .type = HK_CS_VDM,
+      .stats = {.cmds = 1},
+   };
+   list_addtail(&xfer_vdm.node, &f.cmd.control_streams);
+   f.cmd.state.sparse_ro_xfer_write = true;
+   f.cmd.state.sparse_ro_xfer_vdm_emitted = true;
+   hk_cmd_finish_sparse_ro_xfer_write(&f.cmd, false);
+   assert(!f.cmd.state.sparse_ro_xfer_write);
+   assert(!f.cmd.state.sparse_ro_xfer_vdm_emitted);
+   assert(!xfer_vdm.drain_render_stores_after);
+   assert(xfer_vdm.sparse_ro_vdm_drain);
+   assert(!app_vdm.drain_render_stores_after);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF));
+   list_del(&xfer_vdm.node);
+
+   /* 3c. Scoped ro_shadow_writable_live on G17S: FRAG->COMPUTE advances
+    *     AVAILABLE without host-draining; split barrier to DRAW_INDIRECT
+    *     triggers the host drain. */
+   p_atomic_set(&f.dev.ro_shadow_writable_live, 1);
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF;
+   const VkMemoryBarrier2 cs_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo cs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_bar,
+   };
+   hk_render_stores_barrier(&f.cmd, &cs_dep);
+   assert(!app_vdm.drain_render_stores_after);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF |
+           HK_RENDER_STORES_AVAILABLE));
+
+   const VkMemoryBarrier2 ind_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo ind_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ind_bar,
+   };
+   hk_render_stores_barrier(&f.cmd, &ind_dep);
+   assert(app_vdm.drain_render_stores_after);
+   assert(f.cmd.state.render_stores == 0);
+   p_atomic_set(&f.dev.ro_shadow_writable_live, 0);
+
+   /* 3d. Scoped opt_img_alias_live on G17S: non-sparse image and buffer
+    *     barriers do NOT drain; sparse optimal image barrier DOES drain. */
+   app_vdm.drain_render_stores_after = false;
+   p_atomic_set(&f.dev.opt_img_alias_live, 1);
+   struct hk_image non_sparse_img = {0};
+   non_sparse_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   non_sparse_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   struct hk_image sparse_opt_img = {0};
+   sparse_opt_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   sparse_opt_img.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   sparse_opt_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   struct hk_buffer plain_buf = {0};
+   plain_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING | HK_RENDER_STORES_IMG;
+   const VkBufferMemoryBarrier2 b_bar = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      .buffer = hk_buffer_to_handle(&plain_buf),
+   };
+   const VkDependencyInfo b_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &b_bar,
+   };
+   hk_render_stores_barrier(&f.cmd, &b_dep);
+   assert(!app_vdm.drain_render_stores_after);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_IMG |
+           HK_RENDER_STORES_AVAILABLE));
+
+   const VkImageMemoryBarrier2 ns_bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = hk_image_to_handle(&non_sparse_img),
+   };
+   const VkDependencyInfo ns_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ns_bar,
+   };
+   hk_render_stores_barrier(&f.cmd, &ns_dep);
+   assert(!app_vdm.drain_render_stores_after);
+
+   const VkImageMemoryBarrier2 sp_bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = hk_image_to_handle(&sparse_opt_img),
+   };
+   const VkDependencyInfo sp_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &sp_bar,
+   };
+   hk_render_stores_barrier(&f.cmd, &sp_dep);
+   assert(app_vdm.drain_render_stores_after);
+   assert(f.cmd.state.render_stores == 0);
+   p_atomic_set(&f.dev.opt_img_alias_live, 0);
+
+   list_del(&app_vdm.node);
+   alias_copy_fixture_fini(&f);
 }
 
 /* Interleaved optimal-image compute + pure-buffer coherent global-store

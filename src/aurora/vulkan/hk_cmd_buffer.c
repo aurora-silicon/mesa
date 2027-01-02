@@ -3389,6 +3389,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           g18_merge_ok &&
           !last->cdm_barrier_split &&
           !last->drain_render_stores_after && !cs->drain_render_stores_after &&
+          !last->sparse_ro_vdm_drain && !cs->sparse_ro_vdm_drain &&
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
@@ -3694,6 +3695,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          summary.has_ts_alias = true;
       if (unlikely(cs->drain_render_stores_after))
          flags |= HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN;
+      if (unlikely(cs->sparse_ro_vdm_drain))
+         flags |= HK_CMD_SUBMIT_HAS_SPARSE_RO_VDM_DRAIN;
       if (cs->type == HK_CS_VDM) {
          flags |= HK_CMD_SUBMIT_HAS_VDM;
          if (unlikely(cs->gen1_native_vertex_rq))
@@ -3804,20 +3807,41 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
    cmd->submit_flags = flags;
 }
 
-/* Whether memory may have a second GPU address that later work can reach the
- * stores of a render's shaders through. Chips without VA-tagged caches have no
- * hk_cdm_alias_scope(): the caches of a render keep its stores all the same,
- * and there the count of such resources decides. */
 static bool
-hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
+hk_render_store_buf_is_ro_shadow_candidate(VkBuffer _buf)
+{
+   VK_FROM_HANDLE(hk_buffer, buf, _buf);
+   if (!buf)
+      return true;
+   return (buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) != 0 &&
+          buf->va != NULL;
+}
+
+static bool
+hk_render_store_img_is_opt_alias_candidate(VkImage _img)
+{
+   VK_FROM_HANDLE(hk_image, img, _img);
+   if (!img)
+      return true;
+   return (img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0 &&
+          img->vk.tiling == VK_IMAGE_TILING_OPTIMAL;
+}
+
+/* Whether memory may have a second GPU address that later work can reach the
+ * stores of a render's shaders through, and which alias classes are live.
+ * Chips without VA-tagged caches have no hk_cdm_alias_scope(): the caches of
+ * a render keep its stores all the same, and there the count of such
+ * resources decides. */
+static uint32_t
+hk_render_stores_alias_scope(struct hk_cmd_buffer *cmd)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (hk_cmd_alias_scope(cmd) ||
        (!dev->host_alias.dynamic &&
         p_atomic_read(&dev->va_alias_resources) != 0))
-      return true;
+      return HK_RENDER_STORES_ALIAS_FULL;
    if (!dev->host_alias.dynamic)
-      return false;
+      return 0;
 
    /* If no explicit write class was recorded (e.g. callers setting
     * HK_RENDER_STORES_PENDING directly), fail closed to both classes. */
@@ -3825,9 +3849,18 @@ hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
       cmd->state.render_stores & (HK_RENDER_STORES_BUF | HK_RENDER_STORES_IMG);
    const bool may_write_buf = !cls || (cls & HK_RENDER_STORES_BUF) != 0;
    const bool may_write_img = !cls || (cls & HK_RENDER_STORES_IMG) != 0;
-   return (may_write_buf &&
-           p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
-          (may_write_img && p_atomic_read(&dev->opt_img_alias_live) != 0);
+   uint32_t scope = 0;
+   if (may_write_buf && p_atomic_read(&dev->ro_shadow_writable_live) != 0)
+      scope |= HK_RENDER_STORES_ALIAS_RO_SHADOW;
+   if (may_write_img && p_atomic_read(&dev->opt_img_alias_live) != 0)
+      scope |= HK_RENDER_STORES_ALIAS_OPT_IMG;
+   return scope;
+}
+
+static bool
+hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
+{
+   return hk_render_stores_alias_scope(cmd) != 0;
 }
 
 /*
@@ -3952,6 +3985,7 @@ void
 hk_cmd_finish_sparse_ro_xfer_write(struct hk_cmd_buffer *cmd, bool prev_state)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool vdm_emitted = cmd->state.sparse_ro_xfer_vdm_emitted;
 
    /* Flush any queued tiled uploads to this read-only sparse image before
     * emitting the memory-scoped visibility flush so the upload dispatches
@@ -3976,17 +4010,48 @@ hk_cmd_finish_sparse_ro_xfer_write(struct hk_cmd_buffer *cmd, bool prev_state)
          }
       }
 
-      if ((agx_chip_cdm_flush_reaches_render_stores(dev->dev.chip) ||
-           agx_chip_render_stores_need_host_drain(dev->dev.chip)) &&
+      if (agx_chip_cdm_flush_reaches_render_stores(dev->dev.chip) &&
           !list_is_empty(&cmd->control_streams)) {
          struct hk_cs *last =
             list_last_entry(&cmd->control_streams, struct hk_cs, node);
          if (last->type == HK_CS_VDM || cmd->state.render_stores)
             hk_flush_render_stores(cmd, 0, false);
+      } else if (agx_chip_render_stores_need_host_drain(dev->dev.chip) &&
+                 vdm_emitted && !list_is_empty(&cmd->control_streams)) {
+         /* A sparse_ro_only image cannot be written by application render
+          * shaders, so unrelated cmd->state.render_stores must not trigger a
+          * host drain on CDM uploads. Only tag the VDM stream actually emitted
+          * by this transfer so queue submission drains it solely when
+          * sparse_ro_img_alias_live or general VA aliasing is active. */
+         struct hk_cs *mark = NULL;
+         list_for_each_entry_rev(struct hk_cs, it, &cmd->control_streams,
+                                 node) {
+            if (it->type == HK_CS_VDM) {
+               mark = it;
+               break;
+            }
+         }
+         if (mark) {
+            mark->sparse_ro_vdm_drain = true;
+            if (cmd->current_cs.cs &&
+                cmd->current_cs.cs->sync.seq < mark->sync.seq)
+               hk_cmd_buffer_end_compute(cmd);
+            if (cmd->current_cs.post_gfx &&
+                cmd->current_cs.post_gfx->sync.seq < mark->sync.seq)
+               hk_cmd_buffer_end_compute_internal(cmd,
+                                                  &cmd->current_cs.post_gfx);
+            cmd->pass_merge.valid = false;
+            hk_m5_superset_clear(cmd);
+            cmd->render_pack.tail_open = false;
+            cmd->render_pack.tail_why = "sparse ro vdm transfer";
+            cmd->state.reorder_fence_epoch++;
+         }
       }
    }
 
    cmd->state.sparse_ro_xfer_write = prev_state;
+   if (!prev_state)
+      cmd->state.sparse_ro_xfer_vdm_emitted = false;
 }
 
 /* The flush goes ahead of the dependency, whose own work, such as a layout
@@ -3997,10 +4062,17 @@ void
 hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
-   if (likely(!cmd->state.render_stores) || !hk_render_stores_may_alias(cmd))
+   if (likely(!cmd->state.render_stores))
       return;
 
-   if (!hk_dependency_exposes_render_stores(info, &cmd->state.render_stores) ||
+   const uint32_t scope = hk_render_stores_alias_scope(cmd);
+   if (!scope)
+      return;
+
+   if (!hk_dependency_exposes_render_stores_scoped(
+          info, &cmd->state.render_stores, scope,
+          hk_render_store_buf_is_ro_shadow_candidate,
+          hk_render_store_img_is_opt_alias_candidate) ||
        cmd->sync.in_pass)
       return;
 
@@ -22270,6 +22342,7 @@ hk_clear_vdm_entry_eligible(const struct hk_cmd_buffer *cmd,
    const struct hk_cs *v = e->vdm_cs;
    if (!v || v->type != HK_CS_VDM || v->stats.cmds != 0 ||
        v->m5_continued_pass || v->drain_render_stores_after ||
+       v->sparse_ro_vdm_drain ||
        (v->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) ||
        v->timestamp.start.handle || v->timestamp.end.handle ||
        v->timestamp.vtx_end.handle || v->stream_linked || v->link_weak_end ||
