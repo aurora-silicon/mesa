@@ -9,12 +9,14 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
+#include "hk_agx3_vdm_decode.h"
 #include "hk_device.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "util/blob.h"
 #include "util/hash_table.h"
+#include "util/list.h"
 #include "util/ralloc.h"
 #include "vk_alloc.h"
 #undef NDEBUG
@@ -862,6 +864,310 @@ test_shader_binary_cache_clock_eviction(void)
    free(instance);
 }
 
+static struct hk_api_shader *
+make_test_api_shader(struct hk_device *dev, mesa_shader_stage stage)
+{
+   struct vk_shader *vk = vk_shader_zalloc(
+      &dev->vk, &hk_shader_ops, stage, NULL, hk_api_shader_size(stage, 0));
+   CHECK(vk != NULL);
+   struct hk_api_shader *obj = container_of(vk, struct hk_api_shader, vk);
+   hk_foreach_variant(obj, shader) {
+      simple_mtx_init(&shader->linked.lock, mtx_plain);
+   }
+   return obj;
+}
+
+static void
+test_shader_binary_header_cacheable(void)
+{
+   uint8_t hdr[HK_BIN_HEADER_MIN_BYTES];
+   memset(hdr, 0, sizeof(hdr));
+   hdr[0] = MESA_SHADER_VERTEX;
+   hdr[HK_BIN_HEADER_FLAGS6_OFFSET] = HK_BIN_FLAG6_CACHEABLE;
+
+   /* Truncated headers are never cacheable. */
+   for (size_t len = 0; len < HK_BIN_HEADER_MIN_BYTES; ++len)
+      CHECK(!hk_shader_binary_header_cacheable(hdr, len));
+
+   /* VS, FS, and passthrough GS honor HK_BIN_FLAG6_CACHEABLE. */
+   const mesa_shader_stage cacheable_stages[] = {
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_FRAGMENT,
+      MESA_SHADER_GEOMETRY,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cacheable_stages); ++i) {
+      hdr[0] = cacheable_stages[i];
+      hdr[HK_BIN_HEADER_FLAGS6_OFFSET] = HK_BIN_FLAG6_CACHEABLE;
+      CHECK(hk_shader_binary_header_cacheable(hdr, sizeof(hdr)));
+      hdr[HK_BIN_HEADER_FLAGS6_OFFSET] = 0;
+      CHECK(!hk_shader_binary_header_cacheable(hdr, sizeof(hdr)));
+   }
+
+   /* Non-cacheable stages are rejected even if bit 4 is set in the blob. */
+   const mesa_shader_stage non_cacheable_stages[] = {
+      MESA_SHADER_COMPUTE,
+      MESA_SHADER_TASK,
+      MESA_SHADER_MESH,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(non_cacheable_stages); ++i) {
+      hdr[0] = non_cacheable_stages[i];
+      hdr[HK_BIN_HEADER_FLAGS6_OFFSET] = 0xffu;
+      CHECK(!hk_shader_binary_header_cacheable(hdr, sizeof(hdr)));
+   }
+}
+
+static void
+test_shader_binary_cacheable_flag_roundtrip(void)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance != NULL && pdev != NULL && dev != NULL);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = AGX_CHIP_G17P;
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.client_visible = true;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   u_rwlock_init(&dev->shader_binary_cache.lock);
+   const uint32_t ver = hk_shader_binary_version(dev->dev.chip);
+
+   /* 1. Cacheable VS: serializer sets HK_BIN_FLAG6_CACHEABLE, first
+    * deserialize populates cache, second hits and shares entry. */
+   struct blob vs_blob;
+   blob_init(&vs_blob);
+   {
+      struct hk_api_shader *vs =
+         make_test_api_shader(dev, MESA_SHADER_VERTEX);
+      vs->variants[HK_VS_VARIANT_HW].compiled = true;
+      vs->variants[HK_VS_VARIANT_HW].info.stage = MESA_SHADER_VERTEX;
+      CHECK(hk_shader_ops.serialize(&dev->vk, &vs->vk, &vs_blob));
+      CHECK(vs_blob.size >= HK_BIN_HEADER_MIN_BYTES);
+      CHECK((vs_blob.data[HK_BIN_HEADER_FLAGS6_OFFSET] &
+             HK_BIN_FLAG6_CACHEABLE) != 0);
+      CHECK(hk_shader_binary_header_cacheable(vs_blob.data, vs_blob.size));
+      hk_shader_ops.destroy(&dev->vk, &vs->vk, NULL);
+   }
+
+   struct vk_shader *vk_s1 = NULL, *vk_s2 = NULL;
+   {
+      struct blob_reader reader;
+      blob_reader_init(&reader, vs_blob.data, vs_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(&dev->vk, &reader, ver, NULL,
+                                             &vk_s1) == VK_SUCCESS);
+      CHECK(vk_s1 != NULL);
+      CHECK(dev->shader_binary_cache.count == 1);
+
+      blob_reader_init(&reader, vs_blob.data, vs_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(&dev->vk, &reader, ver, NULL,
+                                             &vk_s2) == VK_SUCCESS);
+      CHECK(vk_s2 != NULL);
+      CHECK(dev->shader_binary_cache.count == 1);
+
+      struct hk_api_shader *s1 = container_of(vk_s1, struct hk_api_shader, vk);
+      struct hk_api_shader *s2 = container_of(vk_s2, struct hk_api_shader, vk);
+      CHECK(s1->binary_cache_entry != NULL);
+      CHECK(s1->binary_cache_entry == s2->binary_cache_entry);
+      hk_shader_ops.destroy(&dev->vk, vk_s1, NULL);
+      hk_shader_ops.destroy(&dev->vk, vk_s2, NULL);
+   }
+
+   /* Clearing HK_BIN_FLAG6_CACHEABLE (simulating an older on-disk cache blob)
+    * deserializes successfully while bypassing the in-memory binary cache. */
+   {
+      uint8_t *old_blob = malloc(vs_blob.size);
+      CHECK(old_blob != NULL);
+      memcpy(old_blob, vs_blob.data, vs_blob.size);
+      old_blob[HK_BIN_HEADER_FLAGS6_OFFSET] &=
+         (uint8_t)~HK_BIN_FLAG6_CACHEABLE;
+      CHECK(!hk_shader_binary_header_cacheable(old_blob, vs_blob.size));
+
+      struct blob_reader reader;
+      blob_reader_init(&reader, old_blob, vs_blob.size);
+      struct vk_shader *vk_old = NULL;
+      CHECK(hk_device_shader_ops.deserialize(&dev->vk, &reader, ver, NULL,
+                                             &vk_old) == VK_SUCCESS);
+      CHECK(vk_old != NULL);
+      struct hk_api_shader *old_s =
+         container_of(vk_old, struct hk_api_shader, vk);
+      CHECK(old_s->binary_cache_entry == NULL);
+      CHECK(dev->shader_binary_cache.count == 1);
+      hk_shader_ops.destroy(&dev->vk, vk_old, NULL);
+      free(old_blob);
+   }
+
+   /* Incompatible binary_version is rejected immediately without touching the
+    * cache. */
+   {
+      struct blob_reader reader;
+      blob_reader_init(&reader, vs_blob.data, vs_blob.size);
+      struct vk_shader *vk_bad = NULL;
+      CHECK(hk_device_shader_ops.deserialize(&dev->vk, &reader, ver + 1, NULL,
+                                             &vk_bad) ==
+            VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      CHECK(vk_bad == NULL);
+      CHECK(dev->shader_binary_cache.count == 1);
+   }
+   blob_finish(&vs_blob);
+
+   /* 2. Cacheable FS and folded passthrough GS emit HK_BIN_FLAG6_CACHEABLE. */
+   {
+      struct blob fs_blob;
+      blob_init(&fs_blob);
+      struct hk_api_shader *fs =
+         make_test_api_shader(dev, MESA_SHADER_FRAGMENT);
+      fs->variants[0].compiled = true;
+      fs->variants[0].info.stage = MESA_SHADER_FRAGMENT;
+      CHECK(hk_shader_ops.serialize(&dev->vk, &fs->vk, &fs_blob));
+      CHECK(hk_shader_binary_header_cacheable(fs_blob.data, fs_blob.size));
+      hk_shader_ops.destroy(&dev->vk, &fs->vk, NULL);
+      blob_finish(&fs_blob);
+   }
+   {
+      struct blob gs_blob;
+      blob_init(&gs_blob);
+      struct hk_api_shader *gs =
+         make_test_api_shader(dev, MESA_SHADER_GEOMETRY);
+      gs->folded_passthrough_gs = true;
+      CHECK(hk_shader_ops.serialize(&dev->vk, &gs->vk, &gs_blob));
+      CHECK(hk_shader_binary_header_cacheable(gs_blob.data, gs_blob.size));
+      hk_shader_ops.destroy(&dev->vk, &gs->vk, NULL);
+      blob_finish(&gs_blob);
+   }
+
+   /* 3. Non-cacheable VS/FS disqualifiers clear HK_BIN_FLAG6_CACHEABLE:
+    * preamble, rodata, compiled SW compute variant, and tier1 recovery key. */
+   {
+      struct blob b;
+      blob_init(&b);
+      struct hk_api_shader *vs =
+         make_test_api_shader(dev, MESA_SHADER_VERTEX);
+      vs->variants[HK_VS_VARIANT_HW].compiled = true;
+      vs->variants[HK_VS_VARIANT_HW].info.stage = MESA_SHADER_VERTEX;
+      vs->variants[HK_VS_VARIANT_HW].b.info.has_preamble = true;
+      CHECK(hk_shader_ops.serialize(&dev->vk, &vs->vk, &b));
+      CHECK(!hk_shader_binary_header_cacheable(b.data, b.size));
+      hk_shader_ops.destroy(&dev->vk, &vs->vk, NULL);
+      blob_finish(&b);
+   }
+   {
+      struct blob b;
+      blob_init(&b);
+      struct hk_api_shader *vs =
+         make_test_api_shader(dev, MESA_SHADER_VERTEX);
+      vs->variants[HK_VS_VARIANT_HW].compiled = true;
+      vs->variants[HK_VS_VARIANT_HW].info.stage = MESA_SHADER_VERTEX;
+      vs->variants[HK_VS_VARIANT_HW].b.info.rodata.size_16 = 1;
+      CHECK(hk_shader_ops.serialize(&dev->vk, &vs->vk, &b));
+      CHECK(!hk_shader_binary_header_cacheable(b.data, b.size));
+      hk_shader_ops.destroy(&dev->vk, &vs->vk, NULL);
+      blob_finish(&b);
+   }
+   {
+      struct blob b;
+      blob_init(&b);
+      struct hk_api_shader *vs =
+         make_test_api_shader(dev, MESA_SHADER_VERTEX);
+      vs->variants[HK_VS_VARIANT_HW].compiled = true;
+      vs->variants[HK_VS_VARIANT_HW].info.stage = MESA_SHADER_VERTEX;
+      vs->variants[HK_VS_VARIANT_SW].compiled = true;
+      vs->variants[HK_VS_VARIANT_SW].info.stage = MESA_SHADER_COMPUTE;
+      CHECK(hk_shader_ops.serialize(&dev->vk, &vs->vk, &b));
+      CHECK(!hk_shader_binary_header_cacheable(b.data, b.size));
+      hk_shader_ops.destroy(&dev->vk, &vs->vk, NULL);
+      blob_finish(&b);
+   }
+   {
+      struct blob b;
+      blob_init(&b);
+      struct hk_api_shader *fs =
+         make_test_api_shader(dev, MESA_SHADER_FRAGMENT);
+      fs->variants[0].compiled = true;
+      fs->variants[0].info.stage = MESA_SHADER_FRAGMENT;
+      fs->is_tier0 = true;
+      fs->has_tier1_cache_key = true;
+      CHECK(hk_shader_ops.serialize(&dev->vk, &fs->vk, &b));
+      CHECK(!hk_shader_binary_header_cacheable(b.data, b.size));
+      hk_shader_ops.destroy(&dev->vk, &fs->vk, NULL);
+      blob_finish(&b);
+   }
+
+   /* 4. Compute/task/mesh/tess stages clear HK_BIN_FLAG6_CACHEABLE and bypass
+    * the binary cache on deserialize (even if bit 4 is forged in the blob). */
+   const mesa_shader_stage skip_stages[] = {
+      MESA_SHADER_COMPUTE,
+      MESA_SHADER_TASK,
+      MESA_SHADER_MESH,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(skip_stages); ++i) {
+      struct blob b;
+      blob_init(&b);
+      struct hk_api_shader *s = make_test_api_shader(dev, skip_stages[i]);
+      s->variants[0].compiled = true;
+      s->variants[0].info.stage = skip_stages[i];
+      CHECK(hk_shader_ops.serialize(&dev->vk, &s->vk, &b));
+      CHECK((b.data[HK_BIN_HEADER_FLAGS6_OFFSET] & HK_BIN_FLAG6_CACHEABLE) ==
+            0);
+      CHECK(!hk_shader_binary_header_cacheable(b.data, b.size));
+      hk_shader_ops.destroy(&dev->vk, &s->vk, NULL);
+      blob_finish(&b);
+
+      /* Deserialize an absent-variant compute/task/mesh blob to verify cache
+       * bypass without DRM BO uploads, including with bit 4 forged. */
+      if (skip_stages[i] == MESA_SHADER_COMPUTE ||
+          skip_stages[i] == MESA_SHADER_TASK ||
+          skip_stages[i] == MESA_SHADER_MESH) {
+         struct blob absent_blob;
+         blob_init(&absent_blob);
+         struct hk_api_shader *absent =
+            make_test_api_shader(dev, skip_stages[i]);
+         CHECK(hk_shader_ops.serialize(&dev->vk, &absent->vk, &absent_blob));
+         CHECK((absent_blob.data[HK_BIN_HEADER_FLAGS6_OFFSET] &
+                HK_BIN_FLAG6_CACHEABLE) == 0);
+         hk_shader_ops.destroy(&dev->vk, &absent->vk, NULL);
+
+         for (unsigned forge = 0; forge < 2; ++forge) {
+            if (forge)
+               absent_blob.data[HK_BIN_HEADER_FLAGS6_OFFSET] |=
+                  HK_BIN_FLAG6_CACHEABLE;
+            CHECK(!hk_shader_binary_header_cacheable(absent_blob.data,
+                                                     absent_blob.size));
+            struct blob_reader reader;
+            blob_reader_init(&reader, absent_blob.data, absent_blob.size);
+            struct vk_shader *vk_out = NULL;
+            CHECK(hk_device_shader_ops.deserialize(&dev->vk, &reader, ver, NULL,
+                                                   &vk_out) == VK_SUCCESS);
+            CHECK(vk_out != NULL);
+            struct hk_api_shader *out =
+               container_of(vk_out, struct hk_api_shader, vk);
+            CHECK(out->binary_cache_entry == NULL);
+            CHECK(dev->shader_binary_cache.count == 1);
+            hk_shader_ops.destroy(&dev->vk, vk_out, NULL);
+         }
+         blob_finish(&absent_blob);
+      }
+   }
+
+   hk_shader_binary_cache_finish(dev);
+   CHECK(dev->shader_binary_cache.count == 0);
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 int
 main(void)
 {
@@ -880,6 +1186,8 @@ main(void)
    test_lazy_link_ht_init();
    test_nested_nir_compression_roundtrip();
    test_shader_binary_cache_clock_eviction();
+   test_shader_binary_header_cacheable();
+   test_shader_binary_cacheable_flag_roundtrip();
 
    free(dev);
    puts("PASS: lock-free fast-link cache, lazy link_ht, nested NIR zstd compression, and O(1) clock shader binary cache verified");

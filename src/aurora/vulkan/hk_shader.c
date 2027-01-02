@@ -37591,6 +37591,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool viewport_remap = (variant_flags6 & 2) != 0;
    const bool has_store_window_source = (variant_flags6 & 4) != 0;
    const bool store_window_emulating = (variant_flags6 & 8) != 0;
+   /* Bit 4 (HK_BIN_FLAG6_CACHEABLE) is peeked before deserialization by
+    * hk_deserialize_api_shader_cached(). */
    uint32_t min_lod_candidate_mask = 0;
    uint32_t min_lod_emulated_mask = 0;
    if (has_min_lod_source || min_lod_emulating) {
@@ -39161,6 +39163,18 @@ hk_deserialize_api_shader_cached(struct vk_device *vk_dev,
                                        binary_version, pAllocator, shader_out);
    }
 
+   if (binary_version != hk_shader_binary_version(dev->dev.chip))
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   /* Non-cacheable binaries (compute/task/mesh/tess, preamble/rodata variants,
+    * per-object auxiliary variants, or older blobs without the hint bit) go
+    * straight to final deserialization without paying XXH64, cache rwlock, or
+    * probe-and-discard overhead. */
+   if (!hk_shader_binary_header_cacheable(binary, binary_size)) {
+      return hk_deserialize_api_shader_promoted(
+         vk_dev, blob, binary_version, pAllocator, shader_out);
+   }
+
    /* This callback is used by both standalone shader-binary import and the
     * pipeline cache.  Only the former has a vk_shader_bin_header immediately
     * before blob->current.  Compare the exact driver payload for cache hits;
@@ -39340,6 +39354,49 @@ hk_write_compute_pair_producer(struct blob *blob,
    return !blob->out_of_memory;
 }
 
+static bool
+hk_api_shader_serialized_cacheable(const struct hk_api_shader *obj,
+                                   const struct hk_api_shader *binary,
+                                   const struct hk_fs_sample_source *src,
+                                   const struct hk_shader *static_tests_variant,
+                                   bool has_tier1_key)
+{
+   switch (obj->vk.stage) {
+   case MESA_SHADER_COMPUTE:
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TESS_EVAL:
+      return false;
+   default:
+      break;
+   }
+
+   if (obj->identity_copy4 || obj->compute_pair || obj->tensor_op_primary ||
+       static_tests_variant || has_tier1_key || obj->byte_stencil ||
+       obj->stencil_2d || obj->compute_opt)
+      return false;
+
+   const unsigned count = hk_api_num_variants(binary);
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_shader *shader = &binary->variants[i];
+      const bool ready =
+         src ? (p_atomic_read(&src->ready_mask) & BITFIELD_BIT(i))
+             : shader->compiled;
+      if (!ready)
+         continue;
+      if (shader->info.stage != MESA_SHADER_VERTEX &&
+          shader->info.stage != MESA_SHADER_FRAGMENT)
+         return false;
+      if (shader->b.info.has_preamble || shader->b.info.rodata.size_16)
+         return false;
+      if (__atomic_load_n(&shader->first_fan_variant, __ATOMIC_ACQUIRE))
+         return false;
+   }
+
+   return true;
+}
+
 /* Serialize obj with the code of its Tier 1 twin if that is not NULL, else
  * with what the twin is compiled from. */
 static bool
@@ -39422,10 +39479,13 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
                              (has_tier1_key ? 32 : 0) |
                              (obj->long_texel_source ? 64 : 0) |
                              (obj->long_texel_lowered ? 128 : 0));
+   const bool cacheable = hk_api_shader_serialized_cacheable(
+      obj, binary, src, static_tests_variant, has_tier1_key);
    blob_write_uint8(blob, (obj->viewport_source ? 1 : 0) |
                              (obj->viewport_remap ? 2 : 0) |
                              (obj->store_window_source ? 4 : 0) |
-                             (obj->store_window_emulated_mask ? 8 : 0));
+                             (obj->store_window_emulated_mask ? 8 : 0) |
+                             (cacheable ? HK_BIN_FLAG6_CACHEABLE : 0));
    if (obj->min_lod_source || obj->min_lod_emulating) {
       blob_write_uint32(blob, obj->min_lod_candidate_mask);
       blob_write_uint32(blob, obj->min_lod_emulated_mask);

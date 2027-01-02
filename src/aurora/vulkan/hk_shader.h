@@ -1874,6 +1874,43 @@ struct hk_shader_binary_cache_entry *hk_shader_binary_cache_insert(
    struct hk_api_shader *template_obj);
 void hk_shader_binary_cache_entry_unref(
    struct hk_device *dev, struct hk_shader_binary_cache_entry *entry);
+
+/* Serialized hk_api_shader header layout:
+ *   byte 0: mesa_shader_stage
+ *   bytes 1..5: variant_flags..variant_flags5
+ *   byte 6: variant_flags6
+ *
+ * HK_BIN_FLAG6_CACHEABLE (variant_flags6 bit 4) is an additive hint emitted
+ * by hk_api_shader_serialize_tier() when the payload is eligible for the
+ * in-memory shader binary cache (shareable CPU-only VS/FS/passthrough-GS
+ * variants without preamble, rodata, eager linked variants, or per-object
+ * auxiliary variants). Blobs with this bit clear (or from non-cacheable
+ * stages) skip XXH64 hashing, cache rwlock lookup, and probe deserialization
+ * in hk_deserialize_api_shader_cached(). */
+#define HK_BIN_HEADER_FLAGS6_OFFSET 6u
+#define HK_BIN_HEADER_MIN_BYTES     7u
+#define HK_BIN_FLAG6_CACHEABLE      (1u << 4)
+
+static inline bool
+hk_shader_binary_header_cacheable(const void *binary, size_t binary_size)
+{
+   if (binary_size < HK_BIN_HEADER_MIN_BYTES)
+      return false;
+
+   const uint8_t *hdr = (const uint8_t *)binary;
+   switch ((mesa_shader_stage)hdr[0]) {
+   case MESA_SHADER_COMPUTE:
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TESS_EVAL:
+      return false;
+   default:
+      break;
+   }
+
+   return (hdr[HK_BIN_HEADER_FLAGS6_OFFSET] & HK_BIN_FLAG6_CACHEABLE) != 0;
+}
 bool hk_shader_reads_external_memory(nir_shader *nir);
 bool hk_shader_reads_ubo(nir_shader *nir);
 bool hk_shader_reads_global_memory(nir_shader *nir);
