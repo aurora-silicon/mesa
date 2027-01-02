@@ -514,6 +514,106 @@ check_combined_depth_stencil(struct pipe_screen *screen)
    screen->memobj_destroy(screen, small);
 }
 
+/* Single-mip layered depth/stencil imports must use page-aligned layers to
+ * match Borealis (hk_image.c leaves layout.g18g false on all chips, including
+ * G18G, where private Gallium allocations keep compact sub-page Z/S layers).
+ */
+static void
+check_layered_depth_stencil(struct pipe_screen *screen)
+{
+   const uint64_t off = AIL_PAGESIZE;
+   struct pipe_memory_object *pmemobj =
+      create_memobj_with_size(screen, 256 * 1024, false, 0x66);
+   struct agx_memory_object *memobj = agx_memory_object(pmemobj);
+   uint8_t *bo_map = agx_bo_map(memobj->bo);
+
+   /* 1. Single-mip 32x32 2-layer Z32_FLOAT: one level is 4096 B (< 16 KiB),
+    *    so Borealis pads each layer to AIL_PAGESIZE (16384 B) -> 32768 B total.
+    */
+   struct pipe_resource z_templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .width0 = 32,
+      .height0 = 32,
+      .depth0 = 1,
+      .array_size = 2,
+      .last_level = 0,
+      .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *z =
+      screen->resource_from_memobj(screen, &z_templ, pmemobj, off);
+   CHECK(z != NULL);
+
+   struct agx_resource *z_rsrc = agx_resource(z);
+   CHECK(!z_rsrc->layout.compressed);
+   CHECK(z_rsrc->layout.levels == 1);
+   CHECK(z_rsrc->layout.depth_px == 2);
+   CHECK(z_rsrc->layout.layer_stride_B == AIL_PAGESIZE);
+   CHECK(z_rsrc->layout.page_aligned_layers);
+   CHECK(z_rsrc->layout.size_B == 2u * AIL_PAGESIZE);
+   CHECK(ail_get_layer_level_B(&z_rsrc->layout, 0, 0) == 0);
+   CHECK(ail_get_layer_level_B(&z_rsrc->layout, 1, 0) == AIL_PAGESIZE);
+   CHECK(agx_map_texture_cpu(z_rsrc, 0, 0) == bo_map + off);
+   CHECK(agx_map_texture_cpu(z_rsrc, 0, 1) == bo_map + off + AIL_PAGESIZE);
+   CHECK(agx_map_texture_gpu(z_rsrc, 1) ==
+         memobj->bo->va->addr + off + AIL_PAGESIZE);
+
+   pipe_resource_reference(&z, NULL);
+   CHECK(p_atomic_read(&memobj->bo->refcnt) == 1);
+
+   /* 2. Single-mip 32x32 2-layer Z32_FLOAT_S8X24_UINT: both depth (Z32_FLOAT)
+    *    and stencil (S8_UINT) planes must use AIL_PAGESIZE layer strides
+    *    (32768 B each), placing stencil at off + 32768 B without overlapping
+    *    depth layer 1.
+    */
+   struct pipe_resource ds_templ = z_templ;
+   ds_templ.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+
+   struct pipe_resource *ds =
+      screen->resource_from_memobj(screen, &ds_templ, pmemobj, off);
+   CHECK(ds != NULL);
+   CHECK(ds->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+
+   z_rsrc = agx_resource(ds);
+   struct agx_resource *s_rsrc = z_rsrc->separate_stencil;
+   CHECK(s_rsrc != NULL);
+   CHECK(!z_rsrc->layout.compressed && !s_rsrc->layout.compressed);
+   CHECK(z_rsrc->layout.levels == 1 && s_rsrc->layout.levels == 1);
+   CHECK(z_rsrc->layout.depth_px == 2 && s_rsrc->layout.depth_px == 2);
+   CHECK(z_rsrc->layout.layer_stride_B == AIL_PAGESIZE);
+   CHECK(z_rsrc->layout.page_aligned_layers);
+   CHECK(z_rsrc->layout.size_B == 2u * AIL_PAGESIZE);
+   CHECK(s_rsrc->layout.layer_stride_B == AIL_PAGESIZE);
+   CHECK(s_rsrc->layout.page_aligned_layers);
+   CHECK(s_rsrc->layout.size_B == 2u * AIL_PAGESIZE);
+   CHECK(z_rsrc->bo_offset == off);
+   CHECK(s_rsrc->bo_offset == off + 2u * AIL_PAGESIZE);
+   CHECK(agx_map_gpu(z_rsrc) == memobj->bo->va->addr + off);
+   CHECK(agx_map_gpu(s_rsrc) == memobj->bo->va->addr + off + 2u * AIL_PAGESIZE);
+   CHECK(agx_map_texture_cpu(z_rsrc, 0, 1) == bo_map + off + AIL_PAGESIZE);
+   CHECK(agx_map_texture_cpu(s_rsrc, 0, 0) == bo_map + off + 2u * AIL_PAGESIZE);
+   CHECK(agx_map_texture_cpu(s_rsrc, 0, 1) == bo_map + off + 3u * AIL_PAGESIZE);
+   CHECK(p_atomic_read(&memobj->bo->refcnt) == 3);
+
+   pipe_resource_reference(&ds, NULL);
+   CHECK(p_atomic_read(&memobj->bo->refcnt) == 1);
+   screen->memobj_destroy(screen, pmemobj);
+
+   /* Failure path: 2 pages (32 KiB) fits only the page-aligned 2-layer depth
+    * plane and leaves 0 bytes for the 2-layer stencil plane (64 KiB required).
+    * Compact G18G strides would have computed 8192 + 2048 = 10240 B and
+    * accepted this undersized BO.
+    */
+   struct pipe_memory_object *small =
+      create_memobj_with_size(screen, 2u * AIL_PAGESIZE, true, 0x33);
+   struct agx_memory_object *small_mem = agx_memory_object(small);
+   struct pipe_resource *fail =
+      screen->resource_from_memobj(screen, &ds_templ, small, 0);
+   CHECK(fail == NULL);
+   CHECK(p_atomic_read(&small_mem->bo->refcnt) == 1);
+   screen->memobj_destroy(screen, small);
+}
+
 int
 main(void)
 {
@@ -541,6 +641,7 @@ main(void)
    check_content_preservation_and_compression(screen);
    check_nonzero_offsets_and_mips(screen, pctx);
    check_combined_depth_stencil(screen);
+   check_layered_depth_stencil(screen);
 
    pctx->destroy(pctx);
    screen->destroy(screen);
