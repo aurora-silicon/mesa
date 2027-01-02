@@ -50625,7 +50625,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
 
    if (!gfx->shaders[MESA_SHADER_VERTEX] ||
        !gfx->shaders[MESA_SHADER_FRAGMENT] || gfx->non_vs_fs_stage_mask != 0 ||
-       gfx->render.view_mask || dyn->rs.line.stipple.enable ||
+       gfx->xfb_enabled || gfx->render.view_mask || dyn->rs.line.stipple.enable ||
        mesa_prim_has_adjacency(
           vk_topology_to_mesa(dyn->ia.primitive_topology)) ||
        hk_render_needs_attachmentless_samples_update(gfx, dyn) ||
