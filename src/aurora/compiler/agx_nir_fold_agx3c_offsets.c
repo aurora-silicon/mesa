@@ -46,6 +46,7 @@ struct access {
    nir_def *base, *offset;
    struct lin lin;
    bool is_binding_base;
+   bool is_null_redirect;
    /* An array element: offset = amul(index, 1 << log_stride). */
    bool array;
    nir_scalar index;
@@ -53,11 +54,13 @@ struct access {
 };
 
 /* base + u2u64(offset) with a 32-bit offset into a buffer binding (see
- * agx_lin_binding_base) or a 64-bit BDA pointer (agx_lin_bda_base, which
- * requires an unconditional 32-bit no-wrap proof before folding). */
+ * agx_lin_binding_base), a soft-fault null-redirected buffer binding load
+ * (agx_lin_null_redirect_binding_base, byte-indexed only), or a 64-bit BDA
+ * pointer (agx_lin_bda_base, which requires an unconditional 32-bit no-wrap
+ * proof before folding). */
 static bool
-split_address(nir_def *addr, nir_def **base, nir_def **offset,
-              bool *is_binding_base)
+split_address(nir_def *addr, bool allow_null_redirect, nir_def **base,
+              nir_def **offset, bool *is_binding_base, bool *is_null_redirect)
 {
    nir_scalar s = nir_scalar_resolved(addr, 0);
    if (addr->bit_size != 64 || addr->num_components != 1 ||
@@ -75,12 +78,22 @@ split_address(nir_def *addr, nir_def **base, nir_def **offset,
                *base = other.def;
                *offset = off.def;
                *is_binding_base = true;
+               *is_null_redirect = false;
+               return true;
+            }
+            if (allow_null_redirect &&
+                agx_lin_null_redirect_binding_base(other.def)) {
+               *base = other.def;
+               *offset = off.def;
+               *is_binding_base = true;
+               *is_null_redirect = true;
                return true;
             }
             if (agx_lin_bda_base(other.def)) {
                *base = other.def;
                *offset = off.def;
                *is_binding_base = false;
+               *is_null_redirect = false;
                return true;
             }
          }
@@ -341,13 +354,15 @@ collect_u2u64_accesses(nir_def *u64_def, struct access *acc, const bool *done,
 
          struct access *aj = &acc[match_j];
          if (!aj->is_binding_base || aj->array ||
-             !(nir_intrinsic_access(aj->intr) & ACCESS_IN_BOUNDS))
+             (!(nir_intrinsic_access(aj->intr) & ACCESS_IN_BOUNDS) &&
+              !aj->is_null_redirect))
             return false;
 
-         bool live_binding = false;
-         if (!split_address(address_src(aj->intr)->ssa, &aj->base, &aj->offset,
-                            &live_binding) ||
-             !live_binding)
+         bool live_binding = false, live_null_redirect = false;
+         if (!split_address(address_src(aj->intr)->ssa, aj->is_null_redirect,
+                            &aj->base, &aj->offset, &live_binding,
+                            &live_null_redirect) ||
+             !live_binding || live_null_redirect != aj->is_null_redirect)
             return false;
 
          bool dup = false;
@@ -386,13 +401,14 @@ fold_in_bounds_byte_addend(nir_builder *b, struct access *acc, bool *done,
 {
    struct access *a = &acc[idx];
    if (!a->is_binding_base || a->array ||
-       !(nir_intrinsic_access(a->intr) & ACCESS_IN_BOUNDS))
+       (!(nir_intrinsic_access(a->intr) & ACCESS_IN_BOUNDS) &&
+        !a->is_null_redirect))
       return false;
 
-   bool live_binding = false;
-   if (!split_address(address_src(a->intr)->ssa, &a->base, &a->offset,
-                      &live_binding) ||
-       !live_binding)
+   bool live_binding = false, live_null_redirect = false;
+   if (!split_address(address_src(a->intr)->ssa, a->is_null_redirect, &a->base,
+                      &a->offset, &live_binding, &live_null_redirect) ||
+       !live_binding || live_null_redirect != a->is_null_redirect)
       return false;
 
    nir_scalar off = nir_scalar_chase_movs(nir_get_scalar(a->offset, 0));
@@ -586,8 +602,6 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
           intr->intrinsic != nir_intrinsic_load_global_constant &&
           intr->intrinsic != nir_intrinsic_store_global)
          continue;
-      if (checked_offsets && !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
-         continue;
 
       /* Native load_agx/store_agx only support 8/16/32-bit formats with 1..4
        * components and full-width stores (no write_mask). */
@@ -613,15 +627,28 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       if (!soft_fault && (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
          continue;
 
+      const bool allow_null_redirect =
+         soft_fault && intr->intrinsic != nir_intrinsic_store_global;
       struct access a = {.intr = intr};
-      if (!split_address(address_src(intr)->ssa, &a.base, &a.offset,
-                         &a.is_binding_base))
+      if (!split_address(address_src(intr)->ssa, allow_null_redirect, &a.base,
+                         &a.offset, &a.is_binding_base, &a.is_null_redirect))
+         continue;
+      if (checked_offsets && !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) &&
+          !a.is_null_redirect)
          continue;
 
       a.lin = (struct lin){.valid = true};
-      if (a.is_binding_base && match_array(&a)) {
+      /* For null-redirected binding loads, signed 32-bit scaled indices stay
+       * strictly inside [16 GiB - 32 KiB, 52 GiB + 32 KiB) within the unmapped
+       * [4 GiB + 80 KiB, 64 GiB) reservation (agx_abi.h) for log_stride <= 3
+       * (stride <= 8); stride 16 (log_stride == 4) could reach 32 GiB - 32 GiB
+       * = 0, so clear a.array and fall back to byte-indexed folding (scale == 0,
+       * staying in [30 GiB - 32 KiB, 40 GiB + 32 KiB)). */
+      if (a.is_binding_base && match_array(&a) &&
+          (!a.is_null_redirect || a.log_stride <= 3)) {
          lin_parse(&a.lin, a.index, 1, 8);
       } else {
+         a.array = false;
          lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       }
       if (!a.lin.valid)
@@ -653,6 +680,7 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       for (unsigned j = i; j < n && m < ARRAY_SIZE(members); ++j) {
          if (done[j] || acc[j].base != acc[i].base ||
              acc[j].is_binding_base != acc[i].is_binding_base ||
+             acc[j].is_null_redirect != acc[i].is_null_redirect ||
              acc[j].array != acc[i].array ||
              (acc[i].array ? acc[j].log_stride != acc[i].log_stride
                            : seg[j] != seg[i]) ||
@@ -672,10 +700,12 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
        * which may be what indexes this group (idx = a[i + 1]; b[idx] + b[idx + 3])
        * or a binding descriptor load that produced its base. Re-read the live
        * address and skip if the base or pattern no longer matches. */
-      bool live_binding = false;
-      if (!split_address(address_src(acc[i].intr)->ssa, &acc[i].base,
-                         &acc[i].offset, &live_binding) ||
+      bool live_binding = false, live_null_redirect = false;
+      if (!split_address(address_src(acc[i].intr)->ssa, acc[i].is_null_redirect,
+                         &acc[i].base, &acc[i].offset, &live_binding,
+                         &live_null_redirect) ||
           live_binding != acc[i].is_binding_base ||
+          live_null_redirect != acc[i].is_null_redirect ||
           (acc[i].array && !match_array(&acc[i]))) {
          for (unsigned k = 0; k < m; ++k)
             done[members[k]] = true;
@@ -764,10 +794,11 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
                min_idx = (int)members[k];
          }
          nir_def *min_base = NULL, *min_offset = NULL;
-         bool min_binding = false;
+         bool min_binding = false, min_null_redirect = false;
          if (min_idx < 0 ||
-             !split_address(address_src(acc[min_idx].intr)->ssa, &min_base,
-                            &min_offset, &min_binding) ||
+             !split_address(address_src(acc[min_idx].intr)->ssa,
+                            acc[min_idx].is_null_redirect, &min_base,
+                            &min_offset, &min_binding, &min_null_redirect) ||
              !agx_lin_u32_offset_cannot_wrap(
                 b->shader, ranges, nir_get_scalar(min_offset, 0), span))
             continue;
@@ -813,7 +844,9 @@ impl_has_fold_candidate(nir_function_impl *impl, bool soft_fault,
              intr->intrinsic != nir_intrinsic_store_global)
             continue;
          if (checked_offsets &&
-             !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+             !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) &&
+             !(soft_fault && intr->intrinsic != nir_intrinsic_store_global &&
+               agx_lin_is_null_redirect_addr(intr->src[0].ssa)))
             continue;
          const unsigned bit_size = access_bit_size(intr);
          const unsigned num_components = access_num_components(intr);

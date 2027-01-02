@@ -7,6 +7,7 @@
 #include "compiler/nir/nir_constant_expressions.h"
 extern "C" {
 #include "aurora/isa/disasm.h"
+#include "aurora/lib/agx_abi.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
 }
@@ -5450,5 +5451,265 @@ TEST(M5RuntimeLoops, OversizedShaderSkipsOptionalUnrollRetries)
       }
       free(out.binary);
       ralloc_free(s);
+   }
+}
+
+static nir_def *
+null_redirect_base(nir_builder *b, nir_def **bound_out = nullptr,
+                   uint32_t null_hi = (uint32_t)(AGX_NULL_BUFFER_ADDRESS >> 32),
+                   bool binding_flag = true, bool use_ieq = false,
+                   bool via_unpack = false)
+{
+   nir_def *set = nir_load_preamble(b, 1, 64, .base = 4);
+   nir_def *desc = nir_load_global_constant(
+      b, 4, 32, set,
+      .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                      (binding_flag ? ACCESS_BUFFER_BINDING_AGX
+                                                    : 0)),
+      .align_mul = 16);
+   nir_def *lo = nir_channel(b, desc, 0);
+   nir_def *hi = nir_channel(b, desc, 1);
+   if (via_unpack) {
+      nir_def *orig = nir_pack_64_2x32_split(b, lo, hi);
+      lo = nir_unpack_64_2x32_split_x(b, orig);
+      hi = nir_unpack_64_2x32_split_y(b, orig);
+   }
+   nir_def *bound = nir_channel(b, desc, 2);
+   if (bound_out)
+      *bound_out = bound;
+   nir_def *eff_hi = use_ieq
+                        ? nir_bcsel(b, nir_ieq_imm(b, bound, 0),
+                                    nir_imm_int(b, null_hi), hi)
+                        : nir_bcsel(b, nir_ine_imm(b, bound, 0), hi,
+                                    nir_imm_int(b, null_hi));
+   return nir_pack_64_2x32_split(b, lo, eff_hi);
+}
+
+TEST(InBoundsCheckedOffsets, NullRedirectMergeGlobalWordsPositiveAndNegative)
+{
+   /* 1. Positive: 16-bit q4_0-style loads on null-redirected binding base merge
+    *    under checked_offsets=true (both ine and ieq, and pre-algebraic unpack). */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = compute_shader("null-redirect-merge-u16");
+      nir_def *base = null_redirect_base(&b, nullptr,
+                                         (uint32_t)(AGX_NULL_BUFFER_ADDRESS >> 32),
+                                         true, mode == 1, mode == 2);
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                            .range = 32);
+      nir_def *off0 = nir_iadd_imm(&b, nir_imul_imm(&b, blk, 18), 2);
+      nir_def *off1 = nir_iadd_imm(&b, off0, 2);
+      nir_def *v0 = nir_load_global(&b, 1, 16, nir_iadd(&b, base, nir_u2u64(&b, off0)),
+                                    .access = RO_ACCESS, .align_mul = 2);
+      nir_def *v1 = nir_load_global(&b, 1, 16, nir_iadd(&b, base, nir_u2u64(&b, off1)),
+                                    .access = RO_ACCESS, .align_mul = 2);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_merge_global_words_ex(b.shader, true)) << "mode " << mode;
+      nir_validate_shader(b.shader, "null-redirect-merge-u16");
+      nir_intrinsic_instr *ld = first_intrinsic(b.shader, nir_intrinsic_load_global, 0);
+      ASSERT_NE(ld, nullptr);
+      EXPECT_EQ(ld->def.num_components, 2u);
+      EXPECT_EQ(ld->def.bit_size, 16u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Positive: 64-bit constant-offset loads on null-redirected base merge. */
+   {
+      nir_builder b = compute_shader("null-redirect-merge-const64");
+      nir_def *base = null_redirect_base(&b);
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_def *addr = k ? nir_iadd_imm(&b, base, 4 * k) : base;
+         sum = nir_iadd(&b, sum,
+                        nir_load_global(&b, 1, 32, addr, .access = RO_ACCESS,
+                                        .align_mul = 4));
+      }
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      EXPECT_TRUE(agx_nir_merge_global_words_ex(b.shader, true));
+      nir_validate_shader(b.shader, "null-redirect-merge-const64");
+      nir_intrinsic_instr *ld = first_intrinsic(b.shader, nir_intrinsic_load_global, 0);
+      ASSERT_NE(ld, nullptr);
+      EXPECT_EQ(ld->def.num_components, 4u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative: wrong high-word constant (e.g. zero-page 1 != 8) must NOT merge. */
+   {
+      nir_builder b = compute_shader("null-redirect-merge-wrong-hi");
+      nir_def *base = null_redirect_base(&b, nullptr,
+                                         (uint32_t)(AGX_ZERO_PAGE_ADDRESS >> 32));
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, x)),
+                                    .access = RO_ACCESS, .align_mul = 4);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_iadd_imm(&b, x, 4))),
+         .access = RO_ACCESS, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      EXPECT_FALSE(agx_nir_merge_global_words_ex(b.shader, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative: missing ACCESS_BUFFER_BINDING_AGX must NOT merge. */
+   {
+      nir_builder b = compute_shader("null-redirect-merge-no-binding-flag");
+      nir_def *base = null_redirect_base(&b, nullptr,
+                                         (uint32_t)(AGX_NULL_BUFFER_ADDRESS >> 32),
+                                         false);
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, x)),
+                                    .access = RO_ACCESS, .align_mul = 4);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_iadd_imm(&b, x, 4))),
+         .access = RO_ACCESS, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      EXPECT_FALSE(agx_nir_merge_global_words_ex(b.shader, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Negative: stores on null-redirected base without ACCESS_IN_BOUNDS must
+    *    NOT merge, and loads feeding bounds_agx must NOT merge. */
+   {
+      nir_builder b = compute_shader("null-redirect-no-store-merge");
+      nir_def *base = null_redirect_base(&b);
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_store_global(&b, nir_imm_int(&b, 1),
+                       nir_iadd(&b, base, nir_u2u64(&b, x)), .align_mul = 4);
+      nir_store_global(&b, nir_imm_int(&b, 2),
+                       nir_iadd(&b, base, nir_u2u64(&b, nir_iadd_imm(&b, x, 4))),
+                       .align_mul = 4);
+      EXPECT_FALSE(agx_nir_merge_global_words_ex(b.shader, true));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = compute_shader("null-redirect-bounds-agx-no-merge");
+      nir_def *bound = nullptr;
+      nir_def *base = null_redirect_base(&b, &bound);
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, x)),
+                                    .access = RO_ACCESS, .align_mul = 4);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_iadd_imm(&b, x, 4))),
+         .access = RO_ACCESS, .align_mul = 4);
+      v0 = nir_bounds_agx(&b, v0, nir_imm_int(&b, 4), nir_usub_sat(&b, bound, x));
+      v1 = nir_bounds_agx(&b, v1, nir_imm_int(&b, 4),
+                          nir_usub_sat(&b, bound, nir_iadd_imm(&b, x, 4)));
+      nir_store_global(&b, nir_iadd(&b, v0, v1),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      EXPECT_FALSE(agx_nir_merge_global_words_ex(b.shader, true));
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(InBoundsCheckedOffsets, NullRedirectFoldM5OffsetsPositiveAndNegative)
+{
+   /* 1. Positive: lone q4_0-style +2B offset folds into native byte_offset=2
+    *    with scale=0 (AGX_NIR_MEMORY_INDEX_BYTES) and sext=true when soft_fault=true. */
+   {
+      nir_builder b = compute_shader("null-redirect-fold-lone-plus2");
+      nir_def *base = null_redirect_base(&b);
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *j = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *off = nir_iadd(&b, nir_iadd_imm(&b, nir_imul_imm(&b, blk, 18), 2), j);
+      nir_def *v = nir_load_global(&b, 2, 16, nir_iadd(&b, base, nir_u2u64(&b, off)),
+                                   .access = (gl_access_qualifier)(RO_ACCESS | ACCESS_CAN_SPECULATE),
+                                   .align_mul = 2);
+      nir_store_global(&b, v, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .write_mask = 0x3, .align_mul = 2);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_checked(b.shader, true, false, true));
+      nir_validate_shader(b.shader, "null-redirect-fold-lone-plus2");
+      nir_intrinsic_instr *ld = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(ld, nullptr);
+      EXPECT_EQ(nir_intrinsic_base(ld) & AGX_NIR_MEMORY_INDEX_BYTES,
+                (unsigned)AGX_NIR_MEMORY_INDEX_BYTES);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 2);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(ld));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Positive + safety invariant:
+    *    - amul(i + 1, 4) (log_stride == 2 <= 3) folds with native element
+    *      scaling (no extra shift), staying in [24 GiB - 32 KiB, 44 GiB + 32 KiB).
+    *    - amul(i + 1, 16) (log_stride == 4) is refused so signed 32-bit indices
+    *      cannot reach 32 GiB - 32 GiB = 0 and no de-scaled shift is added. */
+   {
+      nir_builder b = compute_shader("null-redirect-fold-scaled-stride4");
+      nir_def *base = null_redirect_base(&b);
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off0 = nir_amul_imm(&b, i, 4);
+      nir_def *off1 = nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 4);
+      nir_def *v0 = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, off0)),
+                                    .access = (gl_access_qualifier)(RO_ACCESS | ACCESS_CAN_SPECULATE),
+                                    .align_mul = 4);
+      nir_def *v1 = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, off1)),
+                                    .access = (gl_access_qualifier)(RO_ACCESS | ACCESS_CAN_SPECULATE),
+                                    .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1),
+                       buffer_address(&b, nir_imm_int(&b, 64)),
+                       .write_mask = 0x1, .align_mul = 4);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_checked(b.shader, true, false, true));
+      nir_validate_shader(b.shader, "null-redirect-fold-scaled-stride4");
+      for (unsigned k = 0; k < 2; ++k) {
+         nir_intrinsic_instr *ld = first_intrinsic(b.shader, nir_intrinsic_load_agx, k);
+         ASSERT_NE(ld, nullptr);
+         EXPECT_EQ(nir_intrinsic_base(ld) & AGX_NIR_MEMORY_INDEX_BYTES, 0u);
+         EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                   (int16_t)(4 * k));
+      }
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = compute_shader("null-redirect-fold-byte-stride16");
+      nir_def *base = null_redirect_base(&b);
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off0 = nir_amul_imm(&b, i, 16);
+      nir_def *off1 = nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16);
+      nir_def *v0 = nir_load_global(&b, 4, 32, nir_iadd(&b, base, nir_u2u64(&b, off0)),
+                                    .access = (gl_access_qualifier)(RO_ACCESS | ACCESS_CAN_SPECULATE),
+                                    .align_mul = 16);
+      nir_def *v1 = nir_load_global(&b, 4, 32, nir_iadd(&b, base, nir_u2u64(&b, off1)),
+                                    .access = (gl_access_qualifier)(RO_ACCESS | ACCESS_CAN_SPECULATE),
+                                    .align_mul = 16);
+      nir_store_global(&b, nir_iadd(&b, v0, v1),
+                       buffer_address(&b, nir_imm_int(&b, 64)),
+                       .write_mask = 0xf, .align_mul = 16);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_checked(b.shader, true, false, true));
+      nir_validate_shader(b.shader, "null-redirect-fold-byte-stride16");
+      for (unsigned k = 0; k < 2; ++k) {
+         nir_intrinsic_instr *ld = first_intrinsic(b.shader, nir_intrinsic_load_agx, k);
+         ASSERT_NE(ld, nullptr);
+         EXPECT_EQ(nir_intrinsic_base(ld) & AGX_NIR_MEMORY_INDEX_BYTES,
+                   (unsigned)AGX_NIR_MEMORY_INDEX_BYTES);
+         EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                   (int16_t)(16 * k));
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative: soft_fault=false, store_global, wrong null_hi, and missing
+    *    ACCESS_BUFFER_BINDING_AGX must ALL be refused under checked_offsets=true. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      nir_builder b = compute_shader("null-redirect-fold-negative");
+      uint32_t hi = (mode == 2) ? (uint32_t)(AGX_ZERO_PAGE_ADDRESS >> 32)
+                                : (uint32_t)(AGX_NULL_BUFFER_ADDRESS >> 32);
+      nir_def *base = null_redirect_base(&b, nullptr, hi, mode != 3);
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off = nir_iadd_imm(&b, x, 4);
+      if (mode == 1) {
+         nir_store_global(&b, nir_imm_int(&b, 7),
+                          nir_iadd(&b, base, nir_u2u64(&b, off)), .align_mul = 4);
+      } else {
+         nir_def *v = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, off)),
+                                      .access = RO_ACCESS, .align_mul = 4);
+         nir_store_global(&b, v, buffer_address(&b, nir_imm_int(&b, 64)),
+                          .align_mul = 4);
+      }
+      const bool soft_fault = (mode != 0);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_checked(b.shader, soft_fault, false, true))
+         << "mode " << mode;
+      ralloc_free(b.shader);
    }
 }

@@ -36,6 +36,7 @@ struct word_read {
    nir_scalar offset_scalar;
    struct lin offset;
    bool is_binding_base;
+   bool is_null_redirect;
    bool is_64bit_const;
 };
 
@@ -169,7 +170,7 @@ has_const64_sibling_in_block(nir_def *ptr, const nir_block *block,
 static bool
 split_address(nir_def *addr, const nir_block *block, bool for_store,
               nir_def **base, nir_scalar *offset, bool *is_binding_base,
-              bool *is_64bit_const, int32_t *const64)
+              bool *is_null_redirect, bool *is_64bit_const, int32_t *const64)
 {
    nir_def *inner = NULL;
    int32_t c64 = 0;
@@ -180,6 +181,7 @@ split_address(nir_def *addr, const nir_block *block, bool for_store,
       *base = inner;
       *offset = (nir_scalar){0};
       *is_binding_base = false;
+      *is_null_redirect = !for_store && agx_lin_null_redirect_binding_base(inner);
       *is_64bit_const = true;
       *const64 = c64;
       return true;
@@ -199,6 +201,17 @@ split_address(nir_def *addr, const nir_block *block, bool for_store,
                      *base = other.def;
                      *offset = off;
                      *is_binding_base = true;
+                     *is_null_redirect = false;
+                     *is_64bit_const = false;
+                     *const64 = 0;
+                     return true;
+                  }
+                  if (!for_store &&
+                      agx_lin_null_redirect_binding_base(other.def)) {
+                     *base = other.def;
+                     *offset = off;
+                     *is_binding_base = true;
+                     *is_null_redirect = true;
                      *is_64bit_const = false;
                      *const64 = 0;
                      return true;
@@ -207,6 +220,7 @@ split_address(nir_def *addr, const nir_block *block, bool for_store,
                      *base = other.def;
                      *offset = off;
                      *is_binding_base = false;
+                     *is_null_redirect = false;
                      *is_64bit_const = false;
                      *const64 = 0;
                      return true;
@@ -218,6 +232,7 @@ split_address(nir_def *addr, const nir_block *block, bool for_store,
                      *base = other.def;
                      *offset = off;
                      *is_binding_base = false;
+                     *is_null_redirect = false;
                      *is_64bit_const = false;
                      *const64 = 0;
                      return true;
@@ -235,6 +250,7 @@ split_address(nir_def *addr, const nir_block *block, bool for_store,
    *base = inner;
    *offset = (nir_scalar){0};
    *is_binding_base = false;
+   *is_null_redirect = !for_store && agx_lin_null_redirect_binding_base(inner);
    *is_64bit_const = true;
    *const64 = 0;
    return true;
@@ -604,7 +620,6 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
           (nir_intrinsic_access(in) &
            (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
             ACCESS_CAN_SPECULATE)) ||
-          (checked_offsets && !(nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) ||
           nir_intrinsic_align(in) < in->def.bit_size / 8)
          continue;
       /* Merging 8-bit loads inside loops into vector loads requires scalar
@@ -617,7 +632,10 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
       int32_t const64 = 0;
       if (!split_address(in->src[0].ssa, block, false, &r.base,
                          &r.offset_scalar, &r.is_binding_base,
-                         &r.is_64bit_const, &const64))
+                         &r.is_null_redirect, &r.is_64bit_const, &const64))
+         continue;
+      if (checked_offsets && !(nir_intrinsic_access(in) & ACCESS_IN_BOUNDS) &&
+          !r.is_null_redirect)
          continue;
       if (load_feeds_bounds_check(in, r.offset_scalar))
          continue;
@@ -770,11 +788,11 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
           * offset from the live address, not from the list. */
          nir_def *live_base;
          nir_scalar live_offset;
-         bool live_binding = false, live_64bit = false;
+         bool live_binding = false, live_null_redirect = false, live_64bit = false;
          int32_t live_const64 = 0;
          if (!split_address(r[first].load->src[0].ssa, block, false, &live_base,
-                            &live_offset, &live_binding, &live_64bit,
-                            &live_const64) ||
+                            &live_offset, &live_binding, &live_null_redirect,
+                            &live_64bit, &live_const64) ||
              live_64bit != r[i].is_64bit_const) {
             i++;
             continue;
@@ -972,9 +990,10 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
          .order = order,
       };
       int32_t const64 = 0;
+      bool unused_null_redirect = false;
       if (!split_address(in->src[1].ssa, block, true, &s.base,
                          &s.offset_scalar, &s.is_binding_base,
-                         &s.is_64bit_const, &const64))
+                         &unused_null_redirect, &s.is_64bit_const, &const64))
          continue;
       s.offset = (struct lin){.valid = true};
       if (s.is_64bit_const) {
@@ -1108,6 +1127,17 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
    return progress;
 }
 
+static bool
+load_is_null_redirect_candidate(nir_intrinsic_instr *in)
+{
+   nir_def *inner = NULL;
+   int32_t c64 = 0;
+   if (!peel_const64(in->src[0].ssa, &inner, &c64))
+      return false;
+   return agx_lin_null_redirect_binding_base(inner) ||
+          agx_lin_is_null_redirect_addr(inner);
+}
+
 static void
 impl_find_merge_candidates(nir_function_impl *impl, bool checked_offsets,
                            bool *has_reads_out, bool *has_stores_out)
@@ -1133,7 +1163,8 @@ impl_find_merge_candidates(nir_function_impl *impl, bool checked_offsets,
                (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
                 ACCESS_CAN_SPECULATE)) &&
              (!checked_offsets ||
-              (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) &&
+              (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS) ||
+              load_is_null_redirect_candidate(in)) &&
              nir_intrinsic_align(in) >= in->def.bit_size / 8) {
             if (++block_reads >= 2)
                has_reads = true;
