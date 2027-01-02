@@ -25779,6 +25779,9 @@ hk_tier1_reopt_publish(struct hk_tier1_reopt *reopt,
    }
    simple_mtx_unlock(&reopt->lock);
 
+   if (!opt)
+      hk_device_bg_compile_wake(dev);
+
    hk_tier1_source_unref(done);
    if (opt)
       hk_api_shader_destroy(&dev->vk, &opt->vk, NULL);
