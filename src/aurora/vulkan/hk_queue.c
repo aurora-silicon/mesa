@@ -12233,7 +12233,7 @@ check_ts_aliases:
        sq_count[HK_SYNC_CDM] >= 2 && sq_count[HK_SYNC_VDM] >= 1) {
       bool dup_cb = false;
       bool alias_mem_stale_any = false;
-      bool alias_att_bloom_stale_any = false;
+      uint32_t last_stale_att_cb = UINT32_MAX;
       for (unsigned ci = 0; ci < submit->command_buffer_count; ++ci) {
          struct hk_cmd_buffer *cb_ci = cmds[ci];
          if (cb_ci->sync.has_alias_image_render &&
@@ -12243,7 +12243,7 @@ check_ts_aliases:
          if (cb_ci->sync.used_alias_att_bloom &&
              cb_ci->sync.alias_att_bloom_gen !=
                 __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE))
-            alias_att_bloom_stale_any = true;
+            last_stale_att_cb = ci;
          for (unsigned cj = ci + 1; cj < submit->command_buffer_count; ++cj) {
             if (cmds[ci] == cmds[cj]) {
                dup_cb = true;
@@ -12251,7 +12251,10 @@ check_ts_aliases:
             }
          }
       }
-      if (!dup_cb && !alias_mem_stale_any && !alias_att_bloom_stale_any &&
+      const bool any_fresh_cb =
+         last_stale_att_cb == UINT32_MAX ||
+         last_stale_att_cb + 1u < submit->command_buffer_count;
+      if (!dup_cb && !alias_mem_stale_any && any_fresh_cb &&
           util_dynarray_resize(&queue->hoist_order, uint32_t, resolved_count) &&
           (!absorbed_cdm ||
            util_dynarray_resize(&queue->hoist_skip_mask, bool,
@@ -12266,11 +12269,11 @@ check_ts_aliases:
             hoist_skip = hskip;
          }
          hoist_order = queue->hoist_order.data;
-         hoisted_pre_gfx = hk_sync_hoist_pre_gfx_cdms(
+         hoisted_pre_gfx = hk_sync_hoist_pre_gfx_cdms_ex(
             &queue->sync, cmds, submit->command_buffer_count, prior_base,
             sq_count[HK_SYNC_VDM], sq_count[HK_SYNC_CDM],
             queue->sync_resolved.data, resolved_count, hoist_skip,
-            alias_mem_stale_any, alias_att_bloom_stale_any, false, false, false,
+            alias_mem_stale_any, last_stale_att_cb, false, false, false,
             hoist_order);
          if (hoisted_pre_gfx > 0) {
             if (util_dynarray_resize(&queue->hoist_streams, struct hk_cs *,

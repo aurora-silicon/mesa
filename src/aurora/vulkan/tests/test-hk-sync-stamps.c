@@ -5179,6 +5179,137 @@ test_timestamp_no_retroactive_cdm_stall(void)
    }
 }
 
+static struct hk_cs *
+add_raw_cs(struct hk_cmd_buffer *cb, bool compute)
+{
+   struct hk_cs *cs = test_alloc(sizeof(*cs));
+   cs->type = compute ? HK_CS_CDM : HK_CS_VDM;
+   list_addtail(&cs->node, &cb->control_streams);
+   return cs;
+}
+
+static void
+test_absorb_chain_vdm_no_poison(void)
+{
+   struct hk_queue *q = new_queue(true);
+   q->drm.timeline_value = 9;
+   struct hk_cmd_buffer *cb = new_cmd(AGX_CHIP_G16G, true);
+
+   /* Stream 0: VDM render R0 (v1), untimestamped so S1 absorbs onto it. */
+   struct hk_cs *r0 = render(cb);
+   r0->timestamp.end.handle = 0;
+
+   /* Stream 1: bare CDM stamp carrier S1 waiting on R0. */
+   struct hk_cs *s1 = add_raw_cs(cb, true);
+   s1->sync.kind = HK_SYNC_STAMP;
+   s1->timestamp.end = query(40);
+   s1->sync.dep[HK_SYNC_VDM].cut = r0;
+   s1->sync.dep_ta[HK_SYNC_VDM].cut = r0;
+
+   /* Stream 2: independent pure compute C0 (no dep on R0 or S1). */
+   struct hk_cs *c0 = add_raw_cs(cb, true);
+   c0->stats.cmds = 1;
+   c0->sync.kind = HK_SYNC_COMPUTE;
+
+   /* Stream 3: non-stamp consumer C1 waiting only on C0 (e.g. cull/pre_gfx). */
+   struct hk_cs *c1 = add_raw_cs(cb, true);
+   c1->stats.cmds = 1;
+   c1->sync.kind = HK_SYNC_COMPUTE;
+
+   /* Stream 4: query-reading consumer C2 waiting on C0 (must still get R0!). */
+   struct hk_cs *c2 = add_raw_cs(cb, true);
+   c2->stats.cmds = 1;
+   c2->sync.kind = HK_SYNC_COMPUTE;
+   c2->query_access = true;
+
+   /* Stream 5: non-stamp consumer C3 directly waiting on S1 (must get R0!). */
+   struct hk_cs *c3 = add_raw_cs(cb, true);
+   c3->stats.cmds = 1;
+   c3->sync.kind = HK_SYNC_COMPUTE;
+
+   /* Stream 6: VDM render R1 with frag end timestamp and ta_split waiting on
+    * C0: FRAG must inherit R0 for timestamp monotonicity, TA must not. */
+   struct hk_cs *r1 = add_raw_cs(cb, false);
+   r1->stats.cmds = 1;
+   r1->sync.kind = HK_SYNC_GFX;
+   r1->timestamp.end = query(41);
+
+   const uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+   uint32_t sq_cdm = 5;
+   struct hk_sync_resolved resolved[7] = {
+      /* 0: R0 */
+      {.index = 1,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE}},
+      /* 1: S1 (old_cdm=1, waits on R0=v1) */
+      {.index = 1,
+       .barrier = {1, DRM_ASAHI_BARRIER_NONE},
+       .barrier_ta = {1, DRM_ASAHI_BARRIER_NONE}},
+      /* 2: C0 (old_cdm=2, independent: bar=v-,c-) */
+      {.index = 2,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE}},
+      /* 3: C1 (old_cdm=3, waits on C0=c2 only) */
+      {.index = 3,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, 2},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, 2}},
+      /* 4: C2 (old_cdm=4, query_access, waits on C0=c2) */
+      {.index = 4,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, 2},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, 2}},
+      /* 5: C3 (old_cdm=5, direct dep on S1=c1) */
+      {.index = 5,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, 1},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, 1}},
+      /* 6: R1 (v2, ta_split, both frag and TA wait on C0=c2, frag stamped) */
+      {.index = 2,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, 2},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, 2},
+       .ta_split = true},
+   };
+   q->sync.submitted[HK_SYNC_VDM] = 2;
+   q->sync.submitted[HK_SYNC_CDM] = 5;
+
+   bool absorbed_mask[7] = {0};
+   struct hk_sync_absorbed_ts absorbed_ts[7] = {0};
+   const struct hk_sync_absorb_opts opts = {
+      .allow_vdm_absorb = true,
+      .multi_channel_cdm = true,
+   };
+   struct hk_sync_queue_undo undo;
+   hk_sync_queue_undo_begin(&q->sync, &undo);
+   const unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+      &q->sync, &cb, 1, false, NULL, false, prior_base, &sq_cdm, resolved, 7,
+      absorbed_mask, absorbed_ts, &opts);
+   hk_sync_queue_undo_end(&q->sync);
+
+   T("chain_vdm: S1 absorbed onto R0",
+     absorbed == 1 && absorbed_mask[1] && absorbed_ts[0].count == 1 &&
+     sq_cdm == 4);
+   T("chain_vdm: independent C0 keeps v- after S1 absorb",
+     resolved[2].index == 1 &&
+     resolved[2].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     resolved[2].barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   T("chain_vdm: non-stamp C1 waiting on C0 avoids R0 poison",
+     resolved[3].index == 2 &&
+     resolved[3].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     resolved[3].barrier[HK_SYNC_CDM] == 1);
+   T("chain_vdm: query-reading C2 waiting on C0 still inherits R0",
+     resolved[4].index == 3 &&
+     resolved[4].barrier[HK_SYNC_VDM] == 1 &&
+     resolved[4].barrier[HK_SYNC_CDM] == 1);
+   T("chain_vdm: non-stamp C3 directly waiting on S1 still inherits R0",
+     resolved[5].index == 4 &&
+     resolved[5].barrier[HK_SYNC_VDM] == 1 &&
+     resolved[5].barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   T("chain_vdm: stamped R1 inherits R0 on FRAG but keeps TA v-",
+     resolved[6].barrier[HK_SYNC_VDM] == 1 &&
+     resolved[6].barrier[HK_SYNC_CDM] == 1 &&
+     resolved[6].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     resolved[6].barrier_ta[HK_SYNC_CDM] == 1 &&
+     resolved[6].ta_split);
+}
+
 int
 main(void)
 {
@@ -5217,6 +5348,7 @@ main(void)
    test_empty_cdm_ts_coalesce();
    test_in_pass_marker_post_gfx_ts_carrier();
    test_timestamp_no_retroactive_cdm_stall();
+   test_absorb_chain_vdm_no_poison();
 
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);

@@ -15084,6 +15084,38 @@ hk_sync_note_cdm_xfer_buf_rw_end(struct hk_cmd_buffer *cmd,
    cs->sync.cdm_write_img_cmds += cmds_added;
    cs->sync.cdm_write_img_tile_tracked_cmds += cmds_added;
 
+   /* Detect GPU-computed buffer publication: an image-accessing compute stream
+    * (either this stream or the immediately preceding stream when split by
+    * hk_sync_maybe_split_image_buf_cs()) wrote a buffer/SSBO, and this copy
+    * reads from a VA range overlapping those prior writes on a 128B cache line
+    * (or deferred UAB buffer writes exist) into a destination buffer. */
+   const struct hk_cs *pub_src_cs =
+      same_cs ? (cs->stats.cmds > cmds_added ? cs : NULL)
+              : (cs_before && cs_before->type == HK_CS_CDM ? cs_before : NULL);
+   if (pub_src_cs && (pub_src_cs->sync.kind & HK_SYNC_COMPUTE) &&
+       (pub_src_cs->sync.reads_images || pub_src_cs->sync.writes_images ||
+        pub_src_cs->sync.cdm_img_access_bloom != 0 ||
+        pub_src_cs->sync.cdm_tracked_write_bloom != 0) &&
+       !pub_src_cs->sync.cdm_write_buf_poisoned &&
+       pub_src_cs->sync.cdm_write_buf_ranges.exact && src_one_address &&
+       src_range_count > 0 && range_count > 0) {
+      if (pub_src_cs->sync.cdm_write_uab_buf_sets.count > 0) {
+         cs->sync.cdm_gpu_buf_publish = true;
+      } else if (pub_src_cs->sync.cdm_write_buf_ranges.count > 0) {
+         for (unsigned i = 0; i < src_range_count; ++i) {
+            struct hk_sync_va_ranges one;
+            hk_sync_va_ranges_init_exact(&one);
+            if (hk_sync_va_ranges_add(&one, src_ranges[i].lo,
+                                      src_ranges[i].hi) &&
+                hk_sync_va_ranges_overlap_cl(
+                   &pub_src_cs->sync.cdm_write_buf_ranges, &one)) {
+               cs->sync.cdm_gpu_buf_publish = true;
+               break;
+            }
+         }
+      }
+   }
+
    if (!cs->sync.cdm_write_buf_poisoned &&
        cs->sync.cdm_write_buf_ranges.exact) {
       bool ok = true;
