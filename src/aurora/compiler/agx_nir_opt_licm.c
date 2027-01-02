@@ -6696,12 +6696,14 @@ sink_fanout_across_single_if(nir_shader *shader, nir_function_impl *impl,
                }
                continue;
             }
-            if (ui->block == cold_blk) {
+            /* A later phi reads the value at the end of its predecessor, and
+             * its own block need not be dominated by `merge`.
+             */
+            nir_block *ub = src_use_block_for_dom(use);
+            if (ub == cold_blk)
                nir_src_rewrite(use, cold_defs[i]);
-            } else if (merge_defs[i] &&
-                       nir_block_dominates(merge, ui->block)) {
+            else if (merge_defs[i] && nir_block_dominates(merge, ub))
                nir_src_rewrite(use, merge_defs[i]);
-            }
          }
       }
 

@@ -3163,6 +3163,62 @@ TEST(NirIntegerLICM, SinkFanoutAcrossHighPressureLoopIf)
    ralloc_free(b.shader);
 }
 
+/* The fan-out is also read by a phi after an enclosing if. The block of that
+ * phi is not dominated by the inner merge, only its predecessor is, and it has
+ * to read the merged value instead of the copy in the hot branch.
+ */
+TEST(NirIntegerLICM, SinkFanoutAcrossIfRewritesLaterPhi)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-fanout-later-phi");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *ptr =
+      nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x10000), .align_mul = 8);
+
+   nir_if *outer = nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, gid, 1), 0));
+   nir_def *packed = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, gid)), .align_mul = 4);
+   nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, packed, 1), 0);
+   nir_def *s[4];
+   for (unsigned k = 0; k < 4; ++k)
+      s[k] = nir_fmul_imm(
+         &b, nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, packed, 8 * k), 0xff)),
+         1.0f / 255.0f);
+   nir_def *all = nir_fadd(&b, nir_fadd(&b, s[0], s[1]), nir_fadd(&b, s[2], s[3]));
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *hot = emit_high_vec4_pressure_chain(&b, ptr, gid, 18);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+   nir_def *tail_val = nir_fadd(&b, nir_fadd(&b, hot, s[0]), all);
+   nir_block *tail_blk = nir_def_block(tail_val);
+   nir_push_else(&b, nif);
+   nir_def *cold_val = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, nif);
+   nir_def *res = nir_if_phi(&b, tail_val, cold_val);
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, res, s[1]), nir_fadd(&b, s[2], s[3]));
+
+   nir_push_else(&b, outer);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, outer);
+   nir_def *later = nir_if_phi(&b, s[0], zero);
+   nir_def *total = nir_if_phi(&b, sum, zero);
+   nir_store_global(&b, nir_fadd(&b, later, total), ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "before");
+
+   EXPECT_TRUE(agx_nir_opt_sink_fanout_across_ifs(b.shader, AGX_ISA_ENCODING_AGX3B));
+   nir_validate_shader(b.shader, "after");
+   EXPECT_EQ(nir_def_block(s[0]), tail_blk);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
+   nir_foreach_phi_src(src, nir_def_as_phi(later))
+      EXPECT_TRUE(nir_block_dominates(nir_def_block(src->src.ssa), src->pred));
+
+   ralloc_free(b.shader);
+}
+
 TEST(NirIntegerLICM, ComplementaryFfmaReducesCrossBlockLiveRange)
 {
    nir_builder b = nir_builder_init_simple_shader(
