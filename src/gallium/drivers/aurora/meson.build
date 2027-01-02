@@ -10,6 +10,7 @@ files_asahi = files(
   'agx_pipe.c',
   'agx_nir_lower_sysvals.c',
   'agx_nir_lower_bindings.c',
+  'agx_nir_lower_sampler_minmax.c',
   'agx_nir_lower_corners.c',
   'agx_nir_lower_point_size.c',
   'agx_native_descriptor.c',

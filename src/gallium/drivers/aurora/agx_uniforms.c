@@ -311,6 +311,7 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
                                ARRAY_SIZE(unif->sampler_handle)))))));
 
    const bool custom_border = agx_chip_agx3_path(dev->chip);
+   const bool minmax = st->minmax_samplers;
    if (custom_border) {
       for (unsigned s = 0; s < max_samplers; ++s) {
          unif->custom_border_sampler_handle[s] = -1;
@@ -320,12 +321,79 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
             unif->custom_border_compare[s] = 0;
       }
    }
+   if (minmax) {
+      memset(unif->minmax_sampler, 0, sizeof(unif->minmax_sampler));
+      if (!custom_border)
+         memset(unif->custom_border, 0, sizeof(unif->custom_border));
+   }
 
    u_foreach_bit(s, st->valid_samplers) {
       if ((unsigned)s >= max_samplers || !st->samplers[s])
          continue;
 
       unif->lod_bias[s] = st->samplers[s]->lod_bias_as_fp16;
+
+      if (minmax && st->samplers[s]->uses_minmax) {
+         struct agx_sampler_state *samp = st->samplers[s];
+         const struct pipe_sampler_state *ps = &samp->base;
+         uint32_t flags =
+            ps->reduction_mode == PIPE_TEX_REDUCTION_MIN ? 1u : 2u;
+         if (ps->mag_img_filter == PIPE_TEX_FILTER_NEAREST)
+            flags |= AGX_MINMAX_FLAG_MAG_NEAREST;
+         if (ps->min_img_filter == PIPE_TEX_FILTER_NEAREST)
+            flags |= AGX_MINMAX_FLAG_MIN_NEAREST;
+         if (ps->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+            flags |= AGX_MINMAX_FLAG_MIP_LINEAR;
+         else if (ps->min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
+            flags |= AGX_MINMAX_FLAG_MIP_NONE;
+         if (ps->unnormalized_coords)
+            flags |= AGX_MINMAX_FLAG_PIXEL_COORDS;
+         if (!ps->seamless_cube_map)
+            flags |= AGX_MINMAX_FLAG_SEAMFUL_CUBE;
+         if (samp->uses_custom_border)
+            flags |= AGX_MINMAX_FLAG_HAS_CUSTOM_BORDER;
+
+         uint16_t pt_handle = 0;
+         uint16_t clamp_handle = 0;
+         if (agx_chip_agx3_path(dev->chip)) {
+            pt_handle = (uint16_t)(AGX_GALLIUM_G17P_MINMAX_POINT_BASE + s);
+            if (samp->uses_custom_border)
+               clamp_handle =
+                  (uint16_t)(AGX_GALLIUM_G17P_MINMAX_CLAMP_BASE + s);
+         } else {
+            if (batch->sampler_heap.count >= AGX_SAMPLER_HEAP_SIZE) {
+               batch->pool.failed = true;
+            } else {
+               const unsigned idx = agx_sampler_heap_add(
+                  dev, &batch->sampler_heap, &samp->desc_minmax_point);
+               if (!batch->sampler_heap.bo || idx > UINT16_MAX - 28u)
+                  batch->pool.failed = true;
+               else
+                  pt_handle = (uint16_t)(28u + idx);
+            }
+            if (samp->uses_custom_border) {
+               if (batch->sampler_heap.count >= AGX_SAMPLER_HEAP_SIZE) {
+                  batch->pool.failed = true;
+               } else {
+                  const unsigned idx = agx_sampler_heap_add(
+                     dev, &batch->sampler_heap, &samp->desc_minmax_clamp);
+                  if (!batch->sampler_heap.bo || idx > UINT16_MAX - 28u)
+                     batch->pool.failed = true;
+                  else
+                     clamp_handle = (uint16_t)(28u + idx);
+               }
+            }
+            if (samp->uses_custom_border)
+               memcpy(unif->custom_border[s], samp->custom_border,
+                      sizeof(unif->custom_border[s]));
+         }
+
+         unif->minmax_sampler[s].flags = flags;
+         unif->minmax_sampler[s].min_lod = ps->min_lod;
+         unif->minmax_sampler[s].max_lod = ps->max_lod;
+         unif->minmax_sampler[s].handles =
+            (uint32_t)pt_handle | ((uint32_t)clamp_handle << 16);
+      }
 
       if (custom_border && st->samplers[s]->uses_custom_border) {
          uint16_t handle;

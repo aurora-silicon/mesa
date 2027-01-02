@@ -5482,6 +5482,8 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_query_samples = true;
    caps->texture_query_lod = true;
    caps->texture_shadow_lod = true;
+   caps->sampler_reduction_minmax = true;
+   caps->sampler_reduction_minmax_arb = true;
 
    caps->max_viewports = AGX_MAX_VIEWPORTS;
 
@@ -5581,7 +5583,7 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return true;
 
    if (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW |
-                PIPE_BIND_SHADER_IMAGE)) {
+                PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_REDUCTION_MINMAX)) {
       enum pipe_format tex_format = format;
 
       /* Mimic the fixup done in create_sampler_view and u_transfer_helper so we
@@ -5596,6 +5598,10 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       if (!ail_is_valid_pixel_format(tex_format) ||
           tex_format == PIPE_FORMAT_R64_UINT ||
           tex_format == PIPE_FORMAT_R64_SINT)
+         return false;
+
+      if ((usage & PIPE_BIND_SAMPLER_REDUCTION_MINMAX) &&
+          util_format_is_pure_integer(tex_format))
          return false;
 
       /* RGB32, luminance/alpha/intensity emulated for texture buffers only */

@@ -258,6 +258,15 @@ struct PACKED agx_stage_uniforms {
     * Z32_FLOAT, which the hardware compares unclamped. */
    uint16_t clamp_shadow_ref[PIPE_MAX_SAMPLERS];
 
+   /* Software min/max sampler reduction metadata (Gen4 & Gen4_HAL200). */
+   struct agx_minmax_sampler_info {
+      uint32_t flags;
+      float min_lod;
+      float max_lod;
+      /* Low 16: point sampler handle; high 16: clamp-to-zero point handle. */
+      uint32_t handles;
+   } minmax_sampler[PIPE_MAX_SAMPLERS];
+
    /* G16G/G17P shadow-gather border comparison (see
     * agx_shadow_gather_custom_border), in pipe_compare_func order. Kept
     * after the existing fields so classic shader bindings do not move. Each
@@ -284,6 +293,15 @@ struct PACKED agx_stage_uniforms {
 };
 
 #define AGX_BORDER_COMPARE_CLAMP_REF BITFIELD_BIT(8)
+
+#define AGX_MINMAX_FLAG_MODE_MASK         0x3u
+#define AGX_MINMAX_FLAG_MAG_NEAREST       BITFIELD_BIT(2)
+#define AGX_MINMAX_FLAG_MIN_NEAREST       BITFIELD_BIT(3)
+#define AGX_MINMAX_FLAG_MIP_LINEAR        BITFIELD_BIT(4)
+#define AGX_MINMAX_FLAG_MIP_NONE          BITFIELD_BIT(5)
+#define AGX_MINMAX_FLAG_PIXEL_COORDS      BITFIELD_BIT(6)
+#define AGX_MINMAX_FLAG_SEAMFUL_CUBE      BITFIELD_BIT(7)
+#define AGX_MINMAX_FLAG_HAS_CUSTOM_BORDER BITFIELD_BIT(8)
 
 /* In the architecture, there are 512 uniform registers, each 16-bits. In a
  * theoretical worst case, we could push to all of them. We use a worst-case
@@ -466,6 +484,8 @@ struct agx_uncompiled_shader {
     * report compiler statistics through the GL debug callback (see
     * agx_compile_variant). */
    bool report_shader_info;
+   bool support_lod_bias;
+   bool robust;
    struct blob early_serialized_nir;
    struct blob serialized_nir;
    uint8_t nir_blake3[BLAKE3_KEY_LEN];
@@ -582,8 +602,9 @@ struct agx_uncompiled_shader {
    simple_mtx_t lock;
 
    struct hash_table *variants;
-   /* Fast-path cache for compute variants indexed by custom_borders (0/1). */
-   struct agx_compiled_shader *cached_cs[2];
+   /* Fast-path cache for compute variants indexed by
+    * (custom_borders | (minmax_samplers << 1)). */
+   struct agx_compiled_shader *cached_cs[4];
    /* [output primitive][polygon mode][edge flags][primitive ID] */
    struct agx_uncompiled_shader *passthrough_progs[MESA_PRIM_COUNT][3][2][2];
    struct agx_uncompiled_shader *passthrough_tcs[32];
@@ -693,6 +714,8 @@ struct agx_stage {
 
    /* Does any bound sampler require custom border colours? */
    bool custom_borders;
+   /* Does any bound sampler require software min/max reduction? */
+   bool minmax_samplers;
 
    unsigned sampler_count, texture_count;
    uint32_t valid_samplers;
@@ -1194,6 +1217,7 @@ struct asahi_vs_shader_key {
     */
    bool hw;
    bool custom_borders;
+   bool minmax_samplers;
    /* G18's native line state has no rasterizer point-size output. */
    bool omit_point_size;
    /* Export Layer as a flat input only when the fragment shader reads it. */
@@ -1242,7 +1266,9 @@ struct asahi_fs_shader_key {
    /* The target has several samples, but the draw is not multisampled, and the
     * shader would notice (agx_nir_lower_multisample_off). */
    bool multisample_off : 1;
-   bool custom_borders;
+   bool custom_borders : 1;
+   bool minmax_samplers : 1;
+   uint8_t _pad_flags : 6;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
    uint8_t g17g_mrt_output;
@@ -1255,6 +1281,7 @@ static_assert(sizeof(struct asahi_fs_shader_key) == 56, "no holes");
 
 struct asahi_cs_shader_key {
    bool custom_borders;
+   bool minmax_samplers;
 };
 
 /* The geometry copy program is a hardware vertex shader compiled before the
@@ -1274,7 +1301,10 @@ struct asahi_gs_shader_key {
    uint64_t rast_varyings;
    uint64_t trim_rast_varyings;
    /* As asahi_vs_shader_key::viewport_remap, for the copy program. */
-   uint64_t viewport_remap;
+   uint64_t viewport_remap : 1;
+   uint64_t custom_borders : 1;
+   uint64_t minmax_samplers : 1;
+   uint64_t _pad_flags : 61;
 };
 static_assert(sizeof(struct asahi_gs_shader_key) == 48, "no holes");
 
@@ -1985,6 +2015,9 @@ enum agx_native_sampler_entry {
    AGX_NATIVE_SAMPLER_PROBE,
    /* The entry a LOD query reads: the sampler with its LOD bias. */
    AGX_NATIVE_SAMPLER_QUERY_LOD,
+   /* Software min/max reduction (Gen4_HAL200): point-filtered companions. */
+   AGX_NATIVE_SAMPLER_MINMAX_POINT,
+   AGX_NATIVE_SAMPLER_MINMAX_CLAMP,
    AGX_NATIVE_SAMPLER_ENTRIES,
 };
 
@@ -1993,9 +2026,13 @@ struct agx_sampler_state {
 
    /* Prepared descriptor */
    struct agx_sampler_packed desc, desc_without_custom_border;
+   struct agx_sampler_packed desc_minmax_point, desc_minmax_clamp;
 
    /* Whether a custom border colour is required */
    bool uses_custom_border;
+
+   /* Whether non-default min/max reduction is requested (non-compare) */
+   bool uses_minmax;
 
    /* Native compact border selector. CUSTOM is used only with the packed
     * custom-border payload below. */
@@ -2561,6 +2598,9 @@ bool agx_nir_lower_custom_border_g17p(nir_shader *shader, bool shadow_gather);
 bool agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
                                         bool g18, bool *fully_supported);
 bool agx_nir_lower_custom_border_g17g(nir_shader *shader);
+bool agx_nir_lower_sampler_minmax(nir_shader *nir, bool border_active,
+                                  bool wide_native_handle);
+void agx_nir_clear_minmax_tap_flags(nir_shader *nir);
 bool agx_nir_rebind_g17p_texture_crawls(nir_shader *shader);
 
 /* Chips whose shadow gathers rebuild the API border depth comparison: the

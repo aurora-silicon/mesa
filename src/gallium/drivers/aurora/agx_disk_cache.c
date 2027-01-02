@@ -39,7 +39,8 @@ agx_disk_cache_compute_key(struct disk_cache *cache,
       key_size = sizeof(shader_key->vs);
    else if (uncompiled->type == MESA_SHADER_FRAGMENT)
       key_size = sizeof(shader_key->fs);
-   else if (uncompiled->type == MESA_SHADER_COMPUTE)
+   else if (uncompiled->type == MESA_SHADER_COMPUTE ||
+            uncompiled->type == MESA_SHADER_TESS_CTRL)
       key_size = sizeof(shader_key->cs);
    else if (uncompiled->type == MESA_SHADER_GEOMETRY)
       key_size = sizeof(shader_key->gs);
