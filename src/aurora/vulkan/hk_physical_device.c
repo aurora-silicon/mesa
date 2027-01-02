@@ -35,6 +35,7 @@
 #include "hk_entrypoints.h"
 #include "hk_generated_commands_core.h"
 #include "hk_image.h"
+#include "hk_image_layout_core.h"
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
 #include "hk_agx3c_acceleration_structure.h"
@@ -436,6 +437,7 @@ hk_get_device_extensions(const struct agx_device *dev,
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .MESA_image_alignment_control = true,
       .NV_raw_access_chains = true,
       .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
@@ -1148,6 +1150,9 @@ hk_get_device_features(
 
       /* VK_VALVE_shader_mixed_float_dot_product */
       .shaderMixedFloatDotProductFloat16AccFloat32 = true,
+
+      /* VK_MESA_image_alignment_control */
+      .imageAlignmentControl = true,
 
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */
@@ -2070,6 +2075,14 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_AMD_shader_core_properties2 */
       .shaderCoreFeatures = 0,
       .activeComputeUnitCount = agx_get_num_cores(dev),
+
+      /* VK_MESA_image_alignment_control: non-sparse optimal images always
+       * require 128-byte plane alignment (HK_IMAGE_PLANE_ALIGN_B) and sparse
+       * images require 64 KiB (HK_SPARSE_ALIGN_B), so every listed alignment
+       * is satisfied without inflating memory requirements. */
+      .supportedImageAlignmentMask =
+         HK_IMAGE_PLANE_ALIGN_B | (4u * 1024u) | AIL_PAGESIZE |
+         HK_SPARSE_ALIGN_B,
    };
 
    /* Strict residency relies on soft faults with unmapped writable aliases

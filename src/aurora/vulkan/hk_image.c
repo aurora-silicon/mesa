@@ -40,11 +40,6 @@
 
 #include <inttypes.h>
 
-/* However, exposing the standard sparse block sizes requires using the standard
- * alignment 65k.
- */
-#define HK_SPARSE_ALIGN_B 65536
-
 static VkFormatFeatureFlags2
 hk_get_image_plane_format_features(struct hk_physical_device *pdev,
                                    VkFormat vk_format, VkImageTiling tiling)
