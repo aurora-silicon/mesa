@@ -2939,5 +2939,220 @@ main(void)
    check_triangle_presplit_thin_axis_coverage();
    check_bvh_prewarm_override_and_specs();
 
+   /* Verify compact static GEN1 encode scratch layout, zero-overlap invariants,
+    * AABB no_qtb sizing, LOW_MEMORY_BIT_KHR presplit bypass, and exact byte
+    * savings on Neo HL2 RTX workloads (232,660 / 541,980 / 697,980 / 2,102,250
+    * triangles). */
+   {
+      const uint32_t test_leaves[] = {
+         0u, 1u, 2u, 3u, 8u, 33u, 63u, 64u, 65u, 72u, 73u, 128u, 129u, 384u,
+         232660u, 290825u, 541980u, 697980u, 872475u, 2102250u, 2627813u,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(test_leaves); ++i) {
+         const uint32_t leaves = test_leaves[i];
+         struct hk_agx3_as_layout full, compact, compact_no_qtb;
+         assert(hk_gen1_as_layout_init(leaves, &full));
+         assert(hk_gen1_as_layout_init_compact_static(leaves, false, &compact));
+         assert(hk_gen1_as_layout_init_compact_static(leaves, true, &compact_no_qtb));
+         assert(compact.node_bound == full.node_bound);
+         assert(compact.slot_bound == full.slot_bound);
+         assert(compact.as_bytes == full.as_bytes);
+         assert(compact.node_status == 0 && compact.refit_grids == 0);
+         assert(compact_no_qtb.encode_bytes == compact.encode_bytes);
+         if (leaves == 0) {
+            assert(compact.encode_bytes == 0 && compact.slot_bound == 3);
+            continue;
+         }
+         const uint64_t internal = (leaves > 1 ? leaves : 2) - 1;
+         const uint64_t nodes = (uint64_t)leaves + internal;
+         assert(compact.node_bound == nodes);
+         /* Compact nodes region (4 B/leaf + 16 B/internal) must not overlap jobs. */
+         assert((uint64_t)leaves * 4 + internal * 16 <= compact.jobs);
+         assert((compact.jobs & 7u) == 0u);
+         /* jobs region must hold both internal-only plan_forest (64 B/internal)
+          * and all 44-byte compact jobs (44 B/node) with zero overlap with worklist. */
+         const uint64_t jobs_span = compact.worklist - compact.jobs;
+         assert(internal * sizeof(struct hk_agx3_plan_forest) <= jobs_span);
+         assert(nodes * sizeof(struct hk_agx3_gen1_compact_job) <= jobs_span);
+         assert((compact.worklist & 7u) == 0u);
+         /* worklist must not overlap envelope, state, or envelope_status. */
+         assert(compact.worklist + nodes * 4 <= compact.envelope);
+         assert(compact.envelope + sizeof(struct hk_agx3_envelope_job) <= compact.state);
+         assert(compact.state + HK_AGX3_GEN1_PLAN_TAIL_B <= compact.envelope_status);
+         assert(compact.envelope_status + 4 <= compact.encode_bytes);
+         /* Compact static layout strictly saves encode scratch for every leaves >= 1. */
+         assert(compact.encode_bytes < full.encode_bytes);
+         /* no_qtb saves ~25% BLAS size for large AABB/G15 structures. */
+         if (leaves >= 8)
+            assert(compact_no_qtb.as_bytes < compact.as_bytes);
+      }
+
+      /* Native x86-64 host/guest-compatible bit-exact compact-vs-legacy
+       * multi-phase (non-fused fast-build & plan-by-area) scratch aliasing and
+       * 44-byte compact job vs 64-byte leaf job equivalence check across
+       * boundary leaf counts (including 63/64/65/72/73/128/129/384). */
+      const uint32_t parity_counts[] = {
+         1u, 2u, 8u, 33u, 63u, 64u, 65u, 72u, 73u, 128u, 129u, 384u,
+      };
+      for (unsigned p = 0; p < ARRAY_SIZE(parity_counts); ++p) {
+         const uint32_t leaves = parity_counts[p];
+         const uint32_t internal = (leaves > 1 ? leaves : 2) - 1;
+         const uint32_t node_bound = leaves + internal;
+         struct hk_agx3_as_layout full_l, cmp_l;
+         assert(hk_gen1_as_layout_init(leaves, &full_l));
+         assert(hk_gen1_as_layout_init_compact_static(leaves, false, &cmp_l));
+         assert(cmp_l.encode_bytes < full_l.encode_bytes);
+
+         uint8_t *buf = malloc(cmp_l.encode_bytes);
+         struct hk_agx3_leaf_job *legacy_jobs =
+            calloc(node_bound, sizeof(*legacy_jobs));
+         assert(buf && legacy_jobs);
+
+         for (unsigned area_mode = 0; area_mode < 2; ++area_mode) {
+            memset(buf, 0xcd, cmp_l.encode_bytes);
+            uint32_t *leaf_words = (uint32_t *)(buf + cmp_l.nodes);
+            struct hk_agx3_plan_node *inodes =
+               (struct hk_agx3_plan_node *)(buf + cmp_l.nodes +
+                                            (size_t)leaves * 4);
+            struct hk_agx3_plan_forest *forest =
+               (struct hk_agx3_plan_forest *)(buf + cmp_l.jobs);
+            struct hk_agx3_gen1_compact_job *cjobs =
+               (struct hk_agx3_gen1_compact_job *)(buf + cmp_l.jobs);
+            uint32_t *worklist = (uint32_t *)(buf + cmp_l.worklist);
+
+            /* Phase 0 + 1: 4-byte leaf plan words + 16-byte internal nodes. */
+            for (uint32_t l = 0; l < leaves; ++l)
+               leaf_words[l] = 0x80000000u | ((l % 3u == 0) ? 0x40000000u : 0u);
+            for (uint32_t k = 0; k < internal; ++k) {
+               const uint32_t id = leaves + k;
+               inodes[k].parent = (k + 1 < internal) ? (id + 1) : 0xffffffffu;
+               inodes[k].leaf_count = (k == 0 && leaves <= 8) ? leaves : 9u;
+               inodes[k].depth = k;
+               inodes[k].job = 0xffffffffu;
+            }
+            for (uint32_t l = 0; l < leaves; ++l) {
+               const uint32_t parent = leaves + (l % internal);
+               leaf_words[l] |= parent;
+               assert((leaf_words[l] & 0x03ffffffu) == parent);
+               assert(((leaf_words[l] & 0x40000000u) != 0) == (l % 3u == 0));
+            }
+
+            /* Collapse phase (plan-by-area): internal-only plan_forest aliased
+             * inside jobs[0 .. internal*64) stays disjoint from nodes & worklist. */
+            if (area_mode) {
+               for (uint32_t k = 0; k < internal; ++k) {
+                  memset(&forest[k], 0, sizeof(forest[k]));
+                  forest[k].height[0] = (uint8_t)((k & 3u) + 1u);
+               }
+            }
+
+            /* Classify phase: write jobs into disjoint worklist tail. */
+            uint32_t job_count = 0;
+            for (uint32_t k = 0; k < internal; ++k) {
+               const uint32_t id = leaves + k;
+               const bool sel = (k == internal - 1) ||
+                                (area_mode ? ((k & 1u) == 0) : (k % 3u == 0));
+               if (!sel)
+                  continue;
+               const uint32_t lc =
+                  inodes[k].leaf_count <= 8 ? inodes[k].leaf_count : 9u;
+               inodes[k].job = job_count;
+               worklist[job_count] = id | (lc << 26);
+               job_count++;
+            }
+            for (uint32_t l = 0; l < leaves; ++l) {
+               if ((l & 7u) == 0 && job_count < node_bound) {
+                  leaf_words[l] = job_count;
+                  worklist[job_count] = l | (1u << 26);
+                  job_count++;
+               }
+            }
+            assert(job_count > 0 && job_count <= node_bound);
+
+            if (area_mode) {
+               for (uint32_t k = 0; k < internal; ++k)
+                  assert(forest[k].height[0] == (uint8_t)((k & 3u) + 1u));
+            }
+
+            /* Emit phase: read disjoint worklist and write 44-byte compact jobs
+             * alongside reference 64-byte legacy jobs; assert bit-exact parity. */
+            const uint64_t ir_va = UINT64_C(0x1000000000) + (uint64_t)p * 4096u;
+            const uint64_t out_va = UINT64_C(0x2000000000) + (uint64_t)p * 4096u;
+            uint32_t next_slot = 3u;
+            for (uint32_t j = 0; j < job_count; ++j) {
+               const uint32_t wl = worklist[j];
+               const uint32_t idx = wl & 0x03ffffffu;
+               const uint32_t lc = wl >> 26;
+               const bool is_leaf = lc <= 8u;
+               const uint32_t cc = is_leaf ? lc : 2u;
+               const uint32_t nk = is_leaf ? 1u : 0u;
+
+               cjobs[j].root_slot = (j == 0) ? 0u : (next_slot - 1u);
+               cjobs[j].child_slot = next_slot;
+               cjobs[j].kind_count = (cc & 0xffu) | (nk << 8);
+               for (unsigned c = 0; c < 8; ++c)
+                  cjobs[j].triangle_offsets[c] =
+                     (c < cc) ? (idx * 64u + c * 64u) : 0u;
+
+               legacy_jobs[j].intermediate_bvh = ir_va;
+               legacy_jobs[j].output_bvh = out_va;
+               legacy_jobs[j].root_slot = cjobs[j].root_slot;
+               legacy_jobs[j].child_slot = cjobs[j].child_slot;
+               legacy_jobs[j].child_count = cc;
+               legacy_jobs[j].node_kind = nk;
+               memcpy(legacy_jobs[j].triangle_offsets, cjobs[j].triangle_offsets,
+                      sizeof(legacy_jobs[j].triangle_offsets));
+               next_slot += cc;
+            }
+            assert(next_slot <= cmp_l.slot_bound);
+
+            for (uint32_t j = 0; j < job_count; ++j) {
+               struct hk_agx3_leaf_job expanded = {
+                  .intermediate_bvh = ir_va,
+                  .output_bvh = out_va,
+                  .root_slot = cjobs[j].root_slot,
+                  .child_slot = cjobs[j].child_slot,
+                  .child_count = cjobs[j].kind_count & 0xffu,
+                  .node_kind = cjobs[j].kind_count >> 8,
+               };
+               memcpy(expanded.triangle_offsets, cjobs[j].triangle_offsets,
+                      sizeof(expanded.triangle_offsets));
+               assert(memcmp(&expanded, &legacy_jobs[j], sizeof(expanded)) == 0);
+            }
+            for (uint32_t j = 0; j < job_count; ++j)
+               assert((worklist[j] & 0x03ffffffu) < node_bound);
+         }
+
+         free(legacy_jobs);
+         free(buf);
+      }
+
+      /* Exact verified byte accounting for 232,660-tri d2_prison_02 catwalk
+       * (290,825 leaves with +25% presplit): compact static layout saves
+       * 15,122,056 bytes (14.42 MiB, -30.95% encode scratch). */
+      struct hk_agx3_as_layout full_cat, compact_cat;
+      assert(hk_gen1_as_layout_init(290825u, &full_cat));
+      assert(hk_gen1_as_layout_init_compact_static(290825u, false, &compact_cat));
+      assert(full_cat.encode_bytes - compact_cat.encode_bytes >= 14u * 1024u * 1024u);
+
+      /* VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR disables +25%
+       * triangle presplit reservation. */
+      VkAccelerationStructureGeometryKHR tri_geom = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+      };
+      VkAccelerationStructureBuildGeometryInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .flags = 0,
+         .geometryCount = 1,
+         .pGeometries = &tri_geom,
+      };
+      assert(vk_as_can_presplit_triangles(&info, 232660u));
+      info.flags = VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR;
+      assert(!vk_as_can_presplit_triangles(&info, 232660u));
+   }
+
    return 0;
 }

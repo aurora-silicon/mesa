@@ -11,7 +11,7 @@
 /* Encoding scratch aliases the common builder's finished sort workspace.
  * All offsets are relative to the first byte after vk_ir_header. */
 struct hk_agx3_as_layout {
-   uint32_t nodes, jobs, envelope, state, node_status, envelope_status;
+   uint32_t nodes, jobs, worklist, envelope, state, node_status, envelope_status;
    /* An update's indirect launch geometries (see HK_AGX3_REFIT_GRID_COUNT). */
    uint32_t refit_grids;
    uint32_t encode_bytes, node_bound, slot_bound;
@@ -96,6 +96,63 @@ static inline bool
 hk_gen1_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
 {
    return hk_gen1_as_layout_init_no_qtb(leaves, false, out);
+}
+
+/* Compact encode scratch layout for static (!ALLOW_UPDATE) GEN1 builds:
+ *  - nodes: 4-byte leaf plan word for [0..leaves-1], then 16-byte
+ *    hk_agx3_plan_node for [leaves..nodes-1] (20 B/leaf vs 32 B/leaf).
+ *  - jobs: 44-byte hk_agx3_gen1_compact_job per possible job (88 B/leaf),
+ *    aliasing internal-only 64-byte hk_agx3_plan_forest records (64 B/leaf).
+ *  - worklist: 4-byte (node_index | leaf_count << 26) per possible job
+ *    (8 B/leaf), disjoint from jobs/plan_forest across classify -> emit.
+ *  - envelope (48 B) + plan state & indirect dispatch tail (48 B) +
+ *    envelope_status (4 B); omits unused node_status (8 B/leaf) and
+ *    refit_grids (216 B).
+ * Total encode scratch drops from 168 B/leaf to 116 B/leaf (-31.0%). */
+static inline bool
+hk_gen1_as_layout_init_compact_static(uint32_t leaves, bool no_qtb,
+                                      struct hk_agx3_as_layout *out)
+{
+   if (!out)
+      return false;
+   if (!leaves) {
+      *out = (struct hk_agx3_as_layout){
+         .slot_bound = 3,
+         .as_bytes = LIBAGX_M5_AS_EMPTY_IMAGE_BYTES,
+      };
+      return true;
+   }
+   const uint64_t internal = (leaves > 1 ? leaves : 2) - 1;
+   const uint64_t nodes = (uint64_t)leaves + internal;
+   const uint64_t slots =
+      no_qtb ? ((uint64_t)leaves * 3 + 1 < 5 ? 5 : (uint64_t)leaves * 3 + 1)
+             : (uint64_t)leaves * 4 + 1;
+   const uint64_t nodes_bytes = (uint64_t)leaves * 4 + internal * 16;
+   const uint64_t jobs = (nodes_bytes + 7) & ~UINT64_C(7);
+   const uint64_t jobs_bytes = (nodes * 44 + 7) & ~UINT64_C(7);
+   const uint64_t worklist = jobs + jobs_bytes;
+   const uint64_t envelope = (worklist + nodes * 4 + 7) & ~UINT64_C(7);
+   const uint64_t state = envelope + 48;
+   const uint64_t envelope_status =
+      state + hk_agx3_as_plan_tail(HK_AGX3_AS_FORMAT_GEN1);
+   const uint64_t end = (envelope_status + 4 + 7) & ~UINT64_C(7);
+   if (nodes > UINT32_MAX / 8 || slots > UINT32_MAX || end > UINT32_MAX)
+      return false;
+   *out = (struct hk_agx3_as_layout){
+      .nodes = 0,
+      .jobs = jobs,
+      .worklist = worklist,
+      .envelope = envelope,
+      .state = state,
+      .node_status = 0,
+      .envelope_status = envelope_status,
+      .refit_grids = 0,
+      .encode_bytes = end,
+      .node_bound = nodes,
+      .slot_bound = slots,
+      .as_bytes = slots * HK_AGX3_AS_SLOT_B + 184,
+   };
+   return true;
 }
 
 /* The empty image's header and the zeroed driver metadata that follows it. */
