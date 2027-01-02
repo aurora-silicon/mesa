@@ -157,6 +157,12 @@ struct hk_image {
     * internally for meta operations). */
    bool app_attachment;
 
+   /* True when the application created the image without SAMPLED, STORAGE, or
+    * INPUT_ATTACHMENT usage (on either color/depth or stencil_usage), before
+    * internal meta usage bits are added. Such an image can never have a
+    * sampled, storage, or input-attachment VkImageView created from it. */
+   bool app_not_descriptor_readable;
+
    /* Atomic 0/1: 1 while this sparse image is tracked as read-only for
     * shader/attachment/host writes. Starts at 1 when the application's image
     * and stencil usages are a non-empty subset of
@@ -278,6 +284,37 @@ struct hk_image {
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+
+/* Whether an attachment image is statically proved non-aliased (cannot share
+ * physical storage with another image or buffer): a VA-tracked non-external
+ * optimal image with no ALIAS_BIT, SPARSE_BINDING_BIT, alias_fd, or
+ * overlapping VA aliases. */
+static inline bool
+hk_m5_att_image_is_non_aliased(const struct vk_image *vk_img)
+{
+   if (!vk_img)
+      return false;
+   if (vk_img->create_flags &
+       (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+      return false;
+   const struct hk_image *hk_img = container_of(vk_img, struct hk_image, vk);
+   if (vk_img->external_handle_types ||
+       vk_img->tiling != VK_IMAGE_TILING_OPTIMAL ||
+       hk_img->alias_fd || !hk_img->va_bind_tracked)
+      return false;
+   return __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) == 0;
+}
+
+/* Whether no shader descriptor can ever read this attachment image: created
+ * without SAMPLED/STORAGE/INPUT_ATTACHMENT usage and proved non-aliased. */
+static inline bool
+hk_m5_att_image_statically_unreadable(const struct vk_image *vk_img)
+{
+   if (!hk_m5_att_image_is_non_aliased(vk_img))
+      return false;
+   const struct hk_image *hk_img = container_of(vk_img, struct hk_image, vk);
+   return hk_img->app_not_descriptor_readable;
+}
 
 /* Sparse images never address +sparse_ro_offset (sampled reads use the
  * hardware sparse page table or primary VA, and writes/atomics use the

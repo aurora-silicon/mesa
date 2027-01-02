@@ -456,6 +456,18 @@ test_continues(void)
      hk_render_pack_continues(&a, &b, true, false, true));
    T("without attachment-only layouts, non-att-visible ordered continues",
      !hk_render_pack_continues(&a, &b, true, false, false));
+   b.head_draws_exclude_att_reads =
+      BITFIELD_BIT(0) | BITFIELD_BIT(1) | BITFIELD_BIT(2) |
+      BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   T("without attachment-only layouts, complete draw exclusion continues ordered",
+     !hk_render_pack_continues(&a, &b, true, false, true));
+   b.head_draws_exclude_att_reads &= ~BITFIELD_BIT(1);
+   T("partial draw exclusion (missing color slot) refuses ordered",
+     hk_render_pack_continues(&a, &b, true, false, true));
+   b.head_draws_exclude_att_reads =
+      BITFIELD_BIT(0) | BITFIELD_BIT(1) | BITFIELD_BIT(2);
+   T("partial draw exclusion (missing depth slot) refuses ordered",
+     hk_render_pack_continues(&a, &b, true, false, true));
    RESET();
    memset(&a.att, 0, sizeof(a.att));
    memset(&b.att, 0, sizeof(b.att));
@@ -1069,6 +1081,54 @@ test_boundary(void)
    hk_drm_attachment_set_add(&fbs->fragment_attachments, r2, 0x4000);
    T("near-full attachment set overflowing with 3rd resolve target refuses",
      boundary(fa, fb));
+
+   /* Ordered GENERAL boundary with real struct hk_image objects: complete
+    * head_draws_exclude_att_reads accepts while VA-tracked non-aliased,
+    * refuses if a VA alias appears before submit, refuses if any slot is
+    * missing from head_draws_exclude_att_reads (e.g. an unexcluded Z/S draw),
+    * and fails closed for untracked swapchain_memory. */
+   struct hk_cmd_buffer *ga = split(30), *gb = split(31);
+   struct hk_image real_imgs[4];
+   memset(real_imgs, 0, sizeof(real_imgs));
+   for (unsigned i = 0; i < 4; ++i) {
+      real_imgs[i].vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      real_imgs[i].vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      real_imgs[i].va_bind_tracked = true;
+   }
+   const unsigned slots[4] = {0, 1, 2, HK_RENDER_PACK_DEPTH};
+   for (unsigned i = 0; i < 4; ++i) {
+      const unsigned s = slots[i];
+      ga->render_pack.tail_pass.att[s].image = &real_imgs[i].vk;
+      ga->render_pack.tail_pass.att[s].layout = VK_IMAGE_LAYOUT_GENERAL;
+      gb->render_pack.head_pass.att[s].image = &real_imgs[i].vk;
+      gb->render_pack.head_pass.att[s].layout = VK_IMAGE_LAYOUT_GENERAL;
+   }
+   ga->render_pack.tail_pass.layout_proof = false;
+   gb->render_pack.head_pass.layout_proof = false;
+   gb->render_pack.head_dep = HK_M5_MERGE_DEP_ORDERED;
+   gb->render_pack.head_att_available = true;
+   gb->render_pack.head_pass.head_draws_exclude_att_reads =
+      BITFIELD_BIT(0) | BITFIELD_BIT(1) | BITFIELD_BIT(2) |
+      BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   T("ordered GENERAL boundary with real non-aliased images and draw exclusion packs",
+     !boundary(ga, gb));
+
+   real_imgs[1].has_va_alias = 1;
+   T("ordered GENERAL boundary refuses after submit-time VA alias appears",
+     boundary(ga, gb) != NULL);
+   real_imgs[1].has_va_alias = 0;
+
+   gb->render_pack.head_pass.head_draws_exclude_att_reads &=
+      ~(uint16_t)BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   T("ordered GENERAL boundary refuses when depth slot is not draw-excluded",
+     boundary(ga, gb) != NULL);
+   gb->render_pack.head_pass.head_draws_exclude_att_reads |=
+      (uint16_t)BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+
+   real_imgs[0].swapchain_memory = true;
+   real_imgs[0].va_bind_tracked = false;
+   T("ordered GENERAL boundary fails closed on untracked swapchain_memory",
+     boundary(ga, gb) != NULL);
 }
 
 /* The tails a submission writes, and that every later submission writes

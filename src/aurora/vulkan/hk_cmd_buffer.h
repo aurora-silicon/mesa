@@ -1156,6 +1156,14 @@ struct hk_descriptor_state {
    uint16_t deferred_rgba4_sets_mask;
    uint16_t embedded_samplers_mask;
 
+   /* Fail-closed bitmasks for sets in buffer_active proved to contain no
+    * graphics-visible non-buffer VkImage descriptors (sampler-only descriptor
+    * buffer or layout with no_gfx_image_bindings) or no graphics-visible
+    * buffer/texel-buffer descriptors, respectively. Zero-initialized = safe
+    * conservative fallback. */
+   uint16_t buffer_no_gfx_img_mask;
+   uint16_t buffer_no_gfx_buf_mask;
+
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    uint32_t push_dirty;
    uint32_t push_active;
@@ -1168,6 +1176,39 @@ struct hk_descriptor_state {
    /* Bitmask of 32-bit push-constant DWORDs written in this command buffer. */
    uint64_t push_written_dwords;
 };
+
+/* Bitmask of non-embedded descriptor-buffer sets whose descriptor storage
+ * bytes live in application-writable VkBuffer memory. Embedded immutable
+ * samplers reside in driver-owned immutable storage and cannot be targeted
+ * by application buffer transfers or copies. */
+static inline uint16_t
+hk_desc_buffer_non_embedded_mask(const struct hk_descriptor_state *desc)
+{
+   return (uint16_t)(desc->buffer_active &
+                     ~(uint32_t)desc->embedded_samplers_mask);
+}
+
+/* Bitmask of descriptor-buffer sets that may contain graphics-visible
+ * non-buffer VkImage descriptors. Excludes embedded immutable samplers,
+ * sampler-only descriptor buffers, and layouts without image bindings. */
+static inline uint16_t
+hk_desc_buffer_gfx_img_sets_mask(const struct hk_descriptor_state *desc)
+{
+   return (uint16_t)(desc->buffer_active &
+                     ~(uint32_t)(desc->embedded_samplers_mask |
+                                 desc->buffer_no_gfx_img_mask));
+}
+
+/* Bitmask of descriptor-buffer sets that may contain graphics-visible buffer
+ * or texel-buffer descriptors. Excludes embedded immutable samplers,
+ * sampler-only descriptor buffers, and layouts without buffer bindings. */
+static inline uint16_t
+hk_desc_buffer_gfx_buf_sets_mask(const struct hk_descriptor_state *desc)
+{
+   return (uint16_t)(desc->buffer_active &
+                     ~(uint32_t)(desc->embedded_samplers_mask |
+                                 desc->buffer_no_gfx_buf_mask));
+}
 
 static inline uint16_t
 hk_descriptor_state_border_mask_raw(const uint32_t *border_emulation,
@@ -4888,10 +4929,33 @@ struct hk_cs {
     * attachment writes available (hk_m5_barrier_makes_att_visible()). A later
     * ordered barrier with srcAccessMask == 0 chains visibility onto it. */
    bool m5_att_available;
+   /* M5: whether an earlier barrier made attachment writes visible to graphics
+    * shader image-descriptor reads (tracked when m5_att_avail_tracked is true;
+    * zero-initialized m5_att_avail_tracked == false fails closed whenever
+    * m5_att_available is true). */
+   bool m5_att_gfx_desc_visible;
+   bool m5_att_avail_tracked;
 
    /* M5: attachment-local availability stages reachable by a subsequent
     * barrier's srcStageMask (hk_pass_merge_note_att_avail()). */
    VkPipelineStageFlags2 m5_att_local_avail_stages;
+   /* M5: execution-chain stage mask reachable from any barrier that made
+    * attachment writes available (even without immediate graphics descriptor
+    * visibility), so later chained barriers promote m5_att_gfx_desc_visible. */
+   VkPipelineStageFlags2 m5_att_avail_reach;
+
+   /* M5: speculative descriptor-buffer ordered continuation (Layer 4).
+    * m5_desc_buf_speculative is true ONLY when Step A proved all unproved
+    * dirty resident attachments active and non-aliased (m5_desc_buf_unproved_mask
+    * != 0), allowing mid-pass descriptor-buffer binds to defer to draw-time
+    * Clauses 1-3 verification in hk_m5_ordered_draw_hazard().
+    * m5_desc_buf_alias_gen_check is true whenever either Layer 3 or Step A
+    * relied on live VA-alias tracking and requires checking
+    * dev->image_va_alias_gen != m5_desc_buf_unproved_alias_gen at draw time. */
+   bool m5_desc_buf_speculative;
+   bool m5_desc_buf_alias_gen_check;
+   uint16_t m5_desc_buf_unproved_mask;
+   uint64_t m5_desc_buf_unproved_alias_gen;
 
    /* M5: every attachment of the continued instances is in an
     * attachment-only layout, so no descriptor can access one of them and
@@ -7530,6 +7594,10 @@ struct hk_cmd_buffer {
       /* A recorded barrier between this instance and the next made attachment
        * writes available (hk_m5_barrier_makes_att_visible()). */
       bool att_available;
+      /* Whether a recorded barrier made attachment writes visible to graphics
+       * image descriptors (fail-closed when att_avail_tracked is false). */
+      bool att_gfx_desc_visible;
+      bool att_avail_tracked;
       /* A recorded image barrier between this instance and the next performed
        * a layout transition or queue-family ownership transfer. */
       bool any_image_transition;
@@ -7544,6 +7612,9 @@ struct hk_cmd_buffer {
       /* Attachment-local availability stages reachable by a subsequent
        * barrier's srcStageMask without non-local visibility having occurred. */
       VkPipelineStageFlags2 att_local_avail_stages;
+      /* Execution-chain stage mask reachable from any barrier that made
+       * attachment writes available, used to chain att_gfx_desc_visible. */
+      VkPipelineStageFlags2 att_avail_reach;
       /* Ordered execution/visibility chain edges recorded since this pass ended. */
       struct hk_pass_merge_chain chain;
       /* What the recorded barriers, and those between the passes already
@@ -7637,6 +7708,10 @@ struct hk_cmd_buffer {
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
       /* Where the VkBuffer at that address ends, 0 if unknown. */
       uint64_t descriptor_buffer_ends[HK_MAX_DESCRIPTOR_BUFFERS];
+      /* Bit i is set iff descriptor buffer i was bound without
+       * VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT (sampler-only).
+       * Zero-initialized = fail-closed. */
+      uint32_t descriptor_buffer_no_resources;
       struct hk_conditional_render_state conditional;
 
       /* How the subpass being recorded gets its commands. The runtime begins
@@ -7971,7 +8046,14 @@ struct hk_cmd_buffer {
       bool saved_m5_non_local_src;
       bool saved_m5_color_att_src;
       bool saved_m5_att_available;
+      bool saved_m5_att_gfx_desc_visible;
+      bool saved_m5_att_avail_tracked;
       VkPipelineStageFlags2 saved_m5_att_local_avail_stages;
+      VkPipelineStageFlags2 saved_m5_att_avail_reach;
+      bool saved_m5_desc_buf_speculative;
+      bool saved_m5_desc_buf_alias_gen_check;
+      uint16_t saved_m5_desc_buf_unproved_mask;
+      uint64_t saved_m5_desc_buf_unproved_alias_gen;
       struct hk_pass_merge_chain saved_m5_chain;
       struct hk_pass_merge_order saved_m5_order;
       bool saved_m5_layout_proof;
@@ -12817,6 +12899,16 @@ hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd)
 }
 
 static inline void
+hk_m5_pass_merge_note_descbuf_bind(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (unlikely(cs && cs->m5_ordered_needs_att_split && !cs->m5_layout_proof &&
+                !(cs->m5_desc_buf_speculative &&
+                  cs->m5_desc_buf_unproved_mask != 0)))
+      cmd->state.m5_ordered_split = true;
+}
+
+static inline void
 hk_m5_pass_merge_note_sets_bind(struct hk_cmd_buffer *cmd, uint32_t set_count,
                                 const VkDescriptorSet *sets)
 {
@@ -13304,7 +13396,7 @@ hk_note_gfx_read_image_views(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (pre_raster_complex ||
         (hw_vs && hw_vs->info.reads_images) ||
         (fs && fs->info.reads_images))) {
-      if (unlikely(cmd->in_meta || pre_raster_complex || desc->buffer_active)) {
+      if (unlikely(cmd->in_meta || pre_raster_complex)) {
          cs->m5_read_img_view_bloom = UINT64_MAX;
       } else {
          const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
@@ -13317,6 +13409,11 @@ hk_note_gfx_read_image_views(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             needed_sets |=
                fs->info.img_read_sets_mask ? fs->info.img_read_sets_mask
                                            : all_sets;
+         if (unlikely((hk_desc_buffer_gfx_img_sets_mask(desc) &
+                       needed_sets) != 0)) {
+            cs->m5_read_img_view_bloom = UINT64_MAX;
+            return;
+         }
          const bool gen_changed =
             cs->m5_read_img_view_desc_gen != desc->non_dynbuf_generation + 1;
          if (gen_changed)
@@ -13412,12 +13509,15 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         (hw_vs &&
          (hw_vs->info.reads_images || hw_vs->info.reads_texel_buffers)) ||
         (fs && (fs->info.reads_images || fs->info.reads_texel_buffers)))) {
-      if (unlikely(pre_raster_complex || desc->buffer_active)) {
+      if (unlikely(pre_raster_complex)) {
          cs->sync.read_img_bloom = UINT64_MAX;
          cs->sync.read_img_def_gen = 0;
       } else {
          const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
          uint32_t needed_sets = 0;
+         const bool reads_texel_buf =
+            (hw_vs && hw_vs->info.reads_texel_buffers) ||
+            (fs && fs->info.reads_texel_buffers);
          if (hw_vs && hw_vs->info.reads_texel_buffers)
             needed_sets = all_sets;
          else if (hw_vs && hw_vs->info.reads_images)
@@ -13430,107 +13530,119 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             needed_sets |=
                fs->info.img_read_sets_mask ? fs->info.img_read_sets_mask
                                            : all_sets;
-         const bool gen_changed =
-            cs->sync.read_img_desc_gen != desc->non_dynbuf_generation + 1;
-         if (gen_changed)
-            cs->sync.read_img_sets_scanned = 0;
-         const uint32_t to_scan =
-            unlikely(desc->push_dirty)
-               ? needed_sets
-               : (needed_sets & ~(uint32_t)cs->sync.read_img_sets_scanned);
-         if (to_scan) {
-            uint64_t gfx_bloom = 0;
-            const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-            uint32_t active_sets =
-               (desc->bound_sets_mask | desc->push_active) & to_scan;
-            u_foreach_bit(s, active_sets) {
-               if (desc->push_active & BITFIELD_BIT(s)) {
-                  const struct hk_push_descriptor_set *push = desc->push[s];
-                  if (!push) {
-                     gfx_bloom = UINT64_MAX;
-                     break;
-                  }
-                  if (push->gfx_img_unsafe) {
-                     const uint64_t alias_state = push->gfx_img_alias_state;
-                     if (push->gfx_img_alias_unsafe ||
-                         alias_state == HK_VS_IMG_ALIAS_NONE ||
-                         alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
-                         (alias_state - 1) !=
-                            __atomic_load_n(&dev->image_va_alias_gen,
-                                            __ATOMIC_ACQUIRE)) {
+         const uint32_t desc_buf_mask =
+            reads_texel_buf
+               ? (hk_desc_buffer_gfx_img_sets_mask(desc) |
+                  hk_desc_buffer_gfx_buf_sets_mask(desc))
+               : hk_desc_buffer_gfx_img_sets_mask(desc);
+         if (unlikely((desc_buf_mask & needed_sets) != 0)) {
+            cs->sync.read_img_bloom = UINT64_MAX;
+            cs->sync.read_img_def_gen = 0;
+         } else {
+            const bool gen_changed =
+               cs->sync.read_img_desc_gen != desc->non_dynbuf_generation + 1;
+            if (gen_changed)
+               cs->sync.read_img_sets_scanned = 0;
+            const uint32_t to_scan =
+               unlikely(desc->push_dirty)
+                  ? needed_sets
+                  : (needed_sets & ~(uint32_t)cs->sync.read_img_sets_scanned);
+            if (to_scan) {
+               uint64_t gfx_bloom = 0;
+               const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+               uint32_t active_sets =
+                  (desc->bound_sets_mask | desc->push_active) & to_scan;
+               u_foreach_bit(s, active_sets) {
+                  if (desc->push_active & BITFIELD_BIT(s)) {
+                     const struct hk_push_descriptor_set *push = desc->push[s];
+                     if (!push) {
                         gfx_bloom = UINT64_MAX;
                         break;
                      }
-                     hk_sync_note_alias_att_bloom(cmd, alias_state - 1);
-                     gfx_bloom |= push->gfx_img_alias_bloom;
-                  }
-                  gfx_bloom |= push->gfx_img_bloom;
-               } else {
-                  const struct hk_descriptor_set *set = desc->sets[s];
-                  if (!set || !set->layout || set->layout->has_uab_gfx_images) {
-                     gfx_bloom = UINT64_MAX;
-                     break;
-                  }
-                  const uint64_t alloc_id =
-                     __atomic_load_n(&set->alloc_id, __ATOMIC_RELAXED);
-                  const uint32_t update_seq =
-                     __atomic_load_n(&set->update_seq, __ATOMIC_RELAXED);
-                  const unsigned seen_slot = hk_pass_merge_seen_set_slot(set);
-                  const uint64_t seen_bit = BITFIELD64_BIT(seen_slot);
-                  struct hk_pass_merge_seen_set *seen =
-                     &cs->pass_merge_buf_seen_sets[seen_slot];
-                  const bool seen_match =
-                     alloc_id != 0 &&
-                     (cs->pass_merge_buf_seen_sets_valid & seen_bit) &&
-                     seen->set == set && seen->alloc_id == alloc_id &&
-                     seen->update_seq == update_seq;
-                  if (seen_match && (seen->flags & HK_PASS_MERGE_SEEN_IMG))
-                     continue;
-                  const bool img_unsafe =
-                     __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED);
-                  if (img_unsafe) {
-                     const uint64_t alias_state = __atomic_load_n(
-                        &set->gfx_img_alias_state, __ATOMIC_ACQUIRE);
-                     if (__atomic_load_n(&set->gfx_img_alias_unsafe,
-                                         __ATOMIC_RELAXED) ||
-                         alias_state == HK_VS_IMG_ALIAS_NONE ||
-                         alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
-                         (alias_state - 1) !=
-                            __atomic_load_n(&dev->image_va_alias_gen,
-                                            __ATOMIC_ACQUIRE)) {
+                     if (push->gfx_img_unsafe) {
+                        const uint64_t alias_state = push->gfx_img_alias_state;
+                        if (push->gfx_img_alias_unsafe ||
+                            alias_state == HK_VS_IMG_ALIAS_NONE ||
+                            alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                            (alias_state - 1) !=
+                               __atomic_load_n(&dev->image_va_alias_gen,
+                                               __ATOMIC_ACQUIRE)) {
+                           gfx_bloom = UINT64_MAX;
+                           break;
+                        }
+                        hk_sync_note_alias_att_bloom(cmd, alias_state - 1);
+                        gfx_bloom |= push->gfx_img_alias_bloom;
+                     }
+                     gfx_bloom |= push->gfx_img_bloom;
+                  } else {
+                     const struct hk_descriptor_set *set = desc->sets[s];
+                     if (!set || !set->layout ||
+                         set->layout->has_uab_gfx_images) {
                         gfx_bloom = UINT64_MAX;
                         break;
                      }
-                     hk_sync_note_alias_att_bloom(cmd, alias_state - 1);
-                     gfx_bloom |= __atomic_load_n(&set->gfx_img_alias_bloom,
-                                                  __ATOMIC_RELAXED);
-                  }
-                  gfx_bloom |=
-                     __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
-                  /* Do not cache alias-checked sets: dev->image_va_alias_gen
-                   * may advance between draws and requires re-verification. */
-                  if (!img_unsafe && alloc_id != 0) {
-                     if (seen_match) {
-                        seen->flags |= HK_PASS_MERGE_SEEN_IMG;
-                     } else {
-                        *seen = (struct hk_pass_merge_seen_set){
-                           .set = set,
-                           .alloc_id = alloc_id,
-                           .update_seq = update_seq,
-                           .flags = HK_PASS_MERGE_SEEN_IMG,
-                        };
-                        cs->pass_merge_buf_seen_sets_valid |= seen_bit;
+                     const uint64_t alloc_id =
+                        __atomic_load_n(&set->alloc_id, __ATOMIC_RELAXED);
+                     const uint32_t update_seq =
+                        __atomic_load_n(&set->update_seq, __ATOMIC_RELAXED);
+                     const unsigned seen_slot =
+                        hk_pass_merge_seen_set_slot(set);
+                     const uint64_t seen_bit = BITFIELD64_BIT(seen_slot);
+                     struct hk_pass_merge_seen_set *seen =
+                        &cs->pass_merge_buf_seen_sets[seen_slot];
+                     const bool seen_match =
+                        alloc_id != 0 &&
+                        (cs->pass_merge_buf_seen_sets_valid & seen_bit) &&
+                        seen->set == set && seen->alloc_id == alloc_id &&
+                        seen->update_seq == update_seq;
+                     if (seen_match && (seen->flags & HK_PASS_MERGE_SEEN_IMG))
+                        continue;
+                     const bool img_unsafe =
+                        __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED);
+                     if (img_unsafe) {
+                        const uint64_t alias_state = __atomic_load_n(
+                           &set->gfx_img_alias_state, __ATOMIC_ACQUIRE);
+                        if (__atomic_load_n(&set->gfx_img_alias_unsafe,
+                                            __ATOMIC_RELAXED) ||
+                            alias_state == HK_VS_IMG_ALIAS_NONE ||
+                            alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                            (alias_state - 1) !=
+                               __atomic_load_n(&dev->image_va_alias_gen,
+                                               __ATOMIC_ACQUIRE)) {
+                           gfx_bloom = UINT64_MAX;
+                           break;
+                        }
+                        hk_sync_note_alias_att_bloom(cmd, alias_state - 1);
+                        gfx_bloom |= __atomic_load_n(&set->gfx_img_alias_bloom,
+                                                     __ATOMIC_RELAXED);
+                     }
+                     gfx_bloom |=
+                        __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+                     /* Do not cache alias-checked sets: dev->image_va_alias_gen
+                      * may advance between draws and requires re-verification. */
+                     if (!img_unsafe && alloc_id != 0) {
+                        if (seen_match) {
+                           seen->flags |= HK_PASS_MERGE_SEEN_IMG;
+                        } else {
+                           *seen = (struct hk_pass_merge_seen_set){
+                              .set = set,
+                              .alloc_id = alloc_id,
+                              .update_seq = update_seq,
+                              .flags = HK_PASS_MERGE_SEEN_IMG,
+                           };
+                           cs->pass_merge_buf_seen_sets_valid |= seen_bit;
+                        }
                      }
                   }
                }
-            }
-            const uint64_t prev_bloom = cs->sync.read_img_bloom;
-            cs->sync.read_img_bloom = prev_bloom | gfx_bloom;
-            if (cs->sync.read_img_bloom != prev_bloom)
-               cs->sync.read_img_def_gen = 0;
-            if (likely(!desc->push_dirty)) {
-               cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
-               cs->sync.read_img_sets_scanned |= (uint16_t)to_scan;
+               const uint64_t prev_bloom = cs->sync.read_img_bloom;
+               cs->sync.read_img_bloom = prev_bloom | gfx_bloom;
+               if (cs->sync.read_img_bloom != prev_bloom)
+                  cs->sync.read_img_def_gen = 0;
+               if (likely(!desc->push_dirty)) {
+                  cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
+                  cs->sync.read_img_sets_scanned |= (uint16_t)to_scan;
+               }
             }
          }
       }
@@ -14161,6 +14273,8 @@ struct hk_meta_save {
    bool border_set0;
    bool deferred_rgba4_set0;
    bool embedded_samplers0;
+   bool buffer_no_gfx_img0;
+   bool buffer_no_gfx_buf0;
    uint64_t buffer_set0;
    uint32_t buffer_set_size0;
    enum agx_visibility_mode occlusion;

@@ -235,6 +235,40 @@ hk_pass_merge_image_barrier_makes_att_available(VkPipelineStageFlags2 src_stages
    return !(unrelated_local_image && unified_ext_enabled);
 }
 
+/* Whether a barrier's second scope can make prior writes visible to graphics
+ * shader image-descriptor accesses (sampled, storage, input-attachment, or
+ * generic shader/memory accesses). Execution-only barriers (dst_access == 0),
+ * attachment-only barriers, and fixed-function or buffer-only reads
+ * (UNIFORM_READ, VERTEX_ATTRIBUTE_READ, INDEX_READ, INDIRECT_COMMAND_READ)
+ * do not make non-aliasing image writes visible to graphics image descriptors. */
+static inline bool
+hk_pass_merge_barrier_makes_gfx_desc_visible(VkPipelineStageFlags2 dst_stages,
+                                             VkAccessFlags2 dst_access)
+{
+   const VkPipelineStageFlags2 gfx_shader_stages =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 img_desc_access =
+      VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_MEMORY_READ_BIT |
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+   return (dst_stages & gfx_shader_stages) != 0 &&
+          (dst_access & img_desc_access) != 0;
+}
+
 /* Whether a barrier's second scope is strictly attachment-local (no buffer
  * scope, no layout transition or queue-family ownership transfer, non-empty
  * dstStageMask subset of {EARLY_Z, LATE_Z, COLOR_OUT}, and dstAccessMask
@@ -534,6 +568,81 @@ hk_pass_merge_chain_replay(const struct hk_pass_merge_chain *c,
  * the barrier's chaining edge so cross-CB render packing can replay it against
  * an earlier command buffer's attachment-local availability stages. */
 static inline void
+hk_pass_merge_note_att_avail_chain_ex(
+   bool *att_available, VkPipelineStageFlags2 *att_local_avail_stages,
+   bool *att_gfx_desc_visible, bool *att_avail_tracked,
+   VkPipelineStageFlags2 *att_avail_reach, struct hk_pass_merge_chain *chain,
+   VkPipelineStageFlags2 src_stages, VkAccessFlags2 src_access,
+   VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access, bool buffer,
+   bool transition, bool unrelated_local_scope, bool external_image,
+   bool unified_ext_enabled, bool local_att_enabled)
+{
+   const bool unrelated_eff = unrelated_local_scope && unified_ext_enabled;
+   const bool local_only =
+      local_att_enabled && !external_image &&
+      hk_pass_merge_barrier_is_att_local_only(dst_stages, dst_access, buffer,
+                                              transition);
+   const bool promotes = !local_only && !unrelated_eff;
+   const VkPipelineStageFlags2 dst_reach =
+      hk_pass_merge_stage_after_mask(dst_stages);
+   const bool gfx_desc_vis =
+      !unrelated_eff &&
+      hk_pass_merge_barrier_makes_gfx_desc_visible(dst_stages, dst_access);
+
+   if (chain)
+      hk_pass_merge_chain_add(chain, src_stages, dst_stages, promotes);
+
+   const bool chains_from_local =
+      *att_local_avail_stages && (*att_local_avail_stages & src_stages) != 0;
+   const bool chains_from_avail =
+      att_avail_reach && *att_avail_reach &&
+      (*att_avail_reach & src_stages) != 0;
+
+   if (chains_from_local) {
+      if (promotes) {
+         *att_available = true;
+         if (att_avail_tracked)
+            *att_avail_tracked = true;
+      } else {
+         *att_local_avail_stages |= dst_reach;
+      }
+   }
+
+   if (chains_from_avail && promotes) {
+      *att_available = true;
+      if (att_avail_tracked)
+         *att_avail_tracked = true;
+   }
+
+   const bool transition_makes_avail =
+      transition && !buffer && !unrelated_eff &&
+      (hk_sync_kinds_src(src_stages) & HK_SYNC_GFX) != 0;
+   const bool makes_avail =
+      hk_pass_merge_image_barrier_makes_att_available(
+         src_stages, src_access, unrelated_local_scope, unified_ext_enabled) ||
+      transition_makes_avail;
+   if (makes_avail) {
+      if (local_only) {
+         *att_local_avail_stages |= dst_reach;
+      } else {
+         *att_available = true;
+         if (att_avail_tracked)
+            *att_avail_tracked = true;
+      }
+   }
+
+   if (makes_avail || chains_from_local || chains_from_avail) {
+      if (att_avail_reach)
+         *att_avail_reach |= dst_reach;
+      if (att_gfx_desc_visible && gfx_desc_vis) {
+         *att_gfx_desc_visible = true;
+         if (att_avail_tracked)
+            *att_avail_tracked = true;
+      }
+   }
+}
+
+static inline void
 hk_pass_merge_note_att_avail_chain(
    bool *att_available, VkPipelineStageFlags2 *att_local_avail_stages,
    struct hk_pass_merge_chain *chain, VkPipelineStageFlags2 src_stages,
@@ -542,32 +651,11 @@ hk_pass_merge_note_att_avail_chain(
    bool unrelated_local_image, bool external_image, bool unified_ext_enabled,
    bool local_att_enabled)
 {
-   const bool unrelated_eff = unrelated_local_image && unified_ext_enabled;
-   const bool local_only =
-      local_att_enabled && !external_image &&
-      hk_pass_merge_barrier_is_att_local_only(dst_stages, dst_access, buffer,
-                                              transition);
-   const bool promotes = !local_only && !unrelated_eff;
-
-   if (chain)
-      hk_pass_merge_chain_add(chain, src_stages, dst_stages, promotes);
-
-   if (*att_local_avail_stages && (*att_local_avail_stages & src_stages) != 0) {
-      if (promotes) {
-         *att_available = true;
-      } else {
-         *att_local_avail_stages |= hk_pass_merge_stage_after_mask(dst_stages);
-      }
-   }
-
-   if (hk_pass_merge_image_barrier_makes_att_available(
-          src_stages, src_access, unrelated_local_image, unified_ext_enabled)) {
-      if (local_only) {
-         *att_local_avail_stages |= hk_pass_merge_stage_after_mask(dst_stages);
-      } else {
-         *att_available = true;
-      }
-   }
+   hk_pass_merge_note_att_avail_chain_ex(
+      att_available, att_local_avail_stages, NULL, NULL, NULL, chain,
+      src_stages, src_access, dst_stages, dst_access, buffer, transition,
+      unrelated_local_image, external_image, unified_ext_enabled,
+      local_att_enabled);
 }
 
 static inline void

@@ -51,6 +51,7 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
       return "multiview";
 
    unsigned attachments = 0;
+   uint16_t required_slots = 0;
    for (unsigned i = 0; i < HK_RENDER_PACK_SLOTS; ++i) {
       if (i >= a->color_count && i < HK_RENDER_PACK_COLORS)
          continue;
@@ -63,6 +64,7 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          continue;
 
       attachments++;
+      required_slots |= (uint16_t)BITFIELD_BIT(i);
       if (x->iview != y->iview)
          return "view";
       if (x->samples != y->samples)
@@ -151,11 +153,11 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
       return "no attachments";
 
    /* An ordered dependency that makes A's attachment writes visible to B's
-    * shaders requires attachment-only layouts so no descriptor can read A's
-    * unstored attachments. Within one command buffer the continuation may
-    * instead show that no descriptor set is bound, which another command
-    * buffer's recording cannot. */
-   if (ordered && att_visible && !b->layout_proof)
+    * shaders requires either attachment-only layouts or a per-slot proof that
+    * every draw in B's head stream excludes descriptor reads of every
+    * resident attachment (head_draws_exclude_att_reads). */
+   if (ordered && att_visible && !b->layout_proof &&
+       (required_slots & ~b->head_draws_exclude_att_reads) != 0)
       return "ordered without attachment-only layouts";
    return NULL;
 }
@@ -833,6 +835,30 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                                               att_visible);
    if (why)
       return why;
+
+   if (ordered && att_visible && !eb->head_pass.layout_proof) {
+      /* Re-verify at submit time that every non-layout-proved attachment of
+       * B's head pass remained non-aliased since command buffer recording
+       * (guards against VA aliases created between recording and submit). */
+      const enum agx_chip chip = hk_cmd_buffer_device(b)->dev.chip;
+      const bool lp_supported = hk_pass_merge_layout_proof_supported(chip);
+      for (unsigned i = 0; i < HK_RENDER_PACK_SLOTS; ++i) {
+         if (i >= eb->head_pass.color_count && i < HK_RENDER_PACK_COLORS)
+            continue;
+         const struct hk_render_pack_att *y = &eb->head_pass.att[i];
+         if (!y->iview)
+            continue;
+         const bool slot_layout_excl =
+            lp_supported &&
+            (i == HK_RENDER_PACK_DEPTH
+                ? hk_pass_merge_depth_excludes_descriptors(y->layout)
+             : i == HK_RENDER_PACK_STENCIL
+                ? hk_pass_merge_stencil_excludes_descriptors(y->layout)
+                : hk_pass_merge_layout_excludes_descriptors(y->layout));
+         if (!slot_layout_excl && !hk_m5_att_image_is_non_aliased(y->image))
+            return "ordered with an aliasable image";
+      }
+   }
 
    /* Load operations come before every access of a pass, so without any barrier
     * for it B's draws may read as input attachments what A left. The packed

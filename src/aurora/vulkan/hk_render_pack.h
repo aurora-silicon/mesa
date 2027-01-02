@@ -130,6 +130,11 @@ struct hk_render_pack_pass {
    /* Every attachment is in an attachment-only layout, which no descriptor
     * may name (hk_m5_attachments_exclude_descriptors()). */
    bool layout_proof;
+   /* Bitmask of HK_RENDER_PACK_SLOTS (0..7 color, 8 depth, 9 stencil) for
+    * which every draw recorded in the head pass stream is proven not to read
+    * the attachment through any descriptor (attachment-only layout, Layer 3
+    * static unreadability, or Layer 4 Clauses 1-4 draw-time exclusion). */
+   uint16_t head_draws_exclude_att_reads;
 };
 
 /* What a sequence of barriers orders. FRAGMENT -> COMPUTE and a later

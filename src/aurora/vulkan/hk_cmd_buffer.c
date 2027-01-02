@@ -7102,6 +7102,8 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
             desc->dynbuf_valid_mask &= (uint16_t)~bit;
          }
          desc->embedded_samplers_mask &= (uint16_t)~bit;
+         desc->buffer_no_gfx_img_mask &= (uint16_t)~bit;
+         desc->buffer_no_gfx_buf_mask &= (uint16_t)~bit;
          desc->sets[s] = set;
          desc->sets_dirty |= bit;
          desc->fast_sets_dirty |= (uint16_t)bit;
@@ -7138,6 +7140,8 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
          desc->push_dirty &= ~bit;
          desc->buffer_active &= ~bit;
          desc->embedded_samplers_mask &= (uint16_t)~bit;
+         desc->buffer_no_gfx_img_mask &= (uint16_t)~bit;
+         desc->buffer_no_gfx_buf_mask &= (uint16_t)~bit;
       }
       if (unlikely(desc->push[s] != NULL))
          hk_push_descriptor_set_reset_upload(desc->push[s]);
@@ -7926,12 +7930,23 @@ hk_CmdBindDescriptorBuffersEXT(
    /* Push descriptors keep their own command-buffer storage
     * (bufferlessPushDescriptors is true) and do not require or read a bound
     * push descriptor buffer. */
+   static_assert(HK_MAX_DESCRIPTOR_BUFFERS <= 32,
+                 "descriptor_buffer_no_resources bitmask requires <= 32 buffers");
    assert(bufferCount <= HK_MAX_DESCRIPTOR_BUFFERS);
+   uint32_t no_resources = 0;
    for (uint32_t i = 0; i < bufferCount; i++) {
       cmd->state.descriptor_buffers[i] = pBindingInfos[i].address;
       cmd->state.descriptor_buffer_ends[i] = hk_descriptor_buffer_end(
          hk_cmd_buffer_device(cmd), pBindingInfos[i].address);
+      const VkBufferUsageFlags2CreateInfo *usage2 =
+         vk_find_struct_const(pBindingInfos[i].pNext,
+                              BUFFER_USAGE_FLAGS_2_CREATE_INFO);
+      const VkBufferUsageFlags2 usage =
+         usage2 ? usage2->usage : pBindingInfos[i].usage;
+      if (!(usage & VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT))
+         no_resources |= BITFIELD_BIT(i);
    }
+   cmd->state.descriptor_buffer_no_resources = no_resources;
 }
 
 /* Bind set s to `size` bytes of descriptors at `addr`. */
@@ -7951,6 +7966,8 @@ hk_bind_buffer_set(struct hk_descriptor_state *desc,
    desc->border_sets_mask &= (uint16_t)~bit;
    desc->deferred_rgba4_sets_mask &= (uint16_t)~bit;
    desc->embedded_samplers_mask &= (uint16_t)~bit;
+   desc->buffer_no_gfx_img_mask &= (uint16_t)~bit;
+   desc->buffer_no_gfx_buf_mask &= (uint16_t)~bit;
    desc->dynbuf_valid_mask &= (uint16_t)~bit;
    desc->sets_dirty |= bit;
    desc->fast_sets_dirty |= (uint16_t)bit;
@@ -7968,10 +7985,12 @@ hk_bind_buffer_set(struct hk_descriptor_state *desc,
 static bool
 hk_set_descriptor_buffer_offsets(struct hk_cmd_buffer *cmd,
                                  struct hk_descriptor_state *desc,
-                                 const VkSetDescriptorBufferOffsetsInfoEXT *info)
+                                 const VkSetDescriptorBufferOffsetsInfoEXT *info,
+                                 bool *img_set_changed_out)
 {
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
    bool changed = false;
+   bool img_set_changed = false;
 
    for (uint32_t i = 0; i < info->setCount; ++i) {
       const uint32_t s = info->firstSet + i;
@@ -7979,20 +7998,27 @@ hk_set_descriptor_buffer_offsets(struct hk_cmd_buffer *cmd,
          pipeline_layout->set_layouts[s]
             ? vk_to_hk_descriptor_set_layout(pipeline_layout->set_layouts[s])
             : NULL;
-      assert(info->pBufferIndices[i] < HK_MAX_DESCRIPTOR_BUFFERS);
+      const uint32_t buf_idx = info->pBufferIndices[i];
+      assert(buf_idx < HK_MAX_DESCRIPTOR_BUFFERS);
       const uint64_t addr =
-         cmd->state.descriptor_buffers[info->pBufferIndices[i]] +
-         info->pOffsets[i];
+         cmd->state.descriptor_buffers[buf_idx] + info->pOffsets[i];
       /* A layout may declare more descriptors than the buffer has. */
-      const uint64_t end =
-         cmd->state.descriptor_buffer_ends[info->pBufferIndices[i]];
+      const uint64_t end = cmd->state.descriptor_buffer_ends[buf_idx];
       const uint32_t layout_B = set_layout ? set_layout->max_buffer_size : 0;
       const uint32_t size =
          end ? MIN2(layout_B, end > addr ? end - addr : 0) : layout_B;
       const uint32_t bit = BITFIELD_BIT(s);
+      const bool no_res_buf =
+         (cmd->state.descriptor_buffer_no_resources & BITFIELD_BIT(buf_idx)) != 0;
+      const bool no_gfx_img =
+         no_res_buf || (set_layout && set_layout->no_gfx_image_bindings);
+      const bool no_gfx_buf =
+         no_res_buf || (set_layout && set_layout->no_gfx_buffer_bindings);
 
       if ((desc->buffer_active & bit) && !(desc->push_active & bit) &&
           !(desc->embedded_samplers_mask & bit) &&
+          !!(desc->buffer_no_gfx_img_mask & bit) == no_gfx_img &&
+          !!(desc->buffer_no_gfx_buf_mask & bit) == no_gfx_buf &&
           desc->sets[s] == NULL && desc->root.sets[s] == addr &&
           desc->set_sizes[s] == size &&
           desc->root.set_dynamic_buffer_start[s] ==
@@ -8000,8 +8026,17 @@ hk_set_descriptor_buffer_offsets(struct hk_cmd_buffer *cmd,
          continue;
 
       hk_bind_buffer_set(desc, pipeline_layout, s, addr, size);
+      if (no_gfx_img)
+         desc->buffer_no_gfx_img_mask |= (uint16_t)bit;
+      if (no_gfx_buf)
+         desc->buffer_no_gfx_buf_mask |= (uint16_t)bit;
+      if (!no_gfx_img)
+         img_set_changed = true;
       changed = true;
    }
+
+   if (img_set_changed_out)
+      *img_set_changed_out = img_set_changed;
 
    if (!changed)
       return false;
@@ -8028,18 +8063,22 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT)) {
       hk_cmd_mark_gfx_used(cmd);
-      if (hk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors, pInfo))
-         hk_m5_pass_merge_note_set_bind(cmd);
+      bool img_set_changed = false;
+      if (hk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors,
+                                           pInfo, &img_set_changed) &&
+          img_set_changed)
+         hk_m5_pass_merge_note_descbuf_bind(cmd);
    }
 
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       cmd->used_cs = true;
-      hk_set_descriptor_buffer_offsets(cmd, &cmd->state.cs.descriptors, pInfo);
+      hk_set_descriptor_buffer_offsets(cmd, &cmd->state.cs.descriptors, pInfo,
+                                       NULL);
    }
 
    if (pInfo->stageFlags & HK_RT_SHADER_STAGES) {
       cmd->used_rt = true;
-      hk_set_descriptor_buffer_offsets(cmd, &cmd->rt.descriptors, pInfo);
+      hk_set_descriptor_buffer_offsets(cmd, &cmd->rt.descriptors, pInfo, NULL);
    }
 }
 
@@ -8113,8 +8152,12 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT)) {
       hk_cmd_mark_gfx_used(cmd);
-      if (hk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo))
-         hk_m5_pass_merge_note_set_bind(cmd);
+      /* Layouts created with
+       * VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT
+       * may only contain immutable VK_DESCRIPTOR_TYPE_SAMPLER bindings and can
+       * never reference an image or buffer, so binding them never splits an
+       * ordered render-pass continuation. */
+      hk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
    }
 
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
@@ -8183,6 +8226,8 @@ hk_cmd_finish_push_descriptors(struct hk_descriptor_state *desc, uint32_t set,
    desc->bound_sets_mask &= (uint16_t)~bit;
    desc->uab_sets_mask &= (uint16_t)~bit;
    desc->embedded_samplers_mask &= (uint16_t)~bit;
+   desc->buffer_no_gfx_img_mask &= (uint16_t)~bit;
+   desc->buffer_no_gfx_buf_mask &= (uint16_t)~bit;
    if (unlikely(push_set->has_minmax_sampler))
       desc->minmax_sets_mask |= (uint16_t)bit;
    else

@@ -167,6 +167,8 @@ fixture_init(struct test_fixture *f, bool vs_preamble_descbuf)
    f->dev.dev.params.num_clusters_total = 1;
    simple_mtx_init(&f->dev.dev.bo_map_lock, mtx_plain);
    simple_mtx_init(&f->dev.dev.bo_mmap_lock, mtx_plain);
+   u_rwlock_init(&f->dev.descriptor_buffers.lock);
+   list_inithead(&f->dev.descriptor_buffers.list);
    hk_cmd_pending_init(&f->dev);
 
    f->pool.vk.base.device = &f->dev.vk;
@@ -433,6 +435,7 @@ fixture_fini(struct test_fixture *f)
    hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    hk_cmd_pending_finish(&f->dev);
+   u_rwlock_destroy(&f->dev.descriptor_buffers.lock);
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
    mtx_destroy(&f->inst.vk.debug_utils.callbacks_mutex);
@@ -2120,8 +2123,9 @@ test_descbuf_noop_does_not_split_m5_pass_merge(void)
    hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &cs_oi);
    CHECK(!cmd->state.m5_ordered_split);
 
-   /* 5. Embedded immutable samplers: initial bind triggers split, identical
-    *    rebind does NOT split, switching to a new BO triggers split. */
+   /* 5. Embedded immutable samplers hold only VK_DESCRIPTOR_TYPE_SAMPLER and
+    *    can never reference an image or buffer attachment, so binding or
+    *    rebinding them must NOT split an M5 ordered render-pass merge. */
    uint8_t emb_bytes[64] = {0};
    struct agx_va emb_va1 = {.addr = UINT64_C(0x9e100000), .size_B = 4096};
    struct agx_bo emb_bo1 = {.dev = &f.dev.dev, .va = &emb_va1, .size = 4096, .refcnt = 1};
@@ -2141,7 +2145,7 @@ test_descbuf_noop_does_not_split_m5_pass_merge(void)
    cmd->state.m5_ordered_split = false;
    hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
                                                   &emb_info);
-   CHECK(cmd->state.m5_ordered_split);
+   CHECK(!cmd->state.m5_ordered_split);
 
    cmd->state.m5_ordered_split = false;
    hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
@@ -2151,12 +2155,231 @@ test_descbuf_noop_does_not_split_m5_pass_merge(void)
    f.dsl1.embedded_samplers_bo = &emb_bo2;
    hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
                                                   &emb_info);
+   CHECK(!cmd->state.m5_ordered_split);
+
+   /* 6. A descriptor buffer set whose layout proves no graphics image bindings
+    *    (or a sampler-only descriptor buffer) must NOT split on offset bind. */
+   cmd->state.m5_ordered_split = false;
+   f.dsl0.no_gfx_image_bindings = true;
+   oi.pOffsets = &off_a;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
+   CHECK(!cmd->state.m5_ordered_split);
+   f.dsl0.no_gfx_image_bindings = false;
+
+   /* 7. VkBufferUsageFlags2CreateInfo in pNext overrides legacy usage == 0:
+    *    rebinding the same address as resource-capable via usage2 clears
+    *    descriptor_buffer_no_resources, updates buffer_no_gfx_{img,buf}_mask
+    *    even on an identical-address offset rebind, and triggers a split. */
+   const uint64_t db_addr = UINT64_C(0x32000000);
+   const VkDescriptorBufferBindingInfoEXT sampler_only_bind = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+      .address = db_addr,
+      .usage = VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT,
+   };
+   hk_CmdBindDescriptorBuffersEXT(hk_cmd_buffer_to_handle(cmd), 1,
+                                  &sampler_only_bind);
+   CHECK((cmd->state.descriptor_buffer_no_resources & BITFIELD_BIT(0)) != 0);
+   cmd->state.m5_ordered_split = false;
+   oi.pOffsets = &off_a;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
+   CHECK(!cmd->state.m5_ordered_split);
+   CHECK((cmd->state.gfx.descriptors.buffer_no_gfx_img_mask & BITFIELD_BIT(0)) != 0);
+   CHECK((cmd->state.gfx.descriptors.buffer_no_gfx_buf_mask & BITFIELD_BIT(0)) != 0);
+
+   const VkBufferUsageFlags2CreateInfo usage2_resource = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+      .usage = VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+   };
+   const VkDescriptorBufferBindingInfoEXT pnext_resource_bind = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+      .pNext = &usage2_resource,
+      .address = db_addr,
+      .usage = 0,
+   };
+   hk_CmdBindDescriptorBuffersEXT(hk_cmd_buffer_to_handle(cmd), 1,
+                                  &pnext_resource_bind);
+   CHECK((cmd->state.descriptor_buffer_no_resources & BITFIELD_BIT(0)) == 0);
+   cmd->state.m5_ordered_split = false;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
    CHECK(cmd->state.m5_ordered_split);
+   CHECK((cmd->state.gfx.descriptors.buffer_no_gfx_img_mask & BITFIELD_BIT(0)) == 0);
+   CHECK((cmd->state.gfx.descriptors.buffer_no_gfx_buf_mask & BITFIELD_BIT(0)) == 0);
+
+   /* 8. Conversely, VkBufferUsageFlags2CreateInfo with only SAMPLER bit
+    *    overrides legacy usage == RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT. */
+   const VkBufferUsageFlags2CreateInfo usage2_sampler = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+      .usage = VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT,
+   };
+   const VkDescriptorBufferBindingInfoEXT pnext_sampler_bind = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+      .pNext = &usage2_sampler,
+      .address = db_addr,
+      .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+   };
+   hk_CmdBindDescriptorBuffersEXT(hk_cmd_buffer_to_handle(cmd), 1,
+                                  &pnext_sampler_bind);
+   CHECK((cmd->state.descriptor_buffer_no_resources & BITFIELD_BIT(0)) != 0);
+   cmd->state.m5_ordered_split = false;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
+   CHECK(!cmd->state.m5_ordered_split);
+   CHECK((cmd->state.gfx.descriptors.buffer_no_gfx_img_mask & BITFIELD_BIT(0)) != 0);
+   CHECK((cmd->state.gfx.descriptors.buffer_no_gfx_buf_mask & BITFIELD_BIT(0)) != 0);
 
    f.dsl1.embedded_samplers = NULL;
    f.dsl1.embedded_samplers_bo = NULL;
    fixture_fini(&f);
    printf("PASS test_descbuf_noop_does_not_split_m5_pass_merge\n");
+}
+
+static void
+test_descbuf_first_read_materializes_deferred_frag_barriers(void)
+{
+   /* Regression test: a single FS draw reading images through an overlapping
+    * descriptor buffer must NOT return early out of hk_note_gfx_read_images()
+    * before updating m5_shader_reads_external and materializing deferred VDM
+    * (frag_img_barriers[]) and CDM (cdm_ro_img_barrier_frag) barriers. */
+   const uint64_t va_b = UINT64_C(0x81000000);
+   const uint64_t bloom_b = hk_sync_image_bloom(va_b);
+   const VkRect2D area = {{0, 0}, {64, 64}};
+
+   /* Case A: deferred attachment -> fragment read barrier (VDM cut). */
+   {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      f.dev.load_hazard_frag = true;
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+      hw_vs->info.reads_images = false;
+      fs->info.reads_images = true;
+      fs->info.img_read_sets_mask = BITFIELD_BIT(0);
+
+      struct hk_image img_b = {
+         .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+                .tiling = VK_IMAGE_TILING_OPTIMAL},
+         .plane_count = 1,
+         .planes = {{.addr = va_b}},
+         .va_bind_tracked = true,
+      };
+
+      struct hk_cs r1 = {.type = HK_CS_VDM};
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(cmd, &img_b.vk, 0, 0, 1, 64, 64, area,
+                                      false, false, true, true, false, va_b,
+                                      va_b + 0x10000ull, va_b,
+                                      va_b + 0x10000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      gfx->render.att_bloom = bloom_b;
+      list_addtail(&r1.node, &cmd->control_streams);
+      struct hk_cs *r1_slot = &r1;
+      hk_sync_stream_created(cmd, &r1, &r1_slot, false);
+      hk_sync_end_rendering(cmd, false);
+
+      const VkImageMemoryBarrier2 att_to_frag = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = hk_image_to_handle(&img_b),
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &att_to_frag,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      CHECK(cmd->sync.frag_img_barrier_count == 1);
+      CHECK(cmd->sync.frag_img_barrier_max_vdm == &r1);
+
+      struct hk_cs r2 = {.type = HK_CS_VDM};
+      hk_sync_begin_rendering(cmd, false);
+      gfx->render.color_att_count = 0;
+      list_addtail(&r2.node, &cmd->control_streams);
+      struct hk_cs *r2_slot = &r2;
+      hk_sync_stream_created(cmd, &r2, &r2_slot, false);
+
+      gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+      gfx->descriptors.embedded_samplers_mask = 0;
+      gfx->descriptors.buffer_no_gfx_img_mask = 0;
+      hk_note_gfx_read_images(cmd, &r2, hw_vs, fs, false);
+      CHECK(r2.sync.read_img_bloom == UINT64_MAX);
+      CHECK(r2.m5_shader_reads_external);
+      CHECK(r2.sync.dep[HK_SYNC_VDM].cut == &r1);
+      CHECK(r2.sync.read_img_def_gen == cmd->sync.def_img_barrier_gen + 1);
+      hk_sync_end_rendering(cmd, false);
+      fixture_fini(&f);
+   }
+
+   /* Case B: deferred compute -> fragment read-only barrier (CDM cut). */
+   {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      f.dev.load_hazard_frag = true;
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+      hw_vs->info.reads_images = false;
+      fs->info.reads_images = true;
+      fs->info.img_read_sets_mask = BITFIELD_BIT(0);
+
+      struct hk_image img_b = {
+         .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+                .tiling = VK_IMAGE_TILING_OPTIMAL},
+         .plane_count = 1,
+         .planes = {{.addr = va_b}},
+         .va_bind_tracked = true,
+      };
+
+      struct hk_cs c1 = {.type = HK_CS_CDM};
+      list_addtail(&c1.node, &cmd->control_streams);
+      struct hk_cs *c1_slot = &c1;
+      hk_sync_stream_created(cmd, &c1, &c1_slot, true);
+
+      const VkImageMemoryBarrier2 cs_to_frag = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = hk_image_to_handle(&img_b),
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &cs_to_frag,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      CHECK(cmd->sync.cdm_ro_img_barrier_frag_count == 1);
+      CHECK(cmd->sync.cdm_ro_img_barrier_frag_max_cdm == &c1);
+
+      struct hk_cs r2 = {.type = HK_CS_VDM};
+      hk_sync_begin_rendering(cmd, false);
+      gfx->render.color_att_count = 0;
+      list_addtail(&r2.node, &cmd->control_streams);
+      struct hk_cs *r2_slot = &r2;
+      hk_sync_stream_created(cmd, &r2, &r2_slot, false);
+
+      gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+      gfx->descriptors.embedded_samplers_mask = 0;
+      gfx->descriptors.buffer_no_gfx_img_mask = 0;
+      hk_note_gfx_read_images(cmd, &r2, hw_vs, fs, false);
+      CHECK(r2.sync.read_img_bloom == UINT64_MAX);
+      CHECK(r2.m5_shader_reads_external);
+      CHECK(r2.sync.dep[HK_SYNC_CDM].cut == &c1);
+      CHECK(r2.sync.read_img_def_gen == cmd->sync.def_img_barrier_gen + 1);
+      hk_sync_end_rendering(cmd, false);
+      fixture_fini(&f);
+   }
+
+   printf("PASS test_descbuf_first_read_materializes_deferred_frag_barriers\n");
 }
 
 static void
@@ -4359,6 +4582,7 @@ main(void)
    test_declines_and_guardrails();
    test_fast_ppp_word_parity_and_dyn_desc_rebind();
    test_descbuf_noop_does_not_split_m5_pass_merge();
+   test_descbuf_first_read_materializes_deferred_frag_barriers();
    test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
    test_vs_image_reads_desc_rebind_and_sync();
    test_preamble_root_dirty_deps_and_per_category_vs_bypass();

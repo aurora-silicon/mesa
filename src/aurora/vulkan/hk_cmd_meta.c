@@ -189,6 +189,8 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    save->deferred_rgba4_set0 =
       !!(desc->deferred_rgba4_sets_mask & BITFIELD_BIT(0));
    save->embedded_samplers0 = !!(desc->embedded_samplers_mask & BITFIELD_BIT(0));
+   save->buffer_no_gfx_img0 = !!(desc->buffer_no_gfx_img_mask & BITFIELD_BIT(0));
+   save->buffer_no_gfx_buf0 = !!(desc->buffer_no_gfx_buf_mask & BITFIELD_BIT(0));
    save->buffer_set0 = desc->root.sets[0];
    save->buffer_set_size0 = desc->set_sizes[0];
    if (save->has_push_desc0) {
@@ -212,6 +214,8 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    desc->border_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
    desc->deferred_rgba4_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
    desc->embedded_samplers_mask &= (uint16_t)~BITFIELD_BIT(0);
+   desc->buffer_no_gfx_img_mask &= (uint16_t)~BITFIELD_BIT(0);
+   desc->buffer_no_gfx_buf_mask &= (uint16_t)~BITFIELD_BIT(0);
 
    static_assert(sizeof(save->push) == sizeof(desc->root.push));
    memcpy(save->push, desc->root.push, sizeof(save->push));
@@ -335,6 +339,14 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->embedded_samplers_mask |= (uint16_t)BITFIELD_BIT(0);
    else
       desc->embedded_samplers_mask &= (uint16_t)~BITFIELD_BIT(0);
+   if (save->buffer_active0 && save->buffer_no_gfx_img0)
+      desc->buffer_no_gfx_img_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->buffer_no_gfx_img_mask &= (uint16_t)~BITFIELD_BIT(0);
+   if (save->buffer_active0 && save->buffer_no_gfx_buf0)
+      desc->buffer_no_gfx_buf_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->buffer_no_gfx_buf_mask &= (uint16_t)~BITFIELD_BIT(0);
    desc->non_push_generation++;
    desc->non_dynbuf_generation++;
 

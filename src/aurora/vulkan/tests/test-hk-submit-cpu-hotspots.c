@@ -1179,6 +1179,30 @@ test_pass_merge_buf_reads_and_seen_sets(void)
    CHECK(cs.pass_merge_buf_seen_sets_valid == 0);
    f.cmd.current_cs.gfx = NULL;
 
+   /* Regression test: non-embedded descriptor buffers live in app-writable
+    * VkBuffer storage and MUST mark pass_merge_buf_reads_unsafe = true even
+    * when their layouts have no buffer/image bindings (preventing copy/update
+    * hoisting ahead of descriptor reads), while embedded immutable samplers
+    * alone stay safe. */
+   memset(&cs, 0, sizeof(cs));
+   desc->bound_sets_mask = 0;
+   desc->sets[0] = NULL;
+   desc->buffer_active = BITFIELD_BIT(0);
+   desc->embedded_samplers_mask = 0;
+   desc->buffer_no_gfx_img_mask = BITFIELD_BIT(0);
+   desc->buffer_no_gfx_buf_mask = BITFIELD_BIT(0);
+   desc->non_push_generation++;
+   desc->non_dynbuf_generation++;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs, false);
+   CHECK(cs.pass_merge_buf_reads_unsafe);
+
+   memset(&cs, 0, sizeof(cs));
+   desc->embedded_samplers_mask = BITFIELD_BIT(0);
+   desc->non_push_generation++;
+   desc->non_dynbuf_generation++;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs, false);
+   CHECK(!cs.pass_merge_buf_reads_unsafe);
+
    free(vs_api);
    free(fs_api);
    printf("PASS test_pass_merge_buf_reads_and_seen_sets\n");

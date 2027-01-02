@@ -91,6 +91,39 @@ hk_binding_is_cs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
       stage_flags, VK_SHADER_STAGE_COMPUTE_BIT, type);
 }
 
+static bool
+hk_binding_is_gfx_image_view(VkShaderStageFlags stage_flags,
+                             VkDescriptorType type)
+{
+   const VkShaderStageFlags gfx_stages = VK_SHADER_STAGE_ALL_GRAPHICS |
+                                         VK_SHADER_STAGE_TASK_BIT_EXT |
+                                         VK_SHADER_STAGE_MESH_BIT_EXT;
+   return (stage_flags & gfx_stages) != 0 &&
+          (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+           type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+}
+
+static bool
+hk_binding_is_gfx_buffer(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   const VkShaderStageFlags gfx_stages = VK_SHADER_STAGE_ALL_GRAPHICS |
+                                         VK_SHADER_STAGE_TASK_BIT_EXT |
+                                         VK_SHADER_STAGE_MESH_BIT_EXT;
+   return (stage_flags & gfx_stages) != 0 &&
+          (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+           type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ||
+           type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR ||
+           type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+}
+
 /* Converted immutable samplers reserve one native record per image plane. */
 static unsigned
 binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
@@ -587,6 +620,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    uint64_t max_variable_size = 0;
    uint32_t dynamic_buffer_count = 0;
    uint8_t desc_buf_border_flags = 0;
+   layout->no_gfx_image_bindings = true;
+   layout->no_gfx_buffer_bindings = true;
 
    for (uint32_t b = 0; b < num_bindings; b++) {
       /* We stashed the pCreateInfo->pBindings[] index (plus one) in the
@@ -629,6 +664,11 @@ hk_CreateDescriptorSetLayout(VkDevice device,
          hk_binding_is_gfx_image(binding->stageFlags, binding->descriptorType);
       const bool is_cs_image_binding =
          hk_binding_is_cs_image(binding->stageFlags, binding->descriptorType);
+      if (hk_binding_is_gfx_image_view(binding->stageFlags,
+                                       binding->descriptorType))
+         layout->no_gfx_image_bindings = false;
+      if (hk_binding_is_gfx_buffer(binding->stageFlags, binding->descriptorType))
+         layout->no_gfx_buffer_bindings = false;
 
       layout->binding[b].flags = binding_flags;
       if (layout->binding[b].flags & late_binding_flags) {
@@ -1162,6 +1202,8 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    layout->non_variable_descriptor_buffer_size = non_variable_size;
    layout->max_buffer_size = max_buffer_size;
    layout->binding_count = binding_count;
+   layout->no_gfx_image_bindings = true;
+   layout->no_gfx_buffer_bindings = true;
    for (uint32_t b = 0; b < binding_count; ++b) {
       struct hk_descriptor_set_binding_layout *binding = &layout->binding[b];
       binding->type = blob_read_uint32(blob);
@@ -1223,6 +1265,10 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
          hk_binding_is_gfx_image(binding->stage_flags, binding->type);
       const bool is_cs_image =
          hk_binding_is_cs_image(binding->stage_flags, binding->type);
+      if (hk_binding_is_gfx_image_view(binding->stage_flags, binding->type))
+         layout->no_gfx_image_bindings = false;
+      if (hk_binding_is_gfx_buffer(binding->stage_flags, binding->type))
+         layout->no_gfx_buffer_bindings = false;
       if (binding->flags & late_binding_flags) {
          layout->has_update_after_bind = true;
          if (is_vs_image)

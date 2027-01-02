@@ -65,6 +65,8 @@ check_layout_equal(const struct hk_descriptor_set_layout *a,
    assert(a->has_uab_vs_images == b->has_uab_vs_images);
    assert(a->has_uab_gfx_images == b->has_uab_gfx_images);
    assert(a->has_uab_cs_images == b->has_uab_cs_images);
+   assert(a->no_gfx_image_bindings == b->no_gfx_image_bindings);
+   assert(a->no_gfx_buffer_bindings == b->no_gfx_buffer_bindings);
    assert(a->binding_count == b->binding_count);
    for (uint32_t i = 0; i < a->binding_count; ++i) {
       assert(a->binding[i].type == b->binding[i].type);

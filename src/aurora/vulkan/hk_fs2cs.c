@@ -463,6 +463,8 @@ struct hk_fs2cs_desc_snap {
    uint16_t border_sets_mask;
    uint16_t deferred_rgba4_sets_mask;
    uint16_t embedded_samplers_mask;
+   uint16_t buffer_no_gfx_img_mask;
+   uint16_t buffer_no_gfx_buf_mask;
    uint32_t push_active;
    uint32_t buffer_active;
 };
@@ -511,6 +513,8 @@ fs2cs_save_desc_snap(const struct hk_descriptor_state *d,
    s->border_sets_mask = d->border_sets_mask;
    s->deferred_rgba4_sets_mask = d->deferred_rgba4_sets_mask;
    s->embedded_samplers_mask = d->embedded_samplers_mask;
+   s->buffer_no_gfx_img_mask = d->buffer_no_gfx_img_mask;
+   s->buffer_no_gfx_buf_mask = d->buffer_no_gfx_buf_mask;
    s->push_active = d->push_active;
    s->buffer_active = d->buffer_active;
 }
@@ -531,6 +535,8 @@ fs2cs_load_desc_snap(struct hk_descriptor_state *d,
    d->border_sets_mask = s->border_sets_mask;
    d->deferred_rgba4_sets_mask = s->deferred_rgba4_sets_mask;
    d->embedded_samplers_mask = s->embedded_samplers_mask;
+   d->buffer_no_gfx_img_mask = s->buffer_no_gfx_img_mask;
+   d->buffer_no_gfx_buf_mask = s->buffer_no_gfx_buf_mask;
    d->push_active = s->push_active;
    d->buffer_active = s->buffer_active;
    if (mark_dirty) {

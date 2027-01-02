@@ -1937,6 +1937,10 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
    image->app_attachment =
       (app_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+   image->app_not_descriptor_readable =
+      ((app_usage | image->vk.usage) &
+       (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) == 0;
    const bool strictly_ro =
       app_usage != 0 &&
       (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |

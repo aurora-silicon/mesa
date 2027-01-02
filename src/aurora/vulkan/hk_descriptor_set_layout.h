@@ -87,6 +87,14 @@ struct hk_descriptor_set_layout {
     * elements concurrently while a submission referencing the set executes). */
    bool has_uab_cs_img_update_unused;
 
+   /* Precomputed at layout creation (fail-closed: false if uninitialized):
+    * true when the layout contains zero graphics-visible non-buffer VkImage
+    * bindings (SAMPLED_IMAGE, COMBINED_IMAGE_SAMPLER, STORAGE_IMAGE,
+    * INPUT_ATTACHMENT, MUTABLE_EXT) or zero graphics-visible buffer/texel-
+    * buffer bindings, respectively. */
+   bool no_gfx_image_bindings;
+   bool no_gfx_buffer_bindings;
+
    /* Precomputed at layout creation: true if any single-element STORAGE_BUFFER
     * binding without layout or binding flags is visible to compute shaders and
     * needs CPU backing provenance (hk_descriptor_set::storage_backings). */
