@@ -1788,10 +1788,13 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    if (dev->debug & AGX_DBG_NOSHADOW)
       return false;
 
-   /* If a resource is (or could be) shared or aliases user memory, shadowing
-    * would desync across processes or break the host pointer alias.
+   /* If a resource is (or could be) shared, pinned for cross-context in-place
+    * decompression, or aliases user memory, shadowing would desync across
+    * processes/contexts or break the host pointer alias.
     */
-   if (agx_resource_is_shared(rsrc) || (old->flags & AGX_BO_HOST_PTR))
+   if (agx_resource_is_shared(rsrc) ||
+       p_atomic_read(&rsrc->cross_context_image) ||
+       (old->flags & AGX_BO_HOST_PTR))
       return false;
 
    /* Do not shadow resources that are too large */
@@ -3550,6 +3553,8 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    struct agx_bo *old = rsrc->bo;
    rsrc->base.b.bind = new_res->base.b.bind;
    rsrc->layout = new_res->layout;
+   if (!rsrc->layout.compressed)
+      p_atomic_set(&rsrc->cross_context_image, false);
    p_atomic_set(&rsrc->modifier, new_res->modifier);
    rsrc->bo = new_res->bo;
    new_res->bo = old;
@@ -3570,16 +3575,32 @@ void
 agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
                const char *reason)
 {
-   /* A shared compressed Interchange or GPU-tiled resource cannot be
-    * reallocated to a new BO: swapping rsrc->bo would detach it from the
-    * display or peer holding the dma-buf. GPU-tiled images are decompressed in
-    * place by the batch that uses them, while Interchange fails closed. G18G
-    * has neither path for a GPU-tiled import and still reallocates it.
+   /* An unsubmitted blit in another context is tracked by that context's
+    * writer table on the current BO handle. When multiple contexts exist on
+    * this screen, pin private compressed resources to in-place decompression
+    * whenever supported instead of swapping rsrc->bo through
+    * transition_resource(), and bump desc_generation so cached sampler views
+    * repack with uncompressed descriptors.
     */
-   if (agx_resource_is_shared_interchange(rsrc) ||
+   if (rsrc->layout.compressed && !agx_resource_is_shared(rsrc) &&
+       p_atomic_read(&ctx->base.screen->num_contexts) > 1 &&
+       !p_atomic_read(&rsrc->cross_context_image) &&
+       agx_resource_can_decompress_in_place(rsrc)) {
+      p_atomic_set(&rsrc->cross_context_image, true);
+      agx_resource_bump_desc_generation(rsrc);
+   }
+
+   /* A shared compressed resource (Interchange or GPU-tiled, including
+    * pre-feature G18G imports) or a private resource pinned by
+    * cross_context_image cannot be reallocated to a new BO: swapping rsrc->bo
+    * would detach it from peers or hide unsubmitted writes in sibling
+    * contexts. Supported GPU-tiled images decompress in place in the batch
+    * that uses them, while unsupported shared layouts fail closed.
+    */
+   if (agx_resource_is_shared(rsrc) ||
        agx_resource_decompresses_in_place(rsrc)) {
       perf_debug_ctx(
-         ctx, "Refusing to reallocate shared compressed resource due to %s",
+         ctx, "Refusing to reallocate compressed resource due to %s",
          reason);
       return;
    }

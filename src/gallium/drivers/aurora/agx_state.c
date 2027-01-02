@@ -288,15 +288,6 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
          agx_resource_mark_bound(rsrc);
          if (!rsrc->layout.writeable_image &&
              (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)) {
-
-            /* An unsubmitted blit is tracked by the old BO handle only in
-             * its own context. Keep that handle on chips that can decompress
-             * the image in place, just as for a dma-buf.
-             */
-            if (rsrc->layout.compressed &&
-                p_atomic_read(&pctx->screen->num_contexts) > 1)
-               p_atomic_set(&rsrc->cross_context_image, true);
-
             agx_decompress(ctx, rsrc, "Shader image");
          }
 
@@ -307,7 +298,7 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
 
          if (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)
             assert(rsrc->layout.writeable_image ||
-                   agx_resource_is_shared_interchange(rsrc) ||
+                   agx_resource_is_shared(rsrc) ||
                    agx_resource_decompresses_in_place(rsrc));
       }
    }
@@ -2167,9 +2158,10 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
     * `ctx->framebuffer`. Reallocating private targets uncompressed here avoids
     * re-entering with the spilling framebuffer when the blitter restores
     * `ctx->framebuffer` and avoids an extra per-batch CDM decompress pass.
-    * Shared Gen9 and M5 GPU_TILED_COMPRESSED spilled targets instead
-    * decompress in place via libagx_agx3_decompress in agx_batch_init_state()
-    * without swapping rsrc->bo, while G18G and Interchange remain fail-closed.
+    * Shared Gen9/M5 and cross-context private Gen9/M5/G18G GPU_TILED_COMPRESSED
+    * spilled targets instead decompress in place via libagx_agx3_decompress in
+    * agx_batch_init_state() without swapping rsrc->bo, while Interchange and
+    * shared G18G remain fail-closed.
     */
    const struct agx_device *dev = agx_device(pctx->screen);
    if (!agx_gallium_shared_compression_supported(
@@ -2186,11 +2178,26 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
       }
 
       if (any_compressed) {
-         struct agx_tilebuffer_layout tib = agx_gallium_tilebuffer_layout(
-            dev, formats, state->nr_cbufs,
-            util_framebuffer_get_num_samples(state),
-            util_framebuffer_get_num_layers(state) > 1);
-         if (agx_tilebuffer_spills(&tib)) {
+         const unsigned samples = util_framebuffer_get_num_samples(state);
+         const unsigned layers = util_framebuffer_get_num_layers(state);
+         /* M5 only renders non-resident MRTs in a single spilled-RT pass when
+          * single-sample and single-layer (agx_g17g_mrt_one_pass()); MSAA and
+          * layered MRTs split into single-attachment passes and never spill. */
+         if (agx_chip_g17_m5(dev->chip) && (samples > 1 || layers > 1))
+            any_compressed = false;
+
+         struct agx_tilebuffer_layout tib = {0};
+         if (any_compressed) {
+            tib = agx_chip_g17_m5(dev->chip) &&
+                     !agx_g17g_fb_mrt_resident(dev, state)
+                     ? agx_build_tilebuffer_layout_rt0_resident(
+                          formats, state->nr_cbufs, samples,
+                          AGX_G17G_MAX_BYTES_PER_TILE,
+                          AGX_G17G_MAX_SAMPLES_PER_TILE)
+                     : agx_gallium_tilebuffer_layout(
+                          dev, formats, state->nr_cbufs, samples, layers > 1);
+         }
+         if (any_compressed && agx_tilebuffer_spills(&tib)) {
             for (unsigned i = 0; i < state->nr_cbufs; ++i) {
                if (!tib.spilled[i] || !state->cbufs[i].texture)
                   continue;
@@ -2879,7 +2886,7 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
              cfg.levels > 1 && layers == 1 &&
              cfg.dimension == AGX_TEXTURE_DIMENSION_2D &&
              tex->layout.tiling != AIL_TILING_LINEAR &&
-             !tex->layout.compressed) {
+             (!tex->layout.compressed || emrt)) {
             if (level > 0) {
                cfg.buffer += tex->layout.level_offsets_B[level];
                cfg.width = u_minify(view->resource->width0, level);
@@ -9997,16 +10004,17 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          continue;
       }
 
-      /* A shared compressed Interchange image cannot be reallocated with
-       * PIPE_BIND_SHADER_IMAGE in agx_set_shader_images(), leaving
-       * layout.writeable_image false and layout.compressed true. Fail closed
-       * on writable storage-image bindings instead of writing through a
-       * compressed Interchange PBE. */
+      /* A shared compressed resource that cannot decompress in place
+       * (Interchange, or a shared G18G import without G18_COMPUTE_RESOURCES)
+       * cannot be reallocated with PIPE_BIND_SHADER_IMAGE in
+       * agx_set_shader_images(), leaving layout.writeable_image false and
+       * layout.compressed true. Fail closed on writable storage-image
+       * bindings instead of writing through a compressed PBE. */
       if (!internal && (view->shader_access & PIPE_IMAGE_ACCESS_WRITE) &&
           view->resource->target != PIPE_BUFFER &&
-          agx_resource_is_shared_interchange(img_rsrc)) {
+          !img_rsrc->layout.writeable_image && !img_no_compress) {
          agx_native_descriptor_reject_batch(
-            batch, "writable interchange storage image");
+            batch, "writable compressed storage image");
          return;
       }
 
@@ -14036,7 +14044,7 @@ agx_precomp_shader_launchable(const struct agx_device *dev,
 static void
 agx_launch_precomp_m5(struct agx_batch *batch, struct agx_grid grid,
                       const struct agx_precompiled_shader *cs,
-                      const void *args, size_t arg_size)
+                      const void *args, size_t arg_size, bool texture_state)
 {
    /* Driver work, not an application dispatch (agx_batch_sibling_queue). */
    batch->compute_internal = true;
@@ -14055,6 +14063,7 @@ agx_launch_precomp_m5(struct agx_batch *batch, struct agx_grid grid,
               cs->b.workgroup.y, cs->b.workgroup.z, cs->info.nr_gprs);
 
    if (!agx_precomp_shader_launchable(dev, cs) ||
+       (g18 && texture_state && !agx_g18_compute_resources(dev)) ||
        !args || !arg_size || arg_size > UINT16_MAX * 2u ||
        /* G18G launches an indirect-local grid through Apple's six-word
         * record; the setup kernels write the six u32 it reads. */
@@ -14194,6 +14203,7 @@ agx_launch_precomp_m5(struct agx_batch *batch, struct agx_grid grid,
       struct agx_cdm_dispatch *dispatch = util_dynarray_element(
          &batch->cdm_dispatch, struct agx_cdm_dispatch,
          util_dynarray_num_elements(&batch->cdm_dispatch, struct agx_cdm_dispatch) - 1);
+      dispatch->texture_state = texture_state;
       dispatch->resources = (struct drm_asahi_g18_compute_resources){
          .version = 1,
          .flags = 1u | (agx_is_indirect(grid) ? 8u : 0u),
@@ -14431,6 +14441,10 @@ agx_precomp_launchable(struct agx_context *ctx, enum libagx_program program)
          agx_m5_precomp_admitted(program, ctx->in_tess)))
       return false;
 
+   if (agx_chip_is_agx3d(dev->chip) && agx_m5_precomp_decompress(program) &&
+       !agx_g18_compute_resources(dev))
+      return false;
+
    const struct agx_precompiled_shader *cs =
       agx_get_precompiled(&ctx->bg_eot, program);
    return agx_precomp_shader_launchable(dev, cs);
@@ -14459,7 +14473,8 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
          return;
       }
 
-      agx_launch_precomp_m5(batch, grid, cs, args, arg_size);
+      agx_launch_precomp_m5(batch, grid, cs, args, arg_size,
+                            agx_m5_precomp_decompress(program));
       return;
    }
 
@@ -14907,12 +14922,13 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
                (key->raw16_load_mask & BITFIELD_BIT(rt))
                   ? agx_raw_f16_uint_format(target->format)
                   : target->format;
-            if (!agx_pack_texture(
+            if (!agx_pack_texture_internal(
                    AGX_DESCRIPTOR_GENERATION_10,
                    (struct agx_gallium_texture_descriptor *)texture.cpu +
                       2 * rt,
                    agx_resource(target->texture), reload_format,
-                   &sampler_view))
+                   &sampler_view,
+                   agx_attachment_reads_uncompressed(batch, rt)))
                return agx_reject_g17g_tile(batch, "M5 reload texture");
          }
          struct agx_gallium_sampler_descriptor samplers[2] = {0};
@@ -21308,8 +21324,18 @@ agx_legalize_feedback_loop_surf(struct agx_context *ctx,
    if (agx_resource(surf->texture) != rsrc || !rsrc->layout.compressed)
       return;
 
-   /* Decompress if we can and shadow if we can't. */
-   if (agx_resource_is_shared(rsrc) || agx_resource_decompresses_in_place(rsrc)) {
+   /* Decompress in place if shared or pinned for cross-context in-place
+    * decompression; otherwise call agx_decompress(), which either reallocates
+    * uncompressed (single-context) or pins cross_context_image so we
+    * decompress in place right away on this draw.
+    */
+   if (!agx_resource_is_shared(rsrc) &&
+       !agx_resource_decompresses_in_place(rsrc))
+      agx_decompress(ctx, rsrc, "Texture feedback loop");
+
+   if (rsrc->layout.compressed &&
+       (agx_resource_is_shared(rsrc) ||
+        agx_resource_decompresses_in_place(rsrc))) {
       struct agx_batch *batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
@@ -21330,8 +21356,6 @@ agx_legalize_feedback_loop_surf(struct agx_context *ctx,
        * uncompressed despite having a compressed layout.
        */
       batch->feedback |= bit;
-   } else {
-      agx_decompress(ctx, rsrc, "Texture feedback loop");
    }
 
    /* Not required by the spec, just for debug */
@@ -26316,7 +26340,8 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
 
    perf_debug(dev, "Decompressing in-place due to: %s", reason);
 
-   if (agx_gallium_shared_color_decompress_supported(dev->chip)) {
+   if (agx_gallium_shared_color_decompress_supported(dev->chip) ||
+       (agx_chip_is_agx3d(dev->chip) && agx_g18_compute_resources(dev))) {
       if (layout->tiling != AIL_TILING_GPU ||
           util_format_is_depth_or_stencil(layout->format) ||
           (rsrc->base.b.target == PIPE_TEXTURE_3D && layout->levels != 1) ||
@@ -26443,8 +26468,9 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
       return;
    }
 
-   /* libagx_decompress_images is a byte-exact AGX2 24+24 ABI. Other non-AGX2
-    * chips (G18G) stay fail-closed until their decompression path is wired.
+   /* libagx_decompress_images is a byte-exact AGX2 24+24 ABI. Non-AGX2 chips
+    * without an in-place decompression path (such as pre-feature G18G lacking
+    * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) stay fail-closed.
     */
    if (!agx_gallium_descriptor_generation_is_agx2(descriptor_generation)) {
       {

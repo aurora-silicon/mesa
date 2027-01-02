@@ -938,19 +938,63 @@ check_sharegroup_desc_generation(struct pipe_screen *screen)
       CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
       struct agx_gallium_texture_descriptor comp_desc = agx_cview1->desc;
 
+      struct agx_bo *orig_comp_bo = comp_rsrc->bo;
+      const bool expect_in_place =
+         agx_resource_can_decompress_in_place(comp_rsrc);
+
       agx_decompress(ctx2, comp_rsrc, "sharegroup peer decompress");
-      CHECK(!comp_rsrc->layout.compressed);
+      if (expect_in_place) {
+         CHECK(comp_rsrc->bo == orig_comp_bo);
+         CHECK(comp_rsrc->layout.compressed);
+         CHECK(agx_resource_decompresses_in_place(comp_rsrc));
+      } else {
+         CHECK(!comp_rsrc->layout.compressed);
+      }
       CHECK(comp_rsrc->desc_generation == 2);
       CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
 
       draw_tri(pctx1);
       CHECK(agx_cview1->desc_generation == comp_rsrc->desc_generation);
-      CHECK(memcmp(&agx_cview1->desc, &comp_desc, desc_size) != 0);
+      if (!expect_in_place)
+         CHECK(memcmp(&agx_cview1->desc, &comp_desc, desc_size) != 0);
 
       pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
       pipe_sampler_view_reference(&cview1, NULL);
    }
    pipe_resource_reference(&comp_res, NULL);
+
+   /* 2b. Peer agx_decompress() on a compressed depth texture (excluded from
+    *     in-place decompression on all generations) still reallocates and
+    *     forces ctx1 to repack with a different descriptor while dirty == 0. */
+   struct pipe_resource *z_res = create_tex2d(
+      screen, PIPE_FORMAT_Z32_FLOAT, 256, 256,
+      PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL);
+   struct agx_resource *z_rsrc = agx_resource(z_res);
+   if (z_rsrc->layout.compressed &&
+       !agx_resource_can_decompress_in_place(z_rsrc)) {
+      struct pipe_sampler_view *zview1 =
+         create_view(pctx1, z_res, PIPE_FORMAT_Z32_FLOAT);
+      struct agx_sampler_view *agx_zview1 = (struct agx_sampler_view *)zview1;
+
+      pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 1, 0, &zview1);
+      draw_tri(pctx1);
+      CHECK(agx_zview1->desc_generation == 1);
+      CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+      struct agx_gallium_texture_descriptor z_desc = agx_zview1->desc;
+
+      agx_decompress(ctx2, z_rsrc, "sharegroup peer depth decompress");
+      CHECK(!z_rsrc->layout.compressed);
+      CHECK(z_rsrc->desc_generation == 2);
+      CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+      draw_tri(pctx1);
+      CHECK(agx_zview1->desc_generation == z_rsrc->desc_generation);
+      CHECK(memcmp(&agx_zview1->desc, &z_desc, desc_size) != 0);
+
+      pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      pipe_sampler_view_reference(&zview1, NULL);
+   }
+   pipe_resource_reference(&z_res, NULL);
 
    /* 3. Peer agx_shadow() on a shared buffer bound as UBO + VBO on ctx1 while
     *    ctx1 has dirty == 0. */
