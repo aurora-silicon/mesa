@@ -4706,3 +4706,156 @@ TEST(SharedByteOffsets, BitfieldSlicesShiftedMasksAndInPlaceEmit)
    EXPECT_EQ(nir_def_as_alu(st[5]->src[0].ssa)->op, nir_op_ior);
    ralloc_free(b.shader);
 }
+
+TEST(SharedByteOffsets, ExactDivideUshrMaskedImadshlEnablesBaseFold)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "exact-divide-ushr-imadshl");
+   b.shader->info.shared_size = 8192;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_load_local_invocation_index(&b);
+   nir_def *row = nir_iand_imm(&b, tid, 0x3f);
+   nir_def *bit0 = nir_iand_imm(&b, tid, 0x1);
+   nir_def *bit3_div2 = nir_ushr_imm(&b, nir_iand_imm(&b, tid, 0x8), 1);
+   nir_def *lane_off = nir_imadshl_agx(&b, bit3_div2, nir_imm_int(&b, 1),
+                                       bit0, nir_imm_int(&b, 3));
+   nir_def *row_bytes = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                        row, nir_imm_int(&b, 2));
+
+   nir_def *off0 = nir_u2u16(&b, nir_iadd(&b, row_bytes, lane_off));
+   nir_def *off144 =
+      nir_u2u16(&b, nir_iadd(&b, nir_iadd_imm(&b, row_bytes, 144), lane_off));
+
+   nir_intrinsic_instr *l0 =
+      nir_def_as_intrinsic(nir_load_shared(&b, 1, 32, off0, .align_mul = 4));
+   nir_intrinsic_instr *l144 =
+      nir_def_as_intrinsic(nir_load_shared(&b, 1, 32, off144, .align_mul = 4));
+   nir_store_global(&b, nir_iadd(&b, &l0->def, &l144->def),
+                    nir_load_preamble(&b, 1, 64), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_lower_shared_element_index(b.shader));
+   nir_opt_constant_folding(b.shader);
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after exact-divide-ushr-imadshl");
+
+   /* Neither load's element index may retain an outer ushr(_, 2). */
+   nir_intrinsic_instr *loads[2] = {l0, l144};
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar s = nir_scalar_resolved(nir_get_io_offset_src(loads[i])->ssa, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(s));
+      ASSERT_EQ(nir_scalar_alu_op(s), nir_op_u2u16);
+      nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(inner));
+      EXPECT_NE(nir_scalar_alu_op(inner), nir_op_ushr);
+   }
+
+   /* With the affine sum exposed, +144 folds cleanly into LDTG.base. */
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after base fold");
+   EXPECT_EQ(nir_intrinsic_base(l0), 0u);
+   EXPECT_EQ(nir_intrinsic_base(l144), 144u);
+   EXPECT_EQ(nir_get_io_offset_src(l0)->ssa, nir_get_io_offset_src(l144)->ssa);
+
+   ralloc_free(b.shader);
+}
+
+TEST(SharedByteOffsets, ExactDivideUshrMaskedNegativeControls)
+{
+   /* Case 1: ushr(iand(tid, 0xc), 1) can produce 2 (not a multiple of 4), so
+    * exact division by 4 must decline and keep the outer ushr(_, 2). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "exact-divide-non-mult");
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *bad = nir_ushr_imm(&b, nir_iand_imm(&b, tid, 0xc), 1);
+      nir_def *addr = nir_iadd(&b, nir_ishl_imm(&b, tid, 2), bad);
+      nir_intrinsic_instr *ld = nir_def_as_intrinsic(
+         nir_load_shared(&b, 1, 32, nir_u2u16(&b, addr), .align_mul = 4));
+      nir_store_global(&b, &ld->def, nir_load_preamble(&b, 1, 64), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_shared_element_index(b.shader));
+      nir_validate_shader(b.shader, "exact-divide-non-mult");
+
+      nir_scalar s = nir_scalar_resolved(nir_get_io_offset_src(ld)->ssa, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(s));
+      ASSERT_EQ(nir_scalar_alu_op(s), nir_op_u2u16);
+      nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(inner));
+      EXPECT_EQ(nir_scalar_alu_op(inner), nir_op_ushr);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: top-level iand(tid, 0xfffc) must NOT expand into a new iand+ushr
+    * when dividing at root; keeping ushr(existing_iand, 2) avoids duplicating
+    * the mask when the byte offset has other uses. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "exact-divide-root-iand");
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *masked = nir_iand_imm(&b, tid, 0xfffc);
+      nir_intrinsic_instr *ld = nir_def_as_intrinsic(
+         nir_load_shared(&b, 1, 32, nir_u2u16(&b, masked), .align_mul = 4));
+      nir_store_global(&b, nir_iadd(&b, &ld->def, masked),
+                       nir_load_preamble(&b, 1, 64), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_shared_element_index(b.shader));
+      nir_validate_shader(b.shader, "exact-divide-root-iand");
+
+      nir_scalar s = nir_scalar_resolved(nir_get_io_offset_src(ld)->ssa, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(s));
+      ASSERT_EQ(nir_scalar_alu_op(s), nir_op_u2u16);
+      nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(inner));
+      EXPECT_EQ(nir_scalar_alu_op(inner), nir_op_ushr);
+      EXPECT_EQ(nir_scalar_chase_alu_src(inner, 0).def, masked);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: ushr(x, r) with r + shift >= bit_size can still be non-zero in
+    * [1, 2^(bit_size - r) - 1], so it is not an exact multiple of 2^shift and
+    * must be declined rather than folded to 0 (which would drop carries,
+    * borrows, or multiplied low bits across iadd/isub/imul). */
+   for (unsigned form = 0; form < 3; ++form) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "exact-divide-ushr-oob");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *a = nir_channel(&b, id, 0);
+      nir_def *c = nir_channel(&b, id, 1);
+      nir_def *ua = nir_ushr_imm(&b, a, 30);
+      nir_def *uc = nir_ushr_imm(&b, c, 30);
+      nir_def *addr = NULL;
+      if (form == 0) {
+         /* iadd(ushr(a, 30), ushr(c, 30)): e.g. 2 + 2 = 4 -> index 1, not 0. */
+         addr = nir_iadd(&b, ua, uc);
+      } else if (form == 1) {
+         /* imul(ushr(a, 30), 2): e.g. 2 * 2 = 4 -> index 1, not 0. */
+         addr = nir_imul(&b, ua, nir_imm_int(&b, 2));
+      } else {
+         /* isub(isub(ishl(x, 2), ushr(a, 30)), ushr(c, 30)): borrow across bit 2. */
+         nir_def *x = nir_channel(&b, id, 2);
+         addr = nir_isub(&b, nir_isub(&b, nir_ishl_imm(&b, x, 2), ua), uc);
+      }
+      nir_intrinsic_instr *ld = nir_def_as_intrinsic(
+         nir_load_shared(&b, 1, 32, nir_u2u16(&b, addr), .align_mul = 4));
+      nir_store_global(&b, &ld->def, nir_load_preamble(&b, 1, 64), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_shared_element_index(b.shader));
+      nir_validate_shader(b.shader, "exact-divide-ushr-oob");
+
+      nir_scalar s = nir_scalar_resolved(nir_get_io_offset_src(ld)->ssa, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(s));
+      ASSERT_EQ(nir_scalar_alu_op(s), nir_op_u2u16);
+      nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(inner));
+      EXPECT_EQ(nir_scalar_alu_op(inner), nir_op_ushr);
+      EXPECT_EQ(nir_scalar_chase_alu_src(inner, 0).def, addr);
+      ralloc_free(b.shader);
+   }
+}
