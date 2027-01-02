@@ -1681,6 +1681,76 @@ TEST(LowerAddressCheckedOffsets, FragmentScaledDescriptor)
 
 } // namespace
 
+TEST(CheckedRecordAddress, ReuseLiveByteIndex)
+{
+   enum Case {
+      Exact, Component, MinDisp, MaskedShift, Disabled, Wrap, WrongShift,
+      Signed, Dead, Plain, BadScale, AlreadyBytes, Shared, Late, FarGuard,
+      FarProducer, WrongChannel, Overshift,
+   };
+   for (Case c : {Exact, Component, MinDisp, MaskedShift, Disabled, Wrap,
+                  WrongShift, Signed, Dead, Plain, BadScale, AlreadyBytes,
+                  Shared, Late, FarGuard, FarProducer, WrongChannel, Overshift}) {
+      SCOPED_TRACE(c);
+      const bool fold =
+         c == Exact || c == Component || c == MinDisp || c == MaskedShift;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "record byte index");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *pair = nir_load_preamble(&b, 2, 32, .base = 4);
+      nir_def *raw = nir_channel(&b, pair, 1);
+      nir_def *bounded = nir_iand_imm(&b, pair, 0xffff);
+      nir_def *x = c == Wrap ? raw : nir_channel(&b, bounded, 1);
+      nir_def *y = c == WrongChannel ? nir_channel(&b, bounded, 0) : x;
+      const unsigned shift = c == WrongShift ? 5 : c == MaskedShift ? 38 : 6;
+      nir_def *bytes =
+         c == Late ? nullptr : nir_ishl(&b, y, nir_imm_int(&b, shift));
+      nir_def *limit = raw;
+      if (c == FarProducer) {
+         for (unsigned i = 0; i < 9; i++)
+            limit = nir_iadd_imm(&b, limit, 1);
+      }
+      nir_def *words = nir_ishl_imm(&b, x, c == Overshift ? 29 : 3);
+      if (c == Wrap)
+         nir_def_as_alu(words)->no_unsigned_wrap = true;
+      const int delta = c == MinDisp ? -32768 : c == Component ? -8 : 8;
+      const unsigned disp =
+         (uint32_t)(uint16_t)delta << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT;
+      const unsigned flags = c == AlreadyBytes ? AGX_NIR_MEMORY_INDEX_BYTES
+                             : c == BadScale   ? 3u : 1u;
+      const enum gl_access_qualifier access =
+         c == Plain       ? (enum gl_access_qualifier)0
+         : c == Component ? ACCESS_ROBUST_PER_COMPONENT
+                          : ACCESS_ROBUST_PER_ELEMENT;
+      nir_def *v = nir_load_agx(
+         &b, 1, 32, ptr, words, .access = access, .base = disp | flags,
+         .format = PIPE_FORMAT_R32_UINT, .sign_extend = c == Signed);
+      if (c == Late)
+         bytes = nir_ishl_imm(&b, y, shift);
+      if (c == FarGuard) {
+         for (unsigned i = 0; i < 9; i++)
+            limit = nir_iadd_imm(&b, limit, 1);
+      }
+      if (c == Shared)
+         limit = words;
+      nir_def *checked = c == Dead ? raw : bytes;
+      nir_def *guard = nir_bounds_lt_agx(&b, v, checked, limit);
+      nir_store_global(&b, guard, ptr, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before record byte index");
+      EXPECT_EQ(agx_nir_fold_agx_byte_offsets(b.shader, true, c != Disabled),
+                fold);
+      nir_validate_shader(b.shader, "after record byte index");
+      nir_intrinsic_instr *ld = nir_def_as_intrinsic(v);
+      EXPECT_EQ(ld->src[1].ssa, fold ? bytes : words);
+      EXPECT_EQ(nir_intrinsic_base(ld),
+                disp | (fold ? AGX_NIR_MEMORY_INDEX_BYTES : flags));
+      EXPECT_EQ(nir_intrinsic_access(ld), access);
+      EXPECT_EQ(nir_def_as_alu(guard)->src[1].src.ssa, checked);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(CheckedRecordAddress, ReuseByteOffsetOnlyWhenExact)
 {
    enum Case { Bounded, Wrap, WrongField, WrongIndex, NonzeroFallback, Signed };

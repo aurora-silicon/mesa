@@ -3034,6 +3034,77 @@ reuse_checked_bytes(nir_builder *b, nir_intrinsic_instr *intr, nir_scalar off,
    return true;
 }
 
+/* Share the byte shift with the load's own bounds check. Keep the
+ * producer, load and check close together so the scheduler loses little
+ * freedom to sink the shift. The scaled index must die at this load.
+ */
+static bool
+reuse_record_byte_index(nir_intrinsic_instr *intr, nir_scalar off,
+                        unsigned scale, const struct lower_address_options *opts)
+{
+   if (off.def != intr->src[1].ssa || !list_is_singular(&off.def->uses) ||
+       !nir_scalar_is_alu(off) || nir_scalar_alu_op(off) != nir_op_ishl)
+      return false;
+
+   nir_scalar x = nir_scalar_chase_alu_src(off, 0);
+   nir_scalar sh = nir_scalar_chase_alu_src(off, 1);
+   if (!nir_scalar_is_const(sh) || x.def->bit_size != 32)
+      return false;
+
+   const unsigned amount = (nir_scalar_as_uint(sh) & 31) + scale;
+   if (amount >= 32)
+      return false;
+
+   nir_instr *next = &intr->instr;
+   for (unsigned i = 0; i < 8; ++i) {
+      next = nir_instr_next(next);
+      if (!next)
+         break;
+      if (next->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *guard = nir_instr_as_alu(next);
+      if (guard->op != nir_op_bounds_lt_agx ||
+          guard->src[0].src.ssa != &intr->def)
+         continue;
+
+      nir_def *bytes = guard->src[1].src.ssa;
+      nir_scalar byte = nir_get_scalar(bytes, 0);
+      if (bytes->num_components != 1 || bytes->bit_size != 32 ||
+          !nir_scalar_is_alu(byte) || nir_scalar_alu_op(byte) != nir_op_ishl ||
+          !nir_scalar_equal(nir_scalar_chase_alu_src(byte, 0), x))
+         continue;
+
+      nir_scalar shift = nir_scalar_chase_alu_src(byte, 1);
+      if (!nir_scalar_is_const(shift) ||
+          (nir_scalar_as_uint(shift) & 31) != amount)
+         continue;
+
+      nir_instr *prev = &intr->instr;
+      for (unsigned j = 0; j < 8 && prev != nir_def_instr(bytes); ++j) {
+         prev = nir_instr_prev(prev);
+         if (!prev)
+            break;
+      }
+      if (prev != nir_def_instr(bytes))
+         continue;
+
+      /* The hardware scales after zero extension. Prove the complete
+       * byte index fits even if the shader supplied a no-wrap flag.
+       */
+      if (nir_unsigned_upper_bound(opts->shader, lower_address_ranges(opts),
+                                   x) > (UINT32_MAX >> amount))
+         return false;
+
+      const unsigned disp =
+         nir_intrinsic_base(intr) & AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+      nir_src_rewrite(&intr->src[1], bytes);
+      nir_intrinsic_set_base(intr, disp | AGX_NIR_MEMORY_INDEX_BYTES);
+      return true;
+   }
+   return false;
+}
+
 static bool
 fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
                            void *data)
@@ -3117,9 +3188,16 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
    if (!cur_se && !changed && options->fold_record_offsets &&
        intr->intrinsic == nir_intrinsic_load_agx &&
        nir_intrinsic_format(intr) == PIPE_FORMAT_R32_UINT &&
-       options->shader->info.stage == MESA_SHADER_COMPUTE &&
-       reuse_checked_bytes(b, intr, off, options))
-      return true;
+       options->shader->info.stage == MESA_SHADER_COMPUTE) {
+      if (flags <= 2 && intr->def.num_components == 1 &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT)) &&
+          reuse_record_byte_index(intr, off, scale, options))
+         return true;
+
+      if (reuse_checked_bytes(b, intr, off, options))
+         return true;
+   }
 
    /* Bounded descriptor indices often use a 128-byte stride. A shift by
     * 5..8 takes two shifted adds. Let the load supply the last four bits
