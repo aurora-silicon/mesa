@@ -2191,8 +2191,10 @@ struct agx_resource {
     */
    uint64_t last_shared_decompress_seq;
 
-   /* A writable image bind may race a pending upload in another context.
-    * Keep using in-place decompression even after that context exits.
+   /* A cross-context decompression (writable shader image, incompatible view
+    * or render-target format, Gen9 cube view, or spilled MRT target) may race
+    * a pending upload in another context. Keep using in-place decompression
+    * even after that context exits.
     */
    bool cross_context_image;
 
@@ -2405,26 +2407,45 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
  * metadata, so the modifier does not change and peers keep reading the image
  * through it.
  *
- * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 and M5
- * only colour. G18G has no in-place decompression in Gallium.
+ * AGX2 (G13/G14), Gen9, and M5 decompress compressed colour images this way,
+ * and G18G decompresses compressed colour images when the kernel exposes
+ * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES. Depth/stencil images are excluded
+ * across all generations (ZLS stores do not honour batch->feedback, and
+ * combined depth+stencil formats cannot be packed into an AGX2 in-place
+ * decompress texture descriptor) so private depth/stencil textures continue
+ * to copy to uncompressed via transition_resource().
  */
 static inline bool
-agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
+agx_resource_can_decompress_in_place(const struct agx_resource *rsrc)
 {
    if (!rsrc->layout.compressed || rsrc->layout.tiling != AIL_TILING_GPU ||
-       (!agx_resource_is_shared(rsrc) && !p_atomic_read(&rsrc->cross_context_image)))
+       util_format_is_depth_or_stencil(rsrc->base.b.format) ||
+       util_format_is_depth_or_stencil(rsrc->layout.format))
       return false;
 
-   const enum agx_chip chip = agx_device(rsrc->base.b.screen)->chip;
+   const struct agx_device *dev = agx_device(rsrc->base.b.screen);
+   const enum agx_chip chip = dev->chip;
 
    if (agx_gallium_shared_compression_supported(
           agx_chip_descriptor_generation(chip)))
       return true;
 
-   return agx_gallium_shared_color_decompress_supported(chip) &&
-          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
-          !(rsrc->base.b.target == PIPE_TEXTURE_3D &&
-            rsrc->layout.levels != 1);
+   if (rsrc->base.b.target == PIPE_TEXTURE_3D && rsrc->layout.levels != 1)
+      return false;
+
+   if (agx_gallium_shared_color_decompress_supported(chip))
+      return true;
+
+   return agx_chip_is_agx3d(chip) && agx_g18_compute_resources(dev);
+}
+
+static inline bool
+agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
+{
+   if (!agx_resource_is_shared(rsrc) && !p_atomic_read(&rsrc->cross_context_image))
+      return false;
+
+   return agx_resource_can_decompress_in_place(rsrc);
 }
 
 static inline bool
