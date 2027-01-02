@@ -746,7 +746,7 @@ agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
  * formats (sample-zero semantics), sRGB (linear averaging), 32-bit floats and
  * packed R11G11B10F/R9G9B9E5F words (raw-bit IMGWBLK) on the shader resolve
  * path. */
-static bool
+bool
 agx_g17p_direct_resolve_format(enum pipe_format format)
 {
    if (!agx_pipe_format_valid(format) ||
@@ -1364,6 +1364,11 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
     * u_blitter bans recursive usage.
     */
+   agx_flush_msrtt_shadow_writer(ctx, agx_resource(info->src.resource),
+                                 "Blit MSRTT src");
+   agx_flush_msrtt_shadow_writer(ctx, agx_resource(info->dst.resource),
+                                 "Blit MSRTT dst");
+
    agx_legalize_render_compression(ctx, agx_resource(info->dst.resource),
                                    info->dst.format, info->dst.level,
                                    info->dst.box.z);
@@ -1490,7 +1495,7 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * from the WSI image. Keep that copy in the same tile batch, and publish
     * the tile directly back to the WSI image when the swap resolve arrives.
     */
-   if (agx_chip_native_agx3(dev->chip) &&
+   if (!ctx->in_msrtt_blit && agx_chip_native_agx3(dev->chip) &&
        agx_g17p_direct_resolve_blit_shape(info, false)) {
       if (agx_g17p_attach_direct_resolve(ctx, info->dst.resource,
                                        info->src.resource, false)) {
@@ -3128,6 +3133,8 @@ agx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
 
    agx_resource_mark_bound(agx_resource(prsc));
    agx_finish_late_resolve(agx_context(pctx));
+   agx_flush_msrtt_shadow_writer(agx_context(pctx), agx_resource(prsc),
+                                 "Generate mipmap MSRTT");
 
    const enum agx_chip chip = agx_device(pctx->screen)->chip;
    if (agx_generate_mipmap_sampled(pctx, agx_resource(prsc), format, base_level,

@@ -1016,6 +1016,25 @@ struct agx_batch {
     */
    bool has_sample_locations;
 
+   /* Direct TBDR multisampled-render-to-texture on RT0: the tilebuffer is
+    * multisampled while batch->key.cbufs[0].texture is single-sampled, so BG
+    * reloads broadcast the 1x texture and EOT resolves directly to it.
+    */
+   bool msrtt_direct;
+
+   /* Which depth/stencil planes of an MSRTT shadow zsbuf had valid contents
+    * prior to this batch (PIPE_CLEAR_DEPTH / PIPE_CLEAR_STENCIL, recorded
+    * before agx_batch_writes marks them valid).
+    */
+   uint8_t msrtt_zs_was_valid;
+
+   /* Shadow MSAA surfaces for MSRTT attachments that cannot use direct TBDR
+    * EOT resolve (e.g. F32, integer, sRGB, MRT, depth/stencil MSRTT2, layered,
+    * or HAL300 chips). Bit i (0..7) is color attachment i; bit 8 is zsbuf.
+    */
+   uint16_t msrtt_shadow_mask;
+   struct pipe_surface msrtt_shadow[PIPE_MAX_COLOR_BUFS + 1];
+
    /* Whether the bound FS needs a primitive ID that is not supplied by the
     * bound hardware VS (software GS)
     */
@@ -1654,6 +1673,8 @@ struct agx_context {
    struct agx_streamout streamout;
    uint16_t sample_mask;
    bool sample_locations_enabled;
+   bool in_msrtt_blit;
+   BITSET_DECLARE(msrtt_preparing, AGX_MAX_BATCHES);
    uint8_t sample_locations[4];
    struct pipe_framebuffer_state framebuffer;
 
@@ -2944,6 +2965,49 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
+
+bool agx_g17p_direct_resolve_format(enum pipe_format format);
+
+static inline bool
+agx_surface_is_msrtt(const struct pipe_surface *surf)
+{
+   return surf && surf->texture && surf->nr_samples > 1 &&
+          util_res_sample_count(surf->texture) == 1;
+}
+
+static inline const struct pipe_surface *
+agx_batch_render_cbuf(const struct agx_batch *batch, unsigned rt)
+{
+   if (batch->msrtt_shadow_mask & BITFIELD_BIT(rt))
+      return &batch->msrtt_shadow[rt];
+   return &batch->key.cbufs[rt];
+}
+
+static inline const struct pipe_surface *
+agx_batch_render_zsbuf(const struct agx_batch *batch)
+{
+   if (batch->msrtt_shadow_mask & BITFIELD_BIT(PIPE_MAX_COLOR_BUFS))
+      return &batch->msrtt_shadow[PIPE_MAX_COLOR_BUFS];
+   return &batch->key.zsbuf;
+}
+
+static inline void
+agx_flush_msrtt_shadow_writer(struct agx_context *ctx,
+                              struct agx_resource *rsrc, const char *reason)
+{
+   if (!rsrc || !rsrc->bo || ctx->blitter->running)
+      return;
+
+   struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
+   if (writer && agx_batch_is_active(writer) && writer->msrtt_shadow_mask)
+      agx_flush_batch_for_reason(ctx, writer, reason);
+
+   if (rsrc->separate_stencil && rsrc->separate_stencil->bo) {
+      writer = agx_writer_get(ctx, rsrc->separate_stencil->bo->handle);
+      if (writer && agx_batch_is_active(writer) && writer->msrtt_shadow_mask)
+         agx_flush_batch_for_reason(ctx, writer, reason);
+   }
+}
 
 /* SNORM does not round trip through a shader, so its bytes are copied as SINT.
  * The formats that start with alpha or X have no SINT form in the format table.

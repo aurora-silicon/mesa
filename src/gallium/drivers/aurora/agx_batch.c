@@ -727,6 +727,10 @@ agx_batch_init(struct agx_context *ctx,
    batch->viewport_inset = (struct agx_pixel_inset){0};
    batch->viewport_cuts = false;
    batch->has_sample_locations = false;
+   batch->msrtt_direct = false;
+   batch->msrtt_zs_was_valid = 0;
+   batch->msrtt_shadow_mask = 0;
+   memset(batch->msrtt_shadow, 0, sizeof(batch->msrtt_shadow));
 
    if (!batch->syncobj) {
       int ret = drmSyncobjCreate(dev->fd, 0, &batch->syncobj);
@@ -1064,6 +1068,12 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
       batch->stage_uniforms = NULL;
    }
 
+   for (unsigned i = 0; i < ARRAY_SIZE(batch->msrtt_shadow); ++i)
+      pipe_resource_reference(&batch->msrtt_shadow[i].texture, NULL);
+   batch->msrtt_shadow_mask = 0;
+   batch->msrtt_direct = false;
+   batch->msrtt_zs_was_valid = 0;
+
    util_unreference_framebuffer_state(&batch->key);
    agx_batch_mark_complete(batch);
 }
@@ -1288,7 +1298,9 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
       for (i = 0; i < AGX_MAX_BATCHES; ++i) {
          struct agx_batch *candidate = &ctx->batches.slots[i];
          bool cand_submitted = BITSET_TEST(ctx->batches.submitted, i);
-         if (candidate->submit_quarantined)
+         if (candidate->submit_quarantined ||
+             BITSET_TEST(ctx->msrtt_preparing, i) ||
+             (ctx->blitter->running && candidate->msrtt_shadow_mask))
             continue;
 
          /* Prefer submitted batches first */
@@ -1541,8 +1553,15 @@ agx_flush_writer_except(struct agx_context *ctx, struct agx_resource *rsrc,
          perf_debug_ctx(ctx, "%s writer due to: %s\n", sync ? "Sync" : "Flush",
                         reason);
       }
-      if (agx_batch_is_active(writer))
+      if (agx_batch_is_active(writer)) {
          agx_flush_batch(ctx, writer);
+         /* Flushing an MSRTT shadow batch resolves into rsrc in a follow-up
+          * batch that becomes rsrc's new writer; re-query so sync waits on it.
+          */
+         struct agx_batch *new_writer = agx_writer_get(ctx, rsrc->bo->handle);
+         if (new_writer && new_writer != except)
+            writer = new_writer;
+      }
       if (sync && agx_batch_is_queued(writer))
          agx_submit_pending(ctx);
       /* Check for submitted state, because if the batch was a no-op it'll
@@ -2064,6 +2083,11 @@ agx_batch_attachment_conflicts(const struct agx_batch *prev,
           agx_batch_attachment_conflicts_bo(
              prev, batch, agx_resource(fb->cbufs[i].texture)->bo))
          return true;
+      const struct pipe_surface *render_cb = agx_batch_render_cbuf(batch, i);
+      if (render_cb->texture && render_cb->texture != fb->cbufs[i].texture &&
+          agx_batch_attachment_conflicts_bo(
+             prev, batch, agx_resource(render_cb->texture)->bo))
+         return true;
    }
 
    if (fb->resolve &&
@@ -2073,6 +2097,17 @@ agx_batch_attachment_conflicts(const struct agx_batch *prev,
 
    if (fb->zsbuf.texture) {
       struct agx_resource *zs = agx_resource(fb->zsbuf.texture);
+      if (agx_batch_attachment_conflicts_bo(prev, batch, zs->bo))
+         return true;
+      if (zs->separate_stencil &&
+          agx_batch_attachment_conflicts_bo(prev, batch,
+                                            zs->separate_stencil->bo))
+         return true;
+   }
+
+   const struct pipe_surface *render_zs = agx_batch_render_zsbuf(batch);
+   if (render_zs->texture && render_zs->texture != fb->zsbuf.texture) {
+      struct agx_resource *zs = agx_resource(render_zs->texture);
       if (agx_batch_attachment_conflicts_bo(prev, batch, zs->bo))
          return true;
       if (zs->separate_stencil &&
