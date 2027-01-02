@@ -211,14 +211,70 @@ run_tests_after_last_discard(nir_builder *b, bool uniform_tests)
    }
 }
 
-static void
+static nir_instr *
 run_tests_at_start(nir_shader *shader)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
 
-   nir_sample_mask_agx(&b, nir_imm_intN_t(&b, ALL_SAMPLES, 16),
-                       nir_imm_intN_t(&b, ALL_SAMPLES, 16));
+   nir_intrinsic_instr *intr =
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, ALL_SAMPLES, 16),
+                          nir_imm_intN_t(&b, ALL_SAMPLES, 16));
+   return &intr->instr;
+}
+
+/* Under VK_EXT_post_depth_coverage (which requires EarlyFragmentTests),
+ * SampleMask input must reflect coverage after early depth/stencil tests and
+ * before any shader discard/demote. Sample live coverage once at shader entry
+ * (immediately after any forced-early sample_mask_agx) and rewrite all
+ * load_sample_mask_in intrinsics to that value. */
+static bool
+lower_post_depth_coverage_sample_mask_in(nir_shader *shader,
+                                         nir_instr *after_early_tests)
+{
+   if (!shader->info.fs.post_depth_coverage)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   bool has_load = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_sample_mask_in) {
+            has_load = true;
+            break;
+         }
+      }
+      if (has_load)
+         break;
+   }
+   if (!has_load)
+      return false;
+
+   nir_builder b = nir_builder_at(
+      after_early_tests ? nir_after_instr(after_early_tests)
+                        : nir_before_impl(impl));
+   nir_def *post_mask = nir_load_sample_mask(&b);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_sample_mask_in)
+            continue;
+
+         nir_def *repl = post_mask;
+         if (intr->def.bit_size != post_mask->bit_size) {
+            b.cursor = nir_before_instr(instr);
+            repl = nir_u2uN(&b, post_mask, intr->def.bit_size);
+         }
+         nir_def_replace(&intr->def, repl);
+      }
+   }
+
+   return true;
 }
 
 static bool
@@ -236,12 +292,16 @@ lower_sample_mask(nir_shader *shader, bool uniform_tests)
        * AGX_PASS_TYPE_TRANSLUCENT with hardware ISP early-Z alone still allows
        * TBDR hidden-surface removal to drop earlier memory writes behind a
        * closer later opaque draw. */
+      nir_instr *early = NULL;
       if (shader->info.fs.uses_discard || writes_zs ||
           shader->info.writes_memory) {
-         run_tests_at_start(shader);
-      } else {
-         return nir_no_progress(impl);
+         early = run_tests_at_start(shader);
       }
+
+      bool progress = early != NULL;
+      progress |= lower_post_depth_coverage_sample_mask_in(shader, early);
+      if (!progress)
+         return nir_no_progress(impl);
    } else if (shader->info.fs.uses_discard) {
       /* If we have zs_emit, the tests will be triggered by zs_emit, otherwise
        * we need to trigger tests explicitly. Allow sample_mask with zs_emit.
@@ -1153,11 +1213,12 @@ lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
 
    const bool ran_early = early && (shader->info.fs.uses_discard || writes_zs ||
                                     shader->info.writes_memory);
-   if (ran_early)
-      run_tests_at_start(shader);
+   nir_instr *early_instr = ran_early ? run_tests_at_start(shader) : NULL;
+   bool progress = ran_early;
+   progress |= lower_post_depth_coverage_sample_mask_in(shader, early_instr);
 
    if (!shader->info.fs.uses_discard)
-      return nir_progress(ran_early, impl, nir_metadata_control_flow);
+      return nir_progress(progress, impl, nir_metadata_control_flow);
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    struct deferred_ctx ctx = {

@@ -5226,17 +5226,14 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_get_sr_to(b, dst, AGX_SR_INPUT_SAMPLE_MASK);
 
    case nir_intrinsic_load_sample_mask:
-      if ((b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
-           !agx_is_agx3d(&b->shader->key->dev)) ||
-          (agx_is_agx3d(&b->shader->key->dev) &&
-           (b->shader->key->fs.nr_samples == 2 ||
-            b->shader->key->fs.nr_samples == 4))) {
-         /* G17P/G18G covered samples are bits 0..3 of native W16 SR39, the word
-          * Apple's multisample fragments AND with each sample's bit before
-          * that sample's tile store. Unlike the API input mask, this changes
-          * after depth/stencil tests and cannot be CSE'd across them. Generic
-          * MS image spills also consume it; AGX2's W32 SR60 is not their G18
-          * coverage register. Native454 grounds the G18 sample-word use. */
+      if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
+         /* G17P/G18G covered samples are bits 0..3 (0..7 on G18G) of native
+          * W16 SR39, the word Apple's multisample fragments AND with each
+          * sample's bit before that sample's tile store. Unlike the API input
+          * mask, this changes after depth/stencil tests and cannot be CSE'd
+          * across them. Generic MS image spills and post_depth_coverage also
+          * consume it; AGX2's W32 SR60 is not a valid G18 coverage register.
+          * Native454 grounds the G18 sample-word use. */
          agx_index native = agx_temp(b->shader, AGX_SIZE_16);
          agx_get_sr_coverage_to(b, native, AGX_SR_INPUT_SAMPLE_MASK);
          return agx_mov_to(b, dst, agx_and(b, native, agx_immediate(

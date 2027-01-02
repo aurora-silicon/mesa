@@ -379,6 +379,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
       .EXT_physical_device_drm = true,
+      .EXT_post_depth_coverage = true,
 #ifdef HK_USE_WSI_PLATFORM
       .EXT_present_timing = true,
 #endif

@@ -12923,6 +12923,70 @@ out:
    return all_ok;
 }
 
+static bool
+test_g18g_post_depth_coverage_sample_mask(void)
+{
+   /* VK_EXT_post_depth_coverage lowers load_sample_mask_in to 32-bit
+    * load_sample_mask. On G18G (emit_agx3d), every sample count — including
+    * 1x, dynamic (0), and 8x — must emit W16 SR39 (AGX_SR_INPUT_SAMPLE_MASK)
+    * rather than AGX2's W32 SR60 (AGX_SR_COVERAGE_MASK), which emit_agx3d
+    * refuses during binary packing. */
+   static const unsigned samples[] = {0, 1, 2, 4, 8};
+   bool all_ok = true;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G18G post_depth_coverage FS");
+      b.shader->info.fs.early_fragment_tests = true;
+      b.shader->info.fs.post_depth_coverage = true;
+
+      nir_def *mask = nir_load_sample_mask_in(&b);
+      nir_def *val = nir_u2f32(&b, mask);
+      fs_store_colour(&b, nir_vec4(&b, val, val, val, nir_imm_float(&b, 1.0f)));
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      agx_preprocess_nir(b.shader);
+
+      bool lowered =
+         agx_nir_lower_sample_mask_deferred_m5(b.shader, false);
+      bool has_post_mask = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_sample_mask)
+               has_post_mask = true;
+         }
+      }
+      if (!lowered || !has_post_mask) {
+         fprintf(stderr,
+                 "G18G post_depth_coverage (%ux): lowering missed load_sample_mask\n",
+                 samples[i]);
+         ralloc_free(b.shader);
+         all_ok = false;
+         continue;
+      }
+
+      struct agx_shader_key key = {
+         .no_preamble = true,
+         .fs.nr_samples = samples[i],
+      };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+
+      struct agx_shader_part part = {0};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      ralloc_free(b.shader);
+      if (!ok || !part.binary || part.info.binary_size == 0) {
+         fprintf(stderr,
+                 "G18G post_depth_coverage (%ux): compile/pack failed (ok=%d sz=%u)\n",
+                 samples[i], ok, part.info.binary_size);
+         all_ok = false;
+      }
+      free(part.binary);
+   }
+
+   return all_ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -13445,6 +13509,7 @@ main(int argc, char **argv)
    RUN(test_barycentric_first_fan);
    RUN(test_agx_16bit_tex_src_legalize);
    RUN(test_agx_late_const_fold_store_scratch);
+   RUN(test_g18g_post_depth_coverage_sample_mask);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

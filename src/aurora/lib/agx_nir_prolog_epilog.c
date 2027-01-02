@@ -2879,7 +2879,7 @@ agx_nir_lower_g17p_1x_sample_shading(nir_shader *s)
 
    const bool sample_shading = s->info.fs.uses_sample_shading;
    nir_lower_single_sampled_options options = {
-      .lower_sample_mask_in = true,
+      .lower_sample_mask_in = !s->info.fs.post_depth_coverage,
    };
    bool progress = nir_lower_single_sampled(s, &options);
 
