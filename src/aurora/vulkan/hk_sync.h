@@ -1262,6 +1262,14 @@ struct hk_sync_cdm_rec {
     * VkImages). Safe for a later indirect_vdm_pre_gfx rewind to skip, but NOT
     * for a render's TA wait (its owning render must still wait on it). */
    bool pure_indirect_vdm_pre_gfx;
+   /* True only when the CDM stream is a bare timestamp carrier (zero app
+    * compute/transfer writes, no query access/reset, no host flush, no
+    * transitions or heap slots) that publishes only its timestamp slot(s). */
+   bool bare_stamp_carrier;
+   /* True when the CDM stream accesses queries, timestamps, host flushes,
+    * immediate writes, transitions, or heap slots, and must therefore inherit
+    * full prefix absorbed-stamp VDM dependencies. */
+   bool needs_stamp_vdm;
    struct hk_sync_va_ranges write_buf_ranges;
    struct hk_sync_va_ranges read_buf_ranges;
 };
@@ -1444,6 +1452,14 @@ struct hk_sync_stream {
     * cdm_write_buf_ranges.exact && cdm_write_buf_tracked_cmds == cs->stats.cmds. */
    uint32_t cdm_write_buf_tracked_cmds;
    bool cdm_write_buf_poisoned;
+   /* True once an image-accessing compute stream (or a pure-buffer transfer
+    * immediately following one) copies from a VA range written by that compute
+    * stream into a destination buffer (GPU-computed buffer publication). */
+   bool cdm_gpu_buf_publish;
+   /* Sticky marker set when hk_sync_check_cs() closes a cdm_gpu_buf_publish
+    * stream at a vertex-stage consumer barrier so hk_sync_merge_delays() keeps
+    * subsequent compute work separate for downstream (including cross-CB) TA. */
+   bool cdm_vtx_consumer_cut;
    struct hk_sync_va_ranges cdm_write_buf_ranges;
    struct hk_sync_deferred_buf_sets cdm_write_uab_buf_sets;
    /* Exact CDM buffer read VA ranges (CS UBOs + SSBOs + copy src + indirect
@@ -2697,6 +2713,10 @@ void hk_sync_pre_gfx_overwrites_programs(struct hk_cmd_buffer *cmd,
 void hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_cs **slot, bool compute);
 void hk_sync_check_cs(struct hk_cmd_buffer *cmd);
+void hk_sync_maybe_split_image_buf_cs(struct hk_cmd_buffer *cmd,
+                                      bool incoming_accesses_imgs,
+                                      bool incoming_is_compute);
+bool hk_sync_cs_needs_absorbed_stamp_vdm(const struct hk_cs *cs);
 
 /* Stage class of work entering the open general compute stream. Keep this
  * equivalent to stream_kind() for &cmd->current_cs.cs. */
@@ -3315,6 +3335,15 @@ unsigned hk_sync_strip_dead_clear_vdms(
  * Populates emit_order[0..stream_count-1] with the submission emission order,
  * remaps CDM indices/barriers in resolved[] and queue->sync ordinals/recent_cdm,
  * and returns the number of hoisted pre_gfx streams (0 when unchanged). */
+unsigned hk_sync_hoist_pre_gfx_cdms_ex(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t sq_vdm_count, uint32_t sq_cdm_count,
+   struct hk_sync_resolved *resolved, unsigned stream_count,
+   const bool *skip_mask, bool alias_mem_stale, uint32_t last_stale_att_cb,
+   bool linear_alias_live, bool cross_type_img_alias, bool live_3d_2d_compat,
+   uint32_t *emit_order);
+
 unsigned hk_sync_hoist_pre_gfx_cdms(
    struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
    unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],

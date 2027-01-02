@@ -10956,6 +10956,18 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       return;
 
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (!cmd->state.deferred_clear_count && !cmd->m5_rt_capture &&
+       !s->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr) {
+      if (!cmd->in_meta) {
+         const bool incoming_imgs =
+            s->info.writes_images ||
+            hk_agx3_shader_accesses_images_for_cdm(cmd, s, NULL);
+         hk_sync_maybe_split_image_buf_cs(cmd, incoming_imgs, true);
+      } else if (hk_sync_is_pure_buf_xfer(cmd) && !s->info.writes_images &&
+                 !s->info.reads_images && !s->b.info.texture_state_count) {
+         hk_sync_maybe_split_image_buf_cs(cmd, false, false);
+      }
+   }
    const bool cond_active = hk_conditional_render_is_active(
       &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
    const bool indirect = agx_is_indirect(grid);

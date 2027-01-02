@@ -437,7 +437,7 @@ ta_rewind_vdm(const struct hk_sync_dag *d, const struct hk_cs *cs, uint64_t v,
        s->brl_transition || s->vtx_exec || cs->gen1_native_vertex_rq ||
        cs->timestamp.start.handle || cs->timestamp.vtx_end.handle ||
        cs->query_access || cs->g17p_timestamp_query || d->linear_alias ||
-       d->stale_images || d->stale_memory ||
+       d->stale_memory || (d->stale_images && s->vtx_images) ||
        (s->vtx_images && s->vtx_img_unsafe && !vtx_img_bloom &&
         (d->type_alias || !hk_sync_stream_dim_ok(s))))
       return v;
@@ -454,10 +454,24 @@ ta_rewind_vdm(const struct hk_sync_dag *d, const struct hk_cs *cs, uint64_t v,
    const uint64_t covered = MAX2(cdm, q->retired_ord[HK_SYNC_CDM]);
    while (v > floor) {
       const struct hk_sync_vdm_att *att = render_at(q, v);
-      if (!att || att->cdm_wait > covered || !att->atts_exact ||
-          (!att->ta_demote_safe && !att->ta_demote_fs_safe &&
-           !att->fs_write_buf_exact) ||
-          !ta_excludes_render(d, s, att, vtx_buf, vtx_img_bloom))
+      if (!att || att->cdm_wait > covered)
+         break;
+
+      /* An image-only alias generation change invalidates the attachment
+       * bloom, not the buffer exclusion proof. For an earlier CB's
+       * attachment-only render, a buffer-only vertex half does not need
+       * the bloom. Keep the full FRAG wait and the subsequent tile pass.
+       * The demotion proof uses the producer's buffer/image
+       * alias generation, independently of the image bloom. */
+      const bool attachment_only =
+         v <= d->cb_vdm_start && q->load_hazard_frag &&
+         !d->stale_buf_images && !s->vtx_images && !att->writes_memory &&
+         (att->ta_demote_safe || att->ta_demote_fs_safe);
+      if (!attachment_only &&
+          (!att->atts_exact ||
+           (!att->ta_demote_safe && !att->ta_demote_fs_safe &&
+            !att->fs_write_buf_exact) ||
+           !ta_excludes_render(d, s, att, vtx_buf, vtx_img_bloom)))
          break;
       if ((v > d->cb_vdm_start || !q->load_hazard_frag) &&
           (att->att_bloom & s->att_bloom))
@@ -574,11 +588,13 @@ ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
          c > d->base[HK_SYNC_CDM] && d->local_cdm[slot].ordinal == c
             ? d->local_cdm_cs[slot] : NULL;
       if (!e ||
-          !hk_sync_cdm_props_disjoint_for_vdm_ta(
-             cs, writer, e->pure_opt_img, e->write_img_dims, e->write_img_exact,
-             e->write_img_bloom, e->write_img_partial_bloom, e->buf_write_exact,
-             &e->write_buf_ranges, vtx_buf, vtx_img_bloom,
-             q->load_hazard_frag_cdm && c <= frag, d->type_alias, d->compat_3d))
+          (!(e->bare_stamp_carrier && !hk_sync_cs_needs_absorbed_stamp_vdm(cs)) &&
+           !hk_sync_cdm_props_disjoint_for_vdm_ta(
+              cs, writer, e->pure_opt_img, e->write_img_dims,
+              e->write_img_exact, e->write_img_bloom, e->write_img_partial_bloom,
+              e->buf_write_exact, &e->write_buf_ranges, vtx_buf, vtx_img_bloom,
+              q->load_hazard_frag_cdm && c <= frag, d->type_alias,
+              d->compat_3d)))
          break;
       max_skipped_vdm = MAX2(max_skipped_vdm, e->vdm_wait);
       const uint64_t t = c - 1;
@@ -635,7 +651,7 @@ resolve_exact_pre_gfx(const struct hk_sync_dag *d, const struct hk_cs *cs,
    while (c_need > c_stop) {
       const struct hk_sync_cdm_rec *e = compute_at(d, c_need);
       if (!e ||
-          (!e->pure_indirect_vdm_pre_gfx &&
+          (!e->pure_indirect_vdm_pre_gfx && !e->bare_stamp_carrier &&
            (!e->buf_write_exact ||
             hk_sync_va_ranges_overlap_cl(&e->write_buf_ranges,
                                       &cs->sync.indirect_buf_ranges))))
@@ -979,24 +995,32 @@ rewind_compute_deps(const struct hk_sync_dag *d, const struct hk_cs *cs,
    const uint64_t covered_ta = MAX2(vdm_ta, covered_frag);
    uint64_t checked_vdm = covered_frag;
 
+   const bool cs_no_stamp = !hk_sync_cs_needs_absorbed_stamp_vdm(cs);
    while (c > floor) {
       const struct hk_sync_cdm_rec *e = compute_at(d, c);
-      if (!e ||
-          !(e->buf_write_exact || e->pure_indirect_vdm_pre_gfx) ||
-          !e->buf_read_exact || !e->write_img_exact || !e->img_access_exact)
+      if (!e)
          break;
-      /* Check all 3 buffer hazards (RAW, WAR, WAW) on 128B cache lines. */
-      if (e->buf_write_exact) {
-         if (hk_sync_va_ranges_overlap_cl(&e->write_buf_ranges, rd) ||
-             hk_sync_va_ranges_overlap_cl(&e->write_buf_ranges, wr))
+      if (!(e->bare_stamp_carrier && cs_no_stamp)) {
+         if (!(e->buf_write_exact || e->pure_indirect_vdm_pre_gfx) ||
+             !e->buf_read_exact)
+            break;
+         /* Check all 3 buffer hazards (RAW, WAR, WAW) on 128B cache lines. */
+         if (e->buf_write_exact) {
+            if (hk_sync_va_ranges_overlap_cl(&e->write_buf_ranges, rd) ||
+                hk_sync_va_ranges_overlap_cl(&e->write_buf_ranges, wr))
+               break;
+         }
+         if (hk_sync_va_ranges_overlap_cl(&e->read_buf_ranges, wr))
+            break;
+         /* Check all 3 image hazards (RAW, WAR, WAW); only require exactness
+          * on e for an image direction that cs actually accesses. */
+         if (img_acc != 0 &&
+             (!e->write_img_exact || (e->write_img_bloom & img_acc) != 0))
+            break;
+         if (img_wr != 0 &&
+             (!e->img_access_exact || (e->access_img_bloom & img_wr) != 0))
             break;
       }
-      if (hk_sync_va_ranges_overlap_cl(&e->read_buf_ranges, wr))
-         break;
-      /* Check all 3 image hazards (RAW, WAR, WAW). */
-      if ((e->write_img_bloom & img_acc) != 0 ||
-          (e->access_img_bloom & img_wr) != 0)
-         break;
       /* Check transitive VDM dependencies carried by e. */
       bool vdm_ok = true;
       for (uint64_t r = e->vdm_wait; r > checked_vdm; --r) {
