@@ -5547,9 +5547,18 @@ hk_QueueWaitIdle(VkQueue _queue)
       return res;
    }
 
+   const bool lock_queue =
+      queue->vk.real_queue != NULL || queue->vk.internally_synchronized;
+
+   if (lock_queue)
+      simple_mtx_lock(&queue->vk.lock);
    uint64_t target = queue->drm.timeline_value;
    uint64_t empty_target = queue->drm.empty_wait_point;
+   uint32_t empty_syncobj = queue->drm.empty_wait_syncobj;
    uint64_t sparse_target = queue->drm.sparse_wait_point;
+   uint32_t sparse_syncobj = queue->drm.sparse_wait_syncobj;
+   if (lock_queue)
+      simple_mtx_unlock(&queue->vk.lock);
 
    /* A parked submission that another thread flushed may have failed after
     * taking a timeline point, which then never materializes. The loss is
@@ -5568,24 +5577,33 @@ hk_QueueWaitIdle(VkQueue _queue)
       hk_queue_note_signalled(queue, target);
    }
 
-   if (empty_target > 0 && queue->drm.empty_wait_syncobj) {
+   if (empty_target > 0 && empty_syncobj) {
       VkResult res = hk_queue_wait_timeline_point(
-         dev, queue, queue->drm.empty_wait_syncobj, empty_target);
+         dev, queue, empty_syncobj, empty_target);
       if (res != VK_SUCCESS)
          return res;
 
+      if (lock_queue)
+         simple_mtx_lock(&queue->vk.lock);
       if (queue->drm.empty_wait_point == empty_target)
          queue->drm.empty_wait_point = 0;
+      if (queue->drm.empty_wait_external_point <= empty_target)
+         queue->drm.empty_wait_external_point = 0;
+      if (lock_queue)
+         simple_mtx_unlock(&queue->vk.lock);
    }
 
-   if (sparse_target > 0 && queue->drm.sparse_wait_syncobj) {
+   if (sparse_target > 0 && sparse_syncobj) {
       VkResult res = hk_queue_wait_timeline_point(
-         dev, queue, queue->drm.sparse_wait_syncobj, sparse_target);
+         dev, queue, sparse_syncobj, sparse_target);
       if (res != VK_SUCCESS)
          return res;
 
-      if (queue->drm.sparse_wait_point == sparse_target)
-         queue->drm.sparse_wait_point = 0;
+      if (lock_queue)
+         simple_mtx_lock(&queue->vk.lock);
+      hk_queue_clear_waited_sparse_point(queue, sparse_target);
+      if (lock_queue)
+         simple_mtx_unlock(&queue->vk.lock);
    }
 
    if (dev->host_qcopy_enabled &&

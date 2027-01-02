@@ -15,6 +15,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 
+#include "c11/threads.h"
+#include "util/simple_mtx.h"
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device_aurora.h"
 #include "drm-uapi/asahi_drm.h"
@@ -155,6 +157,7 @@ struct recorded_wait {
 static struct recorded_wait recorded_waits[16];
 static unsigned recorded_wait_count;
 static uint32_t fail_wait_handle;
+static void (*wait_hook_fn)(uint32_t handle, uint64_t point);
 
 int
 __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
@@ -174,6 +177,8 @@ __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
          .handle = handles[i],
          .point = points[i],
       };
+      if (wait_hook_fn)
+         wait_hook_fn(handles[i], points[i]);
       if (fail_wait_handle && handles[i] == fail_wait_handle) {
          errno = EIO;
          return -1;
@@ -370,6 +375,7 @@ reset_mocks(void)
    recorded_transfer_count = 0;
    recorded_wait_count = 0;
    fail_wait_handle = 0;
+   wait_hook_fn = NULL;
    mock_query_handle = 0;
    mock_query_value = 0;
    mock_query_ret = 0;
@@ -840,6 +846,193 @@ test_queue_wait_idle_waits_on_empty_wait_syncobj(void)
    printf("QueueWaitIdle empty_wait_syncobj: PASS\n");
 }
 
+static struct hk_queue *wait_idle_lock_queue;
+static mtx_t wait_idle_hook_mtx;
+static cnd_t wait_idle_hook_cnd;
+static int wait_idle_main_holds_lock;
+static int wait_idle_worker_entered_wait;
+static int wait_idle_worker_done;
+static int wait_idle_phase;
+static uint64_t wait_idle_observed_point;
+static VkResult wait_idle_worker_res;
+
+static void
+wait_idle_advance_sparse_hook(uint32_t handle, uint64_t point)
+{
+   struct hk_queue *q = wait_idle_lock_queue;
+#if UTIL_FUTEX_SUPPORTED
+   /* hk_QueueWaitIdle must not hold queue->vk.lock across blocking waits. */
+   CHECK(p_atomic_read(&q->vk.lock.val) == 0);
+#endif
+   if (handle == q->drm.sparse_wait_syncobj && point == 3) {
+      /* Simulate a concurrent alias submission advancing sparse_wait_point
+       * while hk_QueueWaitIdle is blocked in drmSyncobjTimelineWait. */
+      simple_mtx_lock(&q->vk.lock);
+      q->drm.sparse_wait_point = 4;
+      q->drm.sparse_wait_external_point = 4;
+      simple_mtx_unlock(&q->vk.lock);
+   }
+}
+
+static void
+wait_idle_contend_hook(uint32_t handle, uint64_t point)
+{
+   struct hk_queue *q = wait_idle_lock_queue;
+   if (handle != q->drm.empty_wait_syncobj)
+      return;
+
+   wait_idle_observed_point = point;
+   p_atomic_set(&wait_idle_worker_entered_wait, 1);
+
+   /* If main still holds queue->vk.lock, the unpatched fast path bypassed the
+    * lock; return immediately so main sees worker_entered_wait and fails
+    * without deadlocking. */
+   if (p_atomic_read(&wait_idle_main_holds_lock))
+      return;
+
+#if UTIL_FUTEX_SUPPORTED
+   CHECK(p_atomic_read(&q->vk.lock.val) == 0);
+#endif
+
+   /* Pause inside the wait so main can acquire queue->vk.lock before
+    * hk_QueueWaitIdle reaches its clear critical section. */
+   mtx_lock(&wait_idle_hook_mtx);
+   wait_idle_phase = 1;
+   cnd_broadcast(&wait_idle_hook_cnd);
+   while (wait_idle_phase < 2)
+      CHECK(cnd_wait(&wait_idle_hook_cnd, &wait_idle_hook_mtx) == thrd_success);
+   mtx_unlock(&wait_idle_hook_mtx);
+}
+
+static int
+wait_idle_worker_fn(void *arg)
+{
+   struct hk_queue *q = arg;
+   wait_idle_worker_res = hk_QueueWaitIdle(vk_queue_to_handle(&q->vk));
+   p_atomic_set(&wait_idle_worker_done, 1);
+   return 0;
+}
+
+static void
+test_queue_wait_idle_shared_queue_lock_and_external_points(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17C, DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
+
+   /* Mark as a shared backing queue (real_queue == &queue->vk), matching
+    * hk_queue_share() when an alias VkQueue shares this kernel queue. */
+   f.queue->vk.real_queue = &f.queue->vk;
+   f.queue->drm.sparse_wait_syncobj = 2099;
+   f.queue->drm.empty_wait_point = 1;
+   f.queue->drm.empty_wait_external_point = 1;
+   f.queue->drm.sparse_wait_point = 3;
+   f.queue->drm.sparse_wait_external_point = 3;
+
+   /* 1. Clears both empty_wait_external_point and sparse_wait_external_point
+    * when points match, and preserves newer points submitted during a wait. */
+   wait_idle_lock_queue = f.queue;
+   wait_hook_fn = wait_idle_advance_sparse_hook;
+   CHECK(hk_QueueWaitIdle(vk_queue_to_handle(&f.queue->vk)) == VK_SUCCESS);
+   CHECK(f.queue->drm.empty_wait_point == 0);
+   CHECK(f.queue->drm.empty_wait_external_point == 0);
+   CHECK(f.queue->drm.sparse_wait_point == 4);
+   CHECK(f.queue->drm.sparse_wait_external_point == 4);
+
+   wait_hook_fn = NULL;
+   CHECK(hk_QueueWaitIdle(vk_queue_to_handle(&f.queue->vk)) == VK_SUCCESS);
+   CHECK(f.queue->drm.sparse_wait_point == 0);
+   CHECK(f.queue->drm.sparse_wait_external_point == 0);
+
+#if UTIL_FUTEX_SUPPORTED
+   /* 2. On a shared backing queue, hk_QueueWaitIdle must acquire queue->vk.lock
+    * both when snapshotting wait points/syncobjs and when clearing them,
+    * without holding the lock across drmSyncobjTimelineWait. */
+   CHECK(mtx_init(&wait_idle_hook_mtx, mtx_plain) == thrd_success);
+   CHECK(cnd_init(&wait_idle_hook_cnd) == thrd_success);
+   recorded_wait_count = 0;
+   f.queue->drm.empty_wait_point = 5;
+   f.queue->drm.empty_wait_external_point = 5;
+   p_atomic_set(&wait_idle_main_holds_lock, 1);
+   p_atomic_set(&wait_idle_worker_entered_wait, 0);
+   p_atomic_set(&wait_idle_worker_done, 0);
+   wait_idle_phase = 0;
+   wait_idle_observed_point = 0;
+   wait_idle_worker_res = VK_ERROR_UNKNOWN;
+   wait_hook_fn = wait_idle_contend_hook;
+
+   simple_mtx_lock(&f.queue->vk.lock);
+   thrd_t thr;
+   CHECK(thrd_create(&thr, wait_idle_worker_fn, f.queue) == thrd_success);
+
+   /* Worker must contend on queue->vk.lock (futex val == 2) before reading
+    * wait points or invoking drmSyncobjTimelineWait. */
+   while (p_atomic_read(&f.queue->vk.lock.val) != 2 &&
+          !p_atomic_read(&wait_idle_worker_entered_wait))
+      thrd_yield();
+   const bool bypassed_read_lock =
+      p_atomic_read(&wait_idle_worker_entered_wait) != 0;
+
+   /* Update wait points under the lock so the worker observes 6, not 5. */
+   f.queue->drm.empty_wait_point = 6;
+   f.queue->drm.empty_wait_external_point = 6;
+   p_atomic_set(&wait_idle_main_holds_lock, 0);
+   simple_mtx_unlock(&f.queue->vk.lock);
+
+   if (bypassed_read_lock) {
+      int thr_rc = 0;
+      CHECK(thrd_join(thr, &thr_rc) == thrd_success);
+      CHECK(!bypassed_read_lock);
+   }
+
+   /* Wait until worker is paused inside drmSyncobjTimelineWait(point == 6). */
+   mtx_lock(&wait_idle_hook_mtx);
+   while (wait_idle_phase < 1)
+      CHECK(cnd_wait(&wait_idle_hook_cnd, &wait_idle_hook_mtx) == thrd_success);
+   mtx_unlock(&wait_idle_hook_mtx);
+   CHECK(wait_idle_observed_point == 6);
+
+   /* Hold queue->vk.lock across wait completion to verify the clear section
+    * also serializes on queue->vk.lock and does not clobber a concurrent
+    * advance to point 7. */
+   simple_mtx_lock(&f.queue->vk.lock);
+   mtx_lock(&wait_idle_hook_mtx);
+   wait_idle_phase = 2;
+   cnd_broadcast(&wait_idle_hook_cnd);
+   mtx_unlock(&wait_idle_hook_mtx);
+
+   while (p_atomic_read(&f.queue->vk.lock.val) != 2 &&
+          !p_atomic_read(&wait_idle_worker_done))
+      thrd_yield();
+   const bool bypassed_clear_lock = p_atomic_read(&wait_idle_worker_done) != 0;
+
+   f.queue->drm.empty_wait_point = 7;
+   f.queue->drm.empty_wait_external_point = 7;
+   simple_mtx_unlock(&f.queue->vk.lock);
+
+   int thr_rc = 0;
+   CHECK(thrd_join(thr, &thr_rc) == thrd_success);
+   CHECK(!bypassed_clear_lock);
+   CHECK(wait_idle_worker_res == VK_SUCCESS);
+   CHECK(f.queue->drm.empty_wait_point == 7);
+   CHECK(f.queue->drm.empty_wait_external_point == 7);
+
+   /* Final uncontended drain clears point 7 and its external point. */
+   wait_hook_fn = NULL;
+   CHECK(hk_QueueWaitIdle(vk_queue_to_handle(&f.queue->vk)) == VK_SUCCESS);
+   CHECK(f.queue->drm.empty_wait_point == 0);
+   CHECK(f.queue->drm.empty_wait_external_point == 0);
+
+   cnd_destroy(&wait_idle_hook_cnd);
+   mtx_destroy(&wait_idle_hook_mtx);
+#endif
+
+   wait_hook_fn = NULL;
+   wait_idle_lock_queue = NULL;
+   f.queue->vk.real_queue = NULL;
+   fixture_finish(&f);
+   printf("QueueWaitIdle shared-queue lock and external points: PASS\n");
+}
+
 static void
 test_agx2_aurora_v2_queue_sync_flags(void)
 {
@@ -1115,6 +1308,7 @@ main(void)
    test_pending_empty_wait_and_coexistence_with_own_wait();
    test_empty_wait_and_signal_folding();
    test_queue_wait_idle_waits_on_empty_wait_syncobj();
+   test_queue_wait_idle_shared_queue_lock_and_external_points();
    test_agx2_aurora_v2_queue_sync_flags();
    test_agx2_sibling_host_write_flush();
    test_host_write_flush_reads_progress();
