@@ -24,6 +24,7 @@
 
 #define EVEN_BYTES 0x00ff00ffu
 #define ODD_BYTES  0xff00ff00u
+#define BYTE_SIGNS 0x80808080u
 
 /*
  * Each sudot_4x8 term's scaled dot256 lies in [-33,423,360, +33,162,240], so
@@ -39,6 +40,167 @@
  */
 #define MAX_SDOT_CHAIN_CHUNK 127u
 
+enum dot_kind {
+   DOT_UDOT,
+   DOT_SUDOT_XY,
+   DOT_SUDOT_YX,
+   DOT_SDOT,
+};
+
+/* Conservative bitmask of bits provably zero in a <=32-bit scalar (bits at or
+ * above bit_size are always reported zero). Used to detect packed 4x8 operands
+ * whose 4 byte sign bits (0x80808080) are known zero so signed byte products
+ * can safely use unsigned half splitting and 64-term sudot accumulation. */
+static uint32_t
+known_zero_bits(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   const unsigned bs = s.def->bit_size;
+   if (bs > 32)
+      return 0;
+
+   const uint32_t hi_zero = bs < 32 ? (~0u << bs) : 0u;
+   if (depth > 8)
+      return hi_zero;
+
+   if (nir_scalar_is_const(s))
+      return (~(uint32_t)nir_scalar_as_uint(s)) | hi_zero;
+
+   if (!nir_scalar_is_alu(s))
+      return hi_zero;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   const uint32_t bs_mask = ~hi_zero;
+
+   switch (op) {
+   case nir_op_iand:
+      return known_zero_bits(nir_scalar_chase_alu_src(s, 0), depth + 1) |
+             known_zero_bits(nir_scalar_chase_alu_src(s, 1), depth + 1) |
+             hi_zero;
+   case nir_op_ior:
+   case nir_op_ixor:
+      return (known_zero_bits(nir_scalar_chase_alu_src(s, 0), depth + 1) &
+              known_zero_bits(nir_scalar_chase_alu_src(s, 1), depth + 1)) |
+             hi_zero;
+   case nir_op_ushr: {
+      nir_scalar sh_s = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh_s))
+         return hi_zero;
+      const unsigned sh = nir_scalar_as_uint(sh_s) & (bs - 1);
+      const uint32_t z0 =
+         known_zero_bits(nir_scalar_chase_alu_src(s, 0), depth + 1) & bs_mask;
+      return (z0 >> sh) | (sh ? (~0u << (bs - sh)) : 0u) | hi_zero;
+   }
+   case nir_op_ishl: {
+      nir_scalar sh_s = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh_s))
+         return hi_zero;
+      const unsigned sh = nir_scalar_as_uint(sh_s) & (bs - 1);
+      const uint32_t z0 =
+         known_zero_bits(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      return ((z0 << sh) | (sh ? ((1u << sh) - 1u) : 0u)) | hi_zero;
+   }
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+      return known_zero_bits(nir_scalar_chase_alu_src(s, 0), depth + 1) |
+             hi_zero;
+   case nir_op_bcsel:
+      return (known_zero_bits(nir_scalar_chase_alu_src(s, 1), depth + 1) &
+              known_zero_bits(nir_scalar_chase_alu_src(s, 2), depth + 1)) |
+             hi_zero;
+   case nir_op_ubfe:
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits_s = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(bits_s))
+         return hi_zero;
+      const unsigned bits = nir_scalar_as_uint(bits_s);
+      if (bits == 0)
+         return ~0u;
+      if (bits < bs)
+         return (~0u << bits) | hi_zero;
+      return hi_zero;
+   }
+   case nir_op_imul: {
+      if (bs != 32)
+         return hi_zero;
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) == 0x01010101u) {
+            const uint32_t zv =
+               known_zero_bits(nir_scalar_chase_alu_src(s, 1 - i), depth + 1);
+            if ((zv & 0xffffff00u) == 0xffffff00u)
+               return (zv & 0xffu) * 0x01010101u;
+         }
+      }
+      return 0;
+   }
+   case nir_op_pack_32_2x16_split: {
+      const uint32_t z0 =
+         known_zero_bits(nir_scalar_chase_alu_src(s, 0), depth + 1) & 0xffffu;
+      const uint32_t z1 =
+         known_zero_bits(nir_scalar_chase_alu_src(s, 1), depth + 1) & 0xffffu;
+      return z0 | (z1 << 16);
+   }
+   case nir_op_pack_32_4x8_split: {
+      uint32_t z = 0;
+      for (unsigned i = 0; i < 4; ++i) {
+         z |= (known_zero_bits(nir_scalar_chase_alu_src(s, i), depth + 1) &
+               0xffu)
+              << (i * 8);
+      }
+      return z;
+   }
+   case nir_op_pack_32_4x8: {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(s.def));
+      uint32_t z = 0;
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_scalar comp = {alu->src[0].src.ssa, alu->src[0].swizzle[i]};
+         z |= (known_zero_bits(comp, depth + 1) & 0xffu) << (i * 8);
+      }
+      return z;
+   }
+   default:
+      return hi_zero;
+   }
+}
+
+static bool
+bytes_nonneg(nir_scalar s)
+{
+   return (known_zero_bits(s, 0) & BYTE_SIGNS) == BYTE_SIGNS;
+}
+
+static enum dot_kind
+classify_dot(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
+   case nir_op_udot_4x8_uadd:
+   case nir_op_udot_4x8_uadd_sat:
+      return DOT_UDOT;
+   case nir_op_sudot_4x8_iadd:
+   case nir_op_sudot_4x8_iadd_sat: {
+      nir_scalar sx = {alu->src[0].src.ssa, alu->src[0].swizzle[0]};
+      return bytes_nonneg(sx) ? DOT_UDOT : DOT_SUDOT_XY;
+   }
+   case nir_op_sdot_4x8_iadd:
+   case nir_op_sdot_4x8_iadd_sat: {
+      nir_scalar sx = {alu->src[0].src.ssa, alu->src[0].swizzle[0]};
+      nir_scalar sy = {alu->src[1].src.ssa, alu->src[1].swizzle[0]};
+      const bool nx = bytes_nonneg(sx);
+      const bool ny = bytes_nonneg(sy);
+      if (nx && ny)
+         return DOT_UDOT;
+      if (ny)
+         return DOT_SUDOT_XY;
+      if (nx)
+         return DOT_SUDOT_YX;
+      return DOT_SDOT;
+   }
+   default:
+      return DOT_SDOT;
+   }
+}
+
 static nir_def *
 half(nir_builder *b, nir_def *x, unsigned i)
 {
@@ -49,21 +211,81 @@ half(nir_builder *b, nir_def *x, unsigned i)
                          : nir_unpack_32_2x16_split_x(b, x));
 }
 
-/* acc + x.lo * y.lo + x.hi * y.hi, as two multiply-adds. */
+/* acc + xe.lo*ye.lo + xo.lo*yo.lo + xe.hi*ye.hi + xo.hi*yo.hi.
+ * Pairing even and odd products per 16-bit half (matching lower_sdot())
+ * avoids scheduling regressions on high-pressure wide-tile MMQ loops. */
 static nir_def *
-mad_halves(nir_builder *b, nir_def *x, nir_def *y, nir_def *acc)
+mad_halves(nir_builder *b, nir_def *xe, nir_def *xo, nir_def *ye, nir_def *yo,
+           nir_def *acc)
 {
    for (unsigned i = 0; i < 2; ++i) {
-      nir_def *p = nir_imul(b, half(b, x, i), half(b, y, i));
-      acc = acc ? nir_iadd(b, p, acc) : p;
+      nir_def *p0 = nir_imul(b, half(b, xe, i), half(b, ye, i));
+      acc = acc ? nir_iadd(b, p0, acc) : p0;
+      nir_def *p1 = nir_imul(b, half(b, xo, i), half(b, yo, i));
+      acc = nir_iadd(b, p1, acc);
    }
    return acc;
 }
 
-/* (lo, hi) halves = the bytes of x, zero-extended. */
+/* (lo, hi) halves = the bytes of x, zero-extended.
+ * Runs after nir_opt_algebraic, so fold common masked/shifted/splatted inputs
+ * directly so dead outer masks and redundant shifts vanish cleanly. */
 static void
 split_unsigned(nir_builder *b, nir_def *x, nir_def **even, nir_def **odd)
 {
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(x, 0));
+
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_imul) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) == 0x01010101u) {
+            nir_scalar v = nir_scalar_chase_alu_src(s, 1 - i);
+            if ((known_zero_bits(v, 0) & 0xffffff00u) == 0xffffff00u) {
+               nir_def *vd = nir_channel(b, v.def, v.comp);
+               nir_def *pair = nir_ior(b, vd, nir_ishl_imm(b, vd, 16));
+               *even = pair;
+               *odd = pair;
+               return;
+            }
+         }
+      }
+   }
+
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iand) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar cm = nir_scalar_chase_alu_src(s, i);
+         if (!nir_scalar_is_const(cm))
+            continue;
+
+         const uint32_t mask = nir_scalar_as_uint(cm);
+         const uint32_t even_mask = mask & EVEN_BYTES;
+         const uint32_t odd_mask = (mask >> 8) & EVEN_BYTES;
+         nir_scalar v = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+         nir_def *vd = nir_channel(b, v.def, v.comp);
+
+         *even = even_mask ? nir_iand_imm(b, vd, even_mask) : nir_imm_int(b, 0);
+
+         if (!odd_mask) {
+            *odd = nir_imm_int(b, 0);
+         } else if (nir_scalar_is_alu(v) &&
+                    nir_scalar_alu_op(v) == nir_op_ushr &&
+                    nir_scalar_is_const(nir_scalar_chase_alu_src(v, 1))) {
+            const unsigned sh =
+               nir_scalar_as_uint(nir_scalar_chase_alu_src(v, 1)) & 31u;
+            if (sh >= 24) {
+               *odd = nir_imm_int(b, 0);
+            } else {
+               nir_scalar base = nir_scalar_chase_alu_src(v, 0);
+               nir_def *bd = nir_channel(b, base.def, base.comp);
+               *odd = nir_iand_imm(b, nir_ushr_imm(b, bd, sh + 8), odd_mask);
+            }
+         } else {
+            *odd = nir_iand_imm(b, nir_ushr_imm(b, vd, 8), odd_mask);
+         }
+         return;
+      }
+   }
+
    *even = nir_iand_imm(b, x, EVEN_BYTES);
    *odd = nir_iand_imm(b, nir_ushr_imm(b, x, 8), EVEN_BYTES);
 }
@@ -82,7 +304,7 @@ lower_udot(nir_builder *b, nir_def *x, nir_def *y, nir_def *acc)
    nir_def *xe, *xo, *ye, *yo;
    split_unsigned(b, x, &xe, &xo);
    split_unsigned(b, y, &ye, &yo);
-   return mad_halves(b, xo, yo, mad_halves(b, xe, ye, acc));
+   return mad_halves(b, xe, xo, ye, yo, acc);
 }
 
 /*
@@ -128,7 +350,7 @@ lower_sudot(nir_builder *b, nir_def *x, nir_def *y, nir_def *acc)
    nir_def *xe, *xo, *ye, *yo;
    split_signed_x256(b, x, &xe, &xo);
    split_unsigned(b, y, &ye, &yo);
-   nir_def *dot256 = mad_halves(b, xo, yo, mad_halves(b, xe, ye, NULL));
+   nir_def *dot256 = mad_halves(b, xe, xo, ye, yo, NULL);
    nir_def *dot = nir_ishr_imm(b, dot256, 8);
    return acc ? nir_iadd(b, dot, acc) : dot;
 }
@@ -195,49 +417,12 @@ chain_prev(const nir_alu_instr *alu)
 }
 
 /* Chains are collected from the last use back to the first definition.
- * Consume them from the end to avoid reversing potentially long chains.
+ * Consume them from the end in contiguous runs of compatible lowering kinds
+ * (udot / sudot / sdot) so sdot chains whose operands have known-zero byte
+ * sign bits use the 64-term sudot accumulator (or shift-free udot) cleanly.
  */
 static void
-lower_sudot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
-{
-   nir_alu_instr *first = chain[len - 1];
-   const bool acc_is_const = nir_src_is_const(first->src[2].src);
-   const uint32_t acc_const =
-      acc_is_const
-         ? nir_src_comp_as_uint(first->src[2].src, first->src[2].swizzle[0])
-         : 0;
-
-   b->cursor = nir_before_instr(&first->instr);
-   nir_def *acc =
-      (acc_is_const && acc_const == 0) ? NULL : nir_ssa_for_alu_src(b, first, 2);
-
-   for (unsigned start = 0; start < len;) {
-      const unsigned chunk = MIN2(MAX_SUDOT_CHAIN_CHUNK, len - start);
-      nir_def *sum256 = NULL;
-
-      for (unsigned i = 0; i < chunk; ++i) {
-         nir_alu_instr *cur = chain[len - 1 - start - i];
-         b->cursor = nir_before_instr(&cur->instr);
-         nir_def *x = nir_ssa_for_alu_src(b, cur, 0);
-         nir_def *y = nir_ssa_for_alu_src(b, cur, 1);
-         nir_def *xe, *xo, *ye, *yo;
-         split_signed_x256(b, x, &xe, &xo);
-         split_unsigned(b, y, &ye, &yo);
-         sum256 = mad_halves(b, xo, yo, mad_halves(b, xe, ye, sum256));
-      }
-
-      nir_def *dot = nir_ishr_imm(b, sum256, 8);
-      acc = acc ? nir_iadd(b, dot, acc) : dot;
-      start += chunk;
-   }
-
-   nir_def_rewrite_uses(&chain[0]->def, acc);
-   for (unsigned i = 0; i < len; ++i)
-      nir_instr_remove(&chain[i]->instr);
-}
-
-static void
-lower_sdot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
+lower_dot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
 {
    nir_alu_instr *first = chain[len - 1];
    const bool acc_is_const = nir_src_is_const(first->src[2].src);
@@ -250,28 +435,96 @@ lower_sdot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
    nir_def *acc = acc_is_const ? NULL : nir_ssa_for_alu_src(b, first, 2);
    uint32_t pending_const = acc_is_const ? acc_const : 0;
 
-   for (unsigned start = 0; start < len;) {
-      const unsigned chunk = MIN2(MAX_SDOT_CHAIN_CHUNK, len - start);
-      if (acc) {
-         b->cursor = nir_before_instr(&chain[len - 1 - start]->instr);
-         acc = nir_iadd_imm(b, acc, 2u * chunk);
-      } else {
-         pending_const += 2u * chunk;
+   for (unsigned pos = 0; pos < len;) {
+      nir_alu_instr *head = chain[len - 1 - pos];
+      const enum dot_kind head_kind = classify_dot(head);
+
+      if (head_kind == DOT_UDOT) {
+         if (pending_const != 0 && !acc) {
+            b->cursor = nir_before_instr(&head->instr);
+            acc = nir_imm_int(b, pending_const);
+            pending_const = 0;
+         }
+         while (pos < len && classify_dot(chain[len - 1 - pos]) == DOT_UDOT) {
+            nir_alu_instr *cur = chain[len - 1 - pos];
+            b->cursor = nir_before_instr(&cur->instr);
+            nir_def *x = nir_ssa_for_alu_src(b, cur, 0);
+            nir_def *y = nir_ssa_for_alu_src(b, cur, 1);
+            acc = lower_udot(b, x, y, acc);
+            ++pos;
+         }
+         continue;
       }
 
-      for (unsigned i = 0; i < chunk; ++i) {
-         nir_alu_instr *cur = chain[len - 1 - start - i];
-         b->cursor = nir_before_instr(&cur->instr);
-         nir_def *x = nir_ssa_for_alu_src(b, cur, 0);
-         nir_def *y = nir_ssa_for_alu_src(b, cur, 1);
-         acc = lower_sdot(b, x, y, acc, false);
+      if (head_kind == DOT_SUDOT_XY || head_kind == DOT_SUDOT_YX) {
+         unsigned run_end = pos;
+         while (run_end < len) {
+            const enum dot_kind k = classify_dot(chain[len - 1 - run_end]);
+            if (k != DOT_SUDOT_XY && k != DOT_SUDOT_YX)
+               break;
+            ++run_end;
+         }
+
+         while (pos < run_end) {
+            const unsigned chunk = MIN2(MAX_SUDOT_CHAIN_CHUNK, run_end - pos);
+            nir_def *sum256 = NULL;
+
+            for (unsigned i = 0; i < chunk; ++i) {
+               nir_alu_instr *cur = chain[len - 1 - pos - i];
+               const enum dot_kind k = classify_dot(cur);
+               b->cursor = nir_before_instr(&cur->instr);
+               nir_def *x =
+                  nir_ssa_for_alu_src(b, cur, k == DOT_SUDOT_YX ? 1 : 0);
+               nir_def *y =
+                  nir_ssa_for_alu_src(b, cur, k == DOT_SUDOT_YX ? 0 : 1);
+               nir_def *xe, *xo, *ye, *yo;
+               split_signed_x256(b, x, &xe, &xo);
+               split_unsigned(b, y, &ye, &yo);
+               sum256 = mad_halves(b, xe, xo, ye, yo, sum256);
+            }
+
+            nir_def *dot = nir_ishr_imm(b, sum256, 8);
+            if (acc) {
+               acc = nir_iadd(b, dot, acc);
+            } else if (pending_const != 0) {
+               acc = nir_iadd_imm(b, dot, pending_const);
+               pending_const = 0;
+            } else {
+               acc = dot;
+            }
+            pos += chunk;
+         }
+         continue;
       }
 
-      if (pending_const != 0) {
-         acc = nir_iadd_imm(b, acc, pending_const);
-         pending_const = 0;
+      /* DOT_SDOT run */
+      unsigned run_end = pos;
+      while (run_end < len && classify_dot(chain[len - 1 - run_end]) == DOT_SDOT)
+         ++run_end;
+
+      while (pos < run_end) {
+         const unsigned chunk = MIN2(MAX_SDOT_CHAIN_CHUNK, run_end - pos);
+         if (acc) {
+            b->cursor = nir_before_instr(&chain[len - 1 - pos]->instr);
+            acc = nir_iadd_imm(b, acc, 2u * chunk);
+         } else {
+            pending_const += 2u * chunk;
+         }
+
+         for (unsigned i = 0; i < chunk; ++i) {
+            nir_alu_instr *cur = chain[len - 1 - pos - i];
+            b->cursor = nir_before_instr(&cur->instr);
+            nir_def *x = nir_ssa_for_alu_src(b, cur, 0);
+            nir_def *y = nir_ssa_for_alu_src(b, cur, 1);
+            acc = lower_sdot(b, x, y, acc, false);
+         }
+
+         if (pending_const != 0) {
+            acc = nir_iadd_imm(b, acc, pending_const);
+            pending_const = 0;
+         }
+         pos += chunk;
       }
-      start += chunk;
    }
 
    nir_def_rewrite_uses(&chain[0]->def, acc);
@@ -315,14 +568,24 @@ lower_single(nir_builder *b, nir_alu_instr *alu, bool half_operands)
    nir_def *add = (sat || zero_acc) ? NULL : acc;
 
    nir_def *r;
-   if (!half_operands)
+   if (!half_operands) {
       r = lower_bytes(b, x, y, add, sx, sy);
-   else if (!sx)
-      r = lower_udot(b, x, y, add);
-   else if (sy)
-      r = lower_sdot(b, x, y, add, true);
-   else
-      r = lower_sudot(b, x, y, add);
+   } else {
+      switch (classify_dot(alu)) {
+      case DOT_UDOT:
+         r = lower_udot(b, x, y, add);
+         break;
+      case DOT_SUDOT_XY:
+         r = lower_sudot(b, x, y, add);
+         break;
+      case DOT_SUDOT_YX:
+         r = lower_sudot(b, y, x, add);
+         break;
+      case DOT_SDOT:
+         r = lower_sdot(b, x, y, add, true);
+         break;
+      }
+   }
 
    if (sat)
       r = sx ? nir_iadd_sat(b, r, acc) : nir_uadd_sat(b, r, acc);
@@ -359,10 +622,7 @@ lower_impl(nir_function_impl *impl, bool half_operands)
                nir_alu_instr **nodes = chain.data;
                const unsigned len =
                   util_dynarray_num_elements(&chain, nir_alu_instr *);
-               if (alu->op == nir_op_sudot_4x8_iadd)
-                  lower_sudot_chain(&b, nodes, len);
-               else
-                  lower_sdot_chain(&b, nodes, len);
+               lower_dot_chain(&b, nodes, len);
                progress = true;
                continue;
             }
