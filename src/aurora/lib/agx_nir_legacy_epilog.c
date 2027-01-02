@@ -168,7 +168,7 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
 {
    const struct agx_fs_epilog_key *key = key_;
    b->shader->info.stage = MESA_SHADER_FRAGMENT;
-   b->shader->info.name = "FS epilog";
+   b->shader->info.name = ralloc_strdup(b->shader, "FS epilog");
 
    /* First, construct a passthrough shader reading each colour and outputting
     * the value.
