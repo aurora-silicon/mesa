@@ -2525,14 +2525,26 @@ avoid_sample_coordinate_reuse(struct ra_ctx *rctx, agx_instr *I, unsigned reg)
    return !find_regs_simple(rctx, RA_GPR, width, width, 0, reg, &unused);
 }
 
+/* RA_MEM never performs live-range splitting, so spill slots keep their exact
+ * unrounded half count and only require natural TPS element/pair alignment:
+ * 2 bytes (1 half) for scalar 16-bit values, and 4 bytes (2 halves) for
+ * 32-bit/64-bit values and multi-half 16-bit vectors (preserving AGX3 W32
+ * pair widening in agx3_split_vector_stack_access()).
+ */
+static inline unsigned
+ra_slot_align(enum ra_class cls, unsigned count)
+{
+   return cls == RA_MEM ? MIN2(count, 2u) : count;
+}
+
 static unsigned
 find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
           unsigned align)
 {
    unsigned reg;
-   assert(count == align);
-
    enum ra_class cls = ra_class_for_index(I->dest[dest_idx]);
+   assert(util_is_power_of_two_nonzero(align));
+   assert(cls == RA_MEM ? align == ra_slot_align(cls, count) : count == align);
    unsigned minimum = dest_minimum(rctx, I, dest_idx);
    unsigned limit = dest_limit(rctx, I, dest_idx);
 
@@ -2901,6 +2913,8 @@ assign_regs(struct ra_ctx *rctx, agx_index v, unsigned reg)
 
    unsigned nr = rctx->ncomps[v.value];
    assert(nr >= 1);
+   assert(cls != RA_MEM ||
+          ((reg % ra_slot_align(cls, nr)) == 0 && reg + nr <= rctx->bound[cls]));
    assert(!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, nr) &&
           "no interference");
 
@@ -2973,10 +2987,11 @@ try_coalesce_with(struct ra_ctx *rctx, agx_index ssa, unsigned count,
    unsigned base = rctx->ssa_to_reg[ssa.value];
    enum ra_class cls = ra_class_for_index(ssa);
 
-   if (BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+   if ((cls == RA_MEM && (base % ra_slot_align(cls, count)) != 0) ||
+       base + count > rctx->bound[cls] ||
+       BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
       return false;
 
-   assert(base + count <= rctx->bound[cls] && "invariant");
    *out = base;
    return true;
 }
@@ -3417,6 +3432,7 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
 
    enum ra_class cls = ra_class_for_index(I->dest[0]);
    unsigned count = rctx->ncomps[I->dest[0].value];
+   unsigned align = ra_slot_align(cls, count);
    unsigned reg = ~0u;
 
    agx_foreach_ssa_src(I, s) {
@@ -3433,7 +3449,7 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
       reg = I->src[s].reg;
    }
 
-   if (reg == ~0u || (reg % count) || reg < dest_minimum(rctx, I, 0) ||
+   if (reg == ~0u || (reg % align) || reg < dest_minimum(rctx, I, 0) ||
        reg + count > dest_limit(rctx, I, 0) ||
        BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count))
       return false;
@@ -3580,7 +3596,7 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
    unsigned count = rctx->ncomps[idx.value];
    assert(count >= 1);
 
-   unsigned align = count;
+   unsigned align = ra_slot_align(cls, count);
 
    /* Scalar byte loads address the low half of a word. Keep this physical
     * requirement through allocation, including byte-copy helper loops. */
@@ -3650,12 +3666,12 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
 
    if (rctx->phi_web[phi_idx].assigned) {
       unsigned reg = rctx->phi_web[phi_idx].reg;
-      if ((reg % align) == 0 && reg + align <= rctx->bound[cls] &&
-          !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, align) &&
+      if ((reg % align) == 0 && reg + count <= rctx->bound[cls] &&
+          !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count) &&
           (!avoid_agx3c_cool ||
            (rctx->loop_phi_targets &&
-            BITSET_TEST_COUNT(rctx->loop_phi_targets, reg, align)) ||
-           !g17p_late_read_recency(rctx, reg, align)))
+            BITSET_TEST_COUNT(rctx->loop_phi_targets, reg, count)) ||
+           !g17p_late_read_recency(rctx, reg, count)))
          return reg;
    }
 
@@ -3746,7 +3762,7 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
    if (collect_phi && collect_phi->op == AGX_OPCODE_EXPORT) {
       unsigned reg = collect_phi->imm;
 
-      if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, align) &&
+      if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count) &&
           (reg % align) == 0) {
          unsigned lower;
          if (BITSET_TEST(rctx->early_scalar_export, idx.value) &&
@@ -3765,7 +3781,7 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
          if (exp && exp->op == AGX_OPCODE_EXPORT) {
             unsigned reg = exp->imm;
 
-            if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, align) &&
+            if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count) &&
                 (reg % align) == 0)
                return reg;
          }
@@ -3801,7 +3817,8 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       if (phi->dest[0].has_reg) {
          unsigned base = phi->dest[0].reg;
 
-         if (base + count <= rctx->bound[cls] &&
+         if ((cls != RA_MEM || (base % align) == 0) &&
+             base + count <= rctx->bound[cls] &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
             return base;
       }
@@ -5968,7 +5985,12 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    agx_lower_agx3b_atomic_returns(ctx);
 
    /* Spill slots go directly above the program's own scratch. Set their base
-    * before allocation: agx_ra_mem_bound() reads it to bound the slots. */
+    * before allocation: agx_ra_mem_bound() reads it to bound the slots. Keep
+    * spill_base_B 4-byte aligned so even RA_MEM half indices map to 4-byte
+    * aligned TPS offsets for 32-bit/64-bit accesses and widened 16-bit pairs.
+    */
+   if ((ctx->scratch_size_B & 3u) && ctx->scratch_size_B <= UINT32_MAX - 3u)
+      ctx->scratch_size_B = ALIGN_POT(ctx->scratch_size_B, 4u);
    ctx->spill_base_B = ctx->scratch_size_B;
 
    /* CEM has narrower destination fields than the M5 general register file.
@@ -7530,18 +7552,23 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
       agx_foreach_ssa_dest(I, d) {
          unsigned v = I->dest[d].value;
          assert(ncomps[v] == 0 && "broken SSA");
-         /* Round up vectors for easier live range splitting */
+         classes[v] = ra_class_for_index(I->dest[d]);
+         /* Round up GPR vectors for easier live range splitting. RA_MEM never
+          * splits live ranges, so keep exact unrounded half counts to avoid
+          * internal padding and alignment fragmentation. */
          ncomps_unrounded[v] = agx_index_size_16(I->dest[d]);
-         ncomps[v] = util_next_power_of_two(ncomps_unrounded[v]);
+         ncomps[v] = classes[v] == RA_MEM
+                        ? ncomps_unrounded[v]
+                        : util_next_power_of_two(ncomps_unrounded[v]);
          sizes[v] = I->dest[d].size;
          definition_order[v] = instruction_order;
-         classes[v] = ra_class_for_index(I->dest[d]);
-         if (classes[v] == RA_MEM)
+         if (classes[v] == RA_MEM) {
             any_mem = true;
-         else if (ncomps[v] >= 8)
-            has_vec8 = true;
-
-         max_ncomps = MAX2(max_ncomps, ncomps[v]);
+         } else {
+            if (ncomps[v] >= 8)
+               has_vec8 = true;
+            max_ncomps = MAX2(max_ncomps, ncomps[v]);
+         }
       }
    }
 
