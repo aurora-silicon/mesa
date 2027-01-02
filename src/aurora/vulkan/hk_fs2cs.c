@@ -1878,11 +1878,20 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return true;
    }
 
-   const uint64_t defer_max_px =
-      uses_stencil ? MIN2(hk_fs2cs_max_pixels(dev->dev.chip),
-                          (uint64_t)HK_FS2CS_STENCIL_MAX_PIXELS)
-                   : hk_fs2cs_max_pixels(dev->dev.chip);
-   if (pixels > defer_max_px) {
+   uint64_t defer_max_px = hk_fs2cs_max_pixels_for_pass(
+      dev->dev.chip, true, hk_fs2cs_cs_coalesceable(cmd->current_cs.cs),
+      any_block_store && render->color_att_count == 1);
+   if (uses_stencil)
+      defer_max_px =
+         MIN2(defer_max_px, (uint64_t)HK_FS2CS_STENCIL_MAX_PIXELS);
+   /* Only unrolled stores get the larger limit. Avoid deferring a draw
+    * that we already know will have to replay on the graphics stream.
+    */
+   if (pixels > defer_max_px ||
+       (any_block_store && pixels > hk_fs2cs_max_pixels(dev->dev.chip) &&
+        (hk_fs2cs_block_store_roll_fast_loop(&dev->dev, render->color_att_count,
+                                             multi_tri, fs->b.info.nr_gprs) ||
+         fs2cs_block_roll_hit(fs, block_reject_sig)))) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -3574,9 +3583,10 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          hk_image_att_bloom_cmd(cmd, render->stencil_att.iview->vk.image);
       p->cdm_ro_stages |= HK_SYNC_CDM_RO_STAGE_FRAG;
    }
+   const bool joining_open_stream =
+      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs);
    const bool may_share_stream =
-      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) ||
-      cmd->state.fs2cs.stream_follows;
+      joining_open_stream || cmd->state.fs2cs.stream_follows;
    const bool rolled_heavy = key.roll_block_fast_loop != 0;
    bool rolled_shares_stream = cmd->state.fs2cs.compute_follows;
    if (rolled_heavy && draw_count == 1 && !rolled_shares_stream &&
@@ -3589,9 +3599,13 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          cmd, vdm_cs, cmd->current_cs.cs, rb, p->cdm_ro_stages, uses_stencil,
          NULL);
    }
-   const uint64_t chip_max_px = hk_fs2cs_block_store_max_pixels(
-      dev->dev.chip, rolled_heavy ? rolled_shares_stream : may_share_stream,
-      rolled_heavy);
+   const uint64_t chip_max_px =
+      rolled_heavy
+         ? hk_fs2cs_block_store_max_pixels(dev->dev.chip, rolled_shares_stream,
+                                           true)
+         : hk_fs2cs_max_pixels_for_pass(dev->dev.chip, may_share_stream,
+                                        joining_open_stream,
+                                        use_block_store && rt_count == 1);
    uint64_t max_px = draw_count > 1
                         ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_max_px)
                         : chip_max_px;
@@ -4186,10 +4200,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    const bool heavy_shares_stream =
       can_coalesce || cmd->state.fs2cs.compute_follows;
    for (uint32_t d = 0; d < draw_count; ++d) {
-      const uint64_t chip_stream_max_px = hk_fs2cs_block_store_max_pixels(
-         dev->dev.chip,
-         prep[d].rolled_heavy ? heavy_shares_stream : shares_stream,
-         prep[d].rolled_heavy);
+      const bool single_block_store =
+         prep[d].key.rt_count == 1 && prep[d].key.block_fmt != HK_FS2CS_BLOCK_NONE;
+      const uint64_t chip_stream_max_px =
+         prep[d].rolled_heavy
+            ? hk_fs2cs_block_store_max_pixels(dev->dev.chip, heavy_shares_stream,
+                                              true)
+            : hk_fs2cs_max_pixels_for_pass(dev->dev.chip, shares_stream,
+                                           can_coalesce, single_block_store);
       uint64_t stream_max_px =
          draw_count > 1 ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_stream_max_px)
                         : chip_stream_max_px;

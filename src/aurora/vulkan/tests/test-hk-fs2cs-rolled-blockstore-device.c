@@ -2109,6 +2109,35 @@ main(void)
          PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
       }
 
+      /* Only an unrolled store can join an open compute stream at 720p.
+       * Both the register estimate and the cached retry must keep rolled
+       * draws on the graphics stream without deferring and replaying them.
+       */
+      {
+         const VkExtent2D ext = {1280, 720};
+         struct img_slot rt = create_image_slot(
+            VK_FORMAT_B10G11R11_UFLOAT_PACK32, ext.width, ext.height, rt_usage);
+         const VkPipeline cases[] = {p_light, p_tap9, p_retry};
+         for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+            const bool join = cases[i] == p_light;
+            VkCommandBuffer cb = begin_cb(cpool);
+            PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p_comp);
+            PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        playout, 0, 1, &dset_cs, 0, NULL);
+            PROC(CmdDispatch)(cb, 8, 8, 1);
+            record_barrier_cs_to_fs(cb, cs_out.img);
+            record_draw_pass(cb, cases[i], playout, dset_fs, rt.view,
+                             VK_ATTACHMENT_LOAD_OP_DONT_CARE, ext, 3);
+            CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+            unsigned vdms = 0, cdms = 0;
+            count_streams(cb, &vdms, &cdms);
+            CHECK(replayed_count == 0);
+            CHECK(cdms == 1 && vdms == !join && recorded_count == join);
+            PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+         }
+         destroy_image_slot(&rt);
+      }
+
       retry_fs->b.info.nr_gprs = saved_gprs;
       PROC(DestroyPipeline)(device, p_retry, NULL);
       PROC(DestroyShaderModule)(device, mod_fs_retry, NULL);
