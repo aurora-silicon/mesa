@@ -1311,8 +1311,11 @@ VKAPI_ATTR void VKAPI_CALL lvp_DestroyShaderEXT(
 }
 
 static VkShaderEXT
-create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCreateInfo, const VkAllocationCallbacks *pAllocator)
+create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator, VkResult *failure)
 {
+   *failure = pCreateInfo->codeType == VK_SHADER_CODE_TYPE_BINARY_EXT ?
+      VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT : VK_ERROR_OUT_OF_HOST_MEMORY;
    nir_shader *nir = NULL;
    mesa_shader_stage stage = vk_to_mesa_shader_stage(pCreateInfo->stage);
    assert(stage <= LVP_SHADER_STAGES && stage != MESA_SHADER_NONE);
@@ -1365,8 +1368,10 @@ create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCr
    }
 
    struct lvp_shader *shader = vk_object_zalloc(&device->vk, pAllocator, sizeof(struct lvp_shader), VK_OBJECT_TYPE_SHADER_EXT);
-   if (!shader)
+   if (!shader) {
+      *failure = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail;
+   }
 
    VkPipelineLayoutCreateInfo pci = {
       VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -1378,6 +1383,12 @@ create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCr
       pCreateInfo->pPushConstantRanges,
    };
    shader->layout = lvp_pipeline_layout_create(device, &pci, pAllocator);
+   if (!shader->layout) {
+      *failure = VK_ERROR_OUT_OF_HOST_MEMORY;
+      /* No shader resources or layout reference have been initialized yet. */
+      vk_object_free(&device->vk, pAllocator, shader);
+      goto fail;
+   }
    shader->push_constant_size = shader->layout->push_constant_size;
 
    if (pCreateInfo->codeType == VK_SHADER_CODE_TYPE_BINARY_EXT) {
@@ -1444,14 +1455,14 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateShadersEXT(
    VK_FROM_HANDLE(lvp_device, device, _device);
    unsigned i;
    for (i = 0; i < createInfoCount; i++) {
-      pShaders[i] = create_shader_object(device, &pCreateInfos[i], pAllocator);
+      VkResult failure;
+      pShaders[i] = create_shader_object(device, &pCreateInfos[i], pAllocator, &failure);
       if (!pShaders[i]) {
-         if (pCreateInfos[i].codeType == VK_SHADER_CODE_TYPE_BINARY_EXT) {
-            if (i < createInfoCount - 1)
-               memset(&pShaders[i + 1], 0, (createInfoCount - i - 1) * sizeof(VkShaderEXT));
-            return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
-         }
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         /* Every output must be either a created handle or VK_NULL_HANDLE,
+          * including the entries after an allocation failure. */
+         if (i < createInfoCount - 1)
+            memset(&pShaders[i + 1], 0, (createInfoCount - i - 1) * sizeof(VkShaderEXT));
+         return vk_error(device, failure);
       }
    }
    return VK_SUCCESS;

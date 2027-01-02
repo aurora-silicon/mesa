@@ -249,6 +249,8 @@ lvp_pipeline_layout_create(struct lvp_device *device,
 {
    struct lvp_pipeline_layout *layout = vk_pipeline_layout_zalloc(&device->vk, sizeof(*layout),
                                                                   pCreateInfo);
+   if (!layout)
+      return NULL;
 
    layout->push_constant_size = 0;
    for (unsigned i = 0; i < pCreateInfo->pushConstantRangeCount; ++i) {
@@ -269,6 +271,10 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreatePipelineLayout(
 {
    VK_FROM_HANDLE(lvp_device, device, _device);
    struct lvp_pipeline_layout *layout = lvp_pipeline_layout_create(device, pCreateInfo, pAllocator);
+   if (!layout) {
+      *pPipelineLayout = VK_NULL_HANDLE;
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    *pPipelineLayout = lvp_pipeline_layout_to_handle(layout);
 
    return VK_SUCCESS;

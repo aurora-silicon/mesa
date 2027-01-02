@@ -63,6 +63,32 @@ _dev_icd = custom_target(
 devenv.append('VK_DRIVER_FILES', _dev_icd.full_path())
 
 if with_tests
+  if host_machine.system() == 'linux'
+    test(
+      'lvp_layout_oom',
+      executable(
+        'lvp_layout_oom_test',
+        [
+          'tests/lvp_layout_oom_test.c',
+          custom_target(
+            'lvp_layout_oom_test.comp.spv.h',
+            input : 'tests/lvp_layout_oom.comp',
+            output : 'lvp_layout_oom_test.comp.spv.h',
+            command : [
+              prog_glslang, '-V', '--vn', 'compute_spv', '-o', '@OUTPUT@',
+              '@INPUT@', glslang_quiet,
+            ],
+          ),
+        ],
+        include_directories : [inc_include, inc_src],
+        dependencies : idep_vulkan_util,
+        link_with : libvulkan_lvp,
+      ),
+      suite : ['lavapipe'],
+      env : ['MESA_SHADER_CACHE_DISABLE=true'],
+      timeout : 60,
+    )
+  endif
   test(
     'lvp_depth_clip',
     executable(
