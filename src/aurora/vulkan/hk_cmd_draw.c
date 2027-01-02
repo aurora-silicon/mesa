@@ -566,6 +566,7 @@ hk_attachment_init(struct hk_attachment *att,
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
       VK_FROM_HANDLE(hk_image_view, res_iview, info->resolveImageView);
       att->resolve_mode = info->resolveMode;
+      att->resolve_layout = info->resolveImageLayout;
       att->resolve_iview = res_iview;
    }
 }
@@ -3186,7 +3187,9 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
             goto unsupported;
          continue;
       }
-      const bool has_resolve = att->resolveMode != VK_RESOLVE_MODE_NONE;
+      const bool has_resolve =
+         att->resolveMode != VK_RESOLVE_MODE_NONE &&
+         att->resolveMode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
       /* An attachment the EOT does not store (a final EOT of a DONT_CARE or
        * NONE attachment without resolve) is simply absent from the store:
        * the M5 multi-target EOT numbers its PBEs and offset arguments by
@@ -3523,7 +3526,9 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       ? &info->pColorAttachments[0] : NULL;
    struct hk_image_view *resolve =
       cmd->state.gfx.render.color_att[logical].resolve_iview;
-   const bool has_resolve = att && att->resolveMode != VK_RESOLVE_MODE_NONE;
+   const bool has_resolve =
+      att && att->resolveMode != VK_RESOLVE_MODE_NONE &&
+      att->resolveMode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
    const bool final_resolve = store && !partial_render && has_resolve &&
                               hk_render_may_resolve_in_tile(render);
    const bool store_source = att && att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
@@ -7307,6 +7312,9 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
             cs->timestamp.start.handle != 0);
       return why;
    }
+
+   if (render->flags & VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT)
+      return "custom resolve";
 
    if (!allow_suspend_resume &&
        (render->flags & (VK_RENDERING_SUSPENDING_BIT |
@@ -14385,15 +14393,19 @@ hk_render_color_resolved(const struct hk_rendering_state *render, unsigned i)
 static bool
 hk_render_needs_meta_resolve(const struct hk_rendering_state *render)
 {
-   if (render->flags & VK_RENDERING_SUSPENDING_BIT)
+   if (render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                        VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
       return false;
 
-   if (render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE ||
-       render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
+   if ((render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
+        render->depth_att.resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT) ||
+       (render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
+        render->stencil_att.resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT))
       return true;
 
    for (unsigned i = 0; i < render->color_att_count; i++) {
       if (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE &&
+          render->color_att[i].resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT &&
           !hk_render_color_resolved(render, i))
          return true;
    }
@@ -14575,6 +14587,110 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       return;
 
    hk_end_rendering(cmd);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginCustomResolveEXT(
+   VkCommandBuffer commandBuffer,
+   const VkBeginCustomResolveInfoEXT *pBeginCustomResolveInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   const VkRenderingFlagBits orig_flags = render->flags;
+   const uint32_t color_att_count = render->color_att_count;
+   VkRenderingAttachmentInfo color_atts[HK_MAX_RTS];
+   VkRenderingAttachmentInfo depth_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+   };
+   VkRenderingAttachmentInfo stencil_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+   };
+
+   for (uint32_t i = 0; i < color_att_count; ++i) {
+      color_atts[i] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      };
+      if (render->color_att[i].resolve_mode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT &&
+          render->color_att[i].resolve_iview != NULL) {
+         color_atts[i].imageView =
+            hk_image_view_to_handle(render->color_att[i].resolve_iview);
+         color_atts[i].imageLayout = render->color_att[i].resolve_layout;
+         color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+         color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      }
+   }
+
+   if (render->depth_att.resolve_mode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT &&
+       render->depth_att.resolve_iview != NULL) {
+      depth_att.imageView =
+         hk_image_view_to_handle(render->depth_att.resolve_iview);
+      depth_att.imageLayout = render->depth_att.resolve_layout;
+      depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   }
+
+   if (render->stencil_att.resolve_mode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT &&
+       render->stencil_att.resolve_iview != NULL) {
+      stencil_att.imageView =
+         hk_image_view_to_handle(render->stencil_att.resolve_iview);
+      stencil_att.imageLayout = render->stencil_att.resolve_layout;
+      stencil_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      stencil_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   }
+
+   const VkRenderingInfo resolve_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .flags = orig_flags &
+               (VK_RENDERING_SUSPENDING_BIT |
+                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                VK_RENDERING_CONTENTS_INLINE_BIT_KHR),
+      .renderArea = render->area,
+      .layerCount = render->layer_count,
+      .viewMask = render->view_mask,
+      .colorAttachmentCount = color_att_count,
+      .pColorAttachments = color_att_count ? color_atts : NULL,
+      .pDepthAttachment = depth_att.imageView ? &depth_att : NULL,
+      .pStencilAttachment = stencil_att.imageView ? &stencil_att : NULL,
+   };
+
+   const struct vk_color_attachment_location_state saved_cal =
+      cmd->vk.dynamic_graphics_state.cal;
+   const struct vk_input_attachment_location_state saved_ial =
+      cmd->vk.dynamic_graphics_state.ial;
+
+   hk_fs2cs_flush_pending(cmd);
+   render->flags &= ~VK_RENDERING_SUSPENDING_BIT;
+   hk_end_rendering(cmd);
+
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep_info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   hk_CmdPipelineBarrier2(commandBuffer, &dep_info);
+
+   hk_CmdBeginRendering(commandBuffer, &resolve_info);
+
+   cmd->vk.dynamic_graphics_state.cal = saved_cal;
+   cmd->vk.dynamic_graphics_state.ial = saved_ial;
+   BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+              MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP);
+   BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+              MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
 }
 
 VKAPI_ATTR void VKAPI_CALL

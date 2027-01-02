@@ -323,6 +323,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_color_write_enable = true,
       .EXT_conservative_rasterization = true,
       .EXT_custom_border_color = true,
+      .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clamp_control = true,
@@ -849,6 +850,9 @@ hk_get_device_features(
       .conditionalRendering = supported_extensions->EXT_conditional_rendering,
       .inheritedConditionalRendering =
          supported_extensions->EXT_conditional_rendering,
+
+      /* VK_EXT_custom_resolve */
+      .customResolve = true,
 
       /* VK_EXT_fragment_shader_interlock */
       .fragmentShaderSampleInterlock =
@@ -1705,10 +1709,12 @@ hk_get_device_properties(const struct agx_device *dev,
       /* Vulkan 1.2 properties */
       .supportedDepthResolveModes =
          VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
-         VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+         VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT |
+         VK_RESOLVE_MODE_CUSTOM_BIT_EXT,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
                                       VK_RESOLVE_MODE_MIN_BIT |
-                                      VK_RESOLVE_MODE_MAX_BIT,
+                                      VK_RESOLVE_MODE_MAX_BIT |
+                                      VK_RESOLVE_MODE_CUSTOM_BIT_EXT,
       .independentResolveNone = true,
       .independentResolve = true,
       .driverID = instance->drirc.misc.report_honeykrisp_driver_id

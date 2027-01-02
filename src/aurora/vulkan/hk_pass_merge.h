@@ -191,7 +191,8 @@ hk_render_forbids_direct_resolve(VkRenderingFlags flags, bool resumed_in_cb)
 {
    return resumed_in_cb ||
           (flags & (VK_RENDERING_SUSPENDING_BIT |
-                    VK_RENDERING_RESUMING_BIT)) != 0;
+                    VK_RENDERING_RESUMING_BIT |
+                    VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT)) != 0;
 }
 
 /* Whether a pipeline barrier can make render pass attachment writes from an
@@ -744,7 +745,8 @@ hk_pass_merge_slot_continues(const struct hk_pass_merge_att_desc *next,
 
    const bool has_resolve = next->resolve_mode != VK_RESOLVE_MODE_NONE;
    if (has_resolve) {
-      if (!is_color || !prev_whole || !next->resolve_iview)
+      if (next->resolve_mode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT ||
+          !is_color || !prev_whole || !next->resolve_iview)
          return "resolve";
       if (next->resolve_width != prev_width ||
           next->resolve_height != prev_height)
@@ -960,7 +962,8 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
       out->prev_to_next_color[i] = -1;
    }
 
-   if (next->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
+   if (next->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
+                      VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
       return "flags";
    if ((prev->multiple_areas ||
         memcmp(&prev->area, &next->area, sizeof(prev->area))) &&

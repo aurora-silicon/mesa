@@ -1479,6 +1479,47 @@ main(void)
       CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
    }
 
+   /* Custom resolve passes never direct-resolve or merge into an earlier pass. */
+   {
+      CHECK(hk_render_forbids_direct_resolve(
+         VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT, false));
+
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {64, 64}},
+         .width = 64,
+         .height = 64,
+         .layer_count = 1,
+         .samples = 4,
+         .whole_attachments = true,
+         .color_count = 1,
+         .color = {{
+            .iview = (const void *)0x500,
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .samples = 4,
+         }},
+      };
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.color[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+      struct hk_pass_merge_subset_result res;
+      next.flags = VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT;
+      const char *why = hk_pass_merge_eval_subset_ex(
+         AGX_CHIP_G17P, &prev, &next, false, &res);
+      CHECK(why != NULL && !strcmp(why, "flags"));
+
+      next.flags = 0;
+      next.color[0].resolve_mode = VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
+      next.color[0].resolve_iview = (const void *)0x501;
+      next.color[0].resolve_width = 64;
+      next.color[0].resolve_height = 64;
+      why = hk_pass_merge_eval_subset_ex(
+         AGX_CHIP_G17P, &prev, &next, false, &res);
+      CHECK(why != NULL && !strcmp(why, "resolve"));
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }

@@ -1875,6 +1875,7 @@ struct hk_attachment {
    bool initial_transition;
 
    VkResolveModeFlagBits resolve_mode;
+   VkImageLayout resolve_layout;
    struct hk_image_view *resolve_iview;
 
    bool clear;
