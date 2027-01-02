@@ -2338,6 +2338,17 @@ struct hk_linked_shader *hk_fast_link_part(struct hk_device *dev, bool fragment,
 struct hk_shader *hk_g17p_layout_shader_create(struct hk_device *dev,
                                                const struct hk_shader *api,
                                                struct agx_shader_part *part);
+/* Like hk_g17p_layout_shader_create(), reusing an already-uploaded auxiliary
+ * BO (rodata + preamble) instead of invoking hk_shader_upload_aux(). */
+struct hk_shader *
+hk_g17p_layout_shader_create_with_aux(struct hk_device *dev,
+                                      const struct hk_shader *api,
+                                      struct agx_shader_part *part,
+                                      struct agx_bo *aux_bo,
+                                      uint32_t bo_offset, uint32_t bo_size,
+                                      uint32_t rodata_bo_offset,
+                                      uint32_t preamble_bo_offset,
+                                      uint64_t preamble_addr);
 /* Like hk_g17p_layout_shader_create(), and replaces fragment resource metadata
  * with api->local_read_meta for a monolithic tile-memory local_read program. */
 struct hk_shader *
@@ -2374,6 +2385,17 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
                               const struct hk_shader *source,
                               const struct agx_shader_part *part,
                               const struct agx_fs_epilog_key *key);
+/* Construct a variant launch source reusing an already-uploaded auxiliary BO
+ * from a device-level linked-executable cache hit. */
+struct hk_shader *
+hk_fragment_variant_shader_create_with_aux(struct hk_device *dev,
+                                           const struct hk_shader *source,
+                                           const struct agx_shader_part *part,
+                                           struct agx_bo *aux_bo,
+                                           uint32_t bo_offset, uint32_t bo_size,
+                                           uint32_t rodata_bo_offset,
+                                           uint32_t preamble_bo_offset,
+                                           uint64_t preamble_addr);
 
 extern const struct vk_device_shader_ops hk_device_shader_ops;
 

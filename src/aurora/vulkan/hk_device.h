@@ -87,9 +87,12 @@ struct hk_internal_key {
    uint8_t key[];
 };
 
+struct hk_fs_linked_cache;
+
 struct hk_internal_shaders {
    struct agx_inflight_cache_sync sync;
    struct hash_table *ht;
+   struct hk_fs_linked_cache *linked_cache;
 };
 
 struct hk_rc_sampler {
@@ -1083,6 +1086,10 @@ struct hk_device {
 VkResult hk_init_internal_shaders(struct hk_internal_shaders *s);
 void hk_destroy_internal_shaders(struct hk_device *dev,
                                  struct hk_internal_shaders *s, bool part);
+void hk_fs_linked_cache_clear(struct hk_device *dev,
+                              struct hk_fs_linked_cache *cache);
+void hk_fs_linked_cache_destroy(struct hk_device *dev,
+                                struct hk_fs_linked_cache *cache);
 
 void hk_g17p_compute_program_cache_finish(struct hk_device *dev);
 bool hk_g17p_compute_program_cache_prewarm(struct hk_device *dev,

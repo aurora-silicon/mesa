@@ -48,12 +48,14 @@ struct fake_code_bo {
 };
 
 /* The background compile allocates from its own thread. */
-static struct fake_code_bo fake_code_storage[512];
+static struct fake_code_bo fake_code_storage[1024];
 static uint32_t fake_code_next;
+static uint32_t code_alloc_calls;
 
 static struct agx_bo *
 alloc_fake_bo(struct agx_device *dev, size_t size)
 {
+   p_atomic_inc(&code_alloc_calls);
    const uint32_t index = p_atomic_inc_return(&fake_code_next) - 1;
    CHECK(index < ARRAY_SIZE(fake_code_storage));
    const size_t alloc_size = size ? ALIGN_POT(size, 4096) : 4096;
@@ -67,6 +69,7 @@ alloc_fake_bo(struct agx_device *dev, size_t size)
    slot->bo.va = &slot->va;
    slot->bo.size = alloc_size;
    slot->bo._map = slot->data;
+   p_atomic_set(&slot->bo.refcnt, 1);
    return &slot->bo;
 }
 
@@ -95,7 +98,10 @@ void
 __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 {
    (void)dev;
-   (void)bo;
+   if (bo) {
+      int rem = p_atomic_dec_return(&bo->refcnt);
+      CHECK(rem >= 0);
+   }
 }
 
 /* Gate only the optional worker, at the entry to the real AGX compiler.
@@ -599,6 +605,442 @@ check_cancel_compile(struct hk_device *dev)
 }
 #endif
 
+static struct hk_api_shader *
+compile_push_color_fs(struct hk_device *dev)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "push_color");
+   nir_def *color = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0),
+                                           .base = 0, .range = 16);
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "out0");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, color, 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct vk_features features = {0};
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, NULL, &features, &dev->vk.alloc, &api) ==
+         VK_SUCCESS);
+   return api;
+}
+
+static void
+build_draw_fs_key(struct hk_device *dev, struct hk_api_shader *api,
+                  struct hk_shader *fs,
+                  const struct vk_dynamic_graphics_state *dyn,
+                  const VkFormat *fmts, uint32_t att_count,
+                  uint8_t active_mask,
+                  const struct agx_tilebuffer_layout *tib,
+                  struct hk_fast_link_key_fs *out)
+{
+   struct hk_cmd_buffer cmd = {0};
+   struct hk_shader hw_vs = {0};
+   cmd.vk.base.device = &dev->vk;
+   cmd.vk.dynamic_graphics_state = *dyn;
+   cmd.state.gfx.render.color_att_count = att_count;
+   cmd.state.gfx.render.active_color_mask = active_mask;
+   for (uint32_t i = 0; i < att_count; ++i)
+      cmd.state.gfx.render.color_att[i].vk_format = fmts[i];
+   cmd.state.gfx.render.tilebuffer = *tib;
+   cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = api;
+   CHECK(hk_fill_fast_link_key_fs(&cmd, fs, &hw_vs, out, false));
+}
+
+static void
+check_epilog_key_canonicalization(struct hk_device *dev,
+                                  struct hk_instance *instance)
+{
+   struct hk_api_shader *api = compile_fs(dev);
+   struct hk_shader *fs = hk_fs_variant(api, 1);
+
+   const bool prev_d3d_clamp = instance->drirc.misc.d3d_clamp_float_rt;
+   instance->drirc.misc.d3d_clamp_float_rt = true;
+
+   /* 1. Unbound RT1 (VK_FORMAT_UNDEFINED) with varying dead blend/mask/enable/
+    * remap state must collapse byte-for-byte to a clean 1-RT pass. */
+   const VkFormat fmts_1rt[1] = {VK_FORMAT_R8G8B8A8_UNORM};
+   const VkFormat fmts_undef_rt1[2] = {VK_FORMAT_R8G8B8A8_UNORM,
+                                       VK_FORMAT_UNDEFINED};
+   const enum pipe_format pfmts_1rt[1] = {PIPE_FORMAT_R8G8B8A8_UNORM};
+   const enum pipe_format pfmts_undef_rt1[2] = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                                                PIPE_FORMAT_NONE};
+   struct agx_tilebuffer_layout tib_1rt =
+      agx_build_tilebuffer_layout(pfmts_1rt, 1, 1, false);
+   struct agx_tilebuffer_layout tib_undef_rt1 =
+      agx_build_tilebuffer_layout(pfmts_undef_rt1, 2, 1, false);
+
+   struct vk_dynamic_graphics_state dyn_base = {0};
+   dyn_base.ms.rasterization_samples = 1;
+   dyn_base.ms.sample_mask = 0x1;
+   dyn_base.cb.attachment_count = 1;
+   dyn_base.cb.color_write_enables = 0x1;
+   dyn_base.cb.attachments[0].write_mask = 0xf;
+   dyn_base.cal.color_map[0] = 0;
+
+   struct hk_fast_link_key_fs k_base;
+   build_draw_fs_key(dev, api, fs, &dyn_base, fmts_1rt, 1, 0x1, &tib_1rt,
+                     &k_base);
+   CHECK(!k_base.epilog.d3d_clamp_float_rt);
+   CHECK(!k_base.epilog.blend_dst_first);
+   CHECK(k_base.epilog.colour_unit_range == 0);
+   CHECK(k_base.epilog.preserve_rt == 0);
+   CHECK(k_base.epilog.blend_constant_base == 0);
+   CHECK(!k_base.epilog.blend_const_from_root);
+   CHECK(k_base.epilog.remap[1] == -1);
+
+   for (unsigned v = 0; v < 8; ++v) {
+      struct vk_dynamic_graphics_state dyn = dyn_base;
+      dyn.cb.attachment_count = 2;
+      dyn.cb.color_write_enables = (v & 1u) ? 0x3u : 0x1u;
+      dyn.cb.attachments[1] = (struct vk_color_blend_attachment_state){
+         .blend_enable = (v & 2u) != 0,
+         .write_mask = (v & 4u) ? 0x3u : 0xfu,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .src_alpha_blend_factor = VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+      };
+      dyn.cal.color_map[1] = (v & 2u) ? 1 : MESA_VK_ATTACHMENT_UNUSED;
+
+      struct hk_fast_link_key_fs k;
+      build_draw_fs_key(dev, api, fs, &dyn, fmts_undef_rt1, 2, 0x3,
+                        &tib_undef_rt1, &k);
+      CHECK(memcmp(&k, &k_base, sizeof(k)) == 0);
+   }
+
+   /* 2. Unwritten active bound RT1: 52 distinct dead-state blend/mask/remap
+    * variants must collapse to 1 canonical key with zero blend-constant
+    * placement. */
+   const VkFormat fmts_2rt[2] = {VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_R8G8B8A8_UNORM};
+   const enum pipe_format pfmts_2rt[2] = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                                          PIPE_FORMAT_R8G8B8A8_UNORM};
+   struct agx_tilebuffer_layout tib_2rt =
+      agx_build_tilebuffer_layout(pfmts_2rt, 2, 1, false);
+   static const VkBlendFactor dead_factors[] = {
+      VK_BLEND_FACTOR_ONE,
+      VK_BLEND_FACTOR_SRC_ALPHA,
+      VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      VK_BLEND_FACTOR_CONSTANT_COLOR,
+      VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+      VK_BLEND_FACTOR_CONSTANT_ALPHA,
+   };
+   struct hk_fast_link_key_fs k_2rt_ref = {0};
+   for (unsigned i = 0; i < 52; ++i) {
+      struct vk_dynamic_graphics_state dyn = dyn_base;
+      dyn.cb.attachment_count = 2;
+      dyn.cb.color_write_enables = 0x3;
+      dyn.cb.attachments[1] = (struct vk_color_blend_attachment_state){
+         .blend_enable = (i & 1u) != 0,
+         .write_mask = (i % 15u) + 1u,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .src_color_blend_factor = dead_factors[i % ARRAY_SIZE(dead_factors)],
+         .dst_color_blend_factor =
+            dead_factors[(i / 3u) % ARRAY_SIZE(dead_factors)],
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .src_alpha_blend_factor =
+            dead_factors[(i / 5u) % ARRAY_SIZE(dead_factors)],
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+      };
+      dyn.cal.color_map[1] =
+         (i & 2u) ? 1 : (i & 4u) ? 2 : MESA_VK_ATTACHMENT_UNUSED;
+
+      struct hk_fast_link_key_fs k;
+      build_draw_fs_key(dev, api, fs, &dyn, fmts_2rt, 2, 0x3, &tib_2rt, &k);
+      CHECK(k.epilog.remap[1] == -1);
+      CHECK(k.epilog.blend.rt[1].colormask == 0xf);
+      CHECK(k.epilog.blend.rt[1].mode == agx_opaque_blend_mode());
+      CHECK(k.epilog.blend_constant_base == 0);
+      CHECK(!k.epilog.blend_const_from_root);
+      if (i == 0)
+         k_2rt_ref = k;
+      else
+         CHECK(memcmp(&k, &k_2rt_ref, sizeof(k)) == 0);
+   }
+
+   /* 3. Unwritten active bound RT1 with colorWriteEnable=false on AGX3B/C must
+    * STILL preserve preserve_rt bit 1 (no aliasing with enabled RT1). */
+   if (agx_chip_agx3bc_path(dev->dev.chip)) {
+      struct vk_dynamic_graphics_state dyn = dyn_base;
+      dyn.cb.attachment_count = 2;
+      dyn.cb.color_write_enables = 0x1;
+      dyn.cb.attachments[1].write_mask = 0xf;
+      dyn.cal.color_map[1] = 1;
+      struct hk_fast_link_key_fs k_pres;
+      build_draw_fs_key(dev, api, fs, &dyn, fmts_2rt, 2, 0x3, &tib_2rt,
+                        &k_pres);
+      CHECK(k_pres.epilog.preserve_rt == BITFIELD_BIT(1));
+      CHECK(memcmp(&k_pres, &k_2rt_ref, sizeof(k_pres)) != 0);
+   }
+
+   /* 4. Zero-aliasing across distinct active states: formats, d3d_clamp_float_rt,
+    * write masks, blend modes, active blend constants, a2c with unbound RT0,
+    * and deferred MSAA sample masks. */
+   {
+      const VkFormat fmt_f16[1] = {VK_FORMAT_R16G16B16A16_SFLOAT};
+      const enum pipe_format pfmt_f16[1] = {PIPE_FORMAT_R16G16B16A16_FLOAT};
+      struct agx_tilebuffer_layout tib_f16 =
+         agx_build_tilebuffer_layout(pfmt_f16, 1, 1, false);
+      struct hk_fast_link_key_fs k_f16_clamp;
+      build_draw_fs_key(dev, api, fs, &dyn_base, fmt_f16, 1, 0x1, &tib_f16,
+                        &k_f16_clamp);
+      CHECK(k_f16_clamp.epilog.d3d_clamp_float_rt);
+      CHECK(memcmp(&k_f16_clamp, &k_base, sizeof(k_base)) != 0);
+
+      instance->drirc.misc.d3d_clamp_float_rt = false;
+      struct hk_fast_link_key_fs k_f16_noclamp;
+      build_draw_fs_key(dev, api, fs, &dyn_base, fmt_f16, 1, 0x1, &tib_f16,
+                        &k_f16_noclamp);
+      CHECK(!k_f16_noclamp.epilog.d3d_clamp_float_rt);
+      CHECK(memcmp(&k_f16_clamp, &k_f16_noclamp, sizeof(k_f16_clamp)) != 0);
+      instance->drirc.misc.d3d_clamp_float_rt = true;
+
+      /* Distinct active write masks */
+      struct vk_dynamic_graphics_state dyn_mask = dyn_base;
+      dyn_mask.cb.attachments[0].write_mask = 0x7;
+      struct hk_fast_link_key_fs k_mask;
+      build_draw_fs_key(dev, api, fs, &dyn_mask, fmts_1rt, 1, 0x1, &tib_1rt,
+                        &k_mask);
+      CHECK(memcmp(&k_mask, &k_base, sizeof(k_base)) != 0);
+
+      /* Active blend vs active blend constant */
+      struct vk_dynamic_graphics_state dyn_blend = dyn_base;
+      dyn_blend.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+         .blend_enable = true,
+         .write_mask = 0xf,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+      };
+      struct hk_fast_link_key_fs k_blend;
+      build_draw_fs_key(dev, api, fs, &dyn_blend, fmts_1rt, 1, 0x1, &tib_1rt,
+                        &k_blend);
+      CHECK(memcmp(&k_blend, &k_base, sizeof(k_base)) != 0);
+
+      struct vk_dynamic_graphics_state dyn_const = dyn_blend;
+      dyn_const.cb.attachments[0].src_color_blend_factor =
+         VK_BLEND_FACTOR_CONSTANT_COLOR;
+      struct hk_fast_link_key_fs k_const;
+      build_draw_fs_key(dev, api, fs, &dyn_const, fmts_1rt, 1, 0x1, &tib_1rt,
+                        &k_const);
+      CHECK(memcmp(&k_const, &k_blend, sizeof(k_const)) != 0);
+      CHECK(k_const.epilog.blend.rt[0].mode != k_blend.epilog.blend.rt[0].mode);
+
+      /* Native-spill uniform placement: dead CONSTANT_COLOR on unwritten RT1
+       * must not relocate blend constants, while active CONSTANT_COLOR on
+       * written RT0 must relocate them. */
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         struct hk_shader *fs4_spill = hk_fs_variant(api, 4);
+         const VkFormat fmts_spill[2] = {
+            VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_FORMAT_R32G32B32A32_SFLOAT,
+         };
+         const enum pipe_format pfmts_spill[2] = {
+            PIPE_FORMAT_R32G32B32A32_FLOAT,
+            PIPE_FORMAT_R32G32B32A32_FLOAT,
+         };
+         struct agx_tilebuffer_layout tib_spill =
+            agx_build_tilebuffer_layout(pfmts_spill, 2, 4, false);
+
+         struct vk_dynamic_graphics_state dyn_spill_dead = dyn_base;
+         dyn_spill_dead.ms.rasterization_samples = 4;
+         dyn_spill_dead.cb.attachment_count = 2;
+         dyn_spill_dead.cb.color_write_enables = 0x3;
+         dyn_spill_dead.cb.attachments[1] = dyn_const.cb.attachments[0];
+         dyn_spill_dead.cal.color_map[1] = 1;
+         struct hk_fast_link_key_fs k_spill_dead;
+         build_draw_fs_key(dev, api, fs4_spill, &dyn_spill_dead, fmts_spill, 2,
+                           0x3, &tib_spill, &k_spill_dead);
+
+         struct vk_dynamic_graphics_state dyn_spill_act = dyn_spill_dead;
+         dyn_spill_act.cb.attachments[0] = dyn_const.cb.attachments[0];
+         struct hk_fast_link_key_fs k_spill_act;
+         build_draw_fs_key(dev, api, fs4_spill, &dyn_spill_act, fmts_spill, 2,
+                           0x3, &tib_spill, &k_spill_act);
+
+         if (k_spill_dead.epilog.native_spills) {
+            CHECK(!k_spill_dead.epilog.blend_const_from_root &&
+                  k_spill_dead.epilog.blend_constant_base == 0);
+            CHECK(k_spill_act.epilog.blend_const_from_root ||
+                  k_spill_act.epilog.blend_constant_base != 0);
+         }
+      }
+
+      /* Active alpha_to_coverage with unbound RT0 must keep remap[0] = 0. */
+      struct vk_dynamic_graphics_state dyn_a2c = dyn_base;
+      dyn_a2c.ms.alpha_to_coverage_enable = true;
+      const VkFormat fmt_undef[1] = {VK_FORMAT_UNDEFINED};
+      const enum pipe_format pfmt_undef[1] = {PIPE_FORMAT_NONE};
+      struct agx_tilebuffer_layout tib_undef =
+         agx_build_tilebuffer_layout(pfmt_undef, 1, 1, false);
+      struct hk_fast_link_key_fs k_a2c;
+      build_draw_fs_key(dev, api, fs, &dyn_a2c, fmt_undef, 1, 0x1, &tib_undef,
+                        &k_a2c);
+      CHECK(k_a2c.epilog.remap[0] == 0);
+      CHECK(k_a2c.epilog.blend.alpha_to_coverage);
+
+      /* Active MSAA4x deferred sample masks must stay distinct. */
+      struct hk_shader *fs4 = hk_fs_variant(api, 4);
+      struct agx_tilebuffer_layout tib4 =
+         agx_build_tilebuffer_layout(pfmts_1rt, 1, 4, false);
+      struct vk_dynamic_graphics_state dyn4a = dyn_base;
+      dyn4a.ms.rasterization_samples = 4;
+      dyn4a.ms.sample_mask = 0x3;
+      struct vk_dynamic_graphics_state dyn4b = dyn4a;
+      dyn4b.ms.sample_mask = 0x5;
+      struct hk_fast_link_key_fs k4a, k4b;
+      build_draw_fs_key(dev, api, fs4, &dyn4a, fmts_1rt, 1, 0x1, &tib4, &k4a);
+      build_draw_fs_key(dev, api, fs4, &dyn4b, fmts_1rt, 1, 0x1, &tib4, &k4b);
+      CHECK(memcmp(&k4a, &k4b, sizeof(k4a)) != 0);
+   }
+
+   instance->drirc.misc.d3d_clamp_float_rt = prev_d3d_clamp;
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+}
+
+static void
+check_linked_cache_burst(struct hk_device *dev)
+{
+   const unsigned BURST = 52;
+
+   /* Start from a clean linked cache so we measure exact cold vs warm BO
+    * uploads across all 52 distinct pipeline instances. */
+   if (dev->prolog_epilog.linked_cache)
+      hk_fs_linked_cache_clear(dev, dev->prolog_epilog.linked_cache);
+
+   /* 1. Split-link burst: 52 distinct hk_api_shader instances (as in 52
+    * pipelines with identical FS) must perform ONLY 1 fast-link BO upload and
+    * 0 additional uploads on the remaining 51 pipelines. */
+   dev->fs_mono_at_creation = false;
+   struct agx_bo *first_split_bo = NULL;
+   uint32_t first_split_off = 0;
+   uint32_t split_cold_allocs = 0;
+   uint32_t split_warm_allocs = 0;
+
+   for (unsigned i = 0; i < BURST; ++i) {
+      struct hk_api_shader *api = compile_fs(dev);
+      struct hk_shader *fs = hk_fs_variant(api, 1);
+      const uint32_t before = p_atomic_read(&code_alloc_calls);
+      prelink(dev, api, true);
+      const uint32_t delta = p_atomic_read(&code_alloc_calls) - before;
+      struct hk_linked_shader *l = only_variant(fs);
+      CHECK(l && l->b.bo != NULL);
+      if (i == 0) {
+         first_split_bo = l->b.bo;
+         first_split_off = l->b.entry_offset;
+         split_cold_allocs = delta;
+         CHECK(split_cold_allocs >= 1);
+      } else {
+         split_warm_allocs += delta;
+         CHECK(l->b.bo == first_split_bo);
+         CHECK(l->b.entry_offset == first_split_off);
+      }
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   }
+   CHECK(split_warm_allocs == 0);
+
+   /* 2. Inline-blend mono burst: 52 distinct pipelines linking the identical
+    * inline-blend mono program must perform ONLY 1 set of link/aux BO uploads
+    * and 0 additional uploads across pipelines #1..#51. */
+   dev->fs_mono_at_creation = true;
+   struct agx_bo *first_mono_bo = NULL;
+   uint32_t first_mono_off = 0;
+   uint32_t mono_cold_allocs = 0;
+   uint32_t mono_warm_allocs = 0;
+
+   for (unsigned i = 0; i < BURST; ++i) {
+      struct hk_api_shader *api = compile_fs(dev);
+      struct hk_shader *fs = hk_fs_variant(api, 1);
+      const uint32_t before = p_atomic_read(&code_alloc_calls);
+      prelink(dev, api, true);
+      const uint32_t delta = p_atomic_read(&code_alloc_calls) - before;
+      struct hk_linked_shader *l = only_variant(fs);
+      CHECK(l && l->b.bo != NULL);
+      if (i == 0) {
+         first_mono_bo = l->b.bo;
+         first_mono_off = l->b.entry_offset;
+         mono_cold_allocs = delta;
+         CHECK(mono_cold_allocs >= 1);
+      } else {
+         mono_warm_allocs += delta;
+         CHECK(l->b.bo == first_mono_bo);
+         CHECK(l->b.entry_offset == first_mono_off);
+      }
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   }
+   CHECK(mono_warm_allocs == 0);
+
+   /* 3. M5 uniform-blend (m5_blend) burst: push-constant FS with alpha blend
+    * uploads both aux BO (rodata+preamble) and linked code BO on cold link,
+    * then 0 uploads and 0 preflights on subsequent pipelines. */
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      struct agx_bo *first_ub_bo = NULL;
+      struct agx_bo *first_ub_aux = NULL;
+      uint32_t ub_cold_allocs = 0;
+      uint32_t ub_warm_allocs = 0;
+
+      for (unsigned i = 0; i < 16; ++i) {
+         struct hk_api_shader *api = compile_push_color_fs(dev);
+         struct hk_shader *fs = hk_fs_variant(api, 1);
+         const uint32_t before = p_atomic_read(&code_alloc_calls);
+         prelink(dev, api, true);
+         const uint32_t delta = p_atomic_read(&code_alloc_calls) - before;
+         struct hk_linked_shader *l = only_variant(fs);
+         CHECK(l && l->b.bo != NULL);
+         if (i == 0) {
+            first_ub_bo = l->b.bo;
+            first_ub_aux = l->variant_source ? l->variant_source->bo : NULL;
+            ub_cold_allocs = delta;
+            CHECK(ub_cold_allocs >= 1);
+         } else {
+            ub_warm_allocs += delta;
+            CHECK(l->b.bo == first_ub_bo);
+            CHECK((l->variant_source ? l->variant_source->bo : NULL) ==
+                  first_ub_aux);
+         }
+         hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+      }
+      CHECK(ub_warm_allocs == 0);
+   }
+
+   /* 4. Clearing the linked cache under USC sweep must release entries cleanly
+    * (dropping cached BO refcounts to 0) and force a fresh link/upload on the
+    * next pipeline. */
+   CHECK(dev->prolog_epilog.linked_cache != NULL);
+   CHECK(p_atomic_read(&first_split_bo->refcnt) == 1);
+   CHECK(p_atomic_read(&first_mono_bo->refcnt) == 1);
+   hk_fs_linked_cache_clear(dev, dev->prolog_epilog.linked_cache);
+   CHECK(p_atomic_read(&first_split_bo->refcnt) == 0);
+   CHECK(p_atomic_read(&first_mono_bo->refcnt) == 0);
+   {
+      struct hk_api_shader *api = compile_fs(dev);
+      struct hk_shader *fs = hk_fs_variant(api, 1);
+      const uint32_t before = p_atomic_read(&code_alloc_calls);
+      prelink(dev, api, true);
+      const uint32_t delta = p_atomic_read(&code_alloc_calls) - before;
+      struct hk_linked_shader *l = only_variant(fs);
+      CHECK(l && l->b.bo != NULL);
+      CHECK(delta >= 1);
+      CHECK(l->b.bo != first_mono_bo);
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   }
+
+   hk_fs_linked_cache_clear(dev, dev->prolog_epilog.linked_cache);
+   dev->fs_mono_at_creation = false;
+}
+
 static void
 check_chip(enum agx_chip chip)
 {
@@ -625,6 +1067,8 @@ check_chip(enum agx_chip chip)
 
    check_blend(dev, false);
    check_blend(dev, true);
+   check_epilog_key_canonicalization(dev, instance);
+   check_linked_cache_burst(dev);
 #if defined(ENABLE_SHADER_CACHE) && DETECT_OS_LINUX
    if (chip == AGX_CHIP_G17P)
       check_cancel_compile(dev);

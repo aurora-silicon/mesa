@@ -287,6 +287,7 @@ internal_key_equal(const void *a_, const void *b_)
 VkResult
 hk_init_internal_shaders(struct hk_internal_shaders *s)
 {
+   s->linked_cache = NULL;
    s->ht = _mesa_hash_table_create(NULL, internal_key_hash, internal_key_equal);
    if (!s->ht)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -303,6 +304,11 @@ void
 hk_destroy_internal_shaders(struct hk_device *dev,
                             struct hk_internal_shaders *s, bool part)
 {
+   if (s->linked_cache) {
+      hk_fs_linked_cache_destroy(dev, s->linked_cache);
+      s->linked_cache = NULL;
+   }
+
    if (s->ht) {
       hash_table_foreach(s->ht, ent) {
          if (part) {
@@ -792,6 +798,8 @@ hk_code_heap_sweep_dead(struct hk_device *dev, bool full)
 {
    struct hk_code_heap *heap = &dev->code_heap;
    struct hk_code_dedup *dedup = heap->dedup;
+   if (full && dev->prolog_epilog.linked_cache)
+      hk_fs_linked_cache_clear(dev, dev->prolog_epilog.linked_cache);
    if (!dedup)
       return false;
 

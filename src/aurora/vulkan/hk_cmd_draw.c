@@ -28,6 +28,7 @@
 #include "hk_nir_vertex_preamble.h"
 #include "hk_device_memory.h"
 #include "util/u_atomic.h"
+#include "util/mesa-blake3.h"
 #include "util/half_float.h"
 #include "util/format_r11g11b10f.h"
 #include "agx_vdm_state_core.h"
@@ -8546,6 +8547,157 @@ hk_copy_rendering_state(struct hk_rendering_state *dst,
 }
 
 static bool
+hk_d3d_float_rt_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16X16_FLOAT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_pipe_blend_factor_uses_const(enum pipe_blendfactor f)
+{
+   switch (f) {
+   case PIPE_BLENDFACTOR_CONST_COLOR:
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_epilog_uses_blend_constant(const struct agx_fs_epilog_key *epilog)
+{
+   if (epilog->blend.logicop_enable)
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(epilog->rt_formats); ++i) {
+      if (epilog->rt_formats[i] == PIPE_FORMAT_NONE)
+         continue;
+      if (epilog->preserve_rt & BITFIELD_BIT(i))
+         continue;
+      const int loc = epilog->remap[i];
+      if (loc < 0)
+         continue;
+      const unsigned src = epilog->link.broadcast_rt0 ? 0 : (unsigned)loc;
+      if (!(epilog->link.loc_written & BITFIELD_BIT(src)))
+         continue;
+
+      const struct agx_blend_rt_key *rt = &epilog->blend.rt[i];
+      if (rt->advanced_blend || rt->colormask == 0)
+         continue;
+
+      const enum pipe_format api_fmt = agx_fs_epilog_api_format(epilog, i);
+      const unsigned exist_mask =
+         api_fmt != PIPE_FORMAT_NONE
+            ? util_format_colormask(util_format_description(api_fmt))
+            : (unsigned)BITFIELD_MASK(4);
+      const unsigned eff_mask = rt->colormask & exist_mask;
+      if (eff_mask == 0)
+         continue;
+
+      const struct agx_blend_standard m = agx_unpack_blend_standard(rt->mode);
+      if ((eff_mask & 0x7u) && m.rgb_func != PIPE_BLEND_MIN &&
+          m.rgb_func != PIPE_BLEND_MAX &&
+          (hk_pipe_blend_factor_uses_const(m.rgb_src_factor) ||
+           hk_pipe_blend_factor_uses_const(m.rgb_dst_factor)))
+         return true;
+      if ((eff_mask & 0x8u) && m.alpha_func != PIPE_BLEND_MIN &&
+          m.alpha_func != PIPE_BLEND_MAX &&
+          (hk_pipe_blend_factor_uses_const(m.alpha_src_factor) ||
+           hk_pipe_blend_factor_uses_const(m.alpha_dst_factor)))
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_canonicalize_epilog_key_common(struct agx_fs_epilog_key *epilog)
+{
+   if (!epilog->blend.alpha_to_coverage)
+      epilog->a2c_in_main = false;
+
+   const unsigned opaque_mode = agx_opaque_blend_mode();
+   const uint8_t cf_mask = agx_fs_epilog_clear_fill_mask(epilog->clear_fill_rt);
+   bool any_color_written = false;
+   bool any_color_blended = false;
+   bool any_standard_blended = false;
+   bool any_d3d_float_rt = false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(epilog->rt_formats); ++i) {
+      if (epilog->rt_formats[i] == PIPE_FORMAT_NONE)
+         continue;
+      if (cf_mask & BITFIELD_BIT(i)) {
+         if (hk_d3d_float_rt_format(epilog->rt_formats[i]))
+            any_d3d_float_rt = true;
+         continue;
+      }
+      if (epilog->preserve_rt & BITFIELD_BIT(i))
+         continue;
+      const int loc = epilog->remap[i];
+      if (loc < 0)
+         continue;
+      const unsigned src = epilog->link.broadcast_rt0 ? 0 : (unsigned)loc;
+      if (!(epilog->link.loc_written & BITFIELD_BIT(src)))
+         continue;
+
+      const struct agx_blend_rt_key *rt = &epilog->blend.rt[i];
+      if (rt->colormask == 0)
+         continue;
+
+      any_color_written = true;
+      if (hk_d3d_float_rt_format(epilog->rt_formats[i]))
+         any_d3d_float_rt = true;
+      if (rt->advanced_blend || rt->mode != opaque_mode) {
+         any_color_blended = true;
+         if (!rt->advanced_blend)
+            any_standard_blended = true;
+      }
+   }
+
+   if (!any_color_written && epilog->clear_fill_rt == 0 &&
+       !epilog->blend.alpha_to_coverage)
+      epilog->blend.alpha_to_one = false;
+
+   if (!any_color_blended && !epilog->blend.logicop_enable)
+      epilog->colour_unit_range = 0;
+
+   if (!any_standard_blended || epilog->blend.logicop_enable)
+      epilog->blend_dst_first = false;
+
+   if (!any_d3d_float_rt)
+      epilog->d3d_clamp_float_rt = false;
+
+   if (epilog->first_mask && !epilog->resident_mask) {
+      struct agx_fs_epilog_key no_first = *epilog;
+      no_first.first_mask = 0;
+      const struct agx_tilebuffer_layout with_f =
+         agx_fs_epilog_tilebuffer_layout(epilog);
+      const struct agx_tilebuffer_layout without_f =
+         agx_fs_epilog_tilebuffer_layout(&no_first);
+      if (with_f.sample_size_B == without_f.sample_size_B &&
+          with_f.tile_size == without_f.tile_size &&
+          memcmp(with_f._offset_B, without_f._offset_B,
+                 sizeof(with_f._offset_B)) == 0 &&
+          memcmp(with_f.spilled, without_f.spilled,
+                 sizeof(with_f.spilled)) == 0) {
+         epilog->first_mask = 0;
+      }
+   }
+}
+
+static bool
 hk_m5_superset_migrate_fs_key(const struct hk_device *dev,
                               const struct hk_fast_link_key_fs *old_key,
                               const VkFormat *next_vk_formats,
@@ -8590,6 +8742,8 @@ hk_m5_superset_migrate_fs_key(const struct hk_device *dev,
 
    for (uint32_t i = 0; i < next_color_count; ++i) {
       const VkFormat format = next_vk_formats[i];
+      if (format == VK_FORMAT_UNDEFINED)
+         continue;
       out_key->epilog.rt_formats[i] = hk_format_to_pipe_format(format);
       if (agx_chip_agx3_path(dev->dev.chip)) {
          const enum pipe_format logical = out_key->epilog.rt_formats[i];
@@ -8606,18 +8760,24 @@ hk_m5_superset_migrate_fs_key(const struct hk_device *dev,
       out_key->epilog.blend.rt[i] = canonical_inactive;
    }
 
+   const bool epilog_a2c_needs_rt0 =
+      out_key->epilog.blend.alpha_to_coverage && !out_key->epilog.a2c_in_main;
    bool has_masked_rt = false;
    for (uint32_t p = 0; p < prev_color_count; ++p) {
       const int t = prev_to_next_color[p];
       if (t < 0 || (uint32_t)t >= next_color_count)
          continue;
+      if (out_key->epilog.rt_formats[t] == PIPE_FORMAT_NONE) {
+         if (t == 0 && epilog_a2c_needs_rt0)
+            out_key->epilog.remap[t] = old_key->epilog.remap[p];
+         continue;
+      }
       out_key->epilog.remap[t] = old_key->epilog.remap[p];
       out_key->epilog.blend.rt[t] = old_key->epilog.blend.rt[p];
       if (old_key->epilog.preserve_rt & BITFIELD_BIT(p)) {
          out_key->epilog.preserve_rt |= BITFIELD_BIT(t);
          has_masked_rt = true;
-      } else if (out_key->epilog.rt_formats[t] != PIPE_FORMAT_NONE &&
-                 out_key->epilog.blend.rt[t].colormask != BITFIELD_MASK(4)) {
+      } else if (out_key->epilog.blend.rt[t].colormask != BITFIELD_MASK(4)) {
          has_masked_rt = true;
       }
       /* When no new RTs were added (pure permutation), preserve clear_fill_rt
@@ -8645,6 +8805,7 @@ hk_m5_superset_migrate_fs_key(const struct hk_device *dev,
         (agx_g18g_word_mrt_mask(new_tib) != 0 ||
          agx_g18g_raw32_mrt_mask(new_tib) != 0) &&
         agx_g18g_native_mixed_layered_epilog_mask(new_tib) != 0));
+   hk_canonicalize_epilog_key_common(&out_key->epilog);
    return true;
 }
 
@@ -21821,6 +21982,13 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * epilog key), so an entry is either always or never followed by its host
     * program (hk_part_disk_put()). Never run host evaluation alongside
     * uniform_blend, whose CProg preflight only covers the root and rodata. */
+   /* Canonicalize dead api_sample_mask when not deferred so equivalent draws
+    * share one inline-epilog disk/RAM entry. */
+   struct agx_fs_epilog_key canon_ekey = *ekey;
+   if (!canon_ekey.defer_api_sample_mask)
+      canon_ekey.api_sample_mask = 0;
+   ekey = &canon_ekey;
+
    memset(host, 0, sizeof(*host));
    const bool host_eval = !inline_samples && !uniform_blend &&
                           hk_host_unif_eval_allowed(dev, ekey);
@@ -22892,6 +23060,486 @@ hk_fs_mono_part(struct hk_device *dev, struct hk_shader *shader,
                                      uniform_blend, 0, host, defer_compile);
 }
 
+#define HK_FS_LINKED_CACHE_MAX     4096u
+#define HK_FS_LINKED_CACHE_BUCKETS 4096u
+
+enum hk_fs_linked_cache_kind {
+   HK_FS_LINKED_CACHE_SPLIT = 1,
+   HK_FS_LINKED_CACHE_MONO_SHARED = 2,
+   HK_FS_LINKED_CACHE_MONO_OWN_LAYOUT = 3,
+   HK_FS_LINKED_CACHE_MONO_M5_BLEND = 4,
+};
+
+struct hk_fs_linked_cache_entry {
+   blake3_hash key;
+   uint32_t hash;
+   uint32_t slot;
+   uint32_t referenced;
+   struct hk_fs_linked_cache_entry *next;
+
+   struct agx_linked_shader linked;
+   struct agx_fragment_shader_word_0_packed fs_counts;
+   bool m5_cf_general_varyings_ok;
+   struct {
+      uint8_t data[HK_MAX_LINKED_USC_SIZE];
+      size_t size;
+   } usc;
+
+   struct agx_bo *aux_bo;
+   uint32_t aux_bo_offset;
+   uint32_t aux_bo_size;
+   uint32_t rodata_bo_offset;
+   uint32_t preamble_bo_offset;
+   uint64_t preamble_addr;
+};
+
+struct hk_fs_linked_cache {
+   struct u_rwlock lock;
+   uint32_t count;
+   uint32_t clock_hand;
+   struct hk_fs_linked_cache_entry *entries[HK_FS_LINKED_CACHE_MAX];
+   struct hk_fs_linked_cache_entry *buckets[HK_FS_LINKED_CACHE_BUCKETS];
+};
+
+struct hk_fs_linked_cache_hit {
+   struct agx_linked_shader linked;
+   struct agx_fragment_shader_word_0_packed fs_counts;
+   bool m5_cf_general_varyings_ok;
+   struct {
+      uint8_t data[HK_MAX_LINKED_USC_SIZE];
+      size_t size;
+   } usc;
+
+   struct agx_bo *aux_bo;
+   uint32_t aux_bo_offset;
+   uint32_t aux_bo_size;
+   uint32_t rodata_bo_offset;
+   uint32_t preamble_bo_offset;
+   uint64_t preamble_addr;
+};
+
+static struct hk_fs_linked_cache *
+hk_fs_linked_cache_get(struct hk_device *dev)
+{
+   /* Only attach a linked cache on devices with initialized prolog_epilog so
+    * teardown in hk_destroy_internal_shaders() always reclaims it. */
+   if (!dev->prolog_epilog.ht || !dev->prolog_epilog.sync.initialized)
+      return NULL;
+
+   struct hk_fs_linked_cache *cache =
+      p_atomic_read(&dev->prolog_epilog.linked_cache);
+   if (likely(cache))
+      return cache;
+
+   cache = calloc(1, sizeof(*cache));
+   if (!cache)
+      return NULL;
+   if (u_rwlock_init(&cache->lock) != 0) {
+      free(cache);
+      return NULL;
+   }
+
+   struct hk_fs_linked_cache *prev =
+      p_atomic_cmpxchg(&dev->prolog_epilog.linked_cache, NULL, cache);
+   if (prev != NULL) {
+      u_rwlock_destroy(&cache->lock);
+      free(cache);
+      return prev;
+   }
+   return cache;
+}
+
+static void
+hk_fs_linked_cache_release_entries(struct hk_device *dev,
+                                   struct hk_fs_linked_cache_entry **list,
+                                   uint32_t count)
+{
+   for (uint32_t i = 0; i < count; ++i) {
+      struct hk_fs_linked_cache_entry *e = list[i];
+      if (!e)
+         continue;
+      if (e->linked.bo)
+         agx_bo_unreference(&dev->dev, e->linked.bo);
+      if (e->aux_bo)
+         agx_bo_unreference(&dev->dev, e->aux_bo);
+      free(e);
+   }
+}
+
+void
+hk_fs_linked_cache_clear(struct hk_device *dev,
+                         struct hk_fs_linked_cache *cache)
+{
+   if (!cache)
+      return;
+
+   struct hk_fs_linked_cache_entry **old = NULL;
+   uint32_t old_count = 0;
+
+   u_rwlock_wrlock(&cache->lock);
+   old_count = cache->count;
+   if (old_count) {
+      old = malloc(old_count * sizeof(*old));
+      if (old) {
+         memcpy(old, cache->entries, old_count * sizeof(*old));
+         memset(cache->entries, 0, old_count * sizeof(*old));
+         memset(cache->buckets, 0, sizeof(cache->buckets));
+         cache->count = 0;
+         cache->clock_hand = 0;
+      } else {
+         old_count = 0;
+      }
+   }
+   u_rwlock_wrunlock(&cache->lock);
+
+   if (old) {
+      hk_fs_linked_cache_release_entries(dev, old, old_count);
+      free(old);
+   }
+}
+
+void
+hk_fs_linked_cache_destroy(struct hk_device *dev,
+                           struct hk_fs_linked_cache *cache)
+{
+   if (!cache)
+      return;
+   hk_fs_linked_cache_release_entries(dev, cache->entries, cache->count);
+   u_rwlock_destroy(&cache->lock);
+   free(cache);
+}
+
+static inline uint32_t
+hk_fs_linked_cache_hash_from_key(const blake3_hash key)
+{
+   uint32_t h;
+   memcpy(&h, key, sizeof(h));
+   return h;
+}
+
+static void
+hk_fs_linked_cache_hash_part(struct mesa_blake3 *ctx,
+                             const struct agx_shader_part *part,
+                             bool full_binary)
+{
+   const uint8_t present = part != NULL;
+   _mesa_blake3_update(ctx, &present, sizeof(present));
+   if (!part)
+      return;
+
+   _mesa_blake3_update(ctx, &part->info, sizeof(part->info));
+   if (!part->binary || !part->info.binary_size)
+      return;
+
+   const uint8_t *bytes = part->binary;
+   if (full_binary || part->info.main_offset > part->info.binary_size ||
+       part->info.main_size > part->info.binary_size - part->info.main_offset) {
+      _mesa_blake3_update(ctx, bytes, part->info.binary_size);
+   } else {
+      _mesa_blake3_update(ctx, bytes + part->info.main_offset,
+                          part->info.main_size);
+   }
+}
+
+static void
+hk_fs_linked_cache_compute_key(const struct hk_device *dev,
+                               enum hk_fs_linked_cache_kind kind,
+                               const struct hk_shader *main,
+                               const struct agx_shader_part *main_part,
+                               const struct agx_shader_part *prolog,
+                               const struct agx_shader_part *epilog,
+                               unsigned nr_samples_shaded,
+                               const struct agx_fs_epilog_key *m5_epilog,
+                               blake3_hash out)
+{
+   const enum agx_command_stream_generation cs_gen =
+      agx_chip_command_stream_generation(dev->dev.chip);
+   const bool is_agx2 = cs_gen == AGX_CS_GENERATION_AGX2;
+
+   struct {
+      uint32_t kind;
+      uint32_t chip;
+      uint32_t encoding;
+      uint32_t cs_gen;
+      uint32_t nr_samples_shaded;
+      uint32_t main_push_count;
+      uint32_t main_nr_preamble_gprs;
+      uint32_t main_texture_state_count;
+      uint32_t main_sampler_state_count;
+      uint64_t shader_base;
+      uint32_t num_clusters_total;
+      uint32_t agx3_root_size;
+      uint8_t agx3_uses_root;
+      uint8_t set_count;
+      uint16_t agx3_root_uniform;
+   } hdr;
+   memset(&hdr, 0, sizeof(hdr));
+   hdr.kind = (uint32_t)kind;
+   hdr.chip = (uint32_t)dev->dev.chip;
+   hdr.encoding = (uint32_t)agx_chip_isa_encoding(dev->dev.chip);
+   hdr.cs_gen = (uint32_t)cs_gen;
+   hdr.nr_samples_shaded = nr_samples_shaded;
+   hdr.shader_base = dev->dev.shader_base;
+   hdr.num_clusters_total = dev->dev.params.num_clusters_total;
+
+   if (kind == HK_FS_LINKED_CACHE_SPLIT ||
+       kind == HK_FS_LINKED_CACHE_MONO_SHARED) {
+      hdr.main_push_count = main->b.info.push_count;
+      hdr.main_nr_preamble_gprs = main->b.info.nr_preamble_gprs;
+      hdr.main_texture_state_count = main->b.info.texture_state_count;
+      hdr.main_sampler_state_count = main->b.info.sampler_state_count;
+   } else if (kind == HK_FS_LINKED_CACHE_MONO_M5_BLEND) {
+      hdr.agx3_uses_root = main->info.agx3_uses_root;
+      hdr.set_count = main->info.set_count;
+      hdr.agx3_root_uniform = main->info.agx3_root_uniform;
+      hdr.agx3_root_size = hk_shader_root_size(main);
+   }
+
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, &hdr, sizeof(hdr));
+
+   const bool full_main_bin =
+      kind == HK_FS_LINKED_CACHE_MONO_OWN_LAYOUT ||
+      kind == HK_FS_LINKED_CACHE_MONO_M5_BLEND;
+   hk_fs_linked_cache_hash_part(&ctx, main_part ? main_part : &main->b,
+                                full_main_bin);
+   hk_fs_linked_cache_hash_part(&ctx, prolog, false);
+   hk_fs_linked_cache_hash_part(&ctx, epilog, false);
+
+   if (is_agx2) {
+      _mesa_blake3_update(&ctx, &dev->dev.txf_sampler,
+                          sizeof(dev->dev.txf_sampler));
+      if (kind == HK_FS_LINKED_CACHE_SPLIT ||
+          kind == HK_FS_LINKED_CACHE_MONO_SHARED) {
+         struct {
+            uint64_t rodata_base_va;
+            uint64_t preamble_addr;
+            uint32_t rodata_offset;
+            uint32_t has_rodata;
+            uint32_t has_preamble;
+         } agx2_main;
+         memset(&agx2_main, 0, sizeof(agx2_main));
+         agx2_main.has_rodata = main->b.info.rodata.size_16 != 0;
+         if (agx2_main.has_rodata) {
+            agx2_main.rodata_base_va = hk_shader_rodata_base_va(main);
+            agx2_main.rodata_offset = hk_shader_rodata_offset(main);
+         }
+         agx2_main.has_preamble = main->b.info.has_preamble;
+         if (agx2_main.has_preamble)
+            agx2_main.preamble_addr = main->preamble_addr;
+         _mesa_blake3_update(&ctx, &agx2_main, sizeof(agx2_main));
+         _mesa_blake3_update(&ctx, &main->b.info, sizeof(main->b.info));
+      }
+   }
+
+   if (kind == HK_FS_LINKED_CACHE_MONO_M5_BLEND && m5_epilog) {
+      struct {
+         enum pipe_format rt_formats[8];
+         uint16_t max_sample_size_B;
+         uint16_t max_bytes_per_tile;
+         uint16_t max_samples_per_tile;
+         uint8_t native_imageblock;
+         uint8_t resident_mask;
+      } preflight;
+      memset(&preflight, 0, sizeof(preflight));
+      memcpy(preflight.rt_formats, m5_epilog->rt_formats,
+             sizeof(preflight.rt_formats));
+      preflight.max_sample_size_B = m5_epilog->max_sample_size_B;
+      preflight.max_bytes_per_tile = m5_epilog->max_bytes_per_tile;
+      preflight.max_samples_per_tile = m5_epilog->max_samples_per_tile;
+      preflight.native_imageblock = m5_epilog->native_imageblock;
+      preflight.resident_mask = m5_epilog->resident_mask;
+      _mesa_blake3_update(&ctx, &preflight, sizeof(preflight));
+   }
+
+   _mesa_blake3_final(&ctx, out);
+}
+
+static bool
+hk_fs_linked_cache_lookup(struct hk_device *dev, const blake3_hash key,
+                          struct hk_fs_linked_cache_hit *out)
+{
+   struct hk_fs_linked_cache *cache = hk_fs_linked_cache_get(dev);
+   if (!cache)
+      return false;
+
+   const uint32_t hash = hk_fs_linked_cache_hash_from_key(key);
+   const uint32_t bucket = hash & (HK_FS_LINKED_CACHE_BUCKETS - 1u);
+   bool found = false;
+
+   u_rwlock_rdlock(&cache->lock);
+   for (struct hk_fs_linked_cache_entry *e = cache->buckets[bucket]; e;
+        e = e->next) {
+      if (e->hash != hash || memcmp(e->key, key, sizeof(e->key)) != 0)
+         continue;
+      if (!e->linked.bo)
+         break;
+
+      p_atomic_set(&e->referenced, 1);
+      out->linked = e->linked;
+      agx_bo_reference(out->linked.bo);
+      out->fs_counts = e->fs_counts;
+      out->m5_cf_general_varyings_ok = e->m5_cf_general_varyings_ok;
+      out->usc.size = e->usc.size;
+      if (e->usc.size)
+         memcpy(out->usc.data, e->usc.data, e->usc.size);
+      out->aux_bo = e->aux_bo;
+      if (out->aux_bo)
+         agx_bo_reference(out->aux_bo);
+      out->aux_bo_offset = e->aux_bo_offset;
+      out->aux_bo_size = e->aux_bo_size;
+      out->rodata_bo_offset = e->rodata_bo_offset;
+      out->preamble_bo_offset = e->preamble_bo_offset;
+      out->preamble_addr = e->preamble_addr;
+      found = true;
+      break;
+   }
+   u_rwlock_rdunlock(&cache->lock);
+   return found;
+}
+
+static void
+hk_fs_linked_cache_insert(struct hk_device *dev, const blake3_hash key,
+                          const struct hk_linked_shader *linked,
+                          const struct hk_shader *aux_shader)
+{
+   if (!linked || !linked->b.bo ||
+       p_atomic_read(&linked->b.bo->refcnt) <= 0)
+      return;
+   if (aux_shader && aux_shader->bo &&
+       p_atomic_read(&aux_shader->bo->refcnt) <= 0)
+      return;
+
+   struct hk_fs_linked_cache *cache = hk_fs_linked_cache_get(dev);
+   if (!cache)
+      return;
+
+   struct hk_fs_linked_cache_entry *e = calloc(1, sizeof(*e));
+   if (!e)
+      return;
+
+   memcpy(e->key, key, sizeof(e->key));
+   e->hash = hk_fs_linked_cache_hash_from_key(key);
+   e->referenced = 1;
+   e->linked = linked->b;
+   e->fs_counts = linked->fs_counts;
+   e->m5_cf_general_varyings_ok = linked->m5_cf_general_varyings_ok;
+   e->usc.size = linked->usc.size;
+   if (linked->usc.size)
+      memcpy(e->usc.data, linked->usc.data, linked->usc.size);
+   if (aux_shader && aux_shader->bo) {
+      e->aux_bo = aux_shader->bo;
+      e->aux_bo_offset = aux_shader->bo_offset;
+      e->aux_bo_size = aux_shader->bo_size;
+      e->rodata_bo_offset = aux_shader->rodata_bo_offset;
+      e->preamble_bo_offset = aux_shader->preamble_bo_offset;
+      e->preamble_addr = aux_shader->preamble_addr;
+   }
+
+   const uint32_t bucket = e->hash & (HK_FS_LINKED_CACHE_BUCKETS - 1u);
+   struct hk_fs_linked_cache_entry *evicted = NULL;
+   bool inserted = false;
+
+   u_rwlock_wrlock(&cache->lock);
+   bool duplicate = false;
+   for (struct hk_fs_linked_cache_entry *cur = cache->buckets[bucket]; cur;
+        cur = cur->next) {
+      if (cur->hash == e->hash && memcmp(cur->key, e->key, sizeof(e->key)) == 0) {
+         cur->referenced = 1;
+         duplicate = true;
+         break;
+      }
+   }
+
+   if (!duplicate) {
+      uint32_t slot;
+      if (cache->count < HK_FS_LINKED_CACHE_MAX) {
+         slot = cache->count++;
+      } else {
+         for (;;) {
+            uint32_t idx = cache->clock_hand;
+            cache->clock_hand = (idx + 1u) % HK_FS_LINKED_CACHE_MAX;
+            struct hk_fs_linked_cache_entry *cand = cache->entries[idx];
+            if (p_atomic_read(&cand->referenced)) {
+               p_atomic_set(&cand->referenced, 0);
+               continue;
+            }
+            const uint32_t cb = cand->hash & (HK_FS_LINKED_CACHE_BUCKETS - 1u);
+            struct hk_fs_linked_cache_entry **pp = &cache->buckets[cb];
+            while (*pp && *pp != cand)
+               pp = &(*pp)->next;
+            if (*pp == cand)
+               *pp = cand->next;
+            evicted = cand;
+            slot = idx;
+            break;
+         }
+      }
+
+      agx_bo_reference(e->linked.bo);
+      if (e->aux_bo)
+         agx_bo_reference(e->aux_bo);
+      e->slot = slot;
+      cache->entries[slot] = e;
+      e->next = cache->buckets[bucket];
+      cache->buckets[bucket] = e;
+      inserted = true;
+   }
+   u_rwlock_wrunlock(&cache->lock);
+
+   if (!inserted)
+      free(e);
+   if (evicted)
+      hk_fs_linked_cache_release_entries(dev, &evicted, 1);
+}
+
+static struct hk_linked_shader *
+hk_fs_linked_from_hit(struct hk_device *dev, struct hk_fs_linked_cache_hit *hit)
+{
+   struct hk_linked_shader *s = rzalloc(NULL, struct hk_linked_shader);
+   if (!s) {
+      if (hit->linked.bo)
+         agx_bo_unreference(&dev->dev, hit->linked.bo);
+      if (hit->aux_bo)
+         agx_bo_unreference(&dev->dev, hit->aux_bo);
+      return NULL;
+   }
+
+   s->b = hit->linked;
+   s->fs_counts = hit->fs_counts;
+   s->m5_cf_general_varyings_ok = hit->m5_cf_general_varyings_ok;
+   s->usc.size = hit->usc.size;
+   if (hit->usc.size)
+      memcpy(s->usc.data, hit->usc.data, hit->usc.size);
+   return s;
+}
+
+static struct hk_linked_shader *
+hk_fs_fast_link_cached(struct hk_device *dev, struct hk_shader *main,
+                       struct agx_shader_part *prolog,
+                       struct agx_shader_part *epilog,
+                       unsigned nr_samples_shaded)
+{
+   blake3_hash cache_key;
+   hk_fs_linked_cache_compute_key(dev, HK_FS_LINKED_CACHE_SPLIT, main, NULL,
+                                  prolog, epilog, nr_samples_shaded, NULL,
+                                  cache_key);
+   struct hk_fs_linked_cache_hit hit;
+   if (hk_fs_linked_cache_lookup(dev, cache_key, &hit)) {
+      if (hit.aux_bo)
+         agx_bo_unreference(&dev->dev, hit.aux_bo);
+      hit.aux_bo = NULL;
+      return hk_fs_linked_from_hit(dev, &hit);
+   }
+
+   struct hk_linked_shader *linked =
+      hk_fast_link(dev, true, main, prolog, epilog, nr_samples_shaded);
+   if (linked)
+      hk_fs_linked_cache_insert(dev, cache_key, linked, NULL);
+   return linked;
+}
+
 /* Link an inline-blend program (consumed) for the key. Not published. */
 static struct hk_linked_shader *
 hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
@@ -22913,23 +23561,83 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
    const bool own_layout =
       !m5_blend && (agx2 || shader->info.fs.inline_sample_shading ||
                     hk_g17p_mono_own_layout(shader, mono));
-   struct hk_shader *layout =
-      own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
-   struct hk_linked_shader *mono_linked = NULL;
-   if (m5_blend)
-      mono_linked = hk_fast_link_fragment_variant(dev, shader, mono,
-                                                  &key->epilog);
-   else if (layout)
-      mono_linked = hk_fast_link_part(dev, true, layout, NULL, prolog,
-                                      NULL, 0, NULL);
-   else if (!own_layout)
-      mono_linked = hk_fast_link_part(dev, true, shader, mono, prolog,
-                                      NULL, 0, NULL);
+   const enum hk_fs_linked_cache_kind kind =
+      m5_blend   ? HK_FS_LINKED_CACHE_MONO_M5_BLEND
+      : own_layout ? HK_FS_LINKED_CACHE_MONO_OWN_LAYOUT
+                   : HK_FS_LINKED_CACHE_MONO_SHARED;
+
    /* The API shader's info describes the uniforms read only when the
     * program runs with its layout and reads no others. */
    const bool unrecorded_reads =
       !m5_blend && !own_layout &&
       !hk_g17p_inline_blend_reads_recorded(&shader->b.info, &mono->info);
+
+   blake3_hash cache_key;
+   hk_fs_linked_cache_compute_key(dev, kind, shader, mono, prolog, NULL, 0,
+                                  m5_blend ? &key->epilog : NULL, cache_key);
+
+   struct hk_shader *layout = NULL;
+   struct hk_linked_shader *mono_linked = NULL;
+   struct hk_fs_linked_cache_hit hit;
+   if (hk_fs_linked_cache_lookup(dev, cache_key, &hit)) {
+      if (m5_blend) {
+         struct hk_shader *variant = hk_fragment_variant_shader_create_with_aux(
+            dev, shader, mono, hit.aux_bo, hit.aux_bo_offset, hit.aux_bo_size,
+            hit.rodata_bo_offset, hit.preamble_bo_offset, hit.preamble_addr);
+         if (hit.aux_bo)
+            agx_bo_unreference(&dev->dev, hit.aux_bo);
+         hit.aux_bo = NULL;
+         if (variant) {
+            mono_linked = hk_fs_linked_from_hit(dev, &hit);
+            if (mono_linked) {
+               mono_linked->variant_source = variant;
+               ralloc_steal(mono_linked, variant);
+            } else {
+               if (variant->bo)
+                  agx_bo_unreference(&dev->dev, variant->bo);
+               ralloc_free(variant);
+            }
+         } else if (hit.linked.bo) {
+            agx_bo_unreference(&dev->dev, hit.linked.bo);
+         }
+      } else if (own_layout) {
+         layout = hk_g17p_layout_shader_create_with_aux(
+            dev, shader, mono, hit.aux_bo, hit.aux_bo_offset, hit.aux_bo_size,
+            hit.rodata_bo_offset, hit.preamble_bo_offset, hit.preamble_addr);
+         if (hit.aux_bo)
+            agx_bo_unreference(&dev->dev, hit.aux_bo);
+         hit.aux_bo = NULL;
+         if (layout) {
+            mono_linked = hk_fs_linked_from_hit(dev, &hit);
+         } else if (hit.linked.bo) {
+            agx_bo_unreference(&dev->dev, hit.linked.bo);
+         }
+      } else {
+         if (hit.aux_bo)
+            agx_bo_unreference(&dev->dev, hit.aux_bo);
+         hit.aux_bo = NULL;
+         mono_linked = hk_fs_linked_from_hit(dev, &hit);
+      }
+   } else {
+      layout =
+         own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
+      if (m5_blend)
+         mono_linked = hk_fast_link_fragment_variant(dev, shader, mono,
+                                                     &key->epilog);
+      else if (layout)
+         mono_linked = hk_fast_link_part(dev, true, layout, NULL, prolog,
+                                         NULL, 0, NULL);
+      else if (!own_layout)
+         mono_linked = hk_fast_link_part(dev, true, shader, mono, prolog,
+                                         NULL, 0, NULL);
+
+      if (mono_linked) {
+         const struct hk_shader *aux_src =
+            m5_blend ? mono_linked->variant_source : layout;
+         hk_fs_linked_cache_insert(dev, cache_key, mono_linked, aux_src);
+      }
+   }
+
    free(mono->binary);
    ralloc_free(mono);
    if (!mono_linked) {
@@ -23147,7 +23855,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
          return NULL;
 
       struct hk_linked_shader *linked =
-         hk_fast_link(dev, true, null_fs, NULL, epilog, 0);
+         hk_fs_fast_link_cached(dev, null_fs, NULL, epilog, 0);
       if (!linked)
          return NULL;
 
@@ -23275,12 +23983,16 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
             (key->epilog.nr_samples == 2 || key->epilog.nr_samples == 4)
          ? build_g18_msaa4_fs_epilog
          : agx_nir_fs_epilog;
+   struct agx_fs_epilog_key epilog_lookup = key->epilog;
+   if (!epilog_lookup.defer_api_sample_mask)
+      epilog_lookup.api_sample_mask = 0;
+
    struct agx_shader_part *epilog =
-      hk_get_prolog_epilog(dev, &key->epilog, sizeof(key->epilog),
+      hk_get_prolog_epilog(dev, &epilog_lookup, sizeof(epilog_lookup),
                            epilog_builder,
                            true, epilog_stop, 0, g17p_tile_partitions,
                            agx_chip_agx3_path(dev->dev.chip)
-                              ? key->epilog.nr_samples
+                              ? epilog_lookup.nr_samples
                               : 0);
    if (!epilog) {
       uint32_t link = 0;
@@ -23304,7 +24016,8 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    }
 
    struct hk_linked_shader *linked =
-      hk_fast_link(dev, true, shader, prolog, epilog, key->nr_samples_shaded);
+      hk_fs_fast_link_cached(dev, shader, prolog, epilog,
+                             key->nr_samples_shaded);
    if (!linked) {
       uint32_t link_info = 0;
       memcpy(&link_info, &key->epilog.link, sizeof(link_info));
@@ -29453,7 +30166,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       fs->b.info.agx3_colour_link.interlock
          ? (fs->b.info.agx3_pixel_held & 0xd)
          : 0;
-   key->epilog.a2c_in_main = fs->info.fs.a2c_in_main;
+   key->epilog.a2c_in_main =
+      dyn->ms.alpha_to_coverage_enable && fs->info.fs.a2c_in_main;
    key->epilog.blend.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
    key->epilog.blend.alpha_to_one = dyn->ms.alpha_to_one_enable;
    key->epilog.blend.logicop_enable = dyn->cb.logic_op_enable;
@@ -29489,25 +30203,6 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       agx_tilebuffer_spills(in->tib);
    if (key->epilog.native_spills && agx_chip_is_agx3d(dev->dev.chip))
       key->epilog.native_spill_generation = 10;
-   const bool uses_blend_constant = hk_uses_blend_constant(&dyn->cb);
-   if (!hk_fs_place_epilog_uniforms(dev, fs, uses_blend_constant,
-                                    &key->epilog)) {
-      if (report_errors) {
-         mesa_loge("FS epilog uniform placement failed on %s: "
-                   "push_count=%u rodata=%u+%u native_spills=%u "
-                   "uses_blend_const=%u combined_sampler=%u "
-                   "indexed_sampler=%u gen1_rq=%u root_unif=%u "
-                   "m5_inline_ss=%u",
-                   agx_chip_name(dev->dev.chip), fs->b.info.push_count,
-                   fs->b.info.rodata.base_uniform, fs->b.info.rodata.size_16,
-                   key->epilog.native_spills, uses_blend_constant,
-                   fs->info.agx3_combined_sampler_valid,
-                   fs->info.agx3_indexed_sampler_valid,
-                   fs->info.agx3_gen1_fragment_rq, fs->info.agx3_root_uniform,
-                   fs->info.fs.inline_sample_shading);
-      }
-      return false;
-   }
 
    const bool epilog_a2c_needs_rt0 =
       dyn->ms.alpha_to_coverage_enable && fs && !fs->info.fs.a2c_in_main;
@@ -29521,7 +30216,9 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          format != VK_FORMAT_UNDEFINED &&
          !(in->active_color_mask & BITFIELD_BIT(rt));
       int api_remap = -1;
-      if (!inactive_resident) {
+      if (!inactive_resident &&
+          (format != VK_FORMAT_UNDEFINED ||
+           (rt == 0 && epilog_a2c_needs_rt0))) {
          const int api =
             in->color_api_slot
                ? (rt < in->color_att_count ? (int)in->color_api_slot[rt] : -1)
@@ -29531,8 +30228,15 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
             api_remap = map == MESA_VK_ATTACHMENT_UNUSED ? -1 : map;
          }
       }
-      key->epilog.remap[rt] = hk_pass_merge_effective_color_remap(
+      int eff_remap = hk_pass_merge_effective_color_remap(
          api_remap, !inactive_resident, epilog_a2c_needs_rt0, rt);
+      if (eff_remap >= 0) {
+         const unsigned src =
+            key->epilog.link.broadcast_rt0 ? 0 : (unsigned)eff_remap;
+         if (!(key->epilog.link.loc_written & BITFIELD_BIT(src)))
+            eff_remap = -1;
+      }
+      key->epilog.remap[rt] = eff_remap;
    }
 
    key->epilog.link.already_ran_zs |= nontrivial_force_early || early_prolog_zs;
@@ -29548,6 +30252,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    for (uint32_t i = 0; i < in->color_att_count; i++) {
       const VkFormat format = *(const VkFormat *)(
          (const uint8_t *)in->color_formats + i * in->color_formats_stride);
+      if (format == VK_FORMAT_UNDEFINED)
+         continue;
       const enum pipe_format api_fmt = hk_format_to_pipe_format(format);
       key->epilog.rt_formats[i] = api_fmt;
       if (agx_chip_agx3_path(dev->dev.chip)) {
@@ -29571,8 +30277,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
           agx_format_supports_logicop(logicop_fmt))
          any_logicop_target = true;
 
-      if (format != VK_FORMAT_UNDEFINED &&
-          !(in->active_color_mask & BITFIELD_BIT(i))) {
+      if (!(in->active_color_mask & BITFIELD_BIT(i))) {
          /* Resident tile slot inactive in this subset pass: keep tile format
           * for layout matching, emit no colour writes (colormask=0 if RT0 is
           * copied solely for epilog alpha-to-coverage), and keep blend key
@@ -29607,24 +30312,25 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          eff_mask == 0 ? 0
                        : (eff_mask == exist_mask ? (unsigned)BITFIELD_MASK(4)
                                                  : eff_mask);
-      if (format != VK_FORMAT_UNDEFINED && write_mask != BITFIELD_MASK(4))
-         has_masked_rt = true;
-      if (format != VK_FORMAT_UNDEFINED && write_mask != 0) {
-         const int loc = key->epilog.remap[i];
-         if (loc >= 0) {
-            const unsigned src = key->epilog.link.broadcast_rt0 ? 0 : loc;
-            if (key->epilog.link.loc_written & BITFIELD_BIT(src))
-               any_color_written = true;
-         }
-      }
+      const bool rt_shader_written = key->epilog.remap[i] >= 0;
+      if (write_mask != 0 && rt_shader_written)
+         any_color_written = true;
 
       if (agx_chip_agx3bc_path(dev->dev.chip) && !write_enable) {
          key->epilog.preserve_rt |= BITFIELD_BIT(i);
+         has_masked_rt = true;
+         key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
+            .colormask = BITFIELD_MASK(4),
+            .mode = agx_opaque_blend_mode(),
+         };
+      } else if (!rt_shader_written) {
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = BITFIELD_MASK(4),
             .mode = agx_opaque_blend_mode(),
          };
       } else {
+         if (write_mask != BITFIELD_MASK(4))
+            has_masked_rt = true;
          struct agx_blend_rt_key rt_blend = {
             .colormask = write_mask,
             .mode = agx_opaque_blend_mode(),
@@ -29657,6 +30363,27 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
         !any_logicop_target)) {
       key->epilog.blend.logicop_enable = false;
       key->epilog.blend.logicop_func = 0;
+   }
+
+   const bool uses_blend_constant =
+      hk_epilog_uses_blend_constant(&key->epilog);
+   if (!hk_fs_place_epilog_uniforms(dev, fs, uses_blend_constant,
+                                    &key->epilog)) {
+      if (report_errors) {
+         mesa_loge("FS epilog uniform placement failed on %s: "
+                   "push_count=%u rodata=%u+%u native_spills=%u "
+                   "uses_blend_const=%u combined_sampler=%u "
+                   "indexed_sampler=%u gen1_rq=%u root_unif=%u "
+                   "m5_inline_ss=%u",
+                   agx_chip_name(dev->dev.chip), fs->b.info.push_count,
+                   fs->b.info.rodata.base_uniform, fs->b.info.rodata.size_16,
+                   key->epilog.native_spills, uses_blend_constant,
+                   fs->info.agx3_combined_sampler_valid,
+                   fs->info.agx3_indexed_sampler_valid,
+                   fs->info.agx3_gen1_fragment_rq, fs->info.agx3_root_uniform,
+                   fs->info.fs.inline_sample_shading);
+      }
+      return false;
    }
 
    /* Single-sample G18 word-MRT and raw32-MRT layouts whose formats all belong
@@ -29883,6 +30610,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
         key->epilog.link.sample_mask_after_force_early ||
         key->epilog.link.write_z || key->epilog.link.write_s))
       key->epilog.main_pixel_held |= 0x1;
+
+   hk_canonicalize_epilog_key_common(&key->epilog);
 
    const bool pure_noop =
       dev->null_fs != NULL &&

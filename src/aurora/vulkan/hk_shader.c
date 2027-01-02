@@ -22911,9 +22911,59 @@ hk_fs_finalize_reads_external(struct hk_shader *shader,
    }
 }
 
-struct hk_shader *
-hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
-                             struct agx_shader_part *part)
+static bool
+hk_shader_aux_matches(const struct hk_shader *api, const struct hk_shader *s)
+{
+   if (!api->bo || p_atomic_read(&api->bo->refcnt) <= 0 || !api->code_ptr ||
+       api->code_size != api->b.info.binary_size || !s->b.binary)
+      return false;
+
+   const bool s_rodata = s->b.info.rodata.size_16 != 0;
+   const bool api_rodata = api->b.info.rodata.size_16 != 0;
+   const bool s_preamble =
+      s->b.info.has_preamble && s->b.info.preamble_size != 0;
+   const bool api_preamble =
+      api->b.info.has_preamble && api->b.info.preamble_size != 0;
+   if (s_rodata != api_rodata || s_preamble != api_preamble)
+      return false;
+
+   const uint8_t *s_bytes = s->b.binary;
+   const uint8_t *api_bytes = api->code_ptr;
+   if (s_rodata) {
+      if (s->b.info.rodata.size_16 != api->b.info.rodata.size_16)
+         return false;
+      const size_t ro_bytes =
+         ALIGN_POT((size_t)s->b.info.rodata.size_16 * 2u, 4u);
+      if (s->b.info.rodata.offset > s->b.info.binary_size ||
+          ro_bytes > s->b.info.binary_size - s->b.info.rodata.offset ||
+          api->b.info.rodata.offset > api->b.info.binary_size ||
+          ro_bytes > api->b.info.binary_size - api->b.info.rodata.offset)
+         return false;
+      if (memcmp(s_bytes + s->b.info.rodata.offset,
+                 api_bytes + api->b.info.rodata.offset, ro_bytes) != 0)
+         return false;
+   }
+
+   if (s_preamble) {
+      if (s->b.info.preamble_size != api->b.info.preamble_size)
+         return false;
+      const size_t pre_bytes = s->b.info.preamble_size;
+      if (s->b.info.preamble_offset > s->b.info.binary_size ||
+          pre_bytes > s->b.info.binary_size - s->b.info.preamble_offset ||
+          api->b.info.preamble_offset > api->b.info.binary_size ||
+          pre_bytes > api->b.info.binary_size - api->b.info.preamble_offset)
+         return false;
+      if (memcmp(s_bytes + s->b.info.preamble_offset,
+                 api_bytes + api->b.info.preamble_offset, pre_bytes) != 0)
+         return false;
+   }
+
+   return true;
+}
+
+static struct hk_shader *
+hk_g17p_layout_shader_init(struct hk_device *dev, const struct hk_shader *api,
+                           struct agx_shader_part *part)
 {
    struct hk_shader *s = malloc(sizeof(*s));
    if (!s)
@@ -22955,14 +23005,61 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
    s->fs2cs_nir_size = 0;
    s->fs2cs_id = 0;
    memset(s->fs2cs_block_reject_sig, 0, sizeof(s->fs2cs_block_reject_sig));
+   return s;
+}
+
+struct hk_shader *
+hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
+                             struct agx_shader_part *part)
+{
+   struct hk_shader *s = hk_g17p_layout_shader_init(dev, api, part);
+   if (!s)
+      return NULL;
 
    if (s->b.info.has_preamble || s->b.info.rodata.size_16) {
-      if (!hk_shader_upload_aux(dev, s, s->b.binary, s->b.info.binary_size)) {
-         free(s->b.binary);
-         free(s);
-         return NULL;
+      if (hk_shader_aux_matches(api, s)) {
+         s->bo = api->bo;
+         agx_bo_reference(s->bo);
+         s->bo_offset = api->bo_offset;
+         s->bo_size = api->bo_size;
+         s->rodata_bo_offset = api->rodata_bo_offset;
+         s->preamble_bo_offset = api->preamble_bo_offset;
+         s->preamble_addr = api->preamble_addr;
+      } else {
+         if (!hk_shader_upload_aux(dev, s, s->b.binary,
+                                   s->b.info.binary_size)) {
+            free(s->b.binary);
+            free(s);
+            return NULL;
+         }
+         hk_shader_alias_bo_code(s);
       }
-      hk_shader_alias_bo_code(s);
+   }
+   return s;
+}
+
+struct hk_shader *
+hk_g17p_layout_shader_create_with_aux(struct hk_device *dev,
+                                      const struct hk_shader *api,
+                                      struct agx_shader_part *part,
+                                      struct agx_bo *aux_bo,
+                                      uint32_t bo_offset, uint32_t bo_size,
+                                      uint32_t rodata_bo_offset,
+                                      uint32_t preamble_bo_offset,
+                                      uint64_t preamble_addr)
+{
+   struct hk_shader *s = hk_g17p_layout_shader_init(dev, api, part);
+   if (!s)
+      return NULL;
+
+   if (aux_bo) {
+      s->bo = aux_bo;
+      agx_bo_reference(s->bo);
+      s->bo_offset = bo_offset;
+      s->bo_size = bo_size;
+      s->rodata_bo_offset = rodata_bo_offset;
+      s->preamble_bo_offset = preamble_bo_offset;
+      s->preamble_addr = preamble_addr;
    }
    return s;
 }
@@ -40970,6 +41067,48 @@ fail:
       agx_bo_unreference(&dev->dev, variant->bo);
    ralloc_free(variant);
    return NULL;
+}
+
+struct hk_shader *
+hk_fragment_variant_shader_create_with_aux(struct hk_device *dev,
+                                           const struct hk_shader *source,
+                                           const struct agx_shader_part *part,
+                                           struct agx_bo *aux_bo,
+                                           uint32_t bo_offset, uint32_t bo_size,
+                                           uint32_t rodata_bo_offset,
+                                           uint32_t preamble_bo_offset,
+                                           uint64_t preamble_addr)
+{
+   struct hk_shader *variant = rzalloc(NULL, struct hk_shader);
+   if (!variant)
+      return NULL;
+
+   variant->info = source->info;
+   variant->b = *part;
+   variant->b.binary = NULL;
+   variant->code_size = part->info.binary_size;
+   hk_shader_init_anatomy_hash(variant, part->binary,
+                               dev->frame_anatomy != NULL);
+   variant->compiled = true;
+   void *code_copy = ralloc_size(variant, variant->code_size);
+   if (!code_copy) {
+      ralloc_free(variant);
+      return NULL;
+   }
+   memcpy(code_copy, part->binary, variant->code_size);
+   variant->code_ptr = code_copy;
+   variant->b.binary = code_copy;
+   variant->code_is_bo_mapped = true;
+   if (aux_bo) {
+      variant->bo = aux_bo;
+      agx_bo_reference(variant->bo);
+      variant->bo_offset = bo_offset;
+      variant->bo_size = bo_size;
+      variant->rodata_bo_offset = rodata_bo_offset;
+      variant->preamble_bo_offset = preamble_bo_offset;
+      variant->preamble_addr = preamble_addr;
+   }
+   return variant;
 }
 
 struct hk_linked_shader *
