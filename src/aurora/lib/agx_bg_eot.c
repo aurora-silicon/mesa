@@ -553,11 +553,12 @@ agx_compile_background_shader(const struct agx_device *dev,
          phys == PIPE_FORMAT_R16_FLOAT &&
          agx_raw_f16_uint_format(key->tib.logical_format[rt]) != PIPE_FORMAT_NONE;
       /* Keep multisample reloads on W32: W16 on 8x MSAA MRT reloads can
-       * overflow the AGX3c tile-store payload bank. On native AGX3 (AGX3b),
-       * restrict W16 reloads to F16 tile formats (which store directly without
-       * fltnorm): 8-bit normalized W16 reloads are only qualified on M5. */
+       * overflow the AGX3c tile-store payload bank. On native AGX3 (AGX3b) and
+       * G18G (AGX3d), restrict W16 reloads to F16 tile formats (which store
+       * directly without fltnorm): 8-bit normalized W16 reloads require
+       * f16-source fltnorm and are only qualified on M5. */
       const bool load_f16 =
-         !raw16_load && agx_chip_agx3bc_path(dev->chip) &&
+         !raw16_load && agx_chip_agx3_path(dev->chip) &&
          key->op[rt] == AGX_BG_LOAD &&
          !msaa && !key->tib.spilled[rt] &&
          (phys == PIPE_FORMAT_R16_FLOAT ||
