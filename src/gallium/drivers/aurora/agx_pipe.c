@@ -1529,6 +1529,7 @@ agx_resource_from_user_memory(struct pipe_screen *screen,
    }
 
    threaded_resource_init(&nresource->base.b, false);
+   nresource->base.is_user_ptr = true;
    util_range_init(&nresource->valid_buffer_range);
    agx_valid_buffer_range_set_full(nresource);
    agx_resource_set_valid(nresource, 0);
@@ -2320,7 +2321,8 @@ agx_stage_buffer_write(struct agx_context *ctx, struct agx_resource *rsrc,
        (dev->debug & AGX_DBG_NOSHADOW))
       return false;
 
-   if (rsrc->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_READONLY))
+   if (rsrc->bo->flags &
+       (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR | AGX_BO_READONLY))
       return false;
 
    /* A range nothing wrote yet can be written directly */
@@ -5554,6 +5556,10 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->anisotropic_filter = true;
    caps->native_fence_fd = true;
    caps->fence_signal = true;
+   uint64_t timeline_cap = 0;
+   if (!drmGetCap(dev->fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline_cap) &&
+       timeline_cap)
+      caps->max_timeline_semaphore_difference = UINT64_MAX;
    caps->texture_barrier = true;
 
    /* Timer resolution is the length of a single tick in nanos */
@@ -5591,6 +5597,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->image_load_formatted = true;
    caps->image_store_formatted = true;
    caps->compute = true;
+   caps->resource_from_user_memory = agx_has_host_import(dev);
    caps->resource_from_user_memory_compute_only = agx_has_userptr(dev);
    caps->int64 = true;
    caps->sample_shading = true;
