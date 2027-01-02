@@ -4367,7 +4367,7 @@ g17p_fast_dyn_and_blend_restore_correctness(struct fixture *f)
    gfx->g17p_bind_tail.root = root_a;
    gfx->g17p_bind_tail.fragment_shader = fs;
    gfx->g17p_bind_tail.fragment_program = fs_prog_a;
-   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+   gfx->g17p_bind_tail.fragment_dma_set_mask = 0;
    gfx->g17p_bind_tail.cull_word = initial_cull;
    gfx->g17p_bind_tail.stencil_ref = initial_stencil;
    gfx->g17p_bind_tail.descriptor_generation = desc->generation;
@@ -5315,7 +5315,7 @@ g17p_fast_viewport_scissor_correctness(struct fixture *f)
    gfx->g17p_bind_tail.root = root0;
    gfx->g17p_bind_tail.fragment_shader = fs;
    gfx->g17p_bind_tail.fragment_program = fs_prog0;
-   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+   gfx->g17p_bind_tail.fragment_dma_set_mask = 0;
    gfx->g17p_bind_tail.descriptor_generation = desc->generation;
    gfx->g17p_bind_tail.non_dynbuf_descriptor_generation =
       desc->non_dynbuf_generation;

@@ -6695,8 +6695,8 @@ test_g17p_dma_indexed_address_and_valid(void)
    const uint16_t push_B = hk_root_descriptor_offset(push);
    uint8_t push[HK_MAX_PUSH_SIZE] = {0};
 
-   /* 1. Validation rejects zero/odd halfs and spans straddling a stride
-    *    boundary or a 16 KiB page boundary (when stride > 16 KiB). */
+   /* 1. Validation rejects zero/odd halfs, unaligned/zero strides, and spans
+    *    straddling an align_shift chunk boundary or a 16 KiB page boundary. */
    struct agx3_uniform_dma_span span = {
       .source = AGX3_UNIFORM_DMA_INDEXED,
       .pointer = 8,
@@ -6704,7 +6704,7 @@ test_g17p_dma_indexed_address_and_valid(void)
       .dest = 16,
       .halfs = 2,
       .offset_B = 60,
-      .index = {.add = 0, .max = 255, .shift = 6},
+      .index = {.add = 0, .max = 255, .stride = 64},
    };
    CHECK(hk_g17p_dma_indexed_valid(&span));
 
@@ -6722,11 +6722,35 @@ test_g17p_dma_indexed_address_and_valid(void)
    span.halfs = 3;
    CHECK(!hk_g17p_dma_indexed_valid(&span));
 
-   span.index.shift = 15;
+   span.index.stride = 0;
+   span.halfs = 2;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+   span.index.stride = 2;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+   span.index.stride = 6; /* non-dword-aligned stride */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   span.index.stride = 1u << 15;
    span.offset_B = 16380;
    span.halfs = 2; /* [16380, 16384) stays within 16 KiB page */
    CHECK(hk_g17p_dma_indexed_valid(&span));
    span.halfs = 4; /* [16380, 16388) straddles 16 KiB page */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   /* 1b. Non-POT 96-byte AGX3 buffer-texture descriptor stride (align_shift=5,
+    *     32-byte chunks dividing both 96 and 16 KiB). */
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .stride = 96};
+   span.offset_B = 0;
+   span.halfs = 16; /* [0, 32) stays in chunk 0 */
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+   span.offset_B = 64;
+   span.halfs = 16; /* [64, 96) stays in chunk 2 */
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+   span.offset_B = 28;
+   span.halfs = 4; /* [28, 36) straddles 32-byte chunk boundary */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+   span.offset_B = 0;
+   span.halfs = 24; /* [0, 48) straddles 32-byte chunk boundary */
    CHECK(!hk_g17p_dma_indexed_valid(&span));
 
    /* 2. Address resolution at a 16 KiB-aligned set_end preserves the valid
@@ -6736,7 +6760,7 @@ test_g17p_dma_indexed_address_and_valid(void)
    const uint32_t idx_last = 255;
    memcpy(push, &idx_last, sizeof(idx_last));
 
-   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .shift = 6};
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .stride = 64};
    span.offset_B = 60;
    span.halfs = 2;
    CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
@@ -6747,10 +6771,58 @@ test_g17p_dma_indexed_address_and_valid(void)
    CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
          AGX_ZERO_PAGE_ADDRESS);
 
+   /* 2b. 96-byte stride at 16 KiB page boundary: element 170 starts at
+    *     170 * 96 = 16320, so [0, 32) and [32, 64) lie strictly inside page 0
+    *     while [64, 96) begins at 16384 (page 1) and never straddles the
+    *     page boundary. */
+   const uint32_t idx_page = 170;
+   memcpy(push, &idx_page, sizeof(idx_page));
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .stride = 96};
+   span.offset_B = 0;
+   span.halfs = 16;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         set_addr + 16320u);
+   span.offset_B = 32;
+   span.halfs = 16;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         set_addr + 16352u);
+   span.offset_B = 64;
+   span.halfs = 16;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 32768u, push) ==
+         set_addr + 16384u);
+
+   /* Non-POT stride can have greater alignment than the descriptor base.
+    * With base + 32 and element 85 * 192, only the first 32 bytes are mapped.
+    * Reject a merged 64-byte span rather than zeroing its valid prefix. */
+   const uint32_t idx_partial = 85;
+   const uint64_t partial_base = set_addr + 32u;
+   memcpy(push, &idx_partial, sizeof(idx_partial));
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .stride = 192};
+   span.offset_B = 0;
+   span.halfs = 32;
+   CHECK(agx3_uniform_dma_index_align_shift(192u) == 5u);
+   CHECK(agx3_uniform_dma_index_align_shift(96u) == 5u);
+   CHECK(agx3_uniform_dma_index_align_shift(64u) == 6u);
+   CHECK(agx3_uniform_dma_index_align_shift(32768u) == 14u);
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+   CHECK(hk_g17p_dma_indexed_address(&span, partial_base, 16352u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   span.halfs = 16;
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+   CHECK(hk_g17p_dma_indexed_address(&span, partial_base, 16352u, push) ==
+         set_addr + 16352u);
+   span.offset_B = 32;
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+   CHECK(hk_g17p_dma_indexed_address(&span, partial_base, 16352u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+
    /* 3. Non-stride-multiple set_B still resolves in-bounds elements within
     *    the set's mapped 16 KiB page and zeros past set_end. */
    const uint32_t idx_one = 1;
    memcpy(push, &idx_one, sizeof(idx_one));
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .stride = 64};
    span.offset_B = 0;
    span.halfs = 32;
    CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 100u, push) ==
@@ -6776,6 +6848,53 @@ test_g17p_dma_indexed_address_and_valid(void)
          AGX_ZERO_PAGE_ADDRESS);
    CHECK(hk_g17p_dma_indexed_address(&span, UINT64_MAX - 16383u, 64u, push) ==
          AGX_ZERO_PAGE_ADDRESS);
+
+   /* 5. Multi-set DMA mask/base tracking invalidates prepared bind tails when
+    *    any referenced descriptor set base changes. */
+   struct hk_shader multi_fs = {0};
+   multi_fs.info.agx3_root_uniform = 0;
+   multi_fs.b.info.agx3_uniform_dma_count = 4;
+   multi_fs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER, .pointer = 0, .offset_B = 0, .halfs = 4,
+   };
+   multi_fs.b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER, .pointer = 4, .offset_B = 0, .halfs = 4,
+   };
+   multi_fs.b.info.agx3_uniform_dma[2] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_INDEXED, .pointer = 8, .offset_B = 0, .halfs = 16,
+      .descriptor_B = push_B, .index = {.add = 0, .max = 16, .stride = 96},
+   };
+   multi_fs.b.info.agx3_uniform_dma[3] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER, .pointer = 12, .offset_B = 32, .halfs = 4,
+   };
+   const uint16_t mask = hk_g17p_dma_set_mask(&multi_fs);
+   CHECK(mask == 0x7u);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.state.gfx.descriptors.root.sets[0] = UINT64_C(0x1000000);
+   cmd.state.gfx.descriptors.root.sets[1] = UINT64_C(0x2000000);
+   cmd.state.gfx.descriptors.root.sets[2] = 0; /* unbound -> zero page */
+   cmd.state.gfx.descriptors.root.sets[3] = UINT64_C(0x4000000);
+
+   uint64_t bases[HK_MAX_SETS] = {0};
+   hk_g17p_dma_set_bases_capture(&cmd, mask, bases);
+   CHECK(bases[0] == UINT64_C(0x1000000));
+   CHECK(bases[1] == UINT64_C(0x2000000));
+   CHECK(bases[2] == AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_set_bases_match(&cmd, mask, bases));
+
+   /* Changing an unreferenced set (set 3) must not invalidate. */
+   cmd.state.gfx.descriptors.root.sets[3] = UINT64_C(0x5000000);
+   CHECK(hk_g17p_dma_set_bases_match(&cmd, mask, bases));
+
+   /* Changing set 0, set 1, or binding set 2 must invalidate. */
+   cmd.state.gfx.descriptors.root.sets[1] = UINT64_C(0x2010000);
+   CHECK(!hk_g17p_dma_set_bases_match(&cmd, mask, bases));
+   cmd.state.gfx.descriptors.root.sets[1] = UINT64_C(0x2000000);
+   CHECK(hk_g17p_dma_set_bases_match(&cmd, mask, bases));
+
+   cmd.state.gfx.descriptors.root.sets[2] = UINT64_C(0x3000000);
+   CHECK(!hk_g17p_dma_set_bases_match(&cmd, mask, bases));
 }
 
 /* Verify inline HAL300 Mode-1 (INDIRECT_GLOBAL) and Mode-2 (INDIRECT_LOCAL)

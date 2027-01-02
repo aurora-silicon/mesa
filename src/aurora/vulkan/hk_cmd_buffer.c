@@ -9042,39 +9042,36 @@ hk_g17p_graphics_ranges_refused(size_t *range_count, size_t count)
  * after a pipeline switch read the previous pipeline's set: wrong UBOs,
  * wrong colours, and UBO-bounded loops that never terminate.
  *
- * Return that value (0 when the span is root-relative or absent) so every
- * reuse path can require it to be unchanged.
+ * Return the bitmask of descriptor sets referenced by `s`'s uniform-DMA spans
+ * so every reuse path can require every such set's base address to be
+ * unchanged.
  */
-int8_t
-hk_g17p_dma_set_index(const struct hk_shader *s)
+uint16_t
+hk_g17p_dma_set_mask(const struct hk_shader *s)
 {
-   static_assert(HK_MAX_SETS <= INT8_MAX,
-                 "descriptor set index fits in int8_t");
+   static_assert(HK_MAX_SETS <= 16,
+                 "descriptor set mask fits in uint16_t");
    if (!s)
-      return -1;
+      return 0;
 
+   uint16_t mask = 0;
    const unsigned root_uniform = s->info.agx3_root_uniform;
    for (unsigned i = 0; i < s->b.info.agx3_uniform_dma_count; ++i) {
       const struct agx3_uniform_dma_span *span =
          &s->b.info.agx3_uniform_dma[i];
       const unsigned pointer = span->pointer;
-      if (span->source != AGX3_UNIFORM_DMA_POINTER ||
-          pointer == root_uniform || pointer < root_uniform + 4 ||
-          (pointer - root_uniform - 4) % 4 != 0 ||
-          (pointer - root_uniform - 4) / 4 >= HK_MAX_SETS)
+      if (pointer == root_uniform || pointer < root_uniform + 4 ||
+          (pointer - root_uniform - 4) % 4 != 0)
          continue;
-
-      /* The compiler copies through at most one set pointer. */
-      return (int8_t)((pointer - root_uniform - 4) / 4);
+      const unsigned set = (pointer - root_uniform - 4) / 4;
+      if (set >= HK_MAX_SETS)
+         continue;
+      if (span->source == AGX3_UNIFORM_DMA_POINTER ||
+          span->source == AGX3_UNIFORM_DMA_INDEXED ||
+          span->source == AGX3_UNIFORM_DMA_BUFFER)
+         mask |= (uint16_t)BITFIELD_BIT(set);
    }
-   return -1;
-}
-
-uint64_t
-hk_g17p_dma_set_base(const struct hk_cmd_buffer *cmd,
-                     const struct hk_shader *s)
-{
-   return hk_g17p_dma_set_base_from_index(cmd, hk_g17p_dma_set_index(s));
+   return mask;
 }
 
 /* The buffer descriptor an AGX3_UNIFORM_DMA_BUFFER span names, as the root
@@ -9343,8 +9340,8 @@ hk_g17p_dma_ranges_with_root(
 
       /* A root-relative span follows the root (or root.push[] when wholly
        * inside the push-constant window), a set-pointer span the set's
-       * address (hk_g17p_dma_set_base(), which every reuse of a published
-       * launcher still compares). */
+       * address (hk_g17p_dma_set_bases_match(), which every reuse of a
+       * published launcher still compares). */
       if (set < 0) {
          const size_t push_lo = hk_root_descriptor_offset(push);
          const size_t push_hi = push_lo + HK_MAX_PUSH_SIZE;

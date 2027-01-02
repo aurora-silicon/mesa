@@ -31519,8 +31519,8 @@ agx3_uniform_dma_compare(const void *a_, const void *b_)
       return a->index.add < b->index.add ? -1 : 1;
    if (a->index.max != b->index.max)
       return a->index.max < b->index.max ? -1 : 1;
-   if (a->index.shift != b->index.shift)
-      return a->index.shift < b->index.shift ? -1 : 1;
+   if (a->index.stride != b->index.stride)
+      return a->index.stride < b->index.stride ? -1 : 1;
    if (a->offset_B != b->offset_B)
       return a->offset_B < b->offset_B ? -1 : 1;
    return a->size_B < b->size_B ? -1 : a->size_B > b->size_B;
@@ -31841,6 +31841,14 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
       desc = nir_src_as_intrinsic(pack->src[0].src);
       comp = pack->src[0].swizzle[0];
    } else if (pack->src[0].swizzle[0] == 0 && pack->src[1].swizzle[0] == 0) {
+      /* A bounded raw load can explicitly select the zero page for the whole
+       * load. Buffer DMA instead copies the rounded in-bounds dword prefix.
+       * Even a scalar can have a partial trailing dword. Do not infer that
+       * these predicates are equivalent for the newly admitted load_agx.
+       * Keep the existing load_constant_agx contract unchanged. */
+      if (c->load->intrinsic == nir_intrinsic_load_agx)
+         return false;
+
       nir_alu_instr *lo = nir_def_as_alu_or_null(pack->src[0].src.ssa);
       nir_alu_instr *hi = nir_def_as_alu_or_null(pack->src[1].src.ssa);
       if (!lo || !hi || lo->op != nir_op_bcsel || hi->op != nir_op_bcsel)
@@ -31967,10 +31975,290 @@ agx3_uniform_dma_push_B(const struct agx_shader_key *key,
    return offset_B;
 }
 
+/* Whether `intr` is a non-coherent, non-volatile read whose value is invariant
+ * across the launch: either load_constant_agx, or a readonly, reorderable,
+ * speculatable load_agx (e.g. D3D12 SRV / readonly SSBO reads). */
+static inline bool
+agx3_uniform_dma_load_ok(const nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx &&
+       intr->intrinsic != nir_intrinsic_load_agx)
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE))
+      return false;
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx)
+      return true;
+   const enum gl_access_qualifier required =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+   return (access & required) == required;
+}
+
+/* Affine decomposition of a 32-bit index expression prior to a umin clamp:
+ * `scale * base + off` (or constant `off` when `has_base` is false). Tracks
+ * the largest intermediate `max_scale` and `max_off` seen during parsing so
+ * the caller can reject expressions whose subterms could wrap 32-bit unsigned
+ * arithmetic for any `base <= max`. */
+struct agx3_uniform_dma_linear {
+   bool has_base;
+   nir_scalar base;
+   uint64_t scale;
+   uint64_t off;
+   uint64_t max_scale;
+   uint64_t max_off;
+};
+
+static bool
+agx3_uniform_dma_linear_add(const struct agx3_uniform_dma_linear *a,
+                            const struct agx3_uniform_dma_linear *b,
+                            struct agx3_uniform_dma_linear *out)
+{
+   if (!a->has_base && !b->has_base) {
+      const uint64_t off = a->off + b->off;
+      if (off > (UINT32_C(1) << 24))
+         return false;
+      *out = (struct agx3_uniform_dma_linear){
+         .has_base = false,
+         .off = off,
+         .max_off = MAX3(a->max_off, b->max_off, off),
+      };
+      return true;
+   }
+   if (!a->has_base)
+      SWAP(a, b);
+   if (!b->has_base) {
+      const uint64_t off = a->off + b->off;
+      if (off > (UINT32_C(1) << 24))
+         return false;
+      *out = *a;
+      out->off = off;
+      out->max_off = MAX3(a->max_off, b->max_off, off);
+      return true;
+   }
+   if (!nir_scalar_equal(a->base, b->base))
+      return false;
+   const uint64_t scale = a->scale + b->scale;
+   const uint64_t off = a->off + b->off;
+   if (!scale || scale > (UINT32_C(1) << 24) || off > (UINT32_C(1) << 24))
+      return false;
+   *out = (struct agx3_uniform_dma_linear){
+      .has_base = true,
+      .base = a->base,
+      .scale = scale,
+      .off = off,
+      .max_scale = MAX3(a->max_scale, b->max_scale, scale),
+      .max_off = MAX3(a->max_off, b->max_off, off),
+   };
+   return true;
+}
+
+static bool
+agx3_uniform_dma_linear_mul(const struct agx3_uniform_dma_linear *a, uint64_t m,
+                            struct agx3_uniform_dma_linear *out)
+{
+   if (!m || m > (UINT32_C(1) << 24))
+      return false;
+   if (!a->has_base) {
+      const uint64_t off = a->off * m;
+      if (off > (UINT32_C(1) << 24))
+         return false;
+      *out = (struct agx3_uniform_dma_linear){
+         .has_base = false,
+         .off = off,
+         .max_off = MAX2(a->max_off, off),
+      };
+      return true;
+   }
+   if (a->scale > (UINT32_C(1) << 24) / m || a->off > (UINT32_C(1) << 24) / m)
+      return false;
+   const uint64_t scale = a->scale * m;
+   const uint64_t off = a->off * m;
+   *out = (struct agx3_uniform_dma_linear){
+      .has_base = true,
+      .base = a->base,
+      .scale = scale,
+      .off = off,
+      .max_scale = MAX2(a->max_scale, scale),
+      .max_off = MAX2(a->max_off, off),
+   };
+   return true;
+}
+
+static bool
+agx3_uniform_dma_parse_linear(nir_scalar s, unsigned depth,
+                              struct agx3_uniform_dma_linear *out)
+{
+   s = nir_scalar_resolved(s.def, s.comp);
+   if (s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s)) {
+      const uint64_t v = nir_scalar_as_uint(s);
+      if (v > (UINT32_C(1) << 24))
+         return false;
+      *out = (struct agx3_uniform_dma_linear){
+         .has_base = false,
+         .off = v,
+         .max_off = v,
+      };
+      return true;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_umin) {
+      *out = (struct agx3_uniform_dma_linear){
+         .has_base = true,
+         .base = s,
+         .scale = 1,
+         .off = 0,
+         .max_scale = 1,
+         .max_off = 0,
+      };
+      return true;
+   }
+
+   if (!depth)
+      return false;
+
+   switch (op) {
+   case nir_op_ishl: {
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return false;
+      const unsigned k = nir_scalar_as_uint(sh) & 31u;
+      if (k > 24u)
+         return false;
+      struct agx3_uniform_dma_linear a;
+      return agx3_uniform_dma_parse_linear(x, depth - 1, &a) &&
+             agx3_uniform_dma_linear_mul(&a, UINT64_C(1) << k, out);
+   }
+   case nir_op_imul:
+   case nir_op_amul: {
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(x))
+         SWAP(x, y);
+      if (!nir_scalar_is_const(y))
+         return false;
+      struct agx3_uniform_dma_linear a;
+      return agx3_uniform_dma_parse_linear(x, depth - 1, &a) &&
+             agx3_uniform_dma_linear_mul(&a, nir_scalar_as_uint(y), out);
+   }
+   case nir_op_iadd: {
+      struct agx3_uniform_dma_linear a, b;
+      return agx3_uniform_dma_parse_linear(nir_scalar_chase_alu_src(s, 0),
+                                           depth - 1, &a) &&
+             agx3_uniform_dma_parse_linear(nir_scalar_chase_alu_src(s, 1),
+                                           depth - 1, &b) &&
+             agx3_uniform_dma_linear_add(&a, &b, out);
+   }
+   case nir_op_isub: {
+      struct agx3_uniform_dma_linear a, b;
+      if (!agx3_uniform_dma_parse_linear(nir_scalar_chase_alu_src(s, 0),
+                                         depth - 1, &a) ||
+          !agx3_uniform_dma_parse_linear(nir_scalar_chase_alu_src(s, 1),
+                                         depth - 1, &b) ||
+          !a.has_base)
+         return false;
+      if (!b.has_base) {
+         if (a.off < b.off)
+            return false;
+         *out = a;
+         out->off = a.off - b.off;
+         out->max_off = MAX2(a.max_off, b.max_off);
+         return true;
+      }
+      if (!nir_scalar_equal(a.base, b.base) || a.scale <= b.scale ||
+          a.off < b.off)
+         return false;
+      *out = (struct agx3_uniform_dma_linear){
+         .has_base = true,
+         .base = a.base,
+         .scale = a.scale - b.scale,
+         .off = a.off - b.off,
+         .max_scale = MAX2(a.max_scale, b.max_scale),
+         .max_off = MAX2(a.max_off, b.max_off),
+      };
+      return true;
+   }
+   case nir_op_ior: {
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(x))
+         SWAP(x, y);
+      if (!nir_scalar_is_const(y))
+         return false;
+      const uint64_t c = nir_scalar_as_uint(y);
+      struct agx3_uniform_dma_linear a;
+      if (!agx3_uniform_dma_parse_linear(x, depth - 1, &a) || !a.has_base)
+         return false;
+      /* When c only sets bits strictly below the lowest set bit of a.scale and
+       * disjoint from a.off, (a.scale * base + a.off) | c == a.scale * base +
+       * (a.off + c) for every base. */
+      const uint64_t lowbit = a.scale & (~a.scale + 1u);
+      if (c >= lowbit || (a.off & c) != 0 || a.off + c > (UINT32_C(1) << 24))
+         return false;
+      *out = a;
+      out->off = a.off + c;
+      out->max_off = MAX2(a.max_off, out->off);
+      return true;
+   }
+   case nir_op_imadshl_agx: {
+      /* a * b + (c << d) */
+      nir_scalar src[4];
+      for (unsigned i = 0; i < ARRAY_SIZE(src); ++i)
+         src[i] = nir_scalar_chase_alu_src(s, i);
+      if (!nir_scalar_is_const(src[3]))
+         return false;
+      const unsigned d = nir_scalar_as_uint(src[3]) & 31u;
+      if (d > 24u)
+         return false;
+
+      struct agx3_uniform_dma_linear prod;
+      if (nir_scalar_is_const(src[0]) && nir_scalar_is_const(src[1])) {
+         const uint64_t v = (uint32_t)(nir_scalar_as_uint(src[0]) *
+                                       nir_scalar_as_uint(src[1]));
+         if (v > (UINT32_C(1) << 24))
+            return false;
+         prod = (struct agx3_uniform_dma_linear){
+            .has_base = false,
+            .off = v,
+            .max_off = v,
+         };
+      } else {
+         nir_scalar x = src[0], y = src[1];
+         if (nir_scalar_is_const(x))
+            SWAP(x, y);
+         if (!nir_scalar_is_const(y))
+            return false;
+         struct agx3_uniform_dma_linear ax;
+         if (!agx3_uniform_dma_parse_linear(x, depth - 1, &ax) ||
+             !agx3_uniform_dma_linear_mul(&ax, nir_scalar_as_uint(y), &prod))
+            return false;
+      }
+
+      struct agx3_uniform_dma_linear shl_base, shl;
+      if (!agx3_uniform_dma_parse_linear(src[2], depth - 1, &shl_base) ||
+          !agx3_uniform_dma_linear_mul(&shl_base, UINT64_C(1) << d, &shl))
+         return false;
+
+      return agx3_uniform_dma_linear_add(&prod, &shl, out);
+   }
+   default:
+      return false;
+   }
+}
+
 /* Match a load through a set pointer whose byte offset is
  *
- *    (min(push constant + add, max) << shift) + constant
+ *    min(push constant + add, max) * stride + constant
  *
+ * where stride is a positive dword-aligned byte stride (power-of-two or
+ * non-power-of-two, such as 96-byte AGX3 buffer-texture descriptors).
  * Without the clamp the sum could wrap, and the element could be anywhere. */
 static bool
 agx3_uniform_dma_indexed(const struct agx_shader_key *key,
@@ -31994,74 +32282,64 @@ agx3_uniform_dma_indexed(const struct agx_shader_key *key,
        (scale > 3 && scale != AGX_NIR_MEMORY_INDEX_BYTES))
       return false;
 
-   unsigned shift =
+   const unsigned load_shift =
       scale == AGX_NIR_MEMORY_INDEX_BYTES ? 0 : scale + format_shift;
-   uint64_t offset_B = field_offset_B;
-   uint32_t add = 0, max = 0;
-   bool clamped = false;
+   const uint64_t load_scale = UINT64_C(1) << load_shift;
 
-   nir_scalar s = nir_scalar_resolved(intr->src[1].ssa, 0);
-   while (nir_scalar_is_alu(s)) {
-      const nir_op op = nir_scalar_alu_op(s);
+   struct agx3_uniform_dma_linear lin;
+   if (!agx3_uniform_dma_parse_linear(nir_scalar_resolved(intr->src[1].ssa, 0),
+                                      8, &lin) ||
+       !lin.has_base || !nir_scalar_is_alu(lin.base) ||
+       nir_scalar_alu_op(lin.base) != nir_op_umin)
+      return false;
 
-      /* a * b + (c << d): agx_nir_fuse_algebraic_late makes these of shifts of
-       * up to four. */
-      if (op == nir_op_imadshl_agx && !clamped) {
-         nir_scalar src[4];
-         for (unsigned i = 0; i < ARRAY_SIZE(src); ++i)
-            src[i] = nir_scalar_chase_alu_src(s, i);
-         if (!nir_scalar_is_const(src[0]) || !nir_scalar_is_const(src[1]) ||
-             !nir_scalar_is_const(src[3]))
-            return false;
+   nir_scalar u0 = nir_scalar_chase_alu_src(lin.base, 0);
+   nir_scalar u1 = nir_scalar_chase_alu_src(lin.base, 1);
+   if (nir_scalar_is_const(u0))
+      SWAP(u0, u1);
+   if (!nir_scalar_is_const(u1))
+      return false;
+   const uint32_t max = nir_scalar_as_uint(u1);
+   if (!max)
+      return false;
 
-         const uint32_t value =
-            nir_scalar_as_uint(src[0]) * nir_scalar_as_uint(src[1]);
-         offset_B += (uint64_t)value << shift;
-         shift += nir_scalar_as_uint(src[3]) & 31;
-         if (shift > 24 || offset_B > (UINT32_C(1) << 24))
-            return false;
-         s = nir_scalar_resolved(src[2].def, src[2].comp);
-         continue;
-      }
-
-      if (op != nir_op_iadd && op != nir_op_ishl && op != nir_op_umin)
-         return false;
-
+   uint32_t add = 0;
+   nir_scalar s = nir_scalar_resolved(u0.def, u0.comp);
+   while (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
       nir_scalar x = nir_scalar_chase_alu_src(s, 0);
       nir_scalar y = nir_scalar_chase_alu_src(s, 1);
-      if (op != nir_op_ishl && nir_scalar_is_const(x))
+      if (nir_scalar_is_const(x))
          SWAP(x, y);
       if (!nir_scalar_is_const(y))
          return false;
-
-      const uint32_t value = nir_scalar_as_uint(y);
-      if (op == nir_op_iadd && clamped) {
-         add += value;
-      } else if (op == nir_op_iadd) {
-         offset_B += (uint64_t)value << shift;
-      } else if (op == nir_op_ishl && !clamped) {
-         shift += value & 31;
-      } else if (op == nir_op_umin && !clamped) {
-         max = value;
-         clamped = true;
-      } else {
-         return false;
-      }
-      if (shift > 24 || offset_B > (UINT32_C(1) << 24))
-         return false;
+      add += nir_scalar_as_uint(y);
       s = nir_scalar_resolved(x.def, x.comp);
    }
 
+   if (lin.scale > (UINT32_C(1) << 24) / load_scale ||
+       lin.off > (UINT32_C(1) << 24) / load_scale)
+      return false;
+   const uint64_t stride = lin.scale * load_scale;
+   const uint64_t offset_B = (uint64_t)field_offset_B + lin.off * load_scale;
+   if (stride < 4u || (stride & 3u) != 0u || stride > (UINT32_C(1) << 24) ||
+       offset_B > (UINT32_C(1) << 24))
+      return false;
+
    /* Elements of whole dwords keep the address of a copy aligned. Each
-    * candidate must stay inside a single stride-aligned element (and a single
-    * 16 KiB page when stride > 16 KiB) so a span cannot straddle a 16 KiB-
-    * aligned set_end and get zeroed by hk_g17p_dma_indexed_address(). */
+    * candidate must stay inside a single (1u << align_shift)-aligned chunk
+    * (where align_shift = min(ctz(stride), 14)), which divides both stride
+    * and the 16 KiB page size so a span can never straddle a 16 KiB-aligned
+    * set_end and get zeroed by hk_g17p_dma_indexed_address(). Also verify
+    * that no intermediate sub-expression of the index wraps 32-bit unsigned
+    * arithmetic for any clamped value <= max. */
    const unsigned size_B = intr->def.num_components << format_shift;
-   const unsigned align_shift = MIN2(shift, 14u);
-   if (!clamped || !max || shift < 2 || !size_B || size_B > (1u << shift) ||
+   const unsigned align_shift =
+      agx3_uniform_dma_index_align_shift((uint32_t)stride);
+   if (!size_B || size_B > (1u << align_shift) ||
        ((offset_B + size_B - 1) >> align_shift) != (offset_B >> align_shift) ||
        (offset_B & ((1u << format_shift) - 1)) != 0 ||
-       ((uint64_t)max << shift) + offset_B > INT32_MAX)
+       (uint64_t)max * stride + offset_B > INT32_MAX ||
+       (uint64_t)max * lin.max_scale + lin.max_off > UINT32_MAX)
       return false;
 
    const int push_B = agx3_uniform_dma_push_B(key, info, s);
@@ -32076,7 +32354,7 @@ agx3_uniform_dma_indexed(const struct agx_shader_key *key,
    c->index = (struct agx3_uniform_dma_index){
       .add = add,
       .max = max,
-      .shift = shift,
+      .stride = (uint32_t)stride,
    };
    return true;
 }
@@ -32099,7 +32377,7 @@ agx3_uniform_dma_collect_indexed(nir_shader *nir,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+            if (!agx3_uniform_dma_load_ok(intr))
                continue;
 
             struct agx3_uniform_dma_candidate c = {
@@ -32129,7 +32407,7 @@ agx3_uniform_dma_collect(nir_shader *nir, const struct agx_shader_key *key,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+            if (!agx3_uniform_dma_load_ok(intr))
                continue;
 
             unsigned size_B;
@@ -32208,12 +32486,11 @@ agx3_uniform_dma_best_window_ex(const struct agx3_uniform_dma_candidate *c,
 {
    struct agx3_uniform_dma_window best = {0};
    const bool indexed = c[first].source == AGX3_UNIFORM_DMA_INDEXED;
-   const unsigned shift = indexed ? c[first].index.shift : 0;
-   const unsigned align_shift = MIN2(shift, 14u);
+   const unsigned align_shift =
+      indexed ? agx3_uniform_dma_index_align_shift(c[first].index.stride) : 0;
    const uint32_t max_B =
-      indexed && shift < 32
-         ? MIN2(2 * AGX3_UNIFORM_DMA_MAX_HALFS, 1u << shift)
-         : 2 * AGX3_UNIFORM_DMA_MAX_HALFS;
+      indexed ? MIN2(2u * AGX3_UNIFORM_DMA_MAX_HALFS, 1u << align_shift)
+              : 2u * AGX3_UNIFORM_DMA_MAX_HALFS;
    for (unsigned i = first; i < end; ++i) {
       if (taken[i] || (uncond_only && c[i].if_depth > 0))
          continue;
@@ -32224,9 +32501,8 @@ agx3_uniform_dma_best_window_ex(const struct agx3_uniform_dma_candidate *c,
          .end = c[i].offset_B & ~3u,
       };
       const uint64_t stride_end =
-         indexed && shift < 32
-            ? (((uint64_t)(w.start >> align_shift) + 1u) << align_shift)
-            : UINT64_MAX;
+         indexed ? (((uint64_t)(w.start >> align_shift) + 1u) << align_shift)
+                 : UINT64_MAX;
       for (unsigned j = i; j < end; ++j) {
          if (taken[j] || (uncond_only && c[j].if_depth > 0))
             continue;
@@ -32421,6 +32697,12 @@ agx3_uniform_dma_drop_bounds(nir_shader *nir,
             const struct agx3_uniform_dma_candidate *c =
                load ? agx3_uniform_dma_copied_find(copied, load) : NULL;
             if (!c)
+               continue;
+
+            /* The raw load may use an exact per-component bounds predicate,
+             * while the DMA prefix rounds the descriptor size to a dword.
+             * Keep the explicit shader check for newly admitted load_agx. */
+            if (load->intrinsic == nir_intrinsic_load_agx)
                continue;
 
             const unsigned comp_B = load->def.bit_size / 8;
@@ -32747,6 +33029,7 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
                            offset_B == first_B + c * comp_B)) &&
                (!bounds ||
                 (cand->source == AGX3_UNIFORM_DMA_BUFFER &&
+                 load->intrinsic != nir_intrinsic_load_agx &&
                  agx3_uniform_dma_matches_bounds(cand, bounds, offset_B,
                                                  comp_B, NULL)));
             if (e->copy) {
@@ -32817,28 +33100,6 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       g = end;
    }
 
-   /* The driver keys a published launch on at most one descriptor set pointer
-    * value: prefer the set with the most unconditional loads, breaking ties on
-    * total loads. */
-   unsigned set_pointer = key->g17p_dma_root, set_uncond = 0, set_loads = 0;
-   for (unsigned g = 0; g < group_count; ++g) {
-      const struct agx3_uniform_dma_candidate *head = &c[groups[g].first];
-      if (head->source != AGX3_UNIFORM_DMA_POINTER ||
-          head->pointer == key->g17p_dma_root)
-         continue;
-      const unsigned loads = groups[g].end - groups[g].first;
-      unsigned uncond = 0;
-      for (unsigned k = groups[g].first; k < groups[g].end; ++k) {
-         if (c[k].if_depth == 0)
-            ++uncond;
-      }
-      if (uncond > set_uncond || (uncond == set_uncond && loads > set_loads)) {
-         set_pointer = head->pointer;
-         set_uncond = uncond;
-         set_loads = loads;
-      }
-   }
-
    struct agx3_uniform_dma_layout l;
    struct util_dynarray pairs = UTIL_DYNARRAY_INIT;
    agx3_uniform_dma_layout_init(nir, key->reserved_preamble, exports_end, &l);
@@ -32891,10 +33152,6 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       unsigned window_count = 0;
       for (unsigned g = 0; g < group_count; ++g) {
          const struct agx3_uniform_dma_candidate *head = &c[groups[g].first];
-         if (head->source == AGX3_UNIFORM_DMA_POINTER &&
-             head->pointer != key->g17p_dma_root &&
-             head->pointer != set_pointer)
-            continue;
          if (agx3_uniform_dma_source_ranges(head->source) > ranges_left)
             continue;
          struct agx3_uniform_dma_window w = agx3_uniform_dma_best_window(
@@ -33331,7 +33588,7 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+            if (!agx3_uniform_dma_load_ok(intr))
                continue;
             unsigned size_B;
             const int64_t offset_B = agx3_uniform_dma_offset(intr, &size_B);
@@ -33389,7 +33646,7 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
                   if (entry)
                      c = entry->data;
                }
-               if (!c)
+               if (!c || load->intrinsic == nir_intrinsic_load_agx)
                   continue;
                const unsigned comp_B = load->def.bit_size / 8;
                nir_instr *usub = NULL;
@@ -33415,7 +33672,7 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
                if (op == nir_intrinsic_load_preamble ||
                    op == nir_intrinsic_store_preamble)
                   continue;
-               if (op == nir_intrinsic_load_constant_agx) {
+               if (agx3_uniform_dma_load_ok(intr)) {
                   load_bytes += intr->def.num_components *
                                 DIV_ROUND_UP(intr->def.bit_size, 8);
                   continue;

@@ -99,9 +99,11 @@ extern "C" {
  * hk_shader_info. 98 / 84 / 77 add per-shader buffer set and set-0 SSBO
  * binding masks.
  * 99 / 85 on AGX3 and CLASSIC tag the first-provoking-fan fragment trailer to
- * carry either a compiled form or its deferred source. */
-#define HK_AGX3_SHADER_BINARY_VERSION 99u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 85u
+ * carry either a compiled form or its deferred source.
+ * 100 / 86 on AGX3 and CLASSIC store byte stride instead of shift in
+ * agx3_uniform_dma_index. */
+#define HK_AGX3_SHADER_BINARY_VERSION 100u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 86u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod

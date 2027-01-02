@@ -153,12 +153,14 @@ enum agx3_uniform_dma_source {
    AGX3_UNIFORM_DMA_INDEXED,
 };
 
-/* The element index min(push constant + add, max) << shift, in bytes. The
- * compiler only takes indices whose largest value fits an int32_t. */
+/* The element index min(push constant + add, max) * stride, in bytes, where
+ * stride is a positive dword-aligned byte stride (power-of-two or non-POT such
+ * as 96-byte AGX3 buffer-texture descriptors). The compiler only takes indices
+ * whose largest value fits an int32_t. */
 struct agx3_uniform_dma_index {
    uint32_t add;
    uint32_t max;
-   uint8_t shift;
+   uint32_t stride;
 };
 
 struct agx3_uniform_dma_span {
@@ -177,11 +179,25 @@ agx3_uniform_dma_source_ranges(enum agx3_uniform_dma_source source)
    return source == AGX3_UNIFORM_DMA_BUFFER ? 2 : 1;
 }
 
+/* Largest power-of-two alignment shift dividing stride. Preserve the
+ * original power-of-two stride policy; non-power-of-two indexed descriptor
+ * bases need only be 32-byte aligned, not aligned to ctz(stride). Keep those
+ * spans within a single chunk no larger than the base alignment so they
+ * cannot straddle a 16 KiB page boundary for any element index. */
+static inline unsigned
+agx3_uniform_dma_index_align_shift(uint32_t stride)
+{
+   assert(stride >= 4u && (stride & 3u) == 0u);
+   const unsigned tz = (unsigned)__builtin_ctz(stride);
+   const unsigned max_shift = (stride & (stride - 1u)) ? 5u : 14u;
+   return tz < max_shift ? tz : max_shift;
+}
+
 static inline bool
 agx3_uniform_dma_index_equal(const struct agx3_uniform_dma_index *a,
                              const struct agx3_uniform_dma_index *b)
 {
-   return a->add == b->add && a->max == b->max && a->shift == b->shift;
+   return a->add == b->add && a->max == b->max && a->stride == b->stride;
 }
 
 static inline uint64_t
@@ -189,8 +205,8 @@ agx3_uniform_dma_index_B(const struct agx3_uniform_dma_index *index,
                          uint32_t push)
 {
    const uint32_t element = push + index->add;
-   return (uint64_t)(element < index->max ? element : index->max)
-          << index->shift;
+   return (uint64_t)(element < index->max ? element : index->max) *
+          (uint64_t)index->stride;
 }
 
 static inline bool

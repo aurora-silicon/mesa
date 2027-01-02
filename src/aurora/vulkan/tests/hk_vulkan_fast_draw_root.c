@@ -363,7 +363,7 @@ check_program(struct state *s, const char *stage, unsigned index,
             continue;
 
          const uint64_t want =
-            set1 + span->offset_B + ((uint64_t)element << span->index.shift);
+            set1 + span->offset_B + ((uint64_t)element * span->index.stride);
          if (va != want)
             fail(s, stage, "selected descriptor", element, va, want);
 

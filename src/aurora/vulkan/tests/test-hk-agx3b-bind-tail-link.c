@@ -156,7 +156,7 @@ fixture_init(struct bind_tail_fixture *f, size_t stream_size,
    prepared->fs_record_in_tail_valid = true;
    prepared->shaders[MESA_SHADER_VERTEX] = f->dummy_vs;
    prepared->fragment_shader = &f->dummy_fs;
-   prepared->fragment_dma_set_index = -1;
+   prepared->fragment_dma_set_mask = 0;
    prepared->dynamic_generation = 1;
    prepared->topology = AGX_PRIMITIVE_TRIANGLES;
    prepared->viewport_count = 1;
