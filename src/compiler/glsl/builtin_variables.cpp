@@ -1719,11 +1719,11 @@ builtin_variable_generator::generate_ms_varyings()
 
    per_vertex_accumulator per_primitive_out;
    per_primitive_out.add_field(VARYING_SLOT_PRIMITIVE_ID, int_t, GLSL_PRECISION_NONE,
-                               "gl_PrimitiveID", INTERP_MODE_NONE);
+                               "gl_PrimitiveID", INTERP_MODE_FLAT);
    per_primitive_out.add_field(VARYING_SLOT_LAYER, int_t, GLSL_PRECISION_NONE,
-                               "gl_Layer", INTERP_MODE_NONE);
-   per_primitive_out.add_field(VARYING_SLOT_VIEW_INDEX, int_t, GLSL_PRECISION_NONE,
-                               "gl_ViewportIndex", INTERP_MODE_NONE);
+                               "gl_Layer", INTERP_MODE_FLAT);
+   per_primitive_out.add_field(VARYING_SLOT_VIEWPORT, int_t, GLSL_PRECISION_NONE,
+                               "gl_ViewportIndex", INTERP_MODE_FLAT);
    per_primitive_out.add_field(VARYING_SLOT_CULL_PRIMITIVE, bool_t, GLSL_PRECISION_NONE,
                                "gl_CullPrimitiveEXT", INTERP_MODE_NONE);
 

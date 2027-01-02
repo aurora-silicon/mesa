@@ -441,12 +441,12 @@ main(void)
    CHECK(ctx->stage[MESA_SHADER_FRAGMENT].ssbo_writable_mask == 0x1u);
    pipe->set_shader_buffers(pipe, MESA_SHADER_FRAGMENT, PIPE_MAX_SHADER_BUFFERS,
                             1, &sb, 0x1u);
-   pipe->set_shader_buffers(pipe, MESA_SHADER_STAGES, 0, 1, &sb, 0x1u);
+   pipe->set_shader_buffers(pipe, MESA_SHADER_MESH_STAGES, 0, 1, &sb, 0x1u);
    pipe->set_shader_buffers(pipe, MESA_SHADER_FRAGMENT, 0, 1, NULL, 0u);
 
    /* Shader image bounds, shift-width guard, and invalid buffer-image format. */
    pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 64, 1, 1, NULL);
-   pipe->set_shader_images(pipe, MESA_SHADER_STAGES, 0, 1, 0, NULL);
+   pipe->set_shader_images(pipe, MESA_SHADER_MESH_STAGES, 0, 1, 0, NULL);
    struct pipe_image_view bad_buf_img = {
       .resource = buffer,
       .format = PIPE_FORMAT_COUNT,
@@ -493,7 +493,7 @@ main(void)
    void *hi_aniso_state = hi_aniso_so;
    pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, PIPE_MAX_SAMPLERS, 1,
                              &hi_aniso_state);
-   pipe->bind_sampler_states(pipe, MESA_SHADER_STAGES, 0, 1, &hi_aniso_state);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_MESH_STAGES, 0, 1, &hi_aniso_state);
    pipe->delete_sampler_state(pipe, max_aniso_so);
    pipe->delete_sampler_state(pipe, hi_aniso_state);
 
@@ -537,7 +537,7 @@ main(void)
    };
    pipe->set_constant_buffer(pipe, MESA_SHADER_FRAGMENT,
                              PIPE_MAX_CONSTANT_BUFFERS, &cb);
-   pipe->set_constant_buffer(pipe, MESA_SHADER_STAGES, 0, &cb);
+   pipe->set_constant_buffer(pipe, MESA_SHADER_MESH_STAGES, 0, &cb);
 
    struct pipe_vertex_buffer many_vbs[PIPE_MAX_ATTRIBS + 2];
    memset(many_vbs, 0, sizeof(many_vbs));

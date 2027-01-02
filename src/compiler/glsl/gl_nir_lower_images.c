@@ -72,6 +72,7 @@ lower_instr(nir_builder *b, nir_instr *instr, void *cb_data)
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
    case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
    case nir_intrinsic_image_deref_samples:
    case nir_intrinsic_image_deref_size:
    case nir_intrinsic_image_deref_samples_identical:

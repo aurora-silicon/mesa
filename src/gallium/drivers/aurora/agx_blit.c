@@ -58,12 +58,17 @@ static bool
 agx_blit_bo_va_span_valid(const struct agx_resource *rsrc, uint64_t offset,
                           uint64_t len, uint64_t *addr_out)
 {
-   if (!rsrc || !rsrc->bo || !rsrc->bo->va || len == 0)
+   if (!rsrc || len == 0)
       return false;
 
-   const struct agx_bo *bo = rsrc->bo;
-   const uint64_t va_addr = bo->va->addr;
-   const uint64_t bo_limit = MIN2((uint64_t)bo->size, bo->va->size_B);
+   const struct agx_va *va =
+      rsrc->sparse ? rsrc->sparse->va : (rsrc->bo ? rsrc->bo->va : NULL);
+   if (!va)
+      return false;
+
+   const uint64_t va_addr = va->addr;
+   const uint64_t bo_limit =
+      rsrc->sparse ? va->size_B : MIN2((uint64_t)rsrc->bo->size, va->size_B);
    uint64_t base_off = 0, start_off = 0, end_off = 0, gpu_end = 0;
 
    if (va_addr == 0 ||
@@ -85,12 +90,17 @@ static bool
 agx_blit_raw_bo_va_span_valid(const struct agx_resource *rsrc, uint64_t offset,
                               uint64_t len, uint64_t *base_va_out)
 {
-   if (!rsrc || !rsrc->bo || !rsrc->bo->va || len == 0)
+   if (!rsrc || len == 0)
       return false;
 
-   const struct agx_bo *bo = rsrc->bo;
-   const uint64_t va_addr = bo->va->addr;
-   const uint64_t bo_limit = MIN2((uint64_t)bo->size, bo->va->size_B);
+   const struct agx_va *va =
+      rsrc->sparse ? rsrc->sparse->va : (rsrc->bo ? rsrc->bo->va : NULL);
+   if (!va)
+      return false;
+
+   const uint64_t va_addr = va->addr;
+   const uint64_t bo_limit =
+      rsrc->sparse ? va->size_B : MIN2((uint64_t)rsrc->bo->size, va->size_B);
    const uint64_t base_off = rsrc->bo_offset;
    uint64_t start_off = 0, end_off = 0, gpu_end = 0;
 

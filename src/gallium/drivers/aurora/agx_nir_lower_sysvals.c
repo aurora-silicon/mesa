@@ -54,6 +54,8 @@ sysval_table_size(unsigned table)
    case AGX_SYSVAL_TABLE_GS:
    case AGX_SYSVAL_TABLE_FS:
    case AGX_SYSVAL_TABLE_CS:
+   case AGX_SYSVAL_TABLE_TS:
+   case AGX_SYSVAL_TABLE_MS:
       return sizeof(struct agx_stage_uniforms);
    default:
       return 0;
@@ -179,7 +181,7 @@ stage_table(nir_builder *b)
    if (stage == MESA_SHADER_VERTEX && b->shader->info.vs.tes_poly)
       stage = MESA_SHADER_TESS_EVAL;
 
-   assert((unsigned)stage <= MESA_SHADER_COMPUTE);
+   assert((unsigned)stage < MESA_SHADER_MESH_STAGES);
    return AGX_SYSVAL_STAGE(stage);
 }
 
@@ -740,7 +742,7 @@ agx_nir_lower_sysvals(nir_shader *shader, mesa_shader_stage desc_stage,
                       bool lower_draw_params,
                       unsigned texture_descriptor_size)
 {
-   if (!shader || (unsigned)desc_stage > MESA_SHADER_COMPUTE)
+   if (!shader || (unsigned)desc_stage >= MESA_SHADER_MESH_STAGES)
       return false;
 
    if (texture_descriptor_size != AGX_GALLIUM_DESCRIPTOR_AGX2_SIZE &&

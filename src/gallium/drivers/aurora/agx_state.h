@@ -43,6 +43,9 @@
 #include "agx_bg_eot.h"
 #include "agx_helpers.h"
 #include "agx_native_descriptor.h"
+#include "agx_bindless.h"
+#include "agx_mesh.h"
+#include "agx_sparse.h"
 #include "agx_nir_texture.h"
 
 #ifdef __GLIBC__
@@ -110,6 +113,8 @@ enum agx_sysval_table {
    AGX_SYSVAL_TABLE_GS,
    AGX_SYSVAL_TABLE_FS,
    AGX_SYSVAL_TABLE_CS,
+   AGX_SYSVAL_TABLE_TS,
+   AGX_SYSVAL_TABLE_MS,
    AGX_NUM_SYSVAL_TABLES
 };
 
@@ -127,6 +132,10 @@ static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_FRAGMENT) == AGX_SYSVAL_TABLE_FS,
               "fixed enum orderings");
 static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_COMPUTE) == AGX_SYSVAL_TABLE_CS,
               "fixed enum orderings");
+static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_TASK) == AGX_SYSVAL_TABLE_TS,
+              "fixed enum orderings");
+static_assert(AGX_SYSVAL_STAGE(MESA_SHADER_MESH) == AGX_SYSVAL_TABLE_MS,
+              "fixed enum orderings");
 
 /* Root system value table */
 struct PACKED agx_draw_uniforms {
@@ -142,7 +151,7 @@ struct PACKED agx_draw_uniforms {
    uint32_t attrib_clamp[PIPE_MAX_ATTRIBS];
 
    /* Addresses for the results of pipeline statistics queries */
-   uint64_t pipeline_statistics[PIPE_STAT_QUERY_MS_INVOCATIONS];
+   uint64_t pipeline_statistics[PIPE_STAT_QUERY_COUNT];
 
    /* Mask of outputs flowing VS->TCS, VS->GS, or TES->GS . */
    uint64_t vertex_outputs;
@@ -167,6 +176,13 @@ struct PACKED agx_draw_uniforms {
     * prolog or epilog with that in its key reads it, so it can be an old one
     * for other draws (agx_update_viewport_cut()) */
    uint64_t viewport_cut;
+
+   /* G17P/M5 mesh shader root state (kept naturally aligned before uvs_index). */
+   uint64_t mesh_task_record;
+   uint64_t mesh_prims_query;
+   struct agx_mesh_spill_root mesh_spill;
+   uint32_t mesh_whole;
+   uint32_t mesh_stat_flags;
 
    /* Blend constant if any */
    float blend_constant[4];
@@ -214,6 +230,16 @@ struct PACKED agx_draw_uniforms {
     */
    uint16_t _pad_end;
 };
+static_assert(offsetof(struct agx_draw_uniforms, mesh_task_record) % 8 == 0,
+              "8-byte aligned mesh_task_record");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_prims_query) % 8 == 0,
+              "8-byte aligned mesh_prims_query");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_spill) % 8 == 0,
+              "8-byte aligned mesh_spill");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_whole) % 4 == 0,
+              "4-byte aligned mesh_whole");
+static_assert(offsetof(struct agx_draw_uniforms, mesh_stat_flags) % 4 == 0,
+              "4-byte aligned mesh_stat_flags");
 
 struct PACKED agx_stage_uniforms {
    /* Pointer to binding table for texture descriptor, or 0 if none. This must
@@ -254,6 +280,11 @@ struct PACKED agx_stage_uniforms {
     * clamped to [0, 1]: its API format is fixed-point, but Z24 is stored as
     * Z32_FLOAT, which the hardware compares unclamped. */
    uint16_t clamp_shadow_ref[PIPE_MAX_SAMPLERS];
+
+   /* Record offset of bound textures/images inside screen->bindless.tex_heap
+    * when a shader uses GL_ARB_bindless_texture (0 otherwise). */
+   uint32_t bound_tex_base;
+   uint32_t _bound_tex_pad;
 
    /* G16G/G17P shadow-gather border comparison (see
     * agx_shadow_gather_custom_border), in pipe_compare_func order. Kept
@@ -397,8 +428,11 @@ struct agx_compiled_shader {
    /* Auxiliary programs, or NULL if not used */
    struct agx_compiled_shader *gs_count, *pre_gs;
    struct agx_compiled_shader *gs_copy;
+   struct agx_compiled_shader *m5_replay_object;
+   struct agx_linked_shader *m5_replay_object_linked;
 
    struct poly_gs_info gs;
+   struct agx_mesh_shader_info mesh;
 
    /* Logical shader stage used for descriptor access. This may differ from the
     * physical shader stage of the compiled shader, for example when executing a
@@ -484,6 +518,8 @@ struct agx_uncompiled_shader {
       bool needs_sample_count;
       bool uses_buffer_textures;
       bool uses_query_lod;
+      bool uses_bindless_resources;
+      bool uses_sparse_shadow;
       bool writes_memory;
       /* A vertex or tessellation evaluation shader that writes gl_Layer. */
       bool writes_layer;
@@ -494,6 +530,9 @@ struct agx_uncompiled_shader {
       bool writes_point_size;
       /* A fragment shader that reads gl_FrontFacing. */
       bool reads_front_face;
+      /* A fragment shader that reads per-primitive or mesh builtin inputs. */
+      bool reads_mesh_primitive_input;
+      bool reads_per_primitive_input;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
       /* agx_nir_notices_samples */
@@ -854,6 +893,7 @@ struct agx_batch {
     * Reset on a new batch and whenever a VDM STREAM_LINK starts a new chunk. */
    bool g17p_bind_tail_latched;
    bool g17p_have_latched_vs;
+   bool g17p_mesh_output;
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
    uint32_t g17p_latched_vs_pipeline_template;
@@ -864,7 +904,7 @@ struct agx_batch {
       uint64_t texture_base;
       uint64_t samplers;
       uint64_t va;
-   } g17p_resource_pair[MESA_SHADER_STAGES];
+   } g17p_resource_pair[MESA_SHADER_MESH_STAGES];
 
    /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
     * replay that draw when at most the vertex constant buffers changed. */
@@ -1030,10 +1070,11 @@ struct agx_batch {
    struct pipe_resource *heap_rsrc;
 
    /* Uploaded descriptors */
-   uint32_t texture_count[MESA_SHADER_STAGES];
+   uint32_t texture_count[MESA_SHADER_MESH_STAGES];
+   bool stage_bindless[MESA_SHADER_MESH_STAGES];
 
-   uint64_t samplers[MESA_SHADER_STAGES];
-   uint32_t sampler_count[MESA_SHADER_STAGES];
+   uint64_t samplers[MESA_SHADER_MESH_STAGES];
+   uint32_t sampler_count[MESA_SHADER_MESH_STAGES];
 
    struct agx_sampler_heap sampler_heap;
 
@@ -1276,8 +1317,13 @@ struct asahi_fs_shader_key {
    /* Samplers among agx_uncompiled_shader::info.lod_bias_samplers whose
     * LOD bias is zero, compiled with that bias as a constant. */
    uint32_t zero_lod_bias;
+   /* Interned G17P mesh per-primitive layout ID (0 = non-mesh or no prim page). */
+   uint32_t g17p_mesh_prim_layout_id;
+   /* True when compiled for a mesh pipeline (M5 per-primitive lowering). */
+   bool mesh_fs;
+   uint8_t pad_mesh[3];
 };
-static_assert(sizeof(struct asahi_fs_shader_key) == 56, "no holes");
+static_assert(sizeof(struct asahi_fs_shader_key) == 64, "no holes");
 
 struct asahi_cs_shader_key {
    bool custom_borders;
@@ -1309,6 +1355,8 @@ union asahi_shader_key {
    struct asahi_fs_shader_key fs;
    struct asahi_cs_shader_key cs;
    struct asahi_gs_shader_key gs;
+   struct asahi_ts_shader_key ts;
+   struct asahi_ms_shader_key ms;
 };
 
 enum agx_dirty {
@@ -1335,6 +1383,10 @@ enum agx_dirty {
    AGX_DIRTY_SAMPLE_MASK = BITFIELD_BIT(15),
    AGX_DIRTY_BLEND_COLOR = BITFIELD_BIT(16),
    AGX_DIRTY_POLY_STIPPLE = BITFIELD_BIT(17),
+   AGX_DIRTY_TS = BITFIELD_BIT(18),
+   AGX_DIRTY_MS = BITFIELD_BIT(19),
+   AGX_DIRTY_TS_PROG = BITFIELD_BIT(20),
+   AGX_DIRTY_MS_PROG = BITFIELD_BIT(21),
 };
 
 /* Maximum number of in-progress + under-construction GPU batches.
@@ -1421,9 +1473,10 @@ struct agx_context {
    struct threaded_context *tc;
    struct slab_child_pool transfer_pool;
    struct slab_child_pool transfer_pool_unsync;
-   struct agx_compiled_shader *vs, *fs, *gs, *tcs;
+   struct agx_compiled_shader *vs, *fs, *gs, *tcs, *ts, *ms;
    struct {
       struct agx_linked_shader *vs, *fs;
+      struct agx_linked_shader *ts, *ms;
 
       /* G17P: the geometry copy program linked as the hardware vertex
        * shader of a geometry-assisted draw. NULL on other chips, which run
@@ -1617,7 +1670,7 @@ struct agx_context {
    float default_outer_level[4];
    float default_inner_level[2];
 
-   struct agx_stage stage[MESA_SHADER_STAGES];
+   struct agx_stage stage[MESA_SHADER_MESH_STAGES];
 
    /* Graphics stages whose shader was still compiling on the screen's
     * compiler queue when agx_bind_shader_state() bound it. agx_draw_vbo()
@@ -1661,15 +1714,24 @@ struct agx_context {
    struct agx_query *tf_prims_generated[4];
    struct agx_query *tf_overflow[4];
    struct agx_query *tf_any_overflow;
-   struct agx_query *pipeline_statistics[PIPE_STAT_QUERY_TS_INVOCATIONS];
+   struct agx_query *pipeline_statistics[PIPE_STAT_QUERY_COUNT];
    struct agx_query *time_elapsed;
    bool active_queries;
    bool active_draw_without_restart;
+
+   /* Per-context resident GL_ARB_bindless_texture handles. */
+   struct util_dynarray resident_tex_handles; /* struct agx_bindless_tex_handle * */
+   struct util_dynarray resident_img_handles; /* struct agx_resident_img_entry */
+   uint32_t resident_tex_custom_borders;
+
+   /* Last observed screen->sparse.sstt_gen flushed on this context. */
+   uint64_t last_sstt_flush_gen;
 
    struct util_debug_callback debug;
    bool is_noop;
 
    bool in_tess;
+   bool in_mesh_draw;
    bool in_texture_subdata;
 
    /* M5: the part of a patch draw being drawn, when one batch cannot hold
@@ -2041,6 +2103,14 @@ struct agx_sampler_state {
     * each entry the chip's sampler layout could express. */
    struct agx_gallium_sampler_descriptor native[AGX_NATIVE_SAMPLER_ENTRIES];
    uint8_t native_packed;
+
+   /* Lazily populated indices into screen->bindless.sampler_heap when this
+    * sampler is bound alongside a shader using GL_ARB_bindless_texture. */
+   bool bindless_registered;
+   uint16_t bindless_sampler_idx;
+   int16_t bindless_clamp_idx;
+   int16_t bindless_probe_idx;
+   uint16_t bindless_query_lod_idx;
 };
 
 struct agx_sampler_view {
@@ -2072,6 +2142,9 @@ struct agx_screen {
    /* Atomic: monotonic screen-wide identifier for uncompiled shader CSOs. */
    uint64_t next_shader_id;
    struct agx_bo *rodata;
+   struct agx_bindless_state bindless;
+   struct agx_mesh_screen mesh;
+   struct agx_sparse_screen sparse;
 
    /* Empty handles occupy the front and returned handles the back. */
    struct {
@@ -2144,6 +2217,9 @@ struct agx_resource {
 
    /* Base offset in bytes from the start of bo (nonzero for memobj imports). */
    uint64_t bo_offset;
+
+   /* Sparse VA / slab / SSTT state when PIPE_RESOURCE_FLAG_SPARSE is set. */
+   struct agx_sparse_resource *sparse;
 
    struct renderonly_scanout *scanout;
 
@@ -2279,11 +2355,12 @@ agx_sync_screen_desc_gen(struct agx_context *ctx)
       return;
 
    ctx->last_screen_desc_gen = gen;
-   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+   for (unsigned s = 0; s < MESA_SHADER_MESH_STAGES; ++s) {
       ctx->stage[s].dirty |=
          AGX_STAGE_DIRTY_IMAGE | AGX_STAGE_DIRTY_CONST | AGX_STAGE_DIRTY_SSBO;
    }
-   ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS;
+   ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS |
+                 AGX_DIRTY_TS | AGX_DIRTY_MS;
 }
 
 static inline void
@@ -2488,6 +2565,8 @@ agx_map_texture_cpu(struct agx_resource *rsrc, unsigned level, unsigned z)
 static inline uint64_t
 agx_map_gpu(struct agx_resource *rsrc)
 {
+   if (unlikely(rsrc->sparse))
+      return rsrc->sparse->va->addr + rsrc->layout.level_offsets_B[0];
    return rsrc->bo->va->addr + rsrc->bo_offset + rsrc->layout.level_offsets_B[0];
 }
 
@@ -2597,6 +2676,11 @@ struct agx_lower_bindings_options {
    /* G18G: no G17P query-LOD bank; LOD queries keep the ordinary handle. */
    bool g18;
    bool g17p_bindless_storage;
+   /* Shader uses GL_ARB_bindless_texture handles (unified screen descriptor
+    * heap and sampler heap). */
+   bool uses_bindless_resources;
+   /* Descriptor size in bytes (24 on AGX2, 32 on AGX3). */
+   unsigned descriptor_size;
    unsigned image_records;
    /* Keep a crawled texture bindful when its index fits the state table:
     * the handle serves the descriptor read, the operation names the entry. */
@@ -2606,6 +2690,7 @@ struct agx_lower_bindings_options {
 
 bool agx_nir_lower_bindings(nir_shader *shader,
                        struct agx_lower_bindings_options *options);
+bool agx_nir_lower_sparse_shadow(nir_shader *shader, bool noncompare_probe);
 void agx_nir_lower_tes(nir_shader *nir, bool to_hw_vs, bool split,
                        bool write_patch_id);
 uint32_t agx_lod_bias_samplers(nir_shader *nir);
@@ -2615,8 +2700,37 @@ bool agx_nir_lower_custom_border_g17p(nir_shader *shader, bool shadow_gather);
  * emulation and reports shadow operations it cannot emulate. */
 bool agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
                                         bool g18, bool *fully_supported);
+bool agx_nir_lower_custom_border_native_ex(nir_shader *shader,
+                                           bool shadow_gather, bool g18,
+                                           bool uses_bindless_resources,
+                                           bool *fully_supported);
 bool agx_nir_lower_custom_border_g17g(nir_shader *shader);
+bool agx_nir_lower_custom_border_g17g_ex(nir_shader *shader,
+                                         bool uses_bindless_resources);
 bool agx_nir_rebind_g17p_texture_crawls(nir_shader *shader);
+bool agx_nir_rebind_g17p_texture_crawls_ex(nir_shader *shader,
+                                           bool direct_heap_indices);
+
+bool agx_pack_texture_internal(
+   enum agx_descriptor_generation descriptor_generation,
+   struct agx_gallium_texture_descriptor *out, struct agx_resource *rsrc,
+   enum pipe_format format, const struct pipe_sampler_view *state,
+   bool no_compress);
+bool agx_pack_pbe_internal(struct agx_device *dev,
+                           struct agx_gallium_pbe_descriptor *out,
+                           struct pipe_image_view *view, bool block_access,
+                           bool arrays_as_2d, bool force_2d_array, bool emrt,
+                           bool native_storage_write, uint8_t *native_emrt);
+void agx_g17p_fill_storage_tail(uint8_t *tail, unsigned record_size_B,
+                                const struct pipe_image_view *view,
+                                unsigned texture_index, bool emrt);
+void agx_fill_g17p_buffer_texture_meta(uint8_t *entry,
+                                       const struct agx_sampler_view *tex);
+void agx_decompress_shared_view(struct agx_batch *batch,
+                                struct agx_resource *rsrc,
+                                unsigned first_level, unsigned last_level,
+                                unsigned first_layer, unsigned last_layer,
+                                const char *reason);
 
 /* Chips whose shadow gathers rebuild the API border depth comparison: the
  * native custom-border sampler returns one, so border taps would otherwise

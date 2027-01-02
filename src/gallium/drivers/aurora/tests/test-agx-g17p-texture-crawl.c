@@ -270,7 +270,8 @@ static bool
 check_bindings_invalid_stage(void)
 {
    bool ok = true;
-   const mesa_shader_stage bad_stages[] = {MESA_SHADER_NONE, MESA_SHADER_STAGES};
+   const mesa_shader_stage bad_stages[] = {MESA_SHADER_NONE,
+                                           MESA_SHADER_MESH_STAGES};
    for (unsigned i = 0; i < ARRAY_SIZE(bad_stages); ++i) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "bad stage");

@@ -987,6 +987,17 @@ gl_nir_cross_validate_outputs_to_inputs(const struct gl_constants *consts,
          }
 
          if (output != NULL) {
+            /* Mesh shader built-in per-primitive outputs (gl_PrimitiveID,
+             * gl_Layer, gl_ViewportIndex) match fragment built-in inputs that
+             * are not declared perprimitiveEXT in GLSL. Propagate per_primitive
+             * so nir_lower_io emits load_per_primitive_input and
+             * nir_opt_varyings keeps producer/consumer intrinsics consistent.
+             */
+            if (producer->Stage == MESA_SHADER_MESH &&
+                consumer->Stage == MESA_SHADER_FRAGMENT &&
+                output->data.per_primitive && is_gl_identifier(output->name))
+               input->data.per_primitive = true;
+
             /* Interface blocks have their own validation elsewhere so don't
              * try validating them here.
              */
