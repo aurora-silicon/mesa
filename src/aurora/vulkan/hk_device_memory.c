@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <sched.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -1073,8 +1074,12 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    if (mem->cover_size) {
       simple_mtx_lock(&dev->image_va_binds_lock);
+      __atomic_store_n(&mem->cover_freeing, true, __ATOMIC_RELEASE);
       rb_tree_remove(&dev->cover_inputs, &mem->cover_node);
       simple_mtx_unlock(&dev->image_va_binds_lock);
+      while (unlikely(__atomic_load_n(&mem->cover_salvage_pins,
+                                      __ATOMIC_ACQUIRE) != 0))
+         sched_yield();
    }
    if (dev->host_qcopy_enabled && p_atomic_read_relaxed(&mem->qcopy_dst_watched))
       hk_device_memory_unwatch_qcopy_dst(dev, mem);
@@ -1511,7 +1516,8 @@ hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
       ranges = writes->data;
       memmove(ranges + i + 1, ranges + i, (count - i) * sizeof(*ranges));
       ranges[i++] = (struct hk_cover_write){lo, end, cause, copy};
-      mem->cover_writes_gen++;
+      __atomic_store_n(&mem->cover_writes_gen,
+                       mem->cover_writes_gen + UINT64_C(1), __ATOMIC_RELEASE);
       count++;
       lo = end;
    }
@@ -1561,6 +1567,68 @@ hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
    hk_cover_note_range_ex(mem, offset, size, cause, (struct hk_cover_copy_note){0});
 }
 
+static void
+hk_cover_fast_cache_update_locked(struct hk_device_memory *mem, uint64_t lo,
+                                  uint64_t hi, enum hk_cover_write_cause cause)
+{
+   struct hk_cover_fast_cache *fc = &mem->cover_fast;
+   const bool special =
+      cause == HK_COVER_WRITE_USAGE || cause == HK_COVER_WRITE_IMAGE;
+   const uint8_t c = special ? (uint8_t)cause : (uint8_t)HK_COVER_WRITE_COPY;
+   int target = -1;
+   bool extra_overlap = false;
+   int empty = -1;
+
+   for (unsigned i = 0; i < HK_COVER_FAST_SLOTS; ++i) {
+      if (fc->lo[i] < fc->hi[i]) {
+         if (fc->lo[i] <= hi && lo <= fc->hi[i]) {
+            if (target < 0)
+               target = (int)i;
+            else
+               extra_overlap = true;
+         }
+      } else if (empty < 0) {
+         empty = (int)i;
+      }
+   }
+
+   if (target >= 0 && !extra_overlap && fc->lo[target] <= lo &&
+       hi <= fc->hi[target] && fc->cause[target] == c &&
+       (!special || fc->has_special_cause))
+      return;
+
+   unsigned slot;
+   if (target >= 0) {
+      slot = (unsigned)target;
+   } else if (empty >= 0) {
+      slot = (unsigned)empty;
+   } else {
+      slot = fc->next_slot;
+      fc->next_slot = (uint8_t)((slot + 1) % HK_COVER_FAST_SLOTS);
+   }
+
+   const uint64_t fseq = __atomic_load_n(&fc->seq, __ATOMIC_RELAXED);
+   __atomic_store_n(&fc->seq, fseq + UINT64_C(1), __ATOMIC_RELAXED);
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+   if (special)
+      __atomic_store_n(&fc->has_special_cause, true, __ATOMIC_RELAXED);
+   if (extra_overlap) {
+      for (unsigned i = 0; i < HK_COVER_FAST_SLOTS; ++i) {
+         if (i == slot)
+            continue;
+         if (fc->lo[i] < fc->hi[i] && fc->lo[i] <= hi && lo <= fc->hi[i]) {
+            __atomic_store_n(&fc->lo[i], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&fc->hi[i], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&fc->cause[i], 0, __ATOMIC_RELAXED);
+         }
+      }
+   }
+   __atomic_store_n(&fc->lo[slot], lo, __ATOMIC_RELAXED);
+   __atomic_store_n(&fc->hi[slot], hi, __ATOMIC_RELAXED);
+   __atomic_store_n(&fc->cause[slot], c, __ATOMIC_RELAXED);
+   __atomic_store_n(&fc->seq, fseq + UINT64_C(2), __ATOMIC_RELEASE);
+}
+
 void
 hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
                        uint64_t size, enum hk_cover_write_cause cause,
@@ -1577,6 +1645,8 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
       hk_cover_note_write(mem, cause);
       return;
    }
+   if (likely(hk_cover_range_fast_skip(mem, offset, size, cause)))
+      return;
 
    simple_mtx_lock(&mem->shader_reach.lock);
    /* The proof belongs to one upload, even if a later draw binds only a
@@ -1587,6 +1657,9 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
          s->invalid_cause = HK_COVER_RETIRE_GPU_WRITE;
       hk_cover_shadow_update_reclaim_locked(mem, s);
    }
+   if (cause == HK_COVER_WRITE_USAGE || cause == HK_COVER_WRITE_IMAGE)
+      __atomic_store_n(&mem->cover_fast.has_special_cause, true,
+                       __ATOMIC_RELEASE);
    if (unlikely(mem->cover_notes)) {
       hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
       simple_mtx_unlock(&mem->shader_reach.lock);
@@ -1605,6 +1678,7 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
          cause = HK_COVER_WRITE_USAGE;
       end++;
    }
+   bool grew = false;
    if (end != first + 1) {
       unsigned n = count - (end - first) + 1;
       if (!util_dynarray_resize(writes, struct hk_cover_write, n)) {
@@ -1614,17 +1688,15 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
       }
       ranges = writes->data;
       memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
-      mem->cover_writes_gen++;
+      grew = true;
    } else if (ranges[first].lo != offset || ranges[first].hi != hi) {
-      mem->cover_writes_gen++;
+      grew = true;
    }
    ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
-   const uint64_t fseq = __atomic_load_n(&mem->cover_fast_seq, __ATOMIC_RELAXED);
-   __atomic_store_n(&mem->cover_fast_seq, fseq + UINT64_C(1), __ATOMIC_RELAXED);
-   __atomic_thread_fence(__ATOMIC_RELEASE);
-   __atomic_store_n(&mem->cover_fast_lo, offset, __ATOMIC_RELAXED);
-   __atomic_store_n(&mem->cover_fast_hi, hi, __ATOMIC_RELAXED);
-   __atomic_store_n(&mem->cover_fast_seq, fseq + UINT64_C(2), __ATOMIC_RELEASE);
+   if (grew)
+      __atomic_store_n(&mem->cover_writes_gen,
+                       mem->cover_writes_gen + UINT64_C(1), __ATOMIC_RELEASE);
+   hk_cover_fast_cache_update_locked(mem, offset, hi, cause);
    simple_mtx_unlock(&mem->shader_reach.lock);
 }
 
@@ -1646,19 +1718,64 @@ hk_cover_copy_detail(struct hk_device_memory *mem, uint64_t offset, uint64_t siz
 }
 
 const char *
+hk_cover_range_miss_locked(const struct hk_device_memory *mem,
+                           uint64_t offset, uint64_t size)
+{
+   const uint8_t cause = p_atomic_read(&mem->cover_gpu_written);
+   if (cause)
+      return hk_cover_write_miss(mem, cause);
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   const unsigned count =
+      util_dynarray_num_elements(writes, struct hk_cover_write);
+   if (!count)
+      return NULL;
+   const unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
+   if (i < count && ranges[i].lo < offset + size)
+      return hk_cover_write_miss(mem, ranges[i].cause);
+   return NULL;
+}
+
+const char *
 hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
 {
    const uint8_t cause = p_atomic_read(&mem->cover_gpu_written);
    if (cause)
       return hk_cover_write_miss(mem, cause);
-   const char *miss = NULL;
+   if (!__atomic_load_n(&mem->cover_writes_gen, __ATOMIC_ACQUIRE))
+      return NULL;
+   if (likely(!mem->cover_notes && size && offset <= UINT64_MAX - size)) {
+      const struct hk_cover_fast_cache *fc = &mem->cover_fast;
+      const uint64_t s1 = __atomic_load_n(&fc->seq, __ATOMIC_ACQUIRE);
+      if (likely(s1 != 0 && (s1 & UINT64_C(1)) == 0)) {
+         const uint64_t end = offset + size;
+         const bool has_special =
+            __atomic_load_n(&fc->has_special_cause, __ATOMIC_RELAXED);
+         uint8_t hit_cause = 0;
+         bool overlap_any = false;
+         for (unsigned i = 0; i < HK_COVER_FAST_SLOTS; ++i) {
+            const uint64_t flo = __atomic_load_n(&fc->lo[i], __ATOMIC_RELAXED);
+            const uint64_t fhi = __atomic_load_n(&fc->hi[i], __ATOMIC_RELAXED);
+            const uint8_t fcause =
+               __atomic_load_n(&fc->cause[i], __ATOMIC_RELAXED);
+            if (flo < fhi && flo < end && offset < fhi) {
+               overlap_any = true;
+               if (flo <= offset)
+                  hit_cause = fcause;
+            }
+         }
+         __atomic_thread_fence(__ATOMIC_ACQUIRE);
+         const uint64_t s2 = __atomic_load_n(&fc->seq, __ATOMIC_RELAXED);
+         if (likely(s1 == s2)) {
+            if (hit_cause)
+               return hk_cover_write_miss(mem, hit_cause);
+            if (overlap_any && !has_special)
+               return "gpu_written";
+         }
+      }
+   }
    simple_mtx_lock(&mem->shader_reach.lock);
-   const struct util_dynarray *writes = &mem->cover_writes;
-   const struct hk_cover_write *ranges = writes->data;
-   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
-   unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
-   if (i < count && ranges[i].lo < offset + size)
-      miss = hk_cover_write_miss(mem, ranges[i].cause);
+   const char *miss = hk_cover_range_miss_locked(mem, offset, size);
    simple_mtx_unlock(&mem->shader_reach.lock);
    return miss;
 }

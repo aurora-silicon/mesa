@@ -153,7 +153,7 @@ struct hk_cover_shadow {
    uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
    /* hk_device_memory::cover_writes_gen + 1 when cover_writes last did not
     * contain all of this range, or 0. Under shader_reach.lock. */
-   uint32_t unwritten_gen;
+   uint64_t unwritten_gen;
    struct hk_cover_shadow_index index;
    uint8_t data[];
 };
@@ -203,6 +203,16 @@ struct hk_alias_range {
    struct rb_node node;
    uint64_t start;
    uint64_t end; /* 0 while not in hk_device::alias_ranges */
+};
+
+#define HK_COVER_FAST_SLOTS 4
+struct hk_cover_fast_cache {
+   uint64_t seq;                    /* odd = writer active, even = stable */
+   uint64_t lo[HK_COVER_FAST_SLOTS];
+   uint64_t hi[HK_COVER_FAST_SLOTS];
+   uint8_t cause[HK_COVER_FAST_SLOTS];
+   uint8_t next_slot;               /* round-robin eviction cursor */
+   bool has_special_cause;          /* USAGE or IMAGE recorded on this mem */
 };
 
 struct hk_device_memory {
@@ -281,13 +291,18 @@ struct hk_device_memory {
    /* Sorted, disjoint byte intervals under shader_reach.lock. */
    struct util_dynarray cover_writes;
    /* Counts the changes to the union of cover_writes (same lock). The union
-    * only grows, by at least one byte each time. */
-   uint32_t cover_writes_gen;
-   /* Lockless seqlock snapshot of the last coalesced range written into
+    * only grows, by at least one byte each time; 64-bit so it can never wrap
+    * back to zero on allocations up to 2^37 B. */
+   uint64_t cover_writes_gen;
+   /* Monotonic 64-bit count of claimed transfers (including markers) on this
+    * allocation (updated under shader_reach.lock with RELEASE ordering).
+    * Off-lock salvage jobs snapshot this counter at unlink time and drop their
+    * slices on mismatch at commit time so an intervening claimed + retired +
+    * unlinked update can never be superseded by stale salvaged bytes. */
+   uint64_t cover_claim_gen;
+   /* Lockless 4-slot seqlock cache of coalesced ranges written into
     * cover_writes under shader_reach.lock when !cover_notes. */
-   uint64_t cover_fast_seq;
-   uint64_t cover_fast_lo;
-   uint64_t cover_fast_hi;
+   struct hk_cover_fast_cache cover_fast;
    /* Coalesced sorted byte intervals of hardware-retired shadows reclaimed
     * from cover_shadows (same lock). Prevents host-visible allocations from
     * falling through to a stale CPU mapping and preserves rewritten tracking
@@ -309,10 +324,12 @@ struct hk_device_memory {
    /* While cover_reclaim_skip_gen is cover_writes_gen + 1, nothing in
     * cover_invalid_shadows can be reclaimed before the queue retires the point,
     * or at all without a queue, unless cover_gpu_written is set. */
-   uint32_t cover_reclaim_skip_gen;
+   uint64_t cover_reclaim_skip_gen;
    struct hk_queue *cover_reclaim_skip_queue;
    uint64_t cover_reclaim_skip_point;
    bool cover_has_shadows; /* Atomic hint: true while cover_shadows != NULL. */
+   uint32_t cover_salvage_pins; /* Atomic: active unlocked global salvage pins. */
+   bool cover_freeing; /* Atomic: set before removing from cover_inputs on free. */
    uint8_t cover_retire_log_count;
    uint8_t cover_retire_log_cursor;
    uint32_t cover_retire_reason_counts[HK_COVER_RETIRE_COUNT];
@@ -496,6 +513,12 @@ ATTRIBUTE_NOINLINE void hk_cover_note_range(struct hk_device_memory *mem,
                                             uint64_t offset, uint64_t size,
                                             enum hk_cover_write_cause cause);
 
+/* Shadow-Write Disjointness invariant: hk_cover_reserve_copy() and
+ * hk_cover_salvage_commit_locked() verify under shader_reach.lock that no
+ * valid shadow overlaps cover_writes, and hk_cover_note_range_ex() invalidates
+ * all overlapping shadows before publishing into cover_fast. Therefore, a range
+ * already contained in cover_fast can safely skip taking shader_reach.lock even
+ * when cover_has_shadows is true (e.g. pinned static quads on private slabs). */
 static inline bool
 hk_cover_range_fast_skip(const struct hk_device_memory *mem, uint64_t offset,
                          uint64_t size, enum hk_cover_write_cause cause)
@@ -503,22 +526,28 @@ hk_cover_range_fast_skip(const struct hk_device_memory *mem, uint64_t offset,
    if (p_atomic_read(&mem->cover_gpu_written))
       return true;
    if (unlikely(cause == HK_COVER_WRITE_USAGE ||
-                cause == HK_COVER_WRITE_IMAGE || mem->cover_notes ||
-                __atomic_load_n(&mem->cover_has_shadows, __ATOMIC_ACQUIRE)))
+                cause == HK_COVER_WRITE_IMAGE || mem->cover_notes))
       return false;
    if (unlikely(!size || offset > UINT64_MAX - size))
       return false;
-   const uint64_t s1 =
-      __atomic_load_n(&mem->cover_fast_seq, __ATOMIC_ACQUIRE);
+   const struct hk_cover_fast_cache *fc = &mem->cover_fast;
+   const uint64_t s1 = __atomic_load_n(&fc->seq, __ATOMIC_ACQUIRE);
    if (unlikely(s1 == 0 || (s1 & UINT64_C(1)) != 0))
       return false;
-   const uint64_t flo = __atomic_load_n(&mem->cover_fast_lo, __ATOMIC_RELAXED);
-   const uint64_t fhi = __atomic_load_n(&mem->cover_fast_hi, __ATOMIC_RELAXED);
+   const uint64_t end = offset + size;
+   bool hit = false;
+   for (unsigned i = 0; i < HK_COVER_FAST_SLOTS; ++i) {
+      const uint64_t flo = __atomic_load_n(&fc->lo[i], __ATOMIC_RELAXED);
+      const uint64_t fhi = __atomic_load_n(&fc->hi[i], __ATOMIC_RELAXED);
+      if (flo < fhi && flo <= offset && end <= fhi)
+         hit = true;
+   }
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-   const uint64_t s2 =
-      __atomic_load_n(&mem->cover_fast_seq, __ATOMIC_RELAXED);
-   return likely(s1 == s2 && flo <= offset && offset + size <= fhi);
+   const uint64_t s2 = __atomic_load_n(&fc->seq, __ATOMIC_RELAXED);
+   return likely(s1 == s2 && hit);
 }
+const char *hk_cover_range_miss_locked(const struct hk_device_memory *mem,
+                                       uint64_t offset, uint64_t size);
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
 bool hk_cover_range_fully_written_locked(const struct hk_device_memory *mem,

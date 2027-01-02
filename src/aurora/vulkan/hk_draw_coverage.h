@@ -12,6 +12,9 @@
 #include <fenv.h>
 #include <float.h>
 #include <math.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /* This reference is valid for the lifetime of a submitted draw, just like
  * its GPU address. Do not sample application bytes during recording. */
@@ -70,6 +73,74 @@ hk_cover_shadow_writer_retired(const struct hk_cover_shadow *s)
    if (!point)
       return false;
    return hk_queue_timeline_point_retired(s->dev, s->writer, point);
+}
+
+/* Per-queue timeline retirement memoization across reclaim/eviction walks so
+ * unretired shadows issue at most one hk_queue_peek_done() query per queue. */
+#define HK_COVER_RETIRED_MEMO_MAX 4
+struct hk_cover_retired_memo {
+   unsigned count;
+   struct {
+      struct hk_queue *queue;
+      uint64_t done;
+      bool peeked; /* done is current, not just the last point anyone noted. */
+   } entries[HK_COVER_RETIRED_MEMO_MAX];
+};
+
+static inline void
+hk_cover_retired_memo_clear_peeked(struct hk_cover_retired_memo *memo)
+{
+   if (!memo)
+      return;
+   for (unsigned i = 0; i < memo->count; ++i)
+      memo->entries[i].peeked = false;
+}
+
+/* hk_cover_shadow_writer_retired() of a finished shadow with a writer. */
+static inline bool
+hk_cover_point_retired_memo(struct hk_device *dev, struct hk_queue *queue,
+                            uint64_t point, struct hk_cover_retired_memo *memo)
+{
+   if (!queue || !point)
+      return false;
+   if (memo) {
+      for (unsigned i = 0; i < memo->count; ++i) {
+         if (memo->entries[i].queue == queue) {
+            if (memo->entries[i].done >= point)
+               return true;
+            if (memo->entries[i].peeked)
+               return false;
+            const bool retired =
+               hk_queue_timeline_point_retired(dev, queue, point);
+            memo->entries[i].done =
+               p_atomic_read_u64(&queue->drm.signalled_value);
+            memo->entries[i].peeked = !retired;
+            return retired;
+         }
+      }
+   }
+   const bool retired = hk_queue_timeline_point_retired(dev, queue, point);
+   if (memo) {
+      const unsigned slot = memo->count < HK_COVER_RETIRED_MEMO_MAX
+                               ? memo->count++
+                               : (HK_COVER_RETIRED_MEMO_MAX - 1);
+      memo->entries[slot].queue = queue;
+      memo->entries[slot].done = p_atomic_read_u64(&queue->drm.signalled_value);
+      memo->entries[slot].peeked = !retired;
+   }
+   return retired;
+}
+
+static inline bool
+hk_cover_shadow_writer_retired_memo(const struct hk_cover_shadow *s,
+                                    struct hk_cover_retired_memo *memo)
+{
+   if (!s->writer || !__atomic_load_n(&s->finished, __ATOMIC_ACQUIRE))
+      return false;
+   const uint64_t point = __atomic_load_n(&s->writer_point, __ATOMIC_ACQUIRE);
+   if (!point)
+      return false;
+   return hk_cover_point_retired_memo(s->dev, s->writer, point, memo);
 }
 
 static inline bool
@@ -513,6 +584,174 @@ hk_cover_slice_is_f16_quad_axes(const uint8_t *base, uint32_t stride,
           (snorm_ok && hk_cover_pts_form_quad_or_tri(sxs, sys, count));
 }
 
+/* Supported float32 strides for embedded cover-quad detection/salvage:
+ *   bit 0: 12 B (3 words), bit 1: 16 B (4 words), bit 2: 20 B (5 words),
+ *   bit 3: 24 B (6 words), bit 4: 28 B (7 words), bit 5: 32 B (8 words),
+ *   bit 6:  8 B (2 words, XY only — excluded from XZ/YZ pairs). */
+#define HK_COVER_STRIDE_COUNT 7
+#define HK_COVER_STRIDE8_BIT  (1u << 6)
+
+/* For word at byte_off, bit si is set iff the 3 floats at byte_off +
+ * {0, stride, 2*stride} have exactly one equal pair (IEEE-754: -0.0 == +0.0,
+ * NaN != anything). */
+static inline uint8_t
+hk_cover_word_eq_two_scalar(const uint8_t *data, uint32_t size,
+                            uint32_t byte_off)
+{
+   static const uint8_t strides[HK_COVER_STRIDE_COUNT] = {
+      12, 16, 20, 24, 28, 32, 8,
+   };
+   const uint32_t avail = size - byte_off;
+   float f0;
+   memcpy(&f0, data + byte_off, 4);
+   uint8_t mask = 0;
+   for (unsigned si = 0; si < HK_COVER_STRIDE_COUNT; ++si) {
+      const uint32_t st = strides[si];
+      if (2u * st + 4u > avail)
+         continue;
+      float f1, f2;
+      memcpy(&f1, data + byte_off + st, 4);
+      memcpy(&f2, data + byte_off + 2u * st, 4);
+      if (((f0 == f1) + (f0 == f2) + (f1 == f2)) == 1)
+         mask |= (uint8_t)(1u << si);
+   }
+   return mask;
+}
+
+#if defined(__ARM_NEON)
+static inline float32x4_t
+hk_cover_load_f32x4(const uint8_t *p)
+{
+   float tmp[4];
+   memcpy(tmp, p, sizeof(tmp));
+   return vld1q_f32(tmp);
+}
+
+/* Compute 7-bit eq_two masks for 4 consecutive words at byte_off + {0,4,8,12}.
+ * Exact truth-table equivalence to hk_cover_word_eq_two_scalar() for all
+ * IEEE-754 values including -0.0/+0.0 and NaN:
+ *   ((e01 ^ e02 ^ e12) & ~(e01 & e02)) == ((e01!=0)+(e02!=0)+(e12!=0) == 1).
+ * Caller guarantees size - byte_off >= 80 (covers max 2*32 + 16). */
+static inline void
+hk_cover_word_eq_two_neon4(const uint8_t *data, uint32_t byte_off,
+                           uint8_t out_mask[4])
+{
+   static const uint8_t strides[HK_COVER_STRIDE_COUNT] = {
+      12, 16, 20, 24, 28, 32, 8,
+   };
+   const uint8_t *base = data + byte_off;
+   const float32x4_t v0 = hk_cover_load_f32x4(base);
+   uint32x4_t acc = vdupq_n_u32(0);
+   for (unsigned si = 0; si < HK_COVER_STRIDE_COUNT; ++si) {
+      const uint32_t st = strides[si];
+      const float32x4_t v1 = hk_cover_load_f32x4(base + st);
+      const float32x4_t v2 = hk_cover_load_f32x4(base + 2u * st);
+      const uint32x4_t e01 = vceqq_f32(v0, v1);
+      const uint32x4_t e02 = vceqq_f32(v0, v2);
+      const uint32x4_t e12 = vceqq_f32(v1, v2);
+      const uint32x4_t two =
+         vbicq_u32(veorq_u32(veorq_u32(e01, e02), e12), vandq_u32(e01, e02));
+      acc = vorrq_u32(acc, vandq_u32(two, vdupq_n_u32(1u << si)));
+   }
+   uint32_t lanes[4];
+   vst1q_u32(lanes, acc);
+   out_mask[0] = (uint8_t)lanes[0];
+   out_mask[1] = (uint8_t)lanes[1];
+   out_mask[2] = (uint8_t)lanes[2];
+   out_mask[3] = (uint8_t)lanes[3];
+}
+#endif
+
+struct hk_cover_eq_stream {
+   const uint8_t *data;
+   uint32_t size;
+   uint32_t buf_base; /* byte offset of cached block, UINT32_MAX when empty */
+   uint32_t buf_len;  /* valid bytes in buf_{u,ok,m} (multiple of 4, <= 16) */
+   uint32_t buf_u[4];
+   bool buf_ok[4];
+   uint8_t buf_m[4];
+};
+
+static inline void
+hk_cover_eq_stream_init(struct hk_cover_eq_stream *st, const uint8_t *data,
+                        uint32_t size)
+{
+   st->data = data;
+   st->size = size;
+   st->buf_base = UINT32_MAX;
+   st->buf_len = 0;
+}
+
+static inline void
+hk_cover_eq_stream_fetch(struct hk_cover_eq_stream *st, uint32_t byte_off,
+                         uint32_t *u_out, bool *ok_out, uint8_t *m_out)
+{
+   if (st->buf_base != UINT32_MAX && byte_off >= st->buf_base &&
+       byte_off < st->buf_base + st->buf_len) {
+      const unsigned idx = (byte_off - st->buf_base) >> 2;
+      if (u_out)
+         *u_out = st->buf_u[idx];
+      *ok_out = st->buf_ok[idx];
+      *m_out = st->buf_m[idx];
+      return;
+   }
+   st->buf_base = byte_off;
+   const uint32_t rem_words = (st->size - byte_off) >> 2;
+   const unsigned n = rem_words >= 4u ? 4u : (unsigned)rem_words;
+   st->buf_len = n * 4u;
+   for (unsigned l = 0; l < n; ++l) {
+      uint32_t u;
+      memcpy(&u, st->data + byte_off + l * 4u, 4);
+      st->buf_u[l] = u;
+      st->buf_ok[l] = hk_cover_f32_quad_prefilter(u);
+   }
+#if defined(__ARM_NEON)
+   if (n == 4u && st->size - byte_off >= 80u) {
+      hk_cover_word_eq_two_neon4(st->data, byte_off, st->buf_m);
+   } else
+#endif
+   {
+      for (unsigned l = 0; l < n; ++l) {
+         st->buf_m[l] =
+            hk_cover_word_eq_two_scalar(st->data, st->size, byte_off + l * 4u);
+      }
+   }
+   if (u_out)
+      *u_out = st->buf_u[0];
+   *ok_out = st->buf_ok[0];
+   *m_out = st->buf_m[0];
+}
+
+static inline uint8_t
+hk_cover_rolling_viable(bool ok0, bool ok1, bool ok2,
+                        uint8_t m0, uint8_t m1, uint8_t m2)
+{
+   uint8_t viable = 0;
+   if (ok0 && ok1)
+      viable |= m0 & m1;
+   if (ok0 && ok2)
+      viable |= (m0 & m2) & (uint8_t)~HK_COVER_STRIDE8_BIT;
+   if (ok1 && ok2)
+      viable |= (m1 & m2) & (uint8_t)~HK_COVER_STRIDE8_BIT;
+   return viable;
+}
+
+static inline uint8_t
+hk_cover_avail_stride_mask(uint32_t avail)
+{
+   if (likely(avail >= 96u))
+      return 0x7fu;
+   static const uint8_t strides[HK_COVER_STRIDE_COUNT] = {
+      12, 16, 20, 24, 28, 32, 8,
+   };
+   uint8_t mask = 0;
+   for (unsigned si = 0; si < HK_COVER_STRIDE_COUNT; ++si) {
+      if (3u * strides[si] <= avail)
+         mask |= (uint8_t)(1u << si);
+   }
+   return mask;
+}
+
 static inline bool
 hk_cover_bytes_is_quad_candidate(const uint8_t *data, uint32_t size,
                                  uint8_t dst_flags)
@@ -598,22 +837,39 @@ hk_cover_bytes_is_quad_candidate(const uint8_t *data, uint32_t size,
    }
 
    /* Embedded float32 quad inside a slightly padded <= 256 B VB upload. */
-   static const uint8_t sub_strides[] = {12, 16, 20, 24, 28, 32, 8};
+   static const uint8_t sub_strides[HK_COVER_STRIDE_COUNT] = {
+      12, 16, 20, 24, 28, 32, 8,
+   };
+   struct hk_cover_eq_stream stream;
+   hk_cover_eq_stream_init(&stream, data, size);
+   bool ok0 = false, ok1 = false, ok2 = false;
+   uint8_t m0 = 0, m1 = 0, m2 = 0;
+   bool primed = false;
    for (uint32_t pos = 0; pos + 24 <= size; pos += 4) {
-      uint32_t u0, u1, u2 = 0;
-      memcpy(&u0, data + pos, 4);
-      memcpy(&u1, data + pos + 4, 4);
-      const bool has_u2 = pos + 12 <= size;
-      if (has_u2)
-         memcpy(&u2, data + pos + 8, 4);
-      const bool ok0 = hk_cover_f32_quad_prefilter(u0);
-      const bool ok1 = hk_cover_f32_quad_prefilter(u1);
-      const bool ok2 = has_u2 && hk_cover_f32_quad_prefilter(u2);
+      if (!primed) {
+         hk_cover_eq_stream_fetch(&stream, pos, NULL, &ok0, &m0);
+         hk_cover_eq_stream_fetch(&stream, pos + 4, NULL, &ok1, &m1);
+         hk_cover_eq_stream_fetch(&stream, pos + 8, NULL, &ok2, &m2);
+         primed = true;
+      } else {
+         ok0 = ok1;
+         m0 = m1;
+         ok1 = ok2;
+         m1 = m2;
+         hk_cover_eq_stream_fetch(&stream, pos + 8, NULL, &ok2, &m2);
+      }
       if ((unsigned)ok0 + (unsigned)ok1 + (unsigned)ok2 < 2)
+         continue;
+      const uint8_t viable =
+         hk_cover_rolling_viable(ok0, ok1, ok2, m0, m1, m2) &
+         hk_cover_avail_stride_mask(size - pos);
+      if (!viable)
          continue;
       for (unsigned ci = 0; ci < ARRAY_SIZE(counts); ++ci) {
          const unsigned c = counts[ci];
-         for (unsigned si = 0; si < ARRAY_SIZE(sub_strides); ++si) {
+         for (unsigned si = 0; si < HK_COVER_STRIDE_COUNT; ++si) {
+            if (!(viable & (1u << si)))
+               continue;
             const uint32_t stride = sub_strides[si];
             const uint32_t span = c * stride;
             if (span > size - pos)
@@ -648,6 +904,25 @@ struct hk_cover_salvage_buf {
    struct hk_cover_salvage_slice slices[HK_COVER_SALVAGE_MAX];
 };
 
+struct hk_cover_salvage_job {
+   struct hk_device_memory *mem;
+   struct hk_cover_shadow *shadow;
+   uint64_t skip_lo, skip_hi;
+   uint64_t claim_gen;
+   uint32_t salvage_cap;
+   uint32_t charge;
+};
+
+static inline bool
+hk_cover_salvage_eligible_locked(const struct hk_device_memory *mem,
+                                 const struct hk_cover_shadow *s)
+{
+   return mem->cover_private && !s->marker && !s->invalid && !s->transient &&
+          s->size > HK_COVER_SMALL_COPY_MAX &&
+          (s->dst_flags & (HK_COVER_DST_VB | HK_COVER_DST_XFER)) &&
+          __atomic_load_n(&s->ready, __ATOMIC_ACQUIRE);
+}
+
 /* The first three vertices of a supported quad or triangle are three different
  * corners of a rectangle, so on each axis they have exactly two values.
  * Return one bit per stride that can still match.  This never rejects a real
@@ -678,63 +953,93 @@ hk_cover_salvage_viable(const uint8_t *data, uint32_t avail,
    return viable;
 }
 
+/* 1-pass 3-word rolling salvage scanner (4-wide NEON vceqq_f32 with portable
+ * scalar fallback). When mem == NULL, scans immutable s->data completely off
+ * locks; hk_cover_salvage_commit_locked() re-validates overlaps and
+ * cover_writes under mem->shader_reach.lock before linking any salvaged slice. */
 static inline void
-hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
-                             const struct hk_cover_shadow *s,
-                             uint64_t skip_lo, uint64_t skip_hi,
-                             struct hk_cover_salvage_buf *out)
+hk_cover_salvage_scan_core(struct hk_device_memory *mem,
+                           const struct hk_cover_shadow *s,
+                           uint64_t skip_lo, uint64_t skip_hi,
+                           struct hk_cover_salvage_buf *out)
 {
    out->count = 0;
-   if (!mem->cover_private || s->marker || s->invalid || s->transient ||
-       s->size <= HK_COVER_SMALL_COPY_MAX ||
-       !(s->dst_flags & (HK_COVER_DST_VB | HK_COVER_DST_XFER)) ||
-       !__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE))
-      return;
-
+   const uint8_t *data = s->data;
+   const uint32_t size = s->size;
    static const uint8_t counts[] = {6, 4, 3};
-   static const uint8_t strides[] = {12, 16, 20, 24, 28, 32, 8};
+   static const uint8_t strides[HK_COVER_STRIDE_COUNT] = {
+      12, 16, 20, 24, 28, 32, 8,
+   };
+   struct hk_cover_eq_stream stream;
+   hk_cover_eq_stream_init(&stream, data, size);
+   uint32_t u0 = 0, u1 = 0, u2 = 0;
+   bool ok0 = false, ok1 = false, ok2 = false;
+   uint8_t m0 = 0, m1 = 0, m2 = 0;
+   bool primed = false;
+
    for (uint32_t pos = 0;
-        pos + 24 <= s->size && out->count < HK_COVER_SALVAGE_MAX; pos += 4) {
-      uint32_t u0, u1, u2 = 0;
-      memcpy(&u0, s->data + pos, 4);
-      memcpy(&u1, s->data + pos + 4, 4);
-      const bool has_u2 = pos + 12 <= s->size;
-      if (has_u2)
-         memcpy(&u2, s->data + pos + 8, 4);
-      /* Fast-skip 64-byte all-zero runs: for any stride <= 32 and off <= 8,
-       * every start in [pos, pos+20) has v0 == v1 == (0,0), which cannot form
-       * a non-degenerate quad or triangle. */
-      if ((u0 | u1 | u2) == 0 && pos + 64 <= s->size) {
-         uint64_t acc = 0;
-         for (uint32_t z = 8; z < 64; z += 8) {
-            uint64_t w;
-            memcpy(&w, s->data + pos + z, 8);
-            acc |= w;
+        pos + 24 <= size && out->count < HK_COVER_SALVAGE_MAX; pos += 4) {
+      if (!primed) {
+         memcpy(&u0, data + pos, 4);
+         memcpy(&u1, data + pos + 4, 4);
+         memcpy(&u2, data + pos + 8, 4);
+         /* Fast-skip 64-byte all-zero runs: for any stride <= 32 and off <= 8,
+          * every start in [pos, pos+20) has v0 == v1 == (0,0), which cannot
+          * form a non-degenerate quad or triangle. */
+         if ((u0 | u1 | u2) == 0 && pos + 64 <= size) {
+            uint64_t acc = 0;
+            for (uint32_t z = 8; z < 64; z += 8) {
+               uint64_t w;
+               memcpy(&w, data + pos + z, 8);
+               acc |= w;
+            }
+            if (!acc) {
+               pos += 16;
+               continue;
+            }
          }
-         if (!acc) {
-            pos += 16;
-            continue;
+         hk_cover_eq_stream_fetch(&stream, pos, &u0, &ok0, &m0);
+         hk_cover_eq_stream_fetch(&stream, pos + 4, &u1, &ok1, &m1);
+         hk_cover_eq_stream_fetch(&stream, pos + 8, &u2, &ok2, &m2);
+         primed = true;
+      } else {
+         u0 = u1;
+         ok0 = ok1;
+         m0 = m1;
+         u1 = u2;
+         ok1 = ok2;
+         m1 = m2;
+         hk_cover_eq_stream_fetch(&stream, pos + 8, &u2, &ok2, &m2);
+         if ((u0 | u1 | u2) == 0 && pos + 64 <= size) {
+            uint64_t acc = 0;
+            for (uint32_t z = 8; z < 64; z += 8) {
+               uint64_t w;
+               memcpy(&w, data + pos + z, 8);
+               acc |= w;
+            }
+            if (!acc) {
+               pos += 16;
+               primed = false;
+               continue;
+            }
          }
       }
-      const bool ok0 = hk_cover_f32_quad_prefilter(u0);
-      const bool ok1 = hk_cover_f32_quad_prefilter(u1);
-      const bool ok2 = has_u2 && hk_cover_f32_quad_prefilter(u2);
       if ((unsigned)ok0 + (unsigned)ok1 + (unsigned)ok2 < 2)
          continue;
-      const uint32_t viable = hk_cover_salvage_viable(
-         s->data + pos, s->size - pos, strides, ARRAY_SIZE(strides),
-         ok0 && ok1, ok0 && ok2, ok1 && ok2);
+      const uint8_t viable =
+         hk_cover_rolling_viable(ok0, ok1, ok2, m0, m1, m2) &
+         hk_cover_avail_stride_mask(size - pos);
       if (!viable)
          continue;
       uint32_t matched_span = 0;
       for (unsigned ci = 0; ci < ARRAY_SIZE(counts) && !matched_span; ++ci) {
          const unsigned c = counts[ci];
-         for (unsigned si = 0; si < ARRAY_SIZE(strides); ++si) {
+         for (unsigned si = 0; si < HK_COVER_STRIDE_COUNT; ++si) {
             if (!(viable & (1u << si)))
                continue;
             const uint32_t stride = strides[si];
             const uint32_t span = c * stride;
-            if (span > HK_COVER_SMALL_COPY_MAX || span > s->size - pos)
+            if (span > HK_COVER_SMALL_COPY_MAX || span > size - pos)
                continue;
             const uint64_t abs_lo = s->offset + pos;
             const uint64_t abs_hi = abs_lo + span;
@@ -743,11 +1048,11 @@ hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
             uint32_t cand_span = span;
             bool hit =
                (ok0 && ok1 &&
-                hk_cover_slice_is_f32_quad_axes(s->data + pos, stride, 0, 4, c)) ||
+                hk_cover_slice_is_f32_quad_axes(data + pos, stride, 0, 4, c)) ||
                (stride >= 12 && ok0 && ok2 &&
-                hk_cover_slice_is_f32_quad_axes(s->data + pos, stride, 0, 8, c));
+                hk_cover_slice_is_f32_quad_axes(data + pos, stride, 0, 8, c));
             if (!hit && stride >= 12 && ok1 && ok2 &&
-                hk_cover_slice_is_f32_quad_axes(s->data + pos, stride, 4, 8, c)) {
+                hk_cover_slice_is_f32_quad_axes(data + pos, stride, 4, 8, c)) {
                /* Only treat (4, 8) as a YZ quad at pos when component +0 is
                 * constant across all c vertices, so padding before an XY quad
                 * at pos+4 cannot steal the match and drop its final 4 bytes.
@@ -757,16 +1062,16 @@ hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
                bool const_x = true;
                for (unsigned i = 1; i < c; ++i) {
                   uint32_t ux;
-                  memcpy(&ux, s->data + pos + (size_t)i * stride, 4);
+                  memcpy(&ux, data + pos + (size_t)i * stride, 4);
                   if (ux != u0) {
                      const_x = false;
                      break;
                   }
                }
                if (const_x) {
-                  if (pos + 4 + span <= s->size) {
+                  if (pos + 4 + span <= size) {
                      uint32_t tail_z;
-                     memcpy(&tail_z, s->data + pos + span, 4);
+                     memcpy(&tail_z, data + pos + span, 4);
                      if (tail_z == u0) {
                         if (span + 4 <= HK_COVER_SMALL_COPY_MAX) {
                            cand_span = span + 4;
@@ -786,10 +1091,12 @@ hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
             if (skip_lo < skip_hi && abs_lo < skip_hi && skip_lo < abs_hi_eff)
                continue;
             bool overlaps_other = false;
-            hk_cover_foreach_overlap_locked(o, mem, abs_lo, abs_hi_eff) {
-               if (o != s) {
-                  overlaps_other = true;
-                  break;
+            if (mem) {
+               hk_cover_foreach_overlap_locked(o, mem, abs_lo, abs_hi_eff) {
+                  if (o != s) {
+                     overlaps_other = true;
+                     break;
+                  }
                }
             }
             if (!overlaps_other) {
@@ -802,10 +1109,38 @@ hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
          struct hk_cover_salvage_slice *sl = &out->slices[out->count++];
          sl->offset = s->offset + pos;
          sl->size = matched_span;
-         memcpy(sl->data, s->data + pos, matched_span);
+         memcpy(sl->data, data + pos, matched_span);
          pos += matched_span - 4;
+         primed = false;
       }
    }
+}
+
+/* Scan an already-unlinked immutable shadow outside all locks. */
+static inline void
+hk_cover_salvage_scan_unlocked(const struct hk_cover_shadow *s,
+                               uint64_t skip_lo, uint64_t skip_hi,
+                               struct hk_cover_salvage_buf *out)
+{
+   out->count = 0;
+   if (!s || s->marker || s->invalid || s->transient ||
+       s->size <= HK_COVER_SMALL_COPY_MAX ||
+       !(s->dst_flags & (HK_COVER_DST_VB | HK_COVER_DST_XFER)) ||
+       !__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE))
+      return;
+   hk_cover_salvage_scan_core(NULL, s, skip_lo, skip_hi, out);
+}
+
+static inline void
+hk_cover_salvage_scan_locked(struct hk_device_memory *mem,
+                             const struct hk_cover_shadow *s,
+                             uint64_t skip_lo, uint64_t skip_hi,
+                             struct hk_cover_salvage_buf *out)
+{
+   out->count = 0;
+   if (!hk_cover_salvage_eligible_locked(mem, s))
+      return;
+   hk_cover_salvage_scan_core(mem, s, skip_lo, skip_hi, out);
 }
 
 static inline bool
@@ -816,12 +1151,15 @@ hk_cover_shadow_is_tiny_vb(const struct hk_cover_shadow *s)
 }
 
 static inline bool
-hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
-                          bool want_small, bool allow_tiny_vb, bool allow_quad,
-                          bool allow_used, enum hk_cover_retire_reason reason,
-                          uint32_t max_salvage_charge,
-                          uint32_t *freed_payload_out,
-                          uint32_t *freed_charge_out);
+hk_cover_evict_one_ex_locked(struct hk_device_memory *mem, bool match_tier,
+                             bool want_small, bool allow_tiny_vb,
+                             bool allow_quad, bool allow_used,
+                             enum hk_cover_retire_reason reason,
+                             uint32_t max_salvage_charge,
+                             struct hk_cover_retired_memo *memo,
+                             struct hk_cover_salvage_job *salvage_out,
+                             uint32_t *freed_payload_out,
+                             uint32_t *freed_charge_out);
 
 static inline uint32_t
 hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
@@ -829,23 +1167,40 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
                                struct hk_queue *writer, uint64_t writer_point,
                                bool rewritten, uint8_t dst_flags,
                                const struct hk_cover_salvage_buf *buf,
-                               uint32_t max_salvage_charge)
+                               uint32_t max_salvage_charge,
+                               uint64_t expected_claim_gen)
 {
-   if (!buf->count || !dev)
+   if (!buf->count || !dev || mem->cover_claim_gen != expected_claim_gen)
       return 0;
+   struct hk_cover_retired_memo commit_memo = {0};
    unsigned small_n = mem->cover_tier_count[1];
    unsigned small_bytes = mem->cover_tier_bytes[1];
    uint32_t total_charge = 0;
    for (unsigned i = 0; i < buf->count; ++i) {
+      if (p_atomic_read(&mem->cover_gpu_written))
+         break;
       const struct hk_cover_salvage_slice *sl = &buf->slices[i];
+      /* Re-validate Shadow-Write Disjointness and live shadow non-overlap
+       * under mem->shader_reach.lock (required when scanning ran unlocked). */
+      if (hk_cover_range_miss_locked(mem, sl->offset, sl->size))
+         continue;
+      bool overlaps_live = false;
+      hk_cover_foreach_overlap_locked(o, mem, sl->offset,
+                                      sl->offset + sl->size) {
+         overlaps_live = true;
+         break;
+      }
+      if (overlaps_live)
+         continue;
       while (small_n >= HK_COVER_SMALL_SHADOW_MAX ||
              small_bytes + sl->size > HK_COVER_SMALL_SHADOW_BUDGET) {
          const enum hk_cover_retire_reason sr =
             small_n >= HK_COVER_SMALL_SHADOW_MAX ? HK_COVER_RETIRE_BO_ENTRIES
                                                  : HK_COVER_RETIRE_BO_BYTES;
          uint32_t freed_p = 0;
-         if (!hk_cover_evict_one_locked(mem, true, true, true, false, false, sr,
-                                        0, &freed_p, NULL))
+         if (!hk_cover_evict_one_ex_locked(mem, true, true, true, false, false,
+                                           sr, 0, &commit_memo, NULL, &freed_p,
+                                           NULL))
             break;
          small_n--;
          small_bytes = small_bytes > freed_p ? small_bytes - freed_p : 0;
@@ -897,6 +1252,54 @@ hk_cover_salvage_commit_locked(struct hk_device_memory *mem,
    return total_charge;
 }
 
+/* Run salvage scan completely off locks, drop the caller's shadow reference
+ * (freeing dev->cover_shadow_bytes immediately), and re-acquire
+ * mem->shader_reach.lock only when candidate quad slices were found and no
+ * intervening transfer has been claimed on mem. */
+static inline uint32_t
+hk_cover_salvage_finish_unlocked(struct hk_device_memory *mem,
+                                 struct hk_cover_salvage_job *job,
+                                 bool check_freeing)
+{
+   struct hk_cover_shadow *s = job->shadow;
+   if (!s)
+      return 0;
+   job->shadow = NULL;
+
+   struct hk_cover_salvage_buf salvage = {0};
+   if ((!check_freeing ||
+        !__atomic_load_n(&mem->cover_freeing, __ATOMIC_ACQUIRE)) &&
+       __atomic_load_n(&mem->cover_claim_gen, __ATOMIC_ACQUIRE) ==
+          job->claim_gen) {
+      hk_cover_salvage_scan_unlocked(s, job->skip_lo, job->skip_hi, &salvage);
+   }
+
+   struct hk_device *s_dev = s->dev;
+   struct hk_queue *s_writer = s->writer;
+   const uint64_t s_pt = __atomic_load_n(&s->writer_point, __ATOMIC_ACQUIRE);
+   const bool s_rewritten = s->rewritten;
+   const uint8_t s_dst_flags = s->dst_flags;
+
+   hk_cover_shadow_unref(s);
+
+   uint32_t salvaged_charge = 0;
+   if (salvage.count &&
+       (!check_freeing ||
+        !__atomic_load_n(&mem->cover_freeing, __ATOMIC_ACQUIRE)) &&
+       __atomic_load_n(&mem->cover_claim_gen, __ATOMIC_ACQUIRE) ==
+          job->claim_gen) {
+      simple_mtx_lock(&mem->shader_reach.lock);
+      if (!check_freeing ||
+          !__atomic_load_n(&mem->cover_freeing, __ATOMIC_ACQUIRE)) {
+         salvaged_charge = hk_cover_salvage_commit_locked(
+            mem, s_dev, s_writer, s_pt, s_rewritten, s_dst_flags, &salvage,
+            job->salvage_cap, job->claim_gen);
+      }
+      simple_mtx_unlock(&mem->shader_reach.lock);
+   }
+   return salvaged_charge;
+}
+
 /* hk_cover_range_fully_written_locked() for the range of a shadow. A range that
  * cover_writes does not contain stays that way until their union grows, so do
  * not search again before that. Call with mem->shader_reach.lock held. */
@@ -904,7 +1307,7 @@ static inline bool
 hk_cover_shadow_overwritten_locked(const struct hk_device_memory *mem,
                                    struct hk_cover_shadow *s)
 {
-   const uint32_t gen = mem->cover_writes_gen + 1;
+   const uint64_t gen = mem->cover_writes_gen + UINT64_C(1);
    /* cover_gpu_written stands for every byte and is set without the lock. */
    if (s->unwritten_gen == gen && !p_atomic_read(&mem->cover_gpu_written))
       return false;
@@ -912,35 +1315,6 @@ hk_cover_shadow_overwritten_locked(const struct hk_device_memory *mem,
       return true;
    s->unwritten_gen = gen;
    return false;
-}
-
-/* The last queue that reclaiming asked about, and how far it was. */
-struct hk_cover_retired_memo {
-   struct hk_queue *queue;
-   uint64_t done;
-   bool peeked; /* done is current, not just the last point anyone noted. */
-};
-
-/* hk_cover_shadow_writer_retired() of a finished shadow with a writer. */
-static inline bool
-hk_cover_point_retired_memo(struct hk_device *dev, struct hk_queue *queue,
-                            uint64_t point, struct hk_cover_retired_memo *memo)
-{
-   if (!point)
-      return false;
-   if (memo->queue == queue) {
-      if (memo->done >= point)
-         return true;
-      if (memo->peeked)
-         return false;
-   }
-   const bool retired = hk_queue_timeline_point_retired(dev, queue, point);
-   *memo = (struct hk_cover_retired_memo){
-      .queue = queue,
-      .done = p_atomic_read_u64(&queue->drm.signalled_value),
-      .peeked = !retired,
-   };
-   return retired;
 }
 
 /* Reclaim shadows that can no longer supply bytes or race any later write.
@@ -965,7 +1339,7 @@ hk_cover_reclaim_shadows_locked(struct hk_device_memory *mem)
    if (!mem->cover_invalid_shadows)
       return freed_bytes;
 
-   const uint32_t gen = mem->cover_writes_gen + 1;
+   const uint64_t gen = mem->cover_writes_gen + UINT64_C(1);
    if (mem->cover_reclaim_skip_gen == gen &&
        !p_atomic_read(&mem->cover_gpu_written) &&
        (!mem->cover_reclaim_skip_queue ||
@@ -1032,14 +1406,14 @@ static inline uint32_t
 hk_cover_evictable_charge_locked(const struct hk_device_memory *mem,
                                  bool match_tier, bool want_small,
                                  bool allow_tiny_vb, bool allow_quad,
-                                 bool allow_used)
+                                 bool allow_used,
+                                 struct hk_cover_retired_memo *memo)
 {
    if (match_tier && !mem->cover_tier_count[want_small])
       return 0;
    uint32_t total = 0;
    for (const struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      if (!s->claimed || !hk_cover_shadow_writer_retired(s) ||
-          p_atomic_read(&s->refs) != 1)
+      if (!s->claimed || p_atomic_read(&s->refs) != 1)
          continue;
       const bool s_small = s->marker || s->size <= HK_COVER_SMALL_COPY_MAX;
       if (match_tier && s_small != want_small)
@@ -1050,6 +1424,8 @@ hk_cover_evictable_charge_locked(const struct hk_device_memory *mem,
           __atomic_load_n(&s->quad_candidate, __ATOMIC_ACQUIRE))
          continue;
       if (!allow_tiny_vb && hk_cover_shadow_is_tiny_vb(s))
+         continue;
+      if (!hk_cover_shadow_writer_retired_memo(s, memo))
          continue;
       const uint32_t c = hk_cover_shadow_charge(s);
       if (c > UINT32_MAX - total)
@@ -1067,15 +1443,23 @@ hk_cover_evictable_charge_locked(const struct hk_device_memory *mem,
  *   4. quad_candidate unused snapshots (only when allow_quad)
  *   5. used_by_cover snapshots (only when allow_used)
  * Call with mem->shader_reach.lock held so no new reader can acquire a
- * reference while refs == 1 is observed and unlinking immediately frees bytes. */
+ * reference while refs == 1 is observed and unlinking immediately frees bytes.
+ * When salvage_out != NULL and the evicted shadow is eligible for salvage, the
+ * shadow is pinned with a caller reference, unlinked immediately, and handed
+ * back via *salvage_out so salvage scanning runs off locks. */
 static inline bool
-hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
-                          bool want_small, bool allow_tiny_vb, bool allow_quad,
-                          bool allow_used, enum hk_cover_retire_reason reason,
-                          uint32_t max_salvage_charge,
-                          uint32_t *freed_payload_out,
-                          uint32_t *freed_charge_out)
+hk_cover_evict_one_ex_locked(struct hk_device_memory *mem, bool match_tier,
+                             bool want_small, bool allow_tiny_vb,
+                             bool allow_quad, bool allow_used,
+                             enum hk_cover_retire_reason reason,
+                             uint32_t max_salvage_charge,
+                             struct hk_cover_retired_memo *memo,
+                             struct hk_cover_salvage_job *salvage_out,
+                             uint32_t *freed_payload_out,
+                             uint32_t *freed_charge_out)
 {
+   if (salvage_out)
+      *salvage_out = (struct hk_cover_salvage_job){0};
    if (match_tier && !mem->cover_tier_count[want_small])
       return false;
    struct hk_cover_shadow *marker_victim = NULL;
@@ -1084,8 +1468,7 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
    struct hk_cover_shadow *quad_victim = NULL;
    struct hk_cover_shadow *used_victim = NULL;
    for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      if (!s->claimed || !hk_cover_shadow_writer_retired(s) ||
-          p_atomic_read(&s->refs) != 1)
+      if (!s->claimed || p_atomic_read(&s->refs) != 1)
          continue;
       const bool s_small = s->marker || s->size <= HK_COVER_SMALL_COPY_MAX;
       if (match_tier && s_small != want_small)
@@ -1100,6 +1483,8 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
       const bool s_tiny_vb = !s_quad && hk_cover_shadow_is_tiny_vb(s);
       if (!allow_tiny_vb && s_tiny_vb)
          continue;
+      if (!hk_cover_shadow_writer_retired_memo(s, memo))
+         continue;
       if (s->marker)
          marker_victim = s;
       else if (s_used)
@@ -1112,7 +1497,7 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
          nonquad_victim = s;
    }
    struct hk_cover_shadow *victim =
-      marker_victim   ? marker_victim
+      marker_victim    ? marker_victim
       : nonquad_victim ? nonquad_victim
       : tiny_vb_victim ? tiny_vb_victim
       : quad_victim    ? quad_victim
@@ -1133,14 +1518,34 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
    const uint32_t charge = hk_cover_shadow_charge(s);
    uint32_t salvage_cap = max_salvage_charge;
    if (reason == HK_COVER_RETIRE_DEV_BUDGET) {
-      const uint32_t min_salv =
-         (HK_COVER_SHADOW_OVERHEAD + 24u) * 2u;
+      const uint32_t min_salv = (HK_COVER_SHADOW_OVERHEAD + 24u) * 2u;
       const uint32_t half = charge >= min_salv ? (charge / 2u) : 0u;
       salvage_cap = MIN2(salvage_cap, half);
    }
+   const bool do_salvage = salvage_cap >= HK_COVER_SHADOW_OVERHEAD + 24 &&
+                           hk_cover_salvage_eligible_locked(mem, s);
+
+   if (do_salvage && salvage_out) {
+      p_atomic_inc(&s->refs);
+      hk_cover_shadow_unlink_locked(mem, s);
+      *salvage_out = (struct hk_cover_salvage_job){
+         .mem = mem,
+         .shadow = s,
+         .skip_lo = 0,
+         .skip_hi = 0,
+         .claim_gen = mem->cover_claim_gen,
+         .salvage_cap = salvage_cap,
+         .charge = charge,
+      };
+      if (freed_payload_out)
+         *freed_payload_out = payload;
+      if (freed_charge_out)
+         *freed_charge_out = charge;
+      return true;
+   }
+
    struct hk_cover_salvage_buf salvage = {0};
-   if (salvage_cap >= HK_COVER_SHADOW_OVERHEAD + 24 && !s->marker &&
-       s->size > HK_COVER_SMALL_COPY_MAX)
+   if (do_salvage)
       hk_cover_salvage_scan_locked(mem, s, 0, 0, &salvage);
 
    struct hk_device *s_dev = s->dev;
@@ -1155,7 +1560,7 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
    if (salvage.count) {
       salvaged_charge = hk_cover_salvage_commit_locked(
          mem, s_dev, s_writer, s_pt, s_rewritten, s_dst_flags, &salvage,
-         salvage_cap);
+         salvage_cap, mem->cover_claim_gen);
    }
    if (freed_payload_out)
       *freed_payload_out = payload;
@@ -1165,10 +1570,29 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
    return true;
 }
 
+static inline bool
+hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
+                          bool want_small, bool allow_tiny_vb, bool allow_quad,
+                          bool allow_used, enum hk_cover_retire_reason reason,
+                          uint32_t max_salvage_charge,
+                          uint32_t *freed_payload_out,
+                          uint32_t *freed_charge_out)
+{
+   struct hk_cover_retired_memo memo = {0};
+   return hk_cover_evict_one_ex_locked(mem, match_tier, want_small,
+                                       allow_tiny_vb, allow_quad, allow_used,
+                                       reason, max_salvage_charge, &memo, NULL,
+                                       freed_payload_out, freed_charge_out);
+}
+
+#define HK_COVER_GLOBAL_SALVAGE_BATCH 8
+
 /* Reclaim cold retired large shadows (and, if still short, non-quad small
  * shadows: markers/>64B/non-VB first, then <=64B non-quad VB last) across
  * cover_private slabs when the global device budget is full. Never evicts
  * quad_candidate or used_by_cover shadows across slabs.
+ * Salvage scans run completely outside dev->image_va_binds_lock and
+ * other->shader_reach.lock with other pinned via cover_salvage_pins.
  * Caller MUST NOT hold any mem->shader_reach.lock so lock order stays
  * dev->image_va_binds_lock -> other->shader_reach.lock. */
 static inline uint32_t
@@ -1178,47 +1602,90 @@ hk_cover_evict_global(struct hk_device *dev, uint32_t target, bool large_only)
       return 0;
    uint32_t freed = 0;
    const unsigned passes = large_only ? 1 : 3;
-   simple_mtx_lock(&dev->image_va_binds_lock);
+   struct hk_cover_retired_memo memo = {0};
+   struct hk_cover_salvage_job jobs[HK_COVER_GLOBAL_SALVAGE_BATCH];
+
    for (unsigned pass = 0; pass < passes && freed < target; ++pass) {
-      rb_tree_foreach(struct hk_device_memory, other, &dev->cover_inputs,
-                      cover_node) {
-         if (freed >= target)
-            break;
-         if (!other->cover_private ||
-             !p_atomic_read(&other->cover_has_shadows))
-            continue;
-         simple_mtx_lock(&other->shader_reach.lock);
-         if (other->cover_shadows) {
-            if (pass == 0)
-               freed += hk_cover_reclaim_shadows_locked(other);
-            const bool want_small = (pass > 0);
-            const bool allow_tiny_vb = (pass != 1);
-            const uint32_t salvage_cap = want_small ? 0 : UINT32_MAX;
-            while (freed < target) {
-               uint32_t net_charge = 0;
-               if (!hk_cover_evict_one_locked(other, true, want_small,
-                                              allow_tiny_vb, false, false,
-                                              HK_COVER_RETIRE_DEV_BUDGET,
-                                              salvage_cap, NULL, &net_charge))
-                  break;
-               freed += net_charge ? net_charge : 1;
+      const bool want_small = (pass > 0);
+      const bool allow_tiny_vb = (pass != 1);
+      const uint32_t salvage_cap = want_small ? 0 : UINT32_MAX;
+      bool more_in_pass = true;
+      while (more_in_pass && freed < target) {
+         more_in_pass = false;
+         unsigned njobs = 0;
+         uint32_t pending_min_freed = 0;
+
+         simple_mtx_lock(&dev->image_va_binds_lock);
+         rb_tree_foreach(struct hk_device_memory, other, &dev->cover_inputs,
+                         cover_node) {
+            if (freed + pending_min_freed >= target ||
+                njobs >= HK_COVER_GLOBAL_SALVAGE_BATCH) {
+               if (njobs >= HK_COVER_GLOBAL_SALVAGE_BATCH &&
+                   freed + pending_min_freed < target)
+                  more_in_pass = true;
+               break;
             }
+            if (!other->cover_private ||
+                !p_atomic_read(&other->cover_has_shadows))
+               continue;
+            simple_mtx_lock(&other->shader_reach.lock);
+            if (other->cover_shadows) {
+               if (pass == 0)
+                  freed += hk_cover_reclaim_shadows_locked(other);
+               while (freed + pending_min_freed < target &&
+                      njobs < HK_COVER_GLOBAL_SALVAGE_BATCH) {
+                  uint32_t net_charge = 0;
+                  struct hk_cover_salvage_job job = {0};
+                  if (!hk_cover_evict_one_ex_locked(
+                         other, true, want_small, allow_tiny_vb, false, false,
+                         HK_COVER_RETIRE_DEV_BUDGET, salvage_cap, &memo, &job,
+                         NULL, &net_charge))
+                     break;
+                  if (job.shadow) {
+                     p_atomic_inc(&other->cover_salvage_pins);
+                     jobs[njobs++] = job;
+                     const uint32_t min_net =
+                        job.charge > job.salvage_cap
+                           ? (job.charge - job.salvage_cap)
+                           : 1u;
+                     pending_min_freed += min_net;
+                     if (njobs >= HK_COVER_GLOBAL_SALVAGE_BATCH)
+                        more_in_pass = true;
+                  } else {
+                     freed += net_charge ? net_charge : 1;
+                  }
+               }
+            }
+            simple_mtx_unlock(&other->shader_reach.lock);
          }
-         simple_mtx_unlock(&other->shader_reach.lock);
+         simple_mtx_unlock(&dev->image_va_binds_lock);
+
+         if (njobs) {
+            for (unsigned ji = 0; ji < njobs; ++ji) {
+               struct hk_device_memory *jmem = jobs[ji].mem;
+               const uint32_t jcharge = jobs[ji].charge;
+               const uint32_t salvaged =
+                  hk_cover_salvage_finish_unlocked(jmem, &jobs[ji], true);
+               __atomic_sub_fetch(&jmem->cover_salvage_pins, 1,
+                                  __ATOMIC_RELEASE);
+               const uint32_t net =
+                  jcharge > salvaged ? (jcharge - salvaged) : 0;
+               freed += net ? net : 1;
+            }
+            hk_cover_retired_memo_clear_peeked(&memo);
+         }
       }
    }
-   simple_mtx_unlock(&dev->image_va_binds_lock);
    return freed;
 }
 
-/* Preserve the destination veto in two-hop frame anatomy notes. */
 static inline const char *
-hk_cover_destination_miss(struct hk_cover_input input)
+hk_cover_destination_miss_from_range(const struct hk_device_memory *mem,
+                                     const char *miss)
 {
-   const char *miss = hk_cover_input_miss(input);
    if (!miss)
       return NULL;
-   if (unlikely(input.mem->cover_notes)) {
+   if (unlikely(mem->cover_notes)) {
       if (!strcmp(miss, "image_alias"))
          return "dst_image_alias";
       if (!strcmp(miss, "gpu_written(bda)"))
@@ -1227,6 +1694,14 @@ hk_cover_destination_miss(struct hk_cover_input input)
          return "dst_storage";
    }
    return "dst_written";
+}
+
+/* Preserve the destination veto in two-hop frame anatomy notes. */
+static inline const char *
+hk_cover_destination_miss(struct hk_cover_input input)
+{
+   return hk_cover_destination_miss_from_range(input.mem,
+                                               hk_cover_input_miss(input));
 }
 
 struct hk_cover_tier_usage {
@@ -1272,10 +1747,12 @@ hk_cover_bo_budget_fits(bool is_small, bool incoming_quad,
 /* A large snapshot that nothing can read or race any more. Call with
  * mem->shader_reach.lock held. */
 static inline bool
-hk_cover_retirable_large_locked(const struct hk_cover_shadow *s)
+hk_cover_retirable_large_locked(const struct hk_cover_shadow *s,
+                                struct hk_cover_retired_memo *memo)
 {
    return !s->marker && s->size > HK_COVER_SMALL_COPY_MAX && s->claimed &&
-          hk_cover_shadow_writer_retired(s) && p_atomic_read(&s->refs) == 1;
+          p_atomic_read(&s->refs) == 1 &&
+          hk_cover_shadow_writer_retired_memo(s, memo);
 }
 
 /* Keep ordered transfers separate from sticky allocation hazards. A marker
@@ -1324,6 +1801,7 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
          return miss;
    }
    struct hk_cover_input to = {mem, dst->va_bind_lo + r->dstOffset, r->size};
+   uint64_t pre_gen = __atomic_load_n(&mem->cover_writes_gen, __ATOMIC_ACQUIRE);
    const char *miss = hk_cover_destination_miss(to);
    if (miss)
       return miss;
@@ -1356,8 +1834,23 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
 
    bool tried_global_large = false;
    bool tried_global_small = false;
+   struct hk_cover_retired_memo memo = {0};
 retry_lock:
+   hk_cover_retired_memo_clear_peeked(&memo);
    simple_mtx_lock(&mem->shader_reach.lock);
+   /* Close the TOCTOU window between hk_cover_destination_miss(to) (or any
+    * temporary unlock below) and linking shadow into cover_shadows. This
+    * maintains Shadow-Write Disjointness so hk_cover_range_fast_skip() never
+    * needs to veto on cover_has_shadows. */
+   if (unlikely(p_atomic_read(&mem->cover_gpu_written) ||
+                mem->cover_writes_gen != pre_gen)) {
+      const char *rmiss = hk_cover_range_miss_locked(mem, to.offset, to.size);
+      if (rmiss) {
+         simple_mtx_unlock(&mem->shader_reach.lock);
+         return hk_cover_destination_miss_from_range(mem, rmiss);
+      }
+      pre_gen = mem->cover_writes_gen;
+   }
    if (mem->cover_shadows)
       hk_cover_reclaim_shadows_locked(mem);
    /* Keep small (<= 256 B) forwarding/quad-VB shadows in a separate per-memory
@@ -1374,7 +1867,7 @@ retry_lock:
           * large (> 256 B) pool shadow covering this sub-range (salvaging
           * any disjoint embedded quads) rather than failing with overlap. */
          if (!marker && mem->cover_private &&
-             hk_cover_retirable_large_locked(s)) {
+             hk_cover_retirable_large_locked(s, &memo)) {
             retire_large_overlaps = true;
             continue;
          }
@@ -1382,33 +1875,48 @@ retry_lock:
          return "overlap";
       }
    }
-   while (unlikely(retire_large_overlaps)) {
-      /* The most recently used first: the shadows salvaged from one count
-       * against the budgets and the overlaps of the next. */
-      struct hk_cover_shadow *s = NULL;
-      hk_cover_foreach_overlap_locked(o, mem, to.offset, to.offset + to.size) {
-         if (hk_cover_retirable_large_locked(o) &&
-             (!s || o->index.seq > s->index.seq))
-            s = o;
+   if (unlikely(retire_large_overlaps)) {
+      /* The most recently used first: collect retirable large overlaps, unlink
+       * them under lock, then run any salvage scan completely off locks. */
+      struct hk_cover_salvage_job ov_jobs[HK_COVER_GLOBAL_SALVAGE_BATCH];
+      unsigned n_ov = 0;
+      bool ov_oom = false;
+      while (n_ov < HK_COVER_GLOBAL_SALVAGE_BATCH) {
+         struct hk_cover_shadow *s = NULL;
+         hk_cover_foreach_overlap_locked(o, mem, to.offset, to.offset + to.size) {
+            if (hk_cover_retirable_large_locked(o, &memo) &&
+                (!s || o->index.seq > s->index.seq))
+               s = o;
+         }
+         if (!s)
+            break;
+         if (!hk_cover_retired_range_note_locked_ex(
+                mem, s->offset, s->size, HK_COVER_RETIRE_OVERLAP_COPY, false)) {
+            ov_oom = true;
+            break;
+         }
+         if (hk_cover_salvage_eligible_locked(mem, s)) {
+            p_atomic_inc(&s->refs);
+            ov_jobs[n_ov++] = (struct hk_cover_salvage_job){
+               .mem = mem,
+               .shadow = s,
+               .skip_lo = to.offset,
+               .skip_hi = to.offset + to.size,
+               .claim_gen = mem->cover_claim_gen,
+               .salvage_cap = UINT32_MAX,
+               .charge = hk_cover_shadow_charge(s),
+            };
+         }
+         hk_cover_shadow_unlink_locked(mem, s);
       }
-      if (!s)
-         break;
-      if (!hk_cover_retired_range_note_locked_ex(
-             mem, s->offset, s->size, HK_COVER_RETIRE_OVERLAP_COPY, false)) {
+      if (ov_oom || n_ov) {
          simple_mtx_unlock(&mem->shader_reach.lock);
-         return "overlap";
+         for (unsigned ji = 0; ji < n_ov; ++ji)
+            hk_cover_salvage_finish_unlocked(mem, &ov_jobs[ji], false);
+         if (ov_oom)
+            return "overlap";
+         goto retry_lock;
       }
-      struct hk_cover_salvage_buf salvage = {0};
-      hk_cover_salvage_scan_locked(mem, s, to.offset, to.offset + to.size,
-                                   &salvage);
-      struct hk_device *s_dev = s->dev;
-      struct hk_queue *s_writer = s->writer;
-      const uint64_t s_pt = __atomic_load_n(&s->writer_point, __ATOMIC_ACQUIRE);
-      const bool s_rewritten = s->rewritten;
-      const uint8_t s_dst_flags = s->dst_flags;
-      hk_cover_shadow_unlink_locked(mem, s);
-      hk_cover_salvage_commit_locked(mem, s_dev, s_writer, s_pt, s_rewritten,
-                                     s_dst_flags, &salvage, UINT32_MAX);
    }
    struct hk_cover_tier_usage usage;
    hk_cover_tier_usage_locked(mem, is_small, &usage);
@@ -1430,8 +1938,15 @@ retry_lock:
             : HK_COVER_RETIRE_BO_BYTES;
       const uint32_t salvage_cap = is_small ? 0 : UINT32_MAX;
       uint32_t freed = 0;
-      if (hk_cover_evict_one_locked(mem, true, is_small, true, false, false,
-                                    r_why, salvage_cap, &freed, NULL)) {
+      struct hk_cover_salvage_job salvage_job = {0};
+      if (hk_cover_evict_one_ex_locked(mem, true, is_small, true, false, false,
+                                       r_why, salvage_cap, &memo, &salvage_job,
+                                       &freed, NULL)) {
+         if (salvage_job.shadow) {
+            simple_mtx_unlock(&mem->shader_reach.lock);
+            hk_cover_salvage_finish_unlocked(mem, &salvage_job, false);
+            goto retry_lock;
+         }
          usage.n--;
          usage.bytes = usage.bytes > freed ? usage.bytes - freed : 0;
          continue;
@@ -1454,8 +1969,8 @@ retry_lock:
              : (usage.quad_n >= max_count ||
                 usage.quad_bytes + payload > max_bytes));
       if (!can_evict_unused_quad ||
-          !hk_cover_evict_one_locked(mem, true, true, true, true, false,
-                                     r_why, 0, &freed, NULL))
+          !hk_cover_evict_one_ex_locked(mem, true, true, true, true, false,
+                                        r_why, 0, &memo, NULL, &freed, NULL))
          break;
       usage.n--;
       usage.bytes = usage.bytes > freed ? usage.bytes - freed : 0;
@@ -1475,6 +1990,7 @@ retry_lock:
       if (used > limit - charge) {
          if (mem->cover_private) {
             const uint32_t need = used - (limit - charge);
+            struct hk_cover_salvage_job salvage_job = {0};
             if (!is_small) {
                /* Large/medium uploads must never cannibalize <= 256 B static
                 * VB shadows, and must not drain mem unless mem can actually
@@ -1483,14 +1999,20 @@ retry_lock:
                 * still fits within limit. If local large shadows cannot cover
                 * need, reclaim cold retired unused large shadows on other slabs
                 * before giving up with device_budget. */
-               const uint32_t evictable =
-                  hk_cover_evictable_charge_locked(mem, true, false, true, false,
-                                                   false);
+               const uint32_t evictable = hk_cover_evictable_charge_locked(
+                  mem, true, false, true, false, false, &memo);
                if (evictable >= need &&
-                   hk_cover_evict_one_locked(mem, true, false, true, false,
-                                             false, HK_COVER_RETIRE_DEV_BUDGET,
-                                             evictable - need, NULL, NULL))
+                   hk_cover_evict_one_ex_locked(
+                      mem, true, false, true, false, false,
+                      HK_COVER_RETIRE_DEV_BUDGET, evictable - need, &memo,
+                      &salvage_job, NULL, NULL)) {
+                  if (salvage_job.shadow) {
+                     simple_mtx_unlock(&mem->shader_reach.lock);
+                     hk_cover_salvage_finish_unlocked(mem, &salvage_job, false);
+                     goto retry_lock;
+                  }
                   continue;
+               }
                if (!tried_global_large) {
                   tried_global_large = true;
                   simple_mtx_unlock(&mem->shader_reach.lock);
@@ -1508,14 +2030,20 @@ retry_lock:
                 * <=64B VB), and finally modest 16 KiB cross-slab non-quad small
                 * reclaim — never evicting quad_candidate or used_by_cover
                 * shadows for an unknown incoming upload. */
-               const uint32_t evictable_l =
-                  hk_cover_evictable_charge_locked(mem, true, false, true, false,
-                                                   false);
+               const uint32_t evictable_l = hk_cover_evictable_charge_locked(
+                  mem, true, false, true, false, false, &memo);
                if (evictable_l >= need &&
-                   hk_cover_evict_one_locked(mem, true, false, true, false,
-                                             false, HK_COVER_RETIRE_DEV_BUDGET,
-                                             evictable_l - need, NULL, NULL))
+                   hk_cover_evict_one_ex_locked(
+                      mem, true, false, true, false, false,
+                      HK_COVER_RETIRE_DEV_BUDGET, evictable_l - need, &memo,
+                      &salvage_job, NULL, NULL)) {
+                  if (salvage_job.shadow) {
+                     simple_mtx_unlock(&mem->shader_reach.lock);
+                     hk_cover_salvage_finish_unlocked(mem, &salvage_job, false);
+                     goto retry_lock;
+                  }
                   continue;
+               }
                if (!tried_global_large) {
                   tried_global_large = true;
                   simple_mtx_unlock(&mem->shader_reach.lock);
@@ -1523,18 +2051,24 @@ retry_lock:
                                               true);
                   goto retry_lock;
                }
-               const uint32_t evictable_all =
-                  hk_cover_evictable_charge_locked(mem, false, false, true,
-                                                   false, false);
+               const uint32_t evictable_all = hk_cover_evictable_charge_locked(
+                  mem, false, false, true, false, false, &memo);
                if (evictable_all >= need &&
-                   (hk_cover_evict_one_locked(mem, true, false, true, false,
-                                              false, HK_COVER_RETIRE_DEV_BUDGET,
-                                              evictable_all - need, NULL,
-                                              NULL) ||
-                    hk_cover_evict_one_locked(mem, true, true, true, false,
-                                              false, HK_COVER_RETIRE_DEV_BUDGET,
-                                              0, NULL, NULL)))
+                   (hk_cover_evict_one_ex_locked(
+                       mem, true, false, true, false, false,
+                       HK_COVER_RETIRE_DEV_BUDGET, evictable_all - need, &memo,
+                       &salvage_job, NULL, NULL) ||
+                    hk_cover_evict_one_ex_locked(
+                       mem, true, true, true, false, false,
+                       HK_COVER_RETIRE_DEV_BUDGET, 0, &memo, NULL, NULL,
+                       NULL))) {
+                  if (salvage_job.shadow) {
+                     simple_mtx_unlock(&mem->shader_reach.lock);
+                     hk_cover_salvage_finish_unlocked(mem, &salvage_job, false);
+                     goto retry_lock;
+                  }
                   continue;
+               }
                if (!tried_global_small) {
                   tried_global_small = true;
                   simple_mtx_unlock(&mem->shader_reach.lock);
@@ -1666,6 +2200,11 @@ hk_cover_claim_copy_ordered(struct hk_cover_copy *copy, struct hk_queue *queue,
    const char *why = NULL;
    *was_claimed_out = false;
    simple_mtx_lock(&mem->shader_reach.lock);
+   /* Advance claim generation for every claimed transfer (including markers
+    * and replays) so any detached off-lock salvage job drops its slices rather
+    * than republishing superseded vertex data after this update retires. */
+   __atomic_store_n(&mem->cover_claim_gen, mem->cover_claim_gen + UINT64_C(1),
+                    __ATOMIC_RELEASE);
    if (s->claimed) {
       *was_claimed_out = true;
       why = "replay";
