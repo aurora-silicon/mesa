@@ -6482,6 +6482,178 @@ check_hal300_bg_elision(enum agx_chip chip, unsigned clusters)
       }
    }
 
+   /* 5. In-pass HAL300 store+resolve (STORE_OP_STORE + AVERAGE_BIT) for HDR
+    *    and normalized formats sets g17p_direct_color_resolve without error,
+    *    while R32F falls back to post-pass shader resolve. Also verify
+    *    hk_g17p_elide_untouched_color() drops covered LOAD_OP_LOAD on HAL300
+    *    MSAA resolve passes without disturbing EOT/resolve, and elides covered
+    *    LOAD_OP_CLEAR in HAL300 1x MRT passes when another RT stays live. */
+   {
+      const struct {
+         VkFormat fmt;
+         bool expect_direct;
+      } sr_cases[] = {
+         {VK_FORMAT_R8G8B8A8_UNORM, true},
+         {VK_FORMAT_B10G11R11_UFLOAT_PACK32, true},
+         {VK_FORMAT_R16G16B16A16_SFLOAT, true},
+         {VK_FORMAT_R16G16B16A16_UNORM, true},
+         {VK_FORMAT_R32_SFLOAT, false},
+      };
+      for (unsigned ci = 0; ci < ARRAY_SIZE(sr_cases); ++ci) {
+         struct hk_image ms_img = {
+            .vk.samples = VK_SAMPLE_COUNT_4_BIT,
+            .vk.extent = {32, 32, 1},
+            .vk.format = sr_cases[ci].fmt,
+         };
+         struct hk_image res_img = {
+            .vk.samples = VK_SAMPLE_COUNT_1_BIT,
+            .vk.extent = {32, 32, 1},
+            .vk.format = sr_cases[ci].fmt,
+         };
+         struct hk_image_view ms_view = {
+            .vk = {
+               .image = &ms_img.vk,
+               .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+               .format = sr_cases[ci].fmt,
+            },
+            .planes[0].eot_pbe_valid = true,
+         };
+         struct hk_image_view res_view = {
+            .vk = {
+               .image = &res_img.vk,
+               .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+               .format = sr_cases[ci].fmt,
+            },
+            .planes[0].eot_pbe_valid = true,
+         };
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&ms_view),
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = hk_image_view_to_handle(&res_view),
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = base_render.area,
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         gfx->render = base_render;
+         gfx->render.color_att_count = 1;
+         gfx->render.g17p_direct_color_resolve = false;
+         hk_attachment_init(&gfx->render.color_att[0], &att);
+         gfx->render.tilebuffer = hk_tilebuffer_layout(
+            dev, &sr_cases[ci].fmt, sizeof(VkFormat), 1, 4, false, false, 0x1);
+
+         cmd->ioto.cursor = 0;
+         cmd->uploader.main.offset = 0;
+         cmd->uploader.usc.offset = 0;
+         struct hk_cs cs = {.type = HK_CS_VDM};
+         gfx->render.zls_first_cs = &cs;
+         cs.cr.bg.main =
+            hk_build_bg_eot(cmd, &info, false, false, false, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && cs.cr.bg.main.usc);
+         CHECK(background_op == AGX_BG_LOAD);
+
+         cs.cr.eot.main =
+            hk_build_bg_eot(cmd, &info, true, false, false, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && cs.cr.eot.main.usc);
+         CHECK(gfx->render.g17p_direct_color_resolve ==
+               sr_cases[ci].expect_direct);
+
+         /* Covered first draw on this HAL300 MSAA resolve pass must drop the
+          * 4x MSAA DRAM background load without touching EOT or eliding stores. */
+         const uint64_t prev_bg = cs.cr.bg.main.usc;
+         const uint64_t prev_eot = cs.cr.eot.main.usc;
+         gfx->render.color_covered = 0x1;
+         gfx->render.color_written = 0x1;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk));
+         CHECK(cs.cr.bg.main.usc != prev_bg);
+         CHECK(cs.cr.eot.main.usc == prev_eot);
+         CHECK(!cs.render_pack_has_full_programs && !cs.render_pack_elided);
+         CHECK(cs.anatomy_covered == 0x1);
+         CHECK(background_op == AGX_BG_CLEAR);
+      }
+
+      /* 6. HAL300 1x MRT covered LOAD_OP_CLEAR elision:
+       *    - RT0 CLEAR (covered) + RT1 LOAD (uncovered): M5 drops RT0 to
+       *      AGX_BG_EOT_NONE while uniform G18G keeps RT0 as AGX_BG_CLEAR.
+       *    - RT0 LOAD (uncovered) + RT1 CLEAR (covered): both M5 and G18G drop
+       *      trailing RT1 to AGX_BG_EOT_NONE.
+       *    - RT0 CLEAR (covered) + RT1 CLEAR (covered): no uncovered live RT,
+       *      so HAL300 keeps its original BG program without rebuilding. */
+      for (unsigned case_id = 0; case_id < 3; ++case_id) {
+         const VkRenderingAttachmentInfo atts[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(&bg_view),
+               .loadOp = case_id == 1 ? VK_ATTACHMENT_LOAD_OP_LOAD
+                                      : VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(&bg_view),
+               .loadOp = case_id == 0 ? VK_ATTACHMENT_LOAD_OP_LOAD
+                                      : VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+         };
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = base_render.area,
+            .layerCount = 1,
+            .colorAttachmentCount = 2,
+            .pColorAttachments = atts,
+         };
+         gfx->render = base_render;
+         gfx->render.color_att_count = 2;
+         hk_attachment_init(&gfx->render.color_att[0], &atts[0]);
+         hk_attachment_init(&gfx->render.color_att[1], &atts[1]);
+         gfx->render.tilebuffer = hk_tilebuffer_layout(
+            dev, mrt_fmts, sizeof(VkFormat), 2, 1, false, false, 0x3);
+
+         cmd->ioto.cursor = 0;
+         cmd->uploader.main.offset = 0;
+         cmd->uploader.usc.offset = 0;
+         struct hk_cs cs = {.type = HK_CS_VDM};
+         gfx->render.zls_first_cs = &cs;
+         cs.cr.bg.main =
+            hk_build_bg_eot(cmd, &info, false, false, false, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && cs.cr.bg.main.usc);
+         const uint64_t prev_bg = cs.cr.bg.main.usc;
+
+         gfx->render.color_covered = case_id == 0 ? 0x1 :
+                                     case_id == 1 ? 0x2 : 0x3;
+         gfx->render.color_written = 0x3;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk));
+         if (case_id == 0) {
+            if (agx_chip_g17_m5(dev->dev.chip)) {
+               CHECK(cs.cr.bg.main.usc != prev_bg);
+               CHECK(cs.anatomy_covered == 0x1);
+               CHECK(background_ops[0] == AGX_BG_EOT_NONE);
+               CHECK(background_ops[1] == AGX_BG_LOAD);
+            } else {
+               CHECK(cs.cr.bg.main.usc == prev_bg);
+               CHECK(cs.anatomy_covered == 0);
+            }
+         } else if (case_id == 1) {
+            CHECK(cs.cr.bg.main.usc != prev_bg);
+            CHECK(cs.anatomy_covered == 0x2);
+            CHECK(background_ops[0] == AGX_BG_LOAD);
+            CHECK(background_ops[1] == AGX_BG_EOT_NONE);
+         } else {
+            CHECK(cs.cr.bg.main.usc == prev_bg);
+            CHECK(cs.anatomy_covered == 0);
+         }
+      }
+   }
+
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
    util_dynarray_fini(&cmd->large_bos);
    free(cmd->retained_set);

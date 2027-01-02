@@ -706,7 +706,8 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
             return false;
       }
    }
-   if (g18g && !key->mixed_mrt && !key->dual_store_rt0) {
+   if (g18g && !key->mixed_mrt && !key->dual_store_rt0 &&
+       !key->m5_store_and_resolve) {
       /* The compiler substitutes Apple's 78-byte native text for the G17G RT0
        * store, and it has that text for a U8NORM imageblock only, so the gate
        * is the block store's physical format rather than a list of logical
@@ -745,15 +746,15 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
    unsigned m5_stores = 0;
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt)
       m5_stores += key->op[rt] == AGX_EOT_STORE;
-   const bool m5_layered_pair = agx_chip_hal300_path(dev->chip) &&
-      key->tib.layered && key->m5_store_and_resolve;
+   const bool m5_store_and_resolve = agx_chip_hal300_path(dev->chip) &&
+      key->m5_store_and_resolve;
    const bool m5_dual_store = agx_chip_hal300_path(dev->chip) &&
       key->dual_store_rt0;
    if ((agx_chip_g17_m5(dev->chip) ||
-        (g18g && (key->mixed_mrt || m5_layered_pair || m5_dual_store))) &&
+        (g18g && (key->mixed_mrt || m5_store_and_resolve || m5_dual_store))) &&
        m5_stores &&
        (m5_stores > 1 || key->op[0] != AGX_EOT_STORE ||
-        m5_layered_pair || m5_dual_store)) {
+        m5_store_and_resolve || m5_dual_store)) {
       if (agx_tilebuffer_spills(&key->tib))
          return false;
       uint8_t selectors[8];
@@ -769,7 +770,7 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
          selectors[active++] = selector;
       }
       size_t size;
-      if (m5_layered_pair) {
+      if (m5_store_and_resolve) {
          if (m5_stores != 1 || !key->multisample_store)
             return false;
          selectors[1] = selectors[0];
@@ -780,7 +781,7 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
          selectors[1] = selectors[0];
          m5_stores = 2;
       }
-      const unsigned sample_mask = m5_layered_pair ? 1 :
+      const unsigned sample_mask = m5_store_and_resolve ? 1 :
          key->multisample_store ? (1u << m5_stores) - 1 : 0;
       if (!agx3_m5_mrt_eot_generate_sample_mask(
              m5_stores, selectors, sample_mask, key->tib.layered,
