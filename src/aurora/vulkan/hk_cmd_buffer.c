@@ -810,8 +810,12 @@ hk_cmd_buffer_end_sparse_sites(struct hk_cmd_buffer *cmd)
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (hk_agx2_cdm_alias_active(dev) ||
-       (cmd->state.alias_host_wait && dev->may_alias_memory))
+   const bool linear_alias =
+      cmd->linear_img_deferred_ro_tex &&
+      p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0;
+   if (hk_agx2_cdm_alias_active(dev) || linear_alias ||
+       (cmd->state.alias_host_wait &&
+        (dev->may_alias_memory || cmd->linear_img_deferred_ro_tex)))
       hk_cmd_buffer_patch_sparse_sites(cmd);
 }
 
@@ -832,6 +836,30 @@ hk_submit_patch_sparse_sites(struct hk_device *dev,
    u_rwlock_wrlock(&dev->host_alias.patch_lock);
    for (unsigned i = 0; i < count; ++i)
       hk_cmd_buffer_patch_sparse_sites((struct hk_cmd_buffer *)cmds[i]);
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
+void
+hk_submit_patch_linear_image_sparse_sites(struct hk_device *dev,
+                                          struct vk_command_buffer *const *cmds,
+                                          unsigned count)
+{
+   bool unpatched = false;
+   for (unsigned i = 0; i < count && !unpatched; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      unpatched = cmd->linear_img_deferred_ro_tex &&
+                  cmd->sparse_sites.size != 0 &&
+                  !__atomic_load_n(&cmd->sparse_patched, __ATOMIC_ACQUIRE);
+   }
+   if (!unpatched)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
+      if (cmd->linear_img_deferred_ro_tex)
+         hk_cmd_buffer_patch_sparse_sites(cmd);
+   }
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
 

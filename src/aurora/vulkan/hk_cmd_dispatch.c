@@ -2374,9 +2374,12 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
 }
 
 void
-hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
-                     struct agx_shader_info *info, uint32_t usc,
-                     struct agx_grid grid, struct agx_workgroup local_size)
+hk_dispatch_with_usc_barrier(struct hk_device *dev, struct hk_cs *cs,
+                             struct agx_shader_info *info, uint32_t usc,
+                             struct agx_grid grid,
+                             struct agx_workgroup local_size,
+                             bool force_full_barrier, bool needs_full_barrier,
+                             bool writes_images)
 {
    struct agx_cdm_launch_word_0_packed launch;
    agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
@@ -2387,14 +2390,12 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
-   const bool non_compute = info->stage != MESA_SHADER_COMPUTE;
-   const bool uses_images =
-      non_compute || info->texture_state_count != 0 ||
-      info->sampler_state_count != 0 || info->uses_sampler_heap ||
-      info->uses_txf || info->uses_ray_traversal;
-   const bool needs_full_barrier = uses_images || agx_is_indirect(grid);
    if (cs == cs->cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER)) {
-      if (non_compute) {
+      if (force_full_barrier) {
+         if (cs->pending_ssbo_image_flush ||
+             cs->pending_gfx_visibility_flush ||
+             cs->pending_xfer_visibility_flush)
+            cs->cmd->state.cs.cdm_barrier_pending = true;
          cs->cmd->state.cs.cdm_barrier_full_needed = true;
          cs->cmd->state.cs.cdm_barrier_war_only = false;
       } else if (needs_full_barrier &&
@@ -2411,9 +2412,24 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
    }
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size,
                                info->stage == MESA_SHADER_COMPUTE);
-   if (uses_images && cs == cs->cmd->current_cs.cs &&
+   if (writes_images && cs == cs->cmd->current_cs.cs &&
        cs->current != cs->strong_flush_end)
       hk_cdm_note_image_write(cs->cmd, cs, true);
+}
+
+void
+hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
+                     struct agx_shader_info *info, uint32_t usc,
+                     struct agx_grid grid, struct agx_workgroup local_size)
+{
+   const bool non_compute = info->stage != MESA_SHADER_COMPUTE;
+   const bool uses_images =
+      non_compute || info->texture_state_count != 0 ||
+      info->sampler_state_count != 0 || info->uses_sampler_heap ||
+      info->uses_txf || info->uses_ray_traversal;
+   const bool needs_full_barrier = uses_images || agx_is_indirect(grid);
+   hk_dispatch_with_usc_barrier(dev, cs, info, usc, grid, local_size,
+                                non_compute, needs_full_barrier, uses_images);
 }
 
 static bool

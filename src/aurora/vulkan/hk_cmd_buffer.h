@@ -9152,6 +9152,13 @@ void hk_submit_patch_sparse_sites(struct hk_device *dev,
                                   struct vk_command_buffer *const *cmds,
                                   unsigned count);
 
+/* Upgrades AGX2 reduced-word patch sites only on command buffers that relied
+ * on linear_img_deferred_ro_tex (no live linear image/buffer alias at record
+ * time). */
+void hk_submit_patch_linear_image_sparse_sites(
+   struct hk_device *dev, struct vk_command_buffer *const *cmds,
+   unsigned count);
+
 /* Upgrades the trailing AGX2 barrier word of a just-emitted fused compute
  * dispatch to 0xfffff when the submit-pack snapshot requires full barriers
  * (unresolved wait or 1 -> 0 va_alias_resources drop mid-pack). */
@@ -14096,6 +14103,14 @@ void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                                  struct agx_workgroup local_size,
                                  bool allow_defer);
 
+void hk_dispatch_with_usc_barrier(struct hk_device *dev, struct hk_cs *cs,
+                                  struct agx_shader_info *info, uint32_t usc,
+                                  struct agx_grid grid,
+                                  struct agx_workgroup local_size,
+                                  bool force_full_barrier,
+                                  bool needs_full_barrier,
+                                  bool writes_images);
+
 void hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
                           struct agx_shader_info *info, uint32_t usc,
                           struct agx_grid grid,
@@ -14314,16 +14329,35 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    }
 }
 
+/* Whether an AGX2 compute shader writes images or texel buffers (PBE stores,
+ * lowered image atomics, texel-buffer writes, or ray traversal) and therefore
+ * dirties PBE/texture-cache state in the open CDM stream. Read-only texture
+ * and sampler usage leaves this false. */
+static inline bool
+hk_agx2_shader_writes_images(const struct hk_shader *s)
+{
+   return s->info.writes_images || s->info.writes_texel_buffers ||
+          s->b.info.uses_ray_traversal;
+}
+
+/* Whether an AGX2 compute shader reads images, textures, samplers, or texel
+ * buffers through the texture unit (including linked-shader txf). */
+static inline bool
+hk_agx2_shader_reads_images(const struct hk_shader *s,
+                            const struct hk_linked_shader *linked)
+{
+   return s->info.reads_images || s->info.reads_texel_buffers ||
+          s->b.info.texture_state_count != 0 ||
+          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+          s->b.info.uses_txf || (linked && linked->b.uses_txf);
+}
+
 static inline bool
 hk_agx2_shader_uses_images(const struct hk_shader *s,
                            const struct hk_linked_shader *linked)
 {
-   return s->info.reads_images || s->info.writes_images ||
-          s->info.reads_texel_buffers ||
-          s->b.info.texture_state_count != 0 ||
-          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-          s->b.info.uses_txf || (linked && linked->b.uses_txf) ||
-          s->b.info.uses_ray_traversal;
+   return hk_agx2_shader_writes_images(s) ||
+          hk_agx2_shader_reads_images(s, linked);
 }
 
 /* Record whether a compute launch can read or write any VkImage so submit-time
@@ -14645,33 +14679,34 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint32_t usc = uploaded;
 
    const bool non_compute_or_meta =
-      s->info.stage != MESA_SHADER_COMPUTE || cmd->in_meta;
-   const bool uses_images =
-      non_compute_or_meta || hk_agx2_shader_uses_images(s, s->only_linked);
-   const bool needs_full_barrier = uses_images || agx_is_indirect(grid);
-   if (cs == cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER)) {
-      if (non_compute_or_meta) {
-         cmd->state.cs.cdm_barrier_full_needed = true;
-         cmd->state.cs.cdm_barrier_war_only = false;
-      } else if (needs_full_barrier &&
-                 (cs->pending_ssbo_image_flush ||
-                  cs->pending_gfx_visibility_flush ||
-                  cs->pending_xfer_visibility_flush)) {
-         cmd->state.cs.cdm_barrier_pending = true;
-         cmd->state.cs.cdm_barrier_full_needed = true;
-         cmd->state.cs.cdm_barrier_war_only = false;
-      } else if (needs_full_barrier && !cmd->state.cs.cdm_barrier_war_only) {
-         cmd->state.cs.cdm_barrier_full_needed = true;
+      s->info.stage != MESA_SHADER_COMPUTE ||
+      (cmd->in_meta && !cmd->state.xfer_global_store_recording);
+   const bool writes_images =
+      non_compute_or_meta || hk_agx2_shader_writes_images(s);
+   const bool reads_images = hk_agx2_shader_reads_images(s, s->only_linked);
+   bool ro_tex_needs_full = false;
+   if (!writes_images && reads_images) {
+      if (s->info.reads_texel_buffers ||
+          p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0) {
+         ro_tex_needs_full = true;
+      } else if (cs == cmd->current_cs.cs &&
+                 (cmd->state.cs.cdm_barrier_pending ||
+                  cs->pending_ssbo_image_flush)) {
+         /* Optimal-tiling VkImages cannot alias a VkBuffer SSBO without a
+          * layout transition; if a linear shader image later aliases a buffer
+          * before submit, upgrade this CB's sparse_sites to 0xfffff. */
+         cmd->linear_img_deferred_ro_tex = true;
       }
    }
+   const bool needs_full_barrier =
+      writes_images || ro_tex_needs_full || agx_is_indirect(grid);
 
    hk_reserve_scratch(cmd, cs, s);
-   hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
+   hk_dispatch_with_usc_barrier(dev, cs, &s->b.info, usc, grid, local_size,
+                                non_compute_or_meta, needs_full_barrier,
+                                writes_images);
    if (hk_compute_launch_may_write_ro_shadow_buf(cmd, s, cmd->state.cs.shader))
       cs->may_write_ro_shadow_buf = true;
-   if (uses_images && cs == cmd->current_cs.cs &&
-       cs->current != cs->strong_flush_end)
-      hk_cdm_note_image_write(cmd, cs, true);
 }
 
 void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,

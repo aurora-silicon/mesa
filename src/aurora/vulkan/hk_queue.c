@@ -21234,12 +21234,14 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       AGX_CS_GENERATION_AGX2;
    bool take_patch_lock = dev->host_alias.dynamic;
    if (!take_patch_lock && agx2 &&
-       unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES) &&
-       (dev->may_alias_memory || hk_agx2_cdm_alias_active(dev))) {
+       unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES)) {
+      const bool dev_can_patch =
+         dev->may_alias_memory || hk_agx2_cdm_alias_active(dev);
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
          const struct hk_cmd_buffer *cb =
             (const struct hk_cmd_buffer *)submit->command_buffers[i];
          if (cb->sparse_sites.size &&
+             (dev_can_patch || cb->linear_img_deferred_ro_tex) &&
              !__atomic_load_n(&cb->sparse_patched, __ATOMIC_ACQUIRE)) {
             take_patch_lock = true;
             break;
@@ -22275,10 +22277,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       agx_chip_command_stream_generation(dev->dev.chip) ==
          AGX_CS_GENERATION_AGX2 &&
       dev->may_alias_memory && force_full_lazy_twins;
-   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) &&
-       unlikely(hk_agx2_cdm_alias_active(dev) || force_full_agx2_barriers))
-      hk_submit_patch_sparse_sites(dev, submit->command_buffers,
-                                   submit->command_buffer_count);
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES)) {
+      if (unlikely(hk_agx2_cdm_alias_active(dev) || force_full_agx2_barriers))
+         hk_submit_patch_sparse_sites(dev, submit->command_buffers,
+                                      submit->command_buffer_count);
+      else if (unlikely(
+                  p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0 ||
+                  force_full_lazy_twins))
+         hk_submit_patch_linear_image_sparse_sites(
+            dev, submit->command_buffers, submit->command_buffer_count);
+   }
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||

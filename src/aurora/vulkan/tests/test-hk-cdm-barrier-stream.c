@@ -5106,28 +5106,76 @@ test_agx2_cdm_barrier_tracking_regressions(void)
    };
    const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
 
-   /* 1. hk_agx2_shader_uses_images() covers writes_images (lowered image
-    *    atomics / MSAA stores), uses_ray_traversal, and linked->b.uses_txf. */
+   /* 1. Split AGX2 predicates: hk_agx2_shader_writes_images() covers only
+    *    PBE image/texel-buffer writes and ray traversal; read-only texture,
+    *    sampler, txf, and texel-buffer reads report reads_images/uses_images
+    *    without reporting writes_images. */
    {
       struct hk_shader s = {0};
       struct hk_linked_shader linked = {0};
       s.info.stage = MESA_SHADER_COMPUTE;
       s.b.info.stage = MESA_SHADER_COMPUTE;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(!hk_agx2_shader_reads_images(&s, &linked));
       assert(!hk_agx2_shader_uses_images(&s, &linked));
 
       s.info.writes_images = true;
+      assert(hk_agx2_shader_writes_images(&s));
+      assert(!hk_agx2_shader_reads_images(&s, &linked));
       assert(hk_agx2_shader_uses_images(&s, &linked));
       s.info.writes_images = false;
 
+      s.info.writes_texel_buffers = true;
+      assert(hk_agx2_shader_writes_images(&s));
+      assert(!hk_agx2_shader_reads_images(&s, &linked));
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.info.writes_texel_buffers = false;
+
       s.b.info.uses_ray_traversal = true;
+      assert(hk_agx2_shader_writes_images(&s));
+      assert(!hk_agx2_shader_reads_images(&s, &linked));
       assert(hk_agx2_shader_uses_images(&s, &linked));
       s.b.info.uses_ray_traversal = false;
 
+      s.info.reads_images = true;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(hk_agx2_shader_reads_images(&s, &linked));
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.info.reads_images = false;
+
+      s.b.info.texture_state_count = 1;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(hk_agx2_shader_reads_images(&s, &linked));
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.b.info.texture_state_count = 0;
+
+      s.b.info.sampler_state_count = 1;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(hk_agx2_shader_reads_images(&s, &linked));
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.b.info.sampler_state_count = 0;
+
+      s.b.info.uses_sampler_heap = true;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(hk_agx2_shader_reads_images(&s, &linked));
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.b.info.uses_sampler_heap = false;
+
+      s.b.info.uses_txf = true;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(hk_agx2_shader_reads_images(&s, &linked));
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.b.info.uses_txf = false;
+
       linked.b.uses_txf = true;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(hk_agx2_shader_reads_images(&s, &linked));
       assert(hk_agx2_shader_uses_images(&s, &linked));
       linked.b.uses_txf = false;
 
       s.info.reads_texel_buffers = true;
+      assert(!hk_agx2_shader_writes_images(&s));
+      assert(hk_agx2_shader_reads_images(&s, &linked));
       assert(hk_agx2_shader_uses_images(&s, &linked));
       s.info.reads_texel_buffers = false;
       assert(!hk_agx2_shader_uses_images(&s, &linked));
@@ -5190,8 +5238,10 @@ test_agx2_cdm_barrier_tracking_regressions(void)
       }
 
       /* 3. End-to-end hk_dispatch_with_local_size(): writes_images (lowered
-       *    image atomic with reads_images==false, texture_state_count==0) and
-       *    linked->b.uses_txf MUST force 0x1ff and mark cdm_stream_has_images. */
+       *    image atomic with reads_images==false, texture_state_count==0) MUST
+       *    force 0x1ff and mark cdm_stream_has_images, while read-only
+       *    linked->b.uses_txf stays 0x170 without poisoning
+       *    cdm_stream_has_images (and arms linear_img_deferred_ro_tex). */
       {
          struct fixture f;
          uint8_t usc_buf[0x4000] = {0};
@@ -5236,13 +5286,15 @@ test_agx2_cdm_barrier_tracking_regressions(void)
          assert(*(uint32_t *)after_w == barrier_record(0x1ffu));
          assert(!f.cmd.state.cs.cdm_stream_has_images);
 
-         /* pure producer -> SSBO barrier -> linked->b.uses_txf consumer => 0x1ff */
+         /* pure producer -> SSBO barrier -> read-only linked->b.uses_txf =>
+          * 0x170 without poisoning cdm_stream_has_images */
          void *after_p = f.cs.current;
          assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
          assert(!f.cmd.state.cs.cdm_barrier_full_needed);
          hk_dispatch_with_local_size(&f.cmd, &f.cs, &txf_s, direct_grid, wg);
-         assert(*(uint32_t *)after_p == barrier_record(0x1ffu));
-         assert(f.cmd.state.cs.cdm_stream_has_images);
+         assert(*(uint32_t *)after_p == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(f.cmd.linear_img_deferred_ro_tex);
 
          fixture_fini(&f);
       }
@@ -20813,6 +20865,328 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
 #undef G17D_INIT
 }
 
+/* AGX2 (G13/G14) split of read-only texture/sampler usage from PBE image and
+ * texel-buffer writes in hk_dispatch_with_local_size():
+ * - Read-only texture + SSBO compute dispatches do not poison
+ *   cdm_stream_has_images and keep pure-SSBO barriers narrowed to 0x170 across
+ *   ro_tex -> pure, pure -> ro_tex, ro_tex -> ro_tex, and transitive
+ *   pending_ssbo_image_flush chains when live_linear_image_buffer_aliases == 0.
+ * - Live or post-record linear image/buffer aliases upgrade cleanly to 0x1ff /
+ *   0xfffff via live_linear_image_buffer_aliases and
+ *   hk_submit_patch_linear_image_sparse_sites().
+ * - Read-only texel buffers upgrade their own consumer barrier to 0x1ff without
+ *   poisoning cdm_stream_has_images for subsequent pure-SSBO dispatches.
+ * - PBE image writes, texel-buffer writes, and image-writing meta ops (both
+ *   non-overlapping and meta_overlap) still upgrade cleanly to 0x1ff and mark
+ *   cdm_stream_has_images when deferred. */
+static void
+test_agx2_ro_tex_ssbo_barrier_split(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      uint32_t gen;
+   } agx2_chips[] = {
+      {AGX_CHIP_G13G, 13},
+      {AGX_CHIP_G14X, 14},
+   };
+
+   const struct agx_grid direct_grid = agx_1d(64);
+   const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
+
+   VkMemoryBarrier2 ssbo_mb;
+   const VkDependencyInfo ssbo_dep = make_ssbo_dep(&ssbo_mb);
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(agx2_chips); ++ci) {
+      struct hk_linked_shader pure_linked = {.usc.size = 4};
+      struct hk_shader pure_s = {0};
+      pure_s.info.stage = MESA_SHADER_COMPUTE;
+      pure_s.b.info.stage = MESA_SHADER_COMPUTE;
+      pure_s.b.info.stats.instrs = 2;
+      pure_s.only_linked = &pure_linked;
+
+      struct hk_linked_shader ro_tex_linked = {
+         .usc.size = 4,
+         .b.uses_txf = true,
+      };
+      struct hk_shader ro_tex_s = pure_s;
+      ro_tex_s.info.reads_images = true;
+      ro_tex_s.b.info.texture_state_count = 2;
+      ro_tex_s.b.info.sampler_state_count = 1;
+      ro_tex_s.b.info.uses_sampler_heap = true;
+      ro_tex_s.b.info.uses_txf = true;
+      ro_tex_s.only_linked = &ro_tex_linked;
+
+      struct hk_linked_shader ro_texel_linked = {.usc.size = 4};
+      struct hk_shader ro_texel_s = pure_s;
+      ro_texel_s.info.reads_texel_buffers = true;
+      ro_texel_s.b.info.texture_state_count = 1;
+      ro_texel_s.b.info.uses_txf = true;
+      ro_texel_s.only_linked = &ro_texel_linked;
+
+      struct hk_linked_shader write_img_linked = {.usc.size = 4};
+      struct hk_shader write_img_s = pure_s;
+      write_img_s.info.writes_images = true;
+      write_img_s.b.info.texture_state_count = 1;
+      write_img_s.only_linked = &write_img_linked;
+
+      struct hk_linked_shader write_texel_linked = {.usc.size = 4};
+      struct hk_shader write_texel_s = pure_s;
+      write_texel_s.info.writes_texel_buffers = true;
+      write_texel_s.only_linked = &write_texel_linked;
+
+#define AGX2_RO_FIXTURE_INIT(fix, ubuf, rbuf, mbuf)                            \
+   do {                                                                        \
+      fixture_init(&(fix), agx2_chips[ci].chip, agx2_chips[ci].gen, 0);        \
+      (fix).dev.dev.shader_base = UINT64_C(0x10000000);                        \
+      (fix).cmd.uploader.usc.map = (ubuf);                                     \
+      (fix).cmd.uploader.usc.base = (fix).dev.dev.shader_base + 0x1000;        \
+      (fix).cmd.uploader.usc.capacity = sizeof(ubuf);                          \
+      (fix).cmd.uploader.root.map = (rbuf);                                    \
+      (fix).cmd.uploader.root.base = UINT64_C(0x20000000);                     \
+      (fix).cmd.uploader.root.capacity = sizeof(rbuf);                         \
+      (fix).cmd.uploader.main.map = (mbuf);                                    \
+      (fix).cmd.uploader.main.base = UINT64_C(0x30000000);                     \
+      (fix).cmd.uploader.main.capacity = sizeof(mbuf);                         \
+   } while (0)
+
+      /* 1. RO-texture + SSBO stays 0x170 across ro_tex -> pure, pure -> ro_tex,
+       *    ro_tex -> ro_tex, and transitive pending_ssbo_image_flush. */
+      {
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f, usc_buf, root_buf, main_buf);
+
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &ro_tex_s, direct_grid, wg);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(!f.cmd.linear_img_deferred_ro_tex);
+
+         /* ro_tex -> SSBO barrier -> pure => 0x170 */
+         void *b1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*(uint32_t *)b1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(f.cs.stats.flushes == 1);
+
+         /* Transitive pending_ssbo_image_flush -> ro_tex (no barrier): must not
+          * materialize a spurious 0x1ff, keeps pending_ssbo_image_flush armed,
+          * and records linear_img_deferred_ro_tex. */
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &ro_tex_s, direct_grid, wg);
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(f.cmd.linear_img_deferred_ro_tex);
+
+         /* ro_tex -> SSBO barrier -> ro_tex => 0x170 */
+         void *b2 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &ro_tex_s, direct_grid, wg);
+         assert(*(uint32_t *)b2 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(f.cs.stats.flushes == 2);
+         assert(sparse_site_recorded(&f.cmd, (uint32_t *)b1));
+         assert(sparse_site_recorded(&f.cmd, (uint32_t *)b2));
+
+         /* Late linear image/buffer alias creation upgrades this CB's sparse
+          * sites to 0xfffff while leaving a pure-SSBO CB untouched. */
+         struct fixture f_pure;
+         uint8_t usc_buf2[0x4000] = {0};
+         uint8_t root_buf2[0x4000] = {0};
+         uint8_t main_buf2[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f_pure, usc_buf2, root_buf2, main_buf2);
+         hk_dispatch_with_local_size(&f_pure.cmd, &f_pure.cs, &pure_s,
+                                     direct_grid, wg);
+         void *bp = f_pure.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f_pure.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f_pure.cmd, &f_pure.cs, &pure_s,
+                                     direct_grid, wg);
+         assert(*(uint32_t *)bp == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(!f_pure.cmd.linear_img_deferred_ro_tex);
+
+         struct vk_command_buffer *cmds[] = { &f.cmd.vk, &f_pure.cmd.vk };
+         hk_submit_patch_linear_image_sparse_sites(&f.dev, cmds, 2);
+         assert(*(uint32_t *)b1 == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(*(uint32_t *)b2 == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(*(uint32_t *)bp == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+
+         fixture_fini(&f_pure);
+         fixture_fini(&f);
+      }
+
+      /* 2. Active linear image/buffer alias at record time forces 0x1ff before
+       *    ro_tex without poisoning cdm_stream_has_images. */
+      {
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f, usc_buf, root_buf, main_buf);
+         p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
+
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         void *b1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &ro_tex_s, direct_grid, wg);
+         assert(*(uint32_t *)b1 == barrier_record(0x1ffu));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(!f.cmd.linear_img_deferred_ro_tex);
+
+         fixture_fini(&f);
+      }
+
+      /* 3. Read-only texel-buffer consumer upgrades to 0x1ff (may alias prior
+       *    SSBO buffer) without poisoning cdm_stream_has_images for later
+       *    pure-SSBO barriers. */
+      {
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f, usc_buf, root_buf, main_buf);
+
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         void *b1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &ro_texel_s, direct_grid,
+                                     wg);
+         assert(*(uint32_t *)b1 == barrier_record(0x1ffu));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         void *b2 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*(uint32_t *)b2 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         fixture_fini(&f);
+      }
+
+      /* 4. PBE image write and texel-buffer write both upgrade cleanly to
+       *    0x1ff (as consumer and as producer) and mark cdm_stream_has_images
+       *    until a full 0x1ff flush clears it. */
+      {
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f, usc_buf, root_buf, main_buf);
+
+         /* pure -> SSBO barrier -> PBE image write => 0x1ff + stream dirty */
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         void *b1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &write_img_s, direct_grid,
+                                     wg);
+         assert(*(uint32_t *)b1 == barrier_record(0x1ffu));
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+
+         /* PBE image write -> SSBO barrier -> ro_tex consumer => 0x1ff */
+         void *b2 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &ro_tex_s, direct_grid, wg);
+         assert(*(uint32_t *)b2 == barrier_record(0x1ffu));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         /* ro_tex -> SSBO barrier -> texel-buffer write => 0x1ff + dirty */
+         void *b3 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &write_texel_s, direct_grid,
+                                     wg);
+         assert(*(uint32_t *)b3 == barrier_record(0x1ffu));
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+
+         /* texel-buffer write -> SSBO barrier -> pure => 0x1ff */
+         void *b4 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*(uint32_t *)b4 == barrier_record(0x1ffu));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         fixture_fini(&f);
+      }
+
+      /* 5. Image-writing meta op (non-overlapping and meta_overlap) upgrades
+       *    cleanly to 0x1ff, while pure global-store meta ops stay 0x170. */
+      {
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f, usc_buf, root_buf, main_buf);
+
+         /* (a) Non-overlapping image meta op upgrades pending barrier to 0x1ff
+          *     and emits a trailing 0x1ff. */
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         void *b1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         f.cmd.in_meta = true;
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &write_img_s, direct_grid,
+                                     wg);
+         f.cmd.in_meta = false;
+         assert(*(uint32_t *)b1 == barrier_record(0x1ffu));
+         assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
+         assert(f.cs.current == f.cs.strong_flush_end);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         /* (b) meta_overlap image meta op materializes pending_ssbo_image_flush
+          *     as 0x1ff, marks cdm_stream_has_images, and forces the following
+          *     SSBO barrier to 0x1ff. */
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         void *b2 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*(uint32_t *)b2 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(f.cs.pending_ssbo_image_flush);
+
+         void *b3 = f.cs.current;
+         f.cmd.in_meta = true;
+         f.cmd.state.meta_overlap = true;
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         f.cmd.state.meta_overlap = false;
+         f.cmd.in_meta = false;
+         assert(*(uint32_t *)b3 == barrier_record(0x1ffu));
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+
+         void *b4 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*(uint32_t *)b4 == barrier_record(0x1ffu));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         /* (c) Pure global-store meta op (xfer_global_store_recording) keeps
+          *     cdm_stream_has_images clean and narrows to 0x170. */
+         f.cmd.in_meta = true;
+         f.cmd.state.meta_overlap = true;
+         f.cmd.state.xfer_global_store_recording = true;
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         f.cmd.state.xfer_global_store_recording = false;
+         f.cmd.state.meta_overlap = false;
+         f.cmd.in_meta = false;
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         void *b5 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*(uint32_t *)b5 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         fixture_fini(&f);
+      }
+
+#undef AGX2_RO_FIXTURE_INIT
+   }
+}
+
 int
 main(void)
 {
@@ -20917,6 +21291,7 @@ main(void)
    test_uab_set_isolation_and_coherent_xfer_barriers();
    test_g18g_pipeline_barrier_host_flush();
    test_g17d_safe_zero_write_and_stream_close_fast_paths();
+   test_agx2_ro_tex_ssbo_barrier_split();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
