@@ -355,6 +355,10 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_host_query_reset = true,
       .EXT_host_image_copy = true,
       .EXT_image_2d_view_of_3d = true,
+      .EXT_image_compression_control = true,
+#ifdef HK_USE_WSI_PLATFORM
+      .EXT_image_compression_control_swapchain = true,
+#endif
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = true,
@@ -951,6 +955,13 @@ hk_get_device_features(
       /* VK_EXT_image_2d_view_of_3d */
       .image2DViewOf3D = true,
       .sampler2DViewOf3D = true,
+
+      /* VK_EXT_image_compression_control */
+      .imageCompressionControl = true,
+#ifdef HK_USE_WSI_PLATFORM
+      /* VK_EXT_image_compression_control_swapchain */
+      .imageCompressionControlSwapchain = true,
+#endif
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,

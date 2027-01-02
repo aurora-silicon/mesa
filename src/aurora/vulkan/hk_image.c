@@ -1297,6 +1297,26 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *drm_mod_info =
       vk_find_struct_const(pImageFormatInfo->pNext,
                            PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       drm_mod_info) {
+      switch (drm_mod_info->drmFormatModifier) {
+      case DRM_FORMAT_MOD_LINEAR:
+      case DRM_FORMAT_MOD_APPLE_GPU_TILED:
+      case DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED:
+      case DRM_FORMAT_MOD_APPLE_INTERCHANGE:
+         break;
+      default:
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      }
+   }
+   const VkImageCompressionControlEXT *compr_ctrl =
+      vk_find_struct_const(pImageFormatInfo->pNext,
+                           IMAGE_COMPRESSION_CONTROL_EXT);
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       drm_mod_info && compr_ctrl &&
+       (compr_ctrl->flags & VK_IMAGE_COMPRESSION_DISABLED_EXT) &&
+       ail_is_drm_modifier_compressed(drm_mod_info->drmFormatModifier))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
    const bool interchange =
       pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
       drm_mod_info &&
@@ -1643,6 +1663,67 @@ hk_GetPhysicalDeviceImageFormatProperties2(
             !can_compress && !host_transfer_drops_gpu_cache;
          break;
       }
+      case VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT: {
+         VkImageCompressionPropertiesEXT *compr_props = s;
+         bool can_compress = false;
+
+         if (!(compr_ctrl &&
+               (compr_ctrl->flags & VK_IMAGE_COMPRESSION_DISABLED_EXT))) {
+            if (pImageFormatInfo->tiling ==
+                VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+               can_compress =
+                  drm_mod_info &&
+                  ail_is_drm_modifier_compressed(
+                     drm_mod_info->drmFormatModifier);
+            } else if (pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL) {
+               const VkExternalMemoryImageCreateInfo external_create_info = {
+                  .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                  .pNext = pImageFormatInfo->pNext,
+                  .handleTypes = external_info ? external_info->handleType : 0,
+               };
+               VkImageCreateInfo probe_info = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                  .pNext = &external_create_info,
+                  .flags = pImageFormatInfo->flags,
+                  .imageType = pImageFormatInfo->type,
+                  .format = pImageFormatInfo->format,
+                  .extent = {maxExtent.width, maxExtent.height, 1},
+                  .mipLevels = 1,
+                  .arrayLayers =
+                     agx_chip_agx3_path(pdev->dev.chip) &&
+                           (pImageFormatInfo->flags &
+                            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
+                        ? 6
+                        : 1,
+                  .samples = VK_SAMPLE_COUNT_1_BIT,
+                  .tiling = pImageFormatInfo->tiling,
+                  .usage = vk_image_format_info_2_usage(pImageFormatInfo),
+               };
+               const bool srgb_pair_views =
+                  hk_physical_device_instance(pdev)
+                     ->drirc.misc.mutable_format_srgb_pair;
+               const unsigned check_planes =
+                  hk_split_depth_stencil(pImageFormatInfo->format)
+                     ? 2
+                     : plane_count;
+               u_foreach_bit(s_bit, sampleCounts) {
+                  probe_info.samples =
+                     (VkSampleCountFlagBits)BITFIELD_BIT(s_bit);
+                  for (unsigned plane = 0; plane < check_planes; ++plane) {
+                     can_compress |= hk_can_compress_create_info(
+                        &pdev->dev, plane, &probe_info, false, srgb_pair_views);
+                  }
+               }
+            }
+         }
+
+         compr_props->imageCompressionFlags =
+            can_compress ? VK_IMAGE_COMPRESSION_DEFAULT_EXT
+                         : VK_IMAGE_COMPRESSION_DISABLED_EXT;
+         compr_props->imageCompressionFixedRateFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+         break;
+      }
       default:
          vk_debug_ignored_stype(sType);
          break;
@@ -1746,6 +1827,11 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
+   const VkImageCompressionControlEXT *compr_ctrl =
+      vk_find_struct_const(info->pNext, IMAGE_COMPRESSION_CONTROL_EXT);
+   if (compr_ctrl && (compr_ctrl->flags & VK_IMAGE_COMPRESSION_DISABLED_EXT))
+      return false;
+
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
     * zero from its zeroed memory. M5's zeroed compression metadata already
     * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and
@@ -1891,7 +1977,13 @@ choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
          can_compress = false;
    }
 
+   const VkImageCompressionControlEXT *compr_ctrl =
+      vk_find_struct_const(info->pNext, IMAGE_COMPRESSION_CONTROL_EXT);
+   const bool compression_disabled =
+      compr_ctrl && (compr_ctrl->flags & VK_IMAGE_COMPRESSION_DISABLED_EXT);
+
    const bool interchange =
+      !compression_disabled &&
       plane_count == 1 &&
       !(info->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
       hk_interchange_create_info(dev, info);
@@ -1900,7 +1992,7 @@ choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
     * import form whose plane layout the driver picks. The driver never
     * produces AX03, so it is never chosen among other candidates.
     */
-   if (hk_ax03_format(&dev->dev, info->format)) {
+   if (!compression_disabled && hk_ax03_format(&dev->dev, info->format)) {
       if (modifier_count == 1 &&
           modifiers[0] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
          return DRM_FORMAT_MOD_APPLE_INTERCHANGE;
@@ -3005,6 +3097,17 @@ hk_get_image_subresource_layout(UNUSED struct hk_device *dev,
       vk_find_struct(pLayout, SUBRESOURCE_HOST_MEMCPY_SIZE_EXT);
    if (memcpy_size) {
       memcpy_size->size = pLayout->subresourceLayout.size;
+   }
+
+   VkImageCompressionPropertiesEXT *compr_props =
+      vk_find_struct(pLayout, IMAGE_COMPRESSION_PROPERTIES_EXT);
+   if (compr_props) {
+      compr_props->imageCompressionFlags =
+         (plane->layout.compressed || plane->ax03.enabled)
+            ? VK_IMAGE_COMPRESSION_DEFAULT_EXT
+            : VK_IMAGE_COMPRESSION_DISABLED_EXT;
+      compr_props->imageCompressionFixedRateFlags =
+         VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
    }
 }
 
