@@ -38,17 +38,20 @@ TEST(UniformRemat, ImmutableAlignedCopiesOnly)
       for (bool preamble : {false, true}) {
          b->shader->is_preamble = preamble;
          for (auto size : {AGX_SIZE_16, AGX_SIZE_32, AGX_SIZE_64}) {
-            for (unsigned value : {0u, 1u, 126u, 254u, 508u, 509u, 510u, 512u,
-                                   0xfffffffcu, 0xfffffffeu}) {
+            for (unsigned value : {0u, 1u, 126u, 254u, 508u, 509u, 510u, 511u,
+                                   512u, 0xfffffffcu, 0xfffffffeu}) {
                agx_index uniform = agx_uniform(0, size);
                uniform.value = value;
                agx_instr *I = agx_mov_to(b, agx_temp(b->shader, size), uniform);
                EXPECT_EQ(agx_can_rematerialize_uniform(b->shader, I),
-                         t.remat && !preamble && !(value & 1) &&
-                            ((size == AGX_SIZE_16 && value <= 510) ||
-                             (size == AGX_SIZE_32 && value <= 510) ||
-                             (size == AGX_SIZE_64 && value <= 508)))
-                  << "chip " << t.chip << " agx3d " << t.emit_agx3d;
+                         t.remat && !preamble &&
+                            ((size == AGX_SIZE_16 && value <= 511) ||
+                             (size == AGX_SIZE_32 && !(value & 1) &&
+                              value <= 510) ||
+                             (size == AGX_SIZE_64 && !(value & 1) &&
+                              value <= 508)))
+                  << "chip " << t.chip << " agx3d " << t.emit_agx3d << " size "
+                  << size << " value " << value;
             }
          }
       }
@@ -353,9 +356,19 @@ TEST_F(UniformRematPressure, SplitRecreatesEvenHalf)
    check_uniform_split(AGX_SIZE_16, 508, 2, true);
 }
 
-TEST_F(UniformRematPressure, SplitRejectsOddHalf)
+TEST_F(UniformRematPressure, SplitRecreatesOddHalf)
 {
-   check_uniform_split(AGX_SIZE_16, 508, 1, false);
+   check_uniform_split(AGX_SIZE_16, 508, 1, true);
+}
+
+TEST_F(UniformRematPressure, SplitRecreatesLastEncodableHalf)
+{
+   check_uniform_split(AGX_SIZE_16, 509, 2, true);
+}
+
+TEST_F(UniformRematPressure, SplitRejectsOutOfRangeHalf)
+{
+   check_uniform_split(AGX_SIZE_16, 510, 2, false);
 }
 
 TEST_F(UniformRematPressure, SplitRejectsOutOfRangeWord)
@@ -666,5 +679,154 @@ TEST(UniformRemat, Agx2RematScanSkipsInstructionsWithoutDestinations)
       /* Read-only scalar loads are still repeated instead of spilled. */
       EXPECT_EQ(b->shader->scratch_size_B, 0u);
       ralloc_free(mem);
+   }
+}
+
+TEST(UniformRemat, RematerializesOddHalfUniformsAcrossAGX2AndAGX3)
+{
+   struct target {
+      agx_isa_encoding encoding;
+      agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const target &t : targets) {
+      for (bool split_packed : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << t.chip << " agx3d=" << t.emit_agx3d
+                      << " split_packed=" << split_packed);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = t.encoding;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         key.has_scratch = true;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+
+         std::vector<agx_index> values;
+         values.reserve(32);
+         if (!split_packed) {
+            /* 32 odd 16-bit uniforms spanning u449..u511. */
+            for (unsigned i = 0; i < 32; ++i)
+               values.push_back(
+                  agx_mov(b, agx_uniform(511u - 2u * i, AGX_SIZE_16)));
+         } else {
+            /* 16 32-bit uniforms split into 16 even (u480..u510) + 16 odd
+             * (u481..u511) 16-bit halves. */
+            for (unsigned i = 0; i < 16; ++i) {
+               agx_index word =
+                  agx_mov(b, agx_uniform(480u + 2u * i, AGX_SIZE_32));
+               agx_instr *sp = agx_split(b, 2, word);
+               for (unsigned d = 0; d < 2; ++d) {
+                  sp->dest[d] = agx_temp(b->shader, AGX_SIZE_16);
+                  values.push_back(sp->dest[d]);
+               }
+            }
+         }
+         for (agx_index v : values)
+            agx_unit_test(b, v);
+         agx_stop(b);
+
+         agx_compute_liveness(b->shader);
+         const unsigned demand = agx_calc_register_demand(b->shader, false);
+         EXPECT_GE(demand, 32u);
+         if (!split_packed)
+            EXPECT_LT(agx_calc_register_demand(b->shader, true), demand);
+
+         agx_test_spill(b->shader, 16);
+
+         unsigned rematerialized_odd = 0;
+         bool used_copy = false;
+         agx_foreach_instr_global(b->shader, I) {
+            EXPECT_NE(I->op, AGX_OPCODE_STACK_LOAD);
+            EXPECT_NE(I->op, AGX_OPCODE_STACK_STORE);
+            agx_foreach_src(I, s)
+               EXPECT_FALSE(I->src[s].memory);
+            agx_foreach_dest(I, d)
+               EXPECT_FALSE(I->dest[d].memory);
+            used_copy |= I->op == AGX_OPCODE_UNIT_TEST;
+            if (used_copy && I->op == AGX_OPCODE_MOV &&
+                I->src[0].type == AGX_INDEX_UNIFORM &&
+                I->src[0].size == AGX_SIZE_16 && (I->src[0].value & 1u))
+               ++rematerialized_odd;
+         }
+         EXPECT_GT(rematerialized_odd, 0u);
+
+         agx_dce(b->shader, false);
+         agx_validate(b->shader, "odd f16 uniform remat");
+
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = b->shader->stage;
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+         EXPECT_EQ(b->shader->scratch_size_B, 0u);
+
+         agx_foreach_instr_global_safe(b->shader, I) {
+            if (I->op == AGX_OPCODE_UNIT_TEST)
+               agx_remove_instruction(I);
+         }
+         agx_lower_64bit_postra(b->shader);
+         agx_lower_pseudo(b->shader);
+
+         util_dynarray binary;
+         util_dynarray_init(&binary, mem);
+         if (t.encoding == AGX_ISA_ENCODING_AGX2) {
+            agx_pack_binary(b->shader, &binary);
+            ASSERT_GT(binary.size, 0u);
+            const uint8_t *code = static_cast<const uint8_t *>(binary.data);
+            for (size_t at = 0; at < binary.size;) {
+               if (binary.size - at >= 2 && code[at] == 0x08 &&
+                   code[at + 1] == 0x00)
+                  break;
+               int len = agx2_instr_length(code + at, binary.size - at, nullptr);
+               ASSERT_GT(len, 0) << "invalid AGX2 length at +0x" << std::hex
+                                 << at;
+               at += (size_t)len;
+            }
+         } else {
+            ASSERT_TRUE(agx3_pack_binary(b->shader, &binary));
+            ASSERT_GT(binary.size, 0u);
+            const agx3_table *table =
+               t.emit_agx3d ? &agx3d_table
+                            : (t.encoding == AGX_ISA_ENCODING_AGX3B
+                                  ? &agx3b_table
+                                  : &agx3c_table);
+            if (t.emit_agx3d) {
+               const char *why = NULL;
+               unsigned fail_off = 0;
+               ASSERT_TRUE(agx3_transcode_agx3d(&binary, 0, &why, &fail_off))
+                  << "AGX3D transcode failed at +0x" << std::hex << fail_off
+                  << ": " << (why ? why : "?");
+            }
+            const uint8_t *code = static_cast<const uint8_t *>(binary.data);
+            uint64_t fields[AGX3_MAX_FIELDS];
+            for (size_t at = 0; at < binary.size;) {
+               int len =
+                  t.emit_agx3d
+                     ? agx3d_instr_length(code + at, binary.size - at, nullptr)
+                     : (t.encoding == AGX_ISA_ENCODING_AGX3B
+                           ? agx3b_instr_length(code + at, binary.size - at,
+                                                nullptr)
+                           : agx3c_instr_length(code + at, binary.size - at,
+                                                nullptr));
+               ASSERT_GT(len, 0) << "invalid AGX3 length at +0x" << std::hex
+                                 << at;
+               ASSERT_GE(agx3_decode(table, code + at, len, AGX3_MN_NONE,
+                                     fields),
+                         0)
+                  << "AGX3 decode failed at +0x" << std::hex << at;
+               at += (size_t)len;
+            }
+         }
+         ralloc_free(mem);
+      }
    }
 }
