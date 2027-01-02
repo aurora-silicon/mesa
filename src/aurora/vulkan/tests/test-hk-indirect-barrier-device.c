@@ -476,6 +476,20 @@ check(const struct test *t)
       PROC(CmdCopyBuffer)(cb, staging, buffer, 1, &region);
       hk_copy_pending_drain(cmd);
       from = last_stream(cmd, HK_CS_CDM);
+      /* A queued upload still reads staging and writes the argument buffer
+       * after the batch has been drained. An exact empty set is unsound. */
+      CHECK(from && from->stats.cmds);
+      if (from->sync.cdm_write_buf_tracked_cmds == from->stats.cmds &&
+          from->sync.cdm_write_buf_ranges.exact) {
+         struct hk_sync_va_ranges args;
+         hk_sync_va_ranges_init_exact(&args);
+         CHECK(hk_sync_va_ranges_add_size(&args, address, region.size));
+         CHECK(hk_sync_va_ranges_overlap(&from->sync.cdm_write_buf_ranges,
+                                          &args));
+      }
+      if (from->sync.cdm_read_buf_tracked_cmds == from->stats.cmds &&
+          from->sync.cdm_read_buf_ranges.exact)
+         CHECK(from->sync.cdm_read_buf_ranges.count > 0);
       break;
    }
    case EARLIER:

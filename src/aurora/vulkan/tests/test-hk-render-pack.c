@@ -1553,6 +1553,7 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    abort();
 }
 
+
 void
 hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -7139,6 +7140,169 @@ test_suffix_scoped_member_tail_sync(void)
    }
 }
 
+/* Verify hk_render_pack_init/add propagates fs_read_buf_*, vtx_read_buf_*,
+ * alias_image_render, and whole_attachments (and fails closed on poisoned
+ * members), and hk_render_pack_pre_cs_coalesce preserves exact CDM write/img
+ * tracking (and fails closed when any member is poisoned or mixed pre_gfx). */
+static void
+test_render_pack_buf_and_pre_cs_tracking(void)
+{
+   /* 1. Render-packed VDM streams preserve fs_read_buf_* & vtx_read_buf_*. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      struct hk_cmd_buffer *cb0 = split(2);
+      struct hk_cmd_buffer *cb1 = split(3);
+      struct hk_cs *cs0 = first_cs(cb0);
+      struct hk_cs *cs1 = first_cs(cb1);
+      cs0->cr.whole_attachments = true;
+      cs1->cr.whole_attachments = (mode != 2);
+      cs0->sync.alias_image_render = false;
+      cs1->sync.alias_image_render = (mode == 3);
+      cs0->sync.has_fs = cs1->sync.has_fs = true;
+
+      hk_sync_va_ranges_init_exact(&cs0->sync.fs_read_buf_ranges);
+      hk_sync_va_ranges_init_exact(&cs0->sync.vtx_read_buf_ranges);
+      hk_sync_va_ranges_add(&cs0->sync.fs_read_buf_ranges, 0x100000, 0x101000);
+      hk_sync_va_ranges_add(&cs0->sync.vtx_read_buf_ranges, 0x200000, 0x201000);
+      cs0->sync.fs_read_buf_tracked_cmds = cs0->stats.cmds;
+      cs0->sync.vtx_read_buf_tracked_cmds = cs0->stats.cmds;
+
+      hk_sync_va_ranges_init_exact(&cs1->sync.fs_read_buf_ranges);
+      hk_sync_va_ranges_init_exact(&cs1->sync.vtx_read_buf_ranges);
+      hk_sync_va_ranges_add(&cs1->sync.fs_read_buf_ranges, 0x110000, 0x111000);
+      hk_sync_va_ranges_add(&cs1->sync.vtx_read_buf_ranges, 0x210000, 0x211000);
+      cs1->sync.fs_read_buf_tracked_cmds = (mode == 1) ? 0 : cs1->stats.cmds;
+      cs1->sync.vtx_read_buf_tracked_cmds = (mode == 1) ? 0 : cs1->stats.cmds;
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *pair[2] = {cb0, cb1};
+      hk_render_pack_init(pkt, pcs, pair, 2);
+      uint16_t prec = 0;
+      T("rpack buf tracking: add succeeds",
+        hk_render_pack_add(pkt, pcs, cb0, cs0, true, false, &prec) &&
+           hk_render_pack_add(pkt, pcs, cb1, cs1, false, true, &prec));
+      hk_render_pack_finish(pkt, pcs);
+
+      if (mode == 1) {
+         T("rpack buf tracking: untracked member poisons fs/vtx ranges",
+           !pcs->sync.fs_read_buf_ranges.exact &&
+              pcs->sync.fs_read_buf_tracked_cmds == 0 &&
+              !pcs->sync.vtx_read_buf_ranges.exact &&
+              pcs->sync.vtx_read_buf_tracked_cmds == 0);
+      } else {
+         T("rpack buf tracking: exact fs/vtx ranges unioned across members",
+           pcs->sync.fs_read_buf_ranges.exact &&
+              pcs->sync.fs_read_buf_ranges.count == 2 &&
+              pcs->sync.fs_read_buf_tracked_cmds == pcs->stats.cmds &&
+              pcs->sync.vtx_read_buf_ranges.exact &&
+              pcs->sync.vtx_read_buf_ranges.count == 2 &&
+              pcs->sync.vtx_read_buf_tracked_cmds == pcs->stats.cmds);
+         T("rpack buf tracking: whole_attachments AND-ed across members",
+           pcs->cr.whole_attachments == (mode != 2));
+         T("rpack buf tracking: alias_image_render OR-ed across members",
+           pcs->sync.alias_image_render == (mode == 3));
+      }
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+   }
+
+   /* 2. hk_render_pack_pre_cs_coalesce preserves exact CDM write/img tracking
+    *    when all members are exact, and fails closed on any poisoned member. */
+   uint8_t term[AGX3_CDM_STREAM_TERMINATE_SIZE];
+   if (!agx3_cdm_stream_terminate_pack(chip, term))
+      return;
+   struct hk_device dev = {0};
+   dev.dev.chip = chip;
+   const bool m5 = agx_chip_g17_m5(chip);
+   const bool g18 = agx_chip_is_agx3d(chip);
+   const bool vis = m5 || g18;
+   if (vis)
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   if (g18)
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   const bool mem_scope = hk_cdm_memory_scope_form(&dev);
+   if (agx_chip_host_write_flush(chip) != AGX_HOST_WRITE_FLUSH_NONE)
+      dev.cdm_host_write_flush = 0x600215feu;
+
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs render = {0};
+      struct hk_cs pre[2];
+      uint8_t b0[128], b1[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 20, 0x11, 0xdeadbeefu, term, true,
+                         vis, mem_scope, 0, 82, 64);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 24, 0x22, 0xdeadbeefu, term, true,
+                         vis, mem_scope, 0, 82, 128);
+      for (unsigned k = 0; k < 2; ++k) {
+         pre[k].sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+         pre[k].sync.robust_index_pre_gfx = false;
+         pre[k].sync.indirect_vdm_pre_gfx = (mode == 2 && k == 1);
+         pre[k].sync.has_non_indirect_vdm_gfx = false;
+         pre[k].sync.has_untracked_gfx_cdm = false;
+         pre[k].sync.cdm_img_access_cmds = pre[k].stats.cmds;
+         pre[k].sync.cdm_img_access_bloom = 0;
+         pre[k].sync.cdm_write_img_cmds = pre[k].stats.cmds;
+         pre[k].sync.cdm_tracked_write_bloom = hk_sync_image_bloom(0x500000 + k * 0x10000);
+         pre[k].sync.cdm_write_img_tile_tracked_cmds = pre[k].stats.cmds;
+         pre[k].sync.cdm_write_img_partial_bloom =
+            (k == 0) ? hk_sync_image_bloom(0x500000) : 0;
+         pre[k].sync.cdm_write_buf_poisoned = (mode == 1 && k == 1);
+         pre[k].sync.cdm_write_buf_tracked_cmds = pre[k].stats.cmds;
+         hk_sync_va_ranges_init_exact(&pre[k].sync.cdm_write_buf_ranges);
+         hk_sync_va_ranges_add(&pre[k].sync.cdm_write_buf_ranges,
+                               0x800000 + k * 0x10000,
+                               0x801000 + k * 0x10000);
+      }
+      render.type = HK_CS_VDM;
+      render.cmd = pkt;
+      render.sync.kind = HK_SYNC_GFX;
+      render.sync.dep[HK_SYNC_CDM].cut = &pre[1];
+      list_inithead(&pkt->control_streams);
+      pre[0].sync.seq = 1;
+      pre[1].sync.seq = 2;
+      render.sync.seq = 3;
+      list_addtail(&pre[0].node, &pkt->control_streams);
+      list_addtail(&pre[1].node, &pkt->control_streams);
+      list_addtail(&render.node, &pkt->control_streams);
+
+      struct hk_rpack_pre_group groups[2];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev, pre, 2, term, sizeof(term), false, 0, groups, &ng);
+      uint8_t out[4096];
+      assert(plan_B <= sizeof(out));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev, pkt, &render, pre, 2, NULL, 0, groups, ng, out,
+         UINT64_C(0x50000000), term, sizeof(term));
+      T("rpack pre_cs coalesce: 2 streams -> 1", new_n == 1 && pre[0].stats.cmds == 2);
+      if (mode == 0) {
+         T("rpack pre_cs coalesce: preserves exact buf/img/partial tracking",
+           !pre[0].sync.cdm_write_buf_poisoned &&
+              pre[0].sync.cdm_write_buf_ranges.exact &&
+              pre[0].sync.cdm_write_buf_ranges.count == 2 &&
+              pre[0].sync.cdm_write_buf_tracked_cmds == 2 &&
+              pre[0].sync.cdm_write_img_cmds == 2 &&
+              pre[0].sync.cdm_write_img_tile_tracked_cmds == 2 &&
+              pre[0].sync.cdm_tracked_write_bloom ==
+                 (hk_sync_image_bloom(0x500000) |
+                  hk_sync_image_bloom(0x510000)) &&
+              pre[0].sync.cdm_write_img_partial_bloom ==
+                 hk_sync_image_bloom(0x500000) &&
+              !pre[0].sync.has_untracked_gfx_cdm);
+      } else if (mode == 1) {
+         T("rpack pre_cs coalesce: poisoned member poisons merged write_buf",
+           pre[0].sync.cdm_write_buf_poisoned &&
+              !pre[0].sync.cdm_write_buf_ranges.exact &&
+              pre[0].sync.cdm_write_buf_tracked_cmds == 0);
+      } else {
+         T("rpack pre_cs coalesce: mixed pre_gfx+compute sets has_untracked_gfx_cdm",
+           !pre[0].sync.indirect_vdm_pre_gfx &&
+              pre[0].sync.has_untracked_gfx_cdm);
+      }
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -7219,6 +7383,7 @@ main(int argc, char **argv)
       test_slice_remaps_fallback_pointers();
       test_packed_vtx_img_dims_narrowing();
       test_suffix_scoped_member_tail_sync();
+      test_render_pack_buf_and_pre_cs_tracking();
    }
 
    ralloc_free(test_context);

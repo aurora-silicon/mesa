@@ -258,6 +258,7 @@ struct hk_descriptor_set {
     * counters for UPDATE_AFTER_BIND descriptor sets, read at submit time with
     * SEQ_CST bracketing to prove disjointness from kept clear-only VDMs. */
    uint64_t uab_cs_img_bloom;
+   struct hk_sync_img_vas uab_cs_img_vas;
    uint64_t uab_cs_img_gen;
    uint32_t uab_cs_img_writers;
    bool uab_cs_img_unsafe;

@@ -4204,6 +4204,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    struct hk_cs *target_cs = NULL;
    struct hk_fs2cs_multidraw *md = cmd->state.fs2cs.multidraw;
    void *dispatch_records[HK_FS2CS_MAX_DRAWS] = {NULL};
+   uint32_t target_cmds_added = 0;
+   uint64_t target_color_att_bloom = 0;
+   bool target_dispatched = false;
 
    if (can_coalesce) {
       /* hk_CmdPipelineBarrier2() already emitted the required CDM visibility
@@ -4233,6 +4236,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          cmd, vdm_cs, open_cs, overlaps_open_cs, pass_read_bloom,
          pass_write_bloom);
       const void *const last_flush = open_cs->strong_flush_end;
+      const uint32_t cmds_before = open_cs->stats.cmds;
 
       bool dispatched = true;
       uint32_t emitted = 0;
@@ -4297,6 +4301,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          color_att_bloom |= rt_bloom;
          open_cs->fs2cs_dirty_att_bloom |= rt_bloom;
       }
+      target_cmds_added = open_cs->stats.cmds - cmds_before;
+      target_dispatched = dispatched && emitted > 0;
+      target_color_att_bloom = color_att_bloom;
       /* The replacement CDM dispatch writes only the color attachments; keep
        * any read-only stencil footprint through hk_sync_replace_render_into_cs_ex()
        * for RAW wait calculation, then prune all Z/S footprints before
@@ -4306,8 +4313,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       open_cs->sync.writes_images = true;
       open_cs->sync.cdm_access_uab_poisoned = true;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
+      cmd->state.fs2cs_recording = true;
       hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
                                         read_bloom, cdm_ro_stages);
+      cmd->state.fs2cs_recording = false;
       if (any_uses_stencil)
          hk_sync_pass_prune_zs_footprints(cmd);
       if (unlikely(hk_fs2cs_stats_enabled()))
@@ -4316,8 +4325,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       hk_cmd_buffer_end_compute(cmd);
       const struct list_head *before_fills = cmd->control_streams.prev;
       cmd->sync.kind_override = stream_kinds;
+      cmd->state.fs2cs_recording = true;
 
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+      const uint32_t cmds_before = cdm_cs ? cdm_cs->stats.cmds : 0;
       if (cdm_cs) {
          cdm_cs->sync.reads_images = true;
          cdm_cs->sync.writes_images = true;
@@ -4358,6 +4369,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          }
       }
       if (!dispatched && emitted == 0) {
+         cmd->state.fs2cs_recording = false;
          cmd->sync.kind_override = 0;
          if (cdm_cs && cdm_cs->stats.cmds == 0) {
             hk_sync_forget_stream(cmd, cdm_cs);
@@ -4387,10 +4399,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          color_att_bloom |= rt_bloom;
          cdm_cs->fs2cs_dirty_att_bloom |= rt_bloom;
       }
+      target_cmds_added = cdm_cs->stats.cmds - cmds_before;
+      target_dispatched = dispatched && emitted > 0;
+      target_color_att_bloom = color_att_bloom;
       vdm_cs->sync.att_bloom = color_att_bloom;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_ex(cmd, vdm_cs, before_fills, read_bloom,
                                 cdm_ro_stages);
+      cmd->state.fs2cs_recording = false;
       if (any_uses_stencil)
          hk_sync_pass_prune_zs_footprints(cmd);
    }
@@ -4417,6 +4433,72 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          MAX2(target_cs->att_only_expose_mark, cmd->cclear.att_only_expose_count);
       target_cs->att_only_expose_gen = MAX2(target_cs->att_only_expose_gen,
                                             cmd->cclear.att_only_expose_all_gen);
+   }
+
+   /* Track exact color-attachment image writes and zero buffer writes for
+    * fs2cs (defense-in-depth: fail closed on any shader memory/image write,
+    * aliased attachment, or incomplete dispatch). Use the same union of
+    * per-draw descriptor and stencil reads as the replacement's dependencies.
+    * Unknown sampled images poison access, independently of exact writes. */
+   {
+      bool fs2cs_tracked_ok =
+         target_dispatched && target_cmds_added > 0 &&
+         target_color_att_bloom && target_color_att_bloom != UINT64_MAX &&
+         !vdm_cs->sync.alias_image_render && !hk_sync_cmd_alias_scope(cmd) &&
+         !cmd->sync.brl_transition_active;
+      for (uint32_t d = 0; fs2cs_tracked_ok && d < draw_count; ++d) {
+         if (prep[d].vs->info.writes_external_memory ||
+             prep[d].fs->info.writes_external_memory ||
+             prep[d].vs->info.writes_images ||
+             prep[d].fs->info.writes_images ||
+             prep[d].vs->info.writes_texel_buffers ||
+             prep[d].fs->info.writes_texel_buffers ||
+             !prep[d].vs_api->cover_no_physical_writes ||
+             !prep[d].fs_api->cover_no_physical_writes)
+            fs2cs_tracked_ok = false;
+      }
+      for (unsigned i = 0; fs2cs_tracked_ok && i < rt_count; ++i) {
+         const struct hk_image *img =
+            container_of(render->color_att[i].iview->vk.image,
+                         struct hk_image, vk);
+         bool alias_img = false;
+         if (img->alias_fd ||
+             __atomic_load_n(&img->has_buf_va_alias, __ATOMIC_SEQ_CST) ||
+             hk_image_attachment_reaches_memory(img, &alias_img))
+            fs2cs_tracked_ok = false;
+      }
+      if (fs2cs_tracked_ok) {
+         struct hk_sync_stream *sync = &target_cs->sync;
+         if (target_cmds_added <= target_cs->stats.cmds &&
+             sync->cdm_img_access_cmds ==
+                target_cs->stats.cmds - target_cmds_added) {
+            sync->cdm_img_access_bloom |= target_color_att_bloom | read_bloom;
+            if (cdm_ro_stages && !read_bloom)
+               sync->cdm_img_access_bloom = UINT64_MAX;
+            sync->cdm_img_access_cmds += target_cmds_added;
+         } else {
+            sync->cdm_img_access_bloom = UINT64_MAX;
+         }
+         /* FS2CS may also read UBOs, vertex buffers or physical addresses. */
+         sync->cdm_read_buf_poisoned = true;
+         hk_sync_va_ranges_poison(&sync->cdm_read_buf_ranges);
+         target_cs->sync.cdm_tracked_write_bloom |= target_color_att_bloom;
+         target_cs->sync.cdm_write_img_cmds += target_cmds_added;
+         target_cs->sync.cdm_write_img_tile_tracked_cmds += target_cmds_added;
+         if (!vdm_cs->cr.whole_attachments)
+            target_cs->sync.cdm_write_img_partial_bloom |=
+               target_color_att_bloom;
+         if (!target_cs->sync.cdm_write_buf_poisoned &&
+             target_cs->sync.cdm_write_buf_ranges.exact)
+            target_cs->sync.cdm_write_buf_tracked_cmds += target_cmds_added;
+      } else {
+         target_cs->sync.cdm_write_buf_poisoned = true;
+         hk_sync_va_ranges_poison(&target_cs->sync.cdm_write_buf_ranges);
+         target_cs->sync.cdm_tracked_write_bloom = UINT64_MAX;
+         target_cs->sync.cdm_write_img_partial_bloom = UINT64_MAX;
+         target_cs->sync.cdm_img_access_bloom = UINT64_MAX;
+         target_cs->sync.has_untracked_gfx_cdm = true;
+      }
    }
 
    for (uint32_t d = 0; d < draw_count; ++d) {

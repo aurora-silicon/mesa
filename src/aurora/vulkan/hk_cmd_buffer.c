@@ -20831,6 +20831,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     * fill can take more than one stream (hk_sync_replace_render()). */
    const struct list_head *before_fills = cmd->control_streams.prev;
    cmd->sync.kind_override = HK_SYNC_GFX;
+   cmd->state.clear_only_vdm_replacing = true;
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       clear_attachment_as_image(cmd, render, &render->color_att[i], ~0,
@@ -20862,6 +20863,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
       hk_cmd_buffer_end_compute(cmd);
       replaced_with_fills = true;
    }
+   cmd->state.clear_only_vdm_replacing = false;
 
    /* Remove the VDM control stream from the command buffer, now that it is
     * replaced by equivalent other operations. If a mid-pass split drops an

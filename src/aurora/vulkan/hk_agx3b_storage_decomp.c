@@ -2716,23 +2716,36 @@ emit_layout_level(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
 
 static bool
 emit_layout_entry(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
-                  VkImageType image_type, const struct ail_layout *layout,
-                  uint64_t base, uint32_t base_mip, uint32_t mip_count,
-                  uint32_t base_layer, uint32_t layer_count,
-                  bool reset_only, unsigned target, bool *emitted_out)
+                  const struct hk_image *image, VkImageType image_type,
+                  const struct ail_layout *layout, uint64_t base,
+                  uint32_t base_mip, uint32_t mip_count, uint32_t base_layer,
+                  uint32_t layer_count, bool reset_only, unsigned target,
+                  bool *emitted_out)
 {
    if (emitted_out)
       *emitted_out = false;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    bool any = false;
-
    for (uint32_t l = 0; l < mip_count; ++l) {
       const uint32_t level = base_mip + l;
       if (!ail_is_level_logically_compressed(layout, level))
          continue;
-      if (!emit_layout_level(cmd, batch, image_type, layout, base, level,
-                             base_layer, layer_count, reset_only, target)) {
+
+      /* Track one in-place launch at a time. Different mip levels can
+       * spill into separate command streams. Pre/post-graphics helpers
+       * do not use the current application CDM stream. */
+      const bool track = !target && image;
+      struct hk_sync_cdm_write_scope scope;
+      if (track)
+         hk_sync_note_cdm_image_write_begin(cmd, &scope);
+      const bool ok = emit_layout_level(cmd, batch, image_type, layout, base,
+                                        level, base_layer, layer_count,
+                                        reset_only, target);
+      if (track)
+         hk_sync_note_cdm_image_write_end_ex(cmd, &scope, ok ? image : NULL,
+                                             true, false, true);
+      if (!ok) {
          if (!vk_command_buffer_has_error(&cmd->vk))
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
          return false;
@@ -2794,7 +2807,7 @@ hk_g17p_storage_emit_image_range(struct hk_cmd_buffer *cmd,
    }
 
    bool emitted = false;
-   if (!emit_layout_entry(cmd, batch, image->vk.image_type,
+   if (!emit_layout_entry(cmd, batch, image, image->vk.image_type,
                           &image->planes[0].layout, base, base_mip, mip_count,
                           base_layer, layer_count, reset_only, 0, &emitted))
       return false;
@@ -2909,7 +2922,8 @@ hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
             continue;
          const uint64_t base = hk_image_base_address(e->image, 0);
          bool entry_emitted = false;
-         if (base && emit_layout_entry(cmd, batch, e->image->vk.image_type,
+         if (base && emit_layout_entry(cmd, batch, e->image,
+                                       e->image->vk.image_type,
                                        &e->image->planes[0].layout, base,
                                        e->base_mip, e->mip_count,
                                        e->base_layer, e->layer_count,
@@ -3092,7 +3106,8 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
             continue;
          const uint64_t base = hk_image_base_address(e->image, 0);
          bool entry_emitted = false;
-         if (base && emit_layout_entry(cmd, &batch, e->image->vk.image_type,
+         if (base && emit_layout_entry(cmd, &batch, e->image,
+                                       e->image->vk.image_type,
                                        &e->image->planes[0].layout, base,
                                        e->base_mip, e->mip_count,
                                        e->base_layer, e->layer_count,
@@ -3169,7 +3184,8 @@ hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd)
             continue;
          const uint64_t base = hk_image_base_address(e->image, 0);
          bool entry_emitted = false;
-         if (base && emit_layout_entry(cmd, &batch, e->image->vk.image_type,
+         if (base && emit_layout_entry(cmd, &batch, e->image,
+                                       e->image->vk.image_type,
                                        &e->image->planes[0].layout, base,
                                        e->base_mip, e->mip_count,
                                        e->base_layer, e->layer_count,
@@ -4449,7 +4465,7 @@ record_prep_cb(struct hk_device *dev, VkCommandBuffer vk_cb,
          if (it->bo)
             hk_cmd_buffer_retain_bo(cmd, it->bo);
          if (!it->base_addr ||
-             !emit_layout_entry(cmd, &batch, it->image_type, &it->layout,
+             !emit_layout_entry(cmd, &batch, NULL, it->image_type, &it->layout,
                                 it->base_addr, it->base_mip, it->mip_count,
                                 it->base_layer, it->layer_count,
                                 it->reset_only, 0, NULL)) {

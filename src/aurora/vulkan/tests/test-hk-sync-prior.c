@@ -610,6 +610,7 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    abort();
 }
 
+
 void
 hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -20620,6 +20621,9 @@ add_pure_opt_img_cdm(struct hk_cmd_buffer *c, uint8_t write_dims)
    s->stats.calls = 1;
    s->sync.cdm_pure_opt_img_cmds = 1;
    s->sync.cdm_write_img_dims = write_dims;
+   /* Keep the destination disjoint from the test attachments. These
+    * cases vary the vertex read dimensions independently. */
+   s->sync.cdm_write_img_bloom = BITFIELD64_BIT(3);
    return s;
 }
 

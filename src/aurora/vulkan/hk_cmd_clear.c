@@ -233,6 +233,15 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                : hk_whole_layer_uses_fast_clear(cmd, image, plane, level,
                                                 base_array_layer, layer_count,
                                                 true);
+         const bool allow_gfx_override =
+            !compressed_only && cmd->sync.kind_override == HK_SYNC_GFX &&
+            (cmd->state.deferred_clear_flushing ||
+             cmd->state.clear_only_vdm_replacing);
+         const bool whole_tile_fill =
+            !compressed_only &&
+            (whole_3d || image->vk.image_type != VK_IMAGE_TYPE_3D);
+         const bool dst_image_only = !compressed_only;
+
          if (fast_clear) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
             const uint64_t meta_layer_stride_tl_64 =
@@ -269,12 +278,17 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                      ? (uint32_t)meta_layer_stride_tl_64
                      : 0;
                struct agx_grid grid = agx_3d(meta_w, meta_h, layer_count);
+               struct hk_sync_cdm_write_scope img_scope;
+               hk_sync_note_cdm_image_write_begin(cmd, &img_scope);
                libagx_fast_clear(cmd, grid, barrier, meta_addr, address,
                                  meta_w, meta_h, tilesize.width_el,
                                  tilesize.height_el, meta_layer_stride_tl,
                                  layer_stride_uint4, meta_tile_h_log2,
                                  blocksize_log2, samples_log2, c[0], c[1], c[2],
                                  c[3], word, 0, 0);
+               hk_sync_note_cdm_image_write_end_ex(
+                  cmd, &img_scope, image, allow_gfx_override, whole_tile_fill,
+                  dst_image_only);
             } else {
                for (uint32_t layer = 0; layer < layer_count; ++layer) {
                   const uint64_t layer_meta_addr =
@@ -283,12 +297,17 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   const uint64_t layer_addr =
                      address + (uint64_t)layer * layout->layer_stride_B;
                   struct agx_grid grid = agx_3d(meta_w, meta_h, 1);
+                  struct hk_sync_cdm_write_scope img_scope;
+                  hk_sync_note_cdm_image_write_begin(cmd, &img_scope);
                   libagx_fast_clear(cmd, grid, barrier, layer_meta_addr,
                                     layer_addr, meta_w, meta_h,
                                     tilesize.width_el, tilesize.height_el, 0, 0,
                                     meta_tile_h_log2, blocksize_log2,
                                     samples_log2, c[0], c[1], c[2], c[3], word,
                                     0, 0);
+                  hk_sync_note_cdm_image_write_end_ex(
+                     cmd, &img_scope, image, allow_gfx_override,
+                     whole_tile_fill, dst_image_only);
                }
             }
             if (image->g17p_storage_decomp) {
@@ -310,10 +329,15 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                layer_stride_uint4_64 <= UINT32_MAX
                   ? (uint32_t)layer_stride_uint4_64
                   : 0;
+            struct hk_sync_cdm_write_scope img_scope;
+            hk_sync_note_cdm_image_write_begin(cmd, &img_scope);
             libagx_fill_uint4(
                cmd, agx_2d(agx_fill_uint4_threads_x(count_uint4), layer_count),
                barrier, address, layer_stride_uint4, count_uint4, c[0], c[1],
                c[2], c[3]);
+            hk_sync_note_cdm_image_write_end_ex(
+               cmd, &img_scope, image, allow_gfx_override, whole_tile_fill,
+               dst_image_only);
             if ((depth_fill || stencil_fill) && level == 0 &&
                 !cmd->state.deferred_clear_flushing &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
@@ -328,9 +352,14 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                while (remaining > 0) {
                   const uint32_t chunk =
                      (uint32_t)MIN2(remaining, (uint64_t)UINT32_MAX);
+                  struct hk_sync_cdm_write_scope img_scope;
+                  hk_sync_note_cdm_image_write_begin(cmd, &img_scope);
                   libagx_fill_uint4(
                      cmd, agx_2d(agx_fill_uint4_threads_x(chunk), 1), barrier,
                      chunk_addr, 0, chunk, c[0], c[1], c[2], c[3]);
+                  hk_sync_note_cdm_image_write_end_ex(
+                     cmd, &img_scope, image, allow_gfx_override,
+                     whole_tile_fill, dst_image_only);
                   chunk_addr += (uint64_t)chunk * 16;
                   remaining -= chunk;
                }
@@ -485,10 +514,15 @@ hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
    }
 
    struct agx_grid grid = agx_3d(rect_w_tl, rect_h_tl, 1);
+   struct hk_sync_cdm_write_scope img_scope;
+   hk_sync_note_cdm_image_write_begin(cmd, &img_scope);
    libagx_fast_clear(cmd, grid, barrier, meta_addr, address, meta_w, meta_h,
                      tilesize.width_el, tilesize.height_el, 0, 0,
                      meta_tile_h_log2, blocksize_log2, 0, c[0], c[1], c[2],
                      c[3], word, tile_x_off, tile_y_off);
+   hk_sync_note_cdm_image_write_end_ex(cmd, &img_scope, image,
+                                       cmd->state.clear_only_vdm_replacing,
+                                       false, true);
 
    const bool full_level =
       x0 == 0 && y0 == 0 && x1 == level_extent.width &&

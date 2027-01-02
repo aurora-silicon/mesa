@@ -655,6 +655,7 @@ struct hk_sync_xfer_dst {
    bool device_address;
    bool img_bloom_known;
    bool sparse_unmapped_dst;
+   bool pure_buf_xfer;
 };
 
 #define HK_SYNC_RECENT_VDM_ATT 64
@@ -1168,9 +1169,14 @@ bool hk_sync_late_images_disjoint(
 
 struct hk_sync_vdm_att {
    uint64_t ordinal;
+   /* An edge through this render may be the only path to earlier compute. */
+   uint64_t cdm_wait;
    uint64_t att_bloom;
    /* hk_sync_stream::read_img_bloom. */
    uint64_t read_img_bloom;
+   /* Compute WAR proofs additionally need tracked vertex reads and cannot
+    * use an empty bloom when graphics image tracking is disabled. */
+   uint64_t cdm_war_img_bloom;
    /* Union of hk_image_type_att_dims() across attachments written by this
     * render (0 means unknown / conservative HK_IMG_DIM_ALL). */
    uint8_t att_img_dims;
@@ -1184,7 +1190,26 @@ struct hk_sync_vdm_att {
     * alone: no fragment shader, no external memory writes, exact attachments,
     * no queries/timestamps/aliases/transitions. */
    bool ta_demote_safe;
+   /* Safe for a buffer-only compute stream with exact write_buf_ranges to
+    * demote this render to TA-only when write_buf_ranges is VA-disjoint from
+    * fs_read_buf_ranges (read-only FS, no external memory writes, exact
+    * attachments, no queries/timestamps/aliases/transitions). */
+   bool ta_demote_fs_safe;
+   /* Render is a pure-image meta pass whose sole attachment is WSI swapchain
+    * memory (hk_image_att_bloom_impl() returns UINT64_MAX, so no img_access_exact
+    * compute stream can name a swapchain image in its finite bloom). */
+   bool att_swapchain_only;
+   /* Render wrote external memory strictly through tracked SSBO VA ranges in
+    * fs_write_buf_ranges (no BDA/image/texel/XFB/VS writes, exact attachments
+    * and exact fs_read_buf_ranges). */
+   bool fs_write_buf_exact;
+   /* Render's pre-rasterization buffer reads are completely enumerated in
+    * vtx_read_buf_ranges (for CDM -> VDM.ta_stamp elimination and WAR checks). */
+   bool vtx_buf_read_exact;
    struct hk_sync_att_list written_atts;
+   struct hk_sync_va_ranges fs_read_buf_ranges;
+   struct hk_sync_va_ranges fs_write_buf_ranges;
+   struct hk_sync_va_ranges vtx_read_buf_ranges;
 };
 
 #define HK_SYNC_RECENT_CDM 64
@@ -1194,19 +1219,51 @@ struct hk_sync_cdm_rec {
    /* Highest VDM ordinal this CDM command depended on (for transitive
     * VDM -> CDM -> VDM execution-chain checks in ta_compute_images()). */
    uint64_t vdm_wait;
-   /* Bloom of optimal storage images written when pure_opt_img is true
-    * (UINT64_MAX if unknown/unsafe). */
-   uint64_t write_img_bloom;
-   /* Device image_va_alias_gen at the time write_img_bloom was captured;
-    * if image_va_alias_gen advances before a later VDM submit checks this
-    * record, write_img_bloom is treated conservatively as UINT64_MAX. */
    uint64_t write_img_alias_gen;
+   /* Highest VDM ordinal whose full (fragment) completion this CDM waited on
+    * directly (excludes TA-only VDM waits, which do not prove FRG completion). */
+   uint64_t full_vdm_wait;
+   /* Highest CDM ordinal this CDM waited on directly (for bounded per-chain
+    * transitive full-VDM coverage proofs under out-of-order exact_prior). */
+   uint64_t cdm_wait;
+   /* Exact bloom of VkImages written when write_img_exact is true, else
+    * UINT64_MAX. */
+   uint64_t write_img_bloom;
+   /* Exact bloom of VkImages read or written when img_access_exact is true,
+    * else UINT64_MAX. */
+   uint64_t access_img_bloom;
+   /* Exact bloom of VkImages that may have been written partially (not proven
+    * whole-tile) when write_img_exact is true and tile tracking is complete;
+    * equal to write_img_bloom otherwise (fail-closed). */
+   uint64_t write_img_partial_bloom;
    /* Bitmask of enum hk_img_dim_bits written when pure_opt_img is true. */
    uint8_t write_img_dims;
    /* True only when every launch in the CDM stream was positively proven to
     * write exclusively non-buffer VkImages via writes_optimal_images_only,
     * with no queries, timestamps, transitions, heap resets, or host flushes. */
    bool pure_opt_img;
+   /* True only when every launch in the CDM stream recorded its exact written
+    * image bloom in write_img_bloom (no queries/timestamps/aliases/overflow). */
+   bool write_img_exact;
+   /* True only when every launch in the CDM stream recorded its exact accessed
+    * (read + write) image bloom in access_img_bloom. */
+   bool img_access_exact;
+   /* True only when every launch in the CDM stream had its written buffer VA
+    * ranges enumerated completely in write_buf_ranges, with no BDA/global/
+    * texel-buffer writes, queries, timestamps, transitions, heap resets, or
+    * host flushes. */
+   bool buf_write_exact;
+   /* True only when every launch in the CDM stream had its read buffer VA
+    * ranges (UBOs, SSBOs, copy src, indirect args) enumerated completely in
+    * read_buf_ranges. */
+   bool buf_read_exact;
+   /* True only when the CDM stream is a pure indirect-VDM pre-graphics stream
+    * that writes only driver-internal VDM command streams (no app VkBuffers or
+    * VkImages). Safe for a later indirect_vdm_pre_gfx rewind to skip, but NOT
+    * for a render's TA wait (its owning render must still wait on it). */
+   bool pure_indirect_vdm_pre_gfx;
+   struct hk_sync_va_ranges write_buf_ranges;
+   struct hk_sync_va_ranges read_buf_ranges;
 };
 
 /* The resolved fields of one occurrence of a stream in a submission. */
@@ -1274,6 +1331,9 @@ struct hk_sync_stream {
    /* The only unknown reads at record time are these late descriptor sets.
     * Keep normal recording conservative and refine only at submit. */
    bool vtx_img_deferred;
+   /* vtx_read_buf_ranges is still a conservative summary for history. */
+   bool vtx_range_detail;
+   bool fs_range_detail;
    /* Pre-rasterization work writes external memory or transform feedback: its
     * vertex half requires full execution ordering against all earlier graphics
     * barriers (HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG), including buffer-only
@@ -1314,6 +1374,9 @@ struct hk_sync_stream {
    uint64_t vtx_ind_checked_addr;
    uint64_t vtx_ind_checked_size;
    uint64_t att_bloom;
+   /* True only when this VDM stream is a pure-image meta draw targeting WSI
+    * swapchain memory (whose att_bloom is UINT64_MAX). */
+   bool att_swapchain_only;
    uint64_t vtx_img_bloom;
    struct hk_sync_deferred_img_sets vtx_uab_img_sets;
    uint64_t xfer_img_bloom;
@@ -1335,6 +1398,9 @@ struct hk_sync_stream {
    uint64_t cdm_write_img_bloom;
    uint8_t cdm_write_img_dims;
    bool cdm_pure_opt_img_poisoned;
+   /* Clears and in-place decompressions access only their destination
+    * image, including its metadata. They never access application buffers. */
+   uint32_t cdm_dst_only_img_cmds;
    /* Exact CDM image access bloom tracking (reads + writes): when
     * cdm_img_access_cmds == cs->stats.cmds, every launch in this CDM stream
     * recorded its accessed-image bloom in cdm_img_access_bloom; otherwise
@@ -1343,8 +1409,9 @@ struct hk_sync_stream {
    uint32_t cdm_img_access_cmds;
    uint64_t cdm_img_access_bloom;
    /* Submit-time UAB compute image access tracking, kept separate from
-    * cdm_img_access_bloom/cdm_img_access_cmds so existing sync DAG ordering
-    * remains unchanged. When !cdm_access_uab_poisoned and
+    * cdm_img_access_bloom so legacy readers fail closed while dead-clear VDM
+    * stripping and sync DAG analysis resolve eligible compute UAB sets at
+    * submit time. When !cdm_access_uab_poisoned and
     * cdm_img_access_cmds == cs->stats.cmds, cdm_access_uab_base_bloom holds
     * the exact non-UAB bloom and cdm_access_uab_img_sets lists the eligible
     * compute UAB sets whose monotonic blooms are resolved at submit time. */
@@ -1353,12 +1420,70 @@ struct hk_sync_stream {
       struct hk_sync_uab_set_entry {
          const struct hk_descriptor_set *set;
          uint64_t alloc_id;
-      } entries[8];
+      } entries[32];
       uint8_t count;
       bool overflowed;
    } cdm_access_uab_img_sets;
    bool cdm_access_uab_poisoned;
+   /* Exact CDM image write bloom tracking (storage image writes + buffer-only
+    * transfers + whole-tile clears + fs2cs): when cdm_write_img_cmds ==
+    * cs->stats.cmds, cdm_tracked_write_bloom covers every VkImage written by this
+    * CDM stream (0 for pure buffer work, UINT64_MAX on unsafe/UAB/alias).
+    * When cdm_write_img_tile_tracked_cmds == cs->stats.cmds as well,
+    * cdm_write_img_partial_bloom covers every VkImage written by a non-whole-
+    * tile operation (0 for whole-level clears, whole-attachment fs2cs, and
+    * zero-image buffer ops); otherwise effective partial bloom fails closed
+    * to cdm_tracked_write_bloom. */
+   uint32_t cdm_write_img_cmds;
+   uint32_t cdm_write_img_tile_tracked_cmds;
+   uint64_t cdm_tracked_write_bloom;
+   uint64_t cdm_write_img_partial_bloom;
    struct hk_sync_deferred_img_sets cdm_write_uab_img_sets;
+   /* Exact CDM buffer write VA ranges (writable CS SSBOs + pure buffer
+    * transfers): exact when !cdm_write_buf_poisoned &&
+    * cdm_write_buf_ranges.exact && cdm_write_buf_tracked_cmds == cs->stats.cmds. */
+   uint32_t cdm_write_buf_tracked_cmds;
+   bool cdm_write_buf_poisoned;
+   struct hk_sync_va_ranges cdm_write_buf_ranges;
+   struct hk_sync_deferred_buf_sets cdm_write_uab_buf_sets;
+   /* Exact CDM buffer read VA ranges (CS UBOs + SSBOs + copy src + indirect
+    * dispatch/pre-gfx argument ranges): exact when !cdm_read_buf_poisoned &&
+    * cdm_read_buf_ranges.exact && cdm_read_buf_tracked_cmds == cs->stats.cmds. */
+   uint32_t cdm_read_buf_tracked_cmds;
+   bool cdm_read_buf_poisoned;
+   struct hk_sync_va_ranges cdm_read_buf_ranges;
+   struct hk_sync_deferred_buf_sets cdm_read_uab_buf_sets;
+   /* Exact pre-graphics indirect/count buffer VA ranges read by a pure
+    * indirect_vdm_pre_gfx CDM stream. */
+   uint32_t indirect_buf_tracked_cmds;
+   struct hk_sync_va_ranges indirect_buf_ranges;
+   /* Exact VDM fragment-shader read buffer VA ranges (UBO/SSBO bindings with
+    * VK_SHADER_STAGE_FRAGMENT_BIT), used to prove FS WAR disjointness for
+    * CDM -> VDM.ta_stamp demotion on read-only and SSBO-only fragment passes. */
+   uint32_t fs_read_buf_tracked_cmds;
+   bool fs_read_buf_memo_valid;
+   uint64_t fs_read_buf_memo_desc_gen;
+   const struct hk_api_shader *fs_read_buf_memo_fs;
+   struct hk_sync_va_ranges fs_read_buf_ranges;
+   struct hk_sync_deferred_buf_sets fs_uab_buf_sets;
+   /* Exact VDM fragment-shader SSBO write VA ranges (writable SSBO bindings
+    * with VK_SHADER_STAGE_FRAGMENT_BIT, no BDA/image/texel/XFB/VS writes). */
+   uint32_t fs_write_buf_tracked_cmds;
+   struct hk_sync_va_ranges fs_write_buf_ranges;
+   struct hk_sync_deferred_buf_sets fs_write_uab_buf_sets;
+   /* Exact VDM vertex/indirect read buffer VA ranges (VB + IB + indirect +
+    * count + conditional predicate + VS UBO/SSBO bindings), used by
+    * resolve_exact_cdm_ta() to skip VA-disjoint earlier CDM streams on TA. */
+   uint32_t vtx_read_buf_tracked_cmds;
+   bool vtx_read_buf_memo_valid;
+   bool vtx_read_buf_memo_indexed;
+   uint64_t vtx_read_buf_memo_desc_gen;
+   uint64_t vtx_read_buf_memo_vb_gen;
+   uint64_t vtx_read_buf_memo_ib_addr;
+   uint64_t vtx_read_buf_memo_ib_range;
+   const struct hk_api_shader *vtx_read_buf_memo_vs;
+   struct hk_sync_va_ranges vtx_read_buf_ranges;
+   struct hk_sync_deferred_buf_sets vtx_uab_buf_sets;
    /* For a render: its vertex half takes every HK_SYNC_GFX_IMG wait, never
     * narrowed by excl_atts: set by hk_sync_vertex_images() and
     * hk_sync_vertex_exec() (memory writes, transform feedback, software
@@ -1409,6 +1534,17 @@ struct hk_sync_stream {
     * (HK_SYNC_GFX_IMG) dependencies stay on the render itself unless other
     * pre-graphics work later enters this stream. */
    bool indirect_vdm_pre_gfx;
+   /* True when a CDM stream carries HK_SYNC_GFX work other than pure
+    * indirect_vdm_pre_gfx (e.g. fs2cs, robust-index repair, tess/GS/mesh,
+    * storage decompression, VDM truncate, DGC patch, or a promoted pre_gfx). */
+   bool has_non_indirect_vdm_gfx;
+   /* True when a CDM stream carries HK_SYNC_GFX work whose buffer/image writes
+    * are not exactly tracked for VDM TA disjointness (any pre_gfx / robust-
+    * index / resolve / subrect clear / untracked fs2cs / promoted pre_gfx).
+    * Distinct from has_non_indirect_vdm_gfx so tracked whole-level deferred
+    * clears and tracked fs2cs passes remain exact while pre_gfx streams stay
+    * fail-closed against their own render's TA. */
+   bool has_untracked_gfx_cdm;
    /* Pre-graphics CDM stream created while no active pre-rasterization stage
     * reads images or writes external memory and the tilebuffer does not spill:
     * HK_SYNC_GFX_IMG is omitted from its carried requirements unless upgraded
@@ -1962,6 +2098,7 @@ struct hk_sync_state {
     * UINT64_MAX. */
    bool used_alias_att_bloom;
    uint64_t alias_att_bloom_gen;
+   uint64_t alias_buf_img_gen;
 
    /* True when a VkBufferMemoryBarrier2 in this command buffer omitted
     * HK_SYNC_GFX_IMG because no linear image aliased a VkBuffer at record
@@ -1977,6 +2114,14 @@ struct hk_sync_state {
    uint32_t def_buf_barrier_vb_mask;
    uint32_t def_buf_barrier_ind_mask;
    uint32_t def_buf_barrier_gen;
+
+   /* Active caller-tracked pure buffer-transfer or pure image-write meta
+    * scope (hk_sync_note_cdm_xfer_buf_write_begin /
+    * hk_sync_note_cdm_image_write_begin). While non-NULL, meta compute
+    * dispatches defer write-tracking/poisoning to the enclosing _end() hook
+    * instead of unconditionally poisoning cdm_write_buf_* /
+    * cdm_tracked_write_bloom in hk_sync_note_cdm_dispatch_writes(). */
+   struct hk_sync_cdm_write_scope *cdm_write_scope;
 
    /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
     * overwritten via a full struct assignment before its count advances, and
@@ -2458,6 +2603,9 @@ uint64_t hk_image_att_bloom_cmd(struct hk_cmd_buffer *cmd,
                                 const struct vk_image *image);
 void hk_sync_note_alias_att_bloom(struct hk_cmd_buffer *cmd,
                                   uint64_t alias_gen);
+void hk_sync_note_alias_att_bloom_ex(struct hk_cmd_buffer *cmd,
+                                     uint64_t alias_gen,
+                                     uint64_t buf_img_gen);
 void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
                                    const VkDependencyInfo *info,
                                    bool image_class);
@@ -2561,7 +2709,7 @@ void hk_sync_check_cs(struct hk_cmd_buffer *cmd);
 void hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
-#define HK_SYNC_MAX_UAB_SETS 8
+#define HK_SYNC_MAX_UAB_SETS 32
 
 static inline bool
 hk_sync_uab_set_list_add(struct hk_sync_uab_set_list *list,
@@ -3058,11 +3206,16 @@ void hk_sync_assign_submit_slots(struct hk_cmd_buffer *cmd);
 bool hk_sync_can_defer_unordered_start_ts(struct hk_cmd_buffer *cmd);
 
 /* For each old CDM prefix, the surviving prefix length and the absolute
- * CDM and VDM dependencies inherited from removed copies. */
+ * CDM and VDM dependencies inherited from removed copies.
+ * direct_vdm is non-zero only while the prefix ends in absorbed/stripped
+ * entries (reset to 0 on a surviving CDM stream) so unrelated non-stamp
+ * consumers of a later surviving CDM stream do not inherit an earlier
+ * absorbed bare stamp carrier's VDM wait. */
 struct hk_sync_cdm_remap {
    uint32_t index;
    uint64_t prior;
    uint64_t vdm;
+   uint64_t direct_vdm;
 };
 
 /* For each old VDM prefix, the surviving prefix length and the absolute
@@ -3155,6 +3308,21 @@ unsigned hk_sync_strip_dead_clear_vdms(
    unsigned stream_count, const bool *strip_vdm_mask,
    struct hk_sync_vdm_remap *vdm_map,
    const struct hk_sync_vdm_pre_state *pre_vdm);
+
+/* Hoist pure indirect_vdm_pre_gfx CDM streams ahead of intervening VA-disjoint
+ * CDM streams within a single exact-prior submission when doing so strictly
+ * shrinks the owning render's TA CDM prefix barrier (barrier_ta[HK_SYNC_CDM]).
+ * Populates emit_order[0..stream_count-1] with the submission emission order,
+ * remaps CDM indices/barriers in resolved[] and queue->sync ordinals/recent_cdm,
+ * and returns the number of hoisted pre_gfx streams (0 when unchanged). */
+unsigned hk_sync_hoist_pre_gfx_cdms(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t sq_vdm_count, uint32_t sq_cdm_count,
+   struct hk_sync_resolved *resolved, unsigned stream_count,
+   const bool *skip_mask, bool alias_mem_stale, bool alias_att_bloom_stale,
+   bool linear_alias_live, bool cross_type_img_alias, bool live_3d_2d_compat,
+   uint32_t *emit_order);
 
 /* Per-stream absorbed end timestamps attached at submit time: up to 1 primary
  * end-timestamp slot (ts.end / ts_frag.end) plus 8 kernel end-timestamp copy

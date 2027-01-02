@@ -5626,7 +5626,7 @@ static_assert(HK_G17P_SIBLING_QUEUES <= HK_QUEUE_SIBLINGS_MAX,
 /* A submission a sibling kernel queue may run (hk_queue::sib): its streams
  * dispatch at least HK_G17P_SIBLING_MIN_THREADS threads each (or only
  * internal work), it depends on no earlier submission (every stream's prior
- * is zero or names a command of this submission, see hk_sync_dag_node) and holds
+ * is zero or names a command of this submission, see resolve_one) and holds
  * only plain compute streams, without query access, timestamps, scratch or
  * ray queries.
  * Anything that needs the primary kernel queue's own state stays there. */
@@ -12222,6 +12222,82 @@ check_ts_aliases:
          }
       }
    }
+   unsigned hoisted_pre_gfx = 0;
+   uint32_t *hoist_order = NULL;
+   struct hk_cs **hoist_streams = NULL;
+   uint32_t *hoist_cb_idx = NULL;
+   if (sync_ok && resolve && resolved && queue->sync.exact_prior &&
+       !queue->sync.serialize && !prepend_cdm && !chain_first &&
+       !any_uses_events && !drain_cut_count && !trailing_render_stores_drain &&
+       !dev->dev.is_virtio && resolved_count >= 3 &&
+       sq_count[HK_SYNC_CDM] >= 2 && sq_count[HK_SYNC_VDM] >= 1) {
+      bool dup_cb = false;
+      bool alias_mem_stale_any = false;
+      bool alias_att_bloom_stale_any = false;
+      for (unsigned ci = 0; ci < submit->command_buffer_count; ++ci) {
+         struct hk_cmd_buffer *cb_ci = cmds[ci];
+         if (cb_ci->sync.has_alias_image_render &&
+             cb_ci->sync.buffer_alias_mem_gen !=
+                p_atomic_read(&dev->buffer_alias_mem_gen))
+            alias_mem_stale_any = true;
+         if (cb_ci->sync.used_alias_att_bloom &&
+             cb_ci->sync.alias_att_bloom_gen !=
+                __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE))
+            alias_att_bloom_stale_any = true;
+         for (unsigned cj = ci + 1; cj < submit->command_buffer_count; ++cj) {
+            if (cmds[ci] == cmds[cj]) {
+               dup_cb = true;
+               break;
+            }
+         }
+      }
+      if (!dup_cb && !alias_mem_stale_any && !alias_att_bloom_stale_any &&
+          util_dynarray_resize(&queue->hoist_order, uint32_t, resolved_count) &&
+          (!absorbed_cdm ||
+           util_dynarray_resize(&queue->hoist_skip_mask, bool,
+                                resolved_count))) {
+         const bool *hoist_skip = effective_skip_mask;
+         if (absorbed_cdm) {
+            bool *hskip = queue->hoist_skip_mask.data;
+            for (unsigned si = 0; si < resolved_count; ++si)
+               hskip[si] =
+                  (effective_skip_mask && effective_skip_mask[si]) ||
+                  absorbed_mask[si];
+            hoist_skip = hskip;
+         }
+         hoist_order = queue->hoist_order.data;
+         hoisted_pre_gfx = hk_sync_hoist_pre_gfx_cdms(
+            &queue->sync, cmds, submit->command_buffer_count, prior_base,
+            sq_count[HK_SYNC_VDM], sq_count[HK_SYNC_CDM],
+            queue->sync_resolved.data, resolved_count, hoist_skip,
+            alias_mem_stale_any, alias_att_bloom_stale_any, false, false, false,
+            hoist_order);
+         if (hoisted_pre_gfx > 0) {
+            if (util_dynarray_resize(&queue->hoist_streams, struct hk_cs *,
+                                     resolved_count) &&
+                util_dynarray_resize(&queue->hoist_cb_idx, uint32_t,
+                                     resolved_count)) {
+               hoist_streams = queue->hoist_streams.data;
+               hoist_cb_idx = queue->hoist_cb_idx.data;
+               unsigned flat = 0;
+               for (unsigned ci = 0; ci < submit->command_buffer_count; ++ci) {
+                  list_for_each_entry(struct hk_cs, cs_it,
+                                      &cmds[ci]->control_streams, node) {
+                     hoist_streams[flat] = cs_it;
+                     hoist_cb_idx[flat] = ci;
+                     flat++;
+                  }
+               }
+               if (unlikely(anatomy)) {
+                  hk_frame_anatomy_note(dev, "pre_gfx_hoist count=%u",
+                                        hoisted_pre_gfx);
+               }
+            } else {
+               sync_ok = false;
+            }
+         }
+      }
+   }
    if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
@@ -12270,7 +12346,7 @@ check_ts_aliases:
    bool sib_earlier = false;
    if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_total &&
        !fused_vdm_stripped && !dead_clear_vdm_stripped && !absorbed_cdm &&
-       !drain_cut_count && !trailing_render_stores_drain &&
+       !hoisted_pre_gfx && !drain_cut_count && !trailing_render_stores_drain &&
        !unlikely(anatomy) &&
        !extra_bo_count &&
        !wait_any_floor[HK_SYNC_VDM] && !wait_any_floor[HK_SYNC_CDM] &&
@@ -12375,57 +12451,88 @@ check_ts_aliases:
       nr_cdm++;
    }
 
+   if (dev->dev.debug & AGX_DBG_PERF) {
+      for (unsigned ci = 0; ci < submit->command_buffer_count; ++ci) {
+         struct hk_cmd_buffer *cb_dbg =
+            (struct hk_cmd_buffer *)submit->command_buffers[ci];
+         perf_debug(cb_dbg, "Barrier renders: kept=%" PRIu64 " splits=%" PRIu64,
+                    cb_dbg->state.barrier_stats.kept,
+                    cb_dbg->state.barrier_stats.splits);
+         for (unsigned r = 0; r < HK_BARRIER_SPLIT_COUNT; ++r) {
+            perf_debug(cb_dbg, "Barrier split reason %s=%" PRIu64,
+                       hk_barrier_split_reason_name(r),
+                       cb_dbg->state.barrier_stats.reason[r]);
+         }
+      }
+   }
+
    bool packed_atomics = false;
    unsigned stream_idx = 0;
    unsigned rt_replay_idx = 0;
    struct hk_queue_deferred_reset deferred[HK_HEAP_SLOTS] = {0};
    uint8_t defer_order[HK_HEAP_SLOTS] = {0};
    unsigned defer_count = 0;
-   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
-      struct hk_cmd_buffer *cmdbuf =
-         (struct hk_cmd_buffer *)submit->command_buffers[i];
-
-      if (dev->dev.debug & AGX_DBG_PERF) {
-         perf_debug(cmdbuf, "Barrier renders: kept=%" PRIu64 " splits=%" PRIu64,
-                    cmdbuf->state.barrier_stats.kept,
-                    cmdbuf->state.barrier_stats.splits);
-         for (unsigned r = 0; r < HK_BARRIER_SPLIT_COUNT; ++r) {
-            perf_debug(cmdbuf, "Barrier split reason %s=%" PRIu64,
-                       hk_barrier_split_reason_name(r),
-                       cmdbuf->state.barrier_stats.reason[r]);
-         }
-      }
-
-      if (cmdbuf->sync.heap_pass && defer_count) {
-         while (defer_count) {
-            VkResult res = hk_queue_emit_deferred_heap_reset(
-               dev, queue, payload, anatomy, pending, deferred, defer_order,
-               &defer_count, defer_order[0], sib_rewrite, agx3_note_cdm_cover,
-               prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
-               host_writes ? &flushed_cdm : NULL);
-            if (res != VK_SUCCESS) {
-               if (host_job)
-                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
-               free(strip_mask_heap);
-               free(syncs_heap);
-               return res;
+   unsigned cur_cb = 0;
+   struct list_head *cur_node = NULL;
+   for (unsigned emit_pos = 0; emit_pos < resolved_count; ++emit_pos) {
+      unsigned i;
+      struct hk_cmd_buffer *cmdbuf;
+      struct hk_cs *cs;
+      unsigned cur_stream_idx;
+      if (unlikely(hoisted_pre_gfx)) {
+         cur_stream_idx = hoist_order[emit_pos];
+         cs = hoist_streams[cur_stream_idx];
+         i = hoist_cb_idx[cur_stream_idx];
+         cmdbuf = (struct hk_cmd_buffer *)submit->command_buffers[i];
+      } else {
+         while (!cur_node && cur_cb < submit->command_buffer_count) {
+            struct hk_cmd_buffer *cb_it =
+               (struct hk_cmd_buffer *)submit->command_buffers[cur_cb];
+            if (cb_it->sync.heap_pass && defer_count) {
+               while (defer_count) {
+                  VkResult res = hk_queue_emit_deferred_heap_reset(
+                     dev, queue, payload, anatomy, pending, deferred,
+                     defer_order, &defer_count, defer_order[0], sib_rewrite,
+                     agx3_note_cdm_cover, prior_base, kq_base, &sib_earlier,
+                     nr_vdm, &nr_cdm, host_writes ? &flushed_cdm : NULL);
+                  if (res != VK_SUCCESS) {
+                     if (host_job)
+                        hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+                     free(strip_mask_heap);
+                     free(syncs_heap);
+                     return res;
+                  }
+               }
             }
+            if (!list_is_empty(&cb_it->control_streams)) {
+               cur_node = cb_it->control_streams.next;
+               break;
+            }
+            cur_cb++;
          }
+         if (!cur_node)
+            break;
+         i = cur_cb;
+         cmdbuf = (struct hk_cmd_buffer *)submit->command_buffers[i];
+         cs = list_entry(cur_node, struct hk_cs, node);
+         cur_node = cur_node->next;
+         if (cur_node == &cmdbuf->control_streams) {
+            cur_node = NULL;
+            cur_cb++;
+         }
+         cur_stream_idx = stream_idx++;
       }
-
-      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-         const unsigned cur_stream_idx = stream_idx++;
-         if (has_packed_bos && cs->uses_global_atomics)
-            packed_atomics = true;
-         const struct hk_sync_resolved *sync =
-            resolved ? resolved++ : &cs->sync.resolved;
-         if (stripped_total && combined_strip_mask[cur_stream_idx])
-            continue;
-         if (fused_vdm_stripped && fused_vdm_mask[cur_stream_idx])
-            continue;
-         if (dead_clear_vdm_stripped && dead_clear_vdm_mask[cur_stream_idx])
-            continue;
-         if (absorbed_cdm && absorbed_mask[cur_stream_idx]) {
+      if (has_packed_bos && cs->uses_global_atomics)
+         packed_atomics = true;
+      const struct hk_sync_resolved *sync =
+         resolved ? &resolved[cur_stream_idx] : &cs->sync.resolved;
+      if (stripped_total && combined_strip_mask[cur_stream_idx])
+         continue;
+      if (fused_vdm_stripped && fused_vdm_mask[cur_stream_idx])
+         continue;
+      if (dead_clear_vdm_stripped && dead_clear_vdm_mask[cur_stream_idx])
+         continue;
+      if (absorbed_cdm && absorbed_mask[cur_stream_idx]) {
             /* Pending until this submission retires, whichever command's
              * timestamp slot or query copy publishes it. */
             hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
@@ -13256,6 +13363,27 @@ check_ts_aliases:
                util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
             }
             nr_vdm++;
+         }
+   }
+
+   while (!hoisted_pre_gfx && defer_count &&
+          cur_cb < submit->command_buffer_count) {
+      struct hk_cmd_buffer *cb_it =
+         (struct hk_cmd_buffer *)submit->command_buffers[cur_cb++];
+      if (cb_it->sync.heap_pass) {
+         while (defer_count) {
+            VkResult res = hk_queue_emit_deferred_heap_reset(
+               dev, queue, payload, anatomy, pending, deferred, defer_order,
+               &defer_count, defer_order[0], sib_rewrite, agx3_note_cdm_cover,
+               prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
+               host_writes ? &flushed_cdm : NULL);
+            if (res != VK_SUCCESS) {
+               if (host_job)
+                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+               free(strip_mask_heap);
+               free(syncs_heap);
+               return res;
+            }
          }
       }
    }
@@ -20394,7 +20522,38 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
             dst->sync.indirect_vdm_pre_gfx = pre->sync.indirect_vdm_pre_gfx;
+            dst->sync.has_non_indirect_vdm_gfx =
+               pre->sync.has_non_indirect_vdm_gfx;
+            dst->sync.has_untracked_gfx_cdm = pre->sync.has_untracked_gfx_cdm;
             dst->sync.pre_gfx_no_img_sync = pre->sync.pre_gfx_no_img_sync;
+            dst->sync.indirect_buf_tracked_cmds =
+               pre->sync.indirect_buf_tracked_cmds;
+            dst->sync.indirect_buf_ranges = pre->sync.indirect_buf_ranges;
+            dst->sync.cdm_pure_opt_img_poisoned =
+               pre->sync.cdm_pure_opt_img_poisoned;
+            dst->sync.cdm_pure_opt_img_cmds = pre->sync.cdm_pure_opt_img_cmds;
+            dst->sync.cdm_write_img_dims = pre->sync.cdm_write_img_dims;
+            dst->sync.cdm_img_access_bloom = pre->sync.cdm_img_access_bloom;
+            dst->sync.cdm_img_access_cmds = pre->sync.cdm_img_access_cmds;
+            dst->sync.cdm_tracked_write_bloom = pre->sync.cdm_tracked_write_bloom;
+            dst->sync.cdm_write_img_cmds = pre->sync.cdm_write_img_cmds;
+            dst->sync.cdm_write_img_tile_tracked_cmds =
+               pre->sync.cdm_write_img_tile_tracked_cmds;
+            dst->sync.cdm_write_img_partial_bloom =
+               pre->sync.cdm_write_img_partial_bloom;
+            dst->sync.cdm_write_uab_img_sets = pre->sync.cdm_write_uab_img_sets;
+            dst->sync.cdm_write_buf_poisoned = pre->sync.cdm_write_buf_poisoned;
+            dst->sync.cdm_write_buf_tracked_cmds =
+               pre->sync.cdm_write_buf_tracked_cmds;
+            dst->sync.cdm_write_buf_ranges = pre->sync.cdm_write_buf_ranges;
+            dst->sync.cdm_write_uab_buf_sets = pre->sync.cdm_write_uab_buf_sets;
+            dst->sync.cdm_read_buf_poisoned = pre->sync.cdm_read_buf_poisoned;
+            dst->sync.cdm_read_buf_tracked_cmds =
+               pre->sync.cdm_read_buf_tracked_cmds;
+            dst->sync.cdm_read_buf_ranges = pre->sync.cdm_read_buf_ranges;
+            dst->sync.cdm_read_uab_buf_sets = pre->sync.cdm_read_uab_buf_sets;
+            dst->sync.cdm_dst_only_img_cmds =
+               pre->sync.cdm_dst_only_img_cmds;
             dst->sync.xfer_img_bloom = pre->sync.xfer_img_bloom;
             const uint16_t pre_carry = hk_sync_stream_carry(&dst->sync,
                                                             dst->sync.kind);
@@ -20463,6 +20622,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.reads_images = post->sync.reads_images;
             dst->sync.writes_images = post->sync.writes_images;
             dst->sync.cdm_access_uab_poisoned = true;
+            dst->sync.has_non_indirect_vdm_gfx = true;
+            dst->sync.has_untracked_gfx_cdm = true;
+            dst->sync.cdm_write_buf_poisoned = true;
+            hk_sync_va_ranges_poison(&dst->sync.cdm_write_buf_ranges);
+            dst->sync.cdm_tracked_write_bloom = UINT64_MAX;
+            dst->sync.cdm_write_img_partial_bloom = UINT64_MAX;
             dst->sync.xfer_img_bloom = post->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = post->sync.dep[sq].prior;
@@ -21643,6 +21808,16 @@ hk_queue_trim_scratch(struct hk_queue *queue)
    if (unlikely(queue->render_store_drain_cuts.capacity >
                 HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
       util_dynarray_fini(&queue->render_store_drain_cuts);
+   if (unlikely(queue->hoist_order.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->hoist_order);
+   if (unlikely(queue->hoist_streams.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->hoist_streams);
+   if (unlikely(queue->hoist_cb_idx.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->hoist_cb_idx);
+   if (unlikely(queue->hoist_skip_mask.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->hoist_skip_mask);
 }
 
 static VkResult
@@ -23481,6 +23656,10 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->dead_clear_pet_mask);
    util_dynarray_fini(&queue->dead_clear_skip_mask);
    util_dynarray_fini(&queue->dead_clear_vdm_remap);
+   util_dynarray_fini(&queue->hoist_order);
+   util_dynarray_fini(&queue->hoist_streams);
+   util_dynarray_fini(&queue->hoist_cb_idx);
+   util_dynarray_fini(&queue->hoist_skip_mask);
    util_dynarray_fini(&queue->render_store_drain_cuts);
    util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
