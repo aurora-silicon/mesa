@@ -15,8 +15,9 @@ agx3b_clique_140_skip(unsigned j)
    /* Omit the candidate-queue count check at query+1792 from slot 190. */
    return j == 7u || j == 10u || j == 11u || (j >= 15u && j <= 19u);
 }
-static void body(struct stream *s,const struct agx3_rt_gen1_native_op *ops,unsigned count,bool compact_140,bool compact_147){
+static void body(struct stream *s,const struct agx3_rt_gen1_native_op *ops,unsigned count,bool skip_empty_190,bool compact_140,bool compact_147){
  size_t positions[1024];
+ size_t suspend_skip_bn = SIZE_MAX;
  if(count>1024){s->ok=false;return;}
  for(unsigned j=0;j<count;j++){
   const struct agx3_rt_gen1_native_op *op=&ops[j];positions[j]=s->size;
@@ -35,6 +36,16 @@ static void body(struct stream *s,const struct agx3_rt_gen1_native_op *ops,unsig
   }
   else{CHECK(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,NULL,0,bytes,&n));}
   CHECK(n==op->size);append(s,bytes,n);
+  if(skip_empty_190&&!compact_140&&j==15u){
+   /* Skip bit_or/ldimm/stscs (ops 16..18) when no lane has queued candidates. */
+   suspend_skip_bn=s->size;
+   CHECK(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));
+   append(s,bytes,n);
+  }
+ }
+ if(suspend_skip_bn!=SIZE_MAX){
+  CHECK(19u<count);
+  CHECK(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+suspend_skip_bn,(int64_t)positions[19u]-(int64_t)suspend_skip_bn));
  }
  for(unsigned j=0;j<count;j++){
   if(compact_140&&agx3b_clique_140_skip(j))continue;
@@ -60,7 +71,7 @@ agx3_rt_gen1_clique_body_generate(unsigned slot, uint8_t *out, size_t capacity, 
    for (unsigned i = 0; i < PROGRAM_COUNT; ++i) {
       if (agx3_rt_gen1_clique_programs[i].slot != slot) continue;
       struct stream s = {.ok = true};
-      body(&s, agx3_rt_gen1_clique_programs[i].ops, agx3_rt_gen1_clique_programs[i].count, false, false);
+      body(&s, agx3_rt_gen1_clique_programs[i].ops, agx3_rt_gen1_clique_programs[i].count, slot == 190u, false, false);
       if (!s.ok || 64 + s.size > capacity) return false;
       memset(out, 0, 64);
       memcpy(out, prefix, sizeof(prefix));
@@ -106,7 +117,7 @@ agx3b_rt_gen1_compact_clique_body_generate(unsigned slot, uint8_t *out, size_t c
       if (agx3_rt_gen1_clique_programs[i].slot != source_slot) continue;
       struct stream s = {.ok = true};
       body(&s, agx3_rt_gen1_clique_programs[i].ops, agx3_rt_gen1_clique_programs[i].count,
-           slot == 140u, slot == 147u);
+           false, slot == 140u, slot == 147u);
       if (!s.ok || 64 + s.size > capacity) return false;
       memset(out, 0, 64);
       memcpy(out, prefix, sizeof(prefix));

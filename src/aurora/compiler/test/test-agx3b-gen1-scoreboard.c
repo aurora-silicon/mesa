@@ -29,6 +29,7 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "agx3_rt_gen1_aabb.h"
+#include "agx3_rt_gen1_clique.h"
 #include "agx3_rt_gen1_instance_push.h"
 #include "agx3_rt_gen1_triangle.h"
 
@@ -564,6 +565,19 @@ out:
    return result;
 }
 
+static bool
+gen_clique_190(uint8_t *out, size_t capacity, size_t *length)
+{
+   return agx3_rt_gen1_clique_body_generate(190u, out, capacity, length);
+}
+
+static bool
+gen_compact_clique_140(uint8_t *out, size_t capacity, size_t *length)
+{
+   return agx3b_rt_gen1_compact_clique_body_generate(140u, out, capacity,
+                                                     length);
+}
+
 static const struct {
    const char *name;
    bool (*generate)(uint8_t *out, size_t capacity, size_t *length);
@@ -575,6 +589,8 @@ static const struct {
    {"compact aabb", agx3b_rt_gen1_compact_aabb_body_generate},
    {"instance push", agx3_rt_gen1_instance_push_body_generate, true},
    {"compact instance push", agx3b_rt_gen1_compact_instance_push_body_generate},
+   {"clique 190", gen_clique_190, true},
+   {"compact clique 140", gen_compact_clique_140},
 };
 
 int

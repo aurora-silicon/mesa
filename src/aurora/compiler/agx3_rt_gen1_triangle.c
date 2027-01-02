@@ -241,8 +241,110 @@ emit_cndend1(struct stream *s, const char *name)
    append(s, bytes, n, name, -1);
 }
 
+static void
+emit_cndend1_wait(struct stream *s, uint16_t wait_mask, const char *name)
+{
+   uint8_t bytes[AGX3_CF_MAX_LENGTH], n;
+   RT_ENSURE(agx3_cf_cndend_wait(AGX_ISA_ENCODING_AGX3B, 1, wait_mask, bytes,
+                                 &n));
+   append(s, bytes, n, name, -1);
+}
+
+/* Guard ops 160..428 when no lane in the warp passed either triangle's edge
+ * test (r72 == 0 && r16 == 0). Keeps ops 158..159 (r18/r74 SCS loads) in
+ * flight and branches straight to the all-miss landing pad before op 429,
+ * skipping both f32rcp instructions, opacity/cull selects, opaque clique
+ * reductions, and the entire non-opaque arm. */
+static void
+emit_all_miss_guard(struct stream *s, size_t *all_miss_bn)
+{
+   uint8_t bytes[16], n;
+   const uint16_t src[2] = {72, 16};
+   const enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+   RT_ENSURE(agx3_alu_bit_reg16(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BOR, 97, src,
+                                hints, 0, bytes, &n));
+   append(s, bytes, n, "any-tri-edge-hit", -1);
+   const struct agx3_cf_source_hints cmp_hint = {.discard = true};
+   RT_ENSURE(agx3_cf_icmp_imm16_runtime(AGX_ISA_ENCODING_AGX3B,
+                                        AGX3_CF_ICOND_UGT, 0, 97, 0, cmp_hint,
+                                        0, bytes, &n));
+   append(s, bytes, n, "any-tri-edge-hit-cmp", -1);
+   RT_ENSURE(agx3_cf_cndst(AGX_ISA_ENCODING_AGX3B, 0, false, 1, bytes, &n));
+   append(s, bytes, n, "any-tri-edge-hit-push", -1);
+   *all_miss_bn = s->size;
+   RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, bytes, &n));
+   append(s, bytes, n, "any-tri-edge-hit-skip", -1);
+   emit_cndend1(s, "any-tri-edge-hit-pop");
+}
+
+/* After op 193, r70 holds +inf (u22) iff the lane missed, was culled, or had
+ * t >= t_max. When no active opaque lane beats t_max, branch directly to
+ * op 258 (cndend 1) to skip the 21-op clique SIMD reduction (ops 198..218)
+ * and its early scoreboard waits. */
+static void
+emit_opaque_hit_guard(struct stream *s, size_t *opaque_nohit_bn)
+{
+   uint8_t bytes[16], n;
+   const struct agx3_cf_source_hints cmp_hint = {0};
+   RT_ENSURE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B,
+                                        AGX3_CF_ICOND_EQ, 0, 70, 22, cmp_hint,
+                                        bytes, &n));
+   append(s, bytes, n, "opaque-any-closer-cmp", -1);
+   RT_ENSURE(agx3_cf_cndst(AGX_ISA_ENCODING_AGX3B, 0, true, 1, bytes, &n));
+   append(s, bytes, n, "opaque-any-closer-push", -1);
+   *opaque_nohit_bn = s->size;
+   RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, bytes, &n));
+   append(s, bytes, n, "opaque-any-closer-skip", -1);
+   emit_cndend1(s, "opaque-any-closer-pop");
+}
+
+/* In the non-opaque arm, op 268 produces r64 in {0, 1, 2}, the number of
+ * valid non-opaque triangle hits with t < t_max for this lane. Mask off
+ * r64 == 0 lanes and branch past ops 269..426 when no lane hit; for hitting
+ * lanes only, issue the narrowed 2-dword leaf+56 primitive-rotation load
+ * (r2..r5; r0..r1 is never read in the non-opaque arm) and hoist op 288's
+ * t_max SCS load so both fetches overlap across ops 269..295. */
+static void
+emit_nonopaque_hit_guard(struct stream *s, size_t *nonopaque_miss_bn)
+{
+   uint8_t bytes[16], n;
+   RT_ENSURE(agx3_cf_icmp_imm_wait(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_UGT, 0,
+                                   64, 0, 0, bytes, &n));
+   append(s, bytes, n, "nonopaque-any-hit-cmp", -1);
+   RT_ENSURE(agx3_cf_cndst(AGX_ISA_ENCODING_AGX3B, 0, false, 1, bytes, &n));
+   append(s, bytes, n, "nonopaque-any-hit-push", -1);
+   *nonopaque_miss_bn = s->size;
+   RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, bytes, &n));
+   append(s, bytes, n, "nonopaque-any-hit-skip", -1);
+
+   /* Narrowed 2-dword load of leaf+56 (prim_A, prim_B) into r2..r5 on slot 1.
+    * Op 269 (srl) already waits on slot 1 before consuming r2/r4. */
+   const struct agx3_field_kv ld_fields[] = {
+      {2, 2},   {9, 2},  {10, 2}, {12, 1}, {23, 1}, {24, 1}, {31, 30},
+      {38, 2},  {39, 3}, {54, 1}, {73, 3}, {76, 56}, {79, 2},
+   };
+   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_lddev, 0,
+                               ld_fields, ARRAY_SIZE(ld_fields), NULL, 0,
+                               bytes, &n));
+   append(s, bytes, n, "nonopaque-lddev-prims", -1);
+
+   /* Hoist op 288 (ldscs t_max -> r14 on slot 6) beside lddev leaf+56. */
+   const struct agx3_rt_gen1_native_op *op288 = &agx3_rt_gen1_triangle_ops[288];
+   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op288->name, op288->ep,
+                               op288->fields, op288->nfields, NULL, 0, bytes,
+                               &n));
+   RT_ENSURE(n == op288->size);
+   append(s, bytes, n, "nonopaque-hoist-ldscs-tmax", op288->offset);
+}
+
 struct guard_fixups {
+   size_t all_miss_bn;
+   size_t all_miss_pad;
+   size_t opaque_nohit_bn;
+   size_t nonopaque_miss_bn;
+   size_t nonopaque_miss_cndend;
    size_t opaque_skip_target;
+   size_t opaque_join_b;
    size_t nonopaque_join_b;
    size_t qcheck_skip_bn;
    size_t hitword_skip_bn;
@@ -257,11 +359,35 @@ emit_ops(struct stream *s, bool compact, size_t *positions,
       positions[j] = s->size;
       if (compact && agx3b_triangle_compact_skip(j))
          continue;
+      /* Op 157 (lddev leaf+52) is sunk into the hit-only opaque commit arm
+       * (before op 219) and narrowed to leaf+56 inside the non-opaque hit arm
+       * (after op 268). Op 288 (ldscs t_max) is hoisted right after op 268
+       * inside the non-opaque hit arm so both loads overlap. */
+      if (j == 157u || (!compact && j == 288u))
+         continue;
       if (op->offset == 556)
          prepare_policy(s, false);
       if (op->offset == 984)
          prepare_second(s);
       uint8_t bytes[16], n;
+      if (j == 219u) {
+         /* Sunk op 157: fetch leaf+52 (geom/prim words) into r0..r5 on slot 1
+          * for winning opaque hit lanes only; op 223 already waits on slot 1. */
+         const struct agx3_rt_gen1_native_op *op157 =
+            &agx3_rt_gen1_triangle_ops[157];
+         positions[157] = s->size;
+         RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op157->name,
+                                     op157->ep, op157->fields, op157->nfields,
+                                     NULL, 0, bytes, &n));
+         RT_ENSURE(n == op157->size);
+         append(s, bytes, n, "opaque-lddev-meta", op157->offset);
+         positions[j] = s->size;
+      }
+      if (!compact && j == 427u) {
+         fx->nonopaque_miss_cndend = s->size;
+         emit_cndend1(s, "nonopaque-any-hit-pop");
+         positions[j] = s->size;
+      }
       if (compact && j == 427u) {
          RT_ENSURE(agx3_alu_bit_imm(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND, true,
                                     19, 19, 0, AGX3_ALU_HINT_NONE, 0x3f, bytes,
@@ -277,8 +403,13 @@ emit_ops(struct stream *s, bool compact, size_t *positions,
          RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, bytes, &n));
       else if (!compact && j == 425u)
          RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, false, bytes, &n));
-      else if (compact &&
-               (op->name == AGX3_MN_ldscs || op->name == AGX3_MN_stscs)) {
+      else if (j == 465u) {
+         /* Drain slot 3 (op 159 ldscs -> r74) before end even if op 433
+          * skipped op 435 and our fast exits bypassed ops 217/296. */
+         RT_ENSURE(agx3_cf_cndend_wait(AGX_ISA_ENCODING_AGX3B, 1, 0x4, bytes,
+                                       &n));
+      } else if (compact &&
+                 (op->name == AGX3_MN_ldscs || op->name == AGX3_MN_stscs)) {
          struct agx3_field_kv fields[48];
          RT_ENSURE(op->nfields <= 48);
          memcpy(fields, op->fields, op->nfields * sizeof(fields[0]));
@@ -324,27 +455,50 @@ emit_ops(struct stream *s, bool compact, size_t *positions,
       default:
          break;
       }
-      if (!compact) {
-         if (j == 156u) {
+      if (j == 159u) {
+         emit_all_miss_guard(s, &fx->all_miss_bn);
+         if (!compact)
             clr16(s, 96, "candidate-enqueue-init");
-         } else if (j == 415u) {
-            imm16(s, 96, 1, "candidate-enqueue-mark");
-         } else if (j == 428u) {
+      } else if (j == 197u) {
+         emit_opaque_hit_guard(s, &fx->opaque_nohit_bn);
+      } else if (!compact && j == 268u) {
+         emit_nonopaque_hit_guard(s, &fx->nonopaque_miss_bn);
+      } else if (!compact && j == 415u) {
+         imm16(s, 96, 1, "candidate-enqueue-mark");
+      } else if (j == 428u) {
+         if (!compact) {
             /* Non-opaque arm ran: all 32 lanes just reconverged at op 428.
              * Ballot which lanes executed op 415, then branch over the
-             * opaque-only landing pad to op 429. */
+             * opaque-only and all-miss landing pads to op 429. */
             ballot_eq1_u16(s, 98, 96, "candidate-enqueue-ballot");
             fx->nonopaque_join_b = s->size;
             RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, false, bytes, &n));
             append(s, bytes, n, "nonopaque-join", -1);
             /* Pure-opaque warp landing pad for op 260 (bn): pop op 259 and
-             * zero r98 without issuing a warp-wide simdiballot. */
+             * zero r98 without issuing a warp-wide simdiballot, then skip
+             * the all-miss landing pad to op 429. */
             fx->opaque_skip_target = s->size;
             emit_cndend1(s, "opaque-cndend");
             clr32(s, 98, "opaque-no-enqueue");
-         } else if (j == 449u) {
-            emit_cndend1(s, "candidate-queue-nonempty-pop");
+            fx->opaque_join_b = s->size;
+            RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, false, bytes, &n));
+            append(s, bytes, n, "opaque-join", -1);
+         } else {
+            /* Compact mode: jump past the all-miss landing pad to op 429. */
+            fx->nonopaque_join_b = s->size;
+            RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, false, bytes, &n));
+            append(s, bytes, n, "compact-join", -1);
          }
+         /* All-miss landing pad for the post-op-159 guard: pop its cndst
+          * while draining slot 6 (op 30 ldscs, issued ~130 ops earlier),
+          * zero r19 (and r98 in full mode), then fall straight into op 429. */
+         fx->all_miss_pad = s->size;
+         emit_cndend1_wait(s, 0x20, "all-miss-cndend");
+         clr16(s, 19, "all-miss-no-opaque-hit");
+         if (!compact)
+            clr32(s, 98, "all-miss-no-enqueue");
+      } else if (!compact && j == 449u) {
+         emit_cndend1(s, "candidate-queue-nonempty-pop");
       }
       if (j == 454u) {
          fx->hitword_skip_bn = s->size;
@@ -373,7 +527,13 @@ body(struct stream *s, bool compact)
     * cndend in place and branch on ANY active lane to the test after end.
     * When no lane needs an exact test the warp falls through both pairs. */
    struct guard_fixups fx = {
+      .all_miss_bn = SIZE_MAX,
+      .all_miss_pad = SIZE_MAX,
+      .opaque_nohit_bn = SIZE_MAX,
+      .nonopaque_miss_bn = SIZE_MAX,
+      .nonopaque_miss_cndend = SIZE_MAX,
       .opaque_skip_target = SIZE_MAX,
+      .opaque_join_b = SIZE_MAX,
       .nonopaque_join_b = SIZE_MAX,
       .qcheck_skip_bn = SIZE_MAX,
       .hitword_skip_bn = SIZE_MAX,
@@ -421,21 +581,38 @@ body(struct stream *s, bool compact)
          AGX_ISA_ENCODING_AGX3B, true, s->bytes + positions[j],
          (int64_t)target_pos - (int64_t)positions[j]));
    }
+   RT_ENSURE(fx.all_miss_bn != SIZE_MAX && fx.all_miss_pad != SIZE_MAX &&
+             fx.opaque_nohit_bn != SIZE_MAX &&
+             fx.nonopaque_join_b != SIZE_MAX &&
+             fx.hitword_skip_bn != SIZE_MAX);
+   RT_ENSURE(agx3_cf_patch_branch(
+      AGX_ISA_ENCODING_AGX3B, true, s->bytes + fx.all_miss_bn,
+      (int64_t)fx.all_miss_pad - (int64_t)fx.all_miss_bn));
+   RT_ENSURE(agx3_cf_patch_branch(
+      AGX_ISA_ENCODING_AGX3B, true, s->bytes + fx.opaque_nohit_bn,
+      (int64_t)positions[258u] - (int64_t)fx.opaque_nohit_bn));
+   RT_ENSURE(agx3_cf_patch_branch(
+      AGX_ISA_ENCODING_AGX3B, false, s->bytes + fx.nonopaque_join_b,
+      (int64_t)positions[429u] - (int64_t)fx.nonopaque_join_b));
    if (!compact) {
-      RT_ENSURE(fx.opaque_skip_target != SIZE_MAX &&
-                fx.nonopaque_join_b != SIZE_MAX &&
+      RT_ENSURE(fx.nonopaque_miss_bn != SIZE_MAX &&
+                fx.nonopaque_miss_cndend != SIZE_MAX &&
+                fx.opaque_skip_target != SIZE_MAX &&
+                fx.opaque_join_b != SIZE_MAX &&
                 fx.qcheck_skip_bn != SIZE_MAX);
+      RT_ENSURE(agx3_cf_patch_branch(
+         AGX_ISA_ENCODING_AGX3B, true, s->bytes + fx.nonopaque_miss_bn,
+         (int64_t)fx.nonopaque_miss_cndend - (int64_t)fx.nonopaque_miss_bn));
+      RT_ENSURE(agx3_cf_patch_branch(
+         AGX_ISA_ENCODING_AGX3B, false, s->bytes + fx.opaque_join_b,
+         (int64_t)positions[429u] - (int64_t)fx.opaque_join_b));
       RT_ENSURE(agx3_cf_patch_branch(
          AGX_ISA_ENCODING_AGX3B, false, s->bytes + positions[425u],
          (int64_t)positions[297u] - (int64_t)positions[425u]));
       RT_ENSURE(agx3_cf_patch_branch(
-         AGX_ISA_ENCODING_AGX3B, false, s->bytes + fx.nonopaque_join_b,
-         (int64_t)positions[429u] - (int64_t)fx.nonopaque_join_b));
-      RT_ENSURE(agx3_cf_patch_branch(
          AGX_ISA_ENCODING_AGX3B, true, s->bytes + fx.qcheck_skip_bn,
          (int64_t)positions[450u] - (int64_t)fx.qcheck_skip_bn));
    }
-   RT_ENSURE(fx.hitword_skip_bn != SIZE_MAX);
    RT_ENSURE(agx3_cf_patch_branch(
       AGX_ISA_ENCODING_AGX3B, true, s->bytes + fx.hitword_skip_bn,
       (int64_t)positions[459u] - (int64_t)fx.hitword_skip_bn));

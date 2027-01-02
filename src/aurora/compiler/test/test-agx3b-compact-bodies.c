@@ -242,33 +242,70 @@ instr_bytes_match(const char *name, const char *label, const uint8_t *code,
    return true;
 }
 
+#define TRI_INJECTED_COUNT 30u
+
 static bool
 verify_triangle_injected_ops(const char *name, const uint8_t *code,
                              const struct instrs *fi, const int *target,
                              const bool *bn, const int *k_of_op, bool quiet,
-                             struct triangle_injected_slot out_slots[12])
+                             struct triangle_injected_slot out_slots[TRI_INJECTED_COUNT])
 {
-   const int k156 = k_of_op[156], k260 = k_of_op[260], k297 = k_of_op[297];
-   const int k415 = k_of_op[415], k425 = k_of_op[425], k428 = k_of_op[428];
-   const int k429 = k_of_op[429], k443 = k_of_op[443], k449 = k_of_op[449];
-   const int k450 = k_of_op[450], k454 = k_of_op[454], k459 = k_of_op[459];
-   if (k156 < 0 || k260 < 0 || k297 < 0 || k415 < 0 || k425 < 0 || k428 < 0 ||
-       k429 < 0 || k443 < 4 || k449 < 0 || k450 < 0 || k454 < 0 || k459 < 0)
+   const int k157 = k_of_op[157], k159 = k_of_op[159], k197 = k_of_op[197];
+   const int k219 = k_of_op[219], k258 = k_of_op[258], k260 = k_of_op[260];
+   const int k268 = k_of_op[268], k288 = k_of_op[288], k297 = k_of_op[297];
+   const int k415 = k_of_op[415], k425 = k_of_op[425], k427 = k_of_op[427];
+   const int k428 = k_of_op[428], k429 = k_of_op[429], k443 = k_of_op[443];
+   const int k449 = k_of_op[449], k450 = k_of_op[450], k454 = k_of_op[454];
+   const int k459 = k_of_op[459], k465 = k_of_op[465];
+   if (k157 < 0 || k159 < 0 || k197 < 0 || k219 < 1 || k258 < 0 || k260 < 0 ||
+       k268 < 0 || k288 < 0 || k297 < 0 || k415 < 0 || k425 < 0 || k427 < 1 ||
+       k428 < 0 || k429 < 0 || k443 < 4 || k449 < 0 || k450 < 0 || k454 < 0 ||
+       k459 < 0 || k465 < 0)
       return quiet ? false : fail(name, "missing anchor op for triangle guard check");
 
-   const struct triangle_injected_slot slots[12] = {
-      {"clr16 r96 (after op 156)", (unsigned)(k156 + 1)},
-      {"ldimm16 r96=1 (after op 415)", (unsigned)(k415 + 1)},
+   if (k157 != k219 - 1)
+      return quiet ? false : fail(name, "sunk op 157 should sit immediately before op 219");
+   if (k288 != k268 + 5)
+      return quiet ? false : fail(name, "hoisted op 288 should sit at op 268+5");
+
+   const struct triangle_injected_slot slots[TRI_INJECTED_COUNT] = {
+      /* All-miss fast exit (after op 159) + full-only r96 init */
+      {"all-miss bor16 r97,r72,r16 (op 159+1)", (unsigned)(k159 + 1)},
+      {"all-miss icmp16.ugt r97*,0 (op 159+2)", (unsigned)(k159 + 2)},
+      {"all-miss cndst 0,false,1 (op 159+3)", (unsigned)(k159 + 3)},
+      {"all-miss bn -> all_miss_pad (op 159+4)", (unsigned)(k159 + 4)},
+      {"all-miss cndend 1 (op 159+5)", (unsigned)(k159 + 5)},
+      {"clr16 r96 (op 159+6)", (unsigned)(k159 + 6)},
+      /* Opaque no-closer-hit fast exit (after op 197) */
+      {"opaque-hit icmp.eq r70,u22 (op 197+1)", (unsigned)(k197 + 1)},
+      {"opaque-hit cndst 0,true,1 (op 197+2)", (unsigned)(k197 + 2)},
+      {"opaque-hit bn -> op 258 (op 197+3)", (unsigned)(k197 + 3)},
+      {"opaque-hit cndend 1 (op 197+4)", (unsigned)(k197 + 4)},
+      /* Non-opaque miss fast exit + narrowed lddev leaf+56 (after op 268) */
+      {"nonopaque-hit icmp.ugt r64,0 (op 268+1)", (unsigned)(k268 + 1)},
+      {"nonopaque-hit cndst 0,false,1 (op 268+2)", (unsigned)(k268 + 2)},
+      {"nonopaque-hit bn -> nonopaque_cndend (op 268+3)", (unsigned)(k268 + 3)},
+      {"nonopaque-hit lddev leaf+56 r2..r5 (op 268+4)", (unsigned)(k268 + 4)},
+      /* Candidate-enqueue marker (after op 415) & non-opaque guard close (before op 427) */
+      {"ldimm16 r96=1 (op 415+1)", (unsigned)(k415 + 1)},
+      {"nonopaque-hit close cndend 1 (op 427-1)", (unsigned)(k427 - 1)},
+      /* Merge pads after op 428 */
       {"simdiballot r98,(r96==1) (op 428+1)", (unsigned)(k428 + 1)},
       {"non-opaque join b -> op 429 (op 428+2)", (unsigned)(k428 + 2)},
       {"opaque pad cndend 1 (op 428+3)", (unsigned)(k428 + 3)},
       {"opaque pad clr32 r98 (op 428+4)", (unsigned)(k428 + 4)},
+      {"opaque join b -> op 429 (op 428+5)", (unsigned)(k428 + 5)},
+      {"all-miss pad cndend 1 W=0x20 (op 428+6)", (unsigned)(k428 + 6)},
+      {"all-miss pad clr16 r19 (op 428+7)", (unsigned)(k428 + 7)},
+      {"all-miss pad clr32 r98 (op 428+8)", (unsigned)(k428 + 8)},
+      /* Candidate-queue fast-path guard (around ops 443..449) */
       {"qcheck band r98,r98(discard),r4(none) (op 443-4)", (unsigned)(k443 - 4)},
       {"qcheck icmp.ugt r98,0 (op 443-3)", (unsigned)(k443 - 3)},
       {"qcheck cndst 0,false,1 (op 443-2)", (unsigned)(k443 - 2)},
       {"qcheck skip bn -> op 450 (op 443-1)", (unsigned)(k443 - 1)},
-      {"qcheck close cndend 1 (after op 449)", (unsigned)(k449 + 1)},
-      {"hitword skip bn -> op 459 (after op 454)", (unsigned)(k454 + 1)},
+      {"qcheck close cndend 1 (op 449+1)", (unsigned)(k449 + 1)},
+      /* Hitword skip branch (after op 454) */
+      {"hitword skip bn -> op 459 (op 454+1)", (unsigned)(k454 + 1)},
    };
    if (out_slots)
       memcpy(out_slots, slots, sizeof(slots));
@@ -276,99 +313,211 @@ verify_triangle_injected_ops(const char *name, const uint8_t *code,
    uint8_t want[16];
    uint8_t n = 0;
 
-   /* [0] clr16 r96 after op 156 */
+   /* [0] all-miss bor16 r97, r72, r16 (neither source discarded) */
+   {
+      const uint16_t src[2] = {72, 16};
+      const enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+      if (!agx3_alu_bit_reg16(ENC, AGX3_ALU_BOR, 97, src, hints, 0, want, &n) ||
+          !instr_bytes_match(name, slots[0].label, code, fi, slots[0].k, want, n, "bit_or", quiet))
+         return false;
+   }
+   /* [1] all-miss icmp16.ugt r97*, 0 */
+   {
+      const struct agx3_cf_source_hints hint = {.discard = true};
+      if (!agx3_cf_icmp_imm16_runtime(ENC, AGX3_CF_ICOND_UGT, 0, 97, 0, hint, 0, want, &n) ||
+          !instr_bytes_match(name, slots[1].label, code, fi, slots[1].k, want, n, "icmp", quiet))
+         return false;
+   }
+   /* [2] all-miss cndst 0, false, 1 */
+   if (!agx3_cf_cndst(ENC, 0, false, 1, want, &n) ||
+       !instr_bytes_match(name, slots[2].label, code, fi, slots[2].k, want, n, "cndst", quiet))
+      return false;
+   /* [3] all-miss bn -> all_miss_pad (slot 21) */
+   {
+      const int64_t disp = (int64_t)fi->start[slots[21].k] - (int64_t)fi->start[slots[3].k];
+      if (!bn[slots[3].k] || target[slots[3].k] != (int)slots[21].k ||
+          !make_branch(true, disp, want) ||
+          !instr_bytes_match(name, slots[3].label, code, fi, slots[3].k, want,
+                             AGX3_CF_BRANCH_LENGTH, "bn", quiet))
+         return quiet ? false : fail(name, "all-miss bn should land on all-miss pad");
+   }
+   /* [4] all-miss cndend 1 */
+   if (!agx3_cf_cndend(ENC, 1, want, &n) ||
+       !instr_bytes_match(name, slots[4].label, code, fi, slots[4].k, want, n, "cndend", quiet))
+      return false;
+   /* [5] clr16 r96 */
    {
       const struct agx3_field_kv f[] = {{2, 96}, {9, 2}, {10, 1}};
       if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
-          !instr_bytes_match(name, slots[0].label, code, fi, slots[0].k, want, n, "clr", quiet))
+          !instr_bytes_match(name, slots[5].label, code, fi, slots[5].k, want, n, "clr", quiet))
          return false;
    }
-   /* [1] ldimm16 r96 = 1 after op 415 */
+   /* [6] opaque-hit icmp.eq r70, u22 (non-discard) */
+   {
+      const struct agx3_cf_source_hints hint = {0};
+      if (!agx3_cf_icmp_reg_uniform32(ENC, AGX3_CF_ICOND_EQ, 0, 70, 22, hint, want, &n) ||
+          !instr_bytes_match(name, slots[6].label, code, fi, slots[6].k, want, n, "icmp", quiet))
+         return false;
+   }
+   /* [7] opaque-hit cndst 0, true, 1 */
+   if (!agx3_cf_cndst(ENC, 0, true, 1, want, &n) ||
+       !instr_bytes_match(name, slots[7].label, code, fi, slots[7].k, want, n, "cndst", quiet))
+      return false;
+   /* [8] opaque-hit bn -> op 258 */
+   {
+      const int64_t disp = (int64_t)fi->start[k258] - (int64_t)fi->start[slots[8].k];
+      if (!bn[slots[8].k] || target[slots[8].k] != k258 ||
+          !make_branch(true, disp, want) ||
+          !instr_bytes_match(name, slots[8].label, code, fi, slots[8].k, want,
+                             AGX3_CF_BRANCH_LENGTH, "bn", quiet))
+         return quiet ? false : fail(name, "opaque-hit bn should land on op 258");
+   }
+   /* [9] opaque-hit cndend 1 */
+   if (!agx3_cf_cndend(ENC, 1, want, &n) ||
+       !instr_bytes_match(name, slots[9].label, code, fi, slots[9].k, want, n, "cndend", quiet))
+      return false;
+   /* [10] nonopaque-hit icmp.ugt r64, 0 (non-discard) */
+   if (!agx3_cf_icmp_imm_wait(ENC, AGX3_CF_ICOND_UGT, 0, 64, 0, 0, want, &n) ||
+       !instr_bytes_match(name, slots[10].label, code, fi, slots[10].k, want, n, "icmp", quiet))
+      return false;
+   /* [11] nonopaque-hit cndst 0, false, 1 */
+   if (!agx3_cf_cndst(ENC, 0, false, 1, want, &n) ||
+       !instr_bytes_match(name, slots[11].label, code, fi, slots[11].k, want, n, "cndst", quiet))
+      return false;
+   /* [12] nonopaque-hit bn -> slot 15 (cndend before op 427) */
+   {
+      const int64_t disp = (int64_t)fi->start[slots[15].k] - (int64_t)fi->start[slots[12].k];
+      if (!bn[slots[12].k] || target[slots[12].k] != (int)slots[15].k ||
+          !make_branch(true, disp, want) ||
+          !instr_bytes_match(name, slots[12].label, code, fi, slots[12].k, want,
+                             AGX3_CF_BRANCH_LENGTH, "bn", quiet))
+         return quiet ? false : fail(name, "nonopaque-hit bn should land on cndend before op 427");
+   }
+   /* [13] nonopaque-hit narrowed 2-dword lddev leaf+56 -> r2..r5 on slot 1 */
+   {
+      const struct agx3_field_kv f[] = {
+         {2, 2}, {9, 2}, {10, 2}, {12, 1}, {23, 1}, {24, 1}, {31, 30},
+         {38, 2}, {39, 3}, {54, 1}, {73, 3}, {76, 56}, {79, 2},
+      };
+      if (!agx3_bind_compose(ENC, AGX3_MN_lddev, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
+          !instr_bytes_match(name, slots[13].label, code, fi, slots[13].k, want, n, "lddev", quiet))
+         return false;
+   }
+   /* [14] ldimm16 r96 = 1 after op 415 */
    {
       const struct agx3_field_kv f[] = {{2, 96}, {9, 2}, {10, 1}, {14, 1}};
       if (!agx3_bind_compose(ENC, AGX3_MN_ldimm, 1, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
-          !instr_bytes_match(name, slots[1].label, code, fi, slots[1].k, want, n, "ldimm", quiet))
+          !instr_bytes_match(name, slots[14].label, code, fi, slots[14].k, want, n, "ldimm", quiet))
          return false;
    }
-   /* [2] simdiballot r98, (r96 == 1) after op 428 */
+   /* [15] nonopaque-hit close cndend 1 before op 427 */
+   if (!agx3_cf_cndend(ENC, 1, want, &n) ||
+       !instr_bytes_match(name, slots[15].label, code, fi, slots[15].k, want, n, "cndend", quiet))
+      return false;
+   /* [16] simdiballot r98, (r96 == 1) after op 428 */
    {
       const struct agx3_field_kv f[] = {
          {2, 98}, {9, 2}, {10, 2}, {16, 96}, {23, 2}, {24, 1},
          {27, 1}, {30, 1}, {38, 1}, {39, 1},
       };
       if (!agx3_bind_compose(ENC, AGX3_MN_simdiballot, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
-          !instr_bytes_match(name, slots[2].label, code, fi, slots[2].k, want, n, "simdiballot", quiet))
+          !instr_bytes_match(name, slots[16].label, code, fi, slots[16].k, want, n, "simdiballot", quiet))
          return false;
    }
-   /* [3] non-opaque join b -> op 429 */
+   /* [17] non-opaque join b -> op 429 */
    {
-      const int64_t disp = (int64_t)fi->start[k429] - (int64_t)fi->start[slots[3].k];
-      if (bn[slots[3].k] || target[slots[3].k] != k429 ||
+      const int64_t disp = (int64_t)fi->start[k429] - (int64_t)fi->start[slots[17].k];
+      if (bn[slots[17].k] || target[slots[17].k] != k429 ||
           !make_branch(false, disp, want) ||
-          !instr_bytes_match(name, slots[3].label, code, fi, slots[3].k, want,
+          !instr_bytes_match(name, slots[17].label, code, fi, slots[17].k, want,
                              AGX3_CF_BRANCH_LENGTH, "b", quiet))
          return quiet ? false : fail(name, "non-opaque join b should land on op 429");
    }
-   /* [4] opaque pad cndend 1 (target of op 260) */
-   {
-      if (!agx3_cf_cndend(ENC, 1, want, &n) ||
-          !instr_bytes_match(name, slots[4].label, code, fi, slots[4].k, want, n, "cndend", quiet))
-         return false;
-   }
-   /* [5] opaque pad clr32 r98 */
+   /* [18] opaque pad cndend 1 (target of op 260) */
+   if (!agx3_cf_cndend(ENC, 1, want, &n) ||
+       !instr_bytes_match(name, slots[18].label, code, fi, slots[18].k, want, n, "cndend", quiet))
+      return false;
+   /* [19] opaque pad clr32 r98 */
    {
       const struct agx3_field_kv f[] = {{2, 98}, {9, 2}, {10, 2}};
       if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
-          !instr_bytes_match(name, slots[5].label, code, fi, slots[5].k, want, n, "clr", quiet))
+          !instr_bytes_match(name, slots[19].label, code, fi, slots[19].k, want, n, "clr", quiet))
          return false;
    }
-   /* [6] qcheck band r98, r98(discard), r4(none) — r4 must NOT be discarded */
+   /* [20] opaque join b -> op 429 */
+   {
+      const int64_t disp = (int64_t)fi->start[k429] - (int64_t)fi->start[slots[20].k];
+      if (bn[slots[20].k] || target[slots[20].k] != k429 ||
+          !make_branch(false, disp, want) ||
+          !instr_bytes_match(name, slots[20].label, code, fi, slots[20].k, want,
+                             AGX3_CF_BRANCH_LENGTH, "b", quiet))
+         return quiet ? false : fail(name, "opaque join b should land on op 429");
+   }
+   /* [21] all-miss pad cndend 1 W=0x20 */
+   if (!agx3_cf_cndend_wait(ENC, 1, 0x20, want, &n) ||
+       !instr_bytes_match(name, slots[21].label, code, fi, slots[21].k, want, n, "cndend", quiet))
+      return false;
+   /* [22] all-miss pad clr16 r19 */
+   {
+      const struct agx3_field_kv f[] = {{2, 19}, {9, 2}, {10, 1}};
+      if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
+          !instr_bytes_match(name, slots[22].label, code, fi, slots[22].k, want, n, "clr", quiet))
+         return false;
+   }
+   /* [23] all-miss pad clr32 r98 */
+   {
+      const struct agx3_field_kv f[] = {{2, 98}, {9, 2}, {10, 2}};
+      if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
+          !instr_bytes_match(name, slots[23].label, code, fi, slots[23].k, want, n, "clr", quiet))
+         return false;
+   }
+   /* [24] qcheck band r98, r98(discard), r4(none) — r4 must NOT be discarded */
    {
       const uint16_t src[2] = {98, 4};
       const enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_NONE};
       if (!agx3_alu_bit_reg(ENC, AGX3_ALU_BAND, 98, src, hints, 0, want, &n) ||
-          !instr_bytes_match(name, slots[6].label, code, fi, slots[6].k, want, n, "bit_and", quiet))
+          !instr_bytes_match(name, slots[24].label, code, fi, slots[24].k, want, n, "bit_and", quiet))
          return false;
    }
-   /* [7] qcheck icmp.ugt r98, 0 */
+   /* [25] qcheck icmp.ugt r98, 0 */
+   if (!agx3_cf_icmp_imm_wait(ENC, AGX3_CF_ICOND_UGT, 0, 98, 0, 0, want, &n) ||
+       !instr_bytes_match(name, slots[25].label, code, fi, slots[25].k, want, n, "icmp", quiet))
+      return false;
+   /* [26] qcheck cndst 0, false, 1 */
+   if (!agx3_cf_cndst(ENC, 0, false, 1, want, &n) ||
+       !instr_bytes_match(name, slots[26].label, code, fi, slots[26].k, want, n, "cndst", quiet))
+      return false;
+   /* [27] qcheck skip bn -> op 450 */
    {
-      if (!agx3_cf_icmp_imm_wait(ENC, AGX3_CF_ICOND_UGT, 0, 98, 0, 0, want, &n) ||
-          !instr_bytes_match(name, slots[7].label, code, fi, slots[7].k, want, n, "icmp", quiet))
-         return false;
-   }
-   /* [8] qcheck cndst 0, false, 1 */
-   {
-      if (!agx3_cf_cndst(ENC, 0, false, 1, want, &n) ||
-          !instr_bytes_match(name, slots[8].label, code, fi, slots[8].k, want, n, "cndst", quiet))
-         return false;
-   }
-   /* [9] qcheck skip bn -> op 450 */
-   {
-      const int64_t disp = (int64_t)fi->start[k450] - (int64_t)fi->start[slots[9].k];
-      if (!bn[slots[9].k] || target[slots[9].k] != k450 ||
+      const int64_t disp = (int64_t)fi->start[k450] - (int64_t)fi->start[slots[27].k];
+      if (!bn[slots[27].k] || target[slots[27].k] != k450 ||
           !make_branch(true, disp, want) ||
-          !instr_bytes_match(name, slots[9].label, code, fi, slots[9].k, want,
+          !instr_bytes_match(name, slots[27].label, code, fi, slots[27].k, want,
                              AGX3_CF_BRANCH_LENGTH, "bn", quiet))
          return quiet ? false : fail(name, "candidate-queue guard bn should land on op 450");
    }
-   /* [10] qcheck close cndend 1 after op 449 */
+   /* [28] qcheck close cndend 1 after op 449 */
+   if (!agx3_cf_cndend(ENC, 1, want, &n) ||
+       !instr_bytes_match(name, slots[28].label, code, fi, slots[28].k, want, n, "cndend", quiet))
+      return false;
+   /* [29] hitword skip bn -> op 459 after op 454 */
    {
-      if (!agx3_cf_cndend(ENC, 1, want, &n) ||
-          !instr_bytes_match(name, slots[10].label, code, fi, slots[10].k, want, n, "cndend", quiet))
-         return false;
-   }
-   /* [11] hitword skip bn -> op 459 after op 454 */
-   {
-      const int64_t disp = (int64_t)fi->start[k459] - (int64_t)fi->start[slots[11].k];
-      if (!bn[slots[11].k] || target[slots[11].k] != k459 ||
+      const int64_t disp = (int64_t)fi->start[k459] - (int64_t)fi->start[slots[29].k];
+      if (!bn[slots[29].k] || target[slots[29].k] != k459 ||
           !make_branch(true, disp, want) ||
-          !instr_bytes_match(name, slots[11].label, code, fi, slots[11].k, want,
+          !instr_bytes_match(name, slots[29].label, code, fi, slots[29].k, want,
                              AGX3_CF_BRANCH_LENGTH, "bn", quiet))
          return quiet ? false : fail(name, "hitword skip bn should land on op 459");
    }
 
+   /* Verify op 465 carries wait mask 0x4 (slot 3 drain before end). */
+   if (!agx3_cf_cndend_wait(ENC, 1, 0x4, want, &n) ||
+       !instr_bytes_match(name, "op 465 cndend 1 W=0x4", code, fi, (unsigned)k465,
+                          want, n, "cndend", quiet))
+      return false;
+
    /* Verify existing branch fixups around the injected guard ops. */
-   if (target[k260] != (int)slots[4].k)
+   if (target[k260] != (int)slots[18].k)
       return quiet ? false : fail(name, "op 260 should land on opaque cndend pad");
    if (target[k425] != k297)
       return quiet ? false : fail(name, "op 425 loop branch should land on op 297");
@@ -402,23 +551,34 @@ check_triangle_guard_mutations(void)
       k_of_op[j] = -1;
    unsigned k = 0;
    for (unsigned j = 0; j < count; ++j) {
-      if ((j >= 65 && j < 101) || (j >= 120 && j < 156))
+      if ((j >= 65 && j < 101) || (j >= 120 && j < 156) || j == 157 || j == 288)
          continue;
-      if (j == 443)
+      if (j == 219)
+         k_of_op[157] = (int)k++;
+      else if (j == 427)
+         k++;
+      else if (j == 443)
          k += 4;
       k_of_op[j] = (int)k++;
-      if (j == 156 || j == 415 || j == 449 || j == 454)
+      if (j == 159)
+         k += 6;
+      else if (j == 197)
+         k += 4;
+      else if (j == 268) {
+         k += 4;
+         k_of_op[288] = (int)k++;
+      } else if (j == 415 || j == 449 || j == 454)
          k++;
       else if (j == 428)
-         k += 4;
+         k += 8;
    }
 
-   struct triangle_injected_slot slots[12];
+   struct triangle_injected_slot slots[TRI_INJECTED_COUNT];
    if (!verify_triangle_injected_ops("triangle-guard-mut", code, &fi, target,
                                      bn, k_of_op, false, slots))
       return false;
 
-   /* Negative test 1: mutating any byte of each of the 12 injected instructions
+   /* Negative test 1: mutating any byte of each of the 30 injected instructions
     * must be rejected by verify_triangle_injected_ops(). */
    for (unsigned s = 0; s < ARRAY_SIZE(slots); ++s) {
       memcpy(mutated, code, code_len);
@@ -432,39 +592,55 @@ check_triangle_guard_mutations(void)
    }
 
    /* Negative test 2: semantic encoding mutations that keep valid AGX3B
-    * instructions (wrong register, wrong immediate, discarding live r4, wrong
-    * cndend depth, wrong branch target/kind) must all be rejected. */
+    * instructions (wrong register, discarding live r72/r70/r4, wrong offset,
+    * wrong wait mask, wrong cndend depth) must all be rejected. */
    struct {
       unsigned slot_idx;
       const char *desc;
       uint8_t bad[16];
       uint8_t len;
-   } sem[7] = {
-      {.slot_idx = 0, .desc = "clr16 wrong reg r97"},
-      {.slot_idx = 1, .desc = "ldimm16 wrong imm 0"},
-      {.slot_idx = 2, .desc = "simdiballot wrong src r97"},
-      {.slot_idx = 4, .desc = "opaque pad cndend depth 2"},
-      {.slot_idx = 6, .desc = "qcheck band discards live r4"},
-      {.slot_idx = 8, .desc = "qcheck cndst depth 2"},
-      {.slot_idx = 10, .desc = "qcheck close cndend depth 2"},
+   } sem[11] = {
+      {.slot_idx = 0, .desc = "all-miss bor discards live r72"},
+      {.slot_idx = 5, .desc = "clr16 wrong reg r97"},
+      {.slot_idx = 6, .desc = "opaque-hit icmp discards live r70"},
+      {.slot_idx = 13, .desc = "nonopaque-hit lddev wrong offset 52"},
+      {.slot_idx = 14, .desc = "ldimm16 wrong imm 0"},
+      {.slot_idx = 16, .desc = "simdiballot wrong src r97"},
+      {.slot_idx = 18, .desc = "opaque pad cndend depth 2"},
+      {.slot_idx = 21, .desc = "all-miss pad missing wait 0x20"},
+      {.slot_idx = 24, .desc = "qcheck band discards live r4"},
+      {.slot_idx = 26, .desc = "qcheck cndst depth 2"},
+      {.slot_idx = 28, .desc = "qcheck close cndend depth 2"},
    };
    {
-      const struct agx3_field_kv f0[] = {{2, 97}, {9, 2}, {10, 1}};
-      const struct agx3_field_kv f1[] = {{2, 96}, {9, 2}, {10, 1}, {14, 0}};
-      const struct agx3_field_kv f2[] = {
+      const uint16_t src0[2] = {72, 16};
+      const enum agx3_alu_hint bad_hints0[2] = {AGX3_ALU_HINT_DISCARD,
+                                                AGX3_ALU_HINT_NONE};
+      const struct agx3_field_kv f5[] = {{2, 97}, {9, 2}, {10, 1}};
+      const struct agx3_cf_source_hints bad_hint6 = {.discard = true};
+      const struct agx3_field_kv f13[] = {
+         {2, 2}, {9, 2}, {10, 2}, {12, 1}, {23, 1}, {24, 1}, {31, 30},
+         {38, 2}, {39, 3}, {54, 1}, {73, 3}, {76, 52}, {79, 2},
+      };
+      const struct agx3_field_kv f14[] = {{2, 96}, {9, 2}, {10, 1}, {14, 0}};
+      const struct agx3_field_kv f16[] = {
          {2, 98}, {9, 2}, {10, 2}, {16, 97}, {23, 2}, {24, 1},
          {27, 1}, {30, 1}, {38, 1}, {39, 1},
       };
-      const uint16_t src6[2] = {98, 4};
-      const enum agx3_alu_hint bad_hints6[2] = {AGX3_ALU_HINT_DISCARD,
-                                                AGX3_ALU_HINT_DISCARD};
-      if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f0, ARRAY_SIZE(f0), NULL, 0, sem[0].bad, &sem[0].len) ||
-          !agx3_bind_compose(ENC, AGX3_MN_ldimm, 1, f1, ARRAY_SIZE(f1), NULL, 0, sem[1].bad, &sem[1].len) ||
-          !agx3_bind_compose(ENC, AGX3_MN_simdiballot, 0, f2, ARRAY_SIZE(f2), NULL, 0, sem[2].bad, &sem[2].len) ||
-          !agx3_cf_cndend(ENC, 2, sem[3].bad, &sem[3].len) ||
-          !agx3_alu_bit_reg(ENC, AGX3_ALU_BAND, 98, src6, bad_hints6, 0, sem[4].bad, &sem[4].len) ||
-          !agx3_cf_cndst(ENC, 0, false, 2, sem[5].bad, &sem[5].len) ||
-          !agx3_cf_cndend(ENC, 2, sem[6].bad, &sem[6].len))
+      const uint16_t src24[2] = {98, 4};
+      const enum agx3_alu_hint bad_hints24[2] = {AGX3_ALU_HINT_DISCARD,
+                                                 AGX3_ALU_HINT_DISCARD};
+      if (!agx3_alu_bit_reg16(ENC, AGX3_ALU_BOR, 97, src0, bad_hints0, 0, sem[0].bad, &sem[0].len) ||
+          !agx3_bind_compose(ENC, AGX3_MN_clr, 0, f5, ARRAY_SIZE(f5), NULL, 0, sem[1].bad, &sem[1].len) ||
+          !agx3_cf_icmp_reg_uniform32(ENC, AGX3_CF_ICOND_EQ, 0, 70, 22, bad_hint6, sem[2].bad, &sem[2].len) ||
+          !agx3_bind_compose(ENC, AGX3_MN_lddev, 0, f13, ARRAY_SIZE(f13), NULL, 0, sem[3].bad, &sem[3].len) ||
+          !agx3_bind_compose(ENC, AGX3_MN_ldimm, 1, f14, ARRAY_SIZE(f14), NULL, 0, sem[4].bad, &sem[4].len) ||
+          !agx3_bind_compose(ENC, AGX3_MN_simdiballot, 0, f16, ARRAY_SIZE(f16), NULL, 0, sem[5].bad, &sem[5].len) ||
+          !agx3_cf_cndend(ENC, 2, sem[6].bad, &sem[6].len) ||
+          !agx3_cf_cndend(ENC, 1, sem[7].bad, &sem[7].len) ||
+          !agx3_alu_bit_reg(ENC, AGX3_ALU_BAND, 98, src24, bad_hints24, 0, sem[8].bad, &sem[8].len) ||
+          !agx3_cf_cndst(ENC, 0, false, 2, sem[9].bad, &sem[9].len) ||
+          !agx3_cf_cndend(ENC, 2, sem[10].bad, &sem[10].len))
          return fail("triangle-guard-mut", "failed to compose semantic mutation");
    }
    for (unsigned i = 0; i < ARRAY_SIZE(sem); ++i) {
@@ -479,9 +655,9 @@ check_triangle_guard_mutations(void)
                      "failed to reject semantic mutation: %s", sem[i].desc);
    }
 
-   /* Negative test 3: swapping branch kind (b <-> bn) or target on the 3
-    * injected branches (slots 3, 9, 11) must be rejected. */
-   const unsigned branch_slots[3] = {3, 9, 11};
+   /* Negative test 3: swapping branch kind (b <-> bn) or target on all 7
+    * injected branches (slots 3, 8, 12, 17, 20, 27, 29) must be rejected. */
+   const unsigned branch_slots[7] = {3, 8, 12, 17, 20, 27, 29};
    for (unsigned i = 0; i < ARRAY_SIZE(branch_slots); ++i) {
       const unsigned kslot = slots[branch_slots[i]].k;
       bool bad_bn[INSTR_MAX];
@@ -502,7 +678,7 @@ check_triangle_guard_mutations(void)
                      slots[branch_slots[i]].label);
    }
 
-   printf("triangle guard encodings + 25 negative mutations: OK\n");
+   printf("triangle guard encodings + 55 negative mutations: OK\n");
    return true;
 }
 
@@ -560,11 +736,11 @@ check_compact_body(const struct compact_spec *spec,
       /* Removing ops 65..100 and 120..155 puts the second guard at 83.
        * Both b instructions must reach the starts of the two straight-line
        * tests after end, and each must return to its own cndend. The full
-       * triangle body also injects 11 candidate-queue fast-path guard ops
-       * (omitted in compact) plus 1 hitword skip branch after op 454 (kept
-       * in both full and compact). */
+       * triangle body also sinks op 157 before op 219, hoists op 288 after
+       * op 268, and injects 30 fast-exit / candidate-queue / hitword guard
+       * ops (13 kept in compact, 17 full-only). */
       const unsigned a = 64, b = 119 - (101 - 65);
-      hi = count - (101 - 65) - (156 - 120) + 12;
+      hi = count - (101 - 65) - (156 - 120) + TRI_INJECTED_COUNT;
       if (hi >= fi.count || bn[a] || bn[b] || target[a] != (int)hi ||
           target[b] <= (int)hi + 1 || target[b] >= (int)fi.count - 1)
          return fail(name, "bad exact edge entry");
@@ -589,16 +765,28 @@ check_compact_body(const struct compact_spec *spec,
       }
 
       /* Walk the main path [0, hi) in order, placing every non-outlined op
-       * and verifying the exact positions and branch targets of the injected
-       * candidate-queue guard and hitword skip branch. */
+       * (including relocated ops 157 and 288) and marking full-only injected
+       * guards with force_omit for compact comparison. */
       static int k_of_op[1024];
       for (unsigned j = 0; j < count; ++j)
          k_of_op[j] = -1;
       unsigned k = 0;
       for (unsigned j = 0; j < count; ++j) {
-         if ((j >= 65 && j < 101) || (j >= 120 && j < 156))
+         if ((j >= 65 && j < 101) || (j >= 120 && j < 156) ||
+             j == 157 || j == 288)
             continue;
-         if (j == 443) {
+         if (j == 219) {
+            /* Sunk op 157 (kept in both full and compact). */
+            if (k >= hi || !op_matches(code, &fi, target, k, &ops[157]))
+               return fail(name, "missing sunk op 157 before op 219");
+            op_of[k] = 157;
+            k_of_op[157] = (int)k++;
+         } else if (j == 427) {
+            /* Non-opaque miss guard closing cndend 1 (full only). */
+            if (k >= hi)
+               return fail(name, "missing non-opaque cndend before op 427");
+            force_omit[k++] = true;
+         } else if (j == 443) {
             /* 4-op candidate-queue guard before op 443 (full only). */
             if (k + 4 > hi || !bn[k + 3])
                return fail(name, "bad candidate-queue guard before op 443");
@@ -608,25 +796,68 @@ check_compact_body(const struct compact_spec *spec,
          }
          if (k >= hi)
             return fail(name, "ran out of full instructions at op %u", j);
-         /* op 425 is a backward b whose displacement shifts for op 415+1. */
-         bool match = (j == 425) ? (!bn[k] && target[k] >= 0)
-                                 : op_matches(code, &fi, target, k, &ops[j]);
+         /* op 425 is a backward b whose displacement shifts; op 465 adds W=0x4. */
+         bool match;
+         if (j == 425) {
+            match = !bn[k] && target[k] >= 0;
+         } else if (j == 465) {
+            uint8_t w465[16], n465 = 0;
+            match = agx3_cf_cndend_wait(ENC, 1, 0x4, w465, &n465) &&
+                    instr_size(&fi, k) == n465 &&
+                    !memcmp(code + fi.start[k], w465, n465);
+         } else {
+            match = op_matches(code, &fi, target, k, &ops[j]);
+         }
          if (!match)
             return fail(name, "full instruction %u did not match op %u", k, j);
          op_of[k] = (int)j;
          k_of_op[j] = (int)k;
          k++;
-         if (j == 156 || j == 415 || j == 449) {
+         if (j == 159) {
+            /* 5-op all-miss guard (both) + clr16 r96 (full only). */
+            if (k + 6 > hi || !bn[k + 3])
+               return fail(name, "bad all-miss guard after op 159");
+            force_omit[k + 5] = true;
+            k += 6;
+         } else if (j == 197) {
+            /* 4-op opaque no-closer-hit guard (both). */
+            if (k + 4 > hi || !bn[k + 2])
+               return fail(name, "bad opaque no-closer-hit guard after op 197");
+            k += 4;
+         } else if (j == 268) {
+            /* 3-op non-opaque miss guard + narrowed lddev leaf+56 (full only)
+             * + hoisted op 288 (table op, omitted by triangle_omit in compact). */
+            if (k + 5 > hi || !bn[k + 2] ||
+                !op_matches(code, &fi, target, k + 4, &ops[288]))
+               return fail(name, "bad non-opaque hit guard / hoisted op 288 after op 268");
+            for (unsigned g = 0; g < 4; ++g)
+               force_omit[k + g] = true;
+            op_of[k + 4] = 288;
+            k_of_op[288] = (int)(k + 4);
+            k += 5;
+         } else if (j == 415 || j == 449) {
             if (k >= hi)
                return fail(name, "missing full-only guard op after op %u", j);
             force_omit[k++] = true;
          } else if (j == 428) {
-            /* 4-op ballot + join b + opaque cndend + clr32 (full only). */
-            if (k + 4 > hi || bn[k + 1] || target[k + 1] < 0)
-               return fail(name, "bad non-opaque/opaque join pad after op 428");
-            for (unsigned g = 0; g < 4; ++g)
-               force_omit[k + g] = true;
-            k += 4;
+            /* 8-op merge/pad block after op 428:
+             *  [+0] simdiballot (full only)
+             *  [+1] nonopaque_join_b -> 429 (kept in compact as compact_join_b)
+             *  [+2] opaque cndend 1 (full only)
+             *  [+3] opaque clr32 r98 (full only)
+             *  [+4] opaque_join_b -> 429 (full only)
+             *  [+5] all_miss_pad cndend 1 W=0x20 (kept in both)
+             *  [+6] all_miss_pad clr16 r19 (kept in both)
+             *  [+7] all_miss_pad clr32 r98 (full only) */
+            if (k + 8 > hi || bn[k + 1] || target[k + 1] < 0 ||
+                bn[k + 4] || target[k + 4] < 0)
+               return fail(name, "bad merge/all-miss pad block after op 428");
+            force_omit[k + 0] = true;
+            force_omit[k + 2] = true;
+            force_omit[k + 3] = true;
+            force_omit[k + 4] = true;
+            force_omit[k + 7] = true;
+            k += 8;
          } else if (j == 454) {
             /* hitword skip bn -> op 459 (kept in both full and compact). */
             if (k >= hi || !bn[k] || target[k] < 0)
@@ -637,7 +868,7 @@ check_compact_body(const struct compact_spec *spec,
       if (k != hi)
          return fail(name, "triangle main path ended at %u, expected %u", k, hi);
 
-      /* Verify exact per-instruction encodings and branch targets for all 12
+      /* Verify exact per-instruction encodings and branch targets for all 30
        * injected guard/skip instructions, then re-aim op 260 to op 428 for
        * compact body comparison (full body aims op 260 at the opaque pad). */
       if (!verify_triangle_injected_ops(name, code, &fi, target, bn, k_of_op,
@@ -930,6 +1161,20 @@ check_cliques(void)
                               agx3_rt_gen1_clique_programs[p].count, full,
                               full_length, compact, compact_length))
          ok = false;
+      if (source_slot == 190u) {
+         /* Verify clique 190 injects bn -> op 19 right after op 15 (cndst) to
+          * skip bit_or/ldimm/stscs when no lane has queued candidates. */
+         static struct instrs c190;
+         const uint8_t *code190 = full + HEADER;
+         if (!split("clique 190 guard", code190, full_length - HEADER, &c190) ||
+             c190.count != agx3_rt_gen1_clique_programs[p].count + 1 ||
+             branch_target(code190, &c190, 16, true) != 20) {
+            ok = fail("clique 190",
+                      "expected injected bn at instr 16 targeting instr 20 (op 19)");
+         } else {
+            printf("clique 190 empty-queue skip bn: OK\n");
+         }
+      }
    }
    for (unsigned s = 0; s < ARRAY_SIZE(clique_specs); ++s) {
       if (!seen[s])
