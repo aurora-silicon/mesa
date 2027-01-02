@@ -71,6 +71,10 @@ static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
  * to the FS prolog. */
 #define AGX_LINE_STIPPLE_SLOT VARYING_SLOT_BFC0
 
+/* Internal noperspective vec3 varying slot carrying per-edge inward distances
+ * for SPV_EXT_fragment_fully_covered (BuiltIn FullyCoveredEXT). */
+#define AGX_FULLY_COVERED_SLOT VARYING_SLOT_BFC1
+
 /* Conservative bound, * 4 due to offsets (TODO: maybe worth eliminating
  * coefficient register aliasing?)
  */

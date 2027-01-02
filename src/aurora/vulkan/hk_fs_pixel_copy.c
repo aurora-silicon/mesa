@@ -1032,6 +1032,7 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
        fs->info.fs.uses_discard ||
        fs->info.fs.uses_sample_shading ||
        fs->info.fs.post_depth_coverage ||
+       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_FULLY_COVERED) ||
        !fs->info.fs.origin_upper_left ||
        fs->info.fs.uses_fbfetch_output ||
        (fs->info.outputs_written &

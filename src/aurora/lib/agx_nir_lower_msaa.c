@@ -2416,7 +2416,7 @@ lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5,
     */
    if (nr_samples == 1) {
       nir_lower_single_sampled_options lss_opts = {
-         .lower_sample_mask_in = true,
+         .lower_sample_mask_in = !shader->info.fs.post_depth_coverage,
       };
       nir_lower_single_sampled(shader, &lss_opts);
    } else if (shader->info.fs.uses_sample_shading) {
@@ -2462,7 +2462,7 @@ agx_nir_lower_monolithic_msaa_agx2(nir_shader *shader, uint8_t nr_samples)
     */
    if (nr_samples == 1) {
       nir_lower_single_sampled_options lss_opts = {
-         .lower_sample_mask_in = true,
+         .lower_sample_mask_in = !shader->info.fs.post_depth_coverage,
       };
       nir_lower_single_sampled(shader, &lss_opts);
    } else if (shader->info.fs.uses_sample_shading) {

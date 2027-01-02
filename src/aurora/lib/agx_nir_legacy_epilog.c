@@ -341,8 +341,10 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
                &opts);
 
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
-   if (key->colour_unit_range)
+   if (key->colour_unit_range && !key->legacy_dithering)
       NIR_PASS(_, b->shader, agx_nir_drop_unit_range_source_clamps);
+   if (key->legacy_dithering)
+      NIR_PASS(_, b->shader, agx_nir_apply_legacy_dithering, key);
    if (key->d3d_clamp_float_rt)
       NIR_PASS(_, b->shader, agx_nir_clamp_d3d_float_rt_outputs, key, &tib,
                false);

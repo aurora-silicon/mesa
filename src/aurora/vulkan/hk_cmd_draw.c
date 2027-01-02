@@ -5022,7 +5022,9 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                       (hal300 && !hk_m5_color_imageblock_supported(&render->tilebuffer)),
                       "tilebuffer");
    HK_COVER_REJECT_IF(render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                                       VK_RENDERING_RESUMING_BIT), "resume");
+                                       VK_RENDERING_RESUMING_BIT |
+                                       VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT),
+                      "resume");
 
    const bool incomplete_render_area =
       render->area.offset.x > 0 || render->area.offset.y > 0 ||
@@ -5662,6 +5664,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
       DUAL_STORE_MISS("shader_or_query_state");
 
    if (render->active_color_mask != 1u || !render->color_att[0].iview ||
+       (render->flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) ||
        render->tilebuffer.nr_samples != 1 ||
        agx_tilebuffer_spills(&render->tilebuffer) ||
        !render->cr.whole_attachments ||
@@ -18021,12 +18024,15 @@ hk_set_conservative_half_px(struct hk_cmd_buffer *cmd, uint64_t outputs,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
    const struct hk_render_registers *cr = &cmd->state.gfx.render.cr;
+   const bool front_ccw = dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
    struct hk_conservative_viewport views[HK_MAX_VIEWPORTS] = {0};
    for (unsigned i = 0; i < MIN2(dyn->vp.viewport_count, HK_MAX_VIEWPORTS);
         ++i) {
       const VkViewport *vp = &dyn->vp.viewports[i];
       float *bounds = views[i].ndc_bounds;
-      views[i].ndc_half[0] = hk_conservative_ndc_half_px(vp->width);
+      const float hx = hk_conservative_ndc_half_px(vp->width);
+      const bool bf_det_ndc_positive = front_ccw ^ (vp->height < 0.0f);
+      views[i].ndc_half[0] = bf_det_ndc_positive ? hx : -hx;
       views[i].ndc_half[1] = hk_conservative_ndc_half_px(vp->height);
       hk_conservative_ndc_bounds(vp->x, vp->width, cr->width, &bounds[0],
                                  &bounds[2]);
@@ -18073,8 +18079,8 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    poly_geometry_params_init(&params, mode, wg_size);
 
    params.flat_outputs = fs->info.fs.interp.flat;
-   if (cmd->vk.dynamic_graphics_state.rs.conservative_mode ==
-          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
+   if (cmd->vk.dynamic_graphics_state.rs.conservative_mode !=
+          VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT &&
        !hk_set_conservative_half_px(
           cmd, hk_bound_sw_vs_before_gs(gfx)->b.info.outputs, &params))
       return 0;
@@ -18303,6 +18309,15 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
 static void hk_nir_passthrough_gs_native(nir_builder *b, const void *key);
 static void hk_nir_passthrough_gs_line_stipple(nir_builder *b, const void *key);
 static void hk_nir_passthrough_gs_conservative(nir_builder *b, const void *key);
+static void hk_nir_passthrough_gs_conservative_underestimate(nir_builder *b,
+                                                             const void *key);
+static void hk_nir_passthrough_gs_conservative_fc(nir_builder *b,
+                                                  const void *key);
+static void hk_nir_passthrough_gs_conservative_underestimate_fc(
+   nir_builder *b, const void *key);
+static void hk_nir_passthrough_gs_native_fc(nir_builder *b, const void *key);
+static void hk_nir_passthrough_gs_line_stipple_fc(nir_builder *b,
+                                                  const void *key);
 
 static void *
 hk_ht_lookup_entry(void *ctx, uint32_t hash, const void *key)
@@ -18381,6 +18396,15 @@ hk_meta_shader(struct hk_device *dev, enum hk_meta_gs_kind kind,
       [HK_META_GS_NATIVE] = hk_nir_passthrough_gs_native,
       [HK_META_GS_LINE_STIPPLE] = hk_nir_passthrough_gs_line_stipple,
       [HK_META_GS_CONSERVATIVE] = hk_nir_passthrough_gs_conservative,
+      [HK_META_GS_CONSERVATIVE_UNDERESTIMATE] =
+         hk_nir_passthrough_gs_conservative_underestimate,
+      [HK_META_GS_CONSERVATIVE_FULLY_COVERED] =
+         hk_nir_passthrough_gs_conservative_fc,
+      [HK_META_GS_CONSERVATIVE_UNDERESTIMATE_FULLY_COVERED] =
+         hk_nir_passthrough_gs_conservative_underestimate_fc,
+      [HK_META_GS_NATIVE_FULLY_COVERED] = hk_nir_passthrough_gs_native_fc,
+      [HK_META_GS_LINE_STIPPLE_FULLY_COVERED] =
+         hk_nir_passthrough_gs_line_stipple_fc,
    };
    const size_t capacity =
       1 + poly_passthrough_gs_key_size(gs->xfb_info.output_count);
@@ -18568,14 +18592,49 @@ hk_line_stipple_active(const struct hk_cmd_buffer *cmd)
 }
 
 static inline bool
+hk_conservative_mode_enabled(const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->rs.conservative_mode ==
+             VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ||
+          dyn->rs.conservative_mode ==
+             VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT;
+}
+
+static inline bool
+hk_fs_reads_fully_covered(const struct hk_graphics_state *gfx)
+{
+   struct hk_api_shader *fs =
+      gfx->fbl_fs ? gfx->fbl_fs : gfx->shaders[MESA_SHADER_FRAGMENT];
+   return fs && hk_any_variant(fs)->info.fs.reads_fully_covered;
+}
+
+static inline enum hk_meta_gs_kind
+hk_meta_gs_kind_select(const struct vk_dynamic_graphics_state *dyn,
+                       bool conservative, bool line_stipple,
+                       bool fully_covered)
+{
+   if (conservative) {
+      const bool under = dyn->rs.conservative_mode ==
+                         VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT;
+      if (fully_covered)
+         return under ? HK_META_GS_CONSERVATIVE_UNDERESTIMATE_FULLY_COVERED
+                      : HK_META_GS_CONSERVATIVE_FULLY_COVERED;
+      return under ? HK_META_GS_CONSERVATIVE_UNDERESTIMATE
+                   : HK_META_GS_CONSERVATIVE;
+   }
+   if (line_stipple)
+      return fully_covered ? HK_META_GS_LINE_STIPPLE_FULLY_COVERED
+                           : HK_META_GS_LINE_STIPPLE;
+   return fully_covered ? HK_META_GS_NATIVE_FULLY_COVERED : HK_META_GS_NATIVE;
+}
+
+static inline bool
 hk_conservative_rast_user_gs_active(const struct hk_cmd_buffer *cmd)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   if (cmd->in_meta ||
-       dyn->rs.conservative_mode !=
-          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ||
+   if (cmd->in_meta || !hk_conservative_mode_enabled(dyn) ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
       return false;
 
@@ -18589,14 +18648,23 @@ hk_conservative_rast_user_gs_active(const struct hk_cmd_buffer *cmd)
 }
 
 static inline bool
+hk_user_gs_needs_chained_gs(const struct hk_cmd_buffer *cmd)
+{
+   if (hk_conservative_rast_user_gs_active(cmd))
+      return true;
+   if (cmd->in_meta || !hk_fs_reads_fully_covered(&cmd->state.gfx))
+      return false;
+   struct hk_api_shader *gs = cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];
+   return gs && !gs->is_passthrough && hk_rast_sw_gs_variant(gs)->compiled;
+}
+
+static inline bool
 hk_conservative_rast_mesh_active(const struct hk_cmd_buffer *cmd)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   if (cmd->in_meta ||
-       dyn->rs.conservative_mode !=
-          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ||
+   if (cmd->in_meta || !hk_conservative_mode_enabled(dyn) ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
       return false;
 
@@ -18605,9 +18673,27 @@ hk_conservative_rast_mesh_active(const struct hk_cmd_buffer *cmd)
       return false;
 
    /* M5 also builds the software variant of point and line mesh shaders, for
-    * PerVertexKHR inputs. Overestimation applies to triangles only. */
+    * PerVertexKHR inputs. Conservative rasterization applies to triangles only. */
    const struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh);
    if (!mesh_sw->compiled || mesh_sw->info.mesh.prim != MESA_PRIM_TRIANGLES)
+      return false;
+
+   struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
+   if (task && hk_sw_task_variant(task)->b.info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   return true;
+}
+
+static inline bool
+hk_mesh_fully_covered_active(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (cmd->in_meta || !hk_fs_reads_fully_covered(gfx))
+      return false;
+
+   struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+   if (!mesh || !hk_sw_mesh_variant(mesh)->compiled)
       return false;
 
    struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
@@ -18652,7 +18738,8 @@ hk_mesh_sw_active(const struct hk_cmd_buffer *cmd)
 {
    return hk_mesh_rays_in_compute(cmd) ||
           hk_conservative_rast_mesh_active(cmd) ||
-          hk_m5_mesh_per_vertex_active(cmd);
+          hk_m5_mesh_per_vertex_active(cmd) ||
+          hk_mesh_fully_covered_active(cmd);
 }
 
 static inline bool
@@ -18661,9 +18748,7 @@ hk_conservative_rast_active(const struct hk_cmd_buffer *cmd)
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   if (cmd->in_meta ||
-       dyn->rs.conservative_mode !=
-          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ||
+   if (cmd->in_meta || !hk_conservative_mode_enabled(dyn) ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
       return false;
 
@@ -20908,7 +20993,7 @@ hk_uniform_blend_key(const struct agx_fs_epilog_key *key)
        key->link.broadcast_rt0 || key->link.write_z || key->link.write_s ||
        key->link.already_ran_zs || key->link.sample_mask_after_force_early ||
        key->native_spills || key->blend_const_from_root ||
-       key->smooth_line_alpha || key->preserve_rt ||
+       key->smooth_line_alpha || key->legacy_dithering || key->preserve_rt ||
        key->clear_fill_rt || key->blend.logicop_enable ||
        key->blend.alpha_to_coverage ||
        key->blend.alpha_to_one || key->defer_api_sample_mask ||
@@ -28674,6 +28759,7 @@ struct hk_fs_link_inputs {
    bool stencil_attachment;
    bool occlusion;
    bool generated_push;
+   bool legacy_dithering;
    /* The flat inputs of the fragment shader that are zero in the draw. */
    uint64_t zero_flat;
 };
@@ -28859,6 +28945,9 @@ hk_cmd_fs_link_inputs(struct hk_cmd_buffer *cmd, const struct hk_shader *hw_vs)
       .occlusion = gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE,
       .generated_push =
          hk_cmd_generated_push(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) != 0,
+      .legacy_dithering =
+         (render->flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) != 0 &&
+         !cmd->in_meta && !cmd->in_clear_attachments,
    };
 }
 
@@ -29444,6 +29533,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       key->prolog.cf_base = fs->b.info.varyings.fs.nr_cf;
 
    key->epilog.link = fs->info.fs.epilog_key;
+   key->epilog.legacy_dithering = in->legacy_dithering;
    key->epilog.colour_unit_range = fs->info.fs.colour_unit_range;
    key->epilog.d3d_clamp_float_rt =
       hk_physical_device_instance(
@@ -31117,6 +31207,12 @@ hk_fast_link_fs_is_valid(struct hk_cmd_buffer *cmd,
        gfx->fast_link_fs.desc_gen != desc->generation)
       return false;
 
+   const bool legacy_dithering =
+      (gfx->render.flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) != 0 &&
+      !cmd->in_meta && !cmd->in_clear_attachments;
+   if (legacy_dithering != gfx->fast_link_fs.key.epilog.legacy_dithering)
+      return false;
+
    /* The only root-derived input of the fragment key is whether the
     * fragment-invocation statistic is enabled. Other root changes (a
     * descriptor bind, push constants, vertex buffers) leave the key and
@@ -32256,7 +32352,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        gfx->fast_link_fs.key.prolog.statistics ||
        gfx->fast_link_fs.key.prolog.line_stipple ||
        hk_line_stipple_active(cmd) ||
-       hk_conservative_rast_active(cmd))
+       hk_conservative_rast_active(cmd) ||
+       hk_fs_reads_fully_covered(gfx))
       return false;
 
    if (unlikely(any_dyn_dirty &&
@@ -33390,10 +33487,40 @@ hk_direct_oob_can_lower_to_hw_indirect(struct hk_cmd_buffer *cmd,
 }
 
 static void
+hk_nir_passthrough_add_false_fully_covered(struct nir_builder *b)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(b->shader);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_emit_vertex)
+            continue;
+         nir_builder b_em = nir_builder_at(nir_before_instr(instr));
+         nir_store_output(&b_em, nir_imm_vec3(&b_em, -1.0f, -1.0f, -1.0f),
+                          nir_imm_int(&b_em, 0),
+                          .write_mask = BITFIELD_MASK(3),
+                          .src_type = nir_type_float32,
+                          .io_semantics.location = AGX_FULLY_COVERED_SLOT,
+                          .io_semantics.num_slots = 1);
+      }
+   }
+   b->shader->info.outputs_written |= BITFIELD64_BIT(AGX_FULLY_COVERED_SLOT);
+}
+
+static void
 hk_nir_passthrough_gs_native(struct nir_builder *b, const void *key)
 {
    poly_nir_passthrough_gs(b, key);
    b->shader->info.internal = false;
+}
+
+static void
+hk_nir_passthrough_gs_native_fc(struct nir_builder *b, const void *key)
+{
+   hk_nir_passthrough_gs_native(b, key);
+   hk_nir_passthrough_add_false_fully_covered(b);
 }
 
 static void
@@ -33438,6 +33565,13 @@ hk_nir_passthrough_gs_line_stipple(struct nir_builder *b, const void *key)
    }
 
    b->shader->info.outputs_written |= BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT);
+}
+
+static void
+hk_nir_passthrough_gs_line_stipple_fc(struct nir_builder *b, const void *key)
+{
+   hk_nir_passthrough_gs_line_stipple(b, key);
+   hk_nir_passthrough_add_false_fully_covered(b);
 }
 
 #define HK_CONSERVATIVE_CLIP_MAX_VERTS 8
@@ -33638,7 +33772,8 @@ hk_conservative_emit_deferred_vertex(nir_builder *b,
                                      const struct poly_passthrough_gs_key *key,
                                      nir_def *pos_out, nir_def *k0, nir_def *k1,
                                      nir_def *k2, nir_def *deg_v,
-                                     nir_def *b0_nopersp, nir_def *b1_nopersp)
+                                     nir_def *b0_nopersp, nir_def *b1_nopersp,
+                                     nir_def *fc)
 {
    nir_def *zero = nir_imm_int(b, 0);
    for (unsigned c = 0; c < 4; ++c) {
@@ -33662,6 +33797,14 @@ hk_conservative_emit_deferred_vertex(nir_builder *b,
                           .io_semantics.num_slots = 1);
       }
    }
+   if (fc) {
+      for (unsigned c = 0; c < 3; ++c) {
+         nir_store_output(b, nir_channel(b, fc, c), zero,
+                          .src_type = nir_type_float32, .component = c,
+                          .io_semantics.location = AGX_FULLY_COVERED_SLOT,
+                          .io_semantics.num_slots = 1);
+      }
+   }
    nir_emit_vertex(b, 0);
 }
 
@@ -33673,7 +33816,8 @@ hk_conservative_emit_vertex(nir_builder *b,
                             nir_def *flat_outputs, nir_def *indices,
                             const unsigned weight_slots[2], nir_def *pos_out,
                             nir_def *k0, nir_def *k1, nir_def *k2,
-                            nir_def *b0_nopersp, nir_def *b1_nopersp)
+                            nir_def *b0_nopersp, nir_def *b1_nopersp,
+                            nir_def *fc)
 {
    nir_def *zero = nir_imm_int(b, 0);
 
@@ -33741,6 +33885,14 @@ hk_conservative_emit_vertex(nir_builder *b,
                        .src_type = nir_type_float32,
                        .io_semantics.location = weight_slots[wslot],
                        .io_semantics.num_slots = 1);
+   }
+   if (fc) {
+      for (unsigned c = 0; c < 3; ++c) {
+         nir_store_output(b, nir_channel(b, fc, c), zero,
+                          .src_type = nir_type_float32, .component = c,
+                          .io_semantics.location = AGX_FULLY_COVERED_SLOT,
+                          .io_semantics.num_slots = 1);
+      }
    }
 
    nir_emit_vertex(b, 0);
@@ -34212,7 +34364,7 @@ hk_conservative_box(nir_builder *b, nir_def *bounds, nir_def *hx, nir_def *hy,
 static nir_def *
 hk_conservative_dilated_plane(nir_builder *b, nir_variable *ndc, nir_def *n,
                               nir_def *nx, nir_def *ny, nir_def *hx,
-                              nir_def *hy)
+                              nir_def *hy, bool shrink)
 {
    nir_variable *low =
       nir_local_variable_create(b->impl, glsl_float_type(), "cdlow");
@@ -34239,20 +34391,23 @@ hk_conservative_dilated_plane(nir_builder *b, nir_variable *ndc, nir_def *n,
 
    nir_def *pad = nir_fadd(b, nir_fmul(b, nir_fabs(b, nx), hx),
                            nir_fmul(b, nir_fabs(b, ny), hy));
-   return nir_vec3(b, nx, ny, nir_fsub(b, pad, nir_load_var(b, low)));
+   nir_def *off = shrink ? nir_fneg(b, pad) : pad;
+   return nir_vec3(b, nx, ny, nir_fsub(b, off, nir_load_var(b, low)));
 }
 
-/* Replace the clip distances by their planes in NDC, moved outwards by half a
- * pixel. ndc is the visible part of the triangle, inv_w the reciprocal of w at
- * the input vertices, and (nx[i], ny[i]) the inward normal of the edge from
- * vertex i, which is proportional to the gradient of the weight in NDC of the
- * vertex opposite to it. */
+/* Replace the clip distances by their planes in NDC, moved outwards (or
+ * inwards when @shrink is true) by half a pixel. ndc is the visible part of
+ * the triangle, inv_w the reciprocal of w at the input vertices, and
+ * (nx[i], ny[i]) the inward normal of the edge from vertex i, which is
+ * proportional to the gradient of the weight in NDC of the vertex opposite
+ * to it. */
 static void
 hk_conservative_dilate_clip(nir_builder *b,
                             const struct hk_conservative_clip *clip,
                             nir_variable *ndc, nir_def *n,
                             nir_def *const inv_w[3], nir_def *const nx[3],
-                            nir_def *const ny[3], nir_def *hx, nir_def *hy)
+                            nir_def *const ny[3], nir_def *hx, nir_def *hy,
+                            bool shrink)
 {
    nir_def *c = hk_conservative_push_clip_loop(b, clip);
    nir_deref_instr *plane =
@@ -34269,7 +34424,8 @@ hk_conservative_dilate_clip(nir_builder *b,
    }
 
    nir_store_deref(
-      b, plane, hk_conservative_dilated_plane(b, ndc, n, gx, gy, hx, hy), 0x7);
+      b, plane, hk_conservative_dilated_plane(b, ndc, n, gx, gy, hx, hy, shrink),
+      0x7);
    nir_pop_loop(b, NULL);
 }
 
@@ -34390,7 +34546,9 @@ hk_conservative_triangle_homogeneous(nir_builder *b, nir_def *const pos[3])
 }
 
 static void
-hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
+hk_nir_passthrough_gs_conservative_impl(struct nir_builder *b,
+                                        const void *key_, bool underestimate,
+                                        bool fully_covered)
 {
    nir_shader *s = b->shader;
    const struct poly_passthrough_gs_key *key = key_;
@@ -34428,6 +34586,8 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       u_foreach_bit(i, key->barycentrics)
          s->info.outputs_written |= BITFIELD64_BIT(weight_slots[i]);
    }
+   if (fully_covered)
+      s->info.outputs_written |= BITFIELD64_BIT(AGX_FULLY_COVERED_SLOT);
    /* Cull distances apply to the input triangle, not to each triangle of its
     * dilated polygon, so test them here and leave none to the rasterized
     * vertices. */
@@ -34520,8 +34680,14 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                    sizeof(struct hk_conservative_viewport))));
    }
    nir_def *half_px = nir_load_global(b, 2, 32, view_addr, .align_mul = 4);
-   nir_def *hx = nir_channel(b, half_px, 0);
+   nir_def *hx_signed = nir_channel(b, half_px, 0);
+   nir_def *bf_pos = nir_fge_imm(b, hx_signed, 0.0f);
+   nir_def *hx = nir_fabs(b, hx_signed);
    nir_def *hy = nir_channel(b, half_px, 1);
+   /* Exact 0.5 px in NDC (without the +1/256 px dilation margin) for 8-bit
+    * subpixel snap degeneracy detection. */
+   nir_def *hx_exact = nir_fmul_imm(b, hx, 128.0f / 129.0f);
+   nir_def *hy_exact = nir_fmul_imm(b, hy, 128.0f / 129.0f);
    nir_def *flat_outputs =
       defer_outputs
          ? NULL
@@ -34545,11 +34711,40 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 
    nir_def *has_size =
       nir_ior(b, nir_fgt_imm(b, hx, 0.0f), nir_fgt_imm(b, hy, 0.0f));
-   /* Fast path: all three vertices have w > 0 and non-degenerate NDC area.
-    * Zero-area degenerate triangles (|det| <= 1e-12) emit unchanged and are
-    * dropped by hardware, matching degenerateTrianglesRasterized = false. */
-   nir_def *valid = nir_iand(b, nir_iand(b, w_pos, has_size),
-                             nir_fgt_imm(b, nir_fabs(b, tri.det), 1e-12f));
+
+   /* Detect zero-area triangles, including subpixel triangles that collapse
+    * to zero area after 8-bit subpixel snapping. */
+   nir_def *max_ax = nir_fmax(
+      b, nir_fabs(b, tri.x[0]),
+      nir_fmax(b, nir_fabs(b, tri.x[1]), nir_fabs(b, tri.x[2])));
+   nir_def *max_ay = nir_fmax(
+      b, nir_fabs(b, tri.y[0]),
+      nir_fmax(b, nir_fabs(b, tri.y[1]), nir_fabs(b, tri.y[2])));
+   nir_def *tiny_area = nir_flt(
+      b, nir_fabs(b, tri.det),
+      nir_fmul_imm(b, nir_fmul(b, hx_exact, hy_exact), 4.0f));
+   nir_def *in_snap = nir_iand(
+      b,
+      nir_iand(b, nir_fle_imm(b, max_ax, 2.0f), nir_fle_imm(b, max_ay, 2.0f)),
+      tiny_area);
+   nir_def *sx_scale =
+      nir_fmul_imm(b, nir_frcp(b, nir_fmax(b, hx_exact, eps)), 128.0f);
+   nir_def *sy_scale =
+      nir_fmul_imm(b, nir_frcp(b, nir_fmax(b, hy_exact, eps)), 128.0f);
+   nir_def *sx[3], *sy[3];
+   for (unsigned v = 0; v < 3; ++v) {
+      sx[v] = nir_fround_even(b, nir_fmul(b, tri.x[v], sx_scale));
+      sy[v] = nir_fround_even(b, nir_fmul(b, tri.y[v], sy_scale));
+   }
+   nir_def *sub_det = nir_fsub(
+      b, nir_fmul(b, nir_fsub(b, sx[1], sx[0]), nir_fsub(b, sy[2], sy[0])),
+      nir_fmul(b, nir_fsub(b, sx[2], sx[0]), nir_fsub(b, sy[1], sy[0])));
+   nir_def *sub_deg =
+      nir_iand(b, in_snap, nir_flt_imm(b, nir_fabs(b, sub_det), 0.5f));
+   nir_def *non_deg = nir_iand(
+      b, nir_fgt_imm(b, nir_fabs(b, tri.det), 1e-12f), nir_inot(b, sub_deg));
+
+   nir_def *valid = nir_iand(b, nir_iand(b, w_pos, has_size), non_deg);
 
    if (cull)
       nir_push_if(b, nir_inot(b, hk_conservative_culled(b, key, in_vals)));
@@ -34571,11 +34766,19 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
          nir_pop_if(b, NULL);
          bounds = nir_if_phi(b, visible, bounds);
       }
-      nir_def *box = hk_conservative_box(b, bounds, hx, hy, view_addr);
+      nir_def *box =
+         underestimate
+            ? nir_load_global(
+                 b, 4, 32,
+                 nir_iadd_imm(
+                    b, view_addr,
+                    offsetof(struct hk_conservative_viewport, ndc_bounds)),
+                 .align_mul = 4)
+            : hk_conservative_box(b, bounds, hx, hy, view_addr);
 
       nir_def *sgn = nir_bcsel(b, nir_fgt_imm(b, tri.det, 0.0f),
                                nir_imm_float(b, 1.0f), nir_imm_float(b, -1.0f));
-      nir_def *nx[3], *ny[3], *nd[3];
+      nir_def *nx[3], *ny[3], *nd[3], *nd_fc[3];
       for (unsigned i = 0; i < 3; ++i) {
          unsigned j = (i + 1) % 3;
          nx[i] = nir_fmul(b, sgn, nir_fsub(b, ay[i], ay[j]));
@@ -34584,12 +34787,14 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                                nir_fmul(b, ny[i], ay[i])));
          nir_def *pad = nir_fadd(b, nir_fmul(b, nir_fabs(b, nx[i]), hx),
                                     nir_fmul(b, nir_fabs(b, ny[i]), hy));
-         nd[i] = nir_fadd(b, d0, pad);
+         nd[i] = underestimate ? nir_fsub(b, d0, pad) : nir_fadd(b, d0, pad);
+         if (!underestimate && fully_covered)
+            nd_fc[i] = nir_fsub(b, d0, pad);
       }
 
       if (clip_planes) {
          hk_conservative_dilate_clip(b, &clip, vis, nir_load_var(b, vis_cnt),
-                                     tri.inv_w, nx, ny, hx, hy);
+                                     tri.inv_w, nx, ny, hx, hy, underestimate);
       }
 
       /* Each side of the box and each clip plane can add a vertex. */
@@ -34604,6 +34809,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
          nir_local_variable_create(b->impl, glsl_uint_type(), "cnt_b");
 
       nir_def *inv_det = nir_frcp(b, tri.det);
+      nir_def *q0_pt = NULL;
       for (unsigned k = 0; k < 3; ++k) {
          unsigned prev = (k + 2) % 3;
          nir_def *cx = nir_fsub(b, nir_fmul(b, ny[prev], nd[k]),
@@ -34612,11 +34818,28 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                    nir_fmul(b, nx[prev], nd[k]));
          nir_def *q = nir_vec2(b, nir_fmul(b, cx, inv_det),
                                   nir_fmul(b, cy, inv_det));
+         if (k == 0)
+            q0_pt = q;
          nir_store_deref(
             b, nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a), k),
             q, 0x3);
       }
-      nir_store_var(b, cnt_a, nir_imm_int(b, 3), 1);
+      if (underestimate) {
+         /* Shrinking parallel edges past the incenter inverts the triangle;
+          * test q[0] (intersection of edges 2 and 0) against inward edge 1. */
+         nir_def *in_e1 = nir_fadd(
+            b,
+            nir_fadd(b, nir_fmul(b, nx[1], nir_channel(b, q0_pt, 0)),
+                     nir_fmul(b, ny[1], nir_channel(b, q0_pt, 1))),
+            nd[1]);
+         nir_store_var(
+            b, cnt_a,
+            nir_bcsel(b, nir_fgt_imm(b, in_e1, 0.0f), nir_imm_int(b, 3),
+                      nir_imm_int(b, 0)),
+            1);
+      } else {
+         nir_store_var(b, cnt_a, nir_imm_int(b, 3), 1);
+      }
 
       if (clip_planes) {
          hk_conservative_clip_box(b, box, poly_a, cnt_a);
@@ -34644,6 +34867,23 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                       late_vals);
             t = hk_conservative_triangle_ndc(b, late_vals[VARYING_SLOT_POS]);
             inv_det = nir_frcp(b, t.det);
+            if (!underestimate && fully_covered) {
+               nir_def *lsgn = nir_bcsel(b, nir_fgt_imm(b, t.det, 0.0f),
+                                         nir_imm_float(b, 1.0f),
+                                         nir_imm_float(b, -1.0f));
+               for (unsigned i = 0; i < 3; ++i) {
+                  unsigned j = (i + 1) % 3;
+                  nx[i] = nir_fmul(b, lsgn, nir_fsub(b, t.y[i], t.y[j]));
+                  ny[i] = nir_fmul(b, lsgn, nir_fsub(b, t.x[j], t.x[i]));
+                  nir_def *d0 = nir_fneg(
+                     b, nir_fadd(b, nir_fmul(b, nx[i], t.x[i]),
+                                 nir_fmul(b, ny[i], t.y[i])));
+                  nir_def *pad_fc =
+                     nir_fadd(b, nir_fmul(b, nir_fabs(b, nx[i]), hx),
+                              nir_fmul(b, nir_fabs(b, ny[i]), hy));
+                  nd_fc[i] = nir_fsub(b, d0, pad_fc);
+               }
+            }
          }
 
          nir_variable *kv =
@@ -34705,14 +34945,30 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
             nir_def *k1 = nir_fmul(b, nir_fmul(b, l1, t.inv_w[1]), w_out);
             nir_def *k2 = nir_fmul(b, nir_fmul(b, l2, t.inv_w[2]), w_out);
 
+            nir_def *fc = NULL;
+            if (fully_covered) {
+               if (underestimate) {
+                  fc = nir_imm_vec3(b, 1.0f, 1.0f, 1.0f);
+               } else {
+                  nir_def *fc_c[3];
+                  for (unsigned i = 0; i < 3; ++i) {
+                     fc_c[i] = nir_fadd(
+                        b, nir_fadd(b, nir_fmul(b, nx[i], px),
+                                    nir_fmul(b, ny[i], py)),
+                        nd_fc[i]);
+                  }
+                  fc = nir_vec(b, fc_c, 3);
+               }
+            }
+
             if (defer_outputs) {
                hk_conservative_emit_deferred_vertex(
-                  b, key, pos_out, k0, k1, k2, nir_imm_int(b, 3), l0, l1);
+                  b, key, pos_out, k0, k1, k2, nir_imm_int(b, 3), l0, l1, fc);
             } else {
                hk_conservative_emit_vertex(
                   b, key, outputs, step, clip_planes ? late_vals : in_vals,
                   flat_outputs, indices, weight_slots, pos_out, k0, k1, k2, l0,
-                  l1);
+                  l1, fc);
             }
             nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
          }
@@ -34735,8 +34991,8 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
           * w > eps): clip in 4D clip space against w >= eps and an expanded
           * NDC guard band [-1 - 2*hx, 1 + 2*hx] x [-1 - 2*hy, 1 + 2*hy] so
           * projected NDC coordinates stay bounded for float32 precision, then
-          * form the exact half-pixel Minkowski sum by clipping the expanded
-          * AABB against every dilated edge half-plane. */
+          * form the exact half-pixel Minkowski sum (or inward-shrunk polygon
+          * for underestimate). */
          nir_def *gx = nir_fadd_imm(b, nir_fmul_imm(b, hx, 2.0f), 1.0f);
          nir_def *gy = nir_fadd_imm(b, nir_fmul_imm(b, hy, 2.0f), 1.0f);
 
@@ -34823,8 +35079,9 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                nir_iand(b, nir_fgt_imm(b, nir_fabs(b, area2), 1e-12f),
                         nir_fgt_imm(b, nir_fabs(b, t.det), 1e-12f));
 
-            /* The polygon starts as this box. Next to the framebuffer, the box
-             * is inside out, and there is nothing to draw. */
+            /* The polygon starts as this box (or ndc_arr for underestimate).
+             * Next to the framebuffer, the box is inside out, and there is
+             * nothing to draw. */
             nir_def *box = hk_conservative_box(b, bounds, hx, hy, view_addr);
             nir_def *xmin = nir_channel(b, box, 0);
             nir_def *ymin = nir_channel(b, box, 1);
@@ -34853,32 +35110,56 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                nir_variable *cnt_b = nir_local_variable_create(
                   b->impl, glsl_uint_type(), "ncnt_b");
 
-               nir_def *ccw = nir_fgt_imm(b, area2, 0.0f);
-               nir_store_deref(
-                  b,
-                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
-                                            0),
-                  nir_vec2(b, xmin, ymin), 0x3);
-               nir_store_deref(
-                  b,
-                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
-                                            1),
-                  nir_bcsel(b, ccw, nir_vec2(b, xmax, ymin),
-                            nir_vec2(b, xmin, ymax)),
-                  0x3);
-               nir_store_deref(
-                  b,
-                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
-                                            2),
-                  nir_vec2(b, xmax, ymax), 0x3);
-               nir_store_deref(
-                  b,
-                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
-                                            3),
-                  nir_bcsel(b, ccw, nir_vec2(b, xmin, ymax),
-                            nir_vec2(b, xmax, ymin)),
-                  0x3);
-               nir_store_var(b, cnt_a, nir_imm_int(b, 4), 1);
+               if (underestimate) {
+                  nir_store_var(b, cnt_a, cn, 1);
+                  nir_variable *ii = nir_local_variable_create(
+                     b->impl, glsl_uint_type(), "nii");
+                  nir_store_var(b, ii, nir_imm_int(b, 0), 1);
+                  nir_push_loop(b);
+                  {
+                     nir_def *idx = nir_load_var(b, ii);
+                     nir_push_if(b, nir_uge(b, idx, cn));
+                     nir_jump(b, nir_jump_break);
+                     nir_pop_if(b, NULL);
+                     nir_def *q = nir_load_deref(
+                        b, nir_build_deref_array(
+                              b, nir_build_deref_var(b, ndc_arr), idx));
+                     nir_store_deref(
+                        b,
+                        nir_build_deref_array(
+                           b, nir_build_deref_var(b, poly_a), idx),
+                        nir_trim_vector(b, q, 2), 0x3);
+                     nir_store_var(b, ii, nir_iadd_imm(b, idx, 1), 1);
+                  }
+                  nir_pop_loop(b, NULL);
+               } else {
+                  nir_def *ccw = nir_fgt_imm(b, area2, 0.0f);
+                  nir_store_deref(
+                     b,
+                     nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                               0),
+                     nir_vec2(b, xmin, ymin), 0x3);
+                  nir_store_deref(
+                     b,
+                     nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                               1),
+                     nir_bcsel(b, ccw, nir_vec2(b, xmax, ymin),
+                               nir_vec2(b, xmin, ymax)),
+                     0x3);
+                  nir_store_deref(
+                     b,
+                     nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                               2),
+                     nir_vec2(b, xmax, ymax), 0x3);
+                  nir_store_deref(
+                     b,
+                     nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                               3),
+                     nir_bcsel(b, ccw, nir_vec2(b, xmin, ymax),
+                               nir_vec2(b, xmax, ymin)),
+                     0x3);
+                  nir_store_var(b, cnt_a, nir_imm_int(b, 4), 1);
+               }
 
                nir_variable *ei =
                   nir_local_variable_create(b->impl, glsl_uint_type(), "nei");
@@ -34917,13 +35198,15 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                      nir_def *epad =
                         nir_fadd(b, nir_fmul(b, nir_fabs(b, enx), hx),
                                  nir_fmul(b, nir_fabs(b, eny), hy));
-                     nir_def *end = nir_fadd(b, ed0, epad);
+                     nir_def *end = underestimate ? nir_fsub(b, ed0, epad)
+                                                  : nir_fadd(b, ed0, epad);
 
                      if (clip_planes) {
                         hk_conservative_clip_in_place(
                            b, poly_a, cnt_a,
                            hk_conservative_dilated_plane(b, ndc_arr, cn, enx,
-                                                         eny, hx, hy));
+                                                         eny, hx, hy,
+                                                         underestimate));
                      } else {
                         hk_conservative_clip_halfplane(b, poly_a, cnt_a, poly_b,
                                                        cnt_b, enx, eny, end);
@@ -34970,6 +35253,9 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                         b, late_vals[VARYING_SLOT_POS]);
                   }
                   nir_def *inv_det_m = nir_frcp(b, t.det);
+                  nir_def *sgn_t = nir_bcsel(b, nir_fgt_imm(b, t.det, 0.0f),
+                                             nir_imm_float(b, 1.0f),
+                                             nir_imm_float(b, -1.0f));
                   nir_variable *kv = nir_local_variable_create(
                      b->impl, glsl_uint_type(), "nek");
                   nir_store_var(b, kv, nir_imm_int(b, 0), 1);
@@ -35022,15 +35308,39 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                      nir_def *k2 =
                         nir_fsub(b, nir_imm_float(b, 1.0f), nir_fadd(b, k0, k1));
 
+                     nir_def *fc = NULL;
+                     if (fully_covered) {
+                        if (underestimate) {
+                           fc = nir_imm_vec3(b, 1.0f, 1.0f, 1.0f);
+                        } else {
+                           nir_def *r[3] = {r0, r1, r2};
+                           nir_def *fc_c[3];
+                           for (unsigned i = 0; i < 3; ++i) {
+                              nir_def *pad_fc = nir_fadd(
+                                 b,
+                                 nir_fmul(
+                                    b, nir_fabs(b, nir_channel(b, t.c[i], 0)),
+                                    hx),
+                                 nir_fmul(
+                                    b, nir_fabs(b, nir_channel(b, t.c[i], 1)),
+                                    hy));
+                              fc_c[i] =
+                                 nir_fsub(b, nir_fmul(b, sgn_t, r[i]), pad_fc);
+                           }
+                           fc = nir_vec(b, fc_c, 3);
+                        }
+                     }
+
                      if (defer_outputs) {
                         hk_conservative_emit_deferred_vertex(
                            b, key, pos_out, k0, k1, k2, nir_imm_int(b, 3), k0,
-                           k1);
+                           k1, fc);
                      } else {
                         hk_conservative_emit_vertex(
                            b, key, outputs, step,
                            clip_planes ? late_vals : in_vals, flat_outputs,
-                           indices, weight_slots, pos_out, k0, k1, k2, k0, k1);
+                           indices, weight_slots, pos_out, k0, k1, k2, k0, k1,
+                           fc);
                      }
                      nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
                   }
@@ -35045,15 +35355,12 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       }
       nir_push_else(b, NULL);
       {
-         /* Zero viewport or degenerate all-w>0 triangle: emit unchanged (all
-          * w <= eps triangles behind the near plane are culled with 0 verts).
-          * Nothing clips a degenerate triangle after this, so drop it if a clip
-          * plane cuts it. */
-         nir_def *degenerate = w_pos;
-         if (clip_planes)
-            degenerate = nir_iand(b, degenerate, nir_ieq_imm(b, clip.cut, 0));
-         nir_push_if(b, nir_ior(b, nir_inot(b, has_size), degenerate));
+         /* Zero viewport: emit unchanged (all w <= eps triangles behind the
+          * near plane are culled with 0 verts). */
+         nir_push_if(b, nir_inot(b, has_size));
          {
+            nir_def *fc_false =
+               fully_covered ? nir_imm_vec3(b, -1.0f, -1.0f, -1.0f) : NULL;
             for (unsigned v = 0; v < 3; ++v) {
                if (defer_outputs) {
                   nir_def *b0 = nir_imm_float(b, v == 0 ? 1.0f : 0.0f);
@@ -35061,7 +35368,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                   nir_def *b2 = nir_imm_float(b, v == 2 ? 1.0f : 0.0f);
                   hk_conservative_emit_deferred_vertex(
                      b, key, in_vals[VARYING_SLOT_POS][v], b0, b1, b2,
-                     nir_imm_int(b, v), b0, b1);
+                     nir_imm_int(b, v), b0, b1, fc_false);
                   continue;
                }
                u_foreach_bit64(loc, outputs) {
@@ -35099,9 +35406,217 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                       weight_slots[wslot],
                                    .io_semantics.num_slots = 1);
                }
+               if (fc_false) {
+                  for (unsigned c = 0; c < 3; ++c) {
+                     nir_store_output(
+                        b, nir_channel(b, fc_false, c), zero,
+                        .src_type = nir_type_float32, .component = c,
+                        .io_semantics.location = AGX_FULLY_COVERED_SLOT,
+                        .io_semantics.num_slots = 1);
+                  }
+               }
                nir_emit_vertex(b, 0);
             }
             nir_end_primitive(b, 0);
+         }
+         if (!underestimate) {
+            nir_push_else(b, NULL);
+            {
+               /* Degenerate all-w>0 triangle in OVERESTIMATE mode
+                * (degenerateTrianglesRasterized = true): rasterize the
+                * half-pixel Minkowski sum of the collinear segment or point
+                * as a back-facing polygon carrying provoking-vertex attributes
+                * and FullyCoveredEXT = false. */
+               nir_def *deg_ok = w_pos;
+               if (clip_planes) {
+                  deg_ok = nir_iand(
+                     b, deg_ok, nir_uge_imm(b, nir_load_var(b, vis_cnt), 1));
+               }
+               nir_push_if(b, deg_ok);
+               {
+                  nir_def *const *ax = tri.x, *const *ay = tri.y;
+                  nir_def *lo_x = nir_fmin(b, ax[0], nir_fmin(b, ax[1], ax[2]));
+                  nir_def *hi_x = nir_fmax(b, ax[0], nir_fmax(b, ax[1], ax[2]));
+                  nir_def *lo_y = nir_fmin(b, ay[0], nir_fmin(b, ay[1], ay[2]));
+                  nir_def *hi_y = nir_fmax(b, ay[0], nir_fmax(b, ay[1], ay[2]));
+                  nir_def *bounds = nir_vec4(b, lo_x, lo_y, hi_x, hi_y);
+
+                  if (clip_planes) {
+                     nir_push_if(b, nir_ine_imm(b, clip.cut, 0));
+                     nir_def *visible = hk_conservative_project(
+                        b, vis, nir_load_var(b, vis_cnt),
+                        in_vals[VARYING_SLOT_POS], vis, eps);
+                     nir_pop_if(b, NULL);
+                     bounds = nir_if_phi(b, visible, bounds);
+                  }
+
+                  nir_def *box =
+                     hk_conservative_box(b, bounds, hx, hy, view_addr);
+                  nir_def *xmin = nir_channel(b, box, 0);
+                  nir_def *ymin = nir_channel(b, box, 1);
+                  nir_def *xmax = nir_channel(b, box, 2);
+                  nir_def *ymax = nir_channel(b, box, 3);
+                  nir_def *box_ok = nir_iand(
+                     b, nir_flt(b, xmin, xmax), nir_flt(b, ymin, ymax));
+
+                  nir_push_if(b, box_ok);
+                  {
+                     nir_variable *dpoly = nir_local_variable_create(
+                        b->impl, glsl_array_type(glsl_vec2_type(), 8, 0),
+                        "dpoly");
+                     nir_variable *dcnt = nir_local_variable_create(
+                        b->impl, glsl_uint_type(), "dcnt");
+
+                     /* Emit box in back-facing winding (bf_pos encodes whether
+                      * back-facing has positive NDC determinant). */
+                     nir_store_deref(
+                        b,
+                        nir_build_deref_array_imm(
+                           b, nir_build_deref_var(b, dpoly), 0),
+                        nir_vec2(b, xmin, ymin), 0x3);
+                     nir_store_deref(
+                        b,
+                        nir_build_deref_array_imm(
+                           b, nir_build_deref_var(b, dpoly), 1),
+                        nir_bcsel(b, bf_pos, nir_vec2(b, xmax, ymin),
+                                  nir_vec2(b, xmin, ymax)),
+                        0x3);
+                     nir_store_deref(
+                        b,
+                        nir_build_deref_array_imm(
+                           b, nir_build_deref_var(b, dpoly), 2),
+                        nir_vec2(b, xmax, ymax), 0x3);
+                     nir_store_deref(
+                        b,
+                        nir_build_deref_array_imm(
+                           b, nir_build_deref_var(b, dpoly), 3),
+                        nir_bcsel(b, bf_pos, nir_vec2(b, xmin, ymax),
+                                  nir_vec2(b, xmax, ymin)),
+                        0x3);
+                     nir_store_var(b, dcnt, nir_imm_int(b, 4), 1);
+
+                     /* For a collinear line-segment degenerate triangle, clip
+                      * the dilated box to the two parallel half-planes of the
+                      * longest edge so only pixels touching the segment draw. */
+                     nir_def *d01x = nir_fsub(b, ax[1], ax[0]);
+                     nir_def *d01y = nir_fsub(b, ay[1], ay[0]);
+                     nir_def *d12x = nir_fsub(b, ax[2], ax[1]);
+                     nir_def *d12y = nir_fsub(b, ay[2], ay[1]);
+                     nir_def *d20x = nir_fsub(b, ax[0], ax[2]);
+                     nir_def *d20y = nir_fsub(b, ay[0], ay[2]);
+                     nir_def *l01 =
+                        nir_fadd(b, nir_fabs(b, d01x), nir_fabs(b, d01y));
+                     nir_def *l12 =
+                        nir_fadd(b, nir_fabs(b, d12x), nir_fabs(b, d12y));
+                     nir_def *l20 =
+                        nir_fadd(b, nir_fabs(b, d20x), nir_fabs(b, d20y));
+                     nir_def *use12 = nir_flt(b, l01, l12);
+                     nir_def *ex = nir_bcsel(b, use12, d12x, d01x);
+                     nir_def *ey = nir_bcsel(b, use12, d12y, d01y);
+                     nir_def *pax = nir_bcsel(b, use12, ax[1], ax[0]);
+                     nir_def *pay = nir_bcsel(b, use12, ay[1], ay[0]);
+                     nir_def *el = nir_fmax(b, l01, l12);
+                     nir_def *use20 = nir_flt(b, el, l20);
+                     ex = nir_bcsel(b, use20, d20x, ex);
+                     ey = nir_bcsel(b, use20, d20y, ey);
+                     pax = nir_bcsel(b, use20, ax[2], pax);
+                     pay = nir_bcsel(b, use20, ay[2], pay);
+                     el = nir_fmax(b, el, l20);
+
+                     nir_push_if(b, nir_fgt_imm(b, el, 1e-6f));
+                     {
+                        nir_def *snx = nir_fneg(b, ey);
+                        nir_def *sny = ex;
+                        nir_def *sd0 = nir_fneg(
+                           b, nir_fadd(b, nir_fmul(b, snx, pax),
+                                       nir_fmul(b, sny, pay)));
+                        nir_def *spad =
+                           nir_fadd(b, nir_fmul(b, nir_fabs(b, snx), hx),
+                                    nir_fmul(b, nir_fabs(b, sny), hy));
+                        hk_conservative_clip_in_place(
+                           b, dpoly, dcnt,
+                           nir_vec3(b, snx, sny, nir_fadd(b, sd0, spad)));
+                        hk_conservative_clip_in_place(
+                           b, dpoly, dcnt,
+                           nir_vec3(b, nir_fneg(b, snx), nir_fneg(b, sny),
+                                    nir_fsub(b, spad, sd0)));
+                     }
+                     nir_pop_if(b, NULL);
+
+                     nir_def *dn = nir_load_var(b, dcnt);
+                     nir_push_if(b, nir_uge_imm(b, dn, 3));
+                     {
+                        nir_def *prov_last =
+                           nir_i2b(b, nir_load_provoking_last(b));
+                        nir_def *pv_idx = nir_bcsel(
+                           b, prov_last, nir_imm_int(b, 2), nir_imm_int(b, 0));
+                        nir_def *z_pv =
+                           nir_bcsel(b, prov_last, tri.z[2], tri.z[0]);
+                        nir_def *w_pv =
+                           nir_bcsel(b, prov_last, tri.w[2], tri.w[0]);
+                        nir_def *k0 = nir_bcsel(b, prov_last,
+                                                nir_imm_float(b, 0.0f),
+                                                nir_imm_float(b, 1.0f));
+                        nir_def *k1 = nir_imm_float(b, 0.0f);
+                        nir_def *k2 = nir_bcsel(b, prov_last,
+                                                nir_imm_float(b, 1.0f),
+                                                nir_imm_float(b, 0.0f));
+                        nir_def *fc_false =
+                           fully_covered
+                              ? nir_imm_vec3(b, -1.0f, -1.0f, -1.0f)
+                              : NULL;
+
+                        nir_variable *dk = nir_local_variable_create(
+                           b->impl, glsl_uint_type(), "dk");
+                        nir_store_var(b, dk, nir_imm_int(b, 0), 1);
+
+                        nir_push_loop(b);
+                        {
+                           nir_def *k = nir_load_var(b, dk);
+                           nir_push_if(b, nir_uge(b, k, dn));
+                           nir_jump(b, nir_jump_break);
+                           nir_pop_if(b, NULL);
+
+                           nir_def *is_odd =
+                              nir_ine_imm(b, nir_iand_imm(b, k, 1), 0);
+                           nir_def *odd_idx =
+                              nir_ushr_imm(b, nir_iadd_imm(b, k, 1), 1);
+                           nir_def *even_idx =
+                              nir_isub(b, dn, nir_ushr_imm(b, k, 1));
+                           nir_def *vidx = nir_bcsel(
+                              b, nir_ieq_imm(b, k, 0), nir_imm_int(b, 0),
+                              nir_bcsel(b, is_odd, odd_idx, even_idx));
+
+                           nir_def *pt = nir_load_deref(
+                              b, nir_build_deref_array(
+                                    b, nir_build_deref_var(b, dpoly), vidx));
+                           nir_def *px = nir_channel(b, pt, 0);
+                           nir_def *py = nir_channel(b, pt, 1);
+                           nir_def *pos_out = nir_vec4(
+                              b, nir_fmul(b, px, w_pv), nir_fmul(b, py, w_pv),
+                              nir_fmul(b, z_pv, w_pv), w_pv);
+
+                           if (defer_outputs) {
+                              hk_conservative_emit_deferred_vertex(
+                                 b, key, pos_out, k0, k1, k2, pv_idx, k0, k1,
+                                 fc_false);
+                           } else {
+                              hk_conservative_emit_vertex(
+                                 b, key, outputs, step, in_vals, flat_outputs,
+                                 indices, weight_slots, pos_out, k0, k1, k2,
+                                 k0, k1, fc_false);
+                           }
+                           nir_store_var(b, dk, nir_iadd_imm(b, k, 1), 1);
+                        }
+                        nir_pop_loop(b, NULL);
+                        nir_end_primitive(b, 0);
+                     }
+                     nir_pop_if(b, NULL);
+                  }
+                  nir_pop_if(b, NULL);
+               }
+               nir_pop_if(b, NULL);
+            }
          }
          nir_pop_if(b, NULL);
       }
@@ -35116,6 +35631,32 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 
    NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
+}
+
+static void
+hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key)
+{
+   hk_nir_passthrough_gs_conservative_impl(b, key, false, false);
+}
+
+static void
+hk_nir_passthrough_gs_conservative_underestimate(struct nir_builder *b,
+                                                 const void *key)
+{
+   hk_nir_passthrough_gs_conservative_impl(b, key, true, false);
+}
+
+static void
+hk_nir_passthrough_gs_conservative_fc(struct nir_builder *b, const void *key)
+{
+   hk_nir_passthrough_gs_conservative_impl(b, key, false, true);
+}
+
+static void
+hk_nir_passthrough_gs_conservative_underestimate_fc(struct nir_builder *b,
+                                                    const void *key)
+{
+   hk_nir_passthrough_gs_conservative_impl(b, key, true, true);
 }
 
 /* Set or clear the conservative geometry shader chained after the bound
@@ -35181,11 +35722,13 @@ hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
  * does the test itself. */
 static unsigned
 hk_added_gs_driver_words(const struct poly_passthrough_gs_key *key,
-                         bool conservative, bool line_stipple)
+                         bool conservative, bool line_stipple,
+                         bool fully_covered)
 {
+   unsigned words = fully_covered ? 3 : 0;
    if (conservative)
-      return 0;
-   return key->cull_distance_array_size + (line_stipple ? 2 : 0);
+      return words;
+   return words + key->cull_distance_array_size + (line_stipple ? 2 : 0);
 }
 
 /* Set the size of each output that a geometry shader added by the driver passes
@@ -35256,15 +35799,20 @@ hk_added_gs_set_primitive_id(const struct hk_graphics_state *gfx,
  * that the compute raster variant of `gs` writes. */
 static struct hk_api_shader *
 hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
-                         const struct hk_shader *fs)
+                         const struct hk_shader *fs, bool conservative_tri)
 {
    const uint64_t per_vertex = fs->info.fs.per_vertex_inputs;
+   const bool fully_covered = fs->info.fs.reads_fully_covered;
    struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
    assert(rast_sw->compiled);
+   const enum mesa_prim prim =
+      conservative_tri
+         ? MESA_PRIM_TRIANGLES
+         : u_decomposed_prim(gs->variants[HK_GS_VARIANT_RAST].info.gs.mode);
    size_t key_size = poly_passthrough_gs_key_size(0);
    struct poly_passthrough_gs_key *key = alloca(key_size);
    *key = (struct poly_passthrough_gs_key){
-      .prim = MESA_PRIM_TRIANGLES,
+      .prim = prim,
       .outputs = rast_sw->b.info.outputs & ~hk_fs_per_vertex_only(fs),
       .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
       .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
@@ -35275,23 +35823,28 @@ hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
              ? 2
              : 0),
    };
-   hk_added_gs_set_components(key, rast_sw, key->outputs, per_vertex,
-                              !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
+   const unsigned driver_words =
+      hk_added_gs_driver_words(key, conservative_tri, false, fully_covered);
+   hk_added_gs_set_components(
+      key, rast_sw, key->outputs, per_vertex,
+      driver_words + !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
+   const enum hk_meta_gs_kind kind = hk_meta_gs_kind_select(
+      &cmd->vk.dynamic_graphics_state, conservative_tri, false, fully_covered);
    VkResult result;
-   struct hk_api_shader *cons = hk_meta_shader(
-      hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
+   struct hk_api_shader *cons =
+      hk_meta_shader(hk_cmd_buffer_device(cmd), kind, key, &result);
    if (!cons)
       vk_command_buffer_set_error(&cmd->vk, result);
    return cons;
 }
 
 /* Whether the next draw needs a geometry shader that the application did not
- * bind: to emulate XFB, stippled Bresenham lines, conservative overestimate
- * rasterization, for PerVertexKHR inputs, or to rasterize a TES whose native
- * ray queries run in its compute variant (the queries and the application's
- * stores then execute before rasterization, and the passthrough's raster
- * program replays outputs only).
+ * bind: to emulate XFB, stippled Bresenham lines, conservative rasterization,
+ * BuiltIn FullyCoveredEXT, for PerVertexKHR inputs, or to rasterize a TES
+ * whose native ray queries run in its compute variant (the queries and the
+ * application's stores then execute before rasterization, and the passthrough's
+ * raster program replays outputs only).
  *
  * hk_handle_passthrough_gs() binds it while the draw is recorded. Code that
  * runs ahead of that has to ask here, gfx->shaders does not show it yet. */
@@ -35308,7 +35861,8 @@ hk_needs_passthrough_gs(struct hk_cmd_buffer *cmd)
       return false;
 
    if (hk_line_stipple_active(cmd) || hk_conservative_rast_active(cmd) ||
-       (fs && fs->info.fs.per_vertex_inputs))
+       (fs && (fs->info.fs.per_vertex_inputs ||
+               fs->info.fs.reads_fully_covered)))
       return true;
 
    const struct hk_shader *last_sw = hk_bound_sw_vs_before_gs(gfx);
@@ -35333,7 +35887,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   /* The fragment shader decides as well (PerVertexKHR inputs). */
+   /* The fragment shader decides as well (PerVertexKHR / FullyCoveredEXT). */
    if (!IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY) &&
        !IS_SHADER_DIRTY(FRAGMENT) &&
        !IS_SHADER_DIRTY(TESS_CTRL) && !IS_SHADER_DIRTY(TESS_EVAL) &&
@@ -35341,17 +35895,18 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
        !IS_DIRTY(RS_CONSERVATIVE_MODE) && !IS_DIRTY(RS_POLYGON_MODE) &&
        !(IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) &&
          ((gs && gs->is_passthrough) || dyn->rs.line.stipple.enable ||
-          dyn->rs.conservative_mode ==
-             VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)))
+          hk_conservative_mode_enabled(dyn))))
       return;
 
    /* If there's an application geometry shader, bind or clear the chained
-    * conservative overestimate passthrough GS without replacing the user GS. */
+    * conservative / FullyCoveredEXT passthrough GS without replacing the user
+    * GS. */
    if (gs && !gs->is_passthrough) {
       struct hk_api_shader *cons = NULL;
-      if (hk_conservative_rast_user_gs_active(cmd)) {
+      if (hk_user_gs_needs_chained_gs(cmd)) {
          cons = hk_conservative_gs_after(
-            cmd, gs, hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT]));
+            cmd, gs, hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT]),
+            hk_conservative_rast_user_gs_active(cmd));
          if (!cons)
             return;
       }
@@ -35366,9 +35921,10 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const struct hk_shader *fs =
       hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
    const uint64_t per_vertex = fs->info.fs.per_vertex_inputs;
+   const bool fully_covered = fs->info.fs.reads_fully_covered;
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
-   if ((line_stipple || conservative || per_vertex) && last &&
+   if ((line_stipple || conservative || per_vertex || fully_covered) && last &&
        last->late_desc_lazy_twin &&
        (last->border_source || last->minmax_source || last->min_lod_source ||
         last->lod_bias_source || last->long_texel_source ||
@@ -35382,7 +35938,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
    /* A vertex stage compiled without the fragment shader compiles its compute
     * variant on the first draw that needs it. */
-   if ((line_stipple || conservative || per_vertex) &&
+   if ((line_stipple || conservative || per_vertex || fully_covered) &&
        !last->variants[HK_VS_VARIANT_SW].compiled) {
       if (!last->sw_vs_source ||
           !hk_sw_vs_twin(hk_cmd_buffer_device(cmd), last)) {
@@ -35438,8 +35994,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    /* The chained stage does not pass on what is read per vertex only. */
    const uint64_t passed_outputs =
       capture_first ? key->outputs & ~per_vertex_only : key->outputs;
-   const unsigned driver_words =
-      hk_added_gs_driver_words(key, conservative, line_stipple);
+   const unsigned driver_words = hk_added_gs_driver_words(
+      key, conservative, line_stipple, fully_covered);
    hk_added_gs_set_components(key, last_sw, passed_outputs, per_vertex,
                               driver_words + hk_fs_reads_primitive_id(gfx));
    hk_added_gs_set_primitive_id(
@@ -35458,20 +36014,20 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    perf_debug(cmd, "Binding passthrough GS for%s%s\n", xfb_outputs ? " XFB" : "",
               per_vertex ? " PerVertexKHR inputs" : "");
 
+   const enum hk_meta_gs_kind kind =
+      capture_first
+         ? HK_META_GS_NATIVE
+         : hk_meta_gs_kind_select(dyn, conservative, line_stipple,
+                                  fully_covered);
    VkResult result;
-   gs = hk_meta_shader(dev,
-                       capture_first  ? HK_META_GS_NATIVE
-                       : conservative ? HK_META_GS_CONSERVATIVE
-                       : line_stipple ? HK_META_GS_LINE_STIPPLE
-                                      : HK_META_GS_NATIVE,
-                       key, &result);
+   gs = hk_meta_shader(dev, kind, key, &result);
    if (!gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
    struct hk_api_shader *cons = NULL;
    if (capture_first) {
-      cons = hk_conservative_gs_after(cmd, gs, fs);
+      cons = hk_conservative_gs_after(cmd, gs, fs, true);
       if (!cons)
          return;
    }
@@ -35520,15 +36076,16 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
       if (flat_fs)
          cons_fs = flat_fs;
    }
-   const uint64_t per_vertex =
-      hk_any_variant(cons_fs)->info.fs.per_vertex_inputs;
+   const struct hk_shader *cons_fs_var = hk_any_variant(cons_fs);
+   const uint64_t per_vertex = cons_fs_var->info.fs.per_vertex_inputs;
+   const bool fully_covered = cons_fs_var->info.fs.reads_fully_covered;
    struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh);
    size_t key_size = poly_passthrough_gs_key_size(0);
    struct poly_passthrough_gs_key *key = alloca(key_size);
    *key = (struct poly_passthrough_gs_key){
       .prim = mesh_sw->info.mesh.prim,
       .outputs = mesh_sw->b.info.outputs &
-                 ~hk_fs_per_vertex_only(hk_any_variant(cons_fs)),
+                 ~hk_fs_per_vertex_only(cons_fs_var),
       .clip_distance_array_size = mesh_sw->info.clip_distance_array_size,
       .cull_distance_array_size = mesh_sw->info.cull_distance_array_size,
       .vertex_indices = per_vertex != 0,
@@ -35541,16 +36098,14 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    const bool line_stipple = !conservative && hk_line_stipple_active(cmd);
    hk_added_gs_set_components(
       key, mesh_sw, key->outputs, per_vertex,
-      hk_added_gs_driver_words(key, conservative, line_stipple) +
+      hk_added_gs_driver_words(key, conservative, line_stipple, fully_covered) +
          !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
+   const enum hk_meta_gs_kind kind = hk_meta_gs_kind_select(
+      &cmd->vk.dynamic_graphics_state, conservative, line_stipple,
+      fully_covered);
    VkResult result;
-   struct hk_api_shader *cons_gs =
-      hk_meta_shader(dev,
-                     conservative   ? HK_META_GS_CONSERVATIVE
-                     : line_stipple ? HK_META_GS_LINE_STIPPLE
-                                    : HK_META_GS_NATIVE,
-                     key, &result);
+   struct hk_api_shader *cons_gs = hk_meta_shader(dev, kind, key, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -42868,7 +43423,8 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       bool gs_batch = false;
       if (geom && !tess && !ia_stats && !draw.restart &&
           !hk_line_stipple_active(cmd) &&
-          !hk_conservative_rast_active(cmd)) {
+          !hk_conservative_rast_active(cmd) &&
+          !hk_fs_reads_fully_covered(&cmd->state.gfx)) {
          const struct hk_shader *gs_main =
             hk_main_gs_variant(cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]);
          const struct hk_shader *gs_count =

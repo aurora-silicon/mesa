@@ -8895,8 +8895,11 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          const bool stipple_slot =
             b->slot == AGX_LINE_STIPPLE_SLOT && b->offset == 0 &&
             b->count == 2 && !b->smooth && !b->perspective;
+         const bool fully_covered_slot =
+            b->slot == AGX_FULLY_COVERED_SLOT && b->offset == 0 &&
+            b->count == 3 && b->smooth && !b->perspective;
          const bool user_slot = primitive_page || primitive_id ||
-                                stipple_slot ||
+                                stipple_slot || fully_covered_slot ||
                                 (b->slot >= VARYING_SLOT_VAR0 &&
                                  b->slot <= VARYING_SLOT_VAR31) ||
                                 b->slot == VARYING_SLOT_LAYER ||

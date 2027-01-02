@@ -216,6 +216,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
+      .KHR_depth_clamp_zero_one = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_address_commands = true,
@@ -325,6 +326,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clamp_control = true,
+      .EXT_depth_clamp_zero_one = true,
       /* Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table on
        * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_depth_clip_control = agx_chip_has_depth_clip_control(dev->chip),
@@ -360,6 +362,7 @@ hk_get_device_extensions(const struct agx_device *dev,
          hk_image_view_min_lod_supported(instance, dev->chip),
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
+      .EXT_legacy_dithering = true,
       .EXT_legacy_vertex_attributes = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
@@ -377,6 +380,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
       .EXT_physical_device_drm = true,
+      .EXT_post_depth_coverage = true,
 #ifdef HK_USE_WSI_PLATFORM
       .EXT_present_timing = true,
 #endif
@@ -702,6 +706,9 @@ hk_get_device_features(
       /* Vulkan 1.4 */
       .pushDescriptor = true,
 
+      /* VK_KHR_depth_clamp_zero_one */
+      .depthClampZeroOne = true,
+
       /* VK_KHR_device_address_commands */
       .deviceAddressCommands = true,
 
@@ -959,6 +966,9 @@ hk_get_device_features(
 
       /* VK_EXT_image_view_min_lod */
       .minLod = hk_image_view_min_lod_supported(instance, dev->chip),
+
+      /* VK_EXT_legacy_dithering */
+      .legacyDithering = true,
 
       /* VK_EXT_legacy_vertex_attributes */
       .legacyVertexAttributes = true,
@@ -1921,12 +1931,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .primitiveOverestimationSize = 0.5f,
       .maxExtraPrimitiveOverestimationSize = 0.0f,
       .extraPrimitiveOverestimationSizeGranularity = 0.0f,
-      .primitiveUnderestimation = false,
+      .primitiveUnderestimation = true,
       .conservativePointAndLineRasterization = false,
-      .degenerateTrianglesRasterized = false,
+      .degenerateTrianglesRasterized = true,
       .degenerateLinesRasterized = false,
-      .fullyCoveredFragmentShaderInputVariable = false,
-      .conservativeRasterizationPostDepthCoverage = false,
+      .fullyCoveredFragmentShaderInputVariable = true,
+      .conservativeRasterizationPostDepthCoverage = true,
 
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = 8,

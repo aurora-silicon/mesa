@@ -1321,7 +1321,8 @@ fs2cs_try_defer_clear_ex(struct hk_cmd_buffer *cmd, uint32_t attachment_count,
 
    const struct hk_rendering_state *render = &gfx->render;
    if ((render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
+         VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1 ||
        render->color_att_count != 1 || render->color_written != 0 ||
@@ -1637,7 +1638,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
     * deferred after the replay. */
    const struct hk_rendering_state *render = &gfx->render;
    if ((render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
+         VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
@@ -2738,7 +2740,8 @@ fs2cs_pass_a_can_carry_pending_clear(const struct hk_cmd_buffer *cmd)
 
    const struct hk_rendering_state *render = &gfx->render;
    if ((render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
+         VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1 ||
        render->color_att_count != 1 || render->color_written != 0 ||
@@ -3959,9 +3962,8 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
                   : (vp.maxDepth - vp.minDepth);
    const float vp_z_bias =
       z_neg1_to_1 ? 0.5f * (vp.maxDepth + vp.minDepth) : vp.minDepth;
-   const float vp_min_z = MIN2(vp.minDepth, vp.maxDepth);
-   const float vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
-
+   const bool depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+   float vp_min_z, vp_max_z;
    uint32_t pflags = 0;
    if (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
       pflags |= HK_FS2CS_FLAG_CULL_FRONT;
@@ -3969,9 +3971,25 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       pflags |= HK_FS2CS_FLAG_CULL_BACK;
    if (dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE)
       pflags |= HK_FS2CS_FLAG_FRONT_CCW;
-   if (dyn->rs.depth_clamp_enable)
+   if (dyn->rs.depth_clamp_enable) {
+      if (dyn->vp.depth_clamp_mode ==
+          VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+         vp_min_z = dyn->vp.depth_clamp_range.minDepthClamp;
+         vp_max_z = dyn->vp.depth_clamp_range.maxDepthClamp;
+      } else {
+         vp_min_z = MIN2(vp.minDepth, vp.maxDepth);
+         vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
+      }
       pflags |= HK_FS2CS_FLAG_DEPTH_CLAMP;
-   if (!vk_rasterization_state_depth_clip_enable(&dyn->rs))
+   } else if (!depth_clip) {
+      vp_min_z = 0.0f;
+      vp_max_z = 1.0f;
+      pflags |= HK_FS2CS_FLAG_DEPTH_CLAMP;
+   } else {
+      vp_min_z = MIN2(vp.minDepth, vp.maxDepth);
+      vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
+   }
+   if (!depth_clip)
       pflags |= HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE;
    if (z_neg1_to_1)
       pflags |= HK_FS2CS_FLAG_Z_NEG1_TO_1;

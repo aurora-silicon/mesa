@@ -13,7 +13,30 @@ enum hk_meta_gs_kind {
    HK_META_GS_NATIVE,
    HK_META_GS_LINE_STIPPLE,
    HK_META_GS_CONSERVATIVE,
+   HK_META_GS_CONSERVATIVE_UNDERESTIMATE,
+   HK_META_GS_CONSERVATIVE_FULLY_COVERED,
+   HK_META_GS_CONSERVATIVE_UNDERESTIMATE_FULLY_COVERED,
+   HK_META_GS_NATIVE_FULLY_COVERED,
+   HK_META_GS_LINE_STIPPLE_FULLY_COVERED,
 };
+
+static inline bool
+hk_meta_gs_is_conservative_tri(enum hk_meta_gs_kind kind)
+{
+   return kind == HK_META_GS_CONSERVATIVE ||
+          kind == HK_META_GS_CONSERVATIVE_UNDERESTIMATE ||
+          kind == HK_META_GS_CONSERVATIVE_FULLY_COVERED ||
+          kind == HK_META_GS_CONSERVATIVE_UNDERESTIMATE_FULLY_COVERED;
+}
+
+static inline bool
+hk_meta_gs_writes_fully_covered(enum hk_meta_gs_kind kind)
+{
+   return kind == HK_META_GS_CONSERVATIVE_FULLY_COVERED ||
+          kind == HK_META_GS_CONSERVATIVE_UNDERESTIMATE_FULLY_COVERED ||
+          kind == HK_META_GS_NATIVE_FULLY_COVERED ||
+          kind == HK_META_GS_LINE_STIPPLE_FULLY_COVERED;
+}
 
 /* Both caches use the same generator inputs. Pack only named fields: the
  * flexible XFB tail contains padding, and the internal key's byte array is

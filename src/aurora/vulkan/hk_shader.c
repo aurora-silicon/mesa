@@ -1819,9 +1819,9 @@ hk_clip_compatible(const struct hk_device *dev, enum hk_feature_key features)
  *   2 = statically enabled stippled Bresenham lines (compile SW VS eagerly)
  */
 /* Mirror of hk_line_stipple_mode() for VK_EXT_conservative_rasterization:
- *   0 = cannot use conservative overestimate (statically disabled or non-triangle)
+ *   0 = cannot use conservative rast (statically disabled or non-triangle)
  *   1 = dynamic / shader-object / GPL without RS/IA (compile SW VS lazily)
- *   2 = statically enabled overestimate on triangles (compile SW VS eagerly)
+ *   2 = statically enabled overestimate/underestimate on triangles (eager)
  */
 static uint8_t
 hk_conservative_rast_mode(bool enabled,
@@ -1835,7 +1835,9 @@ hk_conservative_rast_mode(bool enabled,
    if (state->rs != NULL &&
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE) &&
        state->rs->conservative_mode !=
-          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
+       state->rs->conservative_mode !=
+          VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT)
       return 0;
    if (state->rs != NULL &&
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE) &&
@@ -1848,8 +1850,10 @@ hk_conservative_rast_mode(bool enabled,
       return 0;
    if (state->rs != NULL &&
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE) &&
-       state->rs->conservative_mode ==
-          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)
+       (state->rs->conservative_mode ==
+           VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ||
+        state->rs->conservative_mode ==
+           VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT))
       return 2;
    return 1;
 }
@@ -14022,12 +14026,13 @@ hk_tes_ray_queries_in_compute(const struct hk_device *dev)
  */
 static bool
 hk_gen1_mesh_wants_compute(const struct hk_device *dev, const nir_shader *nir,
-                           uint8_t conservative_mode)
+                           uint8_t conservative_mode, bool fs_fully_covered)
 {
    return agx_chip_gen1_mesh(dev->dev.chip) &&
           nir->info.stage == MESA_SHADER_MESH &&
           ((nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
             conservative_mode != 0) ||
+           fs_fully_covered ||
            (nir->info.ray_queries > 0 && hk_tes_ray_queries_in_compute(dev)));
 }
 
@@ -21064,6 +21069,53 @@ hk_lower_fs_per_vertex_inputs(nir_shader *nir)
    nir->info.inputs_read |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
 }
 
+static bool
+hk_nir_reads_fully_covered(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_fully_covered)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+hk_lower_fs_fully_covered_instr(nir_builder *b, nir_intrinsic_instr *intr,
+                                UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_fully_covered)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *bary =
+      nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+   nir_def *d = nir_load_interpolated_input(
+      b, 3, 32, bary, nir_imm_int(b, 0), .dest_type = nir_type_float32,
+      .io_semantics = {.location = AGX_FULLY_COVERED_SLOT, .num_slots = 1});
+   nir_def *min_d = nir_fmin(
+      b, nir_fmin(b, nir_channel(b, d, 0), nir_channel(b, d, 1)),
+      nir_channel(b, d, 2));
+   nir_def_replace(&intr->def, nir_flt(b, nir_imm_float(b, 0.0f), min_d));
+   return true;
+}
+
+/* Lower BuiltIn FullyCoveredEXT to a noperspective vec3 varying carrying the
+ * three inward edge half-pixel distances written by the conservative GS. */
+static void
+hk_lower_fs_fully_covered(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_lower_fs_fully_covered_instr,
+            nir_metadata_control_flow, NULL);
+   nir->info.inputs_read |= BITFIELD64_BIT(AGX_FULLY_COVERED_SLOT);
+   nir->info.linear_varyings |= BITFIELD64_BIT(AGX_FULLY_COVERED_SLOT);
+}
+
 /* The slots of the inputs that a fragment shader reads as varyings. */
 static uint64_t
 hk_fs_varying_slots(nir_shader *nir)
@@ -21150,6 +21202,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
              BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT));
          hk_lower_fs_per_vertex_inputs(nir);
       }
+      shader->info.fs.reads_fully_covered = hk_nir_reads_fully_covered(nir);
+      if (shader->info.fs.reads_fully_covered)
+         hk_lower_fs_fully_covered(nir);
       if (agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip))
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
    }
@@ -21499,6 +21554,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       default_layer = !key->vs.no_default_layer;
    } else if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.writes_memory = nir->info.writes_memory;
+      shader->info.fs.post_depth_coverage = nir->info.fs.post_depth_coverage;
       agx_nir_link_unread_distances(nir, nir->info.inputs_read);
       shader->info.fs.interp.linear = nir->info.linear_varyings;
       shader->info.fs.interp.flat =
@@ -22593,6 +22649,8 @@ hk_first_fan_variant_matches(const struct hk_shader *main,
           main->info.fs.input_attachment_mask ==
              variant->info.fs.input_attachment_mask &&
           main->info.fs.per_vertex_inputs == variant->info.fs.per_vertex_inputs &&
+          main->info.fs.reads_fully_covered ==
+             variant->info.fs.reads_fully_covered &&
           memcmp(&main->info.fs.interp, &variant->info.fs.interp,
                  sizeof(main->info.fs.interp)) == 0 &&
           memcmp(&main->info.fs.epilog_key, &variant->info.fs.epilog_key,
@@ -22981,6 +23039,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.fs.colour_unit_range = meta->g17p_colour_unit_range;
    s->info.fs.static_tests = meta->static_tests;
    s->info.fs.may_kill = meta->may_kill;
+   s->info.fs.reads_fully_covered = meta->reads_fully_covered;
    s->info.fs.a2c_in_main = meta->a2c_in_main;
    s->info.fs.early_fragment_tests = meta->early_fragment_tests;
    s->info.fs.writes_memory = meta->writes_memory;
@@ -23714,11 +23773,14 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_images = img.writes_images;
    meta.reads_storage_images = img.reads_storage;
    meta.may_kill = hk_fs_may_kill(nir);
+   meta.reads_fully_covered = hk_nir_reads_fully_covered(nir);
 
    /* As in hk_compile_nir_impl(): the draw prepares one source for both
     * programs. */
    if (agx_nir_per_vertex_inputs(nir))
       hk_lower_fs_per_vertex_inputs(nir);
+   if (meta.reads_fully_covered)
+      hk_lower_fs_fully_covered(nir);
 
    if (agx_chip_uses_indexed_sampler_path(dev->dev.chip)) {
       const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
@@ -29521,6 +29583,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const struct hk_pack_loop_bound *pack_loop_bound,
                   bool can_post_lower_in,
                   uint64_t per_vertex_slots,
+                  bool fs_reads_fully_covered,
                   bool keep_mesh_source,
                   bool allow_tier0,
                   nir_shader *mesh_sw_nir_in,
@@ -29669,7 +29732,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
              : hk_conservative_rast_mode(
                   dev->vk.enabled_extensions.EXT_conservative_rasterization ||
                      state == NULL,
-                  state, MESA_SHADER_MESH))) {
+                  state, MESA_SHADER_MESH),
+          fs_reads_fully_covered ||
+             (keep_mesh_source &&
+              (dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+               state == NULL)))) {
       mesh_sw_nir = nir_shader_clone(nir, nir);
    }
 
@@ -30737,7 +30804,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       keep_mesh_source && !nir->info.internal &&
       (info->stage == MESA_SHADER_VERTEX ||
        info->stage == MESA_SHADER_TESS_EVAL) &&
-      hk_may_meet_per_vertex(dev, vk_features);
+      (hk_may_meet_per_vertex(dev, vk_features) ||
+       dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+       state == NULL);
    void *sw_vs_nir = NULL;
    size_t sw_vs_nir_size = 0;
    if (((stipple_stage_ok && stipple_mode == 1) ||
@@ -31163,8 +31232,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
           agx_chip_g17_m5(dev->dev.chip) &&
           ((nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
             conservative_mode != 0) ||
-           per_vertex_slots != 0 ||
-           (keep_mesh_source && hk_may_meet_per_vertex(dev, vk_features)))) {
+           per_vertex_slots != 0 || fs_reads_fully_covered ||
+           (keep_mesh_source &&
+            (hk_may_meet_per_vertex(dev, vk_features) ||
+             dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+             state == NULL)))) {
          mesh_sw_nir = nir_shader_clone(nir, nir);
       }
       if (rays_in_compute) {
@@ -31654,7 +31726,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                           agx_chip_g17_m5(dev->dev.chip);
       if (!nir->info.internal && agx_chip_g17_m5(dev->dev.chip) &&
           (replay || conservative_mode != 0 || per_vertex_slots != 0 ||
-           (keep_mesh_source && hk_may_meet_per_vertex(dev, vk_features)))) {
+           fs_reads_fully_covered ||
+           (keep_mesh_source &&
+            (hk_may_meet_per_vertex(dev, vk_features) ||
+             dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+             state == NULL)))) {
          task_sw = nir_shader_clone(NULL, nir);
          task_sw_stride_B = LIBAGX_TASK_ENTRY_PAYLOAD_B +
                             ALIGN_POT(nir->info.task_payload_size, 16);
@@ -31752,8 +31828,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * conservative GS stage (HK_GS_VARIANT_RAST_SW is unreachable). */
       const bool skip_aux_gs = conservative_gs != NULL;
       const bool need_rast_sw =
-         !nir->info.internal && !skip_aux_gs && conservative_mode != 0 &&
-         u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES;
+         !nir->info.internal && !skip_aux_gs &&
+         ((conservative_mode != 0 &&
+           u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES) ||
+          fs_reads_fully_covered ||
+          (keep_mesh_source &&
+           (dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+            state == NULL)));
 
       struct agx_gen1_ray_query_layout rq_layout =
          hk_gen1_ray_query_layout(dev, nir);
@@ -32783,7 +32864,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             false, false, bs_ptr, s2d_ptr,
                                             co_ptr, NULL, NULL, false, 0u, NULL,
                                             HK_TWIN_BORDER,
-                                            false, NULL, false, 0, true, true,
+                                            false, NULL, false, 0, false, true, true,
                                             NULL, NULL, NULL,
                                             cover_no_physical_writes,
                                             no_physical_access, NULL,
@@ -32912,7 +32993,7 @@ hk_compile_meta_shader(struct hk_device *dev,
          return VK_SUCCESS;
    }
 
-   const bool conservative = input->key[0] == HK_META_GS_CONSERVATIVE;
+   const bool conservative = hk_meta_gs_is_conservative_tri(input->key[0]);
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
       conservative ? "hk_conservative_defer" : NULL);
@@ -32935,7 +33016,7 @@ hk_compile_meta_shader(struct hk_device *dev,
    VkResult result = hk_compile_shader_impl(
       dev, &info, NULL, NULL, NULL, NULL, NULL, false, false, false, NULL, NULL,
       NULL, NULL, NULL, NULL, NULL, NULL, false, false, NULL, NULL, NULL, NULL,
-      NULL, false, 0u, NULL, HK_TWIN_BORDER, false, NULL, false, 0, true, true,
+      NULL, false, 0u, NULL, HK_TWIN_BORDER, false, NULL, false, 0, false, true, true,
       NULL, NULL, conservative ? gs : NULL, false, false, NULL, out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *out, NULL);
@@ -33314,6 +33395,14 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                    src == obj->long_texel_source ||
                    src == obj->store_window_source ||
                    src == obj->sparse_bda_source);
+   const bool twin_fs_reads_fully_covered =
+      (obj->vk.stage == MESA_SHADER_GEOMETRY &&
+       hk_rast_sw_gs_variant(obj)->compiled) ||
+      (agx_chip_g17_m5(dev->dev.chip) &&
+       ((obj->vk.stage == MESA_SHADER_MESH &&
+         obj->variants[HK_MESH_VARIANT_SW].compiled) ||
+        (obj->vk.stage == MESA_SHADER_TASK &&
+         obj->variants[HK_TASK_VARIANT_SW].compiled)));
    size_t reopt_job_size = 0;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
@@ -33342,6 +33431,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             keep_border_emu || always_border,
                                             twin_pack_lb_ptr, false,
                                             per_vertex_slots,
+                                            twin_fs_reads_fully_covered,
                                             (obj->mesh_source != NULL &&
                                              src != obj->mesh_source) ||
                                                (obj->sw_vs_source != NULL &&
@@ -35784,6 +35874,12 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
    bool has_mesh = false;
    bool any_mesh_sw = false;
    bool any_lr = false;
+   bool fs_reads_fully_covered = false;
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (infos[i].nir->info.stage == MESA_SHADER_FRAGMENT &&
+          hk_nir_reads_fully_covered(infos[i].nir))
+         fs_reads_fully_covered = true;
+   }
    const bool m5_no_grid_record =
       hk_m5_no_grid_record(dev, shader_count, infos);
 
@@ -35850,7 +35946,8 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
              hk_conservative_rast_mode(
                 dev->vk.enabled_extensions.EXT_conservative_rasterization ||
                    state == NULL,
-                state, MESA_SHADER_MESH))) {
+                state, MESA_SHADER_MESH),
+             fs_reads_fully_covered)) {
          mesh_sw_nirs[i] = nir_shader_clone(NULL, nir);
          if (mesh_sw_nirs[i])
             any_mesh_sw = true;
@@ -36311,7 +36408,7 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
          bool fs_prim = false;
          nir_shader_intrinsics_pass(fs_nir, hk_fs_reads_primitive_input,
                                     nir_metadata_all, &fs_prim);
-         if (fs_prim || fs_per_vertex)
+         if (fs_prim || fs_per_vertex || fs_reads_fully_covered)
             mesh_flat_fs_nirs[fs_idx] = nir_shader_clone(NULL, fs_nir);
       }
       struct agx_m5_mesh_varyings mesh_varyings;
@@ -36390,7 +36487,8 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
     * inputs also compiles its compute variant: those draws rasterize through
     * a passthrough geometry shader. One compiled without its fragment shader
     * compiles it on the first such draw (hk_compile_shader_impl()). */
-   const bool vertex_per_vertex = has_fragment && fs_per_vertex;
+   const bool vertex_per_vertex =
+      has_fragment && (fs_per_vertex || fs_reads_fully_covered);
 
    const bool has_pre_raster = shader_count > (has_fragment ? 1u : 0u);
    const bool pre_raster_unlinked =
@@ -36466,6 +36564,7 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
                                    stage_info.stage == MESA_SHADER_GEOMETRY
                                       ? (has_fragment ? fs_per_vertex_slots : 0)
                                       : (vertex_per_vertex ? UINT64_MAX : 0),
+                                   has_fragment && fs_reads_fully_covered,
                                    keep_mesh_source,
                                    !(i == 0 && (identity_copy4 ||
                                                 tensor_op_primary ||
@@ -41059,6 +41158,7 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
             b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1 ||
             b->slot == AGX_LINE_STIPPLE_SLOT ||
+            b->slot == AGX_FULLY_COVERED_SLOT ||
             b->slot == POLY_VERTEX_INDEX_SLOT ||
             b->slot == POLY_BARYCENTRIC_SLOT ||
             b->slot == POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT;

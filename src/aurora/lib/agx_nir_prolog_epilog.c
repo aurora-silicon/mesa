@@ -1031,6 +1031,118 @@ pad_blended_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Apply deterministic 4x4 Bayer ordered dithering to normalized (non-sRGB)
+ * color outputs before quantizing into the tilebuffer (VK_EXT_legacy_dithering).
+ * Offsets lie strictly within (-0.5, +0.5) ULP of each channel's bit depth so
+ * exact endpoints (0 and 1) are preserved and every output stays within 1 ULP. */
+static bool
+apply_legacy_dithering_output(nir_builder *b, nir_intrinsic_instr *intr,
+                              void *data)
+{
+   const struct agx_fs_epilog_key *key = data;
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location < FRAG_RESULT_DATA0 || sem.location > FRAG_RESULT_DATA7 ||
+       sem.dual_source_blend_index != 0)
+      return false;
+
+   const unsigned rt = sem.location - FRAG_RESULT_DATA0;
+   if ((key->preserve_rt & BITFIELD_BIT(rt)) ||
+       agx_fs_epilog_clear_fill_for_rt(key, rt) != AGX_EPILOG_CLEAR_FILL_NONE)
+      return false;
+
+   const int location = key->remap[rt];
+   const unsigned src_loc = key->link.broadcast_rt0 ? 0 : (unsigned)location;
+   if (location < 0 || !(key->link.loc_written & BITFIELD_BIT(src_loc)))
+      return false;
+
+   const uint8_t colormask = key->blend.rt[rt].colormask;
+   if (!colormask)
+      return false;
+
+   const enum pipe_format fmt = agx_fs_epilog_api_format(key, rt);
+   if (fmt == PIPE_FORMAT_NONE || util_format_is_pure_integer(fmt) ||
+       util_format_is_float(fmt) || util_format_is_srgb(fmt))
+      return false;
+
+   const struct util_format_description *desc = util_format_description(fmt);
+   const unsigned base_c = nir_intrinsic_component(intr);
+   float scales[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+   bool is_signed[4] = {false, false, false, false};
+   bool any = false;
+
+   for (unsigned c = 0; c < intr->num_components && base_c + c < 4; ++c) {
+      const unsigned comp = base_c + c;
+      if (!(colormask & BITFIELD_BIT(comp)))
+         continue;
+      const unsigned ch = desc->swizzle[comp];
+      if (ch >= PIPE_SWIZZLE_0 || !desc->channel[ch].normalized ||
+          desc->channel[ch].size == 0 || desc->channel[ch].size >= 16)
+         continue;
+      const unsigned bits = desc->channel[ch].size;
+      const bool s = desc->channel[ch].type == UTIL_FORMAT_TYPE_SIGNED;
+      const unsigned max_int = s ? ((1u << (bits - 1)) - 1u)
+                                 : ((1u << bits) - 1u);
+      if (max_int == 0)
+         continue;
+      scales[c] = 1.0f / (float)max_int;
+      is_signed[c] = s;
+      any = true;
+   }
+
+   if (!any)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *xy = nir_u2u32(b, nir_load_pixel_coord(b));
+   nir_def *x = nir_channel(b, xy, 0);
+   nir_def *y = nir_channel(b, xy, 1);
+   nir_def *x0 = nir_iand_imm(b, x, 1);
+   nir_def *x1 = nir_iand_imm(b, nir_ushr_imm(b, x, 1), 1);
+   nir_def *y0 = nir_iand_imm(b, y, 1);
+   nir_def *y1 = nir_iand_imm(b, nir_ushr_imm(b, y, 1), 1);
+   nir_def *bayer = nir_ior(
+      b,
+      nir_ior(b, nir_ishl_imm(b, nir_ixor(b, x0, y0), 3),
+              nir_ishl_imm(b, y0, 2)),
+      nir_ior(b, nir_ishl_imm(b, nir_ixor(b, x1, y1), 1), y1));
+   nir_def *offset = nir_fmul_imm(
+      b, nir_fadd_imm(b, nir_u2f32(b, bayer), -7.5f), 1.0f / 16.0f);
+
+   nir_def *src = intr->src[0].ssa;
+   nir_def *comps[4];
+   for (unsigned c = 0; c < intr->num_components; ++c) {
+      nir_def *ch_val = nir_channel(b, src, c);
+      if (c < 4 && scales[c] > 0.0f) {
+         nir_def *f32 = src->bit_size == 32 ? ch_val : nir_f2f32(b, ch_val);
+         nir_def *dithered =
+            nir_fadd(b, f32, nir_fmul_imm(b, offset, scales[c]));
+         nir_def *lo = nir_imm_float(b, is_signed[c] ? -1.0f : 0.0f);
+         nir_def *hi = nir_imm_float(b, 1.0f);
+         dithered = nir_fmin(b, nir_fmax(b, dithered, lo), hi);
+         ch_val = src->bit_size == 32 ? dithered
+                                      : nir_f2fN(b, dithered, src->bit_size);
+      }
+      comps[c] = ch_val;
+   }
+
+   nir_src_rewrite(&intr->src[0], nir_vec(b, comps, intr->num_components));
+   return true;
+}
+
+bool
+agx_nir_apply_legacy_dithering(nir_shader *s,
+                               const struct agx_fs_epilog_key *key)
+{
+   if (!key->legacy_dithering || key->blend.logicop_enable)
+      return false;
+
+   return nir_shader_intrinsics_pass(s, apply_legacy_dithering_output,
+                                     nir_metadata_control_flow, (void *)key);
+}
+
 /* Scaled Vulkan attachments have floating-point shader semantics and integer
  * physical storage. Convert after blending and before tilebuffer lowering. */
 static bool
@@ -1746,8 +1858,10 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                &opts);
 
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
-   if (key->colour_unit_range)
+   if (key->colour_unit_range && !key->legacy_dithering)
       NIR_PASS(_, b->shader, agx_nir_drop_unit_range_source_clamps);
+   if (key->legacy_dithering)
+      NIR_PASS(_, b->shader, agx_nir_apply_legacy_dithering, key);
    nir_shader_intrinsics_pass(b->shader, convert_scaled_output,
                               nir_metadata_control_flow, (void *)key);
    nir_shader_intrinsics_pass(b->shader, pad_blended_output,
@@ -2881,7 +2995,7 @@ agx_nir_lower_g17p_1x_sample_shading(nir_shader *s)
 
    const bool sample_shading = s->info.fs.uses_sample_shading;
    nir_lower_single_sampled_options options = {
-      .lower_sample_mask_in = true,
+      .lower_sample_mask_in = !s->info.fs.post_depth_coverage,
    };
    bool progress = nir_lower_single_sampled(s, &options);
 

@@ -2311,6 +2311,7 @@ struct hk_render_pass_template_sig {
    bool active_depth;
    bool active_stencil;
    bool no_attachments;
+   bool legacy_dithering;
    bool valid;
 };
 
@@ -2331,6 +2332,8 @@ hk_render_pass_template_build(const struct hk_rendering_state *render,
    sig->active_depth = render->active_depth;
    sig->active_stencil = render->active_stencil;
    sig->no_attachments = render->no_attachments;
+   sig->legacy_dithering =
+      (render->flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) != 0;
    if (render->active_depth) {
       sig->depth_format = render->depth_att.vk_format;
       sig->depth_layout = render->depth_att.layout;
@@ -2359,6 +2362,7 @@ hk_render_pass_template_matches(const struct hk_render_pass_template_sig *a,
           a->active_depth == b->active_depth &&
           a->active_stencil == b->active_stencil &&
           a->no_attachments == b->no_attachments &&
+          a->legacy_dithering == b->legacy_dithering &&
           a->depth_format == b->depth_format &&
           a->stencil_format == b->stencil_format &&
           a->depth_layout == b->depth_layout &&
