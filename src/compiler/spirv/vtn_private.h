@@ -1204,4 +1204,51 @@ vtn_value_needs_mediump_16bit(struct vtn_builder *b,
           vtn_has_decoration(b, dest_val, SpvDecorationRelaxedPrecision);
 }
 
+static inline bool
+vtn_type_is_long_vector(const struct vtn_type *type)
+{
+   return type->base_type == vtn_base_type_vector &&
+          glsl_type_is_array(type->type);
+}
+
+static inline unsigned
+vtn_vector_component_count(const struct glsl_type *type)
+{
+   return glsl_type_is_array(type) ? glsl_get_length(type)
+                                   : glsl_get_vector_elements(type);
+}
+
+static inline const struct glsl_type *
+vtn_vector_scalar_type(const struct glsl_type *type)
+{
+   return glsl_type_is_array(type) ? glsl_get_array_element(type)
+                                   : glsl_scalar_type(glsl_get_base_type(type));
+}
+
+static inline nir_def *
+vtn_vector_extract_component(struct vtn_builder *b,
+                             struct vtn_ssa_value *val,
+                             unsigned idx)
+{
+   if (glsl_type_is_array(val->type))
+      return val->elems[idx]->def;
+   if (val->def->num_components == 1) {
+      assert(idx == 0);
+      return val->def;
+   }
+   return nir_channel(&b->nb, val->def, idx);
+}
+
+static inline nir_def *
+vtn_vector_elem(struct vtn_builder *b,
+                struct vtn_ssa_value *val,
+                unsigned idx)
+{
+   if (glsl_type_is_array(val->type))
+      return val->elems[idx]->def;
+   if (val->def->num_components == 1)
+      return val->def;
+   return nir_channel(&b->nb, val->def, idx);
+}
+
 #endif /* _VTN_PRIVATE_H_ */

@@ -24,9 +24,21 @@ vtn_build_subgroup_instr(struct vtn_builder *b,
    struct vtn_ssa_value *dst = vtn_create_ssa_value(b, src0->type);
 
    vtn_assert(dst->type == src0->type);
-   vtn_assert(glsl_type_is_vector_or_scalar(dst->type));
    if (src1)
       vtn_assert(src1->type == src0->type);
+
+   if (glsl_type_is_array(dst->type)) {
+      unsigned elems = glsl_get_length(dst->type);
+      for (unsigned i = 0; i < elems; i++) {
+         dst->elems[i] = vtn_build_subgroup_instr(b, nir_op,
+                                                  src0->elems[i],
+                                                  src1 ? src1->elems[i] : NULL,
+                                                  index, const_idx0, const_idx1);
+      }
+      return dst;
+   }
+
+   vtn_assert(glsl_type_is_vector_or_scalar(dst->type));
 
    nir_intrinsic_instr *intrin =
       nir_intrinsic_instr_create(b->nb.shader, nir_op);
@@ -187,7 +199,7 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
          op = nir_intrinsic_vote_ieq;
          break;
       case SpvOpGroupNonUniformAllEqual:
-         switch (glsl_get_base_type(vtn_ssa_value(b, w[4])->type)) {
+         switch (glsl_get_base_type(vtn_vector_scalar_type(vtn_ssa_value(b, w[4])->type))) {
          case GLSL_TYPE_FLOAT:
          case GLSL_TYPE_FLOAT16:
          case GLSL_TYPE_DOUBLE:
@@ -212,24 +224,41 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
          UNREACHABLE("Unhandled opcode");
       }
 
-      nir_def *src0;
-      if (opcode == SpvOpGroupNonUniformAll || opcode == SpvOpGroupAll ||
-          opcode == SpvOpGroupNonUniformAny || opcode == SpvOpGroupAny ||
-          opcode == SpvOpGroupNonUniformAllEqual) {
-         src0 = vtn_get_nir_ssa(b, w[4]);
-      } else {
-         src0 = vtn_get_nir_ssa(b, w[3]);
-      }
-      nir_intrinsic_instr *intrin =
-         nir_intrinsic_instr_create(b->nb.shader, op);
-      if (nir_intrinsic_infos[op].src_components[0] == 0)
-         intrin->num_components = src0->num_components;
-      intrin->src[0] = nir_src_for_ssa(src0);
-      nir_def_init_for_type(&intrin->instr, &intrin->def,
-                            dest_type->type);
-      nir_builder_instr_insert(&b->nb, &intrin->instr);
+      uint32_t src_id = (opcode == SpvOpGroupNonUniformAll ||
+                         opcode == SpvOpGroupAll ||
+                         opcode == SpvOpGroupNonUniformAny ||
+                         opcode == SpvOpGroupAny ||
+                         opcode == SpvOpGroupNonUniformAllEqual)
+         ? w[4] : w[3];
+      struct vtn_ssa_value *src_val = vtn_ssa_value(b, src_id);
 
-      vtn_push_nir_ssa(b, w[2], &intrin->def);
+      if (glsl_type_is_array(src_val->type)) {
+         unsigned elems = glsl_get_length(src_val->type);
+         nir_def *res = NULL;
+         for (unsigned i = 0; i < elems; i++) {
+            nir_intrinsic_instr *intrin =
+               nir_intrinsic_instr_create(b->nb.shader, op);
+            if (nir_intrinsic_infos[op].src_components[0] == 0)
+               intrin->num_components = 1;
+            intrin->src[0] = nir_src_for_ssa(src_val->elems[i]->def);
+            nir_def_init_for_type(&intrin->instr, &intrin->def, dest_type->type);
+            nir_builder_instr_insert(&b->nb, &intrin->instr);
+            res = res ? nir_iand(&b->nb, res, &intrin->def) : &intrin->def;
+         }
+         vtn_push_nir_ssa(b, w[2], res);
+      } else {
+         nir_def *src0 = src_val->def;
+         nir_intrinsic_instr *intrin =
+            nir_intrinsic_instr_create(b->nb.shader, op);
+         if (nir_intrinsic_infos[op].src_components[0] == 0)
+            intrin->num_components = src0->num_components;
+         intrin->src[0] = nir_src_for_ssa(src0);
+         nir_def_init_for_type(&intrin->instr, &intrin->def,
+                               dest_type->type);
+         nir_builder_instr_insert(&b->nb, &intrin->instr);
+
+         vtn_push_nir_ssa(b, w[2], &intrin->def);
+      }
       break;
    }
 
@@ -292,9 +321,9 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
 
       struct vtn_ssa_value *value = vtn_ssa_value(b, w[4]);
       struct vtn_ssa_value *delta = vtn_ssa_value(b, w[5]);
-      vtn_push_nir_ssa(b, w[2],
+      vtn_push_ssa_value(b, w[2],
          vtn_build_subgroup_instr(b, nir_intrinsic_rotate,
-                                  value, NULL, delta->def, cluster_size, 0)->def);
+                                  value, NULL, delta->def, cluster_size, 0));
       break;
    }
 
@@ -303,21 +332,38 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
                   dest_type->type != glsl_vector_type(GLSL_TYPE_INT, 4),
                   "OpGroupNonUniformPartitionEXT must return a 4-component 32-bit integer vector");
       struct vtn_ssa_value *val = vtn_ssa_value(b, w[3]);
-      vtn_assert(glsl_type_is_vector_or_scalar(val->type));
 
       nir_alu_type src_type =
-         glsl_base_type_is_float(glsl_get_base_type(val->type))
+         glsl_base_type_is_float(glsl_get_base_type(vtn_vector_scalar_type(val->type)))
             ? nir_type_float
             : nir_type_uint;
-      nir_intrinsic_instr *intrin =
-         nir_intrinsic_instr_create(b->nb.shader,
-                                    nir_intrinsic_subgroup_partition_nv);
-      intrin->num_components = val->def->num_components;
-      intrin->src[0] = nir_src_for_ssa(val->def);
-      nir_intrinsic_set_src_type(intrin, src_type);
-      nir_def_init(&intrin->instr, &intrin->def, 4, 32);
-      nir_builder_instr_insert(&b->nb, &intrin->instr);
-      vtn_push_nir_ssa(b, w[2], &intrin->def);
+      if (glsl_type_is_array(val->type)) {
+         unsigned elems = glsl_get_length(val->type);
+         nir_def *res = NULL;
+         for (unsigned i = 0; i < elems; i++) {
+            nir_intrinsic_instr *intrin =
+               nir_intrinsic_instr_create(b->nb.shader,
+                                          nir_intrinsic_subgroup_partition_nv);
+            intrin->num_components = 1;
+            intrin->src[0] = nir_src_for_ssa(val->elems[i]->def);
+            nir_intrinsic_set_src_type(intrin, src_type);
+            nir_def_init(&intrin->instr, &intrin->def, 4, 32);
+            nir_builder_instr_insert(&b->nb, &intrin->instr);
+            res = res ? nir_iand(&b->nb, res, &intrin->def) : &intrin->def;
+         }
+         vtn_push_nir_ssa(b, w[2], res);
+      } else {
+         vtn_assert(glsl_type_is_vector_or_scalar(val->type));
+         nir_intrinsic_instr *intrin =
+            nir_intrinsic_instr_create(b->nb.shader,
+                                       nir_intrinsic_subgroup_partition_nv);
+         intrin->num_components = val->def->num_components;
+         intrin->src[0] = nir_src_for_ssa(val->def);
+         nir_intrinsic_set_src_type(intrin, src_type);
+         nir_def_init(&intrin->instr, &intrin->def, 4, 32);
+         nir_builder_instr_insert(&b->nb, &intrin->instr);
+         vtn_push_nir_ssa(b, w[2], &intrin->def);
+      }
       break;
    }
 
@@ -528,17 +574,33 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
                      "Partitioned subgroup ballot must be a 4-component 32-bit integer vector");
          struct vtn_ssa_value *src0 = vtn_ssa_value(b, w[5]);
          struct vtn_ssa_value *dst = vtn_create_ssa_value(b, src0->type);
-         vtn_assert(glsl_type_is_vector_or_scalar(dst->type));
 
-         nir_intrinsic_instr *intrin =
-            nir_intrinsic_instr_create(b->nb.shader, op);
-         nir_def_init_for_type(&intrin->instr, &intrin->def, dst->type);
-         intrin->num_components = intrin->def.num_components;
-         intrin->src[0] = nir_src_for_ssa(src0->def);
-         intrin->src[1] = nir_src_for_ssa(ballot);
-         nir_intrinsic_set_reduction_op(intrin, reduction_op);
-         nir_builder_instr_insert(&b->nb, &intrin->instr);
-         dst->def = &intrin->def;
+         if (glsl_type_is_array(dst->type)) {
+            unsigned elems = glsl_get_length(dst->type);
+            for (unsigned i = 0; i < elems; i++) {
+               nir_intrinsic_instr *intrin =
+                  nir_intrinsic_instr_create(b->nb.shader, op);
+               nir_def_init_for_type(&intrin->instr, &intrin->def,
+                                     dst->elems[i]->type);
+               intrin->num_components = 1;
+               intrin->src[0] = nir_src_for_ssa(src0->elems[i]->def);
+               intrin->src[1] = nir_src_for_ssa(ballot);
+               nir_intrinsic_set_reduction_op(intrin, reduction_op);
+               nir_builder_instr_insert(&b->nb, &intrin->instr);
+               dst->elems[i]->def = &intrin->def;
+            }
+         } else {
+            vtn_assert(glsl_type_is_vector_or_scalar(dst->type));
+            nir_intrinsic_instr *intrin =
+               nir_intrinsic_instr_create(b->nb.shader, op);
+            nir_def_init_for_type(&intrin->instr, &intrin->def, dst->type);
+            intrin->num_components = intrin->def.num_components;
+            intrin->src[0] = nir_src_for_ssa(src0->def);
+            intrin->src[1] = nir_src_for_ssa(ballot);
+            nir_intrinsic_set_reduction_op(intrin, reduction_op);
+            nir_builder_instr_insert(&b->nb, &intrin->instr);
+            dst->def = &intrin->def;
+         }
          vtn_push_ssa_value(b, w[2], dst);
       } else {
          vtn_push_ssa_value(b, w[2],

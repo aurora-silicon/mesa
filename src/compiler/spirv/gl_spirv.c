@@ -138,6 +138,7 @@ vtn_validate_handle_constant_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpTypeInt:
    case SpvOpTypeFloat:
    case SpvOpTypeVector:
+   case SpvOpTypeVectorIdEXT:
    case SpvOpTypeMatrix:
    case SpvOpTypeImage:
    case SpvOpTypeSampler:

@@ -186,6 +186,139 @@ vtn_nir_alu_op_for_spirv_glsl_opcode(struct vtn_builder *b,
 
 #define NIR_IMM_FP(n, v) (nir_imm_floatN_t(n, v, src[0]->bit_size))
 
+static nir_def *
+vtn_long_vec_fdot(nir_builder *nb, struct vtn_ssa_value *a,
+                  struct vtn_ssa_value *c)
+{
+   unsigned elems = glsl_get_length(a->type);
+   nir_def *acc = nir_fmul(nb, a->elems[0]->def, c->elems[0]->def);
+   for (unsigned i = 1; i < elems; i++)
+      acc = nir_fadd(nb, acc, nir_fmul(nb, a->elems[i]->def, c->elems[i]->def));
+   return acc;
+}
+
+static nir_def *
+handle_glsl450_alu_elem(struct vtn_builder *b, enum GLSLstd450 entrypoint,
+                        nir_def *src[3])
+{
+   struct nir_builder *nb = &b->nb;
+
+   switch (entrypoint) {
+   case GLSLstd450Radians:
+      return nir_radians(nb, src[0]);
+   case GLSLstd450Degrees:
+      return nir_degrees(nb, src[0]);
+   case GLSLstd450Tan:
+      return nir_ftan(nb, src[0]);
+
+   case GLSLstd450Step: {
+      const unsigned save_math_ctrl = nb->fp_math_ctrl;
+      nb->fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+
+      nir_def *cmp = nir_slt(nb, src[1], src[0]);
+
+      nb->fp_math_ctrl = save_math_ctrl;
+      return nir_fsub_imm(nb, 1.0f, cmp);
+   }
+
+   case GLSLstd450Exp:
+      return nir_fexp(nb, src[0]);
+
+   case GLSLstd450Log:
+      return nir_flog(nb, src[0]);
+
+   case GLSLstd450FClamp: {
+      const unsigned save_math_ctrl = nb->fp_math_ctrl;
+      b->nb.fp_math_ctrl = nir_fp_preserve_inf;
+      if (b->options->workarounds.force_nan_preserve_min_max)
+         b->nb.fp_math_ctrl |= nir_fp_preserve_nan;
+
+      nir_def *res = nir_fclamp(nb, src[0], src[1], src[2]);
+
+      nb->fp_math_ctrl = save_math_ctrl;
+      return res;
+   }
+   case GLSLstd450NClamp: {
+      const unsigned save_math_ctrl = nb->fp_math_ctrl;
+      nb->fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+
+      nir_def *res = nir_fclamp(nb, src[0], src[1], src[2]);
+
+      nb->fp_math_ctrl = save_math_ctrl;
+      return res;
+   }
+   case GLSLstd450UClamp:
+      return nir_uclamp(nb, src[0], src[1], src[2]);
+   case GLSLstd450SClamp:
+      return nir_iclamp(nb, src[0], src[1], src[2]);
+
+   case GLSLstd450SmoothStep:
+      return nir_smoothstep(nb, src[0], src[1], src[2]);
+
+   case GLSLstd450Sinh:
+      return nir_fmul_imm(nb, nir_fsub(nb, nir_fexp(nb, src[0]),
+                                       nir_fexp(nb, nir_fneg(nb, src[0]))),
+                          0.5f);
+
+   case GLSLstd450Cosh:
+      return nir_fmul_imm(nb, nir_fadd(nb, nir_fexp(nb, src[0]),
+                                       nir_fexp(nb, nir_fneg(nb, src[0]))),
+                          0.5f);
+
+   case GLSLstd450Tanh:
+      return b->shader->options->has_tanh ?
+                nir_ftanh(&b->nb, src[0]) :
+                nir_tanh_emulated(nb, src[0]);
+
+   case GLSLstd450Asinh:
+      return nir_fmul(nb, nir_fsign(nb, src[0]),
+         nir_flog(nb, nir_fadd(nb, nir_fabs(nb, src[0]),
+                      nir_fsqrt(nb, nir_ffma_weak_imm2(nb, src[0], src[0], 1.0f)))));
+   case GLSLstd450Acosh:
+      return nir_flog(nb, nir_fadd(nb, src[0],
+         nir_fsqrt(nb, nir_ffma_weak_imm2(nb, src[0], src[0], -1.0f))));
+   case GLSLstd450Atanh:
+      return nir_fmul_imm(nb, nir_flog(nb, nir_fdiv(nb, nir_fadd_imm(nb, src[0], 1.0),
+                                       nir_fsub_imm(nb, 1.0, src[0]))),
+                          0.5f);
+
+   case GLSLstd450Asin:
+      return nir_asin(nb, src[0]);
+
+   case GLSLstd450Acos:
+      return nir_acos(nb, src[0]);
+
+   case GLSLstd450Atan:
+      return nir_atan(nb, src[0]);
+
+   case GLSLstd450Atan2:
+      return nir_atan2(nb, src[0], src[1]);
+
+   case GLSLstd450Ldexp: {
+      nir_def *exp = src[1];
+
+      if (exp->bit_size == 64) {
+         exp = nir_iclamp(nb, exp, nir_imm_intN_t(nb, INT32_MIN, 64),
+                                   nir_imm_intN_t(nb, INT32_MAX, 64));
+      }
+
+      return nir_ldexp(nb, src[0], nir_i2i32(nb, exp));
+   }
+
+   default: {
+      unsigned execution_mode =
+         b->shader->info.float_controls_execution_mode;
+      unsigned extra_fp_math_ctrl;
+      nir_op op = vtn_nir_alu_op_for_spirv_glsl_opcode(b, entrypoint, execution_mode, &extra_fp_math_ctrl);
+      const unsigned save_math_ctrl = b->nb.fp_math_ctrl;
+      b->nb.fp_math_ctrl |= extra_fp_math_ctrl;
+      nir_def *res = nir_build_alu(&b->nb, op, src[0], src[1], src[2], NULL);
+      b->nb.fp_math_ctrl = save_math_ctrl;
+      return res;
+   }
+   }
+}
+
 static void
 handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
                    const uint32_t *w, unsigned count)
@@ -202,46 +335,111 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
    if (mediump_16bit)
       vtn_downconvert_ssa_sources(b, vtn_src, num_inputs);
 
+   bool has_long_vec = glsl_type_is_array(dest_type);
+   for (unsigned i = 0; i < num_inputs; i++)
+      has_long_vec |= glsl_type_is_array(vtn_src[i]->type);
+
+   struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
+
+   if (has_long_vec) {
+      switch (entrypoint) {
+      case GLSLstd450Length:
+         dest->def = nir_fsqrt(nb, vtn_long_vec_fdot(nb, vtn_src[0], vtn_src[0]));
+         break;
+
+      case GLSLstd450Distance: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *d0 = nir_fsub(nb, vtn_src[0]->elems[0]->def, vtn_src[1]->elems[0]->def);
+         nir_def *acc = nir_fmul(nb, d0, d0);
+         for (unsigned i = 1; i < elems; i++) {
+            nir_def *di = nir_fsub(nb, vtn_src[0]->elems[i]->def, vtn_src[1]->elems[i]->def);
+            acc = nir_fadd(nb, acc, nir_fmul(nb, di, di));
+         }
+         dest->def = nir_fsqrt(nb, acc);
+         break;
+      }
+
+      case GLSLstd450Normalize: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *len = nir_fsqrt(nb, vtn_long_vec_fdot(nb, vtn_src[0], vtn_src[0]));
+         for (unsigned i = 0; i < elems; i++)
+            dest->elems[i]->def = nir_fdiv(nb, vtn_src[0]->elems[i]->def, len);
+         break;
+      }
+
+      case GLSLstd450FaceForward: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         unsigned bit_size = vtn_src[0]->elems[0]->def->bit_size;
+         nir_def *dot = vtn_long_vec_fdot(nb, vtn_src[2], vtn_src[1]);
+         nir_def *cond = nir_flt(nb, dot, nir_imm_floatN_t(nb, 0.0, bit_size));
+         for (unsigned i = 0; i < elems; i++) {
+            nir_def *n = vtn_src[0]->elems[i]->def;
+            dest->elems[i]->def = nir_bcsel(nb, cond, n, nir_fneg(nb, n));
+         }
+         break;
+      }
+
+      case GLSLstd450Reflect: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         unsigned bit_size = vtn_src[0]->elems[0]->def->bit_size;
+         nir_def *dot = vtn_long_vec_fdot(nb, vtn_src[0], vtn_src[1]);
+         nir_def *dot2 = nir_fmul(nb, dot, nir_imm_floatN_t(nb, 2.0, bit_size));
+         for (unsigned i = 0; i < elems; i++) {
+            dest->elems[i]->def = nir_a_minus_bc(nb, vtn_src[0]->elems[i]->def,
+                                                 vtn_src[1]->elems[i]->def, dot2);
+         }
+         break;
+      }
+
+      case GLSLstd450Refract: {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         unsigned bit_size = vtn_src[0]->elems[0]->def->bit_size;
+         nir_def *eta = vtn_src[2]->def;
+         if (bit_size != eta->bit_size) {
+            eta = nir_type_convert(nb, eta, nir_type_float,
+                                   nir_type_float | bit_size,
+                                   nir_rounding_mode_undef);
+         }
+         nir_def *n_dot_i = vtn_long_vec_fdot(nb, vtn_src[1], vtn_src[0]);
+         nir_def *one = nir_imm_floatN_t(nb, 1.0, bit_size);
+         nir_def *zero = nir_imm_floatN_t(nb, 0.0, bit_size);
+         nir_def *k = nir_a_minus_bc(
+            nb, one, eta,
+            nir_fmul(nb, eta, nir_a_minus_bc(nb, one, n_dot_i, n_dot_i)));
+         nir_def *scale = nir_ffma_weak(nb, eta, n_dot_i, nir_fsqrt(nb, k));
+         nir_def *k_lt_0 = nir_flt(nb, k, zero);
+         for (unsigned i = 0; i < elems; i++) {
+            nir_def *result = nir_a_minus_bc(
+               nb, nir_fmul(nb, eta, vtn_src[0]->elems[i]->def),
+               scale, vtn_src[1]->elems[i]->def);
+            dest->elems[i]->def = nir_bcsel(nb, k_lt_0, zero, result);
+         }
+         break;
+      }
+
+      default: {
+         unsigned elems = glsl_get_length(dest_type);
+         for (unsigned c = 0; c < elems; c++) {
+            nir_def *elem_src[3] = { NULL, };
+            for (unsigned i = 0; i < num_inputs; i++)
+               elem_src[i] = vtn_vector_elem(b, vtn_src[i], c);
+            dest->elems[c]->def = handle_glsl450_alu_elem(b, entrypoint, elem_src);
+         }
+         break;
+      }
+      }
+
+      if (mediump_16bit)
+         dest = vtn_mediump_upconvert_value(b, dest);
+      vtn_push_ssa_value(b, w[2], dest);
+      return;
+   }
+
    nir_def *src[3] = { NULL, };
    for (unsigned i = 0; i < num_inputs; i++)
       src[i] = vtn_src[i]->def;
 
-   struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
-
    switch (entrypoint) {
-   case GLSLstd450Radians:
-      dest->def = nir_radians(nb, src[0]);
-      break;
-   case GLSLstd450Degrees:
-      dest->def = nir_degrees(nb, src[0]);
-      break;
-   case GLSLstd450Tan:
-      dest->def = nir_ftan(nb, src[0]);
-      break;
-
-   case GLSLstd450Step: {
-      /* The SPIR-V Extended Instructions for GLSL spec says:
-       *
-       *    Result is 0.0 if x < edge; otherwise result is 1.0.
-       *
-       * Here src[1] is x, and src[0] is edge.  The direct implementation is
-       *
-       *    bcsel(src[1] < src[0], 0.0, 1.0)
-       *
-       * This is effectively b2f(!(src1 < src0)).  Previously this was
-       * implemented using sge(src1, src0), but that produces incorrect
-       * results for NaN.  Instead, we use the identity b2f(!x) = 1 - b2f(x).
-       */
-      const unsigned save_math_ctrl = nb->fp_math_ctrl;
-      nb->fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-
-      nir_def *cmp = nir_slt(nb, src[1], src[0]);
-
-      nb->fp_math_ctrl = save_math_ctrl;
-      dest->def = nir_fsub_imm(nb, 1.0f, cmp);
-      break;
-   }
-
    case GLSLstd450Length:
       dest->def = nir_fast_length(nb, src[0]);
       break;
@@ -251,70 +449,17 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
    case GLSLstd450Normalize:
       dest->def = nir_fast_normalize(nb, src[0]);
       break;
-
-   case GLSLstd450Exp:
-      dest->def = nir_fexp(nb, src[0]);
-      break;
-
-   case GLSLstd450Log:
-      dest->def = nir_flog(nb, src[0]);
-      break;
-
-   case GLSLstd450FClamp: {
-      /* We don't have to preserve infinities according to the VK spec,
-       * but games break without it. Both Unity and Unreal Engine
-       * are affected.
-       */
-      const unsigned save_math_ctrl = nb->fp_math_ctrl;
-      b->nb.fp_math_ctrl = nir_fp_preserve_inf;
-      if (b->options->workarounds.force_nan_preserve_min_max)
-         b->nb.fp_math_ctrl |= nir_fp_preserve_nan;
-
-      dest->def = nir_fclamp(nb, src[0], src[1], src[2]);
-
-      nb->fp_math_ctrl = save_math_ctrl;
-      break;
-   }
-   case GLSLstd450NClamp: {
-      const unsigned save_math_ctrl = nb->fp_math_ctrl;
-      nb->fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
-
-      dest->def = nir_fclamp(nb, src[0], src[1], src[2]);
-
-      nb->fp_math_ctrl = save_math_ctrl;
-      break;
-   }
-   case GLSLstd450UClamp:
-      dest->def = nir_uclamp(nb, src[0], src[1], src[2]);
-      break;
-   case GLSLstd450SClamp:
-      dest->def = nir_iclamp(nb, src[0], src[1], src[2]);
-      break;
-
-   case GLSLstd450Cross: {
+   case GLSLstd450Cross:
       dest->def = nir_cross3(nb, src[0], src[1]);
       break;
-   }
-
-   case GLSLstd450SmoothStep: {
-      dest->def = nir_smoothstep(nb, src[0], src[1], src[2]);
-      break;
-   }
-
    case GLSLstd450FaceForward:
       dest->def =
          nir_bcsel(nb, nir_flt(nb, nir_fdot(nb, src[2], src[1]),
                                    NIR_IMM_FP(nb, 0.0)),
                        src[0], nir_fneg(nb, src[0]));
       break;
-
    case GLSLstd450Reflect: {
-      /* I - 2 * dot(N, I) * N */
       const unsigned save_math_ctrl = nb->fp_math_ctrl;
-      /* Keep a scalar dot paired: regrouping N * I as N * N can overflow
-       * before a small I brings the result back into the finite range.
-       * The outer multiply and subtract may still contract into an FMA.
-       */
       if (src[0]->num_components == 1)
          nb->fp_math_ctrl |= nir_fp_no_reassoc | nir_fp_no_transform;
       nir_def *dot = nir_fdot(nb, src[0], src[1]);
@@ -325,7 +470,6 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
                             nir_fmul(nb, dot, NIR_IMM_FP(nb, 2.0)));
       break;
    }
-
    case GLSLstd450Refract: {
       nir_def *I = src[0];
       nir_def *N = src[1];
@@ -333,19 +477,11 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
       nir_def *n_dot_i = nir_fdot(nb, N, I);
       nir_def *one = NIR_IMM_FP(nb, 1.0);
       nir_def *zero = NIR_IMM_FP(nb, 0.0);
-      /* According to the SPIR-V and GLSL specs, eta is always a float
-       * regardless of the type of the other operands. However in practice it
-       * seems that if you try to pass it a float then glslang will just
-       * promote it to a double and generate invalid SPIR-V. In order to
-       * support a hypothetical fixed version of glslang we’ll promote eta to
-       * double if the other operands are double also.
-       */
       if (I->bit_size != eta->bit_size) {
          eta = nir_type_convert(nb, eta, nir_type_float,
                                 nir_type_float | I->bit_size,
                                 nir_rounding_mode_undef);
       }
-      /* k = 1.0 - eta * eta * (1.0 - dot(N, I) * dot(N, I)) */
       nir_def *k =
          nir_a_minus_bc(nb, one, eta,
                             nir_fmul(nb, eta, nir_a_minus_bc(nb, one, n_dot_i, n_dot_i)));
@@ -353,88 +489,12 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
          nir_a_minus_bc(nb, nir_fmul(nb, eta, I),
                             nir_ffma_weak(nb, eta, n_dot_i, nir_fsqrt(nb, k)),
                             N);
-      /* XXX: bcsel, or if statement? */
       dest->def = nir_bcsel(nb, nir_flt(nb, k, zero), zero, result);
       break;
    }
-
-   case GLSLstd450Sinh:
-      /* 0.5 * (e^x - e^(-x)) */
-      dest->def =
-         nir_fmul_imm(nb, nir_fsub(nb, nir_fexp(nb, src[0]),
-                                       nir_fexp(nb, nir_fneg(nb, src[0]))),
-                          0.5f);
+   default:
+      dest->def = handle_glsl450_alu_elem(b, entrypoint, src);
       break;
-
-   case GLSLstd450Cosh:
-      /* 0.5 * (e^x + e^(-x)) */
-      dest->def =
-         nir_fmul_imm(nb, nir_fadd(nb, nir_fexp(nb, src[0]),
-                                       nir_fexp(nb, nir_fneg(nb, src[0]))),
-                          0.5f);
-      break;
-
-   case GLSLstd450Tanh: {
-      dest->def = b->shader->options->has_tanh ?
-                     nir_ftanh(&b->nb, src[0]) :
-                     nir_tanh_emulated(nb, src[0]);
-      break;
-   }
-
-   case GLSLstd450Asinh:
-      dest->def = nir_fmul(nb, nir_fsign(nb, src[0]),
-         nir_flog(nb, nir_fadd(nb, nir_fabs(nb, src[0]),
-                      nir_fsqrt(nb, nir_ffma_weak_imm2(nb, src[0], src[0], 1.0f)))));
-      break;
-   case GLSLstd450Acosh:
-      dest->def = nir_flog(nb, nir_fadd(nb, src[0],
-         nir_fsqrt(nb, nir_ffma_weak_imm2(nb, src[0], src[0], -1.0f))));
-      break;
-   case GLSLstd450Atanh: {
-      dest->def =
-         nir_fmul_imm(nb, nir_flog(nb, nir_fdiv(nb, nir_fadd_imm(nb, src[0], 1.0),
-                                       nir_fsub_imm(nb, 1.0, src[0]))),
-                          0.5f);
-      break;
-   }
-
-   case GLSLstd450Asin:
-      dest->def = nir_asin(nb, src[0]);
-      break;
-
-   case GLSLstd450Acos:
-      dest->def = nir_acos(nb, src[0]);
-      break;
-
-   case GLSLstd450Atan:
-      dest->def = nir_atan(nb, src[0]);
-      break;
-
-   case GLSLstd450Atan2:
-      dest->def = nir_atan2(nb, src[0], src[1]);
-      break;
-
-   case GLSLstd450Ldexp: {
-      nir_def *exp = src[1];
-
-      if (exp->bit_size == 64) {
-         exp = nir_iclamp(nb, exp, nir_imm_intN_t(nb, INT32_MIN, 64),
-                                   nir_imm_intN_t(nb, INT32_MAX, 64));
-      }
-
-      dest->def = nir_ldexp(nb, src[0], nir_i2i32(nb, exp));
-      break;
-   }
-
-   default: {
-      unsigned execution_mode =
-         b->shader->info.float_controls_execution_mode;
-      unsigned extra_fp_math_ctrl;
-      nir_op op = vtn_nir_alu_op_for_spirv_glsl_opcode(b, entrypoint, execution_mode, &extra_fp_math_ctrl);
-      b->nb.fp_math_ctrl |= extra_fp_math_ctrl;
-      dest->def = nir_build_alu(&b->nb, op, src[0], src[1], src[2], NULL);
-      break;
-   }
    }
 
    if (mediump_16bit)
@@ -509,6 +569,38 @@ handle_glsl450_interpolation(struct vtn_builder *b, enum GLSLstd450 opcode,
 }
 
 static void
+handle_glsl450_modf_frexp_elem(nir_builder *nb, enum GLSLstd450 opcode,
+                               nir_def *src, unsigned exp_bit_size,
+                               nir_def **out_frac, nir_def **out_whole)
+{
+   switch (opcode) {
+   case GLSLstd450Modf:
+   case GLSLstd450ModfStruct: {
+      nir_def *inf = nir_imm_floatN_t(nb, INFINITY, src->bit_size);
+      nir_def *sign_bit =
+         nir_imm_intN_t(nb, (uint64_t)1 << (src->bit_size - 1),
+                        src->bit_size);
+      nir_def *signed_zero = nir_iand(nb, src, sign_bit);
+      nir_def *abs = nir_fabs(nb, src);
+
+      *out_frac = nir_bcsel(nb, nir_ieq(nb, abs, inf), signed_zero,
+                            nir_ior(nb, signed_zero, nir_ffract(nb, abs)));
+      *out_whole = nir_ior(nb, signed_zero, nir_ffloor(nb, abs));
+      break;
+   }
+
+   case GLSLstd450Frexp:
+   case GLSLstd450FrexpStruct:
+      *out_frac = nir_frexp_sig(nb, src);
+      *out_whole = nir_i2iN(nb, nir_frexp_exp(nb, src), exp_bit_size);
+      break;
+
+   default:
+      UNREACHABLE("not modf or frexp");
+   }
+}
+
+static void
 handle_glsl450_modf_frexp(struct vtn_builder *b, enum GLSLstd450 opcode,
                           const uint32_t *w, unsigned count)
 {
@@ -522,76 +614,42 @@ handle_glsl450_modf_frexp(struct vtn_builder *b, enum GLSLstd450 opcode,
    struct vtn_ssa_value *vtn_src = {0};
    vtn_collect_ssa_sources(b, &w[5], &vtn_src, 1);
 
-   nir_def *src = vtn_src->def;
-
    struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
 
-   switch (opcode) {
-   case GLSLstd450Modf: {
-      nir_def *inf = nir_imm_floatN_t(&b->nb, INFINITY, src->bit_size);
-      nir_def *sign_bit =
-         nir_imm_intN_t(&b->nb, (uint64_t)1 << (src->bit_size - 1),
-                        src->bit_size);
-      nir_def *signed_zero = nir_iand(nb, src, sign_bit);
-      nir_def *abs = nir_fabs(nb, src);
+   const bool is_struct =
+      opcode == GLSLstd450ModfStruct || opcode == GLSLstd450FrexpStruct;
+   struct vtn_pointer *i_ptr = NULL;
+   struct vtn_ssa_value *out_val = NULL;
+   unsigned exp_bit_size = 0;
 
-      /* NaN input should produce a NaN results, and ±Inf input should provide
-       * ±0 result.  The fmul(sign(x), ffract(x)) calculation will already
-       * produce the expected NaN.  To get ±0, directly compare for equality
-       * with Inf instead of using fisfinite (which is false for NaN).
-       */
-      dest->def = nir_bcsel(nb,
-                            nir_ieq(nb, abs, inf),
-                            signed_zero,
-                            nir_ior(nb, signed_zero, nir_ffract(nb, abs)));
-
-      struct vtn_pointer *i_ptr = vtn_value(b, w[6], vtn_value_type_pointer)->pointer;
-      struct vtn_ssa_value *whole = vtn_create_ssa_value(b, i_ptr->type->pointed->type);
-      whole->def = nir_ior(nb, signed_zero, nir_ffloor(nb, abs));
-      vtn_variable_store(b, whole, i_ptr, 0);
-      break;
-   }
-
-   case GLSLstd450ModfStruct: {
-      nir_def *inf = nir_imm_floatN_t(&b->nb, INFINITY, src->bit_size);
-      nir_def *sign_bit =
-         nir_imm_intN_t(&b->nb, (uint64_t)1 << (src->bit_size - 1),
-                        src->bit_size);
-      nir_def *signed_zero = nir_iand(nb, src, sign_bit);
-      nir_def *abs = nir_fabs(nb, src);
+   if (is_struct) {
       vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
-
-      /* See GLSLstd450Modf for explanation of the Inf and NaN handling. */
-      dest->elems[0]->def = nir_bcsel(nb,
-                                      nir_ieq(nb, abs, inf),
-                                      signed_zero,
-                                      nir_ior(nb, signed_zero, nir_ffract(nb, abs)));
-      dest->elems[1]->def = nir_ior(nb, signed_zero, nir_ffloor(nb, abs));
-      break;
+      exp_bit_size = glsl_get_bit_size(vtn_vector_scalar_type(dest->elems[1]->type));
+   } else {
+      i_ptr = vtn_value(b, w[6], vtn_value_type_pointer)->pointer;
+      out_val = vtn_create_ssa_value(b, i_ptr->type->pointed->type);
+      exp_bit_size = glsl_get_bit_size(vtn_vector_scalar_type(out_val->type));
    }
 
-   case GLSLstd450Frexp: {
-      dest->def = nir_frexp_sig(nb, src);
-
-      struct vtn_pointer *i_ptr = vtn_value(b, w[6], vtn_value_type_pointer)->pointer;
-      struct vtn_ssa_value *exp = vtn_create_ssa_value(b, i_ptr->type->pointed->type);
-      exp->def = nir_i2iN(nb, nir_frexp_exp(nb, src),
-                          glsl_get_bit_size(exp->type));
-      vtn_variable_store(b, exp, i_ptr, 0);
-      break;
+   if (glsl_type_is_array(vtn_src->type)) {
+      unsigned elems = glsl_get_length(vtn_src->type);
+      for (unsigned i = 0; i < elems; i++) {
+         nir_def **frac = is_struct ? &dest->elems[0]->elems[i]->def
+                                    : &dest->elems[i]->def;
+         nir_def **whole = is_struct ? &dest->elems[1]->elems[i]->def
+                                     : &out_val->elems[i]->def;
+         handle_glsl450_modf_frexp_elem(nb, opcode, vtn_src->elems[i]->def,
+                                        exp_bit_size, frac, whole);
+      }
+   } else {
+      nir_def **frac = is_struct ? &dest->elems[0]->def : &dest->def;
+      nir_def **whole = is_struct ? &dest->elems[1]->def : &out_val->def;
+      handle_glsl450_modf_frexp_elem(nb, opcode, vtn_src->def,
+                                     exp_bit_size, frac, whole);
    }
 
-   case GLSLstd450FrexpStruct: {
-      vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
-      dest->elems[0]->def = nir_frexp_sig(nb, src);
-      dest->elems[1]->def = nir_i2iN(nb, nir_frexp_exp(nb, src),
-                                     glsl_get_bit_size(dest->elems[1]->type));
-      break;
-   }
-
-   default:
-      UNREACHABLE("not modf or frexp");
-   }
+   if (!is_struct)
+      vtn_variable_store(b, out_val, i_ptr, 0);
 
    vtn_push_ssa_value(b, w[2], dest);
 }
