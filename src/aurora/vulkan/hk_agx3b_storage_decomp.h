@@ -46,6 +46,16 @@ struct hk_g17p_storage_dirty_entry {
     * layout (hk_g17p_storage_cmd_note_barrier()). Only trusted while nothing
     * else shares the memory. */
    bool layout_hidden;
+   /* Producer queue (or a queue that observed it) signaled an
+    * external/shareable semaphore while this hidden private entry remained
+    * compressed. */
+   bool external_signaled;
+   /* Queue that observed an external wait and explicitly exposed this range
+    * via a layout barrier, authorizing cross-queue head-prep only for that
+    * queue and queues provably ordered after this exposure. */
+   struct hk_queue *external_expose_queue;
+   uint64_t external_expose_point;
+   uint64_t external_expose_submit_id;
 };
 
 /* What a command buffer does with a demoted image, for the policy that demotes
@@ -56,8 +66,7 @@ struct hk_g17p_storage_use {
    uint32_t sweeps;
    /* Decompresses the command buffer would have needed with it compressed. */
    uint32_t exposures;
-   /* Rendered since the last of those, and a storage shader could see that. */
-   bool rendered;
+   /* Rendered in a layout visible to storage shaders since the last exposure. */
    bool exposed;
    /* Another barrier would not have needed another decompress. */
    bool clean;
@@ -121,6 +130,7 @@ struct hk_g17p_storage_sync_signal {
    uint64_t owner_submit_id;
    uint64_t signal_value; /* 0 for binary semaphore, >0 for timeline */
    bool is_timeline;
+   bool observed_external;
    struct util_dynarray clocks; /* struct hk_g17p_storage_queue_clock */
 };
 
@@ -184,6 +194,7 @@ struct hk_g17p_storage_queue_state {
    uint64_t queue_id;
    bool is_kick;
    bool counted;
+   bool observed_external;
 };
 
 enum hk_g17p_storage_barrier_op {
@@ -208,6 +219,7 @@ struct hk_g17p_storage_submit_ctx {
    struct util_dynarray saved_observed; /* struct hk_g17p_storage_queue_clock */
    uint64_t stamp_submit_id;
    bool has_saved_observed;
+   bool saved_observed_external;
    bool active;
 };
 

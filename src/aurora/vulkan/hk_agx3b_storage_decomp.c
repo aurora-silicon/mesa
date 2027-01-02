@@ -189,6 +189,19 @@ dynarray_add_single_entry(struct util_dynarray *arr,
             items[i].covered_by_intra_cb = false;
          if (!entry->layout_hidden)
             items[i].layout_hidden = false;
+         if (entry->external_signaled)
+            items[i].external_signaled = true;
+         if (entry->external_expose_queue &&
+             (!items[i].external_expose_queue ||
+              (items[i].external_expose_queue == entry->external_expose_queue &&
+               entry->external_expose_submit_id != 0 &&
+               (items[i].external_expose_submit_id == 0 ||
+                entry->external_expose_submit_id <
+                   items[i].external_expose_submit_id)))) {
+            items[i].external_expose_queue = entry->external_expose_queue;
+            items[i].external_expose_point = entry->external_expose_point;
+            items[i].external_expose_submit_id = entry->external_expose_submit_id;
+         }
          if (!items[i].reset_only || entry->reset_only) {
             entry_refresh_producer(&items[i], entry);
             return;
@@ -196,7 +209,11 @@ dynarray_add_single_entry(struct util_dynarray *arr,
       }
 
       if (items[i].reset_only != entry->reset_only ||
-          items[i].layout_hidden != entry->layout_hidden)
+          items[i].layout_hidden != entry->layout_hidden ||
+          items[i].external_signaled != entry->external_signaled ||
+          items[i].external_expose_queue != entry->external_expose_queue ||
+          items[i].external_expose_point != entry->external_expose_point ||
+          items[i].external_expose_submit_id != entry->external_expose_submit_id)
          continue;
 
       /* Coalesce entries with identical mip span and adjacent/overlapping
@@ -297,18 +314,79 @@ dynarray_add_entry(struct util_dynarray *arr,
    util_dynarray_fini(&rem);
 }
 
+/* When a producer queue writes a fresh compressed generation over `range`,
+ * split any overlapping same-queue entry that carries external_signaled or
+ * external_expose_* provenance from an earlier generation: untouched
+ * sub-ranges retain their original producer token and external provenance,
+ * while the overwritten intersection clears its stale external provenance
+ * so downstream queues covering an older exposure can never head-prep the
+ * newer still-in-flight generation. */
+static void
+dynarray_clear_same_queue_external_provenance(
+   struct util_dynarray *arr, const struct hk_queue *producer_queue,
+   const struct hk_g17p_storage_dirty_entry *range)
+{
+   if (arr->size == 0)
+      return;
+
+   struct util_dynarray extras = UTIL_DYNARRAY_INIT;
+   util_dynarray_foreach(arr, struct hk_g17p_storage_dirty_entry, e) {
+      if (e->producer_queue != producer_queue ||
+          (!e->external_signaled && !e->external_expose_queue) ||
+          !entry_overlaps(e, range))
+         continue;
+
+      struct hk_g17p_storage_dirty_entry pieces[4];
+      const unsigned n_pieces = dirty_entry_subtract_2d(e, range, pieces);
+      for (unsigned p = 0; p < n_pieces; ++p) {
+         util_dynarray_append_typed(&extras, struct hk_g17p_storage_dirty_entry,
+                                    pieces[p]);
+      }
+
+      const uint32_t mip0 = MAX2(e->base_mip, range->base_mip);
+      const uint32_t mip1 = MIN2(e->base_mip + e->mip_count,
+                                 range->base_mip + range->mip_count);
+      const uint32_t layer0 = MAX2(e->base_layer, range->base_layer);
+      const uint32_t layer1 = MIN2(e->base_layer + e->layer_count,
+                                   range->base_layer + range->layer_count);
+      e->base_mip = (uint16_t)mip0;
+      e->mip_count = (uint16_t)(mip1 - mip0);
+      e->base_layer = (uint16_t)layer0;
+      e->layer_count = (uint16_t)(layer1 - layer0);
+      e->external_signaled = false;
+      e->external_expose_queue = NULL;
+      e->external_expose_point = 0;
+      e->external_expose_submit_id = 0;
+   }
+
+   util_dynarray_foreach(&extras, struct hk_g17p_storage_dirty_entry, e)
+      util_dynarray_append_typed(arr, struct hk_g17p_storage_dirty_entry, *e);
+   util_dynarray_fini(&extras);
+}
+
 /* `range` is now in a layout that hides it from storage shaders, or in one
  * that does not. Hiding needs to know that this is the latest layout, which
- * only holds against entries of the same queue. */
+ * only holds against entries of the same queue. When exposing on a queue that
+ * observed an external wait, record the earliest exposing queue/submit on
+ * previously externally-signaled entries (without overwriting an existing
+ * valid exposure tuple) so cross-queue head-prep is authorized only for the
+ * exposing queue and queues provably ordered after it. */
 static void
 dynarray_set_layout_hidden(struct util_dynarray *arr,
                            const struct hk_g17p_storage_dirty_entry *range,
-                           bool hidden)
+                           bool hidden, struct hk_queue *expose_queue,
+                           uint64_t expose_point, uint64_t expose_submit_id)
 {
    struct util_dynarray extras = UTIL_DYNARRAY_INIT;
 
    util_dynarray_foreach(arr, struct hk_g17p_storage_dirty_entry, e) {
-      if (e->layout_hidden == hidden || !entry_overlaps(e, range) ||
+      const bool mark_ext_exposed =
+         !hidden && expose_queue && e->external_signaled &&
+         !e->external_expose_queue;
+      const bool clear_ext_exposed = hidden && e->external_expose_queue != NULL;
+      if ((e->layout_hidden == hidden && !mark_ext_exposed &&
+           !clear_ext_exposed) ||
+          !entry_overlaps(e, range) ||
           (hidden && e->producer_queue != range->producer_queue))
          continue;
 
@@ -330,6 +408,15 @@ dynarray_set_layout_hidden(struct util_dynarray *arr,
       e->base_layer = (uint16_t)layer0;
       e->layer_count = (uint16_t)(layer1 - layer0);
       e->layout_hidden = hidden;
+      if (mark_ext_exposed) {
+         e->external_expose_queue = expose_queue;
+         e->external_expose_point = expose_point;
+         e->external_expose_submit_id = expose_submit_id;
+      } else if (hidden) {
+         e->external_expose_queue = NULL;
+         e->external_expose_point = 0;
+         e->external_expose_submit_id = 0;
+      }
    }
 
    util_dynarray_foreach(&extras, struct hk_g17p_storage_dirty_entry, e)
@@ -1287,7 +1374,6 @@ cmd_note_uncompressed_render(struct hk_g17p_storage_cmd_state *st,
       image->vk.mip_levels == 1 && layer_count >= image->vk.array_layers;
 
    u->sweeps += sweeps;
-   u->rendered = true;
    u->clean = false;
    u->exposed = !hidden || (u->exposed && !whole);
    st->any_use_exposed |= u->exposed;
@@ -1297,7 +1383,6 @@ static void
 cmd_note_use_decompress(struct hk_g17p_storage_use *u, bool whole)
 {
    u->exposures++;
-   u->rendered = false;
    u->exposed = false;
    u->clean = whole;
 }
@@ -1846,7 +1931,7 @@ cmd_mark_dirty(struct hk_cmd_buffer *cmd, struct hk_image *image,
          st->dormant_open_cs = NULL;
       }
       entry.layout_hidden = layout_hidden;
-      dynarray_set_layout_hidden(&st->dirty, &entry, layout_hidden);
+      dynarray_set_layout_hidden(&st->dirty, &entry, layout_hidden, NULL, 0, 0);
       dynarray_add_entry(&st->dirty, &entry);
    } else {
       if (st->dormant_dirty.size == 0)
@@ -2163,7 +2248,7 @@ cmd_note_layout(struct hk_g17p_storage_cmd_state *st, struct hk_image *image,
 
    const bool hidden = layout_hides_storage(bar->newLayout);
    if (!hidden) {
-      dynarray_set_layout_hidden(&st->dirty, &range, false);
+      dynarray_set_layout_hidden(&st->dirty, &range, false, NULL, 0, 0);
       /* Earlier CBs may have rendered it too, which only the submit knows. A
        * barrier from UNDEFINED drops what they rendered: it resets the
        * metadata, or hk_g17p_storage_cmd_note_skipped_undef() guards it. */
@@ -2188,7 +2273,6 @@ cmd_note_layout(struct hk_g17p_storage_cmd_state *st, struct hk_image *image,
    if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
       /* Its contents go, and a metadata reset is not a decompress. */
       if (whole) {
-         u->rendered = false;
          u->exposed = false;
          u->clean = true;
       }
@@ -2635,7 +2719,7 @@ hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
       return;
 
    struct hk_g17p_storage_cmd_state *st = &cmd->g17p_storage;
-   dynarray_set_layout_hidden(&st->dirty, &range, false);
+   dynarray_set_layout_hidden(&st->dirty, &range, false, NULL, 0, 0);
    dynarray_add_entry(&st->exposing, &range);
 
    struct hk_g17p_storage_use *u = cmd_find_use(st, image);
@@ -3296,13 +3380,23 @@ dev_prune_sync_signals(struct hk_g17p_storage_dev_state *dev_st)
       out * sizeof(struct hk_g17p_storage_sync_signal);
 }
 
+static bool
+sync_is_external(const struct vk_sync *sync)
+{
+   if (!sync)
+      return false;
+   if (!sync->type || !vk_sync_type_is_drm_syncobj(sync->type))
+      return true;
+   const enum vk_sync_flags flags = vk_sync_get_flags(sync);
+   return (flags & (VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED)) != 0;
+}
+
 void
 hk_g17p_storage_dev_observe_waits(struct hk_g17p_storage_dev_state *dev_st,
                                   struct hk_queue *queue,
                                   const struct vk_queue_submit *submit)
 {
-   if (!dev_st || !queue || !submit || !submit->wait_count ||
-       dev_st->sync_signals.size == 0)
+   if (!dev_st || !queue || !submit || !submit->wait_count)
       return;
 
    struct hk_g17p_storage_sync_signal *sigs = dev_st->sync_signals.data;
@@ -3312,6 +3406,10 @@ hk_g17p_storage_dev_observe_waits(struct hk_g17p_storage_dev_state *dev_st,
    for (uint32_t i = 0; i < submit->wait_count; ++i) {
       const struct vk_sync *wsync = submit->waits[i].sync;
       if (!wsync)
+         continue;
+      if (sync_is_external(wsync))
+         queue->g17p_storage.observed_external = true;
+      if (scount == 0)
          continue;
       const bool is_timeline =
          wsync->type && (vk_sync_get_flags(wsync) & VK_SYNC_IS_TIMELINE);
@@ -3327,6 +3425,8 @@ hk_g17p_storage_dev_observe_waits(struct hk_g17p_storage_dev_state *dev_st,
             if (sigs[s].signal_value != 0)
                continue;
          }
+         if (sigs[s].observed_external)
+            queue->g17p_storage.observed_external = true;
          util_dynarray_foreach(&sigs[s].clocks,
                                struct hk_g17p_storage_queue_clock, clk) {
             if (clk->queue == queue &&
@@ -3386,10 +3486,13 @@ hk_g17p_storage_dev_note_signals(struct hk_g17p_storage_dev_state *dev_st,
                .owner_submit_id = submit_id,
                .signal_value = val,
                .is_timeline = is_timeline,
+               .observed_external = queue->g17p_storage.observed_external,
                .clocks = UTIL_DYNARRAY_INIT,
             }));
          dst = util_dynarray_top_ptr(&dev_st->sync_signals,
                                      struct hk_g17p_storage_sync_signal);
+      } else {
+         dst->observed_external |= queue->g17p_storage.observed_external;
       }
 
       util_dynarray_append_typed(&dst->clocks,
@@ -3427,6 +3530,31 @@ queue_observed_covers_producer(const struct hk_queue *queue,
    return false;
 }
 
+static bool
+queue_covers_external_expose(const struct hk_queue *queue,
+                             const struct hk_g17p_storage_dirty_entry *e)
+{
+   if (!queue || !e->external_expose_queue)
+      return false;
+   if (e->external_expose_queue == queue)
+      return true;
+
+   const uint64_t eq_id = e->external_expose_queue->g17p_storage.queue_id;
+   util_dynarray_foreach(&queue->g17p_storage.observed,
+                         struct hk_g17p_storage_queue_clock, obs) {
+      if (obs->queue != e->external_expose_queue || obs->queue_id != eq_id)
+         continue;
+      if (e->external_expose_point != 0 &&
+          e->external_expose_point != UINT64_MAX &&
+          obs->point >= e->external_expose_point)
+         return true;
+      if (e->external_expose_submit_id != 0 &&
+          obs->submit_id >= e->external_expose_submit_id)
+         return true;
+   }
+   return false;
+}
+
 static void
 dynarray_subtract_superseded(struct hk_device *dev, struct util_dynarray *arr,
                              const struct hk_queue *queue,
@@ -3453,7 +3581,8 @@ dynarray_subtract_superseded(struct hk_device *dev, struct util_dynarray *arr,
          same_queue
             ? include_same_queue
             : (entry_producer_retired(dev, &e) ||
-               queue_observed_covers_producer(queue, &e));
+               queue_observed_covers_producer(queue, &e) ||
+               queue_covers_external_expose(queue, &e));
       if (!superseded) {
          items[out++] = e;
          continue;
@@ -3509,7 +3638,8 @@ entry_has_live_foreign_overlap_slice(
           !entry_overlaps(other, e))
          continue;
       if (!entry_producer_retired(dev, other) &&
-          !queue_observed_covers_producer(queue, other))
+          !queue_observed_covers_producer(queue, other) &&
+          !queue_covers_external_expose(queue, other))
          return true;
    }
    return false;
@@ -3528,7 +3658,8 @@ subtract_live_foreign_slice(struct hk_device *dev,
           !entry_overlaps(other, uw))
          continue;
       if (entry_producer_retired(dev, other) ||
-          queue_observed_covers_producer(queue, other))
+          queue_observed_covers_producer(queue, other) ||
+          queue_covers_external_expose(queue, other))
          continue;
       dynarray_subtract_range(rem, other, false, NULL, false);
    }
@@ -3746,9 +3877,15 @@ hk_g17p_storage_dev_apply_cmd_state_full(
    }
 
    /* 2a. What its barriers exposed to its own storage shaders. */
+   const uint64_t pending_point = queue ? UINT64_MAX : 0;
+   struct hk_queue *ext_expose_queue =
+      (queue && queue->g17p_storage.observed_external) ? queue : NULL;
    util_dynarray_foreach(&cmd_st->exposed, struct hk_g17p_storage_dirty_entry,
                          ex) {
-      dynarray_set_layout_hidden(&dev_st->dirty, ex, false);
+      dynarray_set_layout_hidden(&dev_st->dirty, ex, false, ext_expose_queue,
+                                 pending_point, submit_id);
+      dynarray_set_layout_hidden(&dev_st->dormant, ex, false, ext_expose_queue,
+                                 pending_point, submit_id);
    }
 
    /* 3. Flush eligible device-dirty entries before this CB executes:
@@ -3783,15 +3920,19 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       for (size_t i = 0; i < count; ++i) {
          const struct hk_g17p_storage_dirty_entry e = items[i];
          const bool same_queue = e.producer_queue == queue;
-         const bool can_prep_foreign =
-            !same_queue && (entry_producer_retired(dev, &e) ||
-                            queue_observed_covers_producer(queue, &e));
          uint32_t reset_miss_mask = 0u;
          uint32_t decomp_miss_mask = 0u;
          const bool need_for_uncomp =
             has_uncomp_writes &&
             uncomp_writes_overlap_kinds(&e, &cmd_st->uncomp_writes,
                                         &reset_miss_mask, &decomp_miss_mask);
+         const bool can_prep_foreign =
+            !same_queue &&
+            (entry_producer_retired(dev, &e) ||
+             queue_observed_covers_producer(queue, &e) ||
+             queue_covers_external_expose(queue, &e) ||
+             (need_for_uncomp && e.external_signaled &&
+              ext_expose_queue != NULL));
          const bool want_flush =
             (same_queue || can_prep_foreign) &&
             ((cmd_st->uses_storage_shader && !entry_is_hidden(&e)) ||
@@ -3837,9 +3978,6 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       for (size_t i = 0; i < count; ++i) {
          const struct hk_g17p_storage_dirty_entry e = items[i];
          const bool same_queue = e.producer_queue == queue;
-         const bool can_prep_foreign =
-            !same_queue && (entry_producer_retired(dev, &e) ||
-                            queue_observed_covers_producer(queue, &e));
          const bool need_for_buf =
             cmd_st->writes_buffer_mem && entry_has_buf_alias(&e);
          uint32_t reset_miss_mask = 0u;
@@ -3848,6 +3986,13 @@ hk_g17p_storage_dev_apply_cmd_state_full(
             has_uncomp_writes &&
             uncomp_writes_overlap_kinds(&e, &cmd_st->uncomp_writes,
                                         &reset_miss_mask, &decomp_miss_mask);
+         const bool can_prep_foreign =
+            !same_queue &&
+            (entry_producer_retired(dev, &e) ||
+             queue_observed_covers_producer(queue, &e) ||
+             queue_covers_external_expose(queue, &e) ||
+             (need_for_uncomp && e.external_signaled &&
+              ext_expose_queue != NULL));
          if ((same_queue || can_prep_foreign) &&
              (need_for_buf || need_for_uncomp) &&
              !entry_blocked_by_foreign(dev, items, out, i, count, &dev_st->dirty,
@@ -4007,18 +4152,18 @@ hk_g17p_storage_dev_apply_cmd_state_full(
    /* 4a. What its barriers exposed to later CBs. */
    util_dynarray_foreach(&cmd_st->exposing, struct hk_g17p_storage_dirty_entry,
                          ex) {
-      dynarray_set_layout_hidden(&dev_st->dirty, ex, false);
+      dynarray_set_layout_hidden(&dev_st->dirty, ex, false, ext_expose_queue,
+                                 pending_point, submit_id);
+      dynarray_set_layout_hidden(&dev_st->dormant, ex, false, ext_expose_queue,
+                                 pending_point, submit_id);
    }
 
    /* 4b. Count the decompresses that demoted images avoided. An image that is
-    * still exposed at the end may be used by a later CB, and an external
-    * signal drains even hidden images. */
+    * still exposed at the end may be used by a later CB. */
    if (cmd_st->uses.size != 0) {
-      const bool external = hk_g17p_storage_submit_has_external_signal(submit);
       util_dynarray_foreach(&cmd_st->uses, struct hk_g17p_storage_use, u) {
-         const bool pending = u->exposed || (external && u->rendered);
-         update_demotion(dev_st, u->image, u->exposures + (pending ? 1 : 0),
-                         u->sweeps);
+         update_demotion(dev_st, u->image,
+                         u->exposures + (u->exposed ? 1 : 0), u->sweeps);
       }
    }
 
@@ -4026,15 +4171,21 @@ hk_g17p_storage_dev_apply_cmd_state_full(
     * state, tagged with the producing queue and submit token. Clear
     * uncomp_mips here as well so re-submitting a pre-demotion or
     * SIMULTANEOUS_USE CB accurately reflects compressed metadata. */
-   const uint64_t pending_point = queue ? UINT64_MAX : 0;
    util_dynarray_foreach(&cmd_st->dirty, struct hk_g17p_storage_dirty_entry, d) {
       struct hk_g17p_storage_dirty_entry tagged = *d;
       tagged.producer_queue = queue;
       tagged.producer_point = pending_point;
       tagged.producer_submit_id = submit_id;
       tagged.covered_by_intra_cb = false;
+      tagged.external_signaled = false;
+      tagged.external_expose_queue = NULL;
+      tagged.external_expose_point = 0;
+      tagged.external_expose_submit_id = 0;
       dev_supersede_overlapping(dev, dev_st, queue, &tagged, true);
-      dynarray_set_layout_hidden(&dev_st->dirty, &tagged, tagged.layout_hidden);
+      dynarray_clear_same_queue_external_provenance(&dev_st->dirty, queue,
+                                                    &tagged);
+      dynarray_set_layout_hidden(&dev_st->dirty, &tagged, tagged.layout_hidden,
+                                 NULL, 0, 0);
       dynarray_add_entry(&dev_st->dirty, &tagged);
       if (d->image) {
          image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count,
@@ -4066,6 +4217,10 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       tagged.producer_point = pending_point;
       tagged.producer_submit_id = submit_id;
       tagged.covered_by_intra_cb = false;
+      tagged.external_signaled = false;
+      tagged.external_expose_queue = NULL;
+      tagged.external_expose_point = 0;
+      tagged.external_expose_submit_id = 0;
 
       __atomic_store_n(&d->image->g17p_storage_ever_compressed, 1u,
                        __ATOMIC_SEQ_CST);
@@ -4079,6 +4234,10 @@ hk_g17p_storage_dev_apply_cmd_state_full(
             image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count,
                                     d->base_layer, d->layer_count);
             dev_supersede_overlapping(dev, dev_st, queue, &tagged, true);
+            dynarray_clear_same_queue_external_provenance(&dev_st->dirty, queue,
+                                                          &tagged);
+            dynarray_set_layout_hidden(&dev_st->dirty, &tagged,
+                                       tagged.layout_hidden, NULL, 0, 0);
             dynarray_add_entry(&dev_st->dirty, &tagged);
             p_atomic_set(&d->image->g17p_storage_dev_dirty, 1);
          }
@@ -4086,6 +4245,10 @@ hk_g17p_storage_dev_apply_cmd_state_full(
          image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count,
                                  d->base_layer, d->layer_count);
          dev_supersede_overlapping(dev, dev_st, queue, &tagged, false);
+         dynarray_clear_same_queue_external_provenance(&dev_st->dormant, queue,
+                                                       &tagged);
+         dynarray_set_layout_hidden(&dev_st->dormant, &tagged,
+                                    tagged.layout_hidden, NULL, 0, 0);
          dynarray_add_entry(&dev_st->dormant, &tagged);
       }
    }
@@ -4108,7 +4271,8 @@ static void
 dev_drain_queue_dirty_dev(struct hk_device *dev,
                           struct hk_g17p_storage_dev_state *dev_st,
                           struct hk_queue *queue, bool buf_alias_only,
-                          bool keep_hidden, struct util_dynarray *post_prep_out)
+                          bool keep_hidden, bool drain_exposed_foreign,
+                          struct util_dynarray *post_prep_out)
 {
    if (dev_st->dirty.size != 0) {
       struct hk_g17p_storage_dirty_entry *items = dev_st->dirty.data;
@@ -4119,8 +4283,13 @@ dev_drain_queue_dirty_dev(struct hk_device *dev,
 
       for (size_t i = 0; i < count; ++i) {
          const struct hk_g17p_storage_dirty_entry e = items[i];
+         const bool owned =
+            e.producer_queue == queue ||
+            (drain_exposed_foreign && !buf_alias_only && !entry_is_hidden(&e) &&
+             (queue_covers_external_expose(queue, &e) ||
+              queue_observed_covers_producer(queue, &e)));
          const bool match =
-            e.producer_queue == queue &&
+            owned &&
             (!buf_alias_only || entry_has_buf_alias(&e)) &&
             !(keep_hidden && entry_is_hidden(&e)) &&
             !entry_blocked_by_foreign(dev, items, out, i, count,
@@ -4199,7 +4368,7 @@ hk_g17p_storage_dev_drain_queue_dirty_ex(
    bool buf_alias_only, struct util_dynarray *post_prep_out)
 {
    dev_drain_queue_dirty_dev(NULL, dev_st, queue, buf_alias_only, false,
-                             post_prep_out);
+                             false, post_prep_out);
 }
 
 void
@@ -4295,12 +4464,22 @@ hk_g17p_storage_queue_finish(struct hk_device *dev, struct hk_queue *queue)
             e->producer_queue = NULL;
             e->producer_point = 0;
          }
+         if (e->external_expose_queue == queue) {
+            e->external_expose_queue = NULL;
+            e->external_expose_point = 0;
+            e->external_expose_submit_id = 0;
+         }
       }
       util_dynarray_foreach(&st->dormant, struct hk_g17p_storage_dirty_entry,
                             e) {
          if (e->producer_queue == queue) {
             e->producer_queue = NULL;
             e->producer_point = 0;
+         }
+         if (e->external_expose_queue == queue) {
+            e->external_expose_queue = NULL;
+            e->external_expose_point = 0;
+            e->external_expose_submit_id = 0;
          }
       }
       simple_mtx_unlock(&st->lock);
@@ -4511,13 +4690,7 @@ hk_g17p_storage_submit_has_external_signal(const struct vk_queue_submit *submit)
    if (!submit)
       return false;
    for (uint32_t i = 0; i < submit->signal_count; ++i) {
-      const struct vk_sync *sync = submit->signals[i].sync;
-      if (!sync)
-         continue;
-      if (!sync->type || !vk_sync_type_is_drm_syncobj(sync->type))
-         return true;
-      const enum vk_sync_flags flags = vk_sync_get_flags(sync);
-      if (flags & (VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED))
+      if (sync_is_external(submit->signals[i].sync))
          return true;
    }
    return false;
@@ -4708,7 +4881,10 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
    const bool multi_queue_hint = p_atomic_read(&dev_st->created_queue_count) > 1;
    const bool track_sync =
       (submit->signal_count > 0 &&
-       (has_dirty || (has_dormant && multi_queue_hint))) ||
+       (has_dirty ||
+        (has_dormant &&
+         (multi_queue_hint ||
+          hk_g17p_storage_submit_has_external_signal(submit))))) ||
       (submit->wait_count > 0 && has_dev_entries && multi_queue_hint);
 
    if (submit->command_buffer_count == 0 && !track_sync)
@@ -4751,13 +4927,14 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
    simple_mtx_lock(&dev_st->lock);
    const uint64_t submit_id = ++dev_st->next_submit_id;
    const bool multi_queue = p_atomic_read(&dev_st->created_queue_count) > 1;
-   if (submit->wait_count > 0 && dev_st->sync_signals.size != 0) {
+   if (submit->wait_count > 0) {
       ctx->saved_observed = UTIL_DYNARRAY_INIT;
       util_dynarray_foreach(&queue->g17p_storage.observed,
                             struct hk_g17p_storage_queue_clock, clk) {
          util_dynarray_append_typed(&ctx->saved_observed,
                                     struct hk_g17p_storage_queue_clock, *clk);
       }
+      ctx->saved_observed_external = queue->g17p_storage.observed_external;
       ctx->has_saved_observed = true;
    }
    hk_g17p_storage_dev_observe_waits(dev_st, queue, submit);
@@ -4841,10 +5018,12 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
    /* Trailing post-prep drain policy:
     * - External/exported syncobj signals or multi-queue signalling submits
     *   (created_queue_count > 1) drain all non-dormant dirty entries produced
-    *   by this queue before signals fire. Dormant images and demoted images
-    *   have no dev_st->dirty entries, so they incur zero drains. Another
-    *   queue of this device cannot use a hidden image as storage before a
-    *   barrier exposes it, so only an external signal drains those.
+    *   by this queue before signals fire, EXCEPT layout-hidden private entries
+    *   (entry_is_hidden). Hidden entries have no VA alias, no buffer alias,
+    *   and no exportable/imported backing memory, so no external device or
+    *   process can ever read them; another queue on the same VkDevice must
+    *   explicitly expose them via a layout barrier (handled even across
+    *   re-imported external semaphores via external_signaled/external_exposed).
     * - Single-queue internal timeline/binary semaphore signals skip trailing
     *   drains for non-buffer-aliased images, draining only buffer-aliased
     *   dirty entries. */
@@ -4854,7 +5033,22 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
       util_dynarray_clear(&cb_prep);
       dev_drain_queue_dirty_dev(
          dev, dev_st, queue, !drain_all_queue /* buf_alias_only */,
-         !has_external_signal /* keep_hidden */, &cb_prep);
+         true /* keep_hidden */, has_external_signal /* drain_exposed_foreign */,
+         &cb_prep);
+      if (has_external_signal) {
+         util_dynarray_foreach(&dev_st->dirty,
+                               struct hk_g17p_storage_dirty_entry, e) {
+            if (e->producer_queue == queue ||
+                queue_observed_covers_producer(queue, e))
+               e->external_signaled = true;
+         }
+         util_dynarray_foreach(&dev_st->dormant,
+                               struct hk_g17p_storage_dirty_entry, e) {
+            if (e->producer_queue == queue ||
+                queue_observed_covers_producer(queue, e))
+               e->external_signaled = true;
+         }
+      }
       append_prep_splice(dev, dev_st, queue, ctx, &all_items, &splices,
                          &cb_prep, submit->command_buffer_count);
    }
@@ -5081,12 +5275,32 @@ dev_stamp_submit_points(struct hk_g17p_storage_dev_state *dev_st,
       if (e->producer_submit_id == submit_id &&
           e->producer_point == UINT64_MAX)
          e->producer_point = assigned_point;
+      if (e->external_expose_submit_id == submit_id &&
+          e->external_expose_point == UINT64_MAX) {
+         if (failed) {
+            e->external_expose_queue = NULL;
+            e->external_expose_point = 0;
+            e->external_expose_submit_id = 0;
+         } else {
+            e->external_expose_point = assigned_point;
+         }
+      }
    }
    util_dynarray_foreach(&dev_st->dormant,
                          struct hk_g17p_storage_dirty_entry, e) {
       if (e->producer_submit_id == submit_id &&
           e->producer_point == UINT64_MAX)
          e->producer_point = assigned_point;
+      if (e->external_expose_submit_id == submit_id &&
+          e->external_expose_point == UINT64_MAX) {
+         if (failed) {
+            e->external_expose_queue = NULL;
+            e->external_expose_point = 0;
+            e->external_expose_submit_id = 0;
+         } else {
+            e->external_expose_point = assigned_point;
+         }
+      }
    }
    if (queue && dev_st->sync_signals.size != 0) {
       struct hk_g17p_storage_sync_signal *sigs = dev_st->sync_signals.data;
@@ -5147,6 +5361,7 @@ restore_saved_observed(struct hk_queue *queue,
       util_dynarray_append_typed(&queue->g17p_storage.observed,
                                  struct hk_g17p_storage_queue_clock, *clk);
    }
+   queue->g17p_storage.observed_external = ctx->saved_observed_external;
 }
 
 void
