@@ -4269,6 +4269,77 @@ agx_drop_overflow_prim_id(nir_shader *nir, bool layer_as_varying)
 
 /* Does not take ownership of key. Clones if necessary. */
 
+static bool
+agx_nir_lower_post_depth_coverage(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
+       !nir->info.fs.post_depth_coverage)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool has_mask_in = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_sample_mask_in) {
+            has_mask_in = true;
+            break;
+         }
+      }
+      if (has_mask_in)
+         break;
+   }
+
+   if (!has_mask_in)
+      return nir_no_progress(impl);
+
+   /* Capture the live post-early-depth/stencil coverage mask at shader entry,
+    * right after any leading forced-early sample_mask_agx test and before any
+    * shader discard/demote updates live coverage. */
+   nir_block *start = nir_start_block(impl);
+   nir_instr *early_test = NULL;
+   nir_foreach_instr(instr, start) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+         if (nir_src_is_const(intr->src[0]) &&
+             nir_src_is_const(intr->src[1]) &&
+             nir_src_as_uint(intr->src[0]) == 0xff &&
+             nir_src_as_uint(intr->src[1]) == 0xff) {
+            early_test = instr;
+            break;
+         }
+      } else if (intr->intrinsic == nir_intrinsic_demote ||
+                 intr->intrinsic == nir_intrinsic_demote_if ||
+                 intr->intrinsic == nir_intrinsic_demote_samples ||
+                 intr->intrinsic == nir_intrinsic_store_zs_agx) {
+         break;
+      }
+   }
+
+   nir_builder b = early_test ? nir_builder_at(nir_after_instr(early_test))
+                              : nir_builder_at(nir_before_block(start));
+   nir_def *live = nir_load_sample_mask(&b);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_sample_mask_in)
+            continue;
+
+         b.cursor = nir_before_instr(instr);
+         nir_def *val = nir_u2uN(&b, live, intr->def.bit_size);
+         nir_def_replace(&intr->def, val);
+      }
+   }
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 static struct agx_compiled_shader *
 agx_compile_variant(struct agx_device *dev,
                     struct util_debug_callback *debug_cb,
@@ -4807,6 +4878,8 @@ agx_compile_variant(struct agx_device *dev,
           !nir->info.fs.early_fragment_tests) {
          NIR_PASS(_, nir, agx_nir_mark_g18_sample_mask_tests);
       }
+      if (nir->info.fs.post_depth_coverage)
+         NIR_PASS(_, nir, agx_nir_lower_post_depth_coverage);
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
 
       /* G17G has no grounded samples_log2 read (gl_SampleMask writes test
@@ -6225,6 +6298,11 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
 {
    if (nir->info.stage == MESA_SHADER_KERNEL)
       nir->info.stage = MESA_SHADER_COMPUTE;
+
+   /* GL_ARB_post_depth_coverage requires early fragment tests. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir->info.fs.post_depth_coverage)
+      nir->info.fs.early_fragment_tests = true;
 
    /* GL_NV_compute_shader_derivatives with derivative_group_quadsNV requires
     * remapping workgroup local IDs into 2x2 quads so subgroup quad swaps match

@@ -5379,6 +5379,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->shader_atomic_int64 = true;
    caps->sample_shading = true;
    caps->fs_sample_variables = true;
+   caps->post_depth_coverage = true;
    caps->start_instance = true;
    caps->draw_parameters = true;
    caps->multi_draw_indirect = true;
