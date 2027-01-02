@@ -863,6 +863,66 @@ test_serialized_queue_shares_slot(bool resize_oom)
 }
 
 static void
+test_serialized_tess_outputs(void)
+{
+   static struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G14G, true);
+   hk_device_init_cmd_bos(&f.dev);
+   f.dev.heap_queue_serialized = true;
+
+   enum { recordings = 12, pairs = 48, size = HK_CMD_SLAB_MAX_SIZE / 2 };
+   struct hk_cmd_buffer *cmds = cmd_alloc_array(&f, recordings + 1);
+   uint64_t addr[pairs];
+   for (unsigned i = 0; i <= recordings; i++) {
+      CHECK(hk_cmd_ensure_geometry_heap(&cmds[i]));
+      cmds[i].current_cs.gfx = calloc(1, sizeof(struct hk_cs));
+      CHECK(cmds[i].current_cs.gfx);
+   }
+   unsigned before = fake_bo_next;
+   for (unsigned i = 0; i < recordings; i++) {
+      for (unsigned j = 0; j < pairs; j++) {
+         uint64_t vs = hk_cmd_alloc_tess_output(&cmds[i], size);
+         uint64_t tcs = hk_cmd_alloc_tess_output(&cmds[i], size);
+         CHECK(vs && tcs == vs + size);
+         if (!i) {
+            CHECK(!j || vs >= addr[j - 1] + 2 * size);
+            addr[j] = vs;
+         }
+         CHECK(vs == addr[j]);
+      }
+      CHECK(fake_bo_next == before + pairs);
+   }
+
+   /* Growth and eviction must leave recorded addresses backed. */
+   struct agx_bo *first = &fake_bos[before].bo;
+   struct agx_bo *last = &fake_bos[before + pairs - 1].bo;
+   CHECK(first->refcnt == recordings + 1);
+   uint64_t grown = hk_cmd_alloc_tess_output(&cmds[recordings], 3 * size);
+   CHECK(grown && grown != addr[0] && first->refcnt == recordings);
+   CHECK(hk_device_evict_cmd_large_bos(&f.dev));
+   CHECK(last->refcnt == recordings);
+   CHECK(hk_cmd_alloc_tess_output(&cmds[0], size));
+   CHECK(fake_bo_next == before + pairs + 2);
+   /* Only one actual slab remains after resuming at a nonzero index. */
+   CHECK(hk_device_drain_cmd_bos(&f.dev) == 1);
+   CHECK(hk_device_drain_cmd_bos(&f.dev) == 0);
+
+   for (unsigned i = 0; i <= recordings; i++) {
+      hk_cmd_buffer_release_bos(&cmds[i], &f.dev.dev);
+      util_dynarray_fini(&cmds[i].large_bos);
+      free(cmds[i].retained_set);
+      free(cmds[i].current_cs.gfx);
+      cmd_reset(&cmds[i]);
+   }
+   free(cmds);
+   hk_device_finish_cmd_bos(&f.dev);
+   for (unsigned i = before; i < fake_bo_next; i++)
+      CHECK(!fake_bos[i].bo.refcnt);
+   check_no_leases(&f.dev);
+   fixture_fini(&f);
+}
+
+static void
 test_queue_serialized(void)
 {
    static struct test_fixture f;
@@ -1533,6 +1593,7 @@ main(void)
    test_serialized_queue_shares_slot(false);
    test_serialized_queue_shares_slot(true);
    test_queue_serialized();
+   test_serialized_tess_outputs();
    test_multithreaded_stress();
    test_overflow_keeps_device();
    test_overflow_grows_slots();

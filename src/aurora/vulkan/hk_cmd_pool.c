@@ -797,7 +797,30 @@ hk_device_init_cmd_bos(struct hk_device *dev)
       dev->cmd_bos.num_free_bos[type] = 0;
    }
    list_inithead(&dev->cmd_bos.large_lru);
+   dev->cmd_bos.tess_slabs = UTIL_DYNARRAY_INIT;
    dev->cmd_bos.ready = true;
+}
+
+/* Recordings retain their own references. Trimming the device cache cannot
+ * invalidate an address already published, even during concurrent recording.
+ */
+static uint32_t
+hk_trim_tess_slabs(struct hk_device *dev)
+{
+   simple_mtx_lock(&dev->cmd_bos.lock);
+   struct util_dynarray slabs = dev->cmd_bos.tess_slabs;
+   dev->cmd_bos.tess_slabs = UTIL_DYNARRAY_INIT;
+   simple_mtx_unlock(&dev->cmd_bos.lock);
+
+   uint32_t count = 0;
+   util_dynarray_foreach(&slabs, struct agx_bo *, bo) {
+      if (*bo) {
+         agx_bo_unreference(&dev->dev, *bo);
+         count++;
+      }
+   }
+   util_dynarray_fini(&slabs);
+   return count;
 }
 
 uint32_t
@@ -806,6 +829,7 @@ hk_device_drain_cmd_bos(struct hk_device *dev)
    if (!dev->cmd_bos.ready)
       return 0;
 
+   uint32_t count = hk_trim_tess_slabs(dev);
    struct list_head drained;
    list_inithead(&drained);
 
@@ -817,7 +841,6 @@ hk_device_drain_cmd_bos(struct hk_device *dev)
    }
    simple_mtx_unlock(&dev->cmd_bos.lock);
 
-   uint32_t count = 0;
    list_for_each_entry_safe(struct hk_cmd_bo, bo, &drained, link) {
       list_del(&bo->link);
       hk_cmd_bo_destroy(dev, &dev->vk.alloc, bo);
@@ -1041,6 +1064,89 @@ hk_cmd_pool_take_large_bo(struct hk_cmd_pool *pool, size_t size,
    return found;
 }
 
+/* Allocate outside cmd_bos.lock. Another recording may grow the same slot
+ * or a trim may discard the entire array while the lock is dropped.
+ */
+static struct agx_bo *
+hk_tess_output_slab(struct hk_cmd_buffer *cmd, unsigned index, uint32_t size_B)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct util_dynarray *slabs = &dev->cmd_bos.tess_slabs;
+   struct agx_bo *fresh = NULL;
+   struct agx_bo **slot;
+
+   simple_mtx_lock(&dev->cmd_bos.lock);
+   for (;;) {
+      if (index >= util_dynarray_num_elements(slabs, struct agx_bo *) &&
+          !util_dynarray_resize_zero(slabs, struct agx_bo *, index + 1)) {
+         simple_mtx_unlock(&dev->cmd_bos.lock);
+         agx_bo_unreference(&dev->dev, fresh);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+
+      slot = util_dynarray_element(slabs, struct agx_bo *, index);
+      if (*slot && (*slot)->size >= size_B)
+         break;
+
+      if (fresh) {
+         struct agx_bo *old = *slot;
+         *slot = fresh;
+         fresh = old;
+         break;
+      }
+
+      simple_mtx_unlock(&dev->cmd_bos.lock);
+      fresh = agx_bo_create(&dev->dev, MAX2(size_B, HK_CMD_SLAB_MAX_SIZE), 0,
+                            hk_device_gpu_only_bo_flags(dev),
+                            "Tessellation output");
+      if (!fresh)
+         return NULL;
+      simple_mtx_lock(&dev->cmd_bos.lock);
+   }
+
+   struct agx_bo *bo = *slot;
+   hk_cmd_buffer_retain_bo(cmd, bo);
+   simple_mtx_unlock(&dev->cmd_bos.lock);
+   agx_bo_unreference(&dev->dev, fresh);
+   return bo;
+}
+
+/* Direct tessellation writes both intermediate buffers entirely on the GPU.
+ * On a single serialized graphics queue the next pass cannot start its
+ * pre-graphics work until the previous pass has finished reading its outputs.
+ * Like the geometry heap, these slabs can therefore be shared across recordings
+ * even before the application resets their pools. A pass has its own cursor:
+ * its VS and TCS launches may be batched, and rasterization reads TCS output.
+ */
+uint64_t
+hk_cmd_alloc_tess_output(struct hk_cmd_buffer *cmd, uint32_t size_B)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (size_B <= HK_CMD_BO_SIZE || !dev->heap_queue_serialized ||
+       !hk_cmd_large_bos_recycle(dev) || !cmd->heap_slot_assigned || !cs)
+      return hk_pool_alloc(cmd, size_B, 4).gpu;
+
+   assert(size_B % 4 == 0);
+   if (size_B > cs->tess_remaining_B) {
+      struct agx_bo *bo = hk_tess_output_slab(cmd, cs->tess_next_slab, size_B);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return 0;
+      if (!bo)
+         return hk_pool_alloc(cmd, size_B, 4).gpu;
+
+      cs->tess_next_slab++;
+      cs->tess_next_addr = bo->va->addr;
+      cs->tess_remaining_B = bo->size;
+   }
+
+   uint64_t addr = cs->tess_next_addr;
+   cs->tess_next_addr += size_B;
+   cs->tess_remaining_B -= size_B;
+   return addr;
+}
+
 struct agx_bo *
 hk_cmd_pool_alloc_large_bo(struct hk_cmd_pool *pool, size_t size,
                            uint32_t flags)
@@ -1122,7 +1228,7 @@ hk_device_evict_cmd_large_bos(struct hk_device *dev)
       hk_cmd_large_bo_unlink(bo, &dead);
    simple_mtx_unlock(&dev->cmd_bos.lock);
 
-   const bool evicted = !list_is_empty(&dead);
+   const bool evicted = hk_trim_tess_slabs(dev) || !list_is_empty(&dead);
    hk_cmd_large_bos_release(dev, &dead);
    return evicted;
 }

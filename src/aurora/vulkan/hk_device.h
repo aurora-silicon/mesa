@@ -889,6 +889,8 @@ struct hk_device {
       /* Every pool's idle large allocations (hk_cmd_pool::free_large_bos),
        * most recently returned first, linked by agx_bo::lru_link. */
       struct list_head large_lru;
+      /* GPU-written tessellation storage for serialized render passes. */
+      struct util_dynarray tess_slabs; /* struct agx_bo * */
    } cmd_bos;
 
    bool cmd_pending_ready;
