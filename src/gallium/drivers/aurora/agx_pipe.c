@@ -5386,7 +5386,10 @@ agx_query_memory_info(struct pipe_screen *pscreen,
 static void
 agx_init_shader_caps(struct pipe_screen *pscreen)
 {
-   bool is_no16 = agx_device(pscreen)->debug & AGX_DBG_NO16;
+   struct agx_device *dev = agx_device(pscreen);
+   bool is_no16 = dev->debug & AGX_DBG_NO16;
+   const unsigned max_vs_outputs =
+      agx_chip_max_vgt_output_components(dev->chip) / 4;
 
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++) {
       struct pipe_shader_caps *caps =
@@ -5399,12 +5402,12 @@ agx_init_shader_caps(struct pipe_screen *pscreen)
 
       caps->max_inputs = i == MESA_SHADER_VERTEX ? 16 : 32;
 
-      /* For vertex, the spec min/max is 16. We need more to handle dmat3
-       * correctly, though. The full 32 is undesirable since it would require
-       * shenanigans to handle.
+      /* Match Borealis's maxVertexOutputComponents (128 on AGX3, 116 on AGX2),
+       * which reserves gl_Position plus up to 31/28 user vec4 varyings within
+       * the hardware UVS word budget (AGX_MAX_INTERPOLATED_WORDS = 124).
        */
       caps->max_outputs = i == MESA_SHADER_FRAGMENT ? 8
-                          : i == MESA_SHADER_VERTEX ? 24
+                          : i == MESA_SHADER_VERTEX ? max_vs_outputs
                                                     : 32;
 
       caps->max_temps = 256; /* GL_MAX_PROGRAM_TEMPORARIES_ARB */
@@ -5752,8 +5755,11 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->shader_buffer_offset_alignment = 4;
 
    caps->max_shader_patch_varyings = 32;
-   /* TODO: Probably should bump to 32? */
-   caps->max_varyings = 16;
+   /* Hardware interpolates up to AGX_MAX_INTERPOLATED_WORDS (124 = 31 vec4s)
+    * of user varyings on AGX3 (128 total output components minus gl_Position),
+    * and 28 vec4s (112 components) on AGX2 (116 minus gl_Position). */
+   caps->max_varyings =
+      (agx_chip_max_vgt_output_components(dev->chip) - 4) / 4;
 
    caps->flatshade = false;
    caps->two_sided_color = false;
