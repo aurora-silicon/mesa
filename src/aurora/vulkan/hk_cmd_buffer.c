@@ -20600,7 +20600,8 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * that cannot be accessed through an alias. */
       if (!keep_vdm &&
           (!hk_deferred_clear_image_is_non_aliased(cands[i].image) ||
-           (cands[i].image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)))
+           __atomic_load_n(&cands[i].image->has_buf_va_alias,
+                           __ATOMIC_SEQ_CST) != 0))
          return false;
 
       for (unsigned j = i + 1; j < cand_count; ++j) {
@@ -21377,7 +21378,6 @@ hk_deferred_clear_can_retain_across_compute_bloom(
     * from this image. */
    if (!e->from_gfx || !e->layout_hidden ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
-       (e->image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
        __atomic_load_n(&e->image->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0 ||
        cs_access_bloom == UINT64_MAX)
       return false;
@@ -23586,11 +23586,7 @@ hk_deferred_clear_can_carry_non_att(struct hk_cmd_buffer *cmd,
                                     const struct hk_deferred_clear *e)
 {
    if (!e->vdm_cs || !e->from_gfx || !e->image ||
-       (e->image->vk.create_flags &
-        (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) ||
-       !e->image->va_bind_tracked ||
-       __atomic_load_n(&e->image->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+       !hk_image_is_tracked_unaliased(e->image) ||
        e->vdm_cs->timestamp.start.handle || e->vdm_cs->timestamp.end.handle ||
        e->vdm_cs->timestamp.vtx_end.handle)
       return false;
@@ -23776,8 +23772,8 @@ hk_finish_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd,
       const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
       if (!e->non_att_visible)
          continue;
-      if (!pass_clean || !e->vdm_cs || !e->image || !e->image->va_bind_tracked ||
-          __atomic_load_n(&e->image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
+      if (!pass_clean || !e->vdm_cs || !e->image ||
+          !hk_image_is_tracked_unaliased(e->image)) {
          evict[i] = true;
          any_evict = true;
          continue;
@@ -23943,8 +23939,7 @@ static uint64_t
 hk_deferred_clear_lazy_bloom(struct hk_cmd_buffer *cmd,
                              const struct hk_image *image)
 {
-   if (!image || !image->va_bind_tracked ||
-       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+   if (!image || !hk_image_is_tracked_unaliased(image))
       return UINT64_MAX;
    const uint64_t bloom = hk_image_att_bloom_cmd(cmd, &image->vk);
    return bloom ? bloom : UINT64_MAX;

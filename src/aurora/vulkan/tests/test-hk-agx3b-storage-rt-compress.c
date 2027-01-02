@@ -6723,11 +6723,24 @@ test_deferred_clear_retain_non_att_visible_g17p_storage(void)
    assert(!cmd.state.deferred_clear_hold);
    img_a->has_buf_va_alias = 0;
 
+   /* Tracked unaliased ALIAS_BIT (D3D12 placed RT) retains deferred_clear_hold;
+    * ALIAS_BIT + has_va_alias or SPARSE_BINDING_BIT fails closed and flushes. */
    img_a->vk.create_flags |= VK_IMAGE_CREATE_ALIAS_BIT;
    cmd.state.deferred_clear_hold = true;
    hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(cmd.state.deferred_clear_hold);
+
+   img_a->has_va_alias = 1;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
    assert(!cmd.state.deferred_clear_hold);
-   img_a->vk.create_flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+   img_a->has_va_alias = 0;
+
+   img_a->vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+   img_a->vk.create_flags &=
+      ~(VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
 
    cmd.state.deferred_clear_compute_bloom_valid = false;
 

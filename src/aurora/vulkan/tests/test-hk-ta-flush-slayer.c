@@ -450,11 +450,14 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
    hk_UpdateDescriptorSets(vk_dev, ARRAY_SIZE(writes_b), writes_b, 0, NULL);
 
    /* Contract: gfx_img_unsafe stays true (preserving existing contract), while
-    * gfx_img_alias_state == gen + 1 (8), !gfx_img_alias_unsafe, and
+    * gfx_img_view_unsafe stays false with exact bloom_b for tracked ALIAS_BIT
+    * textures, gfx_img_alias_state == gen + 1 (8), !gfx_img_alias_unsafe, and
     * gfx_img_alias_bloom == bloom_b; compute side has !cs_img_unsafe,
     * cs_img_alias_state == 8, cs_img_bloom == bloom_b | bloom_a, and
     * cs_storage_img_bloom == bloom_a. */
    assert(set_b.gfx_img_unsafe);
+   assert(!set_b.gfx_img_view_unsafe);
+   assert(set_b.gfx_img_view_bloom == bloom_b);
    assert(!set_b.gfx_img_alias_unsafe);
    assert(set_b.gfx_img_alias_state == 8);
    assert(set_b.gfx_img_alias_bloom == bloom_b);
@@ -463,6 +466,25 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
    assert(set_b.cs_img_bloom == (bloom_b | bloom_a));
    assert(!set_b.cs_storage_img_unsafe);
    assert(set_b.cs_storage_img_bloom == bloom_a);
+
+   /* hk_image_is_tracked_unaliased() contract across placed ALIAS_BIT and
+    * fail-closed hazards. */
+   assert(hk_image_is_tracked_unaliased(&img_a));
+   assert(!hk_image_is_tracked_unaliased(&img_untracked));
+   assert(!hk_image_is_tracked_unaliased(&img_aliased));
+   img_a.has_buf_va_alias = 1;
+   assert(!hk_image_is_tracked_unaliased(&img_a));
+   img_a.has_buf_va_alias = 0;
+   img_a.vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   assert(!hk_image_is_tracked_unaliased(&img_a));
+   img_a.vk.create_flags &= ~VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   img_a.disjoint = true;
+   assert(!hk_image_is_tracked_unaliased(&img_a));
+   img_a.disjoint = false;
+   img_a.vk.external_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+   assert(!hk_image_is_tracked_unaliased(&img_a));
+   img_a.vk.external_handle_types = 0;
+   assert(hk_image_is_tracked_unaliased(&img_a));
 
    /* vkCopyDescriptorSets must propagate alias tracking cleanly too */
    memset(&set_copy, 0, sizeof(set_copy));
@@ -480,13 +502,18 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
       .descriptorCount = 1,
    };
    hk_UpdateDescriptorSets(vk_dev, 0, NULL, 1, &copy_b);
+   assert(!set_copy.gfx_img_view_unsafe);
+   assert(set_copy.gfx_img_view_bloom == bloom_b);
    assert(!set_copy.gfx_img_alias_unsafe);
    assert(set_copy.gfx_img_alias_state == 8);
    assert(set_copy.gfx_img_alias_bloom == bloom_b);
    assert(!set_copy.cs_img_unsafe);
    assert(set_copy.cs_img_alias_state == 8);
 
-   /* Negative: untracked or has_va_alias==1 must poison alias tracking */
+   /* Tracked transient-heap has_va_alias==1 poisons gfx_img_alias_unsafe and
+    * cs_img_unsafe, while preserving exact gfx_img_view_bloom for consumers
+    * whose own attachments are tracked unaliased; untracked ALIAS_BIT poisons
+    * gfx_img_view_unsafe as well. */
    memset(&set_bad, 0, sizeof(set_bad));
    vk_object_base_init(&f.dev.vk, &set_bad.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    set_bad.layout = layout;
@@ -507,6 +534,35 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
    hk_UpdateDescriptorSets(vk_dev, 1, &w_bad, 0, NULL);
    assert(set_bad.gfx_img_alias_unsafe);
    assert(set_bad.cs_img_unsafe);
+   assert(!set_bad.gfx_img_view_unsafe);
+   assert(set_bad.gfx_img_view_bloom ==
+          hk_sync_image_bloom(img_aliased.planes[0].addr));
+
+   uint8_t set_buf_untracked[1024];
+   memset(set_buf_untracked, 0, sizeof(set_buf_untracked));
+   struct hk_descriptor_set set_untracked;
+   memset(&set_untracked, 0, sizeof(set_untracked));
+   vk_object_base_init(&f.dev.vk, &set_untracked.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set_untracked.layout = layout;
+   set_untracked.mapped_ptr = set_buf_untracked;
+   set_untracked.size = sizeof(set_buf_untracked);
+   const VkDescriptorImageInfo info_untracked = {
+      .imageView = hk_image_view_to_handle(&iv_untracked),
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   const VkWriteDescriptorSet w_untracked = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set_untracked),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &info_untracked,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_untracked, 0, NULL);
+   assert(set_untracked.gfx_img_view_unsafe);
+   assert(set_untracked.gfx_img_alias_unsafe);
+   assert(set_untracked.cs_img_unsafe);
 
    /* Test hk_cs_compute_image_blooms() positive + stale-gen negative */
    struct hk_shader cs_shader;

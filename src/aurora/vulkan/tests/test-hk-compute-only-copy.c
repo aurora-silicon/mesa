@@ -7121,8 +7121,8 @@ test_g17p_block_copy_image(void)
       assert(vk_meta_copy_image_gfx_calls == 1);
       assert(agx2_compute_dispatches == 0);
 
-      /* Self-copy across disjoint layers rejects VA-aliased images
-       * unconditionally, matching block-blit. */
+      /* Self-copy across disjoint layers rejects untracked VA-aliased images
+       * unconditionally, while admitting placed va_bind_tracked images. */
       dst.vk.array_layers = 2;
       dst.planes[0].layout.depth_px = 2;
       ail_make_miptree(&dst.planes[0].layout);
@@ -7131,13 +7131,62 @@ test_g17p_block_copy_image(void)
       disjoint_layer.dstSubresource.baseArrayLayer = 1;
       info.pRegions = &disjoint_layer;
       dst.has_va_alias = 1;
+      dst.va_bind_tracked = false;
       reset_counters();
       init_cmd(cmd, pool, dev);
       hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(vk_meta_copy_image_gfx_calls == 1);
       assert(agx2_compute_dispatches == 0);
+
+      dst.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      dst.va_bind_tracked = true;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_compute_dispatches == 1);
+
+      /* Placed transient-heap src != dst (va_bind_tracked && has_va_alias):
+       * disjoint GPU VAs are admitted on pure-compute compressed block copy;
+       * overlapping GPU VAs or untracked bindings fail closed to graphics. */
+      src.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      src.va_bind_tracked = true;
+      src.has_va_alias = 1;
+      info.srcImage = hk_image_to_handle(&src);
+      info.dstImage = hk_image_to_handle(&dst);
+      info.pRegions = &disjoint[0];
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_compute_dispatches == 1);
+
+      const uint64_t saved_dst_addr = dst.planes[0].addr;
+      dst.planes[0].addr = src.planes[0].addr + 4096;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 1);
+      assert(agx2_compute_dispatches == 0);
+      dst.planes[0].addr = saved_dst_addr;
+
+      src.va_bind_tracked = false;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 1);
+      assert(agx2_compute_dispatches == 0);
+      src.va_bind_tracked = false;
+      src.has_va_alias = 0;
+      src.vk.create_flags = 0;
+      dst.va_bind_tracked = false;
       dst.has_va_alias = 0;
+      dst.vk.create_flags = 0;
 
       vk_meta_device_finish(&dev->vk, &dev->meta);
       vk_object_base_finish(&cmd->vk.base);

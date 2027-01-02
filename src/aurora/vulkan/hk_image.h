@@ -700,3 +700,26 @@ void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
 enum pipe_format hk_canonical_copy_format_pipe(enum pipe_format fmt);
 bool hk_image_is_wsi_private_swapchain(const struct hk_image *image,
                                        const VkImageCreateInfo *pCreateInfo);
+
+/* True when `image` is an intra-device VA-bind-tracked optimal image with no
+ * currently overlapping image or buffer VA alias. Callers admitting ALIAS_BIT
+ * images under this predicate must still guard against post-record bindings
+ * (re-verifying at submit time or refusing UAB/descriptor-buffer reads). */
+static inline bool
+hk_image_is_tracked_unaliased(const struct hk_image *image)
+{
+   if (!image || !image->va_bind_tracked || image->disjoint ||
+       image->swapchain_memory || image->ax03 ||
+       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       image->vk.external_handle_types != 0 ||
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) ||
+       image->plane_count == 0 ||
+       image->plane_count > ARRAY_SIZE(image->planes) ||
+       (image->plane_count > 1 && !hk_split_depth_stencil(image->vk.format)))
+      return false;
+
+   return __atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) == 0 &&
+          __atomic_load_n(&image->has_buf_va_alias, __ATOMIC_SEQ_CST) == 0;
+}

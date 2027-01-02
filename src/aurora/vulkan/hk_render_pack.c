@@ -781,6 +781,23 @@ run_eval_next(const struct hk_render_pack_run_state *run,
    return next;
 }
 
+static bool
+hk_render_pack_pass_alias_atts_unaliased(const struct hk_render_pack_pass *pass)
+{
+   for (unsigned i = 0; i < HK_RENDER_PACK_SLOTS; ++i) {
+      if (i >= pass->color_count && i < HK_RENDER_PACK_COLORS)
+         continue;
+      const struct hk_render_pack_att *att = &pass->att[i];
+      if (!att->iview || !att->image || !att->alias_bit)
+         continue;
+      const struct hk_image *hk_img =
+         container_of(att->image, struct hk_image, vk);
+      if (!hk_image_is_tracked_unaliased(hk_img))
+         return false;
+   }
+   return true;
+}
+
 const char *
 hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                         const struct hk_cmd_buffer *a,
@@ -833,6 +850,12 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                                               att_visible);
    if (why)
       return why;
+   /* Re-verify tracked ALIAS_BIT attachments at submit time so any post-record
+    * overlapping image or buffer binding fails closed. */
+   if (ordered && att_visible &&
+       (!hk_render_pack_pass_alias_atts_unaliased(&ea->tail_pass) ||
+        !hk_render_pack_pass_alias_atts_unaliased(&eb->head_pass)))
+      return "ordered with an aliasable image";
 
    /* Load operations come before every access of a pass, so without any barrier
     * for it B's draws may read as input attachments what A left. The packed
@@ -4766,7 +4789,8 @@ vdm_pass_atts_still_unaliased(const struct hk_render_pack_pass *pass)
          return false;
       if (!hk_img->swapchain_memory &&
           (!hk_img->va_bind_tracked ||
-           __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0))
+           __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+           __atomic_load_n(&hk_img->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0))
          return false;
    }
    return true;

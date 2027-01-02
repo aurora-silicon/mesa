@@ -4126,7 +4126,32 @@ test_fused_array_metadata_and_copy_batch(void)
    hk_UpdateDescriptorSets(dev, 1, &w_alias_same, 0, NULL);
    assert(aset.vs_img_alias_state == 6);
    assert(!aset.vs_img_unsafe);
-   assert(aset.gfx_img_unsafe && aset.gfx_img_view_unsafe);
+   assert(aset.gfx_img_unsafe);
+   /* Tracked optimal ALIAS_BIT images keep gfx_img_view_unsafe false and
+    * record exact attachment view blooms; untracked ALIAS_BIT fails closed. */
+   assert(!aset.gfx_img_view_unsafe);
+   assert(aset.gfx_img_view_bloom ==
+          (hk_sync_image_bloom(imgs[0].planes[0].addr) |
+           hk_sync_image_bloom(imgs[1].planes[0].addr)));
+
+   imgs[2].vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   imgs[2].va_bind_tracked = false;
+   struct hk_descriptor_set aset_untracked;
+   init_set(&aset_untracked, meta_layout, meta_buf, meta_size);
+   aset_untracked.base.device = &e->dev.vk;
+   const VkWriteDescriptorSet w_alias_untracked = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&aset_untracked),
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .pImageInfo = &sampled_infos[2],
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w_alias_untracked, 0, NULL);
+   assert(aset_untracked.gfx_img_unsafe && aset_untracked.gfx_img_view_unsafe);
+   vk_object_base_finish(&aset_untracked.base);
+   imgs[2].vk.create_flags = 0;
 
    e->dev.image_va_alias_gen = 6;
    const VkWriteDescriptorSet w_alias_diff = {
