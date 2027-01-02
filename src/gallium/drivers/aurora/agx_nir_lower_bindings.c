@@ -427,13 +427,22 @@ lower_sampler(nir_builder *b, nir_tex_instr *tex, bool wide_native_handle,
    if (clamp_to_zero || noncompare)
       nir_steal_tex_src(tex, nir_tex_src_sampler_handle);
 
-   nir_def *handle = (clamp_to_zero || noncompare)
-                       ? load_custom_border_sampler(b, index)
-                       : nir_load_sampler_handle_agx(b, index);
-   if (noncompare && !uses_bindless_resources)
-      handle = nir_iadd_imm(b, handle,
-         AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE -
-         AGX_GALLIUM_G17P_CUSTOM_BORDER_BASE);
+   nir_def *handle;
+   if (noncompare && tex->is_sparse && !uses_bindless_resources) {
+      handle = nir_iadd_imm(
+         b,
+         nir_u2u16(b, clamp_index_u32(b, index,
+                                      AGX_GALLIUM_G17P_API_SAMPLERS - 1)),
+         AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE);
+   } else {
+      handle = (clamp_to_zero || noncompare)
+                  ? load_custom_border_sampler(b, index)
+                  : nir_load_sampler_handle_agx(b, index);
+      if (noncompare && !uses_bindless_resources)
+         handle = nir_iadd_imm(b, handle,
+            AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE -
+            AGX_GALLIUM_G17P_CUSTOM_BORDER_BASE);
+   }
    if (query_lod_bank && !uses_bindless_resources) {
       /* The ordinary table maps API i to native i+1. The query bank is
        * disjoint from both this bank and the custom-border companions.
@@ -484,6 +493,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 
       switch (intr->intrinsic) {
       case nir_intrinsic_image_load:
+      case nir_intrinsic_image_sparse_load:
       case nir_intrinsic_image_store:
       case nir_intrinsic_image_size:
       case nir_intrinsic_image_samples:
@@ -615,6 +625,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
        * Writes and atomics use the PBE descriptor.
        */
       if (intr->intrinsic != nir_intrinsic_image_load &&
+          intr->intrinsic != nir_intrinsic_image_sparse_load &&
           intr->intrinsic != nir_intrinsic_image_size &&
           intr->intrinsic != nir_intrinsic_image_samples) {
          offset++;
@@ -641,9 +652,11 @@ lower(nir_builder *b, nir_instr *instr, void *data)
        */
       if (options->g17p_bindless_storage &&
           ((intr->intrinsic != nir_intrinsic_image_load &&
+            intr->intrinsic != nir_intrinsic_image_sparse_load &&
             intr->intrinsic != nir_intrinsic_image_size &&
             intr->intrinsic != nir_intrinsic_image_samples) ||
-           (intr->intrinsic == nir_intrinsic_image_load &&
+           ((intr->intrinsic == nir_intrinsic_image_load ||
+             intr->intrinsic == nir_intrinsic_image_sparse_load) &&
             nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS)))
          force_bindless = true;
 
@@ -1563,10 +1576,63 @@ load_g17p_texture_index(nir_builder *b, nir_def *index)
  * statically bound load back on its immediate texture state index.
  */
 static bool
+lower_sparse_shadow_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const bool noncompare_probe = *(const bool *)data;
+
+   if (!tex->is_sparse || !tex->is_shadow || tex->def.num_components < 2)
+      return false;
+
+   const unsigned color_comps = tex->def.num_components - 1;
+   b->cursor = nir_before_instr(&tex->instr);
+
+   /* 1. Ordinary non-sparse shadow sample for the exact comparison result. */
+   nir_tex_instr *val_tex =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   val_tex->is_sparse = false;
+   val_tex->def.num_components = color_comps;
+   nir_builder_instr_insert(b, &val_tex->instr);
+
+   /* 2. Non-shadow sparse probe on the same footprint for hardware residency. */
+   nir_tex_instr *res_tex =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   nir_builder_instr_insert(b, &res_tex->instr);
+   res_tex->is_shadow = false;
+   res_tex->is_new_style_shadow = false;
+   res_tex->component = 0;
+   const int cmp = nir_tex_instr_src_index(res_tex, nir_tex_src_comparator);
+   if (cmp >= 0)
+      nir_tex_instr_remove_src(res_tex, cmp);
+   res_tex->def.num_components = nir_tex_instr_dest_size(res_tex);
+   if (noncompare_probe)
+      res_tex->backend_flags |= AGX_TEXTURE_FLAG_BORDER_NONCOMPARE;
+
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < color_comps; ++c)
+      comps[c] = nir_channel(b, &val_tex->def, c);
+   comps[color_comps] =
+      nir_channel(b, &res_tex->def, res_tex->def.num_components - 1);
+
+   nir_def_replace(&tex->def, nir_vec(b, comps, tex->def.num_components));
+   return true;
+}
+
+bool
+agx_nir_lower_sparse_shadow(nir_shader *shader, bool noncompare_probe)
+{
+   if (!shader_stage_valid(shader))
+      return false;
+
+   return nir_shader_tex_pass(shader, lower_sparse_shadow_tex,
+                              nir_metadata_control_flow, &noncompare_probe);
+}
+
+static bool
 rebind_g17g_image_load(nir_builder *b, nir_intrinsic_instr *intr,
                        UNUSED void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_bindless_image_load)
+   if (intr->intrinsic != nir_intrinsic_bindless_image_load &&
+       intr->intrinsic != nir_intrinsic_bindless_image_sparse_load)
       return false;
 
    nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
@@ -1640,7 +1706,9 @@ agx_nir_rebind_g17p_texture_crawls_ex(nir_shader *shader,
                nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
             const bool register_cube =
                tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && sampler_idx >= 0 &&
-               !nir_src_is_const(tex->src[sampler_idx].src);
+               (!nir_src_is_const(tex->src[sampler_idx].src) ||
+                nir_src_as_uint(tex->src[sampler_idx].src) >=
+                   AGX_NUM_TEXTURE_STATE_REGS);
 
             const int handle_idx =
                nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);

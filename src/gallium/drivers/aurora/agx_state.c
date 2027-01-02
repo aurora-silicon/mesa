@@ -1331,10 +1331,23 @@ agx_pack_texture_internal(enum agx_descriptor_generation descriptor_generation,
       cfg.compressed = compressed;
       cfg.extended = cfg.compressed;
 
-      cfg.address = agx_map_texture_gpu(rsrc, first_layer);
+      const bool use_sparse_desc =
+         rsrc->sparse && rsrc->sparse->sparse_map &&
+         state->target != PIPE_BUFFER &&
+         state->u.tex.first_level < rsrc->layout.mip_tail_first_lod;
 
-      if (state->target == PIPE_BUFFER)
-         cfg.address += state->u.buf.offset;
+      if (use_sparse_desc) {
+         cfg.mode = AGX_IMAGE_MODE_SPARSE;
+         cfg.address = rsrc->sparse->sparse_map->va->addr +
+                       ail_page_to_sparse_index_el(&rsrc->layout, first_layer,
+                                                   0) *
+                          (uint64_t)AIL_SPARSE_ELSIZE_B;
+      } else {
+         cfg.address = agx_map_texture_gpu(rsrc, first_layer);
+
+         if (state->target == PIPE_BUFFER)
+            cfg.address += state->u.buf.offset;
+      }
 
       if (compressed) {
          cfg.acceleration_buffer =
@@ -1403,7 +1416,7 @@ agx_pack_texture_internal(enum agx_descriptor_generation descriptor_generation,
        * using the same word for metadata instead. */
       const bool gen9_range =
          agx_chip_native_agx3(agx_device(rsrc->base.b.screen)->chip) &&
-         !compressed &&
+         !compressed && !use_sparse_desc &&
          rsrc->layout.tiling != AIL_TILING_LINEAR &&
          (state->target == PIPE_TEXTURE_2D_ARRAY ||
           state->target == PIPE_TEXTURE_3D ||
@@ -2834,8 +2847,10 @@ agx_pack_pbe_internal(struct agx_device *dev,
              * all of them for an array, the minified depth for a 3D texture.
              * Scale them so that, at this level, they bound the whole view.
              */
-            if (agx_chip_g17_m5(dev->chip) && !block_access &&
-                cfg.dimension == AGX_TEXTURE_DIMENSION_3D)
+            if (agx_gallium_descriptor_generation_is_agx3(
+                   descriptor_generation) &&
+                !block_access && cfg.dimension == AGX_TEXTURE_DIMENSION_3D &&
+                level)
                cfg.layers = MIN2((uint64_t)layers << level, 1u << 16);
          }
 
@@ -6374,6 +6389,12 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    if (agx_chip_g17_m5(dev->chip))
       NIR_PASS(_, nir, nir_shader_instructions_pass,
                lower_g17g_dynamic_sampler, nir_metadata_none, NULL);
+   if (agx_chip_agx3bc_path(dev->chip)) {
+      bool lowered_sparse_shadow = false;
+      NIR_PASS(lowered_sparse_shadow, nir, agx_nir_lower_sparse_shadow,
+               agx_shadow_gather_custom_border(dev->chip));
+      so->info.uses_sparse_shadow = lowered_sparse_shadow;
+   }
    NIR_PASS(_, nir, agx_nir_lower_bindings, &binding_options);
    so->info.image_records = binding_options.image_records;
 
@@ -7761,14 +7782,16 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
          continue;
 
       struct agx_resource *rsrc = agx_resource(vb->buffer.resource);
-      if (!rsrc->bo || !rsrc->bo->va)
+      const struct agx_va *va =
+         rsrc->sparse ? rsrc->sparse->va : (rsrc->bo ? rsrc->bo->va : NULL);
+      if (!va)
          continue;
 
       /* Match agx_resource_buffer_bytes() / agx_upload_vbos() bounds checks so
        * every eligible attribute is guaranteed to have a valid GPU address in
        * the shared backing buffer.
        */
-      const uint64_t va_addr = rsrc->bo->va->addr;
+      const uint64_t va_addr = va->addr;
       const uint64_t va_limit = UINT64_C(1) << 48;
       if (!va_addr || va_addr >= va_limit)
          continue;
@@ -7778,7 +7801,8 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
                                  rsrc->layout.level_offsets_B[0], &base_off))
          continue;
 
-      uint64_t bo_limit = MIN2((uint64_t)rsrc->bo->size, rsrc->bo->va->size_B);
+      uint64_t bo_limit =
+         rsrc->sparse ? va->size_B : MIN2((uint64_t)rsrc->bo->size, va->size_B);
       bo_limit = MIN2(bo_limit, va_limit - va_addr);
       if (bo_limit <= base_off)
          continue;
@@ -9531,7 +9555,7 @@ agx_g17p_fill_storage_tail(uint8_t *tail, unsigned record_size_B,
 {
    STATIC_ASSERT(AGX_G17P_IMAGE_ATOMIC_SW_OFFSET + sizeof(uint64_t) <=
                  3 * AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE);
-   STATIC_ASSERT(AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET + sizeof(uint32_t) <=
+   STATIC_ASSERT(AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET + 2 * sizeof(uint32_t) <=
                  3 * AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE);
    assert(record_size_B == AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE);
    const unsigned base = 2 * record_size_B;
@@ -9568,11 +9592,14 @@ agx_g17p_fill_storage_tail(uint8_t *tail, unsigned record_size_B,
    const unsigned level = samples > 1 ? 0 : view->u.tex.level;
 
    if (samples > 1) {
-      const uint32_t aligned_width =
+      const unsigned blocksize_B = util_format_get_blocksize(view->format);
+      const uint32_t ms_info[2] = {
          align(u_minify(rsrc->base.b.width0, view->u.tex.level),
-               layout->tilesize_el[view->u.tex.level].width_el);
-      memcpy(tail + AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET - base, &aligned_width,
-             sizeof(aligned_width));
+               layout->tilesize_el[view->u.tex.level].width_el),
+         blocksize_B ? (uint32_t)(layout->layer_stride_B / blocksize_B) : 0,
+      };
+      memcpy(tail + AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET - base, ms_info,
+             sizeof(ms_info));
    }
 
    uint64_t sw = 0;
@@ -10394,19 +10421,23 @@ agx_pack_native_sampler_entries(enum agx_chip chip, bool bias_in_descriptor,
       so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_QUERY_LOD);
    }
 
-   if (!so->uses_custom_border)
-      return;
+   if (so->uses_custom_border) {
+      entry.border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
+      if (agx_shadow_gather_custom_border(chip))
+         entry.compare_enable = false;
+      if (agx_gallium_pack_native_sampler(chip,
+                                          &so->native[AGX_NATIVE_SAMPLER_CLAMP],
+                                          &entry))
+         so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP);
+   }
 
-   entry.border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
-   if (agx_shadow_gather_custom_border(chip))
+   if (agx_shadow_gather_custom_border(chip) &&
+       (so->uses_custom_border ||
+        state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE)) {
       entry.compare_enable = false;
-   if (agx_gallium_pack_native_sampler(chip,
-                                       &so->native[AGX_NATIVE_SAMPLER_CLAMP],
-                                       &entry))
-      so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP);
-
-   if (agx_shadow_gather_custom_border(chip)) {
-      entry.border_colour = AGX_BORDER_COLOUR_OPAQUE_WHITE;
+      entry.border_colour = so->uses_custom_border
+                               ? AGX_BORDER_COLOUR_OPAQUE_WHITE
+                               : so->border_colour;
       if (agx_gallium_pack_native_sampler(
              chip, &so->native[AGX_NATIVE_SAMPLER_PROBE], &entry))
          so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_PROBE);
@@ -10475,9 +10506,13 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * custom border, reserve a disjoint clamp-to-zero bank at slot 33, as
        * Honeykrisp does with its second sampler plane. */
       const bool query_lod = cs->so && cs->so->info.uses_query_lod;
+      const bool sparse_shadow = cs->so && cs->so->info.uses_sparse_shadow;
+      const bool need_noncompare_bank =
+         !g18 && agx_shadow_gather_custom_border(dev->chip) &&
+         (custom_borders || sparse_shadow);
       unsigned count = nr_samplers;
-      if (custom_borders)
-         count = (agx_shadow_gather_custom_border(dev->chip)
+      if (custom_borders || need_noncompare_bank)
+         count = (need_noncompare_bank
                      ? AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE
                      : AGX_GALLIUM_G17P_CUSTOM_BORDER_BASE) +
                  ctx->stage[stage].sampler_count;
@@ -10530,17 +10565,17 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
                      BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP)))
                   agx_native_descriptor_rejected(dev,
                                                  "custom-border sampler");
+            }
 
-               if (!g18 && agx_shadow_gather_custom_border(dev->chip)) {
-                  uint8_t *probe = (uint8_t *)T.cpu + sampler_length *
-                     (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + i);
-                  memcpy(probe, &sampler->native[AGX_NATIVE_SAMPLER_PROBE],
-                         sampler_length);
-                  if (!(sampler->native_packed &
-                        BITFIELD_BIT(AGX_NATIVE_SAMPLER_PROBE)))
-                     agx_native_descriptor_rejected(dev,
-                                                    "custom-border probe sampler");
-               }
+            if (need_noncompare_bank) {
+               uint8_t *probe = (uint8_t *)T.cpu + sampler_length *
+                  (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + i);
+               const unsigned src_slot =
+                  (sampler->native_packed &
+                   BITFIELD_BIT(AGX_NATIVE_SAMPLER_PROBE))
+                     ? AGX_NATIVE_SAMPLER_PROBE
+                     : AGX_NATIVE_SAMPLER_API;
+               memcpy(probe, &sampler->native[src_slot], sampler_length);
             }
          } else {
             if (g18) {
@@ -24177,6 +24212,8 @@ agx_buffer_cpu_readable(struct agx_context *ctx, struct pipe_resource *res,
       return false;
 
    struct agx_resource *rsrc = agx_resource(res);
+   if (rsrc->sparse)
+      return false;
    struct agx_bo *bo = rsrc->bo;
    if (!bo || (bo->flags & AGX_BO_SHARED) || rsrc->base.is_shared || !bo->_map)
       return false;

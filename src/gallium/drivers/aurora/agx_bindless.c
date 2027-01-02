@@ -515,10 +515,12 @@ agx_bindless_sampler_register_state(struct agx_screen *screen,
       if (so->uses_custom_border) {
          so->bindless_clamp_idx = (int16_t)sampler_acquire_locked(
             screen, &so->native[AGX_NATIVE_SAMPLER_CLAMP]);
-         if (agx_shadow_gather_custom_border(dev->chip)) {
-            so->bindless_probe_idx = (int16_t)sampler_acquire_locked(
-               screen, &so->native[AGX_NATIVE_SAMPLER_PROBE]);
-         }
+      }
+      if (agx_shadow_gather_custom_border(dev->chip) &&
+          (so->uses_custom_border ||
+           so->base.compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE)) {
+         so->bindless_probe_idx = (int16_t)sampler_acquire_locked(
+            screen, &so->native[AGX_NATIVE_SAMPLER_PROBE]);
       }
       if (agx_chip_sampler_has_lod_bias(dev->chip)) {
          so->bindless_query_lod_idx = sampler_acquire_locked(
@@ -811,10 +813,12 @@ agx_create_texture_handle(struct pipe_context *pctx,
          if (so->uses_custom_border) {
             h->custom_border_sampler_idx = (int16_t)sampler_acquire_locked(
                screen, &so->native[AGX_NATIVE_SAMPLER_CLAMP]);
-            if (agx_shadow_gather_custom_border(dev->chip)) {
-               h->probe_sampler_idx = (int16_t)sampler_acquire_locked(
-                  screen, &so->native[AGX_NATIVE_SAMPLER_PROBE]);
-            }
+         }
+         if (agx_shadow_gather_custom_border(dev->chip) &&
+             (so->uses_custom_border ||
+              so->base.compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE)) {
+            h->probe_sampler_idx = (int16_t)sampler_acquire_locked(
+               screen, &so->native[AGX_NATIVE_SAMPLER_PROBE]);
          }
          if (agx_chip_sampler_has_lod_bias(dev->chip)) {
             h->query_lod_sampler_idx = sampler_acquire_locked(

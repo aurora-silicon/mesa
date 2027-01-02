@@ -34,10 +34,15 @@ agx_batch_zero_sink(struct agx_batch *batch)
 static uint64_t
 agx_resource_buffer_bytes(const struct agx_resource *rsrc)
 {
-   if (!rsrc || !rsrc->bo || !rsrc->bo->va)
+   if (!rsrc)
       return 0;
 
-   const uint64_t va_addr = rsrc->bo->va->addr;
+   const struct agx_va *va =
+      rsrc->sparse ? rsrc->sparse->va : (rsrc->bo ? rsrc->bo->va : NULL);
+   if (!va)
+      return 0;
+
+   const uint64_t va_addr = va->addr;
    if (!va_addr || va_addr >= AGX_UNIFORMS_VA_LIMIT)
       return 0;
 
@@ -46,7 +51,8 @@ agx_resource_buffer_bytes(const struct agx_resource *rsrc)
                               &base_off))
       return 0;
 
-   uint64_t bo_limit = MIN2((uint64_t)rsrc->bo->size, rsrc->bo->va->size_B);
+   uint64_t bo_limit =
+      rsrc->sparse ? va->size_B : MIN2((uint64_t)rsrc->bo->size, va->size_B);
    bo_limit = MIN2(bo_limit, AGX_UNIFORMS_VA_LIMIT - va_addr);
    if (bo_limit <= base_off)
       return 0;

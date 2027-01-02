@@ -44,6 +44,7 @@
 #include "agx_helpers.h"
 #include "agx_native_descriptor.h"
 #include "agx_bindless.h"
+#include "agx_sparse.h"
 #include "agx_nir_texture.h"
 
 #ifdef __GLIBC__
@@ -491,6 +492,7 @@ struct agx_uncompiled_shader {
       bool uses_buffer_textures;
       bool uses_query_lod;
       bool uses_bindless_resources;
+      bool uses_sparse_shadow;
       bool writes_memory;
       /* A vertex or tessellation evaluation shader that writes gl_Layer. */
       bool writes_layer;
@@ -632,6 +634,9 @@ struct agx_uncompiled_shader {
    struct util_dynarray resident_tex_handles; /* struct agx_bindless_tex_handle * */
    struct util_dynarray resident_img_handles; /* struct agx_resident_img_entry */
    uint32_t resident_tex_custom_borders;
+
+   /* Last observed screen->sparse.sstt_gen flushed on this context. */
+   uint64_t last_sstt_flush_gen;
 
    struct util_debug_callback debug;
       mesa_shader_stage next_stage;
@@ -1684,6 +1689,9 @@ struct agx_context {
    struct util_dynarray resident_img_handles; /* struct agx_resident_img_entry */
    uint32_t resident_tex_custom_borders;
 
+   /* Last observed screen->sparse.sstt_gen flushed on this context. */
+   uint64_t last_sstt_flush_gen;
+
    struct util_debug_callback debug;
    bool is_noop;
 
@@ -2099,6 +2107,7 @@ struct agx_screen {
    uint64_t next_shader_id;
    struct agx_bo *rodata;
    struct agx_bindless_state bindless;
+   struct agx_sparse_screen sparse;
 
    /* Empty handles occupy the front and returned handles the back. */
    struct {
@@ -2171,6 +2180,9 @@ struct agx_resource {
 
    /* Base offset in bytes from the start of bo (nonzero for memobj imports). */
    uint64_t bo_offset;
+
+   /* Sparse VA / slab / SSTT state when PIPE_RESOURCE_FLAG_SPARSE is set. */
+   struct agx_sparse_resource *sparse;
 
    struct renderonly_scanout *scanout;
 
@@ -2515,6 +2527,8 @@ agx_map_texture_cpu(struct agx_resource *rsrc, unsigned level, unsigned z)
 static inline uint64_t
 agx_map_gpu(struct agx_resource *rsrc)
 {
+   if (unlikely(rsrc->sparse))
+      return rsrc->sparse->va->addr + rsrc->layout.level_offsets_B[0];
    return rsrc->bo->va->addr + rsrc->bo_offset + rsrc->layout.level_offsets_B[0];
 }
 
@@ -2638,6 +2652,7 @@ struct agx_lower_bindings_options {
 
 bool agx_nir_lower_bindings(nir_shader *shader,
                        struct agx_lower_bindings_options *options);
+bool agx_nir_lower_sparse_shadow(nir_shader *shader, bool noncompare_probe);
 void agx_nir_lower_tes(nir_shader *nir, bool to_hw_vs, bool split,
                        bool write_patch_id);
 uint32_t agx_lod_bias_samplers(nir_shader *nir);

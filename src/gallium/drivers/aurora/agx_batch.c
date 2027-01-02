@@ -1740,6 +1740,17 @@ agx_batch_reads_internal(struct agx_batch *batch, struct agx_resource *rsrc,
 {
    agx_batch_record_barriers(batch);
    agx_batch_add_bo(batch, rsrc->bo);
+   if (unlikely(rsrc->sparse)) {
+      struct agx_sparse_resource *sp = rsrc->sparse;
+      if (sp->sparse_map)
+         agx_batch_add_bo(batch, sp->sparse_map);
+      simple_mtx_lock(&sp->lock);
+      util_dynarray_foreach(&sp->slabs, struct agx_sparse_slab, slab) {
+         if (slab->bo)
+            agx_batch_add_bo(batch, slab->bo);
+      }
+      simple_mtx_unlock(&sp->lock);
+   }
    agx_batch_note_range(batch, rsrc, start, end);
    agx_batch_note_cdm_access(batch, rsrc->bo, false);
 
@@ -3601,6 +3612,84 @@ agx_context_flush_wait_seqid(struct agx_context *ctx,
    return wait_seqid;
 }
 
+static void
+agx_submit_sstt_flush_if_needed(struct agx_context *ctx)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
+
+   if (!agx_sparse_map_scheme(dev) || dev->is_virtio)
+      return;
+
+   const uint64_t gen = p_atomic_read(&screen->sparse.sstt_gen);
+   if (ctx->last_sstt_flush_gen == gen)
+      return;
+
+   struct agx_bo *flush_bo = agx_sparse_ensure_sstt_flush_bo(screen);
+   if (!flush_bo || !flush_bo->va)
+      return;
+
+   uint32_t syncobj = 0;
+   if (drmSyncobjCreate(dev->fd, 0, &syncobj))
+      return;
+
+   struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
+   const struct drm_asahi_cmd_header empty = {
+      .size = 0,
+      .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   if (agx_chip_g17_m5(dev->chip) &&
+       (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
+      struct drm_asahi_cmd_header res = empty;
+      res.cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES;
+      util_dynarray_append(&cmdbuf, res);
+   }
+   if (agx_chip_uses_attachment_hints(dev->chip)) {
+      struct drm_asahi_cmd_header att = empty;
+      att.cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS;
+      util_dynarray_append(&cmdbuf, att);
+   }
+
+   struct drm_asahi_cmd_header header =
+      agx_cmd_header(true, DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE);
+   struct drm_asahi_cmd_compute cmd = {
+      .flags = (dev->params.features &
+                DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
+                  ? DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS
+                  : 0,
+      .cdm_ctrl_stream_base = flush_bo->va->addr,
+      .cdm_ctrl_stream_end = flush_bo->va->addr +
+                             AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE +
+                             AGX3_CDM_STREAM_TERMINATE_SIZE,
+   };
+   util_dynarray_append(&cmdbuf, header);
+   util_dynarray_append(&cmdbuf, cmd);
+
+   struct drm_asahi_sync out_sync = {
+      .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+      .handle = syncobj,
+   };
+   struct drm_asahi_submit submit = {
+      .flags = 0,
+      .queue_id = ctx->queue_id,
+      .in_sync_count = 0,
+      .out_sync_count = 1,
+      .syncs = (uint64_t)(uintptr_t)&out_sync,
+      .cmdbuf = (uint64_t)(uintptr_t)cmdbuf.data,
+      .cmdbuf_size = cmdbuf.size,
+   };
+
+   if (drmIoctl(dev->fd, DRM_IOCTL_ASAHI_SUBMIT, &submit) == 0) {
+      agx_syncobj_wait_retry(dev->fd, &syncobj, 1, INT64_MAX,
+                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      ctx->last_sstt_flush_gen = gen;
+   }
+
+   util_dynarray_fini(&cmdbuf);
+   drmSyncobjDestroy(dev->fd, syncobj);
+}
+
 void
 agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                  struct drm_asahi_cmd_compute *compute,
@@ -3650,6 +3739,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                ctx->any_faults ? EIO : ENOMEM, 0, 0, 0);
       return;
    }
+
+   agx_submit_sstt_flush_if_needed(ctx);
 
    uint64_t wait_gen = 0;
    uint64_t wait_seqid =
@@ -4852,6 +4943,8 @@ agx_submit_pending(struct agx_context *ctx)
       util_dynarray_fini(&pending);
       return;
    }
+
+   agx_submit_sstt_flush_if_needed(ctx);
 
    const uint64_t wait_seqid = ctx->pending.wait_seqid;
    const uint64_t wait_gen = ctx->pending.wait_gen;
