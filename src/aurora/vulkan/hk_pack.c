@@ -104,7 +104,7 @@ hk_pack_boundary(const struct hk_device *dev)
                 : HK_PACK_BOUNDARY_NONE;
    }
 
-   if (agx_chip_is_agx3d(chip) && hk_cdm_visible_completion(dev))
+   if (hk_cdm_visible_completion(dev))
       return HK_PACK_BOUNDARY_VISIBLE_COMPLETION;
 
    switch (agx_chip_command_stream_generation(chip)) {
