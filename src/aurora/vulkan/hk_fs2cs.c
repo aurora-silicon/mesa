@@ -3790,9 +3790,8 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
                   : (vp.maxDepth - vp.minDepth);
    const float vp_z_bias =
       z_neg1_to_1 ? 0.5f * (vp.maxDepth + vp.minDepth) : vp.minDepth;
-   const float vp_min_z = MIN2(vp.minDepth, vp.maxDepth);
-   const float vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
-
+   const bool depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+   float vp_min_z, vp_max_z;
    uint32_t pflags = 0;
    if (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
       pflags |= HK_FS2CS_FLAG_CULL_FRONT;
@@ -3800,9 +3799,25 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       pflags |= HK_FS2CS_FLAG_CULL_BACK;
    if (dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE)
       pflags |= HK_FS2CS_FLAG_FRONT_CCW;
-   if (dyn->rs.depth_clamp_enable)
+   if (dyn->rs.depth_clamp_enable) {
+      if (dyn->vp.depth_clamp_mode ==
+          VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+         vp_min_z = dyn->vp.depth_clamp_range.minDepthClamp;
+         vp_max_z = dyn->vp.depth_clamp_range.maxDepthClamp;
+      } else {
+         vp_min_z = MIN2(vp.minDepth, vp.maxDepth);
+         vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
+      }
       pflags |= HK_FS2CS_FLAG_DEPTH_CLAMP;
-   if (!vk_rasterization_state_depth_clip_enable(&dyn->rs))
+   } else if (!depth_clip) {
+      vp_min_z = 0.0f;
+      vp_max_z = 1.0f;
+      pflags |= HK_FS2CS_FLAG_DEPTH_CLAMP;
+   } else {
+      vp_min_z = MIN2(vp.minDepth, vp.maxDepth);
+      vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
+   }
+   if (!depth_clip)
       pflags |= HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE;
    if (z_neg1_to_1)
       pflags |= HK_FS2CS_FLAG_Z_NEG1_TO_1;

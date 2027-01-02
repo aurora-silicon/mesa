@@ -216,6 +216,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
+      .KHR_depth_clamp_zero_one = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_address_commands = true,
@@ -325,6 +326,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clamp_control = true,
+      .EXT_depth_clamp_zero_one = true,
       /* Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table on
        * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_depth_clip_control = agx_chip_has_depth_clip_control(dev->chip),
@@ -701,6 +703,9 @@ hk_get_device_features(
 
       /* Vulkan 1.4 */
       .pushDescriptor = true,
+
+      /* VK_KHR_depth_clamp_zero_one */
+      .depthClampZeroOne = true,
 
       /* VK_KHR_device_address_commands */
       .deviceAddressCommands = true,
