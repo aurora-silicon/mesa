@@ -22,7 +22,7 @@ struct gen1_rq_state {
    nir_variable *query;
    nir_variable *as, *origin, *direction, *tmin, *tmax, *mask, *active;
    nir_variable *result[4], *candidate[4], *started, *cursor, *refills, *ctrl;
-   nir_variable *committed_type, *committed_t;
+   nir_variable *committed_type, *committed_t, *candidate_t;
    nir_variable *reported;
    nir_intrinsic_instr *fused_proceed;
    nir_if *fused_valid_if;
@@ -2217,34 +2217,6 @@ gen1_rq_cand_addr(nir_builder *b, nir_deref_instr *cursor,
 }
 
 static nir_def *
-gen1_rq_cand_tri_t(nir_builder *b, nir_deref_instr *cursor,
-                   const struct gen1_rq_state *state, const nir_instr *site)
-{
-   nir_def *query, *lane, *offset;
-   gen1_rq_cand_addr(b, cursor, state, site, &query, &lane, &offset);
-   return nir_load_scs_indexed_agx(b, 1, 32, offset, query,
-                                   .base = 1936, .component = 0);
-}
-
-static nir_def *
-gen1_rq_cand_t(nir_builder *b, nir_deref_instr *cursor,
-               const struct gen1_rq_state *state, const nir_instr *site)
-{
-   nir_def *query, *lane, *offset;
-   gen1_rq_cand_addr(b, cursor, state, site, &query, &lane, &offset);
-   nir_def *tri_t = nir_load_scs_indexed_agx(b, 1, 32, offset, query,
-                                             .base = 1936, .component = 0);
-   if (state->ignores_aabbs)
-      return tri_t;
-   nir_def *w1 = nir_load_scs_indexed_agx(b, 1, 32, offset, query,
-                                          .base = 1924, .component = 0);
-   nir_def *is_box = nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, w1, 27), 7), 5);
-   nir_def *box_t = nir_load_scs_indexed_agx(b, 1, 32, offset, query,
-                                             .base = 1928, .component = 0);
-   return nir_bcsel(b, is_box, box_t, tri_t);
-}
-
-static nir_def *
 gen1_rq_cand_type(nir_builder *b, nir_deref_instr *cursor,
                   const struct gen1_rq_state *state, const nir_instr *site)
 {
@@ -2442,6 +2414,11 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
    nir_def *index = nir_u2u32(b, c_raw);
    nir_def *control = nir_load_deref(b, ctrl_deref);
    nir_def *count = nir_iand_imm(b, nir_ushr_imm(b, control, 21), 15);
+   /* Only a successful step exposes a candidate. Kill the previous distance
+    * even on a refill so it never becomes a loop-carried value. */
+   if (state->cand_in_scs)
+      nir_store_var(b, state->candidate_t, nir_undef(b, 1, 32), 1);
+
    nir_if *has_cand_if = nir_push_if(b, nir_ult(b, index, count));
    nir_store_deref(b, cursor, nir_iadd_imm(b, c_raw, 1), 1);
    nir_def *ray_flags = nir_load_deref(b, flags);
@@ -2467,6 +2444,7 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
          nir_test_mask(b, ray_flags, SpvRayFlagsSkipTrianglesKHRMask));
       nir_if *interval_if = nir_push_if(b, nir_iand(b, interval, nir_inot(b, skip_tri)));
       if (state->cand_in_scs) {
+         nir_store_var(b, state->candidate_t, distance, 1);
          /* Only word1 (1924) is needed to reject hardware-queued AABBs; all
           * other candidate fields are loaded lazily from SCS at rq_load /
           * confirm sites without keeping candidate[0..3] live in registers. */
@@ -2543,7 +2521,9 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
       /* Hardware handles opaque triangle commits, facing culls, single opacity
        * culls, and SkipTriangles directly. Any surviving candidate here is
        * guaranteed to be an unculled non-opaque triangle or procedural AABB. */
-      if (!state->cand_in_scs) {
+      if (state->cand_in_scs) {
+         nir_store_var(b, state->candidate_t, distance, 1);
+      } else {
          nir_def *packet[4], *opaque, *instance_flags;
          gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance, ray_flags,
                                state->cand_fields, packet, &opaque, &instance_flags);
@@ -2612,24 +2592,27 @@ gen1_candidate_next(nir_builder *b, nir_deref_instr *active,
                     nir_deref_instr *committed_type,
                     nir_deref_instr *committed_t,
                     nir_deref_instr *candidate[4], nir_deref_instr *refills,
-                    nir_variable *more, struct gen1_rq_state *state)
+                    nir_deref_instr *ctrl, nir_variable *more,
+                    struct gen1_rq_state *state)
 {
    nir_def *id = nir_load_scs_thread_index_agx(b);
    nir_def *lane = nir_iand_imm(b, id, 31);
    nir_def *query = nir_iadd_imm(
       b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 256 * 32), 0x2f8000);
-   /* Cache the SCS control word across iterations of this proceed call so
-    * rejected candidates and refills skip redundant load_scs(1792) without
-    * adding a live register across the caller's any-hit / intersection body. */
-   nir_variable *ctrl_var =
-      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_ctrl");
-   nir_deref_instr *ctrl_deref = nir_build_deref_var(b, ctrl_var);
-   nir_store_deref(b, ctrl_deref,
-      nir_load_scs_indexed_agx(b, 1, 32, query, lane, .base = 1792, .component = 2), 1);
+   /* An eager launch already read the control word for its empty-queue
+    * check. Only a refill changes it between Proceed calls, and the step
+    * below updates it there. Lazy launches have no saved control word. */
+   if (!ctrl) {
+      nir_variable *var =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "rq_ctrl");
+      ctrl = nir_build_deref_var(b, var);
+      nir_store_deref(b, ctrl, nir_load_scs_indexed_agx(
+         b, 1, 32, query, lane, .base = 1792, .component = 2), 1);
+   }
    nir_push_loop(b);
    gen1_emit_candidate_step(b, id, query, lane, active, cursor, flags, minimum,
                             result, committed_type, committed_t, candidate,
-                            refills, ctrl_deref, more, NULL, NULL, false, state);
+                            refills, ctrl, more, NULL, NULL, false, state);
    nir_pop_loop(b, NULL);
 }
 
@@ -5195,7 +5178,13 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             state->ctrl = nir_local_variable_create(impl,
                gen1_rq_field_type(state->query->type, glsl_uint_type()), "rq_ctrl");
          }
-         if (!state->cand_in_scs) {
+         if (state->cand_in_scs) {
+            /* The interval check already loaded the distance. Forward it to
+             * candidate reads and confirmation even when a separate any-hit
+             * loop prevents ordinary SCS load reuse. */
+            state->candidate_t =
+               nir_local_variable_create(impl, glsl_float_type(), "rq_candidate_t");
+         } else {
             for (unsigned i = 0; i < 4; ++i)
                state->candidate[i] = nir_local_variable_create(impl,
                   gen1_rq_field_type(state->query->type, glsl_uvec4_type()), "rq_candidate");
@@ -5611,7 +5600,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                nir_push_if(&b, nir_load_deref(&b, active));
                gen1_candidate_next(&b, active, cursor, flags, tmin, result,
                                    committed_type, committed_t, candidate,
-                                   refills, more, state);
+                                   refills, ctrl, more, state);
                nir_pop_if(&b, NULL);
                value = nir_load_var(&b, more);
             } else {
@@ -5654,7 +5643,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             nir_push_if(&b, nir_load_deref(&b, active));
             gen1_candidate_next(&b, active, cursor, flags, tmin, result,
                                 committed_type, committed_t, candidate, refills,
-                                more, state);
+                                NULL, more, state);
             nir_pop_if(&b, NULL);
          }
          nir_pop_if(&b, NULL);
@@ -5757,7 +5746,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          nir_def *cand_t = skip_cand_t
             ? NULL
             : state->cand_in_scs
-               ? gen1_rq_cand_tri_t(&b, cursor, state, &intr->instr)
+               ? nir_load_var(&b, state->candidate_t)
                : nir_channel(&b, nir_load_deref(&b, candidate[1]), 2);
          if (state->committed_in_scs) {
             if (!skip_cand_t)
@@ -5899,7 +5888,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          case nir_ray_query_value_intersection_t:
             if (is_cand) {
                value = state->cand_in_scs
-                  ? gen1_rq_cand_t(&b, cursor, state, &intr->instr)
+                  ? nir_load_var(&b, state->candidate_t)
                   : nir_channel(&b, nir_load_deref(&b, result[1]), 2);
             } else if (state->committed_in_scs) {
                value = nir_load_deref(&b, committed_t);

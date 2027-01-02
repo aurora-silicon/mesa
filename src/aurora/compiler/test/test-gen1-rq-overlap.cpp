@@ -72,6 +72,7 @@ public:
 
    std::vector<Event> events;
    unsigned launches = 0;
+   unsigned control_reads = 0, distance_reads = 0;
    unsigned index = 0; /* What the shader reads at INDEX_VA. */
 
    void run(nir_shader *nir)
@@ -311,6 +312,10 @@ private:
          if (nir_intrinsic_has_flags(intr) &&
              (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH))
             break;
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx) {
+            control_reads += nir_intrinsic_base(intr) == 1792;
+            distance_reads += nir_intrinsic_base(intr) == 1936;
+         }
          const uint32_t address = scs_address(intr, 0);
          const unsigned bytes = scs_bytes(intr, intr->def.bit_size);
          for (unsigned c = 0; c < intr->def.num_components; ++c)
@@ -720,6 +725,51 @@ launched_once(unsigned total, unsigned inits)
 }
 
 } /* namespace */
+
+/* The logging stores keep the caller's loop separate from the candidate
+ * loop. Reuse control across calls and distance through confirmation, but
+ * neither across the next refill or initialization. */
+TEST_F(Gen1RqOverlap, ForwardCandidateState)
+{
+   nir_def *q = query();
+   initialize(q, 0, SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+   run_to_end(Q_CANDIDATE, q);
+   log(Q_COMMITTED, q, true);
+   initialize(q, 1);
+   run_to_end(R_CANDIDATE, q);
+   log(R_COMMITTED, q, true);
+   lower();
+
+   /* Ignore leaf 1, confirm leaf 3, then refill in a different instance
+    * and confirm leaf 7. The next traversal reuses slot zero for an AABB,
+    * whose distance comes from word 2 instead of word 4. */
+   Scene first = {
+      {8, true, false, 0, 1, false, false, false},
+      {6, true, false, 0, 3, false, false, false},
+      {4, true, false, 1, 7, false, false, false},
+   };
+   Scene second = {{3, false, true, 2, 3, false, false, false}};
+   Machine machine({first, second});
+   machine.run(b.shader);
+   ASSERT_FALSE(HasFatalFailure());
+   EXPECT_EQ(machine.launches, 2u);
+   EXPECT_EQ(machine.control_reads, 3u);
+   EXPECT_EQ(machine.distance_reads, 4u);
+
+   const auto candidates = with_tag(machine.events, Q_CANDIDATE);
+   ASSERT_EQ(candidates.size(), first.size());
+   for (unsigned i = 0; i < first.size(); ++i) {
+      EXPECT_EQ(uif(candidates[i].data[1]), first[i].t);
+      EXPECT_EQ(candidates[i].data[3], first[i].instance);
+   }
+   const auto q_hit = with_tag(machine.events, Q_COMMITTED);
+   const auto r_hit = with_tag(machine.events, R_COMMITTED);
+   ASSERT_EQ(q_hit.size(), 1u);
+   ASSERT_EQ(r_hit.size(), 1u);
+   EXPECT_EQ(uif(q_hit[0].data[1]), 4.0f);
+   EXPECT_EQ(uif(r_hit[0].data[1]), 3.25f);
+   compile(AGX_CHIP_G15S);
+}
 
 TEST_F(Gen1RqOverlap, NestedInProceedLoop)
 {

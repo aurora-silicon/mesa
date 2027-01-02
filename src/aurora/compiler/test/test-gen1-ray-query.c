@@ -4512,6 +4512,71 @@ gen1_rq_refill_ctrl_retires_before_break(void)
    printf("Gen1_RQ_REFILL_CTRL_RETIRES_BEFORE_BREAK_PASS\n");
 }
 
+/* A non-trivial any-hit body keeps the caller loop separate from the
+ * candidate loop. Each ray should fetch its own queue control only after
+ * launch and after a refill, never on re-entry from the caller. */
+static void
+multi_ray_candidate_control(void)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true, .launch_header = 0x210000,
+   };
+   nir_builder b = make_wave6e_builder("Gen1 multi-ray candidate control");
+   const unsigned rays = 4;
+   b.shader->info.ray_queries = rays;
+
+   for (unsigned i = 0; i < rays; i++) {
+      uint32_t flags = SpvRayFlagsSkipAABBsKHRMask;
+      if (i & 1)
+         flags |= SpvRayFlagsNoOpaqueKHRMask;
+      nir_def *rq = loop_test_query_flags(&b, glsl_uint64_t_type(), flags);
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *t = nir_rq_load(&b, 1, 32, rq, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_t);
+      loop_test_store(&b, t, 2 * i);
+      nir_push_if(&b, nir_flt_imm(&b, t, 5.0f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      loop_test_store(&b, nir_rq_load(&b, 1, 32, rq, .committed = true,
+         .ray_query_value = nir_ray_query_value_intersection_t), 2 * i + 1);
+   }
+
+   CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+   nir_validate_shader(b.shader, "multi-ray candidate control");
+   CHECK(count_nir_loops(&b.impl->body) == 2 * rays);
+   unsigned controls = 0, distances = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx ||
+             nir_intrinsic_flags(intr))
+            continue;
+         controls += nir_intrinsic_base(intr) == 1792;
+         distances += nir_intrinsic_base(intr) == 1936;
+      }
+   }
+   CHECK(controls == 2 * rays);
+   CHECK(distances == rays);
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G15S, .encoding = AGX_ISA_ENCODING_AGX3B},
+      .no_preamble = true,
+      .has_scratch = true,
+   };
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -4554,6 +4619,7 @@ int main(void) {
  unpeel_dxc_rotated_proceed_loop();
  multi_as_warp_init_hoist();
  gen1_rq_refill_ctrl_retires_before_break();
+ multi_ray_candidate_control();
  glsl_type_singleton_decref();
  return 0;
 }
