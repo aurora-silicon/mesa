@@ -5741,6 +5741,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_shadow_lod = true;
 
    caps->max_viewports = AGX_MAX_VIEWPORTS;
+   caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
 
    caps->video_memory =
       os_get_gpu_heap_size(screen->heap_memory_percent, NULL) >> 20;

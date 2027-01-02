@@ -1721,6 +1721,29 @@ agx_set_scissor_states(struct pipe_context *pctx, unsigned start_slot,
 }
 
 static void
+agx_set_window_rectangles(struct pipe_context *pctx, bool include,
+                          unsigned num_rectangles,
+                          const struct pipe_scissor_state *rectangles)
+{
+   struct agx_context *ctx = agx_context(pctx);
+
+   num_rectangles = MIN2(num_rectangles, PIPE_MAX_WINDOW_RECTANGLES);
+   if (ctx->window_rects_include == include &&
+       ctx->num_window_rects == num_rectangles &&
+       (!num_rectangles ||
+        !memcmp(ctx->window_rects, rectangles,
+                sizeof(*rectangles) * num_rectangles)))
+      return;
+
+   ctx->window_rects_include = include;
+   ctx->num_window_rects = num_rectangles;
+   if (num_rectangles)
+      memcpy(ctx->window_rects, rectangles,
+             sizeof(*rectangles) * num_rectangles);
+   ctx->dirty |= AGX_DIRTY_WINDOW_RECTS;
+}
+
+static void
 agx_set_stencil_ref(struct pipe_context *pctx,
                     const struct pipe_stencil_ref state)
 {
@@ -7017,6 +7040,7 @@ static bool
 lower_fs_prolog_abi(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 {
    if (intr->intrinsic != nir_intrinsic_load_polygon_stipple_agx &&
+       intr->intrinsic != nir_intrinsic_load_discard_rects_agx &&
        intr->intrinsic != nir_intrinsic_load_stat_query_address_poly)
       return false;
 
@@ -7034,6 +7058,10 @@ lower_fs_prolog_abi(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
       nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, row, 4)));
 
       repl = nir_load_global_constant(b, 1, 32, addr);
+   } else if (intr->intrinsic == nir_intrinsic_load_discard_rects_agx) {
+      off_t offs = offsetof(struct agx_draw_uniforms, discard_rects);
+      repl = nir_load_global_constant(b, 1, 64, nir_iadd_imm(b, root, offs),
+                                      .align_mul = 4);
    } else {
       off_t offs = offsetof(struct agx_draw_uniforms,
                             pipeline_statistics[nir_intrinsic_base(intr)]);
@@ -8315,6 +8343,16 @@ agx_fs_can_cut_viewport(const struct agx_batch *batch)
             ctx->blend->key.rt[0].colormask != 0));
 }
 
+static inline unsigned
+agx_active_discard_rects(const struct agx_context *ctx)
+{
+   if (ctx->num_window_rects)
+      return ctx->num_window_rects;
+   /* GL_INCLUSIVE_EXT with 0 rectangles discards every fragment; encode as 1
+    * empty rectangle [0, 0) x [0, 0) in inclusive mode. */
+   return ctx->window_rects_include ? 1 : 0;
+}
+
 bool
 agx_update_fs(struct agx_batch *batch)
 {
@@ -8337,7 +8375,8 @@ agx_update_fs(struct agx_batch *batch)
 
    if (!(ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG | AGX_DIRTY_RS |
                        AGX_DIRTY_BLEND | AGX_DIRTY_SAMPLE_MASK |
-                       AGX_DIRTY_PRIM | AGX_DIRTY_QUERY)) &&
+                       AGX_DIRTY_PRIM | AGX_DIRTY_QUERY |
+                       AGX_DIRTY_WINDOW_RECTS)) &&
        !ctx->stage[MESA_SHADER_GEOMETRY].dirty && !inlined_changed &&
        !viewport_cuts_changed)
       return false;
@@ -8421,6 +8460,8 @@ agx_update_fs(struct agx_batch *batch)
    const unsigned viewport_cut_root_B =
       offsetof(struct agx_draw_uniforms, viewport_cut);
 
+   const unsigned discard_rects = agx_active_discard_rects(ctx);
+
    struct agx_fast_link_key link_key = {
       /* Queries are paused around the driver's own draws, such as a partial
        * clear. Those do not count. */
@@ -8435,6 +8476,10 @@ agx_update_fs(struct agx_batch *batch)
          ctx->rast->base.poly_stipple_enable &&
          rast_prim(batch->reduced_prim, ctx->rast->base.fill_front) ==
             MESA_PRIM_TRIANGLES,
+
+      .prolog.fs.discard_rects = discard_rects,
+      .prolog.fs.discard_rects_inclusive =
+         discard_rects && ctx->window_rects_include,
 
       .prolog.fs.api_sample_mask =
          (msaa && nr_samples > 1 && sample_mask != BITFIELD_MASK(nr_samples) &&
@@ -8493,6 +8538,7 @@ agx_update_fs(struct agx_batch *batch)
        ctx->fs->b.info.tag_write_disable &&
        !link_key.prolog.fs.cull_distance_size &&
        !link_key.prolog.fs.polygon_stipple &&
+       !link_key.prolog.fs.discard_rects &&
        link_key.prolog.fs.api_sample_mask == 0xff && !viewport_cuts &&
        !link_key.epilog.fs.defer_api_sample_mask &&
        !link_key.epilog.fs.link.write_z && !link_key.epilog.fs.link.write_s &&
@@ -8619,7 +8665,8 @@ agx_update_fs(struct agx_batch *batch)
 
    bool prolog_discards = (link_key.prolog.fs.api_sample_mask != 0xff ||
                            link_key.prolog.fs.cull_distance_size ||
-                           link_key.prolog.fs.polygon_stipple || prolog_cuts);
+                           link_key.prolog.fs.polygon_stipple ||
+                           link_key.prolog.fs.discard_rects || prolog_cuts);
 
    const bool early_prolog_zs = ctx->fs->b.info.early_fragment_tests &&
                                 !nontrivial_force_early &&
@@ -24290,6 +24337,7 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
 
    const struct pipe_rasterizer_state *rs = &ctx->rast->base;
    if (rs->rasterizer_discard || rs->poly_stipple_enable ||
+       agx_active_discard_rects(ctx) ||
        rs->fill_front != PIPE_POLYGON_MODE_FILL ||
        rs->fill_back != PIPE_POLYGON_MODE_FILL ||
        rs->clip_plane_enable != 0 ||
@@ -25278,7 +25326,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ctx->dirty |= AGX_DIRTY_FS | AGX_DIRTY_FS_PROG;
       ctx->stage[MESA_SHADER_FRAGMENT].dirty = ~0;
    } else if ((ctx->stage[MESA_SHADER_FRAGMENT].dirty) ||
-              (ctx->dirty & (AGX_DIRTY_BLEND_COLOR | AGX_DIRTY_SAMPLE_MASK))) {
+              (ctx->dirty & (AGX_DIRTY_BLEND_COLOR | AGX_DIRTY_SAMPLE_MASK |
+                             AGX_DIRTY_WINDOW_RECTS))) {
       ctx->dirty |= AGX_DIRTY_FS;
    }
 
@@ -25313,7 +25362,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    if (IS_DIRTY(VS) || IS_DIRTY(FS) || ctx->gs || IS_DIRTY(VERTEX) ||
        IS_DIRTY(BLEND_COLOR) || IS_DIRTY(QUERY) || IS_DIRTY(POLY_STIPPLE) ||
-       IS_DIRTY(RS) || IS_DIRTY(PRIM) || ctx->in_tess) {
+       IS_DIRTY(WINDOW_RECTS) || IS_DIRTY(RS) || IS_DIRTY(PRIM) ||
+       ctx->in_tess) {
 
       if (IS_DIRTY(VERTEX)) {
          agx_upload_vbos(batch);
@@ -25349,6 +25399,27 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
          batch->uniforms.polygon_stipple = agx_pool_upload_aligned(
             &batch->pool, ctx->poly_stipple, sizeof(ctx->poly_stipple), 4);
+      }
+
+      if (IS_DIRTY(WINDOW_RECTS)) {
+         const unsigned count = agx_active_discard_rects(ctx);
+         if (count) {
+            uint16_t rects[PIPE_MAX_WINDOW_RECTANGLES][4] = {0};
+            static_assert(sizeof(rects[0]) == AGX_DISCARD_RECT_SIZE_B,
+                          "table layout");
+            for (unsigned i = 0; i < ctx->num_window_rects; ++i) {
+               const struct pipe_scissor_state *r = &ctx->window_rects[i];
+               rects[i][0] = MIN2(r->minx, UINT16_MAX);
+               rects[i][1] = MIN2(r->miny, UINT16_MAX);
+               rects[i][2] = MIN2(r->maxx, UINT16_MAX);
+               rects[i][3] = MIN2(r->maxy, UINT16_MAX);
+            }
+            batch->uniforms.discard_rects = agx_pool_upload_aligned(
+               &batch->pool, rects, count * AGX_DISCARD_RECT_SIZE_B,
+               AGX_DISCARD_RECT_SIZE_B);
+         } else {
+            batch->uniforms.discard_rects = 0;
+         }
       }
 
       agx_upload_uniforms(batch, ctx->gs ? ctx->gs->gs_copy : ctx->vs);
@@ -26628,6 +26699,7 @@ agx_init_state_functions(struct pipe_context *ctx)
    ctx->set_sample_mask = agx_set_sample_mask;
    ctx->set_sample_locations = agx_set_sample_locations;
    ctx->set_scissor_states = agx_set_scissor_states;
+   ctx->set_window_rectangles = agx_set_window_rectangles;
    ctx->set_stencil_ref = agx_set_stencil_ref;
    ctx->set_vertex_buffers = agx_set_vertex_buffers;
    ctx->set_viewport_states = agx_set_viewport_states;

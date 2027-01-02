@@ -159,6 +159,9 @@ struct PACKED agx_draw_uniforms {
    /* Address of polygon stipple mask if used */
    uint64_t polygon_stipple;
 
+   /* Address of discard/window rectangle table if used */
+   uint64_t discard_rects;
+
    /* Address of a struct agx_viewport_remap for each viewport if the hardware
     * cannot take one of them, else 0 (agx_remaps_viewport()) */
    uint64_t viewport_remap;
@@ -1341,6 +1344,7 @@ enum agx_dirty {
    AGX_DIRTY_SAMPLE_MASK = BITFIELD_BIT(15),
    AGX_DIRTY_BLEND_COLOR = BITFIELD_BIT(16),
    AGX_DIRTY_POLY_STIPPLE = BITFIELD_BIT(17),
+   AGX_DIRTY_WINDOW_RECTS = BITFIELD_BIT(18),
 };
 
 /* Maximum number of in-progress + under-construction GPU batches.
@@ -1643,6 +1647,9 @@ struct agx_context {
    /* Viewports that the hardware cannot take (agx_viewport_transform()) */
    uint16_t viewport_misfit;
    struct pipe_scissor_state scissor[AGX_MAX_VIEWPORTS];
+   bool window_rects_include;
+   unsigned num_window_rects;
+   struct pipe_scissor_state window_rects[PIPE_MAX_WINDOW_RECTANGLES];
    struct pipe_stencil_ref stencil_ref;
    struct agx_streamout streamout;
    uint16_t sample_mask;
@@ -2920,6 +2927,7 @@ enum asahi_blitter_op /* bitmask */
    ASAHI_SAVE_FRAGMENT_STATE = 4,
    ASAHI_SAVE_FRAGMENT_CONSTANT = 8,
    ASAHI_DISABLE_RENDER_COND = 16,
+   ASAHI_KEEP_WINDOW_RECTS = 32,
 };
 
 enum {

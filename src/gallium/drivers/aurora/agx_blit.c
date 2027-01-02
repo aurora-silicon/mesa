@@ -691,6 +691,11 @@ agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
       util_blitter_save_sample_mask(blitter, ctx->sample_mask, 0);
 
       util_blitter_save_scissor(blitter, &ctx->scissor[0]);
+      if (!(op & ASAHI_KEEP_WINDOW_RECTS)) {
+         util_blitter_save_window_rectangles(blitter, ctx->window_rects_include,
+                                             ctx->num_window_rects,
+                                             ctx->window_rects);
+      }
       util_blitter_save_fragment_shader(
          blitter, ctx->stage[MESA_SHADER_FRAGMENT].shader);
 
@@ -801,7 +806,8 @@ agx_g17p_direct_resolve_blit_shape(const struct pipe_blit_info *info,
           info->src.format == src->format && info->mask == PIPE_MASK_RGBA &&
           info->filter == PIPE_TEX_FILTER_NEAREST && !info->scissor_enable &&
           !info->alpha_blend && !info->sample0_only &&
-          !info->swizzle_enable && !info->num_window_rectangles;
+          !info->swizzle_enable && !info->num_window_rectangles &&
+          !info->window_rectangle_include;
 }
 
 static bool
@@ -1077,6 +1083,9 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
        !agx_pipe_format_valid(info->dst.format))
       return;
 
+   if (info->window_rectangle_include && !info->num_window_rectangles)
+      return;
+
    struct agx_context *ctx = agx_context(pipe);
    agx_resource_mark_bound(agx_resource(info->src.resource));
    agx_resource_mark_bound(agx_resource(info->dst.resource));
@@ -1339,6 +1348,9 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
        !agx_pipe_format_valid(info->dst.format))
       return;
 
+   if (info->window_rectangle_include && !info->num_window_rectangles)
+      return;
+
    agx_resource_mark_bound(agx_resource(info->src.resource));
    agx_resource_mark_bound(agx_resource(info->dst.resource));
    struct agx_context *ctx = agx_context(pipe);
@@ -1432,13 +1444,34 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
          agx_flush_writer(ctx, dst->separate_stencil, "Blit stencil");
    }
 
+   const bool blit_window_rects =
+      info->num_window_rectangles || info->window_rectangle_include;
+   bool saved_wr_include = false;
+   unsigned saved_wr_num = 0;
+   struct pipe_scissor_state saved_wr_rects[PIPE_MAX_WINDOW_RECTANGLES];
+   if (blit_window_rects) {
+      saved_wr_include = ctx->window_rects_include;
+      saved_wr_num = ctx->num_window_rects;
+      if (saved_wr_num)
+         memcpy(saved_wr_rects, ctx->window_rects,
+                sizeof(saved_wr_rects[0]) * saved_wr_num);
+      pipe->set_window_rectangles(pipe, info->window_rectangle_include,
+                                  info->num_window_rectangles,
+                                  info->window_rectangles);
+   }
+
    agx_blitter_save(
       ctx, ctx->blitter,
       ASAHI_BLIT |
+         (blit_window_rects ? ASAHI_KEEP_WINDOW_RECTS : 0) |
          (info->render_condition_enable ? 0 : ASAHI_DISABLE_RENDER_COND));
    if (agx_device(pipe->screen)->debug & AGX_DBG_FAULTTRACE)
       fprintf(stderr, "M5_BLIT entering u_blitter\n");
    util_blitter_blit(ctx->blitter, info, NULL);
+   if (blit_window_rects) {
+      pipe->set_window_rectangles(pipe, saved_wr_include, saved_wr_num,
+                                  saved_wr_rects);
+   }
    agx_blit_elide_reload(ctx, info);
 
    /* A render self-blit samples and writes the same backing BO in one TBDR
