@@ -361,6 +361,90 @@ check_split_muladd_preserves_c(unsigned k, bool alias)
    return ok;
 }
 
+/* A K-split saturated product must accumulate A*B from zero, then
+ * add the original C with saturation exactly once. C=D is also legal. */
+static bool
+check_split_muladd_saturates_once(unsigned k, bool sign, bool alias)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "split muladd saturates once");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   const enum glsl_base_type ct = sign ? GLSL_TYPE_INT : GLSL_TYPE_UINT;
+   const nir_cmat_signed mask = sign ?
+      NIR_CMAT_A_SIGNED | NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED : 0;
+   nir_variable *a = nir_local_variable_create(b.impl,
+      cmat_type(16, k, sign ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8,
+                SCOPE_SUBGROUP, GLSL_CMAT_USE_A), "a");
+   nir_variable *v = nir_local_variable_create(b.impl,
+      cmat_type(k, 16, GLSL_TYPE_UINT8, SCOPE_SUBGROUP, GLSL_CMAT_USE_B), "b");
+   nir_variable *c = nir_local_variable_create(b.impl,
+      cmat16(ct, GLSL_CMAT_USE_ACCUMULATOR), "c");
+   nir_variable *d = alias ? c : nir_local_variable_create(b.impl, c->type, "d");
+   nir_deref_instr *ad = nir_build_deref_var(&b, a);
+   nir_deref_instr *vd = nir_build_deref_var(&b, v);
+   nir_deref_instr *cd = nir_build_deref_var(&b, c);
+   nir_deref_instr *dd = nir_build_deref_var(&b, d);
+   nir_cmat_construct(&b, &ad->def, nir_imm_intN_t(&b, 1, 8));
+   nir_cmat_construct(&b, &vd->def, nir_imm_intN_t(&b, 1, 8));
+   nir_cmat_construct(&b, &cd->def, nir_imm_int(&b, 123));
+   nir_cmat_muladd(&b, &dd->def, &ad->def, &vd->def, &cd->def,
+                   .saturate = true, .cmat_signed_mask = mask);
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_def *stride = nir_imm_int(&b, 16);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 0, ct)->def,
+                  &cd->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   if (!alias)
+      nir_cmat_store(&b, &global_ptr(&b, addr, 1024, ct)->def,
+                     &dd->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   const struct nir_lower_coopmat_args args = {
+      .m_gran = 16, .n_gran = 16, .k_gran = 16,
+   };
+   bool progress = nir_lower_cooperative_matrix_flexible_dimensions(b.shader,
+                                                                    &args);
+   nir_validate_shader(b.shader, "split muladd saturation");
+   const bool split = k > 16;
+   bool ok = progress == split;
+   unsigned products = 0, final_adds = 0, initializations = 0;
+   nir_variable *partial = NULL;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_construct) {
+            nir_variable *dst = nir_intrinsic_get_var(intr, 0);
+            if (dst->type == c->type && dst != c && dst != d) {
+               partial = dst;
+               initializations++;
+               ok &= nir_src_is_const(intr->src[1]) &&
+                     nir_src_as_uint(intr->src[1]) == 0;
+            }
+         } else if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
+            ok &= nir_intrinsic_saturate(intr) == !split;
+            ok &= nir_intrinsic_cmat_signed_mask(intr) == mask;
+            ok &= nir_intrinsic_get_var(intr, 0) == (split ? partial : d);
+            ok &= nir_intrinsic_get_var(intr, 3) == (split ? partial : c);
+            products++;
+         } else if (intr->intrinsic == nir_intrinsic_cmat_binary_op) {
+            ok &= nir_intrinsic_alu_op(intr) == (sign ? nir_op_iadd_sat : nir_op_uadd_sat);
+            ok &= nir_intrinsic_get_var(intr, 0) == d;
+            ok &= nir_intrinsic_get_var(intr, 1) == partial;
+            ok &= nir_intrinsic_get_var(intr, 2) == c;
+            ok &= products == k / 16;
+            final_adds++;
+         }
+      }
+   }
+   ok &= products == k / 16 && final_adds == split && initializations == split;
+   if (!ok)
+      fprintf(stderr, "FAIL split muladd saturation K=%u signed=%d alias=%d\n", k, sign, alias);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 static nir_function *
 make_add_combine_fn(nir_shader *nir, enum glsl_base_type elem)
 {
@@ -1964,6 +2048,10 @@ main(void)
    for (unsigned k = 16; k <= 48; k += 16) {
       pass &= check_split_muladd_preserves_c(k, false);
       pass &= check_split_muladd_preserves_c(k, true);
+      pass &= check_split_muladd_saturates_once(k, true, false);
+      pass &= check_split_muladd_saturates_once(k, true, true);
+      pass &= check_split_muladd_saturates_once(k, false, false);
+      pass &= check_split_muladd_saturates_once(k, false, true);
    }
    pass &= check_e4m3_columns(false);
    pass &= check_e4m3_columns(true);
