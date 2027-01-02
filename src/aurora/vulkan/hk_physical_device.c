@@ -421,6 +421,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       
 
       .EXT_mesh_shader = false,
+      .EXT_vertex_address_binding_unrestricted = true,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
@@ -1120,6 +1121,9 @@ hk_get_device_features(
       /* VK_EXT_transform_feedback */
       .transformFeedback = true,
       .geometryStreams = true,
+
+      /* VK_EXT_vertex_address_binding_unrestricted */
+      .vertexAddressBindingUnrestricted = true,
 
       /* VK_EXT_vertex_input_dynamic_state */
       .vertexInputDynamicState = true,
