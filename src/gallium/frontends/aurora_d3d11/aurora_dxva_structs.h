@@ -8,8 +8,10 @@
  */
 #pragma once
 
+#ifndef AURORA_D3D11_HOST_TEST_SHIM
 #include <windows.h>
 #include <winioctl.h>
+#endif
 #include <stdint.h>
 
 /* =========================================================================

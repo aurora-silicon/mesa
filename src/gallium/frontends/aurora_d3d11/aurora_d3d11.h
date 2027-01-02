@@ -222,6 +222,8 @@ aurora_agxw_standard_desc_unpack(uint64_t desc, uint32_t *width,
 #define AURORA_MAX_SCISSORS    16u
 #define AURORA_MAX_UAVS        64u
 #define AURORA_STAGE_COUNT     6u /* VS, PS, GS, HS, DS, CS */
+#define AURORA_YUV_MAX_TRACKED_SLICES 64u
+#define AURORA_SUBMIT_FENCE_RING      16u
 
 enum aurora_stage {
    AURORA_STAGE_VS = 0,
@@ -310,6 +312,17 @@ struct aurora_resource {
    uint32_t yuv_slice_pitch;
    bool yuv_mapped_write;
    bool yuv_gpu_dirty;
+   /* Set once any GPU write targets this planar YUV resource (RTV/UAV bind,
+    * GPU copy/clear, or VideoProcessorBlt output). Private linear
+    * Texture2DArray CPU uploads gate PIPE_MAP_UNSYNCHRONIZED on
+    * !yuv_ever_gpu_written so 16 KiB shadow-page syncs cannot clobber adjacent
+    * GPU-written slices while normal read-only D3D11VA decode arrays take the
+    * zero-staging-blit fast path. */
+   bool yuv_ever_gpu_written;
+   /* Per-slice GPU usage generation (stamped with dev->submit_seq + 1 whenever
+    * a planar YUV slice is read or written on the GPU) so Texture2DArray CPU
+    * uploads to retired slices bypass whole-array staging blits safely. */
+   uint64_t yuv_slice_gpu_gen[AURORA_YUV_MAX_TRACKED_SLICES];
 
    /* Lazy sanitized shadow copy for BC7 textures containing reserved mode-8
     * blocks (block[0] == 0x00). prsrc keeps exact untouched bytes for raw
@@ -663,10 +676,14 @@ struct aurora_device {
    void *clear_dsa_cso;
    void *clear_rast_cso;
 
-   /* Cached GPU VideoProcessorBlt CSOs (YUV<->RGB CSC & scaling). */
+   /* Cached GPU VideoProcessorBlt CSOs (YUV<->RGB CSC, HDR tone-mapping,
+    * transform copy, background clear, and scaling). */
    void *vp_vs_cso;
    void *vp_yuv_to_rgb_fs_cso;
+   void *vp_yuv_to_rgb_hdr_fs_cso;
    void *vp_rgb_to_yuv_fs_cso;
+   void *vp_copy_fs_cso;
+   void *vp_clear_fs_cso;
    void *vp_blend_cso;
    void *vp_dsa_cso;
    void *vp_rast_cso;
@@ -689,6 +706,17 @@ struct aurora_device {
    struct aurora_query *pending_event_head;
    struct aurora_query *pending_event_tail;
    struct pipe_fence_handle *last_flush_fence;
+   struct {
+      uint64_t seq;
+      struct pipe_fence_handle *fence;
+   } submit_fences[AURORA_SUBMIT_FENCE_RING];
+   UINT submit_fence_head;
+   uint64_t submit_seq;
+   uint64_t completed_submit_seq;
+   bool yuv_has_unflushed_use;
+   bool stage_has_yuv_srv[AURORA_STAGE_COUNT];
+   bool stage_has_yuv_uav[AURORA_STAGE_COUNT];
+   bool has_yuv_rtv;
    bool has_unflushed_work;
    bool is_dwm;
    UINT64 last_qpc_timestamp;
@@ -942,6 +970,25 @@ void aurora_yuv_upload_planes_locked(struct aurora_device *dev,
                                      uint32_t copy_w, uint32_t copy_h);
 void aurora_yuv_sync_gpu_to_cpu_locked(struct aurora_device *dev,
                                        struct aurora_resource *r);
+void aurora_poll_completed_submits_locked(struct aurora_device *dev);
+void aurora_release_submit_fences_locked(struct aurora_device *dev,
+                                         bool mark_all_completed);
+static inline void
+aurora_yuv_mark_slice_gpu_use_locked(struct aurora_device *dev,
+                                     struct aurora_resource *r,
+                                     UINT first_slice, UINT slice_count)
+{
+   if (!dev || !r || !aurora_is_planar_yuv_format(r->dxgi_format) ||
+       slice_count == 0u || first_slice >= AURORA_YUV_MAX_TRACKED_SLICES)
+      return;
+   uint64_t gen = dev->submit_seq + 1u;
+   UINT end = first_slice + slice_count;
+   if (end < first_slice || end > AURORA_YUV_MAX_TRACKED_SLICES)
+      end = AURORA_YUV_MAX_TRACKED_SLICES;
+   for (UINT s = first_slice; s < end; ++s)
+      r->yuv_slice_gpu_gen[s] = gen;
+   dev->yuv_has_unflushed_use = true;
+}
 void aurora_sync_bc7_sample_locked(struct aurora_device *dev,
                                    struct aurora_resource *r);
 

@@ -1248,6 +1248,9 @@ aurora_SetRenderTargets(D3D10DDI_HDEVICE hDevice,
          dev->rtvs[i] = new_rtv;
          fb_changed = true;
       }
+      if (new_rtv && new_rtv->res &&
+          aurora_is_planar_yuv_format(new_rtv->res->dxgi_format))
+         dev->has_yuv_rtv = true;
    }
    dev->num_rtvs = n;
    dev->dsv = new_dsv;
@@ -1266,6 +1269,13 @@ aurora_SetRenderTargets(D3D10DDI_HDEVICE hDevice,
             if (slot < AURORA_MAX_UAVS) {
                struct aurora_uav *u = (struct aurora_uav *)phUAVs[i].pDrvPrivate;
                dev->om_uavs[slot] = u;
+               if (u && u->res && aurora_is_planar_yuv_format(u->res->dxgi_format)) {
+                  dev->stage_has_yuv_uav[AURORA_STAGE_VS] = true;
+                  dev->stage_has_yuv_uav[AURORA_STAGE_PS] = true;
+                  dev->stage_has_yuv_uav[AURORA_STAGE_GS] = true;
+                  dev->stage_has_yuv_uav[AURORA_STAGE_HS] = true;
+                  dev->stage_has_yuv_uav[AURORA_STAGE_DS] = true;
+               }
                if (u && u->counter_res && pUAVInitialCounts &&
                    pUAVInitialCounts[i] != (UINT)-1 && dev->pctx) {
                   uint32_t cnt = pUAVInitialCounts[i];
@@ -1307,6 +1317,8 @@ aurora_CsSetUAVs(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
          struct aurora_uav *u =
             phUAVs ? (struct aurora_uav *)phUAVs[i].pDrvPrivate : NULL;
          dev->cs_uavs[slot] = u;
+         if (u && u->res && aurora_is_planar_yuv_format(u->res->dxgi_format))
+            dev->stage_has_yuv_uav[AURORA_STAGE_CS] = true;
          if (u && u->counter_res && pUAVInitialCounts &&
              pUAVInitialCounts[i] != (UINT)-1 && dev->pctx) {
             uint32_t cnt = pUAVInitialCounts[i];
@@ -1414,6 +1426,9 @@ set_srvs_common(struct aurora_device *dev, enum aurora_stage stage,
          dev->srvs[stage][slot] = new_srv;
          changed = true;
       }
+      if (new_srv && new_srv->res &&
+          aurora_is_planar_yuv_format(new_srv->res->dxgi_format))
+         dev->stage_has_yuv_srv[stage] = true;
       if (new_srv && slot + 1u > hi)
          hi = slot + 1u;
    }
@@ -1530,8 +1545,10 @@ aurora_sync_framebuffer(struct aurora_device *dev)
 
    for (UINT i = 0; i < dev->num_rtvs; ++i) {
       if (dev->rtvs[i] && aurora_rtv_fill_surface(dev->rtvs[i], &fb.cbufs[i])) {
-         if (aurora_is_planar_yuv_format(dev->rtvs[i]->res->dxgi_format))
+         if (aurora_is_planar_yuv_format(dev->rtvs[i]->res->dxgi_format)) {
             dev->rtvs[i]->res->yuv_gpu_dirty = true;
+            dev->rtvs[i]->res->yuv_ever_gpu_written = true;
+         }
          struct pipe_resource *tex = fb.cbufs[i].texture;
          UINT w = u_minify(tex->width0, fb.cbufs[i].level);
          UINT h = u_minify(tex->height0, fb.cbufs[i].level);
@@ -1775,6 +1792,24 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
       dev->srv_dirty[stage] = false;
    }
 
+   if (unlikely(dev->stage_has_yuv_srv[stage])) {
+      bool any_yuv = false;
+      UINT limit = MIN2(dev->max_srv_slot[stage], AURORA_MAX_SRVS);
+      for (UINT i = 0; i < limit; ++i) {
+         struct aurora_srv *srv = dev->srvs[stage][i];
+         if (!srv || !srv->res ||
+             !aurora_is_planar_yuv_format(srv->res->dxgi_format))
+            continue;
+         any_yuv = true;
+         UINT first = srv->templ.u.tex.first_layer;
+         UINT last = srv->templ.u.tex.last_layer;
+         UINT cnt = (last >= first) ? (last - first + 1u) : 1u;
+         aurora_yuv_mark_slice_gpu_use_locked(dev, srv->res, first, cnt);
+      }
+      if (!any_yuv)
+         dev->stage_has_yuv_srv[stage] = false;
+   }
+
    if (dev->uav_dirty[stage]) {
       struct aurora_uav **uavs =
          (stage == AURORA_STAGE_CS) ? dev->cs_uavs : dev->om_uavs;
@@ -1788,8 +1823,10 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
             u ? aurora_res_plane_prsrc(u->res, u->is_uv_plane) : NULL;
          if (!u || !u->res || !uav_prsrc)
             continue;
-         if (aurora_is_planar_yuv_format(u->res->dxgi_format))
+         if (aurora_is_planar_yuv_format(u->res->dxgi_format)) {
             u->res->yuv_gpu_dirty = true;
+            u->res->yuv_ever_gpu_written = true;
+         }
          if (!u->is_raw_or_struct) {
             imgs[i] = u->img_templ;
             imgs[i].resource = uav_prsrc;
@@ -1804,6 +1841,27 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
       }
       dev->bound_img_count[stage] = max_img;
       dev->uav_dirty[stage] = false;
+   }
+
+   if (unlikely(dev->stage_has_yuv_uav[stage])) {
+      struct aurora_uav **uavs =
+         (stage == AURORA_STAGE_CS) ? dev->cs_uavs : dev->om_uavs;
+      bool any_yuv = false;
+      for (UINT i = 0; i < AURORA_MAX_UAVS; ++i) {
+         struct aurora_uav *u = uavs[i];
+         if (!u || !u->res ||
+             !aurora_is_planar_yuv_format(u->res->dxgi_format))
+            continue;
+         any_yuv = true;
+         u->res->yuv_gpu_dirty = true;
+         u->res->yuv_ever_gpu_written = true;
+         UINT first = u->img_templ.u.tex.first_layer;
+         UINT last = u->img_templ.u.tex.last_layer;
+         UINT cnt = (last >= first) ? (last - first + 1u) : 1u;
+         aurora_yuv_mark_slice_gpu_use_locked(dev, u->res, first, cnt);
+      }
+      if (!any_yuv)
+         dev->stage_has_yuv_uav[stage] = false;
    }
 
    if (need_ssbo_sync) {
@@ -2043,6 +2101,25 @@ aurora_sync_draw_state(struct aurora_device *dev)
    if (dev->gs)
       aurora_sync_stage_resources(dev, AURORA_STAGE_GS);
    aurora_sync_stage_resources(dev, AURORA_STAGE_PS);
+
+   if (unlikely(dev->has_yuv_rtv)) {
+      bool any_yuv = false;
+      for (UINT i = 0; i < dev->num_rtvs; ++i) {
+         struct aurora_rtv *rtv = dev->rtvs[i];
+         if (!rtv || !rtv->res ||
+             !aurora_is_planar_yuv_format(rtv->res->dxgi_format))
+            continue;
+         any_yuv = true;
+         rtv->res->yuv_gpu_dirty = true;
+         rtv->res->yuv_ever_gpu_written = true;
+         UINT first = rtv->surf.first_layer;
+         UINT last = rtv->surf.last_layer;
+         UINT cnt = (last >= first) ? (last - first + 1u) : 1u;
+         aurora_yuv_mark_slice_gpu_use_locked(dev, rtv->res, first, cnt);
+      }
+      if (!any_yuv)
+         dev->has_yuv_rtv = false;
+   }
 }
 
 static inline void

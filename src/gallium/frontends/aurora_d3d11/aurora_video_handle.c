@@ -26,10 +26,16 @@
 static SRWLOCK g_keep_lock = SRWLOCK_INIT;
 static HCMNOTIFICATION g_notification;
 
-static SRWLOCK g_kept_lock = SRWLOCK_INIT; /* the next three */
+static SRWLOCK g_kept_lock = SRWLOCK_INIT; /* the next seven */
 static HANDLE g_kept = INVALID_HANDLE_VALUE;
 static unsigned g_kept_users;
 static bool g_kept_gone; /* the device has been removed */
+static bool g_kept_watched; /* CM removal notification registered for g_kept */
+static bool g_caps_cached;
+static ULONGLONG g_caps_cached_ms;
+static AURORA_AVD_CAPS_OUT g_cached_caps;
+
+#define AURORA_AVD_CAPS_TTL_MS 5000ULL
 
 static bool
 read_ready_caps(HANDLE h, AURORA_AVD_CAPS_OUT *caps)
@@ -71,6 +77,8 @@ device_event(HCMNOTIFICATION notification, PVOID context,
       return ERROR_SUCCESS;
 
    AcquireSRWLockExclusive(&g_kept_lock);
+   g_caps_cached = false;
+   g_kept_watched = false;
    busy = g_kept_users != 0;
    if (!busy) {
       h = g_kept;
@@ -148,8 +156,16 @@ aurora_video_preopen_avd(void)
          AcquireSRWLockExclusive(&g_kept_lock);
          g_kept = h;
          g_kept_gone = false;
+         g_kept_watched = false;
+         g_cached_caps = caps;
+         g_caps_cached = true;
+         g_caps_cached_ms = GetTickCount64();
          ReleaseSRWLockExclusive(&g_kept_lock);
          watch_device(h);
+         AcquireSRWLockExclusive(&g_kept_lock);
+         if (g_kept == h && !g_kept_gone)
+            g_kept_watched = (g_notification != NULL);
+         ReleaseSRWLockExclusive(&g_kept_lock);
       }
    }
    ReleaseSRWLockExclusive(&g_keep_lock);
@@ -161,8 +177,16 @@ aurora_avd_open(AURORA_AVD_CAPS_OUT *caps, bool *shared)
    HANDLE h = open_ready(caps);
 
    *shared = false;
-   if (h != INVALID_HANDLE_VALUE)
+   if (h != INVALID_HANDLE_VALUE) {
+      AcquireSRWLockExclusive(&g_kept_lock);
+      if (!g_kept_gone) {
+         g_cached_caps = *caps;
+         g_caps_cached = true;
+         g_caps_cached_ms = GetTickCount64();
+      }
+      ReleaseSRWLockExclusive(&g_kept_lock);
       return h;
+   }
 
    AcquireSRWLockExclusive(&g_kept_lock);
    if (g_kept != INVALID_HANDLE_VALUE && !g_kept_gone) {
@@ -172,12 +196,55 @@ aurora_avd_open(AURORA_AVD_CAPS_OUT *caps, bool *shared)
    }
    ReleaseSRWLockExclusive(&g_kept_lock);
 
-   if (*shared && !read_ready_caps(h, caps)) {
-      aurora_avd_close(h, true);
-      *shared = false;
-      h = INVALID_HANDLE_VALUE;
+   if (*shared) {
+      if (!read_ready_caps(h, caps)) {
+         AcquireSRWLockExclusive(&g_kept_lock);
+         g_caps_cached = false;
+         ReleaseSRWLockExclusive(&g_kept_lock);
+         aurora_avd_close(h, true);
+         *shared = false;
+         h = INVALID_HANDLE_VALUE;
+      } else {
+         AcquireSRWLockExclusive(&g_kept_lock);
+         if (!g_kept_gone) {
+            g_cached_caps = *caps;
+            g_caps_cached = true;
+            g_caps_cached_ms = GetTickCount64();
+         }
+         ReleaseSRWLockExclusive(&g_kept_lock);
+      }
+   } else {
+      AcquireSRWLockExclusive(&g_kept_lock);
+      g_caps_cached = false;
+      ReleaseSRWLockExclusive(&g_kept_lock);
    }
    return h;
+}
+
+bool
+aurora_avd_probe_caps(AURORA_AVD_CAPS_OUT *caps)
+{
+   if (!caps)
+      return false;
+
+   AcquireSRWLockShared(&g_kept_lock);
+   if (g_caps_cached && !g_kept_gone) {
+      bool valid = (g_kept != INVALID_HANDLE_VALUE && g_kept_watched) ||
+                   ((GetTickCount64() - g_caps_cached_ms) < AURORA_AVD_CAPS_TTL_MS);
+      if (valid) {
+         *caps = g_cached_caps;
+         ReleaseSRWLockShared(&g_kept_lock);
+         return true;
+      }
+   }
+   ReleaseSRWLockShared(&g_kept_lock);
+
+   bool shared = false;
+   HANDLE h = aurora_avd_open(caps, &shared);
+   if (h == INVALID_HANDLE_VALUE)
+      return false;
+   aurora_avd_close(h, shared);
+   return true;
 }
 
 void
@@ -191,6 +258,7 @@ aurora_avd_close(HANDLE handle, bool shared)
       if (--g_kept_users == 0 && g_kept_gone) {
          handle = g_kept;
          g_kept = INVALID_HANDLE_VALUE;
+         g_kept_watched = false;
       }
       ReleaseSRWLockExclusive(&g_kept_lock);
    }

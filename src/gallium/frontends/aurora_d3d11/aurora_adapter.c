@@ -403,10 +403,16 @@ aurora_flush_and_wait(struct aurora_device *dev)
       return;
    struct pipe_fence_handle *fence = NULL;
    aurora_flush_locked(dev, &fence);
+   bool waited = false;
    if (fence) {
-      dev->screen->fence_finish(dev->screen, NULL, fence, OS_TIMEOUT_INFINITE);
+      waited = dev->screen->fence_finish(dev->screen, NULL, fence,
+                                         OS_TIMEOUT_INFINITE);
       dev->screen->fence_reference(dev->screen, &fence, NULL);
    }
+   if (waited)
+      aurora_release_submit_fences_locked(dev, true);
+   else
+      aurora_poll_completed_submits_locked(dev);
 }
 
 /* Signal d3d11.dll's immediate-context amortized processing hook so the
@@ -815,6 +821,7 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
    aurora_lock(dev);
    if (dev->pctx) {
       aurora_flush_and_wait(dev);
+      aurora_release_submit_fences_locked(dev, true);
       if (dev->last_flush_fence && dev->screen)
          dev->screen->fence_reference(dev->screen, &dev->last_flush_fence, NULL);
       /* Release any bound constant buffers / vertex buffers. */
@@ -869,8 +876,14 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
          dev->pctx->delete_vs_state(dev->pctx, dev->vp_vs_cso);
       if (dev->vp_yuv_to_rgb_fs_cso)
          dev->pctx->delete_fs_state(dev->pctx, dev->vp_yuv_to_rgb_fs_cso);
+      if (dev->vp_yuv_to_rgb_hdr_fs_cso)
+         dev->pctx->delete_fs_state(dev->pctx, dev->vp_yuv_to_rgb_hdr_fs_cso);
       if (dev->vp_rgb_to_yuv_fs_cso)
          dev->pctx->delete_fs_state(dev->pctx, dev->vp_rgb_to_yuv_fs_cso);
+      if (dev->vp_copy_fs_cso)
+         dev->pctx->delete_fs_state(dev->pctx, dev->vp_copy_fs_cso);
+      if (dev->vp_clear_fs_cso)
+         dev->pctx->delete_fs_state(dev->pctx, dev->vp_clear_fs_cso);
       if (dev->vp_blend_cso)
          dev->pctx->delete_blend_state(dev->pctx, dev->vp_blend_cso);
       if (dev->vp_dsa_cso)

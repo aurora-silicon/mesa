@@ -1082,6 +1082,15 @@ emit_pending_clear_standalone_locked(struct aurora_device *dev,
       pc ? aurora_res_plane_prsrc(pc->res, pc->is_uv_plane) : NULL;
    if (!dev || !dev->pctx || !pc || !pc->res || !tex)
       return;
+   if (!pc->is_dsv && aurora_is_planar_yuv_format(pc->res->dxgi_format)) {
+      UINT cnt = (pc->surf.last_layer >= pc->surf.first_layer)
+                    ? (pc->surf.last_layer - pc->surf.first_layer + 1u)
+                    : 1u;
+      pc->res->yuv_gpu_dirty = true;
+      pc->res->yuv_ever_gpu_written = true;
+      aurora_yuv_mark_slice_gpu_use_locked(dev, pc->res,
+                                           pc->surf.first_layer, cnt);
+   }
    struct pipe_surface surf = pc->surf;
    surf.texture = tex;
    clear_surface_layers_standalone_locked(dev, &surf, pc->is_dsv, &pc->color,
@@ -1308,6 +1317,16 @@ aurora_apply_pending_clears_for_fb_locked(
             continue;
          struct aurora_pending_clear copy = *pc;
          remove_pending_clear_slot_locked(dev, i);
+         if (!copy.is_dsv &&
+             aurora_is_planar_yuv_format(copy.res->dxgi_format)) {
+            UINT cnt = (copy.surf.last_layer >= copy.surf.first_layer)
+                          ? (copy.surf.last_layer - copy.surf.first_layer + 1u)
+                          : 1u;
+            copy.res->yuv_gpu_dirty = true;
+            copy.res->yuv_ever_gpu_written = true;
+            aurora_yuv_mark_slice_gpu_use_locked(dev, copy.res,
+                                                 copy.surf.first_layer, cnt);
+         }
          dev->pctx->clear(dev->pctx, PIPE_CLEAR_COLOR0 << cb, 0xfu, 0u, NULL,
                           &copy.color, 0.0, 0u);
          dev->has_unflushed_work = true;
@@ -2197,8 +2216,13 @@ aurora_ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,
    }
    struct pipe_surface surf;
    if (aurora_rtv_fill_surface(rtv, &surf)) {
-      if (aurora_is_planar_yuv_format(rtv->res->dxgi_format))
+      if (aurora_is_planar_yuv_format(rtv->res->dxgi_format)) {
          rtv->res->yuv_gpu_dirty = true;
+         rtv->res->yuv_ever_gpu_written = true;
+         aurora_yuv_mark_slice_gpu_use_locked(
+            dev, rtv->res, surf.first_layer,
+            surf.last_layer - surf.first_layer + 1u);
+      }
       union pipe_color_union c;
       if (aurora_rtv_is_a8(rtv)) {
          c.f[0] = Color[3];
@@ -2289,8 +2313,13 @@ aurora_ClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ViewType,
       }
       struct pipe_surface surf;
       if (aurora_rtv_fill_surface(rtv, &surf)) {
-         if (aurora_is_planar_yuv_format(rtv->res->dxgi_format))
+         if (aurora_is_planar_yuv_format(rtv->res->dxgi_format)) {
             rtv->res->yuv_gpu_dirty = true;
+            rtv->res->yuv_ever_gpu_written = true;
+            aurora_yuv_mark_slice_gpu_use_locked(
+               dev, rtv->res, surf.first_layer,
+               surf.last_layer - surf.first_layer + 1u);
+         }
          FLOAT a8_col[4];
          const FLOAT *clr = Color;
          if (aurora_rtv_is_a8(rtv)) {
@@ -2338,8 +2367,14 @@ aurora_ClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ViewType,
       struct pipe_resource *tex =
          (uav && uav->res) ? aurora_res_plane_prsrc(uav->res, uav->is_uv_plane) : NULL;
       if (uav && uav->res && tex) {
-         if (aurora_is_planar_yuv_format(uav->res->dxgi_format))
+         if (aurora_is_planar_yuv_format(uav->res->dxgi_format)) {
             uav->res->yuv_gpu_dirty = true;
+            uav->res->yuv_ever_gpu_written = true;
+            aurora_yuv_mark_slice_gpu_use_locked(
+               dev, uav->res, uav->img_templ.u.tex.first_layer,
+               uav->img_templ.u.tex.last_layer -
+                  uav->img_templ.u.tex.first_layer + 1u);
+         }
          if (uav->is_buffer) {
             aurora_flush_pending_clears_for_res_locked(dev, uav->res);
             uint32_t words[4] = {0};
@@ -2406,8 +2441,14 @@ aurora_ClearUAVUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV
       return;
 
    aurora_lock(dev);
-   if (aurora_is_planar_yuv_format(uav->res->dxgi_format))
+   if (aurora_is_planar_yuv_format(uav->res->dxgi_format)) {
       uav->res->yuv_gpu_dirty = true;
+      uav->res->yuv_ever_gpu_written = true;
+      aurora_yuv_mark_slice_gpu_use_locked(
+         dev, uav->res, uav->img_templ.u.tex.first_layer,
+         uav->img_templ.u.tex.last_layer -
+            uav->img_templ.u.tex.first_layer + 1u);
+   }
    uint32_t words[4] = { Values[0], Values[1], Values[2], Values[3] };
    unsigned bpp = 4u;
    if (!uav->is_raw_or_struct) {
@@ -2430,8 +2471,14 @@ aurora_ClearUAVFloat(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUA
       return;
 
    aurora_lock(dev);
-   if (aurora_is_planar_yuv_format(uav->res->dxgi_format))
+   if (aurora_is_planar_yuv_format(uav->res->dxgi_format)) {
       uav->res->yuv_gpu_dirty = true;
+      uav->res->yuv_ever_gpu_written = true;
+      aurora_yuv_mark_slice_gpu_use_locked(
+         dev, uav->res, uav->img_templ.u.tex.first_layer,
+         uav->img_templ.u.tex.last_layer -
+            uav->img_templ.u.tex.first_layer + 1u);
+   }
    uint32_t words[4] = {0};
    unsigned bpp = 4u;
    if (uav->is_raw_or_struct) {
@@ -4193,6 +4240,43 @@ aurora_seal_pending_event_queries_locked(struct aurora_device *dev,
 }
 
 void
+aurora_poll_completed_submits_locked(struct aurora_device *dev)
+{
+   if (!dev || !dev->screen)
+      return;
+   for (UINT i = 0; i < AURORA_SUBMIT_FENCE_RING; ++i) {
+      if (!dev->submit_fences[i].fence)
+         continue;
+      if (dev->screen->fence_finish(dev->screen, dev->pctx,
+                                    dev->submit_fences[i].fence, 0)) {
+         if (dev->submit_fences[i].seq > dev->completed_submit_seq)
+            dev->completed_submit_seq = dev->submit_fences[i].seq;
+         dev->screen->fence_reference(dev->screen,
+                                      &dev->submit_fences[i].fence, NULL);
+         dev->submit_fences[i].seq = 0u;
+      }
+   }
+}
+
+void
+aurora_release_submit_fences_locked(struct aurora_device *dev,
+                                    bool mark_all_completed)
+{
+   if (!dev)
+      return;
+   for (UINT i = 0; i < AURORA_SUBMIT_FENCE_RING; ++i) {
+      if (dev->submit_fences[i].fence && dev->screen) {
+         dev->screen->fence_reference(dev->screen,
+                                      &dev->submit_fences[i].fence, NULL);
+      }
+      dev->submit_fences[i].fence = NULL;
+      dev->submit_fences[i].seq = 0u;
+   }
+   if (mark_all_completed && dev->submit_seq > dev->completed_submit_seq)
+      dev->completed_submit_seq = dev->submit_seq;
+}
+
+void
 aurora_flush_locked(struct aurora_device *dev,
                     struct pipe_fence_handle **out_fence)
 {
@@ -4205,18 +4289,41 @@ aurora_flush_locked(struct aurora_device *dev,
    if (!dev->pctx || !dev->screen) {
       aurora_seal_pending_event_queries_locked(dev, NULL);
       dev->has_unflushed_work = false;
+      dev->yuv_has_unflushed_use = false;
       return;
    }
    struct pipe_fence_handle *fence = NULL;
    bool need_fence = (out_fence != NULL) ||
                      (dev->pending_event_head != NULL) ||
-                     dev->has_unflushed_work;
+                     dev->has_unflushed_work ||
+                     dev->yuv_has_unflushed_use;
    if (!need_fence) {
       agx_context_flush_deferred(dev->pctx);
+      aurora_poll_completed_submits_locked(dev);
       return;
    }
    dev->pctx->flush(dev->pctx, &fence, 0);
    dev->has_unflushed_work = false;
+   dev->yuv_has_unflushed_use = false;
+   uint64_t seq = ++dev->submit_seq;
+   aurora_poll_completed_submits_locked(dev);
+   if (fence) {
+      UINT slot = dev->submit_fence_head % AURORA_SUBMIT_FENCE_RING;
+      for (UINT i = 0; i < AURORA_SUBMIT_FENCE_RING; ++i) {
+         UINT cand = (dev->submit_fence_head + i) % AURORA_SUBMIT_FENCE_RING;
+         if (!dev->submit_fences[cand].fence) {
+            slot = cand;
+            break;
+         }
+      }
+      dev->screen->fence_reference(dev->screen, &dev->submit_fences[slot].fence,
+                                   fence);
+      dev->submit_fences[slot].seq = seq;
+      dev->submit_fence_head = (slot + 1u) % AURORA_SUBMIT_FENCE_RING;
+   }
+   /* If flush returned fence == NULL, conservatively leave
+    * completed_submit_seq unchanged so YUV slices stamped at seq stay treated
+    * as potentially in-flight until a later valid fence completes. */
    if (need_fence) {
       dev->screen->fence_reference(dev->screen, &dev->last_flush_fence, fence);
       aurora_seal_pending_event_queries_locked(dev, fence);
@@ -4649,9 +4756,11 @@ aurora_Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
     * still draining any buffered Wave-C deferred D3DKMT commands. Return TRUE
     * to indicate success (PFND3D11_1DDI_FLUSH returns FALSE only on failure). */
    if ((FlushFlags & 0x1u) && !dev->has_unflushed_work &&
+       !dev->yuv_has_unflushed_use &&
        !aurora_has_shared_pending_clears_locked(dev) &&
        dev->pending_event_head == NULL) {
       agx_context_flush_deferred(dev->pctx);
+      aurora_poll_completed_submits_locked(dev);
       aurora_unlock(dev);
       aurora_perform_amortized_processing(dev);
       return TRUE;
