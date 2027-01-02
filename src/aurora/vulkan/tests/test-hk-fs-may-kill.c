@@ -22,8 +22,9 @@ struct fake_bo {
    struct agx_va va;
 };
 
-static struct fake_bo bos[32];
+static struct fake_bo bos[64];
 static unsigned bo_count;
+static bool background_uses_txf;
 static enum agx_bg_eot_op background_op;
 static enum agx_bg_eot_op background_ops[HK_MAX_RTS];
 
@@ -76,7 +77,10 @@ __wrap_agx_get_bg_eot_shader_checked(struct agx_bg_eot_cache *cache,
 {
    background_op = key->op[0];
    memcpy(background_ops, key->op, sizeof(background_ops));
-   return __real_agx_get_bg_eot_shader_checked(cache, key, error);
+   struct agx_bg_eot_shader *shader =
+      __real_agx_get_bg_eot_shader_checked(cache, key, error);
+   background_uses_txf = shader && shader->info.uses_txf;
+   return shader;
 }
 
 static struct hk_api_shader *
@@ -5517,6 +5521,208 @@ check_stencil_depth_store_elision(struct hk_device *dev)
 }
 
 static void
+check_resolve_load(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *r = &cmd->state.gfx.render;
+   const struct hk_rendering_state saved = *r;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkFormat formats[] = {format, format};
+   struct hk_image src = {0}, dst = {.vk.samples = VK_SAMPLE_COUNT_1_BIT};
+   struct hk_image_view ms = {
+      .vk = {.image = &src.vk, .format = format,
+             .base.type = VK_OBJECT_TYPE_IMAGE_VIEW},
+      .planes[0].eot_pbe_valid = true,
+   };
+   struct hk_image_view res = ms;
+   res.vk.image = &dst.vk;
+   struct hk_image sibling = {.vk.samples = VK_SAMPLE_COUNT_4_BIT};
+   struct hk_image_view other = ms;
+   other.vk.image = &sibling.vk;
+   VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&ms),
+      .resolveImageView = hk_image_view_to_handle(&res),
+      .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+   };
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = r->area, .layerCount = 1,
+      .colorAttachmentCount = 1, .pColorAttachments = &att,
+   };
+
+   /* Match framebufferColorSampleCounts and the tile resource record
+    * installed when a command stream is opened. */
+   const bool tile_stage = agx_chip_g17_m5(dev->dev.chip);
+   const unsigned max_samples = tile_stage ? 8 : 4;
+   for (unsigned samples = 2; samples <= max_samples; samples *= 2) {
+      dyn->ms.rasterization_samples = src.vk.samples = samples;
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         /* Resolve only, store and resolve, then a post-pass resolve. */
+         struct hk_cs cs = {.type = HK_CS_VDM, .tile_resources.stage = tile_stage};
+         *r = saved;
+         r->zls_first_cs = &cs;
+         r->cr.whole_attachments = mode != 2;
+         r->g17p_direct_color_resolve = false;
+         r->tilebuffer = hk_tilebuffer_layout(dev, &format, sizeof(format),
+                                              1, samples, false, false, 1);
+         att.storeOp = mode == 0 ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+                                 : VK_ATTACHMENT_STORE_OP_STORE;
+         hk_attachment_init(&r->color_att[0], &att);
+         cs.cr.eot.main = hk_build_bg_eot(cmd, &info, true, false, false, NULL);
+         cs.cr.eot.partial = hk_build_bg_eot(cmd, &info, true, true, false, NULL);
+         cs.cr.bg.partial = hk_build_bg_eot(cmd, &info, false, true, false, NULL);
+         cs.cr.bg.main = hk_build_bg_eot(cmd, &info, false, false, false, NULL);
+         CHECK(cs.cr.eot.main.usc && cs.cr.eot.partial.usc &&
+               cs.cr.bg.partial.usc && cs.cr.bg.main.usc);
+         CHECK(r->g17p_direct_color_resolve == (mode != 2));
+         cs.cr.process_empty_tiles = r->g17p_direct_color_resolve;
+         if (tile_stage) {
+            cs.tile_resources.primary_bytes = cs.cr.bg.main.primary_storage_B;
+            cs.tile_resources.secondary_bytes = cs.cr.bg.main.staging_storage_B;
+         }
+         CHECK(background_op == AGX_BG_LOAD && background_uses_txf);
+         const struct hk_render_registers before = cs.cr;
+         const struct agx_draw draw = {.b = agx_3d(3, 1, 1)};
+         r->color_written = 1;
+         dyn->ms.sample_mask = BITFIELD_MASK(samples) & ~1u;
+         hk_g17p_note_first_draw(cmd, &cs, draw);
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(!r->color_covered && cs.cr.bg.main.usc == before.bg.main.usc);
+
+         dyn->ms.sample_mask = BITFIELD_MASK(samples);
+         dyn->vp.scissors[0].extent.width--;
+         hk_g17p_note_first_draw(cmd, &cs, draw);
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(!r->color_covered && cs.cr.bg.main.usc == before.bg.main.usc);
+         dyn->vp.scissors[0] = r->area;
+
+         /* An unwritten resolve still consumes the original samples. */
+         r->color_written = 0;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(cs.cr.bg.main.usc == before.bg.main.usc);
+         r->color_written = 1;
+         hk_g17p_note_first_draw(cmd, &cs, draw);
+         CHECK(r->color_covered == 1);
+         r->flags = VK_RENDERING_SUSPENDING_BIT;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(cs.cr.bg.main.usc == before.bg.main.usc);
+         r->flags = VK_RENDERING_RESUMING_BIT;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(cs.cr.bg.main.usc == before.bg.main.usc);
+         r->flags = 0;
+         r->resumed_in_cb = true;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(cs.cr.bg.main.usc == before.bg.main.usc);
+         r->resumed_in_cb = false;
+
+         /* Deferred coverage prepares an alternative for submission and
+          * leaves the original load available if the proof fails. */
+         r->color_covered = 0;
+         cs.cover_draw.mask = 1;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(cs.cover_draw.bg.usc && cs.cr.bg.main.usc == before.bg.main.usc);
+         if (tile_stage) {
+            CHECK(cs.tile_resources.primary_bytes >=
+                  MAX2(before.bg.main.primary_storage_B,
+                       cs.cover_draw.bg.primary_storage_B));
+            CHECK(cs.tile_resources.secondary_bytes >=
+                  MAX2(before.bg.main.staging_storage_B,
+                       cs.cover_draw.bg.staging_storage_B));
+         }
+         CHECK(background_op == AGX_BG_CLEAR && !background_uses_txf);
+         cs.cover_draw = (struct hk_cover_draw){0};
+         r->color_covered = 1;
+         hk_g17p_elide_untouched_color(cmd, &cs);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk));
+         CHECK(cs.cr.bg.main.usc && cs.cr.bg.main.usc != before.bg.main.usc);
+         CHECK(background_op == AGX_BG_CLEAR && !background_uses_txf);
+         if (tile_stage) {
+            CHECK(cs.tile_resources.primary_bytes >=
+                  cs.cr.bg.main.primary_storage_B);
+            CHECK(cs.tile_resources.secondary_bytes >=
+                  cs.cr.bg.main.staging_storage_B);
+         } else {
+            CHECK(!cs.tile_resources.primary_bytes &&
+                  !cs.tile_resources.secondary_bytes);
+         }
+         CHECK(cs.cr.bg.partial.usc == before.bg.partial.usc &&
+               cs.cr.eot.partial.usc == before.eot.partial.usc &&
+               cs.cr.eot.main.usc == before.eot.main.usc);
+         CHECK(!cs.render_pack_elided && !cs.render_pack_has_full_programs);
+         CHECK(r->g17p_direct_color_resolve == (mode != 2));
+         CHECK(cs.cr.process_empty_tiles == before.process_empty_tiles);
+         CHECK(hk_render_needs_meta_resolve(r) == (mode == 2));
+         CHECK(r->color_att[0].resolve_iview == &res &&
+               r->color_att[0].resolve_mode == VK_RESOLVE_MODE_AVERAGE_BIT);
+      }
+   }
+
+   /* A second STORE forces a shader resolve. Try both slot orders so a
+    * per-slot guard cannot drop a store before seeing the resolve. */
+   dyn->ms.rasterization_samples = src.vk.samples = VK_SAMPLE_COUNT_4_BIT;
+   dyn->ms.sample_mask = BITFIELD_MASK(4);
+   att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   for (unsigned rt = 0; rt < 2; ++rt) {
+      struct hk_cs cs = {.type = HK_CS_VDM, .tile_resources.stage = tile_stage};
+      VkRenderingAttachmentInfo atts[2];
+      atts[rt] = att;
+      atts[1 - rt] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&other),
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo mrt = info;
+      mrt.colorAttachmentCount = 2;
+      mrt.pColorAttachments = atts;
+      *r = saved;
+      r->zls_first_cs = &cs;
+      r->color_att_count = 2;
+      r->color_written = BITFIELD_BIT(rt);
+      r->color_covered = 0;
+      r->g17p_direct_color_resolve = false;
+      r->tilebuffer = hk_tilebuffer_layout(dev, formats, sizeof(VkFormat),
+                                           2, 4, false, false, 3);
+      for (unsigned i = 0; i < 2; ++i)
+         hk_attachment_init(&r->color_att[i], &atts[i]);
+
+      cs.cr.eot.main = hk_build_bg_eot(cmd, &mrt, true, false, false, NULL);
+      CHECK(background_ops[0] == AGX_EOT_STORE &&
+            background_ops[1] == AGX_EOT_STORE);
+      cs.cr.eot.partial = hk_build_bg_eot(cmd, &mrt, true, true, false, NULL);
+      cs.cr.bg.partial = hk_build_bg_eot(cmd, &mrt, false, true, false, NULL);
+      cs.cr.bg.main = hk_build_bg_eot(cmd, &mrt, false, false, false, NULL);
+      CHECK(cs.cr.eot.main.usc && cs.cr.eot.partial.usc &&
+            cs.cr.bg.partial.usc && cs.cr.bg.main.usc);
+      CHECK(!r->g17p_direct_color_resolve && hk_render_needs_meta_resolve(r));
+      const struct hk_render_registers before = cs.cr;
+
+      /* Simulate a partial draw leaving empty tiles, then a full overwrite.
+       * Set the proof mask directly so the fixture can also cover RT1. */
+      for (unsigned full = 0; full < 2; ++full) {
+         r->color_covered = full ? BITFIELD_BIT(rt) : 0;
+         hk_g17p_finish_color(cmd, &cs);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk));
+         CHECK(!r->g17p_direct_color_resolve && !cs.cr.process_empty_tiles);
+         CHECK(hk_render_needs_meta_resolve(r));
+         CHECK(!cs.render_pack_elided && !cs.render_pack_has_full_programs);
+         CHECK(cs.cr.eot.main.usc == before.eot.main.usc &&
+               cs.cr.eot.partial.usc == before.eot.partial.usc &&
+               cs.cr.bg.partial.usc == before.bg.partial.usc);
+         CHECK(cs.cr.bg.main.usc &&
+               (cs.cr.bg.main.usc != before.bg.main.usc) == full);
+         CHECK(background_ops[rt] == (full ? AGX_BG_CLEAR : AGX_BG_LOAD));
+         CHECK(background_ops[1 - rt] == AGX_BG_LOAD);
+      }
+   }
+   dyn->ms.rasterization_samples = dyn->ms.sample_mask = 1;
+   *r = saved;
+}
+
+static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
    struct hk_instance *instance = calloc(1, sizeof(*instance));
@@ -5554,16 +5760,16 @@ check_chip(enum agx_chip chip, unsigned clusters)
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
 
-   struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 65536, 0, 0, NULL);
    cmd->ioto = (struct hk_ioto_arena){
       .bo = ioto, .map = ioto->_map, .base = ioto->va->addr, .capacity = ioto->size,
    };
-   struct agx_bo *usc = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   struct agx_bo *usc = __wrap_agx_bo_create(&dev->dev, 65536, 0, 0, NULL);
    cmd->uploader.usc = (struct hk_uploader){
       .map = usc->_map, .base = usc->va->addr, .capacity = usc->size,
       .cpu_cached = true,
    };
-   struct agx_bo *data = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   struct agx_bo *data = __wrap_agx_bo_create(&dev->dev, 65536, 0, 0, NULL);
    cmd->uploader.main = (struct hk_uploader){
       .map = data->_map, .base = data->va->addr, .capacity = data->size,
       .cpu_cached = true,
@@ -5616,6 +5822,8 @@ check_chip(enum agx_chip chip, unsigned clusters)
    gfx->render.zls_first_cs = &stream;
 
    dyn->rs.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
+   if (agx_chip_hal300_path(chip))
+      check_resolve_load(cmd);
    check_buffered_draws(cmd);
 
    /* Raw load_vertex_id depends on firstVertex: non-zero start must not cover. */

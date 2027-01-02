@@ -4950,14 +4950,10 @@ hk_split_pass_keeps_clears(struct hk_cmd_buffer *cmd, const struct hk_cs *last,
  * The partial-render background program still reloads it, from the memory no
  * store touched. The rebuild preserves clear values on full-area passes and
  * refuses partial-area clears or attachment flags, so other passes keep their
- * programs. On M5 that also excludes resolves; a G17P pass without a direct
- * resolve resolves after the pass, from the memory this store would have left
- * unchanged. A continuation of the pass restores the full programs
- * (hk_m5_pass_merge_begin()).
+ * programs. A continuation restores the full programs (hk_m5_pass_merge_begin()).
  *
- * A G17P pass with a direct resolve carries that resolve in its end-of-tile
- * programs, which this rebuild would lose, so such a pass keeps them and its
- * stores. Only the main background program of a covered attachment changes
+ * Keep both end-of-tile programs for direct resolves and for all HAL300
+ * colour resolves. Only the main background of a covered attachment changes
  * (hk_g17p_note_first_draw()): the first draw overwrites every sample before
  * the resolve reads it, so the tile load is dropped. A zink multisample pass
  * that resolves into its blit target and keeps the samples (LOAD/STORE, as GL
@@ -4969,7 +4965,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
    const bool direct_resolve =
-      !hal300 && (render->g17p_direct_color_resolve || render->agx2_resolve_mask);
+      render->g17p_direct_color_resolve || render->agx2_resolve_mask;
    /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G)
     * requires a supported colour imageblock for its empty end-of-tile program
     * (hk_build_m5_empty_bg_eot()), multisampled ones included. */
@@ -4990,6 +4986,23 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       render->area.extent.width < render->cr.width ||
       render->area.extent.height < render->cr.height;
 
+   /* The HAL300 MRT builder selects a resolve path for the entire pass.
+    * Even an unrelated STORE affects that choice. Keep it fixed once
+    * BeginRendering has set up empty tiles and tracked the resolve targets. */
+   bool hal300_resolve = false;
+   if (hal300) {
+      for (unsigned i = 0; i < render->color_att_count; ++i) {
+         if (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE) {
+            hal300_resolve = true;
+            break;
+         }
+      }
+
+      /* A fused resume has already consumed the RESUMING flag. */
+      HK_COVER_REJECT_IF(hal300_resolve && render->resumed_in_cb, "resume");
+   }
+   const bool keep_eot = direct_resolve || hal300_resolve;
+
    VkRenderingAttachmentInfo atts[HK_MAX_RTS], bg_atts[HK_MAX_RTS];
    uint8_t elide = 0, covered = 0;
    /* For a closed first stream only replace its initial load. Never
@@ -5002,8 +5015,6 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       HK_COVER_REJECT_IF(att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
                          incomplete_render_area, "clear_area");
       HK_COVER_REJECT_IF(att->flags, "attachment_flags");
-      HK_COVER_REJECT_IF(hal300 && att->resolve_mode != VK_RESOLVE_MODE_NONE,
-                         "resolve");
 
       atts[i] = (VkRenderingAttachmentInfo){
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -5020,11 +5031,15 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                 sizeof(att->clear_colour));
       }
       bg_atts[i] = atts[i];
-      /* Dropping a store would also drop a direct resolve in the same
-       * end-of-tile program. A store of undefined contents stays in a pass
-       * whose submission may drop the load of another attachment: that needs
-       * the pass to keep all its stores, and saves more. */
-      if (!split && !direct_resolve && att->iview &&
+      /* The background reads only the multisample source. */
+      if (hal300_resolve) {
+         bg_atts[i].resolveMode = VK_RESOLVE_MODE_NONE;
+         bg_atts[i].resolveImageView = VK_NULL_HANDLE;
+      }
+
+      /* Keep all stores for a deferred coverage decision. Dropping a load
+       * at submission saves more than dropping a store of undefined data. */
+      if (!split && !keep_eot && att->iview &&
           (att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
            (!candidate && hk_attachment_store_undefined(att))) &&
           att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
@@ -5075,6 +5090,13 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_bg_eot bg_main = hk_build_bg_eot(
       cmd, &bg_info, false, false, incomplete_render_area, NULL);
    hk_bg_note_api_ops(cmd, &bg_main, atts, elide | covered);
+   /* Submission may select either the original or the covered background. */
+   if (hal300_resolve && cs->tile_resources.stage) {
+      struct drm_asahi_render_program *tile = &cs->tile_resources;
+      tile->primary_bytes = MAX2(tile->primary_bytes, bg_main.primary_storage_B);
+      tile->secondary_bytes =
+         MAX2(tile->secondary_bytes, bg_main.staging_storage_B);
+   }
    if (candidate) {
       if (!vk_command_buffer_has_error(&cmd->vk) && bg_main.usc) {
          cs->cover_draw.mask = covered;
@@ -5085,7 +5107,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
       return;
    }
-   if (direct_resolve || !elide) {
+   if (keep_eot || !elide) {
       /* Covered attachments only: the end-of-tile programs and partial-render
        * reload stay as they are. */
       if (vk_command_buffer_has_error(&cmd->vk))
@@ -5107,6 +5129,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    const struct hk_bg_eot eot_main =
       hk_build_bg_eot(cmd, &info, true, false, incomplete_render_area, NULL);
+   assert(!render->g17p_direct_color_resolve);
    const struct hk_bg_eot eot_partial =
       hk_build_bg_eot(cmd, &info, true, true, incomplete_render_area, NULL);
    if (vk_command_buffer_has_error(&cmd->vk))
