@@ -6183,6 +6183,233 @@ test_overlap_v2_sync_tracking_contracts(void)
    test_mode = 0;
 }
 
+/* Verify hk_sync_note_cdm_image_copy_end() exact tracking (including UAB
+ * coexistence and fail-closed negatives) and CB14 S1(img)->S2(pure-buf cull)
+ * ->S3(meta image copy) split preservation across both record-time split and
+ * EndCommandBuffer() merge, plus downstream TA disjointness/RAW soundness. */
+static void
+test_cdm_image_copy_tracking_and_cb14_meta_split(void)
+{
+   const enum agx_chip saved_chip = dev->dev.chip;
+   const uint64_t saved_feats = dev->dev.params.features;
+   dev->dev.chip = AGX_CHIP_G16G;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                              DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS |
+                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                              DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
+                              DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS;
+
+   enum {
+      COPY_OK = 0,
+      COPY_OK_WITH_UAB,
+      COPY_NEG_NULL_SRC,
+      COPY_NEG_SRC_ALIAS_FD,
+      COPY_NEG_SRC_BUF_ALIAS,
+      COPY_NEG_SRC_LINEAR,
+      COPY_NEG_DST_SPARSE,
+      COPY_NEG_WRITE_END_FALLBACK,
+   };
+   for (unsigned mode = COPY_OK; mode <= COPY_NEG_WRITE_END_FALLBACK; ++mode) {
+      test_mode = 300 + mode;
+      struct hk_cmd_buffer *cmd = cmd_new();
+      struct hk_cs *cs = rzalloc(ctx, struct hk_cs);
+      cs->type = HK_CS_CDM;
+      list_addtail(&cs->node, &cmd->control_streams);
+      cmd->current_cs.cs = cs;
+      hk_sync_stream_created(cmd, cs, &cmd->current_cs.cs, true);
+      cs->sync.kind = HK_SYNC_XFER | HK_SYNC_GFX_MEM;
+
+      struct hk_image src = {
+         .vk = {
+            .image_type = VK_IMAGE_TYPE_2D,
+            .tiling = mode == COPY_NEG_SRC_LINEAR ? VK_IMAGE_TILING_LINEAR
+                                                  : VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x810000}},
+         .alias_fd = mode == COPY_NEG_SRC_ALIAS_FD,
+         .has_buf_va_alias = mode == COPY_NEG_SRC_BUF_ALIAS,
+      };
+      struct hk_image dst = {
+         .vk = {
+            .image_type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .create_flags = mode == COPY_NEG_DST_SPARSE
+                               ? VK_IMAGE_CREATE_SPARSE_BINDING_BIT
+                               : 0,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x820000}},
+      };
+      const uint64_t b_src = hk_sync_image_bloom(0x810000);
+      const uint64_t b_dst = hk_sync_image_bloom(0x820000);
+      const uint64_t b_uab_base = hk_sync_image_bloom(0x830000);
+
+      if (mode == COPY_OK_WITH_UAB) {
+         cs->stats.cmds = 1;
+         cs->sync.cdm_img_access_cmds = 1;
+         cs->sync.cdm_write_img_cmds = 1;
+         cs->sync.cdm_write_img_tile_tracked_cmds = 1;
+         cs->sync.cdm_write_buf_tracked_cmds = 1;
+         cs->sync.cdm_read_buf_tracked_cmds = 1;
+         cs->sync.cdm_img_access_bloom = UINT64_MAX;
+         cs->sync.cdm_access_uab_base_bloom = b_uab_base;
+         cs->sync.cdm_access_uab_img_sets.count = 1;
+      }
+
+      struct hk_sync_cdm_write_scope scope;
+      hk_sync_note_cdm_image_write_begin(cmd, &scope);
+      cs->stats.cmds++;
+      if (mode == COPY_NEG_WRITE_END_FALLBACK) {
+         hk_sync_note_cdm_image_write_end(cmd, &scope, &dst);
+      } else {
+         hk_sync_note_cdm_image_copy_end(
+            cmd, &scope, mode == COPY_NEG_NULL_SRC ? NULL : &src, &dst);
+      }
+
+      if (mode == COPY_OK) {
+         CHECK(cs->sync.reads_images && cs->sync.writes_images);
+         CHECK(cs->sync.cdm_tracked_write_bloom == b_dst);
+         CHECK(cs->sync.cdm_write_img_partial_bloom == b_dst);
+         CHECK(cs->sync.cdm_img_access_bloom == (b_src | b_dst));
+         CHECK(cs->sync.cdm_access_uab_base_bloom == (b_src | b_dst));
+         CHECK(!cs->sync.cdm_access_uab_poisoned);
+         CHECK(cs->sync.cdm_dst_only_img_cmds == 0);
+         CHECK(hk_sync_cdm_write_img_exact(cs, cs->sync.kind, false));
+         CHECK(hk_sync_cdm_img_access_exact(cs, cs->sync.kind, false));
+         CHECK(hk_sync_cdm_buf_write_exact(cs, cs->sync.kind, false));
+         CHECK(hk_sync_cdm_buf_read_exact(cs, cs->sync.kind, false));
+      } else if (mode == COPY_OK_WITH_UAB) {
+         CHECK(cs->sync.cdm_img_access_cmds == 2);
+         CHECK(cs->sync.cdm_img_access_bloom == UINT64_MAX);
+         CHECK(!cs->sync.cdm_access_uab_poisoned);
+         CHECK(cs->sync.cdm_access_uab_base_bloom ==
+               (b_uab_base | b_src | b_dst));
+         CHECK(hk_sync_cdm_img_access_exact(cs, cs->sync.kind, false));
+      } else if (mode == COPY_NEG_WRITE_END_FALLBACK) {
+         CHECK(cs->sync.cdm_read_buf_poisoned);
+         CHECK(cs->sync.cdm_access_uab_poisoned);
+         CHECK(!hk_sync_cdm_img_access_exact(cs, cs->sync.kind, false));
+         CHECK(!hk_sync_cdm_buf_read_exact(cs, cs->sync.kind, false));
+      } else {
+         CHECK(cs->sync.cdm_write_buf_poisoned);
+         CHECK(cs->sync.cdm_read_buf_poisoned);
+         CHECK(cs->sync.cdm_access_uab_poisoned);
+         CHECK(!hk_sync_cdm_write_img_exact(cs, cs->sync.kind, false));
+         CHECK(!hk_sync_cdm_img_access_exact(cs, cs->sync.kind, false));
+         CHECK(!hk_sync_cdm_buf_write_exact(cs, cs->sync.kind, false));
+         CHECK(!hk_sync_cdm_buf_read_exact(cs, cs->sync.kind, false));
+      }
+   }
+
+   /* Subtest B: CB14 S1(vdm+img) -> S2(pure-buf cull) -> S3(meta image copy)
+    * split preservation + DAG rewind + downstream TA disjointness/RAW check. */
+   enum {
+      CB14_OK = 0,
+      CB14_NEG_S2_RAW_S1,
+      CB14_NEG_TA_RAW_S3_DST,
+   };
+   for (unsigned mode = CB14_OK; mode <= CB14_NEG_TA_RAW_S3_DST; ++mode) {
+      test_mode = 320 + mode;
+      struct hk_queue *q = queue_new();
+      struct hk_image img_src = {
+         .vk = {
+            .image_type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x910000}},
+      };
+      struct hk_image img_dst = {
+         .vk = {
+            .image_type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x920000}},
+      };
+      const uint64_t b_src = hk_sync_image_bloom(0x910000);
+      const uint64_t b_dst = hk_sync_image_bloom(0x920000);
+      const uint64_t b_other = hk_sync_image_bloom(0x930000);
+      const uint64_t b_att_after = hk_sync_image_bloom(0x940000);
+
+      struct hk_cmd_buffer *cb13 = cmd_new();
+      struct hk_cs *r_cb13 = tracked_render(cb13, b_src, false);
+      CHECK(hk_sync_va_ranges_add_size(&r_cb13->sync.fs_read_buf_ranges,
+                                       0x40000, 64));
+
+      struct hk_cmd_buffer *cb14 = cmd_new();
+      struct hk_cs *s1 = tracked_dispatch(cb14, 0x30000, 0x31000, b_other, b_src);
+      s1->sync.dep[vdm].prior = HK_SYNC_GFX;
+      cb14->current_cs.cs = s1;
+
+      /* Pure-buffer cull splits out of S1. */
+      hk_sync_maybe_split_image_buf_cs(cb14, false, true);
+      CHECK(cb14->current_cs.cs == NULL);
+      const uint64_t s2_rd = mode == CB14_NEG_S2_RAW_S1 ? 0x30000 : 0x81000;
+      struct hk_cs *s2 = tracked_dispatch(cb14, 0x80000, s2_rd, 0, 0);
+      s2->sync.dep[vdm].prior = HK_SYNC_GFX;
+      s2->sync.dep[cdm].cut = s1;
+      cb14->current_cs.cs = s2;
+
+      /* Meta image copy splits out of S2 even though S1 covered dep[vdm]. */
+      hk_sync_maybe_split_image_buf_cs(cb14, true, false);
+      CHECK(cb14->current_cs.cs == NULL);
+
+      struct hk_cs *s3 = rzalloc(ctx, struct hk_cs);
+      s3->type = HK_CS_CDM;
+      list_addtail(&s3->node, &cb14->control_streams);
+      cb14->current_cs.cs = s3;
+      hk_sync_stream_created(cb14, s3, &cb14->current_cs.cs, true);
+      s3->sync.kind = HK_SYNC_XFER | HK_SYNC_GFX_MEM;
+      s3->sync.dep[vdm].prior = HK_SYNC_GFX;
+      s3->sync.dep[cdm].cut = s2;
+      struct hk_sync_cdm_write_scope scope;
+      hk_sync_note_cdm_image_write_begin(cb14, &scope);
+      s3->stats.cmds = 1;
+      hk_sync_note_cdm_image_copy_end(cb14, &scope, &img_src, &img_dst);
+
+      /* EndCommandBuffer() merge gate preserves both splits. */
+      CHECK(hk_sync_merge_delays(cb14, s1, s2));
+      CHECK(hk_sync_merge_delays(cb14, s2, s3));
+
+      /* Downstream render after S3 (models CB18 i=56/57 after a6b1731e). */
+      struct hk_cs *r_after = tracked_render(cb14, b_att_after, false);
+      r_after->sync.vtx_images = true;
+      r_after->sync.vtx_img_dims = HK_IMG_DIM_2D;
+      r_after->sync.vtx_img_bloom =
+         mode == CB14_NEG_TA_RAW_S3_DST ? b_dst : b_other;
+      r_after->sync.dep[cdm].cut = s3;
+      r_after->sync.dep_ta[cdm].cut = s3;
+
+      struct hk_cmd_buffer *cbs[] = {cb13, cb14};
+      struct hk_sync_resolved res[5] = {0};
+      hk_sync_assign_submit_slots(cb13);
+      hk_sync_assign_submit_slots(cb14);
+      CHECK(hk_sync_resolve_submit(q, cbs, 2, false, false, 0, res));
+
+      /* S1 and S3 wait on R_cb13; S2 rewinds past R_cb13! */
+      CHECK(res[1].barrier[vdm] == 1);
+      CHECK(res[2].barrier[vdm] == none);
+      CHECK(res[3].barrier[vdm] == 1);
+      if (mode == CB14_NEG_S2_RAW_S1)
+         CHECK(res[2].barrier[cdm] == 1);
+      else
+         CHECK(res[2].barrier[cdm] == none);
+
+      /* R_after TA rewinds past S3 when VS images are disjoint from S3 dst,
+       * and fails closed on real RAW when VS samples S3 dst. */
+      if (mode == CB14_NEG_TA_RAW_S3_DST)
+         CHECK(res[4].barrier_ta[cdm] == 3);
+      else
+         CHECK(res[4].barrier_ta[cdm] != 3);
+   }
+
+   dev->dev.chip = saved_chip;
+   dev->dev.params.features = saved_feats;
+   test_mode = 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6250,6 +6477,7 @@ main(int argc, char **argv)
    test_cb18_image_batches_split_and_raw_soundness();
    test_beamng_shadow_cascade_overlap_and_hazards();
    test_overlap_v2_sync_tracking_contracts();
+   test_cdm_image_copy_tracking_and_cb14_meta_split();
    ralloc_free(ctx);
    printf("%u checks passed\n", checks);
    return 0;

@@ -8161,6 +8161,26 @@ hk_sync_vdm_wait_covered_by_prev_img_cdm(const struct hk_cmd_buffer *cmd,
    return false;
 }
 
+static bool
+hk_sync_has_prev_vdm_img_cdm(const struct hk_cmd_buffer *cmd,
+                             const struct hk_cs *cs)
+{
+   for (const struct list_head *p = cs->node.prev;
+        p != &cmd->control_streams; p = p->prev) {
+      const struct hk_cs *prev = list_entry(p, struct hk_cs, node);
+      if (prev->type == HK_CS_VDM)
+         break;
+      if (prev->type != HK_CS_CDM || !prev->stats.cmds)
+         continue;
+      if (prev->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET))
+         continue;
+      if (hk_sync_cs_accesses_images(prev) &&
+          hk_sync_cs_has_vdm_render_wait(prev))
+         return true;
+   }
+   return false;
+}
+
 static inline bool
 hk_sync_vdm_dep_stronger(const struct hk_sync_dep *a,
                          const struct hk_sync_dep *b)
@@ -8303,6 +8323,9 @@ hk_sync_maybe_split_image_buf_cs(struct hk_cmd_buffer *cmd,
                     (dep[HK_SYNC_VDM].prior & ~HK_SYNC_CHAIN_STAGES) != 0) &&
                    !hk_sync_vdm_wait_covered_by_prev_img_cdm(cmd, cs, &dep[HK_SYNC_VDM]);
       }
+      if (!has_vdm && (cs->sync.kind & HK_SYNC_COMPUTE) &&
+          hk_sync_has_prev_vdm_img_cdm(cmd, cs))
+         has_vdm = true;
       if (has_vdm) {
          if (hk_sync_cs_has_vtx_consumer_cut(cmd, cs))
             cs->sync.cdm_vtx_consumer_cut = true;
@@ -8385,23 +8408,29 @@ hk_sync_merge_delays(struct hk_cmd_buffer *cmd, const struct hk_cs *into,
       if (into_imgs != from_imgs) {
          const struct hk_cs *img_cs = into_imgs ? into : from;
          const struct hk_cs *buf_cs = into_imgs ? from : into;
-         if (hk_sync_cs_has_vdm_render_wait(img_cs) &&
-             !hk_sync_vdm_wait_covered_by_prev_img_cdm(
-                cmd, img_cs, &img_cs->sync.dep[HK_SYNC_VDM]) &&
-             hk_sync_cs_pure_buf_split_ok(buf_cs)) {
+         if (hk_sync_cs_pure_buf_split_ok(buf_cs)) {
             const bool buf_is_compute =
                (buf_cs->sync.kind & HK_SYNC_COMPUTE) != 0;
-            if (into_imgs) {
-               if (buf_is_compute)
-                  return true;
-            } else if (buf_is_compute) {
-               if (hk_sync_vdm_dep_stronger(&img_cs->sync.dep[HK_SYNC_VDM],
-                                            &buf_cs->sync.dep[HK_SYNC_VDM]) ||
-                   hk_sync_later_pure_buf_compute_in_cluster(cmd, from, NULL))
-                  return true;
-            } else if (hk_sync_later_pure_buf_compute_in_cluster(cmd, from,
-                                                                 buf_cs)) {
+            if (!into_imgs && buf_is_compute &&
+                (hk_sync_cs_has_vdm_render_wait(img_cs) ||
+                 hk_sync_cs_has_vdm_render_wait(buf_cs)) &&
+                hk_sync_has_prev_vdm_img_cdm(cmd, buf_cs))
                return true;
+            if (hk_sync_cs_has_vdm_render_wait(img_cs) &&
+                !hk_sync_vdm_wait_covered_by_prev_img_cdm(
+                   cmd, img_cs, &img_cs->sync.dep[HK_SYNC_VDM])) {
+               if (into_imgs) {
+                  if (buf_is_compute)
+                     return true;
+               } else if (buf_is_compute) {
+                  if (hk_sync_vdm_dep_stronger(&img_cs->sync.dep[HK_SYNC_VDM],
+                                               &buf_cs->sync.dep[HK_SYNC_VDM]) ||
+                      hk_sync_later_pure_buf_compute_in_cluster(cmd, from, NULL))
+                     return true;
+               } else if (hk_sync_later_pure_buf_compute_in_cluster(cmd, from,
+                                                                    buf_cs)) {
+                  return true;
+               }
             }
          }
       }
@@ -14060,9 +14089,30 @@ vdm_stream_ta_demote_fs_safe(const struct hk_cs *cs, uint16_t kind,
           cs->sync.fs_read_buf_tracked_cmds == cs->stats.cmds;
 }
 
-void
-hk_sync_note_cdm_image_write_end_ex(
+static bool
+cdm_meta_image_trackable(struct hk_cmd_buffer *cmd,
+                         const struct hk_image *image, uint64_t *bloom_out)
+{
+   bool alias_img = false;
+   const bool ok =
+      image && !image->alias_fd &&
+      !__atomic_load_n(&image->has_buf_va_alias, __ATOMIC_SEQ_CST) &&
+      !hk_image_attachment_reaches_memory(image, &alias_img) && !alias_img &&
+      image->vk.tiling != VK_IMAGE_TILING_LINEAR &&
+      !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+   if (!ok)
+      return false;
+   const uint64_t bloom = hk_image_att_bloom_cmd(cmd, &image->vk);
+   if (!bloom || bloom == UINT64_MAX)
+      return false;
+   *bloom_out = bloom;
+   return true;
+}
+
+static void
+hk_sync_note_cdm_image_write_end_impl(
    struct hk_cmd_buffer *cmd, const struct hk_sync_cdm_write_scope *scope,
+   const struct hk_image *src_image, bool has_src_image,
    const struct hk_image *dst_image, bool allow_gfx_override,
    bool whole_tile_fill, bool dst_image_only)
 {
@@ -14083,9 +14133,12 @@ hk_sync_note_cdm_image_write_end_ex(
          hk_sync_va_ranges_poison(&cs_before->sync.cdm_read_buf_ranges);
          cs_before->sync.cdm_tracked_write_bloom = UINT64_MAX;
          cs_before->sync.cdm_img_access_bloom = UINT64_MAX;
+         cs_before->sync.cdm_access_uab_poisoned = true;
          cs_before->sync.cdm_dst_only_img_cmds = 0;
          cs_before->sync.cdm_write_img_partial_bloom = UINT64_MAX;
          cs_before->sync.writes_images = true;
+         if (has_src_image)
+            cs_before->sync.reads_images = true;
          if (cmd->sync.kind_override & HK_SYNC_GFX)
             cs_before->sync.has_untracked_gfx_cdm = true;
       }
@@ -14100,9 +14153,12 @@ hk_sync_note_cdm_image_write_end_ex(
          hk_sync_va_ranges_poison(&cs->sync.cdm_read_buf_ranges);
          cs->sync.cdm_tracked_write_bloom = UINT64_MAX;
          cs->sync.cdm_img_access_bloom = UINT64_MAX;
+         cs->sync.cdm_access_uab_poisoned = true;
          cs->sync.cdm_dst_only_img_cmds = 0;
          cs->sync.cdm_write_img_partial_bloom = UINT64_MAX;
          cs->sync.writes_images = true;
+         if (has_src_image)
+            cs->sync.reads_images = true;
          if (cmd->sync.kind_override & HK_SYNC_GFX)
             cs->sync.has_untracked_gfx_cdm = true;
          hk_sync_cdm_write_scope_end_parent(cmd, scope, cs, cs->stats.cmds);
@@ -14117,33 +14173,37 @@ hk_sync_note_cdm_image_write_end_ex(
    }
 
    cs->sync.writes_images = true;
+   if (has_src_image)
+      cs->sync.reads_images = true;
 
-   bool alias_img = false;
    const bool kind_override_ok =
       !cmd->sync.kind_override ||
       (allow_gfx_override && cmd->sync.kind_override == HK_SYNC_GFX);
    /* Every image-write helper emitted inside brl_sync_transition_begin..end
     * (storage decompress/reset, fast clear, compressed zero-init) only writes
     * the validated optimal non-aliased dst_image with zero buffer writes.
+    * Image-to-image compute copies additionally read only the validated
+    * optimal non-aliased src_image with zero buffer reads/writes.
     * Aliased, linear, sparse, and untracked transitions (e.g. AX03 decode)
     * still fail closed here or via tracked-cmd counts. */
-   const bool dst_ok =
-      dst_image && !dst_image->alias_fd &&
-      !__atomic_load_n(&dst_image->has_buf_va_alias, __ATOMIC_SEQ_CST) &&
+   uint64_t bloom = 0;
+   uint64_t src_bloom = 0;
+   const bool scope_ok =
       !hk_sync_cmd_alias_scope(cmd) && kind_override_ok &&
-      !cmd->state.sparse_ro_xfer_write &&
-      !hk_image_attachment_reaches_memory(dst_image, &alias_img) &&
-      !alias_img && dst_image->vk.tiling != VK_IMAGE_TILING_LINEAR &&
-      !(dst_image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
-   const uint64_t bloom =
-      dst_ok ? hk_image_att_bloom_cmd(cmd, &dst_image->vk) : UINT64_MAX;
-   if (!dst_ok || !bloom || bloom == UINT64_MAX) {
+      !cmd->state.sparse_ro_xfer_write;
+   const bool dst_ok = scope_ok &&
+      cdm_meta_image_trackable(cmd, dst_image, &bloom);
+   const bool src_ok = !has_src_image ||
+      (scope_ok && cdm_meta_image_trackable(cmd, src_image, &src_bloom));
+   const uint64_t acc_bloom = has_src_image ? (bloom | src_bloom) : bloom;
+   if (!dst_ok || !src_ok || acc_bloom == UINT64_MAX) {
       cs->sync.cdm_write_buf_poisoned = true;
       hk_sync_va_ranges_poison(&cs->sync.cdm_write_buf_ranges);
       cs->sync.cdm_read_buf_poisoned = true;
       hk_sync_va_ranges_poison(&cs->sync.cdm_read_buf_ranges);
       cs->sync.cdm_tracked_write_bloom = UINT64_MAX;
       cs->sync.cdm_img_access_bloom = UINT64_MAX;
+      cs->sync.cdm_access_uab_poisoned = true;
       cs->sync.cdm_dst_only_img_cmds = 0;
       cs->sync.cdm_write_img_partial_bloom = UINT64_MAX;
       if (cmd->sync.kind_override & HK_SYNC_GFX)
@@ -14161,19 +14221,37 @@ hk_sync_note_cdm_image_write_end_ex(
    if (!cs->sync.cdm_write_buf_poisoned &&
        cs->sync.cdm_write_buf_ranges.exact)
       cs->sync.cdm_write_buf_tracked_cmds += cmds_added;
-   if (dst_image_only) {
-      cs->sync.cdm_img_access_bloom |= bloom;
+   if (dst_image_only || has_src_image) {
+      cs->sync.cdm_img_access_bloom |= acc_bloom;
+      cs->sync.cdm_access_uab_base_bloom |= acc_bloom;
+      if (cs->sync.cdm_access_uab_base_bloom == UINT64_MAX)
+         cs->sync.cdm_access_uab_poisoned = true;
       cs->sync.cdm_img_access_cmds += cmds_added;
-      cs->sync.cdm_dst_only_img_cmds += cmds_added;
+      if (dst_image_only)
+         cs->sync.cdm_dst_only_img_cmds += cmds_added;
+      else
+         cs->sync.cdm_dst_only_img_cmds = 0;
       if (!cs->sync.cdm_read_buf_poisoned &&
           cs->sync.cdm_read_buf_ranges.exact)
          cs->sync.cdm_read_buf_tracked_cmds += cmds_added;
    } else {
       cs->sync.cdm_read_buf_poisoned = true;
       hk_sync_va_ranges_poison(&cs->sync.cdm_read_buf_ranges);
+      cs->sync.cdm_access_uab_poisoned = true;
       cs->sync.cdm_dst_only_img_cmds = 0;
    }
    hk_sync_cdm_write_scope_end_parent(cmd, scope, cs, cmds_added);
+}
+
+void
+hk_sync_note_cdm_image_write_end_ex(
+   struct hk_cmd_buffer *cmd, const struct hk_sync_cdm_write_scope *scope,
+   const struct hk_image *dst_image, bool allow_gfx_override,
+   bool whole_tile_fill, bool dst_image_only)
+{
+   hk_sync_note_cdm_image_write_end_impl(cmd, scope, NULL, false, dst_image,
+                                         allow_gfx_override, whole_tile_fill,
+                                         dst_image_only);
 }
 
 void
@@ -14183,6 +14261,16 @@ hk_sync_note_cdm_image_write_end(struct hk_cmd_buffer *cmd,
 {
    hk_sync_note_cdm_image_write_end_ex(cmd, scope, dst_image, false, false,
                                        false);
+}
+
+void
+hk_sync_note_cdm_image_copy_end(struct hk_cmd_buffer *cmd,
+                                const struct hk_sync_cdm_write_scope *scope,
+                                const struct hk_image *src_image,
+                                const struct hk_image *dst_image)
+{
+   hk_sync_note_cdm_image_write_end_impl(cmd, scope, src_image, true,
+                                         dst_image, false, false, false);
 }
 
 static inline bool

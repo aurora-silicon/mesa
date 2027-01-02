@@ -10966,6 +10966,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       } else if (hk_sync_is_pure_buf_xfer(cmd) && !s->info.writes_images &&
                  !s->info.reads_images && !s->b.info.texture_state_count) {
          hk_sync_maybe_split_image_buf_cs(cmd, false, false);
+      } else if (s->info.writes_images || s->info.reads_images ||
+                 s->b.info.texture_state_count) {
+         hk_sync_maybe_split_image_buf_cs(cmd, true, false);
       }
    }
    const bool cond_active = hk_conditional_render_is_active(
@@ -11288,7 +11291,11 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       }
       write_img_bloom_valid = true;
       cs->sync.cdm_img_access_cmds += cmds_added;
-   } else if (cmds_added > 0) {
+   } else if (cmds_added > 0 &&
+              !(cmd->in_meta && cmd->sync.cdm_write_scope &&
+                !cmd->m5_rt_capture && !invocation_stat &&
+                !selected->b.info.uses_ray_traversal &&
+                !desc->root.cs.trace_rays_addr)) {
       cs->sync.cdm_access_uab_poisoned = true;
    }
    uint64_t ind_lo = orig_ind_addr, ind_hi = 0;

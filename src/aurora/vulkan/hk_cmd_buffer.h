@@ -15039,6 +15039,7 @@ hk_sync_note_cdm_xfer_buf_rw_end(struct hk_cmd_buffer *cmd,
          hk_sync_va_ranges_poison(&cs_before->sync.cdm_read_buf_ranges);
          cs_before->sync.cdm_tracked_write_bloom = UINT64_MAX;
          cs_before->sync.cdm_write_img_partial_bloom = UINT64_MAX;
+         cs_before->sync.cdm_access_uab_poisoned = true;
          cs_before->sync.reads_images = true;
          cs_before->sync.writes_images = true;
       }
@@ -15052,6 +15053,7 @@ hk_sync_note_cdm_xfer_buf_rw_end(struct hk_cmd_buffer *cmd,
          hk_sync_va_ranges_poison(&cs->sync.cdm_read_buf_ranges);
          cs->sync.cdm_tracked_write_bloom = UINT64_MAX;
          cs->sync.cdm_write_img_partial_bloom = UINT64_MAX;
+         cs->sync.cdm_access_uab_poisoned = true;
          cs->sync.reads_images = true;
          cs->sync.writes_images = true;
          hk_sync_cdm_write_scope_end_parent(cmd, scope, cs, cs->stats.cmds);
@@ -15073,6 +15075,7 @@ hk_sync_note_cdm_xfer_buf_rw_end(struct hk_cmd_buffer *cmd,
       hk_sync_va_ranges_poison(&cs->sync.cdm_read_buf_ranges);
       cs->sync.cdm_tracked_write_bloom = UINT64_MAX;
       cs->sync.cdm_write_img_partial_bloom = UINT64_MAX;
+      cs->sync.cdm_access_uab_poisoned = true;
       cs->sync.reads_images = true;
       cs->sync.writes_images = true;
       hk_sync_cdm_write_scope_end_parent(cmd, scope, cs, cmds_added);
@@ -15178,6 +15181,10 @@ void hk_sync_note_cdm_image_write_end_ex(
 void hk_sync_note_cdm_image_write_end(
    struct hk_cmd_buffer *cmd, const struct hk_sync_cdm_write_scope *scope,
    const struct hk_image *dst_image);
+
+void hk_sync_note_cdm_image_copy_end(
+   struct hk_cmd_buffer *cmd, const struct hk_sync_cdm_write_scope *scope,
+   const struct hk_image *src_image, const struct hk_image *dst_image);
 
 /* Whether a compute-stream shader launch could write to a
  * SPARSE_RESIDENCY_BIT buffer whose lazy RO shadow may be read by

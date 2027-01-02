@@ -11654,6 +11654,7 @@ hk_note_tiled_xfer_write(struct hk_cmd_buffer *cmd)
 static void
 hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
                            struct libagx_copy_image_args args,
+                           const struct hk_image *src_image,
                            const struct hk_image *dst_image)
 {
    if (args.slice_count == 0)
@@ -11679,8 +11680,12 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
    libagx_copy_image_struct(
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
-   if (dst_image)
-      hk_sync_note_cdm_image_write_end(cmd, &img_scope, dst_image);
+   if (dst_image) {
+      if (src_image)
+         hk_sync_note_cdm_image_copy_end(cmd, &img_scope, src_image, dst_image);
+      else
+         hk_sync_note_cdm_image_write_end(cmd, &img_scope, dst_image);
+   }
    cmd->state.xfer_global_store_recording = was_global_store;
    if (args.dest_tiled)
       hk_note_tiled_xfer_write(cmd);
@@ -11774,7 +11779,7 @@ hk_g17p_copy_uncompressed_buffer_to_image(
          args.slice_count = plan.slice_count;
          args.dest_slice_stride_B = layout->layer_stride_B;
          args.src_slice_stride_B = plan.buffer_slice_stride_B;
-         hk_dispatch_raw_image_copy(cmd, args, image);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, image);
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
          continue;
@@ -11826,7 +11831,7 @@ hk_g17p_copy_uncompressed_buffer_to_image(
          /* Upload regions and layers are independent.  The consumer's
           * transfer barrier supplies ordering before mip generation or
           * sampling, so do not serialize the upload batch itself. */
-         hk_dispatch_raw_image_copy(cmd, args, image);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, image);
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
       }
@@ -12513,7 +12518,7 @@ hk_g17p_copy_compressed_buffer_to_image(
          args.slice_count = plan.slice_count;
          args.dest_slice_stride_B = layout->layer_stride_B;
          args.src_slice_stride_B = plan.buffer_slice_stride_B;
-         hk_dispatch_raw_image_copy(cmd, args, image);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, image);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
          continue;
@@ -12531,7 +12536,7 @@ hk_g17p_copy_compressed_buffer_to_image(
           * rebuilding and uploading the same Ioto program during STK texture
           * loading. Keep the same weak inter-dispatch barrier as that path;
           * slices are independent. */
-         hk_dispatch_raw_image_copy(cmd, args, image);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, image);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
       }
@@ -12617,7 +12622,7 @@ hk_g17p_copy_compressed_image_to_buffer(
          args.slice_count = plan.slice_count;
          args.dest_slice_stride_B = plan.buffer_slice_stride_B;
          args.src_slice_stride_B = layout->layer_stride_B;
-         hk_dispatch_raw_image_copy(cmd, args, NULL);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, NULL);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
          continue;
@@ -12629,7 +12634,7 @@ hk_g17p_copy_compressed_image_to_buffer(
          args.dest = base_dst + slice * plan.buffer_slice_stride_B;
          args.src = base_src + ail_get_layer_level_B(layout, src_slice, level);
 
-         hk_dispatch_raw_image_copy(cmd, args, NULL);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, NULL);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
       }
@@ -12804,7 +12809,7 @@ hk_g17p_copy_uncompressed_image_to_buffer_unaligned_compat(
          args.slice_count = plan.slice_count;
          args.dest_slice_stride_B = plan.buffer_slice_stride_B;
          args.src_slice_stride_B = layout->layer_stride_B;
-         hk_dispatch_raw_image_copy(cmd, args, NULL);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, NULL);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
          continue;
@@ -12816,7 +12821,7 @@ hk_g17p_copy_uncompressed_image_to_buffer_unaligned_compat(
          args.dest = base_dst + slice * plan.buffer_slice_stride_B;
          args.src = base_src + ail_get_layer_level_B(layout, src_slice, level);
 
-         hk_dispatch_raw_image_copy(cmd, args, NULL);
+         hk_dispatch_raw_image_copy(cmd, args, NULL, NULL);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
       }
@@ -13103,7 +13108,7 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
             args.dest_slice_stride_B = dst_layout->layer_stride_B;
             args.src_slice_stride_B = src_layout->layer_stride_B;
 
-            hk_dispatch_raw_image_copy(cmd, args, dst);
+            hk_dispatch_raw_image_copy(cmd, args, src, dst);
             if (vk_command_buffer_has_error(&cmd->vk))
                return;
             continue;
@@ -13139,7 +13144,7 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                libagx_copy_uint4(cmd, agx_1d(agx_copy_uint4_threads_x(uint4s)),
                                  AGX_BARRIER_OVERLAP, dst_addr, src_addr,
                                  uint4s);
-               hk_sync_note_cdm_image_write_end(cmd, &img_scope, dst);
+               hk_sync_note_cdm_image_copy_end(cmd, &img_scope, src, dst);
                if (vk_command_buffer_has_error(&cmd->vk))
                   return;
                continue;
@@ -13148,7 +13153,7 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
             args.dest = dst_addr;
             args.src = src_addr;
 
-            hk_dispatch_raw_image_copy(cmd, args, dst);
+            hk_dispatch_raw_image_copy(cmd, args, src, dst);
             if (vk_command_buffer_has_error(&cmd->vk))
                return;
          }
@@ -17876,7 +17881,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       }
    }
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-   hk_sync_note_cdm_image_write_end(cmd, &img_scope, dst);
+   hk_sync_note_cdm_image_copy_end(cmd, &img_scope, src, dst);
    if (dst->g17p_storage_decomp) {
       for (uint32_t r = 0; r < info->regionCount; ++r) {
          const VkImageCopy2 *region = &info->pRegions[r];
@@ -18243,16 +18248,19 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
       hk_agx3_gen10_copy_compressed_image(cmd, src_image, dst_image,
                                           pCopyImageInfo);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-      hk_sync_note_cdm_image_write_end(cmd, &img_scope, dst_image);
+      hk_sync_note_cdm_image_copy_end(cmd, &img_scope, src_image, dst_image);
       return;
    }
 
    if (hk_g17p_block_copy_image_supported(
           dev, src_image, dst_image, pCopyImageInfo)) {
+      struct hk_sync_cdm_write_scope img_scope;
+      hk_sync_note_cdm_image_write_begin(cmd, &img_scope);
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       hk_g17p_block_copy_image(cmd, src_image, dst_image, pCopyImageInfo);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      hk_sync_note_cdm_image_copy_end(cmd, &img_scope, src_image, dst_image);
       return;
    }
 
@@ -18278,7 +18286,7 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       hk_g17p_copy_comp_src_image(cmd, src_image, dst_image, pCopyImageInfo);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-      hk_sync_note_cdm_image_write_end(cmd, &img_scope, dst_image);
+      hk_sync_note_cdm_image_copy_end(cmd, &img_scope, src_image, dst_image);
       return;
    }
    /* G17P copies through its native tile renderer, as buffer uploads do.
@@ -18369,7 +18377,7 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
       struct hk_sync_cdm_write_scope img_scope;
       hk_sync_note_cdm_image_write_begin(cmd, &img_scope);
       hk_meta_copy_image2(&cmd->vk, &dev->meta, pCopyImageInfo);
-      hk_sync_note_cdm_image_write_end(cmd, &img_scope, dst_image);
+      hk_sync_note_cdm_image_copy_end(cmd, &img_scope, src_image, dst_image);
    }
 
    hk_meta_end(cmd, &save, bind_point);
