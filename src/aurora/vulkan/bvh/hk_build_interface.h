@@ -908,26 +908,16 @@ struct hk_agx3_plan_node {
    uint32_t job;
 };
 
-/* A plan by area chooses the binary nodes that become native inner nodes by
- * surface area; any other collapses whole levels of three. On M5/M6, builds
- * that prefer fast build skip the search at both levels, so per-frame rebuilds
- * do not pay the extra planner cost.
- *
- * Refits work with either plan: a retained job names the job above it and has
- * its real number of children, whatever binary levels lie between them. AGX3B
- * has HK_AGX3B_PLAN_BY_AREA(). */
+/* Every ray traverses the TLAS. Both native planners spend the area
+ * search there even under PREFER_FAST_BUILD. Only fast BLAS builds fold
+ * whole levels of three. Retained jobs encode the actual parent and child
+ * count, so refits support either topology. */
 #define HK_AGX3_PLAN_BUILD_ALLOW_UPDATE      1u
 #define HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD 8u
-#define HK_AGX3_PLAN_BY_AREA(build_flags)                                       \
-   (((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u)
-
-/* On AGX3B, builds that allow updates plan by area as well: the level of a
- * retained job counts the jobs above it (see hk_agx3_retained_state), not
- * binary levels. Top level builds still do under PREFER_FAST_BUILD: all rays
- * traverse the TLAS and it has far fewer nodes than bottom level builds. */
-#define HK_AGX3B_PLAN_BY_AREA(build_flags, geometry_type)                       \
+#define HK_AGX3_PLAN_BY_AREA(build_flags, geometry_type)                        \
    ((geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR ||                        \
     ((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u)
+#define HK_AGX3B_PLAN_BY_AREA HK_AGX3_PLAN_BY_AREA
 
 /* The phase of a plan by area between phases 1 and 2, over the internal
  * nodes. */

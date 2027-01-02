@@ -1087,10 +1087,7 @@ check_m5_plan_schedule(void)
              (leaves[i] <= 384));
    }
 
-   /* Plans are by area unless PREFER_FAST_BUILD is set, at both levels:
-    * updatable structures without PREFER_FAST_BUILD still benefit from area
-    * planning, while fast builds collapse whole binary levels so per-frame
-    * rebuilds do not pay the extra planner cost.
+   /* Only PREFER_FAST_BUILD bottom levels skip the area search.
     *
     * Static bottom levels pair triangles. A fast build does not spend the time
     * on it, and with updates two triangles need not keep a common edge. */
@@ -1116,22 +1113,13 @@ check_m5_plan_schedule(void)
    };
    for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
       const bool triangles = all_types[t] == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+      const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       for (unsigned f = 0; f < ARRAY_SIZE(policies); ++f) {
-         assert(HK_AGX3_PLAN_BY_AREA(policies[f].flags) == policies[f].by_area);
+         const bool area = tlas || policies[f].by_area;
+         assert(HK_AGX3_PLAN_BY_AREA(policies[f].flags, all_types[t]) == area);
+         assert(HK_AGX3B_PLAN_BY_AREA(policies[f].flags, all_types[t]) == area);
          assert(hk_m5_plan_use_pairs(all_types[t], policies[f].flags) ==
                 (triangles && policies[f].pairs));
-      }
-   }
-
-   /* AGX3B keeps its separate TLAS area-plan policy. */
-   for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
-      const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-      const VkBuildAccelerationStructureFlagsKHR all_flags[] = {
-         0, fast_trace, fast_build, compact, upd, upd | fast_build, upd | fast_trace
-      };
-      for (unsigned f = 0; f < ARRAY_SIZE(all_flags); ++f) {
-         assert(HK_AGX3B_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
-                (tlas || !(all_flags[f] & fast_build)));
       }
    }
 }

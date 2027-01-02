@@ -17,7 +17,7 @@
  *    its own program so the other phases keep 1024 threads/core without
  *    spills, optionally batched with HK_AGX3_PLAN_BATCHED.
  *  - HK_M5_PLAN_FUSED: single-workgroup binary-collapse planner for small
- *    fast-build structures.
+ *    fast-build BLASes.
  *  - HK_M5_PLAN_FUSED + HK_M5_PLAN_FUSED_AREA: single-workgroup surface-area
  *    planner for all other small builds. With HK_AGX3_PLAN_PAIRS as well, for
  *    those that pair triangles.
@@ -270,7 +270,7 @@ plan_by_area()
 #if defined(HK_M5_PLAN_FUSED) && !defined(HK_M5_PLAN_FUSED_AREA)
    return false;
 #else
-   return HK_AGX3_PLAN_BY_AREA(args.build_flags);
+   return HK_AGX3_PLAN_BY_AREA(args.build_flags, args.geometry_type);
 #endif
 }
 

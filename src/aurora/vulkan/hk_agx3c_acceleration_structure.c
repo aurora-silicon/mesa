@@ -786,7 +786,7 @@ static uint32_t
 hk_m5_plan_phase_threads(const struct hk_agx3_plan_args *args, unsigned phase)
 {
    if (phase == HK_M5_PLAN_COLLAPSE &&
-       !HK_AGX3_PLAN_BY_AREA(args->build_flags))
+       !HK_AGX3_PLAN_BY_AREA(args->build_flags, args->geometry_type))
       return 0;
    if (phase == HK_M5_PLAN_LINK || phase == HK_M5_PLAN_COLLAPSE ||
        phase == HK_M5_PLAN_CLASSIFY)
@@ -938,7 +938,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                !items[i].retained_bytes));
       const bool fused = hk_m5_plan_is_fused(items[i].plan.node_bound,
                                              HK_AGX3_PLAN_FUSED_MAX_NODES);
-      const bool by_area = HK_AGX3_PLAN_BY_AREA(items[i].plan.build_flags);
+      const bool by_area = HK_AGX3_PLAN_BY_AREA(items[i].plan.build_flags,
+                                                items[i].plan.geometry_type);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
       assert(!items[i].save ||
              (items[i].plan.build_flags &
@@ -1043,7 +1044,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
             if (items[i].schedule.count != 1)
                continue;
             const struct hk_agx3_plan_args *args = &items[i].plan;
-            const bool by_area = HK_AGX3_PLAN_BY_AREA(args->build_flags);
+            const bool by_area =
+               HK_AGX3_PLAN_BY_AREA(args->build_flags, args->geometry_type);
             const unsigned stage = items[i].pairs ? STAGE_PLAN_FUSED_PAIRS
                                    : by_area      ? STAGE_PLAN_FUSED_AREA
                                                   : STAGE_PLAN_FUSED;

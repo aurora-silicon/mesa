@@ -924,9 +924,9 @@ struct plan {
 };
 
 static bool
-plan_by_area(enum planner planner, uint32_t flags)
+plan_by_area(enum planner planner, uint32_t flags, VkGeometryTypeKHR type)
 {
-   return planner != PLAN_FUSED && HK_AGX3_PLAN_BY_AREA(flags);
+   return planner != PLAN_FUSED && HK_AGX3_PLAN_BY_AREA(flags, type);
 }
 
 static bool
@@ -938,9 +938,10 @@ has_pairs(enum planner planner)
 
 /* The planner of a small build without pairs. */
 static enum planner
-fused_planner(uint32_t flags)
+fused_planner(uint32_t flags, VkGeometryTypeKHR type)
 {
-   return plan_by_area(PLAN_FUSED_AREA, flags) ? PLAN_FUSED_AREA : PLAN_FUSED;
+   return plan_by_area(PLAN_FUSED_AREA, flags, type) ? PLAN_FUSED_AREA
+                                                      : PLAN_FUSED;
 }
 
 static void
@@ -971,7 +972,7 @@ submit(struct context *ctx)
 static void
 run(struct context *ctx, struct plan *p)
 {
-   const bool by_area = plan_by_area(p->planner, p->flags);
+   const bool by_area = plan_by_area(p->planner, p->flags, p->args.geometry_type);
 
    if (p->planner >= PLAN_FUSED) {
       begin(ctx, ctx->plan[p->planner]);
@@ -1089,7 +1090,7 @@ check_job(const struct tree *t, struct plan *p, uint32_t id, uint32_t j)
    const struct hk_agx3_leaf_job *job = &p->jobs[j];
    assert(job->child_count >= 1 && job->child_count <= 8);
    const bool leaf = is_cluster(t, id);
-   const bool by_area = plan_by_area(p->planner, p->flags);
+   const bool by_area = plan_by_area(p->planner, p->flags, p->args.geometry_type);
    uint32_t child[8], count = 0;
    if (leaf) {
       count = model_records(t, id, child, 0);
@@ -1173,7 +1174,8 @@ verify_plan(const struct tree *t, struct plan *p)
    assert(e->resource_id == 7 && e->geometry_type == t->type);
    assert(e->leaf_bound == t->leaves);
 
-   if (plan_by_area(p->planner, p->flags) && t->bounds != BOUNDS_UNDEFINED) {
+   if (plan_by_area(p->planner, p->flags, t->type) &&
+       t->bounds != BOUNDS_UNDEFINED) {
       const double best = reference_cost(t);
       assert(fabs(p->cost - best) <= best * 1e-5 + 1e-6);
       if (t->bounds == BOUNDS_POINT) {
@@ -1218,7 +1220,7 @@ m5_plan_phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
    if (phase == 4)
       return 1;
    if (phase == HK_AGX3_PLAN_COLLAPSE) {
-      if (!HK_AGX3_PLAN_BY_AREA(args->build_flags))
+      if (!HK_AGX3_PLAN_BY_AREA(args->build_flags, args->geometry_type))
          return 0;
       return args->node_bound > args->leaf_bound
                 ? args->node_bound - args->leaf_bound
@@ -1233,7 +1235,8 @@ m5_plan_phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
 
 static void
 run_batched_plans(struct context *ctx, enum planner planner,
-                  const struct tree *trees, struct plan *plans, uint32_t count)
+                  const struct tree *trees, struct plan *plans, uint32_t count,
+                  uint32_t fused_count)
 {
    static const uint32_t phases[] = {0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4};
    struct hk_agx3_plan_batch_args push = {.count = count};
@@ -1254,6 +1257,17 @@ run_batched_plans(struct context *ctx, enum planner planner,
    }
 
    begin(ctx, ctx->plan[planner]);
+   /* Fused plans follow the batched tasks in the test arrays. Dispatch them
+    * alongside INIT, outside the multi-phase task table, as the driver does. */
+   for (uint32_t i = count; i < count + fused_count; ++i) {
+      const struct plan *p = &plans[i];
+      assert(p->planner >= PLAN_FUSED);
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        ctx->plan[p->planner]);
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(p->args), &p->args);
+      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   }
    const VkMemoryBarrier barrier = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -1279,7 +1293,7 @@ run_batched_plans(struct context *ctx, enum planner planner,
    }
    submit(ctx);
 
-   for (uint32_t i = 0; i < count; ++i)
+   for (uint32_t i = 0; i < count + fused_count; ++i)
       verify_plan(&trees[i], &plans[i]);
 }
 
@@ -1316,28 +1330,45 @@ check_batched_plans(struct context *ctx)
                             specs[i].active);
          plans[i] = prepare_plan(ctx, &trees[i], PLAN_BATCHED, specs[i].flags);
       }
-      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, n);
+      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, n, 0);
       for (uint32_t i = 0; i < n; ++i)
          free_tree(&trees[i]);
    }
 
-   /* 2. Pure FAST_BUILD batch: skips COLLAPSE completely (5 dispatches). */
+   /* 2. FAST_BUILD on both sides of the fused threshold in one submission.
+    * Only the large TLAS contributes work to the separate COLLAPSE phase. */
    {
-      const uint32_t n = 3;
-      struct tree trees[3];
-      struct plan plans[3];
+      enum { BATCHED = 3, FUSED = 2 };
+      struct tree trees[BATCHED + FUSED];
+      struct plan plans[BATCHED + FUSED];
       ctx->used = 0;
       make_tree_in_arena(ctx, &trees[0], TRIANGLES, RANDOM, BOUNDS_NORMAL,
-                         OPAQUE, 420, 420);
+                         OPAQUE, 385, 385);
       make_tree_in_arena(ctx, &trees[1], INSTANCES, BALANCED, BOUNDS_NORMAL,
-                         OPAQUE, 500, 480);
+                         OPAQUE, 385, 380);
       make_tree_in_arena(ctx, &trees[2], AABBS, SKEWED, BOUNDS_NORMAL,
                          OPAQUE, 390, 390);
-      for (uint32_t i = 0; i < n; ++i)
-         plans[i] = prepare_plan(ctx, &trees[i], PLAN_BATCHED,
-                                 FAST_BUILD | (i == 1 ? UPDATE : 0));
-      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, n);
-      for (uint32_t i = 0; i < n; ++i)
+      make_tree_in_arena(ctx, &trees[3], INSTANCES, BALANCED, BOUNDS_NORMAL,
+                         OPAQUE, 384, 384);
+      make_tree_in_arena(ctx, &trees[4], TRIANGLES, RANDOM, BOUNDS_NORMAL,
+                         OPAQUE, 384, 384);
+      for (uint32_t i = 0; i < ARRAY_SIZE(trees); ++i) {
+         const uint32_t flags = FAST_BUILD | (i == 1 ? UPDATE : 0);
+         const bool fused = trees[i].node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+         assert(fused == (i >= BATCHED));
+         const enum planner planner =
+            fused ? fused_planner(flags, trees[i].type) : PLAN_BATCHED;
+         plans[i] = prepare_plan(ctx, &trees[i], planner, flags);
+         if (!fused) {
+            const struct hk_agx3_plan_args *args = &plans[i].args;
+            assert(m5_plan_phase_threads(args, HK_AGX3_PLAN_COLLAPSE) ==
+                   (i == 1 ? args->node_bound - args->leaf_bound : 0));
+         }
+      }
+      assert(plans[3].planner == PLAN_FUSED_AREA);
+      assert(plans[4].planner == PLAN_FUSED);
+      run_batched_plans(ctx, PLAN_BATCHED, trees, plans, BATCHED, FUSED);
+      for (uint32_t i = 0; i < ARRAY_SIZE(trees); ++i)
          free_tree(&trees[i]);
    }
 
@@ -1364,7 +1395,7 @@ check_batched_plans(struct context *ctx)
          pair_records(&trees[i], root_id(&trees[i]));
          plans[i] = prepare_plan(ctx, &trees[i], PLAN_PAIRS_BATCHED, 0);
       }
-      run_batched_plans(ctx, PLAN_PAIRS_BATCHED, trees, plans, n);
+      run_batched_plans(ctx, PLAN_PAIRS_BATCHED, trees, plans, n, 0);
       for (uint32_t i = 0; i < n; ++i)
          free_tree(&trees[i]);
    }
@@ -1382,7 +1413,7 @@ check_tree_ex(struct context *ctx, VkGeometryTypeKHR type, enum shape shape,
    for (unsigned f = 0; f < 4; ++f) {
       check_plan(ctx, &t, PLAN, flags[f]);
       if (small)
-         check_plan(ctx, &t, fused_planner(flags[f]), flags[f]);
+         check_plan(ctx, &t, fused_planner(flags[f], type), flags[f]);
    }
    /* Pairs compare the triangles' own flags. */
    if (type == TRIANGLES && opacity != HINT_WINS) {
@@ -2356,8 +2387,8 @@ encode_native_image(struct context *ctx, const struct tree *t,
    return img;
 }
 
-/* Compare the image of a build, planned by area, with that of a plan which rays
- * must take more nodes to traverse. */
+/* Compare native traversal against a binary or unpaired control. For large
+ * TLASes compare fast-build against default area planning on the same IR. */
 static void
 check_end_to_end_native(struct context *ctx, const char *label,
                         VkGeometryTypeKHR type, enum planner planner,
@@ -2366,7 +2397,7 @@ check_end_to_end_native(struct context *ctx, const char *label,
 {
    struct tree t;
    make_spatial_tree(ctx, &t, type, count);
-   assert(plan_by_area(planner, flags));
+   assert(plan_by_area(planner, flags, type));
 
    const size_t mark = ctx->used;
    uint32_t sah_jobs = 0, sah_end = 0, bin_jobs = 0, bin_end = 0;
@@ -2390,7 +2421,7 @@ check_end_to_end_native(struct context *ctx, const char *label,
    }
 
    /* Trace 2000 rays through both encoded native GPU images and brute force,
-    * verifying 100% hit equivalence and node-visit reduction. */
+    * verifying hit equivalence and counting node visits. */
    const uint32_t root = root_id(&t);
    const float *rlo = t.nodes[root].lo, *rhi = t.nodes[root].hi;
    uint64_t sah_visits = 0, bin_visits = 0, hits = 0;
@@ -2442,7 +2473,14 @@ check_end_to_end_native(struct context *ctx, const char *label,
           "base_visits=%.2f visits=%.2f (%+.2f%%) hits=%lu/%u\n",
           label, bin_jobs, sah_jobs, (double)bin_visits / RAYS,
           (double)sah_visits / RAYS, pct, (unsigned long)hits, RAYS);
-   assert(sah_visits < bin_visits);
+   if (type == INSTANCES && base_planner == PLAN) {
+      assert(base_flags & FAST_BUILD);
+      assert(plan_by_area(base_planner, base_flags, type));
+      assert(sah_jobs == bin_jobs && sah_end == bin_end);
+      assert(sah_visits == bin_visits);
+   } else {
+      assert(sah_visits < bin_visits);
+   }
 
    ctx->used = mark;
    free_tree(&t);
@@ -4888,7 +4926,7 @@ main(int argc, char **argv)
          }
 
    /* Large BLAS & TLAS coverage: specifically verifying TLAS builds > 4096
-    * instances (10k-36k) without PREFER_FAST_BUILD stay on optimal SAH DP
+    * instances (10k-36k) even with PREFER_FAST_BUILD stay on optimal SAH DP
     * collapse with instance-cluster splitting. */
    check_tree(&ctx, TRIANGLES, RANDOM, MIXED, 20000, 20000);
    check_tree(&ctx, TRIANGLES, BALANCED, OPAQUE, 5000, 4500);
@@ -4926,7 +4964,7 @@ main(int argc, char **argv)
       const VkGeometryTypeKHR type = g ? INSTANCES : TRIANGLES;
       for (unsigned f = 0; f < ARRAY_SIZE(fail_flags); ++f) {
          check_failures(&ctx, type, PLAN, fail_flags[f]);
-         check_failures(&ctx, type, fused_planner(fail_flags[f]), fail_flags[f]);
+         check_failures(&ctx, type, fused_planner(fail_flags[f], type), fail_flags[f]);
       }
    }
 
@@ -4939,15 +4977,15 @@ main(int argc, char **argv)
    check_envelope_range(&ctx, INSTANCES);
    if (ctx.can_encode) {
       check_root_bounds(&ctx);
-      /* Plans by area against binary collapse. */
+      /* Large TLAS policy parity, then forced binary controls at 384. */
       check_end_to_end_native(&ctx, "TLAS 2k", INSTANCES, PLAN, 0,
                               PLAN, FAST_BUILD, 2000);
       check_end_to_end_native(&ctx, "TLAS 2k, updates", INSTANCES, PLAN,
                               UPDATE, PLAN, UPDATE | FAST_BUILD, 2000);
-      check_end_to_end_native(&ctx, "TLAS 384", INSTANCES, PLAN_FUSED_AREA, 0,
-                              PLAN_FUSED, FAST_BUILD, 384);
+      check_end_to_end_native(&ctx, "TLAS 384", INSTANCES, PLAN_FUSED_AREA,
+                              FAST_BUILD, PLAN_FUSED, FAST_BUILD, 384);
       check_end_to_end_native(&ctx, "TLAS 384, updates", INSTANCES,
-                              PLAN_FUSED_AREA, UPDATE, PLAN_FUSED,
+                              PLAN_FUSED_AREA, UPDATE | FAST_BUILD, PLAN_FUSED,
                               UPDATE | FAST_BUILD, 384);
       check_end_to_end_native(&ctx, "BLAS 1k tris", TRIANGLES, PLAN, 0,
                               PLAN, FAST_BUILD, 1024);
