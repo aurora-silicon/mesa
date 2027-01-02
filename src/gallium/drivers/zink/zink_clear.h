@@ -107,10 +107,7 @@ void
 zink_fb_clears_apply(struct zink_context *ctx, struct pipe_resource *pres, int z, int depth);
 
 void
-zink_fb_clears_discard(struct zink_context *ctx, struct pipe_resource *pres);
-
-void
-zink_fb_clears_apply_or_discard(struct zink_context *ctx, struct pipe_resource *pres, struct u_rect region, int z, int depth, bool discard_only);
+zink_fb_clears_apply_or_discard(struct zink_context *ctx, struct pipe_resource *pres, struct u_rect region, unsigned level, int z, int depth, bool discard_only);
 
 void
 zink_fb_clears_apply_region(struct zink_context *ctx, struct pipe_resource *pres, struct u_rect region, int z, int depth);
