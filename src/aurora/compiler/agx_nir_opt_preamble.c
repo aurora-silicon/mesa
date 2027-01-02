@@ -1101,6 +1101,112 @@ agx3_is_descriptor_load_instr(const nir_instr *instr)
       &nir_instr_as_intrinsic(instr)->def, 3u, &budget);
 }
 
+static nir_instr *
+agx3_sole_local_user(const nir_def *def)
+{
+   if (list_is_singular(&def->uses)) {
+      nir_foreach_use(use, def) {
+         nir_instr *user = nir_src_use_instr(use);
+         if (user->block == nir_def_block(def))
+            return user;
+      }
+   }
+   return NULL;
+}
+
+/* A uniform table base can hide one load on the dependency chain to
+ * a divergent sampler fetch. Follow only the single-use scalar path
+ * (base + lane index), clamped and scaled by constants. A uniform fetch
+ * already competes as a complete descriptor expression.
+ */
+static bool
+agx3_is_sampler_table_base(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *root = nir_instr_as_intrinsic(instr);
+   if (root->intrinsic != nir_intrinsic_load_constant_agx ||
+       root->def.divergent || root->def.bit_size != 32 ||
+       root->def.num_components != 1 ||
+       nir_intrinsic_format(root) != PIPE_FORMAT_R32_UINT ||
+       !nir_instr_can_speculate(instr))
+      return false;
+
+   nir_function_impl *impl = nir_cf_node_get_function(&instr->block->cf_node);
+   if (impl->function->shader->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_def *index = &root->def;
+   const nir_op ops[] = {nir_op_iadd, nir_op_umin, nir_op_ishl};
+   for (unsigned i = 0; i < ARRAY_SIZE(ops); ++i) {
+      nir_instr *user = agx3_sole_local_user(index);
+      if (!user || user->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if (alu->op != ops[i] || alu->def.num_components != 1 ||
+          alu->def.bit_size != 32)
+         return false;
+
+      unsigned src = alu->src[0].src.ssa == index ? 0 : 1;
+      if (alu->op == nir_op_ishl && src != 0)
+         return false;
+      nir_src *other = &alu->src[1 - src].src;
+      if (alu->op == nir_op_iadd) {
+         if (!other->ssa->divergent)
+            return false;
+      } else if (!nir_src_is_const(*other)) {
+         return false;
+      }
+      index = &alu->def;
+   }
+
+   nir_instr *user = agx3_sole_local_user(index);
+   if (!user || user->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(user);
+   if (load->intrinsic != nir_intrinsic_load_constant_agx ||
+       load->src[1].ssa != index || !load->src[1].ssa->divergent ||
+       load->def.num_components != 1 || load->def.bit_size != 16 ||
+       nir_intrinsic_format(load) != PIPE_FORMAT_R16_UINT ||
+       nir_intrinsic_base(load) != AGX_NIR_MEMORY_INDEX_BYTES)
+      return false;
+
+   user = agx3_sole_local_user(&load->def);
+   if (!user || user->type != nir_instr_type_alu ||
+       nir_instr_as_alu(user)->op != nir_op_u2u32)
+      return false;
+   nir_def *sampler = &nir_instr_as_alu(user)->def;
+   if (sampler->num_components != 1)
+      return false;
+   user = agx3_sole_local_user(sampler);
+   if (!user || user->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *pack = nir_instr_as_alu(user);
+   if (pack->op != nir_op_pack_64_2x32_split ||
+       pack->def.num_components != 1 || pack->src[0].src.ssa != sampler ||
+       !nir_src_is_const(pack->src[1].src) ||
+       nir_alu_src_as_uint(pack->src[1]) != 0)
+      return false;
+
+   user = agx3_sole_local_user(&pack->def);
+   return user && user->type == nir_instr_type_tex &&
+          nir_get_tex_src(nir_instr_as_tex(user), nir_tex_src_sampler_handle) ==
+             &pack->def;
+}
+
+/* Apply the floor only after pressure scoring. Hot loads and direct
+ * descriptors already meet it and keep their original scores.
+ */
+static float
+agx3_sampler_table_weight(nir_instr *instr, float weight)
+{
+   if (weight < 1.0f / 24.0f && agx3_is_sampler_table_base(instr))
+      return 1.0f / 24.0f;
+   return weight;
+}
+
 static float
 def_use_execution_weight(const nir_def *def, const void *data)
 {
@@ -1147,6 +1253,7 @@ instr_cost_g17p(nir_instr *instr, const void *data)
          base *= 0.25f;
       }
       apply_hot_pressure_cost(instr, def, data, &base, &weight);
+      weight = agx3_sampler_table_weight(instr, weight);
    }
 
    return base * weight;
@@ -1372,6 +1479,7 @@ instr_cost_agx3c(nir_instr *instr, const void *data)
          base *= 0.25f;
       }
       apply_hot_pressure_cost(instr, def, data, &base, &weight);
+      weight = agx3_sampler_table_weight(instr, weight);
    }
    return base * weight;
 }

@@ -668,7 +668,7 @@ TEST_F(PreamblePriority, SaturatedAGX3BPreambleReservesForHotLoopConstants)
 }
 
 static unsigned
-main_const_agx_loads(nir_shader *s, unsigned comps)
+main_const_agx_loads(nir_shader *s, unsigned comps, unsigned bits = 0)
 {
    unsigned n = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
@@ -677,7 +677,8 @@ main_const_agx_loads(nir_shader *s, unsigned comps)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          n += intr->intrinsic == nir_intrinsic_load_constant_agx &&
-              intr->def.num_components == comps;
+              intr->def.num_components == comps &&
+              (!bits || intr->def.bit_size == bits);
       }
    }
    return n;
@@ -2046,6 +2047,88 @@ TEST_F(PreamblePriority, SaturatedPreambleFavorsDescriptorsOverCheapAlu)
       EXPECT_EQ(main_const_agx_loads(b.shader, 2), 0u);
       EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul), 0u);
       ralloc_free(b.shader);
+   }
+}
+
+/* Even with enough single-use ALU to saturate the preamble, keep hot
+ * 64- and 128-bit loads ahead of the cold sampler table base. Leave the
+ * sampler in main, including the non-speculatable uniform control.
+ */
+TEST_F(PreamblePriority, DivergentDescriptorIndexKeepsUniformBasePriority)
+{
+   enum Case { Divergent, NoSpeculate, Uniform, ClampLimit, ShiftCount };
+   for (bool agx3c : {false, true}) {
+      for (Case c : {Divergent, NoSpeculate, Uniform, ClampLimit, ShiftCount}) {
+         SCOPED_TRACE(agx3c);
+         SCOPED_TRACE(c);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "descriptor base");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *heap = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *u = nir_load_preamble(&b, 1, 32, .base = 8);
+         nir_def *id = nir_load_local_invocation_index(&b);
+         for (unsigned n : {2u, 4u}) {
+            nir_def *hot = nir_load_constant_agx(
+               &b, n, 32, tbl, nir_imm_int(&b, 16 * n),
+               .access = ACCESS_CAN_SPECULATE, .format = PIPE_FORMAT_R32_UINT);
+            consume(&b, nir_iadd(&b, hot, id));
+         }
+         nir_def *acc = nir_u2f32(&b, id);
+         for (unsigned i = 0; i < 260; i++)
+            acc = nir_fadd(&b, acc, nir_fmul_imm(&b, u, 1.5f + (float)i));
+         consume(&b, acc);
+
+         for (unsigned depth = 0; depth < 4; depth++) {
+            nir_push_if(&b, nir_ult_imm(&b, id, 60 - 8 * depth));
+            consume(&b, nir_imm_int(&b, depth));
+         }
+         const enum gl_access_qualifier access =
+            c == NoSpeculate ? (enum gl_access_qualifier)0 : ACCESS_CAN_SPECULATE;
+         nir_def *root = nir_load_constant_agx(
+            &b, 1, 32, tbl, nir_imm_int(&b, 8), .access = access,
+            .format = PIPE_FORMAT_R32_UINT);
+         nir_def *base = c == ClampLimit || c == ShiftCount ? u : root;
+         nir_def *sum = nir_iadd(&b, base, c == Uniform ? u : id);
+         nir_def *idx =
+            nir_umin(&b, sum, c == ClampLimit ? root : nir_imm_int(&b, 2047));
+         nir_def *offset =
+            c == ShiftCount ? nir_ishl(&b, idx, root) : nir_ishl_imm(&b, idx, 7);
+         nir_def *samp = nir_load_constant_agx(
+            &b, 1, 16, heap, offset, .base = AGX_NIR_MEMORY_INDEX_BYTES,
+            .format = PIPE_FORMAT_R16_UINT);
+         nir_def *handle = nir_pack_64_2x32_split(
+            &b, nir_u2u32(&b, samp), nir_imm_int(&b, 0));
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->sampler_non_uniform = true;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, acc, acc));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, handle);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         consume(&b, &tex->def);
+         for (unsigned depth = 0; depth < 4; depth++)
+            nir_pop_if(&b, NULL);
+
+         nir_validate_shader(b.shader, "before divergent descriptor index");
+         unsigned sizes[] = {16, 1000, 1000};
+         ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+         nir_validate_shader(b.shader, "divergent descriptor index");
+         EXPECT_EQ(main_const_agx_loads(b.shader, 1, 16), 1u);
+         EXPECT_EQ(main_const_agx_loads(b.shader, 1, 32),
+                   c == Divergent ? 0u : 1u);
+         EXPECT_EQ(main_const_agx_loads(b.shader, 2), 0u);
+         EXPECT_EQ(main_const_agx_loads(b.shader, 4), 0u);
+         EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul), 0u);
+         EXPECT_LE(sizes[0], 504u);
+         ralloc_free(b.shader);
+      }
    }
 }
 
