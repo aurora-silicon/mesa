@@ -1723,7 +1723,7 @@ TEST(CheckedRecordAddress, ReuseLiveByteIndex)
          : c == Component ? ACCESS_ROBUST_PER_COMPONENT
                           : ACCESS_ROBUST_PER_ELEMENT;
       nir_def *v = nir_load_agx(
-         &b, 1, 32, ptr, words, .access = access, .base = disp | flags,
+         &b, 1, 32, ptr, words, .access = access, .base = static_cast<int>(disp | flags),
          .format = PIPE_FORMAT_R32_UINT, .sign_extend = c == Signed);
       if (c == Late)
          bytes = nir_ishl_imm(&b, y, shift);
