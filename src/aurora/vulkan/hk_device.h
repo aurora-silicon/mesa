@@ -632,6 +632,7 @@ struct hk_device {
       uint32_t active_limit;
       uint32_t waiters[HK_BG_COMPILE_PRIO_COUNT];
       uint32_t high_waiters;
+      uint32_t active_fg_compiles;
       uint32_t stopping;
       uint64_t last_submit_ns;
    } bg_compile;
@@ -1710,6 +1711,8 @@ void hk_device_bg_compile_init(struct hk_device *dev);
 void hk_device_bg_compile_stop(struct hk_device *dev);
 void hk_device_bg_compile_finish(struct hk_device *dev);
 void hk_device_bg_compile_wake(struct hk_device *dev);
+void hk_device_bg_compile_fg_begin(struct hk_device *dev);
+void hk_device_bg_compile_fg_end(struct hk_device *dev);
 bool hk_device_bg_compile_acquire(struct hk_device *dev,
                                   enum hk_bg_compile_prio prio,
                                   bool (*cancel_fn)(void *),

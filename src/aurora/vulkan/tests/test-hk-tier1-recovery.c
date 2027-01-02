@@ -2679,6 +2679,65 @@ bg_compile_cancelled_high_wakes_low(void)
    end_run();
 }
 
+/* Foreground shader compilation pauses background workers even during cold
+ * startup when last_submit_ns == 0, preventing background Tier-1/mono pools
+ * from multiplying peak RSS alongside foreground pipeline threads. */
+static void
+bg_compile_paused_during_fg_compile(void)
+{
+   step = "bg compile paused during foreground compile";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   struct hk_device *dev = run.dev;
+   mtx_lock(&dev->bg_compile.lock);
+   __atomic_store_n(&dev->bg_compile.last_submit_ns, 0, __ATOMIC_RELAXED);
+   mtx_unlock(&dev->bg_compile.lock);
+
+   /* Nested foreground compiles keep background budget at 0 until the last
+    * foreground compile finishes. */
+   hk_device_bg_compile_fg_begin(dev);
+   hk_device_bg_compile_fg_begin(dev);
+
+   struct bg_waiter_ctx high = {
+      .dev = dev,
+      .prio = HK_BG_COMPILE_PRIO_HIGH,
+   };
+   thrd_t high_thr;
+   CHECK(thrd_create(&high_thr, bg_waiter_thread, &high) == thrd_success);
+
+   const int64_t wait_park = os_time_get_nano() + 5 * INT64_C(1000000000);
+   for (;;) {
+      mtx_lock(&dev->bg_compile.lock);
+      const uint32_t hw = dev->bg_compile.waiters[HK_BG_COMPILE_PRIO_HIGH];
+      mtx_unlock(&dev->bg_compile.lock);
+      if (hw == 1)
+         break;
+      CHECK(os_time_get_nano() < wait_park);
+      os_time_sleep(1000);
+   }
+
+   /* Releasing one nested foreground compile must keep the waiter parked. */
+   hk_device_bg_compile_fg_end(dev);
+   os_time_sleep(20000);
+   CHECK(__atomic_load_n(&high.acquired, __ATOMIC_ACQUIRE) == 0);
+   CHECK(__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED) == 0);
+
+   /* Releasing the last foreground compile wakes the parked worker. */
+   hk_device_bg_compile_fg_end(dev);
+   const int64_t wait_acq = os_time_get_nano() + 5 * INT64_C(1000000000);
+   while (__atomic_load_n(&high.acquired, __ATOMIC_ACQUIRE) == 0 &&
+          os_time_get_nano() < wait_acq)
+      os_time_sleep(1000);
+   CHECK(__atomic_load_n(&high.acquired, __ATOMIC_ACQUIRE) == 1);
+
+   __atomic_store_n(&high.release, 1, __ATOMIC_RELEASE);
+   CHECK(thrd_join(high_thr, NULL) == thrd_success);
+   CHECK(__atomic_load_n(&high.returned, __ATOMIC_ACQUIRE) == 1);
+
+   end_run();
+}
+
 /* Large dynamic-sample-count GPL fragment shaders (state == NULL with discard)
  * must take Tier-0 fast compile for their 1x variant, publish a Tier-1 twin
  * with an independent cloned sample_source for lazy MSAA builds, and round-trip
@@ -3183,6 +3242,7 @@ main(void)
    started_hot_not_aborted_when_epoch_advances();
    bg_compile_active_render_cap_and_idle_resume();
    bg_compile_cancelled_high_wakes_low();
+   bg_compile_paused_during_fg_compile();
    sample_variants_gpl_tier0_reopt();
    agx3c_compute_texture_loop_tier0_reopt();
    gpl_link_prelinks_promoted_shaders();

@@ -667,7 +667,7 @@ agx_nir_vs_prolog_impl(nir_builder *b, const void *key_, bool native_raw)
 {
    const struct agx_vs_prolog_key *key = key_;
    b->shader->info.stage = MESA_SHADER_VERTEX;
-   b->shader->info.name = "VS prolog";
+   b->shader->info.name = ralloc_strdup(b->shader, "VS prolog");
 
    /* First, construct a passthrough shader reading each attribute and exporting
     * the value. We also need to export vertex/instance ID in their usual regs.
@@ -1143,7 +1143,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    if (res)
       *res = (struct agx_fs_epilog_result){0};
    b->shader->info.stage = MESA_SHADER_FRAGMENT;
-   b->shader->info.name = "FS epilog";
+   b->shader->info.name = ralloc_strdup(b->shader, "FS epilog");
 
    struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(key);
 
@@ -2932,7 +2932,7 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
 {
    const struct agx_fs_prolog_key *key = key_;
    b->shader->info.stage = MESA_SHADER_FRAGMENT;
-   b->shader->info.name = "FS prolog";
+   b->shader->info.name = ralloc_strdup(b->shader, "FS prolog");
 
    /* First, insert code for any emulated features. Kill samples that are NOT
     * covered by the API mask, or that no viewport contains, all at once.

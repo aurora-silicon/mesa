@@ -581,7 +581,7 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state,
       shader->info.name =
          ralloc_asprintf(shader, "%s_count", shader->info.name);
    } else {
-      shader->info.name = "count";
+      shader->info.name = ralloc_strdup(shader, "count");
    }
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_gs_count_instr,
@@ -1042,7 +1042,7 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
    if (shader->info.name) {
       shader->info.name = ralloc_asprintf(shader, "%s_rast", shader->info.name);
    } else {
-      shader->info.name = "gs rast";
+      shader->info.name = ralloc_strdup(shader, "gs rast");
    }
 
    /* Optimize out pointless gl_PointSize outputs. Bizarrely, these occur.

@@ -444,6 +444,43 @@ class ViewportCut : public ::testing::Test {
    ~ViewportCut() { glsl_type_singleton_decref(); }
 };
 
+/* A shader part may be swept in-place before any clone or serialization
+ * has made its own copy of the name. */
+TEST_F(ViewportCut, ShaderPartNamesSurviveSweep)
+{
+   auto check = [](nir_shader *s, const char *name) {
+      nir_sweep(s);
+      EXPECT_STREQ(s->info.name, name);
+      nir_sweep(s);
+      EXPECT_STREQ(s->info.name, name);
+      ralloc_free(s);
+   };
+
+   struct agx_vs_prolog_key vs = {};
+   vs.hw = true;
+   vs.static_vi = true;
+   nir_builder v = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, NULL);
+   agx_nir_vs_prolog(&v, &vs);
+   check(v.shader, "VS prolog");
+
+   struct agx_fs_prolog_key fs = {};
+   fs.nr_samples = 1;
+   fs.api_sample_mask = 0xff;
+   nir_builder f = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, NULL);
+   agx_nir_fs_prolog(&f, &fs);
+   check(f.shader, "FS prolog");
+
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P}) {
+      const auto key = epilog_key(chip, shapes[0], 1, 0);
+      nir_builder e = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, NULL);
+      agx_nir_fs_epilog(&e, &key);
+      check(e.shader, "FS epilog");
+   }
+}
+
 TEST_F(ViewportCut, Part)
 {
    for (enum agx_chip chip :

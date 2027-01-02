@@ -362,3 +362,70 @@ TEST_F(ScheduleReuse, NormalizedSchedParamsPreserveValidReuse)
       agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 128, 0, false);
    EXPECT_TRUE(agx_sched_params_equal(&pf_hw128, &pf_hw0));
 }
+
+TEST_F(ScheduleReuse, SnapshotBudgetCapsByInstructionsAndMemory)
+{
+   const uint64_t GiB = UINT64_C(1024) * 1024 * 1024;
+
+   /* Small shaders scale with physical RAM tier up to AGX_SCHED_SNAPSHOTS. */
+   EXPECT_EQ(agx_sched_snapshot_budget(0, 0), 2u);
+   EXPECT_EQ(agx_sched_snapshot_budget(500, 8 * GiB), 2u);
+   EXPECT_EQ(agx_sched_snapshot_budget(500, 16 * GiB), 4u);
+   EXPECT_EQ(agx_sched_snapshot_budget(500, 32 * GiB),
+             (unsigned)AGX_SCHED_SNAPSHOTS);
+
+   /* Large shaders shrink slot count and drop to 0 past the budget floor. */
+   EXPECT_EQ(agx_sched_snapshot_budget(10000, 8 * GiB), 1u);
+   EXPECT_EQ(agx_sched_snapshot_budget(20000, 8 * GiB), 0u);
+   EXPECT_EQ(agx_sched_snapshot_budget(10000, 16 * GiB), 3u);
+   EXPECT_EQ(agx_sched_snapshot_budget(40000, 16 * GiB), 0u);
+   EXPECT_EQ(agx_sched_snapshot_budget(30000, 32 * GiB), 2u);
+   EXPECT_EQ(agx_sched_snapshot_budget(70000, 32 * GiB), 0u);
+
+   /* sched_limit == 1 preserves baseline slot 0 without dividing by zero. */
+   agx_context *ctx = build(MESA_SHADER_FRAGMENT, isas[3]);
+   struct agx_pre_ilp_snapshot snap1 = {};
+   snap1.ctx = agx_clone_pre_ilp_ctx(ctx, ctx->nir, NULL, NULL);
+   ASSERT_NE(snap1.ctx, nullptr);
+   snap1.keep_schedules = true;
+   snap1.sched_limit = 1;
+   snap1.sched = rzalloc_array(snap1.ctx, struct agx_sched_snapshot, 1);
+
+   const struct agx_sched_params p0 = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, false);
+   const struct agx_sched_params p1 = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 192, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, false);
+   const struct agx_sched_params p2 = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 184, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, false);
+
+   agx_save_sched_snapshot(&snap1, &p0, ctx, ctx->nir);
+   const struct agx_sched_snapshot *hit0 = agx_find_sched_snapshot(&snap1, &p0);
+   ASSERT_NE(hit0, nullptr);
+   agx_save_sched_snapshot(&snap1, &p1, ctx, ctx->nir);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap1, &p0), hit0);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap1, &p1), nullptr);
+   ralloc_free(snap1.ctx);
+
+   /* sched_limit == 2 keeps baseline slot 0 and rotates slot 1. */
+   struct agx_pre_ilp_snapshot snap2 = {};
+   snap2.ctx = agx_clone_pre_ilp_ctx(ctx, ctx->nir, NULL, NULL);
+   ASSERT_NE(snap2.ctx, nullptr);
+   snap2.keep_schedules = true;
+   snap2.sched_limit = 2;
+   snap2.sched = rzalloc_array(snap2.ctx, struct agx_sched_snapshot, 2);
+
+   agx_save_sched_snapshot(&snap2, &p0, ctx, ctx->nir);
+   const struct agx_sched_snapshot *s2_hit0 =
+      agx_find_sched_snapshot(&snap2, &p0);
+   ASSERT_NE(s2_hit0, nullptr);
+   agx_save_sched_snapshot(&snap2, &p1, ctx, ctx->nir);
+   EXPECT_NE(agx_find_sched_snapshot(&snap2, &p1), nullptr);
+   agx_save_sched_snapshot(&snap2, &p2, ctx, ctx->nir);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap2, &p0), s2_hit0);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap2, &p1), nullptr);
+   EXPECT_NE(agx_find_sched_snapshot(&snap2, &p2), nullptr);
+   ralloc_free(snap2.ctx);
+}

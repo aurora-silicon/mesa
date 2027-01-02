@@ -18240,6 +18240,52 @@ agx_lower_fminmax_with_fp_ctrl(nir_shader *nir, bool signed_zero_select,
    return progress;
 }
 
+static bool
+agx_cf_list_has_continue_construct(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, cf_node, node, cf_list) {
+      switch (cf_node->type) {
+      case nir_cf_node_if: {
+         nir_if *iff = nir_cf_node_as_if(cf_node);
+         if (agx_cf_list_has_continue_construct(&iff->then_list) ||
+             agx_cf_list_has_continue_construct(&iff->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(cf_node);
+         if (nir_loop_has_continue_construct(loop) ||
+             agx_cf_list_has_continue_construct(&loop->body))
+            return true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static void
+agx_nir_sweep(nir_shader *nir)
+{
+   if (!nir)
+      return;
+
+   bool had_divergence = false;
+   nir_foreach_function_impl(impl, nir) {
+      if (agx_cf_list_has_continue_construct(&impl->body))
+         return;
+      if (impl->valid_metadata & nir_metadata_divergence)
+         had_divergence = true;
+   }
+
+   nir_sweep(nir);
+
+   if (had_divergence)
+      nir_divergence_analysis(nir);
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool discard_word, bool m5,
@@ -18370,6 +18416,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          }
          has_loops = agx_nir_has_loop(nir);
          single_block = !has_loops && agx_nir_is_single_block(nir);
+         agx_nir_sweep(nir);
       }
    }
 
@@ -18434,6 +18481,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       if (jammed || unrolled) {
          has_loops = agx_nir_has_loop(nir);
          single_block = !has_loops && agx_nir_is_single_block(nir);
+         agx_nir_sweep(nir);
       }
    }
 
@@ -19200,6 +19248,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (agx_compile_should_abort())
       return;
 
+   agx_nir_sweep(nir);
+
    if (pre_preamble_blob)
       nir_serialize(pre_preamble_blob, nir, false);
 
@@ -19845,6 +19895,8 @@ pre_preamble_resumed:
          nir_divergence_analysis(nir);
       }
    }
+
+   agx_nir_sweep(nir);
 }
 
 /*
@@ -26396,6 +26448,50 @@ agx_schedule_before_hoist(agx_context *ctx)
    }
 }
 
+unsigned
+agx_sched_snapshot_budget(unsigned instr_count, uint64_t total_ram_bytes)
+{
+   unsigned max_slots;
+   unsigned instr_budget;
+
+   if (total_ram_bytes < UINT64_C(12) * 1024 * 1024 * 1024) {
+      max_slots = 2u;
+      instr_budget = 16384u;
+   } else if (total_ram_bytes < UINT64_C(20) * 1024 * 1024 * 1024) {
+      max_slots = 4u;
+      instr_budget = 32768u;
+   } else {
+      max_slots = AGX_SCHED_SNAPSHOTS;
+      instr_budget = 65536u;
+   }
+
+   if (instr_count == 0)
+      return max_slots;
+
+   return MIN2(instr_budget / instr_count, max_slots);
+}
+
+static unsigned
+agx_sched_snapshot_budget_for_ctx(const agx_context *ctx)
+{
+   unsigned instr_count = 0;
+   agx_foreach_instr_global(ctx, I) {
+      (void)I;
+      instr_count++;
+   }
+
+   uint64_t total_ram_bytes = 0;
+   os_get_total_physical_memory(&total_ram_bytes);
+   return agx_sched_snapshot_budget(instr_count, total_ram_bytes);
+}
+
+static inline unsigned
+agx_sched_snapshot_limit(const struct agx_pre_ilp_snapshot *snap)
+{
+   return snap->sched_limit ? MIN2(snap->sched_limit, AGX_SCHED_SNAPSHOTS)
+                            : AGX_SCHED_SNAPSHOTS;
+}
+
 const struct agx_sched_snapshot *
 agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
                         const struct agx_sched_params *params)
@@ -26403,7 +26499,8 @@ agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
    if (!snap->sched)
       return NULL;
 
-   for (unsigned i = 0; i < AGX_SCHED_SNAPSHOTS; ++i) {
+   const unsigned limit = agx_sched_snapshot_limit(snap);
+   for (unsigned i = 0; i < limit; ++i) {
       if (snap->sched[i].ctx &&
           agx_sched_params_equal(&snap->sched[i].params, params))
          return &snap->sched[i];
@@ -26420,15 +26517,18 @@ agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
    if (!snap->sched)
       return;
 
+   const unsigned limit = agx_sched_snapshot_limit(snap);
    struct agx_sched_snapshot *slot = NULL;
-   for (unsigned i = 0; i < AGX_SCHED_SNAPSHOTS; ++i) {
+   for (unsigned i = 0; i < limit; ++i) {
       if (!snap->sched[i].ctx) {
          slot = &snap->sched[i];
          break;
       }
    }
    if (!slot) {
-      const unsigned idx = 1u + (snap->sched_next_evict % (AGX_SCHED_SNAPSHOTS - 1u));
+      if (limit <= 1u)
+         return;
+      const unsigned idx = 1u + (snap->sched_next_evict % (limit - 1u));
       snap->sched_next_evict++;
       slot = &snap->sched[idx];
    }
@@ -27178,6 +27278,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (can_use_snap && !snap->ctx && !occupancy_remat_cap && !ra_budget_cut &&
        !force_spill_pcopy_prefix) {
       snap->sched = NULL;
+      snap->sched_limit = 0;
       snap->out = NULL;
       snap->ctx = agx_clone_pre_ilp_ctx(ctx, nir, NULL, NULL);
       if (snap->ctx) {
@@ -27185,8 +27286,11 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
          if (snap->out) {
             *snap->out = *out;
             snap->key = *key;
-            snap->sched = rzalloc_array(snap->ctx, struct agx_sched_snapshot,
-                                        AGX_SCHED_SNAPSHOTS);
+            snap->sched_limit = agx_sched_snapshot_budget_for_ctx(ctx);
+            if (snap->sched_limit > 0) {
+               snap->sched = rzalloc_array(snap->ctx, struct agx_sched_snapshot,
+                                           snap->sched_limit);
+            }
          } else {
             ralloc_free(snap->ctx);
             snap->ctx = NULL;
@@ -42995,6 +43099,8 @@ agx_prepare_nir_before_unroll(nir_shader *nir, const struct agx_shader_key *key,
    if (agx_compile_should_abort())
       return false;
 
+   agx_nir_sweep(nir);
+
    pre->valid = true;
    return true;
 }
@@ -44618,6 +44724,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    agx_nir_ensure_scalarized(nir);
+   agx_nir_sweep(nir);
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       nir_print_shader(nir, stdout);

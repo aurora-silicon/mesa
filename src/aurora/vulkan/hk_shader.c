@@ -32720,6 +32720,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    bool cover_no_physical_writes = false;
    bool no_physical_access = false;
 
+   hk_device_bg_compile_fg_begin(dev);
+
    if (info && info->nir) {
       hk_analyze_physical_access(info->nir, &cover_no_physical_writes,
                                  &no_physical_access);
@@ -32751,6 +32753,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
       ralloc_free(s2d_cand.tiled_nir);
    if (co_cand.opt_nir)
       ralloc_free(co_cand.opt_nir);
+   hk_device_bg_compile_fg_end(dev);
    return result;
 }
 
@@ -35616,12 +35619,12 @@ hk_api_shader_init_variable_size(struct hk_api_shader *obj)
 }
 
 static VkResult
-hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
-                   struct vk_shader_compile_info *infos,
-                   const struct vk_graphics_pipeline_state *state,
-                   const struct vk_features *features,
-                   const VkAllocationCallbacks *pAllocator,
-                   struct vk_shader **shaders_out)
+hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
+                        struct vk_shader_compile_info *infos,
+                        const struct vk_graphics_pipeline_state *state,
+                        const struct vk_features *features,
+                        const VkAllocationCallbacks *pAllocator,
+                        struct vk_shader **shaders_out)
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    struct hk_compute_pair_info compute_pair_info = {0};
@@ -36585,6 +36588,22 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       hk_twin_prebuild_add(dev, obj, pAllocator);
    }
    return VK_SUCCESS;
+}
+
+static VkResult
+hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+                   struct vk_shader_compile_info *infos,
+                   const struct vk_graphics_pipeline_state *state,
+                   const struct vk_features *features,
+                   const VkAllocationCallbacks *pAllocator,
+                   struct vk_shader **shaders_out)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   hk_device_bg_compile_fg_begin(dev);
+   VkResult res = hk_compile_shaders_impl(vk_dev, shader_count, infos, state,
+                                          features, pAllocator, shaders_out);
+   hk_device_bg_compile_fg_end(dev);
+   return res;
 }
 
 /* Per-variant marker in a serialized hk_api_shader (shader binary version
