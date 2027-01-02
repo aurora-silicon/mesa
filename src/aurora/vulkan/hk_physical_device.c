@@ -435,6 +435,7 @@ hk_get_device_extensions(const struct agx_device *dev,
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .NV_compute_shader_derivatives = true,
       .NV_raw_access_chains = true,
       .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
@@ -1224,9 +1225,11 @@ hk_get_device_features(
    /* Compute derivatives lower in NIR to quad swaps and explicit-gradient
     * texture operations, available across all generations. */
    features->computeDerivativeGroupQuads =
-      supported_extensions->KHR_compute_shader_derivatives;
+      supported_extensions->KHR_compute_shader_derivatives ||
+      supported_extensions->NV_compute_shader_derivatives;
    features->computeDerivativeGroupLinear =
-      supported_extensions->KHR_compute_shader_derivatives;
+      supported_extensions->KHR_compute_shader_derivatives ||
+      supported_extensions->NV_compute_shader_derivatives;
    features->textureCompressionASTC_HDR =
       supported_extensions->EXT_texture_compression_astc_hdr;
 
