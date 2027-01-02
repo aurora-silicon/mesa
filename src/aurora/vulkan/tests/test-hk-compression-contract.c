@@ -451,9 +451,9 @@ check_gen10_compressed_storage_view(struct hk_device *dev,
    assert(ro_tex.last_level == base_mip_level + level_count - 1);
    assert(ro_tex.page_aligned_layers == layout->page_aligned_layers);
    assert(ro_tex.depth == layer_count);
-   assert(ro_tex.dimension ==
-          (view_type == VK_IMAGE_VIEW_TYPE_2D ? AGX_TEXTURE_DIMENSION_2D
-                                              : AGX_TEXTURE_DIMENSION_2D_ARRAY));
+   /* 2D storage loads read layer 0 of an array on Gen9 and Gen10 M5
+    * (load_2d_image_as_array()). */
+   assert(ro_tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY);
    assert(ro_tex.software_word == expect_sw_extent);
 
    struct AGX_TEXTURE_GEN10 sampled_tex;

@@ -68,6 +68,10 @@ struct lower_descriptors_ctx {
    bool gen5_shadow_gather_border;
    bool gen10_alt_border;
    bool defer_g17p_lod_bias;
+   /* VK_KHR_maintenance11 single-layer descriptor aliasing: lower non-array
+    * 1D/2D/2DMS storage loads to array layer 0 on all chips and lower G18G
+    * fragment 1D/2D LOD queries alongside array LOD queries. */
+   bool maintenance11;
    /* Hardware soft faults turn unmapped loads into zero, so uniform buffer
     * descriptors (standard, push, dynamic, mutable, and EXT_descriptor_buffer,
     * without UPDATE_UNUSED_WHILE_PENDING) can carry
@@ -1368,7 +1372,8 @@ memory_image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 static void
-load_2d_image_as_array(nir_builder *b, nir_intrinsic_instr *intr);
+load_2d_image_as_array(nir_builder *b, nir_intrinsic_instr *intr,
+                       bool include_2d, bool include_ms);
 
 static void
 lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
@@ -1477,8 +1482,16 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
       nir_intrinsic_instr *fallback =
          nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
       nir_builder_instr_insert(b, &fallback->instr);
-      if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9)
-         load_2d_image_as_array(b, fallback);
+      const bool load_2d =
+         ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+         (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10 &&
+          !ctx->lower_array_cube_lod_query) ||
+         ctx->maintenance11;
+      if (load_2d || ctx->maintenance11) {
+         b->cursor = nir_before_instr(&fallback->instr);
+         load_2d_image_as_array(b, fallback, load_2d, ctx->maintenance11);
+         b->cursor = nir_after_instr(&fallback->instr);
+      }
       nir_rewrite_image_intrinsic(fallback, texture,
                                   nir_image_intrinsic_type_bindless);
       nir_pop_if(b, NULL);
@@ -1833,16 +1846,15 @@ lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
 
    if (!atomic && !(active_mask & HK_STORE_WINDOW_TILED)) {
       /* 2D-only mode: no tiled linear store windows exist on the device, only
-       * one-layer compressed 2D PBE views (HK_M5_STORE_2D). A single scalar
-       * load of word 3 (layers) selects the 2D redirect with zero Morton
-       * arithmetic. */
+       * one-layer 2D PBE views (M5 compressed/linear views or VK_KHR_maintenance11
+       * VK_IMAGE_CREATE_ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR views). Word 0
+       * bits [3:0] encode the PBE dimension on AGX2, Gen9, and Gen10, so a
+       * single scalar load selects the 2D redirect with zero Morton math. */
       assert(post_desc && pbe_addr);
-      nir_def *layers = nir_load_global_constant(
-         b, 1, 32,
-         nir_iadd_imm(b, pbe_addr,
-                      HK_M5_STORE_WINDOW_OFFSET + 12 - native.pbe),
-         .align_mul = 4);
-      nir_push_if(b, nir_ine_imm(b, layers, 0));
+      nir_def *pbe_word0 =
+         nir_load_global_constant(b, 1, 32, pbe_addr, .align_mul = 4);
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, pbe_word0, 0xf),
+                                 AGX_TEXTURE_DIMENSION_2D));
       {
          emit_store_window_2d_store(b, intr, pbe, x, y, z, true);
       }
@@ -2054,16 +2066,20 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* Gen9 reads the coordinates of a load according to the dimension in the
- * descriptor: a 2D load of a 2D array, or the reverse, fetches texel (0, 0).
- * D3D binds either view type to either declaration, so hk_image_view.c
- * describes every 2D storage view as a 2D array and a 2D load reads layer 0. */
+/* Gen9 and Gen10 M5 read the coordinates of a storage load according to the
+ * descriptor dimension, and VK_KHR_maintenance11 promotes 1D/2D/2DMS texture
+ * descriptors to arrays across all chips so single-layer aliasing shares one
+ * descriptor and fetch ABI. Lower non-array loads to read layer 0 of the
+ * corresponding array dimension. */
 static void
-load_2d_image_as_array(nir_builder *b, nir_intrinsic_instr *intr)
+load_2d_image_as_array(nir_builder *b, nir_intrinsic_instr *intr,
+                       bool include_2d, bool include_ms)
 {
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-   if ((dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D) ||
-       nir_intrinsic_image_array(intr))
+   const bool match_2d =
+      include_2d && (dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_2D);
+   const bool match_ms = include_ms && dim == GLSL_SAMPLER_DIM_MS;
+   if ((!match_2d && !match_ms) || nir_intrinsic_image_array(intr))
       return;
 
    const unsigned layer = nir_image_intrinsic_coord_components(intr);
@@ -2113,10 +2129,15 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
    } else {
       offs = native.texture;
 
-      if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 &&
+      const bool load_2d =
+         ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+         (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10 &&
+          !ctx->lower_array_cube_lod_query) ||
+         ctx->maintenance11;
+      if ((load_2d || ctx->maintenance11) &&
           (intr->intrinsic == nir_intrinsic_image_deref_load ||
            intr->intrinsic == nir_intrinsic_image_deref_sparse_load))
-         load_2d_image_as_array(b, intr);
+         load_2d_image_as_array(b, intr, load_2d, ctx->maintenance11);
    }
 
    nir_rewrite_image_intrinsic(intr,
@@ -2584,7 +2605,10 @@ lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
    const bool frag_array_cube =
       b->shader->info.stage == MESA_SHADER_FRAGMENT &&
       ctx->lower_array_cube_lod_query &&
-      (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE);
+      (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
+       (ctx->maintenance11 &&
+        (tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
+         tex->sampler_dim == GLSL_SAMPLER_DIM_2D)));
    if (tex->op != nir_texop_lod ||
        (!hk_descriptor_generation_is_agx2(ctx->descriptor_generation) &&
         ctx->descriptor_generation != 9 && ctx->descriptor_generation != 10) ||
@@ -3914,7 +3938,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
                             bool soft_fault, bool gen10_alt_border,
-                            bool defer_g17p_lod_bias)
+                            bool defer_g17p_lod_bias, bool maintenance11)
 {
    struct lower_descriptors_ctx ctx = {
       .stage = nir->info.stage,
@@ -3924,6 +3948,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .gen5_shadow_gather_border = gen5_shadow_gather_border,
       .gen10_alt_border = gen10_alt_border,
       .defer_g17p_lod_bias = defer_g17p_lod_bias,
+      .maintenance11 = maintenance11,
       .soft_fault = soft_fault,
       .scaled_sampling = scaled_sampling,
       .sampler_has_lod_bias = sampler_has_lod_bias,
@@ -4020,7 +4045,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
       sparse_soft_unmapped, false, false, sparse_ro_offset, scaled_sampling,
       sampler_has_lod_bias, d3d_nearest_mip, coherent_images_in_memory,
       m5_store_window, lower_array_cube_lod_query,
-      gen5_shadow_gather_border, false, false, false);
+      gen5_shadow_gather_border, false, false, false, false);
 }
 
 /* Insert the storage-buffer guards that hk_nir_lower_descriptors_ex() left

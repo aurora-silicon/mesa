@@ -1474,6 +1474,12 @@ enum hk_feature_key {
     * writes no point size gets no default one, because hk_viewport_twin() has
     * it and draws the points. */
    HK_FEAT_POINT_TWIN = BITFIELD_BIT(17),
+
+   /* VK_KHR_maintenance11 enables single-layer descriptor aliasing (2D/2DMS
+    * views promoted to array descriptors, matching shader lowering, and
+    * HK_STORE_WINDOW_2D lazy twins for arrayed storage writes), so image-using
+    * shaders compiled with and without it must not share binaries. */
+   HK_FEAT_MAINTENANCE11 = BITFIELD_BIT(18),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -1694,6 +1700,12 @@ hk_image_uab_key(enum agx_chip chip, const struct vk_features *feats,
               ? HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND : 0);
 }
 
+static inline bool
+hk_chip_needs_store_window(enum agx_chip chip)
+{
+   return agx_chip_g17_m5(chip) && !agx_chip_m5_layer_operand(chip);
+}
+
 static enum hk_feature_key
 hk_make_feature_key(enum agx_chip chip, const struct vk_features *feats,
                     const struct vk_graphics_pipeline_state *state,
@@ -1705,7 +1717,9 @@ hk_make_feature_key(enum agx_chip chip, const struct vk_features *feats,
    const bool images = !(hints & VK_SHADER_HASH_STATE_NO_IMAGE_BIT);
    const bool border = images && !agx_chip_native_agx3(chip) &&
                        (!feats || feats->customBorderColors);
-   enum hk_feature_key key = border ? HK_FEAT_CUSTOM_BORDER : 0;
+   const bool m11 = images && (!feats || feats->maintenance11);
+   enum hk_feature_key key = (border ? HK_FEAT_CUSTOM_BORDER : 0) |
+                             (m11 ? HK_FEAT_MAINTENANCE11 : 0);
    if (stages & hk_clip_stages) {
       if (feats && state && state->vp &&
           !BITSET_TEST(state->dynamic,
@@ -14582,15 +14596,27 @@ hk_layouts_have_late_storage_image_descriptors(
    return false;
 }
 
-static inline bool
-hk_chip_needs_store_window(enum agx_chip chip)
+static inline uint8_t
+hk_device_store_window_mask(const struct hk_device *dev)
 {
-   return agx_chip_g17_m5(chip) && !agx_chip_m5_layer_operand(chip);
+   if (hk_chip_needs_store_window(dev->dev.chip))
+      return HK_STORE_WINDOW_MASK;
+   /* VK_KHR_maintenance11: single-layer aliased storage views pack a 2D PBE,
+    * so arrayed 1D/2D stores need the HK_STORE_WINDOW_2D redirect twin once
+    * such a view exists. Non-maintenance11 devices pay zero overhead. */
+   if (dev->vk.enabled_features.maintenance11)
+      return HK_STORE_WINDOW_2D;
+   return 0;
 }
 
 static uint8_t
-hk_nir_store_window_candidate_mask(const nir_shader *nir)
+hk_nir_store_window_candidate_mask(const struct hk_device *dev,
+                                   const nir_shader *nir)
 {
+   const uint8_t allowed = hk_device_store_window_mask(dev);
+   if (!allowed)
+      return 0;
+
    uint8_t mask = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -14657,10 +14683,10 @@ hk_nir_store_window_candidate_mask(const nir_shader *nir)
                                dim == GLSL_SAMPLER_DIM_2D)))
                continue;
 
-            mask |= HK_STORE_WINDOW_TILED;
+            mask |= HK_STORE_WINDOW_TILED & allowed;
             if (!atomic && dim != GLSL_SAMPLER_DIM_CUBE)
-               mask |= HK_STORE_WINDOW_2D;
-            if (mask == HK_STORE_WINDOW_MASK)
+               mask |= HK_STORE_WINDOW_2D & allowed;
+            if (mask == allowed)
                return mask;
          }
       }
@@ -14674,9 +14700,9 @@ hk_lazy_store_window_candidate_mask(
    uint32_t set_layout_count,
    struct vk_descriptor_set_layout *const *set_layouts, bool allow_late_twin)
 {
-   if (!hk_chip_needs_store_window(dev->dev.chip) || nir->info.internal)
+   if (nir->info.internal)
       return 0;
-   const uint8_t mask = hk_nir_store_window_candidate_mask(nir);
+   const uint8_t mask = hk_nir_store_window_candidate_mask(dev, nir);
    if (!mask)
       return 0;
    if (hk_layouts_have_late_storage_image_descriptors(set_layout_count,
@@ -15610,11 +15636,15 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, hk_nir_clear_minmax_flags);
    }
 
-   /* 2D as 2D array exactly where hk_image_view describes it so. This runs
-    * after the image-view minLod class scans (hk_nir_min_lod_candidate_mask()),
-    * which must see the declared 2D dimension that hk_image_view matches. */
-   if (agx_chip_agx3bc_path(dev->dev.chip))
+   /* 2D as 2D array (and 2DMS as 2DMS array under maintenance11) exactly where
+    * hk_image_view describes it so. This runs after the image-view minLod
+    * class scans (hk_nir_min_lod_candidate_mask()), which must see the
+    * declared 2D dimension that hk_image_view matches. */
+   if (agx_chip_agx3bc_path(dev->dev.chip) ||
+       dev->vk.enabled_features.maintenance11)
       NIR_PASS(_, nir, agx_nir_lower_g17p_2d_to_array);
+   if (dev->vk.enabled_features.maintenance11)
+      NIR_PASS(_, nir, agx_nir_lower_ms_to_array);
 
    const bool hw_txf_bounds =
       agx_chip_hw_texel_fetch_bounds(dev->dev.chip) &&
@@ -16217,7 +16247,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev),
             agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
             defer_lod_bias && agx_chip_agx3_path(dev->dev.chip) &&
-               agx_chip_sampler_has_lod_bias(dev->dev.chip));
+               agx_chip_sampler_has_lod_bias(dev->dev.chip),
+            dev->vk.enabled_features.maintenance11);
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
@@ -16591,9 +16622,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const bool lower_minmax =
       !hk_chip_has_native_sampler_minmax(dev->dev.chip) && !nir->info.internal;
    const uint8_t sw_mask =
-      hk_chip_needs_store_window(dev->dev.chip) && !nir->info.internal
-         ? HK_STORE_WINDOW_MASK
-         : 0;
+      !nir->info.internal ? hk_device_store_window_mask(dev) : 0;
    const bool post_lower =
       hk_lower_nir_post_tex(dev, nir, rs, false, 0u, lower_minmax,
                             lower_custom_border, true, true, sw_mask,
@@ -24201,7 +24230,8 @@ hk_fs_sample_variant_cache_key(struct hk_device *dev,
         dev->vk.enabled_features.rayTracingInvocationReorder)
           ? (1u << 6)
           : 0u) |
-      (hk_m5_fragment_rq(dev) ? (1u << 7) : 0u);
+      (hk_m5_fragment_rq(dev) ? (1u << 7) : 0u) |
+      (dev->vk.enabled_features.maintenance11 ? (1u << 8) : 0u);
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
@@ -25263,6 +25293,10 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
       (((uint32_t)vs_nr_vbos & 0x3fu) << 21) |
       (rt && sw_stage == MESA_SHADER_FRAGMENT && hk_m5_fragment_rq(dev)
           ? (1u << 27)
+          : 0u) |
+      ((!(hints & VK_SHADER_HASH_STATE_NO_IMAGE_BIT) &&
+        dev->vk.enabled_features.maintenance11)
+          ? (1u << 28)
           : 0u);
 
    struct mesa_blake3 ctx;
@@ -27396,6 +27430,7 @@ hk_first_fan_variant_cache_key(struct hk_device *dev,
       (main->info.fs.has_input_attachments ? (1u << 9) : 0u) |
       (main->info.fs.uses_sample_shading ? (1u << 10) : 0u) |
       (hk_m5_fragment_rq(dev) ? (1u << 11) : 0u) |
+      (dev->vk.enabled_features.maintenance11 ? (1u << 12) : 0u) |
       ((uint32_t)main->info.fs.input_attachment_mask << 16);
 
    /* Pack explicit normalized hk_fs_key fields so bitfield/tail padding never
@@ -29470,10 +29505,7 @@ hk_clone_local_read_nir(struct hk_device *dev, const nir_shader *nir,
                                          : lazy->store_window_emulated_mask)
          : lazy->store_window_candidate_mask
             ? lazy->store_window_emulated_mask
-            : (hk_chip_needs_store_window(dev->dev.chip) &&
-                       !lr_nir->info.internal
-                  ? HK_STORE_WINDOW_MASK
-                  : 0);
+            : (!lr_nir->info.internal ? hk_device_store_window_mask(dev) : 0);
       hk_lower_nir_post_tex(
          dev, lr_nir, info->robustness, false,
          (lazy->deferred_min_lod || lazy->deferred_lod_bias ||
@@ -29606,6 +29638,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (!twin_of && !vk_features && info->stage == MESA_SHADER_MESH &&
        !dev->vk.enabled_features.depthClipControl)
       features &= ~HK_FEAT_DEPTH_CLIP_CONTROL;
+   if (!twin_of && !vk_features && !dev->vk.enabled_features.maintenance11)
+      features &= ~HK_FEAT_MAINTENANCE11;
    if (!twin_of &&
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts))
       features |= HK_FEAT_DESCRIPTOR_BUFFER;
@@ -29790,9 +29824,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    uint8_t post_store_window_target =
       (store_window_candidate_mask || deferred_store_window)
          ? store_window_emulated_mask
-         : (hk_chip_needs_store_window(dev->dev.chip) && !nir->info.internal
-               ? HK_STORE_WINDOW_MASK
-               : 0);
+         : (!nir->info.internal ? hk_device_store_window_mask(dev) : 0);
    if (twin_of && twin_kind == HK_TWIN_MIN_LOD) {
       if (deferred_lod_bias) {
          lod_bias_emulating = true;
@@ -29859,7 +29891,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(dev, nir);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -29941,7 +29973,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(dev, nir);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -30033,7 +30065,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(dev, nir);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -30103,7 +30135,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(dev, nir);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -30191,7 +30223,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
       }
-      const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+      const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(dev, nir);
       const uint8_t sw_target = hk_store_window_target_mask(
          store_window_emulated_mask, post_sw_cand);
       store_window_candidate_mask = post_sw_cand;
@@ -30356,7 +30388,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          post_allow_long_texel = apply_long_texel;
       }
       if (deferred_store_window) {
-         const uint8_t post_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_cand = hk_nir_store_window_candidate_mask(dev, nir);
          const uint8_t dev_mask =
             lr_nir ? store_window_emulated_mask
                    : hk_physical_device_store_window_mask(pdev);
@@ -33111,10 +33143,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                     obj->store_window_candidate_mask)
             : obj->store_window_candidate_mask
                ? obj->store_window_emulated_mask
-               : (hk_chip_needs_store_window(dev->dev.chip) &&
-                          !nir->info.internal
-                     ? HK_STORE_WINDOW_MASK
-                     : 0);
+               : (!nir->info.internal ? hk_device_store_window_mask(dev) : 0);
          hk_lower_nir_post_tex(dev, nir, &src->robustness,
                                apply_lod_bias && obj->lod_bias_source != NULL,
                                obj->min_lod_emulated_mask,
@@ -33618,7 +33647,8 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
       (dev->vk.enabled_features.rayTracingInvocationReorder ? (1u << 2) : 0u) |
       (obj->vk.stage == MESA_SHADER_FRAGMENT && hk_m5_fragment_rq(dev)
           ? (1u << 3)
-          : 0u);
+          : 0u) |
+      (dev->vk.enabled_features.maintenance11 ? (1u << 4) : 0u);
    const uint8_t per_vertex_twin = obj->per_vertex_twin;
    const uint8_t has_sw_vs_source = obj->sw_vs_source != NULL;
    const uint64_t per_vertex_slots =
@@ -37805,8 +37835,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
           ~(HK_LONG_TEXEL_MASK | HK_LONG_TEXEL_INTEGER)) != 0)) ||
        (has_long_texel_source && long_texel_lowered) ||
        ((has_store_window_source || store_window_emulating) &&
-        !hk_chip_needs_store_window(dev->dev.chip)) ||
-       ((store_window_candidate_mask & ~HK_STORE_WINDOW_MASK) != 0) ||
+        !hk_device_store_window_mask(dev)) ||
+       ((store_window_candidate_mask & ~hk_device_store_window_mask(dev)) != 0) ||
        ((store_window_emulated_mask & ~store_window_candidate_mask) != 0) ||
        (store_window_emulating != (store_window_emulated_mask != 0)) ||
        (has_store_window_source &&

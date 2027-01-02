@@ -435,8 +435,10 @@ check_r16(bool coherent_images_in_memory, enum pipe_format format,
                   continue;
                const bool alpha_is_one =
                   nir_alu_type_get_base_type(alu_type) == nir_type_float
-                     ? nir_src_as_float(vec->src[3].src) == 1.0
-                     : nir_src_as_uint(vec->src[3].src) == 1u;
+                     ? nir_src_comp_as_float(vec->src[3].src,
+                                             vec->src[3].swizzle[0]) == 1.0
+                     : nir_src_comp_as_uint(vec->src[3].src,
+                                            vec->src[3].swizzle[0]) == 1u;
                if (alpha_is_one)
                   saw_oob_phi_padded_alpha1 = true;
             }

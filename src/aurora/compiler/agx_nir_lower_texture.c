@@ -5953,6 +5953,32 @@ agx_nir_lower_g17p_2d_to_array(nir_shader *s)
                               nir_metadata_control_flow, NULL);
 }
 
+static bool
+lower_ms_to_array(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_MS || tex->is_array ||
+       tex->op != nir_texop_txf_ms)
+      return false;
+
+   tex->is_array = true;
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(idx >= 0);
+   nir_def *coord = tex->src[idx].src.ssa;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_src_rewrite(&tex->src[idx].src,
+                   nir_vec3(b, nir_channel(b, coord, 0), nir_channel(b, coord, 1),
+                            nir_imm_zero(b, 1, coord->bit_size)));
+   tex->coord_components = 3;
+   return true;
+}
+
+bool
+agx_nir_lower_ms_to_array(nir_shader *s)
+{
+   return nir_shader_tex_pass(s, lower_ms_to_array,
+                              nir_metadata_control_flow, NULL);
+}
+
 enum level_uniform {
    LEVEL_UNIFORM_UNREAD = 0,
    LEVEL_UNIFORM_LEVEL,

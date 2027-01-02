@@ -133,7 +133,12 @@ create_storage_layout(struct hk_physical_device *pdev,
    uint32_t stride = 0, alignment = 0;
    hk_descriptor_stride_align_for_type(pdev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                        NULL, &stride, &alignment);
-   CHECK(stride >= HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE);
+   if (agx_chip_g17_m5(pdev->dev.chip))
+      CHECK(stride >= HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE);
+   else
+      CHECK(stride >=
+            hk_storage_image_descriptor_layout(layout->descriptor_generation)
+               .stride);
    layout->binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
    layout->binding[0].array_size = 1;
    layout->binding[0].offset = 0;
@@ -171,7 +176,7 @@ init_fake_device(enum agx_chip chip, bool sparse_residency,
    pdev->dev.params.num_clusters_total = 2;
    pdev->dev.params.num_cores_per_cluster = 8;
    pdev->dev.params.core_masks[0] = 0xff;
-   if (agx_chip_g17_m5(chip)) {
+   if (agx_chip_hal300_path(chip)) {
       pdev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |
                                    DRM_ASAHI_FEATURE_RENDER_RESOURCES |
                                    DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
@@ -377,6 +382,88 @@ test_native_layer_operand_bypass(enum agx_chip chip)
 
    hk_api_shader_destroy(&dev->vk, &s0->vk, NULL);
    hk_api_shader_destroy(&dev->vk, &s1->vk, NULL);
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
+/* With VK_KHR_maintenance11 enabled, chips with native layer operands
+ * (G17P/G17S/G17C) still keep HK_STORE_WINDOW_TILED disabled (zero overhead for
+ * atomics, cubes, and plain 2D stores) while arming HK_STORE_WINDOW_2D on
+ * non-atomic 1D/2D array stores so aliased single-layer 2D PBEs redirect
+ * lazily once created. */
+static void
+test_maintenance11_2d_redirect(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_fake_device(chip, false, &instance, &pdev, &dev);
+   dev->vk.enabled_features.maintenance11 = true;
+   struct hk_descriptor_set_layout *layout = create_storage_layout(pdev, 0);
+
+   struct hk_api_shader *arr_store = compile_cs(
+      dev,
+      build_storage_cs(GLSL_SAMPLER_DIM_2D, true, true, false, false,
+                       "m11_arr_st"),
+      layout);
+   struct hk_api_shader *arr_atomic = compile_cs(
+      dev,
+      build_storage_cs(GLSL_SAMPLER_DIM_2D, true, false, true, false,
+                       "m11_arr_at"),
+      layout);
+   struct hk_api_shader *cube_store = compile_cs(
+      dev,
+      build_storage_cs(GLSL_SAMPLER_DIM_CUBE, false, true, false, false,
+                       "m11_cube"),
+      layout);
+   struct hk_api_shader *plain_2d = compile_cs(
+      dev,
+      build_storage_cs(GLSL_SAMPLER_DIM_2D, false, true, false, false,
+                       "m11_plain2d"),
+      layout);
+
+   CHECK(arr_store->store_window_candidate_mask == HK_STORE_WINDOW_2D);
+   CHECK(arr_store->store_window_emulated_mask == 0);
+   CHECK(arr_store->store_window_source != NULL);
+   CHECK(arr_atomic->store_window_candidate_mask == 0);
+   CHECK(arr_atomic->store_window_source == NULL);
+   CHECK(cube_store->store_window_candidate_mask == 0);
+   CHECK(cube_store->store_window_source == NULL);
+   CHECK(plain_2d->store_window_candidate_mask == 0);
+   CHECK(plain_2d->store_window_source == NULL);
+
+   /* Pipeline / disk cache hash_state must separate maintenance11 = false vs
+    * true on chips that do not unconditionally arm store-window twins, while
+    * keeping shaders without images identical. */
+   struct vk_features m11_off = dev->vk.enabled_features;
+   m11_off.maintenance11 = false;
+   struct vk_features m11_on = dev->vk.enabled_features;
+   m11_on.maintenance11 = true;
+   blake3_hash h_off, h_on, h_noimg_off, h_noimg_on;
+   hk_device_shader_ops.hash_state(&pdev->vk, NULL, &m11_off,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, h_off);
+   hk_device_shader_ops.hash_state(&pdev->vk, NULL, &m11_on,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, h_on);
+   CHECK(memcmp(h_off, h_on, sizeof(h_off)) != 0);
+   hk_device_shader_ops.hash_state_with_hints(
+      &pdev->vk, NULL, &m11_off, VK_SHADER_STAGE_COMPUTE_BIT,
+      VK_SHADER_HASH_STATE_NO_IMAGE_BIT, h_noimg_off);
+   hk_device_shader_ops.hash_state_with_hints(
+      &pdev->vk, NULL, &m11_on, VK_SHADER_STAGE_COMPUTE_BIT,
+      VK_SHADER_HASH_STATE_NO_IMAGE_BIT, h_noimg_on);
+   CHECK(memcmp(h_noimg_off, h_noimg_on, sizeof(h_noimg_off)) == 0);
+
+   p_atomic_set(&pdev->store_window, HK_STORE_WINDOW_2D);
+   struct hk_api_shader *twin = hk_store_window_twin(dev, arr_store);
+   CHECK(twin != NULL && twin != arr_store);
+   CHECK(twin->store_window_emulated_mask == HK_STORE_WINDOW_2D);
+   CHECK(twin->store_window_source == NULL);
+   CHECK(instrs(twin) > instrs(arr_store));
+
+   hk_api_shader_destroy(&dev->vk, &arr_store->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &arr_atomic->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &cube_store->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &plain_2d->vk, NULL);
    free(layout);
    destroy_fake_device(instance, pdev, dev);
 }
@@ -772,12 +859,196 @@ test_late_desc_cb_patching(void)
    destroy_fake_device(instance, pdev, dev);
 }
 
+/* Verify full end-to-end shader compilation & binary packing under
+ * VK_KHR_maintenance11 across AGX2 (G13G), Gen9 (G17P), Gen10 M5 (G17S), and
+ * Gen10 AGX3D (G18G): 1D/2D/2DMS sampled & storage loads, 1D/2D/2DMS storage
+ * writes/atomics, 1D_ARRAY textureSize/imageSize, and fragment 2D
+ * textureQueryLod (which G18G lowers via compute-style derivative math once
+ * promoted to 2D_ARRAY). */
+static void
+test_maintenance11_multichip_compile(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_fake_device(chip, false, &instance, &pdev, &dev);
+   dev->vk.enabled_features.maintenance11 = true;
+   dev->vk.enabled_features.shaderStorageImageMultisample = true;
+
+   const unsigned gen = agx_chip_descriptor_generation(chip);
+   uint32_t st_stride = 0, st_align = 0, samp_stride = 0, samp_align = 0;
+   hk_descriptor_stride_align_for_type(pdev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                       NULL, &st_stride, &st_align);
+   hk_descriptor_stride_align_for_type(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NULL, &samp_stride,
+      &samp_align);
+
+   const size_t lsize = sizeof(struct hk_descriptor_set_layout) +
+                        2 * sizeof(struct hk_descriptor_set_binding_layout);
+   struct hk_descriptor_set_layout *layout = calloc(1, lsize);
+   CHECK(layout);
+   layout->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+   layout->vk.ref_cnt = 1;
+   layout->descriptor_generation = gen;
+   layout->binding_count = 2;
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .array_size = 1,
+      .offset = 0,
+      .stride = st_stride,
+   };
+   const uint32_t b1_off = ALIGN_POT(st_stride, samp_align ? samp_align : 16);
+   layout->binding[1] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .array_size = 1,
+      .offset = b1_off,
+      .stride = samp_stride,
+   };
+   layout->non_variable_descriptor_buffer_size = b1_off + samp_stride;
+   layout->max_buffer_size = b1_off + samp_stride;
+
+   const enum glsl_sampler_dim dims[] = {
+      GLSL_SAMPLER_DIM_1D,
+      GLSL_SAMPLER_DIM_2D,
+      GLSL_SAMPLER_DIM_MS,
+   };
+   for (unsigned d = 0; d < ARRAY_SIZE(dims); ++d) {
+      for (unsigned arr = 0; arr < 2; ++arr) {
+         if (dims[d] == GLSL_SAMPLER_DIM_MS &&
+             !agx_chip_has_storage_image_multisample(chip))
+            continue;
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "m11_st_%u_%u", d, arr);
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_variable *ivar = nir_variable_create(
+            b.shader, nir_var_image,
+            glsl_image_type(dims[d], arr != 0, GLSL_TYPE_UINT), "img");
+         ivar->data.descriptor_set = 0;
+         ivar->data.binding = 0;
+         ivar->data.image.format = PIPE_FORMAT_R32_UINT;
+         nir_deref_instr *ideref = nir_build_deref_var(&b, ivar);
+
+         nir_variable *svar = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(dims[d], false, arr != 0, GLSL_TYPE_FLOAT),
+            "samp");
+         svar->data.descriptor_set = 0;
+         svar->data.binding = 1;
+         nir_deref_instr *sderef = nir_build_deref_var(&b, svar);
+
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *coord = nir_pad_vector(&b, gid, 4);
+         nir_def *zero = nir_imm_int(&b, 0);
+
+         nir_def *loaded = nir_image_deref_load(
+            &b, 4, 32, &ideref->def, coord, zero, zero, .image_dim = dims[d],
+            .image_array = arr != 0, .format = PIPE_FORMAT_R32_UINT,
+            .dest_type = nir_type_uint32);
+         nir_def *isz = nir_image_deref_size(
+            &b, glsl_get_sampler_dim_coordinate_components(dims[d]) + arr, 32,
+            &ideref->def, zero, .image_dim = dims[d], .image_array = arr != 0);
+
+         nir_tex_instr *fetch = NULL;
+         if (dims[d] == GLSL_SAMPLER_DIM_MS) {
+            nir_def *tc =
+               arr ? nir_trim_vector(&b, gid, 3) : nir_trim_vector(&b, gid, 2);
+            fetch = nir_def_as_tex(nir_txf_ms(
+               &b, tc, zero, .texture_deref = sderef));
+         } else {
+            const unsigned nc = (dims[d] == GLSL_SAMPLER_DIM_1D ? 1 : 2) + arr;
+            nir_def *tc = nir_trim_vector(&b, gid, nc);
+            fetch = nir_def_as_tex(nir_txf(
+               &b, tc, .lod = zero, .texture_deref = sderef));
+         }
+         nir_def *f0 = nir_f2u32(&b, nir_channel(&b, &fetch->def, 0));
+         nir_def *sum = nir_iadd(&b, nir_channel(&b, loaded, 0),
+                                 nir_iadd(&b, nir_channel(&b, isz, 0), f0));
+         nir_image_deref_store(
+            &b, &ideref->def, coord, zero,
+            nir_vec4(&b, sum, zero, zero, nir_imm_int(&b, 1)), zero,
+            .image_dim = dims[d], .image_array = arr != 0,
+            .format = PIPE_FORMAT_R32_UINT, .src_type = nir_type_uint32);
+
+         struct hk_api_shader *s = compile_cs(dev, b.shader, layout);
+         CHECK(s != NULL && instrs(s) > 0);
+         hk_api_shader_destroy(&dev->vk, &s->vk, NULL);
+      }
+   }
+
+   /* Fragment shader with 2D texture() + textureQueryLod() + 2DMS texelFetch()
+    * compiles cleanly on all chips (including G18G where maintenance11
+    * promotes 2D to 2D_ARRAY and lowers fragment 2D textureQueryLod). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "m11_fs_lod");
+      b.shader->info.internal = false;
+      nir_variable *s2d = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+         "s2d");
+      s2d->data.descriptor_set = 0;
+      s2d->data.binding = 1;
+      nir_deref_instr *d2d = nir_build_deref_var(&b, s2d);
+      nir_variable *sms = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, false, GLSL_TYPE_FLOAT),
+         "sms");
+      sms->data.descriptor_set = 0;
+      sms->data.binding = 1;
+      nir_deref_instr *dms = nir_build_deref_var(&b, sms);
+      nir_def *pos = nir_load_frag_coord(&b);
+      nir_def *uv = nir_trim_vector(&b, pos, 2);
+      nir_def *xy = nir_f2i32(&b, uv);
+      nir_def *col = nir_build_tex(&b, nir_texop_tex, .coord = uv,
+                                   .texture_deref = d2d, .sampler_deref = d2d);
+      nir_def *ms_col = nir_txf_ms(&b, xy, nir_imm_int(&b, 0),
+                                   .texture_deref = dms);
+      nir_def *lod = nir_build_tex(&b, nir_texop_lod, .coord = uv,
+                                   .texture_deref = d2d, .sampler_deref = d2d);
+      nir_def *out = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, col, 0),
+                                           nir_channel(&b, ms_col, 0)),
+                              nir_channel(&b, col, 1),
+                              nir_channel(&b, lod, 0),
+                              nir_channel(&b, lod, 1));
+      nir_variable *out_var = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_vec4_type(), "out");
+      out_var->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&b, out_var, out, 0xf);
+
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = b.shader,
+         .robustness = &dev->vk.robustness_state,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      };
+      struct hk_api_shader *fs = NULL;
+      CHECK(hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features, NULL,
+                              &fs) == VK_SUCCESS && fs != NULL);
+      hk_api_shader_destroy(&dev->vk, &fs->vk, NULL);
+   }
+
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    test_native_layer_operand_bypass(AGX_CHIP_G17S);
    test_native_layer_operand_bypass(AGX_CHIP_G17C);
+   test_maintenance11_2d_redirect(AGX_CHIP_G17P);
+   test_maintenance11_2d_redirect(AGX_CHIP_G17S);
+   test_maintenance11_multichip_compile(AGX_CHIP_G13G);
+   test_maintenance11_multichip_compile(AGX_CHIP_G17P);
+   test_maintenance11_multichip_compile(AGX_CHIP_G17S);
+   test_maintenance11_multichip_compile(AGX_CHIP_G18G);
    test_lazy_escalation(AGX_CHIP_G17G);
    test_lazy_escalation(AGX_CHIP_G17D);
    test_sparse_bda_commutativity();
