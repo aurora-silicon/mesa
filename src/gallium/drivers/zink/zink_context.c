@@ -3015,6 +3015,10 @@ zink_create_image_handle(struct pipe_context *pctx, const struct pipe_image_view
       bd->view.resource = bd->pres;
       bd->ds.surface = create_image_surface(ctx, &bd->view, false, &import2d);
       assert(!import2d);
+      if (!bd->ds.surface) {
+         destroy_bindless_descriptor(zink_screen(ctx->base.screen), bd);
+         return 0;
+      }
    }
    return add_bindless_descriptor(ctx, bd, true);
 }
