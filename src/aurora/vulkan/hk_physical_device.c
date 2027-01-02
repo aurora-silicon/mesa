@@ -333,6 +333,8 @@ hk_get_device_extensions(const struct agx_device *dev,
        * additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
+      .EXT_descriptor_heap = agx_has_descriptor_buffer(dev) &&
+         agx_chip_g17_m5(dev->chip),
       .EXT_descriptor_indexing = true,
       .EXT_device_generated_commands = true,
       .EXT_discard_rectangles = true,
@@ -805,6 +807,7 @@ hk_get_device_features(
 
       /* VK_KHR_video_maintenance1 */
       .videoMaintenance1 = supported_extensions->KHR_video_maintenance1,
+      .videoDecodeVP9 = supported_extensions->KHR_video_decode_vp9,
 
       /* VK_KHR_vertex_attribute_divisor */
       .vertexAttributeInstanceRateDivisor = true,
@@ -880,6 +883,8 @@ hk_get_device_features(
       /* VK_EXT_descriptor_buffer. Descriptors never depend on the image
        * layout, and push descriptors keep their own command-buffer storage.
        */
+      .descriptorHeap = supported_extensions->EXT_descriptor_heap,
+      .descriptorHeapCaptureReplay = false,
       .descriptorBuffer = supported_extensions->EXT_descriptor_buffer,
       .descriptorBufferCaptureReplay =
          supported_extensions->EXT_descriptor_buffer,
@@ -1828,6 +1833,39 @@ hk_get_device_properties(const struct agx_device *dev,
       .allowSamplerImageViewPostSubmitCreation = false,
       .descriptorBufferOffsetAlignment =
          hk_descriptor_buffer_offset_alignment(dev),
+      /* VK_EXT_descriptor_heap */
+      .samplerHeapAlignment = 64,
+      .resourceHeapAlignment = 64,
+      .maxSamplerHeapSize = UINT32_MAX,
+      .maxResourceHeapSize = UINT32_MAX,
+      .minSamplerHeapReservedRange = 0,
+      .minSamplerHeapReservedRangeWithEmbedded = 0,
+      .minResourceHeapReservedRange = 0,
+      .samplerDescriptorSize =
+         hk_descriptor_buffer_size(dev, VK_DESCRIPTOR_TYPE_SAMPLER),
+      .imageDescriptorSize = MAX2(
+         MAX2(hk_descriptor_buffer_size(dev, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+              hk_descriptor_buffer_size(dev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)),
+         MAX2(
+            hk_descriptor_buffer_size(dev,
+                                      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER),
+            MAX2(
+               hk_descriptor_buffer_size(
+                  dev, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER),
+               hk_descriptor_buffer_size(
+                  dev, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)))),
+      .bufferDescriptorSize =
+         hk_descriptor_buffer_size(dev, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+      .samplerDescriptorAlignment = 32,
+      .imageDescriptorAlignment = 32,
+      .bufferDescriptorAlignment = 32,
+      .maxPushDataSize = HK_MAX_PUSH_SIZE,
+      .imageCaptureReplayOpaqueDataSize = sizeof(struct hk_image_capture),
+      .maxDescriptorHeapEmbeddedSamplers = 2032,
+      .samplerYcbcrConversionCount = 3,
+      .sparseDescriptorHeaps = false,
+      .protectedDescriptorHeaps = false,
+      /* VK_EXT_descriptor_buffer */
       .maxDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxResourceDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxSamplerDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,

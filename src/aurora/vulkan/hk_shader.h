@@ -1378,6 +1378,10 @@ struct hk_api_shader {
    bool tier1_recover_deferred;
    cache_key tier1_cache_key;
 
+   /* Embedded samplers owned by this shader for VK_EXT_descriptor_heap. */
+   uint32_t embedded_sampler_count;
+   struct hk_sampler **embedded_samplers;
+
    struct hk_shader variants[];
 };
 
@@ -2734,6 +2738,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             const struct vk_pipeline_robustness_state *rs,
                             uint32_t set_layout_count,
                             struct vk_descriptor_set_layout *const *set_layouts,
+                            uint32_t embedded_sampler_count,
+                            struct hk_sampler *const *embedded_samplers,
                             bool sparse_buffer_residency,
                             bool sparse_soft_unmapped,
                             bool defer_sparse_ssbo,
@@ -2745,7 +2751,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
                             bool soft_fault, bool gen10_alt_border,
-                            bool defer_g17p_lod_bias);
+                            bool defer_g17p_lod_bias,
+                            unsigned descriptor_generation);
 
 /* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
  * binding. Code that relies on a handle staying inside its binding checks

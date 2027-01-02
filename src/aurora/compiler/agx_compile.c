@@ -13161,7 +13161,9 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
           * the heap is unused. Keep the upstream AGX2 binding contract;
           * native AGX3 samplers retain their separate resource path.
           */
-         if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX2)
+         if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+             instr->embedded_sampler ||
+             b->shader->nir->info.uses_embedded_samplers)
             b->shader->out->uses_sampler_heap = true;
 
          nir_intrinsic_instr *intr = nir_src_as_intrinsic(instr->src[i].src);

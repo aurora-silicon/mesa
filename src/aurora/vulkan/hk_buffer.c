@@ -339,11 +339,12 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                       VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR))
       alignment = MAX2(alignment, HK_MIN_TEXEL_BUFFER_ALIGNMENT);
 
-   /* Descriptor buffer addresses must meet descriptorBufferOffsetAlignment */
+   /* Descriptor buffer/heap addresses must meet offset/heap alignment */
    if (usage_flags & (VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-                      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT))
-      alignment = MAX2(alignment, HK_MIN_UBO_ALIGNMENT);
+                      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
+                      VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT))
+      alignment = MAX2(alignment, MAX2(HK_MIN_UBO_ALIGNMENT, 64));
 
    if (usage_flags & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR)
       alignment = MAX2(alignment, HK_MIN_AS_STORAGE_ALIGNMENT);
@@ -1078,7 +1079,8 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
       VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
       VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
-      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
+      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT;
 
    if (reject)
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
@@ -1137,6 +1139,7 @@ hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
             VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
             VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
             VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT |
             VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
             VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
             VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;

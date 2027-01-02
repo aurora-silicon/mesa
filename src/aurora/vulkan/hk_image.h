@@ -134,8 +134,12 @@ struct hk_image_capture {
    uint64_t sparse_map_va[3];
 };
 
+struct hk_image_view;
+
 struct hk_image {
    struct vk_image vk;
+   simple_mtx_t heap_views_lock;
+   struct hk_image_view *heap_views;
 
    /** True if the planes are bound separately
     *

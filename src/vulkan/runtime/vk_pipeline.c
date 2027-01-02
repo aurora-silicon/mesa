@@ -289,7 +289,8 @@ vk_pipeline_hash_shader_stage_with_hints(VkPipelineCreateFlags2KHR pipeline_flag
 
    /* Hash pipeline flags that might affect compilation */
    pipeline_flags &= (VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR |
-                      VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT);
+                      VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT |
+                      VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT);
    _mesa_blake3_update(&ctx, &pipeline_flags, sizeof(pipeline_flags));
 
    _mesa_blake3_update(&ctx, &info->flags, sizeof(info->flags));

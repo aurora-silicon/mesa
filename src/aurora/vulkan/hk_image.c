@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_frame_anatomy.h"
 #include "hk_instance.h"
 #include "hk_agx3b_compression.h"
@@ -2472,6 +2473,7 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    }
    hk_sync_note_image_destroy(dev, image);
    hk_ax03_image_finish(dev, image);
+   simple_mtx_destroy(&image->heap_views_lock);
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
    if (image->vk.anb_memory) {
@@ -2527,6 +2529,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+   simple_mtx_init(&image->heap_views_lock, mtx_plain);
    return hk_image_init_layout(dev, image, pCreateInfo);
 }
 
@@ -2646,6 +2649,7 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+   simple_mtx_init(&image->heap_views_lock, mtx_plain);
 
    /* This section is removed by the optimizer for non-ANDROID builds */
    if (vk_image_is_android_native_buffer_alias(&image->vk)) {
@@ -2697,6 +2701,12 @@ hk_DestroyImage(VkDevice device, VkImage _image,
       return;
 
    hk_device_quiesce_image_submissions(dev, _image);
+
+   while (image->heap_views) {
+      struct hk_image_view *v = image->heap_views;
+      image->heap_views = v->heap_next;
+      hk_DestroyImageView(device, hk_image_view_to_handle(v), NULL);
+   }
 
    hk_image_finish(dev, image, pAllocator);
    vk_free2(&dev->vk.alloc, pAllocator, image);
@@ -3784,5 +3794,30 @@ hk_GetImageOpaqueCaptureDescriptorDataEXT(
          plane->sparse_map_va ? plane->sparse_map_va->addr : 0;
    }
    memcpy(pData, &capture, sizeof(capture));
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetImageOpaqueCaptureDataEXT(VkDevice device, uint32_t imageCount,
+                                const VkImage *pImages,
+                                VkHostAddressRangeEXT *pDatas)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   for (uint32_t i = 0; i < imageCount; ++i) {
+      if (!pDatas[i].address ||
+          pDatas[i].size < sizeof(struct hk_image_capture))
+         return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+   }
+   for (uint32_t i = 0; i < imageCount; ++i) {
+      VK_FROM_HANDLE(hk_image, image, pImages[i]);
+      struct hk_image_capture capture = {0};
+      for (unsigned p = 0; p < image->plane_count; ++p) {
+         const struct hk_image_plane *plane = &image->planes[p];
+         capture.plane_va[p] = plane->va ? plane->va->addr : 0;
+         capture.sparse_map_va[p] =
+            plane->sparse_map_va ? plane->sparse_map_va->addr : 0;
+      }
+      memcpy(pDatas[i].address, &capture, sizeof(capture));
+   }
    return VK_SUCCESS;
 }

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_device.h"
+#include "hk_sampler.h"
 #include "hk_buffer_view.h"
 #include "hk_frame_anatomy.h"
 #include "hk_query_pool.h"
@@ -1815,6 +1816,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->linear_alias_lock, mtx_plain);
    u_rwlock_init(&dev->pack_atomics_lock);
    dev->pack_atomics_lock_init = true;
+   simple_mtx_init(&dev->heap_samplers_lock, mtx_plain);
+   simple_mtx_init(&dev->custom_border_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
    simple_mtx_init(&dev->lazy_twin_patch_lock, mtx_plain);
@@ -1905,7 +1908,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->dev.reserve_capture_replay =
       dev->vk.enabled_features.bufferDeviceAddressCaptureReplay ||
       dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT ||
-      dev->vk.enabled_features.descriptorBufferCaptureReplay;
+      dev->vk.enabled_features.descriptorBufferCaptureReplay ||
+      dev->vk.enabled_features.descriptorHeapCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
     * vkFreeMemory, and driver-internal live BOs consume the same heap, so
@@ -2082,7 +2086,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
       /* Reserved right after the null texture, so their indices are the
        * same on every device with the same features. */
-      if (dev->vk.enabled_features.descriptorBuffer) {
+      if (dev->vk.enabled_features.descriptorBuffer ||
+          dev->vk.enabled_features.descriptorHeap) {
          result = hk_texel_windows_init(dev);
          if (result != VK_SUCCESS)
             goto fail_sampled_images;
@@ -2394,6 +2399,15 @@ fail_dev:
 fail_fd:
    close(dev->dev.fd);
 fail_init:
+   if (dev->heap_samplers_ht) {
+      _mesa_hash_table_destroy(dev->heap_samplers_ht, NULL);
+      dev->heap_samplers_ht = NULL;
+   }
+   simple_mtx_destroy(&dev->heap_samplers_lock);
+   free(dev->custom_border_colors);
+   dev->custom_border_colors = NULL;
+   dev->custom_border_color_count = 0;
+   simple_mtx_destroy(&dev->custom_border_lock);
    hk_g17p_storage_decomp_device_finish(dev);
    hk_sparse_alias_fini(&dev->sparse_alias);
    vk_device_finish(&dev->vk);
@@ -2437,6 +2451,20 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * application did not wait for. Bounded, so a submission that cannot
     * complete does not hang teardown. */
    hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
+   if (dev->heap_samplers_ht) {
+      _mesa_hash_table_destroy(dev->heap_samplers_ht, NULL);
+      dev->heap_samplers_ht = NULL;
+   }
+   while (dev->heap_samplers) {
+      struct hk_sampler *s = dev->heap_samplers;
+      dev->heap_samplers = s->heap_next;
+      hk_DestroySampler(_device, hk_sampler_to_handle(s), NULL);
+   }
+   simple_mtx_destroy(&dev->heap_samplers_lock);
+   free(dev->custom_border_colors);
+   dev->custom_border_colors = NULL;
+   dev->custom_border_color_count = 0;
+   simple_mtx_destroy(&dev->custom_border_lock);
 
    /* Join host query-copy workers before tearing down device-wide state. */
    if (dev->vk.queues.next) {

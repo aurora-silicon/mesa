@@ -19,6 +19,7 @@ struct hk_image;
 
 struct hk_image_view {
    struct vk_image_view vk;
+   struct hk_image_view *heap_next;
 
    uint8_t plane_count;
    /* Descriptor encodings of the view's fixed minimum LOD (relative to its

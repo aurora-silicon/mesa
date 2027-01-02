@@ -3710,7 +3710,8 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
       if (p_atomic_read(&dev->had_linear_shader_image) ||
           dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
           dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
-          dev->vk.enabled_extensions.EXT_descriptor_buffer)
+          dev->vk.enabled_extensions.EXT_descriptor_buffer ||
+          dev->vk.enabled_extensions.EXT_descriptor_heap)
          return true;
       return false;
    }

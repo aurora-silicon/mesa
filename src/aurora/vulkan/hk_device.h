@@ -222,8 +222,19 @@ struct hk_heap_slot_user {
    bool external;
 };
 
+struct hk_custom_border_entry {
+   VkClearColorValue color;
+   bool used;
+};
+
 struct hk_device {
    struct vk_device vk;
+   simple_mtx_t heap_samplers_lock;
+   struct hash_table *heap_samplers_ht;
+   struct hk_sampler *heap_samplers;
+   simple_mtx_t custom_border_lock;
+   struct hk_custom_border_entry *custom_border_colors;
+   uint32_t custom_border_color_count;
    struct agx_device dev;
    /* Same-queue binary semaphore waits ordered on the GPU. */
    struct hk_gpu_waits gpu_waits;
