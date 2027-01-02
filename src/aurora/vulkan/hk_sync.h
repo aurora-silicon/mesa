@@ -489,6 +489,12 @@ struct agx_timestamp_req {
     * read, and a reset of the event can clear it before a copy would read it,
     * so it is never the source of a timestamp copy. */
    bool event;
+   /* First synchronization scope kinds recorded at vkCmdWriteTimestamp2()
+    * (hk_sync_kinds_src(stage)): nonzero for ordered timestamps, with
+    * HK_SYNC_XFER set whenever transfer work (including
+    * vkCmdCopyQueryPoolResults) is directly covered. Zero for TOP_OF_PIPE /
+    * NONE. Fits in existing tail padding. */
+   uint16_t src_kinds;
 };
 
 /* A timestamp write satisfied by copying an earlier stamp: the query it

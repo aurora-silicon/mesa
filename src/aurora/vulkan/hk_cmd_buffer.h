@@ -5314,6 +5314,12 @@ struct hk_cs {
 #define HK_CS_TS_END_ALIASES_INLINE 8u
       struct agx_timestamp_req end_aliases_inline[HK_CS_TS_END_ALIASES_INLINE];
       uint8_t end_alias_inline_count;
+      /* Union of hk_sync_kinds_src(stage) for any GPU stamp-copy dispatches
+       * recorded into this stream (stamp_copies_record()). */
+      uint16_t copy_src_kinds;
+      /* Command buffer's qcopy_xfer_exec_barrier_gen at the latest ordered
+       * (src_kinds != 0) timestamp recorded on this stream. */
+      uint32_t exec_barrier_gen;
    } timestamp;
 
    /* G17P and M5: timestamp.start came from a leading TOP_OF_PIPE write on a
@@ -5700,13 +5706,21 @@ hk_cs_end_alias_add(struct hk_cs *cs, struct agx_timestamp_req req)
    if (!cs || !req.handle || req.event)
       return false;
    if (cs->timestamp.end.handle == req.handle &&
-       cs->timestamp.end.offset_B == req.offset_B)
+       cs->timestamp.end.offset_B == req.offset_B) {
+      cs->timestamp.end.src_kinds |= req.src_kinds;
       return true;
+   }
    const unsigned count = hk_cs_end_alias_count(cs);
    for (unsigned i = 0; i < count; ++i) {
-      const struct agx_timestamp_req *e = hk_cs_end_alias_get(cs, i);
-      if (e->handle == req.handle && e->offset_B == req.offset_B)
+      struct agx_timestamp_req *e =
+         i < cs->timestamp.end_alias_inline_count
+            ? &cs->timestamp.end_aliases_inline[i]
+            : &((struct agx_timestamp_req *)cs->timestamp_end_aliases.data)
+                 [i - cs->timestamp.end_alias_inline_count];
+      if (e->handle == req.handle && e->offset_B == req.offset_B) {
+         e->src_kinds |= req.src_kinds;
          return true;
+      }
    }
    if (cs->timestamp.end_alias_inline_count < HK_CS_TS_END_ALIASES_INLINE) {
       cs->timestamp.end_aliases_inline[cs->timestamp.end_alias_inline_count++] =
@@ -5721,6 +5735,25 @@ hk_cs_end_alias_add(struct hk_cs *cs, struct agx_timestamp_req req)
       return false;
    *slot = req;
    return true;
+}
+
+static inline uint16_t
+hk_cs_ts_src_kinds(const struct hk_cs *cs)
+{
+   if (!cs)
+      return 0;
+   uint16_t kinds = cs->timestamp.copy_src_kinds;
+   if (cs->timestamp.end.handle && !cs->timestamp.end.event)
+      kinds |= cs->timestamp.end.src_kinds;
+   if (cs->timestamp.vtx_end.handle && !cs->timestamp.vtx_end.event)
+      kinds |= cs->timestamp.vtx_end.src_kinds;
+   const unsigned n_aliases = hk_cs_end_alias_count(cs);
+   for (unsigned a = 0; a < n_aliases; ++a) {
+      const struct agx_timestamp_req *req = hk_cs_end_alias_get(cs, a);
+      if (req->handle && !req->event)
+         kinds |= req->src_kinds;
+   }
+   return kinds;
 }
 
 static inline bool
@@ -6510,6 +6543,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
     * also satisfies. The caller refuses the merge when both have one. */
    assert(hk_cs_end_alias_count(a) == 0);
    a->timestamp.end = b->timestamp.end;
+   a->timestamp.copy_src_kinds |= b->timestamp.copy_src_kinds;
+   if (b->timestamp.exec_barrier_gen > a->timestamp.exec_barrier_gen)
+      a->timestamp.exec_barrier_gen = b->timestamp.exec_barrier_gen;
    bool aliases_ok = true;
    if (hk_cs_end_alias_count(b) > 0 && !hk_cs_end_aliases_copy(a, b))
       aliases_ok = false;

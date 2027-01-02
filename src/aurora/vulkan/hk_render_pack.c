@@ -2532,6 +2532,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->timestamp.vtx_end = (struct agx_timestamp_req){0};
    cs->timestamp.end = (struct agx_timestamp_req){0};
    cs->timestamp.end_alias_inline_count = 0;
+   cs->timestamp.copy_src_kinds = 0;
+   cs->timestamp.exec_barrier_gen = 0;
    if (elided_diff) {
       if (first->render_pack_elided) {
          cs->cr.bg.main = first->render_pack_full_bg_main;
@@ -3035,6 +3037,8 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       cs->timestamp.vtx_end = item->timestamp.vtx_end;
    if (item->timestamp.end.handle)
       cs->timestamp.end = item->timestamp.end;
+   if (item->timestamp.exec_barrier_gen > cs->timestamp.exec_barrier_gen)
+      cs->timestamp.exec_barrier_gen = item->timestamp.exec_barrier_gen;
    add_anatomy(cs, item);
 
    /* The kernel folds the list into one demand with a per-field maximum, so

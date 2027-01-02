@@ -7566,6 +7566,9 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
       hk_sync_src_dep(cmd, st->lead_scope, cs, dep);
       cs->timestamp.vtx_end = st->lead_ts;
+      if (cs->timestamp.vtx_end.src_kinds &&
+          cmd->qcopy_xfer_exec_barrier_gen > cs->timestamp.exec_barrier_gen)
+         cs->timestamp.exec_barrier_gen = cmd->qcopy_xfer_exec_barrier_gen;
       st->lead_ts = (struct agx_timestamp_req){0};
       if (defer_lead_ts) {
          /* Keep FRAG ordered after lead_ts now; defer the vertex-half wait
@@ -10366,12 +10369,24 @@ stamp_carrier_run_full(struct hk_cmd_buffer *cmd, struct hk_cs *tail)
    return false;
 }
 
+static inline void
+note_ts_exec_barrier(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                     uint16_t src_kinds)
+{
+   if (src_kinds &&
+       cmd->qcopy_xfer_exec_barrier_gen > cs->timestamp.exec_barrier_gen)
+      cs->timestamp.exec_barrier_gen = cmd->qcopy_xfer_exec_barrier_gen;
+}
+
 /* Record the pending copies in cs, a timestamp-only compute stream that
  * follows the streams they read. The launch keeps it a timestamp stream. */
 static void
 stamp_copies_record(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_sync_state *st = &cmd->sync;
+   for (unsigned i = 0; i < st->stamp_copy_count; ++i)
+      cs->timestamp.copy_src_kinds |= st->stamp_copies[i].dst.src_kinds;
+   note_ts_exec_barrier(cmd, cs, cs->timestamp.copy_src_kinds);
    const uint16_t kind = st->kind_override;
    st->kind_override = HK_SYNC_STAMP;
    hk_record_stamp_copies(cmd, cs, st->stamp_copies, st->stamp_copy_count);
@@ -10563,6 +10578,7 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
           copies[i].src.offset_B == alias_tail->timestamp.end.offset_B &&
           hk_timestamp_req_host_aliasable(&copies[i].dst) &&
           hk_cs_end_alias_add(alias_tail, copies[i].dst)) {
+         note_ts_exec_barrier(cmd, alias_tail, copies[i].dst.src_kinds);
          st->has_end_aliases = true;
          continue;
       }
@@ -10580,6 +10596,7 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
       }
       assert(!cs->timestamp.end.handle);
       cs->timestamp.end = copies[i].dst;
+      note_ts_exec_barrier(cmd, cs, copies[i].dst.src_kinds);
       stamp_carrier_launch(cmd);
       hk_cmd_buffer_end_compute(cmd);
 
@@ -10710,6 +10727,7 @@ hk_sync_flush_lead_timestamp(struct hk_cmd_buffer *cmd)
    if (cs) {
       assert(!cs->timestamp.end.handle);
       cs->timestamp.end = req;
+      note_ts_exec_barrier(cmd, cs, req.src_kinds);
       if (st->stamp_copy_count) {
          st->stamp_copy_after[HK_SYNC_CDM] =
             hk_sync_later(st->stamp_copy_after[HK_SYNC_CDM], cs);
@@ -10871,6 +10889,9 @@ hk_sync_resolve_lead_ts(struct hk_cmd_buffer *cmd, bool allow_detach)
    const struct agx_timestamp_req lead_req = cs->timestamp.vtx_end;
    cs->timestamp.vtx_end = (struct agx_timestamp_req){0};
    carrier->timestamp.end = lead_req;
+   if (cs->timestamp.exec_barrier_gen > carrier->timestamp.exec_barrier_gen)
+      carrier->timestamp.exec_barrier_gen = cs->timestamp.exec_barrier_gen;
+   note_ts_exec_barrier(cmd, carrier, lead_req.src_kinds);
 
    /* Keep carrier pure HK_SYNC_STAMP without disturbing current_cs.cs or
     * inheriting active transfer/transition state. */
@@ -10994,6 +11015,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       hk_flush_oq_pending(cmd);
    struct hk_sync_state *st = &cmd->sync;
    const uint16_t src_kinds = hk_sync_kinds_src(stage);
+   req.src_kinds = src_kinds;
    struct hk_cs *gfx = cmd->current_cs.gfx;
    st->epoch++;
    st->timestamp_writes++;
@@ -11062,6 +11084,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
                 hk_timestamp_req_host_aliasable(&carrier->timestamp.end) &&
                 hk_timestamp_req_host_aliasable(&req) &&
                 hk_cs_end_alias_add(carrier, req)) {
+               note_ts_exec_barrier(cmd, carrier, src_kinds);
                st->has_end_aliases = true;
                return;
             }
@@ -11078,6 +11101,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
                hk_sync_later(st->stamp_copy_after[HK_SYNC_CDM], carrier);
          } else {
             carrier->timestamp.end = req;
+            note_ts_exec_barrier(cmd, carrier, src_kinds);
             if (st->stamp_copy_count)
                st->stamp_copy_must_copy = true;
             stamp_carrier_launch_cs(cmd, &cmd->current_cs.post_gfx);
@@ -11107,6 +11131,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
              hk_timestamp_req_host_aliasable(&gfx->timestamp.end) &&
              hk_timestamp_req_host_aliasable(&req) &&
              hk_cs_end_alias_add(gfx, req)) {
+            note_ts_exec_barrier(cmd, gfx, src_kinds);
             st->has_end_aliases = true;
             return;
          }
@@ -11128,6 +11153,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
             hk_sync_later(st->stamp_copy_after[HK_SYNC_VDM], gfx);
       } else {
          gfx->timestamp.end = req;
+         note_ts_exec_barrier(cmd, gfx, src_kinds);
          if (st->stamp_copy_count)
             st->stamp_copy_must_copy = true;
       }
@@ -11170,6 +11196,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
     * (hk_sync_flush_stamp_copies()). Neither gets a command of its own. */
    if (st->lead_ts.handle && st->stamp_copy_count < HK_SYNC_STAMP_COPIES) {
       assert(!last_stream(cmd));
+      st->lead_ts.src_kinds |= src_kinds;
       st->lead_scope |= src_kinds ? hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET
                                   : HK_SYNC_QRESET;
       st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
@@ -11221,6 +11248,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
 
    if (tail && !tail->timestamp.end.handle && !tail_delayed) {
       tail->timestamp.end = req;
+      note_ts_exec_barrier(cmd, tail, src_kinds);
       note_timestamp_on_stream(cmd, tail);
       if (st->stamp_copy_count)
          st->stamp_copy_must_copy = true;
@@ -11260,6 +11288,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
        hk_timestamp_req_host_aliasable(&tail->timestamp.end) &&
        hk_timestamp_req_host_aliasable(&req) &&
        stamp_covered(cmd, tail, dep) && hk_cs_end_alias_add(tail, req)) {
+      note_ts_exec_barrier(cmd, tail, src_kinds);
       st->has_end_aliases = true;
       if (pass_merge_tail(cmd, tail))
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
@@ -11344,6 +11373,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       return;
    assert(!cs->timestamp.end.handle);
    cs->timestamp.end = req;
+   note_ts_exec_barrier(cmd, cs, src_kinds);
    /* The pending copies ride on it when it follows the stamps they read. */
    if (st->stamp_copy_count && stamp_only(cs) && stamp_copies_follow(cmd, cs))
       stamp_copies_record(cmd, cs);

@@ -6861,9 +6861,37 @@ hk_host_qcopy_select_streams_for_dev(struct hk_device *dev,
                              HK_HOST_QCOPY_CONFLICT_WAR_QA))
                   break;
             }
+            const unsigned cb_j = stream_cb[j];
+            /* A later GPU timestamp whose Vulkan first synchronization scope
+             * covers this transfer copy (directly via HK_SYNC_XFER, or
+             * indirectly via an intervening transfer execution barrier for a
+             * non-empty stage) must latch after the copy executes. Stripping
+             * cs_i onto the whole-submission host worker would let cs_j's GPU
+             * timestamp become visible before the worker runs cs_i (and any
+             * host-routed source end-aliases). Keep genuinely unordered
+             * TOP_OF_PIPE timestamps (ts_kinds == 0) strippable. */
+            const uint16_t ts_kinds = hk_cs_ts_src_kinds(cs_j);
+            if (ts_kinds) {
+               bool ts_orders_after = (ts_kinds & HK_SYNC_XFER) != 0;
+               if (!ts_orders_after) {
+                  if (cb_j == cb_i) {
+                     ts_orders_after = cs_j->timestamp.exec_barrier_gen >
+                                       cs_i->qcopy_exec_barrier_gen;
+                  } else {
+                     ts_orders_after =
+                        (cmds[cb_i]->qcopy_xfer_exec_barrier_gen >
+                         cs_i->qcopy_exec_barrier_gen) ||
+                        (cs_j->timestamp.exec_barrier_gen > 0) ||
+                        (exec_bar_prefix[cb_j] > exec_bar_prefix[cb_i + 1]);
+                  }
+               }
+               if (ts_orders_after) {
+                  hazard |= HK_HOST_QCOPY_CONFLICT_WAR_TS;
+                  break;
+               }
+            }
             if (bda_queried &&
                 (cs_j->uses_bda || cs_j->writes_bda || cs_j->as_build)) {
-               const unsigned cb_j = stream_cb[j];
                bool mem_bar = false;
                bool exec_bar = false;
                if (cb_j == cb_i) {
