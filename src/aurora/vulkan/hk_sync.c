@@ -14759,6 +14759,47 @@ hk_sync_cdm_uab_access_disjoint_from_atts(const struct hk_cs *cs,
    return (hits & ~seen_att_bloom) == 0;
 }
 
+bool
+hk_sync_late_vtx_images_disjoint_from_atts(
+   const struct hk_sync_stream *r, const struct hk_cs *render,
+   uint64_t att_bloom, const struct hk_sync_att_list *written_atts,
+   uint64_t vtx_img_bloom)
+{
+   if (!r || !render || !written_atts || !written_atts->count ||
+       att_bloom == UINT64_MAX || !vtx_img_bloom ||
+       !r->vtx_img_deferred || !r->vtx_img_unsafe ||
+       !r->vtx_uab_img_sets.count)
+      return false;
+   const uint64_t hits = att_bloom & vtx_img_bloom;
+   if (!hits || (hits & r->vtx_img_bloom))
+      return false;
+
+   struct hk_sync_img_vas vs = {0};
+   if (resolve_vtx_images(r, &vs, hits) != vtx_img_bloom || !vs.va[0])
+      return false;
+
+   uint64_t seen_att_bloom = 0;
+   for (uint8_t j = 0; j < written_atts->count; ++j) {
+      const struct hk_image *img =
+         (const struct hk_image *)written_atts->refs[j].image;
+      if (!img || img->alias_fd ||
+          __atomic_load_n(&img->has_buf_va_alias, __ATOMIC_ACQUIRE) ||
+          img->plane_count == 0 || img->plane_count > ARRAY_SIZE(img->planes))
+         return false;
+      for (uint8_t p = 0; p < img->plane_count; ++p) {
+         const uint64_t va = img->planes[p].addr;
+         if (!va)
+            return false;
+         seen_att_bloom |= hk_sync_image_bloom(va);
+         for (unsigned k = 0; k < ARRAY_SIZE(vs.va) && vs.va[k]; ++k) {
+            if (vs.va[k] == va)
+               return false;
+         }
+      }
+   }
+   return (hits & ~seen_att_bloom) == 0;
+}
+
 static bool
 late_images_disjoint(const struct hk_sync_stream *r, const struct hk_cs *writer,
                      uint64_t reads, uint64_t writes)
@@ -18307,8 +18348,10 @@ hoist_vdm_ord_safe_for_cdm_ta_skip(const struct hk_sync_queue *q,
                                    struct hk_cs *const *streams,
                                    const uint32_t *vdm_stream,
                                    uint32_t sq_vdm_count, uint64_t base_vdm,
-                                   const struct hk_cs *r_cs, uint64_t v,
-                                   uint64_t vtx_img_bloom, bool alias_mem_stale,
+                                   const struct hk_cs *r_cs,
+                                   const struct hk_sync_va_ranges *r_vtx_buf,
+                                   uint64_t v, uint64_t vtx_img_bloom,
+                                   bool alias_mem_stale,
                                    bool alias_att_bloom_stale,
                                    bool cross_type_img_alias)
 {
@@ -18328,7 +18371,9 @@ hoist_vdm_ord_safe_for_cdm_ta_skip(const struct hk_sync_queue *q,
          const struct hk_sync_vdm_att *e = &q->recent_vdm_att[j];
          if (e->ordinal != v)
             continue;
-         if (e->writes_memory)
+         if (e->writes_memory &&
+             (alias_mem_stale || !e->fs_write_buf_exact || !r_vtx_buf ||
+              hk_sync_va_ranges_overlap_cl(&e->fs_write_buf_ranges, r_vtx_buf)))
             return false;
          if (!r_cs->sync.vtx_images)
             return true;
@@ -18351,13 +18396,22 @@ hoist_vdm_ord_safe_for_cdm_ta_skip(const struct hk_sync_queue *q,
       return false;
    const struct hk_cs *it = streams[vdm_stream[off]];
    const uint16_t it_kind = submit_stream_kind(it, alias_mem_stale);
-   if ((it_kind & HK_SYNC_GFX_MEM) != 0)
-      return false;
+   if ((it_kind & HK_SYNC_GFX_MEM) != 0) {
+      const struct hk_sync_vdm_att *e = hoist_find_vdm_att(q, v);
+      if (alias_mem_stale || !e || !e->fs_write_buf_exact || !r_vtx_buf ||
+          hk_sync_va_ranges_overlap_cl(&e->fs_write_buf_ranges, r_vtx_buf))
+         return false;
+   }
    if (!r_cs->sync.vtx_images)
       return true;
    if (alias_att_bloom_stale)
       return false;
-   if (use_bloom && !(it->sync.att_bloom & vtx_img_bloom))
+   if (use_bloom &&
+       (!(it->sync.att_bloom & vtx_img_bloom) ||
+        (it->sync.atts_exact && !it->sync.alias_image_render &&
+         hk_sync_late_vtx_images_disjoint_from_atts(
+            &r_cs->sync, it, it->sync.att_bloom, &it->sync.written_atts,
+            vtx_img_bloom))))
       return true;
    if (use_excl && render_written_exact(&it->sync, it_kind) &&
        hk_sync_atts_covered_by(&it->sync.written_atts, &r_cs->sync.excl_atts))
@@ -19002,8 +19056,8 @@ hk_sync_hoist_pre_gfx_cdms_ex(
                }
             }
             if (!hoist_vdm_ord_safe_for_cdm_ta_skip(
-                   q, streams, vdm_stream, sq_vdm_count, base_vdm, r_cs, v,
-                   vtx_img_bloom, alias_mem_stale, v_stale,
+                   q, streams, vdm_stream, sq_vdm_count, base_vdm, r_cs,
+                   r_vtx_buf, v, vtx_img_bloom, alias_mem_stale, v_stale,
                    cross_type_img_alias)) {
                vdm_ok = false;
                break;

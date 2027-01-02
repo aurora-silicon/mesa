@@ -6410,6 +6410,206 @@ test_cdm_image_copy_tracking_and_cb14_meta_split(void)
    test_mode = 0;
 }
 
+/* Verify exact plane-VA attachment disproof (hk_sync_late_vtx_images_disjoint_from_atts)
+ * and fs_write_buf_exact checking in both hoist_vdm_ord_safe_for_cdm_ta_skip()
+ * and DAG ta_excludes_render(), plus every fail-closed negative mode. */
+static void
+test_hoist_vdm_ta_skip_late_vtx_att_disjoint_and_fs_write_buf(void)
+{
+   const enum agx_chip saved_chip = dev->dev.chip;
+   const uint64_t saved_feats = dev->dev.params.features;
+   dev->dev.chip = AGX_CHIP_G16G;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                              DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS |
+                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                              DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
+                              DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS;
+
+   const uint64_t read_va = UINT64_C(0x5f80600000);
+   const uint64_t write_va = UINT64_C(0x5fb7000000);
+   const uint64_t extra_va = UINT64_C(0x5f80610000);
+   const uint64_t bit = BITFIELD64_BIT(19);
+   const uint64_t extra_bit = hk_sync_image_bloom(extra_va);
+   CHECK(hk_sync_image_bloom(read_va) == bit);
+   CHECK(hk_sync_image_bloom(write_va) == bit);
+   CHECK(extra_bit != 0 && extra_bit != bit);
+
+   enum {
+      MODE_BLOOM_COLLISION_DISJOINT = 0,
+      MODE_REAL_SAME_VA,
+      MODE_STATIC_VS_BLOOM,
+      MODE_INCOMPLETE_WRITTEN_ATTS,
+      MODE_ALIAS_IMAGE_RENDER,
+      MODE_PRIOR_SUBMISSION_NO_UAF,
+      MODE_FS_WRITE_BUF_DISJOINT,
+      MODE_FS_WRITE_BUF_RAW_CL,
+      MODE_STALE_ATT_BLOOM,
+   };
+
+   for (unsigned path = 0; path < 2; ++path) {
+      /* path 0: exercise hoist_vdm_ord_safe_for_cdm_ta_skip() (transitive
+       * VDM wait via c1, r_v_ta == 0 < c_vdm_wait).
+       * path 1: exercise DAG ta_rewind_vdm() / ta_excludes_render() (direct
+       * VDM wait on r). */
+      for (unsigned mode = MODE_BLOOM_COLLISION_DISJOINT;
+           mode <= MODE_STALE_ATT_BLOOM; ++mode) {
+         test_mode = 400 + path * 20 + mode;
+         struct hk_queue *q = queue_new();
+         struct hk_image att_img = {
+            .vk = {
+               .image_type = VK_IMAGE_TYPE_2D,
+               .tiling = VK_IMAGE_TILING_OPTIMAL,
+            },
+            .plane_count = 1,
+            .planes = {{.addr = mode == MODE_REAL_SAME_VA ? read_va
+                                                          : write_va}},
+         };
+
+         struct hk_cmd_buffer *cb_prod = cmd_new();
+         struct hk_cs *v1 = tracked_render(cb_prod, bit, false);
+         CHECK(hk_sync_att_list_add(&v1->sync.written_atts, &att_img, 0, 0, 1,
+                                    HK_SYNC_ATT_COLOR));
+         if (mode == MODE_INCOMPLETE_WRITTEN_ATTS)
+            v1->sync.att_bloom |= extra_bit;
+         if (mode == MODE_ALIAS_IMAGE_RENDER)
+            v1->sync.alias_image_render = true;
+         if (mode == MODE_STALE_ATT_BLOOM) {
+            cb_prod->sync.used_alias_att_bloom = true;
+            cb_prod->sync.alias_att_bloom_gen = dev->image_va_alias_gen - 1;
+         }
+         if (mode == MODE_FS_WRITE_BUF_DISJOINT ||
+             mode == MODE_FS_WRITE_BUF_RAW_CL) {
+            v1->sync.kind |= HK_SYNC_GFX_MEM;
+            hk_sync_va_ranges_init_exact(&v1->sync.fs_write_buf_ranges);
+            const uint64_t fs_wr =
+               mode == MODE_FS_WRITE_BUF_RAW_CL ? 0x70040 : 0x60000;
+            CHECK(hk_sync_va_ranges_add_size(&v1->sync.fs_write_buf_ranges,
+                                             fs_wr, 64));
+            v1->sync.fs_write_buf_tracked_cmds = 1;
+         }
+
+         if (mode == MODE_PRIOR_SUBMISSION_NO_UAF) {
+            /* Submit v1 in a prior submission, then wipe written_atts pointer
+             * to guarantee prior-submission ring entries are NEVER
+             * dereferenced. */
+            hk_sync_assign_submit_slots(cb_prod);
+            struct hk_sync_resolved prev_res[1] = {0};
+            struct hk_cmd_buffer *prev_cbs[1] = {cb_prod};
+            CHECK(hk_sync_resolve_submit(q, prev_cbs, 1, false, false, 0,
+                                         prev_res));
+            q->sync.recent_vdm_att[0].written_atts.refs[0].image =
+               (const void *)(uintptr_t)0xdeadbeefULL;
+         }
+
+         struct hk_cmd_buffer *cb_mid = cmd_new();
+         struct hk_cs *c1 = tracked_dispatch(cb_mid, 0x30000, 0x31000, 0, 0);
+         c1->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+         c1->sync.dep[vdm].prior = HK_SYNC_GFX;
+
+         struct hk_cmd_buffer *cb_main = cmd_new();
+         struct hk_cs *p = tracked_dispatch(cb_main, 0, 0x50000, 0, 0);
+         p->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+         p->sync.indirect_vdm_pre_gfx = true;
+         p->sync.pre_gfx_no_img_sync = true;
+         p->sync.indirect_buf_ranges = p->sync.cdm_read_buf_ranges;
+         p->sync.indirect_buf_tracked_cmds = 1;
+
+         const uint64_t b_main = hk_sync_image_bloom(0x5f90000000ULL);
+         struct hk_cs *r = tracked_render(cb_main, b_main, false);
+         hk_sync_va_ranges_init_exact(&r->sync.vtx_read_buf_ranges);
+         CHECK(hk_sync_va_ranges_add_size(&r->sync.vtx_read_buf_ranges, 0x70000,
+                                          64));
+         r->sync.vtx_images = true;
+         r->sync.vtx_img_unsafe = true;
+         r->sync.vtx_img_deferred = true;
+         r->sync.vtx_img_dims = HK_IMG_DIM_2D;
+
+         struct hk_descriptor_set_layout *vl = late_image_layout(true);
+         struct hk_descriptor_set *vs_set =
+            rzalloc(ctx, struct hk_descriptor_set);
+         vs_set->layout = vl;
+         vs_set->alloc_id = 77;
+         vs_set->uab_vs_img_vas.va[0] = read_va;
+         vs_set->uab_vs_img_vas.va[1] = extra_va;
+         vs_set->vs_img_bloom = bit | extra_bit;
+         CHECK(hk_sync_deferred_img_sets_add(&r->sync.vtx_uab_img_sets, vs_set,
+                                             vs_set->alloc_id));
+         if (mode == MODE_STATIC_VS_BLOOM)
+            r->sync.vtx_img_bloom = bit;
+         r->sync.dep[cdm].cut = r->sync.dep_ta[cdm].cut = p;
+         if (path == 1) {
+            r->sync.dep[vdm].prior = HK_SYNC_GFX;
+            r->sync.dep_ta[vdm].prior = HK_SYNC_GFX;
+         }
+
+         const bool expect_disjoint = (mode == MODE_BLOOM_COLLISION_DISJOINT ||
+                                       mode == MODE_FS_WRITE_BUF_DISJOINT);
+         if (mode == MODE_PRIOR_SUBMISSION_NO_UAF) {
+            hk_sync_assign_submit_slots(cb_mid);
+            hk_sync_assign_submit_slots(cb_main);
+            struct hk_cmd_buffer *cbs[2] = {cb_mid, cb_main};
+            struct hk_sync_resolved res[3] = {0};
+            uint32_t emit[3] = {0};
+            const uint64_t base[HK_SYNC_NUM_SQ] = {
+               q->sync.submitted[vdm],
+               q->sync.submitted[cdm],
+            };
+            CHECK(hk_sync_resolve_submit(q, cbs, 2, false, false, 0, res));
+            if (path == 1) {
+               CHECK(res[2].prior_ta[vdm] == 1);
+            } else {
+               const unsigned moved = hk_sync_hoist_pre_gfx_cdms_ex(
+                  &q->sync, cbs, 2, base, 1, 2, res, 3, NULL, false, UINT32_MAX,
+                  false, false, false, emit);
+               CHECK(moved == 0);
+               CHECK(res[1].index > res[0].index);
+            }
+         } else {
+            hk_sync_assign_submit_slots(cb_prod);
+            hk_sync_assign_submit_slots(cb_mid);
+            hk_sync_assign_submit_slots(cb_main);
+            struct hk_cmd_buffer *cbs[3] = {cb_prod, cb_mid, cb_main};
+            struct hk_sync_resolved res[4] = {0};
+            uint32_t emit[4] = {0};
+            const uint64_t base[HK_SYNC_NUM_SQ] = {
+               q->sync.submitted[vdm],
+               q->sync.submitted[cdm],
+            };
+            const uint32_t stale_cb =
+               mode == MODE_STALE_ATT_BLOOM ? 0u : UINT32_MAX;
+            CHECK(hk_sync_resolve_submit(q, cbs, 3, false, false, 0, res));
+            if (path == 1) {
+               if (expect_disjoint)
+                  CHECK(res[3].barrier_ta[vdm] == none);
+               else
+                  CHECK(res[3].barrier_ta[vdm] == 1);
+            } else {
+               CHECK(res[1].barrier[vdm] == 1);
+               CHECK(res[2].barrier[vdm] == none);
+               CHECK(res[3].barrier_ta[vdm] == none);
+               const unsigned moved = hk_sync_hoist_pre_gfx_cdms_ex(
+                  &q->sync, cbs, 3, base, 2, 2, res, 4, NULL, false, stale_cb,
+                  false, false, false, emit);
+               if (expect_disjoint) {
+                  CHECK(moved == 1);
+                  CHECK(res[2].index == 1);
+                  CHECK(res[1].index == 2);
+                  CHECK(res[3].barrier_ta[cdm] == 1);
+               } else {
+                  CHECK(moved == 0);
+                  CHECK(res[1].index == 1);
+                  CHECK(res[2].index == 2);
+               }
+            }
+         }
+      }
+   }
+
+   dev->dev.chip = saved_chip;
+   dev->dev.params.features = saved_feats;
+   test_mode = 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6478,6 +6678,7 @@ main(int argc, char **argv)
    test_beamng_shadow_cascade_overlap_and_hazards();
    test_overlap_v2_sync_tracking_contracts();
    test_cdm_image_copy_tracking_and_cb14_meta_split();
+   test_hoist_vdm_ta_skip_late_vtx_att_disjoint_and_fs_write_buf();
    ralloc_free(ctx);
    printf("%u checks passed\n", checks);
    return 0;

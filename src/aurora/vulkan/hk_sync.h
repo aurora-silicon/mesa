@@ -1167,6 +1167,16 @@ bool hk_sync_late_images_disjoint(
    const struct hk_sync_deferred_img_sets *cdm_uab_sets, uint64_t reads,
    uint64_t writes);
 
+/* Disambiguate a Bloom collision between late UAB vertex image reads on `r`
+ * and a current-submission render's exact `written_atts` by comparing
+ * per-plane GPU VAs under each UAB set's writer/generation guard. Caller must
+ * pass a live current-submission `render` (never dereferences prior-submission
+ * ring image pointers) and must never pass stale/aliased attachment blooms. */
+bool hk_sync_late_vtx_images_disjoint_from_atts(
+   const struct hk_sync_stream *r, const struct hk_cs *render,
+   uint64_t att_bloom, const struct hk_sync_att_list *written_atts,
+   uint64_t vtx_img_bloom);
+
 struct hk_sync_vdm_att {
    uint64_t ordinal;
    /* An edge through this render may be the only path to earlier compute. */

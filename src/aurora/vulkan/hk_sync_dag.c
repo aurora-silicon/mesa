@@ -410,8 +410,19 @@ ta_excludes_render(const struct hk_sync_dag *d, const struct hk_sync_stream *s,
       return false;
    if (!s->vtx_images)
       return true;
-   if (vtx_img_bloom && !(e->att_bloom & vtx_img_bloom))
-      return true;
+   if (vtx_img_bloom) {
+      if (!(e->att_bloom & vtx_img_bloom))
+         return true;
+      const unsigned slot = e->ordinal % HK_SYNC_RECENT_VDM_ATT;
+      const struct hk_cs *render =
+         (e->ordinal && d->local_vdm[slot].ordinal == e->ordinal)
+            ? d->local_vdm[slot].cs
+            : NULL;
+      if (render && e->atts_exact && !render->sync.alias_image_render &&
+          hk_sync_late_vtx_images_disjoint_from_atts(
+             s, render, e->att_bloom, &e->written_atts, vtx_img_bloom))
+         return true;
+   }
    if (hk_sync_stream_excl_ok(s) && e->atts_exact &&
        hk_sync_atts_covered_by(&e->written_atts, &s->excl_atts))
       return true;
