@@ -2600,6 +2600,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->g17p_bg_eot_cache_used = false;
    }
    cmd->empty_bg_eot_cache.valid = false;
+   cmd->empty_bg_eot_cache.agx3_speclm_8B_valid = false;
    if (cmd->g17p_cs_cache_used) {
       hk_g17p_cs_cache_invalidate_all(cmd);
       cmd->g17p_cs_tex_cache.write_control_va = 0;

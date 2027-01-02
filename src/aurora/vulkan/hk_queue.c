@@ -1995,7 +1995,17 @@ asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
    }
 
    c->ppp_multisamplectl = cs->ppp_multisamplectl;
-   c->sample_size_B = cs->tib.sample_size_B;
+   c->sample_size_B = hk_agx3_render_sample_size_B(dev, cs, c->zls_ctrl);
+
+   const struct hk_bg_eot *partial_bg = &cs->cr.bg.partial;
+   const struct hk_bg_eot *partial_eot = &cs->cr.eot.partial;
+   if (agx_chip_native_agx3(dev->dev.chip) && !cs->tib.sample_size_B &&
+       c->sample_size_B == 8 && cs->cr.agx3_speclm_8B_stop.usc) {
+      bg = &cs->cr.agx3_speclm_8B_stop;
+      eot = &cs->cr.agx3_speclm_8B_stop;
+      partial_bg = &cs->cr.agx3_speclm_8B_stop;
+      partial_eot = &cs->cr.agx3_speclm_8B_stop;
+   }
 
    float tan_60 = 1.732051f;
    c->isp_merge_upper_x = fui(tan_60 / c->width_px);
@@ -2003,15 +2013,15 @@ asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
 
    c->bg.usc = bg->usc | 4;
    c->eot.usc = eot->usc | 4;
-   c->partial_bg.usc = cs->cr.bg.partial.usc | 4;
-   c->partial_eot.usc = cs->cr.eot.partial.usc | 4;
+   c->partial_bg.usc = partial_bg->usc | 4;
+   c->partial_eot.usc = partial_eot->usc | 4;
 
    hk_drm_render_resource_specs_pack(
       &(struct hk_drm_render_resource_specs){
          .bg = bg->rsrc_spec,
          .eot = eot->rsrc_spec,
-         .partial_bg = cs->cr.bg.partial.rsrc_spec,
-         .partial_eot = cs->cr.eot.partial.rsrc_spec,
+         .partial_bg = partial_bg->rsrc_spec,
+         .partial_eot = partial_eot->rsrc_spec,
       },
       c);
 

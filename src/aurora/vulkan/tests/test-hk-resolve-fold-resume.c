@@ -802,6 +802,18 @@ seed_empty_bg_eot_cache(struct test_fixture *f, const VkRenderingInfo *info)
       hk_g17p_bg_eot_cache_get(&f->cmd, info, false);
    CHECK(cached);
    cached->valid_variants = 0xf;
+   if (info->pDepthAttachment && agx_chip_native_agx3(f->dev.dev.chip) &&
+       agx_has_zls_depth_only(&f->dev.dev)) {
+      render->cr.depth.buffer = 1;
+      agx_pack(&render->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_store = true;
+      }
+      cached = hk_g17p_bg_eot_cache_get(&f->cmd, info, false);
+      CHECK(cached);
+      cached->valid_variants = 0xf;
+      render->cr.depth.buffer = 0;
+      memset(&render->cr.zls_control, 0, sizeof(render->cr.zls_control));
+   }
    return 0;
 }
 

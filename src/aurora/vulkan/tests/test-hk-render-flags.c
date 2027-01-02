@@ -11,6 +11,9 @@
  *   DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES. It doesn't depend on
  *   DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES, but a render with layers that has the
  *   first gets the second as well.
+ * - A colour-free depth pass on native AGX3 keeps its 0B BG/EOT programs only
+ *   when it takes ZLS_DEPTH_ONLY, and otherwise renders with 8B samples and the
+ *   8B STOP program for all four.
  */
 #undef NDEBUG
 #include <assert.h>
@@ -254,9 +257,53 @@ test_chip_flags(enum agx_chip chip)
    }
 }
 
+static void
+test_native_agx3_speclm_stop(enum agx_chip chip)
+{
+   for (unsigned i = 0; i < 8; ++i) {
+      const bool stencil = i & 1, shader_writes = i & 2, feature = !(i & 4);
+      struct hk_cs cs;
+      struct drm_asahi_cmd_render cmd;
+
+      init_dev(chip, feature ? DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY : 0, 16);
+      /* Some chips need no kernel feature for it. */
+      const bool depth_only =
+         agx_has_zls_depth_only(&dev.dev) && !stencil && !shader_writes;
+      assert(depth_only || !feature || stencil || shader_writes);
+      init_whole_render_cs(&cs, 1, true);
+      cs.tib.sample_size_B = 0;
+      cs.agx3_fs_speclm_sample_size_B = 8;
+      cs.m5_shader_writes_memory = shader_writes;
+      cs.cr.bg.main.usc = 0x1000;
+      cs.cr.bg.partial.usc = 0x2000;
+      cs.cr.eot.main.usc = 0x3000;
+      cs.cr.eot.partial.usc = 0x4000;
+      cs.cr.agx3_speclm_8B_stop.usc = 0x5000;
+      cs.cr.depth.buffer = 0x100000;
+      cs.cr.stencil.buffer = stencil ? 0x200000 : 0;
+      agx_pack(&cs.cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+         cfg.z_load = cfg.z_store = true;
+         cfg.s_load = cfg.s_store = stencil;
+      }
+
+      assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+      agx_unpack(NULL, &cmd.zls_ctrl, ZLS_CONTROL, zls);
+      assert(zls.unknown_0 == depth_only);
+      assert(cmd.sample_size_B == (depth_only ? 0 : 8));
+      assert(cmd.bg.usc == ((depth_only ? 0x1000 : 0x5000) | 4));
+      assert(cmd.partial_bg.usc == ((depth_only ? 0x2000 : 0x5000) | 4));
+      assert(cmd.eot.usc == ((depth_only ? 0x3000 : 0x5000) | 4));
+      assert(cmd.partial_eot.usc == ((depth_only ? 0x4000 : 0x5000) | 4));
+   }
+}
+
 int
 main(void)
 {
+   test_native_agx3_speclm_stop(AGX_CHIP_G15S);
+   test_native_agx3_speclm_stop(AGX_CHIP_G16G);
+   test_native_agx3_speclm_stop(AGX_CHIP_G17P);
    test_chip_flags(AGX_CHIP_G17P); /* HAL200 (M4 Max) */
    test_chip_flags(AGX_CHIP_G17S); /* HAL300 (M5) */
    test_chip_flags(AGX_CHIP_G18G); /* HAL300 (G18G) */

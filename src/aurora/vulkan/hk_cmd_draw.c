@@ -1179,6 +1179,7 @@ static_assert(HK_MAX_RTS * sizeof(VkClearColorValue) +
 #define HK_DEV_PASS_SUSPEND_RESUME       (1u << 2)
 #define HK_DEV_PASS_SPARSE_VIEW_MASK     (1u << 3)
 #define HK_DEV_PASS_WHOLE_ATTACHMENTS    (1u << 4)
+#define HK_DEV_PASS_BG_EOT_SPECLM_8B     (1u << 5)
 
 struct hk_g17p_bg_eot_dev_att {
    uint32_t samples;
@@ -1440,6 +1441,9 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       if (dk->tib.spilled[rt])
          dk->tib._offset_B[rt] = 0;
    }
+   const bool bg_eot_speclm_8B =
+      !render->tilebuffer.sample_size_B &&
+      hk_agx3_bg_eot_none_sample_size_B(dev, render, &render->tilebuffer) == 8;
    dk->color_attachment_count = info->colorAttachmentCount;
    dk->pass_flags =
       (layered ? HK_DEV_PASS_LAYERED : 0u) |
@@ -1447,6 +1451,7 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       (suspend_resume ? HK_DEV_PASS_SUSPEND_RESUME : 0u) |
       (sparse_view_mask ? HK_DEV_PASS_SPARSE_VIEW_MASK : 0u) |
       (render->cr.whole_attachments ? HK_DEV_PASS_WHOLE_ATTACHMENTS : 0u) |
+      (bg_eot_speclm_8B ? HK_DEV_PASS_BG_EOT_SPECLM_8B : 0u) |
       ((uint32_t)render->agx2_resolve_mask << 8);
 
    for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
@@ -1636,6 +1641,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
     * Native BG/EOT programs number only live attachments. Compact the key and
     * matching image views together while preserving each physical tile
     * offset, then leave the render state itself in Vulkan location order. */
+   const struct agx_tilebuffer_layout orig_tib = key->tib;
    struct agx_bg_eot_key compact_key = *key;
    uint8_t attachment_map[HK_MAX_RTS];
    const unsigned active_count = agx_tilebuffer_compact(
@@ -2095,6 +2101,8 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
       if (direct_resolve || resolve_view)
          cmd->state.gfx.render.g17p_direct_color_resolve = true;
    } else if (op == AGX_BG_EOT_NONE) {
+      const uint8_t bg_eot_sample_size_B =
+         hk_agx3_bg_eot_none_sample_size_B(dev, render, &orig_tib);
       const struct hk_agx3_g17p_graphics_program_desc desc = {
          .usc_clusters = dev->dev.params.num_clusters_total,
          .program_va = program_va,
@@ -2106,7 +2114,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
          .compiler_d = (uint32_t)shader->info.agx3_staging_halfs * 2,
          .fragment = true,
          .imageblock = {
-            .sample_size_B = key->tib.sample_size_B,
+            .sample_size_B = bg_eot_sample_size_B,
             .nr_samples = key->tib.nr_samples,
             .tile_size_px = key->tib.tile_size,
          },
@@ -2286,6 +2294,7 @@ struct hk_g17p_bg_eot_cache_key {
    uint8_t agx2_resolve_mask;
    bool incomplete_render_area : 1;
    bool whole_attachments : 1;
+   bool bg_eot_speclm_8B : 1;
    bool suspend_resume;
    _Alignas(8) struct {
       uint64_t image_view;
@@ -2342,6 +2351,10 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
    cache_key.agx2_resolve_mask = cmd->state.gfx.render.agx2_resolve_mask;
    cache_key.incomplete_render_area = incomplete_render_area;
    cache_key.whole_attachments = cmd->state.gfx.render.cr.whole_attachments;
+   cache_key.bg_eot_speclm_8B =
+      !cmd->state.gfx.render.tilebuffer.sample_size_B &&
+      hk_agx3_bg_eot_none_sample_size_B(
+         dev, &cmd->state.gfx.render, &cmd->state.gfx.render.tilebuffer) == 8;
    cache_key.suspend_resume = hk_render_forbids_direct_resolve(
       cmd->state.gfx.render.flags, cmd->state.gfx.render.resumed_in_cb);
    for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
@@ -6726,6 +6739,105 @@ hk_g17p_finish_color(struct hk_cmd_buffer *cmd, struct hk_cs *last)
       hk_g17p_elide_untouched_color(cmd, last);
 }
 
+static struct agx_tilebuffer_layout
+hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
+                     size_t stride, unsigned count, unsigned samples,
+                     bool layered, bool g17p_wide_ms_to_memory,
+                     uint8_t resident_mask);
+
+/* Build (and cache per command buffer) the native AGX3 8B SPECLM STOP program
+ * used as a submit-time fallback when a Classic ZLS_DEPTH_ONLY candidate pass
+ * later disables ZLS_DEPTH_ONLY (e.g. shader memory writes or ZLS elision). */
+static struct hk_bg_eot
+hk_get_agx3_speclm_8B_stop(struct hk_cmd_buffer *cmd)
+{
+   if (likely(cmd->empty_bg_eot_cache.agx3_speclm_8B_valid))
+      return cmd->empty_bg_eot_cache.agx3_speclm_8B_stop;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const VkRenderingInfo empty_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = render->area,
+      .layerCount = 1,
+      .viewMask = 0,
+      .colorAttachmentCount = 0,
+   };
+   const struct agx_tilebuffer_layout saved_tib = render->tilebuffer;
+   const uint32_t saved_layers = render->cr.layers;
+   const uint32_t saved_view_mask = render->view_mask;
+   const uint64_t saved_depth = render->cr.depth.buffer;
+   render->tilebuffer =
+      hk_tilebuffer_layout(dev, NULL, 0, 0, 1, false, false, 0);
+   render->cr.layers = 1;
+   render->view_mask = 0;
+   render->cr.depth.buffer = 0;
+   assert(hk_agx3_bg_eot_none_sample_size_B(dev, render, &render->tilebuffer) == 8);
+   struct hk_g17p_bg_eot_cache_entry *cache =
+      hk_g17p_bg_eot_cache_get(cmd, &empty_info, false);
+   const struct hk_bg_eot stop =
+      hk_build_bg_eot(cmd, &empty_info, false, false, false, cache);
+   render->tilebuffer = saved_tib;
+   render->cr.layers = saved_layers;
+   render->view_mask = saved_view_mask;
+   render->cr.depth.buffer = saved_depth;
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      cmd->empty_bg_eot_cache.agx3_speclm_8B_stop = stop;
+      cmd->empty_bg_eot_cache.agx3_speclm_8B_valid = true;
+   }
+   return stop;
+}
+
+/* Rebuild colour-free native AGX3 BG/EOT programs when the SPECLM layout that
+ * AGX_BG_EOT_NONE encodes changes after they were built: a draw-time
+ * attachmentless sample count, or a depth attachment added by a pass merge.
+ * A colour-free multisample layout still reserves an 8B sample, so colour-free
+ * is decided from the attachments, not from the tilebuffer's sample size. */
+static void
+hk_agx3_refresh_zero_tib_bg_eot(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                bool update_render)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (!agx_chip_native_agx3(dev->dev.chip) || render->active_color_mask)
+      return;
+
+   const bool incomplete_render_area =
+      render->area.offset.x > 0 || render->area.offset.y > 0 ||
+      render->area.extent.width < render->cr.width ||
+      render->area.extent.height < render->cr.height;
+   const VkRenderingInfo empty_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = render->area,
+      .layerCount = render->layer_count,
+      .viewMask = render->view_mask,
+      .colorAttachmentCount = 0,
+   };
+   struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
+      hk_g17p_bg_eot_cache_get(cmd, &empty_info, incomplete_render_area);
+   const struct hk_bg_eot bg = hk_build_bg_eot(
+      cmd, &empty_info, false, false, incomplete_render_area, bg_eot_cache);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+   const struct hk_bg_eot eot = hk_build_bg_eot(
+      cmd, &empty_info, true, false, incomplete_render_area, bg_eot_cache);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   if (update_render) {
+      render->cr.bg.main = bg;
+      render->cr.bg.partial = bg;
+      render->cr.eot.main = eot;
+      render->cr.eot.partial = eot;
+   }
+   if (cs) {
+      cs->cr.bg.main = bg;
+      cs->cr.bg.partial = bg;
+      cs->cr.eot.main = eot;
+      cs->cr.eot.partial = eot;
+      cs->render_pack_has_full_programs = false;
+   }
+}
 #undef HK_COVER_REJECT_IF
 #undef HK_COVER_REJECT
 
@@ -10763,6 +10875,21 @@ retry_eval:
                              incomplete_s, true);
          cs->cr.zls_control = render->cr.zls_control;
          cs->cr.zls_control_partial = render->cr.zls_control_partial;
+         /* A colour-free pass that began without depth built 8B BG/EOT and no
+          * fallback STOP. With depth it may take ZLS_DEPTH_ONLY at submit, so
+          * switch to what hk_begin_rendering() builds for such a pass. */
+         if (depth_added && !render->active_color_mask &&
+             hk_agx3_classic_zls_depth_only_candidate(dev, render, &cs->tib)) {
+            hk_agx3_refresh_zero_tib_bg_eot(cmd, cs, true);
+            if (!vk_command_buffer_has_error(&cmd->vk)) {
+               render->cr.agx3_speclm_8B_stop = hk_get_agx3_speclm_8B_stop(cmd);
+               cs->cr.agx3_speclm_8B_stop = render->cr.agx3_speclm_8B_stop;
+            }
+            if (vk_command_buffer_has_error(&cmd->vk)) {
+               hk_sync_merge_rendering(cmd, cs);
+               return true;
+            }
+         }
          cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
          render->zls_precise = hk_dev_has_zls_precise(&dev->dev) &&
                                (z_layout != NULL || s_layout != NULL);
@@ -13117,88 +13244,6 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
               render->view_mask ? " multiview" : "",
               incomplete_render_area ? " incomplete" : "");
 
-   if (render->active_color_mask == 0 && likely(!dev->frame_anatomy)) {
-      /* Depth-only / attachmentless passes have no color targets, so their
-       * BG and EOT STOP programs depend only on (tilebuffer, layered) and
-       * main == partial. Cache the pair directly on the command buffer to
-       * skip key hashing, cache scans, and redundant partial-variant builds. */
-      const bool layered = render->cr.layers > 1;
-      if (likely(cmd->empty_bg_eot_cache.valid &&
-                 cmd->empty_bg_eot_cache.layered == layered &&
-                 memcmp(&cmd->empty_bg_eot_cache.tib, &render->tilebuffer,
-                        sizeof(render->tilebuffer)) == 0)) {
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-         render->cr.bg.main = cmd->empty_bg_eot_cache.bg;
-         render->cr.bg.partial = cmd->empty_bg_eot_cache.bg;
-         render->cr.eot.main = cmd->empty_bg_eot_cache.eot;
-         render->cr.eot.partial = cmd->empty_bg_eot_cache.eot;
-      } else {
-         struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
-            hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo, false);
-         struct hk_bg_eot bg =
-            hk_build_bg_eot(cmd, pRenderingInfo, false, false, false,
-                            bg_eot_cache);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-         struct hk_bg_eot eot =
-            hk_build_bg_eot(cmd, pRenderingInfo, true, false, false,
-                            bg_eot_cache);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-         cmd->empty_bg_eot_cache.tib = render->tilebuffer;
-         cmd->empty_bg_eot_cache.bg = bg;
-         cmd->empty_bg_eot_cache.eot = eot;
-         cmd->empty_bg_eot_cache.layered = layered;
-         cmd->empty_bg_eot_cache.valid = true;
-         render->cr.bg.main = bg;
-         render->cr.bg.partial = bg;
-         render->cr.eot.main = eot;
-         render->cr.eot.partial = eot;
-      }
-   } else {
-      struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
-         hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo,
-                                  incomplete_render_area);
-
-      if (likely(bg_eot_cache && bg_eot_cache->valid_variants == 0xfu &&
-                 !dev->frame_anatomy)) {
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-
-         render->cr.bg.main = bg_eot_cache->program[0];
-         render->cr.bg.partial = bg_eot_cache->program[1];
-         render->cr.eot.main = bg_eot_cache->program[2];
-         render->cr.eot.partial = bg_eot_cache->program[3];
-         render->g17p_direct_color_resolve |=
-            bg_eot_cache->direct_color_resolve_variants != 0;
-      } else {
-         render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                              incomplete_render_area,
-                                              bg_eot_cache);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-
-         render->cr.bg.partial =
-            hk_build_bg_eot(cmd, pRenderingInfo, false, true,
-                            incomplete_render_area, bg_eot_cache);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-
-         render->cr.eot.main =
-            hk_build_bg_eot(cmd, pRenderingInfo, true, false,
-                            incomplete_render_area, bg_eot_cache);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-
-         render->cr.eot.partial =
-            hk_build_bg_eot(cmd, pRenderingInfo, true, true,
-                            incomplete_render_area, bg_eot_cache);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-      }
-   }
-
    render->cr.isp_bgobjvals = 0x300;
 
    const VkRenderingAttachmentInfo *attach_z = pRenderingInfo->pDepthAttachment;
@@ -13369,6 +13414,101 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
                        attach_z, attach_s, att_incomplete_z, att_incomplete_s,
                        true);
+
+   if (render->active_color_mask == 0 && likely(!dev->frame_anatomy)) {
+      /* Depth-only / attachmentless passes have no color targets, so their
+       * BG and EOT STOP programs depend only on (tilebuffer, layered,
+       * AGX3 SPECLM size) and main == partial. Cache the pair directly on the
+       * command buffer to skip key hashing, cache scans, and redundant
+       * partial-variant builds. */
+      const bool layered = render->cr.layers > 1;
+      const uint8_t speclm_B =
+         hk_agx3_bg_eot_none_sample_size_B(dev, render, &render->tilebuffer);
+      if (likely(cmd->empty_bg_eot_cache.valid &&
+                 cmd->empty_bg_eot_cache.layered == layered &&
+                 cmd->empty_bg_eot_cache.speclm_sample_size_B == speclm_B &&
+                 memcmp(&cmd->empty_bg_eot_cache.tib, &render->tilebuffer,
+                        sizeof(render->tilebuffer)) == 0)) {
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         render->cr.bg.main = cmd->empty_bg_eot_cache.bg;
+         render->cr.bg.partial = cmd->empty_bg_eot_cache.bg;
+         render->cr.eot.main = cmd->empty_bg_eot_cache.eot;
+         render->cr.eot.partial = cmd->empty_bg_eot_cache.eot;
+      } else {
+         struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
+            hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo, false);
+         struct hk_bg_eot bg =
+            hk_build_bg_eot(cmd, pRenderingInfo, false, false, false,
+                            bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         struct hk_bg_eot eot =
+            hk_build_bg_eot(cmd, pRenderingInfo, true, false, false,
+                            bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         cmd->empty_bg_eot_cache.tib = render->tilebuffer;
+         cmd->empty_bg_eot_cache.bg = bg;
+         cmd->empty_bg_eot_cache.eot = eot;
+         cmd->empty_bg_eot_cache.speclm_sample_size_B = speclm_B;
+         cmd->empty_bg_eot_cache.layered = layered;
+         cmd->empty_bg_eot_cache.valid = true;
+         render->cr.bg.main = bg;
+         render->cr.bg.partial = bg;
+         render->cr.eot.main = eot;
+         render->cr.eot.partial = eot;
+      }
+   } else {
+      struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
+         hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo,
+                                  incomplete_render_area);
+
+      if (likely(bg_eot_cache && bg_eot_cache->valid_variants == 0xfu &&
+                 !dev->frame_anatomy)) {
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+
+         render->cr.bg.main = bg_eot_cache->program[0];
+         render->cr.bg.partial = bg_eot_cache->program[1];
+         render->cr.eot.main = bg_eot_cache->program[2];
+         render->cr.eot.partial = bg_eot_cache->program[3];
+         render->g17p_direct_color_resolve |=
+            bg_eot_cache->direct_color_resolve_variants != 0;
+      } else {
+         render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
+                                              incomplete_render_area,
+                                              bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+
+         render->cr.bg.partial =
+            hk_build_bg_eot(cmd, pRenderingInfo, false, true,
+                            incomplete_render_area, bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+
+         render->cr.eot.main =
+            hk_build_bg_eot(cmd, pRenderingInfo, true, false,
+                            incomplete_render_area, bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+
+         render->cr.eot.partial =
+            hk_build_bg_eot(cmd, pRenderingInfo, true, true,
+                            incomplete_render_area, bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
+   }
+
+   if (render->active_color_mask == 0 &&
+       hk_agx3_classic_zls_depth_only_candidate(dev, render,
+                                                &render->tilebuffer)) {
+      render->cr.agx3_speclm_8B_stop = hk_get_agx3_speclm_8B_stop(cmd);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
 
    /* Per-aspect ZLS elision (untouched plane removal and read-only store
     * elision) is safe across all admitted chips. Precise final stores
@@ -35605,6 +35745,44 @@ hk_restart_graphics_for_draw(struct hk_cmd_buffer *cmd,
    return cs;
 }
 
+/* Attachmentless rendering defers its sample count until draw time, and
+ * with variableMultisampleRate draws in the same attachmentless pass may
+ * switch rasterizationSamples. Hardware binds the sample count per render
+ * control stream, so end the current stream before updating the tilebuffer
+ * layout whenever the sample count changes mid-pass. */
+static bool
+hk_update_attachmentless_samples(struct hk_cmd_buffer *cmd,
+                                 struct hk_robust_index_batch *batch,
+                                 unsigned samples)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (render->tilebuffer.nr_samples != 0) {
+      perf_debug(cmd, "Splitting control stream for variable multisample rate");
+      hk_end_graphics_for_draw(cmd, batch);
+      agx_tilebuffer_reset_samples(&render->tilebuffer, samples);
+   } else {
+      agx_tilebuffer_set_samples(&render->tilebuffer, samples);
+   }
+
+   if (agx_chip_native_agx3(dev->dev.chip) &&
+       !(render->g17p_rt0_layout_supported =
+            hk_agx3_g17p_rt0_tile_layout_supported(&render->tilebuffer))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (cs) {
+      cs->tib = render->tilebuffer;
+      cs->agx3_fs_speclm_sample_size_B =
+         hk_agx3_fs_speclm_sample_size_B(dev, &cs->tib);
+   }
+   hk_agx3_refresh_zero_tib_bg_eot(cmd, cs, true);
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+
 /* Record-time pool budget for non-heap robust-index fallback buffers
  * (hk_queue_robust_index()). Bounded non-point index bindings reserve their
  * zero-padded shadow copy lazily from the command buffer pool so the draw
@@ -36141,34 +36319,11 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   /* Attachmentless rendering defers its sample count until draw time, and
-    * with variableMultisampleRate draws in the same attachmentless pass may
-    * switch rasterizationSamples. Hardware binds the sample count per render
-    * control stream, so end the current stream before updating the tilebuffer
-    * layout whenever the sample count changes mid-pass. */
    if (!cmd->in_meta &&
-       hk_render_needs_attachmentless_samples_update(gfx, dyn)) {
-      if (gfx->render.tilebuffer.nr_samples != 0) {
-         perf_debug(cmd, "Splitting control stream for variable multisample rate");
-         hk_end_graphics_for_draw(cmd, batch);
-         agx_tilebuffer_reset_samples(&gfx->render.tilebuffer,
-                                      dyn->ms.rasterization_samples);
-      } else {
-         agx_tilebuffer_set_samples(&gfx->render.tilebuffer,
-                                    dyn->ms.rasterization_samples);
-      }
-
-      if (agx_chip_native_agx3(dev->dev.chip) &&
-          !(gfx->render.g17p_rt0_layout_supported =
-               hk_agx3_g17p_rt0_tile_layout_supported(
-                  &gfx->render.tilebuffer))) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return NULL;
-      }
-
-      if (cmd->current_cs.gfx)
-         cmd->current_cs.gfx->tib = gfx->render.tilebuffer;
-   }
+       hk_render_needs_attachmentless_samples_update(gfx, dyn) &&
+       !hk_update_attachmentless_samples(cmd, batch,
+                                         dyn->ms.rasterization_samples))
+      return NULL;
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
 
