@@ -4344,6 +4344,17 @@ ray_core_margin(void)
       {{10, 20, 30}, {0, -1, 0}, {-32768, -32768, -32768}, {32768, 32768, 32768}, 32788, 32798},
       {{1e6f, 0, 0}, {1, 0, 0}, {-32768, -1, -1}, {32768, 1, 1}, 1e6f + 32768, 1},
       {{1e6f, 1e6f, 0}, {0, 0, 1}, {1e6f - 1000, 1e6f, 0}, {1e6f, 1e6f + 500, 1}, 1, 1000},
+      /* Just above a 14-bit boundary. Shrinking both winning distances
+       * by 2^-23 puts the margin in the preceding bucket (0x1d0f).
+       * Exercise an interior origin and origins above and below the box.
+       */
+      {{0, 0, 0}, {1, 0, 0}, {-0x1.f9999cp9f, -0x1.f9999cp9f, -1},
+       {0x1.f9999cp9f, 0x1.f9999cp9f, 1}, 0x1.f9999cp9f, 0x1.f9999cp9f},
+      {{0x1.f9999cp9f, 0x1.f9999cp9f, 0}, {-1, -1, 0}, {0, 0, -1},
+       {1, 1, 1}, 0x1.f9999cp9f, 0x1.f9999cp9f},
+      {{-0x1.f9999cp9f, -0x1.f9999cp9f, 0}, {1, 1, 0}, {-1, -1, -1},
+       {0, 0, 1}, 0x1.f9999cp9f, 0x1.f9999cp9f},
+      {{0, 0, 0}, {0, 0, 1}, {0, 0, 0}, {0, 0, 0}, 0, 0},
       /* One bound far out counts as AGX3_AS_NEAR, on its own axis only. */
       {{0, 0, 0}, {1, 0, 0}, {-1e8f, -1, -1}, {1e8f, 2, 1}, AGX3_AS_NEAR, 2},
       {{0, -500, 0}, {0, 0, 1}, {-1e8f, -1, -8}, {1e8f, 2, 1}, 8, AGX3_AS_NEAR},
@@ -4396,6 +4407,8 @@ ray_core_margin(void)
       if (got < low || got > high)
          fprintf(stderr, "ray %u: margin 0x%x, expected 0x%x to 0x%x\n", r, got, low, high);
       CHECK(got >= low && got <= high);
+      /* Even at a rounding boundary the decoded field must cover the margin. */
+      CHECK(uif(got << 17) >= margin);
       ralloc_free(b.shader);
    }
    printf("Gen1_RAY_CORE_MARGIN_PASS rays=%u\n", (unsigned)ARRAY_SIZE(rays));

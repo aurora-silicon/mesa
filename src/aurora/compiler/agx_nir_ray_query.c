@@ -23,14 +23,11 @@ agx_nir_gen1_ray_core_words(nir_builder *b, nir_def *origin,
       d[i] = nir_channel(b, direction, i);
       nir_def *lo = nir_fsub(b, o[i], nir_channel(b, bounds_min, i));
       nir_def *hi = nir_fsub(b, o[i], nir_channel(b, bounds_max, i));
-      /* One-ULP outward bias, as in the captured native woop setup. */
-      lo = nir_fmul(b, lo, nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0), lo),
-                                   nir_imm_float(b, 0x1.fffffcp-1f),
-                                   nir_imm_float(b, 0x1.000002p0f)));
-      hi = nir_fmul(b, hi, nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0), hi),
-                                   nir_imm_float(b, 0x1.000002p0f),
-                                   nir_imm_float(b, 0x1.fffffcp-1f)));
+      /* Bias the farthest distance outward regardless of which side of the
+       * box contains the origin. With origin - bound, lo is the larger delta.
+       */
       far[i] = nir_fmax(b, nir_fabs(b, lo), nir_fabs(b, hi));
+      far[i] = nir_fmul_imm(b, far[i], 0x1.000002p0f);
       /* Boxes that reach farther than this have the rest of the margin. */
       far[i] = nir_fmin(b, far[i], nir_fadd_imm(b, nir_fabs(b, o[i]), AGX3_AS_NEAR));
    }
