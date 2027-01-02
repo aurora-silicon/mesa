@@ -17,6 +17,7 @@
 #include "hk_query_oq.h"
 #include "hk_query_pool.h"
 #include "hk_queue.h"
+#include "hk_video.h"
 #include "util/bitscan.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
@@ -705,7 +706,7 @@ hk_GetEventStatus(VkDevice device, VkEvent _event)
 /* The host sets or resets the event. After a reset, what is in flight may
  * have written the status already, so none of it says anything about the
  * rest. Resets that are past must not count against a set by the host. */
-static void
+void
 hk_event_host_write(struct hk_device *dev, struct hk_event *event, bool set)
 {
    simple_mtx_lock(&event->lock);
@@ -986,6 +987,11 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd)) {
+      VK_FROM_HANDLE(hk_event, event, _event);
+      hk_video_cmd_set_event(cmd, event);
+      return;
+   }
    cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
@@ -1094,6 +1100,11 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                   VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd)) {
+      VK_FROM_HANDLE(hk_event, event, _event);
+      hk_video_cmd_reset_event(cmd, event);
+      return;
+   }
    cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
@@ -1145,6 +1156,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd))
+      return;
    cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
@@ -1315,6 +1328,8 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                  const VkImageMemoryBarrier *pImageMemoryBarriers)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd))
+      return;
 
    /* vkCmdSetEvent carries only the source stages, and in a render pass the
     * pipeline barrier of the common code asks for no host flush

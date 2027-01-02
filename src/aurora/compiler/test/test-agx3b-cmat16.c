@@ -1956,6 +1956,73 @@ check_wg_cmat_store_access(void)
    return ok;
 }
 
+static bool
+check_cmat_get_coordinate(unsigned rows, unsigned cols, enum glsl_cmat_use use,
+                          bool wg_scope, bool gemm16, bool dynamic_idx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_get_coordinate");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = wg_scope ? 64 : 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   struct glsl_cmat_description desc = {
+      .element_type = GLSL_TYPE_FLOAT16,
+      .scope = wg_scope ? SCOPE_WORKGROUP : SCOPE_SUBGROUP,
+      .rows = rows,
+      .cols = cols,
+      .use = use,
+   };
+   const struct glsl_type *mtype = glsl_cmat_type(&desc);
+   nir_variable *mv = nir_local_variable_create(b.impl, mtype, "m");
+   nir_deref_instr *md = nir_build_deref_var(&b, mv);
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_cmat_load(&b, &md->def, &global_ptr(&b, addr, 0, GLSL_TYPE_FLOAT16)->def,
+                 nir_imm_int(&b, cols),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   nir_def *idx = dynamic_idx
+                     ? nir_iand_imm(&b, nir_load_subgroup_invocation(&b), 7)
+                     : nir_imm_int(&b, 1);
+   nir_def *coord = nir_cmat_get_coordinate(&b, idx, .cmat_desc = desc);
+   nir_def *packed =
+      nir_iadd(&b, nir_imul_imm(&b, nir_channel(&b, coord, 0), cols),
+               nir_channel(&b, coord, 1));
+   nir_deref_instr *out = global_ptr(&b, addr, 4096, GLSL_TYPE_UINT);
+   nir_store_deref(&b, out, packed, 1);
+
+   unsigned sg_m = 1, sg_n = 1;
+   bool pairing = false;
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat_dimensions, &sg_m, &sg_n, &pairing,
+            gemm16, false);
+   if (!agx_nir_cmat_supported(b.shader)) {
+      fprintf(stderr, "cmat_get_coordinate not supported (%ux%u use=%u wg=%d gemm16=%d dyn=%d)\n",
+              rows, cols, use, wg_scope, gemm16, dynamic_idx);
+      ralloc_free(b.shader);
+      return false;
+   }
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat, true, false, gemm16, false);
+   nir_validate_shader(b.shader, "after cmat_get_coordinate lowering");
+
+   bool leftover = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_cmat_get_coordinate)
+            leftover = true;
+      }
+   }
+   ralloc_free(b.shader);
+   if (leftover) {
+      fprintf(stderr, "leftover cmat_get_coordinate (%ux%u use=%u wg=%d gemm16=%d dyn=%d)\n",
+              rows, cols, use, wg_scope, gemm16, dynamic_idx);
+      return false;
+   }
+   return true;
+}
+
 int
 main(void)
 {
@@ -2070,6 +2137,18 @@ main(void)
       ACCESS_SKIP_HELPERS | ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT,
       true, true);
    pass &= check_wg_cmat_store_access();
+   for (unsigned gemm16 = 0; gemm16 < 2; ++gemm16) {
+      for (unsigned dyn = 0; dyn < 2; ++dyn) {
+         pass &= check_cmat_get_coordinate(8, 8, GLSL_CMAT_USE_ACCUMULATOR,
+                                           false, gemm16, dyn);
+         pass &= check_cmat_get_coordinate(16, 16, GLSL_CMAT_USE_A,
+                                           false, gemm16, dyn);
+         pass &= check_cmat_get_coordinate(16, 16, GLSL_CMAT_USE_B,
+                                           false, gemm16, dyn);
+         pass &= check_cmat_get_coordinate(32, 16, GLSL_CMAT_USE_ACCUMULATOR,
+                                           true, gemm16, dyn);
+      }
+   }
    glsl_type_singleton_decref();
    return pass ? 0 : 1;
 }

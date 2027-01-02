@@ -12,6 +12,7 @@
 #include "hk_event.h"
 #include "hk_query_oq.h"
 #include "hk_queue.h"
+#include "hk_video.h"
 #include "aurora/libagx/query.h"
 #include "vk_common_entrypoints.h"
 
@@ -139,6 +140,29 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 {
    (void)cmd;
    return false;
+}
+
+bool
+hk_cmd_buffer_is_video(const struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   return false;
+}
+
+void
+hk_video_cmd_set_event(struct hk_cmd_buffer *cmd, struct hk_event *event)
+{
+   (void)cmd;
+   (void)event;
+   abort();
+}
+
+void
+hk_video_cmd_reset_event(struct hk_cmd_buffer *cmd, struct hk_event *event)
+{
+   (void)cmd;
+   (void)event;
+   abort();
 }
 
 void *
