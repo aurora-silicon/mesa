@@ -27,8 +27,10 @@
  *    non-zero `bias`, `|bias| <= 255.0`): rewrite to
  *       `255.0 * (sum_i(x_i * lane_i) + (bias / 255.0f) * sum_i(x_i))`
  *    folding the bias term directly into the chain's first `fmul` -> `ffma`
- *    when all `x_i` dominate it, deduplicating `(x_0..x_{N-1}, bias)` across
- *    rows in the same block (e.g. Q6_K multi-row GEMV / MoE MUL_MAT_ID), and
+ *    when all `x_i` dominate it (or adding it at the chain root when a later
+ *    load defines some `x_i` after the opening `fmul`, e.g. row 0 of a
+ *    multi-row GEMV tile), deduplicating `(x_0..x_{N-1}, bias)` across rows in
+ *    the same block (e.g. Q4_0 / Q6_K multi-row GEMV / MoE MUL_MAT_ID), and
  *    feeding the homogeneously scaled (`255^1`) chain root into the same
  *    component propagation and exit rescale folding.
  * 3. Shared-partner multi-lane exits (e.g. IQ2/IQ3 cooperative-matrix
@@ -1148,6 +1150,7 @@ factor_normflt_dot_scale(agx_context *ctx)
    agx_index *chain_lane = NULL;
    unsigned *chain_leaf = NULL;
    bool *is_affine_root = rzalloc_array(memctx, bool, nalloc);
+   bool *affine_tail_bias = rzalloc_array(memctx, bool, nalloc);
    bool *is_affine_inner = rzalloc_array(memctx, bool, nalloc);
 
    if (any_affine_leaf) {
@@ -1224,27 +1227,38 @@ factor_normflt_dot_scale(agx_context *ctx)
       }
 
       /* Mark valid terminal affine chain roots (including single-term
-       * `fmul(scale, normflt * 255 + bias)` as in Q3_K) whose partners all
-       * dominate the chain's opening `fmul`. */
+       * `fmul(scale, normflt * 255 + bias)` as in Q3_K). When all partners
+       * dominate the chain's opening `fmul`, fold the bias directly into that
+       * `fmul` -> `ffma` at zero extra instructions; otherwise (when a later
+       * load defines some `x_i` after the opening `fmul`, e.g. the first row
+       * of a multi-row GEMV tile), emit the bias term before the chain root
+       * and add it at the tail (+1 `fadd`, still saving `2*N - 1` ops and
+       * populating the block bias cache for subsequent rows). */
       for (unsigned r = 0; r < nalloc; ++r) {
          if (chain_len[r] < 1 || chain_has_next[r])
             continue;
          const unsigned first = chain_first[r];
          const agx_block *blk = def_block[r];
          const uint32_t first_pos = def_pos[first];
-         bool dom_ok = true;
+         const uint32_t root_pos = def_pos[r];
+         bool dom_first = true;
+         bool dom_root = true;
          unsigned cur = r;
          for (unsigned step = 0; step < chain_len[r]; ++step) {
             const agx_index x = chain_x[cur];
-            if (x.type == AGX_INDEX_NORMAL && def_block[x.value] == blk &&
-                def_pos[x.value] >= first_pos) {
-               dom_ok = false;
-               break;
+            if (x.type == AGX_INDEX_NORMAL && def_block[x.value] == blk) {
+               if (def_pos[x.value] >= first_pos)
+                  dom_first = false;
+               if (def_pos[x.value] >= root_pos) {
+                  dom_root = false;
+                  break;
+               }
             }
             cur = chain_prev[cur];
          }
-         if (dom_ok) {
+         if (dom_first || (dom_root && chain_len[r] >= 2)) {
             is_affine_root[r] = true;
+            affine_tail_bias[r] = !dom_first;
             cur = r;
             for (unsigned step = 1; step < chain_len[r]; ++step) {
                cur = chain_prev[cur];
@@ -1602,7 +1616,8 @@ factor_normflt_dot_scale(agx_context *ctx)
             comp_saved[r]++;
       } else {
          if (is_affine_root[v])
-            comp_saved[r] += chain_len[v];
+            comp_saved[r] +=
+               chain_len[v] - (affine_tail_bias[v] ? 1u : 0u);
          if (ext_uses[v] > 0) {
             bool dup = false;
             agx_index p = agx_null();
@@ -1703,16 +1718,17 @@ factor_normflt_dot_scale(agx_context *ctx)
    bool any_widen_nf = false;
    bool *dead_affine_instr = NULL;
 
-   /* 3.0. Rewrite winning affine dot-product chains in opening-`fmul` order per
-    * block so shared `(x_0..x_{N-1}, bias)` bias terms dominate later rows. */
+   /* 3.0. Rewrite winning affine dot-product chains in anchor order per block
+    * so shared `(x_0..x_{N-1}, bias)` bias terms dominate later rows. */
    if (any_affine_leaf) {
-      unsigned *first_to_root = rzalloc_array(memctx, unsigned, nalloc);
+      unsigned *anchor_to_root = rzalloc_array(memctx, unsigned, nalloc);
       dead_affine_instr = rzalloc_array(memctx, bool, nalloc);
       bool any_win_affine = false;
 
       for (unsigned r = 0; r < nalloc; ++r) {
          if (is_affine_root[r] && comp_win[uf_find(parent, r)]) {
-            first_to_root[chain_first[r]] = r + 1;
+            const unsigned anchor = affine_tail_bias[r] ? r : chain_first[r];
+            anchor_to_root[anchor] = r + 1;
             any_win_affine = true;
          }
       }
@@ -1736,11 +1752,13 @@ factor_normflt_dot_scale(agx_context *ctx)
                if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
                    I->dest[0].value >= nalloc)
                   continue;
-               const unsigned entry = first_to_root[I->dest[0].value];
+               const unsigned entry = anchor_to_root[I->dest[0].value];
                if (!entry)
                   continue;
+               anchor_to_root[I->dest[0].value] = 0;
 
                const unsigned r = entry - 1;
+               const bool tail_bias = affine_tail_bias[r];
                const unsigned n = chain_len[r];
                unsigned nodes[MAX_AFFINE_CHAIN_LEN];
                unsigned cur = r;
@@ -1814,20 +1832,25 @@ factor_normflt_dot_scale(agx_context *ctx)
                   }
                }
 
-               /* Replace opening `fmul(x0, leaf0)` with `ffma(x0, lane0, bias_ssa)`. */
+               /* Rewrite opening `fmul(x0, leaf0)` and remaining `ffma`s. */
                agx_index lane0 = chain_lane[nodes[0]];
                if (allow_f16_normflt && is_normflt_f16_lane[lane0.value]) {
                   lane0.size = AGX_SIZE_32;
                   widen_nf[lane_nf_val[lane0.value]] = true;
                   any_widen_nf = true;
                }
-               agx_instr *new_first =
-                  agx_ffma_to(&b, I->dest[0], chain_x[nodes[0]], lane0,
-                              bias_ssa);
-               def_instr[nodes[0]] = new_first;
-               agx_remove_instruction(I);
+               if (tail_bias) {
+                  agx_instr *first_I = def_instr[nodes[0]];
+                  first_I->src[0] = chain_x[nodes[0]];
+                  first_I->src[1] = lane0;
+               } else {
+                  agx_instr *new_first =
+                     agx_ffma_to(&b, I->dest[0], chain_x[nodes[0]], lane0,
+                                 bias_ssa);
+                  def_instr[nodes[0]] = new_first;
+                  agx_remove_instruction(I);
+               }
 
-               /* Rewrite remaining `ffma(x_i, leaf_i, acc)` -> `ffma(x_i, lane_i, acc)`. */
                for (unsigned i = 1; i < n; ++i) {
                   agx_instr *step_I = def_instr[nodes[i]];
                   agx_index lane = chain_lane[nodes[i]];
@@ -1838,6 +1861,16 @@ factor_normflt_dot_scale(agx_context *ctx)
                   }
                   step_I->src[0] = chain_x[nodes[i]];
                   step_I->src[1] = lane;
+               }
+
+               if (tail_bias) {
+                  agx_index orig_dst = I->dest[0];
+                  agx_index sum_tmp = agx_temp(ctx, AGX_SIZE_32);
+                  I->dest[0] = sum_tmp;
+                  agx_builder ba = agx_init_builder(ctx, agx_after_instr(I));
+                  agx_instr *tail_add =
+                     agx_fadd_to(&ba, orig_dst, sum_tmp, bias_ssa);
+                  def_instr[r] = tail_add;
                }
 
                /* Mark all N affine leaves and their `* 255` defs for removal. */

@@ -517,12 +517,19 @@ TEST(NormfltDotScale, SafetyGatesAndNegativeCases)
                agx_unit_test(b, b_leaf[i]);
          }
          agx_index p0 = agx_fmul(b, b_leaf[0], x[0]);
-         agx_index x3_use =
-            (tc == GATE_AFFINE_DOMINANCE) ? agx_fadd(b, x[3], acc) : x[3];
          agx_index p1 = agx_ffma(b, b_leaf[1], x[1], p0);
-         agx_index p2 = agx_ffma(b, b_leaf[2], x[2], p1);
-         agx_index sum = agx_ffma(b, b_leaf[3], x3_use, p2);
-         agx_unit_test(b, agx_fadd(b, sum, acc));
+         if (tc == GATE_AFFINE_DOMINANCE) {
+            /* 3-term chain where x[2] is defined after the opening fmul needs
+             * a tail fadd (+1 op), leaving only 3 - 1 = 2 saved ops against
+             * 1 exit rescale (< 1 + 2), so it must stay untouched. */
+            agx_index x2_late = agx_fadd(b, x[2], acc);
+            agx_index sum = agx_ffma(b, b_leaf[2], x2_late, p1);
+            agx_unit_test(b, agx_fadd(b, sum, acc));
+         } else {
+            agx_index p2 = agx_ffma(b, b_leaf[2], x[2], p1);
+            agx_index sum = agx_ffma(b, b_leaf[3], x[3], p2);
+            agx_unit_test(b, agx_fadd(b, sum, acc));
+         }
       } else if (tc == GATE_EXP3_NOT_PROPAGATED) {
          /* w[0]*w[1] (exp=2) multiplied by w[2] (exp=1) -> exp=3 blocked. */
          agx_index p2 = agx_fmul(b, w[0], w[1]);
@@ -2428,6 +2435,84 @@ TEST(NormfltDotScale, SharedPartnerNegativeControls)
       agx_validate(b->shader, "after no_reassoc shared partner negative control");
       EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 4u);
       EXPECT_EQ(count_fmul_const(b->shader, 127.5f), 0u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(NormfltDotScale, AffineTailBiasAndCacheReuse)
+{
+   /* Row 0 defines x[2..3] after its opening fmul (like a multi-row Q4_0 GEMV
+    * tile where the second vec4 of activations loads mid-row). Row 0 must
+    * factor using a tail fadd after its root ffma and populate the block bias
+    * cache so Row 1 reuses the same (-8/255) * sum(x) term in its opening
+    * ffma. */
+   for (agx_chip chip : {AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index h2 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index h3 = agx_preload(b, agx_register(3, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index x1 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index base2 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index base3 = agx_preload(b, agx_register(10, AGX_SIZE_32));
+      agx_index acc0 = agx_preload(b, agx_register(12, AGX_SIZE_32));
+      agx_index acc1 = agx_preload(b, agx_register(14, AGX_SIZE_32));
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index bias = agx_mov_imm(b, 32, fui(-8.0f));
+
+      agx_index r0_lanes[4], r0_leaf[4];
+      emit_u8_pair(b, h0, &r0_lanes[0]);
+      emit_u8_pair(b, h1, &r0_lanes[2]);
+      for (unsigned i = 0; i < 4; ++i)
+         r0_leaf[i] = agx_fadd(b, agx_fmul(b, r0_lanes[i], k255), bias);
+
+      /* Row 0 opens before x2/x3 are defined. */
+      agx_index r0_p0 = agx_fmul(b, x0, r0_leaf[0]);
+      agx_index r0_p1 = agx_ffma(b, x1, r0_leaf[1], r0_p0);
+      agx_index x2 = agx_fadd(b, base2, x0);
+      agx_index x3 = agx_fadd(b, base3, x1);
+      agx_index r0_p2 = agx_ffma(b, x2, r0_leaf[2], r0_p1);
+      agx_index r0_sum = agx_ffma(b, x3, r0_leaf[3], r0_p2);
+      agx_unit_test(b, agx_fadd(b, r0_sum, acc0));
+
+      /* Row 1 shares x0..x3 and bias -8.0f; all x_i dominate Row 1's fmul. */
+      agx_index r1_lanes[4], r1_leaf[4];
+      emit_u8_pair(b, h2, &r1_lanes[0]);
+      emit_u8_pair(b, h3, &r1_lanes[2]);
+      for (unsigned i = 0; i < 4; ++i)
+         r1_leaf[i] = agx_fadd(b, agx_fmul(b, r1_lanes[i], k255), bias);
+
+      agx_index r1_p0 = agx_fmul(b, x0, r1_leaf[0]);
+      agx_index r1_p1 = agx_ffma(b, x1, r1_leaf[1], r1_p0);
+      agx_index r1_p2 = agx_ffma(b, x2, r1_leaf[2], r1_p1);
+      agx_index r1_sum = agx_ffma(b, x3, r1_leaf[3], r1_p2);
+      agx_unit_test(b, agx_fadd(b, r1_sum, acc1));
+
+      agx_validate(b->shader, "before affine tail bias");
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after affine tail bias");
+
+      /* 8 per-lane * 255 multiplies collapse to 2 exit rescales (1 per row). */
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 2u);
+      /* Only ONE (-8/255) bias multiply is emitted and shared across rows. */
+      EXPECT_EQ(count_fmul_const(b->shader, -8.0f / 255.0f), 1u);
+      /* All 8 per-lane -8.0f adds are gone. */
+      unsigned neg8_adds = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 &&
+             (agx_is_equiv(I->src[0], bias) || agx_is_equiv(I->src[1], bias)))
+            neg8_adds++;
+      }
+      EXPECT_EQ(neg8_adds, 0u);
       ralloc_free(mem);
    }
 }
