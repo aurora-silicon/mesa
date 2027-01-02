@@ -16,8 +16,11 @@
 #include "aurora/lib/agx_pbe_agx3_core.h"
 #include "agx_pack.h"
 #include "hk_buffer.h"
+#include "hk_buffer_view.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
@@ -9007,6 +9010,627 @@ test_alias_placed_heap_no_reset_or_decompress_thrash(void)
    }
 }
 
+static void
+test_storage_bloom_descriptor_and_helpers(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_a_h = VK_NULL_HANDLE, img_b_h = VK_NULL_HANDLE,
+           img_c_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_a_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_b_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_c_h) == VK_SUCCESS);
+   struct hk_image *img_a = hk_image_from_handle(img_a_h);
+   struct hk_image *img_b = hk_image_from_handle(img_b_h);
+   struct hk_image *img_c = hk_image_from_handle(img_c_h);
+
+   uint64_t va_a = UINT64_C(0x100000000);
+   uint64_t bloom_a = hk_sync_image_bloom(va_a);
+   uint64_t va_b = UINT64_C(0x200000000);
+   while (hk_sync_image_bloom(va_b) & bloom_a)
+      va_b += UINT64_C(0x10000);
+   uint64_t bloom_b = hk_sync_image_bloom(va_b);
+   uint64_t va_c = UINT64_C(0x300000000);
+   while (hk_sync_image_bloom(va_c) & (bloom_a | bloom_b))
+      va_c += UINT64_C(0x10000);
+   uint64_t bloom_c = hk_sync_image_bloom(va_c);
+   assert(bloom_a && bloom_b && bloom_c);
+   assert((bloom_a & bloom_b) == 0 && (bloom_a & bloom_c) == 0 &&
+          (bloom_b & bloom_c) == 0);
+
+   img_a->planes[0].addr = va_a;
+   img_b->planes[0].addr = va_b;
+   img_c->planes[0].addr = va_c;
+
+   struct hk_image_view view_a = {
+      .vk = {
+         .base = { .device = &m.dev->vk, .type = VK_OBJECT_TYPE_IMAGE_VIEW },
+         .image = &img_a->vk,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      },
+      .plane_count = 1,
+   };
+   struct hk_image_view view_b = {
+      .vk = {
+         .base = { .device = &m.dev->vk, .type = VK_OBJECT_TYPE_IMAGE_VIEW },
+         .image = &img_b->vk,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      },
+      .plane_count = 1,
+   };
+   struct hk_image_view view_c = {
+      .vk = {
+         .base = { .device = &m.dev->vk, .type = VK_OBJECT_TYPE_IMAGE_VIEW },
+         .image = &img_c->vk,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      },
+      .plane_count = 1,
+   };
+
+   /* Create a layout with binding 0 = SAMPLED_IMAGE (ALL), binding 1 =
+    * STORAGE_IMAGE (ALL), binding 2 = STORAGE_TEXEL_BUFFER (ALL). */
+   const VkDescriptorSetLayoutBinding bindings[3] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      },
+      {
+         .binding = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo lci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 3,
+      .pBindings = bindings,
+   };
+   VkDescriptorSetLayout layout_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(device, &lci, NULL, &layout_h) ==
+          VK_SUCCESS);
+   struct hk_descriptor_set_layout *layout =
+      hk_descriptor_set_layout_from_handle(layout_h);
+
+   uint8_t set_buf_0[1024] = {0};
+   uint8_t set_buf_1[1024] = {0};
+   struct hk_descriptor_set set0 = {
+      .base = { .device = &m.dev->vk, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET },
+      .layout = layout,
+      .size = sizeof(set_buf_0),
+      .mapped_ptr = set_buf_0,
+   };
+   struct hk_descriptor_set set1 = {
+      .base = { .device = &m.dev->vk, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET },
+      .layout = layout,
+      .size = sizeof(set_buf_1),
+      .mapped_ptr = set_buf_1,
+   };
+
+   /* 1. Writing SAMPLED_IMAGE img_a does NOT populate cs/gfx_storage_img_bloom.
+    *    Writing STORAGE_IMAGE img_b populates ONLY bloom_b in both! */
+   const VkDescriptorImageInfo info_a = {
+      .imageView = hk_image_view_to_handle(&view_a),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDescriptorImageInfo info_b = {
+      .imageView = hk_image_view_to_handle(&view_b),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDescriptorImageInfo info_c = {
+      .imageView = hk_image_view_to_handle(&view_c),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set0),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_a,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set0),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &info_b,
+      },
+   };
+   hk_UpdateDescriptorSets(device, 2, writes, 0, NULL);
+   assert(set0.cs_storage_img_bloom == bloom_b);
+   assert(set0.gfx_storage_img_bloom == bloom_b);
+   assert(!set0.cs_storage_img_unsafe && !set0.gfx_storage_img_unsafe);
+   assert((set0.cs_storage_img_bloom & bloom_a) == 0);
+   assert((set0.gfx_storage_img_bloom & bloom_a) == 0);
+
+   /* 2. CopyDescriptorSet propagates gfx_storage_img_bloom and
+    *    cs_storage_img_bloom from set0 to set1. */
+   const VkCopyDescriptorSet copy_st = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&set0),
+      .srcBinding = 1,
+      .dstSet = hk_descriptor_set_to_handle(&set1),
+      .dstBinding = 1,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(device, 0, NULL, 1, &copy_st);
+   assert(set1.cs_storage_img_bloom == bloom_b);
+   assert(set1.gfx_storage_img_bloom == bloom_b);
+   assert(!set1.cs_storage_img_unsafe && !set1.gfx_storage_img_unsafe);
+
+   /* 3. Push descriptor update sets exact cs/gfx_storage_img_bloom, and full
+    *    coverage overwrite replaces bloom_b with bloom_c cleanly. */
+   struct hk_push_descriptor_set push = {0};
+   const VkWriteDescriptorSet push_w_b[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_a,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &info_b,
+      },
+   };
+   assert(hk_push_descriptor_set_update(&push, layout, 2, push_w_b));
+   assert(push.cs_storage_img_bloom == bloom_b);
+   assert(push.gfx_storage_img_bloom == bloom_b);
+   assert(!push.cs_storage_img_unsafe && !push.gfx_storage_img_unsafe);
+
+   /* 4. hk_cs_storage_image_bloom() positive & fail-closed negative matrix. */
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd.state.cs.descriptors.sets[0] = &set0;
+
+   struct hk_shader cs_w = {
+      .info = {
+         .stage = MESA_SHADER_COMPUTE,
+         .writes_images = true,
+         .img_write_sets_mask = BITFIELD_BIT(0),
+      },
+   };
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == bloom_b);
+
+   /* imageLoad-only storage shader (reads_storage_images=true, writes=false). */
+   struct hk_shader cs_ro = {
+      .info = {
+         .stage = MESA_SHADER_COMPUTE,
+         .reads_storage_images = true,
+         .img_read_sets_mask = BITFIELD_BIT(0),
+      },
+   };
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_ro) == bloom_b);
+
+   /* Push descriptor active on set 0. */
+   cmd.state.cs.descriptors.bound_sets_mask = 0;
+   cmd.state.cs.descriptors.push_active = BITFIELD_BIT(0);
+   cmd.state.cs.descriptors.push[0] = &push;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == bloom_b);
+   push.cs_storage_img_unsafe = true;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   push.cs_storage_img_unsafe = false;
+
+   /* Back to regular set 0; check all fail-closed triggers. */
+   cmd.state.cs.descriptors.push_active = 0;
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd.in_meta = true;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   cmd.in_meta = false;
+
+   cs_w.b.info.uses_ray_traversal = true;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   cs_w.b.info.uses_ray_traversal = false;
+
+   cmd.state.cs.descriptors.root.cs.trace_rays_addr = 0x1000;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   cmd.state.cs.descriptors.root.cs.trace_rays_addr = 0;
+
+   cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   cmd.state.cs.descriptors.buffer_active = 0;
+
+   layout->has_uab_cs_images = true;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   layout->has_uab_cs_images = false;
+
+   /* Unrelated UAB set 1 is isolated by img_write_sets_mask = BIT(0). */
+   struct hk_descriptor_set_layout uab_layout = { .has_uab_cs_images = true };
+   struct hk_descriptor_set uab_set = { .layout = &uab_layout };
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0) | BITFIELD_BIT(1);
+   cmd.state.cs.descriptors.sets[1] = &uab_set;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == bloom_b);
+   /* Unknown write sets mask (0 -> all_sets) fails closed against UAB set 1. */
+   cs_w.info.img_write_sets_mask = 0;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   cs_w.info.img_write_sets_mask = BITFIELD_BIT(0);
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+
+   set0.cs_storage_img_unsafe = true;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   set0.cs_storage_img_unsafe = false;
+
+   set0.cs_img_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   set0.cs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
+
+   set0.cs_storage_img_bloom = 0;
+   assert(hk_cs_storage_image_bloom(&cmd, &cs_w) == UINT64_MAX);
+   set0.cs_storage_img_bloom = bloom_b;
+
+   /* 5. hk_gfx_storage_image_bloom() positive & fail-closed negative matrix. */
+   struct hk_api_shader *fs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   assert(fs_api);
+   fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+   fs_api->variants[0].info.stage = MESA_SHADER_FRAGMENT;
+   fs_api->variants[0].info.writes_images = true;
+   fs_api->variants[0].info.img_write_sets_mask = BITFIELD_BIT(0);
+
+   cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   cmd.state.gfx.shaders_use_storage_images_mask =
+      BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   cmd.state.gfx.shaders_use_storage_images = true;
+   cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd.state.gfx.descriptors.sets[0] = &set0;
+   assert(hk_gfx_storage_image_bloom(&cmd) == bloom_b);
+
+   /* imageLoad-only fragment storage shader. */
+   fs_api->variants[0].info.writes_images = false;
+   fs_api->variants[0].info.reads_storage_images = true;
+   fs_api->variants[0].info.img_read_sets_mask = BITFIELD_BIT(0);
+   assert(hk_gfx_storage_image_bloom(&cmd) == bloom_b);
+
+   /* Graphics push descriptor. */
+   cmd.state.gfx.descriptors.bound_sets_mask = 0;
+   cmd.state.gfx.descriptors.push_active = BITFIELD_BIT(0);
+   cmd.state.gfx.descriptors.push[0] = &push;
+   assert(hk_gfx_storage_image_bloom(&cmd) == bloom_b);
+   push.gfx_storage_img_unsafe = true;
+   assert(hk_gfx_storage_image_bloom(&cmd) == UINT64_MAX);
+   push.gfx_storage_img_unsafe = false;
+
+   /* Back to regular set 0; check fail-closed triggers. */
+   cmd.state.gfx.descriptors.push_active = 0;
+   cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+
+   cmd.state.gfx.descriptors.buffer_active = BITFIELD_BIT(0);
+   assert(hk_gfx_storage_image_bloom(&cmd) == UINT64_MAX);
+   cmd.state.gfx.descriptors.buffer_active = 0;
+
+   layout->has_uab_gfx_images = true;
+   assert(hk_gfx_storage_image_bloom(&cmd) == UINT64_MAX);
+   layout->has_uab_gfx_images = false;
+
+   fs_api->variants[0].b.info.uses_ray_traversal = true;
+   assert(hk_gfx_storage_image_bloom(&cmd) == UINT64_MAX);
+   fs_api->variants[0].b.info.uses_ray_traversal = false;
+
+   set0.gfx_storage_img_unsafe = true;
+   assert(hk_gfx_storage_image_bloom(&cmd) == UINT64_MAX);
+   set0.gfx_storage_img_unsafe = false;
+
+   set0.gfx_img_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
+   assert(hk_gfx_storage_image_bloom(&cmd) == UINT64_MAX);
+   set0.gfx_img_alias_state = HK_VS_IMG_ALIAS_NONE;
+
+   /* Storage texel buffer write marks both cs and gfx storage unsafe. */
+   struct hk_buffer_view bv = {
+      .vk = {
+         .base = { .device = &m.dev->vk, .type = VK_OBJECT_TYPE_BUFFER_VIEW },
+      },
+   };
+   const VkBufferView bv_h = hk_buffer_view_to_handle(&bv);
+   const VkWriteDescriptorSet tb_write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set1),
+      .dstBinding = 2,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      .pTexelBufferView = &bv_h,
+   };
+   hk_UpdateDescriptorSets(device, 1, &tb_write, 0, NULL);
+   assert(set1.cs_storage_img_unsafe && set1.gfx_storage_img_unsafe);
+
+   /* Updating push descriptor to img_c with full coverage (binding 2 = null
+    * texel buffer not needed since we test layout with only image bindings). */
+   const VkDescriptorSetLayoutCreateInfo lci2 = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2,
+      .pBindings = bindings,
+   };
+   VkDescriptorSetLayout layout2_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(device, &lci2, NULL, &layout2_h) ==
+          VK_SUCCESS);
+   struct hk_descriptor_set_layout *layout2 =
+      hk_descriptor_set_layout_from_handle(layout2_h);
+   struct hk_push_descriptor_set push2 = {0};
+   assert(hk_push_descriptor_set_update(&push2, layout2, 2, push_w_b));
+   assert(push2.cs_storage_img_bloom == bloom_b);
+   assert(push2.gfx_storage_img_bloom == bloom_b);
+   const VkWriteDescriptorSet push_w_c[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_a,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &info_c,
+      },
+   };
+   assert(hk_push_descriptor_set_update(&push2, layout2, 2, push_w_c));
+   assert(push2.cs_storage_img_bloom == bloom_c);
+   assert(push2.gfx_storage_img_bloom == bloom_c);
+
+   free(fs_api);
+   vk_descriptor_set_layout_unref(&m.dev->vk, &layout2->vk);
+   vk_descriptor_set_layout_unref(&m.dev->vk, &layout->vk);
+   hk_DestroyImage(device, img_a_h, NULL);
+   hk_DestroyImage(device, img_b_h, NULL);
+   hk_DestroyImage(device, img_c_h, NULL);
+   mock_device_finish(&m);
+}
+
+static void
+test_storage_bloom_compute_and_gfx_flush_filtering(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+
+   const uint64_t bloom_a = hk_sync_image_bloom(f.img->planes[0].addr);
+   uint64_t va_b = f.img->planes[0].addr + UINT64_C(0x10000000);
+   while (hk_sync_image_bloom(va_b) & bloom_a)
+      va_b += UINT64_C(0x10000);
+   const uint64_t bloom_b = hk_sync_image_bloom(va_b);
+   assert(bloom_a && bloom_b && (bloom_a & bloom_b) == 0);
+
+   struct hk_cmd_buffer cb;
+   layout_cb_init(&f, &cb);
+   assert(!layout_render(&f, &cb, LAYOUT_GENERAL));
+   assert(cb.g17p_storage.dirty.size != 0);
+   assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   assert(!hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_a));
+
+   /* 1. Positive fast path: compute + graphics storage shaders touching only
+    *    unrelated bloom_b skip decompressing dirty exposed HDR_SceneColor,
+    *    preserve pass_merge.valid, render_pack.tail_open, g17p_cs_fast.valid,
+    *    and keep HDR_SceneColor compressed in cb.g17p_storage.dirty! */
+   cb.pass_merge.valid = true;
+   cb.render_pack.tail_open = true;
+   cb.g17p_cs_fast.valid = true;
+
+   hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_b);
+   assert(!vk_command_buffer_has_error(&cb.vk));
+   assert(cb.g17p_storage.decompresses.size == 0);
+   assert(cb.g17p_storage.dirty.size != 0);
+   assert(cb.g17p_storage.uses_storage_shader);
+   assert(cb.g17p_storage.storage_img_bloom == bloom_b);
+   assert(cb.pass_merge.valid);
+   assert(cb.render_pack.tail_open);
+   assert(cb.g17p_cs_fast.valid);
+
+   hk_g17p_storage_flush_dirty_gfx_bloom(&cb, bloom_b);
+   assert(!vk_command_buffer_has_error(&cb.vk));
+   assert(cb.g17p_storage.decompresses.size == 0);
+   assert(cb.g17p_storage.dirty.size != 0);
+   assert(cb.pass_merge.valid);
+   assert(cb.render_pack.tail_open);
+   assert(cb.g17p_cs_fast.valid);
+
+   /* 2. Positive flush path: matching bloom_a attempts decompression on both
+    *    compute and graphics paths (observed on mock device by emit failure
+    *    setting CB error while preserving dirty entry). */
+   cb.vk.record_result = VK_SUCCESS;
+   hk_g17p_storage_flush_dirty_gfx_bloom(&cb, bloom_a);
+   assert(vk_command_buffer_has_error(&cb.vk));
+   assert(cb.g17p_storage.storage_img_bloom == (bloom_b | bloom_a));
+
+   cb.vk.record_result = VK_SUCCESS;
+   hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_a);
+   assert(vk_command_buffer_has_error(&cb.vk));
+
+   /* 3. Fail-closed image-level triggers: bloom==UINT64_MAX, bloom==0,
+    *    g17p_storage_has_va_alias, has_va_alias, buffer alias, alias_fd,
+    *    swapchain_memory, ALIAS_BIT without va_bind_tracked, and base==0
+    *    MUST all force matching even against disjoint bloom_b! */
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage,
+                                                    UINT64_MAX));
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, 0));
+
+   f.img->g17p_storage_has_va_alias = 1;
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   f.img->g17p_storage_has_va_alias = 0;
+
+   f.img->has_va_alias = 1;
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   f.img->has_va_alias = 0;
+
+   struct hk_device_memory aliased_mem = { .has_buffer_binding = 1,
+                                           .host_visible = true };
+   f.img->planes[0].mem = &aliased_mem;
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   f.img->planes[0].mem = NULL;
+
+   f.img->alias_fd = true;
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   f.img->alias_fd = false;
+
+   f.img->swapchain_memory = true;
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   f.img->swapchain_memory = false;
+
+   f.img->vk.create_flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+   f.img->va_bind_tracked = false;
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   f.img->vk.create_flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+
+   const uint64_t saved_addr = f.img->planes[0].addr;
+   f.img->planes[0].addr = 0;
+   assert(hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+   f.img->planes[0].addr = saved_addr;
+
+   assert(!hk_g17p_storage_cmd_needs_flush_for_bloom(&cb.g17p_storage, bloom_b));
+
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+   layout_fixture_finish(&f);
+}
+
+static void
+test_storage_bloom_cross_cb_submit_and_demotion_repromotion(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+
+   const uint64_t bloom_a = hk_sync_image_bloom(f.img->planes[0].addr);
+   uint64_t va_b = f.img->planes[0].addr + UINT64_C(0x10000000);
+   while (hk_sync_image_bloom(va_b) & bloom_a)
+      va_b += UINT64_C(0x10000);
+   const uint64_t bloom_b = hk_sync_image_bloom(va_b);
+   assert(bloom_a && bloom_b && (bloom_a & bloom_b) == 0);
+
+   struct hk_cmd_buffer cb;
+
+   /* 1. Cross-CB submit filtering: CB1 renders exposed HDR_SceneColor; CB2
+    *    runs storage shader on unrelated bloom_b -> ZERO submit prep, image
+    *    stays compressed in dev_st->dirty; CB3 runs storage shader on bloom_a
+    *    -> submit prep decompresses HDR_SceneColor cleanly! */
+   layout_cb_init(&f, &cb);
+   assert(!layout_render(&f, &cb, LAYOUT_GENERAL));
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_b);
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+   assert(p_atomic_read(&f.img->g17p_storage_demoted) == 0);
+
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_a);
+   assert(layout_submit(&f, &cb) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+
+   /* 2. Legacy/fail-closed CB setting uses_storage_shader=true with
+    *    storage_img_bloom==0 still conservatively prep-decompresses! */
+   layout_cb_init(&f, &cb);
+   assert(!layout_render(&f, &cb, LAYOUT_GENERAL));
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   cb.g17p_storage.uses_storage_shader = true;
+   cb.g17p_storage.storage_img_bloom = 0;
+   assert(layout_submit(&f, &cb) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+
+   /* 3. Exposing/exposed scoping across CBs: CB1 renders hidden COLOR, CB2
+    *    transitions COLOR->GENERAL (SAMPLED_READ -> exposing) and runs an
+    *    unrelated storage shader (bloom_b) -> stays in exposing (zero prep in
+    *    CB2), Step 4a exposes it for CB3, and CB3 touching bloom_a preps it! */
+   __atomic_store_n(&f.img->g17p_storage_demoted, 0u, __ATOMIC_RELEASE);
+   __atomic_store_n(&f.img->g17p_storage_decompress_count, 0u,
+                    __ATOMIC_RELEASE);
+   __atomic_store_n(&f.img->g17p_storage_render_sweeps, 0u, __ATOMIC_RELEASE);
+
+   layout_cb_init(&f, &cb);
+   assert(!layout_render(&f, &cb, LAYOUT_COLOR));
+   assert(layout_submit(&f, &cb) == 0);
+
+   layout_cb_init(&f, &cb);
+   assert(layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL,
+                         ACCESS_SAMPLED) == HK_G17P_STORAGE_BAR_NONE);
+   hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_b);
+   assert(cb.g17p_storage.exposing.size != 0);
+   assert(cb.g17p_storage.exposed.size == 0);
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_a);
+   assert(layout_submit(&f, &cb) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+
+   /* 4. Scoped cmd_note_storage_shader exposure accounting & re-promotion:
+    *    Force-demote HDR_SceneColor, then run frames that render uncompressed
+    *    in GENERAL, run unrelated BloomMip0 storage shaders (bloom_b), and
+    *    discard via UNDEFINED before submit. Zero false exposures -> image
+    *    re-promotes cleanly back to compressed! */
+   __atomic_store_n(&f.img->g17p_storage_demoted, 1u, __ATOMIC_RELEASE);
+   __atomic_store_n(&f.img->g17p_storage_decompress_count, 2u,
+                    __ATOMIC_RELEASE);
+   __atomic_store_n(&f.img->g17p_storage_render_sweeps, 0u, __ATOMIC_RELEASE);
+   __atomic_store_n(&f.img->g17p_storage_uncomp_mips, 1u, __ATOMIC_RELEASE);
+
+   for (unsigned frame = 0; frame < 24; ++frame) {
+      layout_cb_init(&f, &cb);
+      const bool uncomp = layout_render(&f, &cb, LAYOUT_GENERAL);
+      if (!uncomp) {
+         assert(layout_submit(&f, &cb) == 0);
+         break;
+      }
+      hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_b);
+      hk_g17p_storage_flush_dirty_gfx_bloom(&cb, bloom_b);
+      /* Unrelated storage shaders must NOT have charged an exposure! */
+      assert(cb.g17p_storage.uses.size != 0);
+      struct hk_g17p_storage_use *u =
+         (struct hk_g17p_storage_use *)cb.g17p_storage.uses.data;
+      assert(u->exposures == 0);
+      assert(u->exposed);
+      /* Next-frame UNDEFINED discard clears u->exposed without charging. */
+      layout_barrier(&f, &cb, VK_IMAGE_LAYOUT_UNDEFINED, LAYOUT_GENERAL,
+                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+      assert(!u->exposed);
+      assert(u->exposures == 0);
+      assert(layout_submit(&f, &cb) == 0);
+   }
+   assert(p_atomic_read(&f.img->g17p_storage_demoted) == 0);
+
+   /* Contrasting check: a matching storage shader (bloom_a) DOES charge an
+    * exposure on a demoted image! */
+   __atomic_store_n(&f.img->g17p_storage_demoted, 1u, __ATOMIC_RELEASE);
+   __atomic_store_n(&f.img->g17p_storage_uncomp_mips, 1u, __ATOMIC_RELEASE);
+   layout_cb_init(&f, &cb);
+   assert(layout_render(&f, &cb, LAYOUT_GENERAL));
+   hk_g17p_storage_flush_dirty_compute_bloom(&cb, bloom_a);
+   {
+      struct hk_g17p_storage_use *u =
+         (struct hk_g17p_storage_use *)cb.g17p_storage.uses.data;
+      assert(u->exposures == 1);
+      assert(!u->exposed);
+   }
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   layout_fixture_finish(&f);
+}
+
 int
 main(void)
 {
@@ -9058,5 +9682,8 @@ main(void)
    test_exact_buffer_va_alias_narrowing();
    test_per_mip_uncomp_barrier_elision_and_races();
    test_exact_buf_alias_and_per_mip_contrasting_workloads();
+   test_storage_bloom_descriptor_and_helpers();
+   test_storage_bloom_compute_and_gfx_flush_filtering();
+   test_storage_bloom_cross_cb_submit_and_demotion_repromotion();
    return 0;
 }

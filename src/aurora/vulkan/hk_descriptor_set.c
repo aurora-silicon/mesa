@@ -504,6 +504,7 @@ struct hk_vs_img_accum {
    uint64_t vs_bloom;
    uint64_t gfx_bloom;
    uint64_t gfx_alias_bloom;
+   uint64_t gfx_storage_bloom;
    uint64_t gfx_view_bloom;
    uint64_t cs_bloom;
    uint64_t cs_storage_bloom;
@@ -517,6 +518,7 @@ struct hk_vs_img_accum {
    bool vs_unsafe;
    bool gfx_unsafe;
    bool gfx_alias_unsafe;
+   bool gfx_storage_unsafe;
    bool gfx_view_unsafe;
    bool cs_unsafe;
    bool cs_storage_unsafe;
@@ -529,6 +531,7 @@ hk_vs_img_accum_init(struct hk_vs_img_accum *accum,
    accum->vs_bloom = 0;
    accum->gfx_bloom = 0;
    accum->gfx_alias_bloom = 0;
+   accum->gfx_storage_bloom = 0;
    accum->gfx_view_bloom = 0;
    accum->cs_bloom = 0;
    accum->cs_storage_bloom = 0;
@@ -543,6 +546,7 @@ hk_vs_img_accum_init(struct hk_vs_img_accum *accum,
    accum->vs_unsafe = false;
    accum->gfx_unsafe = false;
    accum->gfx_alias_unsafe = false;
+   accum->gfx_storage_unsafe = false;
    accum->gfx_view_unsafe = false;
    accum->cs_unsafe = false;
    accum->cs_storage_unsafe = false;
@@ -550,7 +554,7 @@ hk_vs_img_accum_init(struct hk_vs_img_accum *accum,
 
 static inline void
 hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
-                           bool cs, bool cs_storage,
+                           bool gfx_storage, bool cs, bool cs_storage,
                            const struct vk_image *vk_img,
                            VkImageAspectFlags view_aspects)
 {
@@ -577,16 +581,22 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
          accum->gfx_alias_unsafe = true;
          accum->gfx_view_unsafe = true;
       }
+      if (gfx_storage)
+         accum->gfx_storage_unsafe = true;
       if (cs)
          accum->cs_unsafe = true;
       if (cs_storage)
          accum->cs_storage_unsafe = true;
       return;
    }
-   if (cs && image->alias_fd) {
-      accum->cs_unsafe = true;
-      if (cs_storage)
-         accum->cs_storage_unsafe = true;
+   if (image->alias_fd) {
+      if (gfx_storage)
+         accum->gfx_storage_unsafe = true;
+      if (cs) {
+         accum->cs_unsafe = true;
+         if (cs_storage)
+            accum->cs_storage_unsafe = true;
+      }
    }
    uint64_t bloom = 0;
    bool missing_addr = false;
@@ -659,6 +669,8 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
             accum->vs_unsafe = true;
          if (gfx)
             accum->gfx_alias_unsafe = true;
+         if (gfx_storage)
+            accum->gfx_storage_unsafe = true;
          if (cs)
             accum->cs_unsafe = true;
          if (cs_storage)
@@ -678,6 +690,8 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
          accum->gfx_unsafe = true;
          accum->gfx_alias_unsafe = true;
       }
+      if (gfx_storage)
+         accum->gfx_storage_unsafe = true;
       if (cs)
          accum->cs_unsafe = true;
       if (cs_storage)
@@ -691,6 +705,8 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
          accum->gfx_unsafe = true;
          accum->gfx_alias_unsafe = true;
       }
+      if (gfx_storage)
+         accum->gfx_storage_unsafe = true;
       if (cs)
          accum->cs_unsafe = true;
       if (cs_storage)
@@ -714,11 +730,15 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
          if (encoded == HK_VS_IMG_ALIAS_UNSAFE) {
             accum->gfx_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
             accum->gfx_alias_unsafe = true;
+            if (gfx_storage)
+               accum->gfx_storage_unsafe = true;
          } else if (accum->gfx_alias_state == HK_VS_IMG_ALIAS_NONE) {
             accum->gfx_alias_state = encoded;
          } else if (accum->gfx_alias_state != encoded) {
             accum->gfx_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
             accum->gfx_alias_unsafe = true;
+            if (gfx_storage)
+               accum->gfx_storage_unsafe = true;
          }
       }
       if (cs && !image->alias_fd) {
@@ -745,6 +765,8 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
             accum->gfx_bloom |= bloom;
          else
             accum->gfx_alias_bloom |= bloom;
+         if (gfx_storage && !image->alias_fd)
+            accum->gfx_storage_bloom |= bloom;
       }
       if (cs && !image->alias_fd) {
          accum->cs_bloom |= bloom;
@@ -754,6 +776,8 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
    } else {
       if (gfx && is_alias)
          accum->gfx_alias_unsafe = true;
+      if (gfx_storage)
+         accum->gfx_storage_unsafe = true;
       if (cs) {
          accum->cs_unsafe = true;
          if (cs_storage)
@@ -774,6 +798,9 @@ hk_vs_img_accum_commit(struct hk_descriptor_set *set,
    if (accum->gfx_alias_bloom)
       __atomic_fetch_or(&set->gfx_img_alias_bloom, accum->gfx_alias_bloom,
                         __ATOMIC_RELAXED);
+   if (accum->gfx_storage_bloom)
+      __atomic_fetch_or(&set->gfx_storage_img_bloom, accum->gfx_storage_bloom,
+                        __ATOMIC_RELAXED);
    if (accum->gfx_view_bloom)
       __atomic_fetch_or(&set->gfx_img_view_bloom, accum->gfx_view_bloom,
                         __ATOMIC_RELAXED);
@@ -789,10 +816,14 @@ hk_vs_img_accum_commit(struct hk_descriptor_set *set,
       hk_descriptor_set_merge_vs_img_alias(&set->vs_img_alias_state,
                                            &set->vs_img_unsafe,
                                            accum->vs_alias_state);
-   if (unlikely(accum->gfx_alias_state != HK_VS_IMG_ALIAS_NONE))
+   if (unlikely(accum->gfx_alias_state != HK_VS_IMG_ALIAS_NONE)) {
       hk_descriptor_set_merge_vs_img_alias(&set->gfx_img_alias_state,
                                            &set->gfx_img_alias_unsafe,
                                            accum->gfx_alias_state);
+      if (__atomic_load_n(&set->gfx_img_alias_state, __ATOMIC_RELAXED) ==
+          HK_VS_IMG_ALIAS_UNSAFE)
+         __atomic_store_n(&set->gfx_storage_img_unsafe, true, __ATOMIC_RELAXED);
+   }
    if (unlikely(accum->cs_alias_state != HK_VS_IMG_ALIAS_NONE)) {
       hk_descriptor_set_merge_vs_img_alias(&set->cs_img_alias_state,
                                            &set->cs_img_unsafe,
@@ -807,6 +838,8 @@ hk_vs_img_accum_commit(struct hk_descriptor_set *set,
       __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
    if (unlikely(accum->gfx_alias_unsafe))
       __atomic_store_n(&set->gfx_img_alias_unsafe, true, __ATOMIC_RELAXED);
+   if (unlikely(accum->gfx_storage_unsafe))
+      __atomic_store_n(&set->gfx_storage_img_unsafe, true, __ATOMIC_RELAXED);
    if (unlikely(accum->gfx_view_unsafe))
       __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
    if (unlikely(accum->cs_unsafe))
@@ -1456,8 +1489,9 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
 
       if (view && view->vk.image) {
          if (track_img_blooms)
-            hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_cs,
-                                       false, view->vk.image, view->vk.aspects);
+            hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, false,
+                                       need_cs, false, view->vk.image,
+                                       view->vk.aspects);
          if (need_uab_cs && !uab_cs_unsafe)
             hk_uab_cs_img_note_image(view->vk.image, &uab_cs_bloom,
                                      &uab_cs_unsafe);
@@ -1660,16 +1694,18 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
    const struct hk_descriptor_set_binding_layout *binding_layout =
       &layout->binding[binding];
    const VkShaderStageFlags stages = binding_layout->stage_flags;
-   const bool need_vs = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
-                        !layout->has_uab_vs_images;
-   const bool need_gfx = (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
-                         !layout->has_uab_gfx_images;
-   const bool need_cs = (stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
-                        !layout->has_uab_cs_images;
-   const bool track_img_blooms =
-      data != NULL && (need_vs || need_gfx || need_cs);
    const bool overflows_binding =
       (uint64_t)first_elem + count > binding_layout->array_size;
+   const bool need_vs = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+                        !layout->has_uab_vs_images;
+   const bool need_gfx =
+      ((stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 || overflows_binding) &&
+      !layout->has_uab_gfx_images;
+   const bool need_cs =
+      ((stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 || overflows_binding) &&
+      !layout->has_uab_cs_images;
+   const bool track_img_blooms =
+      data != NULL && (need_vs || need_gfx || need_cs);
    const bool need_uab_cs =
       data != NULL && layout->has_uab_cs_images &&
       ((stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 || overflows_binding);
@@ -1720,8 +1756,8 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
 
       if (view && view->vk.image) {
          if (track_img_blooms)
-            hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_cs,
-                                       need_cs, view->vk.image,
+            hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_gfx,
+                                       need_cs, need_cs, view->vk.image,
                                        view->vk.aspects);
          if (need_uab_cs && !uab_cs_unsafe)
             hk_uab_cs_img_note_image(view->vk.image, &uab_cs_bloom,
@@ -2190,11 +2226,14 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
    if (saw_non_null) {
       if (vs_binding)
          __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
-      if (gfx_binding) {
+      if (gfx_binding || (storage && overflows_binding)) {
          __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
          __atomic_store_n(&set->gfx_img_alias_unsafe, true, __ATOMIC_RELAXED);
+         if (storage)
+            __atomic_store_n(&set->gfx_storage_img_unsafe, true,
+                             __ATOMIC_RELAXED);
       }
-      if (cs_binding) {
+      if (cs_binding || (storage && overflows_binding)) {
          __atomic_store_n(&set->cs_img_unsafe, true, __ATOMIC_RELAXED);
          if (storage)
             __atomic_store_n(&set->cs_storage_img_unsafe, true,
@@ -2675,6 +2714,48 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
                   hk_descriptor_set_merge_vs_img_alias(
                      &dst->gfx_img_alias_state, &dst->gfx_img_alias_unsafe,
                      src_state);
+                  if (__atomic_load_n(&dst->gfx_img_alias_state,
+                                      __ATOMIC_RELAXED) ==
+                      HK_VS_IMG_ALIAS_UNSAFE)
+                     __atomic_store_n(&dst->gfx_storage_img_unsafe, true,
+                                      __ATOMIC_RELAXED);
+               }
+            }
+            const bool dst_is_storage =
+               dst_binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+               dst_binding_layout->type ==
+                  VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+               dst_binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+            if (dst_is_storage) {
+               const bool src_is_storage =
+                  src_binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                  src_binding_layout->type ==
+                     VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+                  src_binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+               if (copy_bad || dst_overflows || src_overflows ||
+                   !src_is_storage ||
+                   __atomic_load_n(&src->gfx_storage_img_unsafe,
+                                   __ATOMIC_RELAXED)) {
+                  __atomic_store_n(&dst->gfx_storage_img_unsafe, true,
+                                   __ATOMIC_RELAXED);
+               } else {
+                  uint64_t sb = __atomic_load_n(&src->gfx_storage_img_bloom,
+                                                __ATOMIC_RELAXED);
+                  if (sb)
+                     __atomic_fetch_or(&dst->gfx_storage_img_bloom, sb,
+                                       __ATOMIC_RELAXED);
+                  const uint64_t src_state =
+                     __atomic_load_n(&src->gfx_img_alias_state, __ATOMIC_ACQUIRE);
+                  if (src_state != HK_VS_IMG_ALIAS_NONE) {
+                     hk_descriptor_set_merge_vs_img_alias(
+                        &dst->gfx_img_alias_state, &dst->gfx_storage_img_unsafe,
+                        src_state);
+                     if (__atomic_load_n(&dst->gfx_img_alias_state,
+                                         __ATOMIC_RELAXED) ==
+                         HK_VS_IMG_ALIAS_UNSAFE)
+                        __atomic_store_n(&dst->gfx_img_alias_unsafe, true,
+                                         __ATOMIC_RELAXED);
+                  }
                }
             }
             if (copy_bad ||
@@ -2731,7 +2812,8 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
                   src_binding_layout->type ==
                      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
                   src_binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
-               if (cs_copy_bad || !src_is_storage ||
+               if (cs_copy_bad || dst_overflows || src_overflows ||
+                   !src_is_storage ||
                    __atomic_load_n(&src->cs_storage_img_unsafe,
                                    __ATOMIC_RELAXED)) {
                   __atomic_store_n(&dst->cs_storage_img_unsafe, true,
@@ -2756,6 +2838,13 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
                   }
                }
             }
+         }
+
+         if (unlikely(dst_overflows)) {
+            __atomic_store_n(&dst->gfx_storage_img_unsafe, true,
+                             __ATOMIC_RELAXED);
+            __atomic_store_n(&dst->cs_storage_img_unsafe, true,
+                             __ATOMIC_RELAXED);
          }
 
          if (dst_uab_cs_img) {
@@ -3159,11 +3248,13 @@ hk_push_needed_coverage(const struct hk_push_descriptor_set *push_set,
                    push_set->vs_img_unsafe,
       .gfx_images = push_set->gfx_img_bloom != 0 ||
                     push_set->gfx_img_alias_bloom != 0 ||
+                    push_set->gfx_storage_img_bloom != 0 ||
                     push_set->gfx_img_alias_state != HK_VS_IMG_ALIAS_NONE ||
                     push_set->gfx_img_view_bloom != 0 ||
                     push_set->gfx_att_img_count != 0 ||
                     push_set->gfx_img_unsafe ||
                     push_set->gfx_img_alias_unsafe ||
+                    push_set->gfx_storage_img_unsafe ||
                     push_set->gfx_img_view_unsafe,
       .cs_images = push_set->cs_img_bloom != 0 ||
                    push_set->cs_storage_img_bloom != 0 ||
@@ -3359,11 +3450,13 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
    if (hash_changed || cov.gfx_images) {
       push_set->gfx_img_bloom = 0;
       push_set->gfx_img_alias_bloom = 0;
+      push_set->gfx_storage_img_bloom = 0;
       push_set->gfx_img_alias_state = HK_VS_IMG_ALIAS_NONE;
       push_set->gfx_img_view_bloom = 0;
       push_set->gfx_att_img_count = 0;
       push_set->gfx_img_unsafe = false;
       push_set->gfx_img_alias_unsafe = false;
+      push_set->gfx_storage_img_unsafe = false;
       push_set->gfx_img_view_unsafe = false;
    }
    if (hash_changed || cov.cs_images) {
@@ -3418,6 +3511,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .vs_img_bloom = push_set->vs_img_bloom,
       .gfx_img_bloom = push_set->gfx_img_bloom,
       .gfx_img_alias_bloom = push_set->gfx_img_alias_bloom,
+      .gfx_storage_img_bloom = push_set->gfx_storage_img_bloom,
       .gfx_img_view_bloom = push_set->gfx_img_view_bloom,
       .cs_img_bloom = push_set->cs_img_bloom,
       .cs_storage_img_bloom = push_set->cs_storage_img_bloom,
@@ -3428,6 +3522,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .vs_img_unsafe = push_set->vs_img_unsafe,
       .gfx_img_unsafe = push_set->gfx_img_unsafe,
       .gfx_img_alias_unsafe = push_set->gfx_img_alias_unsafe,
+      .gfx_storage_img_unsafe = push_set->gfx_storage_img_unsafe,
       .gfx_img_view_unsafe = push_set->gfx_img_view_unsafe,
       .cs_img_unsafe = push_set->cs_img_unsafe,
       .cs_storage_img_unsafe = push_set->cs_storage_img_unsafe,
@@ -3497,6 +3592,7 @@ hk_push_descriptor_set_commit(struct hk_push_descriptor_set *push_set,
    push_set->vs_img_bloom |= set->vs_img_bloom;
    push_set->gfx_img_bloom |= set->gfx_img_bloom;
    push_set->gfx_img_alias_bloom |= set->gfx_img_alias_bloom;
+   push_set->gfx_storage_img_bloom |= set->gfx_storage_img_bloom;
    push_set->gfx_img_view_bloom |= set->gfx_img_view_bloom;
    push_set->cs_img_bloom |= set->cs_img_bloom;
    push_set->cs_storage_img_bloom |= set->cs_storage_img_bloom;
@@ -3515,6 +3611,7 @@ hk_push_descriptor_set_commit(struct hk_push_descriptor_set *push_set,
    push_set->vs_img_unsafe |= set->vs_img_unsafe;
    push_set->gfx_img_unsafe |= set->gfx_img_unsafe;
    push_set->gfx_img_alias_unsafe |= set->gfx_img_alias_unsafe;
+   push_set->gfx_storage_img_unsafe |= set->gfx_storage_img_unsafe;
    push_set->gfx_img_view_unsafe |= set->gfx_img_view_unsafe;
    push_set->cs_img_unsafe |= set->cs_img_unsafe;
    push_set->cs_storage_img_unsafe |= set->cs_storage_img_unsafe;

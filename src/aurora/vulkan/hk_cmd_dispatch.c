@@ -10920,7 +10920,8 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          cmd->g17p_storage.writes_buffer_mem = true;
       if (unlikely(hk_shader_uses_storage_images(s) ||
                    s->b.info.uses_ray_traversal))
-         hk_g17p_storage_flush_dirty_compute(cmd);
+         hk_g17p_storage_flush_dirty_compute_bloom(
+            cmd, hk_cs_storage_image_bloom(cmd, s));
    }
    /* A dispatch under a predicate reads it from application memory. */
    const bool indirect = cmd->sync.indirect;
@@ -11547,6 +11548,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          fast->uses_global_atomics = s->b.info.uses_global_atomics;
          fast->uses_storage_images =
             hk_shader_uses_storage_images(s) || s->b.info.uses_ray_traversal;
+         fast->storage_img_bloom =
+            fast->uses_storage_images ? hk_cs_storage_image_bloom(cmd, s) : 0;
          fast->writes_external_memory = s->info.writes_external_memory;
          fast->writes_optimal_images_only = s->info.writes_optimal_images_only;
          fast->writes_img_dims = s->info.writes_img_dims;
@@ -12896,12 +12899,18 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    struct hk_cs *cs = cmd->current_cs.cs;
+   const bool desc_changed =
+      desc->push_dirty != 0 ||
+      desc->non_push_generation != fast->non_push_generation;
 
    if (unlikely(!fast->valid || (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
                 cmd->in_meta || cmd->copy_pending.batch.count ||
                 cmd->marker_pending.count ||
                 (fast->uses_storage_images &&
-                 (hk_g17p_storage_cmd_needs_flush(&cmd->g17p_storage) ||
+                 ((desc_changed
+                      ? hk_g17p_storage_cmd_needs_flush(&cmd->g17p_storage)
+                      : hk_g17p_storage_cmd_needs_flush_for_bloom(
+                           &cmd->g17p_storage, fast->storage_img_bloom)) ||
                   cmd->g17p_storage.dormant_untracked ||
                   (cmd->g17p_storage.dormant_dirty.size != 0 &&
                    __atomic_load_n(&hk_cmd_buffer_device(cmd)
@@ -13032,9 +13041,6 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       }
    }
 
-   const bool desc_changed =
-      desc->push_dirty != 0 ||
-      desc->non_push_generation != fast->non_push_generation;
    if (unlikely(desc->push_dirty != 0)) {
       if (!hk_agx3_push_dirty_flushable(desc))
          return false;
@@ -13294,8 +13300,12 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    const uint64_t threads =
       (uint64_t)global_size[0] * global_size[1] * global_size[2];
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled) {
-      if (unlikely(fast->uses_storage_images))
-         cmd->g17p_storage.uses_storage_shader = true;
+      if (unlikely(fast->uses_storage_images)) {
+         if (unlikely(desc_changed))
+            fast->storage_img_bloom = hk_cs_storage_image_bloom(cmd, fast->s);
+         hk_g17p_storage_cmd_note_storage_bloom(&cmd->g17p_storage,
+                                                fast->storage_img_bloom);
+      }
       if (unlikely(fast->writes_external_memory))
          cmd->g17p_storage.writes_buffer_mem = true;
    }

@@ -19,6 +19,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "hk_render_pack.h"
 #include "hk_sync.h"
@@ -863,7 +864,10 @@ hk_g17p_storage_decomp_device_init(struct hk_device *dev, enum agx_chip chip)
    st->inflight = UTIL_DYNARRAY_INIT;
    st->sync_signals = UTIL_DYNARRAY_INIT;
    st->demote_threshold = 2;
-   st->stats_enabled = (dev->dev.debug & AGX_DBG_PERF) != 0;
+   const struct hk_physical_device *pdev =
+      dev->vk.physical ? hk_device_physical(dev) : NULL;
+   st->stats_enabled =
+      ((dev->dev.debug | (pdev ? pdev->dev.debug : 0)) & AGX_DBG_PERF) != 0;
    st->enabled = agx_chip_native_agx3(chip);
    st->initialized = true;
 }
@@ -1302,24 +1306,96 @@ cmd_note_use_decompress(struct hk_g17p_storage_use *u, bool whole)
    u->clean = whole;
 }
 
-static void
-cmd_note_storage_shader(struct hk_g17p_storage_cmd_state *st)
+static inline uint64_t
+cmd_storage_bloom_effective(const struct hk_g17p_storage_cmd_state *st)
 {
-   st->uses_storage_shader = true;
+   if (!st || !st->uses_storage_shader)
+      return 0;
+   return st->storage_img_bloom ? st->storage_img_bloom : UINT64_MAX;
+}
 
-   util_dynarray_foreach(&st->exposing, struct hk_g17p_storage_dirty_entry, e)
-      dynarray_add_entry(&st->exposed, e);
-   util_dynarray_clear(&st->exposing);
+static inline bool
+image_matches_storage_bloom(const struct hk_image *image,
+                            uint64_t storage_bloom)
+{
+   if (storage_bloom == UINT64_MAX)
+      return true;
+   if (!storage_bloom)
+      return false;
+   if (!image)
+      return true;
+
+   const VkImageCreateFlags unsafe_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   if ((image->vk.create_flags & unsafe_flags) ||
+       ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+        !image->va_bind_tracked) ||
+       image->vk.external_handle_types ||
+       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       image->swapchain_memory || image->ax03 || image->alias_fd ||
+       image->disjoint || image->plane_count != 1 ||
+       __atomic_load_n(&image->g17p_storage_has_va_alias,
+                       __ATOMIC_ACQUIRE) != 0 ||
+       __atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+       hk_g17p_storage_image_may_alias_buffer(image))
+      return true;
+
+   const uint64_t base = hk_image_base_address(image, 0);
+   if (!base)
+      return true;
+
+   return (storage_bloom & hk_sync_image_bloom(base)) != 0;
+}
+
+static void
+cmd_note_storage_shader(struct hk_g17p_storage_cmd_state *st,
+                        uint64_t storage_bloom)
+{
+   const uint64_t eff_bloom = storage_bloom ? storage_bloom : UINT64_MAX;
+   st->uses_storage_shader = true;
+   st->storage_img_bloom |= eff_bloom;
+
+   if (st->exposing.size != 0) {
+      struct hk_g17p_storage_dirty_entry *items = st->exposing.data;
+      const size_t count = util_dynarray_num_elements(
+         &st->exposing, struct hk_g17p_storage_dirty_entry);
+      size_t out = 0;
+      for (size_t i = 0; i < count; ++i) {
+         const struct hk_g17p_storage_dirty_entry e = items[i];
+         if (image_matches_storage_bloom(e.image, eff_bloom))
+            dynarray_add_entry(&st->exposed, &e);
+         else
+            items[out++] = e;
+      }
+      st->exposing.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
+   }
 
    if (likely(!st->any_use_exposed))
       return;
 
+   bool any_exposed = false;
    util_dynarray_foreach(&st->uses, struct hk_g17p_storage_use, u) {
-      if (u->exposed)
+      if (!u->exposed)
+         continue;
+      if (image_matches_storage_bloom(u->image, eff_bloom)) {
          cmd_note_use_decompress(u, u->image->vk.mip_levels == 1 &&
                                        u->image->vk.array_layers == 1);
+      } else {
+         any_exposed = true;
+      }
    }
-   st->any_use_exposed = false;
+   st->any_use_exposed = any_exposed;
+}
+
+void
+hk_g17p_storage_cmd_note_storage_bloom(struct hk_g17p_storage_cmd_state *st,
+                                       uint64_t storage_bloom)
+{
+   if (!st)
+      return;
+   cmd_note_storage_shader(st, storage_bloom);
 }
 
 static void
@@ -1613,6 +1689,7 @@ hk_g17p_storage_cmd_init(struct hk_g17p_storage_cmd_state *st)
    st->evict_vas_after = UTIL_DYNARRAY_INIT;
    st->barrier_ops = UTIL_DYNARRAY_INIT;
    st->dormant_open_cs = NULL;
+   st->storage_img_bloom = 0;
    st->checked_view_gen = 0;
    st->dormant_untracked = false;
    st->uses_storage_shader = false;
@@ -1639,6 +1716,7 @@ hk_g17p_storage_cmd_reset(struct hk_g17p_storage_cmd_state *st)
    util_dynarray_clear(&st->evict_vas_after);
    util_dynarray_clear(&st->barrier_ops);
    st->dormant_open_cs = NULL;
+   st->storage_img_bloom = 0;
    st->checked_view_gen = 0;
    st->dormant_untracked = false;
    st->uses_storage_shader = false;
@@ -1665,6 +1743,7 @@ hk_g17p_storage_cmd_fini(struct hk_g17p_storage_cmd_state *st)
    util_dynarray_fini(&st->evict_vas_after);
    util_dynarray_fini(&st->barrier_ops);
    st->dormant_open_cs = NULL;
+   st->storage_img_bloom = 0;
    st->checked_view_gen = 0;
    st->dormant_untracked = false;
    st->uses_storage_shader = false;
@@ -1765,6 +1844,29 @@ hk_g17p_storage_cmd_needs_flush(const struct hk_g17p_storage_cmd_state *st)
       return true;
    util_dynarray_foreach(&st->dirty, struct hk_g17p_storage_dirty_entry, e) {
       if (!entry_is_hidden(e))
+         return true;
+   }
+   return false;
+}
+
+bool
+hk_g17p_storage_cmd_needs_flush_for_bloom(
+   const struct hk_g17p_storage_cmd_state *st, uint64_t storage_bloom)
+{
+   const uint64_t eff_bloom = storage_bloom ? storage_bloom : UINT64_MAX;
+   if (st->any_use_exposed) {
+      util_dynarray_foreach(&st->uses, struct hk_g17p_storage_use, u) {
+         if (u->exposed && image_matches_storage_bloom(u->image, eff_bloom))
+            return true;
+      }
+   }
+   util_dynarray_foreach(&st->exposing, struct hk_g17p_storage_dirty_entry, e) {
+      if (image_matches_storage_bloom(e->image, eff_bloom))
+         return true;
+   }
+   util_dynarray_foreach(&st->dirty, struct hk_g17p_storage_dirty_entry, e) {
+      if (!entry_is_hidden(e) &&
+          image_matches_storage_bloom(e->image, eff_bloom))
          return true;
    }
    return false;
@@ -3012,12 +3114,14 @@ cmd_record_dormant_intra_cb(struct hk_cmd_buffer *cmd, bool is_gfx)
    st->dormant_untracked = false;
 }
 
-/* Take the entries that a storage shader could reach. An image in a layout
- * that hides it stays compressed: the barrier to one that does not either
- * decompresses it or exposes its entries here. */
+/* Take the entries that a storage shader with `storage_bloom` could reach.
+ * Entries hidden by layout or provably disjoint from the shader's bound
+ * STORAGE_IMAGE bloom stay compressed in `st->dirty`. */
 static struct util_dynarray
-cmd_take_exposed_dirty(struct hk_g17p_storage_cmd_state *st)
+cmd_take_exposed_dirty_for_bloom(struct hk_g17p_storage_cmd_state *st,
+                                 uint64_t storage_bloom)
 {
+   const uint64_t eff_bloom = storage_bloom ? storage_bloom : UINT64_MAX;
    struct util_dynarray taken = UTIL_DYNARRAY_INIT;
    struct hk_g17p_storage_dirty_entry *items = st->dirty.data;
    const size_t count =
@@ -3025,7 +3129,8 @@ cmd_take_exposed_dirty(struct hk_g17p_storage_cmd_state *st)
    size_t out = 0;
    for (size_t i = 0; i < count; ++i) {
       const struct hk_g17p_storage_dirty_entry e = items[i];
-      if (entry_is_hidden(&e))
+      if (entry_is_hidden(&e) ||
+          !image_matches_storage_bloom(e.image, eff_bloom))
          items[out++] = e;
       else
          util_dynarray_append_typed(&taken, struct hk_g17p_storage_dirty_entry,
@@ -3036,7 +3141,8 @@ cmd_take_exposed_dirty(struct hk_g17p_storage_cmd_state *st)
 }
 
 void
-hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
+hk_g17p_storage_flush_dirty_compute_bloom(struct hk_cmd_buffer *cmd,
+                                          uint64_t storage_bloom)
 {
    if (!cmd)
       return;
@@ -3046,10 +3152,12 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
    if (dev && !dev->g17p_storage_decomp.enabled)
       return;
 
-   cmd_note_storage_shader(&cmd->g17p_storage);
+   const uint64_t eff_bloom = storage_bloom ? storage_bloom : UINT64_MAX;
+   cmd_note_storage_shader(&cmd->g17p_storage, eff_bloom);
    cmd_promote_dormant_if_needed(cmd);
 
-   if (!hk_g17p_storage_cmd_needs_flush(&cmd->g17p_storage) &&
+   if (!hk_g17p_storage_cmd_needs_flush_for_bloom(&cmd->g17p_storage,
+                                                  eff_bloom) &&
        !cmd_has_g17p_storage_deferred_clear(cmd)) {
       cmd_record_dormant_intra_cb(cmd, false);
       return;
@@ -3060,7 +3168,8 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
       cmd_promote_dormant_if_needed(cmd);
    }
 
-   struct util_dynarray to_flush = cmd_take_exposed_dirty(&cmd->g17p_storage);
+   struct util_dynarray to_flush =
+      cmd_take_exposed_dirty_for_bloom(&cmd->g17p_storage, eff_bloom);
    if (to_flush.size == 0) {
       cmd_record_dormant_intra_cb(cmd, false);
       return;
@@ -3137,7 +3246,8 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
 }
 
 void
-hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd)
+hk_g17p_storage_flush_dirty_gfx_bloom(struct hk_cmd_buffer *cmd,
+                                      uint64_t storage_bloom)
 {
    if (!cmd)
       return;
@@ -3147,10 +3257,12 @@ hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd)
    if (dev && !dev->g17p_storage_decomp.enabled)
       return;
 
-   cmd_note_storage_shader(&cmd->g17p_storage);
+   const uint64_t eff_bloom = storage_bloom ? storage_bloom : UINT64_MAX;
+   cmd_note_storage_shader(&cmd->g17p_storage, eff_bloom);
    cmd_promote_dormant_if_needed(cmd);
 
-   struct util_dynarray to_flush = cmd_take_exposed_dirty(&cmd->g17p_storage);
+   struct util_dynarray to_flush =
+      cmd_take_exposed_dirty_for_bloom(&cmd->g17p_storage, eff_bloom);
    if (to_flush.size == 0) {
       cmd_record_dormant_intra_cb(cmd, true);
       return;
@@ -3771,6 +3883,7 @@ hk_g17p_storage_dev_apply_cmd_state_full(
     * Unrelated wait semaphores never authorize touching another queue's
     * in-flight compressed render. */
    const bool has_uncomp_writes = cmd_st->uncomp_writes.size != 0;
+   const uint64_t storage_bloom = cmd_storage_bloom_effective(cmd_st);
    if (dev_st->dirty.size != 0 &&
        (cmd_st->uses_storage_shader || cmd_st->writes_buffer_mem ||
         has_uncomp_writes)) {
@@ -3794,7 +3907,8 @@ hk_g17p_storage_dev_apply_cmd_state_full(
                                         &reset_miss_mask, &decomp_miss_mask);
          const bool want_flush =
             (same_queue || can_prep_foreign) &&
-            ((cmd_st->uses_storage_shader && !entry_is_hidden(&e)) ||
+            ((cmd_st->uses_storage_shader && !entry_is_hidden(&e) &&
+              image_matches_storage_bloom(e.image, storage_bloom)) ||
              (cmd_st->writes_buffer_mem && entry_has_buf_alias(&e)) ||
              need_for_uncomp);
          const bool flush_entry =

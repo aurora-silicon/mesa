@@ -36281,7 +36281,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (unlikely(gfx->shaders_write_memory))
          cmd->g17p_storage.writes_buffer_mem = true;
       if (unlikely(gfx->shaders_use_storage_images))
-         hk_g17p_storage_flush_dirty_gfx(cmd);
+         hk_g17p_storage_flush_dirty_gfx_bloom(
+            cmd, hk_gfx_storage_image_bloom(cmd));
    }
 
    const bool geom =
@@ -40512,6 +40513,9 @@ hk_agx3_fast_direct_draw_begin_slow(struct hk_cmd_buffer *cmd, bool indexed,
                  gfx->shaders_use_storage_images &&
                  (cmd->state.m5_g17p_storage_merged ||
                   cmd->g17p_storage.dormant_untracked ||
+                  gfx->descriptors.push_dirty != 0 ||
+                  gfx->descriptors.non_dynbuf_generation !=
+                     fast->non_dynbuf_generation ||
                   hk_g17p_storage_cmd_has_pending_dirty(cmd)))))
       return false;
 
