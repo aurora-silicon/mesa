@@ -17111,8 +17111,9 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    bool cf_flat = false, cf_interp = false, cf_persp = false, cf_linear = false;
    unsigned point_coords = 0;
 
-   /* Sixteen smooth vec4s use all the advertised varying vectors and
-    * need a seventeenth coefficient binding for position W. */
+   /* Perspective-interpolated varyings also carry a coefficient binding for
+    * position W (and Z when gl_FragCoord.z is read), so the binding count can
+    * exceed the user varying vector count up to the 7-bit HAL300 ceiling. */
    if (cf && cf->nr_bindings >= 1 &&
        cf->nr_bindings <= AGX_PPP_HAL300_MAX_CF_BINDINGS) {
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
@@ -17157,9 +17158,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       vs && vs->uvs.size > vs->uvs.group_offs[UVS_CLIP_DIST]
          ? vs->uvs.size - vs->uvs.group_offs[UVS_CLIP_DIST]
          : 0;
+   const unsigned max_user_words = agx_chip_max_uvs_user_words(dev->chip);
+   const unsigned max_uvs_words = agx_chip_max_uvs_words(dev->chip);
    const bool vertex_color_output =
       vs && vs->uvs.user_size >= 1 &&
-      vs->uvs.user_size <= 64 &&
+      vs->uvs.user_size <= max_user_words &&
+      vs->uvs.size <= max_uvs_words &&
       vs->uvs.size == 4 + vs->uvs.user_size + psiz + clip_dist_words;
    bool color_varying = vertex_color_output && color;
    unsigned coefficient_count = 0;
@@ -17202,6 +17206,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * linker interpolates convergent inputs, a GS's uniform mat3, as
        * noperspective). */
       color_varying &= coefficient_count == cf->nr_cf &&
+         cf->nr_cf <= AGX_PPP_HAL300_MAX_CF_REGISTERS &&
          (!color->perspective || (cf->nr_bindings >= 2 &&
                                   cf->bindings[0].slot == VARYING_SLOT_POS));
       /* Record 3's word total follows 4 + components past eight (Apple's

@@ -5743,8 +5743,14 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->shader_buffer_offset_alignment = 4;
 
    caps->max_shader_patch_varyings = 32;
-   /* TODO: Probably should bump to 32? */
-   caps->max_varyings = 16;
+   /* Match the narrowest VS->FS stage varying limit, bounded by the chip's
+    * user UVS word capacity, so GLES/WebGL frontends (such as ANGLE) can pack
+    * the same varying budget that native VS/FS linking already allows.
+    */
+   caps->max_varyings = MIN3(
+      pscreen->shader_caps[MESA_SHADER_VERTEX].max_outputs,
+      pscreen->shader_caps[MESA_SHADER_FRAGMENT].max_inputs,
+      agx_chip_max_uvs_user_words(agx_device(pscreen)->chip) / 4);
 
    caps->flatshade = false;
    caps->two_sided_color = false;
