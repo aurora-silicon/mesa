@@ -96,6 +96,7 @@ fixture_init(struct fixture *f, enum agx_chip chip, uint32_t gpu_gen,
    f->cmd.vk.base.device = &f->dev.vk;
    f->cmd.vk.pool = &f->pool.vk;
    f->cmd.sparse_sites = UTIL_DYNARRAY_INIT;
+   f->cmd.uab_flush_sites = UTIL_DYNARRAY_INIT;
 
    f->cs.cmd = &f->cmd;
    f->cs.type = HK_CS_CDM;
@@ -113,6 +114,7 @@ fixture_fini(struct fixture *f)
       hk_cs_destroy(cs);
    }
    util_dynarray_fini(&f->cmd.sparse_sites);
+   util_dynarray_fini(&f->cmd.uab_flush_sites);
    u_rwlock_destroy(&f->dev.host_alias.patch_lock);
 }
 
@@ -20964,6 +20966,239 @@ test_compute_sampled_vs_storage_uab_and_bloom_isolation(void)
    alias_copy_fixture_fini(&f);
 }
 
+static void
+test_agx3_uab_cdm_flush_submit_deferral(void)
+{
+   const uint64_t bloom_a = hk_sync_image_bloom(0x310000000ULL);
+   uint64_t addr_b = 0x320000000ULL;
+   while (hk_sync_image_bloom(addr_b) & bloom_a)
+      addr_b += 0x10000ULL;
+   const uint64_t bloom_b = hk_sync_image_bloom(addr_b);
+   uint64_t addr_c = addr_b + 0x10000ULL;
+   while (hk_sync_image_bloom(addr_c) & (bloom_a | bloom_b))
+      addr_c += 0x10000ULL;
+   const uint64_t bloom_c = hk_sync_image_bloom(addr_c);
+   assert(bloom_a && bloom_b && bloom_c);
+   assert((bloom_a & bloom_b) == 0 && (bloom_a & bloom_c) == 0 &&
+          (bloom_b & bloom_c) == 0);
+
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      unsigned clusters;
+   } chips[] = {
+      {AGX_CHIP_G15S, 15, 4},
+      {AGX_CHIP_G17S, 17, 4},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen,
+                              chips[c].clusters, 0);
+      uint8_t packed_strong[AGX3_CDM_BARRIER_SIZE];
+      assert(hk_cdm_pack_visibility_flush(&f.dev, false, packed_strong));
+      uint32_t strong_word = 0;
+      memcpy(&strong_word, packed_strong, sizeof(strong_word));
+      const uint32_t mem_word = memory_flush_record(&f);
+      f.dev.host_alias.flush_word = mem_word;
+      assert(strong_word != WEAK_RECORD && mem_word != WEAK_RECORD);
+
+      struct hk_descriptor_set_layout uab_layout = {
+         .has_uab_cs_images = true,
+         .has_uab_cs_images_classified = true,
+         .has_uab_cs_sampled_images = true,
+         .has_uab_cs_storage_images = false,
+      };
+      struct hk_descriptor_set uab_set = {
+         .layout = &uab_layout,
+         .alloc_id = 42,
+         .uab_cs_img_bloom = bloom_b,
+      };
+      struct hk_shader reader = {
+         .info.stage = MESA_SHADER_COMPUTE,
+         .info.reads_images = true,
+         .info.img_read_sets_mask = BITFIELD_BIT(0),
+      };
+      f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.sets[0] = &uab_set;
+
+      /* 1. Writer dirties image A; deferred barrier arms pending_img_flush_bloom.
+       *    UAB reader resolves to disjoint image B -> stays weak, no flush,
+       *    and pack_gen is untouched across submit. */
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                       bloom_a, bloom_a);
+      emit_native_launch(&f);
+      uint32_t *word0 =
+         (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+      assert(*word0 == WEAK_RECORD);
+      f.cs.pending_ssbo_image_flush = true;
+      f.cs.pending_image_write_flush = true;
+      f.cs.pending_img_flush_bloom = bloom_a;
+
+      uint64_t ab = 0, wb = 0, uab_base = 0;
+      bool uab_ok = false;
+      struct hk_sync_uab_set_list uab_sets = {0};
+      hk_cs_compute_image_blooms_uab(&f.cmd, &reader, NULL, false, true, &ab,
+                                     &wb, &uab_ok, &uab_base, &uab_sets);
+      assert(ab == UINT64_MAX && uab_ok && uab_base == 0 &&
+             uab_sets.count == 1);
+
+      hk_agx3_prepare_cdm_launch_bloom_uab(&f.cmd, &f.cs, false, false, false,
+                                           false, ab, wb, uab_ok, uab_base,
+                                           &uab_sets);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_image_write_flush &&
+             f.cs.pending_img_flush_bloom == bloom_a);
+      assert(f.cs.uab_flush_sites == 1);
+      assert(f.cs.alias_pin == f.cs.current);
+      assert(f.cs.app_dispatch_end == NULL &&
+             f.cs.overlap_precomp_end == NULL &&
+             f.cs.indirect_helper_end == NULL);
+      assert(util_dynarray_num_elements(&f.cmd.uab_flush_sites,
+                                        struct hk_uab_flush_site) == 1);
+      struct hk_uab_flush_site *site0 = util_dynarray_element(
+         &f.cmd.uab_flush_sites, struct hk_uab_flush_site, 0);
+      assert(site0->word == word0 && site0->weak_word == WEAK_RECORD &&
+             site0->strong_word == strong_word && site0->patched == 0);
+
+      struct vk_command_buffer *cmds[1] = {&f.cmd.vk};
+      p_atomic_set(&f.cmd.pack_gen, 7);
+      p_atomic_set(&f.dev.next_pack_gen, 100);
+      hk_submit_patch_uab_flush_sites(&f.dev, cmds, 1, false);
+      assert(*word0 == WEAK_RECORD);
+      assert(site0->patched == 0);
+      assert(p_atomic_read(&f.cmd.pack_gen) == 7);
+
+      /* 2. Update UAB set to overlap image A -> repeat submit CAS-upgrades
+       *    weak_word -> strong_word, publishes patched == 1, bumps pack_gen;
+       *    a subsequent submit is idempotent. */
+      uab_set.uab_cs_img_bloom |= bloom_a;
+      uab_set.uab_cs_img_gen++;
+      hk_submit_patch_uab_flush_sites(&f.dev, cmds, 1, false);
+      assert(*word0 == strong_word);
+      assert(site0->patched == 1);
+      const uint64_t gen_after = p_atomic_read(&f.cmd.pack_gen);
+      assert(gen_after > 100);
+
+      hk_submit_patch_uab_flush_sites(&f.dev, cmds, 1, true);
+      assert(*word0 == strong_word);
+      assert(p_atomic_read(&f.cmd.pack_gen) == gen_after);
+
+      /* 3. force_flush = true upgrades even when UAB blooms are disjoint,
+       *    and CAS never downgrades a memory-scoped hk_alias_site upgrade. */
+      emit_native_launch(&f);
+      uint32_t *word1 =
+         (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+      uab_set.uab_cs_img_bloom = bloom_b;
+      uab_set.uab_cs_img_gen++;
+      f.cs.pending_image_write_flush = true;
+      f.cs.pending_img_flush_bloom = bloom_a;
+      hk_agx3_prepare_cdm_launch_bloom_uab(&f.cmd, &f.cs, false, false, false,
+                                           false, UINT64_MAX, 0, true, 0,
+                                           &uab_sets);
+      assert(f.cs.stats.flushes == 0);
+      hk_submit_patch_uab_flush_sites(&f.dev, cmds, 1, true);
+      assert(*word1 == strong_word);
+
+      emit_native_launch(&f);
+      uint32_t *word2 =
+         (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+      f.cs.pending_image_write_flush = true;
+      f.cs.pending_img_flush_bloom = bloom_a;
+      hk_agx3_prepare_cdm_launch_bloom_uab(&f.cmd, &f.cs, false, false, false,
+                                           false, UINT64_MAX, 0, true, 0,
+                                           &uab_sets);
+      /* Simulate prior memory-scoped alias upgrade on word2 before UAB patch. */
+      *word2 = mem_word;
+      uab_set.uab_cs_img_bloom = bloom_a;
+      uab_set.uab_cs_img_gen++;
+      hk_submit_patch_uab_flush_sites(&f.dev, cmds, 1, false);
+      assert(*word2 == mem_word);
+
+      /* 4. Submit-time fail-closed cases: empty bloom, alloc_id mismatch,
+       *    active writer, uab_cs_img_unsafe, has_alias_fd. */
+      for (unsigned neg = 0; neg < 5; ++neg) {
+         uab_set.alloc_id = 42;
+         uab_set.uab_cs_img_writers = 0;
+         uab_set.uab_cs_img_unsafe = false;
+         uab_set.has_alias_fd = false;
+         uab_set.uab_cs_img_bloom = bloom_b;
+         uab_set.uab_cs_img_gen++;
+
+         emit_native_launch(&f);
+         uint32_t *wn =
+            (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+         f.cs.pending_image_write_flush = true;
+         f.cs.pending_img_flush_bloom = bloom_a;
+         hk_agx3_prepare_cdm_launch_bloom_uab(&f.cmd, &f.cs, false, false,
+                                              false, false, UINT64_MAX, 0, true,
+                                              0, &uab_sets);
+         assert(f.cs.stats.flushes == 0 && *wn == WEAK_RECORD);
+
+         if (neg == 0)
+            uab_set.uab_cs_img_bloom = 0;
+         else if (neg == 1)
+            uab_set.alloc_id = 99;
+         else if (neg == 2)
+            uab_set.uab_cs_img_writers = 1;
+         else if (neg == 3)
+            uab_set.uab_cs_img_unsafe = true;
+         else
+            uab_set.has_alias_fd = true;
+
+         hk_submit_patch_uab_flush_sites(&f.dev, cmds, 1, false);
+         assert(*wn == strong_word);
+      }
+
+      /* 5. Record-time fail-closed: overlapping static uab_base_bloom,
+       *    pending_bloom == UINT64_MAX, needs_flush == true, or
+       *    SIMULTANEOUS_USE_BIT emit an immediate strong flush. */
+      uab_set.alloc_id = 42;
+      uab_set.uab_cs_img_writers = 0;
+      uab_set.uab_cs_img_unsafe = false;
+      uab_set.has_alias_fd = false;
+      uab_set.uab_cs_img_bloom = bloom_b;
+      for (unsigned rc = 0; rc < 4; ++rc) {
+         emit_native_launch(&f);
+         const uint32_t flushes_before = f.cs.stats.flushes;
+         const uint32_t sites_before = f.cs.uab_flush_sites;
+         f.cs.pending_image_write_flush = true;
+         f.cs.pending_img_flush_bloom = (rc == 1) ? UINT64_MAX : bloom_a;
+         f.cmd.usage_flags =
+            (rc == 3) ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : 0;
+         hk_agx3_prepare_cdm_launch_bloom_uab(
+            &f.cmd, &f.cs, rc == 2, false, false, false, UINT64_MAX, 0, true,
+            (rc == 0) ? (bloom_a | bloom_c) : 0, &uab_sets);
+         assert(f.cs.stats.flushes == flushes_before + 1);
+         assert(f.cs.uab_flush_sites == sites_before);
+         assert(!f.cs.pending_image_write_flush);
+      }
+      f.cmd.usage_flags = 0;
+
+      /* 6. Stream move & drop helpers relocate and remove sites accurately. */
+      uint32_t dst_buf[128] = {0};
+      uint32_t *src_start = f.cs.start;
+      uint32_t *src_end = f.cs.current;
+      const size_t src_bytes = (uint8_t *)src_end - (uint8_t *)src_start;
+      assert(src_bytes <= sizeof(dst_buf));
+      const size_t before_count = util_dynarray_num_elements(
+         &f.cmd.uab_flush_sites, struct hk_uab_flush_site);
+      assert(before_count > 0);
+      const size_t off0 = (uint8_t *)word0 - (uint8_t *)src_start;
+      hk_cmd_buffer_move_uab_flush_sites(&f.cmd, src_start, src_end,
+                                         (uint8_t *)dst_buf, 0);
+      assert(util_dynarray_element(&f.cmd.uab_flush_sites,
+                                   struct hk_uab_flush_site, 0)
+                ->word == (uint32_t *)((uint8_t *)dst_buf + off0));
+      hk_cmd_buffer_drop_uab_flush_sites(&f.cmd, dst_buf,
+                                         (uint8_t *)dst_buf + src_bytes);
+      assert(util_dynarray_num_elements(&f.cmd.uab_flush_sites,
+                                        struct hk_uab_flush_site) == 0);
+
+      alias_copy_fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -21067,6 +21302,7 @@ main(void)
    test_agx3_pure_buffer_xfer_bindless_indirect_and_clean_barriers();
    test_uab_set_isolation_and_coherent_xfer_barriers();
    test_compute_sampled_vs_storage_uab_and_bloom_isolation();
+   test_agx3_uab_cdm_flush_submit_deferral();
    test_g18g_pipeline_barrier_host_flush();
    test_g17d_safe_zero_write_and_stream_close_fast_paths();
    printf("hk_cdm_barrier_stream: all checks passed\n");

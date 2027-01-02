@@ -91,6 +91,12 @@ test_submit_flags(void)
    assert(feat_cb.submit_flags == HK_CMD_SUBMIT_FLAGS_VALID);
 
    init_cmd(&feat_cb, &dev);
+   feat_cb.uab_flush_sites.size = sizeof(struct hk_uab_flush_site);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_UAB_FLUSH_SITES));
+
+   init_cmd(&feat_cb, &dev);
    feat_cb.zclear.has_passes = true;
    hk_cmd_buffer_finalize_submit_flags(&feat_cb);
    assert(feat_cb.submit_flags ==

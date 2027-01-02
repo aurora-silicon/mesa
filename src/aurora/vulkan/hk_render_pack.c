@@ -1249,7 +1249,7 @@ hk_render_pack_aux_cdm_refusal(const struct hk_cs *cs, bool is_post,
    /* hk_queue_submit() patches active alias sites before packing. The
     * render packet executes this CDM stream in its original BO, so a later
     * alias activation still patches the words the GPU reads. */
-   if (cs->sparse_sites)
+   if (cs->sparse_sites || cs->uab_flush_sites)
       return "aux submission patch";
    if (cs->as_build)
       return "aux acceleration structure";
@@ -1889,7 +1889,7 @@ hk_render_pack_is_timestamp_only_cb(const struct hk_cmd_buffer *cmd,
           cs->timestamp.vtx_end.handle || cs->unordered_start_ts ||
           cs->g17p_timestamp_query || cs->oq_pending_count ||
           cs->oq_stamps.size || cs->calls_stream || cs->alias_sites ||
-          cs->sparse_sites || cs->sync.brl_transition ||
+          cs->sparse_sites || cs->uab_flush_sites || cs->sync.brl_transition ||
           cs->sync.heap_reset_only)
          return false;
       for (unsigned i = 0; i < ARRAY_SIZE(cs->oq_stamp); ++i) {
@@ -4211,7 +4211,8 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
        cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
        cs->reads_ro_shadow ||
        cs->g17p_storage_no_merge || cs->rt_global_stack_bo ||
-       cs->rt_stack_replay || cs->sparse_sites || cs->lazy_twin_sites ||
+       cs->rt_stack_replay || cs->sparse_sites || cs->uab_flush_sites ||
+       cs->lazy_twin_sites ||
        cs->sync.brl_transition || cs->uses_global_atomics ||
        !rpack_pre_cs_copy_eligible(cs, alias_scope))
       return false;
@@ -4473,6 +4474,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.alias_sites = 0;
          merged.alias_pin = NULL;
          merged.sparse_sites = 0;
+         merged.uab_flush_sites = 0;
          merged.lazy_twin_sites = 0;
 
          int max_cut_old = -1;

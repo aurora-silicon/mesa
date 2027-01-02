@@ -4652,6 +4652,11 @@ struct hk_cs {
     * (hk_cmd_buffer::sparse_sites), which a merge moves with its bytes. */
    uint32_t sparse_sites;
 
+   /* AGX3: submit-time UAB CDM image-write flush patch sites recorded in this
+    * stream (hk_cmd_buffer::uab_flush_sites), which a merge moves with its
+    * bytes. */
+   uint32_t uab_flush_sites;
+
    /* Late-descriptor lazy-twin CDM patch sites recorded in this stream
     * (hk_cmd_buffer::lazy_twin_sites), which a merge moves with its bytes. */
    uint32_t lazy_twin_sites;
@@ -6025,6 +6030,11 @@ void hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd,
                                      const void *from, const void *from_end,
                                      uint8_t *to, size_t skip);
 
+/* As hk_cmd_buffer_move_alias_sites(), for submit-time UAB CDM flush sites. */
+static inline void hk_cmd_buffer_move_uab_flush_sites(
+   struct hk_cmd_buffer *cmd, const void *from, const void *from_end,
+   uint8_t *to, size_t skip);
+
 /* As hk_cmd_buffer_move_alias_sites(), for late-desc lazy-twin CDM sites. */
 static inline void hk_cmd_buffer_move_lazy_twin_sites(
    struct hk_cs *dst, const struct hk_cs *src, uint8_t *copy, size_t size,
@@ -6305,6 +6315,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       if (b->sparse_sites && a->cmd == b->cmd)
          hk_cmd_buffer_move_sparse_sites(a->cmd, b->start, b_current, dst,
                                          b_skip);
+      if (b->uab_flush_sites && a->cmd == b->cmd)
+         hk_cmd_buffer_move_uab_flush_sites(a->cmd, b->start, b_current, dst,
+                                            b_skip);
       if (b->lazy_twin_sites && a->cmd == b->cmd)
          hk_cmd_buffer_move_lazy_twin_sites(a, b, dst, b_size, b_skip);
 
@@ -6454,6 +6467,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
 
    a->alias_sites += b->alias_sites;
    a->sparse_sites += b->sparse_sites;
+   if (a->cmd == b->cmd)
+      a->uab_flush_sites += b->uab_flush_sites;
    a->lazy_twin_sites += b->lazy_twin_sites;
    a->uses_sampler_heap |= b->uses_sampler_heap;
    if (b->gen1_native_rq) {
@@ -7120,6 +7135,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
    HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS = BITFIELD_BIT(15),
+   HK_CMD_SUBMIT_HAS_UAB_FLUSH_SITES = BITFIELD_BIT(16),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -7130,7 +7146,7 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
     HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR |                   \
-    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS)
+    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS | HK_CMD_SUBMIT_HAS_UAB_FLUSH_SITES)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -8300,6 +8316,13 @@ struct hk_cmd_buffer {
    struct util_dynarray sparse_sites;
    uint32_t sparse_patched;
 
+   /* AGX3 weak CDM barrier records deferred across compute dispatches whose
+    * image-bloom overlap depends solely on eligible UPDATE_AFTER_BIND sets
+    * (struct hk_uab_flush_site), resolved at submit time and CAS-upgraded to
+    * the strong visibility flush word only if resolved blooms overlap or fail
+    * closed (hk_submit_patch_uab_flush_sites()). */
+   struct util_dynarray uab_flush_sites;
+
    /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
    struct hk_g17p_storage_cmd_state g17p_storage;
 
@@ -8499,6 +8522,62 @@ hk_cmd_buffer_drop_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
       sites[kept++] = sites[i];
    }
    cmd->sparse_sites.size = kept * sizeof(*sites);
+}
+
+/* A deferred AGX3 CDM image-write flush patch site: `word` points at the
+ * weak ordering barrier left in place before a compute dispatch whose
+ * image-access bloom depended solely on eligible UPDATE_AFTER_BIND sets.
+ * At vkQueueSubmit(), hk_submit_patch_uab_flush_sites() resolves the UAB sets
+ * with hk_sync_resolve_cs_access_img_bloom() and atomically CAS-upgrades
+ * `weak_word` -> `strong_word` only if resolution fails, is empty, overlaps
+ * `pending_bloom`, or is forced by an unresolved host/external wait. Using CAS
+ * ensures a memory-scoped upgrade from hk_alias_site is never downgraded. */
+struct hk_uab_flush_site {
+   uint32_t *word;
+   uint32_t weak_word;
+   uint32_t strong_word;
+   uint32_t patched;
+   uint64_t pending_bloom;
+   uint64_t base_bloom;
+   struct hk_sync_uab_set_list uab_sets;
+};
+
+/* Relocates submit-time UAB flush patch sites whose target word lies in
+ * [from, from_end) when a CDM stream is merged inline. */
+static inline void
+hk_cmd_buffer_move_uab_flush_sites(struct hk_cmd_buffer *cmd, const void *from,
+                                   const void *from_end, uint8_t *to,
+                                   size_t skip)
+{
+   util_dynarray_foreach(&cmd->uab_flush_sites, struct hk_uab_flush_site,
+                         site) {
+      const uint8_t *word = (const uint8_t *)site->word;
+      if (word < (const uint8_t *)from || word >= (const uint8_t *)from_end)
+         continue;
+
+      const size_t offset = word - (const uint8_t *)from;
+      site->word = (uint32_t *)(offset < skip ? to - AGX3_CDM_BARRIER_SIZE
+                                              : to + offset - skip);
+   }
+}
+
+/* Drops submit-time UAB flush patch sites whose target word lies in
+ * [from, from_end). */
+static inline void
+hk_cmd_buffer_drop_uab_flush_sites(struct hk_cmd_buffer *cmd, const void *from,
+                                   const void *from_end)
+{
+   struct hk_uab_flush_site *sites = cmd->uab_flush_sites.data;
+   const unsigned count = util_dynarray_num_elements(
+      &cmd->uab_flush_sites, struct hk_uab_flush_site);
+   unsigned kept = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const uint8_t *word = (const uint8_t *)sites[i].word;
+      if (word >= (const uint8_t *)from && word < (const uint8_t *)from_end)
+         continue;
+      sites[kept++] = sites[i];
+   }
+   cmd->uab_flush_sites.size = kept * sizeof(*sites);
 }
 
 /* Effective pre-graphics overlap class of the launch currently being recorded.
@@ -9132,6 +9211,11 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
 /* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
  * hk_cmd_xfer_one_address() describes. Such a launch ends with
  * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch_bloom_uab(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, bool needs_flush,
+   bool writes_images, bool writes_texel_buffers, bool one_address,
+   uint64_t access_bloom, uint64_t write_bloom, bool uab_ok,
+   uint64_t uab_base_bloom, const struct hk_sync_uab_set_list *uab_sets);
 void hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd,
                                       struct hk_cs *cs, bool needs_flush,
                                       bool writes_images,
@@ -9225,6 +9309,13 @@ void hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd);
 void hk_submit_patch_sparse_sites(struct hk_device *dev,
                                   struct vk_command_buffer *const *cmds,
                                   unsigned count);
+
+/* Resolves deferred AGX3 UAB CDM image-write flush patch sites at submit time,
+ * upgrading weak barriers to strong visibility flushes only where resolved UAB
+ * blooms overlap pending dirty image writes, fail closed, or are forced. */
+void hk_submit_patch_uab_flush_sites(struct hk_device *dev,
+                                     struct vk_command_buffer *const *cmds,
+                                     unsigned count, bool force_flush);
 
 /* Upgrades the trailing AGX2 barrier word of a just-emitted fused compute
  * dispatch to 0xfffff when the submit-pack snapshot requires full barriers
@@ -12080,7 +12171,7 @@ hk_dead_clear_cs_eligible_ex(const struct hk_cs *cs, bool allow_multilayer)
        (cs->sync.kind & (HK_SYNC_GFX_MEM | HK_SYNC_STAMP)))
       return false;
    if (cs->fused_copy || cs->calls_stream || cs->as_build ||
-       cs->alias_sites || cs->sparse_sites)
+       cs->alias_sites || cs->sparse_sites || cs->uab_flush_sites)
       return false;
    return true;
 }

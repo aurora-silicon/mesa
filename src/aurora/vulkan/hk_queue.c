@@ -21246,6 +21246,18 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
          }
       }
    }
+   if (!take_patch_lock &&
+       (!(submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) ||
+        unlikely(submit_flags & HK_CMD_SUBMIT_HAS_UAB_FLUSH_SITES))) {
+      for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+         const struct hk_cmd_buffer *cb =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (cb->uab_flush_sites.size != 0) {
+            take_patch_lock = true;
+            break;
+         }
+      }
+   }
    if (unlikely(take_patch_lock))
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
 
@@ -22279,6 +22291,10 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        unlikely(hk_agx2_cdm_alias_active(dev) || force_full_agx2_barriers))
       hk_submit_patch_sparse_sites(dev, submit->command_buffers,
                                    submit->command_buffer_count);
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_UAB_FLUSH_SITES))
+      hk_submit_patch_uab_flush_sites(dev, submit->command_buffers,
+                                      submit->command_buffer_count,
+                                      force_full_lazy_twins);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||

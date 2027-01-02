@@ -385,6 +385,7 @@ test_rejections(void)
    REJECT("timestamp query command", s->g17p_timestamp_query, true);
    REJECT("native ray query", s->gen1_native_rq, true);
    REJECT("acceleration structure build", s->as_build, true);
+   REJECT("deferred UAB flush site", s->uab_flush_sites, 1);
    REJECT("render stream", s->type, HK_CS_VDM);
    REJECT("no tail barrier", s->weak_barrier_end, NULL);
    REJECT("wait on a stream of its own", s->sync.dep[HK_SYNC_CDM].cut, s);
@@ -2142,6 +2143,8 @@ test_compute_pair_stream_safety(void)
    T("compute_pair rejects cdm_barrier_split", !hk_compute_pair_stream_eligible(&cs));
    cs = base; cs.reads_ro_shadow = true;
    T("compute_pair rejects reads_ro_shadow", !hk_compute_pair_stream_eligible(&cs));
+   cs = base; cs.uab_flush_sites = 1;
+   T("compute_pair rejects uab_flush_sites", !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.imm_writes.size = 16;
    T("compute_pair rejects imm_writes", !hk_compute_pair_stream_eligible(&cs));

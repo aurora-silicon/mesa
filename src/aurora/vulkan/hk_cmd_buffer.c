@@ -835,6 +835,120 @@ hk_submit_patch_sparse_sites(struct hk_device *dev,
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
 
+static bool
+hk_uab_flush_site_needs_patch(const struct hk_uab_flush_site *site,
+                              bool force_flush)
+{
+   if (__atomic_load_n(&site->patched, __ATOMIC_ACQUIRE) == 1)
+      return false;
+   if (force_flush)
+      return true;
+   uint64_t resolved = 0;
+   if (!hk_sync_resolve_cs_access_img_bloom(site->base_bloom, &site->uab_sets,
+                                            &resolved))
+      return true;
+   if (resolved == 0)
+      return true;
+   return (resolved & site->pending_bloom) != 0;
+}
+
+/* Upgrades any deferred AGX3 UAB CDM image-write flush patch sites whose
+ * resolved submit-time blooms overlap `pending_bloom`, fail closed, or are
+ * forced. Uses CAS from `weak_word` so an already-upgraded memory-scoped
+ * hk_alias_site flush word is never downgraded. */
+static void
+hk_cmd_buffer_patch_uab_flush_sites(struct hk_cmd_buffer *cmd, bool force_flush)
+{
+   if (!cmd->uab_flush_sites.size)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool cpu_cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   bool wrote = false;
+   bool marked = false;
+   util_dynarray_foreach(&cmd->uab_flush_sites, struct hk_uab_flush_site,
+                         site) {
+      if (!hk_uab_flush_site_needs_patch(site, force_flush))
+         continue;
+      uint32_t expected = site->weak_word;
+      if (__atomic_compare_exchange_n(site->word, &expected, site->strong_word,
+                                      false, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+         if (cpu_cached)
+            util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
+         wrote = true;
+      }
+      /* Mark in-progress (2) under patch_lock; publish as 1 after fence and
+       * pack_gen bump so lockless pre-scans never skip ahead of visibility. */
+      __atomic_store_n(&site->patched, 2, __ATOMIC_RELAXED);
+      marked = true;
+   }
+
+   if (wrote) {
+      __sync_synchronize();
+      if (cpu_cached || util_has_cache_ops())
+         util_post_flush_fence();
+      if (p_atomic_read(&cmd->pack_gen))
+         p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+   }
+
+   if (marked) {
+      util_dynarray_foreach(&cmd->uab_flush_sites, struct hk_uab_flush_site,
+                            site) {
+         if (__atomic_load_n(&site->patched, __ATOMIC_RELAXED) == 2)
+            __atomic_store_n(&site->patched, 1, __ATOMIC_RELEASE);
+      }
+   }
+}
+
+/* At the end of a recording: upgrade deferred UAB CDM flush sites eagerly if
+ * a host-set event wait, alias fd, or simultaneous-use flag makes submit-time
+ * in-place patching unsafe, then drop the site list so submit pays no lock
+ * or scan cost. */
+static void
+hk_cmd_buffer_end_uab_flush_sites(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->uab_flush_sites.size)
+      return;
+   if (cmd->state.alias_host_wait || cmd->state.touches_alias_fd ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0) {
+      hk_cmd_buffer_patch_uab_flush_sites(cmd, true);
+      util_dynarray_clear(&cmd->uab_flush_sites);
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+         cs->uab_flush_sites = 0;
+   }
+}
+
+void
+hk_submit_patch_uab_flush_sites(struct hk_device *dev,
+                                struct vk_command_buffer *const *cmds,
+                                unsigned count, bool force_flush)
+{
+   bool needs_patch = false;
+   for (unsigned i = 0; i < count && !needs_patch; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      if (!cmd->uab_flush_sites.size)
+         continue;
+      util_dynarray_foreach(&cmd->uab_flush_sites,
+                            const struct hk_uab_flush_site, site) {
+         if (hk_uab_flush_site_needs_patch(site, force_flush)) {
+            needs_patch = true;
+            break;
+         }
+      }
+   }
+   if (!needs_patch)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
+      if (cmd->uab_flush_sites.size)
+         hk_cmd_buffer_patch_uab_flush_sites(cmd, force_flush);
+   }
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
 struct agx_ptr
 hk_lazy_twin_patch_alloc_bytes(struct hk_lazy_twin_patch_alloc *alloc,
                                uint32_t size, uint32_t alignment)
@@ -2173,6 +2287,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
    p_atomic_set(&cmd->sparse_patched, 0);
+   util_dynarray_clear(&cmd->uab_flush_sites);
    hk_cover_clear_cmd_copies(cmd);
    if (!already_reaped)
       hk_cmd_pending_reap(dev);
@@ -2235,6 +2350,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
+   util_dynarray_fini(&cmd->uab_flush_sites);
    util_dynarray_fini(&cmd->cover_copies);
    free(cmd->lazy_twin_sites.chunks);
    cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
@@ -2303,6 +2419,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->pool_large_bos = UTIL_DYNARRAY_INIT;
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
+   cmd->uab_flush_sites = UTIL_DYNARRAY_INIT;
    cmd->cover_copies = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    cmd->lazy_twin_refs = UTIL_DYNARRAY_INIT;
@@ -3780,6 +3897,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
          flags |= HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES;
    }
+   if (cmd->uab_flush_sites.size != 0)
+      flags |= HK_CMD_SUBMIT_HAS_UAB_FLUSH_SITES;
    if (cmd->zclear.has_passes)
       flags |= HK_CMD_SUBMIT_HAS_ZCLEAR;
    if (cmd->cclear.passes)
@@ -4170,6 +4289,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_desc_drain_flush_fence();
    hk_cmd_buffer_end_alias_sites(cmd);
    hk_cmd_buffer_end_sparse_sites(cmd);
+   hk_cmd_buffer_end_uab_flush_sites(cmd);
    const bool eager_lazy_twin_patch =
       cmd->state.alias_host_wait ||
       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
@@ -20253,6 +20373,11 @@ hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs)
       hk_cmd_buffer_drop_sparse_sites(cmd, vdm_cs->start, vdm_cs->current);
       vdm_cs->sparse_sites = 0;
    }
+   if (vdm_cs->uab_flush_sites) {
+      assert(!vdm_cs->stream_linked);
+      hk_cmd_buffer_drop_uab_flush_sites(cmd, vdm_cs->start, vdm_cs->current);
+      vdm_cs->uab_flush_sites = 0;
+   }
    if (cmd->g17p_storage.dormant_open_cs == vdm_cs)
       cmd->g17p_storage.dormant_open_cs = NULL;
    if (cmd->g17p_storage.dormant_intra_cb.size) {
@@ -22400,6 +22525,11 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                                                   drop->current);
                   drop->sparse_sites = 0;
                }
+               if (drop->uab_flush_sites) {
+                  hk_cmd_buffer_drop_uab_flush_sites(cmd, drop->start,
+                                                     drop->current);
+                  drop->uab_flush_sites = 0;
+               }
                list_del(&drop->node);
                hk_cs_recycle_for_cmd(cmd, drop);
             }
@@ -22565,6 +22695,12 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
          assert(!vdm_cs->stream_linked);
          hk_cmd_buffer_drop_sparse_sites(cmd, vdm_cs->start, vdm_cs->current);
          vdm_cs->sparse_sites = 0;
+      }
+      if (vdm_cs->uab_flush_sites) {
+         assert(!vdm_cs->stream_linked);
+         hk_cmd_buffer_drop_uab_flush_sites(cmd, vdm_cs->start,
+                                            vdm_cs->current);
+         vdm_cs->uab_flush_sites = 0;
       }
       list_del(&vdm_cs->node);
       hk_cs_recycle_for_cmd(cmd, vdm_cs);
