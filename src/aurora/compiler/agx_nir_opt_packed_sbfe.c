@@ -194,6 +194,32 @@ sole_fast_fadd_use(nir_alu_instr *conv, nir_block *block, nir_def **other_out)
    return add;
 }
 
+/* Whether `delta - bias` still holds all of `delta`. A small constant such as
+ * the 1e-9 of `1.0 / (x + 1e-9)` would vanish in it, and the shader would
+ * divide by zero. Values that are not constant are folded as before.
+ */
+static bool
+bias_keeps_constant(nir_scalar s, float bias)
+{
+   if (!nir_scalar_is_const(s))
+      return true;
+
+   const float c = (float)nir_scalar_as_float(s);
+   const volatile float biased = c - bias;
+   return !isfinite(c) || biased + bias == c;
+}
+
+static bool
+bias_keeps_delta(nir_def *delta, float bias)
+{
+   nir_scalar ds = nir_get_scalar(delta, 0);
+   if (nir_scalar_is_alu(ds) && nir_scalar_alu_op(ds) == nir_op_bcsel)
+      return bias_keeps_constant(nir_scalar_chase_alu_src(ds, 1), bias) &&
+             bias_keeps_constant(nir_scalar_chase_alu_src(ds, 2), bias);
+
+   return bias_keeps_constant(ds, bias);
+}
+
 static nir_def *
 get_biased_delta(nir_builder *b, nir_block *block, nir_def *delta, float bias,
                  nir_alu_instr *earliest_conv, struct delta_cache_entry *cache,
@@ -283,7 +309,8 @@ rewrite_lane_conv(nir_builder *b, nir_block *block, nir_alu_instr *conv,
 {
    nir_def *delta = NULL;
    nir_alu_instr *add = sole_fast_fadd_use(conv, block, &delta);
-   if (add) {
+   const bool fold = add && bias_keeps_delta(delta, bias);
+   if (fold) {
       nir_def *biased_delta =
          get_biased_delta(b, block, delta, bias, earliest_conv, cache, ncache,
                           cap);
@@ -295,7 +322,8 @@ rewrite_lane_conv(nir_builder *b, nir_block *block, nir_alu_instr *conv,
    }
 
    b->cursor = nir_before_instr(&conv->instr);
-   b->fp_math_ctrl = conv->fp_math_ctrl;
+   /* Exact, so that no later pass folds the bias into the addend after all. */
+   b->fp_math_ctrl = add ? nir_fp_exact : conv->fp_math_ctrl;
    nir_def *rep = nir_fadd_imm(b, u_f32, -bias);
    nir_def_rewrite_uses(&conv->def, rep);
 }

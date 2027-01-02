@@ -433,6 +433,54 @@ TEST(PackedSbfe, SkipsSinglePairAndPreservesExactAdd)
    }
 }
 
+TEST(PackedSbfe, KeepsSmallConstantAddend)
+{
+   /* -2.0 + 1e-9 rounds to -2.0, so a fold would lose the guard against a
+    * division by zero. -2.0 + 0.125 is exact and folds. */
+   for (float addend : {1e-9f, 0.125f}) {
+      const bool small = addend == 1e-9f;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "packed_sbfe_small_addend");
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = nir_u2u64(&b, tid);
+      nir_def *word = nir_u2u32(&b, nir_load_global(&b, 1, 16, base));
+      for (unsigned k = 0; k < 4; ++k) {
+         unsigned off = (k < 2) ? (2 * k) : (8 + 2 * (k - 2));
+         nir_def *lane = emit_signed_2bit_lane(&b, word, off);
+         nir_store_global(&b, nir_frcp(&b, nir_fadd_imm(&b, lane, addend)),
+                          nir_iadd_imm(&b, base, 64 + 4 * k));
+      }
+
+      EXPECT_TRUE(agx_nir_opt_packed_sbfe(b.shader));
+      nir_validate_shader(b.shader, "after packed_sbfe");
+      nir_opt_dce(b.shader);
+
+      unsigned kept = 0, biased = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_fadd)
+               continue;
+            for (unsigned s = 0; s < 2; ++s) {
+               if (!nir_src_is_const(alu->src[s].src))
+                  continue;
+               float c = nir_src_as_float(alu->src[s].src);
+               kept += c == addend;
+               biased += c == -2.0f && (alu->fp_math_ctrl & nir_fp_exact);
+            }
+         }
+      }
+      EXPECT_EQ(kept, small ? 4u : 0u);
+      EXPECT_EQ(biased, small ? 4u : 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fadd), small ? 8u : 4u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(PackedSbfe, EndToEndG18GCompileAndPackShrinksDotKernel)
 {
    auto compile_iq1_dot = [&](bool exact_math) -> uint32_t {
