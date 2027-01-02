@@ -389,6 +389,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    uint32_t saved_yuv_sp = first->yuv_slice_pitch;
    bool saved_yuv_mw = first->yuv_mapped_write;
    bool saved_yuv_dirty = first->yuv_gpu_dirty;
+   bool saved_yuv_gpu_written = first->yuv_ever_gpu_written;
+   uint64_t saved_yuv_gen[AURORA_YUV_MAX_TRACKED_SLICES];
+   memcpy(saved_yuv_gen, first->yuv_slice_gpu_gen, sizeof(saved_yuv_gen));
    struct pipe_resource *saved_bc7_prsrc = first->bc7_sample_prsrc;
    bool saved_bc7_res = first->bc7_has_reserved;
    bool saved_bc7_dirty = first->bc7_sample_dirty;
@@ -414,6 +417,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       a->yuv_slice_pitch = b->yuv_slice_pitch;
       a->yuv_mapped_write = b->yuv_mapped_write;
       a->yuv_gpu_dirty = b->yuv_gpu_dirty;
+      a->yuv_ever_gpu_written = b->yuv_ever_gpu_written;
+      memcpy(a->yuv_slice_gpu_gen, b->yuv_slice_gpu_gen,
+             sizeof(a->yuv_slice_gpu_gen));
       a->bc7_sample_prsrc = b->bc7_sample_prsrc;
       a->bc7_has_reserved = b->bc7_has_reserved;
       a->bc7_sample_dirty = b->bc7_sample_dirty;
@@ -438,6 +444,8 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    last->yuv_slice_pitch = saved_yuv_sp;
    last->yuv_mapped_write = saved_yuv_mw;
    last->yuv_gpu_dirty = saved_yuv_dirty;
+   last->yuv_ever_gpu_written = saved_yuv_gpu_written;
+   memcpy(last->yuv_slice_gpu_gen, saved_yuv_gen, sizeof(last->yuv_slice_gpu_gen));
    last->bc7_sample_prsrc = saved_bc7_prsrc;
    last->bc7_has_reserved = saved_bc7_res;
    last->bc7_sample_dirty = saved_bc7_dirty;

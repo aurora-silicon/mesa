@@ -368,6 +368,46 @@ aurora_yuv_ensure_cpu_locked(struct aurora_resource *r)
    return r->yuv_cpu != NULL;
 }
 
+static void
+yuv_upload_plane_locked(struct aurora_device *dev, struct pipe_resource *plane,
+                        UINT slice, unsigned map_flags,
+                        const uint8_t *src, uint32_t src_pitch,
+                        uint32_t dst_x, uint32_t dst_y,
+                        uint32_t copy_w, uint32_t copy_h,
+                        uint32_t elem_bytes, bool prefer_direct_map)
+{
+   struct pipe_box box = {
+      .x = (int)dst_x, .y = (int)dst_y, .z = (int)slice,
+      .width = (int)copy_w, .height = (int)copy_h, .depth = 1,
+   };
+
+   if (prefer_direct_map ||
+       (map_flags & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE))) {
+      struct pipe_transfer *xfer = NULL;
+      uint8_t *dst = (uint8_t *)dev->pctx->texture_map(
+         dev->pctx, plane, 0, map_flags, &box, &xfer);
+      if (dst && xfer) {
+         size_t row_bytes = (size_t)copy_w * (size_t)elem_bytes;
+         if (dst_x == 0u && copy_w == plane->width0 &&
+             src_pitch == xfer->stride) {
+            size_t total =
+               (size_t)xfer->stride * (size_t)(copy_h - 1u) + row_bytes;
+            memcpy(dst, src, total);
+         } else {
+            for (uint32_t y = 0; y < copy_h; ++y) {
+               memcpy(dst + (size_t)y * xfer->stride,
+                      src + (size_t)y * src_pitch, row_bytes);
+            }
+         }
+         dev->pctx->texture_unmap(dev->pctx, xfer);
+         return;
+      }
+   }
+
+   dev->pctx->texture_subdata(dev->pctx, plane, 0, map_flags,
+                              &box, src, src_pitch, 0u);
+}
+
 void
 aurora_yuv_upload_planes_locked(struct aurora_device *dev,
                                 struct aurora_resource *r, UINT slice,
@@ -387,22 +427,32 @@ aurora_yuv_upload_planes_locked(struct aurora_device *dev,
    if (cw == 0u || ch == 0u)
       return;
 
-   aurora_flush_pending_clears_for_res_locked(dev, r);
+   bool flushed_clear = aurora_flush_pending_clears_for_res_locked(dev, r);
+
+   uint32_t bpp = (r->dxgi_format == DXGI_FORMAT_P010) ? 2u : 1u;
+   bool is_linear_private =
+      !r->is_shared && r->mip_levels <= 1u &&
+      !(r->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS) &&
+      (r->array_size <= 1u ||
+       (r->yuv_uv_prsrc->height0 >= 2u && r->yuv_uv_prsrc->width0 >= 32u));
 
    unsigned map_flags = PIPE_MAP_WRITE;
    if (!r->is_shared && r->array_size <= 1u &&
        dst_x == 0u && dst_y == 0u && cw >= r->width && ch >= r->height) {
       map_flags |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+   } else if (r->array_size > 1u && is_linear_private &&
+              !flushed_clear && !r->yuv_ever_gpu_written &&
+              slice < AURORA_YUV_MAX_TRACKED_SLICES) {
+      if (r->yuv_slice_gpu_gen[slice] > dev->completed_submit_seq)
+         aurora_poll_completed_submits_locked(dev);
+      if (r->yuv_slice_gpu_gen[slice] <= dev->completed_submit_seq)
+         map_flags |= PIPE_MAP_UNSYNCHRONIZED;
    }
 
    if (src_y && src_y_pitch > 0u) {
-      struct pipe_box ybox = {
-         .x = (int)dst_x, .y = (int)dst_y, .z = (int)slice,
-         .width = (int)cw, .height = (int)ch, .depth = 1,
-      };
-      dev->pctx->texture_subdata(dev->pctx, r->prsrc, 0, map_flags,
-                                 &ybox, src_y, src_y_pitch, 0u);
-      dev->has_unflushed_work = true;
+      yuv_upload_plane_locked(dev, r->prsrc, slice, map_flags,
+                              src_y, src_y_pitch, dst_x, dst_y, cw, ch,
+                              bpp, is_linear_private);
    }
 
    if (src_uv && src_uv_pitch > 0u) {
@@ -413,14 +463,19 @@ aurora_yuv_upload_planes_locked(struct aurora_device *dev,
       if (uv_x < uv_max_w && uv_y < uv_max_h) {
          uint32_t uv_w = MIN2(MAX2((cw + 1u) / 2u, 1u), uv_max_w - uv_x);
          uint32_t uv_h = MIN2(MAX2((ch + 1u) / 2u, 1u), uv_max_h - uv_y);
-         struct pipe_box uvbox = {
-            .x = (int)uv_x, .y = (int)uv_y, .z = (int)slice,
-            .width = (int)uv_w, .height = (int)uv_h, .depth = 1,
-         };
-         dev->pctx->texture_subdata(dev->pctx, r->yuv_uv_prsrc, 0, map_flags,
-                                    &uvbox, src_uv, src_uv_pitch, 0u);
-         dev->has_unflushed_work = true;
+         yuv_upload_plane_locked(dev, r->yuv_uv_prsrc, slice, map_flags,
+                                 src_uv, src_uv_pitch, uv_x, uv_y, uv_w, uv_h,
+                                 bpp * 2u, is_linear_private);
       }
+   }
+
+   if (!(map_flags & PIPE_MAP_UNSYNCHRONIZED)) {
+      dev->has_unflushed_work = true;
+      /* A non-unsync upload to a busy Texture2DArray slice may have queued an
+       * async GPU staging blit touching this slice; stamp its generation so a
+       * follow-up upload cannot race that staging blit. */
+      if (r->array_size > 1u)
+         aurora_yuv_mark_slice_gpu_use_locked(dev, r, slice, 1u);
    }
 }
 
@@ -443,6 +498,8 @@ yuv_read_gpu_region_to_buf_locked(struct aurora_device *dev,
       return;
 
    aurora_flush_pending_clears_for_res_locked(dev, src);
+   if (dev->yuv_has_unflushed_use && dev->has_unflushed_work)
+      aurora_flush_locked(dev, NULL);
    uint32_t bpp = (src->dxgi_format == DXGI_FORMAT_P010) ? 2u : 1u;
 
    struct pipe_box ybox = {
@@ -1009,6 +1066,16 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
       }
 
       if (!r->prsrc) {
+         if ((y_templ.bind & PIPE_BIND_LINEAR) != 0u &&
+             !yuv_shared && !yuv_presentable) {
+            /* Request AGX_BO_WRITEBACK on private linear planar YUV textures:
+             * avoids ~130 MB/s uncached WC stalls on CPU readback (CopyResource
+             * to staging, IMFSourceReader, capture/canvas) and avoids WriteWatch
+             * soft faults on >= 1 MiB uploads on IO-coherent M3-M6 GPUs. Never
+             * set on shared, primary, or MPO3 surfaces. */
+            y_templ.flags |= PIPE_RESOURCE_FLAG_MAP_COHERENT;
+            uv_templ.flags |= PIPE_RESOURCE_FLAG_MAP_COHERENT;
+         }
          r->prsrc = dev->screen->resource_create(dev->screen, &y_templ);
          if (r->prsrc)
             r->yuv_uv_prsrc = dev->screen->resource_create(dev->screen, &uv_templ);
@@ -1755,6 +1822,10 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
 
    aurora_lock(dev);
    bool flushed_clear = aurora_flush_pending_clears_for_res_locked(dev, r);
+   if ((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_DONTBLOCK) &&
+       dev->yuv_has_unflushed_use && dev->has_unflushed_work) {
+      aurora_flush_locked(dev, NULL);
+   }
    if (flushed_clear ||
        (r->dim != D3D10DDIRESOURCE_BUFFER &&
         (usage & PIPE_MAP_UNSYNCHRONIZED) &&
@@ -2471,7 +2542,10 @@ aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
             gpu_blit_2d_locked(dev, dst->prsrc, 0, 0, 0, s, src->prsrc, 0, &ybox);
             gpu_blit_2d_locked(dev, dst->yuv_uv_prsrc, 0, 0, 0, s, src->yuv_uv_prsrc, 0, &uvbox);
          }
+         aurora_yuv_mark_slice_gpu_use_locked(dev, src, 0u, layers);
+         aurora_yuv_mark_slice_gpu_use_locked(dev, dst, 0u, layers);
          dst->yuv_gpu_dirty = true;
+         dst->yuv_ever_gpu_written = true;
       } else if (src->prsrc && src->yuv_uv_prsrc && dst->yuv_cpu) {
          for (UINT s = 0; s < layers; ++s) {
             yuv_read_gpu_region_to_buf_locked(
@@ -2655,7 +2729,10 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                                            src->yuv_uv_prsrc, 0, &uvbox);
                      }
                   }
+                  aurora_yuv_mark_slice_gpu_use_locked(dev, src, src_lyr, 1u);
+                  aurora_yuv_mark_slice_gpu_use_locked(dev, dst, dst_lyr, 1u);
                   dst->yuv_gpu_dirty = true;
+                  dst->yuv_ever_gpu_written = true;
                } else if (src->prsrc && src->yuv_uv_prsrc && dst->yuv_cpu) {
                   yuv_read_gpu_region_to_buf_locked(
                      dev, src, src_lyr,

@@ -13,3 +13,8 @@
  * aurora_avd_close(). */
 HANDLE aurora_avd_open(AURORA_AVD_CAPS_OUT *caps, bool *shared);
 void aurora_avd_close(HANDLE handle, bool shared);
+
+/* Cached capability probe for repeated D3D11 video queries; invalidated on
+ * device removal notification (and TTL-bounded when no kept handle watches
+ * device removal). */
+bool aurora_avd_probe_caps(AURORA_AVD_CAPS_OUT *caps);
