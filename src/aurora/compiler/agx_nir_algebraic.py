@@ -841,6 +841,43 @@ opt_flrp_contract = [
      ('ffma', 't', ('fadd', 'b', ('fneg', 'a')), 'a')),
 ]
 
+# (x + 1) * y and (x - 1) * y are one multiply-add. Texel coordinates often are
+# computed that way: (floor(uv * size) + 1) / size. The lerp rules above see the
+# sums they need first, because a pass visits the users of a value before it.
+fuse_one_plus_mul = [
+    (('~fmul(nnan,ninf,nsz)',
+      ('~fadd(is_used_once,nnan,ninf,nsz)', a, 1.0), b), ('ffma', a, b, b)),
+    (('~fmul(nnan,ninf,nsz)',
+      ('~fadd(is_used_once,nnan,ninf,nsz)', a, -1.0), b),
+     ('ffma', a, b, ('fneg', b))),
+]
+
+# Shadow filters with reversed depth compare 1 - texel with a reference, once per
+# texel. The reference is a multiply-add: a receiver plane, or a bias times a
+# slope. 1 - x < y is 1 - y < x, and 1 - y goes through the multiply-adds to
+# their last addend, which the texels, and often all samples, have in common.
+# CSE leaves one subtraction of it.
+#
+# Guard the reference FFMA (and the nested FFMA -> fneg -> fadd chain) to
+# single-use within the same block: a static sole use inside a loop can execute
+# many times, and pulling a loop-invariant FFMA into the loop adds work per
+# iteration.
+opt_one_minus_compare = []
+for op in ('flt', 'fge'):
+    texel = ('~fadd(is_used_once)', 1.0, ('fneg', 'd'))
+    ref = ('~ffma(agx_is_used_once_in_same_block)', a, b, c)
+    one_minus_ref = ('ffma', ('fneg', a), b, ('fadd', 1.0, ('fneg', c)))
+    opt_one_minus_compare += [
+        (('~' + op, texel, ref), (op, one_minus_ref, 'd')),
+        (('~' + op, ref, texel), (op, 'd', one_minus_ref)),
+    ]
+opt_one_minus_compare += [
+    (('~fadd(nsz)', 1.0,
+      ('fneg(agx_is_used_once_in_same_block)',
+       ('~ffma(agx_is_used_once_in_same_block,nsz)', a, b, c))),
+     ('ffma', ('fneg', a), b, ('fadd', 1.0, ('fneg', c)))),
+]
+
 # A sign-extended byte converted to float: (x << (24 - 8k)) >> 24 is three
 # instructions on M5 (insert, arithmetic shift, word conversion). int2flt has a
 # signed-byte form that reads the low eight bits of a half register, so convert
@@ -1627,6 +1664,18 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
    }
    return true;
 }
+
+static bool
+agx_is_used_once_in_same_block(const nir_alu_instr *instr)
+{
+   if (!list_is_singular(&instr->def.uses))
+      return false;
+
+   nir_foreach_use(src, &instr->def) {
+      return nir_src_use_instr(src)->block == instr->instr.block;
+   }
+   return false;
+}
 """)
 
     print(nir_algebraic.AlgebraicPass("agx_nir_cleanup_amul", cleanup_amul).render())
@@ -1714,6 +1763,8 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       fold_aligned_bounds + fold_byte_swap +
                                       fold_selected_f2i32 +
                                       opt_flrp_contract +
+                                      fuse_one_plus_mul +
+                                      opt_one_minus_compare +
                                       opt_isfinite +
                                       opt_ffma_offset_cancel +
                                       fold_signed_pow2_idiv).render())
