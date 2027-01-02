@@ -28911,6 +28911,88 @@ agx_normflt_imm_factor_f32(agx_index idx, const bool *is_mov_imm,
 }
 
 static bool
+agx_normflt_factor_is_exact_rec(agx_index idx, agx_instr *const *def_instr,
+                                const bool *is_mov_imm,
+                                const uint64_t *mov_imm_val, unsigned nalloc,
+                                unsigned depth)
+{
+   float f = 0.0f;
+   if (agx_normflt_imm_factor_f32(idx, is_mov_imm, mov_imm_val, nalloc, &f)) {
+      /* At most 16 significant bits: times a byte fits in the 24 of an f32. */
+      return (fui(f) & BITFIELD_MASK(8)) == 0;
+   }
+
+   if (idx.type != AGX_INDEX_NORMAL || agx_channels(idx) != 1 ||
+       idx.value >= nalloc)
+      return false;
+
+   const agx_instr *D = def_instr[idx.value];
+   if (!D)
+      return false;
+
+   if (D->op == AGX_OPCODE_CONVERT && D->nr_srcs == 2 &&
+       D->src[0].type == AGX_INDEX_IMMEDIATE) {
+      switch (D->src[0].value) {
+      case AGX_CONVERT_U8_TO_F:
+      case AGX_CONVERT_S8_TO_F:
+      case AGX_CONVERT_U16_TO_F:
+      case AGX_CONVERT_S16_TO_F:
+      case AGX_CONVERT_U32_TO_F:
+      case AGX_CONVERT_S32_TO_F:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   if (depth == 0)
+      return false;
+
+   switch (D->op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HFMA:
+      agx_foreach_src(D, s) {
+         /* The exponent trick for small bitfields, (x | bits(2^n)) - 2^n, gives
+          * a whole number as well. */
+         const agx_index src = D->src[s];
+         if (D->op == AGX_OPCODE_FADD && src.type == AGX_INDEX_NORMAL &&
+             src.value < nalloc && def_instr[src.value] &&
+             (def_instr[src.value]->op == AGX_OPCODE_BITOP ||
+              def_instr[src.value]->op == AGX_OPCODE_BFI))
+            continue;
+         if (!agx_normflt_factor_is_exact_rec(src, def_instr, is_mov_imm,
+                                              mov_imm_val, nalloc, depth - 1))
+            return false;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Whether the program multiplies a byte by a whole number or a short binary
+ * fraction, so that byte * factor is exact and sums of such products often are.
+ *
+ * `fmul(normflt_u8_lane, 255.0f)` gives the exact byte for all 256 values, but
+ * only because it rounds on its own. Once 255 moves into another factor, the
+ * rounding error of `byte / 255` stays in the product. If the sum then cancels,
+ * or is converted to an integer, that error is the result: 2 * 128 - 256
+ * becomes 1.5e-5, and int(300.0) becomes 299. With any other factor the product
+ * is rounded anyway. */
+bool
+agx_normflt_factor_is_exact(agx_index idx, agx_instr *const *def_instr,
+                            const bool *is_mov_imm,
+                            const uint64_t *mov_imm_val, unsigned nalloc)
+{
+   return agx_normflt_factor_is_exact_rec(idx, def_instr, is_mov_imm,
+                                          mov_imm_val, nalloc, 2);
+}
+
+static bool
 agx_normflt_match_const_scale_consumer(const agx_instr *I,
                                        agx_instr *const *const_scale_mul,
                                        const bool *is_mov_imm,
@@ -28939,6 +29021,8 @@ agx_normflt_match_const_scale_consumer(const agx_instr *I,
       float d_f = 0.0f;
       if (!agx_normflt_imm_factor_f32(d, is_mov_imm, mov_imm_val, nalloc, &d_f))
          continue;
+      if (agx_normflt_factor_is_exact(d, NULL, is_mov_imm, mov_imm_val, nalloc))
+         continue;
       const float prod = d_f * 255.0f;
       if (!isfinite(prod))
          continue;
@@ -28962,6 +29046,9 @@ agx_normflt_match_const_scale_consumer(const agx_instr *I,
  * Also fold `fmul(normflt_u8_lane, 255.0f)` (single- or multi-use) directly
  * into compile-time constant multipliers when every consumer of the scaled
  * lane is a non-exact `ffma`/`fmul` with a finite `d * 255.0f` product.
+ *
+ * Neither happens if `d` is a whole number or a short binary fraction, see
+ * agx_normflt_factor_is_exact().
  *
  * Overflow-safe when either every matched consumer narrows to f16 (where
  * |d| > 65504 already overflows f16) or `d` is provably bounded well below
@@ -29257,6 +29344,9 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
                    (d.size != AGX_SIZE_32 && d.size != AGX_SIZE_16) ||
                    d.value >= nalloc || scale_mul[d.value])
                   continue;
+               if (agx_normflt_factor_is_exact(d, def_instr, is_mov_imm,
+                                               mov_imm_val, nalloc))
+                  continue;
 
                bool narrows_f16 = I->dest[0].size == AGX_SIZE_16;
                if (!narrows_f16 && I->dest[0].value < nalloc &&
@@ -29300,6 +29390,9 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
                    (d.size != AGX_SIZE_32 && d.size != AGX_SIZE_16) ||
                    d.abs || d.value >= nalloc || scale_mul[d.value] ||
                    bias_add[d.value])
+                  continue;
+               if (agx_normflt_factor_is_exact(d, def_instr, is_mov_imm,
+                                               mov_imm_val, nalloc))
                   continue;
 
                bool narrows_f16 = I->dest[0].size == AGX_SIZE_16;

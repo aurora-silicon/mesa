@@ -1066,6 +1066,32 @@ factor_normflt_dot_scale(agx_context *ctx)
    float *affine_bias = rzalloc_array(memctx, float, nalloc);
    bool any_affine_leaf = false;
 
+   /* Values that are multiplied by a whole number or a short binary fraction:
+    * their `* 255` has to stay, see agx_normflt_factor_is_exact(). */
+   bool *exact_use = rzalloc_array(memctx, bool, nalloc);
+   agx_foreach_instr_global(ctx, I) {
+      agx_index lane;
+      if (is_normflt_u8_lane_mul255(I, true, is_normflt_lane,
+                                    is_normflt_f16_lane, is_mov_imm,
+                                    mov_imm_val, nalloc, &lane)) {
+         is_mul255[I->dest[0].value] = true;
+         continue;
+      }
+      if (I->op != AGX_OPCODE_FMUL && I->op != AGX_OPCODE_HMUL &&
+          I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_HFMA)
+         continue;
+      for (unsigned s = 0; s < 2; ++s) {
+         const agx_index v = I->src[s];
+         const agx_index k = I->src[1 - s];
+         if (v.type == AGX_INDEX_NORMAL && v.value < nalloc &&
+             ((k.type == AGX_INDEX_NORMAL && k.value < nalloc &&
+               is_mul255[k.value]) ||
+              agx_normflt_factor_is_exact(k, def_instr, is_mov_imm, mov_imm_val,
+                                          nalloc)))
+            exact_use[v.value] = true;
+      }
+   }
+
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
@@ -1080,7 +1106,7 @@ factor_normflt_dot_scale(agx_context *ctx)
          if (is_normflt_u8_lane_mul255(I, true, is_normflt_lane,
                                        is_normflt_f16_lane, is_mov_imm,
                                        mov_imm_val, nalloc, &lane)) {
-            is_mul255[dst] = true;
+            is_mul255[dst] = !exact_use[dst];
             mul255_lane[dst] = lane;
             continue;
          }
@@ -1089,7 +1115,7 @@ factor_normflt_dot_scale(agx_context *ctx)
              I->nr_srcs == 2 &&
              (I->dest[0].size == AGX_SIZE_16 ||
               I->dest[0].size == AGX_SIZE_32) &&
-             uses[dst] == 1) {
+             uses[dst] == 1 && !exact_use[dst]) {
             for (unsigned s = 0; s < 2; ++s) {
                const agx_index m = I->src[s];
                const agx_index c = I->src[1 - s];
@@ -1621,10 +1647,44 @@ factor_normflt_dot_scale(agx_context *ctx)
          comp_exits[seen_sel_bias[i].comp]++;
    }
 
+   /* A group that only adds bytes, or multiplies their sum by a whole number or
+    * a short binary fraction, calculates exactly and must keep doing so. Move
+    * the 255 only where another factor or a narrowing rounds the result. */
+   bool *comp_exact = rzalloc_array(memctx, bool, nalloc);
+   bool *comp_rounds = rzalloc_array(memctx, bool, nalloc);
+   agx_foreach_instr_global(ctx, I) {
+      const bool is_mul = I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_HMUL ||
+                          I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA;
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         if (v >= nalloc || scale_exp[v] == 0)
+            continue;
+         const unsigned r = uf_find(parent, v);
+         if (is_narrowing_f2f16(I, v)) {
+            comp_rounds[r] = true;
+         } else if (is_mul && s < 2) {
+            const agx_index k = I->src[1 - s];
+            if (k.type == AGX_INDEX_NORMAL && k.value < nalloc &&
+                scale_exp[k.value] > 0)
+               continue;
+            if (exact_use[v])
+               comp_exact[r] = true;
+            else
+               comp_rounds[r] = true;
+         }
+      }
+   }
+   for (unsigned v = 0; v < nalloc; ++v) {
+      if (is_affine_root[v])
+         comp_rounds[uf_find(parent, v)] = true;
+   }
+
    bool *comp_win = rzalloc_array(memctx, bool, nalloc);
    bool any_win = false;
    for (unsigned v = 0; v < nalloc; ++v) {
       if (scale_exp[v] == 0 || uf_find(parent, v) != v)
+         continue;
+      if (comp_exact[v] || !comp_rounds[v])
          continue;
       if (comp_exits[v] > 0 && comp_saved[v] >= comp_exits[v] + 2) {
          comp_win[v] = true;
