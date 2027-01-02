@@ -378,11 +378,14 @@ get_pipeline(struct context *ctx, enum pipe pipe, uint32_t build_flags)
    };
    VkShaderModule module;
    VK_OK(vkCreateShaderModule(ctx->device, &module_info, NULL, &module));
-   const uint32_t values[] = {ctx->lanes, BLAS_BOUNDS, build_flags, 0, LEAVES, 1};
+   const bool phased = pipe == SORT_PACKED64 && (build_flags & VK_BUILD_FLAG_PACKED_64BIT_KEYS);
+   const uint32_t values[] = {ctx->lanes, BLAS_BOUNDS, build_flags, 0, LEAVES,
+                              phased ? 4 : 1, phased};
    const VkSpecializationMapEntry entries[] = {
       {SUBGROUP_SIZE_ID, 0, 4}, {BVH_BOUNDS_OFFSET_ID, 4, 4},
       {BUILD_FLAGS_ID, 8, 4}, {ROOT_FLAGS_OFFSET_ID, 12, 4},
       {MORTON_SORT_WORKGROUP_SIZE_ID, 16, 4}, {MORTON_SORT_KVS_PER_THREAD_ID, 20, 4},
+      {MORTON_PHASE_DISPATCH_ID, 24, 4},
    };
    const VkSpecializationInfo special = {
       ARRAY_SIZE(entries), entries, sizeof(values), values,
@@ -875,6 +878,55 @@ test_sort(struct context *ctx, enum pipe pipe, const char *name, float first, fl
    }
 }
 
+static int
+compare_keys(const void *a, const void *b)
+{
+   uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+   return (x > y) - (x < y);
+}
+
+/* Exercise the global merge with equal cells, inactive keys, uneven
+ * partitions and a partial final subgroup. Compare every bit of every key. */
+static void
+test_packed_merge(struct context *ctx)
+{
+   enum { RUN = LEAVES * 4, COUNT = 9 * RUN + 13 };
+   ctx->used = 0;
+   uint64_t header_gpu, even, odd;
+   /* As in the runtime, pass a valid header even for a merge. Older
+    * Lavapipe can load the pass-zero bounds with no active lanes. */
+   struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 8, &header_gpu);
+   memset(header, 0, sizeof(*header));
+   uint64_t *a = alloc_arena(ctx, (COUNT + 1) * sizeof(*a), 8, &even);
+   uint64_t *b = alloc_arena(ctx, (COUNT + 1) * sizeof(*b), 8, &odd);
+   uint64_t expected[COUNT];
+   for (unsigned i = 0; i < COUNT; ++i) {
+      uint64_t cell = (i * 11939u) % 97;
+      expected[i] = b[i] = i % 11 ? (cell << 16) | i : UINT64_MAX;
+   }
+   for (unsigned i = 0; i < COUNT; i += RUN)
+      qsort(b + i, MIN2(COUNT - i, RUN), sizeof(*b), compare_keys);
+   qsort(expected, COUNT, sizeof(*expected), compare_keys);
+
+   a[COUNT] = b[COUNT] = UINT64_C(0xabababababababab);
+
+   struct morton_sort_args args = {
+      .header = header_gpu, .ids_even = even, .ids_odd = odd, .leaf_count = COUNT,
+   };
+   unsigned pass = 1;
+   for (unsigned width = RUN; width < COUNT; width *= 2, ++pass) {
+      args.pass = pass;
+      run(ctx, SORT_PACKED64, VK_BUILD_FLAG_PACKED_64BIT_KEYS, &args,
+          sizeof(args), DIV_ROUND_UP(COUNT, RUN));
+   }
+   /* An odd pass writes the even buffer, and an even pass the odd one. */
+   const uint64_t *sorted = (pass - 1) & 1 ? a : b;
+   check(memcmp(sorted, expected, sizeof(expected)) == 0,
+         "packed merge differs from CPU sort");
+   check(a[COUNT] == UINT64_C(0xabababababababab) && b[COUNT] == a[COUNT],
+         "packed merge writes past the last key");
+}
+
 int
 main(void)
 {
@@ -919,6 +971,7 @@ main(void)
       }
    }
 
+   test_packed_merge(&ctx);
    fini(&ctx);
    if (failures)
       fprintf(stderr, "%u checks failed\n", failures);

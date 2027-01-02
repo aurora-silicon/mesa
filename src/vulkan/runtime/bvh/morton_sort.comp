@@ -379,6 +379,51 @@ find_first_src_elem(uint32_t src_a_start, uint32_t src_a_len, uint32_t src_b_sta
    return first_a_index_min;
 }
 
+void subgroup_bitonic_merge_step(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t dst_width);
+
+#ifdef MORTON_SORT_PACKED64
+/* Merge a subgroup's output tile. Packed keys are unique except for
+ * identical inactive keys, so a bitonic merge preserves the exact order.
+ * Locate just the start of the tile, instead of one diagonal per thread.
+ */
+void
+merge_shared_kv_list(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t dst_threads_per_list,
+                     uint32_t src_a_start, uint32_t src_a_len, uint32_t src_b_start, uint32_t src_b_len)
+{
+   uint thread = gl_LocalInvocationID.x & (dst_threads_per_list - 1u);
+   uint lane = gl_SubgroupInvocationID;
+   uint target = (thread - lane) * MORTON_SORT_KVS_PER_THREAD;
+   if (target >= src_a_len + src_b_len)
+      return;
+
+   uint lo = target - min(target, src_b_len);
+   uint hi = min(target, src_a_len);
+   while (lo < hi) {
+      uint step_size = 1u + (hi - lo - 1u) / gl_SubgroupSize;
+      uint probe = min(lo + lane * step_size, hi - 1u);
+      KEY_T a = shared_kvs[src_a_start + probe];
+      KEY_T b = shared_kvs[src_b_start + target - 1u - probe];
+      bool take_a = KEY_COMPARE(a, b);
+      lo = subgroupMax(take_a ? probe + 1u : lo);
+      hi = subgroupMin(take_a ? hi : probe);
+   }
+
+   /* The next width keys are the lower half of the bitonic sequence
+    * A ascending followed by B descending, each padded to width. Keep
+    * the smaller of each opposing pair and merge it in registers. */
+   uint width = gl_SubgroupSize * MORTON_SORT_KVS_PER_THREAD;
+   [[unroll]]
+   for (uint i = 0u; i < MORTON_SORT_KVS_PER_THREAD; ++i) {
+      uint index = lane * MORTON_SORT_KVS_PER_THREAD + i;
+      uint ai = lo + index;
+      uint bi = (target - lo) + (width - 1u - index);
+      KEY_T a = ai < src_a_len ? shared_kvs[src_a_start + ai] : INVALID_KEY;
+      KEY_T b = bi < src_b_len ? shared_kvs[src_b_start + bi] : INVALID_KEY;
+      local_kvs[i] = KEY_COMPARE(a, b) ? a : b;
+   }
+   subgroup_bitonic_merge_step(local_kvs, width);
+}
+#else
 void
 merge_shared_kv_list(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t dst_threads_per_list,
                      uint32_t src_a_start, uint32_t src_a_len, uint32_t src_b_start, uint32_t src_b_len)
@@ -435,6 +480,7 @@ merge_shared_kv_list(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t
       }
    }
 }
+#endif
 
 void
 subgroup_bitonic_merge_step(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], uint32_t dst_width)
