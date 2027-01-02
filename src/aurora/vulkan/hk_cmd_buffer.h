@@ -4294,6 +4294,18 @@ enum hk_pre_gfx_overlap_class {
     * dgc_prep_recording is active; materialized before any non-DGC consumer or
     * stream close. */
    HK_PRE_GFX_OVERLAP_DGC_PREP,
+   /* Hoisted AGX3 vertex preambles (hk_dispatch_preamble_cs_ex): pairwise
+    * disjoint output ranges [out_ptr, out_ptr + out_bytes) tracked in
+    * cs->preamble_overlap_ranges; materialized before any non-preamble
+    * consumer or stream close. */
+   HK_PRE_GFX_OVERLAP_PREAMBLE,
+};
+
+#define HK_PREAMBLE_OVERLAP_MAX_RANGES 16u
+
+struct hk_preamble_overlap_range {
+   uint64_t start;
+   uint64_t end;
 };
 
 struct hk_cs {
@@ -4677,6 +4689,11 @@ struct hk_cs {
     * AGX_BARRIER_OVERLAP precompiled launch, allowing consecutive disjoint
     * launches (such as batched query resets) to overlap. */
    void *overlap_precomp_end;
+   /* Sorted disjoint non-adjacent [start, end) output ranges written by the
+    * currently active HK_PRE_GFX_OVERLAP_PREAMBLE wave. */
+   struct hk_preamble_overlap_range
+      preamble_overlap_ranges[HK_PREAMBLE_OVERLAP_MAX_RANGES];
+   uint8_t preamble_overlap_count;
    /* AGX3 CDM: weak_barrier_end when that barrier ends a non-redirected,
     * non-sparse vkCmdCopyQueryPoolResults() launch, allowing back-to-back
     * query copies in the same stream to share one leading visibility flush. */
@@ -6340,6 +6357,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->rt_batch_count = 0;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      a->preamble_overlap_count = 0;
       a->query_copy_end = NULL;
       if (a->current == a->memory_flush_end)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
@@ -6407,6 +6425,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->rt_batch_count = 0;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      a->preamble_overlap_count = 0;
       a->query_copy_end = NULL;
       if (a->current == a->memory_flush_end)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
@@ -13064,10 +13083,96 @@ bool hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
                            uint32_t count);
 
 /* Dispatch a 1-thread PREGFX compute kernel to materialize a hoisted AGX3
- * vertex preamble from root_ptr into out_ptr before the render pass runs. */
+ * vertex preamble from root_ptr into out_ptr before the render pass runs.
+ * Callers passing non-zero out_bytes must supply a hoistable pure-uniform
+ * preamble (no external memory writes) and a fresh private output range
+ * [out_ptr, out_ptr + out_bytes) that does not alias any prior or future
+ * preamble's root_ptr or descriptor inputs, as hk_maybe_hoist_vertex_preamble()
+ * enforces. */
+bool hk_dispatch_preamble_cs_ex(struct hk_cmd_buffer *cmd,
+                                struct hk_shader *preamble_cs,
+                                uint64_t root_ptr, uint64_t out_ptr,
+                                size_t out_bytes);
+
 bool hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
                              struct hk_shader *preamble_cs, uint64_t root_ptr,
                              uint64_t out_ptr);
+
+/* Checks WAW disjointness against active wave outputs and guards against
+ * root_ptr landing directly inside a prior preamble's output buffer. Does not
+ * track full spanning read footprints or WAR against arbitrary prior inputs,
+ * so callers must obey the private-output contract above. */
+static inline bool
+hk_cs_preamble_overlap_can_add(const struct hk_cs *cs, uint64_t out_ptr,
+                               size_t out_bytes, uint64_t root_ptr)
+{
+   if (!out_bytes || !out_ptr || out_bytes > UINT64_MAX - out_ptr)
+      return false;
+
+   const uint64_t start = out_ptr;
+   const uint64_t end = out_ptr + out_bytes;
+   const unsigned count = cs->preamble_overlap_count;
+   const struct hk_preamble_overlap_range *r = cs->preamble_overlap_ranges;
+   unsigned pos = count;
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (root_ptr && root_ptr >= r[i].start && root_ptr < r[i].end)
+         return false;
+      if (start < r[i].end && end > r[i].start)
+         return false;
+      if (pos == count && start < r[i].start)
+         pos = i;
+   }
+
+   const bool merge_left = pos > 0 && r[pos - 1].end == start;
+   const bool merge_right = pos < count && end == r[pos].start;
+   return merge_left || merge_right || count < HK_PREAMBLE_OVERLAP_MAX_RANGES;
+}
+
+static inline void
+hk_cs_preamble_overlap_record(struct hk_cs *cs, uint64_t out_ptr,
+                              size_t out_bytes)
+{
+   assert(out_bytes > 0 && out_ptr != 0 && out_bytes <= UINT64_MAX - out_ptr);
+
+   const uint64_t start = out_ptr;
+   const uint64_t end = out_ptr + out_bytes;
+   unsigned count = cs->preamble_overlap_count;
+   struct hk_preamble_overlap_range *r = cs->preamble_overlap_ranges;
+   unsigned pos = count;
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (start < r[i].start) {
+         pos = i;
+         break;
+      }
+   }
+
+   const bool merge_left = pos > 0 && r[pos - 1].end == start;
+   const bool merge_right = pos < count && end == r[pos].start;
+
+   if (merge_left && merge_right) {
+      r[pos - 1].end = r[pos].end;
+      if (pos + 1 < count)
+         memmove(&r[pos], &r[pos + 1], (count - pos - 1) * sizeof(r[0]));
+      cs->preamble_overlap_count = (uint8_t)(count - 1);
+      return;
+   }
+   if (merge_left) {
+      r[pos - 1].end = end;
+      return;
+   }
+   if (merge_right) {
+      r[pos].start = start;
+      return;
+   }
+
+   assert(count < HK_PREAMBLE_OVERLAP_MAX_RANGES);
+   if (pos < count)
+      memmove(&r[pos + 1], &r[pos], (count - pos) * sizeof(r[0]));
+   r[pos] = (struct hk_preamble_overlap_range){.start = start, .end = end};
+   cs->preamble_overlap_count = (uint8_t)(count + 1);
+}
 
 void hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
                                   const VkCommandBufferBeginInfo *pBeginInfo);
@@ -14307,6 +14412,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->pending_indirect_arg_flush = false;
    cs->pending_memory_read_flush = false;
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+   cs->preamble_overlap_count = 0;
    cs->query_copy_end = NULL;
    if (!cmd->vk.base.device ||
        !hk_cdm_visible_completion(hk_cmd_buffer_device(cmd)))

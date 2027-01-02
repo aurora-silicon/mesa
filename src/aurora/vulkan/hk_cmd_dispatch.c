@@ -1293,8 +1293,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->overlap_precomp_end = NULL;
          cs->rt_batch_end = NULL;
          cs->query_copy_end = NULL;
-         if (!hk_cdm_visible_completion(dev) || memory_scope)
+         if (!hk_cdm_visible_completion(dev) || memory_scope) {
             cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+            cs->preamble_overlap_count = 0;
+         }
          if ((!hk_cdm_visible_completion(dev) &&
               !agx_chip_indirect_geometry_flush(dev->dev.chip)) ||
              memory_scope)
@@ -1354,8 +1356,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->weak_barrier_end = NULL;
       cs->rt_batch_end = NULL;
       cs->query_copy_end = NULL;
-      if (!hk_cdm_visible_completion(dev) || memory_scope)
+      if (!hk_cdm_visible_completion(dev) || memory_scope) {
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+         cs->preamble_overlap_count = 0;
+      }
       if ((!hk_cdm_visible_completion(dev) &&
            !agx_chip_indirect_geometry_flush(dev->dev.chip)) ||
           memory_scope)
@@ -1721,6 +1725,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pre_gfx_needs_end_flush = false;
    cs->query_copy_end = NULL;
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+   cs->preamble_overlap_count = 0;
    cs->pending_xfer_requires_global_store = false;
    cs->pending_xfer_chain = false;
    cs->pending_xfer_reaches = 0;
@@ -3850,6 +3855,7 @@ hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cdm_note_alias_site_flags(
             cmd, cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
       cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      cs->preamble_overlap_count = 0;
    }
    /* hk_fs2cs_order_in_stream() takes the flag from a pass it let through. */
    hk_cdm_flush_deferred_att(cmd, cs);
@@ -4770,10 +4776,90 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    cs->stats.cmds++;
 }
 
+static void
+hk_preamble_prepare_pre_gfx(struct hk_cmd_buffer *cmd, struct hk_device *dev,
+                            struct hk_cs *cs)
+{
+   const uint8_t pending_overlap_class = cs->pending_pre_gfx_overlap_class;
+   const bool cross_class =
+      pending_overlap_class != HK_PRE_GFX_OVERLAP_NONE &&
+      pending_overlap_class != HK_PRE_GFX_OVERLAP_PREAMBLE;
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      if (cs->pending_dgc_prep_flush || cs->pending_indirect_vdm_flush ||
+          cs->pending_robust_index_flush || cross_class) {
+         cs->overlap_precomp_end = NULL;
+         cs->preamble_overlap_count = 0;
+         if (!hk_cdm_visible_completion(dev) ||
+             cs->current == cs->memory_flush_end) {
+            cs->pending_dgc_prep_flush = false;
+            cs->pending_indirect_vdm_flush = false;
+            cs->pending_robust_index_flush = false;
+            if (cross_class)
+               cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+         }
+      }
+      hk_cdm_flush_deferred_att(cmd, cs);
+      return;
+   }
+
+   if (cs->pending_robust_index_flush) {
+      if (hk_cdm_visibility_flush_needed(dev, cs, false)) {
+         hk_cdm_ensure_flush_space(cmd, cs);
+         hk_cdm_visibility_flush(dev, cs, false);
+      }
+      cs->pending_robust_index_flush = false;
+   }
+   if (cs->pending_indirect_vdm_flush) {
+      const bool need_mem = hk_cdm_visible_completion(dev);
+      if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+         hk_cdm_ensure_flush_space(cmd, cs);
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+      }
+      cs->pending_indirect_vdm_flush = false;
+   }
+   if (cs->pending_dgc_prep_flush) {
+      const bool need_mem = hk_cdm_visible_completion(dev);
+      if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+         hk_cdm_ensure_flush_space(cmd, cs);
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+      }
+      cs->pending_dgc_prep_flush = false;
+   }
+   if (cross_class) {
+      const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+      const bool need_mem =
+         hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd) ||
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+      if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+         hk_cdm_ensure_flush_space(cmd, cs);
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+      }
+      if (!need_mem && pending_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP)
+         hk_cdm_note_alias_site_flags(
+            cmd, cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
+      cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      cs->preamble_overlap_count = 0;
+   }
+   hk_cdm_flush_deferred_att(cmd, cs);
+}
+
 bool
 hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
                         struct hk_shader *preamble_cs, uint64_t root_ptr,
                         uint64_t out_ptr)
+{
+   const size_t out_bytes =
+      preamble_cs ? (size_t)preamble_cs->b.info.agx3_preamble_out_size_halfs * 2u
+                  : 0u;
+   return hk_dispatch_preamble_cs_ex(cmd, preamble_cs, root_ptr, out_ptr,
+                                     out_bytes);
+}
+
+bool
+hk_dispatch_preamble_cs_ex(struct hk_cmd_buffer *cmd,
+                           struct hk_shader *preamble_cs, uint64_t root_ptr,
+                           uint64_t out_ptr, size_t out_bytes)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = preamble_cs ? preamble_cs->only_linked : NULL;
@@ -4841,6 +4927,18 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
    if (!cs)
       return false;
 
+   hk_preamble_prepare_pre_gfx(cmd, dev, cs);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   const bool valid_out_range =
+      out_bytes > 0 && out_ptr != 0 && out_bytes <= UINT64_MAX - out_ptr;
+   const bool allow_overlap =
+      valid_out_range && !HK_PERF(dev, FULLCDMBARRIER) &&
+      hk_cdm_flush_recorded(dev) &&
+      scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+
    if (agx_chip_native_agx3(dev->dev.chip)) {
       const struct agx3_g17p_compute_program_desc desc = {
          .shader_va = shader_va,
@@ -4871,16 +4969,45 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
          .data = (uint8_t *)cs->current,
          .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
       };
+      const bool can_rewind =
+         allow_overlap &&
+         cs->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_PREAMBLE &&
+         cs->overlap_precomp_end && cs->current == cs->overlap_precomp_end &&
+         cs->current == cs->weak_barrier_end &&
+         hk_cs_preamble_overlap_can_add(cs, out_ptr, out_bytes, root_ptr);
+      void *saved_cur = NULL;
+      if (can_rewind) {
+         saved_cur = cs->current;
+         cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+         sink.data = (uint8_t *)cs->current;
+         sink.capacity += AGX3_CDM_BARRIER_SIZE;
+      }
       if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
              &program.launch, &direct, 0,
-             agx_dev_g15_spill_launch(&dev->dev), &sink))
+             agx_dev_g15_spill_launch(&dev->dev), &sink)) {
+         if (saved_cur)
+            cs->current = saved_cur;
          return false;
+      }
 
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       /* Later CDM helpers can copy the address of the output into vertex
-       * programs, but only VDM reads the values. Share their final flush,
-       * or upgrade the stream's tail when no helper has flushed it. */
+       * programs, but only VDM reads the values. Consecutive disjoint
+       * preambles overlap in one wave and share a single visibility flush at
+       * any cross-class boundary or stream close. */
       cs->weak_barrier_end = cs->current;
+      cs->app_dispatch_end = NULL;
+      if (allow_overlap) {
+         if (!can_rewind)
+            cs->preamble_overlap_count = 0;
+         hk_cs_preamble_overlap_record(cs, out_ptr, out_bytes);
+         cs->overlap_precomp_end = cs->current;
+         cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_PREAMBLE;
+      } else {
+         cs->overlap_precomp_end = NULL;
+         cs->preamble_overlap_count = 0;
+         cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      }
       if (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev))
          hk_m5_compute_resources(cs, scratch_size, 0, local_B, 1);
       cs->pre_gfx_writes_preamble = true;
@@ -4967,19 +5094,47 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
          .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
       };
       const bool will_seal = cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES;
+      uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+      if (will_seal) {
+         if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
+             sink.capacity < sizeof(terminate))
+            return false;
+         sink.capacity -= sizeof(terminate);
+      }
+      const bool allow_g18_overlap = allow_overlap && !will_seal;
+      const bool can_rewind =
+         allow_overlap &&
+         cs->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_PREAMBLE &&
+         cs->overlap_precomp_end && cs->current == cs->overlap_precomp_end &&
+         cs->current == cs->strong_flush_end && cs->current != cs->alias_pin &&
+         hk_cs_preamble_overlap_can_add(cs, out_ptr, out_bytes, root_ptr);
+      void *saved_cur = NULL;
+      if (can_rewind) {
+         saved_cur = cs->current;
+         cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+         sink.data = (uint8_t *)cs->current;
+         sink.capacity += AGX3_CDM_BARRIER_SIZE;
+         cs->strong_flush_end = NULL;
+      }
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
       const bool ro_shadow_buf_writes = cs->may_write_ro_shadow_buf;
       const bool sparse_xfer_dst = cs->has_unflushed_sparse_xfer_dst;
       const bool flush_mem =
-         hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd) ||
+         (!allow_g18_overlap && hk_cdm_visible_completion(dev)) ||
+         hk_cmd_alias_scope(cmd) ||
          (will_seal &&
           (sparse_xfer_dst || cs->pending_gfx_visibility_alias ||
            (hk_cdm_opt_img_alias_active(dev) && opt_img_writes) ||
            (dev->host_alias.dynamic && ro_shadow_buf_writes &&
             p_atomic_read(&dev->ro_shadow_writable_live) != 0)));
       if (!agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
-                                                       flush_mem, &sink))
+                                                       flush_mem, &sink)) {
+         if (saved_cur) {
+            cs->current = saved_cur;
+            cs->strong_flush_end = saved_cur;
+         }
          return false;
+      }
 
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
       if (flush_mem) {
@@ -4996,10 +5151,6 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
                (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
                   (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
          }
-         uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
-         if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
-             sink.capacity - sink.length < sizeof(terminate))
-            return false;
          memcpy(sink.data + sink.length, terminate, sizeof(terminate));
          sink.length += sizeof(terminate);
          cs->g18_dispatch_sealed = true;
@@ -5010,7 +5161,18 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
       cs->memory_flush_end = flush_mem ? after_launch : NULL;
       cs->weak_barrier_end = NULL;
       cs->app_dispatch_end = NULL;
-      cs->overlap_precomp_end = NULL;
+      if (allow_g18_overlap) {
+         if (!can_rewind)
+            cs->preamble_overlap_count = 0;
+         hk_cs_preamble_overlap_record(cs, out_ptr, out_bytes);
+         cs->overlap_precomp_end = after_launch;
+         cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_PREAMBLE;
+      } else {
+         cs->overlap_precomp_end = NULL;
+         cs->preamble_overlap_count = 0;
+         if (flush_mem || !hk_cdm_visible_completion(dev))
+            cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      }
       cs->pre_gfx_writes_preamble = true;
       const struct drm_asahi_g18_compute_resources launch_res = {
          .version = 2,
@@ -5076,13 +5238,39 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
       .data = (uint8_t *)cs->current,
       .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
    };
-   if (!agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink))
+   const bool can_rewind =
+      allow_overlap &&
+      cs->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_PREAMBLE &&
+      cs->overlap_precomp_end && cs->current == cs->overlap_precomp_end &&
+      cs->current == cs->weak_barrier_end &&
+      hk_cs_preamble_overlap_can_add(cs, out_ptr, out_bytes, root_ptr);
+   void *saved_cur = NULL;
+   if (can_rewind) {
+      saved_cur = cs->current;
+      cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      sink.data = (uint8_t *)cs->current;
+      sink.capacity += AGX3_CDM_BARRIER_SIZE;
+   }
+   if (!agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink)) {
+      if (saved_cur)
+         cs->current = saved_cur;
       return false;
+   }
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = NULL;
-   cs->overlap_precomp_end = NULL;
+   if (allow_overlap) {
+      if (!can_rewind)
+         cs->preamble_overlap_count = 0;
+      hk_cs_preamble_overlap_record(cs, out_ptr, out_bytes);
+      cs->overlap_precomp_end = cs->current;
+      cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_PREAMBLE;
+   } else {
+      cs->overlap_precomp_end = NULL;
+      cs->preamble_overlap_count = 0;
+      cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+   }
    cs->pre_gfx_writes_preamble = true;
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B, 1);

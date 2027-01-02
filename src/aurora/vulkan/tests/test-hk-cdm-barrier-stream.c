@@ -20813,6 +20813,338 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
 #undef G17D_INIT
 }
 
+static void
+test_pre_gfx_parallel_preambles(void)
+{
+   /* 0. Sorted coalescing output-range tracker: contiguous pool allocations
+    *    coalesce into 1 interval across 64 launches, bridging intervals merge
+    *    left+right, WAW/RAW overlaps are rejected, and >16 disjoint gaps
+    *    conservatively split the wave. */
+   {
+      struct hk_cs cs = {0};
+      const uint64_t root_va = UINT64_C(0x50000000);
+      for (unsigned i = 0; i < 64; ++i) {
+         const uint64_t out = UINT64_C(0x60000000) + (uint64_t)i * 64u;
+         assert(hk_cs_preamble_overlap_can_add(&cs, out, 64, root_va));
+         hk_cs_preamble_overlap_record(&cs, out, 64);
+      }
+      assert(cs.preamble_overlap_count == 1);
+      assert(cs.preamble_overlap_ranges[0].start == UINT64_C(0x60000000));
+      assert(cs.preamble_overlap_ranges[0].end ==
+             UINT64_C(0x60000000) + 64u * 64u);
+
+      /* WAW overlap (partial and exact) and RAW overlap (root_ptr inside
+       * prior output) must be rejected without mutating the interval list. */
+      assert(!hk_cs_preamble_overlap_can_add(&cs, UINT64_C(0x60000020), 64,
+                                             root_va));
+      assert(!hk_cs_preamble_overlap_can_add(&cs, UINT64_C(0x60000000), 64,
+                                             root_va));
+      assert(!hk_cs_preamble_overlap_can_add(&cs, UINT64_C(0x70000000), 64,
+                                             UINT64_C(0x60000010)));
+      assert(!hk_cs_preamble_overlap_can_add(&cs, UINT64_C(0x70000000), 0,
+                                             root_va));
+      assert(!hk_cs_preamble_overlap_can_add(&cs, 0, 64, root_va));
+      assert(!hk_cs_preamble_overlap_can_add(&cs, UINT64_MAX - 16u, 64,
+                                             root_va));
+
+      /* Bridging two non-adjacent intervals merges them into one. */
+      memset(&cs, 0, sizeof(cs));
+      assert(hk_cs_preamble_overlap_can_add(&cs, UINT64_C(0x1000), 64, root_va));
+      hk_cs_preamble_overlap_record(&cs, UINT64_C(0x1000), 64);
+      assert(hk_cs_preamble_overlap_can_add(&cs, UINT64_C(0x1080), 64, root_va));
+      hk_cs_preamble_overlap_record(&cs, UINT64_C(0x1080), 64);
+      assert(cs.preamble_overlap_count == 2);
+      assert(hk_cs_preamble_overlap_can_add(&cs, UINT64_C(0x1040), 64, root_va));
+      hk_cs_preamble_overlap_record(&cs, UINT64_C(0x1040), 64);
+      assert(cs.preamble_overlap_count == 1);
+      assert(cs.preamble_overlap_ranges[0].start == UINT64_C(0x1000));
+      assert(cs.preamble_overlap_ranges[0].end == UINT64_C(0x10c0));
+
+      /* Capacity cap (16 non-adjacent ranges) rejects a 17th disjoint gap. */
+      memset(&cs, 0, sizeof(cs));
+      for (unsigned i = 0; i < HK_PREAMBLE_OVERLAP_MAX_RANGES; ++i) {
+         const uint64_t out = UINT64_C(0x20000000) + (uint64_t)i * 256u;
+         assert(hk_cs_preamble_overlap_can_add(&cs, out, 64, root_va));
+         hk_cs_preamble_overlap_record(&cs, out, 64);
+      }
+      assert(cs.preamble_overlap_count == HK_PREAMBLE_OVERLAP_MAX_RANGES);
+      assert(!hk_cs_preamble_overlap_can_add(
+         &cs, UINT64_C(0x20000000) + HK_PREAMBLE_OVERLAP_MAX_RANGES * 256u, 64,
+         root_va));
+   }
+
+   /* 1. G17P (HAL200) and M5 (HAL300): consecutive disjoint hoisted preambles
+    *    overlap in pre_gfx by rewinding trailing weak barriers, guard WAW/RAW
+    *    overlaps, honor FULLCDMBARRIER and out_bytes=0, and materialize
+    *    explicit cross-class (VDM/DGC/DECOMP) and end-of-stream flushes. */
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+      bool expect_memory_scope;
+   } chips[] = {
+      {AGX_CHIP_G17P, 17, false},
+      {AGX_CHIP_G17S, 17, true},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct precomp_barrier_fixture *pf = calloc(1, sizeof(*pf));
+      assert(pf != NULL);
+      precomp_barrier_fixture_init(pf, chips[ci].chip, chips[ci].arch, 0);
+      pf->base.dev.dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+         DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
+      pf->base.cmd.current_cs.cs = NULL;
+      pf->base.cmd.current_cs.pre_gfx = &pf->base.cs;
+
+      struct hk_shader preamble_cs = {0};
+      preamble_cs.info.stage = MESA_SHADER_COMPUTE;
+      preamble_cs.b.info.stage = MESA_SHADER_COMPUTE;
+      preamble_cs.b.info.agx3_staging_known = true;
+      preamble_cs.b.info.agx3_staging_halfs = 8;
+      preamble_cs.b.info.agx3_preamble_out_size_halfs = 32;
+      preamble_cs.only_linked = &pf->linked;
+
+      const uint64_t root_va = UINT64_C(0x31000000);
+      const uint64_t out_base = UINT64_C(0x30001000);
+
+      /* (a) Positive: 3 disjoint 64B preambles coalesce into 1 parallel wave
+       *     with 2 rewound weak barriers and 0 intermediate flushes. */
+      uint8_t *p0 = (uint8_t *)pf->base.cs.current;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base, 64));
+      uint8_t *p1 = (uint8_t *)pf->base.cs.current;
+      const size_t full_launch_B = (size_t)(p1 - p0);
+      assert(full_launch_B > AGX3_CDM_BARRIER_SIZE);
+      assert(pf->base.cs.stats.cmds == 1 && pf->base.cs.stats.flushes == 0);
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_PREAMBLE);
+      assert(pf->base.cs.overlap_precomp_end == pf->base.cs.current);
+      assert(pf->base.cs.weak_barrier_end == pf->base.cs.current);
+
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        root_va + 0x100, out_base + 64, 64));
+      uint8_t *p2 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p2 - p1) == full_launch_B - AGX3_CDM_BARRIER_SIZE);
+
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        root_va + 0x200, out_base + 128, 64));
+      uint8_t *p3 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p3 - p2) == full_launch_B - AGX3_CDM_BARRIER_SIZE);
+      assert(pf->base.cs.stats.cmds == 3 && pf->base.cs.stats.flushes == 0);
+      assert(pf->base.cs.preamble_overlap_count == 1);
+
+      /* (b) Negative (WAW overlap): overlapping out_ptr keeps prior weak
+       *     barrier intact (full_launch_B delta, no rewind). */
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        root_va + 0x300, out_base + 96, 64));
+      uint8_t *p4 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p4 - p3) == full_launch_B);
+      assert(pf->base.cs.preamble_overlap_count == 1);
+      assert(pf->base.cs.preamble_overlap_ranges[0].start == out_base + 96);
+
+      /* (c) Negative (RAW overlap): root_ptr inside prior out_ptr keeps
+       *     prior weak barrier intact. */
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        out_base + 112, out_base + 512, 64));
+      uint8_t *p5 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p5 - p4) == full_launch_B);
+
+      /* (d) Negative (out_bytes == 0): stays conservative with no rewind. */
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 1024, 0));
+      uint8_t *p6 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p6 - p5) == full_launch_B);
+      assert(pf->base.cs.overlap_precomp_end == NULL);
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_NONE);
+
+      /* (e) Cross-class consumer transition: active PREAMBLE wave flushes
+       *     explicitly before a subsequent VDM/NONE helper launches. */
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 2048, 64));
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_PREAMBLE);
+      assert(pf->base.cs.stats.flushes == 0);
+      pf->base.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+      hk_agx3_prepare_cdm_dispatch_ex(&pf->base.cmd, &pf->base.cs, true, false);
+      assert(pf->base.cs.stats.flushes == 1);
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_NONE);
+      assert(pf->base.cs.preamble_overlap_count == 0);
+      assert(pf->base.cs.strong_flush_end == pf->base.cs.current);
+      pf->base.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+
+      /* (f) Cross-class producer transitions: pending VDM, DGC_PREP, and
+       *     DECOMP work each flush explicitly BEFORE a hoisted preamble runs. */
+      pf->base.cs.weak_barrier_end = pf->base.cs.current;
+      pf->base.cs.strong_flush_end = NULL;
+      pf->base.cs.memory_flush_end = NULL;
+      pf->base.cs.overlap_precomp_end = pf->base.cs.current;
+      pf->base.cs.pending_robust_index_flush = true;
+      pf->base.cs.pending_indirect_vdm_flush = true;
+      pf->base.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+      uint8_t *before_cross = (uint8_t *)pf->base.cs.current;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 4096, 64));
+      assert(pf->base.cs.stats.flushes == 2);
+      assert(!pf->base.cs.pending_robust_index_flush &&
+             !pf->base.cs.pending_indirect_vdm_flush);
+      assert((size_t)((uint8_t *)pf->base.cs.current - before_cross) ==
+             full_launch_B);
+
+      pf->base.cs.weak_barrier_end = pf->base.cs.current;
+      pf->base.cs.strong_flush_end = NULL;
+      pf->base.cs.memory_flush_end = NULL;
+      pf->base.cs.overlap_precomp_end = pf->base.cs.current;
+      pf->base.cs.pending_dgc_prep_flush = true;
+      pf->base.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_DGC_PREP;
+      before_cross = (uint8_t *)pf->base.cs.current;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 4224, 64));
+      assert(pf->base.cs.stats.flushes == 3);
+      assert(!pf->base.cs.pending_dgc_prep_flush);
+      assert((size_t)((uint8_t *)pf->base.cs.current - before_cross) ==
+             full_launch_B);
+
+      pf->base.cs.weak_barrier_end = pf->base.cs.current;
+      pf->base.cs.strong_flush_end = NULL;
+      pf->base.cs.memory_flush_end = NULL;
+      pf->base.cs.overlap_precomp_end = pf->base.cs.current;
+      pf->base.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_DECOMP;
+      before_cross = (uint8_t *)pf->base.cs.current;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 4288, 64));
+      assert(pf->base.cs.stats.flushes == 4);
+      assert((size_t)((uint8_t *)pf->base.cs.current - before_cross) ==
+             full_launch_B);
+
+      /* (g) Negative (HK_PERF_FULLCDMBARRIER): disables preamble overlap. */
+      pf->base.dev.perftest |= HK_PERF_FULLCDMBARRIER;
+      uint8_t *before_full = (uint8_t *)pf->base.cs.current;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 4160, 64));
+      assert((size_t)((uint8_t *)pf->base.cs.current - before_full) ==
+             full_launch_B);
+      assert(pf->base.cs.overlap_precomp_end == NULL);
+      pf->base.dev.perftest &= ~HK_PERF_FULLCDMBARRIER;
+
+      /* (h) Close an active wave. Both upgrade the weak tail in place.
+       * Only HAL300 uses COMPUTE_VISIBLE_COMPLETION for memory scope,
+       * even with the feature bit set on both fixtures. */
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 4352, 64));
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_PREAMBLE);
+      assert(pf->base.cs.preamble_overlap_count == 1);
+      void *end = pf->base.cs.current;
+      assert(pf->base.cs.weak_barrier_end == end);
+      const unsigned flushes_before_end = pf->base.cs.stats.flushes;
+      hk_cdm_end_stream_flush(&pf->base.cmd, &pf->base.cs);
+      assert(pf->base.cs.stats.flushes == flushes_before_end + 1);
+      assert(pf->base.cs.current == end);
+      assert(pf->base.cs.weak_barrier_end == NULL);
+      assert(pf->base.cs.strong_flush_end == end);
+      const bool memory = chips[ci].expect_memory_scope;
+      assert(pf->base.cs.memory_flush_end == (memory ? end : NULL));
+      uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+      assert(hk_cdm_pack_visibility_flush(&pf->base.dev, memory, packed));
+      assert(memcmp((uint8_t *)end - sizeof(packed), packed, sizeof(packed)) == 0);
+      assert(pf->base.cs.preamble_overlap_count == 0);
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_NONE);
+
+      util_dynarray_fini(&pf->base.cs.compute_resources);
+      precomp_barrier_fixture_fini(pf);
+      free(pf);
+   }
+
+   /* 2. G18G (AGX3D): disjoint preambles overlap while keeping flags=5 on
+    *    every launch, overlapping out_ptr stays serialized, and out_bytes == 0
+    *    retains immediate memory_flush_end under COMPUTE_VISIBLE_COMPLETION. */
+   {
+      struct precomp_barrier_fixture *pf = calloc(1, sizeof(*pf));
+      assert(pf != NULL);
+      precomp_barrier_fixture_init(pf, AGX_CHIP_G18G, 18, 0);
+      pf->base.dev.dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+         DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+      pf->ioto_va.addr = UINT64_C(0x100090000);
+      pf->base.cmd.ioto.base = pf->ioto_va.addr;
+      pf->base.cmd.current_cs.cs = NULL;
+      pf->base.cmd.current_cs.pre_gfx = &pf->base.cs;
+
+      struct hk_shader preamble_cs = {0};
+      preamble_cs.info.stage = MESA_SHADER_COMPUTE;
+      preamble_cs.b.info.stage = MESA_SHADER_COMPUTE;
+      preamble_cs.b.info.agx3_staging_known = true;
+      preamble_cs.b.info.agx3_staging_halfs = 8;
+      preamble_cs.only_linked = &pf->linked;
+
+      const uint64_t root_va = UINT64_C(0x31000000);
+      const uint64_t out_base = UINT64_C(0x30001000);
+
+      uint8_t *p0 = (uint8_t *)pf->base.cs.current;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base, 64));
+      uint8_t *p1 = (uint8_t *)pf->base.cs.current;
+      const size_t full_launch_B = (size_t)(p1 - p0);
+      assert(pf->base.cs.strong_flush_end == pf->base.cs.current);
+      assert(pf->base.cs.memory_flush_end == NULL);
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_PREAMBLE);
+
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        root_va + 0x100, out_base + 64, 64));
+      uint8_t *p2 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p2 - p1) == full_launch_B - AGX3_CDM_BARRIER_SIZE);
+      assert(pf->base.cs.strong_flush_end == pf->base.cs.current);
+
+      /* Overlapping out_ptr must NOT rewind prior flags=5 barrier. */
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        root_va + 0x200, out_base + 32, 64));
+      uint8_t *p3 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p3 - p2) == full_launch_B);
+
+      /* Alias pin blocks rewind even when out_ptr is disjoint. */
+      pf->base.cs.alias_pin = pf->base.cs.current;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        root_va + 0x300, out_base + 256, 64));
+      uint8_t *p4 = (uint8_t *)pf->base.cs.current;
+      assert((size_t)(p4 - p3) == full_launch_B);
+      pf->base.cs.alias_pin = NULL;
+
+      /* out_bytes == 0 retains immediate memory-scoped flush. */
+      assert(hk_dispatch_preamble_cs(&pf->base.cmd, &preamble_cs, root_va,
+                                     out_base + 512));
+      assert(pf->base.cs.strong_flush_end == pf->base.cs.current);
+      assert(pf->base.cs.memory_flush_end == pf->base.cs.strong_flush_end);
+      assert(pf->base.cs.overlap_precomp_end == NULL);
+
+      /* Sealing launch rewinds disjoint predecessor, emits memory-scoped
+       * flags=5, appends stream terminate, and clears overlap state. */
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs, root_va,
+                                        out_base + 1024, 64));
+      assert(pf->base.cs.overlap_precomp_end == pf->base.cs.current);
+      uint8_t *before_seal = (uint8_t *)pf->base.cs.current;
+      pf->base.cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
+      assert(hk_dispatch_preamble_cs_ex(&pf->base.cmd, &preamble_cs,
+                                        root_va + 0x400, out_base + 1088, 64));
+      assert(pf->base.cs.g18_dispatch_sealed);
+      assert(pf->base.cs.memory_flush_end == pf->base.cs.strong_flush_end);
+      assert((uint8_t *)pf->base.cs.current ==
+             (uint8_t *)pf->base.cs.strong_flush_end +
+                AGX3_CDM_STREAM_TERMINATE_SIZE);
+      assert((size_t)((uint8_t *)pf->base.cs.strong_flush_end - before_seal) ==
+             full_launch_B - AGX3_CDM_BARRIER_SIZE);
+      assert(pf->base.cs.overlap_precomp_end == NULL);
+      assert(pf->base.cs.pending_pre_gfx_overlap_class ==
+             HK_PRE_GFX_OVERLAP_NONE);
+
+      precomp_barrier_fixture_fini(pf);
+      free(pf);
+   }
+}
+
 int
 main(void)
 {
@@ -20886,6 +21218,7 @@ main(void)
    test_agx3_defer_optimal_image_write_flush();
    test_agx3_read_only_vdm_src_and_mem_write_dst();
    test_m5_preamble_end_stream_flush();
+   test_pre_gfx_parallel_preambles();
    test_explicit_query_and_agx2_overlap_barriers();
    test_agx3_memory_read_deferred_cdm_flush();
    test_g15_indirect_geom_in_place_upgrade();
