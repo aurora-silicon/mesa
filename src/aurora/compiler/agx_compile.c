@@ -44970,6 +44970,16 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+       !key->fast_compile && !key->is_helper && is_agx3) {
+      bool sparse_loop = false;
+      NIR_PASS(sparse_loop, nir, agx_nir_opt_sparse_loop);
+      if (sparse_loop) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
+   if (stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
        !key->is_helper && agx_nir_opt_selected_gradient(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
