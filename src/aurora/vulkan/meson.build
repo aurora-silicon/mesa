@@ -2835,11 +2835,17 @@ if with_tests and ld_args_gc_sections.length() > 0
                       dep_m]),
       suite : ['asahi', 'lavapipe'], timeout : 120)
     # The fused leaf shader needs eight lanes, which llvmpipe has on Arm if told.
-    test('hk_instance_bounds', executable('hk_instance_bounds_test',
+    hk_instance_bounds_test = executable('hk_instance_bounds_test',
       files('tests/test-hk-instance-bounds.c'), hk_bvh_spv, vk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
-      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
-      env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi', 'lavapipe'], timeout : 120)
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m])
+    # Keep the full standalone executable; split independent pipe families
+    # so the Lavapipe suite does not finish on one long serial test.
+    foreach shard : range(3)
+      test('hk_instance_bounds_' + shard.to_string(), hk_instance_bounds_test,
+        args : [shard.to_string()], env : ['LP_NATIVE_VECTOR_WIDTH=256'],
+        suite : ['asahi', 'lavapipe'], timeout : 120)
+    endforeach
     # So do the native node encoders.
     hk_as_update_counts_test = executable('hk_as_update_counts_test',
       files('tests/test-hk-as-update-counts.c'), hk_bvh_spv, vk_bvh_spv,
