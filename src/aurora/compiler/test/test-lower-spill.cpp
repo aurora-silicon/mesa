@@ -2336,3 +2336,609 @@ TEST_F(LowerSpill, Agx3WidenScalarI16WindowRejectsHazardsAndMisalignment)
       ralloc_free(lmem);
    }
 }
+
+static void
+init_spill_slot_shader(agx_context *ctx, void *mem, agx_shader_key *key,
+                       struct agx_shader_info *out, enum agx_chip chip,
+                       uint32_t max_scratch_B)
+{
+   *key = {};
+   agx_device_key_set_target(&key->dev, chip);
+   key->has_scratch = true;
+   key->max_scratch_B = max_scratch_B;
+   *out = {};
+   ctx->key = key;
+   ctx->out = out;
+   ctx->stage = MESA_SHADER_COMPUTE;
+   ctx->nir = rzalloc(mem, nir_shader);
+   ctx->nir->info.stage = MESA_SHADER_COMPUTE;
+   ctx->nir->info.workgroup_size[0] = 1;
+   ctx->nir->info.workgroup_size[1] = 1;
+   ctx->nir->info.workgroup_size[2] = 1;
+}
+
+static agx_index
+build_uniform_vec(agx_builder *b, enum agx_size sz, unsigned chans,
+                  unsigned base_u)
+{
+   agx_index v = agx_vec_temp(b->shader, sz, chans);
+   if (chans == 1) {
+      agx_mov_to(b, v, agx_uniform(base_u, sz));
+      return v;
+   }
+   agx_index elems[8];
+   const unsigned step = agx_size_align_16(sz);
+   for (unsigned c = 0; c < chans; ++c) {
+      elems[c] = agx_temp(b->shader, sz);
+      agx_mov_to(b, elems[c], agx_uniform(base_u + c * step, sz));
+   }
+   agx_instr *col = agx_collect_to(b, v, chans);
+   for (unsigned c = 0; c < chans; ++c)
+      col->src[c] = elems[c];
+   return v;
+}
+
+static agx_instr *
+spill_uniform_vec(agx_builder *b, enum agx_size sz, unsigned chans,
+                  unsigned base_u, agx_index *mem_out)
+{
+   agx_index v = build_uniform_vec(b, sz, chans, base_u);
+   agx_index m = agx_vec_temp(b->shader, sz, chans);
+   m.memory = true;
+   *mem_out = m;
+   return agx_mov_to(b, m, v);
+}
+
+static agx_instr *
+reload_and_consume_vec(agx_builder *b, agx_index mem)
+{
+   const enum agx_size sz = mem.size;
+   const unsigned chans = agx_channels(mem);
+   agx_index reloaded = agx_vec_temp(b->shader, sz, chans);
+   agx_instr *ld = agx_mov_to(b, reloaded, mem);
+   if (chans == 1) {
+      agx_unit_test(b, reloaded);
+   } else {
+      agx_instr *sp = agx_split(b, chans, reloaded);
+      for (unsigned c = 0; c < chans; ++c) {
+         sp->dest[c] = agx_temp(b->shader, sz);
+         agx_unit_test(b, sp->dest[c]);
+      }
+   }
+   return ld;
+}
+
+struct slot_span {
+   unsigned start;
+   unsigned halves;
+};
+
+static void
+expect_disjoint_slots(const std::vector<slot_span> &spans,
+                      unsigned total_halves)
+{
+   for (size_t i = 0; i < spans.size(); ++i) {
+      EXPECT_LE(spans[i].start + spans[i].halves, total_halves);
+      for (size_t j = i + 1; j < spans.size(); ++j) {
+         const bool disjoint =
+            spans[i].start + spans[i].halves <= spans[j].start ||
+            spans[j].start + spans[j].halves <= spans[i].start;
+         EXPECT_TRUE(disjoint) << "overlap between span " << i << " ["
+                               << spans[i].start << ", "
+                               << spans[i].start + spans[i].halves
+                               << ") and span " << j << " ["
+                               << spans[j].start << ", "
+                               << spans[j].start + spans[j].halves << ")";
+      }
+   }
+}
+
+static void
+verify_lowered_stack_ops(agx_context *ctx, bool expect_scalar_agx3,
+                         unsigned *i32_stores_out, unsigned *i32_loads_out,
+                         unsigned *stored_bytes_out)
+{
+   unsigned i32_stores = 0, i32_loads = 0, stored_bytes = 0;
+   unsigned total_ops = 0;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op != AGX_OPCODE_STACK_STORE && I->op != AGX_OPCODE_STACK_LOAD)
+         continue;
+      total_ops++;
+      const bool is_store = I->op == AGX_OPCODE_STACK_STORE;
+      const agx_index off = I->src[is_store ? 1 : 0];
+      ASSERT_EQ(off.type, AGX_INDEX_IMMEDIATE);
+      ASSERT_TRUE(I->format == AGX_FORMAT_I16 || I->format == AGX_FORMAT_I32);
+      const unsigned elem_B = I->format == AGX_FORMAT_I32 ? 4u : 2u;
+      const unsigned comps = util_bitcount(I->mask);
+      ASSERT_GT(comps, 0u);
+      if (expect_scalar_agx3)
+         EXPECT_EQ(I->mask, 1u);
+      EXPECT_EQ(off.value & (elem_B - 1u), 0u)
+         << "misaligned stack offset " << off.value << " for elem_B=" << elem_B;
+      EXPECT_GE(off.value, ctx->spill_base_B);
+      EXPECT_LE(off.value + comps * elem_B, ctx->scratch_size_B);
+      if (is_store) {
+         stored_bytes += comps * elem_B;
+         if (I->format == AGX_FORMAT_I32)
+            i32_stores++;
+      } else if (I->format == AGX_FORMAT_I32) {
+         i32_loads++;
+      }
+   }
+
+   EXPECT_GT(total_ops, 0u);
+   if (i32_stores_out)
+      *i32_stores_out = i32_stores;
+   if (i32_loads_out)
+      *i32_loads_out = i32_loads;
+   if (stored_bytes_out)
+      *stored_bytes_out = stored_bytes;
+}
+
+TEST(SpillSlots, NonPow2Pack32BitVec3Vec4Vec6ReducesScratch)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, chip, 0);
+
+      /* Simultaneously live: f32 (2h) + 2x f32vec3 (6h each) + f32vec4 (8h) +
+       * f32vec6 (12h) = 34 halves = 68 B (vs 48 halves = 96 B with power-of-two
+       * rounding and alignment, a 29.2% reduction). */
+      agx_index m_s, m_v3a, m_v3b, m_v4, m_v6;
+      agx_instr *st_s = spill_uniform_vec(b, AGX_SIZE_32, 1, 0, &m_s);
+      agx_instr *st_v3a = spill_uniform_vec(b, AGX_SIZE_32, 3, 2, &m_v3a);
+      agx_instr *st_v3b = spill_uniform_vec(b, AGX_SIZE_32, 3, 8, &m_v3b);
+      agx_instr *st_v4 = spill_uniform_vec(b, AGX_SIZE_32, 4, 14, &m_v4);
+      agx_instr *st_v6 = spill_uniform_vec(b, AGX_SIZE_32, 6, 22, &m_v6);
+
+      reload_and_consume_vec(b, m_s);
+      reload_and_consume_vec(b, m_v3a);
+      reload_and_consume_vec(b, m_v3b);
+      reload_and_consume_vec(b, m_v4);
+      reload_and_consume_vec(b, m_v6);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      ASSERT_FALSE(b->shader->ra_mem_exhausted);
+      EXPECT_EQ(b->shader->scratch_size_B, 68u);
+
+      const std::vector<slot_span> spans = {
+         {st_s->dest[0].value, 2u},
+         {st_v3a->dest[0].value, 6u},
+         {st_v3b->dest[0].value, 6u},
+         {st_v4->dest[0].value, 8u},
+         {st_v6->dest[0].value, 12u},
+      };
+      for (const slot_span &sp : spans)
+         EXPECT_EQ(sp.start % 2u, 0u);
+      expect_disjoint_slots(spans, 34u);
+
+      agx_lower_spill(b->shader);
+      const bool is_agx3 = agx_isa_is_agx3(key.dev.encoding);
+      if (is_agx3)
+         agx3_split_vector_stack_access(b->shader);
+
+      unsigned stored_B = 0;
+      verify_lowered_stack_ops(b->shader, is_agx3, NULL, NULL, &stored_B);
+      EXPECT_EQ(stored_B, 68u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(SpillSlots, NonPow2Pack16BitVec3Vec4Vec6AndW32Alignment)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, chip, 0);
+
+      /* Interleave 16-bit scalars (align=1) with f16vec2/3/4/6 (align=2):
+       * vectors keep 4-byte TPS alignment for AGX3 W32 pair widening while
+       * scalar 16-bit spills backfill the odd half holes with zero waste
+       * (1 + 2 + 3 + 1 + 4 + 1 + 6 = 18 halves = 36 B vs 48 B previously). */
+      agx_index m_h1a, m_h2, m_h3, m_h1b, m_h4, m_h1c, m_h6;
+      agx_instr *st_h1a = spill_uniform_vec(b, AGX_SIZE_16, 1, 0, &m_h1a);
+      agx_instr *st_h2 = spill_uniform_vec(b, AGX_SIZE_16, 2, 2, &m_h2);
+      agx_instr *st_h3 = spill_uniform_vec(b, AGX_SIZE_16, 3, 4, &m_h3);
+      agx_instr *st_h1b = spill_uniform_vec(b, AGX_SIZE_16, 1, 8, &m_h1b);
+      agx_instr *st_h4 = spill_uniform_vec(b, AGX_SIZE_16, 4, 10, &m_h4);
+      agx_instr *st_h1c = spill_uniform_vec(b, AGX_SIZE_16, 1, 14, &m_h1c);
+      agx_instr *st_h6 = spill_uniform_vec(b, AGX_SIZE_16, 6, 16, &m_h6);
+
+      reload_and_consume_vec(b, m_h1a);
+      reload_and_consume_vec(b, m_h2);
+      reload_and_consume_vec(b, m_h3);
+      reload_and_consume_vec(b, m_h1b);
+      reload_and_consume_vec(b, m_h4);
+      reload_and_consume_vec(b, m_h1c);
+      reload_and_consume_vec(b, m_h6);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      ASSERT_FALSE(b->shader->ra_mem_exhausted);
+      EXPECT_EQ(b->shader->scratch_size_B, 36u);
+
+      /* Multi-half 16-bit vectors must be 4-byte (2-half) aligned. */
+      EXPECT_EQ(st_h2->dest[0].value % 2u, 0u);
+      EXPECT_EQ(st_h3->dest[0].value % 2u, 0u);
+      EXPECT_EQ(st_h4->dest[0].value % 2u, 0u);
+      EXPECT_EQ(st_h6->dest[0].value % 2u, 0u);
+
+      /* Scalar 16-bit spills backfill odd holes at slots 1 and 7. */
+      EXPECT_EQ(st_h1b->dest[0].value, 1u);
+      EXPECT_EQ(st_h1c->dest[0].value, 7u);
+
+      const std::vector<slot_span> spans = {
+         {st_h1a->dest[0].value, 1u},
+         {st_h2->dest[0].value, 2u},
+         {st_h3->dest[0].value, 3u},
+         {st_h1b->dest[0].value, 1u},
+         {st_h4->dest[0].value, 4u},
+         {st_h1c->dest[0].value, 1u},
+         {st_h6->dest[0].value, 6u},
+      };
+      expect_disjoint_slots(spans, 18u);
+
+      agx_lower_spill(b->shader);
+      const bool is_agx3 = agx_isa_is_agx3(key.dev.encoding);
+      if (is_agx3)
+         agx3_split_vector_stack_access(b->shader);
+
+      unsigned i32_stores = 0, i32_loads = 0, stored_B = 0;
+      verify_lowered_stack_ops(b->shader, is_agx3, &i32_stores, &i32_loads,
+                               &stored_B);
+      EXPECT_EQ(stored_B, 36u);
+      if (is_agx3) {
+         /* W32 pair widening: f16vec2 (1) + f16vec3 (1) + f16vec4 (2) +
+          * f16vec6 (3) = at least 7 W32 stores and 7 W32 loads. */
+         EXPECT_GE(i32_stores, 7u);
+         EXPECT_GE(i32_loads, 7u);
+      }
+      ralloc_free(mem);
+   }
+}
+
+TEST(SpillSlots, SpillBaseAlignmentAndTightBoundEnforcement)
+{
+   /* A. Non-4-byte incoming scratch_size_B is aligned to 4 bytes before RA_MEM
+    * allocation so even RA_MEM slots always yield 4-byte-aligned TPS offsets. */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, chip, 0);
+      b->shader->scratch_size_B = 2u;
+
+      agx_index m_v3, m_h2;
+      spill_uniform_vec(b, AGX_SIZE_32, 3, 0, &m_v3);
+      spill_uniform_vec(b, AGX_SIZE_16, 2, 6, &m_h2);
+      reload_and_consume_vec(b, m_v3);
+      reload_and_consume_vec(b, m_h2);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_EQ(b->shader->spill_base_B, 4u);
+      EXPECT_EQ(b->shader->scratch_size_B, 20u);
+
+      agx_lower_spill(b->shader);
+      const bool is_agx3 = agx_isa_is_agx3(key.dev.encoding);
+      if (is_agx3)
+         agx3_split_vector_stack_access(b->shader);
+
+      verify_lowered_stack_ops(b->shader, is_agx3, NULL, NULL, NULL);
+      ralloc_free(mem);
+   }
+
+   /* B. Tight max_scratch_B = 40 B fits f32 (4 B) + f32vec3 (12 B) + f32vec6
+    * (24 B) = 40 B exactly (previously required 64 B and failed closed). */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, AGX_CHIP_G17P, 40u);
+
+      agx_index m_s, m_v3, m_v6;
+      spill_uniform_vec(b, AGX_SIZE_32, 1, 0, &m_s);
+      spill_uniform_vec(b, AGX_SIZE_32, 3, 2, &m_v3);
+      spill_uniform_vec(b, AGX_SIZE_32, 6, 8, &m_v6);
+      reload_and_consume_vec(b, m_s);
+      reload_and_consume_vec(b, m_v3);
+      reload_and_consume_vec(b, m_v6);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      ASSERT_FALSE(b->shader->ra_mem_exhausted);
+      EXPECT_EQ(b->shader->scratch_size_B, 40u);
+
+      agx_lower_spill(b->shader);
+      agx3_split_vector_stack_access(b->shader);
+      verify_lowered_stack_ops(b->shader, true, NULL, NULL, NULL);
+      ralloc_free(mem);
+   }
+
+   /* C. Shrinking max_scratch_B below the 40 B exact footprint fails closed
+    * with ra_mem_exhausted instead of overflowing bound[RA_MEM]. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, AGX_CHIP_G17P, 36u);
+
+      agx_index m_s, m_v3, m_v6;
+      spill_uniform_vec(b, AGX_SIZE_32, 1, 0, &m_s);
+      spill_uniform_vec(b, AGX_SIZE_32, 3, 2, &m_v3);
+      spill_uniform_vec(b, AGX_SIZE_32, 6, 8, &m_v6);
+      reload_and_consume_vec(b, m_s);
+      reload_and_consume_vec(b, m_v3);
+      reload_and_consume_vec(b, m_v6);
+
+      agx_ra(b->shader);
+      EXPECT_TRUE(b->shader->ra_failed);
+      EXPECT_TRUE(b->shader->ra_mem_exhausted);
+      ralloc_free(mem);
+   }
+}
+
+TEST(SpillSlots, NonPow2PhiWebAndSourceAgreementNoOverlap)
+{
+   /* A. pick_phi_source_agreement() uses natural RA_MEM alignment (2 halves)
+    * rather than full count (6 halves), so an agreeing f32vec3 phi arriving at
+    * slot 2 claims [2, 8) in the pre-pass before an earlier phi can steal it. */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, chip, 0);
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *left = agx_test_block(b->shader);
+      agx_block *right = agx_test_block(b->shader);
+      agx_block *join = agx_test_block(b->shader);
+      agx_block_add_successor(entry, left);
+      agx_block_add_successor(entry, right);
+      agx_block_add_successor(left, join);
+      agx_block_add_successor(right, join);
+
+      b->cursor = agx_after_block(entry);
+      agx_index m_pin, m_v3;
+      spill_uniform_vec(b, AGX_SIZE_32, 1, 0, &m_pin);
+      spill_uniform_vec(b, AGX_SIZE_32, 3, 2, &m_v3);
+
+      b->cursor = agx_after_block(left);
+      agx_index other_l = agx_mov(b, agx_uniform(10, AGX_SIZE_32));
+
+      b->cursor = agx_after_block(right);
+      agx_index other_r = agx_mov(b, agx_uniform(12, AGX_SIZE_32));
+      agx_index v3_r = build_uniform_vec(b, AGX_SIZE_32, 3, 14);
+
+      b->cursor = agx_after_block(join);
+      agx_index m_other = agx_temp(b->shader, AGX_SIZE_32);
+      m_other.memory = true;
+      agx_instr *phi_other = agx_phi_to(b, m_other, 2);
+      phi_other->src[0] = other_l;
+      phi_other->src[1] = other_r;
+
+      agx_index m_phi = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      m_phi.memory = true;
+      agx_instr *phi_v3 = agx_phi_to(b, m_phi, 2);
+      phi_v3->src[0] = m_v3;
+      phi_v3->src[1] = v3_r;
+
+      agx_instr *ld_other = reload_and_consume_vec(b, m_other);
+      agx_instr *ld_phi = reload_and_consume_vec(b, m_phi);
+      reload_and_consume_vec(b, m_pin);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_EQ(ld_phi->src[0].value, 2u);
+      EXPECT_EQ(ld_other->src[0].value, 8u);
+      EXPECT_EQ(b->shader->scratch_size_B, 20u);
+
+      agx_lower_spill(b->shader);
+      const bool is_agx3 = agx_isa_is_agx3(key.dev.encoding);
+      if (is_agx3)
+         agx3_split_vector_stack_access(b->shader);
+      verify_lowered_stack_ops(b->shader, is_agx3, NULL, NULL, NULL);
+      ralloc_free(mem);
+   }
+
+   /* B. phi_web placement in pick_regs() must test the full count (6 halves),
+    * not align (2 halves): when [2, 4) is free but [4, 6) is occupied by a live
+    * scalar m_mid, a second f32vec3 member of the web anchored at slot 2 must
+    * not overlap m_mid. */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, chip, 0);
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *left = agx_test_block(b->shader);
+      agx_block *right = agx_test_block(b->shader);
+      agx_block *join = agx_test_block(b->shader);
+      agx_block_add_successor(entry, left);
+      agx_block_add_successor(entry, right);
+      agx_block_add_successor(left, join);
+      agx_block_add_successor(right, join);
+
+      b->cursor = agx_after_block(entry);
+      agx_index m_pin;
+      spill_uniform_vec(b, AGX_SIZE_32, 1, 0, &m_pin);
+
+      b->cursor = agx_after_block(left);
+      agx_index m_left;
+      agx_instr *st_left = spill_uniform_vec(b, AGX_SIZE_32, 3, 2, &m_left);
+
+      b->cursor = agx_after_block(right);
+      agx_index m_hole, m_mid, m_right;
+      spill_uniform_vec(b, AGX_SIZE_32, 1, 8, &m_hole);
+      agx_instr *st_mid = spill_uniform_vec(b, AGX_SIZE_32, 1, 10, &m_mid);
+      reload_and_consume_vec(b, m_hole);
+      agx_instr *st_right = spill_uniform_vec(b, AGX_SIZE_32, 3, 12, &m_right);
+      reload_and_consume_vec(b, m_mid);
+
+      b->cursor = agx_after_block(join);
+      agx_index m_phi = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      m_phi.memory = true;
+      agx_instr *phi = agx_phi_to(b, m_phi, 2);
+      phi->src[0] = m_left;
+      phi->src[1] = m_right;
+      reload_and_consume_vec(b, m_phi);
+      reload_and_consume_vec(b, m_pin);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+
+      const unsigned r_left = st_left->dest[0].value;
+      const unsigned r_mid = st_mid->dest[0].value;
+      const unsigned r_right = st_right->dest[0].value;
+      EXPECT_EQ(r_left, 2u);
+      EXPECT_EQ(r_mid, 4u);
+      EXPECT_EQ(r_right % 2u, 0u);
+      EXPECT_TRUE(r_right + 6u <= r_mid || r_mid + 2u <= r_right)
+         << "m_right [" << r_right << ", " << r_right + 6u
+         << ") overlapped m_mid [" << r_mid << ", " << r_mid + 2u << ")";
+      EXPECT_EQ(b->shader->scratch_size_B, 24u);
+
+      agx_lower_spill(b->shader);
+      const bool is_agx3 = agx_isa_is_agx3(key.dev.encoding);
+      if (is_agx3)
+         agx3_split_vector_stack_access(b->shader);
+      verify_lowered_stack_ops(b->shader, is_agx3, NULL, NULL, NULL);
+      ralloc_free(mem);
+   }
+}
+
+TEST(SpillSlots, LiveRangeReuseAcrossMixedNonPow2Widths)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, chip, 0);
+
+      /* Phase 1: f32vec3 [0,6) + f32 [6,8) + f16vec3 [8,11) + f16 [11,12). */
+      agx_index m_a, m_b, m_c, m_d;
+      agx_instr *st_a = spill_uniform_vec(b, AGX_SIZE_32, 3, 0, &m_a);
+      agx_instr *st_b = spill_uniform_vec(b, AGX_SIZE_32, 1, 6, &m_b);
+      agx_instr *st_c = spill_uniform_vec(b, AGX_SIZE_16, 3, 8, &m_c);
+      agx_instr *st_d = spill_uniform_vec(b, AGX_SIZE_16, 1, 11, &m_d);
+
+      /* Kill m_a and m_c while keeping m_b and m_d live. */
+      reload_and_consume_vec(b, m_a);
+      reload_and_consume_vec(b, m_c);
+
+      /* Phase 2: new f32vec3 and f16vec3 must cleanly reuse [0,6) and [8,11)
+       * without interfering with still-live m_b [6,8) or m_d [11,12). */
+      agx_index m_e, m_f;
+      agx_instr *st_e = spill_uniform_vec(b, AGX_SIZE_32, 3, 12, &m_e);
+      agx_instr *st_f = spill_uniform_vec(b, AGX_SIZE_16, 3, 18, &m_f);
+
+      reload_and_consume_vec(b, m_b);
+      reload_and_consume_vec(b, m_d);
+      reload_and_consume_vec(b, m_e);
+      reload_and_consume_vec(b, m_f);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_EQ(b->shader->scratch_size_B, 24u);
+      EXPECT_EQ(st_a->dest[0].value, 0u);
+      EXPECT_EQ(st_b->dest[0].value, 6u);
+      EXPECT_EQ(st_c->dest[0].value, 8u);
+      EXPECT_EQ(st_d->dest[0].value, 11u);
+      EXPECT_EQ(st_e->dest[0].value, 0u);
+      EXPECT_EQ(st_f->dest[0].value, 8u);
+
+      const std::vector<slot_span> live_phase2 = {
+         {st_b->dest[0].value, 2u},
+         {st_d->dest[0].value, 1u},
+         {st_e->dest[0].value, 6u},
+         {st_f->dest[0].value, 3u},
+      };
+      expect_disjoint_slots(live_phase2, 12u);
+
+      agx_lower_spill(b->shader);
+      const bool is_agx3 = agx_isa_is_agx3(key.dev.encoding);
+      if (is_agx3)
+         agx3_split_vector_stack_access(b->shader);
+      verify_lowered_stack_ops(b->shader, is_agx3, NULL, NULL, NULL);
+      ralloc_free(mem);
+   }
+}
+
+TEST(SpillSlots, EndToEndSpillerVec3ScratchReduction)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      struct agx_shader_info out = {};
+      init_spill_slot_shader(b->shader, mem, &key, &out, chip, 0);
+
+      /* Build 64 simultaneously live non-rematerializable f32vec3 values
+       * (512 GPR halves > 256-half file ceiling) so agx_spill() spills >= 32
+       * f32vec3 values end-to-end through agx_ra() + agx_lower_spill(). */
+      constexpr unsigned N = 64;
+      std::vector<agx_index> vecs(N);
+      agx_index seed = agx_uniform(0, AGX_SIZE_32);
+      for (unsigned i = 0; i < N; ++i) {
+         agx_index c0 = agx_rcp(b, seed);
+         agx_index c1 = agx_rcp(b, c0);
+         agx_index c2 = agx_rcp(b, c1);
+         seed = c2;
+         vecs[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+         agx_instr *col = agx_collect_to(b, vecs[i], 3);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         col->src[2] = c2;
+      }
+      for (unsigned i = 0; i < N; ++i) {
+         agx_instr *sp = agx_split(b, 3, vecs[i]);
+         for (unsigned c = 0; c < 3; ++c) {
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+            agx_unit_test(b, sp->dest[c]);
+         }
+      }
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      ASSERT_FALSE(b->shader->ra_mem_exhausted);
+      ASSERT_GT(b->shader->scratch_size_B, 0u);
+
+      const bool is_agx3 = agx_isa_is_agx3(key.dev.encoding);
+      if (is_agx3)
+         agx3_split_vector_stack_access(b->shader);
+
+      unsigned stored_B = 0;
+      verify_lowered_stack_ops(b->shader, is_agx3, NULL, NULL, &stored_B);
+      EXPECT_GE(stored_B, 300u);
+      /* Without power-of-two padding (which bloated every 12 B f32vec3 spill
+       * to 16 B, +33%), scratch_size_B never exceeds stored_B. */
+      EXPECT_LE(b->shader->scratch_size_B, stored_B);
+      ralloc_free(mem);
+   }
+}
