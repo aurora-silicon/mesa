@@ -397,20 +397,41 @@ zink_blit(struct pipe_context *pctx,
       dst = dst->transient;
    bool needs_present_readback = false;
 
+   if (ctx->inline_resolved_dst) {
+      bool skip = ctx->inline_resolved_dst == info->dst.resource &&
+                  ctx->inline_resolved_src == info->src.resource;
+      ctx->inline_resolved_src = NULL;
+      ctx->inline_resolved_dst = NULL;
+      if (skip)
+         return;
+   }
+
    if (ctx->awaiting_resolve && ctx->in_rp && ctx->dynamic_fb.tc_info.has_resolve) {
       bool is_depth = util_format_is_depth_or_stencil(info->src.format);
-      struct pipe_resource *resolve = ctx->fb_state.resolve;
-      if (!resolve)
-         resolve = ctx->dynamic_fb.tc_info.resolve[is_depth];
+      struct pipe_resource *resolve = is_depth ? ctx->dynamic_fb.tc_info.resolve[1] : ctx->fb_state.resolve;
+      if (!resolve && !is_depth)
+         resolve = ctx->dynamic_fb.tc_info.resolve[0];
       if (resolve == info->dst.resource) {
+         struct pipe_resource *other_resolve = !is_depth ? ctx->dynamic_fb.tc_info.resolve[1] :
+            (ctx->fb_state.resolve ? ctx->fb_state.resolve : ctx->dynamic_fb.tc_info.resolve[0]);
+         struct pipe_resource *other_src = !is_depth ? ctx->fb_state.zsbuf.texture : ctx->fb_state.cbufs[0].texture;
+         bool other_inline = !is_depth ? (ctx->dynamic_fb.info.pDepthAttachment || ctx->dynamic_fb.info.pStencilAttachment) :
+                                         (ctx->dynamic_fb.info.colorAttachmentCount > 0);
          zink_batch_no_rp_safe(ctx);
          ctx->awaiting_resolve = false;
          ctx->rp_tc_info_updated = true;
+         if (other_inline && other_resolve && other_src) {
+            ctx->inline_resolved_src = other_src;
+            ctx->inline_resolved_dst = other_resolve;
+         }
          return;
       }
    }
-   if (dst->fb_bind_count)
+   if (zink_resource(info->src.resource)->fb_bind_count ||
+       zink_resource(info->dst.resource)->fb_bind_count) {
+      ctx->awaiting_resolve = false;
       ctx->rp_tc_info_updated = true;
+   }
 
    if (zink_is_swapchain(dst)) {
       if (!zink_kopper_acquire(ctx, dst, UINT64_MAX))

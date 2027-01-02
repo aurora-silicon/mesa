@@ -9,6 +9,9 @@
  * the no-op DRM shim, too. For other draws a kernel counts on the GPU, which
  * does not run here: check that it is launched, and that the draw stays. With
  * rasterizer discard, that kernel is all that is left of the draw.
+ *
+ * On other chips, this only runs the draws with a control shader: the CPU
+ * counts the patches of a direct draw on all chips.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -23,6 +26,7 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "poly/tessellator.h"
+#include "util/box.h"
 #include "util/driconf.h"
 #include "util/u_dynarray.h"
 #include "util/u_inlines.h"
@@ -40,6 +44,8 @@
 
 /* Report every case that fails, not only the first. */
 static unsigned failures;
+
+static bool m5;
 
 static void
 expect(const char *draw, const char *what, uint64_t value, uint64_t expected)
@@ -473,6 +479,77 @@ test_gpu_stages(struct pipe_context *pctx, const char *name,
           counted_draws, tess);
 }
 
+/* The patches of every instance count, and once if M5 repeats the draw for each
+ * attachment. */
+static void
+test_tess_patches(struct pipe_context *pctx, unsigned attachments)
+{
+   static const struct {
+      unsigned patches, instances;
+   } draws[] = {
+      {2, 1}, {2, 3}, {300, 7},
+   };
+   static const unsigned counters[] = {
+      PIPE_STAT_QUERY_HS_INVOCATIONS,
+      PIPE_STAT_QUERY_IA_PRIMITIVES,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
+      const struct pipe_draw_info info = {
+         .mode = MESA_PRIM_PATCHES,
+         .instance_count = draws[i].instances,
+      };
+      char name[64];
+      snprintf(name, sizeof(name), "%u patches, %u instances, %u attachments",
+               draws[i].patches, draws[i].instances, attachments);
+
+      for (unsigned c = 0; c < (m5 ? ARRAY_SIZE(counters) : 1); ++c) {
+         expect(name, statistics[counters[c]],
+                query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+                           counters[c], &info, draws[i].patches * 3),
+                draws[i].patches * draws[i].instances);
+         expect(name, "number of lost draws", lost_draws, 0);
+      }
+   }
+}
+
+/* Two draws in one query: to count the second one, the driver must not submit
+ * the batch that has the first one, as the second one goes there as well. */
+static void
+test_tess_two_draws(struct pipe_context *pctx, unsigned attachments)
+{
+   const unsigned passes = m5 ? attachments : 1;
+   /* With a TCS bound, M5 bounds each patch to 2 * 65^2 = 8450 primitives
+    * against AGX_G17G_RENDER_PRIMS (32768), giving max_patches = 3, so a
+    * 2-patch x 3-instance draw splits into 3 single-instance parts. */
+   const unsigned parts = m5 ? 3 : 1;
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_PATCHES,
+      .instance_count = 3,
+   };
+   const struct pipe_draw_start_count_bias draw = {.count = 6};
+   const char *name =
+      attachments > 1 ? "two patch draws, two attachments" : "two patch draws";
+   struct pipe_query *query =
+      pctx->create_query(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+                         PIPE_STAT_QUERY_HS_INVOCATIONS);
+   CHECK(query && pctx->begin_query(pctx, query));
+
+   hw_draws = lost_draws = 0;
+   for (unsigned i = 0; i < 2; ++i)
+      pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   expect(name, "number of draws on the GPU", hw_draws, 2 * parts * passes);
+   expect(name, "number of lost draws", lost_draws, 0);
+
+   CHECK(pctx->end_query(pctx, query));
+   union pipe_query_result result = {0};
+   CHECK(pctx->get_query_result(pctx, query, true, &result));
+   expect(name, statistics[PIPE_STAT_QUERY_HS_INVOCATIONS], result.u64,
+          2 * 2 * 3);
+   pctx->destroy_query(pctx, query);
+   pctx->flush(pctx, NULL, 0);
+}
+
 /* One query for more draws than the compute stream of a batch has room for: it
  * has 512 KiB, and a kernel takes 48 bytes of it. Without a restart there is no
  * kernel, and the CPU has the sum. */
@@ -600,6 +677,129 @@ bind_targets(struct pipe_context *pctx, struct pipe_resource **rt,
    pctx->set_framebuffer_state(pctx, &fb);
 }
 
+/* M5 reads an indirect patch draw back, and the CPU counts it like a direct
+ * one. On other chips a kernel counts it. Every way to read the query has to
+ * give the sum of both, in any order, and also with a flush and a blit in
+ * between. The blitter pauses the query. */
+static void
+test_tess_reads(struct pipe_context *pctx, struct pipe_resource *src,
+                unsigned attachments)
+{
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_PATCHES,
+      .instance_count = 3,
+   };
+   const struct pipe_draw_start_count_bias draw = {.count = 2 * 3}, none = {0};
+   const unsigned direct = 2 * 3, indirect = 5 * 2, sum = direct + indirect;
+   const uint32_t args[5] = {5 * 3, 2};
+   struct pipe_resource *args_buf =
+      pipe_buffer_create_with_data(pctx, PIPE_BIND_COMMAND_ARGS_BUFFER,
+                                   PIPE_USAGE_DEFAULT, sizeof(args), args);
+   const struct pipe_draw_indirect_info indirect_info = {
+      .buffer = args_buf,
+      .draw_count = 1,
+   };
+   struct pipe_resource *buf = pipe_buffer_create(
+      pctx->screen, PIPE_BIND_QUERY_BUFFER, PIPE_USAGE_DEFAULT, 8);
+   struct pipe_resource *dst = create_target(pctx->screen, 0);
+   struct pipe_query *query =
+      pctx->create_query(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+                         PIPE_STAT_QUERY_HS_INVOCATIONS);
+   CHECK(args_buf && buf && query);
+
+   /* The same query each time, which has to start at 0 */
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool indirect_first = i & 1, interrupt = i & 2;
+      char name[80];
+      snprintf(name, sizeof(name), "%s patch draw first%s, %u attachments",
+               indirect_first ? "indirect" : "direct",
+               interrupt ? ", flush and blit" : "", attachments);
+
+      CHECK(pctx->begin_query(pctx, query));
+      hw_draws = lost_draws = 0;
+      for (unsigned d = 0; d < 2; ++d) {
+         if (d && interrupt) {
+            struct pipe_blit_info blit = {
+               .src = {.resource = src, .format = src->format},
+               .dst = {.resource = dst, .format = dst->format},
+               .mask = PIPE_MASK_RGBA,
+               .filter = PIPE_TEX_FILTER_NEAREST,
+            };
+            u_box_2d(0, 0, 64, 64, &blit.src.box);
+            u_box_2d(0, 0, 32, 32, &blit.dst.box);
+            pctx->flush(pctx, NULL, 0);
+            pctx->blit(pctx, &blit);
+         }
+
+         const bool is_indirect = d != indirect_first;
+         pctx->draw_vbo(pctx, &info, 0, is_indirect ? &indirect_info : NULL,
+                        is_indirect ? &none : &draw, 1);
+      }
+      expect(name, "number of lost draws", lost_draws, 0);
+      CHECK(pctx->end_query(pctx, query));
+      pctx->flush(pctx, NULL, 0);
+
+      /* No kernel runs here, so count in its place. */
+      if (!m5)
+         *(uint64_t *)((struct agx_query *)query)->ptr.cpu = indirect;
+
+      for (unsigned wait = 0; wait < 2; ++wait) {
+         const char *how = wait ? "with waiting" : "without waiting";
+         char what[80];
+
+         union pipe_query_result result = {0};
+         snprintf(what, sizeof(what), "result %s", how);
+         CHECK(pctx->get_query_result(pctx, query, wait, &result));
+         expect(name, what, result.u64, sum);
+
+         static const char *const types[] = {
+            [PIPE_QUERY_TYPE_I32] = "I32",
+            [PIPE_QUERY_TYPE_U32] = "U32",
+            [PIPE_QUERY_TYPE_I64] = "I64",
+            [PIPE_QUERY_TYPE_U64] = "U64",
+         };
+         for (unsigned t = 0; t < ARRAY_SIZE(types); ++t) {
+            for (int index = -1; index <= 0; ++index) {
+               uint64_t value = 0;
+               pipe_buffer_write(pctx, buf, 0, sizeof(value), &value);
+               pctx->get_query_result_resource(
+                  pctx, query, wait ? PIPE_QUERY_WAIT : 0, t, index, buf, 0);
+               pipe_buffer_read(pctx, buf, 0, sizeof(value), &value);
+               snprintf(what, sizeof(what), "%s %s in a buffer, %s", types[t],
+                        index ? "availability" : "result", how);
+               expect(name, what, value, index ? 1 : sum);
+            }
+         }
+      }
+
+      /* After a flush, a threaded context reads it without its own thread. */
+      struct agx_context *ctx = agx_context(pctx);
+      struct threaded_context tc = {0}, *const old_tc = ctx->tc;
+      union pipe_query_result result = {0};
+      ctx->tc = &tc;
+      threaded_query(query)->flushed = true;
+      CHECK(pctx->get_query_result(pctx, query, true, &result));
+      threaded_query(query)->flushed = false;
+      ctx->tc = old_tc;
+      expect(name, "result after a flush", result.u64, sum);
+   }
+
+   pctx->destroy_query(pctx, query);
+   pipe_resource_reference(&args_buf, NULL);
+   pipe_resource_reference(&buf, NULL);
+   pipe_resource_reference(&dst, NULL);
+   pctx->flush(pctx, NULL, 0);
+}
+
+static void
+test_tess_control(struct pipe_context *pctx, struct pipe_resource *rt,
+                  unsigned attachments)
+{
+   test_tess_patches(pctx, attachments);
+   test_tess_two_draws(pctx, attachments);
+   test_tess_reads(pctx, rt, attachments);
+}
+
 int
 main(void)
 {
@@ -620,7 +820,8 @@ main(void)
       .options_info = &info,
    };
    struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
-   CHECK(screen && agx_chip_g17_m5(agx_device(screen)->chip));
+   CHECK(screen);
+   m5 = agx_chip_g17_m5(agx_device(screen)->chip);
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
    CHECK(pctx);
    const bool cpu_tess = !agx_m5_gpu_tess(agx_context(pctx));
@@ -714,6 +915,15 @@ main(void)
       .instance_count = 3,
    };
 
+   if (!m5) {
+      pctx->bind_tcs_state(pctx, tcs);
+      pctx->bind_tes_state(pctx, tes);
+      test_tess_control(pctx, rt, 1);
+      bind_targets(pctx, ms, 2);
+      test_tess_control(pctx, rt, 2);
+      goto done;
+   }
+
    test_gpu_stages(pctx, "vertex shader", &triangles, 6, 1, 12, 4);
    test_gpu_stages(pctx, "vertex shader, indices", &indexed, 6, 1, 12, 4);
    test_gpu_stages(pctx, "vertex shader, restart", &restart, 7, 1, 0, 0);
@@ -746,7 +956,12 @@ main(void)
       bind_targets(pctx, ms, 2);
       test_gpu_stages(pctx, "tessellation on the GPU, two attachments",
                       &patches_3x, 8, 2, 24, 6);
+
+      pctx->bind_tcs_state(pctx, tcs);
+      test_tess_control(pctx, rt, 2);
       bind_targets(pctx, &rt, 1);
+      test_tess_control(pctx, rt, 1);
+      pctx->bind_tcs_state(pctx, NULL);
       pctx->bind_tes_state(pctx, NULL);
    }
 
@@ -807,6 +1022,7 @@ main(void)
       pctx->bind_tes_state(pctx, NULL);
    }
 
+done:
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
    pctx->delete_vs_state(pctx, vs);

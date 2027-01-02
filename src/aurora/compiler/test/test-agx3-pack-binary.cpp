@@ -613,9 +613,10 @@ TEST_F(AGX3PackBinary, MeshUnconsumedSelectorStillRefusesExport)
    EXPECT_TRUE(pack(b, false).empty());
 }
 
-/* Five coherent loads fill slots 1..5. Retire the live subset reused by
- * allocate_uvb before it issues, then wait on the full allocation mask even
- * when no loads were pending. G18G uses the AGX3C packer before transcoding. */
+/* Six coherent loads fill slots 1..6 on G17S (five on G17P). Retire the live
+ * subset reused by allocate_uvb before it issues, then wait on the full
+ * allocation mask even when no loads were pending. G18G uses the AGX3C packer
+ * before transcoding. */
 TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsForExportSlots)
 {
    const struct {
@@ -624,8 +625,8 @@ TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsForExportSlots)
       uint16_t mask;
    } cases[] = {
       {AGX_CHIP_G17P, 5, 0x19},
-      {AGX_CHIP_G17S, 5, 0x1f},
-      {AGX_CHIP_G17S, 0, 0x1f},
+      {AGX_CHIP_G17S, 6, 0x3f},
+      {AGX_CHIP_G17S, 0, 0x3f},
       {AGX_CHIP_G18G, 0, 0x01},
    };
 
@@ -32859,4 +32860,90 @@ TEST_F(AGX3PackBinary, G18GRtComputePackMeasuresLoopDrains)
    unsigned at = 0;
    ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
       << (why ? why : "?") << " at " << at;
+}
+
+/* Regression test: agx3_pack_shared() must check opcode and nr_dests/nr_srcs
+ * before reading I->dest[0] or I->src[1] (e.g. G18G FADD minifloat guard on
+ * 0-dest instructions like THREADGROUP_BARRIER/STOP, and short-arity IADD /
+ * BITOP). */
+TEST_F(AGX3PackBinary, ZeroArityAndShortArityOpsNeverReadPastOperands)
+{
+   /* 1. G18G 0-dest/0-src barrier and stop with exact-sized allocation (no
+    *    trailing ralloc alignment slack) and NULL dest pointer. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_instr *barrier =
+         static_cast<agx_instr *>(calloc(1, sizeof(agx_instr)));
+      ASSERT_NE(barrier, nullptr);
+      barrier->op = AGX_OPCODE_THREADGROUP_BARRIER;
+      barrier->dest = reinterpret_cast<agx_index *>(barrier + 1);
+      barrier->src = barrier->dest;
+      barrier->nr_dests = 0;
+      barrier->nr_srcs = 0;
+      agx_builder_insert(&b->cursor, barrier);
+
+      agx_instr *stop = agx_stop(b);
+      stop->dest = nullptr;
+      stop->src = nullptr;
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      const char *why = nullptr;
+      unsigned off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+         << (why ? why : "transcode failed");
+      util_dynarray_fini(&bin);
+
+      /* Unlink before ralloc_free(mem) frees b->shader; barrier was calloc'd. */
+      agx_remove_instruction(barrier);
+      free(barrier);
+   }
+
+   /* 2. Short-arity shifted IADD (nr_srcs == 1) must not read I->src[1]. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_instr *bad_iadd = agx_alloc_instr(b, AGX_OPCODE_IADD, 1, 1);
+      bad_iadd->dest[0] = agx_register(0, AGX_SIZE_32);
+      bad_iadd->src[0] = agx_register(2, AGX_SIZE_32);
+      bad_iadd->shift = 1;
+      /* Exact-sized 1-element src array so reading src[1] hits ASan redzone. */
+      agx_index *one_src = static_cast<agx_index *>(calloc(1, sizeof(agx_index)));
+      ASSERT_NE(one_src, nullptr);
+      one_src[0] = agx_register(2, AGX_SIZE_32);
+      bad_iadd->src = one_src;
+      agx_builder_insert(&b->cursor, bad_iadd);
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
+      util_dynarray_fini(&bin);
+      free(one_src);
+   }
+
+   /* 3. Zero-dest BITOP must not read I->dest[0]. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_instr *bad_bitop = agx_alloc_instr(b, AGX_OPCODE_BITOP, 0, 2);
+      bad_bitop->dest = nullptr;
+      bad_bitop->src[0] = agx_register(0, AGX_SIZE_32);
+      bad_bitop->src[1] = agx_register(2, AGX_SIZE_32);
+      bad_bitop->truth_table = 0x1;
+      agx_builder_insert(&b->cursor, bad_bitop);
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
+      util_dynarray_fini(&bin);
+   }
 }

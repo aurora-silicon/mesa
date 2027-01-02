@@ -18,6 +18,8 @@
  *    without overflowing or rejecting batches
  *  - GL_TIME_ELAPSED / GL_TIMESTAMP queries split compute batches across
  *    memory_barrier() instead of collapsing adjacent passes onto one batch
+ *  - native AGX3 orders dispatches with a CDM barrier only if one of them writes
+ *    a buffer that the other accesses
  */
 #include <fcntl.h>
 #include <stdint.h>
@@ -74,6 +76,59 @@ build_opencl_global_cs(void)
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
+}
+
+/* Copies SSBO 1 to SSBO 0. */
+static nir_shader *
+build_ssbo_copy_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "ssbo_copy_cs");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_def *offset = nir_ishl_imm(
+      &b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0), 2);
+   nir_def *val =
+      nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 1), offset, .align_mul = 4);
+   nir_store_ssbo(&b, val, nir_imm_int(&b, 0), offset, .align_mul = 4);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* Copies src to dst in the current batch with a number of workgroups, and
+ * returns the bytes that this added to its CDM stream. */
+static unsigned
+launch_copy_groups(struct pipe_context *pctx, struct pipe_resource *dst,
+                   struct pipe_resource *src, unsigned groups)
+{
+   const struct pipe_shader_buffer buffers[] = {
+      {.buffer = dst, .buffer_size = 4096},
+      {.buffer = src, .buffer_size = 4096},
+   };
+   const struct pipe_grid_info grid = {
+      .block = {32, 1, 1},
+      .grid = {groups, 1, 1},
+   };
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *before = ctx->batch;
+   uint8_t *start = before ? before->cdm.current : NULL;
+
+   pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 2, buffers, 0x1);
+   pctx->launch_grid(pctx, &grid);
+   CHECK(ctx->batch && !ctx->batch->native_rejected);
+   CHECK(!before || ctx->batch == before);
+   return start ? ctx->batch->cdm.current - start : 0;
+}
+
+static unsigned
+launch_copy(struct pipe_context *pctx, struct pipe_resource *dst,
+            struct pipe_resource *src)
+{
+   return launch_copy_groups(pctx, dst, src, 4);
 }
 
 static struct agx_compiled_shader *
@@ -384,6 +439,107 @@ main(void)
          last_seq = ctx->batch->seqnum;
       }
       CHECK(clear_flushes >= 1);
+   }
+
+   /* A dispatch takes back the CDM barrier before it only if it is independent
+    * of all dispatches since the barrier before that. */
+   if (agx_chip_native_agx3(dev->chip)) {
+      struct pipe_resource *buf[6];
+      struct pipe_resource ssbo_templ = global_templ;
+      ssbo_templ.bind = PIPE_BIND_SHADER_BUFFER;
+      for (unsigned i = 0; i < ARRAY_SIZE(buf); ++i) {
+         buf[i] = screen->resource_create(screen, &ssbo_templ);
+         CHECK(buf[i]);
+      }
+
+      struct pipe_compute_state copy_templ = {
+         .ir_type = PIPE_SHADER_IR_NIR,
+         .prog = build_ssbo_copy_cs(),
+      };
+      void *copy = pctx->create_compute_state(pctx, &copy_templ);
+      CHECK(copy);
+      agx_flush_all(ctx, "before overlap");
+      pctx->bind_compute_state(pctx, copy);
+
+      /* An empty dispatch first in the batch leaves nothing to take back */
+      launch_copy_groups(pctx, buf[4], buf[5], 0);
+      CHECK(ctx->batch->cdm.current ==
+            (uint8_t *)agx_bo_map(ctx->batch->cdm.bo));
+      launch_copy(pctx, buf[0], buf[1]);
+      /* Write after write */
+      const unsigned ordered = launch_copy(pctx, buf[0], buf[1]);
+      const unsigned overlapped = ordered - AGX3_CDM_BARRIER_SIZE;
+      /* Only a read in common */
+      CHECK(launch_copy(pctx, buf[2], buf[1]) == overlapped);
+      CHECK(launch_copy(pctx, buf[3], buf[4]) == overlapped);
+      /* Read after a write that is not the last */
+      CHECK(launch_copy(pctx, buf[5], buf[2]) == ordered);
+      /* Dispatches before that barrier no longer matter */
+      CHECK(launch_copy(pctx, buf[3], buf[4]) == overlapped);
+      /* Write after read */
+      CHECK(launch_copy(pctx, buf[2], buf[1]) == ordered);
+      /* An empty dispatch keeps the barrier before it, for a dependent
+       * dispatch as well as for an independent one */
+      CHECK(launch_copy_groups(pctx, buf[4], buf[5], 0) == 0);
+      CHECK(launch_copy_groups(pctx, buf[4], buf[5], 0) == 0);
+      CHECK(launch_copy(pctx, buf[3], buf[2]) == ordered);
+      CHECK(launch_copy_groups(pctx, buf[0], buf[1], 0) == 0);
+      CHECK(launch_copy(pctx, buf[0], buf[1]) == overlapped);
+      /* Memory that another BO may reach is ordered on both sides */
+      const uint32_t aliased[] = {AGX_BO_SHARED, AGX_BO_SHAREABLE,
+                                  AGX_BO_HOST_PTR};
+      for (unsigned i = 0; i < ARRAY_SIZE(aliased); ++i) {
+         struct agx_bo *bo = agx_resource(buf[4])->bo;
+         const uint32_t flags = bo->flags;
+         launch_copy(pctx, buf[0], buf[1]);
+         bo->flags |= aliased[i];
+         CHECK(launch_copy(pctx, buf[5], buf[4]) == ordered);
+         bo->flags = flags;
+         CHECK(launch_copy(pctx, buf[2], buf[3]) == ordered);
+         CHECK(launch_copy(pctx, buf[0], buf[1]) == overlapped);
+      }
+      /* The stream still ends in a barrier */
+      struct agx3_cdm_barrier_info bar;
+      CHECK(agx3_cdm_barrier_unpack(
+         dev->chip, ctx->batch->cdm.current - AGX3_CDM_BARRIER_SIZE,
+         AGX3_CDM_BARRIER_SIZE, &bar));
+      /* An explicit barrier stays */
+      pctx->memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
+      CHECK(launch_copy(pctx, buf[3], buf[4]) == ordered);
+      /* A buffer that all dispatches read is tracked once, so the list lasts
+       * for about one dispatch per entry. The one that does not fit is ordered
+       * on both sides. */
+      struct pipe_resource *many[AGX_MAX_CDM_ACCESSES + 2];
+      for (unsigned i = 0; i < ARRAY_SIZE(many); ++i) {
+         many[i] = screen->resource_create(screen, &ssbo_templ);
+         CHECK(many[i]);
+      }
+      pctx->memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
+      CHECK(launch_copy(pctx, many[0], buf[1]) == ordered);
+      unsigned first_ordered = 0, nr_ordered = 0;
+      for (unsigned i = 1; i < ARRAY_SIZE(many); ++i) {
+         if (launch_copy(pctx, many[i], buf[1]) == ordered) {
+            first_ordered = nr_ordered++ ? first_ordered : i;
+            CHECK(i - first_ordered == nr_ordered - 1);
+         }
+      }
+      CHECK(first_ordered > AGX_MAX_CDM_ACCESSES / 2 && nr_ordered == 2);
+      /* Global buffers are not tracked */
+      struct pipe_resource *res = buf_a;
+      uint32_t *handle = (uint32_t *)&kernel_args.ptr;
+      kernel_args.ptr = 0;
+      pctx->set_global_binding(pctx, 0, 1, &res, &handle);
+      CHECK(launch_copy(pctx, buf[5], buf[1]) == ordered);
+      pctx->set_global_binding(pctx, 0, 1, NULL, NULL);
+
+      agx_flush_all(ctx, "after overlap");
+      pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 2, NULL, 0);
+      pctx->bind_compute_state(pctx, cso);
+      pctx->delete_compute_state(pctx, copy);
+      for (unsigned i = 0; i < ARRAY_SIZE(buf); ++i)
+         pipe_resource_reference(&buf[i], NULL);
+      for (unsigned i = 0; i < ARRAY_SIZE(many); ++i)
+         pipe_resource_reference(&many[i], NULL);
    }
 
    /* 8. GL timer queries around compute passes must not collapse adjacent

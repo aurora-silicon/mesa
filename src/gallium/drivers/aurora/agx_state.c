@@ -20802,15 +20802,16 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       if (in_patches == 0)
          return;
 
-      /* TCS invocation counter increments once per-patch. A draw drawn in
-       * parts counts its first instance's parts, as it would whole. */
-      if (!ctx->tess_split.first_instance) {
-         agx_query_increment_cpu(
-            ctx, ctx->pipeline_statistics[PIPE_STAT_QUERY_HS_INVOCATIONS],
-            in_patches);
-      }
-
       unsigned unrolled_patches = in_patches * info->instance_count;
+
+      /* TCS invocation counter increments once per patch of each instance. A
+       * draw that M5 repeats for each attachment counts once. Waiting for the
+       * GPU here would submit the batch that this draw is going to. */
+      if (!(ctx->g17g_mrt_split && ctx->g17g_mrt_pass)) {
+         agx_query_count_cpu(
+            ctx->pipeline_statistics[PIPE_STAT_QUERY_HS_INVOCATIONS],
+            unrolled_patches);
+      }
 
       uint32_t alloc = 0;
       uint32_t tcs_out_offs = alloc;
@@ -25526,10 +25527,22 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          };
       }
 
+      /* An empty direct grid launches nothing, so the barrier before it must
+       * stay for the next dispatch. What it would have accessed counts as
+       * accessed by that one, which can only keep a barrier. */
+      if (grid.mode == AGX_CDM_MODE_DIRECT &&
+          (!grid.count[0] || !grid.count[1] || !grid.count[2]))
+         return;
+
+      const bool may_overlap = agx_batch_overlap_dispatch(
+         batch, stage == MESA_SHADER_COMPUTE && agx_batch_is_compute(batch) &&
+                   grid.mode == AGX_CDM_MODE_DIRECT &&
+                   !ctx->compute_blitter.active);
       if (!agx_g17p_append_compute(batch, cs, &cs->b.info, cs->b.binary, cs->bo,
                                    linked, grid, wg, ranges, range_count,
                                    variable_shared_mem))
          agx_rejected_unless_oom(batch, "compute Ioto dispatch");
+      batch->cdm_overlap_end = may_overlap ? batch->cdm.current : NULL;
       return;
    }
 

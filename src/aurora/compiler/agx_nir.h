@@ -592,6 +592,7 @@ struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
 bool agx_nir_lower_cmat(struct nir_shader *s, bool native_f16_accum8,
                         bool widen_bf16_inputs, bool gemm16,
                         bool robust_ssbo);
+bool agx_nir_opt_cmat_magic_bias(struct nir_shader *s);
 bool agx_nir_lower_cmat_sw(struct nir_shader *s, bool robust_ssbo);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s, bool use_tiled16);
 bool agx_nir_fold_cmat_length(struct nir_shader *s);

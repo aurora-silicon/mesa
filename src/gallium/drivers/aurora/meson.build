@@ -697,6 +697,20 @@ if with_tests and with_tools.contains('drm-shim')
       timeout : 120,
     )
   endforeach
+  # Other chips only run its draws with a control shader.
+  foreach chip : ['g13g', 'g15s', 'g17p']
+    test(
+      'asahi-' + chip + '-tess-control-statistics',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_statistics_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
 
   asahi_m5_compute_scratch_test = executable(
     'asahi-m5-compute-scratch',

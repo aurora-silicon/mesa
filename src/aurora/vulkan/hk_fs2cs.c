@@ -444,6 +444,8 @@ struct hk_fs2cs_desc_snap {
    uint32_t set_update_seq[HK_MAX_SETS];
    uint16_t bound_sets_mask;
    uint16_t uab_sets_mask;
+   uint16_t uab_no_minmax_sampler_sets_mask;
+   uint16_t uab_no_border_sampler_sets_mask;
    uint16_t dynbuf_valid_mask;
    uint16_t minmax_sets_mask;
    uint16_t border_sets_mask;
@@ -492,6 +494,8 @@ fs2cs_save_desc_snap(const struct hk_descriptor_state *d,
    memcpy(s->set_update_seq, d->set_update_seq, sizeof(s->set_update_seq));
    s->bound_sets_mask = d->bound_sets_mask;
    s->uab_sets_mask = d->uab_sets_mask;
+   s->uab_no_minmax_sampler_sets_mask = d->uab_no_minmax_sampler_sets_mask;
+   s->uab_no_border_sampler_sets_mask = d->uab_no_border_sampler_sets_mask;
    s->dynbuf_valid_mask = d->dynbuf_valid_mask;
    s->minmax_sets_mask = d->minmax_sets_mask;
    s->border_sets_mask = d->border_sets_mask;
@@ -512,6 +516,8 @@ fs2cs_load_desc_snap(struct hk_descriptor_state *d,
    memcpy(d->set_update_seq, s->set_update_seq, sizeof(d->set_update_seq));
    d->bound_sets_mask = s->bound_sets_mask;
    d->uab_sets_mask = s->uab_sets_mask;
+   d->uab_no_minmax_sampler_sets_mask = s->uab_no_minmax_sampler_sets_mask;
+   d->uab_no_border_sampler_sets_mask = s->uab_no_border_sampler_sets_mask;
    d->dynbuf_valid_mask = s->dynbuf_valid_mask;
    d->minmax_sets_mask = s->minmax_sets_mask;
    d->border_sets_mask = s->border_sets_mask;

@@ -650,6 +650,10 @@ agx_batch_init(struct agx_context *ctx,
    batch->incoherent_writes = false;
    batch->cdm_barrier_end = NULL;
    batch->cdm_strong_barrier_end = NULL;
+   batch->cdm_overlap_end = NULL;
+   batch->cdm_accesses.nr = 0;
+   batch->cdm_accesses.conflict = false;
+   batch->cdm_accesses.incomplete = false;
    batch->cdm_kept_barrier = false;
    batch->coherent_writes = false;
    batch->storage_dispatches = 0;
@@ -1574,6 +1578,45 @@ agx_batch_note_vtx_read(struct agx_batch *batch, struct agx_resource *rsrc)
       agx_batch_note_vtx_bo(batch, rsrc->separate_stencil->bo);
 }
 
+/* Compare an access of the dispatch being recorded with those of the dispatches
+ * since the last CDM barrier, and remember it for the dispatches after it. */
+static void
+agx_batch_note_cdm_access(struct agx_batch *batch, const struct agx_bo *bo,
+                          bool written)
+{
+   struct agx_cdm_accesses *accesses = &batch->cdm_accesses;
+   const uint8_t access = written ? AGX_CDM_WRITE : AGX_CDM_READ;
+
+   if (!agx_batch_is_compute(batch) || accesses->incomplete ||
+       !agx_chip_native_agx3(agx_device(batch->ctx->base.screen)->chip))
+      return;
+
+   /* Another BO may reach the same memory, in this dispatch or in any other. */
+   if (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) {
+      accesses->incomplete = true;
+      return;
+   }
+
+   for (unsigned i = 0; i < accesses->nr; ++i) {
+      if (accesses->list[i].bo == bo) {
+         accesses->list[i].current |= access;
+         accesses->conflict |=
+            accesses->list[i].previous &&
+            ((accesses->list[i].previous | access) & AGX_CDM_WRITE);
+         return;
+      }
+   }
+
+   if (accesses->nr == AGX_MAX_CDM_ACCESSES) {
+      accesses->incomplete = true;
+      return;
+   }
+
+   accesses->list[accesses->nr].bo = bo;
+   accesses->list[accesses->nr].previous = 0;
+   accesses->list[accesses->nr++].current = access;
+}
+
 void
 agx_batch_reads(struct agx_batch *batch, struct agx_resource *rsrc)
 {
@@ -1612,9 +1655,12 @@ agx_batch_reads_internal(struct agx_batch *batch, struct agx_resource *rsrc,
    agx_batch_record_barriers(batch);
    agx_batch_add_bo(batch, rsrc->bo);
    agx_batch_note_range(batch, rsrc, start, end);
+   agx_batch_note_cdm_access(batch, rsrc->bo, false);
 
-   if (rsrc->separate_stencil)
+   if (rsrc->separate_stencil) {
       agx_batch_add_bo(batch, rsrc->separate_stencil->bo);
+      agx_batch_note_cdm_access(batch, rsrc->separate_stencil->bo, false);
+   }
 
    /* Don't hazard track fake resources internally created for meta */
    if (!rsrc->base.b.screen)
@@ -1653,6 +1699,10 @@ agx_batch_writes_internal(struct agx_batch *batch, struct agx_resource *rsrc,
 
    if (!storage)
       batch->coherent_writes = true;
+
+   agx_batch_note_cdm_access(batch, rsrc->bo, true);
+   if (rsrc->separate_stencil && rsrc->separate_stencil->bo)
+      agx_batch_note_cdm_access(batch, rsrc->separate_stencil->bo, true);
 
    agx_flush_readers_except_range(ctx, rsrc, batch, "Write from other batch",
                                   false, start, end);
@@ -1791,6 +1841,50 @@ agx_batch_untracked(const struct agx_batch *batch)
           batch->query_access || batch->ctx->global_buffers.size;
 }
 
+/* Every dispatch on native AGX3 ends in a barrier that orders it before the
+ * next. Take back the one before this dispatch if it shares no memory that
+ * either writes with any dispatch since the barrier before that. Call after
+ * noting the accesses of the dispatch and right before appending it. It must
+ * not be empty: appending nothing would leave the stream without the barrier.
+ *
+ * Only application dispatches qualify. The software graphics stages and the
+ * driver's own kernels pass results through memory that is not noted here.
+ *
+ * Returns whether the dispatch after this one may overlap it in turn. */
+bool
+agx_batch_overlap_dispatch(struct agx_batch *batch, bool application)
+{
+   struct agx_cdm_accesses *accesses = &batch->cdm_accesses;
+   const bool tracked =
+      application && !accesses->incomplete && !agx_batch_untracked(batch);
+
+   /* cdm_barrier_end is only set behind a launch, so the barrier is there. */
+   const bool overlap = tracked && !accesses->conflict &&
+                        batch->cdm_overlap_end &&
+                        batch->cdm.current == batch->cdm_overlap_end &&
+                        batch->cdm.current == batch->cdm_barrier_end &&
+                        batch->cdm.current != batch->cdm_strong_barrier_end;
+   if (overlap)
+      batch->cdm.current -= AGX3_CDM_BARRIER_SIZE;
+
+   /* If the barrier stays, only this dispatch matters from here on. */
+   unsigned nr = 0;
+   for (unsigned i = 0; i < accesses->nr; ++i) {
+      const uint8_t access = accesses->list[i].current |
+                             (overlap ? accesses->list[i].previous : 0);
+      if (!access)
+         continue;
+
+      accesses->list[nr].bo = accesses->list[i].bo;
+      accesses->list[nr].previous = access;
+      accesses->list[nr++].current = 0;
+   }
+
+   accesses->nr = nr;
+   accesses->conflict = false;
+   accesses->incomplete = false;
+   return tracked;
+}
 
 /* A shader barrier orders later stores after earlier reads too. The epoch
  * survives LRU seqnum updates to a still-active reader. */

@@ -38,7 +38,7 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       /* Divide the byte arithmetic itself where that is exact, so a scaled
        * thread index becomes an element index without a shift per access. */
       nir_def *elements =
-         shift ? divide_exact(b, nir_get_scalar(address, 0), shift, 4) : NULL;
+         shift ? divide_exact(b, nir_get_scalar(address, 0), shift, 6) : NULL;
       address = elements ? elements : nir_ushr_imm(b, address, shift);
    }
 
@@ -63,14 +63,17 @@ agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices)
  * Divide `s` by 2^shift exactly, or return NULL when that cannot be done
  * without a shift instruction.  Every rewrite here is exact for every value of
  * the input: a constant divides only when it has no low bits, a left shift only
- * when it shifts at least as far, a multiply only when its constant factor is a
- * multiple of the divisor.  This is the fold nir_opt_algebraic would perform
- * had the conversion run before it -- doing it here keeps the pass usable after
- * the optimizer, where `ushr(ishl(a, 2), 2)` is instead rewritten into a mixed
- * width `iand` that the AGX3 encoder has no form for.
+ * when it shifts at least as far, a multiply only when either factor is an
+ * exact multiple of the divisor, a masked value when the mask clears the low
+ * bits, and a right shift by folding the shift counts.  This is the fold
+ * nir_opt_algebraic would perform had the conversion run before it -- doing it
+ * here keeps the pass usable after the optimizer, where `ushr(ishl(a, 2), 2)`
+ * is instead rewritten into a mixed width `iand` that the AGX3 encoder has no
+ * form for.
  */
 static bool
-can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
+can_divide_exact(nir_scalar s, unsigned shift, unsigned depth,
+                 bool allow_mask_shift)
 {
    const uint64_t mask = (UINT64_C(1) << shift) - 1;
 
@@ -90,7 +93,8 @@ can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
 
    switch (nir_scalar_alu_op(s)) {
    case nir_op_mov:
-      return can_divide_exact(nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
+      return can_divide_exact(nir_scalar_chase_alu_src(s, 0), shift, depth - 1,
+                              allow_mask_shift);
 
    case nir_op_ishl: {
       const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
@@ -98,6 +102,17 @@ can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
          return false;
       const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
       return k >= shift;
+   }
+
+   case nir_op_ushr: {
+      const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(amount))
+         return false;
+      const uint64_t r = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
+      if (r + shift >= s.def->bit_size)
+         return false;
+      return can_divide_exact(nir_scalar_chase_alu_src(s, 0), r + shift,
+                              depth - 1, true);
    }
 
    case nir_op_amul:
@@ -108,6 +123,12 @@ can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
              (nir_scalar_as_uint(factor) & mask) == 0)
             return true;
       }
+      for (unsigned i = 0; i < 2; ++i) {
+         const nir_scalar factor = nir_scalar_chase_alu_src(s, i);
+         if (!nir_scalar_is_const(factor) &&
+             can_divide_exact(factor, shift, depth - 1, true))
+            return true;
+      }
       return false;
 
    case nir_op_imadshl_agx:
@@ -116,12 +137,20 @@ can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
       if (!nir_scalar_is_const(amount))
          return false;
       const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
-      if (k < shift)
+      if (k < shift &&
+          !can_divide_exact(nir_scalar_chase_alu_src(s, 2), shift - k,
+                            depth - 1, true))
          return false;
       for (unsigned i = 0; i < 2; ++i) {
          const nir_scalar factor = nir_scalar_chase_alu_src(s, i);
          if (nir_scalar_is_const(factor) &&
              (nir_scalar_as_uint(factor) & mask) == 0)
+            return true;
+      }
+      for (unsigned i = 0; i < 2; ++i) {
+         const nir_scalar factor = nir_scalar_chase_alu_src(s, i);
+         if (!nir_scalar_is_const(factor) &&
+             can_divide_exact(factor, shift, depth - 1, true))
             return true;
       }
       return false;
@@ -131,27 +160,38 @@ can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
    case nir_op_isub:
    case nir_op_ior:
    case nir_op_ixor:
-      return can_divide_exact(nir_scalar_chase_alu_src(s, 0), shift,
-                              depth - 1) &&
-             can_divide_exact(nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      return can_divide_exact(nir_scalar_chase_alu_src(s, 0), shift, depth - 1,
+                              true) &&
+             can_divide_exact(nir_scalar_chase_alu_src(s, 1), shift, depth - 1,
+                              true);
 
    case nir_op_iand: {
       const nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
       const nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      const uint64_t bm = BITFIELD64_MASK(s.def->bit_size);
       if (nir_scalar_is_const(s0) && nir_scalar_is_const(s1))
          return ((nir_scalar_as_uint(s0) & nir_scalar_as_uint(s1)) & mask) == 0;
-      if (nir_scalar_is_const(s1))
-         return can_divide_exact(s0, shift, depth - 1);
-      if (nir_scalar_is_const(s0))
-         return can_divide_exact(s1, shift, depth - 1);
-      return can_divide_exact(s0, shift, depth - 1) &&
-             can_divide_exact(s1, shift, depth - 1);
+      if (nir_scalar_is_const(s1)) {
+         const uint64_t c = nir_scalar_as_uint(s1) & bm;
+         if (can_divide_exact(s0, shift, depth - 1, allow_mask_shift))
+            return true;
+         return (c & mask) == 0 && (allow_mask_shift || (c >> shift) == 0);
+      }
+      if (nir_scalar_is_const(s0)) {
+         const uint64_t c = nir_scalar_as_uint(s0) & bm;
+         if (can_divide_exact(s1, shift, depth - 1, allow_mask_shift))
+            return true;
+         return (c & mask) == 0 && (allow_mask_shift || (c >> shift) == 0);
+      }
+      return can_divide_exact(s0, shift, depth - 1, allow_mask_shift) &&
+             can_divide_exact(s1, shift, depth - 1, allow_mask_shift);
    }
 
    case nir_op_bcsel:
-      return can_divide_exact(nir_scalar_chase_alu_src(s, 1), shift,
-                              depth - 1) &&
-             can_divide_exact(nir_scalar_chase_alu_src(s, 2), shift, depth - 1);
+      return can_divide_exact(nir_scalar_chase_alu_src(s, 1), shift, depth - 1,
+                              true) &&
+             can_divide_exact(nir_scalar_chase_alu_src(s, 2), shift, depth - 1,
+                              true);
 
    default:
       return false;
@@ -159,7 +199,8 @@ can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
 }
 
 static nir_def *
-divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
+divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth,
+                  bool allow_mask_shift)
 {
    const uint64_t mask = (UINT64_C(1) << shift) - 1;
 
@@ -174,7 +215,7 @@ divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
    switch (nir_scalar_alu_op(s)) {
    case nir_op_mov:
       return divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift,
-                               depth - 1);
+                               depth - 1, allow_mask_shift);
 
    case nir_op_ishl: {
       const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
@@ -182,6 +223,14 @@ divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
       const nir_scalar value = nir_scalar_chase_alu_src(s, 0);
       nir_def *kept = nir_channel(b, value.def, value.comp);
       return k == shift ? kept : nir_ishl_imm(b, kept, k - shift);
+   }
+
+   case nir_op_ushr: {
+      const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
+      const uint64_t r = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
+      assert(r + shift < s.def->bit_size);
+      return divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), r + shift,
+                               depth - 1, true);
    }
 
    case nir_op_amul:
@@ -198,14 +247,25 @@ divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
          return nir_imul_imm(b, nir_channel(b, value.def, value.comp),
                              f >> shift);
       }
+      for (unsigned i = 0; i < 2; ++i) {
+         const nir_scalar factor = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(factor) ||
+             !can_divide_exact(factor, shift, depth - 1, true))
+            continue;
+         nir_def *lhs = divide_exact_emit(b, factor, shift, depth - 1, true);
+         const nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
+         nir_def *rhs = nir_channel(b, other.def, other.comp);
+         return nir_scalar_alu_op(s) == nir_op_amul ? nir_amul(b, lhs, rhs)
+                                                    : nir_imul(b, lhs, rhs);
+      }
       UNREACHABLE("can_divide_exact verified imul");
    }
 
    case nir_op_imadshl_agx:
    case nir_op_imsubshl_agx: {
       /* (src0 * src1) +/- (src2 << src3): the shifted term divides when it
-       * shifts at least as far, the product when either factor is a constant
-       * multiple of the divisor (or zero). */
+       * shifts at least as far (or src2 itself divides by 2^(shift - k)), the
+       * product when either factor is an exact multiple of the divisor. */
       const nir_scalar amount = nir_scalar_chase_alu_src(s, 3);
       const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
       nir_scalar factor[2] = {nir_scalar_chase_alu_src(s, 0),
@@ -223,44 +283,55 @@ divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
          f[i] = nir_imm_intN_t(b, c >> shift, s.def->bit_size);
          divided = true;
       }
+      for (unsigned i = 0; i < 2 && !divided; ++i) {
+         if (nir_scalar_is_const(factor[i]) ||
+             !can_divide_exact(factor[i], shift, depth - 1, true))
+            continue;
+         f[i] = divide_exact_emit(b, factor[i], shift, depth - 1, true);
+         divided = true;
+      }
       assert(divided);
       const nir_scalar value = nir_scalar_chase_alu_src(s, 2);
-      nir_def *v = nir_channel(b, value.def, value.comp);
-      nir_def *k_s = nir_imm_intN_t(b, k - shift, s.def->bit_size);
+      nir_def *v =
+         k >= shift
+            ? nir_channel(b, value.def, value.comp)
+            : divide_exact_emit(b, value, shift - k, depth - 1, true);
+      nir_def *k_s =
+         nir_imm_intN_t(b, k >= shift ? k - shift : 0, s.def->bit_size);
       return nir_scalar_alu_op(s) == nir_op_imadshl_agx
                 ? nir_imadshl_agx(b, f[0], f[1], v, k_s)
                 : nir_imsubshl_agx(b, f[0], f[1], v, k_s);
    }
 
    case nir_op_iadd: {
-      nir_def *x =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
-      nir_def *y =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      nir_def *x = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift,
+                                     depth - 1, true);
+      nir_def *y = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift,
+                                     depth - 1, true);
       return nir_iadd(b, x, y);
    }
 
    case nir_op_isub: {
-      nir_def *x =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
-      nir_def *y =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      nir_def *x = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift,
+                                     depth - 1, true);
+      nir_def *y = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift,
+                                     depth - 1, true);
       return nir_isub(b, x, y);
    }
 
    case nir_op_ior: {
-      nir_def *x =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
-      nir_def *y =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      nir_def *x = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift,
+                                     depth - 1, true);
+      nir_def *y = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift,
+                                     depth - 1, true);
       return nir_ior(b, x, y);
    }
 
    case nir_op_ixor: {
-      nir_def *x =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
-      nir_def *y =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      nir_def *x = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift,
+                                     depth - 1, true);
+      nir_def *y = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift,
+                                     depth - 1, true);
       return nir_ixor(b, x, y);
    }
 
@@ -273,26 +344,36 @@ divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
          return nir_imm_intN_t(b, c >> shift, s.def->bit_size);
       }
       if (nir_scalar_is_const(s1)) {
-         nir_def *x = divide_exact_emit(b, s0, shift, depth - 1);
          uint64_t c = nir_scalar_as_uint(s1) & bm;
+         if ((c >> shift) == 0)
+            return nir_imm_intN_t(b, 0, s.def->bit_size);
+         nir_def *x =
+            can_divide_exact(s0, shift, depth - 1, allow_mask_shift)
+               ? divide_exact_emit(b, s0, shift, depth - 1, allow_mask_shift)
+               : nir_ushr_imm(b, nir_channel(b, s0.def, s0.comp), shift);
          return nir_iand(b, x, nir_imm_intN_t(b, c >> shift, s.def->bit_size));
       }
       if (nir_scalar_is_const(s0)) {
-         nir_def *y = divide_exact_emit(b, s1, shift, depth - 1);
          uint64_t c = nir_scalar_as_uint(s0) & bm;
+         if ((c >> shift) == 0)
+            return nir_imm_intN_t(b, 0, s.def->bit_size);
+         nir_def *y =
+            can_divide_exact(s1, shift, depth - 1, allow_mask_shift)
+               ? divide_exact_emit(b, s1, shift, depth - 1, allow_mask_shift)
+               : nir_ushr_imm(b, nir_channel(b, s1.def, s1.comp), shift);
          return nir_iand(b, nir_imm_intN_t(b, c >> shift, s.def->bit_size), y);
       }
-      nir_def *x = divide_exact_emit(b, s0, shift, depth - 1);
-      nir_def *y = divide_exact_emit(b, s1, shift, depth - 1);
+      nir_def *x = divide_exact_emit(b, s0, shift, depth - 1, allow_mask_shift);
+      nir_def *y = divide_exact_emit(b, s1, shift, depth - 1, allow_mask_shift);
       return nir_iand(b, x, y);
    }
 
    case nir_op_bcsel: {
       nir_def *cond = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
-      nir_def *x =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
-      nir_def *y =
-         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 2), shift, depth - 1);
+      nir_def *x = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift,
+                                     depth - 1, true);
+      nir_def *y = divide_exact_emit(b, nir_scalar_chase_alu_src(s, 2), shift,
+                                     depth - 1, true);
       return nir_bcsel(b, cond, x, y);
    }
 
@@ -304,9 +385,9 @@ divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
 static nir_def *
 divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
 {
-   if (!can_divide_exact(s, shift, depth))
+   if (!can_divide_exact(s, shift, depth, false))
       return NULL;
-   return divide_exact_emit(b, s, shift, depth);
+   return divide_exact_emit(b, s, shift, depth, false);
 }
 
 /*
@@ -355,7 +436,7 @@ element_index(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_scalar narrow = nir_scalar_resolved(address, 0);
    if (nir_scalar_is_alu(narrow) && nir_scalar_alu_op(narrow) == nir_op_u2u16) {
       const nir_scalar wide = nir_scalar_chase_alu_src(narrow, 0);
-      nir_def *elements = divide_exact(b, wide, shift, 4);
+      nir_def *elements = divide_exact(b, wide, shift, 6);
       if (!elements) {
          elements =
             nir_ushr_imm(b, nir_channel(b, wide.def, wide.comp), shift);
@@ -364,7 +445,7 @@ element_index(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
-   nir_def *elements = divide_exact(b, narrow, shift, 4);
+   nir_def *elements = divide_exact(b, narrow, shift, 6);
    nir_src_rewrite(offset, elements ? elements
                                     : nir_ushr_imm(b, address, shift));
    return true;

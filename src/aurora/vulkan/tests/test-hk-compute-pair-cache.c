@@ -64,6 +64,9 @@ check_layout_equal(const struct hk_descriptor_set_layout *a,
    assert(a->has_update_after_bind == b->has_update_after_bind);
    assert(a->has_uab_vs_images == b->has_uab_vs_images);
    assert(a->has_uab_gfx_images == b->has_uab_gfx_images);
+   assert(a->uab_sampler_classified == b->uab_sampler_classified);
+   assert(a->has_uab_minmax_samplers == b->has_uab_minmax_samplers);
+   assert(a->has_uab_border_samplers == b->has_uab_border_samplers);
    assert(a->binding_count == b->binding_count);
    for (uint32_t i = 0; i < a->binding_count; ++i) {
       assert(a->binding[i].type == b->binding[i].type);

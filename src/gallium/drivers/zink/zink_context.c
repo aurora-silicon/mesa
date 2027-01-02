@@ -78,7 +78,16 @@ update_tc_info(struct zink_context *ctx)
          if (ctx->rp_clears_enabled & PIPE_CLEAR_DEPTHSTENCIL)
             info.zsbuf_clear = true;
       }
-      ctx->rp_changed |= ctx->dynamic_fb.tc_info.data != info.data;
+      ctx->rp_changed |= ctx->dynamic_fb.tc_info.data != info.data ||
+                         (info.has_resolve &&
+                          (ctx->dynamic_fb.tc_info.resolve[0] != info.resolve[0] ||
+                           ctx->dynamic_fb.tc_info.resolve[1] != info.resolve[1] ||
+                           ctx->dynamic_fb.tc_info.resolve_geometry.x != info.resolve_geometry.x ||
+                           ctx->dynamic_fb.tc_info.resolve_geometry.y != info.resolve_geometry.y ||
+                           ctx->dynamic_fb.tc_info.resolve_geometry.z != info.resolve_geometry.z ||
+                           ctx->dynamic_fb.tc_info.resolve_geometry.width != info.resolve_geometry.width ||
+                           ctx->dynamic_fb.tc_info.resolve_geometry.height != info.resolve_geometry.height ||
+                           ctx->dynamic_fb.tc_info.resolve_geometry.depth != info.resolve_geometry.depth));
       ctx->dynamic_fb.tc_info = info;
       ctx->awaiting_resolve = ctx->dynamic_fb.tc_info.has_resolve;
    } else {
@@ -3453,6 +3462,8 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
 {
    unsigned clear_buffers = 0;
    struct zink_screen *screen = zink_screen(ctx->base.screen);
+   ctx->inline_resolved_src = NULL;
+   ctx->inline_resolved_dst = NULL;
    if (screen->base.caps.programmable_sample_locations)
       zink_mark_atom_dirty(ctx, ZINK_ATOM_SAMPLE_LOCATIONS);
    if (ctx->has_swapchain)
@@ -3467,6 +3478,28 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
    enum pipe_format pformats[PIPE_MAX_COLOR_BUFS];
    bool formats_changed = false;
    uint32_t attachment_shadow_mask = 0;
+   struct zink_resource *resolves[] = {
+      zink_resource(ctx->fb_state.resolve),
+      zink_resource(ctx->dynamic_fb.tc_info.resolve[1]),
+   };
+   if (!resolves[0])
+      resolves[0] = zink_resource(ctx->dynamic_fb.tc_info.resolve[0]);
+   /* Cannot inline-resolve into a resource currently bound for graphics shader
+    * access: transitioning it to COLOR_ATTACHMENT_WRITE would both create a
+    * read/write hazard with draws in this pass and defer a shader barrier that
+    * splits the pass mid-way while storeOp is DONT_CARE.
+    */
+   if (use_tc_info && ctx->dynamic_fb.tc_info.has_resolve) {
+      for (unsigned i = 0; i < ARRAY_SIZE(resolves); i++) {
+         if (resolves[i] &&
+             (resolves[i]->bind_count[0] || zink_resource_has_bindless(resolves[i]))) {
+            ctx->dynamic_fb.tc_info.has_resolve = false;
+            ctx->awaiting_resolve = false;
+            ctx->rp_changed = true;
+            break;
+         }
+      }
+   }
    /* j/k this is super nonconformant */
    bool very_legal_and_conformant_msaa_opt = ctx->dynamic_fb.tc_info.has_resolve && ctx->dynamic_fb.tc_info.ended && (zink_debug & ZINK_DEBUG_MSAAOPT);
    if (ctx->rp_changed || ctx->rp_layout_changed || (!ctx->in_rp && ctx->rp_loadop_changed)) {
@@ -3517,7 +3550,8 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
          if (use_tc_info) {
             if ((very_legal_and_conformant_msaa_opt && !ctx->fb_state.nr_cbufs) ||
                 (ctx->dynamic_fb.tc_info.zsbuf_invalidate &&
-                 !ctx->dynamic_fb.tc_info.has_resource_changes))
+                 !ctx->dynamic_fb.tc_info.has_resource_changes &&
+                 (!resolves[1] || ctx->dynamic_fb.tc_info.has_resolve)))
                ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
          }
 
@@ -3719,6 +3753,11 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
       zink_clamp_render_area_to_extent(&ctx->dynamic_fb.info.renderArea,
                                        res->base.b.width0,
                                        res->base.b.height0);
+   } else {
+      ctx->dynamic_fb.info.renderArea.offset.x = 0;
+      ctx->dynamic_fb.info.renderArea.offset.y = 0;
+      ctx->dynamic_fb.info.renderArea.extent.width = ctx->fb_state.width;
+      ctx->dynamic_fb.info.renderArea.extent.height = ctx->fb_state.height;
    }
    if (ctx->fb_state.zsbuf.texture && zsbuf_used) {
       struct zink_resource *res = zink_resource(ctx->fb_state.zsbuf.texture);
@@ -3759,12 +3798,6 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
          ctx->dynamic_fb.fbfetch_att[PIPE_MAX_COLOR_BUFS+1].feedbackLoopEnable = VK_FALSE;
       }
    }
-   struct zink_resource *resolves[] = {
-      zink_resource(ctx->fb_state.resolve),
-      zink_resource(ctx->dynamic_fb.tc_info.resolve[1]),
-   };
-   if (!resolves[0])
-      resolves[0] = zink_resource(ctx->dynamic_fb.tc_info.resolve[0]);
    if (use_tc_info && ctx->dynamic_fb.tc_info.has_resolve) {
       bool has_depth_invalidate = (!ctx->dynamic_fb.info.pDepthAttachment ||
                                     ctx->dynamic_fb.info.pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) &&
@@ -3784,6 +3817,13 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             ctx->dynamic_fb.info.renderArea.extent.height = ctx->dynamic_fb.tc_info.resolve_geometry.height;
          } else {
             ctx->dynamic_fb.tc_info.has_resolve = false;
+            ctx->awaiting_resolve = false;
+            if (resolves[0])
+               ctx->dynamic_fb.attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            if (resolves[1]) {
+               ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+               ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS + 1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
          }
       }
    }
@@ -4051,8 +4091,10 @@ zink_batch_no_rp(struct zink_context *ctx)
 {
    if (!ctx->in_rp)
       return;
-   if (ctx->track_renderpasses && !ctx->blitting)
+   if (ctx->track_renderpasses && !ctx->blitting) {
       tc_renderpass_info_reset(&ctx->dynamic_fb.tc_info);
+      ctx->awaiting_resolve = false;
+   }
    zink_batch_no_rp_safe(ctx);
 }
 
@@ -4622,6 +4664,8 @@ zink_set_framebuffer_state(struct pipe_context *pctx,
    if (flush_clears)
       zink_flush_clears(ctx);
    /* need to ensure we start a new rp on next draw */
+   ctx->inline_resolved_src = NULL;
+   ctx->inline_resolved_dst = NULL;
    zink_batch_no_rp_safe(ctx);
    for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
       const struct pipe_surface *psurf = &ctx->fb_state.cbufs[i];

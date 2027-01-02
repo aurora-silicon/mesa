@@ -22564,14 +22564,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              *
              * On native AGX3C, wide outputs can overwrite other workgroups'
              * vertices when the UVB wraps. Even 0x19 occasionally fails at
-             * 64 vertices. Conservatively cover slots 1..5 in the same wait.
-             * Retire older producers on those slots before allocation, then
-             * wait for the allocation itself before issuing UVSTs. */
+             * 64 vertices, and 0x1f still leaves slot 6 unwaited on UE5 mesh
+             * shaders (Subnautica 2). Conservatively cover slots 1..6 in the
+             * same wait. Retire older producers on those slots before
+             * allocation, then wait for the allocation itself before issuing
+             * UVSTs. */
             const bool alloc_slot = I->op == AGX_OPCODE_ALLOCATE_UVB_M5;
             const bool native_agx3c =
                enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d;
             const uint16_t alloc_mask =
-               native_agx3c ? 0x1fu : (gen1_mesh ? 0x19u : 1u);
+               native_agx3c ? 0x3fu : (gen1_mesh ? 0x19u : 1u);
             if (gen1_mesh) {
                if (alloc_slot) {
                   if (mesh_allocated)
@@ -25145,8 +25147,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
               (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
                I->shift == 0)) &&
              I->op == AGX_OPCODE_IADD &&
-             (I->shift == 0 || I->src[1].neg) &&
              I->nr_dests == 1 && I->nr_srcs == 2 &&
+             (I->shift == 0 || I->src[1].neg) &&
              !I->saturate && agx3_mod_src_ok(I->dest[0]) &&
              agx3_mod_src_ok(I->src[0]) && agx3_mod_src_ok(I->src[1]) &&
              !I->src[0].abs && !I->src[0].neg && !I->src[1].abs) {
@@ -27190,10 +27192,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          /* AGX3D keeps its unsaturated 32-bit minifloat add forms below, while
           * saturated or half-destination forms use agx3_falu_add_imm*_m5. */
          if (enc == AGX_ISA_ENCODING_AGX3C &&
-             (!ctx->key->dev.emit_agx3d || I->saturate ||
-              agx3_half_reg(I->dest[0])) &&
              I->op == AGX_OPCODE_FADD &&
              I->nr_dests == 1 && I->nr_srcs == 2 &&
+             (!ctx->key->dev.emit_agx3d || I->saturate ||
+              agx3_half_reg(I->dest[0])) &&
              (agx3_vary_reg32(I->dest[0]) || agx3_half_reg(I->dest[0])) && agx_channels(I->dest[0]) == 1) {
             const bool swap = I->src[0].type == AGX_INDEX_IMMEDIATE;
             const agx_index src = I->src[swap ? 1 : 0];
@@ -28978,10 +28980,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_BITOP &&
+             I->nr_dests == 1 && I->nr_srcs == 2 &&
              (bit_tt == 0x1u || bit_tt == 0x2u || bit_tt == 0x4u ||
               bit_tt == 0x7u || bit_tt == 0x9u || bit_tt == 0xbu ||
-              bit_tt == 0xdu) &&
-             I->nr_dests == 1 && I->nr_srcs == 2) {
+              bit_tt == 0xdu)) {
             const agx_index dest = I->dest[0];
             if (!agx3_vary_reg32(dest) || agx_channels(dest) != 1)
                AGX3_REFUSE(I);

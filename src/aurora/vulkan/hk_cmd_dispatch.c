@@ -6365,6 +6365,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            &cmd->state.cs.descriptors,
            cmd->state.cs.shader->border_set_mask)) ||
        (cmd->state.cs.shader->minmax_source &&
+        hk_device_minmax_emulation_possible(
+           dev, &hk_device_physical(dev)->minmax_emulation) &&
         hk_descriptor_state_may_need_late_minmax(
            &cmd->state.cs.descriptors,
            cmd->state.cs.shader->minmax_set_mask)) ||
@@ -10215,12 +10217,15 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       hk_cs_invalidate_compute_pair(cs);
 
    struct hk_api_shader *api = cmd->state.cs.shader;
+   struct hk_device *late_dev = hk_cmd_buffer_device(cmd);
    const bool late_lazy =
       !cmd->in_meta && api && api->late_desc_lazy_twin &&
       ((api->border_source &&
         hk_descriptor_state_may_need_late_border(&cmd->state.cs.descriptors,
                                                  api->border_set_mask)) ||
        (api->minmax_source &&
+        hk_device_minmax_emulation_possible(
+           late_dev, &hk_device_physical(late_dev)->minmax_emulation) &&
         hk_descriptor_state_may_need_late_minmax(&cmd->state.cs.descriptors,
                                                  api->minmax_set_mask)) ||
        api->min_lod_source || api->lod_bias_source ||
@@ -11908,12 +11913,15 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    /* Tiled variants are built with all sparse-buffer guards and twins have
     * no tiled variants, so the tiled path keeps the bound shader; dispatch()
     * switches to a twin on the ordinary path. */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!cmd->in_meta && cmd->state.cs.shader &&
        !(cmd->state.cs.shader->late_desc_lazy_twin &&
          ((cmd->state.cs.shader->border_source &&
            hk_descriptor_state_may_need_late_border(
               desc, cmd->state.cs.shader->border_set_mask)) ||
           (cmd->state.cs.shader->minmax_source &&
+           hk_device_minmax_emulation_possible(
+              dev, &hk_device_physical(dev)->minmax_emulation) &&
            hk_descriptor_state_may_need_late_minmax(
               desc, cmd->state.cs.shader->minmax_set_mask)) ||
           cmd->state.cs.shader->min_lod_source ||
@@ -11926,7 +11934,6 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
                                         cmd->conditional_meta) &&
        !hk_stat_enabled(hk_pipeline_stat_addr(
           cmd, VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT))) {
-      const struct hk_device *dev = hk_cmd_buffer_device(cmd);
       struct hk_shader *tiled_shader = NULL;
       uint32_t tile_gx = 0, tile_gy = 0;
       if (cmd->state.cs.shader->byte_stencil &&
