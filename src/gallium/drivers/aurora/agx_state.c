@@ -2829,9 +2829,12 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
              * every level, while a view's layers are those of its own level:
              * all of them for an array, the minified depth for a 3D texture.
              * Scale them so that, at this level, they bound the whole view.
+             * Arrays described as 3D outside M5 (G18G) stay unscaled: their
+             * stores name the layer in an operand of its own, and it is not
+             * known what bounds it.
              */
-            if (agx_chip_g17_m5(dev->chip) && !block_access &&
-                cfg.dimension == AGX_TEXTURE_DIMENSION_3D)
+            if (!block_access && cfg.dimension == AGX_TEXTURE_DIMENSION_3D &&
+                (target == PIPE_TEXTURE_3D || agx_chip_g17_m5(dev->chip)))
                cfg.layers = MIN2((uint64_t)layers << level, 1u << 16);
          }
 

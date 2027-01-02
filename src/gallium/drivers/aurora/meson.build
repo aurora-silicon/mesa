@@ -855,7 +855,8 @@ if with_tests and with_tools.contains('drm-shim')
 
   # What a part of more than one die selects in Gallium's compute launches, and
   # the depth of image stores that M5 parts without a layer operand describe as
-  # 3D. g17s is the single-die part with that operand.
+  # 3D. g17s is the single-die part with that operand. Other chips run the check
+  # of 3D textures alone.
   asahi_m5_multi_die_test = executable(
     'asahi-m5-multi-die',
     files('tests/test-agx-m5-multi-die.c'),
@@ -882,6 +883,19 @@ if with_tests and with_tools.contains('drm-shim')
         asahi_m5_multi_die_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+  foreach chip : ['g13g', 'g16g', 'g17p']
+    test(
+      'asahi-' + chip + '-3d-image-store',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_multi_die_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_GL_NOOP_SHIM=1',
              'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )

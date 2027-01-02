@@ -11,7 +11,9 @@
  *   memory-scoped flush, which two dies need between dependent dispatches.
  * - A layered image store into any mip level bounds every layer of the view.
  *   Parts without a layer operand describe it as 3D, whose depth is that of
- *   level zero, so the described depth has to grow with the level.
+ *   level zero, so the described depth has to grow with the level. For 3D
+ *   textures that holds on every chip, and the profiles of other chips run
+ *   this check alone.
  * - Aligned buffer clears dispatch libagx_fill{_uint4} on the GPU when
  *   launchable (each ending in the memory-scoped flush); unaligned clears and
  *   query buffer results take the CPU path. */
@@ -331,7 +333,8 @@ check_store(struct pipe_screen *screen, struct pipe_context *pctx,
    };
    pctx->bind_compute_state(pctx, cso);
    pctx->launch_grid(pctx, &grid);
-   CHECK(check_launch_tails(ctx) >= 1);
+   if (agx_chip_g17_m5(dev->chip))
+      CHECK(check_launch_tails(ctx) >= 1);
 
    /* The only image's records are the last of the table: texture, PBE, ... */
    struct agx_batch *batch = ctx->batch;
@@ -369,6 +372,15 @@ check_store(struct pipe_screen *screen, struct pipe_context *pctx,
 }
 
 static void
+check_3d_stores(struct pipe_screen *screen, struct pipe_context *pctx)
+{
+   /* The slices of the level, whatever the part does for arrays */
+   for (unsigned level = 0; level < 4; ++level)
+      check_store(screen, pctx, PIPE_TEXTURE_3D, 21, level, PBE_DIMENSION_3D,
+                  u_minify(21, level) << level);
+}
+
+static void
 check_layered_stores(struct pipe_screen *screen, struct pipe_context *pctx)
 {
    const struct agx_device *dev = agx_device(screen);
@@ -383,10 +395,6 @@ check_layered_stores(struct pipe_screen *screen, struct pipe_context *pctx)
                   6 << scale);
       check_store(screen, pctx, PIPE_TEXTURE_CUBE, 6, level, dimension,
                   6 << scale);
-
-      /* The slices of the level, whatever the part does for arrays */
-      check_store(screen, pctx, PIPE_TEXTURE_3D, 21, level, PBE_DIMENSION_3D,
-                  u_minify(21, level) << level);
    }
 }
 
@@ -407,7 +415,7 @@ main(void)
 
    struct agx_device *dev = agx_device(screen);
    const char *profile = getenv("ASAHI_SHIM_CHIP");
-   CHECK(profile && agx_chip_g17_m5(dev->chip));
+   CHECK(profile);
    const bool multi_die = !strncmp(profile, "g17d", 4);
    CHECK((dev->params.num_dies > 1) == multi_die);
    CHECK(!!(agx_chip_info(dev->chip)->quirks & AGX_QUIRK_MULTI_DIE) ==
@@ -419,9 +427,12 @@ main(void)
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
    CHECK(pctx);
 
-   check_compute(screen, pctx);
-   check_buffer_writes(screen, pctx);
-   check_layered_stores(screen, pctx);
+   if (agx_chip_g17_m5(dev->chip)) {
+      check_compute(screen, pctx);
+      check_buffer_writes(screen, pctx);
+      check_layered_stores(screen, pctx);
+   }
+   check_3d_stores(screen, pctx);
 
    pctx->destroy(pctx);
    screen->destroy(screen);
