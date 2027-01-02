@@ -20802,15 +20802,16 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       if (in_patches == 0)
          return;
 
-      /* TCS invocation counter increments once per-patch. A draw drawn in
-       * parts counts its first instance's parts, as it would whole. */
-      if (!ctx->tess_split.first_instance) {
-         agx_query_increment_cpu(
-            ctx, ctx->pipeline_statistics[PIPE_STAT_QUERY_HS_INVOCATIONS],
-            in_patches);
-      }
-
       unsigned unrolled_patches = in_patches * info->instance_count;
+
+      /* TCS invocation counter increments once per patch of each instance. A
+       * draw that M5 repeats for each attachment counts once. Waiting for the
+       * GPU here would submit the batch that this draw is going to. */
+      if (!(ctx->g17g_mrt_split && ctx->g17g_mrt_pass)) {
+         agx_query_count_cpu(
+            ctx->pipeline_statistics[PIPE_STAT_QUERY_HS_INVOCATIONS],
+            unrolled_patches);
+      }
 
       uint32_t alloc = 0;
       uint32_t tcs_out_offs = alloc;
