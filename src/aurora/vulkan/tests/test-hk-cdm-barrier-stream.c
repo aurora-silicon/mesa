@@ -17993,6 +17993,202 @@ test_opt_img_alias_scoping_and_selective_sites(void)
    alias_copy_fixture_fini(&f);
 }
 
+static void
+test_xfer_dst_direct_alias_scoping_and_selective_sites(void)
+{
+   struct fixture f;
+
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      unsigned rev;
+      unsigned var;
+   } chips[] = {
+      {AGX_CHIP_G17S, 17, 4, 0},
+      {AGX_CHIP_G17P, 17, 2, 0},
+      {AGX_CHIP_G16G, 16, 0, 0},
+   };
+
+   const VkMemoryBarrier2 ssbo_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo ssbo_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ssbo_mb,
+   };
+
+   const VkMemoryBarrier2 xfer_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo xfer_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_mb,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      /* 1. Under alias_live == 0 && xfer_dst_direct_alias_live == 1:
+       *    - Pure-SSBO stream (has_unflushed_xfer_dst_direct == false) keeps
+       *      weak 0x60000160 across memory barriers and does NOT emit
+       *      FLUSH_MEMORY at stream close.
+       *    - Stream with has_unflushed_xfer_dst_direct == true emits
+       *      FLUSH_MEMORY on barrier and clears has_unflushed_xfer_dst_direct. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      const uint32_t mem_word = memory_flush_record(&f);
+      const uint32_t plain_word = strong_flush_record(&f);
+      p_atomic_set(&f.dev.xfer_dst_direct_alias_live, 1);
+
+      emit_native_launch(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &ssbo_dep);
+      assert(tail_word(&f) == WEAK_RECORD);
+      assert(!f.cmd.has_xfer_dst_direct_sites);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(tail_word(&f) != mem_word);
+      assert(!f.cmd.has_xfer_dst_direct_sites);
+      alias_copy_fixture_fini(&f);
+
+      /* Stream with has_unflushed_xfer_dst_direct == true sees live=1
+       * (including mid-stream 0 -> 1 transition!): deferrable TRANSFER_WRITE ->
+       * SHADER_READ refuses coherent-xfer weak-skip and materializes
+       * FLUSH_MEMORY on the first consumer launch (even pure-SSBO)! */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.xfer_dst_direct_alias_live, 0);
+      emit_native_launch(&f);
+      f.cs.has_unflushed_xfer_write = true;
+      f.cs.has_unflushed_xfer_buffer_only = true;
+      f.cs.has_unflushed_xfer_dst_direct = true;
+      f.cs.has_xfer_dst_direct_write = true;
+      /* Mid-stream 0 -> 1 transition before barrier. */
+      p_atomic_set(&f.dev.xfer_dst_direct_alias_live, 1);
+      assert(hk_cs_has_active_sparse_xfer_dst(&f.dev, &f.cs));
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_dep);
+      assert(f.cs.pending_xfer_visibility_flush);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, 0, 0);
+      assert(tail_word(&f) == mem_word);
+      assert(!f.cs.has_unflushed_xfer_dst_direct);
+      alias_copy_fixture_fini(&f);
+
+      /* Non-deferrable barrier (TRANSFER_WRITE -> TRANSFER_READ) with
+       * has_unflushed_xfer_dst_direct == true and live=1 flushes memory
+       * immediately on the barrier itself! */
+      const VkMemoryBarrier2 xfer_rw_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+      };
+      const VkDependencyInfo xfer_rw_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &xfer_rw_mb,
+      };
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.xfer_dst_direct_alias_live, 1);
+      emit_native_launch(&f);
+      f.cs.has_unflushed_xfer_write = true;
+      f.cs.has_unflushed_xfer_buffer_only = true;
+      f.cs.has_unflushed_xfer_dst_direct = true;
+      f.cs.has_xfer_dst_direct_write = true;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_rw_dep);
+      assert(tail_word(&f) == mem_word);
+      assert(!f.cs.has_unflushed_xfer_dst_direct);
+      alias_copy_fixture_fini(&f);
+
+      /* 2. Under xfer_dst_direct_alias_live == 0:
+       *    - Stream with has_unflushed_xfer_dst_direct == true does NOT emit
+       *      FLUSH_MEMORY eagerly, tags the barrier & stream-end site with
+       *      HK_ALIAS_SITE_XFER_DST_DIRECT, and late patching via
+       *      hk_submit_patch_xfer_dst_direct_alias_sites() upgrades it to
+       *      FLUSH_MEMORY! */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen, chips[c].rev,
+                              chips[c].var);
+      p_atomic_set(&f.dev.xfer_dst_direct_alias_live, 0);
+      emit_native_launch(&f);
+      f.cs.has_unflushed_xfer_write = true;
+      f.cs.has_unflushed_xfer_buffer_only = true;
+      f.cs.has_unflushed_xfer_dst_direct = true;
+      f.cs.has_xfer_dst_direct_write = true;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_dep);
+      uint32_t *bar_slot = (uint32_t *)f.cs.current - 1;
+      assert(*bar_slot == plain_word || *bar_slot == WEAK_RECORD);
+      assert(f.cmd.has_xfer_dst_direct_sites);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      uint32_t *end_slot = (uint32_t *)f.cs.current - 1;
+      assert(*end_slot != mem_word);
+      assert(!f.cs.has_unflushed_xfer_dst_direct);
+      struct vk_command_buffer *patch_cmds[] = {&f.cmd.vk};
+      hk_submit_patch_xfer_dst_direct_alias_sites(&f.dev, patch_cmds, 1);
+      assert(*bar_slot == f.dev.host_alias.flush_word);
+      assert(*end_slot == f.dev.host_alias.flush_word);
+      assert(p_atomic_read(&f.cmd.xfer_dst_direct_alias_patched) == 1);
+      assert(p_atomic_read(&f.cmd.alias_patched) == 0);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* 3. Selective late patching isolates HK_ALIAS_SITE_XFER_DST_DIRECT from
+    *    plain (flags=0), HK_ALIAS_SITE_OPT_IMG, and HK_ALIAS_SITE_RO_SHADOW. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   emit_native_launch(&f);
+   uint32_t *mid_word = (uint32_t *)f.cs.current - 1;
+   hk_cdm_note_alias_site(&f.cmd, &f.cs);
+
+   emit_native_launch(&f);
+   uint32_t *opt_word = (uint32_t *)f.cs.current - 1;
+   hk_cdm_note_alias_site_flags(&f.cmd, &f.cs, HK_ALIAS_SITE_OPT_IMG);
+
+   emit_native_launch(&f);
+   uint32_t *ro_word = (uint32_t *)f.cs.current - 1;
+   hk_cdm_note_alias_site_flags(&f.cmd, &f.cs, HK_ALIAS_SITE_RO_SHADOW);
+
+   emit_native_launch(&f);
+   f.cs.has_unflushed_xfer_dst_direct = true;
+   uint32_t *xdir_word = (uint32_t *)f.cs.current - 1;
+   /* Auto-tagged via cs->has_unflushed_xfer_dst_direct even with flags == 0. */
+   hk_cdm_note_alias_site(&f.cmd, &f.cs);
+   assert(f.cmd.has_xfer_dst_direct_sites);
+   assert(f.cs.alias_sites == 4);
+   /* Re-noting top word deduplicates. */
+   hk_cdm_note_alias_site(&f.cmd, &f.cs);
+   assert(f.cs.alias_sites == 4);
+
+   struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+   hk_submit_patch_xfer_dst_direct_alias_sites(&f.dev, cmds, 1);
+   assert(*xdir_word == f.dev.host_alias.flush_word);
+   assert(*mid_word == WEAK_RECORD);
+   assert(*opt_word == WEAK_RECORD);
+   assert(*ro_word == WEAK_RECORD);
+   assert(p_atomic_read(&f.cmd.xfer_dst_direct_alias_patched) == 1);
+   assert(p_atomic_read(&f.cmd.opt_img_alias_patched) == 0);
+   assert(p_atomic_read(&f.cmd.ro_shadow_patched) == 0);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 0);
+
+   /* Subsequent OPT_IMG and device-wide patching still upgrade their sites. */
+   hk_submit_patch_opt_img_alias_sites(&f.dev, cmds, 1);
+   assert(*opt_word == f.dev.host_alias.flush_word);
+   assert(*mid_word == WEAK_RECORD);
+   assert(*ro_word == WEAK_RECORD);
+
+   hk_submit_patch_alias_sites(&f.dev, cmds, 1);
+   assert(*mid_word == f.dev.host_alias.flush_word);
+   assert(*ro_word == f.dev.host_alias.flush_word);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 1);
+   alias_copy_fixture_fini(&f);
+}
+
 /* Verify pre_gfx_needs_end_flush lifecycle across G15/G16/G17P/M5 (including
  * G15 indirect-groups wide-vis upgrade and cs merge propagation), AGX2
  * HK_PRE_GFX_OVERLAP_DGC_PREP + compute pending_dgc_prep_flush materialization
@@ -20917,6 +21113,7 @@ main(void)
    test_uab_set_isolation_and_coherent_xfer_barriers();
    test_g18g_pipeline_barrier_host_flush();
    test_g17d_safe_zero_write_and_stream_close_fast_paths();
+   test_xfer_dst_direct_alias_scoping_and_selective_sites();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

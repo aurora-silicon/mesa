@@ -886,7 +886,7 @@ hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
       !agx_cdm_ordering_memory_scope(&dev->dev) &&
       !HK_PERF(dev, FULLCDMBARRIER) && !open_cs->pending_indirect.size &&
-      !open_cs->has_unflushed_sparse_xfer_dst &&
+      !hk_cs_has_active_sparse_xfer_dst(dev, open_cs) &&
       open_cs->current == open_cs->weak_barrier_end;
    if (war_weak_order) {
       /* Pure WAR (earlier shader texture read -> this pass's disjoint PBE
@@ -912,9 +912,11 @@ hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
                                        : UINT64_MAX;
    const uint64_t pass_access_bloom =
       read_bloom | (write_bloom ? write_bloom : UINT64_MAX);
+   const bool active_sparse_xfer_dst =
+      hk_cs_has_active_sparse_xfer_dst(dev, open_cs);
    const bool pending_bloom_overlaps =
       alias_scope || open_cs->pending_gfx_visibility_alias ||
-      open_cs->has_unflushed_sparse_xfer_dst || open_cs->unflushed_avail ||
+      active_sparse_xfer_dst || open_cs->unflushed_avail ||
       (eff_pending_bloom & pass_access_bloom) != 0;
    const bool gfx_vis_needs_flush =
       open_cs->pending_gfx_visibility_flush &&
@@ -924,13 +926,12 @@ hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
 
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
        gfx_vis_needs_flush || img_write_needs_flush ||
-       (open_cs->pending_xfer_visibility_flush &&
-        open_cs->has_unflushed_sparse_xfer_dst) ||
+       (open_cs->pending_xfer_visibility_flush && active_sparse_xfer_dst) ||
        (open_cs->pending_att_flush && !att_deferred)) {
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, open_cs);
       const bool flush_mem =
          alias_scope || open_cs->pending_gfx_visibility_alias ||
-         open_cs->has_unflushed_sparse_xfer_dst ||
+         active_sparse_xfer_dst ||
          (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
       if (unlikely(open_cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, open_cs);

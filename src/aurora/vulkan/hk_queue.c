@@ -22271,6 +22271,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          if (unlikely(p_atomic_read(&dev->opt_img_alias_live) != 0))
             hk_submit_patch_opt_img_alias_sites(dev, submit->command_buffers,
                                                 submit->command_buffer_count);
+         if (unlikely(p_atomic_read(&dev->xfer_dst_direct_alias_live) != 0))
+            hk_submit_patch_xfer_dst_direct_alias_sites(
+               dev, submit->command_buffers, submit->command_buffer_count);
       }
    }
 

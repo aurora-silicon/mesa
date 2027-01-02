@@ -2142,6 +2142,8 @@ test_compute_pair_stream_safety(void)
    T("compute_pair rejects cdm_barrier_split", !hk_compute_pair_stream_eligible(&cs));
    cs = base; cs.reads_ro_shadow = true;
    T("compute_pair rejects reads_ro_shadow", !hk_compute_pair_stream_eligible(&cs));
+   cs = base; cs.has_xfer_dst_direct_write = true;
+   T("compute_pair rejects has_xfer_dst_direct_write", !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.imm_writes.size = 16;
    T("compute_pair rejects imm_writes", !hk_compute_pair_stream_eligible(&cs));

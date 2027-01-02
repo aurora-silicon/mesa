@@ -461,6 +461,38 @@ hk_buffer_sparse_unmapped_dst(const struct hk_device *dev,
    return buffer && buffer->sparse_map && hk_sparse_buffer_unmapped(&dev->dev);
 }
 
+/* Strict fail-closed predicate for a direct (non-sparse) VkBuffer whose usage
+ * is strictly VK_BUFFER_USAGE_2_TRANSFER_DST_BIT with zero create flags.
+ * Valid Vulkan commands can only write such a buffer via explicit transfer-dst
+ * commands; shaders and fixed-function readers can never read or write it. */
+static inline bool
+hk_buffer_is_xfer_dst_only_direct(const struct hk_buffer *buffer)
+{
+   return buffer && !buffer->va && buffer->vk.create_flags == 0 &&
+          buffer->vk.usage == VK_BUFFER_USAGE_2_TRANSFER_DST_BIT;
+}
+
+/* True when a direct TRANSFER_DST-only buffer write may share physical pages
+ * with a single-VA optimal sparse image (currently or via a later
+ * vkQueueBindSparse before submission) on a dynamic host-alias chip. */
+static inline bool
+hk_buffer_track_xfer_dst_direct(const struct hk_device *dev,
+                                const struct hk_buffer *buffer)
+{
+   return dev->host_alias.dynamic && hk_buffer_is_xfer_dst_only_direct(buffer);
+}
+
+/* True when a direct TRANSFER_DST-only buffer write occurs while at least one
+ * TRANSFER_DST-only direct buffer currently overlaps an optimal sparse image
+ * page (dev->xfer_dst_direct_alias_live > 0). */
+static inline bool
+hk_buffer_xfer_dst_direct_active(const struct hk_device *dev,
+                                 const struct hk_buffer *buffer)
+{
+   return hk_buffer_track_xfer_dst_direct(dev, buffer) &&
+          hk_cdm_xfer_dst_direct_alias_active(dev);
+}
+
 /* Fail-closed allowlist of VkBufferUsageFlags2 that cannot write the buffer's
  * primary VA outside self-flushing TRANSFER_DST paths. Any storage, BDA,
  * transform-feedback, AS-storage, DGC-preprocess, or future unknown usage bit

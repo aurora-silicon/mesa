@@ -3020,6 +3020,312 @@ test_ro_shadow_writable_usage_classification_and_isolation(void)
    destroy_test_device(dev);
 }
 
+static void
+register_patch_cmd_quad(struct hk_device *dev, struct hk_cmd_buffer *cmd,
+                        uint32_t *mid_word, uint32_t *ro_word,
+                        uint32_t *opt_word, uint32_t *xdir_word)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.device = &dev->vk;
+   cmd->alias_sites = UTIL_DYNARRAY_INIT;
+   *mid_word = 0x60000160u;
+   *ro_word = 0x60000160u;
+   *opt_word = 0x60000160u;
+   *xdir_word = 0x60000160u;
+   struct hk_alias_site mid_site = {
+      .word = mid_word,
+      .value = dev->host_alias.flush_word,
+      .flags = 0,
+   };
+   struct hk_alias_site ro_site = {
+      .word = ro_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_RO_SHADOW,
+   };
+   struct hk_alias_site opt_site = {
+      .word = opt_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_OPT_IMG,
+   };
+   struct hk_alias_site xdir_site = {
+      .word = xdir_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_XFER_DST_DIRECT,
+   };
+   util_dynarray_append(&cmd->alias_sites, mid_site);
+   util_dynarray_append(&cmd->alias_sites, ro_site);
+   util_dynarray_append(&cmd->alias_sites, opt_site);
+   util_dynarray_append(&cmd->alias_sites, xdir_site);
+   cmd->has_ro_shadow_sites = true;
+   cmd->has_opt_img_alias_sites = true;
+   cmd->has_xfer_dst_direct_sites = true;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
+   cmd->alias_registered = 1;
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+}
+
+static void
+test_xfer_dst_only_direct_buffer_alias_scoping(void)
+{
+   struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+
+   /* 1. Strict fail-closed buffer predicate tests. */
+   struct hk_buffer b = {0};
+   b.vk.usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT;
+   assert(hk_buffer_is_xfer_dst_only_direct(&b));
+   assert(hk_buffer_track_xfer_dst_direct(dev, &b));
+   assert(!hk_buffer_xfer_dst_direct_active(dev, &b));
+
+   /* Every non-TRANSFER_DST usage, create flag, sparse VA, or !dynamic fails
+    * closed. */
+   b.vk.usage = 0;
+   assert(!hk_buffer_is_xfer_dst_only_direct(&b));
+   b.vk.usage =
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT;
+   assert(!hk_buffer_is_xfer_dst_only_direct(&b));
+   b.vk.usage =
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT;
+   assert(!hk_buffer_is_xfer_dst_only_direct(&b));
+   b.vk.usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT;
+   assert(!hk_buffer_is_xfer_dst_only_direct(&b));
+   b.vk.usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT;
+   b.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+   assert(!hk_buffer_is_xfer_dst_only_direct(&b));
+   b.vk.create_flags = 0;
+   struct agx_va dummy_va = {.addr = UINT64_C(0x10000000), .size_B = AIL_PAGESIZE};
+   b.va = &dummy_va;
+   assert(!hk_buffer_is_xfer_dst_only_direct(&b));
+   b.va = NULL;
+   dev->host_alias.dynamic = false;
+   assert(!hk_buffer_track_xfer_dst_direct(dev, &b));
+   dev->host_alias.dynamic = true;
+   assert(hk_buffer_is_xfer_dst_only_direct(&b));
+
+   /* 2. Suballocator clear-buffer scenario (vkd3d-proton): a direct
+    *    TRANSFER_DST-only VkBuffer spans a 4-page heap BO, then a single-VA
+    *    RO optimal sparse image binds page 0 of that heap BO.
+    *    - alias_live MUST stay 0 (no device-wide FLUSH_MEMORY cascade).
+    *    - opt_img_alias_live stays 0 (image is RO-only).
+    *    - sparse_ro_img_alias_live rises 0 -> 1.
+    *    - xfer_dst_direct_alias_live rises 0 -> 1 and patches ONLY
+    *      HK_ALIAS_SITE_XFER_DST_DIRECT (leaving mid/ro/opt untouched). */
+   struct agx_bo heap_bo = {
+      .handle = 120,
+      .uapi_handle = 120,
+      .size = 8 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory heap_mem = {.bo = &heap_bo};
+   heap_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   struct hk_sparse_direct_bind xdir_bind = {0};
+   hk_sparse_alias_bind_direct_ex(dev, &xdir_bind, &heap_mem, 0,
+                                  4 * AIL_PAGESIZE, true);
+   assert(xdir_bind.xfer_dst_only);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 0);
+
+   struct hk_image opt_img = {0};
+   struct agx_va opt_va = {.addr = UINT64_C(0x7800000000),
+                           .size_B = 4 * AIL_PAGESIZE};
+   opt_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   opt_img.vk.base.device = &dev->vk;
+   opt_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   opt_img.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   opt_img.vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+   opt_img.sparse_ro_only = 1u;
+   opt_img.sparse_lazy_storage_ro = true;
+   opt_img.plane_count = 1;
+   opt_img.planes[0].va = &opt_va;
+   opt_img.planes[0].addr = opt_va.addr;
+   opt_img.planes[0].sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   struct hk_cmd_buffer cmd;
+   uint32_t mid_word = 0, ro_word = 0, opt_word = 0, xdir_word = 0;
+   register_patch_cmd_quad(dev, &cmd, &mid_word, &ro_word, &opt_word,
+                           &xdir_word);
+
+   VkSparseMemoryBind ob = {
+      .resourceOffset = 0,
+      .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&heap_mem),
+      .memoryOffset = 0,
+   };
+   VkSparseImageOpaqueMemoryBindInfo oinfo = {
+      .image = hk_image_to_handle(&opt_img),
+      .bindCount = 1,
+      .pBinds = &ob,
+   };
+   assert(hk_sparse_image_opaque_bind_memory(dev, &oinfo) == VK_SUCCESS);
+
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 1);
+   assert(hk_buffer_xfer_dst_direct_active(dev, &b));
+   assert(xdir_word == dev->host_alias.flush_word);
+   assert(mid_word == 0x60000160u);
+   assert(ro_word == 0x60000160u);
+   assert(opt_word == 0x60000160u);
+   assert(p_atomic_read(&cmd.xfer_dst_direct_alias_patched) == 1);
+   assert(p_atomic_read(&cmd.opt_img_alias_patched) == 0);
+   assert(p_atomic_read(&cmd.alias_patched) == 0);
+
+   /* 3. Promoting opt_img from RO to RW raises opt_img_alias_live 0 -> 1
+    *    (patching opt_word ONLY), drops sparse_ro_img_alias_live 1 -> 0,
+    *    keeps xfer_dst_direct_alias_live == 1 and alias_live == 0! */
+   hk_sparse_alias_promote_image_rw(dev, &opt_img);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 1);
+   assert(opt_word == dev->host_alias.flush_word);
+   assert(mid_word == 0x60000160u);
+   assert(ro_word == 0x60000160u);
+   assert(p_atomic_read(&cmd.opt_img_alias_patched) == 1);
+   assert(p_atomic_read(&cmd.alias_patched) == 0);
+
+   /* 4. Fail-closed escalation A: overlapping a sparse buffer on page 0 raises
+    *    alias_live 0 -> 1 (patching mid_word) and clears
+    *    xfer_dst_direct_alias_live / opt_img_alias_live on that page; unbinding
+    *    the sparse buffer cleanly drops alias_live 1 -> 0 and restores
+    *    xfer_dst_direct_alias_live == 1 & opt_img_alias_live == 1. */
+   struct agx_va sbuf_va = {.addr = UINT64_C(0x7900000000),
+                            .size_B = 4 * AIL_PAGESIZE};
+   struct hk_buffer sbuf = {0};
+   sbuf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   sbuf.vk.base.device = &dev->vk;
+   sbuf.vk.size = sbuf_va.size_B;
+   sbuf.vk.device_address = sbuf_va.addr;
+   sbuf.vk.create_flags =
+      VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+   sbuf.va = &sbuf_va;
+   sbuf.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   VkSparseMemoryBind sb = {
+      .resourceOffset = 0,
+      .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&heap_mem),
+      .memoryOffset = 0,
+   };
+   VkSparseBufferMemoryBindInfo sinfo = {
+      .buffer = hk_buffer_to_handle(&sbuf),
+      .bindCount = 1,
+      .pBinds = &sb,
+   };
+   assert(hk_sparse_buffer_bind_memory(dev, &sinfo) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(mid_word == dev->host_alias.flush_word);
+   cleanup_patch_cmd(dev, &cmd);
+
+   hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 1);
+
+   /* 5. Fail-closed escalation B: overlapping a LINEAR sparse image on page 0
+    *    raises alias_live 0 -> 1; tearing it down restores alias_live == 0,
+    *    opt_img_alias_live == 1, xfer_dst_direct_alias_live == 1. */
+   struct hk_image lin_img = {0};
+   struct agx_va lin_va = {.addr = UINT64_C(0x7a00000000),
+                           .size_B = 4 * AIL_PAGESIZE};
+   lin_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   lin_img.vk.base.device = &dev->vk;
+   lin_img.vk.tiling = VK_IMAGE_TILING_LINEAR;
+   lin_img.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   lin_img.vk.usage =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   lin_img.plane_count = 1;
+   lin_img.planes[0].va = &lin_va;
+   lin_img.planes[0].addr = lin_va.addr;
+   lin_img.planes[0].sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   VkSparseMemoryBind lb = {
+      .resourceOffset = 0,
+      .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&heap_mem),
+      .memoryOffset = 0,
+   };
+   VkSparseImageOpaqueMemoryBindInfo linfo = {
+      .image = hk_image_to_handle(&lin_img),
+      .bindCount = 1,
+      .pBinds = &lb,
+   };
+   assert(hk_sparse_image_opaque_bind_memory(dev, &linfo) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+
+   hk_sparse_va_table_fini(dev, &lin_img.planes[0].sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 1);
+
+   /* 6. Fail-closed escalation C: binding a non-TRANSFER_DST-only direct
+    *    buffer (xfer_dst_only == false) onto page 0 escalates alias_live
+    *    0 -> 1; unbinding restores alias_live == 0, opt_img_alias_live == 1,
+    *    xfer_dst_direct_alias_live == 1. */
+   struct hk_sparse_direct_bind full_dir = {0};
+   hk_sparse_alias_bind_direct(dev, &full_dir, &heap_mem, 0, AIL_PAGESIZE);
+   assert(!full_dir.xfer_dst_only);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   hk_sparse_alias_unbind_direct(dev, &full_dir);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 1);
+
+   /* 7. Two-phase prepare/commit on sparse buffer overlapping xdir_bind raises
+    *    alias_live 0 -> 1 before bo_bind and restores opt_img_alias_live == 1 /
+    *    xfer_dst_direct_alias_live == 1 cleanly when unbound. */
+   assert(hk_sparse_alias_prepare_buffer(dev, &sbuf, &sinfo));
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   hk_sparse_alias_commit_buffer(dev, &sbuf, &sinfo);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 1);
+
+   /* 8. Unbinding xdir_bind drops xfer_dst_direct_alias_live 1 -> 0 and
+    *    opt_img_alias_live 1 -> 0 (opt_img alone has 1 tile on page 0). */
+   hk_sparse_alias_unbind_direct(dev, &xdir_bind);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 0);
+
+   /* 9. Re-binding xdir_bind after opt_img is already mapped re-raises
+    *    xfer_dst_direct_alias_live 0 -> 1 and opt_img_alias_live 0 -> 1
+    *    while keeping alias_live == 0; hk_sparse_alias_memory_free() drops
+    *    both cleanly back to 0! */
+   hk_sparse_alias_bind_direct_ex(dev, &xdir_bind, &heap_mem, 0,
+                                  4 * AIL_PAGESIZE, true);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 1);
+
+   hk_sparse_alias_memory_free(dev, &heap_mem);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->xfer_dst_direct_alias_live) == 0);
+
+   hk_sparse_va_table_fini(dev, &opt_img.planes[0].sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   destroy_test_device(dev);
+}
+
 int
 main(void)
 {
@@ -3036,6 +3342,7 @@ main(void)
    test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow();
    test_lazy_storage_promotion_and_opt_img_alias_scoping();
    test_ro_shadow_writable_usage_classification_and_isolation();
+   test_xfer_dst_only_direct_buffer_alias_scoping();
    puts("PASS: hk_sparse_alias_live exact single-VA sparse alias tracking");
    return 0;
 }

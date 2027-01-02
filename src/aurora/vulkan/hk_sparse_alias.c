@@ -46,8 +46,10 @@ struct hk_sparse_bo_entry {
    uint64_t opt_img_aliased_pages;
    uint64_t ro_aliased_pages;
    uint64_t direct_aliased_pages;
+   uint64_t xfer_dst_direct_aliased_pages;
    uint32_t whole_bo_direct_binds;
    uint32_t direct_range_binds;
+   uint32_t xfer_dst_direct_range_binds;
    uint32_t mem_owner_count;
    uint32_t pin_count;
    bool direct_alias_on;
@@ -55,6 +57,7 @@ struct hk_sparse_bo_entry {
    uint32_t *rw_page_refs;
    uint32_t *non_opt_img_page_refs;
    uint32_t *direct_page_refs;
+   uint32_t *xfer_dst_direct_page_refs;
    struct agx_bo *bo;
    uint32_t uapi_handle;
    uint32_t ro_bind_flags;
@@ -107,6 +110,7 @@ hk_sparse_alias_fini(struct hk_sparse_alias *sa)
          free(e->rw_page_refs);
          free(e->non_opt_img_page_refs);
          free(e->direct_page_refs);
+         free(e->xfer_dst_direct_page_refs);
          free(e);
       }
    }
@@ -220,8 +224,10 @@ hk_sparse_page_account(struct hk_sparse_alias *sa,
                        struct hk_sparse_bo_entry *e,
                        uint32_t old_tot, uint32_t old_rw,
                        uint32_t old_non_opt, uint32_t old_dir,
+                       uint32_t old_xdir,
                        uint32_t new_tot, uint32_t new_rw,
-                       uint32_t new_non_opt, uint32_t new_dir)
+                       uint32_t new_non_opt, uint32_t new_dir,
+                       uint32_t new_xdir)
 {
    const bool old_rw_al = old_tot >= 2u && old_rw >= 1u && old_non_opt >= 1u;
    const bool new_rw_al = new_tot >= 2u && new_rw >= 1u && new_non_opt >= 1u;
@@ -235,8 +241,12 @@ hk_sparse_page_account(struct hk_sparse_alias *sa,
       }
    }
 
-   const bool old_opt_al = old_tot >= 2u && old_rw >= 1u && old_non_opt == 0u;
-   const bool new_opt_al = new_tot >= 2u && new_rw >= 1u && new_non_opt == 0u;
+   const bool old_opt_al =
+      old_rw >= 1u && old_non_opt == 0u &&
+      (old_tot >= 2u || (old_tot >= 1u && old_xdir >= 1u));
+   const bool new_opt_al =
+      new_rw >= 1u && new_non_opt == 0u &&
+      (new_tot >= 2u || (new_tot >= 1u && new_xdir >= 1u));
    if (new_opt_al != old_opt_al) {
       if (new_opt_al) {
          e->opt_img_aliased_pages++;
@@ -247,8 +257,10 @@ hk_sparse_page_account(struct hk_sparse_alias *sa,
       }
    }
 
-   const bool old_dir_al = old_tot >= 1u && old_dir >= 1u;
-   const bool new_dir_al = new_tot >= 1u && new_dir >= 1u;
+   const bool old_dir_al =
+      old_tot >= 1u && (old_dir >= 1u || (old_xdir >= 1u && old_non_opt >= 1u));
+   const bool new_dir_al =
+      new_tot >= 1u && (new_dir >= 1u || (new_xdir >= 1u && new_non_opt >= 1u));
    if (new_dir_al != old_dir_al) {
       if (new_dir_al) {
          e->direct_aliased_pages++;
@@ -259,8 +271,12 @@ hk_sparse_page_account(struct hk_sparse_alias *sa,
       }
    }
 
-   const bool old_ro_al = old_tot >= 2u && old_rw == 0u;
-   const bool new_ro_al = new_tot >= 2u && new_rw == 0u;
+   const bool old_ro_al =
+      old_rw == 0u &&
+      (old_tot >= 2u || (old_tot >= 1u && old_xdir >= 1u && old_non_opt == 0u));
+   const bool new_ro_al =
+      new_rw == 0u &&
+      (new_tot >= 2u || (new_tot >= 1u && new_xdir >= 1u && new_non_opt == 0u));
    if (new_ro_al != old_ro_al) {
       if (new_ro_al) {
          e->ro_aliased_pages++;
@@ -268,6 +284,20 @@ hk_sparse_page_account(struct hk_sparse_alias *sa,
       } else {
          e->ro_aliased_pages--;
          sa->ro_alias_events--;
+      }
+   }
+
+   const bool old_xdir_al =
+      old_tot >= 1u && old_xdir >= 1u && old_non_opt == 0u;
+   const bool new_xdir_al =
+      new_tot >= 1u && new_xdir >= 1u && new_non_opt == 0u;
+   if (new_xdir_al != old_xdir_al) {
+      if (new_xdir_al) {
+         e->xfer_dst_direct_aliased_pages++;
+         sa->xfer_dst_direct_alias_events++;
+      } else {
+         e->xfer_dst_direct_aliased_pages--;
+         sa->xfer_dst_direct_alias_events--;
       }
    }
 }
@@ -298,9 +328,14 @@ hk_sparse_bo_maybe_remove_locked(struct hk_sparse_alias *sa,
       free(e->direct_page_refs);
       e->direct_page_refs = NULL;
    }
+   if (e->xfer_dst_direct_range_binds == 0 && e->xfer_dst_direct_page_refs) {
+      free(e->xfer_dst_direct_page_refs);
+      e->xfer_dst_direct_page_refs = NULL;
+   }
 
    if (e->total_bound != 0 || e->whole_bo_direct_binds != 0 ||
-       e->direct_range_binds != 0 || e->pin_count != 0)
+       e->direct_range_binds != 0 || e->xfer_dst_direct_range_binds != 0 ||
+       e->pin_count != 0)
       return;
 
    const uint32_t mask = sa->bo_capacity - 1u;
@@ -372,6 +407,25 @@ hk_sparse_raise_opt_img_locked(struct hk_device *dev)
    return first;
 }
 
+static bool
+hk_sparse_raise_xfer_dst_direct_locked(struct hk_device *dev)
+{
+   struct hk_sparse_alias *sa = &dev->sparse_alias;
+   if (sa->sparse_xfer_dst_direct_alias_raised)
+      return false;
+
+   sa->sparse_xfer_dst_direct_alias_raised = true;
+   bool first = hk_device_xfer_dst_direct_alias_add(dev);
+   if (dev->host_alias.trace) {
+      fprintf(stderr,
+              "M5_SPARSE_ALIAS xfer_dst_direct_began events=%" PRIu64
+              " xfer_dst_direct_live=%u\n",
+              sa->xfer_dst_direct_alias_events,
+              p_atomic_read(&dev->xfer_dst_direct_alias_live));
+   }
+   return first;
+}
+
 /* Drop HK_ALIAS_CAUSE_SPARSE once no tracked alias remains and every
  * in-flight VM_BIND unbind transaction has completed in the kernel.
  *
@@ -435,6 +489,23 @@ hk_sparse_drop_opt_img_locked(struct hk_device *dev)
 }
 
 static void
+hk_sparse_drop_xfer_dst_direct_locked(struct hk_device *dev)
+{
+   struct hk_sparse_alias *sa = &dev->sparse_alias;
+   if (!sa->sparse_xfer_dst_direct_alias_raised ||
+       sa->xfer_dst_direct_alias_events > 0 || sa->pending_unbind_txns > 0)
+      return;
+
+   sa->sparse_xfer_dst_direct_alias_raised = false;
+   hk_device_xfer_dst_direct_alias_put(dev);
+   if (dev->host_alias.trace) {
+      fprintf(stderr,
+              "M5_SPARSE_ALIAS xfer_dst_direct_ended xfer_dst_direct_live=%u\n",
+              p_atomic_read(&dev->xfer_dst_direct_alias_live));
+   }
+}
+
+static void
 hk_sparse_register_mem_owner_locked(struct hk_device_memory *mem,
                                     struct hk_sparse_bo_entry *e)
 {
@@ -466,10 +537,11 @@ hk_sparse_apply_direct_range_locked(struct hk_sparse_alias *sa,
 {
    if (b->counted_in_bo && b->bo_epoch == e->epoch)
       return true;
-   if (!e->direct_page_refs) {
-      e->direct_page_refs =
-         calloc(e->num_pages, sizeof(*e->direct_page_refs));
-      if (!e->direct_page_refs)
+   uint32_t **refs_ptr =
+      b->xfer_dst_only ? &e->xfer_dst_direct_page_refs : &e->direct_page_refs;
+   if (!*refs_ptr) {
+      *refs_ptr = calloc(e->num_pages, sizeof(**refs_ptr));
+      if (!*refs_ptr)
          return false;
    }
    const uint32_t end = MIN2(b->first_page + b->page_count, e->num_pages);
@@ -478,14 +550,27 @@ hk_sparse_apply_direct_range_locked(struct hk_sparse_alias *sa,
       const uint32_t rw = e->rw_page_refs ? e->rw_page_refs[p] : 0;
       const uint32_t non_opt =
          e->non_opt_img_page_refs ? e->non_opt_img_page_refs[p] : 0;
-      const uint32_t old_dir = e->direct_page_refs[p];
-      const uint32_t new_dir =
-         old_dir < UINT32_MAX ? old_dir + 1u : old_dir;
-      e->direct_page_refs[p] = new_dir;
-      hk_sparse_page_account(sa, e, tot, rw, non_opt, old_dir,
-                             tot, rw, non_opt, new_dir);
+      const uint32_t old_dir = e->direct_page_refs ? e->direct_page_refs[p] : 0;
+      const uint32_t old_xdir =
+         e->xfer_dst_direct_page_refs ? e->xfer_dst_direct_page_refs[p] : 0;
+      if (b->xfer_dst_only) {
+         const uint32_t new_xdir =
+            old_xdir < UINT32_MAX ? old_xdir + 1u : old_xdir;
+         e->xfer_dst_direct_page_refs[p] = new_xdir;
+         hk_sparse_page_account(sa, e, tot, rw, non_opt, old_dir, old_xdir,
+                                tot, rw, non_opt, old_dir, new_xdir);
+      } else {
+         const uint32_t new_dir =
+            old_dir < UINT32_MAX ? old_dir + 1u : old_dir;
+         e->direct_page_refs[p] = new_dir;
+         hk_sparse_page_account(sa, e, tot, rw, non_opt, old_dir, old_xdir,
+                                tot, rw, non_opt, new_dir, old_xdir);
+      }
    }
-   e->direct_range_binds++;
+   if (b->xfer_dst_only)
+      e->xfer_dst_direct_range_binds++;
+   else
+      e->direct_range_binds++;
    b->bo_epoch = e->epoch;
    b->counted_in_bo = true;
    return true;
@@ -500,25 +585,44 @@ hk_sparse_unapply_direct_range_locked(struct hk_sparse_alias *sa,
       return;
    b->counted_in_bo = false;
    if (e && e->epoch == b->bo_epoch) {
-      if (e->direct_page_refs) {
+      uint32_t *refs =
+         b->xfer_dst_only ? e->xfer_dst_direct_page_refs : e->direct_page_refs;
+      if (refs) {
          const uint32_t end =
             MIN2(b->first_page + b->page_count, e->num_pages);
          for (uint32_t p = b->first_page; p < end; ++p) {
-            if (e->direct_page_refs[p] > 0) {
+            if (refs[p] > 0) {
                const uint32_t tot = e->page_refs ? e->page_refs[p] : 0;
                const uint32_t rw = e->rw_page_refs ? e->rw_page_refs[p] : 0;
                const uint32_t non_opt =
                   e->non_opt_img_page_refs ? e->non_opt_img_page_refs[p] : 0;
-               const uint32_t old_dir = e->direct_page_refs[p];
-               const uint32_t new_dir = old_dir - 1u;
-               e->direct_page_refs[p] = new_dir;
-               hk_sparse_page_account(sa, e, tot, rw, non_opt, old_dir,
-                                      tot, rw, non_opt, new_dir);
+               const uint32_t old_dir =
+                  e->direct_page_refs ? e->direct_page_refs[p] : 0;
+               const uint32_t old_xdir =
+                  e->xfer_dst_direct_page_refs ? e->xfer_dst_direct_page_refs[p]
+                                               : 0;
+               if (b->xfer_dst_only) {
+                  const uint32_t new_xdir = old_xdir - 1u;
+                  e->xfer_dst_direct_page_refs[p] = new_xdir;
+                  hk_sparse_page_account(sa, e, tot, rw, non_opt, old_dir,
+                                         old_xdir, tot, rw, non_opt, old_dir,
+                                         new_xdir);
+               } else {
+                  const uint32_t new_dir = old_dir - 1u;
+                  e->direct_page_refs[p] = new_dir;
+                  hk_sparse_page_account(sa, e, tot, rw, non_opt, old_dir,
+                                         old_xdir, tot, rw, non_opt, new_dir,
+                                         old_xdir);
+               }
             }
          }
       }
-      if (e->direct_range_binds > 0)
+      if (b->xfer_dst_only) {
+         if (e->xfer_dst_direct_range_binds > 0)
+            e->xfer_dst_direct_range_binds--;
+      } else if (e->direct_range_binds > 0) {
          e->direct_range_binds--;
+      }
    }
    b->bo_epoch = 0;
 }
@@ -558,6 +662,8 @@ hk_sparse_bind_page_locked(struct hk_sparse_alias *sa,
    const uint32_t old_non_opt =
       e->non_opt_img_page_refs ? e->non_opt_img_page_refs[bp] : 0;
    const uint32_t old_dir = e->direct_page_refs ? e->direct_page_refs[bp] : 0;
+   const uint32_t old_xdir =
+      e->xfer_dst_direct_page_refs ? e->xfer_dst_direct_page_refs[bp] : 0;
    const uint32_t new_tot = old_tot < UINT32_MAX ? old_tot + 1u : old_tot;
    const uint32_t new_rw =
       (!ro_only && old_rw < UINT32_MAX) ? old_rw + 1u : old_rw;
@@ -569,7 +675,8 @@ hk_sparse_bind_page_locked(struct hk_sparse_alias *sa,
    if (!opt_img && e->non_opt_img_page_refs)
       e->non_opt_img_page_refs[bp] = new_non_opt;
    hk_sparse_page_account(sa, e, old_tot, old_rw, old_non_opt, old_dir,
-                          new_tot, new_rw, new_non_opt, old_dir);
+                          old_xdir, new_tot, new_rw, new_non_opt, old_dir,
+                          old_xdir);
    if (e->total_bound == 0 && e->whole_bo_direct_binds > 0 &&
        !e->direct_alias_on) {
       e->direct_alias_on = true;
@@ -589,6 +696,8 @@ hk_sparse_unbind_page_locked(struct hk_sparse_alias *sa,
       e->non_opt_img_page_refs ? e->non_opt_img_page_refs[bp] : 0;
    const uint32_t old_dir =
       e->direct_page_refs ? e->direct_page_refs[bp] : 0;
+   const uint32_t old_xdir =
+      e->xfer_dst_direct_page_refs ? e->xfer_dst_direct_page_refs[bp] : 0;
    const uint32_t new_tot = old_tot > 0 ? old_tot - 1u : 0;
    const uint32_t new_rw =
       (!was_ro && old_rw > 0) ? old_rw - 1u : old_rw;
@@ -600,7 +709,8 @@ hk_sparse_unbind_page_locked(struct hk_sparse_alias *sa,
    if (!was_opt_img && e->non_opt_img_page_refs)
       e->non_opt_img_page_refs[bp] = new_non_opt;
    hk_sparse_page_account(sa, e, old_tot, old_rw, old_non_opt, old_dir,
-                          new_tot, new_rw, new_non_opt, old_dir);
+                          old_xdir, new_tot, new_rw, new_non_opt, old_dir,
+                          old_xdir);
    if (e->total_bound > 0) {
       e->total_bound--;
       if (e->total_bound == 0 && e->direct_alias_on) {
@@ -651,6 +761,7 @@ hk_sparse_va_table_fini(struct hk_device *dev, struct hk_sparse_va_table *tbl)
    }
 
    bool opt_img_first = false;
+   bool xfer_dst_first = false;
    simple_mtx_lock(&sa->lock);
    for (uint32_t c = 0; c < tbl->num_chunks; ++c) {
       struct hk_sparse_va_chunk *ch = tbl->chunks[c];
@@ -667,12 +778,17 @@ hk_sparse_va_table_fini(struct hk_device *dev, struct hk_sparse_va_table *tbl)
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
       hk_sparse_raise_ro_locked(dev);
+   if (sa->xfer_dst_direct_alias_events > 0)
+      xfer_dst_first = hk_sparse_raise_xfer_dst_direct_locked(dev);
    hk_sparse_drop_sparse_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
+   hk_sparse_drop_xfer_dst_direct_locked(dev);
    simple_mtx_unlock(&sa->lock);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
+   if (xfer_dst_first)
+      hk_device_xfer_dst_direct_alias_began(dev);
 }
 
 bool
@@ -687,6 +803,7 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
 
    bool first = false;
    bool opt_img_first = false;
+   bool xfer_dst_first = false;
    bool had_unbind = false;
    simple_mtx_lock(&sa->lock);
 
@@ -779,14 +896,24 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
             }
          }
          if (mem->sparse_direct_binds.next &&
-             !list_is_empty(&mem->sparse_direct_binds) &&
-             !new_e->direct_page_refs) {
-            new_e->direct_page_refs =
-               calloc(new_e->num_pages, sizeof(*new_e->direct_page_refs));
+             !list_is_empty(&mem->sparse_direct_binds)) {
             if (!new_e->direct_page_refs) {
-               hk_sparse_bo_maybe_remove_locked(sa, new_e);
-               hk_sparse_set_overflow_locked(sa);
-               break;
+               new_e->direct_page_refs =
+                  calloc(new_e->num_pages, sizeof(*new_e->direct_page_refs));
+               if (!new_e->direct_page_refs) {
+                  hk_sparse_bo_maybe_remove_locked(sa, new_e);
+                  hk_sparse_set_overflow_locked(sa);
+                  break;
+               }
+            }
+            if (!new_e->xfer_dst_direct_page_refs) {
+               new_e->xfer_dst_direct_page_refs = calloc(
+                  new_e->num_pages, sizeof(*new_e->xfer_dst_direct_page_refs));
+               if (!new_e->xfer_dst_direct_page_refs) {
+                  hk_sparse_bo_maybe_remove_locked(sa, new_e);
+                  hk_sparse_set_overflow_locked(sa);
+                  break;
+               }
             }
          }
          const uint32_t c_first =
@@ -960,12 +1087,16 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
       hk_sparse_raise_ro_locked(dev);
+   if (sa->xfer_dst_direct_alias_events > 0)
+      xfer_dst_first = hk_sparse_raise_xfer_dst_direct_locked(dev);
 
    simple_mtx_unlock(&sa->lock);
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
+   if (xfer_dst_first)
+      hk_device_xfer_dst_direct_alias_began(dev);
    return ok;
 }
 
@@ -1171,14 +1302,24 @@ hk_sparse_alias_prepare_buffer(struct hk_device *dev, struct hk_buffer *buffer,
          }
       }
       if (mem->sparse_direct_binds.next &&
-          !list_is_empty(&mem->sparse_direct_binds) &&
-          !new_e->direct_page_refs) {
-         new_e->direct_page_refs =
-            calloc(new_e->num_pages, sizeof(*new_e->direct_page_refs));
+          !list_is_empty(&mem->sparse_direct_binds)) {
          if (!new_e->direct_page_refs) {
-            hk_sparse_bo_maybe_remove_locked(sa, new_e);
-            hk_sparse_set_overflow_locked(sa);
-            break;
+            new_e->direct_page_refs =
+               calloc(new_e->num_pages, sizeof(*new_e->direct_page_refs));
+            if (!new_e->direct_page_refs) {
+               hk_sparse_bo_maybe_remove_locked(sa, new_e);
+               hk_sparse_set_overflow_locked(sa);
+               break;
+            }
+         }
+         if (!new_e->xfer_dst_direct_page_refs) {
+            new_e->xfer_dst_direct_page_refs = calloc(
+               new_e->num_pages, sizeof(*new_e->xfer_dst_direct_page_refs));
+            if (!new_e->xfer_dst_direct_page_refs) {
+               hk_sparse_bo_maybe_remove_locked(sa, new_e);
+               hk_sparse_set_overflow_locked(sa);
+               break;
+            }
          }
       }
       const uint32_t c_first =
@@ -1284,6 +1425,7 @@ hk_sparse_alias_commit_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    struct hk_sparse_va_table *tbl = &buffer->sparse_va_table;
    bool first = false;
    bool opt_img_first = false;
+   bool xfer_dst_first = false;
 
    simple_mtx_lock(&sa->lock);
 
@@ -1381,15 +1523,20 @@ hk_sparse_alias_commit_buffer(struct hk_device *dev, struct hk_buffer *buffer,
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
       hk_sparse_raise_ro_locked(dev);
+   if (sa->xfer_dst_direct_alias_events > 0)
+      xfer_dst_first = hk_sparse_raise_xfer_dst_direct_locked(dev);
    hk_sparse_drop_sparse_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
+   hk_sparse_drop_xfer_dst_direct_locked(dev);
 
    simple_mtx_unlock(&sa->lock);
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
+   if (xfer_dst_first)
+      hk_device_xfer_dst_direct_alias_began(dev);
 }
 
 void
@@ -1404,6 +1551,7 @@ hk_sparse_alias_abort_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    struct hk_sparse_va_table *tbl = &buffer->sparse_va_table;
    bool first = false;
    bool opt_img_first = false;
+   bool xfer_dst_first = false;
 
    simple_mtx_lock(&sa->lock);
 
@@ -1435,14 +1583,19 @@ hk_sparse_alias_abort_buffer(struct hk_device *dev, struct hk_buffer *buffer,
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
       hk_sparse_raise_ro_locked(dev);
+   if (sa->xfer_dst_direct_alias_events > 0)
+      xfer_dst_first = hk_sparse_raise_xfer_dst_direct_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
+   hk_sparse_drop_xfer_dst_direct_locked(dev);
 
    simple_mtx_unlock(&sa->lock);
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
+   if (xfer_dst_first)
+      hk_device_xfer_dst_direct_alias_began(dev);
 }
 
 void
@@ -1463,6 +1616,7 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
       image != NULL && image->vk.tiling == VK_IMAGE_TILING_OPTIMAL;
    bool first = false;
    bool opt_img_first = false;
+   bool xfer_dst_first = false;
    bool had_unbind = false;
    simple_mtx_lock(&sa->lock);
    const bool ro_only =
@@ -1638,12 +1792,16 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
       hk_sparse_raise_ro_locked(dev);
+   if (sa->xfer_dst_direct_alias_events > 0)
+      xfer_dst_first = hk_sparse_raise_xfer_dst_direct_locked(dev);
 
    simple_mtx_unlock(&sa->lock);
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
+   if (xfer_dst_first)
+      hk_device_xfer_dst_direct_alias_began(dev);
 }
 
 void
@@ -1661,6 +1819,7 @@ hk_sparse_alias_promote_image_rw(struct hk_device *dev, struct hk_image *image)
 
    bool first = false;
    bool opt_img_first = false;
+   bool xfer_dst_first = false;
    simple_mtx_lock(&sa->lock);
    if (__atomic_load_n(&image->sparse_ro_only, __ATOMIC_RELAXED) == 0) {
       simple_mtx_unlock(&sa->lock);
@@ -1702,9 +1861,13 @@ hk_sparse_alias_promote_image_rw(struct hk_device *dev, struct hk_image *image)
                      e->non_opt_img_page_refs ? e->non_opt_img_page_refs[bp] : 0;
                   const uint32_t dir =
                      e->direct_page_refs ? e->direct_page_refs[bp] : 0;
+                  const uint32_t xdir =
+                     e->xfer_dst_direct_page_refs
+                        ? e->xfer_dst_direct_page_refs[bp]
+                        : 0;
                   e->rw_page_refs[bp] = new_rw;
-                  hk_sparse_page_account(sa, e, tot, old_rw, non_opt, dir,
-                                         tot, new_rw, non_opt, dir);
+                  hk_sparse_page_account(sa, e, tot, old_rw, non_opt, dir, xdir,
+                                         tot, new_rw, non_opt, dir, xdir);
                }
                sl->ro_only = 0;
             }
@@ -1719,6 +1882,8 @@ hk_sparse_alias_promote_image_rw(struct hk_device *dev, struct hk_image *image)
       first = hk_sparse_raise_sparse_locked(dev);
    if (sa->opt_img_alias_events > 0)
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
+   if (sa->xfer_dst_direct_alias_events > 0)
+      xfer_dst_first = hk_sparse_raise_xfer_dst_direct_locked(dev);
    hk_sparse_drop_ro_locked(dev);
    __atomic_store_n(&image->sparse_ro_only, 0u, __ATOMIC_RELEASE);
 
@@ -1727,6 +1892,8 @@ hk_sparse_alias_promote_image_rw(struct hk_device *dev, struct hk_image *image)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
+   if (xfer_dst_first)
+      hk_device_xfer_dst_direct_alias_began(dev);
 }
 
 void
@@ -1741,6 +1908,7 @@ hk_sparse_alias_commit_drop(struct hk_device *dev)
    hk_sparse_drop_sparse_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
+   hk_sparse_drop_xfer_dst_direct_locked(dev);
    simple_mtx_unlock(&sa->lock);
 }
 
@@ -1914,10 +2082,11 @@ hk_sparse_unbind_direct_locked(struct hk_sparse_alias *sa,
 }
 
 void
-hk_sparse_alias_bind_direct(struct hk_device *dev,
-                            struct hk_sparse_direct_bind *bind,
-                            struct hk_device_memory *mem,
-                            uint64_t offset_B, uint64_t size_B)
+hk_sparse_alias_bind_direct_ex(struct hk_device *dev,
+                               struct hk_sparse_direct_bind *bind,
+                               struct hk_device_memory *mem,
+                               uint64_t offset_B, uint64_t size_B,
+                               bool xfer_dst_only)
 {
    struct hk_sparse_alias *sa = &dev->sparse_alias;
    if (!sa->initialized || !bind || !mem || !mem->bo)
@@ -1951,8 +2120,12 @@ hk_sparse_alias_bind_direct(struct hk_device *dev,
    const uint32_t page_count = (uint32_t)(last_page64 - first_page64 + 1u);
    const bool shared_bo =
       (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0;
+   const bool scoped_xfer_dst =
+      xfer_dst_only && dev->host_alias.dynamic && !shared_bo && !mem->alias_fd;
 
    bool first = false;
+   bool opt_img_first = false;
+   bool xfer_dst_first = false;
    simple_mtx_lock(&sa->lock);
    p_atomic_set(&mem->sparse_direct_ever_tracked, true);
 
@@ -1974,6 +2147,7 @@ hk_sparse_alias_bind_direct(struct hk_device *dev,
    bind->page_count = page_count;
    bind->bo_epoch = 0;
    bind->counted_in_bo = false;
+   bind->xfer_dst_only = scoped_xfer_dst;
    list_addtail(&bind->link, &mem->sparse_direct_binds);
    p_atomic_set(&bind->mem, mem);
    p_atomic_inc(&mem->sparse_direct_bind_live);
@@ -2001,10 +2175,33 @@ hk_sparse_alias_bind_direct(struct hk_device *dev,
 
    if (sa->alias_events > 0 || sa->sparse_overflow)
       first = hk_sparse_raise_sparse_locked(dev);
+   if (sa->opt_img_alias_events > 0)
+      opt_img_first = hk_sparse_raise_opt_img_locked(dev);
+   if (sa->ro_alias_events > 0)
+      hk_sparse_raise_ro_locked(dev);
+   if (sa->xfer_dst_direct_alias_events > 0)
+      xfer_dst_first = hk_sparse_raise_xfer_dst_direct_locked(dev);
+   hk_sparse_drop_sparse_locked(dev);
+   hk_sparse_drop_opt_img_locked(dev);
+   hk_sparse_drop_ro_locked(dev);
+   hk_sparse_drop_xfer_dst_direct_locked(dev);
    simple_mtx_unlock(&sa->lock);
 
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
+   if (opt_img_first)
+      hk_device_opt_img_alias_began(dev);
+   if (xfer_dst_first)
+      hk_device_xfer_dst_direct_alias_began(dev);
+}
+
+void
+hk_sparse_alias_bind_direct(struct hk_device *dev,
+                            struct hk_sparse_direct_bind *bind,
+                            struct hk_device_memory *mem,
+                            uint64_t offset_B, uint64_t size_B)
+{
+   hk_sparse_alias_bind_direct_ex(dev, bind, mem, offset_B, size_B, false);
 }
 
 void
@@ -2019,6 +2216,9 @@ hk_sparse_alias_unbind_direct(struct hk_device *dev,
    if (bind->mem) {
       hk_sparse_unbind_direct_locked(sa, bind);
       hk_sparse_drop_sparse_locked(dev);
+      hk_sparse_drop_opt_img_locked(dev);
+      hk_sparse_drop_ro_locked(dev);
+      hk_sparse_drop_xfer_dst_direct_locked(dev);
    }
    simple_mtx_unlock(&sa->lock);
 }
@@ -2110,8 +2310,8 @@ hk_sparse_alias_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
          e->uapi_handle = 0;
       }
       if (last_bo_owner && e->whole_bo_direct_binds == 0 &&
-          e->direct_range_binds == 0 && e->pin_count == 0 &&
-          e->total_bound > 0) {
+          e->direct_range_binds == 0 && e->xfer_dst_direct_range_binds == 0 &&
+          e->pin_count == 0 && e->total_bound > 0) {
          const uint64_t drop_al = e->aliased_pages + e->direct_aliased_pages;
          if (drop_al <= sa->alias_events)
             sa->alias_events -= drop_al;
@@ -2125,16 +2325,24 @@ hk_sparse_alias_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
             sa->ro_alias_events -= e->ro_aliased_pages;
          else
             sa->ro_alias_events = 0;
+         if (e->xfer_dst_direct_aliased_pages <=
+             sa->xfer_dst_direct_alias_events)
+            sa->xfer_dst_direct_alias_events -=
+               e->xfer_dst_direct_aliased_pages;
+         else
+            sa->xfer_dst_direct_alias_events = 0;
          e->aliased_pages = 0;
          e->opt_img_aliased_pages = 0;
          e->direct_aliased_pages = 0;
          e->ro_aliased_pages = 0;
+         e->xfer_dst_direct_aliased_pages = 0;
          e->total_bound = 0;
       }
       hk_sparse_bo_maybe_remove_locked(sa, e);
       hk_sparse_drop_sparse_locked(dev);
       hk_sparse_drop_opt_img_locked(dev);
       hk_sparse_drop_ro_locked(dev);
+      hk_sparse_drop_xfer_dst_direct_locked(dev);
    } else {
       mem->sparse_direct_bind_counted = false;
       mem->sparse_bo_owner_epoch = 0;

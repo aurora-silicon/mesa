@@ -1112,8 +1112,13 @@ hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
        * so concurrent sparse binds see sparse_direct_ever_tracked first and
        * never fall back to whole-BO direct aliasing. */
       if (!buffer->va) {
-         hk_sparse_alias_bind_direct(dev, &buffer->sparse_direct_bind, mem,
-                                     info->memoryOffset, buffer->vk.size);
+         const bool xfer_dst_only =
+            dev->host_alias.dynamic &&
+            hk_buffer_is_xfer_dst_only_direct(buffer) && !mem->alias_fd &&
+            !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE));
+         hk_sparse_alias_bind_direct_ex(dev, &buffer->sparse_direct_bind, mem,
+                                        info->memoryOffset, buffer->vk.size,
+                                        xfer_dst_only);
       }
       hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
       hk_sync_note_buffer_va_bind(dev, buffer, mem, info->memoryOffset);

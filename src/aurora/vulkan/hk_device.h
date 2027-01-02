@@ -283,6 +283,14 @@ struct hk_device {
     * barriers off device-wide alias_live while scoping FLUSH_MEMORY and
     * HK_ALIAS_SITE_OPT_IMG patches to optimal-image-writing streams. */
    uint32_t opt_img_alias_live;
+   /* With host_alias.dynamic: live aliasing between strictly
+    * VK_BUFFER_USAGE_2_TRANSFER_DST_BIT direct VkBuffers (e.g. D3D12/vkd3d
+    * DENY_BUFFERS chunk clear buffers) and single-VA VK_IMAGE_TILING_OPTIMAL
+    * sparse images (zero non-optimal sparse bindings and zero non-xfer-dst
+    * direct bindings on those pages). Atomic. Scopes FLUSH_MEMORY and
+    * HK_ALIAS_SITE_XFER_DST_DIRECT patches strictly to transfer-dst writes
+    * targeting TRANSFER_DST-only direct buffers without raising alias_live. */
+   uint32_t xfer_dst_direct_alias_live;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -1158,6 +1166,18 @@ hk_cdm_opt_img_alias_active(const struct hk_device *dev)
           p_atomic_read(&dev->opt_img_alias_live) != 0;
 }
 
+/* Whether live aliasing between strictly TRANSFER_DST-only direct VkBuffers
+ * and single-VA VK_IMAGE_TILING_OPTIMAL sparse images is active. When true
+ * with hk_cdm_alias_scope(dev) == false, only streams that wrote a tracked
+ * TRANSFER_DST-only direct buffer (or optimal sparse images, via
+ * hk_cdm_opt_img_alias_active()) need memory-scoped flushes. */
+static inline bool
+hk_cdm_xfer_dst_direct_alias_active(const struct hk_device *dev)
+{
+   return hk_va_tagged_caches(dev->dev.chip) && dev->host_alias.dynamic &&
+          p_atomic_read(&dev->xfer_dst_direct_alias_live) != 0;
+}
+
 /* On AGX2 (M1/M2), CDM barrier records upgrade to the full word (0xfffff)
  * once a sparse resource has been used or while any resource with a second
  * GPU virtual address is live (capture-and-replay buffers, imported
@@ -1298,6 +1318,12 @@ void hk_device_ro_shadow_began(struct hk_device *dev);
 unsigned hk_device_patch_opt_img_alias_sites(struct hk_device *dev);
 void hk_device_opt_img_alias_began(struct hk_device *dev);
 
+/* Writes only the HK_ALIAS_SITE_XFER_DST_DIRECT patch sites of live executable
+ * command buffers when TRANSFER_DST-only direct buffer vs optimal sparse image
+ * aliasing begins, leaving unrelated compute and render streams untouched. */
+unsigned hk_device_patch_xfer_dst_direct_alias_sites(struct hk_device *dev);
+void hk_device_xfer_dst_direct_alias_began(struct hk_device *dev);
+
 static inline bool
 hk_device_ro_shadow_add(struct hk_device *dev)
 {
@@ -1356,6 +1382,21 @@ hk_device_opt_img_alias_put(struct hk_device *dev)
 {
    if (dev->host_alias.dynamic)
       p_atomic_dec(&dev->opt_img_alias_live);
+}
+
+static inline bool
+hk_device_xfer_dst_direct_alias_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->xfer_dst_direct_alias_live) == 1;
+}
+
+static inline void
+hk_device_xfer_dst_direct_alias_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->xfer_dst_direct_alias_live);
 }
 
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
@@ -1466,6 +1507,9 @@ void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
 void hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
                                          struct vk_command_buffer *const *cmds,
                                          unsigned count);
+void hk_submit_patch_xfer_dst_direct_alias_sites(
+   struct hk_device *dev, struct vk_command_buffer *const *cmds,
+   unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)

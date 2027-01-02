@@ -18482,7 +18482,9 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
       const bool was_one_address = cmd->state.xfer_one_address_recording;
       cmd->state.xfer_upload_recording = true;
-      cmd->state.xfer_one_address_recording = hk_buffer_has_one_address(buffer);
+      cmd->state.xfer_one_address_recording =
+         hk_buffer_has_one_address(buffer) &&
+         !hk_buffer_track_xfer_dst_direct(dev, buffer);
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       if (size)
@@ -18654,8 +18656,11 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
             hk_append_imm_write_dedup(
                cs, addr + (uint64_t)w * sizeof(uint32_t), val, false);
          }
-         if (unlikely(hk_buffer_sparse_unmapped_dst(dev, buffer)))
+         if (unlikely(hk_buffer_sparse_unmapped_dst(dev, buffer) ||
+                      hk_buffer_xfer_dst_direct_active(dev, buffer)))
             cs->imm_writes_sparse_dst = true;
+         if (unlikely(hk_buffer_track_xfer_dst_direct(dev, buffer)))
+            cs->imm_writes_xfer_dst_direct = true;
          return;
       }
    }
@@ -18879,8 +18884,12 @@ hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
                                    base + MIN2(hi_B, buffer->vk.size),
                                    device_address, img_bloom);
    }
+   const bool xfer_dst_direct = hk_buffer_track_xfer_dst_direct(dev, buffer);
    cmd->sync.xfer_dst.sparse_unmapped_dst |=
-      hk_buffer_sparse_unmapped_dst(dev, buffer);
+      hk_buffer_sparse_unmapped_dst(dev, buffer) ||
+      (xfer_dst_direct &&
+       p_atomic_read(&dev->xfer_dst_direct_alias_live) != 0);
+   cmd->sync.xfer_dst.xfer_dst_direct |= xfer_dst_direct;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -19594,6 +19603,7 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info,
                       info->regionCount != 1)) ||
        !hk_buffer_has_one_address(src_buffer) ||
        !hk_buffer_has_one_address(dst_buffer) ||
+       hk_buffer_track_xfer_dst_direct(dev, dst_buffer) ||
        !hk_copy_regions_alloc(cmd))
       return false;
 
@@ -19676,7 +19686,8 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    const bool was_one_address = cmd->state.xfer_one_address_recording;
    cmd->state.xfer_one_address_recording =
-      hk_buffer_has_one_address(src_buf) && hk_buffer_has_one_address(dst_buf);
+      hk_buffer_has_one_address(src_buf) && hk_buffer_has_one_address(dst_buf) &&
+      !hk_buffer_track_xfer_dst_direct(dev, dst_buf);
    hk_xfer_copybuffer2(commandBuffer, info);
    cmd->state.xfer_one_address_recording = was_one_address;
    hk_sync_xfer_end(cmd);
@@ -19992,7 +20003,8 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
 
    const uint64_t range = vk_buffer_range(&dst_buf->vk, dstOffset, dstRange);
-   if (hk_update_buffer_can_hoist(cmd, dst_buf, dstOffset, range)) {
+   if (!hk_buffer_track_xfer_dst_direct(dev, dst_buf) &&
+       hk_update_buffer_can_hoist(cmd, dst_buf, dstOffset, range)) {
       const uint64_t upload_addr = hk_pool_upload(cmd, pData, range, 16);
       if (!upload_addr) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
@@ -20116,8 +20128,11 @@ hk_append_marker(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const uint64_t addr = hk_buffer_address_rw(buffer, offset);
 
    hk_append_imm_write_dedup(cs, addr, value, true);
-   if (unlikely(hk_buffer_sparse_unmapped_dst(wdev, buffer)))
+   if (unlikely(hk_buffer_sparse_unmapped_dst(wdev, buffer) ||
+                hk_buffer_xfer_dst_direct_active(wdev, buffer)))
       cs->imm_writes_sparse_dst = true;
+   if (unlikely(hk_buffer_track_xfer_dst_direct(wdev, buffer)))
+      cs->imm_writes_xfer_dst_direct = true;
    if (wdev->host_qcopy_enabled) {
       if (hk_cmd_track_qcopy_dst_buf(cmd, buffer))
          hk_cs_note_qcopy_dst_write(cs, addr, sizeof(uint32_t));

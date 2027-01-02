@@ -4484,6 +4484,16 @@ struct hk_cs {
     * memory-scoped flush for has_unflushed_sparse_xfer_dst, keeping submit
     * packing (hk_pack_run_member()) from stripping FLUSH_MEMORY across CBs. */
    bool sparse_xfer_dst_end_flush;
+   /* AGX3 CDM: set whenever a transfer in this CDM stream wrote to a direct
+    * TRANSFER_DST-only VkBuffer on a dynamic host-alias device. Cleared ONLY
+    * by a memory-scoped CDM flush so every barrier/event/stream-end site
+    * following the write carries HK_ALIAS_SITE_XFER_DST_DIRECT for late
+    * patching if an optimal sparse image subsequently aliases that memory. */
+   bool has_unflushed_xfer_dst_direct;
+   /* Sticky per-stream flag recording that this stream wrote a direct
+    * TRANSFER_DST-only VkBuffer on a dynamic host-alias device, keeping submit
+    * packing from stripping or downgrading its patched trailing barrier. */
+   bool has_xfer_dst_direct_write;
    /* AGX3 CDM: set whenever a launch in this CDM stream could write to a
     * non-transfer-only SPARSE_RESIDENCY_BIT buffer (BDA/physical writes,
     * bound/push sparse writable SSBO/texel-buffer descriptors, UAB sets,
@@ -5006,6 +5016,10 @@ struct hk_cs {
     * soft-fault unmapped chip; transferred to has_unflushed_sparse_xfer_dst
     * when hk_dispatch_imm_writes() emits the write launch. */
    bool imm_writes_sparse_dst;
+   /* True if any queued imm_write targets a direct TRANSFER_DST-only VkBuffer
+    * on a dynamic host-alias device; transferred to
+    * has_unflushed_xfer_dst_direct / has_xfer_dst_direct_write on dispatch. */
+   bool imm_writes_xfer_dst_direct;
    bool imm_write_query_untracked;
 
    /* Guards for the latched PPP / VDM / render-resource / OQ-pending caches
@@ -6355,6 +6369,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->has_unflushed_xfer_dst_direct =
+         a->current != a->memory_flush_end &&
+         (a->has_unflushed_xfer_dst_direct || b->has_unflushed_xfer_dst_direct);
+      a->has_xfer_dst_direct_write |= b->has_xfer_dst_direct_write;
       a->may_write_ro_shadow_buf =
          a->current != a->memory_flush_end &&
          (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
@@ -6422,6 +6440,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->has_unflushed_xfer_dst_direct =
+         a->current != a->memory_flush_end &&
+         (a->has_unflushed_xfer_dst_direct || b->has_unflushed_xfer_dst_direct);
+      a->has_xfer_dst_direct_write |= b->has_xfer_dst_direct_write;
       a->may_write_ro_shadow_buf =
          a->current != a->memory_flush_end &&
          (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
@@ -7757,6 +7779,11 @@ struct hk_cmd_buffer {
        * launches emit FLUSH_MEMORY inline. */
       bool sparse_xfer_dst_recording;
 
+      /* Scoped around imm_writes / query-copy dispatches targeting a direct
+       * TRANSFER_DST-only VkBuffer on a dynamic host-alias device so sealing
+       * G18G launches tag HK_ALIAS_SITE_XFER_DST_DIRECT. */
+      bool xfer_dst_direct_recording;
+
       /* Stores of earlier renders' shaders that a use of the same memory
        * through another address does not see yet (enum hk_render_stores).
        * Only where a flush can make them visible
@@ -8246,11 +8273,14 @@ struct hk_cmd_buffer {
    uint32_t alias_patched;
    uint32_t ro_shadow_patched;
    uint32_t opt_img_alias_patched;
+   uint32_t xfer_dst_direct_alias_patched;
    uint32_t alias_registered;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_RO_SHADOW site. */
    bool has_ro_shadow_sites;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_OPT_IMG site. */
    bool has_opt_img_alias_sites;
+   /* True if alias_sites holds at least one HK_ALIAS_SITE_XFER_DST_DIRECT site. */
+   bool has_xfer_dst_direct_sites;
    /* True if this command buffer deferred a pure-SSBO visibility flush across
     * an optimal image dispatch or buffer-only barrier assuming
     * dev->live_linear_image_buffer_aliases == 0. */
@@ -8425,6 +8455,11 @@ enum hk_alias_site_flag {
     * dev->opt_img_alias_live > 0 without forcing memory scope onto pure-SSBO
     * or non-sparse image barriers. */
    HK_ALIAS_SITE_OPT_IMG = BITFIELD_BIT(1),
+   /* Boundary that can separate a transfer-dst write targeting a direct
+    * TRANSFER_DST-only VkBuffer from a later read through an optimal sparse
+    * image VA. Patched independently when dev->xfer_dst_direct_alias_live > 0
+    * without forcing memory scope onto unrelated compute or render streams. */
+   HK_ALIAS_SITE_XFER_DST_DIRECT = BITFIELD_BIT(2),
 };
 
 struct hk_alias_site {
@@ -8642,6 +8677,15 @@ hk_cs_has_opt_img_alias_writes(const struct hk_cmd_buffer *cmd,
            cs->has_unflushed_tiled_upload);
 }
 
+static inline bool
+hk_cs_has_active_sparse_xfer_dst(const struct hk_device *dev,
+                                 const struct hk_cs *cs)
+{
+   return cs && (cs->has_unflushed_sparse_xfer_dst ||
+                 (cs->has_unflushed_xfer_dst_direct &&
+                  hk_cdm_xfer_dst_direct_alias_active(dev)));
+}
+
 /* Record PBE image writes on the open compute stream without promoting a
  * stream that already contains texel-buffer/meta image writes back to
  * optimal-only. */
@@ -8701,6 +8745,12 @@ hk_cs_note_xfer_write_flags(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cmd->sync.xfer_dst.sparse_unmapped_dst &&
        !cmd->state.imm_write_recording)
       cs->has_unflushed_sparse_xfer_dst = true;
+   if ((cmd->sync.xfer_dst.xfer_dst_direct ||
+        cmd->state.xfer_dst_direct_recording) &&
+       !cmd->state.imm_write_recording) {
+      cs->has_unflushed_xfer_dst_direct = true;
+      cs->has_xfer_dst_direct_write = true;
+   }
    if (xfer_img_write) {
       cs->has_unflushed_xfer_image_write = true;
       cs->has_unflushed_xfer_buffer_only = false;
@@ -12052,6 +12102,7 @@ hk_cs_destroy(struct hk_cs *cs)
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
    cs->imm_writes_sparse_dst = false;
+   cs->imm_writes_xfer_dst_direct = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->oq_pending_extra);
@@ -12105,6 +12156,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
    cs->imm_writes_sparse_dst = false;
+   cs->imm_writes_xfer_dst_direct = false;
    hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->oq_pending_extra);

@@ -44,6 +44,10 @@ struct hk_sparse_direct_bind {
    uint32_t first_page;
    uint32_t page_count;
    bool counted_in_bo;
+   /* True iff this direct binding is a private, non-alias-fd direct VkBuffer
+    * with strictly VK_BUFFER_USAGE_2_TRANSFER_DST_BIT and create_flags == 0
+    * on a dynamic host-alias device. */
+   bool xfer_dst_only;
 };
 
 /* Device-wide exact tracker for single-VA sparse buffer and sparse image page
@@ -84,17 +88,26 @@ struct hk_sparse_alias {
     * free of device-wide FLUSH_MEMORY. */
    uint64_t opt_img_alias_events;
    /* Sum of strictly read-only doubly-mapped BO pages (total >= 2 && rw == 0)
-    * created by read-only sampled sparse images (e.g. shared fallback/clear
-    * tiles). Raises dev->sparse_ro_img_alias_live rather than dev->alias_live
-    * or dev->ro_shadow_writable_live; transfer writes to read-only sparse
-    * images self-flush explicitly via sparse_ro_xfer_write. */
+    * or read-only optimal sparse image pages overlapping a TRANSFER_DST-only
+    * direct buffer (total >= 1 && xfer_dst_direct >= 1 && rw == 0 &&
+    * non_opt == 0). Raises dev->sparse_ro_img_alias_live rather than
+    * dev->alias_live or dev->ro_shadow_writable_live; transfer writes to
+    * read-only sparse images self-flush explicitly via sparse_ro_xfer_write. */
    uint64_t ro_alias_events;
+   /* Sum of BO pages where a TRANSFER_DST-only direct buffer overlaps only
+    * VK_IMAGE_TILING_OPTIMAL single-VA sparse images (total >= 1 &&
+    * xfer_dst_direct >= 1 && non_opt == 0). Raises
+    * dev->xfer_dst_direct_alias_live so transfer-dst writes to
+    * TRANSFER_DST-only direct buffers flush memory-scope and patch live CBs
+    * carrying HK_ALIAS_SITE_XFER_DST_DIRECT without raising dev->alias_live. */
+   uint64_t xfer_dst_direct_alias_events;
    /* Number of in-flight vkQueueBindSparse transactions that unbound or
     * replaced sparse VA slots and have not yet finished kernel VM_BIND. */
    uint32_t pending_unbind_txns;
    bool sparse_alias_raised;
    bool sparse_opt_img_alias_raised;
    bool sparse_ro_alias_raised;
+   bool sparse_xfer_dst_direct_alias_raised;
    bool sparse_overflow;
 };
 
@@ -151,6 +164,11 @@ bool hk_sparse_alias_collect_ro_binds(struct hk_device *dev,
                                       struct util_dynarray *ops,
                                       struct util_dynarray *refs);
 
+void hk_sparse_alias_bind_direct_ex(struct hk_device *dev,
+                                    struct hk_sparse_direct_bind *bind,
+                                    struct hk_device_memory *mem,
+                                    uint64_t offset_B, uint64_t size_B,
+                                    bool xfer_dst_only);
 void hk_sparse_alias_bind_direct(struct hk_device *dev,
                                  struct hk_sparse_direct_bind *bind,
                                  struct hk_device_memory *mem,

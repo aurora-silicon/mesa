@@ -354,6 +354,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       !cs_pre->pending_att_flush &&
       !cs_pre->pending_memory_read_flush &&
       !cs_pre->has_unflushed_sparse_xfer_dst &&
+      !cs_pre->has_unflushed_xfer_dst_direct &&
       (size_t)((uint8_t *)cs_pre->end -
                (uint8_t *)cs_pre->rt_batch_links_start) >= min_space;
    if (coalesce) {
