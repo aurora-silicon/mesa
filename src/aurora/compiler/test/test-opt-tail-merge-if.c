@@ -21,6 +21,8 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "compiler/spirv/spirv_info.h"
+
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3972,6 +3974,62 @@ test_const_var_array_index_preserved(bool same_index)
    ralloc_free(b.shader);
 }
 
+static void *
+normalize_deep_nest_worker(void *data)
+{
+   nir_shader *nir = data;
+   CHECK(agx_nir_opt_normalize_switch_cf(nir));
+   return NULL;
+}
+
+/* A switch whose cases all return nests one level per case, and the innermost
+ * level holds a switch of sequential ifs to nest. 1 MiB is the stack a Wine
+ * thread has for the driver. */
+static void
+test_normalize_switch_cf_deep_nest(void)
+{
+   const unsigned depth = 4000;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "normalize_switch_cf_deep_nest");
+   nir_def *base = nir_undef(&b, 1, 64);
+   nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *sel = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 1);
+
+   for (unsigned i = 0; i < depth; i++) {
+      nir_push_if(&b, nir_ieq_imm(&b, id, i));
+      nir_store_global(&b, nir_imm_int(&b, i), base, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_push_else(&b, NULL);
+   }
+   for (unsigned i = 0; i < 3; i++) {
+      nir_push_if(&b, nir_ieq_imm(&b, sel, i));
+      nir_store_global(&b, nir_iadd_imm(&b, id, i), base, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+   }
+   for (unsigned i = 0; i < depth; i++)
+      nir_pop_if(&b, NULL);
+
+   pthread_attr_t attr;
+   pthread_t thread;
+   CHECK(pthread_attr_init(&attr) == 0);
+   CHECK(pthread_attr_setstacksize(&attr, 1024 * 1024) == 0);
+   CHECK(pthread_create(&thread, &attr, normalize_deep_nest_worker, b.shader) ==
+         0);
+   CHECK(pthread_join(thread, NULL) == 0);
+   pthread_attr_destroy(&attr);
+
+   nir_validate_shader(b.shader, "after normalize deep nest");
+   CHECK(count_ifs_in_cf_list(&b.impl->body) == depth + 3);
+
+   /* The three sequential ifs are now one chain: every list has one if. */
+   nir_foreach_block(block, b.impl) {
+      if (nir_block_get_following_if(block))
+         CHECK(nir_cf_node_is_first(&block->cf_node));
+   }
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4034,6 +4092,7 @@ main(int argc, char **argv)
    test_e2e_agx3b_g15s_switch_norm_preserves_guard_chains();
    test_const_var_array_index_preserved(false);
    test_const_var_array_index_preserved(true);
+   test_normalize_switch_cf_deep_nest();
 
    glsl_type_singleton_decref();
 

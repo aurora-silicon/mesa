@@ -906,19 +906,18 @@ replace_for_cf_list(nir_builder *b, opt_preamble_ctx *ctx,
 
             /* Make copies of the set when processing the then and else lists so
              * we can reuse existing instructions without carrying new
-             * instructions forward.
+             * instructions forward. struct set holds its first entries inline,
+             * so keep the copies off the stack of this recursive function.
              */
-            struct set then_set;
-            _mesa_set_copy(&then_set, instr_set, NULL);
+            struct set *then_set = _mesa_set_clone(instr_set, NULL);
             b->cursor = nir_before_cf_list(&reconstructed_nif->then_list);
-            replace_for_cf_list(b, ctx, remap_table, &nif->then_list, &then_set);
-            _mesa_set_fini(&then_set, NULL);
+            replace_for_cf_list(b, ctx, remap_table, &nif->then_list, then_set);
+            _mesa_set_destroy(then_set, NULL);
 
-            struct set else_set;
-            _mesa_set_copy(&else_set, instr_set, NULL);
+            struct set *else_set = _mesa_set_clone(instr_set, NULL);
             b->cursor = nir_before_cf_list(&reconstructed_nif->else_list);
-            replace_for_cf_list(b, ctx, remap_table, &nif->else_list, &else_set);
-            _mesa_set_fini(&else_set, NULL);
+            replace_for_cf_list(b, ctx, remap_table, &nif->else_list, else_set);
+            _mesa_set_destroy(else_set, NULL);
 
             ctx->preamble_if_depth--;
             nir_pop_if(b, reconstructed_nif);

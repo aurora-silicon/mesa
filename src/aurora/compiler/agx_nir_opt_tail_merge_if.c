@@ -4178,40 +4178,22 @@ is_empty_else_switch_candidate(nir_if *nif, struct switch_const_set *set_out)
  * pairwise-disjoint constant sets of the same scalar SSA value. */
 static bool
 nest_mutually_exclusive_in_cf_list(nir_shader *shader, nir_function_impl *impl,
-                                   struct exec_list *list,
-                                   const struct switch_const_set *enclosing_guard)
+                                   nir_cf_node *first)
 {
    bool progress = false;
 
-   /* Bottom-up: fold nested chains inside inner control flow first. */
-   foreach_list_typed(nir_cf_node, node, node, list) {
-      switch (node->type) {
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         struct switch_const_set guard;
-         bool has_guard = match_const_set_cond(nif->condition.ssa, &guard);
-         progress |= nest_mutually_exclusive_in_cf_list(
-            shader, impl, &nif->then_list, has_guard ? &guard : NULL);
-         progress |= nest_mutually_exclusive_in_cf_list(
-            shader, impl, &nif->else_list, NULL);
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= nest_mutually_exclusive_in_cf_list(shader, impl,
-                                                        &loop->body, NULL);
-         if (nir_loop_has_continue_construct(loop))
-            progress |= nest_mutually_exclusive_in_cf_list(
-               shader, impl, &loop->continue_list, NULL);
-         break;
-      }
-      default:
-         break;
-      }
+   /* The constants for which the then arm of an if runs. */
+   struct switch_const_set guard;
+   const struct switch_const_set *enclosing_guard = NULL;
+   if (first->parent->type == nir_cf_node_if) {
+      nir_if *parent = nir_cf_node_as_if(first->parent);
+      if (first == &nir_if_first_then_block(parent)->cf_node &&
+          match_const_set_cond(parent->condition.ssa, &guard))
+         enclosing_guard = &guard;
    }
 
    /* Scan this CF list for maximal adjacent runs of disjoint empty-else ifs. */
-   nir_cf_node *node = cf_list_first(list);
+   nir_cf_node *node = first;
    while (node) {
       if (node->type != nir_cf_node_if) {
          node = nir_cf_node_next(node);
@@ -4298,6 +4280,28 @@ nest_mutually_exclusive_in_cf_list(nir_shader *shader, nir_function_impl *impl,
 
       /* Advance past the surviving head of the folded suffix. */
       node = nir_cf_node_next(&run[folded_from]->cf_node);
+   }
+
+   return progress;
+}
+
+/* Bottom-up over every control flow list: a list ends in a block, and its last
+ * block comes after everything nested in it. Not recursive, because a switch
+ * with thousands of returning cases nests as deep as it has cases. */
+static bool
+nest_mutually_exclusive_ifs(nir_shader *shader, nir_function_impl *impl)
+{
+   bool progress = false;
+
+   nir_foreach_block_safe(block, impl) {
+      if (!nir_cf_node_is_last(&block->cf_node))
+         continue;
+
+      nir_cf_node *first = &block->cf_node;
+      while (!nir_cf_node_is_first(first))
+         first = nir_cf_node_prev(first);
+
+      progress |= nest_mutually_exclusive_in_cf_list(shader, impl, first);
    }
 
    return progress;
@@ -4886,47 +4890,20 @@ try_hoist_trivial_switch_arm(nir_shader *shader, nir_function_impl *impl,
    return NULL;
 }
 
+/* Bottom-up, so tiny outlier arms bubble all the way up a switch tree in a
+ * single pass: the block behind an if comes after everything nested in it. A
+ * hoist removes the visited block and puts its new ifs before the next one, so
+ * the walk neither follows a removed block nor visits a new if. */
 static bool
-hoist_trivial_switch_arm_in_cf_list(nir_shader *shader, nir_function_impl *impl,
-                                    struct exec_list *list)
+hoist_trivial_switch_arms(nir_shader *shader, nir_function_impl *impl)
 {
    bool progress = false;
 
-   nir_cf_node *node = cf_list_first(list);
-   while (node) {
-      switch (node->type) {
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         /* Bottom-up so tiny outlier arms bubble all the way up a switch tree
-          * in a single pass. */
-         progress |=
-            hoist_trivial_switch_arm_in_cf_list(shader, impl, &nif->then_list);
-         progress |=
-            hoist_trivial_switch_arm_in_cf_list(shader, impl, &nif->else_list);
-
-         nir_if *replacement = try_hoist_trivial_switch_arm(shader, impl, nif);
-         if (replacement) {
-            progress = true;
-            node = nir_cf_node_next(&replacement->cf_node);
-         } else {
-            node = nir_cf_node_next(node);
-         }
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |=
-            hoist_trivial_switch_arm_in_cf_list(shader, impl, &loop->body);
-         if (nir_loop_has_continue_construct(loop))
-            progress |= hoist_trivial_switch_arm_in_cf_list(
-               shader, impl, &loop->continue_list);
-         node = nir_cf_node_next(node);
-         break;
-      }
-      default:
-         node = nir_cf_node_next(node);
-         break;
-      }
+   nir_foreach_block_safe(block, impl) {
+      nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+      if (prev && prev->type == nir_cf_node_if)
+         progress |= try_hoist_trivial_switch_arm(
+                        shader, impl, nir_cf_node_as_if(prev)) != NULL;
    }
 
    return progress;
@@ -4936,9 +4913,8 @@ static bool
 normalize_switch_cf_impl(nir_shader *shader, nir_function_impl *impl)
 {
    bool progress = false;
-   progress |=
-      nest_mutually_exclusive_in_cf_list(shader, impl, &impl->body, NULL);
-   progress |= hoist_trivial_switch_arm_in_cf_list(shader, impl, &impl->body);
+   progress |= nest_mutually_exclusive_ifs(shader, impl);
+   progress |= hoist_trivial_switch_arms(shader, impl);
    return progress;
 }
 

@@ -5742,24 +5742,11 @@ hk_block_is_pure_alu(nir_block *blk)
 }
 
 static bool
-hk_merge_bounded_scalar_stores_cf_list(struct exec_list *cf_list)
+hk_merge_bounded_scalar_stores_cf_list(nir_cf_node *first)
 {
    bool progress = false;
 
-   /* Recurse into nested control flow first. */
-   foreach_list_typed(nir_cf_node, node, node, cf_list) {
-      if (node->type == nir_cf_node_if) {
-         nir_if *nif = nir_cf_node_as_if(node);
-         progress |= hk_merge_bounded_scalar_stores_cf_list(&nif->then_list);
-         progress |= hk_merge_bounded_scalar_stores_cf_list(&nif->else_list);
-      } else if (node->type == nir_cf_node_loop) {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= hk_merge_bounded_scalar_stores_cf_list(&loop->body);
-      }
-   }
-
-   for (nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(cf_list), node);
-        node && !exec_node_is_tail_sentinel(&node->node);) {
+   for (nir_cf_node *node = first; node;) {
       if (node->type != nir_cf_node_if) {
          node = nir_cf_node_next(node);
          continue;
@@ -5876,7 +5863,25 @@ hk_nir_merge_bounded_scalar_stores(nir_shader *nir)
    bool any = false;
    nir_foreach_function_impl(impl, nir) {
       nir_index_ssa_defs(impl);
-      bool progress = hk_merge_bounded_scalar_stores_cf_list(&impl->body);
+      bool progress = false;
+
+      /* Every control flow list ends in a block, and the last block of a list
+       * comes after everything nested in the list. Visiting the lists from
+       * their last blocks handles inner lists first without recursing once per
+       * nesting level: a switch with thousands of returning cases nests as
+       * deep as it has cases, which overflows the stack of the thread.
+       */
+      nir_foreach_block_safe(block, impl) {
+         if (!nir_cf_node_is_last(&block->cf_node))
+            continue;
+
+         nir_cf_node *first = &block->cf_node;
+         while (!nir_cf_node_is_first(first))
+            first = nir_cf_node_prev(first);
+
+         progress |= hk_merge_bounded_scalar_stores_cf_list(first);
+      }
+
       any |= nir_progress(progress, impl, nir_metadata_none);
    }
    return any;

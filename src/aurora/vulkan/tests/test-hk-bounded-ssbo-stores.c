@@ -7,6 +7,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "hk_shader.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -756,6 +757,70 @@ test_merge_bounded_scalar_stores_with_readonly_and_then_alu(void)
    ralloc_free(b2.shader);
 }
 
+static void *
+merge_deep_nest_worker(void *data)
+{
+   nir_shader *nir = data;
+   CHECK(hk_nir_merge_bounded_scalar_stores(nir));
+   return NULL;
+}
+
+static void
+push_mergeable_pair(nir_builder *b, nir_def *base, nir_def *bound,
+                    nir_def *off0, nir_def *val)
+{
+   for (unsigned k = 0; k < 2; k++) {
+      nir_def *off = nir_iadd_imm(b, off0, k * 4);
+      nir_push_if(b, nir_ult(b, nir_iadd_imm(b, off0, k * 4 + 3), bound));
+      nir_store_global(b, val, nir_iadd(b, base, nir_u2u64(b, off)),
+                       .write_mask = 1, .align_mul = 4);
+      nir_pop_if(b, NULL);
+   }
+}
+
+/* A switch whose cases all return nests one level per case. The pass has to
+ * handle every level without using stack for it: 1 MiB is what a Wine thread
+ * has for the driver. */
+static void
+test_merge_bounded_scalar_stores_deep_nest(void)
+{
+   const unsigned depth = 4000;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "merge_scalar_stores_deep_nest");
+   nir_def *desc = make_ssbo_desc(&b, 0);
+   nir_def *base = nir_pack_64_2x32(&b, nir_trim_vector(&b, desc, 2));
+   nir_def *bound = nir_channel(&b, desc, 2);
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *off0 = nir_ishl_imm(&b, tid, 4);
+
+   /* One pair in a then list, one in the innermost else list, and one in the
+    * outermost list after the nest. */
+   for (unsigned i = 0; i < depth; i++) {
+      nir_push_if(&b, nir_ieq_imm(&b, tid, i));
+      if (i == depth / 2)
+         push_mergeable_pair(&b, base, bound, off0, tid);
+      nir_push_else(&b, NULL);
+   }
+   push_mergeable_pair(&b, base, bound, off0, tid);
+   for (unsigned i = 0; i < depth; i++)
+      nir_pop_if(&b, NULL);
+   push_mergeable_pair(&b, base, bound, off0, tid);
+
+   pthread_attr_t attr;
+   pthread_t thread;
+   CHECK(pthread_attr_init(&attr) == 0);
+   CHECK(pthread_attr_setstacksize(&attr, 1024 * 1024) == 0);
+   CHECK(pthread_create(&thread, &attr, merge_deep_nest_worker, b.shader) == 0);
+   CHECK(pthread_join(thread, NULL) == 0);
+   pthread_attr_destroy(&attr);
+
+   nir_validate_shader(b.shader, "after merge_scalar_stores_deep_nest");
+   struct store_counts c = count_stores(b.shader);
+   CHECK(c.store_global_vec == 3);
+   CHECK(c.store_global_scalar == 6);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -768,6 +833,7 @@ main(void)
    test_merge_bounded_scalar_stores();
    test_robust2_coalesced_vector_stores_shared_tail();
    test_merge_bounded_scalar_stores_with_readonly_and_then_alu();
+   test_merge_bounded_scalar_stores_deep_nest();
    glsl_type_singleton_decref();
    return 0;
 }
