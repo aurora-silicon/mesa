@@ -64,25 +64,4 @@ zink_surface_clamp_viewtype(VkImageViewType viewType, unsigned first_layer, unsi
    return viewType;
 }
 
-/* one layer can be bound alone or as all layers of a level or texture view,
- * only single_layer_view tells the two apart
- */
-static inline enum pipe_texture_target
-zink_image_view_target(const struct pipe_image_view *view)
-{
-   const enum pipe_texture_target target = view->resource->target;
-
-   if (!view->u.tex.single_layer_view)
-      return target;
-   switch (target) {
-   case PIPE_TEXTURE_3D:
-   case PIPE_TEXTURE_2D_ARRAY:
-      return PIPE_TEXTURE_2D;
-   case PIPE_TEXTURE_1D_ARRAY:
-      return PIPE_TEXTURE_1D;
-   default:
-      return target;
-   }
-}
-
 #endif
