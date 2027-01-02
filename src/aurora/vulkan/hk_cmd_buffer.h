@@ -6852,8 +6852,8 @@ struct hk_agx3_set_ioto_reloc {
    uint8_t short_mask;
 };
 
-/* Steady-state direct-dispatch fast path for native AGX3 compute streams.
- * Armed after a standard direct dispatch on HAL200/G15-HAL200; consecutive
+/* Steady-state direct-dispatch fast path for native AGX3, M5 (HAL300), and
+ * AGX3D compute streams. Armed after a standard direct dispatch; consecutive
  * zero-base dispatches of the same shader reuse the published Ioto program (or
  * patch push-constant, root, and descriptor-set ranges inline) and pack the
  * 40-byte CDM launch + 4-byte weak barrier directly over the prior dispatch's
@@ -6906,8 +6906,13 @@ struct hk_agx3_direct_dispatch_fast {
    uint64_t g18_usc_checked_base;
    uint64_t g18_cache_instance_id;
    uint64_t g18_entry_gen;
+   uint32_t m5_scratch_size;
+   uint32_t m5_tg_mem_B;
    bool valid;
    bool is_g18;
+   bool is_m5;
+   bool m5_template_pending;
+   bool m5_late_lazy;
    bool no_group_count;
    bool has_twin_sources;
    bool wg_coalesce_eligible;
@@ -13845,6 +13850,11 @@ bool hk_m5_compute_uniform_dma_ranges_for_bind_point(
 bool hk_m5_compute_uniform_dma_ranges(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count);
+bool hk_m5_compute_uniform_dma_ranges_sources(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count,
+   uint8_t *sources, uint8_t *set_ids, uint32_t *set_offsets,
+   uint16_t *buf_desc_offsets);
 bool hk_fs2cs_build_uniform_ranges(
    struct hk_cmd_buffer *cmd,
    const struct hk_root_descriptor_table *root_copy,
