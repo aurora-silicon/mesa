@@ -101,25 +101,39 @@ class CompilerIdTest(unittest.TestCase):
         includes = re.compile(
             rb'^[ \t]*#[ \t]*include[ \t]*[<"](?:[^>"\n]*/)?'
             rb'(hk_compiler_id\.h|hk_physical_device\.c)[>"]', re.MULTILINE)
+        # Skip comments, preserving quoted literals with comment markers.
+        comments = re.compile(
+            rb"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/""",
+            re.DOTALL)
         suffixes = {'.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.inl', '.inc', '.cl'}
         for tree in (root / 'src', root / 'include'):
             for path in tree.rglob('*'):
                 if path.suffix in suffixes and path.is_file():
-                    for name in includes.findall(path.read_bytes()):
+                    data = path.read_bytes()
+                    if not any(name in data for name in users):
+                        continue
+                    data = comments.sub(lambda match: match[1] or b' ', data)
+                    for name in includes.findall(data):
                         users[name].add(path)
         self.assertEqual(users[b'hk_compiler_id.h'], {VULKAN / 'hk_physical_device.c'})
         self.assertEqual(users[b'hk_physical_device.c'],
                          {VULKAN / 'tests/test-hk-hints-cache.c'})
 
         build = (VULKAN / 'meson.build').read_text()
-        helper = build.split('hk_physical_device = static_library(')[1].split('\n)')[0]
-        library = build.split('libhk = static_library(')[1].split('\n)')[0]
-        dependency = re.compile(r'\bhk_compiler_id\s*,')
+        # Count references regardless of indexing or a trailing comma. Ignore
+        # strings (including target names), comments and the declaration.
+        code = re.sub(r"'(?:\\.|[^'\\])*'|#[^\n]*", ' ', build)
+        declaration = r'\bhk_compiler_id\s*=\s*custom_target\s*\('
+        self.assertRegex(code, declaration)
+        code = re.sub(declaration, 'custom_target(', code, count=1)
+        helper = code.split('hk_physical_device = static_library(')[1].split('\n)')[0]
+        dependency = re.compile(r'\bhk_compiler_id\b')
         self.assertRegex(helper, dependency)
-        self.assertEqual(len(dependency.findall(build)), 1)
+        self.assertEqual(len(dependency.findall(code)), 1)
+
+        library = build.split('libhk = static_library(')[1].split('\n)')[0]
         sources = build.split('hk_files = files(')[1].split(')')[0]
         self.assertNotIn("'hk_physical_device.c'", sources)
-        self.assertNotIn('hk_compiler_id', library)
         self.assertIn("hk_physical_device.extract_objects('hk_physical_device.c')", library)
         self.assertIn('agx_opcodes_h', library)
 
