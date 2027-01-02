@@ -968,12 +968,14 @@ emit_sequential(nir_builder *b, mesa_shader_stage stage)
    if (!direct)
       nir_pop_if(b, NULL);
 
+   nir_loop *intervening = NULL;
    if (test.seq == SEQ_INNER_ELSE) {
       /* An intervening loop carries i through two back edges. */
       nir_variable *i =
          nir_local_variable_create(b->impl, glsl_uint_type(), "i");
       nir_store_var(b, i, nir_imm_int(b, 0), 1);
-      nir_push_loop(b);
+      intervening = nir_push_loop(b);
+      nir_loop_add_continue_construct(intervening);
       nir_def *n = nir_load_var(b, i);
       nir_break_if(b, nir_uge_imm(b, n, 2));
       nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
@@ -998,6 +1000,13 @@ emit_sequential(nir_builder *b, mesa_shader_stage stage)
    if (test.seq == SEQ_PHI)
       seq_store(b, nir_if_phi(b, yes, no));
    seq_store(b, nir_load_var(b, out));
+
+   if (intervening) {
+      nir_validate_shader(b->shader, "before lowering raygen continue");
+      CHECK(nir_lower_continue_constructs(b->shader));
+      CHECK(!nir_loop_has_continue_construct(intervening));
+      CHECK(nir_loop_has_back_edge(intervening));
+   }
 }
 
 static void
