@@ -365,13 +365,47 @@ check_window_atomic(uint32_t w0, uint32_t w3, bool swap, bool valid)
    free(layout);
 }
 
-/* Verify that coherent 2D-array loads and stores on a Gen10 store-window view
- * (HK_M5_STORE_WINDOW_OFFSET word 0 nonzero) compute the tiled Morton address
- * rather than using the linear window PBE dimensions, and drop/return (0,0,0,1)
- * on out-of-bounds layer accesses. */
+enum coherent_view {
+   VIEW_TILED,
+   VIEW_LINEAR,
+   VIEW_SINGLE_LAYER,
+   VIEW_MIP,
+};
+
+/* Specialize descriptor reads and the mip-relative image size. Compare the
+ * inline and deferred addresses, including OOB loads and dropped stores. */
 static void
-check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
+check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds,
+                            bool post_desc, enum coherent_view view,
+                            bool make_visible)
 {
+   const bool single = view == VIEW_SINGLE_LAYER;
+   const bool mip = view == VIEW_MIP;
+   const bool rgba = format == PIPE_FORMAT_R32G32B32A32_UINT;
+   const unsigned channels =
+      rgba ? AGX_CHANNELS_R32G32B32A32
+           : format == PIPE_FORMAT_R16G16_UINT ? AGX_CHANNELS_R16G16
+                                               : AGX_CHANNELS_R32;
+   const unsigned bsz = rgba ? 16 : 4;
+   const unsigned stride_B = mip ? 2 * 1024 * 1024 : 4096;
+   const unsigned layers = single ? 1 : mip ? 96 : 6;
+   const unsigned layer = single ? 0 : layers - 1;
+   const unsigned level = mip ? 5 : 0;
+   const unsigned width = mip ? (256u >> level) : 8;
+   const unsigned height = width;
+   uint32_t rec[4];
+   if (single) {
+      CHECK(hk_pack_m5_store_2d(width, height, rec));
+   } else if (view == VIEW_LINEAR) {
+      CHECK(hk_pack_m5_store_linear_window(stride_B, 256, bsz, width, height,
+                                           layers, rec));
+   } else {
+      if (mip)
+         CHECK((layers << level) > HK_M5_STORE_MAX_SLICES);
+      CHECK(hk_pack_m5_store_window(stride_B, width * height * bsz, bsz,
+                                    width, height, 4, 4, layers, rec));
+   }
+
    struct hk_descriptor_set_layout *layout = storage_layout();
    struct vk_descriptor_set_layout *layouts[] = {&layout->vk};
    nir_builder b = nir_builder_init_simple_shader(
@@ -380,20 +414,28 @@ check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
    nir_variable *var = nir_variable_create(
       b.shader, nir_var_image, glsl_image_type(dim, true, GLSL_TYPE_UINT), "img");
    var->data.image.format = format;
-   var->data.access = ACCESS_COHERENT;
+   const enum gl_access_qualifier access = make_visible ? 0 : ACCESS_COHERENT;
+   var->data.access = access;
    nir_def *img = &nir_build_deref_var(&b, var)->def;
-   /* 8x8 level with 4x4 tiles, 6 layers, stride 4096 B (1024 uint32s/layer).
-    * At (5, 2, 1): tile (1, 0) -> 4*4=16, in-tile (1, 2) Morton = 0b1001 = 9,
-    * layer 1 -> 1024, total index = 1049, byte offset = 1049 * 4 = 4196. */
-   nir_def *coord = nir_imm_ivec4(&b, 5, 2, in_bounds ? 1 : 6, 0);
+   /* Mip OOB is inside the base level. Other views test the layer boundary. */
+   const unsigned x = mip && !in_bounds ? width : 5;
+   const unsigned z = !mip && !in_bounds ? layers : layer;
+   nir_def *coord = nir_imm_ivec4(&b, x, 2, z, 0);
    nir_def *sample = nir_undef(&b, 1, 32);
    nir_def *lod = nir_imm_int(&b, 0);
    nir_intrinsic_instr *sink = NULL;
 
+   if (make_visible) {
+      CHECK(load);
+      nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_QUEUE_FAMILY,
+                  .memory_semantics = NIR_MEMORY_MAKE_VISIBLE,
+                  .memory_modes = nir_var_image);
+   }
    if (load) {
       nir_def *val = nir_image_deref_load(
          &b, 4, 32, img, coord, sample, lod, .image_dim = dim,
-         .image_array = true, .format = format, .access = ACCESS_COHERENT,
+         .image_array = true, .format = format, .access = access,
          .dest_type = nir_type_uint32);
       sink = nir_store_global(&b, val, nir_imm_int64(&b, 0x200000),
                               .align_mul = 16, .write_mask = 0xf);
@@ -401,16 +443,49 @@ check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
       nir_image_deref_store(
          &b, img, coord, sample, nir_imm_ivec4(&b, 42, 0, 0, 1), lod,
          .image_dim = dim, .image_array = true, .format = format,
-         .access = ACCESS_COHERENT, .src_type = nir_type_uint32);
+         .access = access, .src_type = nir_type_uint32);
    }
 
-   CHECK(hk_nir_lower_descriptors(b.shader, &vk_robustness_disabled, 1,
-      layouts, false, false, 0, false, false, false, true, false, false, false));
+   if (make_visible)
+      CHECK(nir_lower_memory_model(b.shader));
 
-   uint32_t rec[4];
-   CHECK(hk_pack_m5_store_window(4096, 256, 4, 8, 8, 4, 4, 6, rec));
-   const uint32_t w0 = (AGX_LAYOUT_LINEAR << 4) | (AGX_CHANNELS_R32 << 6) |
+   CHECK(hk_nir_lower_descriptors(b.shader, &vk_robustness_disabled, 1,
+      layouts, false, false, 0, false, false, false, true, !post_desc, false,
+      false));
+
+   nir_opt_constant_folding(b.shader);
+   if (post_desc) {
+      /* With m5_store_window == false, descriptor lowering must not emit any
+       * HK_M5_STORE_WINDOW_OFFSET loads or Morton branches. */
+      unsigned pre_win_loads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant_offset &&
+                nir_src_is_const(intr->src[1]) &&
+                nir_src_as_uint(intr->src[1]) == HK_M5_STORE_WINDOW_OFFSET)
+               pre_win_loads++;
+         }
+      }
+      CHECK(pre_win_loads == 0);
+
+      /* Typed or load-only coherent memory-path ops do not need 2D-only
+       * store-window lowering; only TILED activates window texel addresses. */
+      if (load || format != PIPE_FORMAT_NONE)
+         CHECK(!hk_nir_lower_store_window_post_desc(b.shader,
+                                                    HK_STORE_WINDOW_2D));
+      CHECK(hk_nir_lower_store_window_post_desc(b.shader,
+                                                HK_STORE_WINDOW_TILED));
+   }
+
+   nir_validate_shader(b.shader, "coherent window before specialization");
+   const uint32_t w0 = (AGX_LAYOUT_LINEAR << 4) | (channels << 6) |
                        (AGX_TEXTURE_TYPE_UINT << 13);
+   const struct hk_storage_image_descriptor_layout native =
+      hk_storage_image_descriptor_layout(AGX_DESCRIPTOR_GENERATION_10);
+   const uint64_t win_rel = HK_M5_STORE_WINDOW_OFFSET - native.pbe;
    nir_opt_constant_folding(b.shader);
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr_safe(instr, block) {
@@ -423,10 +498,27 @@ check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
              nir_src_as_uint(intr->src[1]) == HK_M5_STORE_WINDOW_OFFSET) {
             nir_def_rewrite_uses(
                &intr->def, nir_imm_ivec4(&b, rec[0], rec[1], rec[2], rec[3]));
+         } else if (intr->intrinsic == nir_intrinsic_bindless_image_size) {
+            CHECK(nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D);
+            CHECK(nir_intrinsic_image_array(intr));
+            nir_def_rewrite_uses(&intr->def,
+                                 nir_imm_ivec3(&b, width, height, layers));
          } else if (intr->intrinsic == nir_intrinsic_load_global_constant &&
                     intr->def.num_components == 4 && intr->def.bit_size == 32) {
-            nir_def_rewrite_uses(&intr->def,
-                                 nir_imm_ivec4(&b, w0, 0, 0x10000, 0));
+            bool is_win_load = false;
+            if (post_desc) {
+               nir_alu_instr *add = nir_src_as_alu(intr->src[0]);
+               if (add && add->op == nir_op_iadd &&
+                   ((nir_src_is_const(add->src[1].src) &&
+                     nir_src_as_uint(add->src[1].src) == win_rel) ||
+                    (nir_src_is_const(add->src[0].src) &&
+                     nir_src_as_uint(add->src[0].src) == win_rel)))
+                  is_win_load = true;
+            }
+            nir_def_rewrite_uses(
+               &intr->def,
+               is_win_load ? nir_imm_ivec4(&b, rec[0], rec[1], rec[2], rec[3])
+                           : nir_imm_ivec4(&b, w0, 0, 0x10000, 0));
          }
       }
    }
@@ -442,7 +534,8 @@ check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
    nir_validate_shader(b.shader, "specialized coherent window array");
 
    unsigned texel_addrs = 0, img_ops = 0, mem_loads = 0, mem_stores = 0;
-   uint64_t mem_addr = 0;
+   nir_def *native_addr = NULL;
+   nir_src *mem_addr = NULL;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -453,6 +546,7 @@ check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
          switch (intr->intrinsic) {
          case nir_intrinsic_bindless_image_texel_address:
             texel_addrs++;
+            native_addr = &intr->def;
             break;
          case nir_intrinsic_bindless_image_load:
          case nir_intrinsic_bindless_image_store:
@@ -461,14 +555,12 @@ check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
          case nir_intrinsic_load_global:
             mem_loads++;
             CHECK(nir_intrinsic_access(intr) & ACCESS_COHERENT);
-            CHECK(nir_src_is_const(intr->src[0]));
-            mem_addr = nir_src_as_uint(intr->src[0]);
+            mem_addr = &intr->src[0];
             break;
          case nir_intrinsic_store_global:
             mem_stores++;
             CHECK(nir_intrinsic_access(intr) & ACCESS_COHERENT);
-            CHECK(nir_src_is_const(intr->src[1]));
-            mem_addr = nir_src_as_uint(intr->src[1]);
+            mem_addr = &intr->src[1];
             break;
          default:
             break;
@@ -476,17 +568,83 @@ check_coherent_window_array(enum pipe_format format, bool load, bool in_bounds)
       }
    }
 
-   CHECK(texel_addrs == 0);
+   CHECK(texel_addrs == (single && in_bounds ? 1u : 0u));
    CHECK(img_ops == 0);
    CHECK(mem_loads == (load && in_bounds ? 1u : 0u));
    CHECK(mem_stores == (!load && in_bounds ? 1u : 0u));
-   if (in_bounds) {
-      CHECK(mem_addr == 0x100000 + 1049 * 4);
+   if (single && in_bounds) {
+      CHECK(mem_addr && mem_addr->ssa == native_addr);
+   } else if (in_bounds) {
+      /* (5, 2) in 4x4 tiles is tile 1 plus Morton(1, 2) = 16 + 9.
+       * The linear view has a padded 256-byte row stride. */
+      const unsigned within_B =
+         view == VIEW_LINEAR ? 2 * 256 + 5 * bsz : 25 * bsz;
+      CHECK(mem_addr && nir_src_is_const(*mem_addr));
+      CHECK(nir_src_as_uint(*mem_addr) ==
+            0x100000 + layer * stride_B + within_B);
    } else if (load) {
       nir_const_value *c = nir_src_as_const_value(sink->src[0]);
       CHECK(c);
-      CHECK(c[0].u32 == 0 && c[1].u32 == 0 && c[2].u32 == 0 && c[3].u32 == 1);
+      CHECK(c[0].u32 == 0 && c[1].u32 == 0 && c[2].u32 == 0 &&
+            c[3].u32 == (rgba ? 0u : 1u));
    }
+
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+/* Verify that memory_image_may_use_store_window() respects m5_store_window ==
+ * false across all layered dimensions (1D_ARRAY, 2D_ARRAY, CUBE, CUBE_ARRAY)
+ * even when the descriptor layout stride includes HK_M5_STORE_WINDOW_OFFSET. */
+static void
+check_coherent_no_store_window_when_disabled(enum glsl_sampler_dim dim,
+                                             bool array)
+{
+   struct hk_descriptor_set_layout *layout = storage_layout();
+   struct vk_descriptor_set_layout *layouts[] = {&layout->vk};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coherent no store window");
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_image, glsl_image_type(dim, array, GLSL_TYPE_UINT),
+      "img");
+   var->data.image.format = PIPE_FORMAT_R32_UINT;
+   var->data.access = ACCESS_COHERENT;
+   nir_def *img = &nir_build_deref_var(&b, var)->def;
+   nir_def *coord = nir_imm_ivec4(&b, 1, 2, 3, 0);
+   nir_def *sample = nir_undef(&b, 1, 32);
+   nir_def *lod = nir_imm_int(&b, 0);
+
+   nir_def *val = nir_image_deref_load(
+      &b, 4, 32, img, coord, sample, lod, .image_dim = dim,
+      .image_array = array, .format = PIPE_FORMAT_R32_UINT,
+      .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
+   nir_image_deref_store(&b, img, coord, sample, val, lod, .image_dim = dim,
+                         .image_array = array, .format = PIPE_FORMAT_R32_UINT,
+                         .access = ACCESS_COHERENT,
+                         .src_type = nir_type_uint32);
+
+   CHECK(hk_nir_lower_descriptors(b.shader, &vk_robustness_disabled, 1,
+      layouts, false, false, 0, false, false, false, true, false, false,
+      false));
+   nir_validate_shader(b.shader, "coherent disabled store window");
+
+   nir_opt_constant_folding(b.shader);
+   unsigned win_loads = 0, texel_addrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_global_constant_offset &&
+             nir_src_is_const(intr->src[1]) &&
+             nir_src_as_uint(intr->src[1]) == HK_M5_STORE_WINDOW_OFFSET)
+            win_loads++;
+         else if (intr->intrinsic == nir_intrinsic_bindless_image_texel_address)
+            texel_addrs++;
+      }
+   }
+   CHECK(win_loads == 0);
+   CHECK(texel_addrs == 2);
 
    ralloc_free(b.shader);
    free(layout);
@@ -547,15 +705,31 @@ main(void)
       check_window_atomic(linear | r32, 1u << 31, swap, false);
    }
    const enum pipe_format coh_formats[] = {
-      PIPE_FORMAT_R32_UINT,
-      PIPE_FORMAT_NONE,
+      PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R16G16_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_NONE,
+   };
+   const enum coherent_view views[] = {
+      VIEW_TILED, VIEW_LINEAR, VIEW_SINGLE_LAYER, VIEW_MIP,
    };
    for (unsigned f = 0; f < ARRAY_SIZE(coh_formats); ++f) {
-      for (unsigned load = 0; load < 2; ++load) {
-         for (unsigned ib = 0; ib < 2; ++ib)
-            check_coherent_window_array(coh_formats[f], load, ib);
+      for (unsigned v = 0; v < ARRAY_SIZE(views); ++v) {
+         for (unsigned load = 0; load < 2; ++load) {
+            for (unsigned ib = 0; ib < 2; ++ib) {
+               check_coherent_window_array(coh_formats[f], load, ib, false,
+                                           views[v], false);
+               check_coherent_window_array(coh_formats[f], load, ib, true,
+                                           views[v], false);
+            }
+         }
       }
    }
+   for (unsigned ib = 0; ib < 2; ++ib)
+      check_coherent_window_array(PIPE_FORMAT_R32_UINT, true, ib, true,
+                                  VIEW_MIP, true);
+   check_coherent_no_store_window_when_disabled(GLSL_SAMPLER_DIM_1D, true);
+   check_coherent_no_store_window_when_disabled(GLSL_SAMPLER_DIM_2D, true);
+   check_coherent_no_store_window_when_disabled(GLSL_SAMPLER_DIM_CUBE, false);
+   check_coherent_no_store_window_when_disabled(GLSL_SAMPLER_DIM_CUBE, true);
    glsl_type_singleton_decref();
    return 0;
 }

@@ -14589,8 +14589,10 @@ hk_chip_needs_store_window(enum agx_chip chip)
 }
 
 static uint8_t
-hk_nir_store_window_candidate_mask(const nir_shader *nir)
+hk_nir_store_window_candidate_mask(const nir_shader *nir,
+                                   const struct agx_device *dev)
 {
+   const bool coherent_in_memory = hk_coherent_images_in_memory(dev);
    uint8_t mask = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -14599,38 +14601,52 @@ hk_nir_store_window_candidate_mask(const nir_shader *nir)
                continue;
             const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             bool deref = false;
-            bool atomic = false;
+            bool tiled_only = false;
             switch (intr->intrinsic) {
             case nir_intrinsic_image_deref_store:
                deref = true;
-               atomic = (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
-                        nir_src_bit_size(intr->src[3]) == 64;
+               tiled_only = (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+                            nir_src_bit_size(intr->src[3]) == 64;
                break;
             case nir_intrinsic_image_deref_atomic:
             case nir_intrinsic_image_deref_atomic_swap:
                deref = true;
-               atomic = true;
+               tiled_only = true;
                break;
-            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_load: {
                deref = true;
-               if (!(nir_intrinsic_access(intr) & ACCESS_ATOMIC) ||
-                   intr->def.bit_size != 64)
+               const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (!d)
                   continue;
-               atomic = true;
+               const nir_variable *var = nir_deref_instr_get_variable(d);
+               const enum gl_access_qualifier acc =
+                  nir_intrinsic_access(intr) | (var ? var->data.access : 0);
+               const bool atomic_load64 =
+                  (acc & ACCESS_ATOMIC) && intr->def.bit_size == 64;
+               const bool mem_coherent =
+                  coherent_in_memory &&
+                  (acc & (ACCESS_COHERENT | ACCESS_VOLATILE));
+               if (!atomic_load64 && !mem_coherent)
+                  continue;
+               tiled_only = true;
                break;
+            }
             case nir_intrinsic_bindless_image_store:
-               atomic = (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
-                        nir_src_bit_size(intr->src[3]) == 64;
+               tiled_only = (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+                            nir_src_bit_size(intr->src[3]) == 64;
                break;
             case nir_intrinsic_bindless_image_atomic:
             case nir_intrinsic_bindless_image_atomic_swap:
-               atomic = true;
+               tiled_only = true;
                break;
             case nir_intrinsic_bindless_image_load:
                if (!(nir_intrinsic_access(intr) & ACCESS_ATOMIC) ||
                    intr->def.bit_size != 64)
                   continue;
-               atomic = true;
+               tiled_only = true;
+               break;
+            case nir_intrinsic_bindless_image_texel_address:
+               tiled_only = true;
                break;
             default:
                continue;
@@ -14658,7 +14674,7 @@ hk_nir_store_window_candidate_mask(const nir_shader *nir)
                continue;
 
             mask |= HK_STORE_WINDOW_TILED;
-            if (!atomic && dim != GLSL_SAMPLER_DIM_CUBE)
+            if (!tiled_only && dim != GLSL_SAMPLER_DIM_CUBE)
                mask |= HK_STORE_WINDOW_2D;
             if (mask == HK_STORE_WINDOW_MASK)
                return mask;
@@ -14676,7 +14692,8 @@ hk_lazy_store_window_candidate_mask(
 {
    if (!hk_chip_needs_store_window(dev->dev.chip) || nir->info.internal)
       return 0;
-   const uint8_t mask = hk_nir_store_window_candidate_mask(nir);
+   const uint8_t mask =
+      hk_nir_store_window_candidate_mask(nir, &dev->dev);
    if (!mask)
       return 0;
    if (hk_layouts_have_late_storage_image_descriptors(set_layout_count,
@@ -29814,7 +29831,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand =
+            hk_nir_store_window_candidate_mask(nir, &dev->dev);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -29896,7 +29914,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand =
+            hk_nir_store_window_candidate_mask(nir, &dev->dev);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -29988,7 +30007,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand =
+            hk_nir_store_window_candidate_mask(nir, &dev->dev);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -30058,7 +30078,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       if (deferred_store_window) {
-         const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_sw_cand =
+            hk_nir_store_window_candidate_mask(nir, &dev->dev);
          const uint8_t sw_target = hk_store_window_target_mask(
             store_window_emulated_mask, post_sw_cand);
          store_window_candidate_mask = post_sw_cand;
@@ -30146,7 +30167,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
       }
-      const uint8_t post_sw_cand = hk_nir_store_window_candidate_mask(nir);
+      const uint8_t post_sw_cand =
+         hk_nir_store_window_candidate_mask(nir, &dev->dev);
       const uint8_t sw_target = hk_store_window_target_mask(
          store_window_emulated_mask, post_sw_cand);
       store_window_candidate_mask = post_sw_cand;
@@ -30311,7 +30333,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          post_allow_long_texel = apply_long_texel;
       }
       if (deferred_store_window) {
-         const uint8_t post_cand = hk_nir_store_window_candidate_mask(nir);
+         const uint8_t post_cand =
+            hk_nir_store_window_candidate_mask(nir, &dev->dev);
          const uint8_t dev_mask =
             lr_nir ? store_window_emulated_mask
                    : hk_physical_device_store_window_mask(pdev);

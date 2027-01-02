@@ -299,6 +299,61 @@ build_storage_cs(enum glsl_sampler_dim dim, bool array, bool do_store,
    return b.shader;
 }
 
+static nir_shader *
+build_coherent_storage_cs(enum glsl_sampler_dim dim, bool array,
+                          enum pipe_format format, bool make_visible,
+                          bool do_store, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "%s", name);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const struct glsl_type *type = glsl_image_type(dim, array, GLSL_TYPE_UINT);
+   nir_variable *var =
+      nir_variable_create(b.shader, nir_var_image, type, "img");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+   var->data.image.format = format;
+   const enum gl_access_qualifier access = make_visible ? 0 : ACCESS_COHERENT;
+   var->data.access = access;
+
+   nir_deref_instr *deref = nir_build_deref_var(&b, var);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *coord = nir_pad_vector(&b, gid, 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   if (make_visible) {
+      nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_QUEUE_FAMILY,
+                  .memory_semantics = NIR_MEMORY_MAKE_VISIBLE,
+                  .memory_modes = nir_var_image);
+   }
+   nir_def *val = nir_image_deref_load(
+      &b, 4, 32, &deref->def, coord, zero, zero, .image_dim = dim,
+      .image_array = array, .format = format, .access = access,
+      .dest_type = nir_type_uint32);
+   if (do_store) {
+      val = nir_iadd_imm(&b, val, 1);
+      nir_image_deref_store(&b, &deref->def, coord, zero, val, zero,
+                            .image_dim = dim, .image_array = array,
+                            .format = format, .access = ACCESS_COHERENT,
+                            .src_type = nir_type_uint32);
+   } else {
+      nir_def *out_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                                .base = 0, .range = 8);
+      nir_def *off =
+         nir_ishl_imm(&b, nir_u2u64(&b, nir_channel(&b, gid, 0)), 2);
+      nir_deref_instr *dst = nir_build_deref_cast_with_alignment(
+         &b, nir_iadd(&b, out_ptr, off), nir_var_mem_global, glsl_uint_type(),
+         0, 4, 0);
+      nir_store_deref(&b, dst, nir_channel(&b, val, 0), 1);
+   }
+   return b.shader;
+}
+
 static struct hk_api_shader *
 compile_cs(struct hk_device *dev, nir_shader *nir,
            struct hk_descriptor_set_layout *layout)
@@ -772,6 +827,122 @@ test_late_desc_cb_patching(void)
    destroy_fake_device(instance, pdev, dev);
 }
 
+/* Multi-die G17D enables hk_coherent_images_in_memory() while also requiring
+ * lazy store-window twins (!agx_chip_m5_layer_operand(G17D)). Verify that
+ * coherent layered storage loads/stores compile lean without inline
+ * store-window overhead when no tiled store-window views exist, and escalate
+ * cleanly via post-desc bindless_image_texel_address lowering when
+ * HK_STORE_WINDOW_TILED activates. */
+static void
+test_g17d_coherent_storage_lazy_store_window(void)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_fake_device(AGX_CHIP_G17D, false, &instance, &pdev, &dev);
+   pdev->dev.params.num_dies = 2;
+   dev->dev.params.num_dies = 2;
+
+   struct hk_descriptor_set_layout *layout = create_storage_layout(pdev, 0);
+
+   struct hk_api_shader *coh_load = compile_cs(
+      dev,
+      build_coherent_storage_cs(GLSL_SAMPLER_DIM_2D, true, PIPE_FORMAT_R32_UINT,
+                                false, false, "coh_load"),
+      layout);
+   /* MakeVisible adds coherence after the initial candidate scan. This
+    * load-only case must get full addressing even without a lazy twin. */
+   struct hk_api_shader *visible_load = compile_cs(
+      dev,
+      build_coherent_storage_cs(GLSL_SAMPLER_DIM_2D, true, PIPE_FORMAT_R32_UINT,
+                                true, false, "visible_load"),
+      layout);
+   CHECK(visible_load->store_window_candidate_mask == 0);
+   CHECK(visible_load->store_window_source == NULL);
+   CHECK(instrs(coh_load) + 10 < instrs(visible_load));
+
+   struct hk_api_shader *coh_fmtless = compile_cs(
+      dev,
+      build_coherent_storage_cs(GLSL_SAMPLER_DIM_2D, true, PIPE_FORMAT_NONE,
+                                false, true, "coh_fmtless"),
+      layout);
+   struct hk_api_shader *coh_cube = compile_cs(
+      dev,
+      build_coherent_storage_cs(GLSL_SAMPLER_DIM_CUBE, false,
+                                PIPE_FORMAT_R32_UINT, false, true, "coh_cube"),
+      layout);
+   struct hk_api_shader *coh_2d = compile_cs(
+      dev,
+      build_coherent_storage_cs(GLSL_SAMPLER_DIM_2D, false,
+                                PIPE_FORMAT_R32_UINT, false, true, "coh_2d"),
+      layout);
+
+   CHECK(coh_load->store_window_candidate_mask == HK_STORE_WINDOW_TILED);
+   CHECK(coh_load->store_window_emulated_mask == 0);
+   CHECK(coh_load->store_window_source != NULL);
+
+   CHECK(coh_fmtless->store_window_candidate_mask == HK_STORE_WINDOW_MASK);
+   CHECK(coh_fmtless->store_window_emulated_mask == 0);
+   CHECK(coh_fmtless->store_window_source != NULL);
+
+   CHECK(coh_cube->store_window_candidate_mask == HK_STORE_WINDOW_TILED);
+   CHECK(coh_cube->store_window_emulated_mask == 0);
+   CHECK(coh_cube->store_window_source != NULL);
+
+   CHECK(coh_2d->store_window_candidate_mask == 0);
+   CHECK(coh_2d->store_window_emulated_mask == 0);
+   CHECK(coh_2d->store_window_source == NULL);
+   CHECK(coh_2d->fast_bind_only);
+
+   /* Phase 1: HK_STORE_WINDOW_2D only escalates the formatless fallback store;
+    * coherent memory-path loads and cube ops remain untouched. */
+   p_atomic_set(&pdev->store_window, HK_STORE_WINDOW_2D);
+   CHECK(!hk_api_shader_needs_store_window_twin(pdev, coh_load));
+   CHECK(!hk_api_shader_needs_store_window_twin(pdev, coh_cube));
+   CHECK(hk_api_shader_needs_store_window_twin(pdev, coh_fmtless));
+   CHECK(hk_store_window_twin(dev, coh_load) == coh_load);
+   CHECK(hk_store_window_twin(dev, coh_cube) == coh_cube);
+
+   struct hk_api_shader *fmtless_2d = hk_store_window_twin(dev, coh_fmtless);
+   CHECK(fmtless_2d && fmtless_2d != coh_fmtless);
+   CHECK(fmtless_2d->store_window_emulated_mask == HK_STORE_WINDOW_2D);
+   CHECK(fmtless_2d->store_window_source != NULL);
+
+   /* Phase 2: HK_STORE_WINDOW_TILED escalates all layered coherent shaders. */
+   p_atomic_set(&pdev->store_window, HK_STORE_WINDOW_MASK);
+   CHECK(hk_api_shader_needs_store_window_twin(pdev, coh_load));
+   CHECK(hk_api_shader_needs_store_window_twin(pdev, coh_cube));
+   CHECK(hk_api_shader_needs_store_window_twin(pdev, fmtless_2d));
+
+   struct hk_api_shader *load_full = hk_store_window_twin(dev, coh_load);
+   CHECK(load_full && load_full != coh_load);
+   CHECK(load_full->store_window_emulated_mask == HK_STORE_WINDOW_TILED);
+   CHECK(load_full->store_window_source == NULL);
+   CHECK(instrs(coh_load) + 10 < instrs(load_full));
+
+   struct hk_api_shader *cube_full = hk_store_window_twin(dev, coh_cube);
+   CHECK(cube_full && cube_full != coh_cube);
+   CHECK(cube_full->store_window_emulated_mask == HK_STORE_WINDOW_TILED);
+   CHECK(cube_full->store_window_source == NULL);
+   CHECK(instrs(coh_cube) + 10 < instrs(cube_full));
+
+   struct hk_api_shader *fmtless_full = hk_store_window_twin(dev, coh_fmtless);
+   CHECK(fmtless_full && fmtless_full != coh_fmtless &&
+         fmtless_full != fmtless_2d);
+   CHECK(fmtless_full->store_window_emulated_mask == HK_STORE_WINDOW_MASK);
+   CHECK(fmtless_full->store_window_source == NULL);
+   CHECK(instrs(coh_fmtless) < instrs(fmtless_2d));
+   CHECK(instrs(fmtless_2d) + 10 < instrs(fmtless_full));
+
+   hk_api_shader_destroy(&dev->vk, &visible_load->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &coh_load->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &coh_fmtless->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &coh_cube->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &coh_2d->vk, NULL);
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 int
 main(void)
 {
@@ -780,6 +951,7 @@ main(void)
    test_native_layer_operand_bypass(AGX_CHIP_G17C);
    test_lazy_escalation(AGX_CHIP_G17G);
    test_lazy_escalation(AGX_CHIP_G17D);
+   test_g17d_coherent_storage_lazy_store_window();
    test_sparse_bda_commutativity();
    test_binary_serialization();
    test_late_desc_cb_patching();

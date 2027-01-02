@@ -1268,7 +1268,8 @@ memory_image_may_use_store_window(nir_builder *b, nir_deref_instr *deref,
                                   enum glsl_sampler_dim dim, bool array,
                                   const struct lower_descriptors_ctx *ctx)
 {
-   if (ctx->descriptor_generation != AGX_DESCRIPTOR_GENERATION_10 ||
+   if (!ctx->m5_store_window ||
+       ctx->descriptor_generation != AGX_DESCRIPTOR_GENERATION_10 ||
        (dim != GLSL_SAMPLER_DIM_CUBE &&
         !(array && (dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_2D))))
       return false;
@@ -1868,6 +1869,35 @@ lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
                                     ctx);
 
    nir_def *layer_stride_el = nir_channel(b, window, 0);
+   if (intr->intrinsic == nir_intrinsic_bindless_image_texel_address) {
+      /* The read-only texture still describes the actual mip and layers.
+       * Descriptor lowering already checked those bounds and the PBE format.
+       * Only the address needs to change for a nonzero layer stride. */
+      assert(post_desc && (active_mask & HK_STORE_WINDOW_TILED));
+      const struct memory_image_window_info win = {
+         .active = true,
+         .is_window = nir_ine_imm(b, layer_stride_el, 0),
+         .x = x, .y = y, .z = z,
+         .width = nir_iand_imm(b, nir_channel(b, window, 2), 0xffff),
+         .tiles = nir_channel(b, window, 1),
+         .layer_stride_el = layer_stride_el,
+      };
+      const enum pipe_format format = nir_intrinsic_format(intr);
+      nir_def *words =
+         nir_load_global_constant(b, 4, 32, pbe_addr, .align_mul = 4);
+      nir_def *channels = NULL;
+      if (format == PIPE_FORMAT_NONE)
+         channels = nir_iand_imm(
+            b, nir_ushr_imm(b, nir_channel(b, words, 0), 6), 0x7f);
+
+      nir_def *address = memory_image_texel_address(
+         b, intr, pbe, words, intr->src[2].ssa, nir_intrinsic_image_dim(intr),
+         nir_intrinsic_image_array(intr), format, channels,
+         nir_intrinsic_access(intr), &win);
+      nir_def_replace(&intr->def, address);
+      return;
+   }
+
    nir_def *layers = nir_channel(b, window, 3);
    nir_def *window_result = NULL;
    nir_push_if(b, nir_ine_imm(b, atomic ? layer_stride_el : layers, 0));
@@ -4060,8 +4090,9 @@ hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
  * agx_nir_lower_texture_with_buffer_metadata() so layered storage-image
  * shaders can compile with zero store-window overhead when active_mask == 0,
  * a 2-instruction 2D store redirect when only HK_STORE_WINDOW_2D views
- * exist (leaving atomics completely untouched), and full tiled-window lowering
- * only if a >HK_M5_STORE_MAX_SLICES tiled view is created. */
+ * exist (leaving atomics and coherent memory-path addresses completely
+ * untouched), and full tiled-window lowering only if a >HK_M5_STORE_MAX_SLICES
+ * tiled view or multi-layer linear window view is created. */
 bool
 hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask)
 {
@@ -4077,6 +4108,8 @@ hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const bool texel_addr =
+               intr->intrinsic == nir_intrinsic_bindless_image_texel_address;
             const bool atomic_rmw =
                intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
                intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap;
@@ -4088,9 +4121,10 @@ hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask)
                intr->intrinsic == nir_intrinsic_bindless_image_store &&
                (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
                nir_src_bit_size(intr->src[3]) == 64;
-            const bool atomic = atomic_rmw || atomic_load64 || atomic_store64;
+            const bool tiled_only =
+               atomic_rmw || atomic_load64 || atomic_store64 || texel_addr;
             if (intr->intrinsic != nir_intrinsic_bindless_image_store &&
-                !atomic)
+                !tiled_only)
                continue;
 
             const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
@@ -4100,7 +4134,7 @@ hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask)
                   (is_1d || dim == GLSL_SAMPLER_DIM_2D)))
                continue;
 
-            if ((atomic || dim == GLSL_SAMPLER_DIM_CUBE) &&
+            if ((tiled_only || dim == GLSL_SAMPLER_DIM_CUBE) &&
                 !(active_mask & HK_STORE_WINDOW_TILED))
                continue;
 

@@ -598,7 +598,7 @@ check_formatless_gen10(bool coherent_images_in_memory, nir_alu_type alu_type)
  * imageCubeArray does not divide total face layers by 6 or use 4 coords. */
 static void
 check_cube(unsigned generation, bool array, bool coherent_images_in_memory,
-           bool m5_store_window)
+           bool m5_store_window, bool layout_has_window)
 {
    const struct hk_storage_image_descriptor_layout native =
       hk_storage_image_descriptor_layout(generation);
@@ -612,7 +612,7 @@ check_cube(unsigned generation, bool array, bool coherent_images_in_memory,
    layout->binding[0] = (struct hk_descriptor_set_binding_layout){
       .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
       .array_size = 1,
-      .stride = m5_store_window
+      .stride = layout_has_window
                    ? MAX2(native.stride,
                           HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE)
                    : native.stride,
@@ -660,6 +660,8 @@ check_cube(unsigned generation, bool array, bool coherent_images_in_memory,
                                   m5_store_window, false, false));
    nir_validate_shader(b.shader, "after hk_nir_lower_descriptors cube");
 
+   /* Fold the constant binding index into the descriptor byte offset. */
+   nir_opt_constant_folding(b.shader);
    struct counts c = count(b.shader);
    if (!m5_store_window) {
       CHECK(c.image_loads == (coherent_images_in_memory ? 1 : 2));
@@ -674,6 +676,7 @@ check_cube(unsigned generation, bool array, bool coherent_images_in_memory,
       unsigned size_queries = 0;
       unsigned texel_addrs = 0;
       unsigned volatile_stores = 0;
+      unsigned store_window_loads = 0;
       nir_foreach_function_impl(impl, b.shader) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -693,6 +696,12 @@ check_cube(unsigned generation, bool array, bool coherent_images_in_memory,
                } else if (intr->intrinsic == nir_intrinsic_store_global &&
                           (nir_intrinsic_access(intr) & ACCESS_VOLATILE)) {
                   volatile_stores++;
+               } else if (intr->intrinsic ==
+                             nir_intrinsic_load_global_constant_offset &&
+                          nir_src_is_const(intr->src[1]) &&
+                          nir_src_as_uint(intr->src[1]) ==
+                             HK_M5_STORE_WINDOW_OFFSET) {
+                  store_window_loads++;
                }
             }
          }
@@ -700,6 +709,10 @@ check_cube(unsigned generation, bool array, bool coherent_images_in_memory,
       CHECK(size_queries == 2);
       CHECK(texel_addrs == 2);
       CHECK(volatile_stores == 1);
+      if (generation == 10 && layout_has_window)
+         CHECK(store_window_loads == (m5_store_window ? 3u : 0u));
+      else
+         CHECK(store_window_loads == 0u);
 
       /* Downstream texture lowering must lower the 2D-array bounds query and
        * cube texel address cleanly without dividing total faces by 6. */
@@ -740,12 +753,14 @@ main(void)
    check_formatless_gen10(false, nir_type_float32);
    check_formatless_gen10(true, nir_type_float32);
    check_formatless_gen10(true, nir_type_uint32);
-   check_cube(8, false, false, false);
-   check_cube(8, false, true, false);
-   check_cube(8, true, false, false);
-   check_cube(8, true, true, false);
-   check_cube(10, false, true, true);
-   check_cube(10, true, true, true);
+   check_cube(8, false, false, false, false);
+   check_cube(8, false, true, false, false);
+   check_cube(8, true, false, false, false);
+   check_cube(8, true, true, false, false);
+   check_cube(10, false, true, false, true);
+   check_cube(10, true, true, false, true);
+   check_cube(10, false, true, true, true);
+   check_cube(10, true, true, true, true);
    check_memory_model_before_opt_access();
    glsl_type_singleton_decref();
    return 0;
