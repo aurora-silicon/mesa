@@ -2835,6 +2835,42 @@ test_buffer_barrier_all_gfx_and_conditional_indirect(void)
    check("compute_stream_ssbo_ex: global memory COMPUTE->ALL_GRAPHICS rejected",
          hk_dependency_is_compute_stream_ssbo_ex(&agfx_mem_dep, base), 0);
 
+   /* Image-only COMPUTE->ALL_GRAPHICS barrier admitted when both
+    * ALLOW_DRAW_INDIRECT_DST and an image-layout/noop flag are set; rejected
+    * without ALLOW_DRAW_INDIRECT_DST or without image-layout permission. */
+   VkImageMemoryBarrier2 agfx_imb = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo agfx_img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &agfx_imb,
+   };
+   const uint32_t img_layout_flags =
+      base | HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT;
+   check("compute_stream_ssbo_ex: image COMPUTE->ALL_GRAPHICS admitted with ALLOW_DRAW_INDIRECT_DST | ALLOW_IMAGE_LAYOUT",
+         hk_dependency_is_compute_stream_ssbo_ex(&agfx_img_dep,
+                                                 img_layout_flags),
+         1);
+   check("compute_stream_ssbo_ex: image COMPUTE->ALL_GRAPHICS rejected without ALLOW_DRAW_INDIRECT_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &agfx_img_dep,
+            HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
+               HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT),
+         0);
+   check("compute_stream_ssbo_ex: image COMPUTE->ALL_GRAPHICS layout change rejected without ALLOW_IMAGE_LAYOUT",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &agfx_img_dep, base | HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES),
+         0);
+
    /* FSR / FDM / ACCELERATION_STRUCTURE_COPY stages admitted with allow_all. */
    VkBufferMemoryBarrier2 ext_bmb = agfx_bmb;
    ext_bmb.dstStageMask =

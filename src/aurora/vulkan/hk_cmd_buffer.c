@@ -6206,9 +6206,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       all_layout_imgs_clean && !init && !gfx_open && !fs2cs_stream &&
       (!cs || !cs->unflushed_avail) && !xfer_image_active_in_cs &&
       no_linear_image_alias;
-   const bool pure_buf_dep =
+   const bool no_mem_bar_dep =
       pDependencyInfo->memoryBarrierCount == 0 &&
-      pDependencyInfo->bufferMemoryBarrierCount > 0;
+      (pDependencyInfo->bufferMemoryBarrierCount > 0 ||
+       pDependencyInfo->imageMemoryBarrierCount > 0);
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
@@ -6261,7 +6262,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        defer_optimal_image_writes
           ? HK_SYNC_XFER
           : 0) |
-      (pure_buf_dep && agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
+      (no_mem_bar_dep && agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
           ? HK_SYNC_GFX_INDIRECT
           : 0);
    const bool weak_scope_ok =

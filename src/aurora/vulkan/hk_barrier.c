@@ -592,11 +592,13 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT)
           : 0) |
       (allow_xfer_dst ? xfer_dst_stages : 0);
-   /* Buffer-only dependencies (memoryBarrierCount == 0) may also target
-    * ALL_GRAPHICS (which carries HK_SYNC_GFX_INDIRECT and therefore skips
-    * deferred_gfx_vis in hk_CmdPipelineBarrier2): indirect/descriptor/image
-    * consumers and stream close materialize the deferred strong flush. */
-   const VkPipelineStageFlags2 buf_dst_stage =
+   /* Non-global dependencies (memoryBarrierCount == 0: buffer and/or image
+    * barriers) may also target ALL_GRAPHICS (which carries
+    * HK_SYNC_GFX_INDIRECT and therefore skips deferred_gfx_vis in
+    * hk_CmdPipelineBarrier2): weak CDM ordering keeps any subsequent indirect
+    * dispatch ordered while indirect/descriptor/image consumers and stream
+    * close materialize the deferred strong flush. */
+   const VkPipelineStageFlags2 non_mem_dst_stage =
       compute_dst_stage |
       (dep->memoryBarrierCount == 0 && allow_draw_indirect_dst
           ? VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
@@ -745,7 +747,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
       const bool entry_src = (b->srcStageMask & compute_src_stage) != 0;
-      const bool entry_dst = (b->dstStageMask & buf_dst_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & non_mem_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
       const bool non_cdm_mem_write =
@@ -827,7 +829,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           !(b->srcStageMask & compute_src_stage))
          return false;
       has_compute_src |= (b->srcStageMask & compute_src_stage) != 0;
-      has_compute_dst |= (b->dstStageMask & compute_dst_stage) != 0;
+      has_compute_dst |= (b->dstStageMask & non_mem_dst_stage) != 0;
    }
 
    return has_compute_src && has_compute_dst;

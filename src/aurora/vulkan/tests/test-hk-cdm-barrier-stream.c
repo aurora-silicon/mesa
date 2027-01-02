@@ -15345,6 +15345,29 @@ test_agx3_buffer_only_with_images_and_all_gfx_weak(void)
       .pBufferMemoryBarriers = &bmb_copy,
    };
 
+   const VkImageMemoryBarrier2 imb_all_gfx = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = comp,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = agfx,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&opt_img),
+   };
+   const VkDependencyInfo all_gfx_img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &imb_all_gfx,
+   };
+   const uint64_t opt_img_bloom = hk_sync_image_bloom(opt_img.planes[0].addr);
+   uint64_t disjoint_va = opt_img.planes[0].addr + 0x100000ull;
+   while (hk_sync_image_bloom(disjoint_va) & opt_img_bloom)
+      disjoint_va += 0x100000ull;
+   const uint64_t disjoint_bloom = hk_sync_image_bloom(disjoint_va);
+
    for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
       const enum agx_chip chip = alias_copy_chips[c].chip;
       const unsigned gen = alias_copy_chips[c].gen;
@@ -15399,6 +15422,51 @@ test_agx3_buffer_only_with_images_and_all_gfx_weak(void)
       assert(f.cs.stats.flushes == 0);
       assert(f.cs.pending_ssbo_image_flush);
       assert(!f.cs.pending_image_write_flush);
+      alias_copy_fixture_fini(&f);
+
+      /* 4. Optimal-image-writing stream + image-only COMPUTE->ALL_GRAPHICS
+       *    stays weak (disarms overlap for indirect/predicated compute, defers
+       *    PBE flush to pending_image_write_flush bloom): disjoint optimal
+       *    writes and pure-SSBO dispatches skip the flush while an overlapping
+       *    image consumer or stream close materializes it. */
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                       opt_img_bloom, opt_img_bloom);
+      emit_native_launch(&f);
+      f.cs.app_dispatch_end = f.cs.current;
+      f.cs.overlap_precomp_end = f.cs.current;
+      f.cmd.linear_img_deferred_ro_tex = false;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                             &all_gfx_img_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.app_dispatch_end == NULL);
+      assert(f.cs.overlap_precomp_end == NULL);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(f.cs.pending_image_write_flush);
+      assert(f.cs.pending_img_flush_bloom == opt_img_bloom);
+      assert(f.cmd.linear_img_deferred_ro_tex);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                       disjoint_bloom, disjoint_bloom);
+      assert(f.cs.stats.flushes == 0);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, 0, 0);
+      assert(f.cs.stats.flushes == 0);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                       false, opt_img_bloom, 0);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_image_write_flush);
+      alias_copy_fixture_fini(&f);
+
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                       opt_img_bloom, opt_img_bloom);
+      emit_native_launch(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                             &all_gfx_img_dep);
+      assert(f.cs.stats.flushes == 0);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.stats.flushes == 1);
       alias_copy_fixture_fini(&f);
    }
 
@@ -15506,6 +15574,42 @@ test_agx3_buffer_only_with_images_and_all_gfx_weak(void)
    hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
    emit_native_launch(&f);
    hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &batched_buf_dep);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+
+   /* (h) Image-only COMPUTE->ALL_GRAPHICS negative controls: texel-buffer
+    *     write stream, live linear image alias, live VA alias, and dual-die
+    *     G17D all flush immediately. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, true, false);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &all_gfx_img_dep);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                    opt_img_bloom, opt_img_bloom);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &all_gfx_img_dep);
+   assert(f.cs.stats.flushes == 1);
+   p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
+   alias_copy_fixture_fini(&f);
+
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 1);
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                    opt_img_bloom, opt_img_bloom);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &all_gfx_img_dep);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+
+   alias_copy_fixture_init(&f, AGX_CHIP_G17D, 17, 8, 0);
+   hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false, false,
+                                    opt_img_bloom, opt_img_bloom);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &all_gfx_img_dep);
    assert(f.cs.stats.flushes == 1);
    alias_copy_fixture_fini(&f);
 }
