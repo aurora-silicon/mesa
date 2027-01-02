@@ -360,6 +360,7 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
    VkDevice vk_dev = hk_device_to_handle(&f.dev);
 
    f.dev.image_va_alias_gen = 7;
+   f.dev.host_alias.dynamic = true;
 
    struct hk_image img_a, img_b, img_untracked, img_aliased;
    init_opt_image(&f.dev, &img_a, 0x30000000ULL, VK_IMAGE_CREATE_ALIAS_BIT,
@@ -507,6 +508,40 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
    hk_UpdateDescriptorSets(vk_dev, 1, &w_bad, 0, NULL);
    assert(set_bad.gfx_img_alias_unsafe);
    assert(set_bad.cs_img_unsafe);
+
+   /* Negative: without dynamic host-alias tracking, ALIAS_BIT compute image
+    * descriptors must fail closed even on tracked non-aliasing images. */
+   struct hk_descriptor_set set_no_dyn;
+   memset(&set_no_dyn, 0, sizeof(set_no_dyn));
+   vk_object_base_init(&f.dev.vk, &set_no_dyn.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set_no_dyn.layout = layout;
+   set_no_dyn.mapped_ptr = set_buf_bad;
+   set_no_dyn.size = sizeof(set_buf_bad);
+   f.dev.host_alias.dynamic = false;
+   const VkWriteDescriptorSet writes_no_dyn[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set_no_dyn),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_b,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set_no_dyn),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &info_a_stor,
+      },
+   };
+   hk_UpdateDescriptorSets(vk_dev, ARRAY_SIZE(writes_no_dyn), writes_no_dyn, 0,
+                           NULL);
+   assert(set_no_dyn.cs_img_unsafe);
+   assert(set_no_dyn.cs_storage_img_unsafe);
+   f.dev.host_alias.dynamic = true;
 
    /* Test hk_cs_compute_image_blooms() positive + stale-gen negative */
    struct hk_shader cs_shader;
