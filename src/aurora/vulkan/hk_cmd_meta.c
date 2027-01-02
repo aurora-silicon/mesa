@@ -385,6 +385,7 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       hk_root_mark_dirty(desc);
    } else {
       hk_cmd_bind_compute_shader(cmd, save->shaders[MESA_SHADER_COMPUTE]);
+      cmd->g17p_cs_fast.valid = false;
    }
 
    memcpy(desc->root.push, save->push, sizeof(save->push));

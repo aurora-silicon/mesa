@@ -745,10 +745,12 @@ struct hk_device {
       struct hash_table *table;
    } rt_library_handles;
 
-   /* Device-lifetime templates for precompiled G17P meta compute programs.
-    * The libagx programs and their executable BOs have the same lifetime. */
+   /* Device-lifetime templates for precompiled G17P and M5 meta compute
+    * programs. The libagx programs and their executable BOs have the same
+    * lifetime. */
    struct {
       void *templates[LIBAGX_NUM_PROGRAMS];
+      void *m5_templates[LIBAGX_NUM_PROGRAMS];
    } g17p_compute_program_cache;
 
    struct hk_code_heap code_heap;

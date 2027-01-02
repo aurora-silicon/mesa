@@ -301,6 +301,7 @@ fixture_clear_queues(struct test_fixture *f)
 static void
 fixture_fini(struct test_fixture *f)
 {
+   hk_g17p_compute_program_cache_finish(&f->dev);
    fixture_clear_queues(f);
    simple_mtx_destroy(&f->dev.heap_lock);
 }

@@ -162,6 +162,7 @@ fixture_fini(struct fixture *f)
    f->cmd->current_cs.cs = NULL;
    util_dynarray_fini(&f->cs.compute_resources);
    hk_g17p_linked_compute_cache_finish(&f->linked);
+   hk_g17p_compute_program_cache_finish(&f->dev);
    hk_DestroyCommandPool(hk_device_to_handle(&f->dev), f->pool, NULL);
    __wrap_agx_bo_unreference(&f->dev.dev, f->dev.m5_rt.as_table_uniform);
    __wrap_agx_bo_unreference(&f->dev.dev, f->linked.b.bo);

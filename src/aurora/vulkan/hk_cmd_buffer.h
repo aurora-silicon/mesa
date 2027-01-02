@@ -6785,6 +6785,17 @@ struct hk_rt_stack_replay {
    uint32_t word0_or;
 };
 
+struct hk_g17p_compute_range_meta {
+   uint64_t root_range_mask;
+   uint64_t push_range_mask;
+   uint64_t set_range_mask;
+   uint64_t buffer_range_mask;
+   bool has_non_fast_dma;
+   uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
+   uint16_t buf_desc_offsets[HK_G17P_COMPUTE_MAX_RANGES];
+   uint32_t set_offsets[HK_G17P_COMPUTE_MAX_RANGES];
+};
+
 /* Per-command-buffer steady-state compute launch cache: when consecutive
  * native AGX3 dispatches reuse the same shader, reuse the published Ioto
  * program directly (exact root hit) or patch the cached loader inline on
@@ -6840,11 +6851,11 @@ struct hk_agx3_set_ioto_reloc {
 };
 
 /* Steady-state direct-dispatch fast path for native AGX3 compute streams.
- * Armed after a standard direct dispatch on HAL200/G15-HAL200; consecutive
- * zero-base dispatches of the same shader reuse the published Ioto program (or
- * patch push-constant, root, and descriptor-set ranges inline) and pack the
- * 40-byte CDM launch + 4-byte weak barrier directly over the prior dispatch's
- * elidable weak barrier. */
+ * Armed after a standard direct dispatch on HAL200/G15-HAL200, M5, or G18G;
+ * consecutive zero-base dispatches of the same shader reuse the published Ioto
+ * program (or patch push-constant, root, and descriptor-set ranges inline) and
+ * pack the 40-byte CDM launch + 4-byte weak barrier directly over the prior
+ * dispatch's elidable weak barrier. */
 struct hk_agx3_direct_dispatch_fast {
    const struct hk_api_shader *api_shader;
    struct hk_shader *s;
@@ -6894,6 +6905,7 @@ struct hk_agx3_direct_dispatch_fast {
    uint64_t g18_cache_instance_id;
    uint64_t g18_entry_gen;
    bool valid;
+   bool is_m5;
    bool is_g18;
    bool no_group_count;
    bool has_twin_sources;
@@ -13830,6 +13842,10 @@ bool hk_m5_compute_uniform_dma_ranges_for_bind_point(
 bool hk_m5_compute_uniform_dma_ranges(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count);
+bool hk_m5_compute_uniform_dma_ranges_meta(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count,
+   struct hk_g17p_compute_range_meta *meta_out);
 bool hk_fs2cs_build_uniform_ranges(
    struct hk_cmd_buffer *cmd,
    const struct hk_root_descriptor_table *root_copy,
