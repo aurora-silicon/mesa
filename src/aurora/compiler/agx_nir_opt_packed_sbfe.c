@@ -43,12 +43,22 @@
  * (such as IQ1_S / IQ1_M delta) or multiplied by a block scale, the bias and
  * 255.0f scale fold into downstream FMA/scale arithmetic.
  *
- * For the `ibfe` path, requires at least 2 disjoint pairs (>= 4 fields from
- * the same 16-bit word) so the rewrite is strictly fewer instructions even
- * without normflt scale factoring, and caps per-lane consumer fanout at 4:
- * high-fanout dot-product loops (e.g. 8-column GEMV near the 232-248 GPR
- * ceiling) are FMA-dominated with 32+ live unpacked weights, where aligned
- * 64-bit normflt output pairs and low-occupancy latency hurt rather than help.
+ * 3. Lower groups of byte-paired unsigned narrow bitfield extracts converted to
+ * float (`u2f32(ubfe(word, o, w))` for w in {2, 3, 4}, o + w <= 8, paired with
+ * o + 8, e.g. Q4_0 and Q4_1 nibble dequantization) into 16-bit unsigned byte
+ * pairs `((W16 >> o) & (mask | (mask << 8)))` so agx_opt_agx3_normflt_byte_pairs()
+ * unpacks each pair in one `normflt_agx3(U8NORM)` instruction instead of
+ * per-nibble mantissa mask/or/fadd sequences. When two aligned `(even, odd)`
+ * 16-bit halves of the same vector def share identical field pairs, coalesce
+ * their shift and mask into a single 32-bit operation at zero move cost.
+ *
+ * For the `ibfe` path (and biased `ubfe` groups), requires at least 2 disjoint
+ * pairs (>= 4 fields from the same 16-bit word) and caps per-lane consumer
+ * fanout at 4: high-fanout dot-product loops (e.g. 8-column GEMV near the
+ * 232-248 GPR ceiling) are FMA-dominated with 32+ live unpacked weights, where
+ * aligned 64-bit normflt output pairs and low-occupancy latency hurt rather
+ * than help (and for biased `ubfe` like 8-column Q4_0, `agx_nir_lower_bitfield_u2f`
+ * folds the constant bias into the mantissa add for free).
  */
 
 #define AGX_PACKED_SBFE_MAX_FANOUT 4u
@@ -137,7 +147,7 @@ match_sbfe_conv(nir_alu_instr *conv, nir_block *block, uint32_t pos,
       return false;
    }
 
-   if (width < 2 || width > 4 || offset + width > 16)
+   if (offset >= 16 || width < 2 || width > 4 || offset + width > 16)
       return false;
 
    /* Unwrap u2u32/i2i32 of a 16-bit word so we operate directly in 16-bit. */
@@ -1434,6 +1444,416 @@ process_signed_u8_neg_block(nir_builder *b, nir_block *block)
    return progress;
 }
 
+/*
+ * Match an unsigned narrow bitfield extract converted to float:
+ *   u2f32(ubfe/ubitfield_extract(W, o, w))
+ *   u2f32(W & ((1 << w) - 1))
+ *   u2f32((W >> o) & ((1 << w) - 1))
+ *   u2f32((W & (((1 << w) - 1) << o)) >> o)
+ *   u2f32(W16 >> (16 - w))
+ * for w in {2, 3, 4} and o + w <= 16.
+ */
+static bool
+match_ubfe_conv(nir_alu_instr *conv, nir_block *block, uint32_t pos,
+                struct sbfe_lane *out)
+{
+   if (conv->op != nir_op_u2f32 || conv->def.num_components != 1 ||
+       conv->def.bit_size != 32)
+      return false;
+
+   nir_scalar s = nir_scalar_chase_movs(
+      nir_scalar_chase_alu_src(nir_get_scalar(&conv->def, 0), 0));
+   if (!nir_scalar_is_alu(s) || nir_def_instr(s.def)->block != block ||
+       s.def->num_components != 1)
+      return false;
+
+   /* Unwrap outer u2u32 if the extract itself was 16-bit. */
+   if (s.def->bit_size == 32 && nir_scalar_alu_op(s) == nir_op_u2u32) {
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (nir_scalar_is_alu(inner) &&
+          nir_def_instr(inner.def)->block == block &&
+          inner.def->num_components == 1 && inner.def->bit_size == 16)
+         s = inner;
+   }
+
+   if (s.def->bit_size != 16 && s.def->bit_size != 32)
+      return false;
+
+   nir_alu_instr *ext = nir_def_as_alu(s.def);
+   nir_scalar word = {0};
+   unsigned offset = 0, width = 0;
+
+   if (ext->op == nir_op_ubitfield_extract || ext->op == nir_op_ubfe) {
+      nir_scalar off_s = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar wid_s = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(off_s) || !nir_scalar_is_const(wid_s))
+         return false;
+      offset = nir_scalar_as_uint(off_s);
+      width = nir_scalar_as_uint(wid_s);
+      if (ext->op == nir_op_ubfe) {
+         offset &= 31u;
+         width &= 31u;
+      }
+      word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   } else if (ext->op == nir_op_iand) {
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_const(s0)) {
+         nir_scalar t = s0;
+         s0 = s1;
+         s1 = t;
+      }
+      if (!nir_scalar_is_const(s1))
+         return false;
+      const uint64_t mask = nir_scalar_as_uint(s1);
+      if (mask == 0x3u)
+         width = 2;
+      else if (mask == 0x7u)
+         width = 3;
+      else if (mask == 0xfu)
+         width = 4;
+      else
+         return false;
+
+      if (nir_scalar_is_alu(s0) && nir_scalar_alu_op(s0) == nir_op_ushr &&
+          nir_def_instr(s0.def)->block == block &&
+          s0.def->num_components == 1) {
+         nir_scalar sh_s = nir_scalar_chase_alu_src(s0, 1);
+         if (!nir_scalar_is_const(sh_s))
+            return false;
+         offset = nir_scalar_as_uint(sh_s) & (s0.def->bit_size - 1);
+         word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s0, 0));
+      } else {
+         offset = 0;
+         word = s0;
+      }
+   } else if (ext->op == nir_op_ushr) {
+      nir_scalar sh_s = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh_s))
+         return false;
+      offset = nir_scalar_as_uint(sh_s) & (ext->def.bit_size - 1);
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (nir_scalar_is_alu(inner) && nir_scalar_alu_op(inner) == nir_op_iand &&
+          nir_def_instr(inner.def)->block == block &&
+          inner.def->num_components == 1) {
+         nir_scalar a0 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+         nir_scalar a1 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+         if (nir_scalar_is_const(a0)) {
+            nir_scalar t = a0;
+            a0 = a1;
+            a1 = t;
+         }
+         if (!nir_scalar_is_const(a1))
+            return false;
+         const uint64_t m = nir_scalar_as_uint(a1);
+         if (offset < 16 && (m & BITFIELD64_MASK(offset)) == 0) {
+            const uint64_t shifted = m >> offset;
+            if (shifted == 0x3u)
+               width = 2;
+            else if (shifted == 0x7u)
+               width = 3;
+            else if (shifted == 0xfu)
+               width = 4;
+            else
+               return false;
+            word = a0;
+         } else {
+            return false;
+         }
+      } else {
+         /* High field of a 16-bit value (or zero-extended 16-bit value):
+          * (u2u32(w16) >> offset) has exact width (16 - offset). */
+         nir_scalar w16 = inner;
+         if (w16.def->bit_size == 32 && nir_scalar_is_alu(w16) &&
+             nir_scalar_alu_op(w16) == nir_op_u2u32) {
+            nir_scalar sub =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(w16, 0));
+            if (sub.def->bit_size == 16)
+               w16 = sub;
+         }
+         if (w16.def->bit_size != 16 || offset >= 16)
+            return false;
+         width = 16 - offset;
+         word = w16;
+      }
+   } else {
+      return false;
+   }
+
+   if (offset >= 16 || width < 2 || width > 4 || offset + width > 16)
+      return false;
+
+   /* Unwrap u2u32 of a 16-bit word so all 4 lanes share the 16-bit base. */
+   if (word.def->bit_size == 32 && nir_scalar_is_alu(word) &&
+       nir_scalar_alu_op(word) == nir_op_u2u32) {
+      nir_scalar w16 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(word, 0));
+      if (w16.def->bit_size == 16)
+         word = w16;
+   }
+
+   if (word.def->bit_size != 16 && word.def->bit_size != 32)
+      return false;
+
+   *out = (struct sbfe_lane){
+      .conv = conv,
+      .base = word,
+      .offset = (uint8_t)offset,
+      .width = (uint8_t)width,
+      .pos = pos,
+   };
+   return true;
+}
+
+struct ubfe_group {
+   nir_scalar base;
+   uint8_t width;
+   uint8_t npairs;
+   uint8_t pairs[8];
+   int slot[16];
+   nir_alu_instr *earliest_conv;
+   uint32_t earliest_pos;
+   bool emitted;
+};
+
+static bool
+ubfe_groups_same_pairs(const struct ubfe_group *a, const struct ubfe_group *b)
+{
+   if (a->width != b->width || a->npairs != b->npairs)
+      return false;
+   for (unsigned p = 0; p < a->npairs; ++p) {
+      if (a->pairs[p] != b->pairs[p])
+         return false;
+   }
+   return true;
+}
+
+static bool
+process_unsigned_packed_bitfields_block(nir_builder *b, nir_block *block,
+                                        bool check_high_fanout_only)
+{
+   struct util_dynarray lanes;
+   util_dynarray_init(&lanes, NULL);
+
+   uint32_t pos = 0;
+   nir_foreach_instr(instr, block) {
+      pos++;
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      struct sbfe_lane lane;
+      if (match_ubfe_conv(nir_instr_as_alu(instr), block, pos, &lane))
+         util_dynarray_append(&lanes, lane);
+   }
+
+   const unsigned nlanes = util_dynarray_num_elements(&lanes, struct sbfe_lane);
+   if (nlanes < 4) {
+      util_dynarray_fini(&lanes);
+      return false;
+   }
+
+   struct util_dynarray groups;
+   util_dynarray_init(&groups, NULL);
+   struct sbfe_lane *arr = lanes.data;
+
+   for (unsigned i = 0; i < nlanes; ++i) {
+      const nir_scalar base = arr[i].base;
+      const uint8_t width = arr[i].width;
+
+      bool seen = false;
+      for (unsigned j = 0; j < i; ++j) {
+         if (nir_scalar_equal(arr[j].base, base) && arr[j].width == width) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+
+      struct ubfe_group g = {
+         .base = base,
+         .width = width,
+         .earliest_pos = UINT32_MAX,
+      };
+      for (unsigned k = 0; k < 16; ++k)
+         g.slot[k] = -1;
+      for (unsigned j = i; j < nlanes; ++j) {
+         if (nir_scalar_equal(arr[j].base, base) && arr[j].width == width &&
+             g.slot[arr[j].offset] < 0)
+            g.slot[arr[j].offset] = (int)j;
+      }
+
+      uint16_t used_bits = 0;
+      for (unsigned o = 0; o + width <= 8; ++o) {
+         if (g.slot[o] < 0 || g.slot[o + 8] < 0)
+            continue;
+         const uint16_t field_bits =
+            (uint16_t)((BITFIELD_MASK(width) << o) |
+                       (BITFIELD_MASK(width) << (o + 8)));
+         if (used_bits & field_bits)
+            continue;
+         used_bits |= field_bits;
+         g.pairs[g.npairs++] = (uint8_t)o;
+
+         const struct sbfe_lane *lo = &arr[g.slot[o]];
+         const struct sbfe_lane *hi = &arr[g.slot[o + 8]];
+         if (lo->pos < g.earliest_pos) {
+            g.earliest_pos = lo->pos;
+            g.earliest_conv = lo->conv;
+         }
+         if (hi->pos < g.earliest_pos) {
+            g.earliest_pos = hi->pos;
+            g.earliest_conv = hi->conv;
+         }
+      }
+
+      if (g.npairs < 2)
+         continue;
+
+      /* Skip high-fanout biased multi-column loops (e.g. 8-column Q4_0 GEMV)
+       * where agx_nir_lower_bitfield_u2f folds the constant bias into the
+       * mantissa subtraction for free while high fanout prevents affine dot
+       * scale factoring. */
+      bool high_fanout_biased = false;
+      for (unsigned p = 0; p < g.npairs; ++p) {
+         const uint8_t o = g.pairs[p];
+         nir_def *d0 = NULL, *d1 = NULL;
+         if ((sole_fast_fadd_use(arr[g.slot[o]].conv, block, &d0) &&
+              lane_fanout(arr[g.slot[o]].conv, block) >
+                 AGX_PACKED_SBFE_MAX_FANOUT) ||
+             (sole_fast_fadd_use(arr[g.slot[o + 8]].conv, block, &d1) &&
+              lane_fanout(arr[g.slot[o + 8]].conv, block) >
+                 AGX_PACKED_SBFE_MAX_FANOUT)) {
+            high_fanout_biased = true;
+            break;
+         }
+      }
+      if (check_high_fanout_only) {
+         if (high_fanout_biased) {
+            util_dynarray_fini(&groups);
+            util_dynarray_fini(&lanes);
+            return true;
+         }
+         continue;
+      }
+      if (high_fanout_biased)
+         continue;
+
+      util_dynarray_append(&groups, g);
+   }
+
+   if (check_high_fanout_only) {
+      util_dynarray_fini(&groups);
+      util_dynarray_fini(&lanes);
+      return false;
+   }
+
+   const unsigned ngroups =
+      util_dynarray_num_elements(&groups, struct ubfe_group);
+   struct ubfe_group *garr = groups.data;
+   bool result = false;
+
+   for (unsigned i = 0; i < ngroups; ++i) {
+      if (garr[i].emitted)
+         continue;
+      struct ubfe_group *ga = &garr[i];
+
+      /* Coalesce an aligned (even, odd) pair of 16-bit components from the
+       * same vector def (e.g. load_agx 16x2/16x4 .xy or .zw) sharing identical
+       * field pairs into a single 32-bit shift/mask at zero move cost. */
+      struct ubfe_group *gb = NULL;
+      if (ga->base.def->bit_size == 16 && ga->base.def->num_components >= 2) {
+         const uint8_t partner_comp = ga->base.comp ^ 1u;
+         for (unsigned j = i + 1; j < ngroups; ++j) {
+            if (!garr[j].emitted && garr[j].base.def == ga->base.def &&
+                garr[j].base.comp == partner_comp &&
+                ubfe_groups_same_pairs(ga, &garr[j])) {
+               gb = &garr[j];
+               break;
+            }
+         }
+      }
+
+      const uint16_t fmask = (uint16_t)BITFIELD_MASK(ga->width);
+      const uint16_t pmask = (uint16_t)(fmask | (fmask << 8));
+
+      if (gb) {
+         struct ubfe_group *glo = ga->base.comp < gb->base.comp ? ga : gb;
+         struct ubfe_group *ghi = ga->base.comp < gb->base.comp ? gb : ga;
+         nir_alu_instr *first = glo->earliest_pos < ghi->earliest_pos
+                                   ? glo->earliest_conv
+                                   : ghi->earliest_conv;
+         b->cursor = nir_before_instr(&first->instr);
+         nir_def *w32 = nir_pack_32_2x16_split(b, nir_mov_scalar(b, glo->base),
+                                               nir_mov_scalar(b, ghi->base));
+         const uint32_t pmask32 = (uint32_t)pmask | ((uint32_t)pmask << 16);
+
+         for (unsigned p = 0; p < glo->npairs; ++p) {
+            const uint8_t o = glo->pairs[p];
+            b->cursor = nir_before_instr(&first->instr);
+            nir_def *shifted = o ? nir_ushr_imm(b, w32, o) : w32;
+            nir_def *pair32 = nir_iand_imm(b, shifted, pmask32);
+            nir_def *p16[2] = {
+               nir_unpack_32_2x16_split_x(b, pair32),
+               nir_unpack_32_2x16_split_y(b, pair32),
+            };
+            struct ubfe_group *gs[2] = {glo, ghi};
+            for (unsigned h = 0; h < 2; ++h) {
+               const struct sbfe_lane *lo = &arr[gs[h]->slot[o]];
+               const struct sbfe_lane *hi = &arr[gs[h]->slot[o + 8]];
+
+               b->cursor = nir_before_instr(&lo->conv->instr);
+               b->fp_math_ctrl = lo->conv->fp_math_ctrl;
+               nir_def *u_lo = nir_u2f32(b, nir_u2u8(b, p16[h]));
+               nir_def_rewrite_uses(&lo->conv->def, u_lo);
+
+               b->cursor = nir_before_instr(&hi->conv->instr);
+               b->fp_math_ctrl = hi->conv->fp_math_ctrl;
+               nir_def *u_hi = nir_u2f32(b, nir_ushr_imm(b, p16[h], 8));
+               nir_def_rewrite_uses(&hi->conv->def, u_hi);
+            }
+         }
+         ga->emitted = true;
+         gb->emitted = true;
+         result = true;
+         continue;
+      }
+
+      b->cursor = nir_before_instr(&ga->earliest_conv->instr);
+      nir_def *base_scalar = nir_mov_scalar(b, ga->base);
+      nir_def *w16 =
+         (base_scalar->bit_size == 16) ? base_scalar : nir_u2u16(b, base_scalar);
+
+      for (unsigned p = 0; p < ga->npairs; ++p) {
+         const uint8_t o = ga->pairs[p];
+         const struct sbfe_lane *lo = &arr[ga->slot[o]];
+         const struct sbfe_lane *hi = &arr[ga->slot[o + 8]];
+
+         nir_alu_instr *anchor = lo->pos < hi->pos ? lo->conv : hi->conv;
+         b->cursor = nir_before_instr(&anchor->instr);
+         nir_def *shifted = o ? nir_ushr_imm(b, w16, o) : w16;
+         nir_def *pair16 = nir_iand_imm(b, shifted, pmask);
+
+         b->cursor = nir_before_instr(&lo->conv->instr);
+         b->fp_math_ctrl = lo->conv->fp_math_ctrl;
+         nir_def *u_lo = nir_u2f32(b, nir_u2u8(b, pair16));
+         nir_def_rewrite_uses(&lo->conv->def, u_lo);
+
+         b->cursor = nir_before_instr(&hi->conv->instr);
+         b->fp_math_ctrl = hi->conv->fp_math_ctrl;
+         nir_def *u_hi = nir_u2f32(b, nir_ushr_imm(b, pair16, 8));
+         nir_def_rewrite_uses(&hi->conv->def, u_hi);
+      }
+
+      ga->emitted = true;
+      result = true;
+   }
+
+   util_dynarray_fini(&groups);
+   util_dynarray_fini(&lanes);
+   return result;
+}
+
 bool
 agx_nir_opt_packed_sbfe(nir_shader *shader)
 {
@@ -1448,6 +1868,20 @@ agx_nir_opt_packed_sbfe(nir_shader *shader)
             impl_progress = true;
          if (process_signed_u8_neg_block(&b, block))
             impl_progress = true;
+      }
+
+      bool skip_ubfe = false;
+      nir_foreach_block(block, impl) {
+         if (process_unsigned_packed_bitfields_block(NULL, block, true)) {
+            skip_ubfe = true;
+            break;
+         }
+      }
+      if (!skip_ubfe) {
+         nir_foreach_block(block, impl) {
+            if (process_unsigned_packed_bitfields_block(&b, block, false))
+               impl_progress = true;
+         }
       }
 
       /* If any block in this function has a high-fanout packed-sbfe group
