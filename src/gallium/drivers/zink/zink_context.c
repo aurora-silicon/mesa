@@ -2802,6 +2802,10 @@ zink_create_texture_handle(struct pipe_context *pctx, struct pipe_sampler_view *
          sv->rebind_count = res->rebind_count;
          init_sampler_view(ctx, sv);
       }
+      if (!sv->image_view) {
+         destroy_bindless_descriptor(zink_screen(ctx->base.screen), bd);
+         return 0;
+      }
       bd->ds.surface = sv->image_view;
       bd->templ = pipe_surface_templ_from_sampler_view(view, view->texture, view->target);
       bd->ivci = sv->ivci;
