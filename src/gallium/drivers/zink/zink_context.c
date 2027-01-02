@@ -1277,7 +1277,11 @@ zink_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *pres,
 
       if (state->is_tex2d_from_buf) {
          struct pipe_resource *import = rebind_buffer_as_image(pctx, pres, state->format, &state->u.tex2d_from_buf, false);
-         assert(import);
+         if (!import) {
+            pipe_resource_reference(&sampler_view->base.texture, NULL);
+            FREE_CL(sampler_view);
+            return NULL;
+         }
          sampler_view->import2d = zink_resource(import);
          res = sampler_view->import2d;
          pres = import;
