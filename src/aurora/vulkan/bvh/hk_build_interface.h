@@ -751,6 +751,16 @@ struct hk_agx3_leaf_job {
    uint32_t triangle_offsets[8];
 };
 
+/* Compact 44-byte GEN1 static node job: omits per-job intermediate_bvh and
+ * output_bvh pointers (supplied once in hk_agx3_leaf_args) and packs
+ * child_count (bits 0..7) and node_kind (bits 8..15) into kind_count. */
+struct hk_agx3_gen1_compact_job {
+   uint32_t root_slot;
+   uint32_t child_slot;
+   uint32_t kind_count;
+   uint32_t triangle_offsets[8];
+};
+
 /* M5 retained jobs keep 32-bit IR offsets. Version 1 reuses their high
  * words as an array of leaf-job IDs in the order assigned by SAVE_PLAN.
  * Each record still occupies 64 bytes and preserves its original job ID.
@@ -768,6 +778,7 @@ struct hk_m5_retained_job {
 
 #ifdef VULKAN
 TYPE(hk_agx3_leaf_job, 8);
+TYPE(hk_agx3_gen1_compact_job, 4);
 TYPE(hk_m5_retained_job, 8);
 
 REF(hk_m5_retained_job)
@@ -795,6 +806,10 @@ struct hk_agx3_leaf_args {
     * instead of reading them back from the envelope header. */
    uint32_t leaf_bound;
    uint32_t flags;
+   /* Used when HK_GEN1_LEAF_FLAG_COMPACT_JOB is set: 44-byte compact jobs
+    * omit per-job intermediate_bvh and output_bvh pointers. */
+   VOID_REF intermediate_bvh;
+   VOID_REF output_bvh;
 };
 
 /* AGX3D (G18G / M6) procedural AABB leaf clusters use word0 kind 0x80
@@ -805,6 +820,9 @@ struct hk_agx3_leaf_args {
 #define HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS  (1u << 1)
 /* The jobs are those of a structure of instances (agx3_as_margin.h). */
 #define HK_M5_LEAF_FLAG_TOP_LEVEL             (1u << 2)
+/* GEN1 static builds emit 44-byte hk_agx3_gen1_compact_job records and pass
+ * intermediate_bvh / output_bvh in hk_agx3_leaf_args. */
+#define HK_GEN1_LEAF_FLAG_COMPACT_JOB         (1u << 3)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
@@ -1008,7 +1026,10 @@ struct hk_agx3_plan_args {
    /* Nonzero when GEN1 triangle leaves omit QTB blocks (G15 records-first
     * layout, hk_agx3_gen1_records_first()), allocating only `count` slots. */
    uint32_t records_first;
-   uint32_t pad;
+   /* Nonzero on static (!ALLOW_UPDATE) GEN1 builds using the compact encode
+    * scratch layout (4-byte leaf plan words, internal-only plan_forest, 44-byte
+    * hk_agx3_gen1_compact_job records, and a disjoint 4-byte worklist). */
+   uint32_t compact;
 };
 
 #ifdef VULKAN

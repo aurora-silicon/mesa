@@ -907,6 +907,18 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    agx_bo_cache_evict_all(&dev->dev);
    free_returns_available = false;
 
+   /* Swap-credit admission must evict idle cached BOs proactively before
+    * allocating new backing so dead BOs do not force live pages into zram. */
+   set_fake_available(64 * 1024 * MIB);
+   cache_bo(dev, 32 * MIB);
+   assert(dev->dev.bo_cache.size == 32 * MIB);
+   fake_swap_free = 2474 * MIB;
+   set_fake_available(12 * MIB);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
+   assert(dev->dev.bo_cache.size == 0);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
    fake_total = 16 * gib;
    heap->capacity = heap->size = heap->allocation_limit = 13 * gib;
    fake_swap_free = 6 * gib;

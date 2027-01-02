@@ -38,6 +38,7 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
@@ -49,6 +50,7 @@
 
 #include "bvh/hk_build_interface.h"
 
+#include "util/os_time.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_math.h"
 
@@ -1127,6 +1129,29 @@ hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
    return ok;
 }
 
+static inline void
+hk_as_stats_max(uint64_t *dst, uint64_t val)
+{
+   uint64_t cur = p_atomic_read_relaxed(dst);
+   while (val > cur && !p_atomic_cmpxchg(dst, cur, val))
+      cur = p_atomic_read_relaxed(dst);
+}
+
+static inline void
+hk_as_stats_on_create(struct hk_device *dev, VkDeviceSize size)
+{
+   p_atomic_inc(&dev->as_stats.live_count);
+   const uint64_t live = p_atomic_add_return(&dev->as_stats.live_bytes, size);
+   hk_as_stats_max(&dev->as_stats.peak_live_bytes, live);
+}
+
+static inline void
+hk_as_stats_on_destroy(struct hk_device *dev, VkDeviceSize size)
+{
+   p_atomic_dec(&dev->as_stats.live_count);
+   p_atomic_add(&dev->as_stats.live_bytes, -(int64_t)size);
+}
+
 static VkResult hk_gen1_register_as(VkDevice device,
                                     const VkAllocationCallbacks *alloc,
                                     VkAccelerationStructureKHR *out,
@@ -1138,8 +1163,12 @@ hk_CreateAccelerationStructureKHR(VkDevice device,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
 {
    VK_FROM_HANDLE(hk_device, m5_dispatch_dev, device);
-   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_CreateAccelerationStructureKHR(device, info, alloc, out);
+   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
+      VkResult res = hk_m5_backend_CreateAccelerationStructureKHR(device, info, alloc, out);
+      if (res == VK_SUCCESS)
+         hk_as_stats_on_create(m5_dispatch_dev, info->size);
+      return res;
+   }
 
    VK_FROM_HANDLE(hk_device, dev, device);
    VkAccelerationStructureCreateInfoKHR native_info;
@@ -1152,7 +1181,10 @@ hk_CreateAccelerationStructureKHR(VkDevice device,
    VkResult result = vk_common_CreateAccelerationStructureKHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_gen1_register_as(device, alloc, out, replay_address);
+   result = hk_gen1_register_as(device, alloc, out, replay_address);
+   if (result == VK_SUCCESS)
+      hk_as_stats_on_create(dev, info->size);
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1161,9 +1193,14 @@ hk_CreateAccelerationStructure2KHR(
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_CreateAccelerationStructure2KHR(device, info, alloc,
-                                                           out);
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
+      VkResult res = hk_m5_backend_CreateAccelerationStructure2KHR(device, info, alloc, out);
+      if (res == VK_SUCCESS) {
+         VK_FROM_HANDLE(vk_acceleration_structure, created_as, *out);
+         hk_as_stats_on_create(dev, created_as->size);
+      }
+      return res;
+   }
 
    /* The structure lives at the given address; capture/replay of it is the
     * replay of that memory, so there is no address to check here. */
@@ -1171,7 +1208,12 @@ hk_CreateAccelerationStructure2KHR(
       vk_common_CreateAccelerationStructure2KHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_gen1_register_as(device, alloc, out, 0);
+   result = hk_gen1_register_as(device, alloc, out, 0);
+   if (result == VK_SUCCESS) {
+      VK_FROM_HANDLE(vk_acceleration_structure, created_as, *out);
+      hk_as_stats_on_create(dev, created_as->size);
+   }
+   return result;
 }
 
 /* Gives a new structure its native slot; destroys it on failure. */
@@ -1246,6 +1288,9 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
                                    const VkAllocationCallbacks *alloc)
 {
    VK_FROM_HANDLE(hk_device, m5_dispatch_dev, device);
+   VK_FROM_HANDLE(vk_acceleration_structure, as_for_stats, handle);
+   if (as_for_stats)
+      hk_as_stats_on_destroy(m5_dispatch_dev, as_for_stats->size);
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_DestroyAccelerationStructureKHR(device, handle, alloc);
       return;
@@ -1281,11 +1326,12 @@ hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd)
 }
 
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
+static_assert(sizeof(struct hk_agx3_gen1_compact_job) == 44, "compact node job ABI");
 static_assert(sizeof(struct hk_agx3_plan_forest) == sizeof(struct hk_agx3_leaf_job) &&
                  offsetof(struct hk_agx3_plan_forest, height) <=
                     offsetof(struct hk_agx3_leaf_job, root_slot),
               "plan forests lie in the jobs, clear of the words phase 2 writes");
-static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
+static_assert(sizeof(struct hk_agx3_leaf_args) == 56, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
 /* The GEN1 layout: the plan state, then the node encoding dispatch arguments
@@ -1958,6 +2004,9 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                   .jobs = args->jobs, .status = items[i].node_status,
                   .job_count = args->node_bound, .slot_bias = items[i].slot_bias,
                   .counts = args->state, .leaf_bound = args->leaf_bound,
+                  .flags = args->compact ? HK_GEN1_LEAF_FLAG_COMPACT_JOB : 0u,
+                  .intermediate_bvh = args->intermediate_bvh,
+                  .output_bvh = args->output_bvh,
                };
                vk_common_CmdPushConstants(command_buffer, layout[stage],
                                           VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -2077,9 +2126,13 @@ static inline bool
 hk_gen1_state_no_qtb(const struct hk_device *dev,
                      const struct vk_acceleration_structure_build_state *state)
 {
-   return dev->gen1_records_first &&
-          vk_get_as_geometry_type(state->build_info) !=
-             VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const VkGeometryTypeKHR geom_type =
+      vk_get_as_geometry_type(state->build_info);
+   /* GEN1 procedural AABB leaf clusters never emit QTB blocks on any chip;
+    * G15 (records_first) also omits QTB blocks for triangle leaves. */
+   return geom_type == VK_GEOMETRY_TYPE_AABBS_KHR ||
+          (dev->gen1_records_first &&
+           geom_type != VK_GEOMETRY_TYPE_INSTANCES_KHR);
 }
 
 static VkDeviceSize
@@ -2129,10 +2182,20 @@ hk_get_encode_scratch_size(VkDevice _device,
                            const struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
+   if (!dev->g17p_native_as)
+      return 0;
+   const bool allow_update =
+      (state->build_info->flags &
+       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    struct hk_agx3_as_layout layout;
-   return dev->g17p_native_as && hk_gen1_as_layout_init(state->leaf_node_count, &layout)
-             ? layout.encode_bytes + ALIGN_POT(sizeof(struct vk_ir_header), 8) -
-                  sizeof(struct vk_ir_header) : 0;
+   const bool ok =
+      allow_update
+         ? hk_gen1_as_layout_init(state->leaf_node_count, &layout)
+         : hk_gen1_as_layout_init_compact_static(
+              state->leaf_node_count, hk_gen1_state_no_qtb(dev, state), &layout);
+   return ok ? layout.encode_bytes + ALIGN_POT(sizeof(struct vk_ir_header), 8) -
+                  sizeof(struct vk_ir_header)
+             : 0;
 }
 
 /* The native image lives at the Vulkan address; see libagx/gen1_as.h. */
@@ -2622,9 +2685,15 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 
          struct hk_agx3_as_layout native;
-         if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
-                                            hk_gen1_state_no_qtb(dev, state),
-                                            &native)) {
+         const bool layout_ok =
+            allow_update
+               ? hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
+                                               hk_gen1_state_no_qtb(dev, state),
+                                               &native)
+               : hk_gen1_as_layout_init_compact_static(
+                    state->leaf_node_count, hk_gen1_state_no_qtb(dev, state),
+                    &native);
+         if (!layout_ok) {
             if (dev->gen1_as_lock_ready)
                simple_mtx_unlock(&dev->gen1_as_lock);
             if (items != stack_items)
@@ -2706,12 +2775,49 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                           VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR),
                .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
                .records_first = dev->gen1_records_first ? 1u : 0u,
+               .compact = !allow_update ? 1u : 0u,
                .metadata = metadata,
             },
             .node_status = 0,
             .envelope_status = encode + native.envelope_status,
             .slot_bias = slot_bias,
          };
+
+         const uint64_t total_scratch =
+            (encode - scratch) + native.encode_bytes;
+         const int64_t now_ns = os_time_get_nano();
+         p_atomic_inc(&dev->as_stats.build_count);
+         p_atomic_set(&dev->as_stats.last_build_ns, now_ns);
+         p_atomic_set(&dev->as_stats.last_scratch_bytes, total_scratch);
+         p_atomic_set(&dev->as_stats.last_dst_bytes, dst->size);
+         p_atomic_set(&dev->as_stats.last_leaves, state->leaf_node_count);
+         hk_as_stats_max(&dev->as_stats.peak_scratch_bytes, total_scratch);
+
+         if (unlikely(dev->dev.debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE))) {
+            uint32_t bo_handle = 0;
+            uint64_t bo_size = 0;
+            if (dst->buffer != NULL) {
+               const struct hk_buffer *buf =
+                  container_of(dst->buffer, struct hk_buffer, vk);
+               if (buf->bound_mem && buf->bound_mem->bo) {
+                  bo_handle = buf->bound_mem->bo->uapi_handle;
+                  bo_size = buf->bound_mem->bo->size;
+               }
+            }
+            fprintf(stderr,
+                    "hk-as-build: t_ns=%" PRId64 " type=%u geom=%u leaves=%u "
+                    "flags=%#x compact=%u dst_va=%#" PRIx64 " dst_B=%" PRIu64
+                    " dst_bo=%u dst_bo_B=%" PRIu64 " scratch_va=%#" PRIx64
+                    " scratch_B=%" PRIu64 " live_as=%" PRIu64
+                    " live_as_B=%" PRIu64 "\n",
+                    now_ns, state->build_info->type, geom_type,
+                    state->leaf_node_count, state->build_info->flags,
+                    !allow_update ? 1u : 0u, hk_as_native_va(dst),
+                    (uint64_t)dst->size, bo_handle, bo_size, scratch,
+                    total_scratch,
+                    p_atomic_read_relaxed(&dev->as_stats.live_count),
+                    p_atomic_read_relaxed(&dev->as_stats.live_bytes));
+         }
       }
       if (dev->gen1_as_lock_ready)
          simple_mtx_unlock(&dev->gen1_as_lock);
@@ -4974,7 +5080,7 @@ hk_cmd_build_acceleration_structures(
               pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) ||
              !compatible || (!triangles && !instances && !aabbs) || primitives > UINT32_MAX ||
              !hk_gen1_as_layout_init_no_qtb(primitives,
-                                            dev->gen1_records_first && !instances,
+                                            aabbs || (dev->gen1_records_first && !instances),
                                             &native)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;

@@ -365,7 +365,8 @@ vk_as_can_presplit_triangles(const VkAccelerationStructureBuildGeometryInfoKHR *
    if (vk_presplit_extra_leaf_count(orig_leaf_count) == 0)
       return false;
    if (build_info->flags & (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
-                            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+                            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                            VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR))
       return false;
    if (build_info->geometryCount == 0 ||
        vk_get_as_geometry_type(build_info) != VK_GEOMETRY_TYPE_TRIANGLES_KHR)

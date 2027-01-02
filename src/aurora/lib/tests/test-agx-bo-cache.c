@@ -2640,11 +2640,14 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    assert(dev.bo_cache.size == 128 * MIB);
    agx_bo_cache_evict_all(&dev);
 
-   /* Purgeable (bo_madvise != NULL) on 8 GiB keeps 256 MiB / 128 MiB cap,
-    * which caches 4K compressed RGBA8 targets (64 MiB + 512 KiB = 64.5 MiB)
-    * while still rejecting > 128 MiB allocations. */
+   /* Purgeable (bo_madvise != NULL) on 8 GiB keeps 256 MiB / 128 MiB cap
+    * when physical RAM has comfortable headroom (>= 2 * reserve), which caches
+    * 4K compressed RGBA8 targets (64 MiB + 512 KiB = 64.5 MiB) while still
+    * rejecting > 128 MiB allocations. */
    dev.ops.bo_madvise = mock_bo_madvise;
    dev.total_ram_B = 8ull * 1024 * MIB;
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 4ull * 1024 * MIB;
    const size_t rt_4k_compressed = 64 * MIB + 512 * 1024;
    struct agx_bo *b4k =
       agx_bo_create(&dev, rt_4k_compressed, 64 * 1024, 0, "64.5m-madv");
@@ -2683,6 +2686,100 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    assert(!agx_bo_cache_has(&dev, 1024 * 1024, 64 * 1024, 0));
    agx_bo_cache_evict_all(&dev);
 
+   finish_mock_device(&dev);
+}
+
+static void
+test_bo_cache_pressure_cap_and_idle_dontneed(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   dev.ops.bo_madvise = mock_bo_madvise;
+   dev.total_ram_B = 8ull * 1024 * MIB;
+
+   /* Reserve on 8 GiB is 1 GiB. At 3 GiB available (>= 2 * reserve), full
+    * 256 MiB / 128 MiB cache ceiling applies and two 48 MiB retired BOs (96 MiB
+    * total) cache without immediate DONTNEED. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 3ull * 1024 * MIB;
+   struct agx_bo *b48_a =
+      agx_bo_create(&dev, 48 * MIB, 64 * 1024, 0, "48m-a");
+   struct agx_bo *b48_b =
+      agx_bo_create(&dev, 48 * MIB, 64 * 1024, 0, "48m-b");
+   agx_bo_unreference(&dev, b48_a);
+   agx_bo_unreference(&dev, b48_b);
+   assert(dev.bo_cache.size == 96 * MIB);
+   assert(mock.dontneed_calls == 0);
+
+   /* Tier 1 (reserve <= avail < 2 * reserve, e.g. 1.5 GiB): ceiling drops to
+    * 64 MiB (32 MiB max single BO). Returning a 72 MiB BO bypasses the cache
+    * AND trims the previously cached 96 MiB down to <= 64 MiB (48 MiB left). */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 1536ull * MIB;
+   struct agx_bo *b72_tight =
+      agx_bo_create(&dev, 72 * MIB, 64 * 1024, 0, "72m-tight");
+   agx_bo_unreference(&dev, b72_tight);
+   assert(dev.bo_cache.size == 48 * MIB);
+
+   /* Under tier 1, a 16 MiB BO still caches (<= 32 MiB, total 64 MiB) and is
+    * advised DONTNEED immediately (>= 4 MiB) instead of waiting 250 ms. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 1536ull * MIB;
+   const unsigned dn_before = mock.dontneed_calls;
+   struct agx_bo *b16 =
+      agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "16m-tight");
+   agx_bo_unreference(&dev, b16);
+   assert(dev.bo_cache.size == 64 * MIB);
+   assert(mock.dontneed_calls == dn_before + 1);
+
+   /* Tier 2 (reserve/2 <= avail < reserve, e.g. 768 MiB): ceiling drops to
+    * 16 MiB (8 MiB max BO), so returning an 8 MiB BO trims older cached BOs
+    * down to fit and marks the 8 MiB BO DONTNEED immediately. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 768ull * MIB;
+   struct agx_bo *b8 =
+      agx_bo_create(&dev, 8 * MIB, 64 * 1024, 0, "8m-pressure");
+   agx_bo_unreference(&dev, b8);
+   assert(dev.bo_cache.size == 8 * MIB);
+
+   /* Tier 3 (avail < reserve/2, e.g. 256 MiB): cap drops to 0, evicting
+    * existing cached BOs and refusing to cache the incoming >= 1 MiB BO. */
+   dev.bo_cache.pressure_sample_ns = os_time_get_nano();
+   dev.bo_cache.pressure_avail_B = 256ull * MIB;
+   struct agx_bo *b2 =
+      agx_bo_create(&dev, 2 * MIB, 64 * 1024, 0, "2m-critical");
+   agx_bo_unreference(&dev, b2);
+   assert(dev.bo_cache.size == 0);
+
+   /* Idle trim thread must mark a retired BO DONTNEED at the 250 ms boundary
+    * even when no further puts arrive (instead of leaving it WILLNEED for
+    * 3-4 seconds until stale eviction). */
+   dev.total_ram_B = 0;
+   dev.is_virtio = true;
+   agx_bo_cache_start_idle_trim(&dev);
+   assert(dev.bo_cache.idle_started);
+
+   const unsigned dn_idle_before = mock.dontneed_calls;
+   struct agx_bo *b_idle =
+      agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "16m-idle-dontneed");
+   agx_bo_unreference(&dev, b_idle);
+   assert(dev.bo_cache.size == 16 * MIB);
+   assert(mock.dontneed_calls == dn_idle_before);
+
+   bool advised = false;
+   for (unsigned i = 0; i < 40; ++i) {
+      struct timespec ts = { .tv_sec = 0, .tv_nsec = 25 * 1000 * 1000 };
+      nanosleep(&ts, NULL);
+      if (mock.dontneed_calls > dn_idle_before) {
+         advised = true;
+         break;
+      }
+   }
+   assert(advised);
+   assert(dev.bo_cache.size == 16 * MIB);
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   agx_bo_cache_evict_all(&dev);
    finish_mock_device(&dev);
 }
 
@@ -3550,6 +3647,7 @@ main(int argc, char **argv)
    test_create_checked_evicts_cache_before_refusing();
    test_large_buckets_flag_isolation_and_cross_pot_reuse();
    test_ram_scaled_unpurgeable_cap_and_oversize_policy();
+   test_bo_cache_pressure_cap_and_idle_dontneed();
    test_mmap_offset_cache_propagation();
    test_pool_alloc_failure();
    test_scratch_map_failure();

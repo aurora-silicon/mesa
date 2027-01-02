@@ -701,6 +701,19 @@ struct hk_device {
       struct vk_sync *sync;
       uint64_t gen;
    } gen1_as_patch;
+   /* Lock-free atomic acceleration-structure attribution counters for OOM
+    * diagnostics and BODUMP traces (zero heap allocs, zero locks). */
+   struct {
+      uint64_t live_count;
+      uint64_t live_bytes;
+      uint64_t peak_live_bytes;
+      uint64_t build_count;
+      int64_t last_build_ns;
+      uint64_t last_scratch_bytes;
+      uint64_t last_dst_bytes;
+      uint64_t last_leaves;
+      uint64_t peak_scratch_bytes;
+   } as_stats;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
    /* Immutable generated user images, shared by candidate (256 B/thread) and
     * compact (88 B/thread) query launches. */

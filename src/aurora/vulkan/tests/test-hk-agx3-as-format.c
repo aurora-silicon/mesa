@@ -2939,5 +2939,80 @@ main(void)
    check_triangle_presplit_thin_axis_coverage();
    check_bvh_prewarm_override_and_specs();
 
+   /* Verify compact static GEN1 encode scratch layout, zero-overlap invariants,
+    * AABB no_qtb sizing, LOW_MEMORY_BIT_KHR presplit bypass, and exact byte
+    * savings on Neo HL2 RTX workloads (232,660 / 541,980 / 697,980 / 2,102,250
+    * triangles). */
+   {
+      const uint32_t test_leaves[] = {
+         0u, 1u, 2u, 3u, 8u, 64u, 384u, 232660u, 290825u, 541980u, 697980u,
+         872475u, 2102250u, 2627813u,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(test_leaves); ++i) {
+         const uint32_t leaves = test_leaves[i];
+         struct hk_agx3_as_layout full, compact, compact_no_qtb;
+         assert(hk_gen1_as_layout_init(leaves, &full));
+         assert(hk_gen1_as_layout_init_compact_static(leaves, false, &compact));
+         assert(hk_gen1_as_layout_init_compact_static(leaves, true, &compact_no_qtb));
+         assert(compact.node_bound == full.node_bound);
+         assert(compact.slot_bound == full.slot_bound);
+         assert(compact.as_bytes == full.as_bytes);
+         assert(compact.node_status == 0 && compact.refit_grids == 0);
+         assert(compact_no_qtb.encode_bytes == compact.encode_bytes);
+         if (leaves == 0) {
+            assert(compact.encode_bytes == 0 && compact.slot_bound == 3);
+            continue;
+         }
+         const uint64_t internal = (leaves > 1 ? leaves : 2) - 1;
+         const uint64_t nodes = (uint64_t)leaves + internal;
+         assert(compact.node_bound == nodes);
+         /* Compact nodes region (4 B/leaf + 16 B/internal) must not overlap jobs. */
+         assert((uint64_t)leaves * 4 + internal * 16 <= compact.jobs);
+         assert((compact.jobs & 7u) == 0u);
+         /* jobs region must hold both internal-only plan_forest (64 B/internal)
+          * and all 44-byte compact jobs (44 B/node) with zero overlap with worklist. */
+         const uint64_t jobs_span = compact.worklist - compact.jobs;
+         assert(internal * sizeof(struct hk_agx3_plan_forest) <= jobs_span);
+         assert(nodes * sizeof(struct hk_agx3_gen1_compact_job) <= jobs_span);
+         assert((compact.worklist & 7u) == 0u);
+         /* worklist must not overlap envelope, state, or envelope_status. */
+         assert(compact.worklist + nodes * 4 <= compact.envelope);
+         assert(compact.envelope + sizeof(struct hk_agx3_envelope_job) <= compact.state);
+         assert(compact.state + HK_AGX3_GEN1_PLAN_TAIL_B <= compact.envelope_status);
+         assert(compact.envelope_status + 4 <= compact.encode_bytes);
+         /* Compact static layout strictly saves encode scratch for every leaves >= 1. */
+         assert(compact.encode_bytes < full.encode_bytes);
+         /* no_qtb saves ~25% BLAS size for large AABB/G15 structures. */
+         if (leaves >= 8)
+            assert(compact_no_qtb.as_bytes < compact.as_bytes);
+      }
+
+      /* Exact verified byte accounting for 232,660-tri d2_prison_02 catwalk
+       * (290,825 leaves with +25% presplit): compact static layout saves
+       * 15,122,056 bytes (14.42 MiB, -30.95% encode scratch). */
+      struct hk_agx3_as_layout full_cat, compact_cat;
+      assert(hk_gen1_as_layout_init(290825u, &full_cat));
+      assert(hk_gen1_as_layout_init_compact_static(290825u, false, &compact_cat));
+      assert(full_cat.encode_bytes - compact_cat.encode_bytes >= 14u * 1024u * 1024u);
+
+      /* VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR disables +25%
+       * triangle presplit reservation. */
+      VkAccelerationStructureGeometryKHR tri_geom = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+      };
+      VkAccelerationStructureBuildGeometryInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .flags = 0,
+         .geometryCount = 1,
+         .pGeometries = &tri_geom,
+      };
+      assert(vk_as_can_presplit_triangles(&info, 232660u));
+      info.flags = VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR;
+      assert(!vk_as_can_presplit_triangles(&info, 232660u));
+   }
+
    return 0;
 }

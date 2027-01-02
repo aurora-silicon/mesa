@@ -358,6 +358,11 @@ struct agx_device {
 
       /* First cached object whose purge advice still needs checking. */
       uint32_t next_unadvised;
+
+      /* Rate-limited physical MemAvailable sample for dynamic BO-cache
+       * pressure trimming on low-RAM UMA systems (protected by bo_cache.lock). */
+      int64_t pressure_sample_ns;
+      uint64_t pressure_avail_B;
    } bo_cache;
 
    /* Optional frontend-wide counter of live (published, non-imported) BO

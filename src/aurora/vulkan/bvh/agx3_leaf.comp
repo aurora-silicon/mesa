@@ -279,7 +279,13 @@ main()
    if (gl_WorkGroupID.x * JOBS >= jobs)
       return;
    bool live = id < jobs;
-   REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, id);
+   bool compact = (args.flags & HK_GEN1_LEAF_FLAG_COMPACT_JOB) != 0u;
+   uint64_t job_addr =
+      uint64_t(args.jobs) +
+      uint64_t(id) * (compact ? SIZEOF(hk_agx3_gen1_compact_job)
+                              : SIZEOF(hk_agx3_leaf_job));
+   REF(hk_agx3_leaf_job) job = REF(hk_agx3_leaf_job)(job_addr);
+   REF(hk_agx3_gen1_compact_job) cjob = REF(hk_agx3_gen1_compact_job)(job_addr);
    uint count = 0u, kind = 0u;
 #endif
 #if HK_AGX3_RECORDS_FIRST && !defined(HK_AGX3_REFIT) &&                       \
@@ -296,8 +302,14 @@ main()
       child_slot = record.child_slot;
       count = record.kind_count & 15u;
 #else
-      count = DEREF(job).child_count;
-      kind = DEREF(job).node_kind;
+      if (compact) {
+         uint kc = DEREF(cjob).kind_count;
+         count = kc & 0xffu;
+         kind = kc >> 8;
+      } else {
+         count = DEREF(job).child_count;
+         kind = DEREF(job).node_kind;
+      }
 #endif
       mixed = allow_mixed_kind && kind == HK_AGX3_NODE_MIXED;
 #ifdef HK_AGX3_LEAF_ONLY
@@ -366,12 +378,13 @@ main()
          ? DEREF(INDEX(uint32_t, offsets, record.first + lane)) : 0u;
       child_ir = OFFSET(args.intermediate_bvh, child_off);
 #else
-      raw_off = DEREF(job).triangle_offsets[lane];
+      raw_off = compact ? DEREF(cjob).triangle_offsets[lane]
+                        : DEREF(job).triangle_offsets[lane];
       uint child_off = raw_off;
 #ifdef HK_AGX3_LEAF_PAIRS
       child_off &= ~3u;
 #endif
-      inter_bvh = DEREF(job).intermediate_bvh;
+      inter_bvh = compact ? args.intermediate_bvh : DEREF(job).intermediate_bvh;
       child_ir = OFFSET(inter_bvh, child_off);
 #endif
    }
@@ -580,7 +593,7 @@ main()
 #if defined(HK_AGX3_REFIT)
          uint cs = child_slot;
 #else
-         uint cs = DEREF(job).child_slot;
+         uint cs = compact ? DEREF(cjob).child_slot : DEREF(job).child_slot;
 #endif
          if (top_level) {
             agx3_as_widen_grid(base, node_hi, exponent);
@@ -613,9 +626,9 @@ main()
 
    /* Every lane stores its root word before starting child output. */
 #if !defined(HK_AGX3_REFIT)
-   uint64_t output_bvh = DEREF(job).output_bvh;
-   uint root_slot = DEREF(job).root_slot;
-   uint child_slot = DEREF(job).child_slot;
+   uint64_t output_bvh = compact ? args.output_bvh : DEREF(job).output_bvh;
+   uint root_slot = compact ? DEREF(cjob).root_slot : DEREF(job).root_slot;
+   uint child_slot = compact ? DEREF(cjob).child_slot : DEREF(job).child_slot;
 #endif
    store_word64(output_bvh + uint64_t(root_slot) * 64ul +
                    uint64_t(lane) * 8ul, my_root);

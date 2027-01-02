@@ -443,7 +443,7 @@ static_assert(sizeof(struct hk_bvh_header) == 64, "header format");
 static_assert(sizeof(struct hk_bvh_box_node) == 64, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
 /* The M5 node encoder uses counts to bound its last workgroup. */
-static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
+static_assert(sizeof(struct hk_agx3_leaf_args) == 56, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
 static_assert(sizeof(struct hk_agx3_plan_node) == 16, "native planner node ABI");

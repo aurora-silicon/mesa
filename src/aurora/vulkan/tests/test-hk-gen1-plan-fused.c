@@ -479,9 +479,12 @@ build_binary_ir(uint8_t *ir_base, uint32_t leaf_count, uint32_t geom_type,
    const uint32_t leaf_stride =
       geom_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
          ? sizeof(struct vk_ir_instance_node)
-         : sizeof(struct vk_ir_triangle_node);
+         : geom_type == VK_GEOMETRY_TYPE_AABBS_KHR
+            ? sizeof(struct vk_ir_aabb_node)
+            : sizeof(struct vk_ir_triangle_node);
    const uint32_t leaf_type =
       geom_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? vk_ir_node_instance
+      : geom_type == VK_GEOMETRY_TYPE_AABBS_KHR   ? vk_ir_node_aabb
                                                   : vk_ir_node_triangle;
    const uint32_t root_off = leaf_count * leaf_stride;
    *out_root_offset = root_off;
@@ -496,6 +499,16 @@ build_binary_ir(uint8_t *ir_base, uint32_t leaf_count, uint32_t geom_type,
          inst->base.aabb.max.y = (float)(1 + i % 5);
          inst->base.aabb.max.z = 1.0f;
          inst->instance_id = i;
+      } else if (geom_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+         struct vk_ir_aabb_node *aabb =
+            (struct vk_ir_aabb_node *)(ir_base + i * leaf_stride);
+         memset(aabb, 0, sizeof(*aabb));
+         aabb->base.aabb.min.x = (float)i;
+         aabb->base.aabb.max.x = (float)(i + 1);
+         aabb->base.aabb.max.y = 1.0f;
+         aabb->base.aabb.max.z = 1.0f;
+         aabb->primitive_id = i;
+         aabb->geometry_id_and_flags = VK_GEOMETRY_OPAQUE;
       } else {
          struct vk_ir_triangle_node *tri =
             (struct vk_ir_triangle_node *)(ir_base + i * leaf_stride);
@@ -3511,6 +3524,174 @@ test_records_first_mixed_bvh8(struct context *ctx)
           (unsigned long long)total_skew_mixed_nodes);
 }
 
+static void
+test_compact_static_parity(struct context *ctx)
+{
+   const uint32_t sizes[] = {1, 2, 8, 33, 128, 384};
+   const VkGeometryTypeKHR geoms[] = {
+      VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      VK_GEOMETRY_TYPE_AABBS_KHR,
+      VK_GEOMETRY_TYPE_INSTANCES_KHR,
+   };
+
+   for (unsigned g = 0; g < ARRAY_SIZE(geoms); ++g) {
+      const VkGeometryTypeKHR geom = geoms[g];
+      for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+         const uint32_t leaf_count = sizes[s];
+         const unsigned max_modes =
+            geom == VK_GEOMETRY_TYPE_TRIANGLES_KHR ? 5u : 1u;
+         for (unsigned mode = 0; mode < max_modes; ++mode) {
+            /* Triangles: 0=default area, 1=pairs+mixed_opacity area,
+             * 2=records_first mixed area, 3=skewed mixed_opacity area,
+             * 4=fast-build depth-mod-3 (non-area). */
+            const bool paired = (mode == 1 || mode == 2);
+            const bool mixed_opacity = (mode == 1 || mode == 3);
+            const bool records_first = (mode == 2);
+            const bool skewed = (mode == 3 && leaf_count >= 2);
+            const bool fast_build = (mode == 4);
+            const bool no_qtb =
+               geom == VK_GEOMETRY_TYPE_AABBS_KHR || records_first;
+
+            ctx->used = 0;
+            struct hk_agx3_as_layout full_layout, cmp_layout;
+            assert(hk_gen1_as_layout_init_no_qtb(leaf_count, no_qtb, &full_layout));
+            assert(hk_gen1_as_layout_init_compact_static(leaf_count, no_qtb, &cmp_layout));
+
+            const size_t ir_bytes =
+               (size_t)leaf_count * sizeof(struct vk_ir_instance_node) +
+               (size_t)(leaf_count + 1) * sizeof(struct vk_ir_box_node) + 256u;
+            uint64_t ir_gpu, hdr_gpu;
+            uint8_t *ir = alloc_arena(ctx, ir_bytes, 64, &ir_gpu);
+            struct vk_ir_header *hdr =
+               alloc_arena(ctx, sizeof(*hdr), 64, &hdr_gpu);
+            memset(ir, 0, ir_bytes);
+            memset(hdr, 0, sizeof(*hdr));
+
+            uint32_t root_off = 0;
+            uint32_t internal_count = skewed
+               ? build_skewed_ir(ir, leaf_count, mixed_opacity, &root_off)
+               : build_binary_ir(ir, leaf_count, geom, mixed_opacity, paired,
+                                 &root_off);
+            hdr->active_leaf_count = leaf_count;
+            hdr->ir_internal_node_count = internal_count;
+
+            for (unsigned fused = 0; fused < 2; ++fused) {
+               struct hk_agx3_plan_args ref_args = {
+                  .intermediate_bvh = ir_gpu,
+                  .header = hdr_gpu,
+                  .root_offset = root_off,
+                  .leaf_bound = leaf_count,
+                  .node_bound = full_layout.node_bound,
+                  .slot_bound = full_layout.slot_bound,
+                  .resource_id = 11,
+                  .geometry_type = geom,
+                  .build_flags =
+                     fast_build
+                        ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+                        : 0u,
+                  .homogeneous_opacity = mixed_opacity ? 0u : 1u,
+                  .records_first = records_first ? 1u : 0u,
+                  .compact = 0u,
+               };
+               struct plan_output ref_out;
+               alloc_plan_output(ctx, &full_layout, leaf_count, geom, &ref_out,
+                                 &ref_args);
+
+               uint64_t cmp_scratch_gpu, cmp_out_gpu;
+               uint8_t *cmp_scratch =
+                  alloc_arena(ctx, cmp_layout.encode_bytes, 64, &cmp_scratch_gpu);
+               memset(cmp_scratch, 0xcd, cmp_layout.encode_bytes);
+               const size_t bvh_bytes =
+                  cmp_layout.as_bytes +
+                  (geom == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                      ? (size_t)leaf_count * 80u : 0u);
+               uint8_t *cmp_bvh = alloc_arena(ctx, bvh_bytes, 64, &cmp_out_gpu);
+               memset(cmp_bvh, 0, bvh_bytes);
+
+               struct hk_agx3_plan_args cmp_args = ref_args;
+               cmp_args.nodes = cmp_scratch_gpu + cmp_layout.nodes;
+               cmp_args.jobs = cmp_scratch_gpu + cmp_layout.jobs;
+               cmp_args.envelope = cmp_scratch_gpu + cmp_layout.envelope;
+               cmp_args.state = cmp_scratch_gpu + cmp_layout.state;
+               cmp_args.output_bvh = cmp_out_gpu;
+               cmp_args.compact = 1u;
+
+               run_plan(ctx, fused != 0, paired, &ref_args);
+               run_plan(ctx, fused != 0, paired, &cmp_args);
+
+               const struct hk_agx3_plan_state *cmp_state =
+                  (const struct hk_agx3_plan_state *)(cmp_scratch + cmp_layout.state);
+               assert(ref_out.state->error == 0 && cmp_state->error == 0);
+               assert(cmp_state->job_count == ref_out.state->job_count);
+               assert(cmp_state->next_slot == ref_out.state->next_slot);
+               assert(cmp_state->depth == ref_out.state->depth);
+               assert(cmp_state->next_slot <= cmp_layout.slot_bound);
+
+               /* Expand compact 44-byte jobs to 64-byte form and verify
+                * graph-isomorphic parity against legacy 64-byte planning. */
+               const uint32_t jn = cmp_state->job_count;
+               const struct hk_agx3_gen1_compact_job *cjobs =
+                  (const struct hk_agx3_gen1_compact_job *)(cmp_scratch +
+                                                            cmp_layout.jobs);
+               struct hk_agx3_leaf_job *expanded = calloc(jn, sizeof(*expanded));
+               assert(expanded);
+               for (uint32_t j = 0; j < jn; ++j) {
+                  expanded[j].intermediate_bvh = ir_gpu;
+                  expanded[j].output_bvh = cmp_out_gpu;
+                  expanded[j].root_slot = cjobs[j].root_slot;
+                  expanded[j].child_slot = cjobs[j].child_slot;
+                  expanded[j].child_count = cjobs[j].kind_count & 0xffu;
+                  expanded[j].node_kind = cjobs[j].kind_count >> 8;
+                  memcpy(expanded[j].triangle_offsets, cjobs[j].triangle_offsets,
+                         sizeof(expanded[j].triangle_offsets));
+               }
+               bool *ref_seen = calloc(jn, sizeof(bool));
+               bool *got_seen = calloc(jn, sizeof(bool));
+               bool *slot_used = calloc(cmp_layout.slot_bound, sizeof(bool));
+               assert(ref_seen && got_seen && slot_used);
+               verify_isomorphic_mixed(ref_out.jobs, expanded, jn,
+                                       find_root_job(ref_out.jobs, jn),
+                                       find_root_job(expanded, jn),
+                                       ref_seen, got_seen, slot_used,
+                                       cmp_layout.slot_bound);
+               for (uint32_t j = 0; j < jn; ++j)
+                  assert(ref_seen[j] && got_seen[j]);
+               free(expanded);
+               free(ref_seen);
+               free(got_seen);
+               free(slot_used);
+
+               /* Also run the GPU node encoder on compact 44-byte jobs and
+                * verify valid BVH8 output when 8-lane subgroups are present. */
+               if (geom == VK_GEOMETRY_TYPE_TRIANGLES_KHR && !paired &&
+                   can_update(ctx)) {
+                  uint64_t status_gpu;
+                  uint32_t *status =
+                     alloc_arena(ctx, jn * sizeof(uint32_t), 64, &status_gpu);
+                  memset(status, 0xaa, jn * sizeof(uint32_t));
+                  struct hk_agx3_leaf_args enc_args = {
+                     .jobs = cmp_args.jobs,
+                     .status = status_gpu,
+                     .job_count = jn,
+                     .slot_bias = 0u,
+                     .counts = cmp_args.state,
+                     .leaf_bound = leaf_count,
+                     .flags = HK_GEN1_LEAF_FLAG_COMPACT_JOB,
+                     .intermediate_bvh = ir_gpu,
+                     .output_bvh = cmp_out_gpu,
+                  };
+                  run_leaf_encoder(ctx,
+                                   records_first ? ctx->leaf_rf : ctx->leaf_bf,
+                                   &enc_args, jn);
+                  for (uint32_t j = 0; j < jn; ++j)
+                     assert(status[j] == 0u);
+               }
+            }
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -3538,6 +3719,7 @@ main(void)
              false);
    test_records_first_no_qtb(&ctx);
    test_records_first_mixed_bvh8(&ctx);
+   test_compact_static_parity(&ctx);
    test_reference(&ctx);
    test_forests(&ctx);
    test_unfused_instance_pointers(&ctx);

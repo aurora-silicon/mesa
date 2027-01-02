@@ -71,10 +71,28 @@ hk_memory_reserve(void)
    return hk_memory_reserve_for_total(total);
 }
 
+struct hk_bo_alloc_check {
+   struct hk_device *dev;
+   bool mem_rejected;
+   bool sampled;
+   bool swap_admitted;
+   uint64_t avail_B;
+   uint64_t free_ram_B;
+   uint64_t swap_free_B;
+};
+
 static bool
-hk_system_memory_fits(uint64_t size)
+hk_system_memory_fits_ex(uint64_t size, struct hk_bo_alloc_check *out)
 {
    uint64_t available;
+
+   if (out) {
+      out->sampled = false;
+      out->swap_admitted = false;
+      out->avail_B = 0;
+      out->free_ram_B = 0;
+      out->swap_free_B = 0;
+   }
 
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
@@ -109,11 +127,18 @@ hk_system_memory_fits(uint64_t size)
    const bool ram_fits =
       hk_system_memory_budget_allows(size, available, 0, 0, total_ram);
    bool fits = ram_fits;
+   uint64_t free_ram = 0, swap_free = 0;
    if (!ram_fits) {
-      uint64_t free_ram, swap_free;
       if (hk_get_free_memory(&free_ram, &swap_free) && swap_free > 0)
          fits = hk_system_memory_budget_allows(size, available, free_ram,
                                                swap_free, total_ram);
+   }
+   if (out) {
+      out->sampled = true;
+      out->avail_B = available;
+      out->free_ram_B = free_ram;
+      out->swap_free_B = swap_free;
+      out->swap_admitted = !ram_fits && fits;
    }
 
    simple_mtx_lock(&hk_meminfo_cache_lock);
@@ -132,14 +157,77 @@ hk_system_memory_fits(uint64_t size)
 }
 
 static bool
+hk_system_memory_fits(uint64_t size)
+{
+   return hk_system_memory_fits_ex(size, NULL);
+}
+
+static bool
 hk_allow_bo_alloc(size_t size, void *data)
 {
-   bool *mem_rejected = data;
+   struct hk_bo_alloc_check *check = data;
 
    /* agx_bo_create_checked() asks again after evicting the BO cache, so
     * record only the latest answer. */
-   *mem_rejected = !hk_system_memory_fits(size);
-   return !*mem_rejected;
+   const bool fits = hk_system_memory_fits_ex(size, check);
+   check->mem_rejected = !fits;
+
+   /* When physical RAM alone could not admit this >= 1 MiB allocation and it
+    * passed only via swap/zram credit, release idle cached BOs (up to 256 MiB)
+    * before entering the kernel allocator so dead BOs do not force live game
+    * pages into zram/swap. */
+   if (fits && check->swap_admitted && check->dev) {
+      hk_device_evict_cmd_large_bos(check->dev);
+      simple_mtx_lock(&check->dev->dev.bo_cache.lock);
+      const bool has_cached = check->dev->dev.bo_cache.size > 0;
+      simple_mtx_unlock(&check->dev->dev.bo_cache.lock);
+      if (has_cached)
+         agx_bo_cache_evict_all(&check->dev->dev);
+   }
+
+   return fits;
+}
+
+static void
+hk_log_oom_attribution(struct hk_device *dev, const struct hk_memory_heap *heap,
+                       uint64_t alloc_size, uint64_t aligned_size,
+                       const char *reason,
+                       const struct hk_bo_alloc_check *check,
+                       const VkMemoryDedicatedAllocateInfo *dedicated)
+{
+   const bool ded_buf = dedicated && dedicated->buffer != VK_NULL_HANDLE;
+   const bool ded_img = dedicated && dedicated->image != VK_NULL_HANDLE;
+
+   simple_mtx_lock(&dev->dev.bo_cache.lock);
+   const size_t bo_cache_B = dev->dev.bo_cache.size;
+   simple_mtx_unlock(&dev->dev.bo_cache.lock);
+
+   fprintf(stderr,
+           "hk-mem-oom: t_ns=%" PRId64 " reason=%s alloc_B=%" PRIu64
+           " aligned_B=%" PRIu64 " heap_used_B=%" PRIu64
+           " internal_B=%" PRIu64 " bo_cache_B=%zu sampled=%u"
+           " mem_avail_B=%" PRIu64 " mem_free_B=%" PRIu64
+           " swap_free_B=%" PRIu64 " ded_buf=%u ded_img=%u"
+           " as_live=%" PRIu64 " as_live_B=%" PRIu64
+           " as_peak_B=%" PRIu64 " as_builds=%" PRIu64
+           " as_last_ns=%" PRId64 " as_last_scratch_B=%" PRIu64
+           " as_last_dst_B=%" PRIu64 " as_last_leaves=%" PRIu64
+           " as_peak_scratch_B=%" PRIu64 "\n",
+           os_time_get_nano(), reason, alloc_size, aligned_size,
+           heap && heap->used ? p_atomic_read(heap->used) : 0,
+           heap ? hk_heap_internal(heap) : 0, bo_cache_B,
+           check && check->sampled ? 1u : 0u,
+           check ? check->avail_B : 0, check ? check->free_ram_B : 0,
+           check ? check->swap_free_B : 0, ded_buf ? 1u : 0u, ded_img ? 1u : 0u,
+           p_atomic_read_relaxed(&dev->as_stats.live_count),
+           p_atomic_read_relaxed(&dev->as_stats.live_bytes),
+           p_atomic_read_relaxed(&dev->as_stats.peak_live_bytes),
+           p_atomic_read_relaxed(&dev->as_stats.build_count),
+           p_atomic_read_relaxed(&dev->as_stats.last_build_ns),
+           p_atomic_read_relaxed(&dev->as_stats.last_scratch_bytes),
+           p_atomic_read_relaxed(&dev->as_stats.last_dst_bytes),
+           p_atomic_read_relaxed(&dev->as_stats.last_leaves),
+           p_atomic_read_relaxed(&dev->as_stats.peak_scratch_bytes));
 }
 
 /* Supports opaque fd only */
@@ -682,8 +770,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
    uint64_t used = p_atomic_read(heap->used);
    uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
-   if (used > limit || aligned_size > limit - used)
+   if (used > limit || aligned_size > limit - used) {
+      hk_log_oom_attribution(dev, heap, pAllocateInfo->allocationSize,
+                             aligned_size, "heap-limit", NULL, dedicated_info);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
                                  sizeof(*mem));
@@ -813,7 +904,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * comes from the cache (agx_bo_create_at()) and always allocates. */
       const bool kernel_reclaims = !dev->dev.is_virtio &&
          (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
-      bool mem_rejected = false;
+      struct hk_bo_alloc_check alloc_check = { .dev = dev };
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
        * only virtual address space. Align large allocations to 2 MiB so UAT
        * can emit ARM64 PTE_CONT descriptors. */
@@ -822,10 +913,14 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
-         if (!kernel_reclaims && !hk_system_memory_fits(aligned_size)) {
+         if (!kernel_reclaims && !hk_system_memory_fits_ex(aligned_size, &alloc_check)) {
             hk_device_evict_cmd_large_bos(dev);
             agx_bo_cache_evict_all(&dev->dev);
-            mem_rejected = !hk_system_memory_fits(aligned_size);
+            alloc_check.mem_rejected =
+               !hk_system_memory_fits_ex(aligned_size, &alloc_check);
+         } else if (!kernel_reclaims && alloc_check.swap_admitted) {
+            hk_device_evict_cmd_large_bos(dev);
+            agx_bo_cache_evict_all(&dev->dev);
          }
       } else {
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
@@ -835,17 +930,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             errno = 0;
             mem->bo = agx_bo_create_checked(
                &dev->dev, aligned_size, va_align, flags, "App memory",
-               kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
-            if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
+               kernel_reclaims ? NULL : hk_allow_bo_alloc, &alloc_check);
+            if (!mem->bo && !alloc_check.mem_rejected && va_align > 64 * 1024 &&
                 errno == ENOSPC) {
                mem->bo = agx_bo_create_checked(
                   &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
-                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &alloc_check);
             }
          }
       }
 
-      if (capture_replay && !mem_rejected) {
+      if (capture_replay && !alloc_check.mem_rejected) {
          /* Capture/replay memory has one address, in the capture/replay
           * region and the captured one on replay. Buffers and images bound
           * to it take it plus their offset, so they replay with it. Keep
@@ -890,7 +985,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          }
       }
       if (!mem->bo) {
-         if (mem_rejected) {
+         hk_log_oom_attribution(dev, heap, pAllocateInfo->allocationSize,
+                                aligned_size,
+                                alloc_check.mem_rejected ? "sysmem-budget"
+                                                         : "bo-alloc",
+                                &alloc_check, dedicated_info);
+         if (alloc_check.mem_rejected) {
             result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                "Not enough free system memory for %" PRIu64
                                " MiB", aligned_size >> 20);
@@ -978,6 +1078,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
    if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
+      hk_log_oom_attribution(dev, heap, pAllocateInfo->allocationSize,
+                             aligned_size, "heap-limit-race", NULL,
+                             dedicated_info);
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");
