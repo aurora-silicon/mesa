@@ -17,12 +17,14 @@
 #include "hk_instance.h"
 #include "hk_memory_budget.h"
 #include "hk_physical_device.h"
+#include "hk_shader.h"
 #include "hk_sync.h"
 
 #include "aurora/lib/agx_bo.h"
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
+#include "vk_pipeline_cache.h"
 
 #include "aurora/lib/agx_device.h"
 #include "util/cache_ops.h"
@@ -33,6 +35,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -61,6 +66,98 @@ static int64_t hk_meminfo_cache_ns;
 static uint64_t hk_meminfo_cache_available;
 static bool hk_meminfo_cache_valid;
 
+void
+hk_system_memory_cache_invalidate(void)
+{
+   simple_mtx_lock(&hk_meminfo_cache_lock);
+   hk_meminfo_cache_valid = false;
+   simple_mtx_unlock(&hk_meminfo_cache_lock);
+}
+
+/* Compiling leaves freed pages in glibc's arenas, which it does not return to
+ * the system by itself. Walking them is slow, so this is only for an allocation
+ * that would fail otherwise, and a thread does not wait for another's trim. */
+bool
+hk_trim_host_heap_on_admission_failure(void)
+{
+#ifdef __GLIBC__
+   static int trimming;
+   if (p_atomic_cmpxchg(&trimming, 0, 1) != 0)
+      return false;
+   int saved_errno = errno;
+   bool reclaimed = malloc_trim(0) != 0;
+   errno = saved_errno;
+   p_atomic_set(&trimming, 0);
+   return reclaimed;
+#else
+   return false;
+#endif
+}
+
+bool
+hk_device_reclaim_memory_stats(struct hk_device *dev, bool trim_host_heap,
+                               struct hk_reclaim_stats *stats_out)
+{
+   struct hk_reclaim_stats stats = {0};
+
+   /* The heap trim at the end also returns what the caches free here. */
+   if (dev->vk.mem_cache) {
+      const bool lock_mc =
+         !(dev->vk.mem_cache->flags &
+           VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT);
+      if (lock_mc)
+         simple_mtx_lock(&dev->vk.mem_cache->lock);
+      stats.mem_cache_lru_before_B = dev->vk.mem_cache->lru_bytes;
+      if (lock_mc)
+         simple_mtx_unlock(&dev->vk.mem_cache->lock);
+
+      vk_pipeline_cache_trim(dev->vk.mem_cache);
+
+      if (lock_mc)
+         simple_mtx_lock(&dev->vk.mem_cache->lock);
+      stats.mem_cache_lru_after_B = dev->vk.mem_cache->lru_bytes;
+      if (lock_mc)
+         simple_mtx_unlock(&dev->vk.mem_cache->lock);
+   }
+   stats.binary_cache_evicted = hk_shader_binary_cache_trim(dev);
+
+   /* Idle command-pool BOs go to the AGX BO cache, so evict that after them. */
+   stats.cmd_bos_drained = hk_device_drain_cmd_bos(dev);
+   stats.cmd_large_bos_evicted = hk_device_evict_cmd_large_bos(dev);
+
+   simple_mtx_lock(&dev->dev.bo_cache.lock);
+   stats.bo_cache_before_B = dev->dev.bo_cache.size;
+   simple_mtx_unlock(&dev->dev.bo_cache.lock);
+
+   agx_bo_cache_evict_all(&dev->dev);
+
+   simple_mtx_lock(&dev->dev.bo_cache.lock);
+   stats.bo_cache_after_B = dev->dev.bo_cache.size;
+   simple_mtx_unlock(&dev->dev.bo_cache.lock);
+
+   if (trim_host_heap)
+      stats.malloc_trimmed = hk_trim_host_heap_on_admission_failure();
+
+   /* The retry must read MemAvailable again. */
+   hk_system_memory_cache_invalidate();
+
+   if (stats_out)
+      *stats_out = stats;
+
+   return stats.mem_cache_lru_before_B > stats.mem_cache_lru_after_B ||
+          stats.binary_cache_evicted > 0 ||
+          stats.cmd_bos_drained > 0 ||
+          stats.cmd_large_bos_evicted ||
+          stats.bo_cache_before_B > stats.bo_cache_after_B ||
+          stats.malloc_trimmed;
+}
+
+bool
+hk_device_reclaim_memory(struct hk_device *dev)
+{
+   return hk_device_reclaim_memory_stats(dev, true, NULL);
+}
+
 uint64_t
 hk_memory_reserve(void)
 {
@@ -72,9 +169,15 @@ hk_memory_reserve(void)
 }
 
 static bool
-hk_system_memory_fits(uint64_t size)
+hk_system_memory_fits_sample(uint64_t size, uint64_t *avail_out,
+                             uint64_t *reserve_out)
 {
    uint64_t available;
+
+   if (avail_out)
+      *avail_out = 0;
+   if (reserve_out)
+      *reserve_out = 0;
 
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
@@ -84,6 +187,8 @@ hk_system_memory_fits(uint64_t size)
       total_ram = 0;
 
    const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
+   if (reserve_out)
+      *reserve_out = reserve;
    const int64_t now = os_time_get_nano();
 
    simple_mtx_lock(&hk_meminfo_cache_lock);
@@ -92,6 +197,8 @@ hk_system_memory_fits(uint64_t size)
        hk_meminfo_cache_available >= reserve &&
        size <= hk_meminfo_cache_available - reserve &&
        size <= hk_meminfo_cache_available / 2) {
+      if (avail_out)
+         *avail_out = hk_meminfo_cache_available;
       hk_meminfo_cache_available -= size;
       simple_mtx_unlock(&hk_meminfo_cache_lock);
       return true;
@@ -105,6 +212,8 @@ hk_system_memory_fits(uint64_t size)
       simple_mtx_unlock(&hk_meminfo_cache_lock);
       return true;
    }
+   if (avail_out)
+      *avail_out = available;
 
    const bool ram_fits =
       hk_system_memory_budget_allows(size, available, 0, 0, total_ram);
@@ -131,15 +240,27 @@ hk_system_memory_fits(uint64_t size)
    return fits;
 }
 
+struct hk_alloc_check_ctx {
+   bool rejected;
+   bool have_sample;
+   uint64_t available_B;
+   uint64_t reserve_B;
+};
+
 static bool
 hk_allow_bo_alloc(size_t size, void *data)
 {
-   bool *mem_rejected = data;
+   struct hk_alloc_check_ctx *ctx = data;
+   uint64_t available = 0, reserve = 0;
 
    /* agx_bo_create_checked() asks again after evicting the BO cache, so
     * record only the latest answer. */
-   *mem_rejected = !hk_system_memory_fits(size);
-   return !*mem_rejected;
+   const bool ok = hk_system_memory_fits_sample(size, &available, &reserve);
+   ctx->rejected = !ok;
+   ctx->have_sample = true;
+   ctx->available_B = available;
+   ctx->reserve_B = reserve;
+   return ok;
 }
 
 /* Supports opaque fd only */
@@ -813,39 +934,83 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * comes from the cache (agx_bo_create_at()) and always allocates. */
       const bool kernel_reclaims = !dev->dev.is_virtio &&
          (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
-      bool mem_rejected = false;
+      struct hk_alloc_check_ctx alloc_ctx = {0};
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
        * only virtual address space. Align large allocations to 2 MiB so UAT
        * can emit ARM64 PTE_CONT descriptors. */
       const uint32_t va_align =
          aligned_size >= AGX_VA_HUGE_ALIGN ? AGX_VA_HUGE_ALIGN : 64 * 1024;
+      struct hk_reclaim_stats reclaim_stats = {0};
+      bool reclaim_attempted = false;
+      bool have_avail_before = false;
+      bool have_avail_after = false;
+      uint64_t avail_before_B = 0;
+      uint64_t avail_after_B = 0;
+      uint64_t reserve_B = 0;
+      int last_errno = 0;
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
-          * BOs must not be why it fails: evict them and ask once more. */
-         if (!kernel_reclaims && !hk_system_memory_fits(aligned_size)) {
-            hk_device_evict_cmd_large_bos(dev);
-            agx_bo_cache_evict_all(&dev->dev);
-            mem_rejected = !hk_system_memory_fits(aligned_size);
+          * BOs, caches, and freed arenas must not be why it fails: reclaim and
+          * ask once more only if reclaim actually released memory. */
+         if (!kernel_reclaims) {
+            const bool fits = hk_system_memory_fits_sample(
+               aligned_size, &avail_before_B, &reserve_B);
+            if (reserve_B)
+               have_avail_before = true;
+            if (!fits) {
+               reclaim_attempted = true;
+               if (hk_device_reclaim_memory_stats(dev, true, &reclaim_stats)) {
+                  alloc_ctx.rejected = !hk_system_memory_fits_sample(
+                     aligned_size, &avail_after_B, &reserve_B);
+                  if (reserve_B)
+                     have_avail_after = true;
+               } else {
+                  alloc_ctx.rejected = true;
+               }
+            }
          }
       } else {
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
-            /* Nor may idle command-pool memory, which it does not see. */
-            if (attempt && !hk_device_evict_cmd_large_bos(dev))
-               break;
+            /* Reclaim what the driver holds and ask once more, if that
+             * released anything. Free heap pages only help when system memory
+             * ran out. */
+            if (attempt) {
+               reclaim_attempted = true;
+               const bool trim_host_heap =
+                  alloc_ctx.rejected || last_errno == ENOMEM;
+               if (!hk_device_reclaim_memory_stats(dev, trim_host_heap,
+                                                   &reclaim_stats))
+                  break;
+               alloc_ctx.rejected = false;
+               alloc_ctx.have_sample = false;
+            }
             errno = 0;
             mem->bo = agx_bo_create_checked(
                &dev->dev, aligned_size, va_align, flags, "App memory",
-               kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
-            if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
-                errno == ENOSPC) {
+               kernel_reclaims ? NULL : hk_allow_bo_alloc, &alloc_ctx);
+            last_errno = errno;
+            if (!mem->bo && !alloc_ctx.rejected && va_align > 64 * 1024 &&
+                last_errno == ENOSPC) {
+               errno = 0;
                mem->bo = agx_bo_create_checked(
                   &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
-                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &alloc_ctx);
+               last_errno = errno;
+            }
+            if (!attempt) {
+               have_avail_before = alloc_ctx.have_sample;
+               avail_before_B = alloc_ctx.available_B;
+               reserve_B = alloc_ctx.reserve_B;
+            } else {
+               have_avail_after = alloc_ctx.have_sample;
+               avail_after_B = alloc_ctx.available_B;
+               if (alloc_ctx.have_sample)
+                  reserve_B = alloc_ctx.reserve_B;
             }
          }
       }
 
-      if (capture_replay && !mem_rejected) {
+      if (capture_replay && !alloc_ctx.rejected) {
          /* Capture/replay memory has one address, in the capture/replay
           * region and the captured one on replay. Buffers and images bound
           * to it take it plus their offset, so they replay with it. Keep
@@ -861,13 +1026,26 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             (fixed_addr || (va_flags & AGX_VA_CAPTURE_REPLAY))
                ? 64 * 1024
                : va_align;
-         /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
-          * cached BOs and tries once more; with bit 49 this is the only
-          * eviction. A failed agx_bo_create_at() frees its address. */
+         /* As in agx_bo_create_checked(), a kernel refusal reclaims idle
+          * caches, command BOs, and BO cache entries and tries once more if
+          * anything was reclaimed; with bit 49 this is the only eviction. A
+          * failed agx_bo_create_at() frees its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
             if (attempt) {
-               hk_device_evict_cmd_large_bos(dev);
-               agx_bo_cache_evict_all(&dev->dev);
+               reclaim_attempted = true;
+               if (!hk_device_reclaim_memory_stats(dev, last_errno == ENOMEM,
+                                                   &reclaim_stats))
+                  break;
+               if (!kernel_reclaims) {
+                  const bool fits = hk_system_memory_fits_sample(
+                     aligned_size, &avail_after_B, &reserve_B);
+                  if (reserve_B)
+                     have_avail_after = true;
+                  if (!fits) {
+                     alloc_ctx.rejected = true;
+                     break;
+                  }
+               }
             }
             struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size,
                                              cr_va_align, va_flags, fixed_addr);
@@ -885,12 +1063,60 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                      : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
                goto fail_alloc;
             }
+            errno = 0;
             mem->bo = agx_bo_create_at(&dev->dev, aligned_size, flags, va,
                                        "App memory");
+            last_errno = errno;
+         }
+      }
+      if (reclaim_attempted) {
+         const char *outcome =
+            mem->bo ? "recovered"
+                    : (alloc_ctx.rejected ? "refused" : "failed");
+         if (have_avail_before) {
+            const uint64_t after_B =
+               have_avail_after ? avail_after_B : avail_before_B;
+            mesa_logw(
+               "hk: memory reclaim on %" PRIu64 " MiB alloc (%s): "
+               "avail %.1f->%.1f MiB (reserve %.1f MiB), "
+               "mem_cache=%.1f->%.1f MiB, "
+               "bin_cache=%u, cmd_bos=%u, cmd_large=%u, "
+               "bo_cache=%.1f->%.1f MiB, malloc_trim=%u",
+               aligned_size >> 20, outcome,
+               (double)avail_before_B / (1024.0 * 1024.0),
+               (double)after_B / (1024.0 * 1024.0),
+               (double)reserve_B / (1024.0 * 1024.0),
+               (double)reclaim_stats.mem_cache_lru_before_B /
+                  (1024.0 * 1024.0),
+               (double)reclaim_stats.mem_cache_lru_after_B /
+                  (1024.0 * 1024.0),
+               reclaim_stats.binary_cache_evicted,
+               reclaim_stats.cmd_bos_drained,
+               reclaim_stats.cmd_large_bos_evicted ? 1u : 0u,
+               (double)reclaim_stats.bo_cache_before_B / (1024.0 * 1024.0),
+               (double)reclaim_stats.bo_cache_after_B / (1024.0 * 1024.0),
+               reclaim_stats.malloc_trimmed ? 1u : 0u);
+         } else {
+            mesa_logw(
+               "hk: memory reclaim on %" PRIu64 " MiB alloc (%s): "
+               "avail=kernel-reclaim, "
+               "mem_cache=%.1f->%.1f MiB, bin_cache=%u, cmd_bos=%u, "
+               "cmd_large=%u, bo_cache=%.1f->%.1f MiB, malloc_trim=%u",
+               aligned_size >> 20, outcome,
+               (double)reclaim_stats.mem_cache_lru_before_B /
+                  (1024.0 * 1024.0),
+               (double)reclaim_stats.mem_cache_lru_after_B /
+                  (1024.0 * 1024.0),
+               reclaim_stats.binary_cache_evicted,
+               reclaim_stats.cmd_bos_drained,
+               reclaim_stats.cmd_large_bos_evicted ? 1u : 0u,
+               (double)reclaim_stats.bo_cache_before_B / (1024.0 * 1024.0),
+               (double)reclaim_stats.bo_cache_after_B / (1024.0 * 1024.0),
+               reclaim_stats.malloc_trimmed ? 1u : 0u);
          }
       }
       if (!mem->bo) {
-         if (mem_rejected) {
+         if (alloc_ctx.rejected) {
             result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                "Not enough free system memory for %" PRIu64
                                " MiB", aligned_size >> 20);

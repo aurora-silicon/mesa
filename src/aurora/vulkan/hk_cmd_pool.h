@@ -458,6 +458,7 @@ void hk_device_free_span(struct hk_device *dev,
 void hk_device_free_span_list(struct hk_device *dev, struct list_head *spans);
 void hk_device_finish_vdm_slabs(struct hk_device *dev);
 void hk_device_init_cmd_bos(struct hk_device *dev);
+uint32_t hk_device_drain_cmd_bos(struct hk_device *dev);
 void hk_device_finish_cmd_bos(struct hk_device *dev);
 
 /* Command-memory retirement, independent of API semaphores:

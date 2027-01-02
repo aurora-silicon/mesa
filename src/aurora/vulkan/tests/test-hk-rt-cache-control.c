@@ -3204,6 +3204,52 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
       dev.vk.mem_cache = NULL;
    }
 
+   /* 3b. Device mem_cache with an LRU budget retains cached RT blobs through
+    * the LRU rather than pinning pipeline->cache_object, so
+    * vk_pipeline_cache_trim() reclaims them even while the pipeline stays live,
+    * unless CAPTURE_DATA was explicitly requested. */
+   {
+      dev.vk.mem_cache = vk_pipeline_cache_create(
+         &dev.vk,
+         &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                                 .skip_disk_cache = true,
+                                                 .weak_ref = true,
+                                                 .lru_bytes = 64 * 1024 * 1024},
+         NULL);
+      CHECK(dev.vk.mem_cache);
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      VkPipeline p = VK_NULL_HANDLE;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      CHECK(rt(p)->cache_object == NULL);
+      CHECK(dev.vk.mem_cache->lru_bytes > 0);
+      check_hit(VK_NULL_HANDLE, info(FAIL));
+
+      vk_pipeline_cache_trim(dev.vk.mem_cache);
+      CHECK(dev.vk.mem_cache->lru_bytes == 0);
+      check_refusal(VK_NULL_HANDLE, info(FAIL));
+      destroy(p);
+
+      VkPipelineCreateFlags2CreateInfoKHR cap_flags = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+         .flags = VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR,
+      };
+      VkRayTracingPipelineCreateInfoKHR cap_ci = info(0);
+      cap_ci.flags = 0;
+      cap_ci.pNext = &cap_flags;
+      CHECK(create(VK_NULL_HANDLE, &cap_ci, &p) == VK_SUCCESS);
+      CHECK(rt(p)->cache_object != NULL);
+      vk_pipeline_cache_trim(dev.vk.mem_cache);
+      CHECK(dev.vk.mem_cache->lru_bytes == 0);
+      check_hit(VK_NULL_HANDLE, info(FAIL));
+      destroy(p);
+      vk_pipeline_cache_trim(dev.vk.mem_cache);
+      CHECK(dev.vk.mem_cache->lru_bytes == 0);
+      check_refusal(VK_NULL_HANDLE, info(FAIL));
+
+      vk_pipeline_cache_destroy(dev.vk.mem_cache, NULL);
+      dev.vk.mem_cache = NULL;
+   }
+
    /* 4. M5 library handle recording, cached library reuse, linked executable
     * hit/miss, and pipeline-level robustness invalidation on library-only
     * executables (stageCount == 0). */

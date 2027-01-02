@@ -7,6 +7,7 @@
 #include "hk_wsi.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_memory_budget.h"
 #include "hk_instance.h"
@@ -95,10 +96,10 @@ hk_wsi_allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
       if (hk_get_cgroup_memory_available("/proc/self/cgroup",
                                          "/proc/self/mountinfo", &available) &&
           info->allocationSize > available - available / 16) {
-         hk_device_evict_cmd_large_bos(dev);
-         agx_bo_cache_evict_all(&dev->dev);
+         hk_device_reclaim_memory(dev);
          if (hk_get_cgroup_memory_available("/proc/self/cgroup",
-                                            "/proc/self/mountinfo", &available) &&
+                                            "/proc/self/mountinfo",
+                                            &available) &&
              info->allocationSize > available - available / 16)
             return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }

@@ -800,11 +800,11 @@ hk_device_init_cmd_bos(struct hk_device *dev)
    dev->cmd_bos.ready = true;
 }
 
-static void
+uint32_t
 hk_device_drain_cmd_bos(struct hk_device *dev)
 {
    if (!dev->cmd_bos.ready)
-      return;
+      return 0;
 
    struct list_head drained;
    list_inithead(&drained);
@@ -817,10 +817,13 @@ hk_device_drain_cmd_bos(struct hk_device *dev)
    }
    simple_mtx_unlock(&dev->cmd_bos.lock);
 
+   uint32_t count = 0;
    list_for_each_entry_safe(struct hk_cmd_bo, bo, &drained, link) {
       list_del(&bo->link);
       hk_cmd_bo_destroy(dev, &dev->vk.alloc, bo);
+      count++;
    }
+   return count;
 }
 
 void

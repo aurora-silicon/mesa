@@ -6452,6 +6452,8 @@ hk_compile_ray_tracing_stages(
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                hk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
 
+      nir_sweep(nir);
+
       pipeline->stages[i] = hk_rt_stage_nir_create(nir);
       if (!pipeline->stages[i]) {
          ralloc_free(nir);
@@ -7385,6 +7387,19 @@ hk_compile_rt_kernel_as(
    nir_remove_non_entrypoints(b->shader);
    hk_rt_reconcile_binding_access(b->shader, compiler.binding_vars);
 
+   /* Destroy compiler-owned hash tables/sets before nir_sweep(b->shader), since
+    * they are ralloc-parented to b->shader and no longer referenced below. */
+   for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
+      _mesa_hash_table_destroy(compiler.functions[depth], NULL);
+   _mesa_hash_table_destroy(compiler.function_depths, NULL);
+   _mesa_hash_table_destroy(compiler.callable_parts, NULL);
+   _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+   _mesa_set_destroy(compiler.binding_vars, NULL);
+   _mesa_set_destroy(compiler.barycentrics_functions, NULL);
+   _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
+   util_dynarray_fini(&compiler.const_slices);
+   nir_sweep(b->shader);
+
    const struct nir_lower_compute_system_values_options compute_system_values = {
       0
    };
@@ -7394,6 +7409,7 @@ hk_compile_rt_kernel_as(
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
 
    hk_rt_optimize_nir(b->shader);
+   nir_sweep(b->shader);
 
    NIR_PASS(_, b->shader, nir_lower_vars_to_explicit_types, nir_var_shader_temp,
             glsl_get_natural_size_align_bytes);
@@ -7420,14 +7436,6 @@ hk_compile_rt_kernel_as(
                                  &stack_base,
                                  &total_scratch)) {
       const uint32_t own_scratch = b->shader->scratch_size;
-      for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
-         _mesa_hash_table_destroy(compiler.functions[depth], NULL);
-      _mesa_hash_table_destroy(compiler.function_depths, NULL);
-      _mesa_hash_table_destroy(compiler.callable_parts, NULL);
-      _mesa_hash_table_destroy(compiler.callable_functions, NULL);
-      _mesa_set_destroy(compiler.barycentrics_functions, NULL);
-      _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
-      util_dynarray_fini(&compiler.const_slices);
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "RT pipeline scratch (%u) + stack (%u) exceeds 32-bit limit",
@@ -7474,15 +7482,6 @@ hk_compile_rt_kernel_as(
          if (pipeline->stages[si])
             stage_bcsel_exp += pipeline->stages[si]->bcsel_exp;
    }
-
-   for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
-      _mesa_hash_table_destroy(compiler.functions[depth], NULL);
-   _mesa_hash_table_destroy(compiler.function_depths, NULL);
-   _mesa_hash_table_destroy(compiler.callable_parts, NULL);
-   _mesa_hash_table_destroy(compiler.callable_functions, NULL);
-   _mesa_set_destroy(compiler.barycentrics_functions, NULL);
-   _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
-   util_dynarray_fini(&compiler.const_slices);
 
    /* Hand the megakernel to the ordinary compute path with `io_lowered` still
     * false, exactly as hk's own internal compute shaders do, so that
@@ -8460,20 +8459,38 @@ hk_rt_binary_deserialize(struct hk_device *dev,
    return result;
 }
 
-/* The pipeline keeps a reference to its entry, which is what keeps it in a
- * weak cache such as the device's memory cache. */
+/* Weak caches with an LRU budget (dev->vk.mem_cache) and strong app caches
+ * retain their own references to cached RT blobs; pinning pipeline->cache_object
+ * unconditionally would prevent vk_pipeline_cache_trim() and
+ * vkDestroyPipelineCache() from reclaiming serialized RT data while pipelines
+ * stay alive. Retain a reference only when capture data was requested or when
+ * a weak cache has no LRU budget of its own. */
+static bool
+hk_rt_retain_cache_object(const struct vk_pipeline_cache *cache,
+                          VkPipelineCreateFlags2KHR flags)
+{
+   return (flags & VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR) ||
+          (cache && cache->weak_ref && cache->lru_budget == 0);
+}
+
 static void
 hk_rt_cache_insert(struct hk_device *dev, struct vk_pipeline_cache *cache,
-                   const uint8_t *key, struct hk_ray_tracing_pipeline *pipeline)
+                   VkPipelineCreateFlags2KHR flags, const uint8_t *key,
+                   struct hk_ray_tracing_pipeline *pipeline)
 {
    struct blob blob;
    blob_init(&blob);
    if (hk_rt_binary_serialize(dev, pipeline, &blob)) {
       struct vk_raw_data_cache_object *object = vk_raw_data_cache_object_create(
          &dev->vk, key, BLAKE3_OUT_LEN, blob.data, blob.size);
-      if (object)
-         pipeline->cache_object =
+      if (object) {
+         struct vk_pipeline_cache_object *inserted =
             vk_pipeline_cache_add_object(cache, &object->base);
+         if (hk_rt_retain_cache_object(cache, flags))
+            pipeline->cache_object = inserted;
+         else
+            vk_pipeline_cache_object_unref(&dev->vk, inserted);
+      }
    }
    blob_finish(&blob);
 }
@@ -8609,14 +8626,18 @@ hk_create_ray_tracing_pipeline(
          memcpy(binary_key, pipeline->binary_key, sizeof(binary_key));
          result = hk_rt_binary_load(dev, pipeline, data->data,
                                     data->data_size, pAllocator);
-         pipeline->cache_object = object;
          if (result == VK_SUCCESS &&
              !memcmp(binary_key, pipeline->binary_key, sizeof(binary_key)) &&
              hk_rt_cache_loaded_handles(dev, pipeline, create_info)) {
+            if (hk_rt_retain_cache_object(cache, flags))
+               pipeline->cache_object = object;
+            else
+               vk_pipeline_cache_object_unref(&dev->vk, object);
             *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
             return VK_SUCCESS;
          }
-         /* Not a usable entry: build the pipeline instead. */
+         /* Not a usable entry: drop the lookup reference and build instead. */
+         vk_pipeline_cache_object_unref(&dev->vk, object);
          hk_ray_tracing_pipeline_destroy(&dev->vk, &pipeline->base, pAllocator);
          pipeline = hk_rt_pipeline_alloc(dev, flags, layout, pAllocator);
          if (!pipeline)
@@ -8687,7 +8708,7 @@ hk_create_ray_tracing_pipeline(
    }
 
    if (cache)
-      hk_rt_cache_insert(dev, cache, cache_key, pipeline);
+      hk_rt_cache_insert(dev, cache, flags, cache_key, pipeline);
 
    *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
    return VK_SUCCESS;

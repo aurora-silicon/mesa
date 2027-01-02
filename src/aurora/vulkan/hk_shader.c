@@ -23287,6 +23287,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
 void
 hk_shader_binary_cache_finish(struct hk_device *dev)
 {
+   dev->shader_binary_cache.initialized = false;
    const uint32_t count = dev->shader_binary_cache.count;
    dev->shader_binary_cache.count = 0;
    dev->shader_binary_cache.clock_hand = 0;
@@ -25777,6 +25778,9 @@ hk_tier1_reopt_publish(struct hk_tier1_reopt *reopt,
       orig->tier1_source = NULL;
    }
    simple_mtx_unlock(&reopt->lock);
+
+   if (!opt)
+      hk_device_bg_compile_wake(dev);
 
    hk_tier1_source_unref(done);
    if (opt)
@@ -38942,6 +38946,48 @@ hk_shader_binary_cache_insert(struct hk_device *dev, const void *binary,
    if (evicted)
       hk_shader_binary_cache_entry_unref(dev, evicted);
    return result;
+}
+
+uint32_t
+hk_shader_binary_cache_trim(struct hk_device *dev)
+{
+   if (!dev->shader_binary_cache.initialized &&
+       dev->shader_binary_cache.count == 0)
+      return 0;
+
+   struct hk_shader_binary_cache_entry *evicted_head = NULL;
+
+   u_rwlock_wrlock(&dev->shader_binary_cache.lock);
+   const uint32_t old_count = dev->shader_binary_cache.count;
+   uint32_t kept = 0;
+   for (uint32_t i = 0; i < old_count; ++i) {
+      struct hk_shader_binary_cache_entry *entry =
+         dev->shader_binary_cache.entries[i];
+      dev->shader_binary_cache.entries[i] = NULL;
+      if (!entry)
+         continue;
+      if (p_atomic_read(&entry->refcount) == 1) {
+         hk_shader_binary_cache_unlink_locked(dev, entry);
+         entry->bucket_next = evicted_head;
+         evicted_head = entry;
+      } else {
+         dev->shader_binary_cache.entries[kept++] = entry;
+      }
+   }
+   dev->shader_binary_cache.count = kept;
+   dev->shader_binary_cache.clock_hand =
+      kept ? (dev->shader_binary_cache.clock_hand % kept) : 0;
+   u_rwlock_wrunlock(&dev->shader_binary_cache.lock);
+
+   uint32_t count = 0;
+   while (evicted_head) {
+      struct hk_shader_binary_cache_entry *entry = evicted_head;
+      evicted_head = entry->bucket_next;
+      entry->bucket_next = NULL;
+      hk_shader_binary_cache_entry_unref(dev, entry);
+      count++;
+   }
+   return count;
 }
 
 static bool
