@@ -3550,9 +3550,17 @@ inspect_sparse_guard_list(struct exec_list *list, bool in_guard,
          inspect_sparse_guard_list(&nif->then_list, in_guard || guard,
                                    dont_flatten_ifs, speculative_map_loads,
                                    reorderable_map_loads, bit64_word_ops);
-         inspect_sparse_guard_list(&nif->else_list, in_guard, dont_flatten_ifs,
+         inspect_sparse_guard_list(&nif->else_list, in_guard || guard,
+                                   dont_flatten_ifs, speculative_map_loads,
+                                   reorderable_map_loads, bit64_word_ops);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         inspect_sparse_guard_list(&loop->body, in_guard, dont_flatten_ifs,
                                    speculative_map_loads, reorderable_map_loads,
                                    bit64_word_ops);
+         inspect_sparse_guard_list(&loop->continue_list, in_guard,
+                                   dont_flatten_ifs, speculative_map_loads,
+                                   reorderable_map_loads, bit64_word_ops);
       } else if (node->type == nir_cf_node_block && in_guard) {
          nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
             if (instr->type == nir_instr_type_intrinsic) {
@@ -3680,11 +3688,12 @@ check_sparse_ssbo_guard_speculation(void)
                                 false, &dont_flatten_ifs,
                                 &speculative_map_loads, &reorderable_map_loads,
                                 &bit64_word_ops);
-      /* 5 SSBOs x 2 guarded accesses (load+atomic on !soft_unmapped,
-       * store+atomic on soft_unmapped) = 10 guards, 3 map loads each = 30. */
-      CHECK(dont_flatten_ifs == 10);
+      /* 5 SSBOs x 2 guarded accesses (same-offset pair deduplicated to 1 check
+       * per SSBO) = 5 dont_flatten ifs (down from 10) and 5 x 3 = 15
+       * reorderable map loads (down from 30). */
+      CHECK(dont_flatten_ifs == 5);
       CHECK(speculative_map_loads == 0);
-      CHECK(reorderable_map_loads == 30);
+      CHECK(reorderable_map_loads == 15);
       CHECK(bit64_word_ops == 0);
       ralloc_free(lowered);
 
@@ -3727,6 +3736,378 @@ check_sparse_ssbo_guard_speculation(void)
    }
 }
 
+/* 64-iteration loop writing distinct offsets of 1 SSBO (with a readback so
+ * every store is sparse-guarded), matching real compute shaders where loop
+ * unrolling previously cloned the 36-instruction residency guard 64x. */
+static nir_shader *
+build_loop64_ssbo_compute_shader(unsigned ssbo_comps)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 sparse loop64 ssbo");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer,
+      .resource_type = nir_resource_type_read_write_storage_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, ssbo_comps, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+      &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *seed = nir_load_deref(&b, nir_build_deref_ptr_as_array(&b, base, tid));
+
+   nir_variable *iter =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "iter");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iter, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, seed, 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, iter);
+   nir_if *brk = nir_push_if(&b, nir_uge_imm(&b, i, 64));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, brk);
+
+   nir_def *cur = nir_iadd(&b, nir_load_var(&b, acc), i);
+   nir_def *off = nir_iadd(&b, nir_imul_imm(&b, i, 64), tid);
+   nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, base, off), cur, 1);
+   nir_store_var(&b, acc, cur, 1);
+   nir_store_var(&b, iter, nir_iadd_imm(&b, i, 1), 1);
+   nir_pop_loop(&b, loop);
+
+   /* Live-out accumulator written after the loop to test live-out phi repair. */
+   nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, base, nir_iadd_imm(&b, tid, 4096)),
+                   nir_load_var(&b, acc), 1);
+   return b.shader;
+}
+
+/* Pre-unrolled straight-line 64-store region on 1 SSBO after a workgroup
+ * barrier, with a live-out value used after the region. */
+static nir_shader *
+build_preunrolled64_1desc_ssbo_shader(unsigned ssbo_comps)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 sparse preunrolled64 1desc");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *idx0 = nir_vulkan_resource_index(
+      &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer,
+      .resource_type = nir_resource_type_read_write_storage_buffer);
+   nir_def *addr0 = nir_load_vulkan_descriptor(
+      &b, ssbo_comps, 32, idx0, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_deref_instr *base0 = nir_build_deref_cast_with_alignment(
+      &b, addr0, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+   nir_def *acc =
+      nir_load_deref(&b, nir_build_deref_ptr_as_array(&b, base0, tid));
+
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+
+   for (unsigned k = 0; k < 64; ++k) {
+      /* Reload descriptor each store (as DXC/unrolled SPIR-V does). */
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer,
+         .resource_type = nir_resource_type_read_write_storage_buffer);
+      nir_def *addr = nir_load_vulkan_descriptor(
+         &b, ssbo_comps, 32, idx,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+         &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+      acc = nir_iadd_imm(&b, acc, k + 1);
+      nir_def *off = nir_iadd_imm(&b, tid, k * 64);
+      nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, base, off), acc, 1);
+   }
+
+   /* Second barrier + post-barrier use of live-out acc. */
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+   store_global_result(&b, acc);
+   return b.shader;
+}
+
+/* Straight-line 36-store compute shader across 6 unique SSBOs (6 stores each),
+ * matching multi-descriptor straight-line shaders where header reloads were
+ * previously repeated per store. */
+static nir_shader *
+build_straightline_36_6desc_ssbo_shader(unsigned ssbo_comps)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 sparse straightline 36x6");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *acc = tid;
+
+   for (unsigned d = 0; d < 6; ++d) {
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = d,
+         .desc_type = nir_descriptor_type_storage_buffer,
+         .resource_type = nir_resource_type_read_write_storage_buffer);
+      nir_def *addr = nir_load_vulkan_descriptor(
+         &b, ssbo_comps, 32, idx,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+         &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+      acc = nir_iadd(&b, acc,
+                     nir_load_deref(&b, nir_build_deref_ptr_as_array(&b, base, tid)));
+   }
+
+   for (unsigned k = 0; k < 6; ++k) {
+      for (unsigned d = 0; d < 6; ++d) {
+         nir_def *idx = nir_vulkan_resource_index(
+            &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = d,
+            .desc_type = nir_descriptor_type_storage_buffer,
+            .resource_type = nir_resource_type_read_write_storage_buffer);
+         nir_def *addr = nir_load_vulkan_descriptor(
+            &b, ssbo_comps, 32, idx,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+            &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         acc = nir_iadd_imm(&b, acc, k * 6 + d + 1);
+         nir_def *off = nir_iadd_imm(&b, tid, (k + 1) * 64);
+         nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, base, off), acc, 1);
+      }
+   }
+
+   return b.shader;
+}
+
+static void
+check_sparse_ssbo_hoist_and_unswitch(void)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = AGX_CHIP_G17S;
+   pdev->dev.params.num_clusters_total = 2;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.subgroupSize = 32;
+   pdev->vk.properties.minSubgroupSize = 32;
+   pdev->vk.properties.maxSubgroupSize = 32;
+   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+   pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
+   memset(&pdev->vk.supported_extensions, 1,
+          sizeof(pdev->vk.supported_extensions));
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.sparseResidencyBuffer = true;
+   dev->vk.enabled_features.bufferDeviceAddress = true;
+   dev->dev = pdev->dev;
+
+   /* 1. Verify read-only sparse buffers do not latch sparse_bda_residency on
+    *    soft-unmapped devices, while writable/BDA sparse buffers do. */
+   CHECK(!hk_sparse_buffer_latches_residency(
+      &dev->dev, VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+         VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+   CHECK(!hk_sparse_buffer_latches_residency(
+      &dev->dev, VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+   CHECK(hk_sparse_buffer_latches_residency(
+      &dev->dev, VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+   CHECK(hk_sparse_buffer_latches_residency(
+      &dev->dev, VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT));
+   CHECK(hk_sparse_buffer_latches_residency(
+      &dev->dev, VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT));
+
+   /* Classic non-soft-unmapped chip still latches on read-only sparse buffers. */
+   struct agx_device classic_dev = pdev->dev;
+   classic_dev.chip = AGX_CHIP_G15S;
+   classic_dev.params.features = 0;
+   CHECK(hk_sparse_buffer_latches_residency(
+      &classic_dev, VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT));
+
+   const unsigned n_ssbos = 6;
+   struct hk_descriptor_set_layout *layout =
+      calloc(1, sizeof(*layout) + n_ssbos * sizeof(layout->binding[0]));
+   CHECK(layout);
+   uint32_t stride = 0, alignment = 0;
+   hk_descriptor_stride_align_for_type(
+      pdev, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &stride, &alignment);
+   CHECK(stride > 0);
+   layout->descriptor_generation = agx_chip_descriptor_generation(AGX_CHIP_G17S);
+   layout->binding_count = n_ssbos;
+   for (unsigned i = 0; i < n_ssbos; ++i) {
+      layout->binding[i] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .array_size = 1,
+         .stride = stride,
+         .offset = i * stride,
+      };
+   }
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   const unsigned ssbo_comps = hk_ssbo_addr_has_map(AGX_CHIP_G17S) ? 5 : 4;
+
+   /* 2. 64-iteration loop unswitching + unroll deferral across full Vulkan
+    *    preprocessing + compilation + lazy twin upgrade. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      nir_shader *u_nir = build_loop64_ssbo_compute_shader(ssbo_comps);
+      hk_preprocess_nir_internal(&pdev->vk, u_nir);
+      struct hk_api_shader *unguarded =
+         compile_compute_with_layouts(dev, u_nir, 1, layouts);
+      CHECK(unguarded->sparse_bda_source != NULL);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      nir_shader *g_nir = build_loop64_ssbo_compute_shader(ssbo_comps);
+      hk_preprocess_nir_internal(&pdev->vk, g_nir);
+      struct hk_api_shader *guarded =
+         compile_compute_with_layouts(dev, g_nir, 1, layouts);
+
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, unguarded);
+      CHECK(twin && twin->sparse_bda_guarded);
+
+      const struct agx_shader_info *u_info =
+         &hk_only_variant(unguarded)->b.info;
+      const struct agx_shader_info *g_info = &hk_only_variant(guarded)->b.info;
+      const struct agx_shader_info *t_info = &hk_only_variant(twin)->b.info;
+      printf("  loop64 G17S: unguarded=%u instrs, guarded=%u instrs (preamble=%u B), twin=%u instrs\n",
+             u_info->stats.instrs, g_info->stats.instrs, g_info->preamble_size,
+             t_info->stats.instrs);
+      /* Naive 64x unrolled guard explosion produces >2,200 instructions;
+       * unswitching + dont_unroll on the cold sparse loop keeps total
+       * instructions compact and close to the unguarded fast path. */
+      CHECK(g_info->stats.instrs < u_info->stats.instrs + 300);
+      CHECK(t_info->stats.instrs < u_info->stats.instrs + 300);
+      if (g_info->has_preamble)
+         CHECK(g_info->preamble_size < 900);
+
+      hk_api_shader_destroy(&dev->vk, &guarded->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &unguarded->vk, &dev->vk.alloc);
+   }
+
+   /* 3. Pre-unrolled straight-line 64 stores on 1 SSBO after a barrier:
+    *    region versioning emits 1 outer dont_flatten if and hoists the 2
+    *    header loads once (66 total map loads vs 192 naive). */
+   {
+      nir_shader *lowered = build_preunrolled64_1desc_ssbo_shader(ssbo_comps);
+      CHECK(hk_nir_lower_descriptors_ex(
+         lowered, &vk_robustness_disabled, 1, layouts, true, true, false,
+         hk_ssbo_addr_has_map(AGX_CHIP_G17S), UINT64_C(1) << 40, false, false,
+         false, false, false, false, false, true, false, false));
+      nir_validate_shader(lowered, "preunrolled64 1desc sparse guard");
+
+      unsigned dont_flatten_ifs = 0, speculative_map_loads = 0;
+      unsigned reorderable_map_loads = 0, bit64_word_ops = 0;
+      inspect_sparse_guard_list(&nir_shader_get_entrypoint(lowered)->body,
+                                false, &dont_flatten_ifs,
+                                &speculative_map_loads, &reorderable_map_loads,
+                                &bit64_word_ops);
+      printf("  preunrolled64_1desc NIR: dont_flatten=%u (vs 64), map_loads=%u (vs 192)\n",
+             dont_flatten_ifs, reorderable_map_loads);
+      CHECK(dont_flatten_ifs == 1);
+      CHECK(speculative_map_loads == 0);
+      CHECK(reorderable_map_loads == 66);
+      CHECK(bit64_word_ops == 0);
+      ralloc_free(lowered);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *compiled = compile_compute_with_layouts(
+         dev, build_preunrolled64_1desc_ssbo_shader(ssbo_comps), 1, layouts);
+      const struct agx_shader_info *info = &hk_only_variant(compiled)->b.info;
+      printf("  preunrolled64_1desc G17S: instrs=%u, preamble=%u B\n",
+             info->stats.instrs, info->preamble_size);
+      CHECK(info->stats.instrs > 0);
+      if (info->has_preamble)
+         CHECK(info->preamble_size < 900);
+      hk_api_shader_destroy(&dev->vk, &compiled->vk, &dev->vk.alloc);
+   }
+
+   /* 4. Straight-line 36 stores across 6 SSBOs (cs-663c420b shape):
+    *    region versioning + per-descriptor header hoisting cuts map loads
+    *    from 108 (36 x 3) down to 48 (6 x 2 header + 36 bitmap) and runs
+    *    0 guards on non-sparse buffers. */
+   {
+      nir_shader *lowered = build_straightline_36_6desc_ssbo_shader(ssbo_comps);
+      CHECK(hk_nir_lower_descriptors_ex(
+         lowered, &vk_robustness_disabled, 1, layouts, true, true, false,
+         hk_ssbo_addr_has_map(AGX_CHIP_G17S), UINT64_C(1) << 40, false, false,
+         false, false, false, false, false, true, false, false));
+      nir_validate_shader(lowered, "straightline 36x6 sparse guard");
+
+      unsigned dont_flatten_ifs = 0, speculative_map_loads = 0;
+      unsigned reorderable_map_loads = 0, bit64_word_ops = 0;
+      inspect_sparse_guard_list(&nir_shader_get_entrypoint(lowered)->body,
+                                false, &dont_flatten_ifs,
+                                &speculative_map_loads, &reorderable_map_loads,
+                                &bit64_word_ops);
+      printf("  straightline_36x6 NIR: dont_flatten=%u (vs 36), map_loads=%u (vs 108)\n",
+             dont_flatten_ifs, reorderable_map_loads);
+      CHECK(dont_flatten_ifs == 7);
+      CHECK(speculative_map_loads == 0);
+      CHECK(reorderable_map_loads == 48);
+      CHECK(bit64_word_ops == 0);
+      ralloc_free(lowered);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *unguarded = compile_compute_with_layouts(
+         dev, build_straightline_36_6desc_ssbo_shader(ssbo_comps), 1, layouts);
+      const struct agx_shader_info *u_info =
+         &hk_only_variant(unguarded)->b.info;
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *compiled = compile_compute_with_layouts(
+         dev, build_straightline_36_6desc_ssbo_shader(ssbo_comps), 1, layouts);
+      const struct agx_shader_info *info = &hk_only_variant(compiled)->b.info;
+      printf("  straightline_36x6 G17S: unguarded=%u instrs, guarded=%u instrs (preamble=%u B)\n",
+             u_info->stats.instrs, info->stats.instrs, info->preamble_size);
+      CHECK(u_info->stats.instrs > 0);
+      CHECK(info->stats.instrs > 0 && info->stats.instrs < 3000);
+      hk_api_shader_destroy(&dev->vk, &unguarded->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &compiled->vk, &dev->vk.alloc);
+   }
+
+   free(layout);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 static void
 check_classic_sparse_residency(void)
 {
@@ -3741,6 +4122,7 @@ check_classic_sparse_residency(void)
    check_classic_lazy_sparse(AGX_CHIP_G18G, false);
    check_cached_twin_sparse_bda_deferred();
    check_sparse_ssbo_guard_speculation();
+   check_sparse_ssbo_hoist_and_unswitch();
 }
 
 static void

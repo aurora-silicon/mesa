@@ -688,6 +688,274 @@ hk_keep_ray_query_loops(struct exec_list *cf_list)
 }
 
 static bool
+hk_cf_node_inside_loop(const nir_cf_node *node, const nir_loop *loop)
+{
+   for (const nir_cf_node *cur = node; cur; cur = cur->parent) {
+      if (cur == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_shader_may_guard_ssbo_stores(nir_shader *nir)
+{
+   bool has_ssbo_store = false;
+   bool has_aliasing_read = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               if (nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+                  has_aliasing_read = true;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap: {
+               nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+               if (leaf && (leaf->modes & nir_var_mem_ssbo))
+                  return true;
+               break;
+            }
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_store_deref_block_intel: {
+               nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+               if (leaf && (leaf->modes & nir_var_mem_ssbo))
+                  has_ssbo_store = true;
+               break;
+            }
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_load_deref_block_intel: {
+               nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+               if (leaf && (leaf->modes & (nir_var_mem_ssbo | nir_var_mem_global)))
+                  has_aliasing_read = true;
+               break;
+            }
+            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_sparse_load:
+               if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                  has_aliasing_read = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return has_ssbo_store && has_aliasing_read;
+}
+
+static bool
+hk_ssbo_desc_loop_invariant(nir_deref_instr *leaf, const nir_loop *loop)
+{
+   nir_deref_instr *root = leaf;
+   while (root && (root->deref_type != nir_deref_type_cast ||
+                   nir_src_is_deref(root->parent)))
+      root = nir_deref_instr_parent(root);
+   if (!root || root->deref_type != nir_deref_type_cast)
+      return false;
+
+   nir_def *desc_def = root->parent.ssa;
+   if (!hk_cf_node_inside_loop(&nir_def_instr(desc_def)->block->cf_node, loop))
+      return true;
+
+   nir_intrinsic_instr *desc = nir_def_as_intrinsic_or_null(desc_def);
+   if (!desc || desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+      return false;
+
+   nir_def *idx_def = desc->src[0].ssa;
+   while (hk_cf_node_inside_loop(&nir_def_instr(idx_def)->block->cf_node, loop)) {
+      nir_intrinsic_instr *idx = nir_def_as_intrinsic_or_null(idx_def);
+      if (!idx)
+         return false;
+      if (idx->intrinsic == nir_intrinsic_vulkan_resource_index) {
+         return nir_src_is_const(idx->src[0]) ||
+                !hk_cf_node_inside_loop(
+                   &nir_def_instr(idx->src[0].ssa)->block->cf_node, loop);
+      }
+      if (idx->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
+         if (!nir_src_is_const(idx->src[1]) &&
+             hk_cf_node_inside_loop(
+                &nir_def_instr(idx->src[1].ssa)->block->cf_node, loop))
+            return false;
+         idx_def = idx->src[0].ssa;
+         continue;
+      }
+      return false;
+   }
+
+   return true;
+}
+
+static bool
+hk_scan_loop_for_sparse_ssbo_defer(struct exec_list *cf_list,
+                                   const nir_loop *loop,
+                                   bool *has_ssbo_write, bool *disqualified)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         hk_scan_loop_for_sparse_ssbo_defer(&nif->then_list, loop,
+                                            has_ssbo_write, disqualified);
+         hk_scan_loop_for_sparse_ssbo_defer(&nif->else_list, loop,
+                                            has_ssbo_write, disqualified);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *inner = nir_cf_node_as_loop(node);
+         hk_scan_loop_for_sparse_ssbo_defer(&inner->body, loop,
+                                            has_ssbo_write, disqualified);
+         hk_scan_loop_for_sparse_ssbo_defer(&inner->continue_list, loop,
+                                            has_ssbo_write, disqualified);
+      } else if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *deref = nir_instr_as_deref(instr);
+               if (deref->deref_type == nir_deref_type_array &&
+                   !nir_src_is_const(deref->arr.index) &&
+                   (deref->modes &
+                    (nir_var_function_temp | nir_var_shader_in |
+                     nir_var_shader_out))) {
+                  *disqualified = true;
+                  return false;
+               }
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_rq_initialize:
+            case nir_intrinsic_rq_proceed:
+            case nir_intrinsic_rq_terminate:
+            case nir_intrinsic_rq_confirm_intersection:
+            case nir_intrinsic_rq_generate_intersection:
+            case nir_intrinsic_rq_load:
+            case nir_intrinsic_intersect_ray_agx:
+            case nir_intrinsic_intersect_ray_gen1_agx:
+            case nir_intrinsic_enter_query_agx:
+            case nir_intrinsic_cmat_construct:
+            case nir_intrinsic_cmat_load:
+            case nir_intrinsic_cmat_store:
+            case nir_intrinsic_cmat_muladd:
+            case nir_intrinsic_cmat_unary_op:
+            case nir_intrinsic_cmat_binary_op:
+            case nir_intrinsic_cmat_scalar_op:
+            case nir_intrinsic_cmat_bitcast:
+            case nir_intrinsic_cmat_extract:
+            case nir_intrinsic_cmat_insert:
+            case nir_intrinsic_cmat_copy:
+            case nir_intrinsic_cmat_length:
+               *disqualified = true;
+               return false;
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_store_deref_block_intel:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap: {
+               nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+               if (leaf && (leaf->modes & nir_var_mem_ssbo)) {
+                  if (hk_ssbo_desc_loop_invariant(leaf, loop))
+                     *has_ssbo_write = true;
+               }
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+      if (*disqualified)
+         return false;
+   }
+   return !*disqualified;
+}
+
+static void
+hk_defer_sparse_ssbo_loops_list(struct exec_list *cf_list,
+                                struct set **deferred)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         hk_defer_sparse_ssbo_loops_list(&nif->then_list, deferred);
+         hk_defer_sparse_ssbo_loops_list(&nif->else_list, deferred);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (loop->control == nir_loop_control_none &&
+             !(loop->info && loop->info->exact_trip_count_known &&
+               loop->info->max_trip_count <= 4)) {
+            bool has_ssbo_write = false;
+            bool disqualified = false;
+            hk_scan_loop_for_sparse_ssbo_defer(&loop->body, loop,
+                                               &has_ssbo_write, &disqualified);
+            if (!disqualified) {
+               hk_scan_loop_for_sparse_ssbo_defer(&loop->continue_list, loop,
+                                                  &has_ssbo_write,
+                                                  &disqualified);
+            }
+            if (has_ssbo_write && !disqualified) {
+               if (!*deferred)
+                  *deferred = _mesa_pointer_set_create(NULL);
+               loop->control = nir_loop_control_dont_unroll;
+               _mesa_set_add(*deferred, loop);
+            }
+         }
+         hk_defer_sparse_ssbo_loops_list(&loop->body, deferred);
+      }
+   }
+}
+
+static void
+hk_defer_sparse_ssbo_loop_unroll(nir_shader *nir, struct set **deferred)
+{
+   if (!agx_nir_has_loop(nir) || !hk_shader_may_guard_ssbo_stores(nir))
+      return;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all,
+                           false);
+      hk_defer_sparse_ssbo_loops_list(&impl->body, deferred);
+   }
+}
+
+static void
+hk_restore_deferred_sparse_ssbo_loops_list(struct exec_list *cf_list,
+                                           struct set *deferred)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         hk_restore_deferred_sparse_ssbo_loops_list(&nif->then_list, deferred);
+         hk_restore_deferred_sparse_ssbo_loops_list(&nif->else_list, deferred);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (_mesa_set_search(deferred, loop) &&
+             loop->control == nir_loop_control_dont_unroll)
+            loop->control = nir_loop_control_none;
+         hk_restore_deferred_sparse_ssbo_loops_list(&loop->body, deferred);
+      }
+   }
+}
+
+static void
+hk_restore_deferred_sparse_ssbo_loops(nir_shader *nir, struct set *deferred)
+{
+   if (!deferred)
+      return;
+
+   nir_foreach_function_impl(impl, nir)
+      hk_restore_deferred_sparse_ssbo_loops_list(&impl->body, deferred);
+
+   _mesa_set_destroy(deferred, NULL);
+}
+
+static bool
 hk_nir_has_ray_query(nir_shader *nir)
 {
    nir_foreach_function_impl(impl, nir) {
@@ -869,6 +1137,12 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
       }
    }
 
+   const bool defer_sparse_ssbo_unroll =
+      !nir->info.internal &&
+      hk_sparse_buffer_unmapped(&cmat_pdev->dev) &&
+      vk_pdev->supported_features.sparseResidencyBuffer;
+   struct set *deferred_sparse_loops = NULL;
+
    do {
       progress = false;
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -887,6 +1161,8 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
             hk_keep_ray_query_loops(&impl->body);
          NIR_PASS(progress, nir, nir_opt_loop);
          agx_nir_limit_heavy_branch_unroll(nir);
+         if (defer_sparse_ssbo_unroll)
+            hk_defer_sparse_ssbo_loop_unroll(nir, &deferred_sparse_loops);
          NIR_PASS(progress, nir, nir_opt_loop_unroll);
       }
    } while (progress);
@@ -1000,6 +1276,12 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
    if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, agx_nir_preserve_position_order);
 
+   /* Defer unrolling of sparse-guardable SSBO loops across pre-descriptor
+    * agx_preprocess_nir_*() so lower_sparse_buffer_derefs() can unswitch the
+    * loop once on map_page == 0 before the fast path unrolls. */
+   if (defer_sparse_ssbo_unroll)
+      hk_defer_sparse_ssbo_loop_unroll(nir, &deferred_sparse_loops);
+
    /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
        nir->info.stage != MESA_SHADER_MESH) {
@@ -1022,6 +1304,8 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
    }
    else
       agx_preprocess_nir_for_encoding(nir, agx_chip_isa_encoding(pre_chip));
+
+   hk_restore_deferred_sparse_ssbo_loops(nir, deferred_sparse_loops);
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_lower_var_copies);

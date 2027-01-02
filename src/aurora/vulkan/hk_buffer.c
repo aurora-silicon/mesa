@@ -853,8 +853,8 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (hk_buffer_is_sparse(buffer))
       hk_sparse_buffer_register(dev, buffer);
 
-   if (hk_device_lazy_sparse_bda(&dev->dev) &&
-       (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
+   if (hk_sparse_buffer_latches_residency(&dev->dev, buffer->vk.create_flags,
+                                          buffer->vk.usage)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       if (!p_atomic_read(&pdev->sparse_bda_residency) &&
           p_atomic_cmpxchg(&pdev->sparse_bda_residency, 0, 1) == 0)
