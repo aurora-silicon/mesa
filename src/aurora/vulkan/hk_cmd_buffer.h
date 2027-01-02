@@ -8737,8 +8737,7 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
 
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
-       desc->buffer_active != 0) {
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers) {
       *access_bloom_out = UINT64_MAX;
       *write_bloom_out = writes_images ? UINT64_MAX : 0;
       return;
@@ -8755,6 +8754,14 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
          ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
                                         : all_sets)
          : 0;
+   const uint32_t non_embedded_buf_sets =
+      (uint32_t)((uint16_t)desc->buffer_active &
+                 (uint16_t)~desc->embedded_samplers_mask);
+   if (non_embedded_buf_sets & (read_sets | write_sets)) {
+      *access_bloom_out = UINT64_MAX;
+      *write_bloom_out = writes_images ? UINT64_MAX : 0;
+      return;
+   }
    uint64_t access_bloom = 0;
    uint64_t write_bloom = 0;
    const struct hk_device *dev =
@@ -8887,8 +8894,7 @@ hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
 
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
-       desc->buffer_active != 0)
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers)
       return;
 
    const uint32_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
@@ -8902,6 +8908,11 @@ hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
          ? (s->info.img_write_sets_mask ? (uint32_t)s->info.img_write_sets_mask
                                         : all_sets)
          : 0;
+   const uint32_t non_embedded_buf_sets =
+      (uint32_t)((uint16_t)desc->buffer_active &
+                 (uint16_t)~desc->embedded_samplers_mask);
+   if (non_embedded_buf_sets & (read_sets | write_sets))
+      return;
    uint32_t active_sets =
       (desc->bound_sets_mask | desc->push_active) & (read_sets | write_sets);
    if (!active_sets)

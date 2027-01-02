@@ -3856,7 +3856,8 @@ hk_agx3_prepare_cdm_launch_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool flush_memory_read =
       cs->pending_memory_read_flush && !cmd->in_meta &&
-      (cmd->state.cs.descriptors.buffer_active != 0 ||
+      ((((uint16_t)cmd->state.cs.descriptors.buffer_active &
+         (uint16_t)~cmd->state.cs.descriptors.embedded_samplers_mask) != 0) ||
        cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0);
    const bool no_linear_image_alias = hk_cmd_no_linear_image_alias(dev);
    const bool coherent_xfer_opt_img_ok =
@@ -5415,11 +5416,15 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (cmd->state.meta_overlap || overlap_trace_rays || !is_trace_rays) &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool indirect_exec_order =
+      (agx_is_indirect(grid) || cmd->state.conditional.active) &&
+      cs->pending_gfx_chain == HK_SYNC_GFX_STAGE_INDIRECT;
    const bool elide_prev =
-      (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end) ||
-      (overlap_meta && cs->overlap_precomp_end &&
-       cs->current == cs->overlap_precomp_end);
+      !indirect_exec_order &&
+      ((app_dispatch && cs->app_dispatch_end &&
+        cs->current == cs->app_dispatch_end) ||
+       (overlap_meta && cs->overlap_precomp_end &&
+        cs->current == cs->overlap_precomp_end));
    if (elide_prev && cs->current == cs->weak_barrier_end) {
       cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
       sink.data = (uint8_t *)cs->current;
@@ -5690,7 +5695,8 @@ hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                           const struct hk_linked_shader *linked)
 {
    if (cs->pending_memory_read_flush &&
-       cmd->state.gfx.descriptors.buffer_active != 0)
+       ((uint16_t)cmd->state.gfx.descriptors.buffer_active &
+        (uint16_t)~cmd->state.gfx.descriptors.embedded_samplers_mask) != 0)
       return true;
 
    if (hk_fs2cs_writes_aliasing_color_att(cmd))
@@ -7309,11 +7315,16 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * launch's tail; launches with none between them (one step of several
           * builds, the fills after the leaves) run side by side. */
          cmd->state.as_build_recording)));
+   const bool indirect_exec_order =
+      (inline_indirect_groups || agx_is_indirect(grid) ||
+       cmd->state.conditional.active) &&
+      cs->pending_gfx_chain == HK_SYNC_GFX_STAGE_INDIRECT;
    const bool elide_prev =
-      (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end) ||
-      (overlap_meta && cs->overlap_precomp_end &&
-       cs->current == cs->overlap_precomp_end);
+      !indirect_exec_order &&
+      ((app_dispatch && cs->app_dispatch_end &&
+        cs->current == cs->app_dispatch_end) ||
+       (overlap_meta && cs->overlap_precomp_end &&
+        cs->current == cs->overlap_precomp_end));
    if (elide_prev && cs->current == cs->weak_barrier_end) {
       cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
       sink.data = (uint8_t *)cs->current;
@@ -8258,11 +8269,15 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !is_trace_rays && !HK_PERF(dev, FULLCDMBARRIER) &&
       scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool indirect_exec_order =
+      (agx_is_indirect(grid) || cmd->state.conditional.active) &&
+      cs->pending_gfx_chain == HK_SYNC_GFX_STAGE_INDIRECT;
    const bool elide_prev =
-      (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end) ||
-      (overlap_meta && cs->overlap_precomp_end &&
-       cs->current == cs->overlap_precomp_end);
+      !indirect_exec_order &&
+      ((app_dispatch && cs->app_dispatch_end &&
+        cs->current == cs->app_dispatch_end) ||
+       (overlap_meta && cs->overlap_precomp_end &&
+        cs->current == cs->overlap_precomp_end));
    void *saved_cur = NULL;
    if (elide_prev && cs->current == cs->strong_flush_end &&
        cs->current != cs->alias_pin) {
@@ -12929,7 +12944,9 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                        cmd->state.sparse_ro_xfer_write)
                     : cs->weak_barrier_end != cs->current) ||
                 cs->g18_dispatch_sealed || cs->pending_xfer_visibility_flush ||
-                (cs->pending_memory_read_flush && desc->buffer_active != 0) ||
+                (cs->pending_memory_read_flush &&
+                 ((uint16_t)desc->buffer_active &
+                  (uint16_t)~desc->embedded_samplers_mask) != 0) ||
                 cs->pending_att_flush || cs->pending_image_write_flush ||
                 cs->imm_writes.size != 0 ||
                 cs->pending_indirect.size != 0 ||

@@ -849,6 +849,10 @@ struct hk_sync_cdm_rec {
     * write exclusively non-buffer VkImages via writes_optimal_images_only,
     * with no queries, timestamps, transitions, heap resets, or host flushes. */
    bool pure_opt_img;
+   /* True only when every launch in the CDM stream was positively proven to
+    * write zero VkImages (!writes_images), with no queries, timestamps,
+    * transitions, heap resets, or host flushes. */
+   bool no_img_writes;
 };
 
 /* The resolved fields of one occurrence of a stream in a submission. */
@@ -905,6 +909,10 @@ struct hk_sync_stream {
     * tile. Resolved like dep into barrier_ta/prior_ta; ta_split when they
     * differ from barrier/prior. */
    struct hk_sync_dep dep_ta[HK_SYNC_NUM_SQ];
+   /* Subset of dep_ta[HK_SYNC_CDM] excluding pure HK_SYNC_GFX_IMG / deferred
+    * cdm_ro_img vertex-image waits, so ta_compute_images() can skip trailing
+    * non-image-writing CDM streams while preserving every non-image TA wait. */
+   struct hk_sync_dep dep_ta_non_img_cdm;
 
    /* For a render: it draws with a pre-rasterization shader that reads
     * images, so its vertex half also waits on HK_SYNC_GFX_IMG, as of the
@@ -1106,6 +1114,7 @@ struct hk_sync_stream {
    uint16_t lead_ts_prior[HK_SYNC_NUM_SQ];
    uint16_t lead_ts_saved_dep_ta_prior[HK_SYNC_NUM_SQ];
    uint64_t lead_ts_saved_dep_ta_bloom[HK_SYNC_NUM_SQ];
+   uint16_t lead_ts_saved_dep_ta_non_img_cdm_prior;
 };
 
 /* Heavy geometry render threshold for detaching a graphics-scoped leading

@@ -20704,7 +20704,8 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
             record_memory_barrier(&f, comp, sw, ind,
                                   VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
          } else if (neg == 1) {
-            record_memory_barrier(&f, comp, sw, all_gfx, sr);
+            record_memory_barrier(&f, comp, sw, all_gfx,
+                                  VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
          } else if (neg == 2) {
             record_memory_barrier(&f, comp, sw, frag | host,
                                   sr | VK_ACCESS_2_HOST_READ_BIT);
@@ -20813,6 +20814,162 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
 #undef G17D_INIT
 }
 
+static void
+test_agx3_all_graphics_defer_and_embedded_samplers(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 all_gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   const VkPipelineStageFlags2 vtx = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   const VkPipelineStageFlags2 ind = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 all_cmd = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_WRITE_BIT;
+   const VkAccessFlags2 sr = VK_ACCESS_2_SHADER_READ_BIT;
+   const VkAccessFlags2 ssr = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      unsigned clusters;
+   } chips[] = {
+      {AGX_CHIP_G17S, 17, 4},
+      {AGX_CHIP_G17P, 17, 4},
+      {AGX_CHIP_G17D, 17, 8},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct fixture f;
+
+      /* 1. Positive: COMPUTE -> ALL_GRAPHICS with typed non-indirect access
+       *    (D3D12 SRV/CBV/RTV transition) defers flush to stream close, keeps
+       *    app_dispatch_end intact for direct compute overlap, and sets
+       *    pending_gfx_chain = HK_SYNC_GFX_STAGE_INDIRECT. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen,
+                              chips[c].clusters, false);
+      record_app_launch(&f, true);
+      void *saved_app_end = f.cs.app_dispatch_end;
+      record_memory_barrier(&f, comp, sw, all_gfx, sr | ssr);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_gfx_visibility_flush);
+      assert(f.cs.pending_gfx_chain == HK_SYNC_GFX_STAGE_INDIRECT);
+      assert(f.cs.app_dispatch_end == saved_app_end);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_gfx_visibility_flush);
+      alias_copy_fixture_fini(&f);
+
+      /* 2. Positive chaining: follow-up VERTEX_SHADER -> COMPUTE_SHADER
+       *    materializes the deferred ALL_GRAPHICS flush immediately. */
+      alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen,
+                              chips[c].clusters, false);
+      record_app_launch(&f, true);
+      record_memory_barrier(&f, comp, sw, all_gfx, ssr);
+      assert(f.cs.stats.flushes == 0 && f.cs.pending_gfx_visibility_flush);
+      record_memory_barrier(&f, vtx, 0, comp, sr);
+      assert(f.cs.stats.flushes == 1 && !f.cs.pending_gfx_visibility_flush);
+      alias_copy_fixture_fini(&f);
+
+      /* 3. Negative hazards: indirect/conditional/MEMORY_READ/empty access on
+       *    ALL_GRAPHICS, explicit DRAW_INDIRECT, and ALL_COMMANDS MUST flush
+       *    immediately. */
+      const struct {
+         VkPipelineStageFlags2 dst_stage;
+         VkAccessFlags2 dst_access;
+      } negs[] = {
+         {all_gfx, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT},
+         {all_gfx, VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT},
+         {all_gfx, VK_ACCESS_2_MEMORY_READ_BIT},
+         {all_gfx, 0},
+         {all_gfx | ind, sr},
+         {all_cmd, sr},
+      };
+      for (unsigned n = 0; n < ARRAY_SIZE(negs); ++n) {
+         alias_copy_fixture_init(&f, chips[c].chip, chips[c].gen,
+                                 chips[c].clusters, false);
+         record_app_launch(&f, true);
+         record_memory_barrier(&f, comp, sw, negs[n].dst_stage,
+                               negs[n].dst_access);
+         assert(f.cs.stats.flushes == 1);
+         assert(!f.cs.pending_gfx_visibility_flush);
+         alias_copy_fixture_fini(&f);
+      }
+   }
+
+   /* 4. Embedded-sampler and unused descriptor-buffer set scoping in
+    *    hk_cs_compute_image_blooms() and hk_fs2cs_needs_ssbo_flush(). */
+   {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, false);
+      const uint64_t bloom_a = UINT64_C(1) << 7;
+      struct hk_descriptor_set_layout static_layout = {0};
+      struct hk_descriptor_set set1 = {
+         .layout = &static_layout,
+         .cs_img_bloom = bloom_a,
+         .cs_storage_img_bloom = bloom_a,
+      };
+      struct hk_shader cs_shader = {
+         .info = {
+            .stage = MESA_SHADER_COMPUTE,
+            .reads_images = true,
+            .img_read_sets_mask = BITFIELD_BIT(1),
+         },
+      };
+      f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(1);
+      f.cmd.state.cs.descriptors.sets[1] = &set1;
+      /* Set 0 is an immutable embedded-sampler descriptor buffer. */
+      f.cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.embedded_samplers_mask = BITFIELD_BIT(0);
+
+      uint64_t access_bloom = 0, write_bloom = 0;
+      hk_cs_compute_image_blooms(&f.cmd, &cs_shader, NULL, false, true,
+                                 &access_bloom, &write_bloom);
+      assert(access_bloom == bloom_a && write_bloom == 0);
+
+      /* Non-embedded descriptor buffer on unused set 0 still keeps exact bloom
+       * for image set 1. */
+      f.cmd.state.cs.descriptors.embedded_samplers_mask = 0;
+      hk_cs_compute_image_blooms(&f.cmd, &cs_shader, NULL, false, true,
+                                 &access_bloom, &write_bloom);
+      assert(access_bloom == bloom_a && write_bloom == 0);
+
+      /* Negative: non-embedded descriptor buffer on image-used set 1 fails
+       * closed to UINT64_MAX. */
+      f.cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(1);
+      hk_cs_compute_image_blooms(&f.cmd, &cs_shader, NULL, false, true,
+                                 &access_bloom, &write_bloom);
+      assert(access_bloom == UINT64_MAX);
+
+      /* Negative: unknown img_read_sets_mask (0) with non-embedded buffer on
+       * set 0 fails closed to UINT64_MAX, while embedded sampler set 0 stays
+       * exact. */
+      cs_shader.info.img_read_sets_mask = 0;
+      f.cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.embedded_samplers_mask = 0;
+      hk_cs_compute_image_blooms(&f.cmd, &cs_shader, NULL, false, true,
+                                 &access_bloom, &write_bloom);
+      assert(access_bloom == UINT64_MAX);
+
+      f.cmd.state.cs.descriptors.embedded_samplers_mask = BITFIELD_BIT(0);
+      hk_cs_compute_image_blooms(&f.cmd, &cs_shader, NULL, false, true,
+                                 &access_bloom, &write_bloom);
+      assert(access_bloom == bloom_a);
+
+      /* FS2CS pending_memory_read_flush ignores embedded-sampler-only
+       * descriptor buffers and flushes on real descriptor buffers.
+       * FS2CS shaders are compiled as MESA_SHADER_COMPUTE. */
+      struct hk_shader fs_shader = {
+         .info = {.stage = MESA_SHADER_COMPUTE},
+      };
+      f.cs.pending_memory_read_flush = true;
+      f.cmd.state.gfx.descriptors.buffer_active = BITFIELD_BIT(0);
+      f.cmd.state.gfx.descriptors.embedded_samplers_mask = BITFIELD_BIT(0);
+      assert(!hk_fs2cs_needs_ssbo_flush(&f.cmd, &f.cs, &fs_shader, NULL));
+      f.cmd.state.gfx.descriptors.embedded_samplers_mask = 0;
+      assert(hk_fs2cs_needs_ssbo_flush(&f.cmd, &f.cs, &fs_shader, NULL));
+
+      alias_copy_fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -20917,6 +21074,7 @@ main(void)
    test_uab_set_isolation_and_coherent_xfer_barriers();
    test_g18g_pipeline_barrier_host_flush();
    test_g17d_safe_zero_write_and_stream_close_fast_paths();
+   test_agx3_all_graphics_defer_and_embedded_samplers();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

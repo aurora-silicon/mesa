@@ -3405,6 +3405,100 @@ test_coherent_xfer_allow_vis_only(void)
          0);
 }
 
+static void
+test_all_graphics_no_indirect_read(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 all_gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   const VkPipelineStageFlags2 draw_ind = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 cond =
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+   const VkPipelineStageFlags2 preproc =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_WRITE_BIT;
+
+   check("all_graphics_no_indirect_read: NULL rejected",
+         hk_dependency_all_graphics_no_indirect_read(NULL), 0);
+
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = all_gfx,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_UNIFORM_READ_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   check("all_graphics_no_indirect_read: typed shader/uniform reads admitted",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 1);
+
+   mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+   check("all_graphics_no_indirect_read: attachment accesses admitted",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 1);
+
+   mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   check("all_graphics_no_indirect_read: INDIRECT_COMMAND_READ rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
+   check("all_graphics_no_indirect_read: CONDITIONAL_RENDERING_READ rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   check("all_graphics_no_indirect_read: COMMAND_PREPROCESS_READ rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("all_graphics_no_indirect_read: MEMORY_READ rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   mb.dstAccessMask = 0;
+   check("all_graphics_no_indirect_read: empty dstAccessMask rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   mb.dstStageMask = all_gfx | draw_ind;
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   check("all_graphics_no_indirect_read: explicit DRAW_INDIRECT rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   mb.dstStageMask = all_gfx | cond;
+   check("all_graphics_no_indirect_read: explicit CONDITIONAL_RENDERING rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   mb.dstStageMask = all_gfx | preproc;
+   check("all_graphics_no_indirect_read: explicit COMMAND_PREPROCESS rejected",
+         hk_dependency_all_graphics_no_indirect_read(&dep), 0);
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = all_gfx,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   VkDependencyInfo img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+   check("all_graphics_no_indirect_read: image barrier SHADER_SAMPLED_READ admitted",
+         hk_dependency_all_graphics_no_indirect_read(&img_dep), 1);
+
+   ib.dstAccessMask = 0;
+   check("all_graphics_no_indirect_read: image barrier empty dstAccessMask rejected",
+         hk_dependency_all_graphics_no_indirect_read(&img_dep), 0);
+
+   ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("all_graphics_no_indirect_read: image barrier MEMORY_READ rejected",
+         hk_dependency_all_graphics_no_indirect_read(&img_dep), 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3452,6 +3546,7 @@ main(int argc, char **argv)
    test_non_cdm_src_only_and_att_mem_write_barriers();
    test_coherent_xfer_allow_clean_images();
    test_coherent_xfer_allow_vis_only();
+   test_all_graphics_no_indirect_read();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

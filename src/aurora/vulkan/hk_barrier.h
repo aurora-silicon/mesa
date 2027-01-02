@@ -197,6 +197,56 @@ hk_dependency_covers_indirect_read(const VkDependencyInfo *dep)
    return false;
 }
 
+/* Whether a sync2 dependency whose dstStageMask includes ALL_GRAPHICS_BIT
+ * targets only typed non-indirect accesses (no explicit DRAW_INDIRECT /
+ * CONDITIONAL_RENDERING / COMMAND_PREPROCESS stages, no indirect/conditional/
+ * preprocess/MEMORY_READ dst accesses, and no empty dstAccessMask on any
+ * ALL_GRAPHICS entry). Lets an open CDM stream defer its graphics visibility
+ * flush to stream close while pending_gfx_chain preserves ordering for any
+ * chained consumer or in-stream indirect/predicated compute dispatch. */
+static inline bool
+hk_dependency_all_graphics_no_indirect_read(const VkDependencyInfo *dep)
+{
+   if (!dep || hk_dependency_covers_indirect_read(dep))
+      return false;
+
+   const VkPipelineStageFlags2 explicit_indirect_stages =
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 indirect_dst_access =
+      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+      VK_ACCESS_2_MEMORY_READ_BIT;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->dstStageMask & explicit_indirect_stages)
+         return false;
+      if ((b->dstStageMask & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) &&
+          (!b->dstAccessMask || (b->dstAccessMask & indirect_dst_access)))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->dstStageMask & explicit_indirect_stages)
+         return false;
+      if ((b->dstStageMask & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) &&
+          (!b->dstAccessMask || (b->dstAccessMask & indirect_dst_access)))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      if (b->dstStageMask & explicit_indirect_stages)
+         return false;
+      if ((b->dstStageMask & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) &&
+          (!b->dstAccessMask || (b->dstAccessMask & indirect_dst_access)))
+         return false;
+   }
+   return true;
+}
+
 /* Whether a sync2 dependency declares only local compute-to-compute storage
  * buffer ordering (no image barriers, no queue-family ownership transfer, no
  * non-compute stages, no non-storage accesses, no unknown pNext extensions).

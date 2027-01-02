@@ -6638,21 +6638,22 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !hk_dependency_has_host_dst_stage(pDependencyInfo) &&
               !hk_dependency_has_qf_transfer_or_pnext(pDependencyInfo) &&
               (src_kinds & HK_SYNC_COMPUTE) && dst_kinds &&
-              !(dst_kinds &
-                (HK_SYNC_COMPUTE | HK_SYNC_XFER | HK_SYNC_GFX_INDIRECT)) &&
+              !(dst_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+              (!(dst_kinds & HK_SYNC_GFX_INDIRECT) ||
+               hk_dependency_all_graphics_no_indirect_read(pDependencyInfo)) &&
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->link_weak_end ||
                cs->current == cs->strong_flush_end)) {
       /* Compute -> strictly graphics-only barrier (VDM runs in a separate
-       * stream that waits on this CDM stream's end; ALL_GRAPHICS carries
-       * HK_SYNC_GFX_INDIRECT for in-stream indirect/predicated compute
-       * dispatches and is excluded above). Defer the visibility flush to
-       * stream close (hk_cdm_end_stream_flush()), keeping
-       * app_dispatch_end/overlap_precomp_end intact so later independent
-       * compute work keeps overlapping. Any barrier chaining back through
-       * pending_gfx_chain to compute/transfer/indirect/host, or any
-       * event/pass/fs2cs boundary, materializes the flush before that consumer
-       * runs. */
+       * stream that waits on this CDM stream's end). Explicit indirect/
+       * conditional stages and indirect/MEMORY_READ/empty dstAccessMask
+       * ALL_GRAPHICS barriers stay excluded above; typed non-indirect
+       * ALL_GRAPHICS barriers (e.g. D3D12 SRV/CBV/RTV transitions) defer the
+       * visibility flush to stream close (hk_cdm_end_stream_flush()), keeping
+       * app_dispatch_end/overlap_precomp_end intact for direct compute
+       * overlap while pending_gfx_chain == HK_SYNC_GFX_STAGE_INDIRECT keeps
+       * the weak ordering barrier before in-stream indirect/predicated compute
+       * dispatches and materializes the flush on any chained consumer. */
       deferred_gfx_vis = true;
       const bool gfx_vis_need_mem = alias_scope || stream_opt_img_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, gfx_vis_need_mem)) {

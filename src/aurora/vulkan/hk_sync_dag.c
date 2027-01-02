@@ -444,12 +444,14 @@ compute_at(const struct hk_sync_dag *d, uint64_t ord)
    return NULL;
 }
 
-/* A suffix of pure storage-image producers may be invisible to TA. Check
- * the dependencies they carry too, including a possible WAR with a render
- * that only read data. Never apply this to general compute or queries. */
+/* A suffix of pure storage-image producers, or non-image-writing compute
+ * producers covered only by HK_SYNC_GFX_IMG (strictly above ta_non_img), may
+ * be invisible to TA. Check the dependencies they carry too, including a
+ * possible WAR with a render that only read data. Never apply this to general
+ * image-writing compute or queries. */
 static uint64_t
 ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
-                  uint64_t c, uint64_t v)
+                  uint64_t c, uint64_t v, uint64_t ta_non_img)
 {
    const struct hk_sync_queue *q = d->q;
    const struct hk_sync_stream *s = &cs->sync;
@@ -460,8 +462,7 @@ ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
        cs->gen1_native_vertex_rq ||
        cs->timestamp.start.handle || cs->timestamp.vtx_end.handle ||
        cs->query_access || cs->g17p_timestamp_query || d->linear_alias ||
-       d->stale_images || d->stale_memory ||
-       (s->vtx_images && !use_dim && !use_bloom))
+       d->stale_images || d->stale_memory)
       return c;
 
    const uint64_t floor =
@@ -469,23 +470,33 @@ ta_compute_images(const struct hk_sync_dag *d, const struct hk_cs *cs,
    uint64_t covered = MAX2(v, q->retired_ord[HK_SYNC_VDM]);
    while (c > floor) {
       const struct hk_sync_cdm_rec *e = compute_at(d, c);
-      if (!e || !e->pure_opt_img || !e->write_img_dims)
+      if (!e)
          break;
-      uint8_t dims = e->write_img_dims;
-      if (d->compat_3d && (dims & (HK_IMG_DIM_2D | HK_IMG_DIM_3D)))
-         dims |= HK_IMG_DIM_2D | HK_IMG_DIM_3D;
-      const uint64_t rec_write_bloom =
-         (e->write_img_alias_gen == d->cur_alias_gen &&
-          e->write_img_bloom != 0)
-            ? e->write_img_bloom
-            : UINT64_MAX;
-      if (s->vtx_images) {
-         const bool skip_dim = use_dim && !(s->vtx_img_dims & dims);
-         const bool skip_bloom =
-            use_bloom && rec_write_bloom != UINT64_MAX &&
-            !(rec_write_bloom & s->vtx_img_bloom);
-         if (!skip_dim && !skip_bloom)
+      if (e->pure_opt_img && e->write_img_dims) {
+         if (s->vtx_images && !use_dim && !use_bloom)
             break;
+         uint8_t dims = e->write_img_dims;
+         if (d->compat_3d && (dims & (HK_IMG_DIM_2D | HK_IMG_DIM_3D)))
+            dims |= HK_IMG_DIM_2D | HK_IMG_DIM_3D;
+         const uint64_t rec_write_bloom =
+            (e->write_img_alias_gen == d->cur_alias_gen &&
+             e->write_img_bloom != 0)
+               ? e->write_img_bloom
+               : UINT64_MAX;
+         if (s->vtx_images) {
+            const bool skip_dim = use_dim && !(s->vtx_img_dims & dims);
+            const bool skip_bloom =
+               use_bloom && rec_write_bloom != UINT64_MAX &&
+               !(rec_write_bloom & s->vtx_img_bloom);
+            if (!skip_dim && !skip_bloom)
+               break;
+         }
+      } else if (e->no_img_writes && c > ta_non_img) {
+         /* Non-image-writing compute producer covered solely by an image-only
+          * TA wait: safe to skip for TA (even for bindless/UAB vertex shaders)
+          * once every transitive render dependency it carries is excluded. */
+      } else {
+         break;
       }
       for (uint64_t r = e->vdm_wait; r > covered; --r) {
          const struct hk_sync_vdm_att *att = render_at(q, r);
@@ -634,6 +645,24 @@ render_ta(const struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
    return filter_render ? ta_render_images(d, s, v) : v;
 }
 
+static uint64_t
+render_ta_non_img_cdm(const struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
+                      const struct hk_cs *cs, uint16_t kind)
+{
+   const struct hk_sync_stream *s = &cs->sync;
+   struct hk_sync_dep t = s->dep_ta_non_img_cdm;
+   if ((t.cut && (t.cut == cs || hk_sync_before(cs, t.cut))) ||
+       (d->stale_images && s->skip_fallback[HK_SYNC_CDM] && s->vtx_images))
+      t.cut = hk_sync_latest_before(cmd, HK_SYNC_CDM, cs);
+   uint16_t classes = hk_sync_render_ta_kind(kind, hk_sync_image_class(cmd));
+   classes |= hk_sync_stream_vtx_gates(s);
+   if (s->vtx_exec)
+      classes |= HK_SYNC_GFX_FRAG;
+   if (s->brl_transition)
+      classes = s->brl_carry;
+   return wait_for(d, s, HK_SYNC_CDM, t, classes, true);
+}
+
 void
 hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
                  struct hk_cs *cs, uint16_t kind, struct hk_sync_resolved *r)
@@ -655,9 +684,11 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
          ta[sq] = full[sq];
       }
    }
-   if (!compute)
-      ta[HK_SYNC_CDM] =
-         ta_compute_images(d, cs, ta[HK_SYNC_CDM], ta[HK_SYNC_VDM]);
+   if (!compute) {
+      const uint64_t ta_non_img = render_ta_non_img_cdm(d, cmd, cs, kind);
+      ta[HK_SYNC_CDM] = ta_compute_images(d, cs, ta[HK_SYNC_CDM],
+                                          ta[HK_SYNC_VDM], ta_non_img);
+   }
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       uint64_t both = s->vtx_indirect ? d->indirect[sq] : 0;
@@ -680,6 +711,8 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
       const uint64_t ord = d->base[HK_SYNC_CDM] + r->index;
       const bool pure =
          !d->stale_images && hk_sync_pure_image_compute(cs, kind);
+      const bool no_img_writes =
+         !pure && !d->stale_images && hk_sync_no_image_write_compute(cs, kind);
       d->local_cdm[ord % HK_SYNC_RECENT_CDM] = (struct hk_sync_cdm_rec){
          .ordinal = ord,
          .vdm_wait = MAX2(full[HK_SYNC_VDM], ta[HK_SYNC_VDM]),
@@ -689,6 +722,7 @@ hk_sync_dag_node(struct hk_sync_dag *d, struct hk_cmd_buffer *cmd,
          .write_img_alias_gen = d->cur_alias_gen,
          .write_img_dims = pure ? s->cdm_write_img_dims : 0,
          .pure_opt_img = pure,
+         .no_img_writes = no_img_writes,
       };
    }
 }
