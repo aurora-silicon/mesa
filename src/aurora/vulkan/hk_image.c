@@ -1492,6 +1492,14 @@ hk_GetPhysicalDeviceImageFormatProperties2(
          ext_mem_props = &ext_mem_props_storage;
          break;
 
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+         if (!pdev->vk.supported_extensions.EXT_external_memory_host) {
+            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                             "VK_EXT_external_memory_host is not supported");
+         }
+         ext_mem_props = &hk_host_ptr_mem_props;
+         break;
+
       default:
          /* From the Vulkan 1.3.256 spec:
           *
