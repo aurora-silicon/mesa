@@ -4866,6 +4866,20 @@ main(int argc, char **argv)
       return 77;
    }
 
+   /* The dedicated CI replay must exercise every 16-lane path. The generic
+    * CPU-driver run may still skip feature-dependent sections. */
+   const char *require_16 = getenv("AURORA_TEST_REQUIRE_16_LANES");
+   if (require_16 && require_16[0] && strcmp(require_16, "0") != 0 &&
+       (morton_only || ctx.lanes != 16 || !ctx.can_encode || !ctx.can_sort ||
+        !ctx.can_build)) {
+      fprintf(stderr, "Required 16-lane AGX3C coverage unavailable "
+              "(morton_only=%d lanes=%u encode=%d sort=%d build=%d)\n",
+              morton_only, ctx.lanes, ctx.can_encode, ctx.can_sort,
+              ctx.can_build);
+      fini(&ctx);
+      return 1;
+   }
+
    if (morton_only) {
       if (ctx.can_sort) {
          check_packed_merge(&ctx);
