@@ -3028,6 +3028,9 @@ agx_ilp_schedule(agx_context *ctx)
  * forward cap on the halves its own definitions hold. */
 #define AGX_ILP_FS_SAMPLE_SLACK 16
 #define AGX_ILP_FS_SAMPLE_HALVES 88
+/* Each sample issue gets credit for at most this many earlier samples
+ * whose results have not been consumed yet. */
+#define AGX_ILP_SAMPLE_OVERLAP_LIMIT 8u
 /* Samples a fragment block may issue ahead of the first unissued one. */
 #define AGX_ILP_FS_HOIST_SAMPLES 6
 
@@ -4685,7 +4688,8 @@ agx_measure_sample_overlaps(const agx_context *ctx,
          }
 
          if (ilp_is_sample(ctx, I)) {
-            const uint32_t s_ov = MIN2(s_in_flight, 8u);
+            const uint32_t s_ov =
+               MIN2(s_in_flight, AGX_ILP_SAMPLE_OVERLAP_LIMIT);
             const uint32_t m_ov = MIN2(m_in_flight, 8u);
             if (!loop) {
                out->nonloop_overlaps += s_ov;
@@ -7581,9 +7585,11 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
       ralloc_free(memctx);
       return;
    }
+   bool has_loop = false;
    agx_foreach_block(ctx, block) {
       agx_foreach_successor(block, succ) {
          if (succ->loop_header && succ->index <= block->index) {
+            has_loop = true;
             for (unsigned i = succ->index; i <= block->index; ++i)
                in_loop[i] = true;
          }
@@ -9085,14 +9091,26 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                          agx3_cs_step_ra_cap > 0 && ra_size16))) {
                bool scheduled = false;
                if (!agx3_small_compute_samples && (!dynamic || growth > 0)) {
+                  /* The normal lookahead advances on issue, so independent
+                   * taps can all become live before the first use. In the
+                   * split-remat trial, advance on consumption instead. Allow
+                   * one more tap than the overlap limit so the next issue
+                   * can still overlap eight outstanding samples. */
+                  const bool bounded_samples =
+                     agx3b_compute && dynamic && !has_loop && !copy && !loads &&
+                     ctx->occupancy_remat_cap && ctx->compute_split_remat &&
+                     samples > AGX_ILP_SAMPLE_OVERLAP_LIMIT;
+                  const unsigned window =
+                     bounded_samples ? AGX_ILP_SAMPLE_OVERLAP_LIMIT + 1
+                     : copy          ? AGX_ILP_M5_COPY_SAMPLES
+                                     : AGX_ILP_FS_HOIST_SAMPLES;
                   scheduled = ilp_schedule_block(
                      ctx, block, memctx, native_uniforms, alu_latency,
                      16 * alu_latency, growth, 0, NULL, false, true,
-                     AGX_ILP_FS_SAMPLE_HALVES,
-                     copy ? AGX_ILP_M5_COPY_SAMPLES : AGX_ILP_FS_HOIST_SAMPLES,
-                     copy, !ctx->key->dev.emit_agx3d && loads > 0, false, false,
-                     false, false, false, false,
-                     false, false, false, &dag_state);
+                     AGX_ILP_FS_SAMPLE_HALVES, window, copy,
+                     !ctx->key->dev.emit_agx3d && loads > 0, bounded_samples,
+                     false, false, false, false, false, false, false, false,
+                     &dag_state);
                }
                if (!scheduled && !copy && (dynamic || m5_dense_sample_trial) &&
                    (m5_compute || agx3b_compute) &&

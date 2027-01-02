@@ -1008,6 +1008,10 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryKeepsLoopOverlap)
    EXPECT_FALSE(agx3b_texture_cliff_retry_better(&base, &cand));
    EXPECT_FALSE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
 
+   /* Even a one-point loss must be recovered by scheduling. */
+   cand.nonloop_sample_overlaps = base.nonloop_sample_overlaps - 1;
+   EXPECT_FALSE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+
    /* Few-texture ALU shaders are unaffected so they can still step down. */
    base.stats.texture_operations = 2;
    EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
@@ -1841,6 +1845,65 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLiftsOccupancyTierOnAgx3b)
    EXPECT_EQ(buf_info.stats.fills, 0u);
    EXPECT_EQ(buf_info.scratch_size, 0u);
    EXPECT_LE(buf_info.nr_gprs, 112u);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, StraightLineRgbTapsKeepFullOverlap)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "rgb_tap_reduction");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *acc = nir_imm_float(&b, 0);
+   nir_def *taps[17];
+   for (unsigned i = 0; i < ARRAY_SIZE(taps); ++i) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_backend1, nir_vec2(&b, nir_iadd_imm(&b, tid, i), tid));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      taps[i] = &tex->def;
+   }
+
+   for (nir_def *tap : taps) {
+      for (unsigned c = 0; c < 3; ++c) {
+         acc = nir_ffma(&b, acc, nir_channel(&b, tap, c),
+                        nir_channel(&b, tap, (c + 1) % 3));
+      }
+   }
+   nir_def *dst =
+      nir_iadd(&b, base, nir_u2u64(&b, nir_imul_imm(&b, tid, 4)));
+   nir_intrinsic_set_align(nir_store_global(&b, acc, dst), 4, 0);
+
+   agx_preprocess_nir(b.shader);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   agx_shader_part part = {};
+   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   free(part.binary);
+   ralloc_free(b.shader);
+   ASSERT_TRUE(ok);
+
+   /* The issue-based schedule needs 128 halves (832 threads). Retain the
+    * maximum possible overlap, sum(min(i, 8)) for i = 0..16, at 1024. */
+   const agx_shader_info &info = part.info;
+   EXPECT_EQ(info.stats.texture_operations, ARRAY_SIZE(taps));
+   EXPECT_EQ(info.nonloop_sample_overlaps, 100u);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.scratch_size, 0u);
+   ASSERT_GT(info.nr_gprs, 0u);
+   EXPECT_LE(info.nr_gprs, 104u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
 }
 
 TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)

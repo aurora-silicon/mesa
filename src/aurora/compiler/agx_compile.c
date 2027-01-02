@@ -40803,8 +40803,7 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
          const bool agx3b_sample_overlap_ok =
             !(agx3b_main && m5_compute && target != 0 && !spilling &&
               !out->uses_ray_traversal && !has_loop &&
-              out->has_dense_sample_block &&
-              (trials[i].pressure_first || trials[i].unhoist)) ||
+              out->has_dense_sample_block) ||
             agx3b_compute_occ_preserves_sample_overlap(out, &info);
 
          const bool compute_unhoist_mlp_ok =

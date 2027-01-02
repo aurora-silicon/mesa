@@ -16966,8 +16966,9 @@ TEST(NativeForms, GuardedConstantSelectTimesConstantCompiles)
       nir_push_else(&b, NULL);
       nir_def *other = nir_ixor(&b, z, w);
       nir_pop_if(&b, NULL);
-      nir_store_global(&b, nir_if_phi(&b, y, other),
-                       nir_load_preamble(&b, 1, 64, .base = 4),
+      /* Emit the phi before the address load regardless of argument order. */
+      nir_def *value = nir_if_phi(&b, y, other);
+      nir_store_global(&b, value, nir_load_preamble(&b, 1, 64, .base = 4),
                        .align_mul = 4);
       nir_validate_shader(b.shader, "guarded select times 32");
 
