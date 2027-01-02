@@ -24,33 +24,70 @@ export CCACHE_COMPILERCHECK=content
 export CCACHE_NAMESPACE=mesa-asahi
 ccache --zero-stats
 
-meson setup build \
+# Optional timing-only receipts: preserve the existing one-shell build, cache
+# environment and fail-fast control flow. Never record command arguments/output.
+phase_receipt=""
+if [[ -n "${RUNNER_TEMP:-}" ]]; then
+  phase_receipt="$RUNNER_TEMP/mesa-phase-timing.jsonl"
+  if ! : > "$phase_receipt"; then
+    echo "Phase timing unavailable" >&2
+    phase_receipt=""
+  fi
+fi
+run_phase() {
+  local stage=$1 marker="" rc=0
+  shift
+  if [[ -n "$phase_receipt" ]]; then
+    marker=$(python3 -c 'import time; print(time.time_ns(), time.monotonic_ns())') || marker=""
+  fi
+  # All wrapped operations are external commands, not shell functions. Return
+  # their exact status so set -e at the call site keeps the original semantics.
+  "$@" || rc=$?
+  if [[ -n "$marker" ]]; then
+    python3 - "$phase_receipt" "$stage" "$marker" "$rc" <<'PY_PHASE' || echo "Phase timing unavailable" >&2
+import json, sys, time
+end_mono = time.monotonic_ns()
+end_wall = time.time_ns()
+start_wall, start_mono = map(int, sys.argv[3].split())
+if end_mono >= start_mono:
+    with open(sys.argv[1], "a", encoding="utf-8") as f:
+        print(json.dumps({
+            "stage": sys.argv[2], "start_wall_ns": start_wall,
+            "end_wall_ns": end_wall, "duration_ns": end_mono - start_mono,
+            "exit_code": int(sys.argv[4]),
+        }, separators=(",", ":")), file=f)
+PY_PHASE
+  fi
+  return "$rc"
+}
+
+run_phase aurora-setup meson setup build \
   -Dgallium-drivers=aurora -Dvulkan-drivers=aurora \
   -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
-meson compile -C build
+run_phase aurora-compile meson compile -C build
 # Per-test timeouts only catch hangs. The default ones (30 s for most tests) are
 # close to the compile-heavy unit tests' runtime on a loaded shared runner, where
 # several of them time out together and pass on re-run, so give them 3x.
-meson test -C build --suite asahi --suite poly --suite gallivm --suite vulkan \
+run_phase aurora-tests meson test -C build --suite asahi --suite poly --suite gallivm --suite vulkan \
   --suite nir --suite glsl \
   --num-processes "$(nproc)" \
   --timeout-multiplier 3 --print-errorlogs
 
 # Test Lavapipe in a build of its own, as the runtime package is made from the
 # one above.
-meson setup build-lavapipe \
+run_phase lavapipe-setup meson setup build-lavapipe \
   -Dgallium-drivers= -Dvulkan-drivers=swrast -Dplatforms= \
   -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
   -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dbuild-tests=true
-meson test -C build-lavapipe --suite lavapipe \
+run_phase lavapipe-tests meson test -C build-lavapipe --suite lavapipe \
   --timeout-multiplier 3 --print-errorlogs
 
 # Borealis tests that run its shaders on Lavapipe use eight lanes or fewer above,
 # on Fedora's Lavapipe. Run them with 16 on this one: Mesa releases without
 # 06cfd2aee769 overflow the stack there. The wrapper replaces the width that
 # Meson sets.
-meson compile -C build-lavapipe vulkan_lvp lvp_devenv_icd
-meson devenv -C build-lavapipe \
+run_phase lavapipe-compile meson compile -C build-lavapipe vulkan_lvp lvp_devenv_icd
+run_phase borealis-lavapipe-16 meson devenv -C build-lavapipe \
   meson test -C "$PWD/build" --no-rebuild --suite lavapipe \
   --wrapper 'env LP_NATIVE_VECTOR_WIDTH=512' --logbase lavapipe-16-lanes \
   --num-processes "$(nproc)" --timeout-multiplier 3 --print-errorlogs

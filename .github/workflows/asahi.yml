@@ -244,6 +244,16 @@ jobs:
           path: ~/.cache/ccache
           key: ${{ steps.objects.outputs.cache-primary-key }}
 
+      - name: Upload Mesa phase timing
+        if: always() && !cancelled() && matrix.compiler == 'clang'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: asahi-phase-timing-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mesa-phase-timing.jsonl
+          if-no-files-found: ignore
+          retention-days: 5
+
       - name: Upload test logs
         if: failure() && matrix.compiler == 'clang'
         uses: actions/upload-artifact@v4
