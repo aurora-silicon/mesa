@@ -24,6 +24,15 @@ hk_update_buffer_use_imm_writes(uint64_t dst_offset, uint64_t range)
           ((dst_offset | range) & 3u) == 0;
 }
 
+static inline bool
+hk_fill_buffer_use_imm_writes(uint64_t address, uint64_t dst_offset,
+                              uint64_t size)
+{
+   return address != 0 && size <= UINT64_MAX - address &&
+          hk_update_buffer_use_imm_writes(dst_offset, size) &&
+          (address & 3u) == 0;
+}
+
 /* Retain 16-byte uvec4 vectorization for the bulk of a 16-byte-aligned
  * vkCmdUpdateBuffer payload even when its size has a 4/8/12-byte tail. */
 static inline bool

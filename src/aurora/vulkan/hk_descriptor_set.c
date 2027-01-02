@@ -3351,6 +3351,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
    if (!push_set || !layout || !set)
       return false;
 
+   push_set->update_gen++;
+
    if (hash_changed || cov.vs_images) {
       push_set->vs_img_bloom = 0;
       push_set->vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;

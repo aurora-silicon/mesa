@@ -282,9 +282,9 @@ check_no_dependency(void)
    expect("copies that read the same bytes overlap", true);
 
    begin();
-   fill(b, 0, 64);
+   fill(b, 0, 128);
    mark();
-   fill(b, 64, 64);
+   fill(b, 128, 128);
    expect("adjacent fills overlap", true);
 
    begin();
@@ -294,7 +294,7 @@ check_no_dependency(void)
    expect("adjacent updates overlap", true);
 
    begin();
-   fill(b, 0, 64);
+   fill(b, 0, 128);
    mark();
    update(b, 1024, 256);
    expect("a fill and an update overlap", true);
@@ -312,10 +312,10 @@ check_no_dependency(void)
    expect("a copy overlaps a dispatch", true);
 
    begin();
-   fill(b, 1024, 64);
+   fill(b, 1024, 128);
    mark();
    queued_copy(a, 0, b, 0);
-   fill(b, 2048, 64);
+   fill(b, 2048, 128);
    expect("queued copies overlap a fill", true);
 }
 
@@ -355,13 +355,13 @@ check_same_bytes(void)
    expect("a copy waits for one before a dispatch", false);
 
    begin();
-   fill(b, 0, 64);
+   fill(b, 0, 128);
    mark();
-   fill(b, 60, 64);
+   fill(b, 120, 128);
    expect("a fill waits for a fill of the same bytes", false);
 
    begin();
-   fill(b, 0, 64);
+   fill(b, 0, 128);
    mark();
    copy(b, 0, a, 0);
    expect("a copy waits for a fill of its source", false);
@@ -373,10 +373,10 @@ check_same_bytes(void)
    expect("an update waits for an update of the same bytes", false);
 
    begin();
-   fill(b, 0, 64);
+   fill(b, 0, 128);
    mark();
    queued_copy(b, 0, a, 0);
-   fill(b, 2048, 64);
+   fill(b, 2048, 128);
    expect("queued copies wait for a fill of their source", false);
 
    /* The launch that waited starts over: nothing before it still runs. */
@@ -457,7 +457,7 @@ check_dependencies(void)
    hk_copy_pending_flush(cmd);
    mark();
    CHECK(last.launches == 1);
-   fill(b, 2048, 64);
+   fill(b, 2048, 128);
    expect("queued copies that crossed a barrier order a fill", false);
 }
 
@@ -503,14 +503,87 @@ check_updates(void)
 }
 
 static void
+check_small_fill_imm_writes(void)
+{
+   if (!agx_chip_agx3_path(chip))
+      return;
+
+   /* Positive: consecutive 4..64B fills coalesce into cs->imm_writes with
+    * zero intermediate launches, and overlapping ranges deduplicate in place
+    * preserving WAW order. */
+   begin();
+   PROC(CmdFillBuffer)(cb, b, 0, 16, 0x11111111u);
+   PROC(CmdFillBuffer)(cb, b, 16, 16, 0x22222222u);
+   struct hk_cs *cs = stream();
+   const bool coalesced =
+      cs->stats.cmds == 0 && !cs->imm_writes_ordered &&
+      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write) == 8;
+   PROC(CmdFillBuffer)(cb, b, 8, 16, 0xdeadbeefu);
+   const unsigned n =
+      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write);
+   bool dedup_ok = coalesced && cs->stats.cmds == 0 && n == 8 &&
+                   !cs->imm_writes_ordered;
+   if (dedup_ok) {
+      const uint32_t expected[8] = {
+         0x11111111u, 0x11111111u, 0xdeadbeefu, 0xdeadbeefu,
+         0xdeadbeefu, 0xdeadbeefu, 0x22222222u, 0x22222222u,
+      };
+      const struct libagx_imm_write *writes = cs->imm_writes.data;
+      for (unsigned i = 0; i < 8; ++i)
+         dedup_ok &= (writes[i].value == expected[i]);
+   }
+   end("small fills coalesce and deduplicate overlapping WAW ranges", dedup_ok);
+
+   /* Negative / boundary: >= 64 words switches to ordered sequential stores
+    * so later overlapping writes never race earlier entries. */
+   begin();
+   for (unsigned i = 0; i < 16; ++i)
+      PROC(CmdFillBuffer)(cb, b, i * 16, 16, 0x10000000u + i);
+   cs = stream();
+   const bool still_unordered =
+      !cs->imm_writes_ordered &&
+      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write) == 64;
+   PROC(CmdFillBuffer)(cb, b, 0, 16, 0xabcdef01u);
+   const bool ordered_on_overflow =
+      still_unordered && cs->imm_writes_ordered &&
+      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write) == 68;
+   end("small fills switch to ordered kernel past 64 words",
+       ordered_on_overflow);
+
+   /* Negative / barrier: intervening transfer barrier drains imm_writes. */
+   begin();
+   PROC(CmdFillBuffer)(cb, b, 0, 16, 0x33333333u);
+   cs = stream();
+   const bool queued_before_barrier = cs->imm_writes.size > 0 && cs->stats.cmds == 0;
+   barrier(STAGE(CLEAR), ACCESS(TRANSFER_WRITE), STAGE(COMPUTE_SHADER),
+           ACCESS(SHADER_STORAGE_READ), false);
+   const bool drained_by_barrier =
+      queued_before_barrier && cs->imm_writes.size == 0 && cs->stats.cmds == 1;
+   end("transfer barrier drains coalesced small fills", drained_by_barrier);
+
+   /* Negative / size > 64B: larger fill drains pending small fills first. */
+   begin();
+   PROC(CmdFillBuffer)(cb, b, 0, 16, 0x44444444u);
+   cs = stream();
+   const bool queued_before_large = cs->imm_writes.size > 0 && cs->stats.cmds == 0;
+   fill(b, 0, 128);
+   const bool drained_by_large =
+      queued_before_large && cs->imm_writes.size == 0 &&
+      (cs->stats.cmds >= 2 ||
+       (cs->stats.cmds == 1 && stream() != cs && stream()->stats.cmds >= 1));
+   end("large fill drains pending small fills before direct dispatch",
+       drained_by_large);
+}
+
+static void
 check_limits(void)
 {
    unsigned kept = 0;
    begin();
-   fill(b, 0, 64);
+   fill(b, 0, 128);
    for (unsigned i = 1; i <= 2 * HK_XFER_OVERLAP_MAX; ++i) {
       mark();
-      fill(b, i * 64, 64);
+      fill(b, i * 128, 128);
       const bool overlap = overlaps();
       CHECK(overlap == (i % HK_XFER_OVERLAP_MAX != 0));
       kept += !overlap;
@@ -520,12 +593,12 @@ check_limits(void)
    /* A fill of this size writes through the image hardware, whose launch
     * neither overlaps the one before it nor lets the next one overlap. */
    begin();
-   fill(b, 0, 64);
+   fill(b, 0, 128);
    mark();
    fill(big, 0, BIG_SIZE);
    const bool before = overlaps();
    mark();
-   fill(b, 1024, 64);
+   fill(b, 1024, 128);
    const bool after = overlaps();
    end("a fill through the image hardware stays alone", !before && !after);
 }
@@ -720,6 +793,7 @@ main(void)
    check_dependencies();
    check_skipped_flush();
    check_updates();
+   check_small_fill_imm_writes();
    check_limits();
 
    PROC(DestroyPipeline)(device, pipeline, NULL);

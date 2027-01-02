@@ -1229,6 +1229,134 @@ test_root_upload_fs_root_o1_proof_propagation(void)
    fixture_fini(&f);
 }
 
+static void
+test_meta_end_preserves_compute_root_lru(void)
+{
+   struct root_upload_fixture f;
+   fixture_init(&f, 0xaa);
+
+   struct hk_descriptor_state *desc = &f.cmd.state.cs.descriptors;
+   const uint32_t cs_root_size =
+      (uint32_t)hk_root_descriptor_offset(push) + 32u;
+   f.cs_shader.root_descriptor_size = cs_root_size;
+
+   desc->root.sets[0] = UINT64_C(0x300000);
+   desc->set_sizes[0] = 256;
+   desc->buffer_active = BITFIELD_BIT(0);
+   desc->minmax_sets_mask = BITFIELD_BIT(0);
+   desc->border_sets_mask = BITFIELD_BIT(0);
+   desc->root.cs.constant_data_addr = UINT64_C(0x400000);
+   const uint32_t app_push[4] = {0x11111111u, 0x22222222u, 0x33333333u,
+                                 0x44444444u};
+   memcpy(desc->root.push, app_push, sizeof(app_push));
+   desc->generation = 5;
+   desc->root_value_gen = 2;
+   desc->non_push_generation = 3;
+   desc->non_dynbuf_generation = 3;
+
+   struct hk_push_descriptor_set *push0 = calloc(1, sizeof(*push0));
+   CHECK(push0 != NULL);
+   push0->size = 64;
+   push0->update_gen = 7;
+   push0->has_minmax_sampler = true;
+   push0->border_sampler_flags = 0x3u;
+   desc->push[0] = push0;
+
+   /* Seed compute root LRU with the application's root table. */
+   const uint64_t app_root_gpu =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(app_root_gpu != 0);
+   CHECK(f.cmd.state.upload_stats.root_uploads == 1);
+   const uint64_t orig_inval_gen = hk_descriptor_root_inval_gen(desc);
+   f.cmd.g17p_cs_fast.valid = true;
+
+   /* 1. Positive (pure libagx meta): zero descriptor/push/cs edits preserve
+    *    generations, g17p_cs_fast, root LRU, and push0 sampler flags. */
+   struct hk_meta_save save;
+   hk_meta_begin(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(f.cmd.in_meta);
+   CHECK(!push0->has_minmax_sampler && push0->border_sampler_flags == 0);
+   hk_meta_end(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(!f.cmd.in_meta);
+   CHECK(desc->non_push_generation == 3);
+   CHECK(desc->non_dynbuf_generation == 3);
+   CHECK(desc->generation == 5);
+   CHECK(hk_descriptor_root_inval_gen(desc) == orig_inval_gen);
+   CHECK(f.cmd.g17p_cs_fast.valid);
+   CHECK(push0->has_minmax_sampler && push0->border_sampler_flags == 0x3u);
+   CHECK(desc->minmax_sets_mask == BITFIELD_BIT(0));
+   CHECK(desc->border_sets_mask == BITFIELD_BIT(0));
+   CHECK(hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader) ==
+         app_root_gpu);
+   CHECK(f.cmd.state.upload_stats.root_uploads == 1);
+
+   /* 2. Positive (push-constant-only compute meta): mutating push constants
+    *    and uploading a meta root restores push bytes, preserves inval_gen,
+    *    and hits the application's root in the 8-entry LRU with zero upload. */
+   hk_meta_begin(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   const uint32_t meta_push[4] = {0xaaaa0001u, 0xaaaa0002u, 0xaaaa0003u,
+                                  0xaaaa0004u};
+   memcpy(desc->root.push, meta_push, sizeof(meta_push));
+   hk_root_mark_push_dirty(desc);
+   desc->generation++;
+   desc->root_value_gen++;
+   const uint64_t meta_root_gpu =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(meta_root_gpu != 0 && meta_root_gpu != app_root_gpu);
+   CHECK(f.cmd.state.upload_stats.root_uploads == 2);
+   hk_meta_end(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(memcmp(desc->root.push, app_push, sizeof(app_push)) == 0);
+   CHECK(desc->non_push_generation == 3);
+   CHECK(desc->non_dynbuf_generation == 3);
+   CHECK(hk_descriptor_root_inval_gen(desc) == orig_inval_gen);
+   CHECK(hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader) ==
+         app_root_gpu);
+   CHECK(f.cmd.state.upload_stats.root_uploads == 2);
+
+   /* 3. Negative (root.cs modified): restores root.cs and invalidates
+    *    g17p_cs_fast while still preserving set-0 generations. */
+   f.cmd.g17p_cs_fast.valid = true;
+   hk_meta_begin(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   desc->root.cs.constant_data_addr = UINT64_C(0x99990000);
+   hk_meta_end(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(desc->root.cs.constant_data_addr == UINT64_C(0x400000));
+   CHECK(!f.cmd.g17p_cs_fast.valid);
+   CHECK(desc->non_push_generation == 3);
+   CHECK(hk_descriptor_root_inval_gen(desc) == orig_inval_gen);
+
+   /* 4. Negative (push[0] mutated inside nested meta): inner restore bumps
+    *    push0->update_gen so outer hk_meta_end detects modification and falls
+    *    back to full set-0 restore & LRU invalidation. */
+   struct hk_meta_save outer_save, inner_save;
+   hk_meta_begin(&f.cmd, &outer_save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_meta_begin(&f.cmd, &inner_save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   push0->update_gen++;
+   push0->data[0] = 0x5au;
+   hk_meta_end(&f.cmd, &inner_save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(desc->non_push_generation == 4);
+   CHECK(desc->non_dynbuf_generation == 4);
+   CHECK(push0->data[0] == 0);
+   hk_meta_end(&f.cmd, &outer_save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(desc->non_push_generation == 5);
+   CHECK(desc->non_dynbuf_generation == 5);
+   CHECK(hk_descriptor_root_inval_gen(desc) != orig_inval_gen);
+
+   /* 5. Negative (set 0 descriptor buffer address changed): triggers full
+    *    restore and bumps non_push_generation / non_dynbuf_generation. */
+   const uint64_t np_before = desc->non_push_generation;
+   const uint64_t nd_before = desc->non_dynbuf_generation;
+   hk_meta_begin(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   desc->root.sets[0] = UINT64_C(0x77770000);
+   hk_meta_end(&f.cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(desc->root.sets[0] == UINT64_C(0x300000));
+   CHECK(desc->non_push_generation == np_before + 1);
+   CHECK(desc->non_dynbuf_generation == nd_before + 1);
+
+   util_dynarray_fini(&f.cmd.meta_push_saves);
+   free(push0);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1239,6 +1367,7 @@ main(void)
    test_root_upload_8_entry_lru_and_invalidation();
    test_root_upload_streaming_backoff_and_cycle_recovery();
    test_root_upload_fs_root_o1_proof_propagation();
+   test_meta_end_preserves_compute_root_lru();
    printf("hk root upload: PASS\n");
    return 0;
 }

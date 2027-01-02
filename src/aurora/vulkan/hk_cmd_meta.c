@@ -139,6 +139,7 @@ hk_copy_push_descriptor_set(struct hk_push_descriptor_set *dst,
    dst->immutable_samplers_hash = src->immutable_samplers_hash;
    dst->layout_flags = src->layout_flags;
    dst->size = src->size;
+   dst->update_gen = src->update_gen;
    dst->has_minmax_sampler = src->has_minmax_sampler;
    dst->border_sampler_flags = src->border_sampler_flags;
    if (src->size > dst->dirty_size)
@@ -175,6 +176,7 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       hk_root_mark_dirty(desc);
    } else {
       save->shaders[MESA_SHADER_COMPUTE] = cmd->state.cs.shader;
+      memcpy(save->cs_root, &desc->root.cs, sizeof(desc->root.cs));
    }
 
    save->vb0 = cmd->state.gfx.vb[0];
@@ -183,6 +185,7 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    save->desc0_update_seq = desc->set_update_seq[0];
    save->has_push_desc0 = desc->push[0];
    save->push_active0 = !!(desc->push_active & BITFIELD_BIT(0));
+   save->push_dirty0 = !!(desc->push_dirty & BITFIELD_BIT(0));
    save->buffer_active0 = !!(desc->buffer_active & BITFIELD_BIT(0));
    save->minmax_set0 = !!(desc->minmax_sets_mask & BITFIELD_BIT(0));
    save->border_set0 = !!(desc->border_sets_mask & BITFIELD_BIT(0));
@@ -191,6 +194,8 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    save->embedded_samplers0 = !!(desc->embedded_samplers_mask & BITFIELD_BIT(0));
    save->buffer_set0 = desc->root.sets[0];
    save->buffer_set_size0 = desc->set_sizes[0];
+   save->non_push_generation = desc->non_push_generation;
+   save->non_dynbuf_generation = desc->non_dynbuf_generation;
    if (save->has_push_desc0) {
       /* Saved off the stack, and only the bytes the layout uses: a push set
        * can be HK_PUSH_DESCRIPTOR_SET_SIZE, and meta operations nest. */
@@ -198,6 +203,9 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       const size_t bytes = ALIGN_POT(
          offsetof(struct hk_push_descriptor_set, data) + src->size, 8);
       save->push_desc0_offset = cmd->meta_push_saves.size;
+      save->push_desc0_update_gen = src->update_gen;
+      save->push_desc0_minmax = src->has_minmax_sampler;
+      save->push_desc0_border = src->border_sampler_flags;
       void *dst = util_dynarray_grow_bytes(&cmd->meta_push_saves, 1, bytes);
       if (dst != NULL) {
          hk_copy_push_descriptor_set(dst, src);
@@ -261,6 +269,79 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
             VkPipelineBindPoint bind_point)
 {
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
+
+   /* Pure libagx and push-constant-only compute meta ops (buffer copies,
+    * clears, fills, raw resolves) never touch descriptor set 0. Keep
+    * non_push_generation and non_dynbuf_generation intact so the application's
+    * 8-entry compute root LRU, g17p_cs_fast, and g17p_cs_cache survive. */
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      const bool push0_untouched =
+         (!save->has_push_desc0 && desc->push[0] == NULL) ||
+         (save->has_push_desc0 && desc->push[0] != NULL &&
+          desc->push[0]->update_gen == save->push_desc0_update_gen);
+      const bool set0_untouched =
+         desc->non_push_generation == save->non_push_generation &&
+         desc->non_dynbuf_generation == save->non_dynbuf_generation &&
+         push0_untouched &&
+         !!(desc->push_dirty & BITFIELD_BIT(0)) == save->push_dirty0 &&
+         !!(desc->push_active & BITFIELD_BIT(0)) == save->push_active0 &&
+         !!(desc->buffer_active & BITFIELD_BIT(0)) == save->buffer_active0 &&
+         desc->sets[0] == save->desc0 &&
+         desc->set_update_seq[0] == save->desc0_update_seq &&
+         desc->root.sets[0] == save->buffer_set0 &&
+         desc->set_sizes[0] == save->buffer_set_size0;
+      if (set0_untouched) {
+         if (save->minmax_set0)
+            desc->minmax_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+         else
+            desc->minmax_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+         if (save->border_set0)
+            desc->border_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+         else
+            desc->border_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+         if (save->deferred_rgba4_set0)
+            desc->deferred_rgba4_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+         else
+            desc->deferred_rgba4_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+         if (save->embedded_samplers0)
+            desc->embedded_samplers_mask |= (uint16_t)BITFIELD_BIT(0);
+         else
+            desc->embedded_samplers_mask &= (uint16_t)~BITFIELD_BIT(0);
+
+         if (save->has_push_desc0) {
+            desc->push[0]->has_minmax_sampler = save->push_desc0_minmax;
+            desc->push[0]->border_sampler_flags = save->push_desc0_border;
+            assert(save->push_desc0_offset < cmd->meta_push_saves.size);
+            cmd->meta_push_saves.size = save->push_desc0_offset;
+         }
+
+         const bool cs_changed =
+            memcmp(&desc->root.cs, save->cs_root, sizeof(desc->root.cs)) != 0;
+         const bool push_changed =
+            memcmp(desc->root.push, save->push, sizeof(save->push)) != 0;
+         if (cs_changed) {
+            memcpy(&desc->root.cs, save->cs_root, sizeof(desc->root.cs));
+            hk_root_mark_dirty(desc);
+            cmd->g17p_cs_fast.valid = false;
+         }
+         if (push_changed) {
+            memcpy(desc->root.push, save->push, sizeof(save->push));
+            if (!cs_changed)
+               hk_root_mark_push_dirty(desc);
+         }
+         if (cs_changed || push_changed) {
+            desc->generation++;
+            desc->root_value_gen++;
+         }
+
+         if (cmd->state.cs.shader != save->shaders[MESA_SHADER_COMPUTE])
+            hk_cmd_bind_compute_shader(cmd, save->shaders[MESA_SHADER_COMPUTE]);
+         cmd->in_meta = save->in_meta;
+         cmd->vk.pipeline_shader_stages = save->pipeline_shader_stages;
+         return;
+      }
+   }
+
    hk_root_mark_dirty(desc);
 
    desc->buffer_active &= ~BITFIELD_BIT(0);
@@ -268,11 +349,14 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    if (save->buffer_active0) {
       /* Set 0 came from a descriptor buffer: rebind its address. A push
        * descriptor set the application pushed earlier stays inactive. */
-      if (save->has_push_desc0)
+      if (save->has_push_desc0) {
+         const uint64_t prev_gen = desc->push[0]->update_gen;
          hk_copy_push_descriptor_set(desc->push[0],
                                      hk_meta_saved_push_desc0(cmd, save));
-      else if (desc->push[0])
+         desc->push[0]->update_gen = prev_gen + 1;
+      } else if (desc->push[0]) {
          hk_push_descriptor_set_reset_upload(desc->push[0]);
+      }
       desc->sets[0] = NULL;
       desc->set_update_seq[0] = 0;
       desc->bound_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
@@ -305,8 +389,10 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    } else if (save->has_push_desc0) {
       desc->bound_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       desc->uab_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+      const uint64_t prev_gen = desc->push[0]->update_gen;
       hk_copy_push_descriptor_set(desc->push[0],
                                   hk_meta_saved_push_desc0(cmd, save));
+      desc->push[0]->update_gen = prev_gen + 1;
       desc->push_dirty |= BITFIELD_BIT(0);
       if (save->push_active0)
          desc->push_active |= BITFIELD_BIT(0);
@@ -384,6 +470,7 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->root.draw.pipeline_stats_flags = save->pipeline_stats_flags;
       hk_root_mark_dirty(desc);
    } else {
+      memcpy(&desc->root.cs, save->cs_root, sizeof(desc->root.cs));
       hk_cmd_bind_compute_shader(cmd, save->shaders[MESA_SHADER_COMPUTE]);
    }
 
@@ -8693,8 +8780,8 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
    }
 
    if (raw_unorm8x4) {
-      struct hk_meta_save save;
-      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      const bool was_in_meta = cmd->in_meta;
+      cmd->in_meta = true;
       const enum agx_barrier barrier = hk_meta_overlap_barrier(dev);
       const uint64_t src_base = hk_image_base_address(src_image, 0);
       const uint64_t dst_base = hk_image_base_address(dst_image, 0);
@@ -8774,7 +8861,7 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
             break;
       }
       cmd->state.xfer_global_store_recording = was_global_store;
-      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->in_meta = was_in_meta;
       return;
    }
 
@@ -18465,6 +18552,9 @@ hk_xfer_fill_buffer_global(struct hk_cmd_buffer *cmd, uint64_t address,
    hk_xfer_overlap_end(cmd, was_overlap);
 }
 
+static void hk_append_imm_write_dedup(struct hk_cs *cs, uint64_t addr,
+                                      uint32_t value, bool ordered);
+
 static void
 hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
@@ -18477,8 +18567,35 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       /* VK_WHOLE_SIZE fills only complete 32-bit words. */
       VkDeviceSize size =
          vk_buffer_range(&buffer->vk, dstOffset, dstRange) & ~(VkDeviceSize)3;
+      if (!size)
+         return;
       uint64_t address =
          vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
+      /* Coalesce small 4..64B aligned fills on single-address buffers into
+       * cs->imm_writes so consecutive tiny counter/indirect clears merge into
+       * one batched libagx_write_u32s(_ordered) launch without per-fill meta
+       * save/restore overhead. hk_append_imm_write_dedup preserves exact WAW
+       * ordering across overlapping ranges. */
+      if (hk_buffer_has_one_address(buffer) &&
+          hk_fill_buffer_use_imm_writes(address, dstOffset, size)) {
+         const bool saved_imm = cmd->state.imm_write_recording;
+         cmd->state.imm_write_recording = true;
+         struct hk_cs *cs =
+            hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+         cmd->state.imm_write_recording = saved_imm;
+         if (cs) {
+            const uint32_t words = (uint32_t)(size / sizeof(uint32_t));
+            for (uint32_t w = 0; w < words; ++w) {
+               hk_append_imm_write_dedup(
+                  cs, address + (uint64_t)w * sizeof(uint32_t), data, false);
+            }
+            if (unlikely(hk_buffer_sparse_unmapped_dst(dev, buffer)))
+               cs->imm_writes_sparse_dst = true;
+            return;
+         }
+      }
+      if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
+         hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
       const bool was_one_address = cmd->state.xfer_one_address_recording;
       cmd->state.xfer_upload_recording = true;

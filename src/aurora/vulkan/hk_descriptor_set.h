@@ -406,6 +406,9 @@ struct hk_push_descriptor_set {
    uint32_t last_size;
    /* True whenever push_set->data or layout size changed since last upload. */
    bool data_dirty;
+   /* Monotonic generation incremented on every push descriptor update/restore
+    * so hk_meta_end() can detect whether set 0's push set was touched. */
+   uint64_t update_gen;
    uint64_t vs_img_bloom;
    uint64_t gfx_img_bloom;
    uint64_t gfx_img_alias_bloom;

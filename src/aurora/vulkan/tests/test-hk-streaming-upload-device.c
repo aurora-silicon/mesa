@@ -500,7 +500,7 @@ check_dependent(void)
    upload(buffer, 0, images[0]);
    memory_barrier(COPY, 0, VK_PIPELINE_STAGE_2_CLEAR_BIT, WRITE);
    CHECK(queued() == 1);
-   PROC(CmdFillBuffer)(cb, buffer, 0, 64, 0);
+   PROC(CmdFillBuffer)(cb, buffer, 0, 128, 0);
    CHECK(!queued());
    expect("a fill of the source", 2);
 

@@ -14163,6 +14163,13 @@ struct hk_meta_save {
    bool embedded_samplers0;
    uint64_t buffer_set0;
    uint32_t buffer_set_size0;
+   uint64_t non_push_generation;
+   uint64_t non_dynbuf_generation;
+   uint64_t push_desc0_update_gen;
+   uint8_t cs_root[sizeof(((struct hk_root_descriptor_table *)0)->cs)];
+   uint8_t push_desc0_border;
+   bool push_dirty0;
+   bool push_desc0_minmax;
    enum agx_visibility_mode occlusion;
    /* Where in hk_cmd_buffer::meta_push_saves the saved push set 0 starts */
    uint32_t push_desc0_offset;
