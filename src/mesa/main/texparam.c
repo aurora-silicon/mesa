@@ -739,6 +739,7 @@ set_tex_parameteri(struct gl_context *ctx,
       if (params[0] != GL_RGBA16F && params[0] != GL_RGBA8)
          goto invalid_param;
 
+      flush(ctx);
       texObj->AstcDecodePrecision = params[0];
       return GL_TRUE;
 

@@ -39,6 +39,26 @@
 #define AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE \
    (AGX_GALLIUM_G17P_QUERY_LOD_BASE + AGX_GALLIUM_G17P_API_SAMPLERS)
 
+/* Software min/max sampler reduction (Gen4_HAL200) uses point-filtered
+ * companion banks (clamp-to-one / standard border and clamp-to-zero). */
+#define AGX_GALLIUM_G17P_MINMAX_POINT_BASE \
+   (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + AGX_GALLIUM_G17P_API_SAMPLERS)
+#define AGX_GALLIUM_G17P_MINMAX_CLAMP_BASE \
+   (AGX_GALLIUM_G17P_MINMAX_POINT_BASE + AGX_GALLIUM_G17P_API_SAMPLERS)
+
+static_assert(
+   AGX_GALLIUM_G17P_MINMAX_CLAMP_BASE + AGX_GALLIUM_G17P_API_SAMPLERS <=
+      UINT16_MAX,
+   "native sampler bank indices fit in 16-bit sampler handles");
+
+static inline bool
+agx_gallium_has_native_sampler_minmax(enum agx_chip chip)
+{
+   return agx_native_sampler_reduction_supported(
+      agx_chip_sampler_generation(chip),
+      AGX_NATIVE_SAMPLER_REDUCTION_MINIMUM);
+}
+
 /* HAL200's immediate sampler operand names native slots 0..15. Gallium keeps
  * slot zero for texel fetch, leaving API samplers 0..14 directly encodable.
  * Later API samplers use an indirect native-table index instead. */

@@ -10,6 +10,7 @@
 #include <xf86drm.h>
 #include <linux/dma-buf.h>
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir.h"
 #include "aurora/layout/layout.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3b_compression.h"
@@ -5549,6 +5550,8 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->depth_clip_disable = true;
    caps->mixed_framebuffer_sizes = true;
    caps->fragment_shader_derivatives = true;
+   caps->compute_shader_derivatives = true;
+   caps->demote_to_helper_invocation = true;
    caps->framebuffer_no_attachment = true;
    caps->shader_pack_half_float = true;
    caps->fs_fine_derivative = true;
@@ -5625,11 +5628,14 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_multisample = true;
    caps->image_load_formatted = true;
    caps->image_store_formatted = true;
+   caps->image_atomic_float_add = true;
    caps->compute = true;
    caps->resource_from_user_memory_compute_only = agx_has_userptr(dev);
    caps->int64 = true;
+   caps->shader_atomic_int64 = true;
    caps->sample_shading = true;
    caps->fs_sample_variables = true;
+   caps->post_depth_coverage = true;
    caps->start_instance = true;
    caps->draw_parameters = true;
    caps->multi_draw_indirect = true;
@@ -5644,6 +5650,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->cube_map_array = true;
 
    caps->copy_between_compressed_and_plain_formats = true;
+   caps->astc_decode_mode = agx_chip_has_astc_hdr(dev->chip);
 
    caps->max_stream_output_buffers = PIPE_MAX_SO_BUFFERS;
 
@@ -5731,6 +5738,8 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_query_samples = true;
    caps->texture_query_lod = true;
    caps->texture_shadow_lod = true;
+   caps->sampler_reduction_minmax = true;
+   caps->sampler_reduction_minmax_arb = true;
 
    caps->max_viewports = AGX_MAX_VIEWPORTS;
 
@@ -5830,7 +5839,7 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return true;
 
    if (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW |
-                PIPE_BIND_SHADER_IMAGE)) {
+                PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_REDUCTION_MINMAX)) {
       enum pipe_format tex_format = format;
 
       /* Mimic the fixup done in create_sampler_view and u_transfer_helper so we
@@ -5845,6 +5854,10 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       if (!ail_is_valid_pixel_format(tex_format) ||
           tex_format == PIPE_FORMAT_R64_UINT ||
           tex_format == PIPE_FORMAT_R64_SINT)
+         return false;
+
+      if ((usage & PIPE_BIND_SAMPLER_REDUCTION_MINMAX) &&
+          util_format_is_pure_integer(tex_format))
          return false;
 
       /* RGB32, luminance/alpha/intensity emulated for texture buffers only */
@@ -5969,6 +5982,47 @@ agx_is_dmabuf_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
    return false;
 }
 
+struct agx_bo *
+agx_screen_get_atomic64_locks(struct agx_screen *screen)
+{
+   struct agx_bo *bo = p_atomic_read(&screen->atomic64_locks);
+   if (likely(bo))
+      return bo;
+
+   simple_mtx_lock(&screen->atomic64_locks_lock);
+   bo = screen->atomic64_locks;
+   if (!bo) {
+      const size_t lock_table_size =
+         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t);
+      static_assert(
+         (AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t)) % AIL_PAGESIZE == 0,
+         "Atomic64 spinlock table must be a whole number of pages");
+      static_assert(
+         AGX_GLOBAL_ATOMIC64_LOCKS >= 1024u,
+         "Atomic64 spinlock table must fit 1024-slot shared overflow locks");
+
+      bo = agx_bo_create(&screen->dev, lock_table_size, 0, 0,
+                         "Atomic64 spinlocks");
+      if (bo) {
+         void *map = agx_bo_map(bo);
+         if (!map) {
+            agx_bo_unreference(&screen->dev, bo);
+            bo = NULL;
+         } else {
+            memset(map, 0, lock_table_size);
+            if (agx_bo_sync_for_device(bo, 0, lock_table_size)) {
+               agx_bo_unreference(&screen->dev, bo);
+               bo = NULL;
+            } else {
+               p_atomic_set(&screen->atomic64_locks, bo);
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&screen->atomic64_locks_lock);
+   return bo;
+}
+
 static void
 agx_destroy_screen(struct pipe_screen *pscreen)
 {
@@ -5996,6 +6050,8 @@ agx_destroy_screen(struct pipe_screen *pscreen)
       screen->dev.ro->destroy(screen->dev.ro);
 
    agx_bo_unreference(&screen->dev, screen->rodata);
+   agx_bo_unreference(&screen->dev, screen->atomic64_locks);
+   simple_mtx_destroy(&screen->atomic64_locks_lock);
    u_transfer_helper_destroy(pscreen->transfer_helper);
    slab_destroy_parent(&screen->transfer_pool);
    agx_close_device(&screen->dev);
@@ -6136,6 +6192,7 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    simple_mtx_init(&agx_screen->submit_syncobjs.lock, mtx_plain);
    simple_mtx_init(&agx_screen->flush_seqid_lock, mtx_plain);
+   simple_mtx_init(&agx_screen->atomic64_locks_lock, mtx_plain);
    slab_create_parent(&agx_screen->transfer_pool, sizeof(struct agx_transfer),
                       16);
 

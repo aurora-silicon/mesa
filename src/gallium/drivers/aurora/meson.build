@@ -10,6 +10,7 @@ files_asahi = files(
   'agx_pipe.c',
   'agx_nir_lower_sysvals.c',
   'agx_nir_lower_bindings.c',
+  'agx_nir_lower_sampler_minmax.c',
   'agx_nir_lower_corners.c',
   'agx_nir_lower_point_size.c',
   'agx_native_descriptor.c',
@@ -2092,6 +2093,34 @@ if with_tests and with_tools.contains('drm-shim')
       prog_python,
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_repeat_draw_test],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_gl_exts_test = executable(
+    'asahi-gl-exts',
+    files('tests/test-agx-gl-exts.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g17p', 'g17s', 'g18g']
+    test(
+      'asahi-' + chip + '-gl-exts',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_gl_exts_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
       suite : ['asahi'],
     )
   endforeach

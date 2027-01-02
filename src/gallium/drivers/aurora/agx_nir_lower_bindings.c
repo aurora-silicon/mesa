@@ -919,6 +919,8 @@ static bool
 lower_custom_border(nir_builder *b, nir_tex_instr *tex, void *data)
 {
    struct custom_border_options *options = data;
+   if (tex->backend_flags & AGX_TEXTURE_FLAG_MINMAX_TAP)
+      return false;
    if (options->g17g && options->shadow_gather && tex->is_shadow &&
        tex->op == nir_texop_tg4 && nir_tex_instr_need_sampler(tex))
       return lower_custom_border_shadow_gather(b, tex);

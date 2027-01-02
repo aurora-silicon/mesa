@@ -39,7 +39,8 @@ agx_disk_cache_compute_key(struct disk_cache *cache,
       key_size = sizeof(shader_key->vs);
    else if (uncompiled->type == MESA_SHADER_FRAGMENT)
       key_size = sizeof(shader_key->fs);
-   else if (uncompiled->type == MESA_SHADER_COMPUTE)
+   else if (uncompiled->type == MESA_SHADER_COMPUTE ||
+            uncompiled->type == MESA_SHADER_TESS_CTRL)
       key_size = sizeof(shader_key->cs);
    else if (uncompiled->type == MESA_SHADER_GEOMETRY)
       key_size = sizeof(shader_key->gs);
@@ -173,6 +174,7 @@ write_shader(struct blob *blob, const struct agx_compiled_shader *binary,
    blob_write_uint8(blob, binary->g17p_storage_write);
    blob_write_uint8(blob, binary->g17p_custom_border_emulation);
    blob_write_uint8(blob, binary->g17g_samples_unrolled);
+   blob_write_uint8(blob, binary->uses_atomic64_locks);
    blob_write_uint32(blob, binary->push_range_count);
    blob_write_bytes(blob, binary->push,
                     sizeof(binary->push[0]) * binary->push_range_count);
@@ -269,6 +271,7 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
    binary->g17p_storage_write = blob_read_uint8(blob);
    binary->g17p_custom_border_emulation = blob_read_uint8(blob);
    binary->g17g_samples_unrolled = blob_read_uint8(blob);
+   binary->uses_atomic64_locks = blob_read_uint8(blob);
    binary->push_range_count = blob_read_uint32(blob);
    if (blob->overrun || binary->push_range_count > ARRAY_SIZE(binary->push))
       goto fail;

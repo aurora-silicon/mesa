@@ -780,6 +780,9 @@ agx_create_sampler_state(struct pipe_context *pctx,
       agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip);
 
    so->base = *state;
+   so->uses_minmax =
+      state->compare_mode != PIPE_TEX_COMPARE_R_TO_TEXTURE &&
+      state->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE;
 
    so->border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
    const bool uses_border =
@@ -845,6 +848,41 @@ agx_create_sampler_state(struct pipe_context *pctx,
       so->desc_without_custom_border.opaque[1] &= ~(1u << 23);
    }
 
+   if (!native_sampler && so->uses_minmax) {
+      agx_pack(&so->desc_minmax_point, SAMPLER, cfg) {
+         cfg.minimum_lod = 0.0f;
+         cfg.maximum_lod = INFINITY;
+         cfg.maximum_anisotropy = 1;
+         cfg.magnify = AGX_FILTER_NEAREST;
+         cfg.minify = AGX_FILTER_NEAREST;
+         cfg.mip_filter = AGX_MIP_FILTER_NEAREST;
+         cfg.wrap_s = agx_wrap_from_pipe(state->wrap_s);
+         cfg.wrap_t = agx_wrap_from_pipe(state->wrap_t);
+         cfg.wrap_r = agx_wrap_from_pipe(state->wrap_r);
+         cfg.pixel_coordinates = state->unnormalized_coords;
+         cfg.seamful_cube_maps = !state->seamless_cube_map;
+         cfg.border_colour = so->uses_custom_border
+                                ? AGX_BORDER_COLOUR_OPAQUE_WHITE
+                                : so->border_colour;
+      }
+      if (so->uses_custom_border) {
+         agx_pack(&so->desc_minmax_clamp, SAMPLER, cfg) {
+            cfg.minimum_lod = 0.0f;
+            cfg.maximum_lod = INFINITY;
+            cfg.maximum_anisotropy = 1;
+            cfg.magnify = AGX_FILTER_NEAREST;
+            cfg.minify = AGX_FILTER_NEAREST;
+            cfg.mip_filter = AGX_MIP_FILTER_NEAREST;
+            cfg.wrap_s = agx_wrap_from_pipe(state->wrap_s);
+            cfg.wrap_t = agx_wrap_from_pipe(state->wrap_t);
+            cfg.wrap_r = agx_wrap_from_pipe(state->wrap_r);
+            cfg.pixel_coordinates = state->unnormalized_coords;
+            cfg.seamful_cube_maps = !state->seamless_cube_map;
+            cfg.border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
+         }
+      }
+   }
+
    if (native_sampler)
       agx_pack_native_sampler_entries(dev->chip, !agx_context(pctx)->support_lod_bias, so);
 
@@ -869,10 +907,15 @@ agx_delete_sampler_state(struct pipe_context *pctx, void *state)
       if (cleared) {
          ctx->stage[s].sampler_count =
             util_last_bit(ctx->stage[s].valid_samplers);
+         const bool sw_minmax =
+            !agx_gallium_has_native_sampler_minmax(agx_device(pctx->screen)->chip);
          ctx->stage[s].custom_borders = false;
+         ctx->stage[s].minmax_samplers = false;
          u_foreach_bit(i, ctx->stage[s].valid_samplers) {
             if (ctx->stage[s].samplers[i]->uses_custom_border)
                ctx->stage[s].custom_borders = true;
+            if (sw_minmax && ctx->stage[s].samplers[i]->uses_minmax)
+               ctx->stage[s].minmax_samplers = true;
          }
          ctx->stage[s].dirty |= AGX_STAGE_DIRTY_SAMPLER;
          if (s == MESA_SHADER_VERTEX)
@@ -930,12 +973,17 @@ agx_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
    ctx->stage[shader].sampler_count =
       util_last_bit(ctx->stage[shader].valid_samplers);
 
-   /* Recalculate whether we need custom borders */
+   /* Recalculate whether we need custom borders or software min/max */
+   const bool sw_minmax =
+      !agx_gallium_has_native_sampler_minmax(agx_device(pctx->screen)->chip);
    ctx->stage[shader].custom_borders = false;
+   ctx->stage[shader].minmax_samplers = false;
 
    u_foreach_bit(i, ctx->stage[shader].valid_samplers) {
       if (ctx->stage[shader].samplers[i]->uses_custom_border)
          ctx->stage[shader].custom_borders = true;
+      if (sw_minmax && ctx->stage[shader].samplers[i]->uses_minmax)
+         ctx->stage[shader].minmax_samplers = true;
    }
 }
 
@@ -1516,6 +1564,41 @@ agx_level_sampleable(struct agx_context *ctx, struct pipe_resource *prsc,
       &texture, rsrc, view.format, &view, no_compress);
 }
 
+static enum pipe_format
+agx_astc_format_for_decode(enum pipe_format format, unsigned decode_format)
+{
+   /* Per GL_EXT_texture_compression_astc_decode_mode, sRGB ASTC textures always
+    * decode to UNORM8 regardless of TEXTURE_ASTC_DECODE_PRECISION_EXT. */
+   if (util_format_is_srgb(format))
+      return format;
+
+   const bool unorm8 = (decode_format == PIPE_ASTC_DECODE_FORMAT_UNORM8);
+#define ASTC_CASE(dim)                                                         \
+   case PIPE_FORMAT_ASTC_##dim:                                                \
+   case PIPE_FORMAT_ASTC_##dim##_FLOAT:                                        \
+      return unorm8 ? PIPE_FORMAT_ASTC_##dim : PIPE_FORMAT_ASTC_##dim##_FLOAT;
+
+   switch (format) {
+      ASTC_CASE(4x4)
+      ASTC_CASE(5x4)
+      ASTC_CASE(5x5)
+      ASTC_CASE(6x5)
+      ASTC_CASE(6x6)
+      ASTC_CASE(8x5)
+      ASTC_CASE(8x6)
+      ASTC_CASE(8x8)
+      ASTC_CASE(10x5)
+      ASTC_CASE(10x6)
+      ASTC_CASE(10x8)
+      ASTC_CASE(10x10)
+      ASTC_CASE(12x10)
+      ASTC_CASE(12x12)
+   default:
+      return format;
+   }
+#undef ASTC_CASE
+}
+
 static struct pipe_sampler_view *
 agx_create_sampler_view(struct pipe_context *pctx,
                         struct pipe_resource *orig_texture,
@@ -1533,7 +1616,8 @@ agx_create_sampler_view(struct pipe_context *pctx,
       return NULL;
 
    struct pipe_resource *texture = orig_texture;
-   enum pipe_format format = state->format;
+   enum pipe_format format =
+      agx_astc_format_for_decode(state->format, state->astc_decode_format);
 
    const struct util_format_description *desc = util_format_description(format);
 
@@ -4237,17 +4321,138 @@ agx_drop_overflow_prim_id(nir_shader *nir, bool layer_as_varying)
 
 /* Does not take ownership of key. Clones if necessary. */
 
+static bool
+agx_nir_lower_post_depth_coverage(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
+       !nir->info.fs.post_depth_coverage)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool has_mask_in = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_sample_mask_in) {
+            has_mask_in = true;
+            break;
+         }
+      }
+      if (has_mask_in)
+         break;
+   }
+
+   if (!has_mask_in)
+      return nir_no_progress(impl);
+
+   /* Capture the live post-early-depth/stencil coverage mask at shader entry,
+    * right after any leading forced-early sample_mask_agx test and before any
+    * shader discard/demote updates live coverage. */
+   nir_block *start = nir_start_block(impl);
+   nir_instr *early_test = NULL;
+   nir_foreach_instr(instr, start) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+         if (nir_src_is_const(intr->src[0]) &&
+             nir_src_is_const(intr->src[1]) &&
+             nir_src_as_uint(intr->src[0]) == 0xff &&
+             nir_src_as_uint(intr->src[1]) == 0xff) {
+            early_test = instr;
+            break;
+         }
+      } else if (intr->intrinsic == nir_intrinsic_demote ||
+                 intr->intrinsic == nir_intrinsic_demote_if ||
+                 intr->intrinsic == nir_intrinsic_demote_samples ||
+                 intr->intrinsic == nir_intrinsic_store_zs_agx) {
+         break;
+      }
+   }
+
+   nir_builder b = early_test ? nir_builder_at(nir_after_instr(early_test))
+                              : nir_builder_at(nir_before_block(start));
+   nir_def *live = nir_load_sample_mask(&b);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_sample_mask_in)
+            continue;
+
+         b.cursor = nir_before_instr(instr);
+         nir_def *val = nir_u2uN(&b, live, intr->def.bit_size);
+         nir_def_replace(&intr->def, val);
+      }
+   }
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+static void agx_shader_lower_from_early(struct agx_device *dev,
+                                        struct agx_uncompiled_shader *so,
+                                        nir_shader *nir, bool support_lod_bias,
+                                        bool robust, bool lower_minmax,
+                                        bool custom_borders);
+
 static struct agx_compiled_shader *
 agx_compile_variant(struct agx_device *dev,
                     struct util_debug_callback *debug_cb,
                     struct agx_uncompiled_shader *so,
                     union asahi_shader_key *key_, unsigned variant_num)
 {
-   struct blob_reader reader;
-   blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
-   nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   const bool stage_custom_borders =
+      (so->type == MESA_SHADER_FRAGMENT && key_->fs.custom_borders) ||
+      ((so->type == MESA_SHADER_VERTEX || so->type == MESA_SHADER_TESS_EVAL) &&
+       key_->vs.custom_borders) ||
+      ((so->type == MESA_SHADER_COMPUTE ||
+        so->type == MESA_SHADER_TESS_CTRL) &&
+       key_->cs.custom_borders) ||
+      (so->type == MESA_SHADER_GEOMETRY && key_->gs.custom_borders);
 
-   if (so->type == MESA_SHADER_FRAGMENT && key_->fs.inline_uniforms) {
+   /* G17G has no proven custom border colour either; it shares G17P's
+    * sampler table with the clamp-to-zero bank. */
+   const bool custom_borders =
+      (agx_chip_uses_indexed_sampler_path(dev->chip) && stage_custom_borders) ||
+      (agx_chip_g17_m5(dev->chip) &&
+       ((so->type == MESA_SHADER_FRAGMENT && key_->fs.custom_borders) ||
+        ((so->type == MESA_SHADER_VERTEX ||
+          so->type == MESA_SHADER_TESS_EVAL) &&
+         key_->vs.custom_borders)));
+
+   const bool minmax_samplers =
+      !agx_gallium_has_native_sampler_minmax(dev->chip) &&
+      ((so->type == MESA_SHADER_FRAGMENT && key_->fs.minmax_samplers) ||
+       ((so->type == MESA_SHADER_VERTEX ||
+         so->type == MESA_SHADER_TESS_EVAL) &&
+        key_->vs.minmax_samplers) ||
+       ((so->type == MESA_SHADER_COMPUTE ||
+         so->type == MESA_SHADER_TESS_CTRL) &&
+        key_->cs.minmax_samplers) ||
+       (so->type == MESA_SHADER_GEOMETRY && key_->gs.minmax_samplers)) &&
+      so->early_serialized_nir.data && so->early_serialized_nir.size;
+
+   struct blob_reader reader;
+   nir_shader *nir;
+   if (minmax_samplers) {
+      blob_reader_init(&reader, so->early_serialized_nir.data,
+                       so->early_serialized_nir.size);
+      nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+      struct agx_uncompiled_shader tmp_so = *so;
+      tmp_so.info.fsq_pos = NULL;
+      agx_shader_lower_from_early(dev, &tmp_so, nir, so->support_lod_bias,
+                                  so->robust, true, stage_custom_borders);
+   } else {
+      blob_reader_init(&reader, so->serialized_nir.data,
+                       so->serialized_nir.size);
+      nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   }
+
+   if (!minmax_samplers && so->type == MESA_SHADER_FRAGMENT &&
+       key_->fs.inline_uniforms) {
       NIR_PASS(_, nir, nir_inline_uniforms, nir->info.num_inlinable_uniforms,
                key_->fs.inlined_uniforms,
                nir->info.inlinable_uniform_dw_offsets);
@@ -4271,6 +4476,7 @@ agx_compile_variant(struct agx_device *dev,
    uint64_t outputs = 0;
    struct agx_fs_epilog_link_info epilog_key = {false};
    bool g17g_samples_unrolled = false;
+   bool gs_uses_atomic64_locks = false;
    nir_shader *gs_count = NULL;
    nir_shader *gs_copy = NULL;
    nir_shader *pre_gs = NULL;
@@ -4280,20 +4486,6 @@ agx_compile_variant(struct agx_device *dev,
    perf_debug(dev, "Compiling %s shader variant #%u",
               _mesa_shader_stage_to_abbrev(so->type), variant_num);
 
-   /* G17G has no proven custom border colour either; it shares G17P's
-    * sampler table with the clamp-to-zero bank. */
-   const bool custom_borders =
-      (agx_chip_uses_indexed_sampler_path(dev->chip) &&
-       ((so->type == MESA_SHADER_FRAGMENT && key_->fs.custom_borders) ||
-        ((so->type == MESA_SHADER_VERTEX ||
-          so->type == MESA_SHADER_TESS_EVAL) &&
-         key_->vs.custom_borders) ||
-        (so->type == MESA_SHADER_COMPUTE && key_->cs.custom_borders))) ||
-      (agx_chip_g17_m5(dev->chip) &&
-       ((so->type == MESA_SHADER_FRAGMENT && key_->fs.custom_borders) ||
-        ((so->type == MESA_SHADER_VERTEX ||
-          so->type == MESA_SHADER_TESS_EVAL) &&
-         key_->vs.custom_borders)));
    bool custom_border_supported = true;
    if (custom_borders && agx_chip_g17_m5(dev->chip)) {
       NIR_PASS(_, nir, agx_nir_lower_custom_border_g17g);
@@ -4303,6 +4495,8 @@ agx_compile_variant(struct agx_device *dev,
                agx_chip_is_agx3d(dev->chip),
                &custom_border_supported);
    }
+   if (minmax_samplers)
+      agx_nir_clear_minmax_tap_flags(nir);
    struct agx_unlinked_uvs_layout uvs = {0};
    bool translucent = false;
 
@@ -4415,6 +4609,24 @@ agx_compile_variant(struct agx_device *dev,
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       NIR_PASS(_, nir, poly_nir_lower_gs, &gs_count, &gs_copy, &pre_gs,
                &gs_info);
+
+      const uint32_t atomic64_root_off =
+         offsetof(struct agx_draw_uniforms, atomic64_locks);
+      const bool native_minmax64 = agx_chip_agx3_path(dev->chip);
+      NIR_PASS(gs_uses_atomic64_locks, nir, agx_nir_lower_global_atomic64_ex,
+               atomic64_root_off, native_minmax64);
+      if (gs_count)
+         NIR_PASS(gs_uses_atomic64_locks, gs_count,
+                  agx_nir_lower_global_atomic64_ex, atomic64_root_off,
+                  native_minmax64);
+      if (gs_copy)
+         NIR_PASS(gs_uses_atomic64_locks, gs_copy,
+                  agx_nir_lower_global_atomic64_ex, atomic64_root_off,
+                  native_minmax64);
+      if (pre_gs)
+         NIR_PASS(gs_uses_atomic64_locks, pre_gs,
+                  agx_nir_lower_global_atomic64_ex, atomic64_root_off,
+                  native_minmax64);
 
       agx_gallium_preprocess_nir(dev, gs_count);
       agx_gallium_preprocess_nir(dev, gs_copy);
@@ -4756,6 +4968,8 @@ agx_compile_variant(struct agx_device *dev,
           !nir->info.fs.early_fragment_tests) {
          NIR_PASS(_, nir, agx_nir_mark_g18_sample_mask_tests);
       }
+      if (nir->info.fs.post_depth_coverage)
+         NIR_PASS(_, nir, agx_nir_lower_post_depth_coverage);
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
 
       /* G17G has no grounded samples_log2 read (gl_SampleMask writes test
@@ -4781,6 +4995,8 @@ agx_compile_variant(struct agx_device *dev,
    compiled->g17p_custom_border_emulation =
       custom_borders &&
       (!agx_chip_is_agx3d(dev->chip) || custom_border_supported);
+   compiled->uses_atomic64_locks =
+      so->info.uses_atomic64_locks || gs_uses_atomic64_locks;
 
    if (so->type == MESA_SHADER_FRAGMENT) {
       /* XXX: don't replicate this all over the driver */
@@ -4801,12 +5017,14 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_count = agx_compile_nir(
          dev, gs_count, debug, so->type, false, true, false, 0, 0, NULL, NULL);
       compiled->gs_count->so = so;
+      compiled->gs_count->uses_atomic64_locks = compiled->uses_atomic64_locks;
    }
 
    if (pre_gs) {
       compiled->pre_gs =
          agx_compile_nir(dev, pre_gs, debug, MESA_SHADER_COMPUTE, false,
                          true, false, 0, 0, NULL, NULL);
+      compiled->pre_gs->uses_atomic64_locks = compiled->uses_atomic64_locks;
    }
 
    if (gs_copy) {
@@ -4883,6 +5101,7 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_copy->so = so;
       compiled->gs_copy->stage = so->type;
       compiled->gs_copy->uvs = uvs;
+      compiled->gs_copy->uses_atomic64_locks = compiled->uses_atomic64_locks;
    }
 
    compiled->gs = gs_info;
@@ -4963,7 +5182,8 @@ agx_get_shader_variant(struct agx_screen *screen,
    } else if (so->type == MESA_SHADER_VERTEX ||
               so->type == MESA_SHADER_TESS_EVAL) {
       memcpy(cloned_key, key, sizeof(struct asahi_vs_shader_key));
-   } else if (so->type == MESA_SHADER_COMPUTE) {
+   } else if (so->type == MESA_SHADER_COMPUTE ||
+              so->type == MESA_SHADER_TESS_CTRL) {
       memcpy(cloned_key, key, sizeof(struct asahi_cs_shader_key));
    } else if (so->type == MESA_SHADER_GEOMETRY) {
       memcpy(cloned_key, key, sizeof(struct asahi_gs_shader_key));
@@ -6164,15 +6384,11 @@ agx_shader_reads_cb0(nir_shader *nir)
 }
 
 static void
-agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
-                      nir_shader *nir, bool support_lod_bias, bool robust)
+agx_shader_lower_from_early(struct agx_device *dev,
+                            struct agx_uncompiled_shader *so, nir_shader *nir,
+                            bool support_lod_bias, bool robust,
+                            bool lower_minmax, bool custom_borders)
 {
-   if (nir->info.stage == MESA_SHADER_KERNEL)
-      nir->info.stage = MESA_SHADER_COMPUTE;
-
-   blob_init(&so->early_serialized_nir);
-   nir_serialize(&so->early_serialized_nir, nir, true);
-
    /* We need to lower robustness before bindings, since robustness lowering
     * affects the bindings used. Buffer image loads and stores are wrapped in an
     * explicit bounds predicate here, so mark the surviving accesses in-bounds
@@ -6207,6 +6423,23 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       NIR_PASS(_, nir, agx_nir_lower_texture_early, support_lod_bias);
       if (agx_chip_g17_m5(dev->chip))
          NIR_PASS(_, nir, agx_nir_lower_rectangle_lod);
+   }
+
+   if (lower_minmax) {
+      NIR_PASS(_, nir, agx_nir_lower_sampler_minmax, custom_borders,
+               agx_chip_agx3_path(dev->chip));
+   }
+
+   /* Lower compute derivatives and implicit-LOD sampling after early texture
+    * lowering so any API sampler LOD bias is folded into txb before converting
+    * tex/txb to explicit-gradient txd. On M5, lower the newly created txd. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.derivative_group != DERIVATIVE_GROUP_NONE) {
+      bool lowered_deriv = false;
+      NIR_PASS(lowered_deriv, nir, agx_nir_lower_compute_derivatives);
+      if (lowered_deriv && agx_chip_g17_m5(dev->chip))
+         NIR_PASS(_, nir, nir_lower_tex,
+                  &(nir_lower_tex_options){.lower_txd = true});
    }
 
    /* Keep API image bindings alive after atomics/stores become global memory
@@ -6384,7 +6617,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
    NIR_PASS(_, nir, nir_opt_copy_prop);
 
-   if (nir->info.stage == MESA_SHADER_VERTEX) {
+   if (!lower_minmax && nir->info.stage == MESA_SHADER_VERTEX) {
       if (nir->info.inputs_read == 0) {
          float pos[6][4] = {{0}};
          const unsigned valid =
@@ -6445,6 +6678,26 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       NIR_PASS(_, nir, agx_nir_rebind_g17g_image_loads);
    NIR_PASS(_, nir, nir_lower_ssbo, NULL);
 
+   /* Lower 64-bit global atomics (and >32 KiB shared atomic64 overflow) before
+    * agx_gallium_preprocess_nir() so fragment shaders receive helper guards
+    * while demote intrinsics are intact. Geometry shaders wait until after
+    * poly_nir_lower_gs() in agx_compile_variant(). */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY) {
+      const uint32_t atomic64_root_off =
+         offsetof(struct agx_draw_uniforms, atomic64_locks);
+      bool used_global_atomic64 = false;
+      NIR_PASS(used_global_atomic64, nir, agx_nir_lower_global_atomic64_ex,
+               atomic64_root_off, agx_chip_agx3_path(dev->chip));
+      bool used_shared_overflow = false;
+      if (nir->info.stage == MESA_SHADER_COMPUTE &&
+          ALIGN_POT(nir->info.shared_size, 4) + 4u > 32768u) {
+         NIR_PASS(used_shared_overflow, nir, agx_nir_lower_shared_atomic64_ex,
+                  atomic64_root_off);
+      }
+      so->info.uses_atomic64_locks |=
+         used_global_atomic64 || used_shared_overflow;
+   }
+
    /* Before agx_preprocess_nir: only the shader's own strict FMAs take the
     * explicit-RTE repair (agx_nir_lower_fma_rte()). */
    NIR_PASS(_, nir, agx_nir_lower_fma_rte, dev->chip);
@@ -6489,6 +6742,44 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       nir->info.stage = MESA_SHADER_VERTEX;
       nir->info.vs.tes_poly = true;
    }
+}
+
+static void
+agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
+                      nir_shader *nir, bool support_lod_bias, bool robust)
+{
+   if (nir->info.stage == MESA_SHADER_KERNEL)
+      nir->info.stage = MESA_SHADER_COMPUTE;
+
+   /* GL_ARB_post_depth_coverage requires early fragment tests. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir->info.fs.post_depth_coverage)
+      nir->info.fs.early_fragment_tests = true;
+
+   /* GL_NV_compute_shader_derivatives with derivative_group_quadsNV requires
+    * remapping workgroup local IDs into 2x2 quads so subgroup quad swaps match
+    * spatial neighbors. st/mesa already ran nir_lower_compute_system_values()
+    * without quad shuffling (leaving load_local_invocation_id unshuffled and
+    * load_local_invocation_index unlowered), so rewrite the remaining IDs and
+    * shuffle load_local_invocation_id here before texture/binding lowering. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.derivative_group == DERIVATIVE_GROUP_QUADS) {
+      NIR_PASS(_, nir, agx_nir_lower_quad_derivative_ids);
+      const nir_lower_compute_system_values_options csv_options = {
+         .shuffle_local_ids_for_quad_derivatives = true,
+         .has_base_workgroup_id = false,
+      };
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
+   }
+
+   so->support_lod_bias = support_lod_bias;
+   so->robust = robust;
+
+   blob_init(&so->early_serialized_nir);
+   nir_serialize(&so->early_serialized_nir, nir, true);
+
+   agx_shader_lower_from_early(dev, so, nir, support_lod_bias, robust, false,
+                               false);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_find_inlinable_uniforms(nir);
@@ -7852,10 +8143,13 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
          ctx->stage[MESA_SHADER_GEOMETRY].shader || ctx->in_tess))
       return false;
 
+   const mesa_shader_stage vs_stage =
+      ctx->in_tess ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
    struct asahi_vs_shader_key key = {
       .hw = !((ctx->stage[MESA_SHADER_TESS_EVAL].shader && !ctx->in_tess) ||
               ctx->stage[MESA_SHADER_GEOMETRY].shader),
-      .custom_borders = ctx->stage[MESA_SHADER_VERTEX].custom_borders,
+      .custom_borders = ctx->stage[vs_stage].custom_borders,
+      .minmax_samplers = ctx->stage[vs_stage].minmax_samplers,
    };
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    if (g17g && key.hw && fs) {
@@ -7961,17 +8255,26 @@ agx_update_tcs(struct agx_context *ctx, const struct pipe_draw_info *info)
    struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
    agx_shader_wait_ready(tcs);
 
-   simple_mtx_lock(&tcs->lock);
-   struct hash_entry *he = _mesa_hash_table_next_entry(tcs->variants, NULL);
-   if (he) {
-      ctx->tcs = he->data;
+   const struct agx_device *dev = agx_device(ctx->base.screen);
+   const bool tcs_minmax = ctx->stage[MESA_SHADER_TESS_CTRL].minmax_samplers;
+   union asahi_shader_key key = {
+      .cs.custom_borders =
+         (agx_chip_uses_indexed_sampler_path(dev->chip) || tcs_minmax) &&
+         ctx->stage[MESA_SHADER_TESS_CTRL].custom_borders,
+      .cs.minmax_samplers = tcs_minmax,
+   };
+   if (!key.cs.custom_borders && !key.cs.minmax_samplers) {
+      simple_mtx_lock(&tcs->lock);
+      struct hash_entry *he = _mesa_hash_table_search(tcs->variants, &key);
+      if (he) {
+         ctx->tcs = he->data;
+         simple_mtx_unlock(&tcs->lock);
+         return true;
+      }
       simple_mtx_unlock(&tcs->lock);
-      return true;
    }
-   simple_mtx_unlock(&tcs->lock);
 
    /* M5 compiles its only variant on first use (agx_create_shader_state). */
-   union asahi_shader_key key = {0};
    agx_update_shader(ctx, &ctx->tcs, MESA_SHADER_TESS_CTRL, &key);
    return true;
 }
@@ -8045,6 +8348,8 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    struct asahi_gs_shader_key key = {
       .viewport_remap = agx_remaps_viewport(ctx),
+      .custom_borders = ctx->stage[MESA_SHADER_GEOMETRY].custom_borders,
+      .minmax_samplers = ctx->stage[MESA_SHADER_GEOMETRY].minmax_samplers,
    };
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
@@ -8323,6 +8628,7 @@ agx_update_fs(struct agx_batch *batch)
    /* Get main shader */
    struct asahi_fs_shader_key key = {0};
    key.custom_borders = ctx->stage[MESA_SHADER_FRAGMENT].custom_borders;
+   key.minmax_samplers = ctx->stage[MESA_SHADER_FRAGMENT].minmax_samplers;
 
    /* Fold the LOD bias of each sampler holding zero, ±0 alike: the shader
     * adds the same half-float value the sampler state records. */
@@ -8372,7 +8678,8 @@ agx_update_fs(struct agx_batch *batch)
    if (ctx->g17g_mrt_split)
       key.g17g_mrt_output = ctx->g17g_mrt_rt + 1;
 
-   agx_fs_inline_uniforms(ctx, so, &key);
+   if (!key.minmax_samplers)
+      agx_fs_inline_uniforms(ctx, so, &key);
 
    agx_update_shader(ctx, &ctx->fs, MESA_SHADER_FRAGMENT,
                      (union asahi_shader_key *)&key);
@@ -10143,8 +10450,16 @@ agx_pack_g17_api_sampler(enum agx_chip chip, void *out,
             cfg.lod_bias = CLAMP(state->lod_bias, -16.0, 16.0);
          cfg.seamful_cube_maps = !state->seamless_cube_map;
          cfg.border_colour = border_colour;
-         cfg.compare_mode = true;
-         cfg.compare_func = compare_func;
+         if (!compare &&
+             state->reduction_mode == PIPE_TEX_REDUCTION_MIN) {
+            cfg.reduction_mode = AGX_SAMPLER_REDUCTION_MODE_MINIMUM;
+         } else if (!compare &&
+                    state->reduction_mode == PIPE_TEX_REDUCTION_MAX) {
+            cfg.reduction_mode = AGX_SAMPLER_REDUCTION_MODE_MAXIMUM;
+         } else {
+            cfg.compare_mode = true;
+            cfg.compare_func = compare_func;
+         }
       }
       return;
    }
@@ -10245,6 +10560,29 @@ agx_pack_native_sampler_entries(enum agx_chip chip, bool bias_in_descriptor,
       so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_QUERY_LOD);
    }
 
+   if (so->uses_minmax) {
+      struct agx_gallium_native_sampler pt = agx_native_sampler_state(
+         state, so->uses_custom_border ? AGX_BORDER_COLOUR_OPAQUE_WHITE
+                                       : so->border_colour);
+      pt.minimum_lod = 0.0f;
+      pt.maximum_lod = INFINITY;
+      pt.magnify = AGX_FILTER_NEAREST;
+      pt.minify = AGX_FILTER_NEAREST;
+      pt.mip_filter = AGX_MIP_FILTER_NEAREST;
+      pt.maximum_anisotropy = 1;
+      pt.compare_enable = false;
+      pt.lod_bias = 0.0f;
+      if (agx_gallium_pack_native_sampler(
+             chip, &so->native[AGX_NATIVE_SAMPLER_MINMAX_POINT], &pt))
+         so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_MINMAX_POINT);
+      if (so->uses_custom_border) {
+         pt.border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
+         if (agx_gallium_pack_native_sampler(
+                chip, &so->native[AGX_NATIVE_SAMPLER_MINMAX_CLAMP], &pt))
+            so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_MINMAX_CLAMP);
+      }
+   }
+
    if (!so->uses_custom_border)
       return;
 
@@ -10281,6 +10619,7 @@ agx_verify_native_sampler_entries(struct agx_context *ctx,
    struct agx_sampler_state fresh = {
       .base = sampler->base,
       .uses_custom_border = sampler->uses_custom_border,
+      .uses_minmax = sampler->uses_minmax,
       .border_colour = sampler->border_colour,
    };
    agx_pack_native_sampler_entries(chip, !ctx->support_lod_bias, &fresh);
@@ -10315,6 +10654,7 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * custom border, reserve a disjoint clamp-to-zero bank at slot 33, as
        * Honeykrisp does with its second sampler plane. */
       const bool query_lod = cs->so && cs->so->info.uses_query_lod;
+      const bool minmax = native && ctx->stage[stage].minmax_samplers;
       unsigned count = nr_samplers;
       if (custom_borders)
          count = (agx_shadow_gather_custom_border(dev->chip)
@@ -10323,6 +10663,10 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
                  ctx->stage[stage].sampler_count;
       if (query_lod)
          count = MAX2(count, AGX_GALLIUM_G17P_QUERY_LOD_BASE +
+                             ctx->stage[stage].sampler_count);
+      if (minmax)
+         count = MAX2(count, (custom_borders ? AGX_GALLIUM_G17P_MINMAX_CLAMP_BASE
+                                             : AGX_GALLIUM_G17P_MINMAX_POINT_BASE) +
                              ctx->stage[stage].sampler_count);
       struct agx_ptr T = agx_pool_alloc_aligned(
          &batch->pool, sampler_length * count, 64);
@@ -10430,6 +10774,25 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
             cfg.lod_bias = sampler ? CLAMP(sampler->base.lod_bias, -16.0, 16.0)
                                    : 0.0;
             AGX_SAMPLER_HAL200_pack((uint32_t *)query, &cfg);
+         }
+      }
+
+      if (minmax) {
+         for (unsigned i = 0; i < ctx->stage[stage].sampler_count; ++i) {
+            const struct agx_sampler_state *sampler =
+               ctx->stage[stage].samplers[i];
+            if (!sampler || !sampler->uses_minmax)
+               continue;
+            uint8_t *pt = (uint8_t *)T.cpu + sampler_length *
+               (AGX_GALLIUM_G17P_MINMAX_POINT_BASE + i);
+            memcpy(pt, &sampler->native[AGX_NATIVE_SAMPLER_MINMAX_POINT],
+                   sampler_length);
+            if (sampler->uses_custom_border) {
+               uint8_t *cl = (uint8_t *)T.cpu + sampler_length *
+                  (AGX_GALLIUM_G17P_MINMAX_CLAMP_BASE + i);
+               memcpy(cl, &sampler->native[AGX_NATIVE_SAMPLER_MINMAX_CLAMP],
+                      sampler_length);
+            }
          }
       }
 
@@ -25251,9 +25614,26 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        (ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory))
       agx_batch_require_vtx_barriers(batch);
 
+   const bool draw_uses_atomic64_locks =
+      (ctx->vs && ctx->vs->uses_atomic64_locks) ||
+      (ctx->fs && ctx->fs->uses_atomic64_locks) ||
+      (ctx->gs && ctx->gs->uses_atomic64_locks);
+   bool dirty_atomic64 = false;
+   if (unlikely(draw_uses_atomic64_locks) && !batch->uniforms.atomic64_locks) {
+      struct agx_bo *locks =
+         agx_screen_get_atomic64_locks(agx_screen(ctx->base.screen));
+      if (unlikely(!locks || !locks->va)) {
+         batch->pool.failed = true;
+         return;
+      }
+      agx_batch_add_bo(batch, locks);
+      batch->uniforms.atomic64_locks = locks->va->addr;
+      dirty_atomic64 = true;
+   }
+
    if (IS_DIRTY(VS) || IS_DIRTY(FS) || ctx->gs || IS_DIRTY(VERTEX) ||
        IS_DIRTY(BLEND_COLOR) || IS_DIRTY(QUERY) || IS_DIRTY(POLY_STIPPLE) ||
-       IS_DIRTY(RS) || IS_DIRTY(PRIM) || ctx->in_tess) {
+       IS_DIRTY(RS) || IS_DIRTY(PRIM) || ctx->in_tess || dirty_atomic64) {
 
       if (IS_DIRTY(VERTEX)) {
          agx_upload_vbos(batch);
@@ -25676,6 +26056,16 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    batch->m5_tess.stage = tess_stage;
    if (batch->native_rejected)
       return;
+   if (unlikely(cs->uses_atomic64_locks) && !batch->uniforms.atomic64_locks) {
+      struct agx_bo *locks =
+         agx_screen_get_atomic64_locks(agx_screen(ctx->base.screen));
+      if (unlikely(!locks || !locks->va)) {
+         batch->pool.failed = true;
+         return;
+      }
+      agx_batch_add_bo(batch, locks);
+      batch->uniforms.atomic64_locks = locks->va->addr;
+   }
    agx_upload_uniforms(batch, NULL);
 
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -26130,12 +26520,16 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    agx_batch_init_state(batch);
 
+   const enum agx_chip chip = agx_device(pipe->screen)->chip;
+   const bool cs_minmax = ctx->stage[MESA_SHADER_COMPUTE].minmax_samplers;
    union asahi_shader_key key = {
       .cs.custom_borders =
-         agx_chip_native_agx3(agx_device(pipe->screen)->chip) &&
+         (agx_chip_native_agx3(chip) || cs_minmax) &&
          ctx->stage[MESA_SHADER_COMPUTE].custom_borders,
+      .cs.minmax_samplers = cs_minmax,
    };
-   const unsigned cs_idx = key.cs.custom_borders ? 1u : 0u;
+   const unsigned cs_idx = (key.cs.custom_borders ? 1u : 0u) |
+                           (key.cs.minmax_samplers ? 2u : 0u);
    struct agx_compiled_shader *cs =
       p_atomic_read(&uncompiled->cached_cs[cs_idx]);
    if (unlikely(!cs)) {

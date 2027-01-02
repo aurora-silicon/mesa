@@ -41,6 +41,11 @@
  * the sampler reads it from, layer included (agx_nir_pack_uniform_levels). */
 #define AGX_TEXTURE_FLAG_LEVEL_WORD (1 << 10)
 
+/* Internal Gallium marker on point taps emitted by agx_nir_lower_sampler_minmax
+ * so custom-border lowering skips them (they already handle custom borders
+ * per-tap). Cleared before backend compilation. */
+#define AGX_TEXTURE_FLAG_MINMAX_TAP (1 << 11)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384
