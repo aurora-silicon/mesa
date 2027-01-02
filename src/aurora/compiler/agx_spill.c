@@ -2276,31 +2276,51 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
    if (is_load && non_remat_srcs > 0)
       return false;
 
-   /* can_reload_by_repeat supports at most one repeated ALU operand; a binary
-    * ALU op may combine two live register sources when both stay live through
-    * the consumer (on AGX3B/AGX3, cheap 1-cycle binary ALU beats spilling to
-    * scratch regardless of register budget k). */
+   /* can_reload_by_repeat supports at most one repeated ALU operand; a pure
+    * binary/ternary ALU op or vector collect may combine live register sources
+    * already in W (0 temp register cost) when all stay live through the
+    * consumer. */
    const bool agx3 = ctx->shader->key != NULL;
    const bool binary_alu_op =
       I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
       I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HADD ||
       I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HFMA ||
+      I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
+      I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||
+      I->op == AGX_OPCODE_FFMA_BF16_AGX3 ||
       I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD ||
       I->op == AGX_OPCODE_ASR || I->op == AGX_OPCODE_BFI ||
       I->op == AGX_OPCODE_BFEIL || I->op == AGX_OPCODE_EXTR ||
       I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_INTL ||
       I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_FCMP ||
       I->op == AGX_OPCODE_ICMPSEL || I->op == AGX_OPCODE_FCMPSEL ||
+      I->op == AGX_OPCODE_BITTEST_SELECT_AGX3 ||
+      I->op == AGX_OPCODE_PERSP_MUL_AGX3 ||
       I->op == AGX_OPCODE_COLLECT;
+   const bool ternary_alu_op =
+      I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA ||
+      I->op == AGX_OPCODE_FFMA_BF16_AGX3 || I->op == AGX_OPCODE_IMAD ||
+      I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+      I->op == AGX_OPCODE_EXTR || I->op == AGX_OPCODE_FCMPSEL ||
+      I->op == AGX_OPCODE_ICMPSEL || I->op == AGX_OPCODE_BITTEST_SELECT_AGX3;
+   const bool live_only =
+      repeated_alu_srcs == 0 && remat_alu_srcs == 0 && remat_srcs == 0;
    const bool binary_alu_loop_ok =
       !in_loop || (!ctx->remat_only && I->op != AGX_OPCODE_COLLECT);
-   const unsigned max_alu_srcs =
-      (!is_load &&
-       ((!in_loop && I->op == AGX_OPCODE_FADD && node_dist < 256 &&
-         ctx->k <= 144) ||
-        (agx3 && binary_alu_op && binary_alu_loop_ok)))
-         ? 2u
-         : 1u;
+   unsigned max_alu_srcs = 1u;
+   if (!is_load) {
+      if (agx3 && I->op == AGX_OPCODE_COLLECT && live_only &&
+          (!in_loop || (!ctx->remat_only && node_size(ctx, node) >= 4u))) {
+         max_alu_srcs = 4u;
+      } else if (agx3 && ternary_alu_op && live_only &&
+                 (!in_loop || !ctx->remat_only)) {
+         max_alu_srcs = 3u;
+      } else if ((!in_loop && I->op == AGX_OPCODE_FADD && node_dist < 256 &&
+                  ctx->k <= 144) ||
+                 (agx3 && binary_alu_op && binary_alu_loop_ok)) {
+         max_alu_srcs = 2u;
+      }
+   }
    return non_remat_srcs <= max_alu_srcs &&
           (ctx->remat_only ? (remat_alu_srcs + repeated_alu_srcs) <= 1
                            : (remat_alu_srcs <= 1 && repeated_alu_srcs <= 1)) &&

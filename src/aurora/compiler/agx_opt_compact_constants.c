@@ -11,10 +11,12 @@
 #include "agx_opcodes.h"
 
 static bool
-has_compactable_f32_imm(agx_context *ctx)
+has_compactable_imm(agx_context *ctx)
 {
    agx_foreach_instr_global(ctx, I) {
       if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].size == AGX_SIZE_32) {
+         if (I->imm > 0xffu && I->imm <= UINT16_MAX)
+            return true;
          uint16_t compact = _mesa_float_to_half(uif(I->imm));
          if (I->imm == fui(_mesa_half_to_float(compact)))
             return true;
@@ -23,38 +25,145 @@ has_compactable_f32_imm(agx_context *ctx)
    return false;
 }
 
+static bool
+icond_is_unsigned(enum agx_icond cond)
+{
+   switch (cond) {
+   case AGX_ICOND_UEQ:
+   case AGX_ICOND_ULT:
+   case AGX_ICOND_UGT:
+      return true;
+   case AGX_ICOND_SEQ:
+   case AGX_ICOND_SLT:
+   case AGX_ICOND_SGT:
+      return false;
+   }
+   UNREACHABLE("invalid icond");
+}
+
+/*
+ * Check whether source `s` of `I` can consume a compacted unsigned 16-bit
+ * integer constant (zero-extended in hardware to 32-bit without extra
+ * widening instructions).
+ *
+ * On AGX2, integer ALU and unsigned compares natively zero-extend 16-bit
+ * sources (with .abs on non-saturating IADD/IMAD). On AGX3 (AGX3B/AGX3C/
+ * AGX3D), only native widening-GPR forms (unshifted non-saturating 32-bit
+ * register+register IADD and unshifted 32-bit IMAD multiplicands) accept
+ * 16-bit .abs GPRs without agx_lower_agx3_widening_int() expanding them back.
+ */
+static bool
+supports_compact_u16_int_src(bool agx3, const agx_instr *I, unsigned s)
+{
+   const agx_index src = I->src[s];
+   if (src.size != AGX_SIZE_32 || src.abs || src.neg || src.memory ||
+       agx_channels(src) != 1)
+      return false;
+
+   if (agx3) {
+      if (I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+          agx_channels(I->dest[0]) != 1 || I->saturate)
+         return false;
+
+      if (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && s < 2) {
+         const agx_index other = I->src[1 - s];
+         if ((other.type != AGX_INDEX_NORMAL &&
+              other.type != AGX_INDEX_REGISTER) ||
+             other.memory || agx_channels(other) != 1)
+            return false;
+         if (other.size != AGX_SIZE_16 &&
+             !(other.size == AGX_SIZE_32 && !other.abs))
+            return false;
+         return I->shift == 0 && !other.neg;
+      }
+
+      if (I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 && s < 2 &&
+          I->shift == 0) {
+         const agx_index m = I->src[1 - s];
+         const agx_index c = I->src[2];
+         const bool m_imm =
+            m.type == AGX_INDEX_IMMEDIATE && !m.abs && !m.neg &&
+            m.value <= 0xffu;
+         const bool m_reg =
+            (m.type == AGX_INDEX_NORMAL || m.type == AGX_INDEX_REGISTER) &&
+            !m.memory && !m.neg && agx_channels(m) == 1 &&
+            (m.size == AGX_SIZE_16 || (m.size == AGX_SIZE_32 && !m.abs));
+         const bool c_zero =
+            c.type == AGX_INDEX_IMMEDIATE && c.value == 0 && !c.abs && !c.neg;
+         const bool c_reg32 =
+            (c.type == AGX_INDEX_NORMAL || c.type == AGX_INDEX_REGISTER) &&
+            !c.memory && !c.abs && c.size == AGX_SIZE_32 &&
+            agx_channels(c) == 1;
+         return (m_imm || m_reg) && (c_zero || c_reg32);
+      }
+
+      return false;
+   }
+
+   switch (I->op) {
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+      /* On saturating IADD/IMAD, src.abs selects unsigned vs signed
+       * saturation rather than zero-extension. */
+      return !I->saturate;
+   case AGX_OPCODE_INTL:
+   case AGX_OPCODE_FFS:
+   case AGX_OPCODE_BITREV:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_BITOP:
+      return true;
+   case AGX_OPCODE_ICMP:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_IF_ICMP:
+   case AGX_OPCODE_WHILE_ICMP:
+   case AGX_OPCODE_ELSE_ICMP:
+   case AGX_OPCODE_BREAK_IF_ICMP:
+   case AGX_OPCODE_ICMP_BALLOT:
+   case AGX_OPCODE_ICMP_QUAD_BALLOT:
+      return s < 2 && icond_is_unsigned(I->icond);
+   default:
+      return false;
+   }
+}
+
 /*
  * AGX can convert 16-bit sources to 32-bit for free, so it's beneficial to
- * compact 32-bit constants down to 16-bit when doing so is lossless. This
- * reduces register pressure (GPR or uniform, depending on whether the constant
- * is promoted).
+ * compact 32-bit constants (exact f16 floats and [0x100..0xffff] zero-extended
+ * integers) down to 16-bit when doing so is lossless. This reduces register
+ * pressure (GPR or uniform, depending on whether the constant is promoted) and
+ * unlocks 16-bit immediate pairing on AGX3.
  */
 void
 agx_opt_compact_constants(agx_context *ctx)
 {
-   if (ctx->alloc == 0 || !has_compactable_f32_imm(ctx))
+   if (ctx->alloc == 0 || !has_compactable_imm(ctx))
       return;
 
-   /* TODO: Handle ints too */
    enum { STACK_BITS = 4096 };
    BITSET_DECLARE(stack_float, STACK_BITS);
+   BITSET_DECLARE(stack_zext_int, STACK_BITS);
    BITSET_DECLARE(stack_other, STACK_BITS);
    BITSET_DECLARE(stack_wide, STACK_BITS);
    BITSET_DECLARE(stack_replaced, STACK_BITS);
    const bool on_stack = ctx->alloc <= STACK_BITS;
-   BITSET_WORD *src_float, *src_other, *src_wide, *replaced;
+   BITSET_WORD *src_float, *src_zext_int, *src_other, *src_wide, *replaced;
    if (on_stack) {
       const size_t bytes = BITSET_BYTES(ctx->alloc);
       memset(stack_float, 0, bytes);
+      memset(stack_zext_int, 0, bytes);
       memset(stack_other, 0, bytes);
       memset(stack_wide, 0, bytes);
       memset(stack_replaced, 0, bytes);
       src_float = stack_float;
+      src_zext_int = stack_zext_int;
       src_other = stack_other;
       src_wide = stack_wide;
       replaced = stack_replaced;
    } else {
       src_float = BITSET_CALLOC(ctx->alloc);
+      src_zext_int = BITSET_CALLOC(ctx->alloc);
       src_other = BITSET_CALLOC(ctx->alloc);
       src_wide = BITSET_CALLOC(ctx->alloc);
       replaced = BITSET_CALLOC(ctx->alloc);
@@ -126,6 +235,8 @@ agx_opt_compact_constants(agx_context *ctx)
             BITSET_SET(src_float, I->src[s].value);
             if (wide_float_op || wide_cmp_src)
                BITSET_SET(src_wide, I->src[s].value);
+         } else if (supports_compact_u16_int_src(agx3, I, s)) {
+            BITSET_SET(src_zext_int, I->src[s].value);
          } else
             BITSET_SET(src_other, I->src[s].value);
       }
@@ -136,8 +247,8 @@ agx_opt_compact_constants(agx_context *ctx)
       if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].size == AGX_SIZE_32) {
          unsigned v = I->dest[0].value;
 
-         if (BITSET_TEST(src_float, v) && !BITSET_TEST(src_other, v) &&
-             !BITSET_TEST(src_wide, v)) {
+         if (BITSET_TEST(src_float, v) && !BITSET_TEST(src_zext_int, v) &&
+             !BITSET_TEST(src_other, v) && !BITSET_TEST(src_wide, v)) {
             /* Try to compact to f16 */
             uint16_t compact = _mesa_float_to_half(uif(I->imm));
 
@@ -147,6 +258,14 @@ agx_opt_compact_constants(agx_context *ctx)
                BITSET_SET(replaced, v);
                any_replaced = true;
             }
+         } else if (BITSET_TEST(src_zext_int, v) &&
+                    !BITSET_TEST(src_float, v) &&
+                    !BITSET_TEST(src_other, v) &&
+                    I->imm > 0xffu && I->imm <= UINT16_MAX) {
+            /* Compact unsigned 16-bit integer constant */
+            I->dest[0].size = AGX_SIZE_16;
+            BITSET_SET(replaced, v);
+            any_replaced = true;
          }
       }
    }
@@ -156,8 +275,13 @@ agx_opt_compact_constants(agx_context *ctx)
          if (I->op == AGX_OPCODE_MOV_IMM)
             continue;
          agx_foreach_ssa_src(I, s) {
-            if (BITSET_TEST(replaced, I->src[s].value))
+            const unsigned v = I->src[s].value;
+            if (BITSET_TEST(replaced, v)) {
                I->src[s].size = AGX_SIZE_16;
+               if (BITSET_TEST(src_zext_int, v) &&
+                   (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD))
+                  I->src[s].abs = true;
+            }
          }
       }
    }
@@ -165,6 +289,7 @@ agx_opt_compact_constants(agx_context *ctx)
    if (!on_stack) {
       free(replaced);
       free(src_wide);
+      free(src_zext_int);
       free(src_float);
       free(src_other);
    }
