@@ -2222,6 +2222,127 @@ test_secondary_exec_preserves_clear_and_cdm_state(void)
    finish_mock_device(&dev);
 }
 
+static struct hk_push_descriptor_set *secondary_rt_replay_push;
+static struct hk_ray_tracing_pipeline *secondary_rt_replay_pipeline;
+static struct hk_descriptor_set *secondary_rt_replay_set;
+
+static VKAPI_ATTR void VKAPI_CALL
+mock_replay_bind_rt_state(VkCommandBuffer commandBuffer, float lineWidth)
+{
+   (void)lineWidth;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->used_rt = true;
+   cmd->rt.pipeline = secondary_rt_replay_pipeline;
+   cmd->rt.descriptors.sets[0] = secondary_rt_replay_set;
+   cmd->rt.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd->rt.descriptors.uab_sets_mask = BITFIELD_BIT(0);
+   cmd->rt.descriptors.border_sets_mask = BITFIELD_BIT(0);
+   cmd->rt.descriptors.minmax_sets_mask = BITFIELD_BIT(0);
+   cmd->rt.descriptors.buffer_active = BITFIELD_BIT(1);
+   cmd->rt.descriptors.dynamic_buffer_end = 2;
+   cmd->rt.descriptors.root.dynamic_buffers[0].base_addr =
+      0x1111222233334444ull;
+   cmd->rt.descriptors.root.push[0] = 0x5a;
+   cmd->rt.descriptors.push_written_dwords = BITFIELD64_BIT(0);
+   cmd->rt.descriptors.push[0] = secondary_rt_replay_push;
+   cmd->rt.descriptors.push_active = BITFIELD_BIT(0);
+   cmd->rt.descriptors.push_dirty = BITFIELD_BIT(0);
+   secondary_rt_replay_push->last_gpu_addr = 0xdeadbeef0000ull;
+   secondary_rt_replay_push->last_cpu_ptr = (const void *)(uintptr_t)0x123400;
+   secondary_rt_replay_push->last_size = 64;
+   secondary_rt_replay_push->data_dirty = false;
+}
+
+static void
+test_secondary_exec_invalidates_rt_state(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   dev.cmd_dispatch.CmdSetLineWidth = mock_replay_bind_rt_state;
+   dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+   dev.vk.dispatch_table.CmdSetLineWidth = mock_replay_bind_rt_state;
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_primary = NULL;
+   struct vk_command_buffer *vk_sec = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_primary) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *cmd =
+      container_of(vk_primary, struct hk_cmd_buffer, vk);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   VkCommandBuffer sec =
+      hk_cmd_buffer_to_handle(container_of(vk_sec, struct hk_cmd_buffer, vk));
+
+   const VkCommandBufferBeginInfo sec_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(sec, &sec_begin) == VK_SUCCESS);
+   vk_cmd_enqueue_CmdSetLineWidth(sec, 2.0f);
+   assert(hk_EndCommandBuffer(sec) == VK_SUCCESS);
+
+   const VkCommandBufferBeginInfo pri_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(cb, &pri_begin) == VK_SUCCESS);
+
+   struct hk_push_descriptor_set *push0 =
+      vk_zalloc(&pool.vk.alloc, sizeof(*push0), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   assert(push0 != NULL);
+   secondary_rt_replay_push = push0;
+   secondary_rt_replay_pipeline =
+      (struct hk_ray_tracing_pipeline *)(uintptr_t)0xfeedface0000ull;
+   secondary_rt_replay_set =
+      (struct hk_descriptor_set *)(uintptr_t)0xcafebabe0000ull;
+
+   /* Replaying a secondary CB that binds RT pipeline, descriptor set, push
+    * descriptors, and push constants must invalidate cmd->rt completely while
+    * preserving push descriptor storage and resetting its upload snapshot. */
+   hk_CmdExecuteCommands(cb, 1, &sec);
+
+   assert(cmd->used_rt);
+   assert(cmd->rt.pipeline == NULL);
+   assert(cmd->rt.descriptors.sets[0] == NULL);
+   assert(cmd->rt.descriptors.bound_sets_mask == 0);
+   assert(cmd->rt.descriptors.uab_sets_mask == 0);
+   assert(cmd->rt.descriptors.border_sets_mask == 0);
+   assert(cmd->rt.descriptors.minmax_sets_mask == 0);
+   assert(cmd->rt.descriptors.buffer_active == 0);
+   assert(cmd->rt.descriptors.dynamic_buffer_end == 0);
+   assert(cmd->rt.descriptors.root.dynamic_buffers[0].base_addr == 0);
+   assert(cmd->rt.descriptors.root.push[0] == 0);
+   assert(cmd->rt.descriptors.push_written_dwords == 0);
+   assert(cmd->rt.descriptors.push_active == 0);
+   assert(cmd->rt.descriptors.push_dirty == 0);
+   assert(cmd->rt.descriptors.push[0] == push0);
+   assert(push0->last_gpu_addr == 0);
+   assert(push0->last_cpu_ptr == NULL);
+   assert(push0->last_size == 0);
+   assert(push0->data_dirty);
+
+   hk_cmd_buffer_ops.destroy(vk_sec);
+   hk_cmd_buffer_ops.destroy(vk_primary);
+   assert(pool.num_free_push_sets == 1 && pool.free_push_sets[0] == push0);
+   vk_free(&pool.vk.alloc, pool.free_push_sets[0]);
+   pool.num_free_push_sets = 0;
+   secondary_rt_replay_push = NULL;
+   secondary_rt_replay_pipeline = NULL;
+   secondary_rt_replay_set = NULL;
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
 static void
 test_dirty_cmds_pool_reset_and_destroy(void)
 {
@@ -3077,6 +3198,7 @@ main(void)
    test_secondary_cmd_buffer_lifecycle();
    test_fs2cs_secondary_contents();
    test_secondary_exec_preserves_clear_and_cdm_state();
+   test_secondary_exec_invalidates_rt_state();
    test_fs2cs_entry_point_flushes();
    test_fs2cs_multi_draw_deferral();
    test_dirty_cmds_pool_reset_and_destroy();

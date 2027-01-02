@@ -2723,6 +2723,26 @@ hk_pass_has_only_secondaries(const struct hk_cmd_buffer *cmd)
           VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
 }
 
+static void
+hk_cmd_invalidate_ray_tracing_state(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->used_rt)
+      return;
+
+   static_assert(offsetof(struct hk_ray_tracing_state, descriptors) == 0,
+                 "descriptors must be first in hk_ray_tracing_state");
+   struct hk_push_descriptor_set *push[HK_MAX_SETS];
+   memcpy(push, cmd->rt.descriptors.push, sizeof(push));
+   hk_descriptor_state_reset(&cmd->rt.descriptors, true);
+   memset((char *)&cmd->rt + sizeof(cmd->rt.descriptors), 0,
+          sizeof(cmd->rt) - sizeof(cmd->rt.descriptors));
+   memcpy(cmd->rt.descriptors.push, push, sizeof(push));
+   for (unsigned i = 0; i < HK_MAX_SETS; i++) {
+      if (cmd->rt.descriptors.push[i])
+         hk_push_descriptor_set_reset_upload(cmd->rt.descriptors.push[i]);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                       uint32_t commandBufferCount,
@@ -2820,6 +2840,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    } else
       hk_cmd_invalidate_graphics_state(cmd);
    hk_cmd_invalidate_compute_state(cmd);
+   hk_cmd_invalidate_ray_tracing_state(cmd);
 }
 
 static VkResult
