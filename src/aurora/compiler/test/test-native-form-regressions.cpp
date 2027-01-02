@@ -14585,6 +14585,56 @@ TEST(NativeForms, G17P2DOperationsSampleLayerZeroOfAnArray)
    ralloc_free(b.shader);
 }
 
+/* VK_KHR_maintenance11 single-layer multisampled aliasing promotes 2DMS
+ * descriptors to 2DMS_ARRAY, so non-array txf_ms fetches layer 0 while
+ * leaving already-arrayed fetches and queries untouched. */
+TEST(NativeForms, Maintenance11MSOperationsFetchLayerZeroOfAnArray)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "2dms as array");
+   nir_variable *ms = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, false, GLSL_TYPE_FLOAT),
+      "ms");
+   nir_variable *ms_arr = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, true, GLSL_TYPE_FLOAT),
+      "ms_arr");
+   nir_deref_instr *m = nir_build_deref_var(&b, ms);
+   nir_deref_instr *ma = nir_build_deref_var(&b, ms_arr);
+   nir_def *xy = nir_imm_ivec2(&b, 3, 5);
+   nir_def *xyz = nir_imm_ivec3(&b, 3, 5, 2);
+   nir_def *sample = nir_imm_int(&b, 1);
+
+   nir_tex_instr *fetch = nir_def_as_tex(
+      nir_txf_ms(&b, xy, sample, .texture_deref = m));
+   nir_tex_instr *fetch_arr = nir_def_as_tex(
+      nir_txf_ms(&b, xyz, sample, .texture_deref = ma));
+   nir_tex_instr *txs = nir_def_as_tex(
+      nir_build_tex(&b, nir_texop_txs, .texture_deref = m,
+                    .dest_type = nir_type_int32));
+   txs->sampler_dim = GLSL_SAMPLER_DIM_MS;
+   txs->def.num_components = 2;
+
+   EXPECT_TRUE(agx_nir_lower_ms_to_array(b.shader));
+
+   EXPECT_TRUE(fetch->is_array);
+   EXPECT_EQ(fetch->coord_components, 3u);
+   nir_def *coord =
+      fetch->src[nir_tex_instr_src_index(fetch, nir_tex_src_coord)].src.ssa;
+   ASSERT_EQ(coord->num_components, 3u);
+   nir_scalar layer = nir_scalar_resolved(coord, 2);
+   ASSERT_TRUE(nir_scalar_is_const(layer));
+   EXPECT_EQ(nir_scalar_as_uint(layer), 0u);
+   EXPECT_GE(nir_tex_instr_src_index(fetch, nir_tex_src_ms_index), 0);
+
+   EXPECT_TRUE(fetch_arr->is_array);
+   EXPECT_EQ(fetch_arr->coord_components, 3u);
+   EXPECT_FALSE(txs->is_array);
+   EXPECT_FALSE(agx_nir_lower_ms_to_array(b.shader));
+   ralloc_free(b.shader);
+}
+
 /* D3D12 compute passes read several textures at one coordinate with one explicit
  * gradient (SampleGrad()). As operations on 2D arrays (above), they still stage
  * X, Y, the layer and the gradients once for all of them. */

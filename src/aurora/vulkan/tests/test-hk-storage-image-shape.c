@@ -13,17 +13,22 @@
 #define CHECK(cond)                                                            \
    do {                                                                        \
       if (!(cond)) {                                                           \
-         fprintf(stderr, "%s:%d: gen %u dim %u array %u: %s\n", __func__,      \
-                 __LINE__, generation, dim, array, #cond);                     \
+         fprintf(stderr,                                                       \
+                 "%s:%d: gen %u agx3d %u m11 %u dim %u array %u: %s\n",        \
+                 __func__, __LINE__, generation, agx3d, maintenance11, dim,    \
+                 array, #cond);                                                \
          abort();                                                              \
       }                                                                        \
    } while (0)
 
-/* On Gen9 a 2D storage view is described as a 2D array, so a load that is
- * declared 1D or 2D has to read layer 0 of an array. Everything else keeps the
- * shape and the coordinate it was declared with. */
+/* On Gen9 and Gen10 M5 a 2D storage view is described as a 2D array, so a load
+ * that is declared 1D or 2D reads layer 0 of an array. Under maintenance11,
+ * AGX2 and Gen10 AGX3D (G18G) do the same for 1D/2D loads, and all generations
+ * lower 2DMS loads to 2DMS_ARRAY layer 0. Everything else keeps the shape and
+ * coordinate it was declared with. */
 static void
-check(unsigned generation, enum glsl_sampler_dim dim, bool array)
+check(unsigned generation, bool agx3d, bool maintenance11,
+      enum glsl_sampler_dim dim, bool array)
 {
    const struct hk_storage_image_descriptor_layout native =
       hk_storage_image_descriptor_layout(generation);
@@ -53,13 +58,18 @@ check(unsigned generation, enum glsl_sampler_dim dim, bool array)
    nir_image_deref_store(&b, img, coord, zero, value, zero, .image_dim = dim,
                          .image_array = array, .src_type = nir_type_uint32);
 
-   CHECK(hk_nir_lower_descriptors(b.shader, &vk_robustness_disabled, 1, layouts,
-                                  false, false, 0, false, false, false, false,
-                                  false, false, false));
-   nir_validate_shader(b.shader, "after hk_nir_lower_descriptors");
+   CHECK(hk_nir_lower_descriptors_ex(b.shader, &vk_robustness_disabled, 1,
+                                     layouts, false, false, false, false, 0,
+                                     false, false, false, false, false, agx3d,
+                                     false, false, false, false,
+                                     maintenance11));
+   nir_validate_shader(b.shader, "after hk_nir_lower_descriptors_ex");
 
-   const bool flat = !array && (dim == GLSL_SAMPLER_DIM_1D ||
-                                dim == GLSL_SAMPLER_DIM_2D);
+   const bool flat_2d = !array && (dim == GLSL_SAMPLER_DIM_1D ||
+                                   dim == GLSL_SAMPLER_DIM_2D);
+   const bool flat_ms = !array && dim == GLSL_SAMPLER_DIM_MS;
+   const bool load_2d_gen =
+      generation == 9 || (generation == 10 && !agx3d) || maintenance11;
    const unsigned layer = dim == GLSL_SAMPLER_DIM_1D ? 1 : 2;
    unsigned loads = 0, stores = 0;
 
@@ -72,7 +82,8 @@ check(unsigned generation, enum glsl_sampler_dim dim, bool array)
          if (!load && intr->intrinsic != nir_intrinsic_bindless_image_store)
             continue;
 
-         const bool as_array = load && flat && generation == 9;
+         const bool as_array =
+            load && ((flat_2d && load_2d_gen) || (flat_ms && maintenance11));
          CHECK(nir_intrinsic_image_dim(intr) == dim);
          CHECK(nir_intrinsic_image_array(intr) == (array || as_array));
          for (unsigned c = 0; c < 4; ++c) {
@@ -95,14 +106,30 @@ int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
-   for (unsigned generation = 8; generation <= 10; ++generation) {
-      for (unsigned array = 0; array < 2; ++array) {
-         check(generation, GLSL_SAMPLER_DIM_1D, array);
-         check(generation, GLSL_SAMPLER_DIM_2D, array);
-         check(generation, GLSL_SAMPLER_DIM_CUBE, array);
-         check(generation, GLSL_SAMPLER_DIM_MS, array);
+   const struct {
+      unsigned generation;
+      bool agx3d;
+   } profiles[] = {
+      {8, false},
+      {9, false},
+      {10, false},
+      {10, true},
+   };
+   for (unsigned p = 0; p < ARRAY_SIZE(profiles); ++p) {
+      for (unsigned m11 = 0; m11 < 2; ++m11) {
+         for (unsigned array = 0; array < 2; ++array) {
+            check(profiles[p].generation, profiles[p].agx3d, m11 != 0,
+                  GLSL_SAMPLER_DIM_1D, array);
+            check(profiles[p].generation, profiles[p].agx3d, m11 != 0,
+                  GLSL_SAMPLER_DIM_2D, array);
+            check(profiles[p].generation, profiles[p].agx3d, m11 != 0,
+                  GLSL_SAMPLER_DIM_CUBE, array);
+            check(profiles[p].generation, profiles[p].agx3d, m11 != 0,
+                  GLSL_SAMPLER_DIM_MS, array);
+         }
+         check(profiles[p].generation, profiles[p].agx3d, m11 != 0,
+               GLSL_SAMPLER_DIM_3D, false);
       }
-      check(generation, GLSL_SAMPLER_DIM_3D, false);
    }
    glsl_type_singleton_decref();
    return 0;

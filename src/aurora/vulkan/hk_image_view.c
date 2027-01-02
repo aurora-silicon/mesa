@@ -412,17 +412,22 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          view->vk.view_type, view->vk.image->samples > 1, layers > 1, usage,
          cubes_to_2d);
       /* agx_nir_lower_g17p_2d_to_array() samples every 2D view as a 2D
-       * array, so the descriptor's dimension matches whichever one D3D
-       * declares. On Gen9 hk_nir_lower_descriptors() does the same for
-       * storage image loads. */
+       * array on AGX3B/C (and on all chips when maintenance11 is enabled), so
+       * the descriptor's dimension matches whichever one D3D or maintenance11
+       * declares. hk_nir_lower_descriptors() does the same for storage image
+       * loads on Gen9/Gen10 M5 and on all chips when maintenance11 is enabled.
+       * When maintenance11 is enabled, also promote 2DMS sampled/storage
+       * texture descriptors to 2DMS_ARRAY so single-layer multisampled
+       * aliasing shares one descriptor and fetch ABI. */
+      const bool m11 = dev->vk.enabled_features.maintenance11;
       const bool load_as_array =
-         sampled_like
-            ? agx_chip_agx3bc_path(dev->dev.chip)
-            : usage == HK_DESC_USAGE_STORAGE &&
-                 agx_chip_descriptor_generation(dev->dev.chip) ==
-                    AGX_DESCRIPTOR_GENERATION_9;
+         (sampled_like || usage == HK_DESC_USAGE_STORAGE) &&
+         (agx_chip_agx3bc_path(dev->dev.chip) || m11);
       if (load_as_array && cfg.dimension == AGX_TEXTURE_DIMENSION_2D)
          cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      if (m11 && (sampled_like || usage == HK_DESC_USAGE_STORAGE) &&
+          cfg.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED)
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
       cfg.type = ail_pixel_format[p_format].type;
@@ -724,12 +729,31 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        * and multi-layer linear modifier views take a linear store window.
        * End-of-tile stores use block access and keep their own dimension.
        */
-      const bool m5_no_layer_array =
+      const bool m5_no_layer_chip =
          generation == 10 && agx_chip_g17_m5(dev->dev.chip) &&
-         !agx_chip_m5_layer_operand(dev->dev.chip) && !eot &&
+         !agx_chip_m5_layer_operand(dev->dev.chip);
+      const bool m5_no_layer_array =
+         m5_no_layer_chip && !eot &&
          cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY;
       const bool layers_as_3d =
          m5_no_layer_array && layout->tiling != AIL_TILING_LINEAR;
+
+      /* VK_KHR_maintenance11: single-layer 1D/2D/1D_ARRAY/2D_ARRAY storage
+       * views of an image created with
+       * VK_IMAGE_CREATE_ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR may be written by
+       * either arrayed or non-arrayed imageStore instructions. Pack every such
+       * view as a 2D PBE so non-arrayed stores hit it directly with zero
+       * overhead, and trigger HK_STORE_WINDOW_2D so arrayed stores check the
+       * PBE dimension word and redirect layer 0 to a 2D store.
+       */
+      const bool alias_single_layer_2d =
+         usage == HK_DESC_USAGE_STORAGE && layers == 1 && !msaa &&
+         (image->vk.create_flags &
+          VK_IMAGE_CREATE_ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR) &&
+         (view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
+          view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D ||
+          view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
+          view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
 
       /* A one-layer array storage view of a compressed or linear image gets
        * the image's 2D PBE (with HK_M5_STORE_2D so layered stores store in 2D):
@@ -737,14 +761,19 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        * no 3D PBE descriptor. Multi-layer single-level compressed views take
        * the Gen10 compressed 3D PBE below (agx_pbe_agx3_core.c).
        */
+      const unsigned store_2d_w =
+         DIV_ROUND_UP(u_minify(layout->width_px, level), denom.x);
+      const unsigned store_2d_h =
+         DIV_ROUND_UP(u_minify(layout->height_px, level), denom.y);
       const bool store_2d =
-         m5_no_layer_array && store_window_out &&
-         usage == HK_DESC_USAGE_STORAGE &&
-         (layout->compressed || layout->tiling == AIL_TILING_LINEAR) &&
-         layers == 1 && !msaa && denom.x == 1 && denom.y == 1 &&
-         hk_pack_m5_store_2d(u_minify(layout->width_px, level),
-                             u_minify(layout->height_px, level),
-                             store_window_out);
+         (alias_single_layer_2d &&
+          (!m5_no_layer_chip || !store_window_out ||
+           hk_pack_m5_store_2d(store_2d_w, store_2d_h, store_window_out))) ||
+         (m5_no_layer_array && store_window_out &&
+          usage == HK_DESC_USAGE_STORAGE &&
+          (layout->compressed || layout->tiling == AIL_TILING_LINEAR) &&
+          layers == 1 && !msaa && denom.x == 1 && denom.y == 1 &&
+          hk_pack_m5_store_2d(store_2d_w, store_2d_h, store_window_out));
       const bool store_3d = layers_as_3d && !store_2d;
       if (store_2d)
          cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
@@ -1434,9 +1463,34 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       min_lod >= (float)UINT16_MAX ? UINT16_MAX : (uint16_t)min_lod;
    if (unlikely(min_lod > 0.0f)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
-      const uint32_t bits = hk_image_view_min_lod_class_mask(
+      uint32_t bits = hk_image_view_min_lod_class_mask(
          view->vk.view_type, view->vk.format, view->vk.aspects,
          image->vk.samples);
+      if ((image->vk.create_flags &
+           VK_IMAGE_CREATE_ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR) &&
+          view->vk.layer_count == 1 && image->vk.samples == 1) {
+         VkImageViewType paired = view->vk.view_type;
+         switch (view->vk.view_type) {
+         case VK_IMAGE_VIEW_TYPE_1D:
+            paired = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+            break;
+         case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+            paired = VK_IMAGE_VIEW_TYPE_1D;
+            break;
+         case VK_IMAGE_VIEW_TYPE_2D:
+            paired = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            break;
+         case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+            paired = VK_IMAGE_VIEW_TYPE_2D;
+            break;
+         default:
+            break;
+         }
+         if (paired != view->vk.view_type) {
+            bits |= hk_image_view_min_lod_class_mask(
+               paired, view->vk.format, view->vk.aspects, image->vk.samples);
+         }
+      }
       if ((hk_physical_device_min_lod_mask(pdev) & bits) != bits) {
          const uint32_t prev = __atomic_fetch_or(
             &pdev->min_lod_emulation_mask, bits, __ATOMIC_RELEASE);

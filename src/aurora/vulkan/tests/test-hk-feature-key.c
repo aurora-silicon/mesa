@@ -182,6 +182,18 @@ check_stages(void)
    CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, gs, plain) ==
          (HK_FEAT_RAY_TRACING | HK_FEAT_RAY_TRACING_POSITION_FETCH |
           HK_FEAT_DYNAMIC_VIEWPORT));
+
+   /* maintenance11 separates image-using shaders on all chips (including
+    * G17G/G17D for 2DMS -> 2DMS_ARRAY lowering) while leaving image-free
+    * shaders unaffected. */
+   const struct vk_features m11 = {.maintenance11 = true};
+   CHECK(hk_make_feature_key(chip, &m11, NULL, cs, no_query) ==
+         HK_FEAT_MAINTENANCE11);
+   CHECK(hk_make_feature_key(AGX_CHIP_G17S, &m11, NULL, fs, no_query) ==
+         HK_FEAT_MAINTENANCE11);
+   CHECK(hk_make_feature_key(AGX_CHIP_G17G, &m11, NULL, cs, no_query) ==
+         HK_FEAT_MAINTENANCE11);
+   CHECK(hk_make_feature_key(chip, &m11, NULL, cs, plain) == 0);
 }
 
 static void
@@ -473,6 +485,63 @@ check_fragment_rq_keys(enum agx_chip chip, struct hk_device *dev)
    free(fs);
 }
 
+static void
+check_maintenance11_keys(enum agx_chip chip, struct hk_device *dev)
+{
+   static const uint8_t nir[16] = {9, 10, 11, 12};
+   const struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+   union hk_key key = {0};
+   struct hk_fs_sample_source sample_src = {
+      .nir = (void *)nir,
+      .nir_size = sizeof(nir),
+   };
+   struct hk_first_fan_source fan_src = {
+      .nir = (void *)nir,
+      .nir_size = sizeof(nir),
+      .hw = true,
+   };
+   struct hk_border_source twin_src = {0};
+   struct {
+      struct hk_api_shader s;
+      struct hk_shader v[4];
+   } *fs = calloc(1, sizeof(*fs));
+   struct hk_shader *main_fs = calloc(1, sizeof(*main_fs));
+   CHECK(fs && main_fs);
+   fs->s.vk.stage = MESA_SHADER_FRAGMENT;
+
+   const struct vk_features saved_features = dev->vk.enabled_features;
+   const enum agx_chip saved_chip = dev->dev.chip;
+   dev->dev.chip = chip;
+
+   cache_key sample[2], fan[2], twin[2], tier1[2], tier1_noimg[2];
+   for (unsigned on = 0; on < 2; ++on) {
+      dev->vk.enabled_features = (struct vk_features){
+         .maintenance11 = on != 0,
+      };
+      CHECK(hk_fs_sample_variant_cache_key(dev, &sample_src, 4, sample[on]));
+      CHECK(hk_first_fan_variant_cache_key(dev, main_fs, &fan_src, fan[on]));
+      CHECK(hk_emulation_twin_cache_key(dev, &fs->s, &twin_src, HK_TWIN_BORDER,
+                                        true, false, 0, false, false, 0,
+                                        twin[on]));
+      CHECK(hk_tier1_variant_cache_key_bytes(
+         dev, nir, sizeof(nir), 0, &rs, &key, 0, 0, MESA_SHADER_FRAGMENT, 1, 0,
+         false, 0u, false, false, false, false, 0u, tier1[on]));
+      CHECK(hk_tier1_variant_cache_key_bytes(
+         dev, nir, sizeof(nir), 0, &rs, &key, 0, no_image, MESA_SHADER_FRAGMENT,
+         1, 0, false, 0u, false, false, false, false, 0u, tier1_noimg[on]));
+   }
+   CHECK(memcmp(sample[0], sample[1], sizeof(sample[0])));
+   CHECK(memcmp(fan[0], fan[1], sizeof(fan[0])));
+   CHECK(memcmp(twin[0], twin[1], sizeof(twin[0])));
+   CHECK(memcmp(tier1[0], tier1[1], sizeof(tier1[0])));
+   CHECK(!memcmp(tier1_noimg[0], tier1_noimg[1], sizeof(tier1_noimg[0])));
+
+   dev->vk.enabled_features = saved_features;
+   dev->dev.chip = saved_chip;
+   free(main_fs);
+   free(fs);
+}
+
 int
 main(void)
 {
@@ -496,6 +565,7 @@ main(void)
       check_tier1_fs_key_canonical(a);
       check_tier1_vs_key_canonical(a);
       check_fragment_rq_keys(chips[i], b);
+      check_maintenance11_keys(chips[i], b);
 
       /* Graphics state hash and emulation twin cache key both separate
        * legacyVertexAttributes (VS) and rayTracingPositionFetch. */
@@ -749,6 +819,7 @@ main(void)
       CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       b->vk.enabled_features = base_f;
    }
+   check_maintenance11_keys(AGX_CHIP_G17G, b);
 
    /* On AGX2 (no indexed sampler path), sampled-image UAB does not affect
     * FS sample-variant compilation. */

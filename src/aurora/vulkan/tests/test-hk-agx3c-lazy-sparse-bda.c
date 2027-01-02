@@ -3671,7 +3671,7 @@ check_sparse_ssbo_guard_speculation(void)
       CHECK(hk_nir_lower_descriptors_ex(
          lowered, &vk_robustness_disabled, 1, layouts, true, soft_unmapped,
          false, hk_ssbo_addr_has_map(chip), UINT64_C(1) << 40, false, false,
-         false, false, false, false, false, soft_fault, false, false));
+         false, false, false, false, false, soft_fault, false, false, false));
       nir_validate_shader(lowered, "sparse ssbo guard check");
 
       unsigned dont_flatten_ifs = 0, speculative_map_loads = 0;

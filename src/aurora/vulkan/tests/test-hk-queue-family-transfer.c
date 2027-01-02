@@ -43,12 +43,19 @@ check_queue_family_count(uint8_t family_count, uint32_t expected_mask)
    hk_GetPhysicalDeviceQueueFamilyProperties2(handle, &count, NULL);
    assert(count == family_count);
 
+   VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR gran[3];
    VkQueueFamilyOwnershipTransferPropertiesKHR transfer[3];
    VkQueueFamilyGlobalPriorityPropertiesKHR prio[3];
    VkQueueFamilyProperties2 props[3];
    for (uint32_t i = 0; i < family_count; ++i) {
+      gran[i] = (VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR){
+         .sType =
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR,
+         .optimalImageTransferGranularity = {1337, 1337, 1337},
+      };
       transfer[i] = (VkQueueFamilyOwnershipTransferPropertiesKHR){
          .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR,
+         .pNext = &gran[i],
          .optimalImageTransferToQueueFamilies = 0,
       };
       prio[i] = (VkQueueFamilyGlobalPriorityPropertiesKHR){
@@ -71,6 +78,12 @@ check_queue_family_count(uint8_t family_count, uint32_t expected_mask)
              pdev.queue_families[i].queue_count);
       assert(prio[i].priorityCount == 3);
       assert(transfer[i].optimalImageTransferToQueueFamilies == expected_mask);
+      assert(props[i].queueFamilyProperties.minImageTransferGranularity.width == 1 &&
+             props[i].queueFamilyProperties.minImageTransferGranularity.height == 1 &&
+             props[i].queueFamilyProperties.minImageTransferGranularity.depth == 1);
+      assert(gran[i].optimalImageTransferGranularity.width == 1 &&
+             gran[i].optimalImageTransferGranularity.height == 1 &&
+             gran[i].optimalImageTransferGranularity.depth == 1);
    }
 }
 

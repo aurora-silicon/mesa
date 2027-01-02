@@ -253,6 +253,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
       .KHR_maintenance10 = true,
+      .KHR_maintenance11 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_binary = true,
@@ -743,6 +744,9 @@ hk_get_device_features(
 
       /* VK_KHR_maintenance10 */
       .maintenance10 = true,
+
+      /* VK_KHR_maintenance11 */
+      .maintenance11 = true,
 
       /* VK_KHR_pipeline_binary */
       .pipelineBinaries = true,
@@ -3378,6 +3382,14 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
              * without a queue family ownership transfer. */
             transfer->optimalImageTransferToQueueFamilies =
                is_video ? 0 : non_video_mask;
+         }
+
+         VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *gran =
+            vk_find_struct(
+               p->pNext,
+               QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR);
+         if (gran) {
+            gran->optimalImageTransferGranularity = (VkExtent3D){1, 1, 1};
          }
       }
    }

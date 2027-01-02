@@ -35,12 +35,10 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    uint3 size = (uint3)(d.width, d.height, d.depth);
    lod += d.first_level;
 
-   /* Linear 2D arrays are special.
-    *
-    * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
-    * this just gets used internally for blits.
+   /* Linear 1D/2D arrays store their layer count in depth_linear; Depth
+    * aliases the linear row stride field in bits [125:110].
     */
-   if (is_2d && is_array)
+   if ((is_1d || is_2d) && is_array)
       size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
@@ -632,12 +630,10 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
    uint3 size = (uint3)(d.width, d.height, d.depth);
    lod += d.first_level;
 
-   /* Linear 2D arrays are special.
-    *
-    * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
-    * this just gets used internally for blits.
+   /* Linear 1D/2D arrays store their layer count in depth_linear; Depth
+    * aliases the linear row stride field in bits [125:110].
     */
-   if (is_2d && is_array)
+   if ((is_1d || is_2d) && is_array)
       size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
@@ -690,12 +686,10 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
    uint3 size = (uint3)(d.width, d.height, d.depth);
    lod += d.first_level;
 
-   /* Linear 2D arrays are special.
-    *
-    * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
-    * this just gets used internally for blits.
+   /* Linear 1D/2D arrays store their layer count in depth_linear; Depth
+    * aliases the linear row stride field in bits [125:110].
     */
-   if (is_2d && is_array)
+   if ((is_1d || is_2d) && is_array)
       size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
