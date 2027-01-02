@@ -9139,9 +9139,9 @@ hk_g17p_queue_indirect(struct hk_cs *cs,
  * runs concurrently; two writers write the same words. */
 void hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd);
 
-/* Records the just-emitted reduced-word AGX2 barrier record at `word` as a
- * sparse patch site in cs's stream (hk_cdm_flush()). */
-void hk_cdm_note_sparse_site(struct hk_cs *cs, uint32_t *word);
+/* Reserve a patch site before emitting a reduced AGX2 barrier at `word`.
+ * On failure the caller must emit the full word. */
+bool hk_cdm_note_sparse_site(struct hk_cs *cs, uint32_t *word);
 
 void hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd);
 
@@ -14680,7 +14680,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const bool non_compute_or_meta =
       s->info.stage != MESA_SHADER_COMPUTE ||
-      (cmd->in_meta && !cmd->state.xfer_global_store_recording);
+      hk_cdm_meta_blocks_image_defer(cmd);
    const bool writes_images =
       non_compute_or_meta || hk_agx2_shader_writes_images(s);
    const bool reads_images = hk_agx2_shader_reads_images(s, s->only_linked);

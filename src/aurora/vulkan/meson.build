@@ -4704,7 +4704,8 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,--wrap=hk_ensure_cs_has_space']),
+      '-Wl,--wrap=hk_ensure_cs_has_space',
+      '-Wl,--wrap=util_dynarray_grow_bytes_slow']),
     timeout : 30, suite : ['asahi'])
 
   test('hk_agx3b_rq_stream_split', executable('hk_agx3b_rq_stream_split_test',

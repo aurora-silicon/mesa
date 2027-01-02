@@ -39,6 +39,24 @@
 static bool force_next_chunk_switch;
 static uint8_t alt_chunk[0x4000];
 
+static struct util_dynarray *fail_next_sparse_grow;
+
+void *__real_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
+                                           unsigned growbytes);
+void *__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
+                                           unsigned growbytes);
+
+void *
+__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
+                                     unsigned growbytes)
+{
+   if (buf == fail_next_sparse_grow) {
+      fail_next_sparse_grow = NULL;
+      return NULL;
+   }
+   return __real_util_dynarray_grow_bytes_slow(buf, growbytes);
+}
+
 void __real_hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs, size_t space);
 void __wrap_hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd,
@@ -21163,8 +21181,10 @@ test_agx2_ro_tex_ssbo_barrier_split(void)
          assert(*(uint32_t *)b4 == barrier_record(0x1ffu));
          assert(!f.cmd.state.cs.cdm_stream_has_images);
 
-         /* (c) Pure global-store meta op (xfer_global_store_recording) keeps
-          *     cdm_stream_has_images clean and narrows to 0x170. */
+         /* (c) Only a tracked buffer-only global store can defer. */
+         f.cmd.sync.xfer_depth = 1;
+         f.cmd.sync.xfer_dst.img_bloom_known = true;
+         f.cmd.sync.xfer_dst.img_bloom = 0;
          f.cmd.in_meta = true;
          f.cmd.state.meta_overlap = true;
          f.cmd.state.xfer_global_store_recording = true;
@@ -21172,6 +21192,7 @@ test_agx2_ro_tex_ssbo_barrier_split(void)
          f.cmd.state.xfer_global_store_recording = false;
          f.cmd.state.meta_overlap = false;
          f.cmd.in_meta = false;
+         f.cmd.sync.xfer_depth = 0;
          assert(!f.cmd.state.cs.cdm_stream_has_images);
 
          void *b5 = f.cs.current;
@@ -21180,6 +21201,96 @@ test_agx2_ro_tex_ssbo_barrier_split(void)
          assert(*(uint32_t *)b5 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
          assert(!f.cmd.state.cs.cdm_stream_has_images);
 
+         fixture_fini(&f);
+      }
+
+      /* A global store outside a transfer, to an unknown destination or to
+       * an image must consume deferred visibility and mark the stream dirty. */
+      static const struct {
+         uint16_t depth;
+         bool known;
+         uint64_t bloom;
+      } unproven[] = {{0, true, 0}, {1, false, 0}, {1, true, 1}};
+      for (unsigned i = 0; i < ARRAY_SIZE(unproven); ++i) {
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f, usc_buf, root_buf, main_buf);
+
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(f.cs.pending_ssbo_image_flush);
+
+         uint32_t *before = f.cs.current;
+         f.cmd.in_meta = true;
+         f.cmd.state.meta_overlap = true;
+         f.cmd.state.xfer_global_store_recording = true;
+         f.cmd.sync.xfer_depth = unproven[i].depth;
+         f.cmd.sync.xfer_dst.img_bloom_known = unproven[i].known;
+         f.cmd.sync.xfer_dst.img_bloom = unproven[i].bloom;
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*before == barrier_record(0x1ffu));
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+         fixture_fini(&f);
+      }
+
+      /* Fail the first allocation and the growth after one valid site for
+       * both 0x170 (texture) and 0x1ff (texel buffer) consumers. */
+      const struct {
+         struct hk_shader *consumer;
+         unsigned prior;
+      } cases[] = {
+         {&ro_tex_s, 0}, {&ro_tex_s, 1}, {&ro_texel_s, 0}, {&ro_texel_s, 1},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         const unsigned prior = cases[i].prior;
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         AGX2_RO_FIXTURE_INIT(f, usc_buf, root_buf, main_buf);
+         struct hk_sparse_site first;
+         if (prior)
+            util_dynarray_init_from_stack(&f.cmd.sparse_sites, &first,
+                                          sizeof(first));
+
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         uint32_t *earlier = f.cs.current;
+         if (prior) {
+            assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+            hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid,
+                                        wg);
+            assert(*earlier == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+            assert(first.word == earlier);
+         }
+
+         uint32_t *failed = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         fail_next_sparse_grow = &f.cmd.sparse_sites;
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, cases[i].consumer,
+                                     direct_grid, wg);
+         assert(!fail_next_sparse_grow);
+         assert(*failed == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(!sparse_site_recorded(&f.cmd, failed));
+         assert(f.cs.sparse_sites == prior);
+         assert(f.cmd.sparse_sites.size == prior * sizeof(first));
+
+         /* A later successful growth must preserve all earlier sites. */
+         uint32_t *later = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &ro_tex_s, direct_grid, wg);
+         assert(*later == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(sparse_site_recorded(&f.cmd, later));
+         assert(f.cs.sparse_sites == prior + 1);
+         struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+         hk_submit_patch_linear_image_sparse_sites(&f.dev, cmds, 1);
+         assert(*earlier == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(*failed == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(*later == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
          fixture_fini(&f);
       }
 

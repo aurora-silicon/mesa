@@ -754,19 +754,21 @@ hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
 
-void
+bool
 hk_cdm_note_sparse_site(struct hk_cs *cs, uint32_t *word)
 {
    struct hk_sparse_site *site =
       util_dynarray_grow(&cs->cmd->sparse_sites, struct hk_sparse_site, 1);
-   if (site) {
-      *site = (struct hk_sparse_site){
-         .word = word,
-         .value = AGX_CDM_BARRIER_FULL_WORD |
-                  (AGX_CDM_BLOCK_TYPE_BARRIER << 29),
-      };
-      cs->sparse_sites++;
-   }
+   if (unlikely(!site))
+      return false;
+
+   *site = (struct hk_sparse_site){
+      .word = word,
+      .value = AGX_CDM_BARRIER_FULL_WORD |
+               (AGX_CDM_BLOCK_TYPE_BARRIER << 29),
+   };
+   cs->sparse_sites++;
+   return true;
 }
 
 /* Writes the stream words of the AGX2 reduced-word patch sites, once. Same

@@ -1134,11 +1134,17 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             pure_ssbo ? agx2_cdm_barrier_ssbo_word(
                            dev->cdm_barrier_default_mask)
                       : dev->cdm_barrier_default_mask;
-         const uint32_t mask = agx2_cdm_barrier_emit_word(
+         uint32_t mask = agx2_cdm_barrier_emit_word(
             base_word, hk_agx2_cdm_alias_active(dev),
             HK_PERF(dev, FULLCDMBARRIER));
 
+         /* Aliases can appear after recording. A reduced word that cannot be
+          * patched at submit must take the full flush here instead. */
          uint32_t *word = cs->current;
+         if (mask != AGX_CDM_BARRIER_FULL_WORD &&
+             !hk_cdm_note_sparse_site(cs, word))
+            mask = AGX_CDM_BARRIER_FULL_WORD;
+
          *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
          cs->current = word + 1;
          if (!pure_ssbo || mask == dev->cdm_barrier_default_mask ||
@@ -1188,11 +1194,6 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                cs->cmd->state.cs.cdm_barrier_war_only = false;
             }
          }
-
-         /* A sparse or VA-aliasing resource created between recording and
-          * submission still upgrades this record at submit. */
-         if (mask != AGX_CDM_BARRIER_FULL_WORD)
-            hk_cdm_note_sparse_site(cs, word);
       }
       break;
 
