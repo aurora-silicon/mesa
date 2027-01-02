@@ -333,6 +333,9 @@ out:
    return l;
 }
 
+static bool hk_g17p_ranges_overlap(const struct agx3_ioto_uniform_range *ranges,
+                                   unsigned count);
+
 static const struct hk_m5_compute_loader *
 hk_m5_loader_get_ex(struct hk_device *dev, struct hk_linked_shader *linked,
                     const struct agx3_g17p_graphics_program_desc *d,
@@ -349,16 +352,28 @@ hk_m5_loader_get_ex(struct hk_device *dev, struct hk_linked_shader *linked,
          return l;
       ++shapes;
    }
+   /* Overlapping ranges cannot build an independent plan because relocation
+    * matching resolves by address; do not cache duplicate shared loaders when
+    * the caller explicitly requires independent patching. */
+   if (force_independent &&
+       hk_g17p_ranges_overlap(d->uniform_ranges, d->uniform_range_count))
+      return NULL;
+
    /* Preserve the normal load schedule. Unusual changing address layouts
     * fall back to fresh composition rather than lengthening GPU programs. */
    if (shapes >= HK_G17P_LOADER_MAX_SHAPES)
       return NULL;
+   /* First independent loader uses compact short_hi (< 2^39); widen to
+    * 8-byte long_ldimm only once a prior independent shape failed fits(). */
+   const bool create_long_ldimm = force_independent && shapes > 0;
    struct hk_m5_compute_loader *created =
-      hk_m5_loader_create_ex(dev, d, force_independent, false);
-   if (!created && force_independent)
-      created = hk_m5_loader_create_ex(dev, d, true, true);
+      hk_m5_loader_create_ex(dev, d, force_independent, create_long_ldimm);
    if (!created)
       return NULL;
+   if (force_independent && created->plan.shared) {
+      free(created);
+      return NULL;
+   }
    while (true) {
       struct hk_m5_compute_loader *first =
          p_atomic_read(&linked->m5_compute_templates);
@@ -11434,6 +11449,8 @@ hk_agx3_fast_direct_dispatch_prepare_template(
          }
       }
    }
+   if (is_m5 && late_lazy)
+      fast->desc_rebind_ready = false;
 }
 
 static void
@@ -12177,7 +12194,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          fast->g18_usc_checked_cap = 0;
          fast->g18_template_pending = false;
          fast->m5_template_pending = false;
-         fast->m5_late_lazy = late_lazy;
+         fast->m5_late_lazy = api->late_desc_lazy_twin;
 
          if (fast_g18) {
             /* Defer copying the G18G Ioto template and range-patch metadata
@@ -12195,7 +12212,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
              * streams pay zero preparation overhead. */
             fast->m5_template_pending = true;
             fast->desc_rebind_ready =
-               !late_lazy && !cache->has_non_fast_dma &&
+               !api->late_desc_lazy_twin && !cache->has_non_fast_dma &&
                cache->buffer_range_mask == 0 &&
                !s->info.agx3_combined_sampler_valid &&
                !s->info.agx3_txf_texture_valid &&
@@ -12637,6 +12654,11 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
                                      struct hk_agx3_direct_dispatch_fast *fast,
                                      struct hk_descriptor_state *desc)
 {
+   const bool non_push_changed =
+      desc->non_push_generation != fast->non_push_generation;
+   if (unlikely(non_push_changed && !fast->desc_rebind_ready))
+      return false;
+
    if (unlikely(fast->m5_template_pending)) {
       const struct hk_g17p_compute_launch_cache *cache =
          hk_g17p_cs_cache_mru(cmd);
@@ -12650,12 +12672,9 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
          hk_cmd_buffer_device(cmd), fast, cache, fast->s, fast->linked, true,
          fast->m5_late_lazy);
       fast->m5_template_pending = false;
+      if (unlikely(non_push_changed && !fast->desc_rebind_ready))
+         return false;
    }
-
-   const bool non_push_changed =
-      desc->non_push_generation != fast->non_push_generation;
-   if (unlikely(non_push_changed && !fast->desc_rebind_ready))
-      return false;
    const bool push_changed =
       (desc->generation - desc->non_push_generation) !=
       (fast->root_generation - fast->non_push_generation);
@@ -12704,13 +12723,15 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
       struct hk_uploader *up =
          fast->is_m5 ? &cmd->uploader.root : &cmd->uploader.main;
       const uint32_t upload_align = need_sets_slice ? 8u : 4u;
-      const uint32_t up_off = total_bytes > 0 ? align(up->offset, upload_align) : 0;
-      const bool up_fast =
-         total_bytes > 0 && up->map != NULL && up_off <= up->capacity &&
-         total_bytes <= up->capacity - up_off;
+      const bool m5_post_root_upload =
+         fast->is_m5 && need_full_root && total_bytes > 0;
+      uint32_t up_off = 0;
+      bool up_fast = false;
 
       /* Validate all relocation constraints BEFORE committing any root or pool
-       * upload so a decline leaves uploader state completely untouched. */
+       * upload so a decline leaves uploader state completely untouched. On M5,
+       * up aliases cmd->uploader.root, so when need_full_root && total_bytes > 0
+       * we compute up_off/up_fast and check relocations after upload_compute_root(). */
       if (need_full_root) {
          if (unlikely(!hk_agx3_check_predicted_compute_root_relocs(
                          cmd, fast->s, fast->root0_relocs,
@@ -12723,7 +12744,10 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
                          hk_root_descriptor_offset(push) + fast->push_min_B)))
             return false;
       }
-      if (total_bytes > 0) {
+      if (total_bytes > 0 && !m5_post_root_upload) {
+         up_off = align(up->offset, upload_align);
+         up_fast = up->map != NULL && up_off <= up->capacity &&
+                   total_bytes <= up->capacity - up_off;
          if (likely(up_fast)) {
             const uint64_t cand_va = up->base + up_off;
             if (unlikely(need_sets_slice &&
@@ -12736,6 +12760,8 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
                                                     fast->ioto_reloc_count,
                                                     cand_va + sets_bytes)))
                return false;
+         } else if (fast->is_m5) {
+            return false;
          } else {
             if (unlikely((need_sets_slice &&
                           hk_agx3_push_relocs_have_short(
@@ -12757,11 +12783,27 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
       uint8_t *upload_cpu = NULL;
       uint64_t upload_va = 0;
       if (total_bytes > 0) {
+         if (m5_post_root_upload) {
+            up_off = align(up->offset, upload_align);
+            up_fast = up->map != NULL && up_off <= up->capacity &&
+                      total_bytes <= up->capacity - up_off;
+            if (unlikely(!up_fast))
+               return false;
+            const uint64_t cand_va = up->base + up_off;
+            if (unlikely(need_sets_slice &&
+                         !hk_agx3_check_push_relocs(fast->root0_relocs,
+                                                    fast->root0_reloc_count,
+                                                    cand_va)))
+               return false;
+            if (unlikely(push_bytes > 0 &&
+                         !hk_agx3_check_push_relocs(fast->ioto_relocs,
+                                                    fast->ioto_reloc_count,
+                                                    cand_va + sets_bytes)))
+               return false;
+         }
          if (likely(up_fast)) {
             upload_cpu = up->map + up_off;
             upload_va = up->base + up_off;
-         } else if (fast->is_m5) {
-            return false;
          } else {
             struct agx_ptr p = hk_pool_alloc(cmd, total_bytes, upload_align);
             if (unlikely(!p.cpu || !p.gpu))
