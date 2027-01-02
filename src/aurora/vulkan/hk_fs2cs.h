@@ -48,6 +48,7 @@ struct hk_fs2cs_multidraw;
 struct hk_image_view;
 struct hk_shader;
 struct hk_root_descriptor_table;
+struct nir_builder;
 
 enum hk_fs2cs_topology {
    HK_FS2CS_TOPO_TRI_LIST = 0,
@@ -721,6 +722,9 @@ void hk_fs2cs_cache_evict_shader(struct hk_device *dev, uint64_t shader_id);
 /* NIR eligibility and fused compute shader builder (hk_nir_fs2cs.c). */
 bool hk_fs2cs_vs_eligible(const nir_shader *vs);
 bool hk_fs2cs_fs_eligible(const nir_shader *fs, const struct hk_shader *shader);
+nir_def *hk_nir_fs2cs_plane_equal_ch(struct nir_builder *b, nir_def *dx0,
+                                      nir_def *dy0, nir_def *cc0, nir_def *dx1,
+                                      nir_def *dy1, nir_def *cc1);
 nir_shader *hk_nir_build_fs2cs(const nir_shader *vs_src,
                                const nir_shader *fs_src,
                                const struct hk_fs2cs_key *key,

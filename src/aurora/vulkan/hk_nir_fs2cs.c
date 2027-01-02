@@ -1764,14 +1764,29 @@ eval_affine_plane_vec4(nir_builder *b, nir_def *dx[4], nir_def *dy[4],
    return nir_vec(b, chans, 4);
 }
 
+/* A close plane is not interchangeable: the fragment shader may amplify
+ * even a small varying difference or inspect its floating-point bits.
+ * Keep the first triangle's plane only when both have the same finite
+ * FP32 coefficients. Compare bits to avoid merging opposite signed zeros;
+ * reject nonfinite coefficients just as the old difference test did. */
 static nir_def *
-emit_plane_close_ch(nir_builder *b, nir_def *dx0, nir_def *dy0, nir_def *cc0,
-                    nir_def *dx1, nir_def *dy1, nir_def *cc1)
+emit_plane_coeff_equal(nir_builder *b, nir_def *a, nir_def *c)
 {
-   nir_def *eps = nir_imm_float(b, 1e-5f);
-   nir_def *d0 = nir_fge(b, eps, nir_fabs(b, nir_fsub(b, dx0, dx1)));
-   nir_def *d1 = nir_fge(b, eps, nir_fabs(b, nir_fsub(b, dy0, dy1)));
-   nir_def *d2 = nir_fge(b, eps, nir_fabs(b, nir_fsub(b, cc0, cc1)));
+   assert(a->num_components == 1 && c->num_components == 1);
+   assert(a->bit_size == 32 && c->bit_size == 32);
+   nir_def *finite =
+      nir_ine_imm(b, nir_iand_imm(b, a, 0x7f800000), 0x7f800000);
+   return nir_iand(b, nir_ieq(b, a, c), finite);
+}
+
+nir_def *
+hk_nir_fs2cs_plane_equal_ch(nir_builder *b, nir_def *dx0, nir_def *dy0,
+                             nir_def *cc0, nir_def *dx1, nir_def *dy1,
+                             nir_def *cc1)
+{
+   nir_def *d0 = emit_plane_coeff_equal(b, dx0, dx1);
+   nir_def *d1 = emit_plane_coeff_equal(b, dy0, dy1);
+   nir_def *d2 = emit_plane_coeff_equal(b, cc0, cc1);
    return nir_iand(b, d0, nir_iand(b, d1, d2));
 }
 
@@ -3323,7 +3338,7 @@ emit_fs2cs_geom_setup(nir_builder *b, nir_shader *cs,
                out->vs_vary[out->t1_v[1]][slot],
                out->vs_vary[out->t1_v[2]][slot], t1_dx, t1_dy, t1_cc);
             for (unsigned ch = 0; ch < 4; ++ch) {
-               out->plane_match_ch[i][ch] = emit_plane_close_ch(
+               out->plane_match_ch[i][ch] = hk_nir_fs2cs_plane_equal_ch(
                   b, out->t0_dx[i][ch], out->t0_dy[i][ch], out->t0_cc[i][ch],
                   t1_dx[ch], t1_dy[ch], t1_cc[ch]);
                out->planes_match =
