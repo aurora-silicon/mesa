@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "aurora/lib/agx_abi.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_range_analysis.h"
 
@@ -21,6 +22,43 @@ struct lin {
    bool valid;
 };
 
+static inline bool
+agx_lin_is_binding_desc(nir_def *def)
+{
+   if (def->bit_size != 32 || def->num_components < 3)
+      return false;
+   nir_intrinsic_instr *desc = nir_def_as_intrinsic_or_null(def);
+   if (!desc)
+      return false;
+   if (desc->intrinsic != nir_intrinsic_load_global_constant &&
+       desc->intrinsic != nir_intrinsic_load_global)
+      return false;
+   return (nir_intrinsic_access(desc) & ACCESS_BUFFER_BINDING_AGX) != 0;
+}
+
+static inline nir_scalar
+agx_lin_chase_unpack_64(nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s))
+      return s;
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_unpack_64_2x32_split_x &&
+       op != nir_op_unpack_64_2x32_split_y)
+      return s;
+   const unsigned half = (op == nir_op_unpack_64_2x32_split_y) ? 1 : 0;
+   nir_scalar packed = nir_scalar_chase_alu_src(s, 0);
+   if (!nir_scalar_is_alu(packed))
+      return s;
+   if (nir_scalar_alu_op(packed) == nir_op_pack_64_2x32_split)
+      return nir_scalar_chase_movs(nir_scalar_chase_alu_src(packed, half));
+   if (nir_scalar_alu_op(packed) == nir_op_pack_64_2x32) {
+      nir_alu_instr *pack = nir_def_as_alu(packed.def);
+      return nir_scalar_chase_movs(
+         nir_get_scalar(pack->src[0].src.ssa, pack->src[0].swizzle[half]));
+   }
+   return s;
+}
 
 /* The base address of a buffer binding: the 64-bit address packed from the
  * first two components of a buffer binding descriptor load
@@ -50,17 +88,102 @@ agx_lin_binding_base(nir_def *base)
    } else {
       return false;
    }
-   if (lo.def != hi.def || lo.comp != 0 || hi.comp != 1 ||
-       lo.def->bit_size != 32 || lo.def->num_components < 3)
+   if (lo.def != hi.def || lo.comp != 0 || hi.comp != 1)
+      return false;
+   return agx_lin_is_binding_desc(lo.def);
+}
+
+/* A soft-fault null-descriptor-redirected buffer binding base emitted by
+ * hk_nir_lower_null_only_ssbo_loads(nir, true):
+ *   pack_64_2x32_split(desc.x, bcsel(desc.z != 0, desc.y, AGX_NULL_BUFFER_ADDRESS >> 32))
+ * where desc is an ACCESS_BUFFER_BINDING_AGX descriptor load.
+ *
+ * This form is only produced for non-robust storage-buffer loads on soft-fault
+ * targets:
+ * - When desc.z != 0 (real buffer), every executed load lies within
+ *   [0, maxStorageBufferRange), matching agx_lin_binding_base().
+ * - When desc.z == 0 (null descriptor), the effective base lies in
+ *   [32 GiB, 36 GiB), so any unscaled 32-bit signed or unsigned byte offset
+ *   plus a +-32 KiB hardware displacement stays strictly inside the unmapped
+ *   [4 GiB + 80 KiB, 64 GiB) reservation (agx_abi.h) and soft-faults to zero. */
+static inline bool
+agx_lin_null_redirect_binding_base(nir_def *base)
+{
+   nir_scalar s = nir_scalar_resolved(base, 0);
+   if (base->bit_size != 64 || base->num_components != 1 ||
+       !nir_scalar_is_alu(s))
+      return false;
+   nir_scalar lo, hi;
+   if (nir_scalar_alu_op(s) == nir_op_pack_64_2x32_split) {
+      lo = nir_scalar_chase_alu_src(s, 0);
+      hi = nir_scalar_chase_alu_src(s, 1);
+   } else if (nir_scalar_alu_op(s) == nir_op_pack_64_2x32) {
+      nir_alu_instr *pack = nir_def_as_alu(s.def);
+      lo = nir_scalar_chase_movs(
+         nir_get_scalar(pack->src[0].src.ssa, pack->src[0].swizzle[0]));
+      hi = nir_scalar_chase_movs(
+         nir_get_scalar(pack->src[0].src.ssa, pack->src[0].swizzle[1]));
+   } else {
+      return false;
+   }
+
+   lo = agx_lin_chase_unpack_64(lo);
+   if (lo.comp != 0 || !agx_lin_is_binding_desc(lo.def))
       return false;
 
-   nir_intrinsic_instr *desc = nir_def_as_intrinsic_or_null(lo.def);
-   if (!desc)
+   hi = nir_scalar_chase_movs(hi);
+   if (!nir_scalar_is_alu(hi) || nir_scalar_alu_op(hi) != nir_op_bcsel)
       return false;
-   if (desc->intrinsic != nir_intrinsic_load_global_constant &&
-       desc->intrinsic != nir_intrinsic_load_global)
+
+   nir_scalar cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(hi, 0));
+   if (!nir_scalar_is_alu(cond))
       return false;
-   return (nir_intrinsic_access(desc) & ACCESS_BUFFER_BINDING_AGX) != 0;
+   const nir_op cmp = nir_scalar_alu_op(cond);
+   if (cmp != nir_op_ine && cmp != nir_op_ieq)
+      return false;
+
+   nir_scalar c0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   nir_scalar c1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   nir_scalar bound;
+   if (nir_scalar_is_const(c0) && nir_scalar_as_uint(c0) == 0)
+      bound = c1;
+   else if (nir_scalar_is_const(c1) && nir_scalar_as_uint(c1) == 0)
+      bound = c0;
+   else
+      return false;
+   if (bound.def != lo.def || bound.comp != 2)
+      return false;
+
+   nir_scalar arm_true = nir_scalar_chase_alu_src(hi, 1);
+   nir_scalar arm_false = nir_scalar_chase_alu_src(hi, 2);
+   nir_scalar hi_arm =
+      agx_lin_chase_unpack_64(cmp == nir_op_ine ? arm_true : arm_false);
+   nir_scalar null_arm =
+      nir_scalar_chase_movs(cmp == nir_op_ine ? arm_false : arm_true);
+
+   if (hi_arm.def != lo.def || hi_arm.comp != 1)
+      return false;
+   return nir_scalar_is_const(null_arm) &&
+          nir_scalar_as_uint(null_arm) ==
+             (uint32_t)(AGX_NULL_BUFFER_ADDRESS >> 32);
+}
+
+static inline bool
+agx_lin_is_null_redirect_addr(nir_def *addr)
+{
+   nir_scalar s = nir_scalar_resolved(addr, 0);
+   if (addr->bit_size != 64 || addr->num_components != 1 ||
+       !nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+      return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar u = nir_scalar_chase_alu_src(s, i);
+      nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
+      if (nir_scalar_is_alu(u) && nir_scalar_alu_op(u) == nir_op_u2u64 &&
+          other.def->num_components == 1 &&
+          agx_lin_null_redirect_binding_base(other.def))
+         return true;
+   }
+   return false;
 }
 
 /* A 64-bit BDA root pointer (preamble, push constant, root descriptor table
