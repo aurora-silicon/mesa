@@ -1504,9 +1504,9 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
    /* Pack descriptors and reserve dev->sampled_images heap slots only for the
     * usages this view can actually be bound for. hk_image_init() promotes
     * TRANSFER_DST images to COLOR_ATTACHMENT internally for meta clears/blits,
-    * so non-internal views of non-attachment images skip attachment/eMRT
-    * descriptors and HK_VIEW_HEAP_EMRT_READ slots. Single-attachment internal
-    * meta passes also never spill to eMRT. */
+    * so non-internal views of non-attachment or depth/stencil images skip
+    * color-attachment/eMRT descriptors and HK_VIEW_HEAP_EMRT_READ slots.
+    * Single-attachment internal meta passes also never spill to eMRT. */
    const bool driver_internal =
       (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) != 0;
    const bool color_att_only =
@@ -1515,8 +1515,11 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
         VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
       view->vk.usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT &&
       (image->vk.aspects & VK_IMAGE_ASPECT_COLOR_BIT);
+   const bool is_ds_image =
+      (image->vk.aspects &
+       (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
    const bool color_att_from_transfer_dst =
-      !image->app_attachment &&
+      (!image->app_attachment || is_ds_image) &&
       (image->vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
    const bool need_sampled =
       (view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;

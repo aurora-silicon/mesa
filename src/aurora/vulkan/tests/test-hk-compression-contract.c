@@ -2176,6 +2176,123 @@ check_image_view_usage_gated_descs(struct hk_physical_device *pdev)
       hk_DestroyImage(device, img_h, NULL);
    }
 
+   /* 5. DEPTH_STENCIL_ATTACHMENT | TRANSFER_DST views: 0 heap slots, no color/
+    * eMRT descriptors or raw32 BG, and zero EMRT index in opaque capture data;
+    * driver-internal COLOR_ATTACHMENT view still packs EOT PBE for meta ops. */
+   {
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .extent = {256, 256, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(img_h);
+      img->planes[0].addr = base_addr;
+      assert(img->app_attachment);
+      assert(img->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+
+      VkImageViewCreateInfo vi = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img_h,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+      };
+      VkImageView vh = VK_NULL_HANDLE;
+      assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+      struct hk_image_view *v = hk_image_view_from_handle(vh);
+      assert(v->planes[0].sampled_heap_index == 0);
+      assert(v->planes[0].storage_heap_index == 0);
+      assert(v->planes[0].input_heap_index == 0);
+      assert(v->planes[0].emrt_read_heap_index == 0);
+      assert(!v->planes[0].eot_pbe_valid);
+      assert(!v->planes[0].layered_eot_pbe_valid);
+      assert(!v->planes[0].emrt_pbe_valid);
+      assert(!v->planes[0].background_raw32);
+      assert(HEAP_LIVE() == 0);
+
+      struct hk_image_view_capture capture = {0};
+      const VkImageViewCaptureDescriptorDataInfoEXT cap_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT,
+         .imageView = vh,
+      };
+      assert(hk_GetImageViewOpaqueCaptureDescriptorDataEXT(
+                device, &cap_info, &capture) == VK_SUCCESS);
+      assert(capture.index[0][HK_VIEW_HEAP_EMRT_READ] == 0);
+      hk_DestroyImageView(device, vh, NULL);
+
+      /* Driver-internal COLOR_ATTACHMENT view on the same D/S TRANSFER_DST
+       * image still packs EOT PBE for internal meta clears/blits. */
+      VkImageViewUsageCreateInfo meta_u = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      };
+      vi.pNext = &meta_u;
+      vi.flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA;
+      assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+      v = hk_image_view_from_handle(vh);
+      assert(v->planes[0].eot_pbe_valid);
+      assert(v->planes[0].layered_eot_pbe_valid);
+      hk_DestroyImageView(device, vh, NULL);
+      assert(HEAP_LIVE() == 0);
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
+   /* 6. Split D32_SFLOAT_S8_UINT DEPTH_STENCIL_ATTACHMENT | TRANSFER_DST:
+    * neither depth nor stencil non-internal view reserves EMRT/color state. */
+   {
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = {256, 256, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(img_h);
+      img->planes[0].addr = base_addr;
+      img->planes[1].addr = base_addr + UINT64_C(0x100000);
+
+      const VkImageAspectFlags aspects[] = {
+         VK_IMAGE_ASPECT_DEPTH_BIT,
+         VK_IMAGE_ASPECT_STENCIL_BIT,
+      };
+      for (unsigned a = 0; a < ARRAY_SIZE(aspects); ++a) {
+         VkImageViewCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = img_h,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+            .subresourceRange = {aspects[a], 0, 1, 0, 1},
+         };
+         VkImageView vh = VK_NULL_HANDLE;
+         assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+         struct hk_image_view *v = hk_image_view_from_handle(vh);
+         assert(v->planes[0].emrt_read_heap_index == 0);
+         assert(!v->planes[0].eot_pbe_valid);
+         assert(!v->planes[0].layered_eot_pbe_valid);
+         assert(!v->planes[0].emrt_pbe_valid);
+         assert(!v->planes[0].background_raw32);
+         assert(HEAP_LIVE() == 0);
+         hk_DestroyImageView(device, vh, NULL);
+      }
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
 #undef HEAP_LIVE
 
    free(dev->sampled_images.available.words);
