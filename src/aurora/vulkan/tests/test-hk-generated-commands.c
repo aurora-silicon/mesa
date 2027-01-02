@@ -118,31 +118,74 @@ check_actions(void)
 static void
 check_unsupported(void)
 {
-   static const VkIndirectCommandsTokenTypeEXT types[] = {
-      VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_COUNT_EXT,
-      VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_COUNT_EXT,
-      VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT,
-      VK_INDIRECT_COMMANDS_TOKEN_TYPE_TRACE_RAYS2_EXT,
-   };
    struct hk_generated_action_info info;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(types); ++i) {
-      const VkIndirectCommandsLayoutTokenEXT token = {.type = types[i]};
-      struct vk_indirect_command_layout *layout = create_layout(&token, 1, 104);
-      CHECK(!hk_generated_action_info(layout, &info));
+   /* Multi-draw indirect count tokens are supported with draw_count = true. */
+   static const struct {
+      VkIndirectCommandsTokenTypeEXT type;
+      enum hk_generated_action action;
+      uint32_t words;
+   } count_types[] = {
+      {VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_COUNT_EXT, HK_GENERATED_DRAW, 4},
+      {VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_COUNT_EXT,
+       HK_GENERATED_DRAW_INDEXED, 5},
+      {VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT,
+       HK_GENERATED_DRAW_MESH, 3},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(count_types); ++i) {
+      const VkIndirectCommandsLayoutTokenEXT token = {
+         .type = count_types[i].type,
+         .offset = 8,
+      };
+      struct vk_indirect_command_layout *layout = create_layout(&token, 1, 32);
+      CHECK(hk_generated_action_info(layout, &info));
+      CHECK(info.action == count_types[i].action);
+      CHECK(info.offset_B == 8);
+      CHECK(info.words == count_types[i].words);
+      CHECK(info.draw_count);
+      CHECK(!info.only);
+      CHECK(!info.has_tokens);
       destroy_layout(layout);
    }
 
-   const VkIndirectCommandsExecutionSetTokenEXT set = {
+   /* Ray tracing tokens remain unsupported. */
+   const VkIndirectCommandsLayoutTokenEXT rt = {
+      .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_TRACE_RAYS2_EXT,
+   };
+   struct vk_indirect_command_layout *layout = create_layout(&rt, 1, 104);
+   CHECK(!hk_generated_action_info(layout, &info));
+   destroy_layout(layout);
+
+   /* Graphics execution sets remain unsupported; compute execution sets are
+    * supported. */
+   const VkIndirectCommandsExecutionSetTokenEXT gfx_set = {
       .type = VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT,
       .shaderStages = VK_SHADER_STAGE_ALL_GRAPHICS,
    };
-   const VkIndirectCommandsLayoutTokenEXT ies[] = {
-      TOKEN(EXECUTION_SET, 0, .data.pExecutionSet = &set),
+   const VkIndirectCommandsLayoutTokenEXT gfx_ies[] = {
+      TOKEN(EXECUTION_SET, 0, .data.pExecutionSet = &gfx_set),
       TOKEN(DRAW, 4),
    };
-   struct vk_indirect_command_layout *layout = create_layout(ies, 2, 20);
+   layout = create_layout(gfx_ies, 2, 20);
    CHECK(!hk_generated_action_info(layout, &info));
+   destroy_layout(layout);
+
+   const VkIndirectCommandsExecutionSetTokenEXT cs_set = {
+      .type = VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT,
+      .shaderStages = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkIndirectCommandsLayoutTokenEXT cs_ies[] = {
+      TOKEN(EXECUTION_SET, 0, .data.pExecutionSet = &cs_set),
+      TOKEN(DISPATCH, 4),
+   };
+   layout = create_layout(cs_ies, 2, 16);
+   CHECK(hk_generated_action_info(layout, &info));
+   CHECK(info.action == HK_GENERATED_DISPATCH);
+   CHECK(info.offset_B == 4);
+   CHECK(info.words == 3);
+   CHECK(!info.only);
+   CHECK(info.has_tokens);
+   CHECK(!info.draw_count);
    destroy_layout(layout);
 
    /* No action at all, and a stride out of range. */

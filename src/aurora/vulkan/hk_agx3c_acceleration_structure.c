@@ -3657,7 +3657,8 @@ hk_as_build_barrier_entry_keeps(bool has_qcopies,
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
    const VkPipelineStageFlags2 copy_stages =
-      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT;
    const VkPipelineStageFlags2 allowed = as_stages | copy_stages;
 
    /* A D3D12 UAV barrier between two builds. vkd3d-proton records one on an
@@ -4017,6 +4018,7 @@ hk_as_build_pending_try_queue_qcopy(
    const bool promote_pre_barrier =
       p->had_kept_barrier &&
       ((p->kept_dst_stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                              VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
                               VK_PIPELINE_STAGE_2_TRANSFER_BIT |
                               VK_PIPELINE_STAGE_2_CLEAR_BIT)) ||
        (p->kept_dst_access & VK_ACCESS_2_TRANSFER_WRITE_BIT));

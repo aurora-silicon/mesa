@@ -5523,7 +5523,8 @@ hk_cmd_note_qcopy_barrier(struct hk_cmd_buffer *cmd,
       return;
 
    const VkPipelineStageFlags2 copy_src_stages =
-      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
       VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
    const VkPipelineStageFlags2 non_gpu_dst_stages =
@@ -5776,6 +5777,7 @@ hk_cdm_image_barriers_have_no_cdm_work(const VkDependencyInfo *dep,
    const VkPipelineStageFlags2 xfer_src_stages =
       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
       VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
       VK_PIPELINE_STAGE_2_BLIT_BIT |
       VK_PIPELINE_STAGE_2_RESOLVE_BIT |
       VK_PIPELINE_STAGE_2_CLEAR_BIT;

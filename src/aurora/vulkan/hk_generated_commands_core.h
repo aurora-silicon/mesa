@@ -27,6 +27,7 @@
 #define HK_DGC_MAX_TOKENS       128
 #define HK_DGC_MAX_TOKEN_OFFSET 2047
 #define HK_DGC_MAX_STRIDE       2048
+#define HK_DGC_MAX_IES_ENTRIES  4096
 
 static_assert(HK_DGC_MAX_STRIDE / 4 < LIBAGX_DGC_SEQUENCE_INDEX,
               "a token dword must not alias the sequence index marker");
@@ -46,10 +47,16 @@ struct hk_generated_action_info {
    /* The action is the only token, so the sequences are the array of arguments
     * of a multi-draw. */
    bool only;
+   /* The layout carries non-action tokens (push constants, sequence index,
+    * vertex/index buffers). */
+   bool has_tokens;
+   /* The action token is a DRAW*COUNT token carrying a
+    * VkDrawIndirectCountIndirectCommandEXT. */
+   bool draw_count;
 };
 
 /* The action token of a layout. False for what the driver does not advertise:
- * execution sets, ray tracing and draws with a count of their own. */
+ * ray tracing and non-compute execution sets. */
 static inline bool
 hk_generated_action_info(const struct vk_indirect_command_layout *layout,
                          struct hk_generated_action_info *out)
@@ -58,17 +65,20 @@ hk_generated_action_info(const struct vk_indirect_command_layout *layout,
       layout->dgc_info &
       (BITFIELD_BIT(MESA_VK_DGC_DRAW) | BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED) |
        BITFIELD_BIT(MESA_VK_DGC_DRAW_MESH) | BITFIELD_BIT(MESA_VK_DGC_DISPATCH));
-   const uint32_t unsupported =
-      BITFIELD_BIT(MESA_VK_DGC_IES) | BITFIELD_BIT(MESA_VK_DGC_RT);
+   const bool has_ies = (layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IES)) != 0;
 
-   if (util_bitcount(actions) != 1 || (layout->dgc_info & unsupported) ||
-       layout->draw_count || (layout->stride & 3) ||
-       layout->stride > HK_DGC_MAX_STRIDE)
+   if (util_bitcount(actions) != 1 ||
+       (layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_RT)) ||
+       (has_ies && !(actions & BITFIELD_BIT(MESA_VK_DGC_DISPATCH))) ||
+       (layout->draw_count && (actions & BITFIELD_BIT(MESA_VK_DGC_DISPATCH))) ||
+       (layout->stride & 3) || layout->stride > HK_DGC_MAX_STRIDE)
       return false;
 
    *out = (struct hk_generated_action_info){
       .offset_B = layout->draw_src_offset_B,
-      .only = layout->dgc_info == actions,
+      .only = layout->dgc_info == actions && !layout->draw_count,
+      .has_tokens = layout->dgc_info != actions,
+      .draw_count = layout->draw_count,
    };
 
    switch (ffs(actions) - 1) {

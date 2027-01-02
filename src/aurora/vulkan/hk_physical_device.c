@@ -214,11 +214,13 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_calibrated_timestamps = true,
       .KHR_compute_shader_derivatives = true,
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_address_commands = true,
+      .KHR_device_fault = true,
       .KHR_device_group = true,
       .KHR_draw_indirect_count = true,
       .KHR_driver_properties = true,
@@ -241,6 +243,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_incremental_present = true,
 #endif
       .KHR_index_type_uint8 = true,
+      .KHR_internally_synchronized_queues = true,
       .KHR_line_rasterization = true,
       .KHR_load_store_op_none = true,
       .KHR_maintenance1 = true,
@@ -334,6 +337,7 @@ hk_get_device_extensions(const struct agx_device *dev,
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
+      .EXT_device_fault = true,
       .EXT_device_generated_commands = true,
       .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
@@ -421,6 +425,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       
 
       .EXT_mesh_shader = false,
+      .EXT_vertex_address_binding_unrestricted = true,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
@@ -435,6 +440,7 @@ hk_get_device_extensions(const struct agx_device *dev,
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .NV_compute_shader_derivatives = true,
       .NV_raw_access_chains = true,
       .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
@@ -702,8 +708,22 @@ hk_get_device_features(
       /* Vulkan 1.4 */
       .pushDescriptor = true,
 
+      /* VK_KHR_copy_memory_indirect */
+      .indirectMemoryCopy = true,
+      .indirectMemoryToImageCopy = true,
+
       /* VK_KHR_device_address_commands */
       .deviceAddressCommands = true,
+
+      /* VK_KHR_device_fault */
+      .deviceFault = true,
+      .deviceFaultVendorBinary = false,
+      .deviceFaultReportMasked = false,
+      .deviceFaultDeviceLostOnMasked = false,
+
+      /* VK_EXT_device_fault */
+      .deviceFaultEXT = true,
+      .deviceFaultVendorBinaryEXT = false,
 
       /* VK_KHR_dynamic_rendering_local_read */
       .dynamicRenderingLocalRead = true,
@@ -717,6 +737,9 @@ hk_get_device_features(
 
       /* VK_KHR_index_type_uint8 */
       .indexTypeUint8 = true,
+
+      /* VK_KHR_internally_synchronized_queues */
+      .internallySynchronizedQueues = true,
 
       /* VK_KHR_line_rasterization */
       .rectangularLines = false,
@@ -1120,6 +1143,9 @@ hk_get_device_features(
       .transformFeedback = true,
       .geometryStreams = true,
 
+      /* VK_EXT_vertex_address_binding_unrestricted */
+      .vertexAddressBindingUnrestricted = true,
+
       /* VK_EXT_vertex_input_dynamic_state */
       .vertexInputDynamicState = true,
 
@@ -1224,9 +1250,11 @@ hk_get_device_features(
    /* Compute derivatives lower in NIR to quad swaps and explicit-gradient
     * texture operations, available across all generations. */
    features->computeDerivativeGroupQuads =
-      supported_extensions->KHR_compute_shader_derivatives;
+      supported_extensions->KHR_compute_shader_derivatives ||
+      supported_extensions->NV_compute_shader_derivatives;
    features->computeDerivativeGroupLinear =
-      supported_extensions->KHR_compute_shader_derivatives;
+      supported_extensions->KHR_compute_shader_derivatives ||
+      supported_extensions->NV_compute_shader_derivatives;
    features->textureCompressionASTC_HDR =
       supported_extensions->EXT_texture_compression_astc_hdr;
 
@@ -1887,9 +1915,16 @@ hk_get_device_properties(const struct agx_device *dev,
       .descriptorBufferAddressSpaceSize =
          dev->main_heap_size + dev->extra_heap_size,
 
+      /* VK_KHR_copy_memory_indirect */
+      .supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                         VK_QUEUE_TRANSFER_BIT,
+
+      /* VK_KHR_device_fault */
+      .maxDeviceFaultCount = 1,
+
       /* VK_EXT_device_generated_commands */
       .maxIndirectPipelineCount = 4096,
-      .maxIndirectShaderObjectCount = 0,
+      .maxIndirectShaderObjectCount = 4096,
       .maxIndirectSequenceCount = HK_DGC_MAX_SEQUENCES,
       .maxIndirectCommandsTokenCount = HK_DGC_MAX_TOKENS,
       .maxIndirectCommandsTokenOffset = HK_DGC_MAX_TOKEN_OFFSET,
@@ -1899,10 +1934,12 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT,
       .supportedIndirectCommandsShaderStages =
          hk_generated_commands_stages(features),
-      .supportedIndirectCommandsShaderStagesPipelineBinding = 0,
-      .supportedIndirectCommandsShaderStagesShaderBinding = 0,
-      .deviceGeneratedCommandsTransformFeedback = false,
-      .deviceGeneratedCommandsMultiDrawIndirectCount = false,
+      .supportedIndirectCommandsShaderStagesPipelineBinding =
+         VK_SHADER_STAGE_COMPUTE_BIT,
+      .supportedIndirectCommandsShaderStagesShaderBinding =
+         VK_SHADER_STAGE_COMPUTE_BIT,
+      .deviceGeneratedCommandsTransformFeedback = features->transformFeedback,
+      .deviceGeneratedCommandsMultiDrawIndirectCount = true,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,

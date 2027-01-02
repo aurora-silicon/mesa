@@ -837,6 +837,7 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
 
 #define HK_SYNC_XFER_STAGES                                                    \
    (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |      \
+    VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |                                \
     VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |           \
     VK_PIPELINE_STAGE_2_CLEAR_BIT)
 

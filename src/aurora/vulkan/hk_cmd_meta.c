@@ -574,6 +574,12 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_G17P_BLOCK_COPY_IMAGE,
    HK_META_OBJECT_KEY_G17P_BLOCK_RESOLVE_IMAGE,
    HK_META_OBJECT_KEY_G17P_BLOCK_BLIT_IMAGE,
+   HK_META_OBJECT_KEY_COPY_MEMORY_INDIRECT_PREP,
+   HK_META_OBJECT_KEY_COPY_MEMORY_INDIRECT,
+   HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT_PREP,
+   HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT,
+   HK_META_OBJECT_KEY_DGC_EXPAND_DRAW_COUNT,
+   HK_META_OBJECT_KEY_DGC_IES_SELECT_COMPUTE,
 };
 
 enum hk_meta_sparse_buffer_flags {
@@ -20697,4 +20703,1529 @@ hk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
                                           dstFlags, &offset_B, true);
    if (dst != VK_NULL_HANDLE)
       hk_CmdUpdateBuffer(commandBuffer, dst, offset_B, dataSize, pData);
+}
+
+/* =========================================================================
+ * VK_KHR_copy_memory_indirect
+ * ========================================================================= */
+
+#define HK_COPY_MEM_INDIRECT_WG_SIZE     256u
+#define HK_COPY_MEM_INDIRECT_CHUNK_BYTES (HK_COPY_MEM_INDIRECT_WG_SIZE * 16u)
+#define HK_COPY_MEM_INDIRECT_MAX_WGS     65535u
+
+struct hk_copy_mem_indirect_prep_push {
+   uint64_t cmd_base;
+   uint64_t cmd_stride;
+   uint64_t grid_out;
+   uint32_t copy_count;
+};
+
+struct hk_copy_mem_indirect_push {
+   uint64_t cmd_addr;
+};
+
+struct hk_copy_m2i_indirect_desc {
+   uint64_t cmd_addr;
+   uint64_t dst_base;
+   uint64_t dst_slice_stride_B;
+   uint32_t dst_pitch_B;
+   uint32_t dst_tiles_per_row;
+   uint32_t tile_w_log2;
+   uint32_t tile_h_log2;
+   uint32_t block_w;
+   uint32_t block_h;
+   uint32_t api_block_B;
+   uint32_t phys_block_B;
+   uint32_t layer_count;
+   uint32_t tiled;
+   uint32_t use_img_z;
+};
+
+struct hk_copy_m2i_indirect_prep_push {
+   uint64_t descs_addr;
+   uint64_t grid_out;
+   uint32_t copy_count;
+};
+
+struct hk_copy_m2i_indirect_push {
+   uint64_t desc_addr;
+};
+
+static nir_def *
+hk_load_global_u64_unaligned4(nir_builder *b, nir_def *addr)
+{
+   nir_def *v = nir_load_global(b, 2, 32, addr, .align_mul = 4);
+   return nir_pack_64_2x32(b, v);
+}
+
+static nir_def *
+hk_nir_space_bits(nir_builder *b, nir_def *x)
+{
+   x = nir_iand_imm(b, x, 0x3fffu);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 8)), 0x00ff00ffu);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 4)), 0x0f0f0f0fu);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 2)), 0x33333333u);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 1)), 0x55555555u);
+   return x;
+}
+
+static nir_def *
+hk_nir_div_round_up_u32(nir_builder *b, nir_def *n, nir_def *d)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *q = nir_udiv(b, nir_iadd_imm(b, nir_iadd(b, n, d), -1), d);
+   return nir_bcsel(b, nir_ieq_imm(b, n, 0), zero, q);
+}
+
+static VkResult
+hk_get_copy_mem_indirect_prep_pipeline(struct hk_device *dev,
+                                       VkPipelineLayout *layout_out,
+                                       VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_COPY_MEMORY_INDIRECT_PREP;
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(struct hk_copy_mem_indirect_prep_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &push_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkPipeline pipeline = vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (pipeline != VK_NULL_HANDLE) {
+      *pipeline_out = pipeline;
+      return VK_SUCCESS;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk-meta-copy-mem-indirect-prep");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *i = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *cmd_base = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_copy_mem_indirect_prep_push, cmd_base)));
+   nir_def *cmd_stride = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_copy_mem_indirect_prep_push, cmd_stride)));
+   nir_def *grid_out = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_copy_mem_indirect_prep_push, grid_out)));
+   nir_def *copy_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_copy_mem_indirect_prep_push, copy_count)));
+
+   nir_push_if(&b, nir_ult(&b, i, copy_count));
+   nir_def *cmd_addr = nir_iadd(&b, cmd_base, nir_imul(&b, nir_u2u64(&b, i), cmd_stride));
+   nir_def *size = hk_load_global_u64_unaligned4(
+      &b, nir_iadd_imm(&b, cmd_addr, offsetof(VkCopyMemoryIndirectCommandKHR, size)));
+
+   /* Compute min(DIV_ROUND_UP(size, CHUNK_BYTES), MAX_WGS) without 64-bit
+    * addition overflow. */
+   nir_def *nz = nir_ine_imm(&b, size, 0);
+   nir_def *wgs64 = nir_iadd_imm(
+      &b, nir_ushr_imm(&b, nir_iadd_imm(&b, size, -1),
+                       util_logbase2(HK_COPY_MEM_INDIRECT_CHUNK_BYTES)),
+      1);
+   wgs64 = nir_umin(&b, wgs64, nir_imm_int64(&b, HK_COPY_MEM_INDIRECT_MAX_WGS));
+   nir_def *wg_x =
+      nir_bcsel(&b, nz, nir_u2u32(&b, wgs64), nir_imm_int(&b, 0));
+   nir_def *grid = nir_vec3(&b, wg_x, nir_imm_int(&b, 1), nir_imm_int(&b, 1));
+   nir_def *dst = nir_iadd(
+      &b, grid_out,
+      nir_umul_2x32_64(&b, i, nir_imm_int(&b, sizeof(VkDispatchIndirectCommand))));
+   nir_store_global(&b, grid, dst, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+static VkResult
+hk_get_copy_mem_indirect_pipeline(struct hk_device *dev,
+                                  VkPipelineLayout *layout_out,
+                                  VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_COPY_MEMORY_INDIRECT;
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(struct hk_copy_mem_indirect_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &push_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkPipeline pipeline = vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (pipeline != VK_NULL_HANDLE) {
+      *pipeline_out = pipeline;
+      return VK_SUCCESS;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk-meta-copy-mem-indirect");
+   b.shader->info.workgroup_size[0] = HK_COPY_MEM_INDIRECT_WG_SIZE;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *cmd_addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0));
+   nir_def *src = hk_load_global_u64_unaligned4(
+      &b, nir_iadd_imm(&b, cmd_addr,
+                       offsetof(VkCopyMemoryIndirectCommandKHR, srcAddress)));
+   nir_def *dst = hk_load_global_u64_unaligned4(
+      &b, nir_iadd_imm(&b, cmd_addr,
+                       offsetof(VkCopyMemoryIndirectCommandKHR, dstAddress)));
+   nir_def *size = hk_load_global_u64_unaligned4(
+      &b, nir_iadd_imm(&b, cmd_addr,
+                       offsetof(VkCopyMemoryIndirectCommandKHR, size)));
+
+   nir_def *tid = nir_u2u64(&b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+   nir_def *nthreads = nir_imul_imm(
+      &b, nir_u2u64(&b, nir_channel(&b, nir_load_num_workgroups(&b), 0)),
+      HK_COPY_MEM_INDIRECT_WG_SIZE);
+
+   nir_variable *idx_var =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "idx");
+
+   nir_def *aligned16 =
+      nir_ieq_imm(&b, nir_iand_imm(&b, nir_ior(&b, src, dst), 15), 0);
+   nir_def *aligned4 =
+      nir_ieq_imm(&b, nir_iand_imm(&b, nir_ior(&b, src, dst), 3), 0);
+   nir_push_if(&b, aligned16);
+   {
+      nir_def *vec_count = nir_ushr_imm(&b, size, 4);
+      nir_store_var(&b, idx_var, tid, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *idx = nir_load_var(&b, idx_var);
+         nir_push_if(&b, nir_uge(&b, idx, vec_count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *off = nir_ishl_imm(&b, idx, 4);
+         nir_def *v = nir_load_global(&b, 4, 32, nir_iadd(&b, src, off),
+                                      .align_mul = 16);
+         nir_store_global(&b, v, nir_iadd(&b, dst, off), .align_mul = 16);
+         nir_store_var(&b, idx_var, nir_iadd(&b, idx, nthreads), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *tail_base = nir_ishl_imm(&b, vec_count, 4);
+      nir_def *tail_words = nir_ushr_imm(&b, nir_isub(&b, size, tail_base), 2);
+      nir_push_if(&b, nir_ult(&b, tid, tail_words));
+      {
+         nir_def *off = nir_iadd(&b, tail_base, nir_ishl_imm(&b, tid, 2));
+         nir_def *w = nir_load_global(&b, 1, 32, nir_iadd(&b, src, off),
+                                      .align_mul = 4);
+         nir_store_global(&b, w, nir_iadd(&b, dst, off), .align_mul = 4);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_push_if(&b, aligned4);
+      {
+         nir_def *word_count = nir_ushr_imm(&b, size, 2);
+         nir_store_var(&b, idx_var, tid, 1);
+         nir_push_loop(&b);
+         {
+            nir_def *idx = nir_load_var(&b, idx_var);
+            nir_push_if(&b, nir_uge(&b, idx, word_count));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *off = nir_ishl_imm(&b, idx, 2);
+            nir_def *w = nir_load_global(&b, 1, 32, nir_iadd(&b, src, off),
+                                         .align_mul = 4);
+            nir_store_global(&b, w, nir_iadd(&b, dst, off), .align_mul = 4);
+            nir_store_var(&b, idx_var, nir_iadd(&b, idx, nthreads), 1);
+         }
+         nir_pop_loop(&b, NULL);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_store_var(&b, idx_var, tid, 1);
+         nir_push_loop(&b);
+         {
+            nir_def *idx = nir_load_var(&b, idx_var);
+            nir_push_if(&b, nir_uge(&b, idx, size));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *v = nir_load_global(&b, 1, 8, nir_iadd(&b, src, idx),
+                                         .align_mul = 1);
+            nir_store_global(&b, v, nir_iadd(&b, dst, idx), .align_mul = 1);
+            nir_store_var(&b, idx_var, nir_iadd(&b, idx, nthreads), 1);
+         }
+         nir_pop_loop(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Trailing bytes if size is not a multiple of 4 (for aligned4/aligned16). */
+   nir_push_if(&b, aligned4);
+   {
+      nir_def *rem_bytes = nir_iand_imm(&b, size, 3);
+      nir_def *rem_base = nir_iand_imm(&b, size, ~3ull);
+      nir_push_if(&b, nir_ult(&b, tid, rem_bytes));
+      {
+         nir_def *off = nir_iadd(&b, rem_base, tid);
+         nir_def *v =
+            nir_load_global(&b, 1, 8, nir_iadd(&b, src, off), .align_mul = 1);
+         nir_store_global(&b, v, nir_iadd(&b, dst, off), .align_mul = 1);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   const uint32_t copy_count = pCopyMemoryIndirectInfo->copyCount;
+   if (!copy_count)
+      return;
+
+   hk_copy_pending_drain(cmd);
+   hk_tiled_upload_pending_drain(cmd);
+   hk_as_build_pending_drain(cmd);
+
+   if (dev->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
+
+   hk_cover_address_write_ex(dev, 0, 0, true, false, HK_COVER_PHYS_COPY_MEM);
+   hk_device_memory_note_qcopy_gpu_bound_addr(
+      dev, pCopyMemoryIndirectInfo->copyAddressRange.address);
+
+   VkPipelineLayout prep_layout, copy_layout;
+   VkPipeline prep_pipeline, copy_pipeline;
+   VkResult result =
+      hk_get_copy_mem_indirect_prep_pipeline(dev, &prep_layout, &prep_pipeline);
+   if (result == VK_SUCCESS)
+      result = hk_get_copy_mem_indirect_pipeline(dev, &copy_layout, &copy_pipeline);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   uint64_t grid_size_B;
+   if (__builtin_mul_overflow((uint64_t)copy_count,
+                              sizeof(VkDispatchIndirectCommand), &grid_size_B) ||
+       grid_size_B > UINT32_MAX) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+      return;
+   }
+
+   struct agx_ptr grid_buf = hk_pool_alloc(cmd, (uint32_t)grid_size_B, 4);
+   if (!grid_buf.cpu)
+      return;
+
+   hk_sync_xfer_begin_dst_bloom(cmd, 0, 0, true, ~0ull);
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
+
+   const struct hk_copy_mem_indirect_prep_push prep_push = {
+      .cmd_base = pCopyMemoryIndirectInfo->copyAddressRange.address,
+      .cmd_stride = pCopyMemoryIndirectInfo->copyAddressRange.stride,
+      .grid_out = grid_buf.gpu,
+      .copy_count = copy_count,
+   };
+   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prep_pipeline);
+   disp->CmdPushConstants(cb, prep_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                          sizeof(prep_push), &prep_push);
+   disp->CmdDispatch(cb, DIV_ROUND_UP(copy_count, 64), 1, 1);
+
+   const VkMemoryBarrier2 prep_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo prep_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &prep_barrier,
+   };
+   disp->CmdPipelineBarrier2(cb, &prep_dep);
+
+   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipeline);
+   for (uint32_t i = 0; i < copy_count; ++i) {
+      const struct hk_copy_mem_indirect_push copy_push = {
+         .cmd_addr = pCopyMemoryIndirectInfo->copyAddressRange.address +
+                     (uint64_t)i * pCopyMemoryIndirectInfo->copyAddressRange.stride,
+      };
+      disp->CmdPushConstants(cb, copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                             sizeof(copy_push), &copy_push);
+      hk_cmd_dispatch_indirect_addr(
+         cb, grid_buf.gpu + (uint64_t)i * sizeof(VkDispatchIndirectCommand));
+   }
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_sync_xfer_end(cmd);
+}
+
+static VkResult
+hk_get_copy_m2i_indirect_prep_pipeline(struct hk_device *dev,
+                                       VkPipelineLayout *layout_out,
+                                       VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT_PREP;
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(struct hk_copy_m2i_indirect_prep_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &push_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkPipeline pipeline = vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (pipeline != VK_NULL_HANDLE) {
+      *pipeline_out = pipeline;
+      return VK_SUCCESS;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk-meta-copy-m2i-indirect-prep");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *i = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *descs_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_copy_m2i_indirect_prep_push, descs_addr)));
+   nir_def *grid_out = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_copy_m2i_indirect_prep_push, grid_out)));
+   nir_def *copy_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_copy_m2i_indirect_prep_push, copy_count)));
+
+   nir_push_if(&b, nir_ult(&b, i, copy_count));
+   nir_def *desc_addr = nir_iadd(
+      &b, descs_addr,
+      nir_umul_2x32_64(&b, i,
+                       nir_imm_int(&b, sizeof(struct hk_copy_m2i_indirect_desc))));
+   nir_def *cmd_addr = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, desc_addr,
+                   offsetof(struct hk_copy_m2i_indirect_desc, cmd_addr)),
+      .align_mul = 8);
+   nir_def *bw = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, desc_addr,
+                   offsetof(struct hk_copy_m2i_indirect_desc, block_w)),
+      .align_mul = 4);
+   nir_def *bh = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, desc_addr,
+                   offsetof(struct hk_copy_m2i_indirect_desc, block_h)),
+      .align_mul = 4);
+   nir_def *layer_count = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, desc_addr,
+                   offsetof(struct hk_copy_m2i_indirect_desc, layer_count)),
+      .align_mul = 4);
+   nir_def *use_img_z = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, desc_addr,
+                   offsetof(struct hk_copy_m2i_indirect_desc, use_img_z)),
+      .align_mul = 4);
+
+   nir_def *ext = nir_load_global(
+      &b, 3, 32,
+      nir_iadd_imm(&b, cmd_addr,
+                   offsetof(VkCopyMemoryToImageIndirectCommandKHR, imageExtent)),
+      .align_mul = 4);
+   nir_def *w = nir_channel(&b, ext, 0);
+   nir_def *h = nir_channel(&b, ext, 1);
+   nir_def *d = nir_channel(&b, ext, 2);
+
+   nir_def *w_el = hk_nir_div_round_up_u32(&b, w, bw);
+   nir_def *h_el = hk_nir_div_round_up_u32(&b, h, bh);
+   nir_def *slices =
+      nir_bcsel(&b, nir_ine_imm(&b, use_img_z, 0), d, layer_count);
+   nir_def *nonempty =
+      nir_iand(&b,
+               nir_iand(&b, nir_ine_imm(&b, w_el, 0), nir_ine_imm(&b, h_el, 0)),
+               nir_iand(&b, nir_ine_imm(&b, d, 0), nir_ine_imm(&b, slices, 0)));
+
+   nir_def *wg_x =
+      nir_bcsel(&b, nonempty, nir_ushr_imm(&b, nir_iadd_imm(&b, w_el, 7), 3),
+                nir_imm_int(&b, 0));
+   nir_def *wg_y =
+      nir_bcsel(&b, nonempty, nir_ushr_imm(&b, nir_iadd_imm(&b, h_el, 7), 3),
+                nir_imm_int(&b, 0));
+   nir_def *wg_z = nir_bcsel(&b, nonempty, slices, nir_imm_int(&b, 0));
+
+   nir_def *grid = nir_vec3(&b, wg_x, wg_y, wg_z);
+   nir_def *dst = nir_iadd(
+      &b, grid_out,
+      nir_umul_2x32_64(&b, i, nir_imm_int(&b, sizeof(VkDispatchIndirectCommand))));
+   nir_store_global(&b, grid, dst, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+static VkResult
+hk_get_copy_m2i_indirect_pipeline(struct hk_device *dev,
+                                  VkPipelineLayout *layout_out,
+                                  VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_COPY_MEM_TO_IMG_INDIRECT;
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(struct hk_copy_m2i_indirect_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &push_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkPipeline pipeline = vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (pipeline != VK_NULL_HANDLE) {
+      *pipeline_out = pipeline;
+      return VK_SUCCESS;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk-meta-copy-m2i-indirect");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *desc_addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0));
+
+#define LOAD_DESC(field, bits, align)                                          \
+   nir_load_global(                                                            \
+      &b, 1, (bits),                                                           \
+      nir_iadd_imm(&b, desc_addr,                                              \
+                   offsetof(struct hk_copy_m2i_indirect_desc, field)),         \
+      .align_mul = (align))
+
+   nir_def *cmd_addr = LOAD_DESC(cmd_addr, 64, 8);
+   nir_def *dst_base = LOAD_DESC(dst_base, 64, 8);
+   nir_def *dst_slice_stride_B = LOAD_DESC(dst_slice_stride_B, 64, 8);
+   nir_def *dst_pitch_B = LOAD_DESC(dst_pitch_B, 32, 4);
+   nir_def *dst_tiles_per_row = LOAD_DESC(dst_tiles_per_row, 32, 4);
+   nir_def *tile_w_log2 = LOAD_DESC(tile_w_log2, 32, 4);
+   nir_def *tile_h_log2 = LOAD_DESC(tile_h_log2, 32, 4);
+   nir_def *bw = LOAD_DESC(block_w, 32, 4);
+   nir_def *bh = LOAD_DESC(block_h, 32, 4);
+   nir_def *api_block_B = LOAD_DESC(api_block_B, 32, 4);
+   nir_def *phys_block_B = LOAD_DESC(phys_block_B, 32, 4);
+   nir_def *layer_count = LOAD_DESC(layer_count, 32, 4);
+   nir_def *tiled = LOAD_DESC(tiled, 32, 4);
+   nir_def *use_img_z = LOAD_DESC(use_img_z, 32, 4);
+#undef LOAD_DESC
+
+   nir_def *src_addr = hk_load_global_u64_unaligned4(
+      &b, nir_iadd_imm(&b, cmd_addr,
+                       offsetof(VkCopyMemoryToImageIndirectCommandKHR, srcAddress)));
+   nir_def *buf_row_len = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, cmd_addr,
+                   offsetof(VkCopyMemoryToImageIndirectCommandKHR, bufferRowLength)),
+      .align_mul = 4);
+   nir_def *buf_img_height = nir_load_global(
+      &b, 1, 32,
+      nir_iadd_imm(&b, cmd_addr,
+                   offsetof(VkCopyMemoryToImageIndirectCommandKHR, bufferImageHeight)),
+      .align_mul = 4);
+   nir_def *img_off = nir_load_global(
+      &b, 3, 32,
+      nir_iadd_imm(&b, cmd_addr,
+                   offsetof(VkCopyMemoryToImageIndirectCommandKHR, imageOffset)),
+      .align_mul = 4);
+   nir_def *img_ext = nir_load_global(
+      &b, 3, 32,
+      nir_iadd_imm(&b, cmd_addr,
+                   offsetof(VkCopyMemoryToImageIndirectCommandKHR, imageExtent)),
+      .align_mul = 4);
+
+   nir_def *ext_w = nir_channel(&b, img_ext, 0);
+   nir_def *ext_h = nir_channel(&b, img_ext, 1);
+   nir_def *ext_d = nir_channel(&b, img_ext, 2);
+
+   nir_def *w_el = hk_nir_div_round_up_u32(&b, ext_w, bw);
+   nir_def *h_el = hk_nir_div_round_up_u32(&b, ext_h, bh);
+   nir_def *slices =
+      nir_bcsel(&b, nir_ine_imm(&b, use_img_z, 0), ext_d, layer_count);
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+
+   nir_def *in_bounds = nir_iand(&b, nir_iand(&b, nir_ult(&b, x, w_el),
+                                              nir_ult(&b, y, h_el)),
+                                 nir_ult(&b, z, slices));
+   nir_push_if(&b, in_bounds);
+   {
+      nir_def *row_px =
+         nir_bcsel(&b, nir_ine_imm(&b, buf_row_len, 0), buf_row_len, ext_w);
+      nir_def *img_h_px =
+         nir_bcsel(&b, nir_ine_imm(&b, buf_img_height, 0), buf_img_height, ext_h);
+      nir_def *row_el = hk_nir_div_round_up_u32(&b, row_px, bw);
+      nir_def *img_h_el = hk_nir_div_round_up_u32(&b, img_h_px, bh);
+
+      nir_def *src_row_stride_B = nir_umul_2x32_64(&b, row_el, api_block_B);
+      nir_def *src_slice_stride_B =
+         nir_imul(&b, nir_u2u64(&b, img_h_el), src_row_stride_B);
+      nir_def *src_off_B = nir_iadd(
+         &b,
+         nir_iadd(&b, nir_imul(&b, nir_u2u64(&b, z), src_slice_stride_B),
+                  nir_imul(&b, nir_u2u64(&b, y), src_row_stride_B)),
+         nir_umul_2x32_64(&b, x, api_block_B));
+      nir_def *src_ptr = nir_iadd(&b, src_addr, src_off_B);
+
+      nir_def *dst_x =
+         nir_iadd(&b, nir_udiv(&b, nir_channel(&b, img_off, 0), bw), x);
+      nir_def *dst_y =
+         nir_iadd(&b, nir_udiv(&b, nir_channel(&b, img_off, 1), bh), y);
+      nir_def *dst_z = nir_bcsel(
+         &b, nir_ine_imm(&b, use_img_z, 0),
+         nir_iadd(&b, nir_channel(&b, img_off, 2), z), z);
+
+      /* Linear offset. */
+      nir_def *lin_off = nir_iadd(
+         &b, nir_umul_2x32_64(&b, dst_y, dst_pitch_B),
+         nir_umul_2x32_64(&b, dst_x, phys_block_B));
+
+      /* Tiled (Morton) offset. */
+      nir_def *tile_y = nir_ushr(&b, dst_y, tile_h_log2);
+      nir_def *tile_x = nir_ushr(&b, dst_x, tile_w_log2);
+      nir_def *tile_idx = nir_iadd(
+         &b, nir_umul_2x32_64(&b, tile_y, dst_tiles_per_row),
+         nir_u2u64(&b, tile_x));
+      nir_def *in_tile_x = nir_iand(
+         &b, dst_x, nir_iadd_imm(&b, nir_ishl(&b, nir_imm_int(&b, 1), tile_w_log2), -1));
+      nir_def *in_tile_y = nir_iand(
+         &b, dst_y, nir_iadd_imm(&b, nir_ishl(&b, nir_imm_int(&b, 1), tile_h_log2), -1));
+      nir_def *morton = nir_ior(
+         &b, hk_nir_space_bits(&b, in_tile_x),
+         nir_ishl_imm(&b, hk_nir_space_bits(&b, in_tile_y), 1));
+      nir_def *el_idx = nir_iadd(
+         &b, nir_ishl(&b, tile_idx, nir_iadd(&b, tile_w_log2, tile_h_log2)),
+         nir_u2u64(&b, morton));
+      nir_def *tiled_off = nir_imul(&b, el_idx, nir_u2u64(&b, phys_block_B));
+
+      nir_def *dst_off_B =
+         nir_bcsel(&b, nir_ine_imm(&b, tiled, 0), tiled_off, lin_off);
+      nir_def *dst_ptr = nir_iadd(
+         &b, nir_iadd(&b, dst_base, nir_imul(&b, nir_u2u64(&b, dst_z), dst_slice_stride_B)),
+         dst_off_B);
+
+      nir_def *align = nir_u2u32(&b, nir_ior(&b, src_ptr, dst_ptr));
+
+      nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, api_block_B, 16),
+                               nir_ieq_imm(&b, nir_iand_imm(&b, align, 15), 0)));
+      {
+         nir_def *v = nir_load_global(&b, 4, 32, src_ptr, .align_mul = 16);
+         nir_store_global(&b, v, dst_ptr, .align_mul = 16);
+      }
+      nir_push_else(&b, NULL);
+      nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, api_block_B, 8),
+                               nir_ieq_imm(&b, nir_iand_imm(&b, align, 7), 0)));
+      {
+         nir_def *v = nir_load_global(&b, 2, 32, src_ptr, .align_mul = 8);
+         nir_store_global(&b, v, dst_ptr, .align_mul = 8);
+      }
+      nir_push_else(&b, NULL);
+      nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, api_block_B, 4),
+                               nir_ieq_imm(&b, nir_iand_imm(&b, align, 3), 0)));
+      {
+         nir_def *v = nir_load_global(&b, 1, 32, src_ptr, .align_mul = 4);
+         nir_store_global(&b, v, dst_ptr, .align_mul = 4);
+      }
+      nir_push_else(&b, NULL);
+      nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, api_block_B, 2),
+                               nir_ieq_imm(&b, nir_iand_imm(&b, align, 1), 0)));
+      {
+         nir_def *v = nir_load_global(&b, 1, 16, src_ptr, .align_mul = 2);
+         nir_store_global(&b, v, dst_ptr, .align_mul = 2);
+      }
+      nir_push_else(&b, NULL);
+      nir_push_if(&b, nir_ieq_imm(&b, api_block_B, 1));
+      {
+         nir_def *v = nir_load_global(&b, 1, 8, src_ptr, .align_mul = 1);
+         nir_store_global(&b, v, dst_ptr, .align_mul = 1);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_variable *b_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "byte_idx");
+         nir_store_var(&b, b_var, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *bi = nir_load_var(&b, b_var);
+            nir_push_if(&b, nir_uge(&b, bi, api_block_B));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_def *bi64 = nir_u2u64(&b, bi);
+            nir_def *v = nir_load_global(&b, 1, 8, nir_iadd(&b, src_ptr, bi64),
+                                         .align_mul = 1);
+            nir_store_global(&b, v, nir_iadd(&b, dst_ptr, bi64), .align_mul = 1);
+            nir_store_var(&b, b_var, nir_iadd_imm(&b, bi, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+static bool
+hk_decompress_image_level_for_indirect_copy(struct hk_cmd_buffer *cmd,
+                                            struct hk_image *image,
+                                            unsigned plane, unsigned level,
+                                            unsigned base_layer,
+                                            uint32_t layer_count)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct ail_layout *layout = &image->planes[plane].layout;
+   if (!ail_is_level_logically_compressed(layout, level))
+      return true;
+
+   if (hk_agx3_decompress_image_level(cmd, image, plane, level, base_layer,
+                                      layer_count, false, AGX_BARRIER_ALL))
+      return true;
+
+   /* Fallback for AGX2 compressed layouts not handled by
+    * hk_agx3_decompress_image_level() (e.g. non-AGX3 formats or mipmapped 3D):
+    * decompress in place via AGX2 libagx_decompress(). */
+   const unsigned desc_gen = agx_chip_descriptor_generation(dev->dev.chip);
+   if (!hk_descriptor_generation_is_agx2(desc_gen) ||
+       layout->tiling != AIL_TILING_GPU || layout->sample_count_sa != 1 ||
+       !layer_count || base_layer >= layout->depth_px ||
+       layer_count > layout->depth_px - base_layer)
+      return false;
+
+   const uint64_t base = hk_image_base_address(image, plane);
+   if (!base)
+      return false;
+
+   const struct ail_pixel_format_entry *fmt = &ail_pixel_format[layout->format];
+   const uint32_t width_tl = ail_metadata_width_tl(layout, level);
+   const uint32_t height_tl = ail_metadata_height_tl(layout, level);
+   if (!width_tl || !height_tl)
+      return false;
+
+   struct libagx_decompress_images imgs = {0};
+   agx_pack(&imgs.compressed, TEXTURE, cfg) {
+      cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      cfg.layout = AGX_LAYOUT_GPU;
+      cfg.channels = fmt->channels;
+      cfg.type = fmt->type;
+      cfg.swizzle_r = AGX_CHANNEL_R;
+      cfg.swizzle_g = AGX_CHANNEL_G;
+      cfg.swizzle_b = AGX_CHANNEL_B;
+      cfg.swizzle_a = AGX_CHANNEL_A;
+      cfg.width = layout->width_px;
+      cfg.height = layout->height_px;
+      cfg.depth = layer_count;
+      cfg.first_level = level;
+      cfg.last_level = level;
+      cfg.unk_mipmapped = layout->levels > 1;
+      cfg.address = base + ail_get_layer_offset_B(layout, base_layer);
+      cfg.compressed = true;
+      cfg.extended = true;
+      cfg.acceleration_buffer =
+         base + layout->metadata_offset_B +
+         ((uint64_t)base_layer * layout->compression_layer_stride_B);
+      cfg.page_aligned_layers = layout->page_aligned_layers;
+   }
+   agx_pack(&imgs.uncompressed, PBE, cfg) {
+      cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      cfg.layout = AGX_LAYOUT_GPU;
+      cfg.channels = fmt->channels;
+      cfg.type = fmt->type;
+      cfg.swizzle_r = AGX_CHANNEL_R;
+      cfg.swizzle_g = AGX_CHANNEL_G;
+      cfg.swizzle_b = AGX_CHANNEL_B;
+      cfg.swizzle_a = AGX_CHANNEL_A;
+      cfg.width = layout->width_px;
+      cfg.height = layout->height_px;
+      cfg.layers = layer_count;
+      cfg.level = level;
+      cfg.levels = layout->levels;
+      cfg.unk_mipmapped = layout->levels > 1;
+      cfg.buffer = base + ail_get_layer_offset_B(layout, base_layer);
+      cfg.page_aligned_layers = layout->page_aligned_layers;
+   }
+
+   const uint64_t imgs_gpu = hk_pool_upload(cmd, &imgs, sizeof(imgs), 64);
+   if (!imgs_gpu)
+      return false;
+
+   libagx_decompress(cmd, agx_3d(width_tl * 32, height_tl, layer_count),
+                     AGX_BARRIER_ALL, layout, base_layer, level, base,
+                     imgs_gpu);
+   return true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryToImageIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_image, dst_image, pCopyMemoryToImageIndirectInfo->dstImage);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   const uint32_t copy_count = pCopyMemoryToImageIndirectInfo->copyCount;
+   if (!copy_count)
+      return;
+
+   hk_copy_pending_drain(cmd);
+   hk_tiled_upload_pending_drain(cmd);
+   hk_as_build_pending_drain(cmd);
+
+   hk_cmd_note_alias_fd_image(cmd, dst_image);
+   hk_cclear_note_image_non_att_use(cmd, dst_image);
+   hk_zclear_write_image(cmd, dst_image);
+   hk_undef_contents_note_write(cmd, dst_image);
+   hk_device_memory_note_qcopy_gpu_bound_addr(
+      dev, pCopyMemoryToImageIndirectInfo->copyAddressRange.address);
+
+   VkPipelineLayout prep_layout, copy_layout;
+   VkPipeline prep_pipeline, copy_pipeline;
+   VkResult result =
+      hk_get_copy_m2i_indirect_prep_pipeline(dev, &prep_layout, &prep_pipeline);
+   if (result == VK_SUCCESS)
+      result = hk_get_copy_m2i_indirect_pipeline(dev, &copy_layout, &copy_pipeline);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   uint64_t descs_size_B, grid_size_B;
+   if (__builtin_mul_overflow((uint64_t)copy_count,
+                              sizeof(struct hk_copy_m2i_indirect_desc),
+                              &descs_size_B) ||
+       __builtin_mul_overflow((uint64_t)copy_count,
+                              sizeof(VkDispatchIndirectCommand), &grid_size_B) ||
+       descs_size_B > UINT32_MAX || grid_size_B > UINT32_MAX) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+      return;
+   }
+
+   struct agx_ptr descs_buf = hk_pool_alloc(cmd, (uint32_t)descs_size_B, 8);
+   struct agx_ptr grid_buf = hk_pool_alloc(cmd, (uint32_t)grid_size_B, 4);
+   if (!descs_buf.cpu || !grid_buf.cpu)
+      return;
+
+   struct hk_copy_m2i_indirect_desc *descs = descs_buf.cpu;
+   const bool sparse_ro_dst = hk_image_is_sparse_ro_only(dst_image);
+   const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
+   if (unlikely(sparse_ro_dst))
+      cmd->state.sparse_ro_xfer_write = true;
+
+   hk_xfer_begin_image(cmd, pCopyMemoryToImageIndirectInfo->dstImage);
+   cmd->sync.xfer_dst.img_bloom |= ~0ull;
+
+   bool any_tiled = false;
+   for (uint32_t i = 0; i < copy_count; ++i) {
+      const VkImageSubresourceLayers *sub =
+         &pCopyMemoryToImageIndirectInfo->pImageSubresources[i];
+      uint8_t plane;
+      VkFormat aspect_fmt;
+      if (!hk_g17p_buffer_upload_plane(dst_image, sub->aspectMask, &plane,
+                                       &aspect_fmt)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         goto out;
+      }
+
+      const struct ail_layout *layout = &dst_image->planes[plane].layout;
+      const uint32_t level = sub->mipLevel;
+      const bool is_3d = dst_image->vk.image_type == VK_IMAGE_TYPE_3D;
+      const uint32_t max_layers =
+         is_3d ? u_minify(dst_image->vk.extent.depth, level)
+               : dst_image->vk.array_layers;
+      /* For 3D images, VK_KHR_copy_memory_indirect applications may either
+       * address Z slices via cmd.imageOffset.z / cmd.imageExtent.depth (with
+       * baseArrayLayer == 0 and layerCount == 1 or VK_REMAINING_ARRAY_LAYERS)
+       * or treat Z slices as array layers via pImageSubresources (with
+       * baseArrayLayer != 0 or an explicit layerCount > 1). Match BLORP by
+       * switching cleanly between the two without double-counting or
+       * over-copying. */
+      const bool use_img_z =
+         is_3d && sub->baseArrayLayer == 0 &&
+         (sub->layerCount == 1 || sub->layerCount == VK_REMAINING_ARRAY_LAYERS);
+      const uint32_t base_layer = use_img_z ? 0 : sub->baseArrayLayer;
+      const uint32_t layer_count =
+         use_img_z ? 0
+                   : (sub->layerCount == VK_REMAINING_ARRAY_LAYERS
+                         ? (max_layers - base_layer)
+                         : sub->layerCount);
+
+      if (ail_is_level_logically_compressed(layout, level)) {
+         const uint32_t decomp_base = use_img_z ? 0 : base_layer;
+         const uint32_t decomp_layers = use_img_z ? max_layers : layer_count;
+         if (!hk_decompress_image_level_for_indirect_copy(
+                cmd, dst_image, plane, level, decomp_base, decomp_layers)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            goto out;
+         }
+      }
+
+      const enum pipe_format api_pfmt = hk_format_to_pipe_format(aspect_fmt);
+      const struct util_format_description *fmt_desc =
+         util_format_description(api_pfmt);
+      uint32_t api_block_B = util_format_get_blocksize(api_pfmt);
+      uint32_t phys_block_B = ail_get_blocksize_B(layout);
+      uint32_t pad_api_B = 0, pad_phys_B = 0;
+      if (hk_g17p_padded_rgb_layout(dst_image, plane, aspect_fmt, &pad_api_B,
+                                    &pad_phys_B)) {
+         api_block_B = pad_api_B;
+         phys_block_B = pad_phys_B;
+      }
+
+      /* AIL_TILING_GPU, AIL_TILING_TWIDDLED, and AIL_TILING_INTERCHANGE all
+       * address elements as row-major Morton-twiddled tiles sized by
+       * layout->tilesize_el[level] and layout->stride_el[level]. */
+      const bool dest_tiled = layout->tiling != AIL_TILING_LINEAR;
+      uint32_t dst_tiles_per_row = 0;
+      uint32_t tile_w_log2 = 0, tile_h_log2 = 0;
+      if (dest_tiled) {
+         any_tiled = true;
+         const struct ail_tile tile = layout->tilesize_el[level];
+         if (!layout->stride_el[level] || !tile.width_el || !tile.height_el ||
+             !util_is_power_of_two_nonzero(tile.width_el) ||
+             !util_is_power_of_two_nonzero(tile.height_el)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+            goto out;
+         }
+         tile_w_log2 = util_logbase2(tile.width_el);
+         tile_h_log2 = util_logbase2(tile.height_el);
+         if (tile_w_log2 > 14 || tile_h_log2 > 14) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+            goto out;
+         }
+         dst_tiles_per_row =
+            (uint32_t)(((uint64_t)layout->stride_el[level] + tile.width_el - 1) >>
+                       tile_w_log2);
+      }
+
+      const uint64_t base_dst = hk_image_base_address(dst_image, plane);
+      descs[i] = (struct hk_copy_m2i_indirect_desc){
+         .cmd_addr = pCopyMemoryToImageIndirectInfo->copyAddressRange.address +
+                     (uint64_t)i *
+                        pCopyMemoryToImageIndirectInfo->copyAddressRange.stride,
+         .dst_base = base_dst + ail_get_layer_level_B(layout, base_layer, level),
+         .dst_slice_stride_B = layout->layer_stride_B,
+         .dst_pitch_B = dest_tiled ? 0 : ail_get_linear_stride_B(layout, level),
+         .dst_tiles_per_row = dst_tiles_per_row,
+         .tile_w_log2 = tile_w_log2,
+         .tile_h_log2 = tile_h_log2,
+         .block_w = fmt_desc->block.width,
+         .block_h = fmt_desc->block.height,
+         .api_block_B = api_block_B,
+         .phys_block_B = phys_block_B,
+         .layer_count = layer_count,
+         .tiled = dest_tiled ? 1u : 0u,
+         .use_img_z = use_img_z ? 1u : 0u,
+      };
+   }
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
+
+   const struct hk_copy_m2i_indirect_prep_push prep_push = {
+      .descs_addr = descs_buf.gpu,
+      .grid_out = grid_buf.gpu,
+      .copy_count = copy_count,
+   };
+   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prep_pipeline);
+   disp->CmdPushConstants(cb, prep_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                          sizeof(prep_push), &prep_push);
+   disp->CmdDispatch(cb, DIV_ROUND_UP(copy_count, 64), 1, 1);
+
+   const VkMemoryBarrier2 prep_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo prep_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &prep_barrier,
+   };
+   disp->CmdPipelineBarrier2(cb, &prep_dep);
+
+   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipeline);
+   for (uint32_t i = 0; i < copy_count; ++i) {
+      const struct hk_copy_m2i_indirect_push copy_push = {
+         .desc_addr = descs_buf.gpu +
+                      (uint64_t)i * sizeof(struct hk_copy_m2i_indirect_desc),
+      };
+      disp->CmdPushConstants(cb, copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                             sizeof(copy_push), &copy_push);
+      hk_cmd_dispatch_indirect_addr(
+         cb, grid_buf.gpu + (uint64_t)i * sizeof(VkDispatchIndirectCommand));
+   }
+   if (any_tiled)
+      hk_note_tiled_xfer_write(cmd);
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+out:
+   hk_sync_xfer_end(cmd);
+   if (unlikely(sparse_ro_dst))
+      hk_cmd_finish_sparse_ro_xfer_write(cmd, prev_sparse_ro_xfer);
+}
+
+struct hk_dgc_expand_draw_count_push {
+   uint64_t sequences_addr;
+   uint64_t seq_count_addr;
+   uint64_t dst_addr;
+   uint32_t seq_stride_B;
+   uint32_t max_seq_count;
+   uint32_t max_draw_count;
+   uint32_t words;
+};
+
+static VkResult
+hk_get_dgc_expand_draw_count_pipeline(struct hk_device *dev,
+                                      VkPipelineLayout *layout_out,
+                                      VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_DGC_EXPAND_DRAW_COUNT;
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0,
+      .size = sizeof(struct hk_dgc_expand_draw_count_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &pc_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pipeline_out =
+      vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (*pipeline_out != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk_dgc_expand_draw_count");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *sequences_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, sequences_addr)));
+   nir_def *seq_count_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, seq_count_addr)));
+   nir_def *dst_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, dst_addr)));
+   nir_def *seq_stride_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, seq_stride_B)));
+   nir_def *max_seq_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, max_seq_count)));
+   nir_def *max_draw_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, max_draw_count)));
+   nir_def *words = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_expand_draw_count_push, words)));
+
+   nir_def *total = nir_imul(&b, max_seq_count, max_draw_count);
+   nir_push_if(&b, nir_ult(&b, idx, total));
+   {
+      nir_def *seq = nir_udiv(&b, idx, max_draw_count);
+      nir_def *draw = nir_umod(&b, idx, max_draw_count);
+
+      nir_def *eff_seq;
+      nir_push_if(&b, nir_ine_imm(&b, seq_count_addr, 0));
+      nir_def *loaded_seq = nir_umin(
+         &b, nir_load_global(&b, 1, 32, seq_count_addr, .align_mul = 4),
+         max_seq_count);
+      nir_pop_if(&b, NULL);
+      eff_seq = nir_if_phi(&b, loaded_seq, max_seq_count);
+
+      nir_def *out_base = nir_iadd(
+         &b, dst_addr,
+         nir_umul_2x32_64(&b, idx, nir_ishl_imm(&b, words, 2)));
+
+      nir_def *imm_false = nir_imm_false(&b);
+      nir_def *imm_zero64 = nir_imm_int64(&b, 0);
+      nir_def *src_base_valid = imm_false;
+      nir_def *src_base_val = imm_zero64;
+      nir_push_if(&b, nir_ult(&b, seq, eff_seq));
+      {
+         nir_def *tok_addr = nir_iadd(
+            &b, sequences_addr, nir_umul_2x32_64(&b, seq, seq_stride_B));
+         nir_def *buf_addr = hk_load_global_u64_unaligned4(
+            &b, nir_iadd_imm(
+                   &b, tok_addr,
+                   offsetof(VkDrawIndirectCountIndirectCommandEXT, bufferAddress)));
+         nir_def *draw_stride = nir_load_global(
+            &b, 1, 32,
+            nir_iadd_imm(&b, tok_addr,
+                         offsetof(VkDrawIndirectCountIndirectCommandEXT, stride)),
+            .align_mul = 4);
+         nir_def *cmd_count = nir_umin(
+            &b,
+            nir_load_global(
+               &b, 1, 32,
+               nir_iadd_imm(
+                  &b, tok_addr,
+                  offsetof(VkDrawIndirectCountIndirectCommandEXT, commandCount)),
+               .align_mul = 4),
+            max_draw_count);
+         src_base_valid = nir_ult(&b, draw, cmd_count);
+         src_base_val =
+            nir_iadd(&b, buf_addr, nir_umul_2x32_64(&b, draw, draw_stride));
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *active = nir_if_phi(&b, src_base_valid, imm_false);
+      nir_def *src_base = nir_if_phi(&b, src_base_val, imm_zero64);
+
+      nir_push_if(&b, active);
+      {
+         for (uint32_t w = 0; w < 5; ++w) {
+            if (w >= 3)
+               nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, w), words));
+            nir_def *val = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, src_base, w * 4u), .align_mul = 4);
+            nir_store_global(&b, val, nir_iadd_imm(&b, out_base, w * 4u),
+                             .align_mul = 4);
+            if (w >= 3)
+               nir_pop_if(&b, NULL);
+         }
+      }
+      nir_push_else(&b, NULL);
+      {
+         for (uint32_t w = 0; w < 5; ++w) {
+            if (w >= 3)
+               nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, w), words));
+            nir_store_global(&b, nir_imm_int(&b, 0),
+                             nir_iadd_imm(&b, out_base, w * 4u),
+                             .align_mul = 4);
+            if (w >= 3)
+               nir_pop_if(&b, NULL);
+         }
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+bool
+hk_meta_dgc_expand_draw_count(struct hk_cmd_buffer *cmd,
+                              uint64_t sequences_addr, uint32_t seq_stride_B,
+                              uint64_t seq_count_addr, uint32_t max_seq_count,
+                              uint32_t max_draw_count, uint32_t words,
+                              uint64_t dst_addr)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkResult result =
+      hk_get_dgc_expand_draw_count_pipeline(dev, &layout, &pipeline);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+
+   struct vk_shader *vk_s =
+      vk_pipeline_get_shader(vk_pipeline_from_handle(pipeline),
+                             MESA_SHADER_COMPUTE);
+   struct hk_shader *s =
+      hk_only_variant(container_of(vk_s, struct hk_api_shader, vk));
+
+   hk_zclear_internal_begin(cmd);
+   struct hk_cs *pre =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+   hk_zclear_internal_end(cmd);
+   if (!pre)
+      return false;
+
+   const struct hk_dgc_expand_draw_count_push push = {
+      .sequences_addr = sequences_addr,
+      .seq_count_addr = seq_count_addr,
+      .dst_addr = dst_addr,
+      .seq_stride_B = seq_stride_B,
+      .max_seq_count = max_seq_count,
+      .max_draw_count = max_draw_count,
+      .words = words,
+   };
+
+   struct hk_descriptor_state *cs_desc = &cmd->state.cs.descriptors;
+   uint8_t saved_push[sizeof(push)];
+   memcpy(saved_push, cs_desc->root.push, sizeof(push));
+   const struct {
+      uint32_t base_group[3];
+      uint64_t group_count_addr;
+      uint64_t grid_helper_sparse_map_addr;
+      uint64_t trace_rays_addr;
+      uint64_t constant_data_addr;
+   } saved_cs = {
+      .base_group = {
+         cs_desc->root.cs.base_group[0],
+         cs_desc->root.cs.base_group[1],
+         cs_desc->root.cs.base_group[2],
+      },
+      .group_count_addr = cs_desc->root.cs.group_count_addr,
+      .grid_helper_sparse_map_addr = cs_desc->root.cs.grid_helper_sparse_map_addr,
+      .trace_rays_addr = cs_desc->root.cs.trace_rays_addr,
+      .constant_data_addr = cs_desc->root.cs.constant_data_addr,
+   };
+   const bool saved_in_meta = cmd->in_meta;
+
+   cmd->in_meta = true;
+   memcpy(cs_desc->root.push, &push, sizeof(push));
+   cs_desc->root.cs.base_group[0] = 0;
+   cs_desc->root.cs.base_group[1] = 0;
+   cs_desc->root.cs.base_group[2] = 0;
+   cs_desc->root.cs.group_count_addr = 0;
+   cs_desc->root.cs.grid_helper_sparse_map_addr = 0;
+   cs_desc->root.cs.trace_rays_addr = 0;
+   cs_desc->root.cs.constant_data_addr = 0;
+   hk_descriptor_state_invalidate_uploaded_root(cs_desc);
+   hk_root_mark_dirty(cs_desc);
+
+   const uint32_t total = max_seq_count * max_draw_count;
+   const uint32_t threads = DIV_ROUND_UP(total, 64u) * 64u;
+   hk_dispatch_with_local_size(cmd, pre, s, agx_1d(threads),
+                               agx_workgroup(64, 1, 1));
+   hk_cs_note_bda_access(cmd, pre, true);
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      hk_cdm_ensure_flush_space(cmd, pre);
+      hk_cdm_cache_flush(dev, pre);
+   }
+
+   cmd->in_meta = saved_in_meta;
+   memcpy(cs_desc->root.push, saved_push, sizeof(push));
+   cs_desc->root.cs.base_group[0] = saved_cs.base_group[0];
+   cs_desc->root.cs.base_group[1] = saved_cs.base_group[1];
+   cs_desc->root.cs.base_group[2] = saved_cs.base_group[2];
+   cs_desc->root.cs.group_count_addr = saved_cs.group_count_addr;
+   cs_desc->root.cs.grid_helper_sparse_map_addr =
+      saved_cs.grid_helper_sparse_map_addr;
+   cs_desc->root.cs.trace_rays_addr = saved_cs.trace_rays_addr;
+   cs_desc->root.cs.constant_data_addr = saved_cs.constant_data_addr;
+   hk_descriptor_state_invalidate_uploaded_root(cs_desc);
+   hk_root_mark_dirty(cs_desc);
+
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+
+struct hk_dgc_ies_select_compute_push {
+   uint64_t sequences_addr;
+   uint64_t seq_count_addr;
+   uint64_t slot_indices_addr;
+   uint64_t dst_addr;
+   uint32_t seq_stride_B;
+   uint32_t ies_offset_B;
+   uint32_t dispatch_offset_B;
+   uint32_t max_seq_count;
+   uint32_t num_slots;
+};
+
+static VkResult
+hk_get_dgc_ies_select_compute_pipeline(struct hk_device *dev,
+                                       VkPipelineLayout *layout_out,
+                                       VkPipeline *pipeline_out)
+{
+   const uint32_t key = HK_META_OBJECT_KEY_DGC_IES_SELECT_COMPUTE;
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0,
+      .size = sizeof(struct hk_dgc_ies_select_compute_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, NULL, &pc_range, &key, sizeof(key), layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pipeline_out =
+      vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (*pipeline_out != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk_dgc_ies_select_compute");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *sequences_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, sequences_addr)));
+   nir_def *seq_count_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, seq_count_addr)));
+   nir_def *slot_indices_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, slot_indices_addr)));
+   nir_def *dst_addr = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, dst_addr)));
+   nir_def *seq_stride_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, seq_stride_B)));
+   nir_def *ies_offset_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, ies_offset_B)));
+   nir_def *dispatch_offset_B = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, dispatch_offset_B)));
+   nir_def *max_seq_count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, max_seq_count)));
+   nir_def *num_slots = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_dgc_ies_select_compute_push, num_slots)));
+
+   nir_def *total = nir_imul(&b, max_seq_count, num_slots);
+   nir_push_if(&b, nir_ult(&b, idx, total));
+   {
+      nir_def *seq = nir_udiv(&b, idx, num_slots);
+      nir_def *slot_k = nir_umod(&b, idx, num_slots);
+
+      nir_def *eff_seq;
+      nir_push_if(&b, nir_ine_imm(&b, seq_count_addr, 0));
+      nir_def *loaded_seq = nir_umin(
+         &b, nir_load_global(&b, 1, 32, seq_count_addr, .align_mul = 4),
+         max_seq_count);
+      nir_pop_if(&b, NULL);
+      eff_seq = nir_if_phi(&b, loaded_seq, max_seq_count);
+
+      nir_def *out_addr = nir_iadd(
+         &b, dst_addr,
+         nir_umul_2x32_64(&b, idx, nir_imm_int(&b, sizeof(VkDispatchIndirectCommand))));
+
+      nir_def *zero_grid = nir_imm_ivec3(&b, 0, 0, 0);
+      nir_def *grid_val = zero_grid;
+      nir_push_if(&b, nir_ult(&b, seq, eff_seq));
+      {
+         nir_def *seq_addr = nir_iadd(
+            &b, sequences_addr, nir_umul_2x32_64(&b, seq, seq_stride_B));
+         nir_def *ies_idx = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, seq_addr, nir_u2u64(&b, ies_offset_B)),
+            .align_mul = 4);
+         nir_def *want_idx = nir_load_global(
+            &b, 1, 32,
+            nir_iadd(&b, slot_indices_addr,
+                     nir_umul_2x32_64(&b, slot_k, nir_imm_int(&b, 4))),
+            .align_mul = 4);
+         nir_push_if(&b, nir_ieq(&b, ies_idx, want_idx));
+         nir_def *loaded_grid = nir_load_global(
+            &b, 3, 32, nir_iadd(&b, seq_addr, nir_u2u64(&b, dispatch_offset_B)),
+            .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         grid_val = nir_if_phi(&b, loaded_grid, zero_grid);
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *final_grid = nir_if_phi(&b, grid_val, zero_grid);
+      nir_store_global(&b, final_grid, out_addr, .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = b.shader,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+   result = vk_meta_create_compute_pipeline(
+      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
+   ralloc_free(b.shader);
+   return result;
+}
+
+bool
+hk_meta_dgc_ies_select_compute(struct hk_cmd_buffer *cmd,
+                               uint64_t sequences_addr, uint32_t seq_stride_B,
+                               uint32_t ies_offset_B,
+                               uint32_t dispatch_offset_B,
+                               uint64_t seq_count_addr, uint32_t max_seq_count,
+                               uint64_t slot_indices_addr, uint32_t num_slots,
+                               uint64_t dst_addr)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkResult result =
+      hk_get_dgc_ies_select_compute_pipeline(dev, &layout, &pipeline);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+
+   const struct hk_dgc_ies_select_compute_push push = {
+      .sequences_addr = sequences_addr,
+      .seq_count_addr = seq_count_addr,
+      .slot_indices_addr = slot_indices_addr,
+      .dst_addr = dst_addr,
+      .seq_stride_B = seq_stride_B,
+      .ies_offset_B = ies_offset_B,
+      .dispatch_offset_B = dispatch_offset_B,
+      .max_seq_count = max_seq_count,
+      .num_slots = num_slots,
+   };
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
+   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   disp->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                          sizeof(push), &push);
+   const uint32_t total = max_seq_count * num_slots;
+   disp->CmdDispatch(cb, DIV_ROUND_UP(total, 64u), 1, 1);
+
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   disp->CmdPipelineBarrier2(cb, &dep);
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   return !vk_command_buffer_has_error(&cmd->vk);
 }

@@ -323,8 +323,15 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
 {
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(vk_format);
-   if (ycbcr_info == NULL)
-      return hk_get_image_plane_format_features(pdev, vk_format, tiling);
+   if (ycbcr_info == NULL) {
+      VkFormatFeatureFlags2 features =
+         hk_get_image_plane_format_features(pdev, vk_format, tiling);
+      if ((features & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT) &&
+          (tiling == VK_IMAGE_TILING_LINEAR ||
+           tiling == VK_IMAGE_TILING_OPTIMAL))
+         features |= VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR;
+      return features;
+   }
 
    /* For multi-plane, we get the feature flags of each plane separately,
     * then take their intersection as the overall format feature flags
@@ -418,6 +425,10 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
 
    features |= hk_video_encode_format_features(pdev, vk_format, tiling);
+
+   if ((features & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT) &&
+       (tiling == VK_IMAGE_TILING_LINEAR || tiling == VK_IMAGE_TILING_OPTIMAL))
+      features |= VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR;
 
    return features;
 }

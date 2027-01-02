@@ -765,6 +765,12 @@ struct hk_device {
       int32_t *word;
    } vm_status_mirror;
 
+   /* VK_EXT_device_fault / VK_KHR_device_fault reporting state. */
+   struct {
+      simple_mtx_t lock;
+      bool device_lost_reported;
+   } fault;
+
    /* virtio: dev->dev.async_errors when the device was created. */
    uint32_t async_errors_base;
 
