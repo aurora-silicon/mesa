@@ -632,7 +632,7 @@ util_blitter_save_window_rectangles(struct blitter_context *blitter,
    blitter->saved_window_rectangles_include = include;
    blitter->saved_num_window_rectangles = num_rectangles;
    if (num_rectangles > 0) {
-      assert(num_rectangles < ARRAY_SIZE(blitter->saved_window_rectangles));
+      assert(num_rectangles <= ARRAY_SIZE(blitter->saved_window_rectangles));
       memcpy(blitter->saved_window_rectangles, rects,
              sizeof(*rects) * num_rectangles);
    }

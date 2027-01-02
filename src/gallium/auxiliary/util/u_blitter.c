@@ -694,11 +694,14 @@ void util_blitter_restore_fragment_states(struct blitter_context *blitter)
 
    pipe->set_viewport_states(pipe, 0, 1, &ctx->base.saved_viewport);
 
-   if (blitter->saved_num_window_rectangles) {
+   if (blitter->saved_num_window_rectangles ||
+       blitter->saved_window_rectangles_include) {
       pipe->set_window_rectangles(pipe,
                                   blitter->saved_window_rectangles_include,
                                   blitter->saved_num_window_rectangles,
                                   blitter->saved_window_rectangles);
+      blitter->saved_num_window_rectangles = 0;
+      blitter->saved_window_rectangles_include = false;
    }
 }
 
@@ -1381,7 +1384,8 @@ static void blitter_set_common_draw_rect_state(struct blitter_context_priv *ctx,
 {
    struct pipe_context *pipe = ctx->base.pipe;
 
-   if (ctx->base.saved_num_window_rectangles)
+   if (ctx->base.saved_num_window_rectangles ||
+       ctx->base.saved_window_rectangles_include)
       pipe->set_window_rectangles(pipe, false, 0, NULL);
 
    pipe->bind_rasterizer_state(pipe, ctx->rs_state[scissor][msaa]);

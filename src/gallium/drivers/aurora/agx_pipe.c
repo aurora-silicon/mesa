@@ -3233,6 +3233,8 @@ agx_clear_render_target(struct pipe_context *pctx, struct pipe_surface *dst,
 
    struct agx_context *ctx = agx_context(pctx);
    agx_finish_late_resolve(ctx);
+   agx_flush_msrtt_shadow_writer(ctx, agx_resource(dst->texture),
+                                 "Clear render target MSRTT");
 
    if (render_condition_enabled && !agx_render_condition_check(ctx))
       return;
@@ -3328,6 +3330,8 @@ agx_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *dst,
 
    struct agx_context *ctx = agx_context(pctx);
    agx_finish_late_resolve(ctx);
+   agx_flush_msrtt_shadow_writer(ctx, agx_resource(dst->texture),
+                                 "Clear render target MSRTT");
 
    if (render_condition_enabled && !agx_render_condition_check(ctx))
       return;
@@ -3833,11 +3837,11 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    c->isp_bgobjvals = 0x300;
 
    struct agx_resource *zres = NULL, *sres = NULL;
-   struct pipe_surface *zsbuf = &framebuffer->zsbuf;
+   const struct pipe_surface *zsbuf = agx_batch_render_zsbuf(batch);
 
    c->layers = MAX2(util_framebuffer_get_num_layers(framebuffer), 1);
 
-   if (framebuffer->zsbuf.texture) {
+   if (zsbuf->texture) {
       agx_pack(&c->isp_zls_pixels, CR_ISP_ZLS_PIXELS, cfg) {
          cfg.x = c->width_px;
          cfg.y = c->height_px;
@@ -4607,7 +4611,8 @@ agx_try_fast_clear_batch(struct agx_context *ctx, struct agx_batch *batch)
        batch->draws || batch->draw || batch->known_prims ||
        batch->prims_unknown || !batch->clear ||
        batch->resolve != batch->clear ||
-       batch->key.resolve || batch->feedback || batch->native_rejected)
+       batch->key.resolve || batch->msrtt_direct || batch->msrtt_shadow_mask ||
+       batch->feedback || batch->native_rejected)
       return false;
 
    const uint32_t supported_mask =
@@ -4711,6 +4716,231 @@ agx_try_fast_clear_batch(struct agx_context *ctx, struct agx_batch *batch)
    return true;
 }
 
+struct agx_msrtt_resolve {
+   struct pipe_blit_info blit;
+};
+
+static void
+agx_msrtt_prepare_shadows(struct agx_context *ctx, struct agx_batch *batch)
+{
+   assert(!ctx->blitter->running);
+   const unsigned batch_val = agx_batch_idx(batch) + 1;
+
+   u_foreach_bit(slot, batch->msrtt_shadow_mask) {
+      const bool is_zs = (slot == PIPE_MAX_COLOR_BUFS);
+      const unsigned clear_bit =
+         is_zs ? PIPE_CLEAR_DEPTHSTENCIL : (PIPE_CLEAR_COLOR0 << slot);
+      unsigned load_bits = (batch->load & ~batch->clear) & clear_bit;
+      if (is_zs)
+         load_bits &= batch->msrtt_zs_was_valid;
+
+      const struct pipe_surface *orig =
+         is_zs ? &batch->key.zsbuf : &batch->key.cbufs[slot];
+      const struct pipe_surface *shadow = &batch->msrtt_shadow[slot];
+      if (!orig->texture || !shadow->texture)
+         continue;
+
+      struct agx_resource *shadow_rsrc = agx_resource(shadow->texture);
+
+      if (load_bits) {
+         struct agx_resource *orig_rsrc = agx_resource(orig->texture);
+         struct agx_resource *orig_s = orig_rsrc->separate_stencil;
+         const unsigned orig_handle = orig_rsrc->bo ? orig_rsrc->bo->handle : 0;
+         const unsigned orig_s_handle =
+            (orig_s && orig_s->bo) ? orig_s->bo->handle : 0;
+
+         bool detached_main = false, detached_stencil = false;
+         if (orig_rsrc->bo && orig_handle < ctx->writer.size) {
+            uint8_t *w =
+               util_dynarray_element(&ctx->writer, uint8_t, orig_handle);
+            if (*w == batch_val) {
+               *w = 0;
+               detached_main = true;
+            }
+         }
+         if (orig_s && orig_s->bo && orig_s_handle < ctx->writer.size) {
+            uint8_t *w =
+               util_dynarray_element(&ctx->writer, uint8_t, orig_s_handle);
+            if (*w == batch_val) {
+               *w = 0;
+               detached_stencil = true;
+            }
+         }
+
+         unsigned w, h;
+         pipe_surface_size(orig, &w, &h);
+         const unsigned layers = orig->last_layer - orig->first_layer + 1;
+         unsigned mask = PIPE_MASK_RGBA;
+         if (is_zs) {
+            mask = 0;
+            if (load_bits & PIPE_CLEAR_DEPTH)
+               mask |= PIPE_MASK_Z;
+            if (load_bits & PIPE_CLEAR_STENCIL)
+               mask |= PIPE_MASK_S;
+         }
+
+         struct pipe_blit_info seed = {
+            .src = {
+               .resource = orig->texture,
+               .level = orig->level,
+               .format = orig->format,
+               .box = {
+                  .x = 0,
+                  .y = 0,
+                  .z = orig->first_layer,
+                  .width = (int)w,
+                  .height = (int)h,
+                  .depth = (int)layers,
+               },
+            },
+            .dst = {
+               .resource = shadow->texture,
+               .level = 0,
+               .format = shadow->format,
+               .box = {
+                  .x = 0,
+                  .y = 0,
+                  .z = 0,
+                  .width = (int)w,
+                  .height = (int)h,
+                  .depth = (int)layers,
+               },
+            },
+            .mask = mask,
+            .filter = PIPE_TEX_FILTER_NEAREST,
+         };
+
+         struct agx_batch *saved_batch = ctx->batch;
+         const bool prev_in_msrtt_blit = ctx->in_msrtt_blit;
+         BITSET_SET(ctx->msrtt_preparing, agx_batch_idx(batch));
+         ctx->in_msrtt_blit = true;
+         agx_blit(&ctx->base, &seed);
+         ctx->in_msrtt_blit = prev_in_msrtt_blit;
+         agx_flush_writer(ctx, shadow_rsrc, "MSRTT seed");
+         if (shadow_rsrc->separate_stencil)
+            agx_flush_writer(ctx, shadow_rsrc->separate_stencil,
+                             "MSRTT seed stencil");
+         BITSET_CLEAR(ctx->msrtt_preparing, agx_batch_idx(batch));
+
+         if (detached_main && orig_handle < ctx->writer.size)
+            *util_dynarray_element(&ctx->writer, uint8_t, orig_handle) =
+               batch_val;
+         if (detached_stencil && orig_s_handle < ctx->writer.size)
+            *util_dynarray_element(&ctx->writer, uint8_t, orig_s_handle) =
+               batch_val;
+
+         ctx->batch = (saved_batch && agx_batch_is_active(saved_batch))
+                         ? saved_batch
+                         : NULL;
+         if (ctx->batch)
+            agx_dirty_all(ctx);
+      }
+
+      agx_batch_writes(batch, shadow_rsrc, 0);
+      if (shadow_rsrc->separate_stencil)
+         agx_batch_writes(batch, shadow_rsrc->separate_stencil, 0);
+   }
+}
+
+static unsigned
+agx_msrtt_collect_resolves(struct agx_batch *batch,
+                           struct agx_msrtt_resolve out[PIPE_MAX_COLOR_BUFS + 1])
+{
+   unsigned nr = 0;
+   u_foreach_bit(slot, batch->msrtt_shadow_mask) {
+      const bool is_zs = (slot == PIPE_MAX_COLOR_BUFS);
+      const unsigned clear_bit =
+         is_zs ? PIPE_CLEAR_DEPTHSTENCIL : (PIPE_CLEAR_COLOR0 << slot);
+      const unsigned resolve_bits = batch->resolve & clear_bit;
+      if (!resolve_bits)
+         continue;
+
+      const struct pipe_surface *orig =
+         is_zs ? &batch->key.zsbuf : &batch->key.cbufs[slot];
+      const struct pipe_surface *shadow = &batch->msrtt_shadow[slot];
+      if (!orig->texture || !shadow->texture)
+         continue;
+
+      unsigned w, h;
+      pipe_surface_size(orig, &w, &h);
+      const unsigned layers = orig->last_layer - orig->first_layer + 1;
+      unsigned mask = PIPE_MASK_RGBA;
+      bool sample0_only = util_format_is_pure_integer(orig->format);
+      if (is_zs) {
+         mask = 0;
+         if (resolve_bits & PIPE_CLEAR_DEPTH)
+            mask |= PIPE_MASK_Z;
+         if (resolve_bits & PIPE_CLEAR_STENCIL)
+            mask |= PIPE_MASK_S;
+         sample0_only = true;
+      }
+
+      struct agx_msrtt_resolve *r = &out[nr++];
+      *r = (struct agx_msrtt_resolve){
+         .blit = {
+            .src = {
+               .level = 0,
+               .format = shadow->format,
+               .box = {
+                  .x = 0,
+                  .y = 0,
+                  .z = 0,
+                  .width = (int)w,
+                  .height = (int)h,
+                  .depth = (int)layers,
+               },
+            },
+            .dst = {
+               .level = orig->level,
+               .format = orig->format,
+               .box = {
+                  .x = 0,
+                  .y = 0,
+                  .z = orig->first_layer,
+                  .width = (int)w,
+                  .height = (int)h,
+                  .depth = (int)layers,
+               },
+            },
+            .mask = mask,
+            .filter = PIPE_TEX_FILTER_NEAREST,
+            .sample0_only = sample0_only,
+         },
+      };
+      pipe_resource_reference(&r->blit.src.resource, shadow->texture);
+      pipe_resource_reference(&r->blit.dst.resource, orig->texture);
+   }
+   return nr;
+}
+
+static void
+agx_msrtt_run_resolves(struct agx_context *ctx,
+                       struct agx_msrtt_resolve *resolves, unsigned nr)
+{
+   assert(!ctx->blitter->running);
+   struct agx_batch *saved_batch = ctx->batch;
+   const bool prev_in_msrtt_blit = ctx->in_msrtt_blit;
+
+   for (unsigned i = 0; i < nr; ++i) {
+      struct agx_resource *dst_rsrc = agx_resource(resolves[i].blit.dst.resource);
+      ctx->in_msrtt_blit = true;
+      agx_blit(&ctx->base, &resolves[i].blit);
+      ctx->in_msrtt_blit = prev_in_msrtt_blit;
+      agx_flush_writer(ctx, dst_rsrc, "MSRTT resolve");
+      if (dst_rsrc->separate_stencil)
+         agx_flush_writer(ctx, dst_rsrc->separate_stencil,
+                          "MSRTT resolve stencil");
+      pipe_resource_reference(&resolves[i].blit.src.resource, NULL);
+      pipe_resource_reference(&resolves[i].blit.dst.resource, NULL);
+   }
+
+   ctx->batch = (saved_batch && agx_batch_is_active(saved_batch))
+                   ? saved_batch
+                   : NULL;
+   if (ctx->batch)
+      agx_dirty_all(ctx);
+}
+
 void
 agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
 {
@@ -4741,6 +4971,15 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
       return;
    }
 
+   if (batch->msrtt_shadow_mask && batch->vdm.bo &&
+       (batch->clear || batch->initialized)) {
+      agx_msrtt_prepare_shadows(ctx, batch);
+      if (unlikely(agx_batch_alloc_failed(batch))) {
+         agx_batch_drop_alloc_failed(ctx, batch);
+         return;
+      }
+   }
+
    if (batch->cdm.bo) {
       agx_flush_compute(ctx, batch, &compute);
       has_cdm = true;
@@ -4756,8 +4995,17 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
       return;
    }
 
+   struct agx_msrtt_resolve resolves[PIPE_MAX_COLOR_BUFS + 1];
+   unsigned nr_resolves = 0;
+   if (has_vdm && batch->msrtt_shadow_mask && !batch->native_rejected &&
+       !batch->render_dropped)
+      nr_resolves = agx_msrtt_collect_resolves(batch, resolves);
+
    agx_batch_queue_or_submit(ctx, batch, has_cdm ? &compute : NULL,
                              has_vdm ? &render : NULL);
+
+   if (nr_resolves)
+      agx_msrtt_run_resolves(ctx, resolves, nr_resolves);
 }
 
 static void
@@ -5386,7 +5634,10 @@ agx_query_memory_info(struct pipe_screen *pscreen,
 static void
 agx_init_shader_caps(struct pipe_screen *pscreen)
 {
-   bool is_no16 = agx_device(pscreen)->debug & AGX_DBG_NO16;
+   struct agx_device *dev = agx_device(pscreen);
+   bool is_no16 = dev->debug & AGX_DBG_NO16;
+   const unsigned max_vs_outputs =
+      agx_chip_max_vgt_output_components(dev->chip) / 4;
 
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++) {
       struct pipe_shader_caps *caps =
@@ -5399,12 +5650,12 @@ agx_init_shader_caps(struct pipe_screen *pscreen)
 
       caps->max_inputs = i == MESA_SHADER_VERTEX ? 16 : 32;
 
-      /* For vertex, the spec min/max is 16. We need more to handle dmat3
-       * correctly, though. The full 32 is undesirable since it would require
-       * shenanigans to handle.
+      /* Match Borealis's maxVertexOutputComponents (128 on AGX3, 116 on AGX2),
+       * which reserves gl_Position plus up to 31/28 user vec4 varyings within
+       * the hardware UVS word budget (AGX_MAX_INTERPOLATED_WORDS = 124).
        */
       caps->max_outputs = i == MESA_SHADER_FRAGMENT ? 8
-                          : i == MESA_SHADER_VERTEX ? 24
+                          : i == MESA_SHADER_VERTEX ? max_vs_outputs
                                                     : 32;
 
       caps->max_temps = 256; /* GL_MAX_PROGRAM_TEMPORARIES_ARB */
@@ -5638,8 +5889,15 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->gl_spirv = true;
    caps->polygon_offset_clamp = true;
 
-   /* TODO: MSRTT */
-   caps->surface_sample_count = false;
+   /* G18G custom sample locations require kernel admission support
+    * (DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS); older G18G kernels only admit
+    * standard MSAA sample positions and refuse custom positions with ENOTSUPP.
+    */
+   caps->programmable_sample_locations =
+      !agx_chip_is_agx3d(dev->chip) ||
+      (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0;
+
+   caps->surface_sample_count = true;
 
    caps->cube_map_array = true;
 
@@ -5733,6 +5991,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_shadow_lod = true;
 
    caps->max_viewports = AGX_MAX_VIEWPORTS;
+   caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
 
    caps->video_memory =
       os_get_gpu_heap_size(screen->heap_memory_percent, NULL) >> 20;
@@ -5743,8 +6002,11 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->shader_buffer_offset_alignment = 4;
 
    caps->max_shader_patch_varyings = 32;
-   /* TODO: Probably should bump to 32? */
-   caps->max_varyings = 16;
+   /* Hardware interpolates up to AGX_MAX_INTERPOLATED_WORDS (124 = 31 vec4s)
+    * of user varyings on AGX3 (128 total output components minus gl_Position),
+    * and 28 vec4s (112 components) on AGX2 (116 minus gl_Position). */
+   caps->max_varyings =
+      (agx_chip_max_vgt_output_components(dev->chip) - 4) / 4;
 
    caps->flatshade = false;
    caps->two_sided_color = false;
@@ -5856,9 +6118,7 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
           target != PIPE_BUFFER)
          return false;
 
-      /* XXX: sort out rgb9e5 rendering */
-      if ((usage & PIPE_BIND_RENDER_TARGET) &&
-          (!ent.renderable || (tex_format == PIPE_FORMAT_R9G9B9E5_FLOAT)))
+      if ((usage & PIPE_BIND_RENDER_TARGET) && !ent.renderable)
          return false;
    }
 
@@ -6084,6 +6344,14 @@ agx_get_cl_cts_version(struct pipe_screen *pscreen)
    return NULL;
 }
 
+static void
+agx_get_sample_pixel_grid(struct pipe_screen *pscreen, unsigned sample_count,
+                          unsigned *out_width, unsigned *out_height)
+{
+   *out_width = 1;
+   *out_height = 1;
+}
+
 struct pipe_screen *
 agx_screen_create(int fd, struct renderonly *ro,
                   const struct pipe_screen_config *config)
@@ -6152,6 +6420,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->get_device_uuid = agx_screen_get_device_uuid;
    screen->get_driver_uuid = agx_screen_get_driver_uuid;
    screen->is_format_supported = agx_is_format_supported;
+   screen->get_sample_pixel_grid = agx_get_sample_pixel_grid;
    screen->query_dmabuf_modifiers = agx_query_dmabuf_modifiers;
    screen->query_memory_info = agx_query_memory_info;
    screen->is_dmabuf_modifier_supported = agx_is_dmabuf_modifier_supported;
