@@ -4537,6 +4537,11 @@ struct hk_cs {
     * launch of a different class (or HK_PRE_GFX_OVERLAP_NONE) or at stream
     * close. */
    uint8_t pending_pre_gfx_overlap_class;
+
+   /* Private cursor for this render. Never reuse space within a pass. */
+   unsigned tess_next_slab;
+   uint64_t tess_next_addr, tess_remaining_B;
+
    /* Render stream: a draw runs programs from hk_cmd_buffer::state.
     * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
     * programs its builders overwrite there. */
@@ -10297,6 +10302,8 @@ uint64_t hk_g17p_texture_state_pointer(struct hk_cmd_buffer *cmd,
                                        uint32_t available_B);
 uint64_t hk_pool_usc_upload(struct hk_cmd_buffer *cmd, const void *data,
                             uint32_t size, uint32_t alignment);
+
+uint64_t hk_cmd_alloc_tess_output(struct hk_cmd_buffer *cmd, uint32_t size_B);
 
 /* Keep externally owned storage referenced by recorded GPU commands alive for
  * the command-buffer lifetime. Repeated uses of the same BO are deduplicated.

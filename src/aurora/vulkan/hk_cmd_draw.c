@@ -17926,7 +17926,9 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
           *    dEQP-VK.pipeline.monolithic.no_position.explicit_declarations.basic.single_view.v0_g1
           */
          if (vb_size) {
-            params.output_buffer = hk_pool_alloc(cmd, vb_size, 4).gpu;
+            params.output_buffer = gfx->shaders[MESA_SHADER_TESS_EVAL]
+               ? hk_cmd_alloc_tess_output(cmd, vb_size)
+               : hk_pool_alloc(cmd, vb_size, 4).gpu;
             if (!params.output_buffer)
                return 0;
          } else {
@@ -18269,16 +18271,16 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
          return false;
       }
 
-      struct agx_ptr blob = hk_pool_alloc(cmd, layout.total_B, 4);
-      if (!blob.cpu)
+      const uint64_t blob = hk_cmd_alloc_tess_output(cmd, layout.total_B);
+      if (!blob)
          return false;
 
-      out->tcs_buffer = blob.gpu + layout.tcs_out_offs;
+      out->tcs_buffer = blob + layout.tcs_out_offs;
       out->patches_per_instance = layout.in_patches;
-      out->coord_allocs = blob.gpu + layout.patch_coord_offs;
+      out->coord_allocs = blob + layout.patch_coord_offs;
       out->nr_patches = layout.unrolled_patches;
-      out->out_draws = blob.gpu + layout.draw_offs;
-      out->counts = blob.gpu + layout.count_offs;
+      out->out_draws = blob + layout.draw_offs;
+      out->counts = blob + layout.count_offs;
    } else {
       /* Allocate 3x indirect global+local grids for VS/TCS/tess */
       uint32_t grid_stride = sizeof(uint32_t) * 6;
