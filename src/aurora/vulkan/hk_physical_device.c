@@ -214,6 +214,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_calibrated_timestamps = true,
       .KHR_compute_shader_derivatives = true,
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_depth_stencil_resolve = true,
@@ -706,6 +707,10 @@ hk_get_device_features(
 
       /* Vulkan 1.4 */
       .pushDescriptor = true,
+
+      /* VK_KHR_copy_memory_indirect */
+      .indirectMemoryCopy = true,
+      .indirectMemoryToImageCopy = true,
 
       /* VK_KHR_device_address_commands */
       .deviceAddressCommands = true,
@@ -1909,6 +1914,10 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->main_heap_size + dev->extra_heap_size,
       .descriptorBufferAddressSpaceSize =
          dev->main_heap_size + dev->extra_heap_size,
+
+      /* VK_KHR_copy_memory_indirect */
+      .supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                         VK_QUEUE_TRANSFER_BIT,
 
       /* VK_KHR_device_fault */
       .maxDeviceFaultCount = 1,

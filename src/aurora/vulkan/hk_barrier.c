@@ -74,6 +74,7 @@ static const VkPipelineStageFlags2 vertex_stages =
 
 static const VkPipelineStageFlags2 xfer_stages =
    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+   VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
    VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
    VK_PIPELINE_STAGE_2_CLEAR_BIT;
 
@@ -583,8 +584,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
    const VkPipelineStageFlags2 xfer_dst_stages =
-      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
-      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
    const VkPipelineStageFlags2 compute_dst_stage =
       compute_src_stage |
       (allow_draw_indirect_dst
@@ -639,6 +640,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
       VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
       VK_PIPELINE_STAGE_2_BLIT_BIT |
       VK_PIPELINE_STAGE_2_RESOLVE_BIT |
       VK_PIPELINE_STAGE_2_CLEAR_BIT |

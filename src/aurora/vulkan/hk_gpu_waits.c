@@ -2269,7 +2269,8 @@ gw_stage_mask_orders_copy(VkPipelineStageFlags2 mask)
    return (mask & (VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
                    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
-                   VK_PIPELINE_STAGE_2_COPY_BIT)) != 0;
+                   VK_PIPELINE_STAGE_2_COPY_BIT |
+                   VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR)) != 0;
 }
 
 static inline void
