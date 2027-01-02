@@ -185,6 +185,7 @@ vk_common_CreateAccelerationStructureKHR(VkDevice _device,
    accel_struct->buffer = buffer;
    accel_struct->offset = pCreateInfo->offset;
    accel_struct->size = pCreateInfo->size;
+   accel_struct->type = pCreateInfo->type;
 
    if (pCreateInfo->deviceAddress &&
        vk_acceleration_structure_get_va(accel_struct) != pCreateInfo->deviceAddress)
@@ -211,6 +212,7 @@ vk_common_CreateAccelerationStructure2KHR(VkDevice _device,
 
    accel_struct->addr = pCreateInfo->addressRange.address;
    accel_struct->size = pCreateInfo->addressRange.size;
+   accel_struct->type = pCreateInfo->type;
 
    *pAccelerationStructure = vk_acceleration_structure_to_handle(accel_struct);
    return VK_SUCCESS;
