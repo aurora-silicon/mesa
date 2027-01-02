@@ -2272,6 +2272,240 @@ test_g18_late_lazy_desc_rebind(void)
    printf("PASS test_g18_late_lazy_desc_rebind\n");
 }
 
+static void
+verify_m5_ioto_program(const struct test_fixture *f, uint64_t prog_va,
+                       uint16_t prog_len,
+                       const struct agx3_ioto_uniform_range *ranges,
+                       size_t range_count)
+{
+   CHECK(prog_va >= f->cmd.ioto.base);
+   const size_t off = (size_t)(prog_va - f->cmd.ioto.base);
+   CHECK(off + prog_len <= f->cmd.ioto.capacity);
+
+   const struct hk_shader *s = &f->cs_api->variants[0];
+   struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = prog_va,
+      .shader_va = f->linked.b.bo->va->addr + f->linked.b.entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = range_count,
+      .shader_binary_size = f->linked.b.size,
+      .nr_gprs = MAX2(f->linked.b.nr_gprs, s->b.info.nr_preamble_gprs),
+      .scratch_size = MAX3(s->b.info.scratch_size, f->linked.b.scratch_size,
+                           f->linked.b.agx3_spectpr_scratch_size),
+      .compiler_d_valid = s->b.info.agx3_staging_known,
+      .compiler_d = MAX2((uint32_t)s->b.info.agx3_staging_halfs * 2,
+                         (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
+      .threadgroup_memory_size_B = s->b.info.local_size
+         ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u)) : 0,
+      .usc_clusters = f->dev.dev.params.num_clusters_total,
+      .patchable = true,
+   };
+   struct agx3_g17p_graphics_program expected;
+   CHECK(agx3_g17g_compute_program_generate(f->dev.dev.chip, &desc, &expected));
+   if (expected.length != prog_len ||
+       memcmp(f->ioto_map + off, expected.bytes, prog_len) != 0) {
+      /* Also accept non-patchable encoding when the loader stayed shared. */
+      desc.patchable = false;
+      CHECK(
+         agx3_g17g_compute_program_generate(f->dev.dev.chip, &desc, &expected));
+      CHECK(expected.length == prog_len);
+      CHECK(memcmp(f->ioto_map + off, expected.bytes, prog_len) == 0);
+   }
+}
+
+static void
+test_m5_fast_direct_dispatch(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = AGX_CHIP_G17C;
+   f.dev.dev.chip = AGX_CHIP_G17C;
+   f.dev.dev.params.num_clusters_total = 4;
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct hk_shader *s = &f.cs_api->variants[0];
+   s->info.set_count = 1;
+   s->info.agx3_uses_root = true;
+   s->info.agx3_root_uniform = 0;
+   s->b.info.agx3_root_uniform_usage_valid = true;
+   s->b.info.agx3_main_uses_root_uniform = false;
+   s->info.agx3_root_reads = HK_ROOT_PROVEN_CS_NO_GROUP_COUNT |
+                             HK_ROOT_PROVEN_WG_COALESCE_SAFE;
+   s->root_descriptor_size =
+      hk_root_descriptor_offset(push) + 16;
+
+   /* Slice-bypass M5 compute shader: root range 0 (sets) + push DMA + set DMA. */
+   s->b.info.agx3_uniform_dma_count = 2;
+   s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = 0,
+      .offset_B = hk_root_descriptor_offset(push),
+      .dest = 24,
+      .halfs = 8,
+   };
+   s->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = 4,
+      .offset_B = 16,
+      .dest = 32,
+      .halfs = 8,
+   };
+
+   desc->root.sets[0] = UINT64_C(0x88000000);
+   const uint32_t pc0[4] = {1, 2, 3, 4};
+   memcpy(desc->root.push, pc0, sizeof(pc0));
+   desc->generation = 1;
+   desc->non_push_generation = 1;
+
+   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+
+   struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
+   CHECK(fast->valid && fast->is_m5 && !fast->is_g18);
+   CHECK(fast->m5_template_pending);
+   CHECK(fast->desc_rebind_ready);
+
+   /* 1. Steady same-state dispatch must succeed WITHOUT preparing the template
+    *    or advancing cmd->ioto.cursor or cmd->uploader.root.offset. */
+   const uint32_t ioto_after_arm = cmd->ioto.cursor;
+   const uint32_t root_after_arm = cmd->uploader.root.offset;
+   const uint64_t prog_after_arm = fast->program_va;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(fast->m5_template_pending);
+   CHECK(cmd->ioto.cursor == ioto_after_arm);
+   CHECK(cmd->uploader.root.offset == root_after_arm);
+   CHECK(fast->program_va == prog_after_arm);
+
+   /* 2. Grid-varying dispatch updates global/local sizes and stays on fast path. */
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 8, 1, 1));
+   CHECK(fast->last_groups[0] == 8 && fast->last_global[0] == 8 * 64);
+   CHECK(fast->m5_template_pending);
+
+   /* 3. Push-constant-only update triggers lazy template preparation and uses
+    *    push slice bypass into cmd->uploader.root without full root upload. */
+   const uint32_t pc1[4] = {10, 20, 30, 40};
+   memcpy(desc->root.push, pc1, sizeof(pc1));
+   desc->generation++;
+   const uint64_t root_before_push = fast->last_root_ptr;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 8, 1, 1));
+   CHECK(!fast->m5_template_pending);
+   CHECK(fast->push_bypass_ready && fast->sets_slice_bypass &&
+         fast->desc_rebind_ready);
+   CHECK(fast->last_root_ptr == root_before_push);
+   CHECK(fast->last_push_va != 0 && fast->last_push_cpu != NULL);
+   CHECK(memcmp(fast->last_push_cpu, pc1, sizeof(pc1)) == 0);
+
+   const struct agx3_ioto_uniform_range exp_push_ranges[3] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = root_before_push},
+      {.start_halfs = 24, .size_halfs = 8, .address = fast->last_push_va},
+      {.start_halfs = 32, .size_halfs = 8, .address = desc->root.sets[0] + 16},
+   };
+   verify_m5_ioto_program(&f, fast->program_va, fast->ioto_length,
+                          exp_push_ranges, 3);
+
+   /* 4. Second push-only update hits inline push bypass directly. */
+   const uint32_t pc2[4] = {100, 200, 300, 400};
+   memcpy(desc->root.push, pc2, sizeof(pc2));
+   desc->generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 8, 1, 1));
+   CHECK(memcmp(fast->last_push_cpu, pc2, sizeof(pc2)) == 0);
+
+   /* 5. Simultaneous descriptor-set rebind + push update patches sets slice,
+    *    push slice, and set DMA range inline and matches fresh M5 codegen. */
+   desc->root.sets[0] = UINT64_C(0x89000000);
+   const uint32_t pc3[4] = {7, 8, 9, 10};
+   memcpy(desc->root.push, pc3, sizeof(pc3));
+   desc->generation++;
+   desc->non_push_generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(fast->last_root_ptr != root_before_push);
+   const struct agx3_ioto_uniform_range exp_rebind_ranges[3] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = fast->last_root_ptr},
+      {.start_halfs = 24, .size_halfs = 8, .address = fast->last_push_va},
+      {.start_halfs = 32, .size_halfs = 8, .address = desc->root.sets[0] + 16},
+   };
+   verify_m5_ioto_program(&f, fast->program_va, fast->ioto_length,
+                          exp_rebind_ranges, 3);
+
+   /* 6. Ioto arena exhaustion declines atomically without advancing root
+    *    uploader or corrupting fast state. */
+   const uint32_t saved_cursor = cmd->ioto.cursor;
+   const uint32_t saved_root_off = cmd->uploader.root.offset;
+   const uint64_t saved_prog = fast->program_va;
+   cmd->ioto.cursor = cmd->ioto.capacity - 16;
+   desc->generation++;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(cmd->uploader.root.offset == saved_root_off);
+   CHECK(fast->program_va == saved_prog);
+   cmd->ioto.cursor = saved_cursor;
+
+   /* 7. General-root shader (uses_root_uniform = true) uses root_inline_ioto
+    *    on M5 and verifies byte-for-byte against fresh M5 composition. */
+   s->b.info.agx3_main_uses_root_uniform = true;
+   s->b.info.agx3_uniform_dma_count = 0;
+   f.cs.app_dispatch_end = NULL;
+   hk_g17p_cs_cache_invalidate_all(cmd);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(fast->valid && fast->is_m5 && fast->m5_template_pending);
+   const uint32_t pc4[4] = {42, 43, 44, 45};
+   memcpy(desc->root.push, pc4, sizeof(pc4));
+   desc->generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(!fast->m5_template_pending && fast->root_inline_ioto);
+   const struct agx3_ioto_uniform_range exp_gen_root[1] = {
+      {.start_halfs = 0,
+       .size_halfs = 8,
+       .address = fast->last_root_ptr},
+   };
+   verify_m5_ioto_program(&f, fast->program_va, fast->ioto_length,
+                          exp_gen_root, 1);
+
+   /* 8. High-scratch M5 shader (> HK_M5_OVERLAP_MAX_SCRATCH_B) must launch
+    *    cleanly without eliding barriers and therefore must NOT arm fast
+    *    direct dispatch. */
+   s->b.info.scratch_size = HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
+   f.cs.app_dispatch_end = NULL;
+   hk_g17p_cs_cache_invalidate_all(cmd);
+   const uint32_t cmds_before_scratch = f.cs.stats.cmds;
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   CHECK(f.cs.stats.cmds == cmds_before_scratch + 1);
+   CHECK(!fast->valid);
+   CHECK(f.cs.app_dispatch_end == NULL);
+
+   /* 9. Barriered dispatches reuse cmd->g17p_cs_cache on M5 without
+    *    re-allocating an Ioto program when root and descriptors are unchanged,
+    *    and repatch from the cached loader when root moves. */
+   s->b.info.scratch_size = 0;
+   hk_g17p_cs_cache_invalidate_all(cmd);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   const uint32_t ioto_after_first = cmd->ioto.cursor;
+   const uint64_t prog_after_first = hk_g17p_cs_cache_mru(cmd)->launch.program_va;
+   f.cs.app_dispatch_end = NULL; /* simulate an intervening barrier */
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(cmd->ioto.cursor == ioto_after_first);
+   CHECK(hk_g17p_cs_cache_mru(cmd)->launch.program_va == prog_after_first);
+   const uint32_t pc5[4] = {91, 92, 93, 94};
+   memcpy(desc->root.push, pc5, sizeof(pc5));
+   desc->generation++;
+   f.cs.app_dispatch_end = NULL;
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(cmd->ioto.cursor > ioto_after_first);
+   const struct agx3_ioto_uniform_range exp_bar_root[1] = {
+      {.start_halfs = 0,
+       .size_halfs = 8,
+       .address = hk_g17p_cs_cache_mru(cmd)->root_ptr},
+   };
+   verify_m5_ioto_program(&f, hk_g17p_cs_cache_mru(cmd)->launch.program_va,
+                          hk_g17p_cs_cache_mru(cmd)->program_length,
+                          exp_bar_root, 1);
+
+   fixture_fini(&f);
+   printf("PASS test_m5_fast_direct_dispatch\n");
+}
+
 int
 main(void)
 {
@@ -2284,5 +2518,6 @@ main(void)
    test_g18_fast_direct_dispatch();
    test_g18_no_set_slice_full_root_after_detached_push();
    test_g18_late_lazy_desc_rebind();
+   test_m5_fast_direct_dispatch();
    return 0;
 }
