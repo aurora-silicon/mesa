@@ -246,8 +246,14 @@ struct hk_image {
    uint32_t g17p_storage_skip_miss_reset_mips;
    uint32_t g17p_storage_skip_recovered_decomp_mips;
    uint32_t g17p_storage_skip_recovered_reset_mips;
-   /* Atomic 0/1: another live image overlapped this image's BO range. */
+   /* Atomic 0/1: another live image overlapped this image's BO range (or
+    * external/overflow memory). Invalidates cross-CB uncomp_mips trust. */
    uint32_t g17p_storage_has_va_alias;
+   /* Atomic 0/1: another live storage-capable image bound at the same offset
+    * with a compatible layout (or external/overflow memory) can observe this
+    * image's pixels without an UNDEFINED transition. Disables layout_hidden,
+    * dormancy, and uncompressed EOT writes. */
+   uint32_t g17p_storage_has_compat_alias;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;

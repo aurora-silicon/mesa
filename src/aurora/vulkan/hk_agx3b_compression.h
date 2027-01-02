@@ -527,19 +527,26 @@ hk_g17p_storage_rt_compression_eligible_ex(enum agx_chip chip, unsigned plane,
        info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       return false;
 
-   /* VK_IMAGE_CREATE_ALIAS_BIT is excluded on Gen9: transient RT+UAV resource
-    * pools (e.g. Blender EEVEE TextureFromPool and D3D12 placed RT+UAV heaps)
-    * bind overlapping images to the same VkDeviceMemory, setting
-    * g17p_storage_has_va_alias and disabling layout hiding, adaptive demotion,
-    * and clean-barrier elision, which causes severe decompress/recompress
-    * thrashing. Committed non-aliased COLOR_ATTACHMENT | STORAGE targets stay
-    * compressed, and hk_g17p_storage_note_image_bind() keeps VA-alias tracking
-    * intact for imported/exported or disjoint-reused memory.
+   /* General VK_IMAGE_CREATE_ALIAS_BIT RT+UAV pools (e.g. Blender EEVEE
+    * TextureFromPool and multi-mip/layered or typeless D3D12 placed scratch
+    * heaps) stay uncompressed on Gen9 to avoid compute-first metadata-reset
+    * and layered-decompress thrash.
+    *
+    * Single-level, single-layer, non-mutable B10G11R11_UFLOAT_PACK32 HDR RTs
+    * with ALIAS_BIT (no raw image atomics, no typeless R32_UINT/SINT/SFLOAT
+    * views, no layered/mipmapped decompresses) are admitted with identical
+    * vkCreateImage-determined layouts, compatible-vs-incompatible VA-alias
+    * tracking, deferred UNDEFINED resets into storage-hidden layouts, and
+    * destroy-time dirty handoff across compatible aliases.
     * Descriptor-buffer capture/replay does not alter non-sparse image layout. */
-   const VkImageCreateFlags allowed_flags =
+   VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
       VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   if (info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+       info->mipLevels == 1 && info->arrayLayers == 1 &&
+       !(info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+      allowed_flags |= VK_IMAGE_CREATE_ALIAS_BIT;
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
    const VkImageUsageFlags allowed_usage =

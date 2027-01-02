@@ -27,6 +27,20 @@ struct hk_queue;
 struct hk_rendering_state;
 struct vk_command_buffer;
 
+struct hk_g17p_storage_layout_key {
+   uint64_t metadata_offset_B;
+   uint32_t width_px;
+   uint32_t height_px;
+   uint32_t depth_px;
+   uint32_t format; /* enum pipe_format */
+   uint16_t levels;
+   uint16_t array_layers;
+   uint8_t image_type;
+   uint8_t samples;
+   uint8_t tiling;
+   uint8_t compressed;
+};
+
 struct hk_g17p_storage_dirty_entry {
    struct hk_image *image;
    struct hk_queue *producer_queue;
@@ -34,6 +48,7 @@ struct hk_g17p_storage_dirty_entry {
    uint64_t producer_submit_id;
    uint64_t va_lo;
    uint64_t va_hi;
+   struct hk_g17p_storage_layout_key layout_key;
    uint16_t base_mip;
    uint16_t mip_count;
    uint16_t base_layer;
@@ -43,8 +58,8 @@ struct hk_g17p_storage_dirty_entry {
    bool skip_restore;
    /* The range is in a layout that no storage descriptor can name, so no
     * storage shader needs it decompressed until a barrier moves it to another
-    * layout (hk_g17p_storage_cmd_note_barrier()). Only trusted while nothing
-    * else shares the memory. */
+    * layout (hk_g17p_storage_cmd_note_barrier()). Only trusted while no
+    * compatible storage alias or buffer shares the memory. */
    bool layout_hidden;
 };
 
@@ -66,15 +81,29 @@ struct hk_g17p_storage_use {
 struct hk_g17p_storage_intra_cb_entry {
    struct hk_g17p_storage_dirty_entry entry;
    /* Stream in cmd->control_streams strictly after which this entry must be
-    * decompressed if entry.image->g17p_storage_view_created != 0 at submit.
+    * decompressed if triggered at submit (view_created != 0 for dormant
+    * entries, or has_compat_alias != 0 when compat_alias_trigger is true).
     * NULL means before the first stream of this CB. */
    struct hk_cs *after_cs;
+   bool compat_alias_trigger;
 };
 
 struct hk_g17p_storage_va_range {
    uint64_t va_lo;
    uint64_t va_hi;
+   uint64_t sub_body_lo;
+   uint64_t sub_body_hi;
+   uint64_t sub_meta_lo;
+   uint64_t sub_meta_hi;
    const struct hk_image *keep_image;
+   struct hk_g17p_storage_layout_key layout_key;
+   uint16_t base_mip;
+   uint16_t mip_count;
+   uint16_t base_layer;
+   uint16_t layer_count;
+   bool has_subresource;
+   bool whole_image;
+   bool has_sub_spans;
 };
 
 struct hk_g17p_storage_mem_bind {
@@ -190,6 +219,7 @@ enum hk_g17p_storage_barrier_op {
    HK_G17P_STORAGE_BAR_NONE = 0,
    HK_G17P_STORAGE_BAR_RESET,
    HK_G17P_STORAGE_BAR_DECOMPRESS,
+   HK_G17P_STORAGE_BAR_DEFER_RESET,
 };
 
 #define HK_G17P_STORAGE_SUBMIT_INLINE_CBS 32u
@@ -320,6 +350,12 @@ bool hk_g17p_storage_cmd_is_clean(const struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         uint64_t va_lo, uint64_t va_hi,
                                         const struct hk_image *keep_image);
+void hk_g17p_storage_cmd_evict_alias_range(struct hk_cmd_buffer *cmd,
+                                           const struct hk_image *image,
+                                           const VkImageSubresourceRange *range);
+void hk_g17p_storage_cmd_note_deferred_reset(
+   struct hk_cmd_buffer *cmd, struct hk_image *image,
+   const VkImageSubresourceRange *range);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
 void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,

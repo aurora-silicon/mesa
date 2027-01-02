@@ -335,6 +335,18 @@ check_agx3b_end_to_end(enum agx_chip chip)
       check_gen9_r11g11b10_descriptors(&img->planes[0].layout);
       hk_DestroyImage(device, img_h, NULL);
 
+      /* Single-level, single-layer, non-mutable B10G11R11 storage+RT with
+       * ALIAS_BIT is safely compressed on Gen9. */
+      VkImageCreateInfo srt_alias =
+         make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1920, 1200, 1, storage_rt);
+      srt_alias.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      assert(hk_CreateImage(device, &srt_alias, NULL, &img_h) == VK_SUCCESS);
+      img = hk_image_from_handle(img_h);
+      assert(img->planes[0].layout.compressed);
+      assert(img->g17p_storage_decomp);
+      check_gen9_r11g11b10_descriptors(&img->planes[0].layout);
+      hk_DestroyImage(device, img_h, NULL);
+
       /* HIC query reflects private compression for B10G11R11 colour targets. */
       assert(query_hic_compressed(env.pdev, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 0,
                                   color_rt));
@@ -342,14 +354,16 @@ check_agx3b_end_to_end(enum agx_chip chip)
          env.pdev, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 0,
          color_rt | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT));
 
-      /* Negative exclusions for B10G11R11: 3D, MSAA, storage-only, ALIAS_BIT
-       * storage+RT, host transfer, disjoint. */
-      VkImageCreateInfo negs[6] = {
+      /* Negative exclusions for B10G11R11: 3D, MSAA, storage-only, multi-mip /
+       * layered / mutable ALIAS_BIT storage+RT, host transfer, disjoint. */
+      VkImageCreateInfo negs[8] = {
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1,
                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+         make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 2, storage_rt),
+         make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, storage_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, storage_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1,
                  color_rt | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT),
@@ -359,7 +373,11 @@ check_agx3b_end_to_end(enum agx_chip chip)
       negs[0].extent.depth = 4;
       negs[1].samples = VK_SAMPLE_COUNT_2_BIT;
       negs[3].flags = VK_IMAGE_CREATE_ALIAS_BIT;
-      negs[5].flags = VK_IMAGE_CREATE_DISJOINT_BIT;
+      negs[4].flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      negs[4].arrayLayers = 2;
+      negs[5].flags =
+         VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      negs[7].flags = VK_IMAGE_CREATE_DISJOINT_BIT;
       for (unsigned n = 0; n < ARRAY_SIZE(negs); ++n) {
          assert(hk_CreateImage(device, &negs[n], NULL, &img_h) == VK_SUCCESS);
          assert(!hk_image_from_handle(img_h)->planes[0].layout.compressed);

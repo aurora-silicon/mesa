@@ -4899,6 +4899,11 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
                }
                continue;
             }
+            if (op == HK_G17P_STORAGE_BAR_DEFER_RESET) {
+               hk_g17p_storage_cmd_note_deferred_reset(
+                  cmd, image, &bar->subresourceRange);
+               continue;
+            }
             if (cmd->g17p_storage.barrier_ops.size <
                 info->imageMemoryBarrierCount) {
                uint8_t *buf = util_dynarray_grow(
