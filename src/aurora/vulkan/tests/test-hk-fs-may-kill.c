@@ -5925,11 +5925,14 @@ check_chip(enum agx_chip chip, unsigned clusters)
       CHECK(mrt_stream.cr.bg.main.usc != mrt_load_usc);
       const enum agx_bg_eot_op mrt_elided_bg =
          agx_chip_hal300_path(dev->dev.chip) ? AGX_BG_CLEAR : AGX_BG_EOT_NONE;
+      /* On HAL300 hk_g17p_elide_untouched_color() keeps RT0's LOAD_OP_CLEAR
+       * while dropping covered RT1 to DONT_CARE; mixed 1x MRT BG elision then
+       * leaves trailing RT1 as AGX_BG_EOT_NONE on every chip. */
       CHECK(background_ops[0] == mrt_elided_bg);
-      CHECK(background_ops[1] == mrt_elided_bg);
+      CHECK(background_ops[1] == AGX_BG_EOT_NONE);
 
       /* Partial-coverage MRT: RT0 CLEAR uncovered + RT1 LOAD covered must keep
-       * RT0 as AGX_BG_CLEAR while eliding RT1 to DONT_CARE (NONE / CLEAR). */
+       * RT0 as AGX_BG_CLEAR while eliding trailing RT1 to AGX_BG_EOT_NONE. */
       mrt_stream = (struct hk_cs){.type = HK_CS_VDM};
       gfx->render.zls_first_cs = &mrt_stream;
       mrt_stream.cr.bg.main =
@@ -5950,7 +5953,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
       CHECK(!vk_command_buffer_has_error(&cmd->vk));
       CHECK(mrt_stream.cr.bg.main.usc != mrt_partial_usc);
       CHECK(background_ops[0] == AGX_BG_CLEAR);
-      CHECK(background_ops[1] == mrt_elided_bg);
+      CHECK(background_ops[1] == AGX_BG_EOT_NONE);
 
       /* Covered CLEAR + STORE_OP_NONE: non-HAL300 drops the clear to
        * AGX_BG_EOT_NONE without re-enabling AGX_BG_LOAD via the STORE_OP_NONE
@@ -6168,6 +6171,317 @@ check_chip(enum agx_chip chip, unsigned clusters)
 
    hk_api_shader_destroy(&dev->vk, &opaque_fs->vk, &dev->vk.alloc);
    hk_api_shader_destroy(&dev->vk, &vs->vk, &dev->vk.alloc);
+   hk_cmd_buffer_release_bos(cmd, &dev->dev);
+   util_dynarray_fini(&cmd->large_bos);
+   free(cmd->retained_set);
+   agx_bg_eot_cleanup(&dev->bg_eot);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(cmd);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
+static void
+check_hal300_bg_elision(enum agx_chip chip, unsigned clusters)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(instance && pdev && dev && cmd);
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = clusters;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   cmd->vk.base.device = &dev->vk;
+
+   agx_bg_eot_init(&dev->bg_eot, &dev->dev);
+   dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = ioto, .map = ioto->_map, .base = ioto->va->addr, .capacity = ioto->size,
+   };
+   struct agx_bo *usc = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   cmd->uploader.usc = (struct hk_uploader){
+      .map = usc->_map, .base = usc->va->addr, .capacity = usc->size,
+      .cpu_cached = true,
+   };
+   struct agx_bo *data = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   cmd->uploader.main = (struct hk_uploader){
+      .map = data->_map, .base = data->va->addr, .capacity = data->size,
+      .cpu_cached = true,
+   };
+
+   const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkFormat mrt_fmts[2] = {format, format};
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_rendering_state base_render = {
+      .area.extent = {32, 32},
+      .cr = {.width = 32, .height = 32, .layers = 1, .whole_attachments = true},
+      .layer_count = 1,
+      .color_att_count = 1,
+      .tilebuffer = hk_tilebuffer_layout(dev, &format, sizeof(format), 1, 1,
+                                         false, false, BITFIELD_BIT(0)),
+   };
+
+   struct hk_image bg_img = {
+      .vk.samples = VK_SAMPLE_COUNT_1_BIT,
+      .vk.extent = {64, 64, 1},
+   };
+   struct hk_image_view bg_view = {
+      .vk = {
+         .image = &bg_img.vk,
+         .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+         .format = format,
+      },
+   };
+
+   /* Single-RT LOAD_OP_NONE + STORE_OP_DONT_CARE / STORE_OP_STORE must build
+    * cleanly (no VK_ERROR_FEATURE_NOT_PRESENT), while partial renders,
+    * incomplete render areas, and STORE_OP_NONE still force AGX_BG_LOAD. */
+   const VkAttachmentStoreOp single_stores[] = {
+      VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      VK_ATTACHMENT_STORE_OP_STORE,
+      VK_ATTACHMENT_STORE_OP_NONE,
+   };
+   for (unsigned s = 0; s < ARRAY_SIZE(single_stores); ++s) {
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&bg_view),
+         .loadOp = VK_ATTACHMENT_LOAD_OP_NONE,
+         .storeOp = single_stores[s],
+      };
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = base_render.area,
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      gfx->render = base_render;
+      hk_attachment_init(&gfx->render.color_att[0], &att);
+
+      cmd->ioto.cursor = 0;
+      cmd->uploader.main.offset = 0;
+      cmd->uploader.usc.offset = 0;
+      struct hk_bg_eot bg =
+         hk_build_bg_eot(cmd, &info, false, false, false, NULL);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+      CHECK(background_op == (single_stores[s] == VK_ATTACHMENT_STORE_OP_NONE
+                                 ? AGX_BG_LOAD
+                                 : AGX_BG_CLEAR));
+
+      cmd->ioto.cursor = 0;
+      cmd->uploader.main.offset = 0;
+      cmd->uploader.usc.offset = 0;
+      bg = hk_build_bg_eot(cmd, &info, false, true, false, NULL);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+      CHECK(background_op == AGX_BG_LOAD);
+
+      cmd->ioto.cursor = 0;
+      cmd->uploader.main.offset = 0;
+      cmd->uploader.usc.offset = 0;
+      bg = hk_build_bg_eot(cmd, &info, false, false, true, NULL);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+      CHECK(background_op == AGX_BG_LOAD);
+   }
+
+   /* Mixed 1x MRT: trailing DONT_CARE / LOAD_OP_NONE drops to AGX_BG_EOT_NONE
+    * on both M5 and G18G; leading DONT_CARE / LOAD_OP_NONE drops on M5 and
+    * stays AGX_BG_CLEAR on uniform G18G; partial render and incomplete render
+    * area always force AGX_BG_LOAD. */
+   const VkAttachmentLoadOp undef_ops[] = {
+      VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      VK_ATTACHMENT_LOAD_OP_NONE,
+   };
+   for (unsigned u = 0; u < ARRAY_SIZE(undef_ops); ++u) {
+      for (unsigned undef_slot = 0; undef_slot < 2; ++undef_slot) {
+         const VkRenderingAttachmentInfo atts[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(&bg_view),
+               .loadOp = undef_slot == 0 ? undef_ops[u]
+                                         : VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(&bg_view),
+               .loadOp = undef_slot == 1 ? undef_ops[u]
+                                         : VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+         };
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = base_render.area,
+            .layerCount = 1,
+            .colorAttachmentCount = 2,
+            .pColorAttachments = atts,
+         };
+         gfx->render = base_render;
+         gfx->render.color_att_count = 2;
+         hk_attachment_init(&gfx->render.color_att[0], &atts[0]);
+         hk_attachment_init(&gfx->render.color_att[1], &atts[1]);
+         gfx->render.tilebuffer = hk_tilebuffer_layout(
+            dev, mrt_fmts, sizeof(VkFormat), 2, 1, false, false, 0x3);
+
+         cmd->ioto.cursor = 0;
+         cmd->uploader.main.offset = 0;
+         cmd->uploader.usc.offset = 0;
+         struct hk_bg_eot bg =
+            hk_build_bg_eot(cmd, &info, false, false, false, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+         const enum agx_bg_eot_op expected_undef =
+            (undef_slot == 1 || agx_chip_g17_m5(dev->dev.chip))
+               ? AGX_BG_EOT_NONE
+               : AGX_BG_CLEAR;
+         CHECK(background_ops[undef_slot] == expected_undef);
+         CHECK(background_ops[1 - undef_slot] == AGX_BG_LOAD);
+
+         cmd->ioto.cursor = 0;
+         cmd->uploader.main.offset = 0;
+         cmd->uploader.usc.offset = 0;
+         bg = hk_build_bg_eot(cmd, &info, false, true, false, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+         CHECK(background_ops[0] == AGX_BG_LOAD);
+         CHECK(background_ops[1] == AGX_BG_LOAD);
+
+         cmd->ioto.cursor = 0;
+         cmd->uploader.main.offset = 0;
+         cmd->uploader.usc.offset = 0;
+         bg = hk_build_bg_eot(cmd, &info, false, false, true, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+         CHECK(background_ops[0] == AGX_BG_LOAD);
+         CHECK(background_ops[1] == AGX_BG_LOAD);
+      }
+   }
+
+   /* All-undefined 1x MRT (LOAD_OP_NONE + STORE_OP_STORE) stays on
+    * AGX_BG_CLEAR on initial BG and forces AGX_BG_LOAD on partial BG. */
+   {
+      const VkRenderingAttachmentInfo atts[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&bg_view),
+            .loadOp = VK_ATTACHMENT_LOAD_OP_NONE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&bg_view),
+            .loadOp = VK_ATTACHMENT_LOAD_OP_NONE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = base_render.area,
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = atts,
+      };
+      gfx->render = base_render;
+      gfx->render.color_att_count = 2;
+      hk_attachment_init(&gfx->render.color_att[0], &atts[0]);
+      hk_attachment_init(&gfx->render.color_att[1], &atts[1]);
+      gfx->render.tilebuffer = hk_tilebuffer_layout(
+         dev, mrt_fmts, sizeof(VkFormat), 2, 1, false, false, 0x3);
+
+      cmd->ioto.cursor = 0;
+      cmd->uploader.main.offset = 0;
+      cmd->uploader.usc.offset = 0;
+      struct hk_bg_eot bg =
+         hk_build_bg_eot(cmd, &info, false, false, false, NULL);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+      CHECK(background_ops[0] == AGX_BG_CLEAR);
+      CHECK(background_ops[1] == AGX_BG_CLEAR);
+
+      cmd->ioto.cursor = 0;
+      cmd->uploader.main.offset = 0;
+      cmd->uploader.usc.offset = 0;
+      bg = hk_build_bg_eot(cmd, &info, false, true, false, NULL);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+      CHECK(background_ops[0] == AGX_BG_LOAD);
+      CHECK(background_ops[1] == AGX_BG_LOAD);
+   }
+
+   /* 4x MSAA MRT negative control: undefined RTs keep AGX_BG_CLEAR on initial
+    * BG (multisample MRT packer requires pixel-0 coverage) and force
+    * AGX_BG_LOAD on partial BG. */
+   {
+      struct hk_image ms_img = {
+         .vk.samples = VK_SAMPLE_COUNT_4_BIT,
+         .vk.extent = {32, 32, 1},
+      };
+      struct hk_image_view ms_view = {
+         .vk = {
+            .image = &ms_img.vk,
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .format = format,
+         },
+      };
+      for (unsigned undef_slot = 0; undef_slot < 2; ++undef_slot) {
+         const VkRenderingAttachmentInfo atts[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(&ms_view),
+               .loadOp = undef_slot == 0 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                         : VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(&ms_view),
+               .loadOp = undef_slot == 1 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                         : VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+         };
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = base_render.area,
+            .layerCount = 1,
+            .colorAttachmentCount = 2,
+            .pColorAttachments = atts,
+         };
+         gfx->render = base_render;
+         gfx->render.color_att_count = 2;
+         hk_attachment_init(&gfx->render.color_att[0], &atts[0]);
+         hk_attachment_init(&gfx->render.color_att[1], &atts[1]);
+         gfx->render.tilebuffer = hk_tilebuffer_layout(
+            dev, mrt_fmts, sizeof(VkFormat), 2, 4, false, false, 0x3);
+
+         cmd->ioto.cursor = 0;
+         cmd->uploader.main.offset = 0;
+         cmd->uploader.usc.offset = 0;
+         struct hk_bg_eot bg =
+            hk_build_bg_eot(cmd, &info, false, false, false, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+         CHECK(background_ops[undef_slot] == AGX_BG_CLEAR);
+         CHECK(background_ops[1 - undef_slot] == AGX_BG_LOAD);
+
+         cmd->ioto.cursor = 0;
+         cmd->uploader.main.offset = 0;
+         cmd->uploader.usc.offset = 0;
+         bg = hk_build_bg_eot(cmd, &info, false, true, false, NULL);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk) && bg.usc);
+         CHECK(background_ops[0] == AGX_BG_LOAD);
+         CHECK(background_ops[1] == AGX_BG_LOAD);
+      }
+   }
+
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
    util_dynarray_fini(&cmd->large_bos);
    free(cmd->retained_set);
@@ -8519,6 +8833,11 @@ main(void)
    check_chip(AGX_CHIP_G17S, 2);
    check_chip(AGX_CHIP_G17G, 1);
    check_chip(AGX_CHIP_G18G, 1);
+   check_hal300_bg_elision(AGX_CHIP_G17C, 4);
+   check_hal300_bg_elision(AGX_CHIP_G17D, 8);
+   check_hal300_bg_elision(AGX_CHIP_G17S, 2);
+   check_hal300_bg_elision(AGX_CHIP_G17G, 1);
+   check_hal300_bg_elision(AGX_CHIP_G18G, 1);
    glsl_type_singleton_decref();
    return 0;
 }

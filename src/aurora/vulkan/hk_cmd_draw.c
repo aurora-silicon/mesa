@@ -3185,6 +3185,53 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
    return true;
 }
 
+static inline bool
+hk_bg_load_op_undefined(VkAttachmentLoadOp load_op)
+{
+   return load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+          load_op == VK_ATTACHMENT_LOAD_OP_NONE;
+}
+
+static bool
+hk_m5_mrt_bg_find_live(const struct hk_rendering_state *render,
+                       const struct agx_bg_eot_key *key, unsigned count,
+                       unsigned *last_live_rt_out)
+{
+   bool has_live = false;
+   unsigned last_live = 0;
+   for (unsigned rt = 0; rt < count; ++rt) {
+      if (!render->color_att[rt].iview || render->tilebuffer.spilled[rt])
+         continue;
+      if (key->op[rt] == AGX_BG_LOAD || key->op[rt] == AGX_BG_CLEAR) {
+         has_live = true;
+         last_live = rt;
+      }
+   }
+   *last_live_rt_out = last_live;
+   return has_live;
+}
+
+static bool
+hk_m5_mrt_bg_can_elide_undef_rt(const struct hk_device *dev,
+                                const struct agx_bg_eot_key *key,
+                                unsigned rt, unsigned last_live_rt)
+{
+   /* Multisample MRT backgrounds require pixel-0 coverage in the packer
+    * (agx3_g17p_mrt_protocol / agx3_g18_ms_mrt_background_protocol). */
+   if (key->tib.nr_samples != 1)
+      return false;
+   if (agx_chip_g17_m5(dev->dev.chip))
+      return true;
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      if (agx_g18g_native_mixed_layered_mask(&key->tib) != 0)
+         return true;
+      /* Uniform G18G 1x layouts require contiguous stores from offset 0, so
+       * only trailing undefined RTs past the last live RT can be dropped. */
+      return rt > last_live_rt;
+   }
+   return false;
+}
+
 static struct hk_bg_eot
 hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
                        const VkRenderingInfo *info, bool store,
@@ -3201,6 +3248,10 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    if (!hk_m5_mrt_tile_layout(render, &tile_key.tib) ||
        count != render->color_att_count || !hk_m5_mrt_layout_supported(render))
       goto unsupported;
+   unsigned last_live_bg_rt = 0;
+   const bool has_live_bg =
+      !store && !partial_render &&
+      hk_m5_mrt_bg_find_live(render, &tile_key, count, &last_live_bg_rt);
    for (unsigned rt = 0; rt < count; ++rt) {
       if (!render->tilebuffer.spilled[rt]) continue;
       tile_key.op[rt] = AGX_BG_EOT_NONE;
@@ -3258,9 +3309,13 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
          if (key->op[rt] != AGX_EOT_STORE)
             goto unsupported;
       } else {
-         if (key->op[rt] == AGX_BG_EOT_NONE &&
-             att->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+         if (key->op[rt] == AGX_BG_EOT_NONE && !partial_render &&
+             hk_bg_load_op_undefined(att->loadOp)) {
+            if (has_live_bg &&
+                hk_m5_mrt_bg_can_elide_undef_rt(dev, key, rt, last_live_bg_rt))
+               continue;
             key->op[rt] = AGX_BG_CLEAR;
+         }
          if (key->op[rt] != AGX_BG_LOAD && key->op[rt] != AGX_BG_CLEAR)
             goto unsupported;
          loads |= key->op[rt] == AGX_BG_LOAD;
@@ -3355,7 +3410,8 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
          VkClearColorValue colors[HK_MAX_RTS] = {0};
          for (unsigned rt = 0; rt < count; ++rt) {
             if (key->op[rt] == AGX_BG_CLEAR &&
-                info->pColorAttachments[rt].loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+                info->pColorAttachments[rt].loadOp ==
+                   VK_ATTACHMENT_LOAD_OP_CLEAR) {
                colors[rt] = (key->packed_clear_mask & BITFIELD_BIT(rt))
                   ? hk_pack_m5_clear_value(key->tib.logical_format[rt],
                                            &info->pColorAttachments[rt].clearValue.color)
@@ -3544,9 +3600,10 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_image_view *view = cmd->state.gfx.render.color_att[logical].iview;
    struct agx_bg_eot_shader *shader = NULL;
-   const bool clear_dont_care = !store && key->op[0] == AGX_BG_EOT_NONE &&
+   const bool clear_dont_care = !store && !partial_render &&
+      key->op[0] == AGX_BG_EOT_NONE &&
       info->colorAttachmentCount == 1 &&
-      info->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      hk_bg_load_op_undefined(info->pColorAttachments[0].loadOp);
    enum agx_bg_eot_op op = clear_dont_care ? AGX_BG_CLEAR : key->op[0];
    const bool multisample =
       ((key->tib.nr_samples == 2 && key->tib.tile_size == 32 * 32) ||
