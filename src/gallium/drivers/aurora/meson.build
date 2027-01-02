@@ -2848,4 +2848,44 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+
+  asahi_timeline_userptr_test = executable(
+    'asahi-timeline-userptr',
+    files('tests/test-agx-timeline-userptr.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach run : [
+    ['g13g', []],
+    ['g15g', []],
+    ['g16g', []],
+    ['g17p', []],
+    ['g17s', ['ASAHI_SHIM_M5_EXPECT_VALID=1']],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
+  ]
+    test(
+      'asahi-' + run[0] + '-timeline-userptr',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_timeline_userptr_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + run[0],
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + run[1],
+      suite : ['asahi'],
+    )
+  endforeach
 endif

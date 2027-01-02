@@ -254,7 +254,8 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
    if (!ctx || !ctx->base.screen || fd < 0)
       return NULL;
 
-   if (type != PIPE_FD_TYPE_NATIVE_SYNC && type != PIPE_FD_TYPE_SYNCOBJ) {
+   if (type != PIPE_FD_TYPE_NATIVE_SYNC && type != PIPE_FD_TYPE_SYNCOBJ &&
+       type != PIPE_FD_TYPE_TIMELINE_SEMAPHORE_VK) {
       agx_msg("unsupported fence fd type %d\n", type);
       return NULL;
    }
@@ -287,6 +288,7 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
          goto err_free_fence;
       }
       f->is_semaphore = true;
+      f->is_timeline = (type == PIPE_FD_TYPE_TIMELINE_SEMAPHORE_VK);
    }
 
    pipe_reference_init(&f->reference, 1);
@@ -555,13 +557,14 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    if (!pctx || !pctx->screen || !f)
       return;
 
-   struct agx_device *dev = agx_device(pctx->screen);
+   struct agx_screen *screen = agx_screen(pctx->screen);
+   struct agx_device *dev = &screen->dev;
    struct agx_context *ctx = agx_context(pctx);
    int fd = -1, ret;
 
    agx_finish_late_resolve(ctx);
 
-   if (value) {
+   if (!f->is_timeline && value) {
       agx_msg("unsupported non-zero server-wait fence value %" PRIu64 "\n",
               value);
       agx_fence_mark_context_fault(ctx);
@@ -577,31 +580,70 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    if (f->faulted || !f->syncobj)
       return;
 
+   /* Timeline semaphores start at >= 0, so waiting for point 0 is a no-op. */
+   if (f->is_timeline && value == 0)
+      return;
+
    /* Batches queued before this server wait must not depend on the incoming
     * acquire fence (which may even depend on those earlier batches). */
    agx_submit_pending(ctx);
 
-   ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
-   if ((ret || fd < 0) && f->is_semaphore && agx_drm_error(ret) == EINVAL) {
-      if (fd >= 0) {
-         close(fd);
-         fd = -1;
+   if (f->is_timeline) {
+      uint32_t tmp_syncobj = 0;
+      ret = agx_acquire_submit_syncobj(screen, &tmp_syncobj);
+      if (ret) {
+         agx_msg("server-wait timeline syncobj alloc failed\n");
+         agx_fence_mark_context_fault(ctx);
+         return;
       }
 
-      /* A threaded Vulkan submit may not have materialized the dma_fence onto
-       * the shared syncobj yet. Wait for materialization without blocking on
-       * GPU completion, then retry the export. */
-      uint64_t point = 0;
-      do {
-         ret = drmSyncobjTimelineWait(dev->fd, &f->syncobj, &point, 1,
-                                      INT64_MAX,
-                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-                                      NULL);
-      } while (ret < 0 && agx_drm_error(ret) == EINTR);
+      ret = drmSyncobjTransfer(dev->fd, tmp_syncobj, 0, f->syncobj, value, 0);
+      if (ret &&
+          (agx_drm_error(ret) == EINVAL || agx_drm_error(ret) == ENOENT)) {
+         /* The producer may not have materialized this timeline point in the
+          * kernel yet. Wait for materialization without blocking on GPU
+          * completion, then transfer again. */
+         uint64_t point = value;
+         do {
+            ret = drmSyncobjTimelineWait(dev->fd, &f->syncobj, &point, 1,
+                                         INT64_MAX,
+                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                         NULL);
+         } while (ret < 0 && agx_drm_error(ret) == EINTR);
+
+         if (!ret)
+            ret = drmSyncobjTransfer(dev->fd, tmp_syncobj, 0, f->syncobj, value,
+                                     0);
+      }
 
       if (!ret)
-         ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+         ret = drmSyncobjExportSyncFile(dev->fd, tmp_syncobj, &fd);
+
+      agx_recycle_submit_syncobj(screen, tmp_syncobj);
+   } else {
+      ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+      if ((ret || fd < 0) && f->is_semaphore && agx_drm_error(ret) == EINVAL) {
+         if (fd >= 0) {
+            close(fd);
+            fd = -1;
+         }
+
+         /* A threaded Vulkan submit may not have materialized the dma_fence onto
+          * the shared syncobj yet. Wait for materialization without blocking on
+          * GPU completion, then retry the export. */
+         uint64_t point = 0;
+         do {
+            ret = drmSyncobjTimelineWait(dev->fd, &f->syncobj, &point, 1,
+                                         INT64_MAX,
+                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                         NULL);
+         } while (ret < 0 && agx_drm_error(ret) == EINTR);
+
+         if (!ret)
+            ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+      }
    }
+
    if (ret || fd < 0) {
       if (fd >= 0)
          close(fd);
@@ -612,8 +654,9 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
 
    /* EXT_external_objects resets binary semaphore state upon wait consumption
     * so the syncobj can be re-signaled on the next frame. The exported
-    * sync_file holds its own kernel reference to the dma_fence. */
-   if (f->is_semaphore) {
+    * sync_file holds its own kernel reference to the dma_fence. Timeline
+    * semaphores are monotonically non-decreasing and must never be reset. */
+   if (f->is_semaphore && !f->is_timeline) {
       p_atomic_set(&f->signaled, false);
       if (drmSyncobjReset(dev->fd, &f->syncobj, 1))
          agx_msg("semaphore syncobj reset failed\n");
@@ -632,6 +675,45 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    close(fd);
 }
 
+static bool
+agx_fence_signal_timeline(struct agx_context *ctx, uint32_t dst_syncobj,
+                          uint64_t value)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
+
+   if (ctx->in_sync_fd < 0) {
+      int ret = drmSyncobjTransfer(dev->fd, dst_syncobj, value, ctx->syncobj, 0,
+                                   0);
+      if (ret) {
+         agx_msg("timeline semaphore signal transfer failed: %s\n",
+                 strerror(agx_drm_error(ret)));
+         return false;
+      }
+      return true;
+   }
+
+   uint32_t tmp_syncobj = 0;
+   if (agx_acquire_submit_syncobj(screen, &tmp_syncobj)) {
+      agx_msg("timeline semaphore signal syncobj alloc failed\n");
+      return false;
+   }
+
+   bool ok = agx_fence_copy_ctx_to_syncobj(ctx, tmp_syncobj);
+   if (ok) {
+      int ret = drmSyncobjTransfer(dev->fd, dst_syncobj, value, tmp_syncobj, 0,
+                                   0);
+      if (ret) {
+         agx_msg("timeline semaphore signal transfer failed: %s\n",
+                 strerror(agx_drm_error(ret)));
+         ok = false;
+      }
+   }
+
+   agx_recycle_submit_syncobj(screen, tmp_syncobj);
+   return ok;
+}
+
 void
 agx_fence_server_signal(struct pipe_context *pctx, struct pipe_fence_handle *f,
                         uint64_t value)
@@ -642,7 +724,7 @@ agx_fence_server_signal(struct pipe_context *pctx, struct pipe_fence_handle *f,
    struct agx_device *dev = agx_device(pctx->screen);
    struct agx_context *ctx = agx_context(pctx);
 
-   if (value) {
+   if (!f->is_timeline && value) {
       agx_msg("unsupported non-zero server-signal fence value %" PRIu64 "\n",
               value);
       agx_fence_mark_context_fault(ctx);
@@ -661,6 +743,26 @@ agx_fence_server_signal(struct pipe_context *pctx, struct pipe_fence_handle *f,
     * so the kernel has the signal fence attached before any external consumer
     * submits a wait on this syncobj. */
    pctx->flush(pctx, NULL, 0);
+
+   if (f->is_timeline) {
+      /* Point 0 on drmSyncobjTransfer targets the binary slot; timeline
+       * semaphores start at >= 0 already. */
+      if (value == 0)
+         return;
+
+      if (p_atomic_read(&ctx->any_faults)) {
+         drmSyncobjTransfer(dev->fd, f->syncobj, value, ctx->dummy_syncobj, 0,
+                            0);
+         return;
+      }
+
+      if (!agx_fence_signal_timeline(ctx, f->syncobj, value)) {
+         agx_fence_mark_context_fault(ctx);
+         drmSyncobjTransfer(dev->fd, f->syncobj, value, ctx->dummy_syncobj, 0,
+                            0);
+      }
+      return;
+   }
 
    if (p_atomic_read(&ctx->any_faults)) {
       /* Do not leave an external consumer waiting forever on a faulted

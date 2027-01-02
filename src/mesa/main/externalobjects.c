@@ -985,7 +985,7 @@ _mesa_GetSemaphoreParameterivNV(GLuint semaphore,
       return;
 
    params[0] = semObj->type == PIPE_FD_TYPE_TIMELINE_SEMAPHORE_VK ?
-               GL_TIMELINE_SEMAPHORE_VALUE_NV :
+               GL_SEMAPHORE_TYPE_TIMELINE_NV :
                GL_SEMAPHORE_TYPE_BINARY_NV;
 }
 

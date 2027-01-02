@@ -21,6 +21,7 @@ struct pipe_fence_handle {
    uint32_t syncobj;
    bool owns_private_handle;
    bool is_semaphore;
+   bool is_timeline;
    bool signaled;
    bool faulted;
 };
