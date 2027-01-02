@@ -287,7 +287,7 @@ sim_compile_meta_shader(struct hk_device *dev,
    gs->obj = *out;
    gs->builder = input->builder;
 
-   const bool conservative = input->key[0] == HK_META_GS_CONSERVATIVE;
+   const bool conservative = hk_meta_gs_is_conservative_tri(input->key[0]);
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
       conservative ? "hk_conservative_defer" : NULL);
@@ -2158,11 +2158,293 @@ test_full_interface_unlinked(void)
    }
 }
 
+static nir_shader *
+build_fully_covered_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fully-covered fs");
+   b.shader->info.internal = false;
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_def *fc = nir_b2f32(&b, nir_load_fully_covered(&b));
+   nir_store_var(&b, out,
+                 nir_vec4(&b, fc, nir_imm_float(&b, 0.0f),
+                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
+                 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_linked_user_gs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "linked user gs");
+   b.shader->info.internal = false;
+   b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+   b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   b.shader->info.gs.vertices_in = 3;
+   b.shader->info.gs.vertices_out = 3;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = 1;
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_array_type(glsl_vec4_type(), 3, 0),
+      "in_pos");
+   in_pos->data.location = VARYING_SLOT_POS;
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "out_pos");
+   out_pos->data.location = VARYING_SLOT_POS;
+
+   for (unsigned v = 0; v < 3; ++v) {
+      nir_def *p = nir_load_deref(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, in_pos), v));
+      /* Scale x slightly so the GS is not folded as a passthrough GS. */
+      nir_def *scaled = nir_vec4(
+         &b, nir_fmul_imm(&b, nir_channel(&b, p, 0), 0.5f),
+         nir_channel(&b, p, 1), nir_channel(&b, p, 2), nir_channel(&b, p, 3));
+      nir_store_var(&b, out_pos, scaled, 0xf);
+      nir_emit_vertex(&b, 0);
+   }
+   nir_end_primitive(&b, 0);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_linked_fc_task(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TASK, &agx_nir_options, "linked fc task");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_linked_fc_mesh(enum mesa_prim prim)
+{
+   const unsigned vpp = prim == MESA_PRIM_TRIANGLES ? 3 : 2;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "linked fc mesh");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 4;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = vpp;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.mesh.primitive_type = prim;
+
+   nir_variable *pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_array_type(glsl_vec4_type(), vpp, 0),
+      "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *idx = nir_variable_create(
+      b.shader, nir_var_shader_out,
+      glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, vpp), 1, 0), "indices");
+   idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+   idx->data.per_primitive = true;
+
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, vpp),
+                                      nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_push_if(&b, nir_ult_imm(&b, lid, vpp));
+   {
+      nir_def *f = nir_u2f32(&b, lid);
+      nir_store_deref(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, pos), lid),
+         nir_vec4(&b, f, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.0f),
+                  nir_imm_float(&b, 1.0f)),
+         0xf);
+   }
+   nir_pop_if(&b, NULL);
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+   {
+      nir_def *verts[3] = {nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                           nir_imm_int(&b, 2)};
+      nir_store_deref(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, idx), 0),
+         nir_vec(&b, verts, vpp), BITFIELD_MASK(vpp));
+   }
+   nir_pop_if(&b, NULL);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+/* Linked pipelines where conservative_mode == DISABLED_EXT still need the
+ * chained/software variants for user GS and Task/Mesh when the linked FS reads
+ * FullyCoveredEXT so AGX_FULLY_COVERED_SLOT is populated. */
+static void
+test_linked_fully_covered(void)
+{
+   struct hk_device *dev = &sim->dev;
+   const uint64_t saved_params_features = dev->dev.params.features;
+   const bool saved_mesh = dev->vk.enabled_features.meshShader;
+   const bool saved_task = dev->vk.enabled_features.taskShader;
+   const bool saved_cons_ext =
+      dev->vk.enabled_extensions.EXT_conservative_rasterization;
+   dev->vk.enabled_extensions.EXT_conservative_rasterization = true;
+
+   const struct vk_rasterization_state rs = {
+      .polygon_mode = VK_POLYGON_MODE_FILL,
+      .conservative_mode = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT,
+   };
+   const struct vk_multiview_state mv = {0};
+
+   /* 1. Linked User GS + FS (all chips) with conservative_mode == DISABLED. */
+   {
+      nir_shader *gs_nir = build_linked_user_gs();
+      nir_shader *fs_nir = build_fully_covered_fs();
+      hk_device_shader_ops.preprocess_nir(&sim->pdev.vk, gs_nir,
+                                          &vk_robustness_disabled);
+      hk_device_shader_ops.preprocess_nir(&sim->pdev.vk, fs_nir,
+                                          &vk_robustness_disabled);
+      struct vk_shader_compile_info infos[2] = {
+         {
+            .stage = MESA_SHADER_GEOMETRY,
+            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .nir = gs_nir,
+            .robustness = &vk_robustness_disabled,
+         },
+         {
+            .stage = MESA_SHADER_FRAGMENT,
+            .next_stage_mask = 0,
+            .nir = fs_nir,
+            .robustness = &vk_robustness_disabled,
+         },
+      };
+      const struct vk_graphics_pipeline_state state = {
+         .shader_stages = VK_SHADER_STAGE_VERTEX_BIT |
+                          VK_SHADER_STAGE_GEOMETRY_BIT |
+                          VK_SHADER_STAGE_FRAGMENT_BIT,
+         .rs = &rs,
+         .mv = &mv,
+      };
+      struct vk_shader *vk_shaders[2] = {NULL, NULL};
+      CHECK(hk_device_shader_ops.compile(&dev->vk, 2, infos, &state,
+                                         &dev->vk.enabled_features,
+                                         &dev->vk.alloc,
+                                         vk_shaders) == VK_SUCCESS);
+      struct hk_api_shader *gs =
+         container_of(vk_shaders[0], struct hk_api_shader, vk);
+      struct hk_api_shader *fs =
+         container_of(vk_shaders[1], struct hk_api_shader, vk);
+      CHECK(!gs->is_passthrough);
+      CHECK(hk_rast_sw_gs_variant(gs)->compiled);
+      CHECK(hk_any_variant(fs)->info.fs.reads_fully_covered);
+
+      sim_reset();
+      sim->cmd.vk.dynamic_graphics_state.rs.conservative_mode =
+         VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      sim->cmd.vk.dynamic_graphics_state.rs.polygon_mode = VK_POLYGON_MODE_FILL;
+      sim->cmd.state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs;
+      sim->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs;
+      CHECK(hk_user_gs_needs_chained_gs(&sim->cmd));
+
+      hk_api_shader_destroy(&dev->vk, &gs->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
+   }
+
+   /* 2. Linked M5 Task + Mesh + FS with conservative_mode == DISABLED
+    *    (both triangle and non-triangle primitives). */
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_RESOURCES |
+                                  DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 |
+                                  DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |
+                                  DRM_ASAHI_FEATURE_TASK_MESH_STORAGE;
+      dev->vk.enabled_features.meshShader = true;
+      dev->vk.enabled_features.taskShader = true;
+
+      static const enum mesa_prim prims[] = {
+         MESA_PRIM_TRIANGLES,
+         MESA_PRIM_LINES,
+      };
+      for (unsigned p = 0; p < ARRAY_SIZE(prims); ++p) {
+         nir_shader *task_nir = build_linked_fc_task();
+         nir_shader *mesh_nir = build_linked_fc_mesh(prims[p]);
+         nir_shader *fs_nir = build_fully_covered_fs();
+         hk_device_shader_ops.preprocess_nir(&sim->pdev.vk, task_nir,
+                                             &vk_robustness_disabled);
+         hk_device_shader_ops.preprocess_nir(&sim->pdev.vk, mesh_nir,
+                                             &vk_robustness_disabled);
+         hk_device_shader_ops.preprocess_nir(&sim->pdev.vk, fs_nir,
+                                             &vk_robustness_disabled);
+         struct vk_shader_compile_info infos[3] = {
+            {
+               .stage = MESA_SHADER_TASK,
+               .next_stage_mask = VK_SHADER_STAGE_MESH_BIT_EXT,
+               .nir = task_nir,
+               .robustness = &vk_robustness_disabled,
+            },
+            {
+               .stage = MESA_SHADER_MESH,
+               .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+               .nir = mesh_nir,
+               .robustness = &vk_robustness_disabled,
+            },
+            {
+               .stage = MESA_SHADER_FRAGMENT,
+               .next_stage_mask = 0,
+               .nir = fs_nir,
+               .robustness = &vk_robustness_disabled,
+            },
+         };
+         const struct vk_graphics_pipeline_state state = {
+            .shader_stages = VK_SHADER_STAGE_TASK_BIT_EXT |
+                             VK_SHADER_STAGE_MESH_BIT_EXT |
+                             VK_SHADER_STAGE_FRAGMENT_BIT,
+            .rs = &rs,
+            .mv = &mv,
+         };
+         struct vk_shader *vk_shaders[3] = {NULL, NULL, NULL};
+         CHECK(hk_device_shader_ops.compile(&dev->vk, 3, infos, &state,
+                                            &dev->vk.enabled_features,
+                                            &dev->vk.alloc,
+                                            vk_shaders) == VK_SUCCESS);
+         struct hk_api_shader *task =
+            container_of(vk_shaders[0], struct hk_api_shader, vk);
+         struct hk_api_shader *mesh =
+            container_of(vk_shaders[1], struct hk_api_shader, vk);
+         struct hk_api_shader *fs =
+            container_of(vk_shaders[2], struct hk_api_shader, vk);
+         CHECK(hk_sw_task_variant(task)->b.info.stage == MESA_SHADER_COMPUTE);
+         CHECK(hk_sw_mesh_variant(mesh)->compiled);
+         CHECK(hk_any_variant(fs)->info.fs.reads_fully_covered);
+
+         sim_reset();
+         sim->cmd.vk.dynamic_graphics_state.rs.conservative_mode =
+            VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+         sim->cmd.vk.dynamic_graphics_state.rs.polygon_mode =
+            VK_POLYGON_MODE_FILL;
+         sim->cmd.state.gfx.shaders[MESA_SHADER_TASK] = task;
+         sim->cmd.state.gfx.shaders[MESA_SHADER_MESH] = mesh;
+         sim->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs;
+         CHECK(hk_mesh_fully_covered_active(&sim->cmd));
+
+         hk_api_shader_destroy(&dev->vk, &task->vk, &dev->vk.alloc);
+         hk_api_shader_destroy(&dev->vk, &mesh->vk, &dev->vk.alloc);
+         hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
+      }
+   }
+
+   dev->dev.params.features = saved_params_features;
+   dev->vk.enabled_features.meshShader = saved_mesh;
+   dev->vk.enabled_features.taskShader = saved_task;
+   dev->vk.enabled_extensions.EXT_conservative_rasterization = saved_cons_ext;
+}
+
 static void
 test_full_interfaces(void)
 {
    test_full_interface_unlinked();
    test_full_interface();
+   test_linked_fully_covered();
 }
 
 /* Overestimation grows each triangle by half a pixel on every side. The first
@@ -2785,6 +3067,7 @@ main(int argc, char **argv)
          continue;
       }
       test_selection();
+      test_linked_fully_covered();
       test_capture();
       test_cull_distance();
       test_statistics();

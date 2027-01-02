@@ -3,6 +3,7 @@
  */
 #include "hk_nir_lower_gs.h"
 #include "hk_nir_ray_tracing.h"
+#include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
@@ -395,6 +396,8 @@ hk_nir_conservative_expand_outputs(nir_shader *rast,
                                  key->vertex_indices, step);
 
    uint64_t written = hk_conservative_outputs_written(key, outputs) & ~VARYING_BIT_PSIZ;
+   if (rast->info.outputs_written & BITFIELD64_BIT(AGX_FULLY_COVERED_SLOT))
+      written |= BITFIELD64_BIT(AGX_FULLY_COVERED_SLOT);
    if (key->vertex_indices)
       written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
    if (key->barycentrics & 1)

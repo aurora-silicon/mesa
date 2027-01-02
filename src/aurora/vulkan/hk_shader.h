@@ -280,6 +280,8 @@ struct hk_shader_info {
          /* Fragment shader reads gl_PrimitiveID (VARYING_SLOT_PRIMITIVE_ID).
           * The same for every sample count. */
          bool reads_primitive_id;
+         /* Fragment shader reads BuiltIn FullyCoveredEXT. */
+         bool reads_fully_covered;
          /* Slots of the PerVertexKHR inputs the fragment shader reads. */
          uint64_t per_vertex_inputs;
          /* Those of them where it also reads an input that is not PerVertexKHR,
@@ -550,6 +552,7 @@ struct hk_local_read_shader_meta {
    bool g17p_colour_unit_range;
    bool static_tests;
    bool may_kill;
+   bool reads_fully_covered;
    bool a2c_in_main;
    bool early_fragment_tests;
    bool writes_memory;
