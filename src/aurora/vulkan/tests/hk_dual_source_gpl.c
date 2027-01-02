@@ -252,10 +252,10 @@ capture_fs(VkCommandBuffer cmd, bool dual,
       const struct agx_blend_standard blend =
          agx_unpack_blend_standard(rt.mode);
       if (!dual && i == 0) {
-         /* VK_ATTACHMENT_UNUSED has no format, so its blend mode is
-          * canonicalized to opaque while preserving the raw mask. */
-         REQUIRE(!rt.advanced_blend && rt.colormask == state.colorWriteMask);
-         REQUIRE(rt.mode == agx_opaque_blend_mode());
+         /* VK_ATTACHMENT_UNUSED has no format, so its dead remap and blend
+          * state are canonicalized to unused / zero (matching absent slots). */
+         REQUIRE(out.key.epilog.remap[0] == -1);
+         REQUIRE(!rt.advanced_blend && rt.colormask == 0 && rt.mode == 0);
          continue;
       }
       /* Full existing-channel masks canonicalize to 0xf, and missing alpha
