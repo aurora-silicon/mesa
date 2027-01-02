@@ -7229,3 +7229,505 @@ TEST_F(Optimizer, SplitWordExtractsDynamicWidthZeroAndNarrow)
       }
    }
 }
+
+TEST_F(Optimizer, FuseSplit32ExtractsG18GNibbleUnpack)
+{
+   /* Full 8-nibble unpack from 32-bit word split into lo16/hi16 where each
+    * byte is first isolated via `and #0xff` / `bfeil #8` before extracting the
+    * low and high nibbles (as in MXFP4 / Q4 decode kernels). All 8 nibbles
+    * should fuse directly to single-op 32-bit `and`/`bfeil` on v32 with the
+    * source `split v32` and intermediate byte ops eliminated. */
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index b0 = agx_and(b, sp->dest[0], agx_immediate(0xff));
+      agx_index b1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, b1, agx_zero(), sp->dest[0], agx_immediate(8), 0);
+      agx_index b2 = agx_and(b, sp->dest[1], agx_immediate(0xff));
+      agx_index b3 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, b3, agx_zero(), sp->dest[1], agx_immediate(8), 0);
+
+      agx_index n0 = agx_and(b, b0, agx_immediate(0xf));
+      agx_index n1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, n1, agx_zero(), b0, agx_immediate(4), 0);
+      agx_index n2 = agx_and(b, b1, agx_immediate(0xf));
+      agx_index n3 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, n3, agx_zero(), b1, agx_immediate(4), 0);
+      agx_index n4 = agx_and(b, b2, agx_immediate(0xf));
+      agx_index n5 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, n5, agx_zero(), b2, agx_immediate(4), 0);
+      agx_index n6 = agx_and(b, b3, agx_immediate(0xf));
+      agx_index n7 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, n7, agx_zero(), b3, agx_immediate(4), 0);
+
+      agx_unit_test(b, n0);
+      agx_unit_test(b, n1);
+      agx_unit_test(b, n2);
+      agx_unit_test(b, n3);
+      agx_unit_test(b, n4);
+      agx_unit_test(b, n5);
+      agx_unit_test(b, n6);
+      agx_unit_test(b, n7);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after fuse split32 8-nibble unpack");
+
+      /* Nibbles 0 and 4 (`lo16 & 0xf` and `hi16 & 0xf`) stay 16-bit SCIB
+       * `and`s (zero extra IC-pipe `bfeil`s), while the other 6 nibbles fold
+       * directly to single-op 32-bit `bfeil` on v32 and all 4 intermediate
+       * byte ops (`and #0xff` / `bfeil #8`) die. */
+      unsigned ands16 = 0, bfeils = 0;
+      uint32_t seen_shifts = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a & b)) {
+            ands16++;
+            EXPECT_EQ(I->dest[0].size, AGX_SIZE_16);
+            EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
+            EXPECT_EQ(I->src[1].value, 0xfu);
+         }
+         if (I->op == AGX_OPCODE_BFEIL) {
+            bfeils++;
+            EXPECT_TRUE(agx_is_equiv(I->src[1], v32));
+            EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+            EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
+            const unsigned sh = I->src[2].value;
+            seen_shifts |= (1u << sh);
+            if (sh == 28)
+               EXPECT_EQ(I->imm, 0u);
+            else
+               EXPECT_EQ(I->imm, 4u);
+         }
+      }
+      EXPECT_EQ(ands16, 2u);
+      EXPECT_EQ(bfeils, 6u);
+      EXPECT_EQ(seen_shifts, (1u << 4) | (1u << 8) | (1u << 12) |
+                                (1u << 20) | (1u << 24) | (1u << 28));
+   }
+}
+
+TEST_F(Optimizer, FuseSplit32ExtractsG17GLow16SplitScibAnd)
+{
+   /* When 32-bit widened `and(mov(hi16 & 0xff), 0xf)` feeds a single-use
+    * low-16-only `split` (e.g. a `local_load` LUT index on G17G), narrow it
+    * directly to 16-bit SCIB `and hi16, #0xf` instead of adding an extra
+    * IC-pipe `bfeil #0, v32, #16, #4`. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index b2 = agx_and(b, sp->dest[1], agx_immediate(0xff));
+      agx_index w2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, w2, b2);
+      agx_index n4 = agx_and(b, w2, agx_immediate(0xf));
+      agx_instr *n4_sp = agx_split(b, 2, n4);
+      n4_sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      n4_sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16); /* dead hi half */
+
+      agx_index n5 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, n5, agx_zero(), w2, agx_immediate(4), 0);
+
+      agx_unit_test(b, n4_sp->dest[0]);
+      agx_unit_test(b, n5);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after fuse split32 lo16_split scib");
+
+      unsigned widen_movs = 0, ands16 = 0, bfeils = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].size == AGX_SIZE_32 &&
+             I->src[0].size == AGX_SIZE_16)
+            widen_movs++;
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a & b)) {
+            ands16++;
+            EXPECT_EQ(I->dest[0].size, AGX_SIZE_16);
+            EXPECT_EQ(I->src[1].value, 0xfu);
+         }
+         if (I->op == AGX_OPCODE_BFEIL) {
+            bfeils++;
+            EXPECT_TRUE(agx_is_equiv(I->src[1], v32));
+            EXPECT_EQ(I->src[2].value, 20u);
+            EXPECT_EQ(I->imm, 4u);
+         }
+      }
+      EXPECT_EQ(widen_movs, 0u);
+      EXPECT_EQ(ands16, 1u);
+      EXPECT_EQ(bfeils, 1u);
+   }
+}
+
+TEST_F(Optimizer, FuseSplit32ExtractsLo16SplitChainedRootAndDeadUses)
+{
+   /* 1. Chained split32 root: `v` is defined by an extractable 32-bit chain
+    *    AND is itself an active `split32` root (`sp_saves[v]`) whose `x_lo`
+    *    feeds another extractable chain. Must NOT narrow via `lo16_split[v]`
+    *    and delete `v` while the downstream `bfeil` reads `v`. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      /* First extract chain produces 32-bit `v` (`(hi16 & 0xff) & 0xff`). */
+      agx_index b2 = agx_and(b, sp->dest[1], agx_immediate(0xff));
+      agx_index w2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, w2, b2);
+      agx_index v = agx_and(b, w2, agx_immediate(0xff));
+
+      /* `v` is also a `split32` root whose low half feeds a 2-op extract. */
+      agx_instr *ls = agx_split(b, 2, v);
+      ls->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      ls->dest[1] = agx_null();
+
+      agx_index inner = agx_and(b, ls->dest[0], agx_immediate(0xff));
+      agx_index out = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, out, agx_zero(), inner, agx_immediate(4), 0);
+      agx_unit_test(b, out);
+
+      agx_optimizer_backward(b->shader);
+      agx_optimizer_forward(b->shader);
+      agx_validate(b->shader, "before dce (chained lo16_split root)");
+      agx_dce(b->shader, true);
+      agx_validate(b->shader, "after dce (chained lo16_split root)");
+   }
+
+   /* 2. Un-DCE'd dead instructions reading `v` and `ls->dest[1]` prior to
+    *    `agx_dce`: `lo16_split` narrowing must leave valid SSA definitions for
+    *    both until `agx_dce` runs (passing `agx_validate` before DCE) and
+    *    still emit the 16-bit SCIB `and hi16, #0xf` after DCE. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index b2 = agx_and(b, sp->dest[1], agx_immediate(0xff));
+      agx_index w2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, w2, b2);
+      agx_index n4 = agx_and(b, w2, agx_immediate(0xf));
+      agx_instr *n4_sp = agx_split(b, 2, n4);
+      n4_sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      n4_sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      /* Dead pure consumers of `n4` and `n4_sp->dest[1]` plus a dead duplicate
+       * split of `n4` that remain in the IR until `agx_dce`. */
+      agx_iadd(b, n4, agx_immediate(1), 0);
+      agx_iadd(b, n4_sp->dest[1], agx_immediate(1), 0);
+      agx_instr *dead_sp = agx_split(b, 2, n4);
+      dead_sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      dead_sp->dest[1] = agx_null();
+
+      agx_index n5 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, n5, agx_zero(), w2, agx_immediate(4), 0);
+
+      agx_unit_test(b, n4_sp->dest[0]);
+      agx_unit_test(b, n5);
+
+      agx_optimizer_backward(b->shader);
+      agx_optimizer_forward(b->shader);
+      agx_validate(b->shader, "before dce (dead uses of lo16_split)");
+      agx_dce(b->shader, true);
+      agx_validate(b->shader, "after dce (dead uses of lo16_split)");
+
+      unsigned widen_movs = 0, ands16 = 0, bfeils = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].size == AGX_SIZE_32 &&
+             I->src[0].size == AGX_SIZE_16)
+            widen_movs++;
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a & b)) {
+            ands16++;
+            EXPECT_EQ(I->dest[0].size, AGX_SIZE_16);
+            EXPECT_EQ(I->src[1].value, 0xfu);
+         }
+         if (I->op == AGX_OPCODE_BFEIL) {
+            bfeils++;
+            EXPECT_TRUE(agx_is_equiv(I->src[1], v32));
+            EXPECT_EQ(I->src[2].value, 20u);
+            EXPECT_EQ(I->imm, 4u);
+         }
+      }
+      EXPECT_EQ(widen_movs, 0u);
+      EXPECT_EQ(ands16, 1u);
+      EXPECT_EQ(bfeils, 1u);
+   }
+}
+
+TEST_F(Optimizer, FuseSplit32ExtractsG17GWidenedNibbleUnpack)
+{
+   /* 32-bit widened byte intermediates (`mov32(lo16 & 0xff)`,
+    * `mov32(lo16 >> 8)`) feeding 32-bit `and #0xf` and `bfeil #4`: all four
+    * nibbles should fold directly to single-op 32-bit `and`/`bfeil` on v32
+    * with zero widening `mov`s and dead `split v32`. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index b0 = agx_and(b, sp->dest[0], agx_immediate(0xff));
+      agx_index b1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, b1, agx_zero(), sp->dest[0], agx_immediate(8), 0);
+
+      agx_index w0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, w0, b0);
+      agx_index w1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, w1, b1);
+
+      agx_index n0 = agx_and(b, w0, agx_immediate(0xf));
+      agx_index n1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, n1, agx_zero(), w0, agx_immediate(4), 0);
+      agx_index n2 = agx_and(b, w1, agx_immediate(0xf));
+      agx_index n3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, n3, agx_zero(), w1, agx_immediate(4), 0);
+
+      agx_unit_test(b, n0);
+      agx_unit_test(b, n1);
+      agx_unit_test(b, n2);
+      agx_unit_test(b, n3);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after fuse split32 widened unpack");
+
+      unsigned src_splits = 0, widen_movs = 0, ands = 0, bfeils = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT && agx_is_equiv(I->src[0], v32))
+            src_splits++;
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].size == AGX_SIZE_32 &&
+             I->src[0].size == AGX_SIZE_16)
+            widen_movs++;
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a & b)) {
+            ands++;
+            EXPECT_TRUE(agx_is_equiv(I->src[0], v32));
+         }
+         if (I->op == AGX_OPCODE_BFEIL) {
+            bfeils++;
+            EXPECT_TRUE(agx_is_equiv(I->src[1], v32));
+            EXPECT_EQ(I->imm, 4u);
+         }
+      }
+      EXPECT_EQ(src_splits, 0u);
+      EXPECT_EQ(widen_movs, 0u);
+      EXPECT_EQ(ands, 1u);
+      EXPECT_EQ(bfeils, 3u);
+   }
+}
+
+TEST_F(Optimizer, FuseSplit32ExtractsZeroMask)
+{
+   /* `(lo16 & 0xf) >> 4` is identically zero; verify it folds to `mov_imm #0`
+    * instead of emitting an invalid zero-width `bfeil`. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   b->shader->key = &key;
+
+   agx_index v32 = agx_preload(b, wx);
+   agx_instr *sp = agx_split(b, 2, v32);
+   sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+   sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+   agx_index lo4 = agx_and(b, sp->dest[0], agx_immediate(0xf));
+   agx_index z = agx_temp(b->shader, AGX_SIZE_16);
+   agx_bfeil_to(b, z, agx_zero(), lo4, agx_immediate(4), 0);
+   agx_unit_test(b, z);
+
+   agx_optimize_and_dce(b->shader);
+   agx_validate(b->shader, "after fuse split32 zero mask");
+
+   unsigned bfeils = 0, zero_movs = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_BFEIL)
+         bfeils++;
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0)
+         zero_movs++;
+   }
+   EXPECT_EQ(bfeils, 0u);
+   EXPECT_EQ(zero_movs, 1u);
+}
+
+TEST_F(Optimizer, FuseSplit32ExtractsNegativeControls)
+{
+   /* 1. Blocked split: hi16 has a non-extract consumer (`iadd`), so `split v32`
+    *    cannot die. Must NOT rewrite lo16's extract chain to v32 so RA does
+    *    not emit extra half/word copies. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index b0 = agx_and(b, sp->dest[0], agx_immediate(0xff));
+      agx_index n1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, n1, agx_zero(), b0, agx_immediate(4), 0);
+      agx_index sum = agx_iadd(b, sp->dest[1], agx_immediate(1), 0);
+
+      agx_unit_test(b, n1);
+      agx_unit_test(b, sum);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after blocked split negative control");
+
+      unsigned src_splits = 0, bfeil_on_v32 = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT && agx_is_equiv(I->src[0], v32))
+            src_splits++;
+         if (I->op == AGX_OPCODE_BFEIL && agx_is_equiv(I->src[1], v32))
+            bfeil_on_v32++;
+      }
+      EXPECT_EQ(src_splits, 1u);
+      EXPECT_EQ(bfeil_on_v32, 0u);
+   }
+
+   /* 2. Non-contiguous mask (`0x55`) and non-low shifted mask (`0xf0`) must
+    *    never be folded into a contiguous `bfeil`. */
+   for (uint32_t bad_mask : {0x55u, 0xf0u}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index sh = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, sh, agx_zero(), sp->dest[0], agx_immediate(4), 0);
+      agx_index res = agx_and(b, sh, agx_immediate(bad_mask));
+      agx_unit_test(b, res);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after non-contiguous mask negative control");
+
+      unsigned src_splits = 0, bfeil_on_v32 = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT && agx_is_equiv(I->src[0], v32))
+            src_splits++;
+         if (I->op == AGX_OPCODE_BFEIL && agx_is_equiv(I->src[1], v32))
+            bfeil_on_v32++;
+      }
+      EXPECT_EQ(src_splits, 1u);
+      EXPECT_EQ(bfeil_on_v32, 0u);
+   }
+
+   /* 3. Shared intermediate (`b0 = lo16 & 0xff`) also has a live non-extract
+    *    use (`iadd(b0, 1)`), so no internal node can die; must NOT churn. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index v32 = agx_preload(b, wx);
+      agx_instr *sp = agx_split(b, 2, v32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index b0 = agx_and(b, sp->dest[0], agx_immediate(0xff));
+      agx_index n1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, n1, agx_zero(), b0, agx_immediate(4), 0);
+      agx_index sum = agx_iadd(b, b0, agx_immediate(1), 0);
+
+      agx_unit_test(b, n1);
+      agx_unit_test(b, sum);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after shared intermediate negative control");
+
+      unsigned src_splits = 0, bfeil_on_v32 = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT && agx_is_equiv(I->src[0], v32))
+            src_splits++;
+         if (I->op == AGX_OPCODE_BFEIL && agx_is_equiv(I->src[1], v32))
+            bfeil_on_v32++;
+      }
+      EXPECT_EQ(src_splits, 1u);
+      EXPECT_EQ(bfeil_on_v32, 0u);
+   }
+}
+
+TEST_F(Optimizer, FuseSplit32ExtractsMultiChipPack)
+{
+   /* End-to-end NIR -> AGX -> binary packing of a 32-bit word unpacked into
+    * 8 nibbles via 16-bit byte intermediates across AGX2, AGX3B, AGX3C, and
+    * AGX3D targets (verifying zero pack refusals and zero scratch). */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fuse_split32_pack");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *w = nir_load_agx(&b, 1, 32, base, gid,
+                                .format = PIPE_FORMAT_R32_UINT);
+      nir_def *lo16 = nir_u2u16(&b, w);
+      nir_def *hi16 = nir_u2u16(&b, nir_ushr_imm(&b, w, 16));
+
+      nir_def *bytes[4] = {
+         nir_iand_imm(&b, lo16, 0xff),
+         nir_ushr_imm(&b, lo16, 8),
+         nir_iand_imm(&b, hi16, 0xff),
+         nir_ushr_imm(&b, hi16, 8),
+      };
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *n_lo = nir_u2u32(&b, nir_iand_imm(&b, bytes[i], 0xf));
+         nir_def *n_hi = nir_u2u32(&b, nir_ushr_imm(&b, bytes[i], 4));
+         acc = nir_iadd(&b, acc, nir_imul_imm(&b, n_lo, (int)(2 * i + 1)));
+         acc = nir_iadd(&b, acc, nir_imul_imm(&b, n_hi, (int)(2 * i + 2)));
+      }
+      nir_store_agx(&b, acc, out, gid, .format = PIPE_FORMAT_R32_UINT);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << "chip=" << chip;
+      EXPECT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

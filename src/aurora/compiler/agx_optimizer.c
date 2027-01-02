@@ -1423,6 +1423,431 @@ agx_can_rewrite_split_bfeil(agx_instr **defs, unsigned nr_defs,
    return false;
 }
 
+static bool
+agx_trace_split32_extract(agx_instr **defs, unsigned nr_defs, agx_index v,
+                          unsigned depth, agx_instr **out_sp, bool *out_is_hi,
+                          unsigned *out_sh, uint64_t *out_mask,
+                          unsigned *out_ops)
+{
+   if (v.type != AGX_INDEX_NORMAL || v.abs || v.neg || v.memory ||
+       agx_channels(v) != 1 || v.value >= nr_defs)
+      return false;
+
+   if (v.size == AGX_SIZE_16) {
+      agx_instr *sp = NULL;
+      bool is_hi = false;
+      if (agx_match_split32_half(defs, nr_defs, v, &sp, &is_hi) &&
+          sp->src[0].size == AGX_SIZE_32) {
+         *out_sp = sp;
+         *out_is_hi = is_hi;
+         *out_sh = 0;
+         *out_mask = 0xffffull;
+         *out_ops = 0;
+         return true;
+      }
+   }
+
+   if (depth == 0)
+      return false;
+
+   const agx_instr *def = defs[v.value];
+   if (!def || def->saturate || def->nr_dests != 1 ||
+       def->dest[0].size != v.size)
+      return false;
+
+   if (def->op == AGX_OPCODE_MOV && def->nr_srcs == 1 &&
+       v.size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16) {
+      if (!agx_trace_split32_extract(defs, nr_defs, def->src[0], depth - 1,
+                                     out_sp, out_is_hi, out_sh, out_mask,
+                                     out_ops))
+         return false;
+      (*out_ops)++;
+      return true;
+   }
+
+   if (def->op == AGX_OPCODE_BITOP && def->nr_srcs == 2 &&
+       def->truth_table == UTIL_LUT2(a & b) &&
+       (v.size == AGX_SIZE_16 || v.size == AGX_SIZE_32)) {
+      for (unsigned s = 0; s < 2; ++s) {
+         uint64_t c = 0;
+         if (!agx_bitop_constant(defs, nr_defs, def->src[s], &c))
+            continue;
+         if (!agx_trace_split32_extract(defs, nr_defs, def->src[1 - s],
+                                        depth - 1, out_sp, out_is_hi, out_sh,
+                                        out_mask, out_ops))
+            return false;
+         *out_mask &= (c & 0xffffull);
+         (*out_ops)++;
+         return true;
+      }
+      return false;
+   }
+
+   if (def->op == AGX_OPCODE_BFEIL && def->nr_srcs == 3 &&
+       (v.size == AGX_SIZE_16 || v.size == AGX_SIZE_32) &&
+       agx_is_equiv(def->src[0], agx_zero()) &&
+       (def->imm == 0 || def->imm <= 16)) {
+      unsigned sh = 0;
+      if (!agx_match_imm_shift16(defs, nr_defs, def->src[2], &sh))
+         return false;
+      if (!agx_trace_split32_extract(defs, nr_defs, def->src[1], depth - 1,
+                                     out_sp, out_is_hi, out_sh, out_mask,
+                                     out_ops))
+         return false;
+      if (*out_sh + sh >= 16) {
+         *out_sh = 16;
+         *out_mask = 0;
+      } else {
+         *out_sh += sh;
+         *out_mask >>= sh;
+         if (def->imm > 0 && def->imm < 16)
+            *out_mask &= BITFIELD64_MASK(def->imm);
+      }
+      (*out_ops)++;
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+agx_is_extract_op(const agx_instr *I)
+{
+   if (I->saturate || I->nr_dests != 1 ||
+       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
+       agx_channels(I->dest[0]) != 1 ||
+       (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32))
+      return false;
+
+   return (I->op == AGX_OPCODE_BITOP && I->nr_srcs == 2 &&
+           I->truth_table == UTIL_LUT2(a & b)) ||
+          (I->op == AGX_OPCODE_BFEIL && I->nr_srcs == 3 &&
+           agx_is_equiv(I->src[0], agx_zero()) && I->imm <= 16) ||
+          (I->op == AGX_OPCODE_MOV && I->nr_srcs == 1 &&
+           I->dest[0].size == AGX_SIZE_32 && I->src[0].size == AGX_SIZE_16);
+}
+
+static bool
+agx_instr_all_dests_dead(const agx_instr *I, const uint8_t *uses,
+                         unsigned nr_defs)
+{
+   if (I->nr_dests == 0 || !agx_opcodes_info[I->op].can_eliminate ||
+       I->agx3_tex_coord_stage || I->op == AGX_OPCODE_ENTER_QUERY_M5)
+      return false;
+
+   agx_foreach_dest(I, d) {
+      if (agx_is_null(I->dest[d]))
+         continue;
+      if (I->dest[d].type != AGX_INDEX_NORMAL || I->dest[d].memory ||
+          I->dest[d].value >= nr_defs || uses[I->dest[d].value] > 0)
+         return false;
+   }
+   return true;
+}
+
+/* Fuse chains of 16-bit/32-bit masked bitfield extracts rooted at
+ * `lo16, hi16 = split v32` (e.g. `(lo16 & 0xff) >> 4`, `(lo16 >> 8) & 0xf`,
+ * `and(mov(lo16 & 0xff), 0xf)`, `bfeil(lo16 >> 8, 4)`) directly into single
+ * 32-bit `bfeil #0, v32, #eff_sh, #width` (or `and v32, #mask`) ops whenever
+ * every live consumer of `lo16` and `hi16` can be rewritten so `split v32`
+ * itself dies with zero extra register copies. */
+static void
+agx_optimizer_fuse_split32_extracts(agx_context *ctx, agx_instr **defs,
+                                    unsigned nr_defs, uint8_t *uses)
+{
+   /* Recompute live use counts ignoring dead pure instructions left behind by
+    * agx_optimizer_forward() (such as narrowed zext16 moves and dead splits
+    * awaiting DCE). */
+   memset(uses, 0, nr_defs * sizeof(*uses));
+   agx_foreach_block(ctx, block) {
+      agx_foreach_phi_in_block(block, I) {
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v < nr_defs && uses[v] < UINT8_MAX)
+               uses[v]++;
+         }
+      }
+   }
+   agx_foreach_block_rev(ctx, block) {
+      agx_foreach_instr_in_block_rev(block, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         if (agx_instr_all_dests_dead(I, uses, nr_defs))
+            continue;
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v < nr_defs && uses[v] < UINT8_MAX)
+               uses[v]++;
+         }
+      }
+   }
+
+   /* Classify every live SSA value rooted at a 32-bit `split`:
+    *   - `can_extract[v]`: v computes a contiguous bitfield of `lo16`/`hi16`
+    *     of `split v32` (depth <= 3) and can be emitted directly from `v32`.
+    *   - `is_internal[v]`: all live uses of `v` are themselves `can_extract`
+    *     nodes (so `v` is an intermediate that vanishes once its consumers
+    *     read `v32` directly).
+    *   - `sp_blocked[sp->src[0]]`: any live use of `lo16`/`hi16` (or any
+    *     intermediate) cannot be bypassed, so `split v32` would stay live. */
+   BITSET_DECLARE(stack_can, 1024);
+   BITSET_DECLARE(stack_non_ext_use, 1024);
+   BITSET_DECLARE(stack_blocked, 1024);
+   BITSET_DECLARE(stack_saves, 1024);
+   BITSET_WORD *can_extract =
+      nr_defs <= 1024 ? stack_can : BITSET_CALLOC(nr_defs);
+   BITSET_WORD *has_non_ext_use =
+      nr_defs <= 1024 ? stack_non_ext_use : BITSET_CALLOC(nr_defs);
+   BITSET_WORD *sp_blocked =
+      nr_defs <= 1024 ? stack_blocked : BITSET_CALLOC(nr_defs);
+   BITSET_WORD *sp_saves =
+      nr_defs <= 1024 ? stack_saves : BITSET_CALLOC(nr_defs);
+   if (!can_extract || !has_non_ext_use || !sp_blocked || !sp_saves)
+      goto out_free;
+
+   if (can_extract == stack_can)
+      memset(stack_can, 0, BITSET_BYTES(nr_defs));
+   if (has_non_ext_use == stack_non_ext_use)
+      memset(stack_non_ext_use, 0, BITSET_BYTES(nr_defs));
+   if (sp_blocked == stack_blocked)
+      memset(stack_blocked, 0, BITSET_BYTES(nr_defs));
+   if (sp_saves == stack_saves)
+      memset(stack_saves, 0, BITSET_BYTES(nr_defs));
+
+   bool any_cand = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (!agx_is_extract_op(I))
+         continue;
+      const unsigned v = I->dest[0].value;
+      if (v >= nr_defs || defs[v] != I || uses[v] == 0)
+         continue;
+
+      agx_instr *sp = NULL;
+      bool is_hi = false;
+      unsigned sh = 0, ops = 0;
+      uint64_t mask = 0;
+      if (!agx_trace_split32_extract(defs, nr_defs, I->dest[0], 3, &sp, &is_hi,
+                                     &sh, &mask, &ops) ||
+          ops == 0)
+         continue;
+
+      if (mask == 0 || util_is_power_of_two_nonzero(mask + 1)) {
+         BITSET_SET(can_extract, v);
+         if (ops >= 2)
+            any_cand = true;
+      }
+   }
+
+   if (!any_cand)
+      goto out_free;
+
+   /* Mark values that have at least one live consumer outside `can_extract`. */
+   agx_foreach_instr_global(ctx, I) {
+      if (agx_instr_all_dests_dead(I, uses, nr_defs))
+         continue;
+
+      const bool dst_can =
+         I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+         I->dest[0].value < nr_defs && BITSET_TEST(can_extract, I->dest[0].value);
+      if (dst_can)
+         continue;
+
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         if (v < nr_defs)
+            BITSET_SET(has_non_ext_use, v);
+      }
+   }
+
+   /* Mark a `split v32` profitable only if at least one live internal extract
+    * node (consumed solely by deeper `can_extract` nodes) will actually die. */
+   bool any_saves = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (!agx_is_extract_op(I))
+         continue;
+      const unsigned v = I->dest[0].value;
+      if (v >= nr_defs || defs[v] != I || !BITSET_TEST(can_extract, v) ||
+          BITSET_TEST(has_non_ext_use, v))
+         continue;
+
+      agx_instr *sp = NULL;
+      bool is_hi = false;
+      unsigned sh = 0, ops = 0;
+      uint64_t mask = 0;
+      if (agx_trace_split32_extract(defs, nr_defs, I->dest[0], 3, &sp, &is_hi,
+                                    &sh, &mask, &ops) &&
+          sp->src[0].value < nr_defs) {
+         BITSET_SET(sp_saves, sp->src[0].value);
+         any_saves = true;
+      }
+   }
+
+   if (!any_saves)
+      goto out_free;
+
+   /* A `split v32` is eligible iff every live use of both halves is inside
+    * `can_extract` (so `split v32` becomes dead and RA emits zero copies). */
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op != AGX_OPCODE_SPLIT || I->saturate || I->nr_dests != 2 ||
+          I->nr_srcs != 1 || I->src[0].type != AGX_INDEX_NORMAL ||
+          I->src[0].size != AGX_SIZE_32 || agx_channels(I->src[0]) != 1 ||
+          I->src[0].value >= nr_defs)
+         continue;
+
+      const unsigned w = I->src[0].value;
+      if (!BITSET_TEST(sp_saves, w))
+         continue;
+
+      for (unsigned d = 0; d < 2; ++d) {
+         if (I->dest[d].type != AGX_INDEX_NORMAL)
+            continue;
+         const unsigned h = I->dest[d].value;
+         if (h >= nr_defs ||
+             (uses[h] > 0 && BITSET_TEST(has_non_ext_use, h))) {
+            BITSET_SET(sp_blocked, w);
+            break;
+         }
+      }
+   }
+
+   /* Find single-use low-16-only `split(v) -> (lo16, dead/null)` consumers of
+    * 32-bit extract leaves so `(lo16/hi16 & 0xff) & 0xf` feeding a 16-bit
+    * consumer (such as a `local_load` LUT index) narrows to 16-bit SCIB
+    * `and lo16/hi16, #mask` instead of adding an IC-pipe `bfeil`.
+    * Skip any `v` that is itself an active `split32` root (`sp_saves[v]`),
+    * because downstream rewrites may read `v` directly, and require `dest[0]`
+    * to be live so a dead duplicate `split` cannot shadow the live one. */
+   agx_instr **lo16_split = calloc(nr_defs, sizeof(*lo16_split));
+   if (lo16_split) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_SPLIT && !I->saturate && I->nr_dests == 2 &&
+             I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_NORMAL &&
+             I->src[0].size == AGX_SIZE_32 && !I->src[0].abs &&
+             !I->src[0].neg && !I->src[0].memory &&
+             agx_channels(I->src[0]) == 1 && I->src[0].value < nr_defs &&
+             !BITSET_TEST(sp_saves, I->src[0].value) &&
+             I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].size == AGX_SIZE_16 &&
+             I->dest[0].value < nr_defs && uses[I->dest[0].value] > 0 &&
+             (agx_is_null(I->dest[1]) ||
+              (I->dest[1].type == AGX_INDEX_NORMAL &&
+               I->dest[1].value < nr_defs && uses[I->dest[1].value] == 0)) &&
+             uses[I->src[0].value] == 1) {
+            lo16_split[I->src[0].value] = I;
+         }
+      }
+   }
+
+   /* Rewrite every leaf `can_extract` instruction (one with a non-extract
+    * consumer) belonging to an unblocked, profitable `split v32`. Do not
+    * mutate `defs[]` during the rewrite so any leaf tracing through an
+    * earlier leaf still sees the original producer regardless of block order. */
+   agx_foreach_block_rev(ctx, block) {
+      list_for_each_entry_safe_rev(agx_instr, I, &block->instructions, link) {
+         if (!agx_is_extract_op(I))
+            continue;
+         const unsigned v = I->dest[0].value;
+         if (v >= nr_defs || defs[v] != I || !BITSET_TEST(can_extract, v) ||
+             !BITSET_TEST(has_non_ext_use, v))
+            continue;
+
+         agx_instr *sp = NULL;
+         bool is_hi = false;
+         unsigned sh = 0, ops = 0;
+         uint64_t mask = 0;
+         if (!agx_trace_split32_extract(defs, nr_defs, I->dest[0], 3, &sp,
+                                        &is_hi, &sh, &mask, &ops) ||
+             ops == 0)
+            continue;
+
+         const unsigned w = sp->src[0].value;
+         if (w >= nr_defs || !BITSET_TEST(sp_saves, w) ||
+             BITSET_TEST(sp_blocked, w))
+            continue;
+
+         /* Already a single 16-bit extract directly on lo16/hi16 (e.g.
+          * `and lo16, #15`, `and hi16, #15`, `bfeil lo16, #12`): keep it
+          * 16-bit so we neither widen its destination nor convert SCIB `and`
+          * into an IC-pipe `bfeil`. */
+         if (ops == 1 && I->dest[0].size == AGX_SIZE_16 && mask != 0)
+            continue;
+
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         if (mask == 0) {
+            agx_mov_imm_to(&b, I->dest[0], 0);
+            agx_remove_instruction(I);
+            continue;
+         }
+
+         const unsigned width = util_bitcount64(mask);
+         const unsigned eff_sh = sh + (is_hi ? 16 : 0);
+         assert(width >= 1 && width <= 16 && eff_sh + width <= 32);
+
+         /* Keep low-byte masks of lo16/hi16 as 16-bit SCIB `and` rather than
+          * emitting an IC-pipe `bfeil #0, v32, #16, #w` whenever the result is
+          * 16-bit (or only its low 16 bits are extracted). */
+         if ((eff_sh == 0 || eff_sh == 16) && width <= 8) {
+            agx_index h16 = is_hi ? sp->dest[1] : sp->dest[0];
+            if (I->dest[0].size == AGX_SIZE_16) {
+               agx_bitop_to(&b, I->dest[0], h16,
+                            agx_immediate(BITFIELD_MASK(width)),
+                            UTIL_LUT2(a & b));
+               agx_remove_instruction(I);
+               continue;
+            }
+            if (lo16_split && lo16_split[v]) {
+               agx_instr *ls = lo16_split[v];
+               agx_builder bl = agx_init_builder(ctx, agx_before_instr(ls));
+               agx_bitop_to(&bl, ls->dest[0], h16,
+                            agx_immediate(BITFIELD_MASK(width)),
+                            UTIL_LUT2(a & b));
+               /* Leave `I` (and `ls` when `ls->dest[1]` is non-null) for
+                * `agx_dce` so un-DCE'd dead instructions still reading `v`
+                * or `ls->dest[1]` keep valid SSA defs until DCE runs. */
+               if (agx_is_null(ls->dest[1]))
+                  agx_remove_instruction(ls);
+               else
+                  ls->dest[0] = agx_null();
+               continue;
+            }
+         }
+
+         agx_index d32 = I->dest[0].size == AGX_SIZE_32
+                            ? I->dest[0]
+                            : agx_temp(ctx, AGX_SIZE_32);
+         if (eff_sh == 0 && width <= 8) {
+            agx_bitop_to(&b, d32, sp->src[0],
+                         agx_immediate(BITFIELD_MASK(width)), UTIL_LUT2(a & b));
+         } else if (eff_sh >= 1 && eff_sh + width == 32) {
+            agx_bfeil_to(&b, d32, agx_zero(), sp->src[0],
+                         agx_immediate(eff_sh), 0);
+         } else {
+            agx_bfeil_to(&b, d32, agx_zero(), sp->src[0],
+                         agx_immediate(eff_sh), width);
+         }
+
+         if (I->dest[0].size == AGX_SIZE_16) {
+            agx_instr *spl = agx_split(&b, 2, d32);
+            spl->dest[0] = I->dest[0];
+            spl->dest[1] = agx_null();
+         }
+         agx_remove_instruction(I);
+      }
+   }
+   free(lo16_split);
+
+out_free:
+   if (can_extract != stack_can)
+      free(can_extract);
+   if (has_non_ext_use != stack_non_ext_use)
+      free(has_non_ext_use);
+   if (sp_blocked != stack_blocked)
+      free(sp_blocked);
+   if (sp_saves != stack_saves)
+      free(sp_saves);
+}
+
+
 /*
  * Post-forward-pass optimizations over 32-bit split halves and shifted-half
  * bitfield extracts:
@@ -1739,6 +2164,8 @@ agx_optimizer_split_word_extracts(agx_context *ctx, agx_instr **defs,
          break;
       }
    }
+
+   agx_optimizer_fuse_split32_extracts(ctx, defs, nr_defs, uses);
 
 out:
    if (packed_words != stack_packed)
