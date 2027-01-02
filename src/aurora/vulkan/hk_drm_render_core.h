@@ -56,6 +56,11 @@ void hk_drm_render_resource_specs_pack(
 unsigned hk_drm_submit_command_limit(bool batch_enabled,
                                      uint32_t kernel_limit);
 
+unsigned
+hk_drm_aurora_batch_limit(unsigned limit, uint32_t ring_bytes,
+                          unsigned compute_bytes, unsigned render_bytes,
+                          unsigned render_attachments);
+
 uint16_t hk_drm_render_command_size(bool native, bool exact_prior);
 
 bool hk_drm_compute_command_g18_pack(

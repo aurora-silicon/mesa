@@ -5,6 +5,7 @@
 
 #include "hk_drm_prior_core.h"
 #include "hk_drm_render_core.h"
+#include "drm-uapi/aurora_drm.h"
 
 /* Every check in this test is an assert(); keep them in NDEBUG builds. */
 #undef NDEBUG
@@ -151,6 +152,33 @@ test_submit_command_limit(void)
    assert(hk_drm_submit_command_limit(true, 32) == 32);
    assert(hk_drm_submit_command_limit(true, 1) == 1);
    assert(hk_drm_submit_command_limit(false, 0) == 1);
+   assert(hk_drm_submit_command_limit(true, 0) == 1);
+   assert(hk_drm_submit_command_limit(false, 256) == 1);
+   assert(hk_drm_submit_command_limit(true, 256) == 256);
+   assert(hk_drm_submit_command_limit(true, UINT32_MAX) == 256);
+
+   const unsigned ring = 256u * 1024;
+   const unsigned light = hk_drm_aurora_batch_limit(256, ring, 0, 0, 0);
+   assert(light == 256);
+   assert(hk_drm_aurora_batch_limit(32, ring, 0, 0, 0) == 32);
+   assert(hk_drm_aurora_batch_limit(1, ring, 0, 0, 0) == 1);
+   const unsigned counts[] = {64, 65, 128, 256, 257};
+   for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
+      assert(1 + (counts[i] - 1) / light == (counts[i] > 256 ? 2 : 1));
+
+   const unsigned render = 25 * sizeof(struct drm_aurora_render_program_v2);
+   const unsigned heavy = hk_drm_aurora_batch_limit(256, ring, 0, render, 16);
+   assert(heavy > 64 && heavy < 256);
+   assert(heavy * (25 * sizeof(struct drm_aurora_render_program_v2) +
+                   sizeof(struct drm_aurora_pkt_render)) <= ring);
+   const unsigned compute = 100 * sizeof(struct drm_asahi_compute_program);
+   const unsigned cdm = hk_drm_aurora_batch_limit(256, ring, compute, 0, 0);
+   assert(cdm * (100 * sizeof(struct drm_aurora_compute_program) +
+                 sizeof(struct drm_aurora_pkt_compute)) <= ring);
+   assert(hk_drm_aurora_batch_limit(256, ring, UINT32_MAX, UINT32_MAX, 16) ==
+          ring / DRM_AURORA_MAX_PKT_BYTES);
+   assert(hk_drm_aurora_batch_limit(256, DRM_AURORA_MAX_PKT_BYTES,
+                                    UINT32_MAX, 0, 0) == 1);
 }
 
 static void

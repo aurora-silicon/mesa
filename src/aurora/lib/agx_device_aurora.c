@@ -860,15 +860,12 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       if (sz >= offsetof(struct drm_asahi_queue_create, compute_timeout_ms) +
                    sizeof(in->compute_timeout_ms))
          timeout_ms = in->compute_timeout_ms;
-      uint32_t ring_bytes = st->info.default_submit_ring_bytes;
-      if (st->info.max_submit_ring_bytes >= 262144u)
-         ring_bytes = MAX2(ring_bytes, 262144u);
       struct drm_aurora_queue_create v2 = {
          .vm_id = in->vm_id,
          .priority = MIN2(in->priority, DRM_AURORA_PRIORITY_REALTIME),
          .compute_timeout_ms = timeout_ms,
          .usc_exec_base = in->usc_exec_base,
-         .ring_bytes = ring_bytes,
+         .ring_bytes = agx_aurora_v2_ring_bytes(&st->info),
       };
       if (sz >= offsetof(struct drm_asahi_queue_create, render_scs_layout) +
                    sizeof(in->render_scs_layout)) {

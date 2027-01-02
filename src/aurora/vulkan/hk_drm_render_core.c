@@ -4,6 +4,7 @@
  */
 
 #include "hk_drm_render_core.h"
+#include "drm-uapi/aurora_drm.h"
 
 #include <assert.h>
 #include <string.h>
@@ -127,12 +128,56 @@ hk_drm_render_resource_specs_pack(
 unsigned
 hk_drm_submit_command_limit(bool batch_enabled, uint32_t kernel_limit)
 {
-   const unsigned userspace_limit = batch_enabled ? 64 : 1;
+   const unsigned userspace_limit = batch_enabled ? 256 : 1;
 
    if (kernel_limit == 0)
       return 1;
 
    return userspace_limit < kernel_limit ? userspace_limit : kernel_limit;
+}
+
+/* Bound each packet emitted by agx_aurora_v2_submit(). Reserve all six
+ * optional blocks (timestamps, program list, attachments, G18, ray query
+ * and scratch helpers) even when some are mutually exclusive. A packet
+ * larger than MAX_PKT_BYTES is rejected before the backend writes it.
+ */
+unsigned
+hk_drm_aurora_batch_limit(unsigned limit, uint32_t ring_bytes,
+                          unsigned compute_bytes, unsigned render_bytes,
+                          unsigned render_attachments)
+{
+   const unsigned fixed = sizeof(struct drm_aurora_pkt_hdr) +
+                          6 * sizeof(struct drm_aurora_sub_hdr) +
+                          sizeof(struct drm_aurora_sub_timestamps);
+   /* Compute program records grow a padding word on the wire. */
+   const uint64_t compute =
+      fixed + sizeof(struct drm_aurora_pkt_compute) +
+      DRM_AURORA_MAX_ATTACHMENTS * sizeof(struct drm_aurora_attachment) +
+      sizeof(struct drm_aurora_g18_compute_resources) +
+      sizeof(struct drm_aurora_ray_query) +
+      sizeof(struct drm_aurora_scratch_helper) +
+      (uint64_t)(compute_bytes / sizeof(struct drm_asahi_compute_program)) *
+         sizeof(struct drm_aurora_compute_program);
+   /* render_bytes is already in wire bytes. Reserve a tile record,
+    * up to two stage scratch records and one fused attachment. */
+   const unsigned attachments = render_attachments < DRM_AURORA_MAX_ATTACHMENTS
+                                   ? render_attachments + 1
+                                   : DRM_AURORA_MAX_ATTACHMENTS;
+   const uint64_t render =
+      fixed + sizeof(struct drm_aurora_pkt_render) +
+      attachments * sizeof(struct drm_aurora_attachment) +
+      sizeof(struct drm_aurora_g18_render_resources) +
+      2 * sizeof(struct drm_aurora_ray_query) +
+      2 * sizeof(struct drm_aurora_scratch_helper) +
+      3 * sizeof(struct drm_aurora_render_program_v2) + (uint64_t)render_bytes;
+   const uint64_t max_packet = render > compute ? render : compute;
+   const unsigned packet = max_packet < DRM_AURORA_MAX_PKT_BYTES
+                              ? (unsigned)max_packet
+                              : DRM_AURORA_MAX_PKT_BYTES;
+   const unsigned fit = ring_bytes / packet;
+   if (!fit || !limit)
+      return 1;
+   return fit < limit ? fit : limit;
 }
 
 uint16_t

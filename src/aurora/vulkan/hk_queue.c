@@ -3104,12 +3104,51 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
  * AGX2 and AGX3 unless disabled via HK_PERF=nobatch or submit_batch_size.
  */
 static inline unsigned
-max_commands_per_submit(struct hk_device *dev)
+max_commands_per_submit(struct hk_device *dev,
+                        const struct vk_queue_submit *submit, unsigned count)
 {
    unsigned limit = hk_drm_submit_command_limit(
-      !HK_PERF(dev, NOBATCH),
-      dev->dev.params.max_commands_per_submission);
-   return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
+      !HK_PERF(dev, NOBATCH), dev->dev.params.max_commands_per_submission);
+   if (dev->submit_batch_size)
+      limit = MIN2(limit, dev->submit_batch_size);
+   if (!dev->dev.aurora_v2)
+      return MIN2(limit, 64u);
+
+   const uint32_t ring =
+      agx_aurora_v2_ring_bytes(&dev->dev.aurora_v2->info);
+   if (!ring)
+      return 1;
+   if (MIN2(count, limit) <= ring / DRM_AURORA_MAX_PKT_BYTES)
+      return limit;
+
+   /* Fix the chunk size before reserving timeline points and completion
+    * fences. The largest list of each kind bounds every slice, including
+    * deferred streams. Stripped streams can only overestimate the size.
+    */
+   const bool compute_res = hk_queue_compute_resources(dev);
+   const bool render_res =
+      dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES;
+   const bool fragment = agx_uses_fragment_attachments(&dev->dev);
+   unsigned compute = 0, render = 0, attachments = 0;
+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+      struct hk_cmd_buffer *cb =
+         (struct hk_cmd_buffer *)submit->command_buffers[i];
+      list_for_each_entry(struct hk_cs, cs, &cb->control_streams, node) {
+         if (cs->type == HK_CS_VDM) {
+            if (render_res)
+               render = MAX2(render, cs->render_resources.size);
+            if (fragment)
+               attachments = MAX2(attachments, cs->fragment_attachments.count);
+         } else if (compute_res) {
+            compute = MAX2(compute, cs->compute_resources.size);
+         }
+      }
+   }
+   /* The V2 encoder moves the ray state out of each program record. */
+   if (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2)
+      render = (render / sizeof(struct drm_asahi_render_program_v2)) *
+               sizeof(struct drm_aurora_render_program_v2);
+   return hk_drm_aurora_batch_limit(limit, ring, compute, render, attachments);
 }
 
 /* With DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED, the kernel answers ENOMEM
@@ -3341,8 +3380,9 @@ hk_device_check_async_fences(struct hk_device *dev)
 static VkResult
 queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     struct drm_asahi_submit *submit, size_t sync_cap,
-                    unsigned command_count, unsigned ring_idx,
-                    const uint64_t prior_base[2], bool chunk_timelines,
+                    unsigned command_count, unsigned command_limit,
+                    unsigned ring_idx, const uint64_t prior_base[2],
+                    bool chunk_timelines,
                     uint64_t first_chunk_point,
                     struct hk_frame_anatomy_submit *anatomy,
                     struct hk_cmd_pending *pending, bool async_submit,
@@ -3377,9 +3417,9 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
 
    while (commands_remaining) {
       bool first = commands_remaining == command_count;
-      bool last = commands_remaining <= max_commands_per_submit(dev);
+      bool last = commands_remaining <= command_limit;
 
-      unsigned count = MIN2(commands_remaining, max_commands_per_submit(dev));
+      unsigned count = MIN2(commands_remaining, command_limit);
       commands_remaining -= count;
 
       assert(!last || commands_remaining == 0);
@@ -5534,11 +5574,11 @@ hk_sibling_eligible(struct hk_device *dev, const struct hk_queue *queue,
                     const struct vk_queue_submit *submit,
                     const struct hk_sync_resolved *resolved,
                     const uint64_t base[HK_SYNC_NUM_SQ], unsigned command_count,
-                    bool kernel_cumulative)
+                    unsigned command_limit, bool kernel_cumulative)
 {
    if (submit->buffer_bind_count || submit->image_bind_count ||
        submit->image_opaque_bind_count ||
-       command_count > max_commands_per_submit(dev) ||
+       command_count > command_limit ||
        (submit->signal_count && !kernel_cumulative) ||
        (dev->dev.debug & (AGX_DBG_SYNC | AGX_DBG_TRACE)))
       return false;
@@ -11252,6 +11292,8 @@ check_ts_aliases:
    const unsigned post_strip_command_count =
       command_count - stripped_total - fused_vdm_stripped -
       dead_clear_vdm_stripped;
+   const unsigned command_limit =
+      max_commands_per_submit(dev, submit, post_strip_command_count);
 
    /* Resolved sync fields, one entry per stream occurrence: a
     * simultaneous-use command buffer may occur more than once, and sibling
@@ -11273,7 +11315,7 @@ check_ts_aliases:
    bool can_absorb_bare_cdm =
       queue->sync.exact_prior && !queue->sync.serialize &&
       !dev->dev.is_virtio && remaining_streams >= 2 && remaining_cdm >= 1 &&
-      post_strip_command_count <= max_commands_per_submit(dev);
+      post_strip_command_count <= command_limit;
    if (can_absorb_bare_cdm &&
        (!util_dynarray_resize(&queue->absorb_mask, bool, resolved_count) ||
         !util_dynarray_resize(&queue->absorb_ts, struct hk_sync_absorbed_ts,
@@ -11329,7 +11371,7 @@ check_ts_aliases:
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
       agx_chip_is_admitted(dev->dev.chip) &&
-      post_strip_command_count > max_commands_per_submit(dev);
+      post_strip_command_count > command_limit;
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines,
       host_owns_signals ? 0 : submit->signal_count);
@@ -11417,7 +11459,7 @@ check_ts_aliases:
       post_strip_command_count;
    if ((extra_bo_count || retire) && !dev->dev.is_virtio) {
       unsigned chunks =
-         1 + (post_strip_command_count - 1) / max_commands_per_submit(dev);
+         1 + (post_strip_command_count - 1) / command_limit;
       VkResult pin_result = hk_cmd_pending_begin(
          dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
          &done_cache->point, done_cache->reaped, &pending);
@@ -11470,7 +11512,7 @@ check_ts_aliases:
    };
 
    const uint64_t point_count = chunk_timelines
-      ? 1 + (post_strip_command_count - 1) / max_commands_per_submit(dev) : 1;
+      ? 1 + (post_strip_command_count - 1) / command_limit : 1;
    if (queue->drm.timeline_value > UINT64_MAX - point_count) {
       hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
@@ -12095,7 +12137,8 @@ check_ts_aliases:
        !(host_flush &&
          hk_host_flush_names_earlier(flush_barrier, flush_prior, prior_base)) &&
        hk_sibling_eligible(dev, queue, submit, resolved, prior_base,
-                           emitted_command_count, kernel_cumulative) &&
+                           emitted_command_count, command_limit,
+                           kernel_cumulative) &&
        hk_sibling_deep(dev, queue, first_chunk_point - 1, done_cache)) {
       sib_target = queue->sib.next;
       queue->sib.next = (queue->sib.next + 1) % queue->sib.count;
@@ -13428,7 +13471,7 @@ check_ts_aliases:
    bool refused = false;
    const bool target_async = sib_target ? queue->sib.async_submit[sib_target]
                                         : queue->drm.async_submit;
-   if (post_strip_command_count <= max_commands_per_submit(dev)) {
+   if (post_strip_command_count <= command_limit) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
       assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
@@ -13470,7 +13513,7 @@ check_ts_aliases:
       }
    } else {
       result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
-                                   post_strip_command_count,
+                                   post_strip_command_count, command_limit,
                                    queue->drm.virt_ring_idx, kq_base,
                                    chunk_timelines, first_chunk_point, anatomy,
                                    pending, target_async,

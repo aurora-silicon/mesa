@@ -132,6 +132,17 @@ agx_uses_fragment_attachments(const struct agx_device *dev)
            (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
 }
 
+/* The batch planner and every queue (including late siblings) must use
+ * the same ring capacity. The advertised maximum is not the allocation. */
+static inline uint32_t
+agx_aurora_v2_ring_bytes(const struct drm_aurora_device_info *info)
+{
+   if (info->max_submit_ring_bytes >= 262144u &&
+       info->default_submit_ring_bytes < 262144u)
+      return 262144u;
+   return info->default_submit_ring_bytes;
+}
+
 /* Whether a render can skip a later one it does not depend on: where the kernel
  * takes exact prefixes (two render pairs, and Classic, whose tiling can then
  * overlap the fragment work it skips) and reports attachment lists. */
