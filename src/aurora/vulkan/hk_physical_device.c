@@ -818,6 +818,12 @@ hk_get_device_features(
       /* VK_KHR_video_maintenance1 */
       .videoMaintenance1 = supported_extensions->KHR_video_maintenance1,
 
+      /* VK_KHR_video_maintenance2 */
+      .videoMaintenance2 = supported_extensions->KHR_video_maintenance2,
+
+      /* VK_KHR_video_decode_vp9 */
+      .videoDecodeVP9 = supported_extensions->KHR_video_decode_vp9,
+
       /* VK_KHR_vertex_attribute_divisor */
       .vertexAttributeInstanceRateDivisor = true,
       .vertexAttributeInstanceRateZeroDivisor = true,
@@ -2730,6 +2736,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    if (pdev->video_encode.supported || pdev->video_decode.supported) {
       supported_extensions.KHR_video_queue = true;
       supported_extensions.KHR_video_maintenance1 = true;
+      if (!pdev->video_encode.supported || pdev->video_encode.has_cq)
+         supported_extensions.KHR_video_maintenance2 = true;
    }
    if (pdev->video_encode.supported) {
       supported_extensions.KHR_video_encode_queue = true;

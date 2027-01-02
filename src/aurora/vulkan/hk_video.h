@@ -120,7 +120,14 @@ struct hk_video_decode_payload {
    VkVideoDecodeH265DpbSlotInfoKHR h265_dpb_info[HK_V4L2_DEC_MAX_DPB_SLOTS];
    StdVideoDecodeH265ReferenceInfo h265_ref_info[HK_V4L2_DEC_MAX_DPB_SLOTS];
    uint32_t ref_slot_count;
+   struct vk_video_h264_sps *inline_h264_sps;
+   struct vk_video_h264_pps *inline_h264_pps;
+   struct vk_video_h265_sps *inline_h265_sps;
+   struct vk_video_h265_pps *inline_h265_pps;
+   struct vk_video_av1_seq_hdr *inline_av1_seq;
 };
+
+struct hk_event;
 
 struct hk_video_cmd {
    enum hk_video_cmd_type type;
