@@ -233,6 +233,26 @@ TEST_F(StoreReadBack, WordLoadMustDominateTheStore)
              (Stores{0, 2}));
 }
 
+TEST_F(StoreReadBack, ExplicitStreamingStoresGoAroundL1)
+{
+   /* Read the even bytes and write the odd bytes of the same buffer. The
+    * base matches, but the destination bytes are never read. */
+   auto interleave = [&](unsigned access) {
+      return compile([&](nir_def *id) {
+         nir_def *even = nir_ishl_imm(&b, id, 1);
+         nir_def *v = load(0, even, 8);
+         store(0, nir_iadd_imm(&b, even, 1), v, access);
+      });
+   };
+   EXPECT_EQ(interleave(0), plain);
+   EXPECT_EQ(interleave(ACCESS_NON_READABLE), around_l1);
+   EXPECT_EQ(interleave(ACCESS_NON_TEMPORAL), around_l1);
+
+   /* Even an exact in-place update can request no cache retention. */
+   EXPECT_EQ(update(1), plain);
+   EXPECT_EQ(update(1, 0, ACCESS_NON_TEMPORAL), around_l1);
+}
+
 TEST_F(StoreReadBack, CoherentAccessGoesAroundL1)
 {
    for (unsigned access : {ACCESS_COHERENT, ACCESS_VOLATILE, ACCESS_ATOMIC}) {

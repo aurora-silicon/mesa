@@ -3211,7 +3211,11 @@ agx_store_is_read_back(agx_context *ctx, nir_intrinsic_instr *store)
 {
    const enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(store));
 
-   if (!ctx->loaded_bases || nir_is_coherent(store))
+   /* A subword load can share a base with a disjoint output range.
+    * Respect write-only and non-temporal stores even on a base match. */
+   if (!ctx->loaded_bases || nir_is_coherent(store) ||
+       (nir_intrinsic_access(store) &
+        (ACCESS_NON_READABLE | ACCESS_NON_TEMPORAL)))
       return false;
 
    if ((fmt == AGX_FORMAT_I8 || fmt == AGX_FORMAT_I16 ||
