@@ -457,10 +457,12 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          cfg.address = base_addr + ail_get_layer_offset_B(layout, layer);
          cfg.width = layout->width_px;
          cfg.height = layout->height_px;
-         cfg.first_level = level;
+         cfg.first_level = cfg.dimension == AGX_TEXTURE_DIMENSION_3D
+                              ? level
+                              : ail_clamp_level_2d(layout, level, &cfg.address);
          cfg.last_level = usage == HK_DESC_USAGE_FS2CS
-                             ? level
-                             : level + view->vk.level_count - 1;
+                             ? cfg.first_level
+                             : cfg.first_level + view->vk.level_count - 1;
       }
 
       if (packed_ycbcr)
@@ -878,7 +880,9 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.buffer = base_addr + ail_get_layer_offset_B(layout, layer);
             cfg.width = layout->width_px;
             cfg.height = layout->height_px;
-            cfg.level = level;
+            cfg.level = cfg.dimension == AGX_TEXTURE_DIMENSION_3D
+                           ? level
+                           : ail_clamp_level_2d(layout, level, &cfg.buffer);
          }
 
          /* A single-layer BG/EOT descriptor is 2D even when the API view

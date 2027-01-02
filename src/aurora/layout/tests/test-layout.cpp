@@ -264,6 +264,38 @@ TEST(Miptree, SmallPartialMiptree3D)
    EXPECT_EQ(layout.sparse_table_size_B, 0x20000);
 }
 
+/* A 2D descriptor of a 3D image reaches the levels of a 2D image of its width
+ * and height only; the others need the address of their own. */
+TEST(Miptree, ClampLevel2DOf3D)
+{
+   struct ail_layout layout = {
+      .width_px = 5,
+      .height_px = 3,
+      .depth_px = 64,
+      .sample_count_sa = 1,
+      .levels = 7,
+      .mipmapped_z = true,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+
+   ail_make_miptree(&layout);
+
+   for (unsigned l = 0; l < layout.levels; ++l) {
+      uint64_t address = 0x10000;
+      unsigned level = ail_clamp_level_2d(&layout, l, &address);
+
+      EXPECT_EQ(level, MIN2(l, 2));
+      EXPECT_EQ(address + ail_get_level_offset_B(&layout, level),
+                0x10000 + ail_get_level_offset_B(&layout, l));
+      EXPECT_EQ(u_minify(layout.width_px, level), u_minify(layout.width_px, l));
+      EXPECT_EQ(u_minify(layout.height_px, level),
+                u_minify(layout.height_px, l));
+      if (l <= 2)
+         EXPECT_EQ(address, 0x10000);
+   }
+}
+
 TEST(Linear, Packed422Rows)
 {
    struct ail_layout layout = {

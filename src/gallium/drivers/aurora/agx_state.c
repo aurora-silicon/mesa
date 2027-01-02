@@ -1429,6 +1429,16 @@ agx_pack_texture_internal(enum agx_descriptor_generation descriptor_generation,
          cfg.extended = true;
          cfg.acceleration_buffer = cfg.address + range_B;
       }
+
+      /* After the range end above, which counts from the layer's address. */
+      if (state->target != PIPE_BUFFER &&
+          cfg.dimension != AGX_TEXTURE_DIMENSION_3D) {
+         const unsigned extra_levels = cfg.last_level - cfg.first_level;
+
+         cfg.first_level =
+            ail_clamp_level_2d(&rsrc->layout, cfg.first_level, &cfg.address);
+         cfg.last_level = cfg.first_level + extra_levels;
+      }
    }
 
    if (state->target == PIPE_BUFFER &&
@@ -2892,6 +2902,10 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
             cfg.levels = 1;
             cfg.unk_mipmapped = false;
          }
+
+         if (cfg.dimension != AGX_TEXTURE_DIMENSION_3D)
+            cfg.level =
+               ail_clamp_level_2d(&tex->layout, cfg.level, &cfg.buffer);
 
          if (tex->base.b.nr_samples > 1)
             cfg.samples = agx_translate_sample_count(tex->base.b.nr_samples);
@@ -9411,7 +9425,7 @@ agx_image_address_metadata(uint32_t out[10], const struct pipe_image_view *view,
 static void
 agx_g17p_fill_storage_tail(uint8_t *tail, unsigned record_size_B,
                            const struct pipe_image_view *view,
-                           unsigned texture_index, bool emrt)
+                           unsigned texture_index, bool emrt, bool pbe_3d)
 {
    STATIC_ASSERT(AGX_G17P_IMAGE_ATOMIC_SW_OFFSET + sizeof(uint64_t) <=
                  3 * AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE);
@@ -9449,7 +9463,14 @@ agx_g17p_fill_storage_tail(uint8_t *tail, unsigned record_size_B,
    const bool linear = layout->tiling == AIL_TILING_LINEAR;
    /* Multisampled storage is bound as a linear buffer starting at its level,
     * so its level offset is zero, as in hk's pack_pbe(). */
-   const unsigned level = samples > 1 ? 0 : view->u.tex.level;
+   unsigned level = samples > 1 ? 0 : view->u.tex.level;
+
+   /* Shaders add the level's offset to the address in the PBE, which a 2D PBE
+    * may have advanced already. Name the level that PBE holds. */
+   if (!pbe_3d) {
+      uint64_t address = 0;
+      level = ail_clamp_level_2d(layout, level, &address);
+   }
 
    if (samples > 1) {
       const uint32_t aligned_width =
@@ -9482,7 +9503,9 @@ agx_upload_g17p_spilled_rt_table(struct agx_batch *batch, const void *pairs,
       struct pipe_image_view view = image_view_for_surface(surf);
       const uint32_t texture_index = texture_base + 2 * rt;
       memcpy(entries[rt], (const uint8_t *)pairs + 64 * rt, 64);
-      agx_g17p_fill_storage_tail(entries[rt] + 64, 32, &view, texture_index, true);
+      /* Spilled render targets are 2D arrays whatever the target. */
+      agx_g17p_fill_storage_tail(entries[rt] + 64, 32, &view, texture_index,
+                                 true, false);
       memcpy(entries[rt] + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
              &texture_index, sizeof(texture_index));
    }
@@ -10040,8 +10063,10 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       if (tail)
-         agx_g17p_fill_storage_tail(tail, descriptor_size, view, image,
-                                    img_no_compress);
+         agx_g17p_fill_storage_tail(
+            tail, descriptor_size, view, image, img_no_compress,
+            view->resource->target == PIPE_TEXTURE_3D &&
+               !view->u.tex.single_layer_view && !internal);
    }
 
    if (stage == MESA_SHADER_FRAGMENT &&

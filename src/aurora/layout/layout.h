@@ -249,6 +249,32 @@ ail_get_layer_level_B(const struct ail_layout *layout, unsigned z_px,
           ail_get_level_offset_B(layout, level);
 }
 
+/*
+ * 2D and 2D array descriptors reach only the mip chain of a 2D image of the
+ * described width and height: a higher level addresses the last one of that
+ * chain (observed on G13C, other generations not tested). A 3D image deeper
+ * than it is wide and high has more levels, and its slices are described that
+ * way for rendering, copies and 2D views. Those levels are 1x1, like the last
+ * one the descriptor reaches, and every level uses the same layer stride. So
+ * return that last level and advance the address by the distance between the
+ * two.
+ */
+static inline unsigned
+ail_clamp_level_2d(const struct ail_layout *layout, unsigned level,
+                   uint64_t *address)
+{
+   const unsigned last_2d =
+      util_logbase2(MAX2(layout->width_px, layout->height_px));
+
+   if (level <= last_2d)
+      return level;
+
+   assert(layout->mipmapped_z && "2D images have no such level");
+   *address += ail_get_level_offset_B(layout, level) -
+               ail_get_level_offset_B(layout, last_2d);
+   return last_2d;
+}
+
 static inline uint64_t
 ail_get_level_size_B(const struct ail_layout *layout, unsigned level)
 {
