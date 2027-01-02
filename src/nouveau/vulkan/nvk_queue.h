@@ -126,6 +126,11 @@ VkResult nvk_queue_create(struct nvk_device *dev,
                           const VkDeviceQueueCreateInfo *pCreateInfo,
                           uint32_t index_in_family);
 
+VkResult nvk_queue_create_unlisted(struct nvk_device *dev,
+                                   const VkDeviceQueueCreateInfo *pCreateInfo,
+                                   uint32_t index_in_family,
+                                   struct nvk_queue **queue_out);
+
 void nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue);
 
 VkResult nvk_push_draw_state_init(struct nvk_queue *queue,

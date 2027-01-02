@@ -595,13 +595,15 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
     *   0ef5c4e4db ("nouveau: fix disabling the nonstall irq due to storm code")
     *   2cb66ae604 ("nouveau: Membar before between semaphore writes and the interrupt")
     *
-    * Any kernel with compression support should have these fixes and gsp
-    * by default. Turing may not be fixed without gsp, but that should be rare on
-    * gsp-by-default kernels. Note that older architectures have not been fixed,
-    * so they require additional kernel work before we can expose this.
+    * Any kernel with compression support (1.4.1+) should have these fixes and
+    * gsp by default on Turing+.  Pre-Ampere non-GSP kernels also need single-
+    * index non-stall interrupt routing for non-zero runlists (advertised by
+    * nouveau 1.4.4+).
     */
-   device->info.has_transfer_queue = device->nouveau_version >= 0x01000401 &&
-                                     device->info.cls_eng3d >= TURING_A;
+   device->info.has_transfer_queue =
+      device->nouveau_version >= 0x01000404 ||
+      (device->nouveau_version >= 0x01000401 &&
+       device->info.cls_eng3d >= TURING_A);
 
    /* Video decode runs on its own NVDEC channel. nouveau only allows
     * allocating those from 1.4.3 ("VDEC contexts can be created") on, and the
