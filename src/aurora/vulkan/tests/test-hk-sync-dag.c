@@ -871,6 +871,57 @@ test_reduction(void)
    CHECK(next.prior[vdm] == 1 && next.prior[cdm] == 1);
 }
 
+/* A compute completion through C1 covers full render R2. A later compute
+ * waiting on C1 can drop R1, but must keep its TA-only R3. A compute with
+ * no wait on C1 cannot use the proof at all. Check both ordinal forms. */
+static void
+test_compute_prefix_coverage(void)
+{
+   static const struct hk_cs cs = {.type = HK_CS_CDM};
+   for (unsigned historical = 0; historical < 2; ++historical) {
+      struct hk_queue *q = queue_new();
+      const uint64_t start[2] = {0};
+      struct hk_sync_resolved witness = {
+         .barrier = {2, none},
+         .barrier_ta = {2, none},
+      };
+      hk_sync_dag_reduce(&q->sync, start, &cs, 1, &witness);
+      const uint64_t base[2] = {historical ? 3 : 0, historical ? 1 : 0};
+      const uint32_t index = historical ? 1 : 2;
+      const struct hk_sync_resolved packet = {
+         .barrier = {historical ? none : 1, historical ? none : 1},
+         .barrier_ta = {historical ? none : 3, historical ? none : 1},
+         .prior = {historical, historical},
+         .prior_ta = {historical ? 3 : 0, historical},
+         .ta_split = true,
+      };
+      struct hk_sync_resolved r = packet;
+      r.barrier[cdm] = r.barrier_ta[cdm] = none;
+      r.prior[cdm] = r.prior_ta[cdm] = 0;
+      hk_sync_dag_reduce(&q->sync, base, &cs, index, &r);
+      CHECK(hk_drm_render_prefix(base[vdm], r.barrier[vdm], r.prior[vdm]) == 1);
+      CHECK(r.ta_split && r.barrier_ta[vdm] == packet.barrier_ta[vdm] &&
+            r.prior_ta[vdm] == packet.prior_ta[vdm]);
+
+      r = packet;
+      hk_sync_dag_reduce(&q->sync, base, &cs, index, &r);
+      CHECK(r.barrier[vdm] == none && r.prior[vdm] == 0);
+      CHECK(r.ta_split && r.barrier_ta[vdm] == packet.barrier_ta[vdm] &&
+            r.prior_ta[vdm] == packet.prior_ta[vdm]);
+      CHECK(r.barrier[cdm] == packet.barrier[cdm] &&
+            r.prior[cdm] == packet.prior[cdm]);
+
+      r = packet;
+      r.barrier_ta[vdm] = historical ? none : 2;
+      r.prior_ta[vdm] = historical ? 2 : 0;
+      hk_sync_dag_reduce(&q->sync, base, &cs, index, &r);
+      CHECK(r.barrier[vdm] == none && r.prior[vdm] == 0);
+      CHECK(!r.ta_split && r.barrier_ta[vdm] == none && !r.prior_ta[vdm]);
+      CHECK(r.barrier[cdm] == packet.barrier[cdm] &&
+            r.prior[cdm] == packet.prior[cdm]);
+   }
+}
+
 /* An alternating render/compute submission. The first compute already
  * covers the older render. On the next render only TA may use that fact.
  * Classic still needs the fragment prior and the next compute's nonzero
@@ -1240,6 +1291,7 @@ main(int argc, char **argv)
    test_tile_frontier();
    test_depth_probe();
    test_reduction();
+   test_compute_prefix_coverage();
    test_stage_prefixes();
    test_classic_as();
    test_render_consumers();
